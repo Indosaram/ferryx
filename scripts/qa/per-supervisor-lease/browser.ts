@@ -114,9 +114,8 @@ async function chatStaysOpen(page: Page, chat: NonNullable<Input["chat"]>, refus
   await reply.scrollIntoViewIfNeeded();
   await shot("chat-while-off");
   const grant = refused.map((line) => line.split(" ")[2]).find((path) => path.endsWith("/grants"));
-  const noticed = grant
-    ? page.waitForResponse((response) => response.status() < 400 && new URL(response.url()).pathname === grant, { timeout: 300_000 }).then(() => true, () => false)
-    : Promise.resolve(false);
+  if (!grant) throw new Error("no grant was refused while the computer was off, so its return cannot be seen");
+  const noticed = page.waitForResponse((response) => response.status() < 400 && new URL(response.url()).pathname === grant, { timeout: 300_000 }).then(() => true, () => false);
   writeFileSync(chat.opened, "");
   await appears(chat.back, 300_000);
   const seen = await noticed;
@@ -128,6 +127,7 @@ async function chatStaysOpen(page: Page, chat: NonNullable<Input["chat"]>, refus
     replyVisible: await reply.isVisible(),
     draft: await draft.inputValue().catch(() => null),
   };
+  if (!seen) throw new Error(`the browser never got ${grant} after the computer came back: ${JSON.stringify(result)}`);
   if (!result.sameSurface || !result.replyVisible || result.draft !== "PSL draft") throw new Error(`the chat did not stay open: ${JSON.stringify(result)}`);
   return result;
 }
