@@ -3125,7 +3125,7 @@ mod tests {
             KernelEffect::ShowDesktopBanner { .. } | KernelEffect::PlayCustomSound { .. }
         )));
         assert_eq!(
-            kernel.diagnostics.events.last().unwrap().outcome,
+            kernel.diagnostics.events.back().unwrap().outcome,
             "suppressed: privacy_silence"
         );
 
@@ -3154,7 +3154,7 @@ mod tests {
         )));
         assert!(!kernel.items.get(&sess("s-done")).unwrap().banner_shown);
         assert_eq!(
-            kernel.diagnostics.events.last().unwrap().outcome,
+            kernel.diagnostics.events.back().unwrap().outcome,
             "suppressed: privacy_silence"
         );
 
@@ -3175,7 +3175,7 @@ mod tests {
             KernelEffect::ShowDesktopBanner { .. } | KernelEffect::PlayCustomSound { .. }
         )));
         assert_eq!(
-            kernel.diagnostics.events.last().unwrap().outcome,
+            kernel.diagnostics.events.back().unwrap().outcome,
             "suppressed: privacy_silence"
         );
 
@@ -3193,7 +3193,7 @@ mod tests {
             KernelEffect::ShowDesktopBanner { .. } | KernelEffect::PlayCustomSound { .. }
         )));
         assert_eq!(
-            kernel.diagnostics.events.last().unwrap().outcome,
+            kernel.diagnostics.events.back().unwrap().outcome,
             "suppressed: privacy_silence"
         );
 
@@ -3215,7 +3215,7 @@ mod tests {
             KernelEffect::ShowDesktopBanner { .. } | KernelEffect::PlayCustomSound { .. }
         )));
         assert_eq!(
-            kernel.diagnostics.events.last().unwrap().outcome,
+            kernel.diagnostics.events.back().unwrap().outcome,
             "suppressed: privacy_silence"
         );
 
@@ -3232,7 +3232,7 @@ mod tests {
             KernelEffect::ShowDesktopBanner { .. } | KernelEffect::PlayCustomSound { .. }
         )));
         assert_eq!(
-            kernel.diagnostics.events.last().unwrap().outcome,
+            kernel.diagnostics.events.back().unwrap().outcome,
             "suppressed: privacy_silence"
         );
 
