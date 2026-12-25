@@ -264,4 +264,58 @@ describe("startParkedRemoteRecovery", () => {
 
     stop();
   });
+
+  it("starts one SSH recovery when starting it notifies the snapshot subscription", () => {
+    const sshWs = "ssh:host";
+    const { mount, startSsh, sshStop, listeners } = harness(
+      [{ workspaceId: sshWs, target: { kind: "ssh" } }],
+      { [sshWs]: state(sshWs, [session("s1", sshWs), session("s2", sshWs)]) },
+      sshWs,
+    );
+    // Like startSshRecovery, which clears each session's retry pause while it is being started.
+    startSsh.mockImplementation((_workspaceId, sessions) => {
+      for (const _session of sessions) for (const listener of listeners) listener();
+      return sshStop;
+    });
+
+    mount("local");
+    expect(startSsh).toHaveBeenCalledTimes(1);
+    expect(sshStop).not.toHaveBeenCalled();
+
+    mount(sshWs);
+    expect(sshStop).toHaveBeenCalledTimes(1);
+  });
+
+  it("applies a snapshot change that arrives while SSH recovery is starting", () => {
+    const sshWs = "ssh:host";
+    const { mount, startSsh, sshStop } = harness(
+      [{ workspaceId: sshWs, target: { kind: "ssh" } }],
+      { [sshWs]: state(sshWs, [session("s1", sshWs)]) },
+      sshWs,
+    );
+    startSsh.mockImplementation(() => {
+      mount(sshWs);
+      return sshStop;
+    });
+
+    mount("local");
+    expect(startSsh).toHaveBeenCalledTimes(1);
+    expect(sshStop).toHaveBeenCalledTimes(1);
+  });
+
+  it("syncs SSH projects again after a start that threw", () => {
+    const sshWs = "ssh:host";
+    const { mount, startSsh } = harness(
+      [{ workspaceId: sshWs, target: { kind: "ssh" } }],
+      { [sshWs]: state(sshWs, [session("s1", sshWs)]) },
+      sshWs,
+    );
+    startSsh.mockImplementationOnce(() => {
+      throw new Error("start failed");
+    });
+
+    expect(() => mount("local")).toThrow("start failed");
+    mount("local");
+    expect(startSsh).toHaveBeenCalledTimes(2);
+  });
 });
