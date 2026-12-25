@@ -121,8 +121,8 @@ export type SupervisorChatSurfaceProps = {
   readonly outboxCap?: number;
   /** Host scope for persisted drafts (defaults to "local"). */
   readonly hostId?: string;
-  /** What serves the bot: its computer and the state of the link to it (defaults to `hostId`). */
-  readonly serving?: string;
+  /** What serves the bot: its computer and the state of the link to it (defaults to `hostId`, null while not known). */
+  readonly serving?: string | null;
   /** True when the supervisor holder is currently unreachable / offline. */
   readonly offline?: boolean;
   /** Whether this chat surface is visible/active for window-level Find hotkey scoping (defaults to true). */
@@ -487,18 +487,19 @@ export function SupervisorChatSurface({
   const remember = useCallback((threadId: string) => {
     keepOpenConversation({ ...draftTargetRef.current, threadId }, shownIn.current.view, shownIn.current.serving);
   }, []);
-  const applySelection = useCallback((id: string | null) => {
+  const applySelection = useCallback((id: string | null, automatic = false) => {
     selectedRef.current = id;
     setSelectedId(id);
     if (id === null) forgetOpenConversation(draftTargetRef.current.supervisorId, shownIn.current.view);
-    else remember(id);
+    // Whether the thread shown before should come back is not decided until it is known what serves the bot.
+    else if (!automatic || shownIn.current.serving !== null) remember(id);
   }, [remember]);
 
   // What this view opened on, a link's thread included, is what it shows from here on.
   useEffect(() => {
     const shown = selectedRef.current ?? NEW_THREAD_KEY;
     if (shown || holdsUnsent({ ...draftTargetRef.current, threadId: shown })) remember(shown);
-    else forgetOpenConversation(supervisorKey, view);
+    else if (serving !== null) forgetOpenConversation(supervisorKey, view);
   }, [remember, serving, supervisorKey, view]);
 
   const selectThread = useCallback(
@@ -547,7 +548,7 @@ export function SupervisorChatSurface({
       if (!autoOpened.current && latest) {
         autoOpened.current = true;
         if (threadIdProp.current === undefined && selectedRef.current === null) {
-          applySelection(latest.threadId);
+          applySelection(latest.threadId, true);
           onThreadChangeRef.current?.(latest.threadId);
         }
       }

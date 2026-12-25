@@ -57,7 +57,7 @@ export function SupervisorBotHost({ directory = desktopBotDirectory, sourcesFor 
   // Hosted here or held by another machine: there is a supervisor to show.
   if (!idle) {
     return (
-      <BotPanel key={`${bot.id}:${heldBy === null ? '' : (bot.holder?.machineId ?? heldBy)}`} botId={bot.id} botName={bot.name} heldBy={heldBy} holderId={heldBy === null ? undefined : bot.holder?.machineId} sourcesFor={sourcesFor} switcher={switcher} panel={props} />
+      <BotPanel key={`${bot.id}:${heldBy === null ? '' : (bot.holder?.machineId ?? heldBy)}`} botId={bot.id} botName={bot.name} heldBy={heldBy} holderId={bot.holder?.machineId} sourcesFor={sourcesFor} switcher={switcher} panel={props} />
     );
   }
   return (

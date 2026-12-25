@@ -955,7 +955,7 @@ describe("SupervisorChatSurface", () => {
       await waitFor(() => expect(row("thr-latest")).toHaveAttribute("aria-current", "true"));
       fireEvent.click(row("thr-older"));
       const away = () => view.rerender(<div />);
-      const show = (threadId?: string, serving?: string) =>
+      const show = (threadId?: string, serving?: string | null) =>
         view.rerender(<SupervisorChatSurface client={client} variant="desktop" hostId="mac-a" serving={serving} threadId={threadId} />);
       return { fake, client, view, onThreadChange, away, show, move: () => view.rerender(surface("mac-b")) };
     }
@@ -981,6 +981,30 @@ describe("SupervisorChatSurface", () => {
       show(undefined, "mac-a down");
       await waitFor(() => expect(row("thr-newer")).toBeInTheDocument());
       expect(row("thr-latest")).toHaveAttribute("aria-current", "true");
+    });
+
+    it("takes an unknown serving computer for no change, and still notices the next one", async () => {
+      const { away, show } = await openOlder();
+      away();
+      show(undefined, null);
+      await waitFor(() => expect(row("thr-latest")).toHaveAttribute("aria-current", "true"));
+      away();
+      show(undefined, "mac-b");
+      await waitFor(() => expect(row("thr-older")).toHaveAttribute("aria-current", "true"));
+    });
+
+    it("keeps a thread picked before the serving computer was known", async () => {
+      const { away, show } = await openOlder();
+      away();
+      show();
+      await waitFor(() => expect(row("thr-latest")).toHaveAttribute("aria-current", "true"));
+      away();
+      show(undefined, null);
+      await waitFor(() => expect(row("thr-latest")).toHaveAttribute("aria-current", "true"));
+      fireEvent.click(row("thr-older"));
+      away();
+      show();
+      await waitFor(() => expect(row("thr-older")).toHaveAttribute("aria-current", "true"));
     });
 
     it("stays on the list after Back when the list is read again", async () => {

@@ -91,7 +91,7 @@ export type SupervisorPanelHostProps = {
   visible?: boolean;
   /** The hub state of the bot shown; the default follows the bot this daemon hosts. */
   store?: SupervisorStore;
-  /** The bot shown, when it is named: `heldBy` is the other machine that holds it, `holderId` its id. */
+  /** The bot shown, when it is named: `heldBy` is the other machine whose panel is read, `holderId` the machine the bot list says holds it. */
   bot?: { readonly name: string; readonly heldBy: string | null; readonly holderId?: string };
   /** The bot switcher, drawn beside the title. */
   switcher?: ReactNode;
@@ -560,7 +560,8 @@ export function SupervisorPanelHost({
   const sidebarLanes = useLanePause(actions, sidebarControls.feedback);
   const sidebarSecretRequestFor = useDesktopSecretRequest(shownSnapshot, triagePort);
   const chatHostId = holderMachineId ?? bot?.heldBy ?? chat.client.computer ?? 'local';
-  const serving = bot?.holderId ?? bot?.heldBy ?? holderMachineId ?? 'local';
+  // The hub's own word on the holder lands after the first draw, so a named bot goes by the bot list.
+  const serving = (bot ? (bot.holderId ?? bot.heldBy) : holderMachineId) ?? null;
   useServing(sidebarMoodId, chatView('desktop', layout !== 'workspace'), serving);
 
   if (layout === 'workspace') {

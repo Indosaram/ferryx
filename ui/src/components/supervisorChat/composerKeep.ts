@@ -10,7 +10,7 @@ import type { StagedImage } from "./SupervisorModelPicker";
 const NO_IMAGES: readonly StagedImage[] = [];
 const staged = new Map<string, { readonly hostId: string; readonly images: readonly StagedImage[] }>();
 const listeners = new Set<() => void>();
-/** `serving` is null once something else served the bot while its panel showed no chat. */
+/** `serving` is null for a thread shown while nothing told what serves the bot, or once that changed without a chat. */
 const openConversations = new Map<string, SupervisorDraftTarget & { readonly serving: string | null }>();
 
 /** The sends whose outcome is not known, by request id. */
@@ -73,9 +73,11 @@ export const chatView = (variant: "desktop" | "mobile", compact: boolean): strin
 
 const openKey = (supervisorId: string, view: string) => JSON.stringify([supervisorId, view]);
 
-/** The conversation `view` shows for a bot, and what served the bot meanwhile. */
-export function keepOpenConversation(target: SupervisorDraftTarget, view: string, serving: string): void {
-  openConversations.set(openKey(target.supervisorId, view), { ...target, serving });
+/** The conversation `view` shows for a bot, and what served the bot meanwhile (null: not known). */
+export function keepOpenConversation(target: SupervisorDraftTarget, view: string, serving: string | null): void {
+  const key = openKey(target.supervisorId, view);
+  const open = openConversations.get(key);
+  openConversations.set(key, { ...target, serving: serving ?? (open?.threadId === target.threadId ? open.serving : null) });
 }
 
 export function forgetOpenConversation(supervisorId: string, view: string): void {
@@ -110,11 +112,11 @@ export function holdsUnsent(target: SupervisorDraftTarget): boolean {
 /**
  * The conversation a new chat view opens instead of the latest: the one it showed, when something
  * else serves the bot now (another computer, a dropped link, a link that came back), or one that
- * still holds something unsent.
+ * still holds something unsent. While `serving` is not known (null), nothing counts as a change.
  */
-export function openConversation(supervisorId: string, view: string, serving: string): string | null {
+export function openConversation(supervisorId: string, view: string, serving: string | null): string | null {
   const own = openConversations.get(openKey(supervisorId, view));
-  if (own && (own.serving !== serving || holdsUnsent(own))) return own.threadId;
+  if (own && ((serving !== null && own.serving !== serving) || holdsUnsent(own))) return own.threadId;
   for (const open of openConversations.values()) {
     if (open.supervisorId === supervisorId && holdsUnsent(open)) return open.threadId;
   }
