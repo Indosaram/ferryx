@@ -377,7 +377,12 @@ impl FapHost {
         }
         let message = self.message(&request.prompt).await?;
         let mut params = Map::new();
-        params.insert("idempotency_key".into(), json!(request.run_id));
+        // Hashed: a worker's environment carries the run id, and fap refuses a request whose
+        // arguments show a handed value.
+        params.insert(
+            "idempotency_key".into(),
+            json!(super::sha256_hex(&request.run_id)),
+        );
         if !request.image_paths.is_empty() {
             params.insert("attachments".into(), json!(request.image_paths));
         }
@@ -1092,7 +1097,7 @@ mod tests {
             &bun,
             "#!/bin/sh\ncase \"$2\" in\n\
              events) echo '{\"kind\":\"turn_ended\",\"turn_id\":\"t1\",\"status\":\"success\",\"response\":\"ok\"}' ;;\n\
-             *) cat >/dev/null; echo '{\"kind\":\"ok\",\"prompt\":{\"thread\":\"th\",\"turn_id\":\"t1\"}}' ;;\nesac\n",
+             *) cat >\"${0%/*}/input\"; echo '{\"kind\":\"ok\",\"prompt\":{\"thread\":\"th\",\"turn_id\":\"t1\"}}' ;;\nesac\n",
         )
         .expect("script");
         std::fs::set_permissions(&bun, std::fs::Permissions::from_mode(0o755)).expect("mode");
@@ -1108,14 +1113,14 @@ mod tests {
         });
         let mut events = host
             .run(RunRequest {
-                run_id: "r".into(),
+                run_id: "run-1234".into(),
                 harness_id: "h".into(),
                 model: None,
                 cwd: dir.display().to_string(),
                 prompt: "p".into(),
                 thread: None,
                 image_paths: Vec::new(),
-                env: Vec::new(),
+                env: vec![("FERRYX_SESSION_ID".into(), "run-1234".into())],
                 permission: None,
                 effort: None,
             })
@@ -1133,6 +1138,9 @@ mod tests {
                 response: "ok".into()
             }))
         );
+        // fap refuses a call whose arguments show a handed value.
+        let input = std::fs::read_to_string(dir.join("input")).expect("input");
+        assert_eq!(input.matches("run-1234").count(), 1, "{input}");
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
