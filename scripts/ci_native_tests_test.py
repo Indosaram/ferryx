@@ -15,8 +15,9 @@ TARGETS = '''backend_hardening daemon_handover_contract daemon_handover_transfer
  daemon_persistence_contract e2e_agent_workflow ghostty_build_contract ghostty_build_info_ffi
  ipc_hardening_contract native_terminal_capability_contract native_terminal_child_surface_contract
  native_terminal_composition_contract native_terminal_engine_contract native_terminal_input_boundary_contract
- native_terminal_surface_host_contract native_terminal_wayland_subsurface_contract platform_build_contract rorca_native_contract
- session_persistence_integration updater_config_contract updater_endpoint_contract worktree_safety'''.split()
+ native_terminal_surface_host_contract native_terminal_wayland_subsurface_contract notification_seam_e2e
+ platform_build_contract rorca_native_contract session_persistence_integration
+ updater_config_contract updater_endpoint_contract worktree_safety'''.split()
 
 
 # What `cargo metadata` answers: one feature per split crate, as scripts/lib/crate-features.mjs reads it.
