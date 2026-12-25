@@ -7,7 +7,7 @@ import {
   type DesktopChatFileStaging,
 } from "./desktopChatLane";
 import { ReferenceFileError, referenceSha256Hex } from "../remote/chat/referenceFiles";
-import type { ReferenceSubmitPayload } from "../remote/chat/referenceTypes";
+import type { ReferencePrompt, ReferenceSubmitPayload } from "../remote/chat/referenceTypes";
 import type { TerminalActivityState } from "./activity";
 import type { TerminalSession } from "./types";
 
@@ -311,6 +311,65 @@ describe("desktopChatLane follow-up queue, controls, and workspace files", () =>
       await vi.waitFor(() => expect(submitted).toEqual(["hello"]));
     },
   );
+
+  it("keeps a queued message in place when Send now is refused, and sends it once accepted", async () => {
+    sequence += 1;
+    const session: TerminalSession = {
+      id: `send-now-pane-${sequence}`, cwd: "/repo", workspaceId: "ws", worktree: null,
+      backendSessionId: `send-now-backend-${sequence}`, lifecycle: "running",
+      ownerId: "owner", daemonEpoch: "1", agentType: "claude",
+    };
+    const submitted: string[] = [];
+    let prompt: ReferencePrompt | null = null;
+    const transport = desktopChatTransportFrom({
+      history: async () => ({ ok: true, data: {
+        source: "claude-transcript", availability: "native", turns: [], hasMore: false, generation: "g1",
+        composer: { models: null, options: [], slashCommands: [], followUp: { queue: true, steer: false } },
+      } }),
+      prompt: async () => ({ ok: true, data: { prompt, screenRevision: prompt === null ? null : "rev-1" } }),
+      submit: async (request) => {
+        submitted.push(request.params.text);
+        return { ok: true, data: null };
+      },
+      stop: async () => ({ ok: true, data: null }),
+      answer: async () => ({ ok: true, data: null }),
+      resolvePrompt: async () => ({ ok: true, data: null }),
+    });
+    const { result } = renderHook(() => useDesktopChat({
+      session, activityState: "working", identity: { hostId: "local" }, transport, visible: true, pollMs: 0,
+    }));
+    await vi.waitFor(() => expect(result.current.composerCapabilities?.followUp.queue).toBe(true));
+    act(() => {
+      result.current.queueMessage("first");
+      result.current.queueMessage("second");
+    });
+    const rows = result.current.queuedMessages;
+    expect(rows).toHaveLength(2);
+
+    // An open question holds the row, even when its text names one of the options.
+    prompt = {
+      id: "p1", agent: "claude", kind: "question", title: "Question", question: "Which?",
+      options: [{ label: "first" }, { label: "other" }], multiSelect: false,
+    };
+    await act(async () => { await result.current.refresh(); });
+    expect(result.current.prompt).not.toBeNull();
+    act(() => result.current.sendQueuedNow(rows[0]!.id));
+    expect(result.current.queuedMessages).toEqual(rows);
+    expect(submitted).toEqual([]);
+
+    prompt = null;
+    await act(async () => { await result.current.refresh(); });
+    await act(async () => { result.current.sendQueuedNow(rows[0]!.id); });
+    await vi.waitFor(() => expect(submitted).toEqual(["first"]));
+    expect(result.current.queuedMessages).toEqual([rows[1]]);
+
+    // No staging route here: attaching leaves an error, which refuses every send.
+    await act(async () => { await result.current.attachFiles([new File(["x"], "x.txt")], 0); });
+    expect(result.current.attachError).not.toBeNull();
+    act(() => result.current.sendQueuedNow(rows[1]!.id));
+    expect(result.current.queuedMessages).toEqual([rows[1]]);
+    expect(submitted).toEqual(["first"]);
+  });
 
   it("applies live controls, rejects start-only controls, and holds after an unknown outcome", async () => {
     sequence += 1;

@@ -1001,16 +1001,19 @@ export function useDesktopChat({
     const t = targetRef.current;
     if (t === null) return;
     const row = referenceFollowUps.read(t).find((item) => item.id === id);
-    if (!row) return;
-    if (!referenceFollowUps.cancel(t, id)) return;
-    if (isRunningRef.current) {
-      if (!steerMessage(row.text)) {
-        void send(row.text);
-      }
-    } else {
-      void send(row.text);
+    if (row?.phase !== "queued") return;
+    // Queued text was not written for the open question, so it never answers one.
+    if (stateRef.current.prompt !== null) {
+      patch(referenceTargetKey(t), (prev) => ({
+        ...prev,
+        warnings: withWarning(prev.warnings, DESKTOP_CHAT_HELD),
+      }));
+      return;
     }
-  }, [send, steerMessage]);
+    // Send first: a refused send keeps the row and its place. An accepted one holds the draft
+    // lock, so the drain cannot deliver the row before it is cancelled here.
+    if (send(row.text)) referenceFollowUps.cancel(t, id);
+  }, [patch, send]);
 
   const interruptQueued = useCallback((_id: string) => {
     void stop();
