@@ -605,28 +605,22 @@ pub fn messengers() -> Value {
 /// standby's stopped hub is healthy, unless it has known no holder for longer than the TTL.
 /// `warnings` are informational and never affect `healthy` (account machines without lease
 /// support: a sleeping peer or a restarted relay can list one that is fine).
-/// The supervisor engine is this process's as [`crate::supervisor::setup::EngineView::read`]
-/// sees it (the hub env file is read off the runtime threads); see [`status_report_with`].
+/// The supervisor core is this process's as [`crate::supervisor::setup::CoreReading::current`]
+/// sees it; see [`status_report_with`].
 pub async fn status_report(pool: &sqlx::SqlitePool, live: &LiveHub) -> Value {
-    // Tests never read the developer's hub env file.
-    let engine = if cfg!(test) {
-        crate::supervisor::setup::EngineView::default()
-    } else {
-        crate::supervisor::setup::EngineView::read().await
-    };
-    status_report_with(pool, live, &engine).await
+    let core = crate::supervisor::setup::CoreReading::current().await;
+    status_report_with(pool, live, &core).await
 }
 
-/// [`status_report`] with the supervisor engine given. Supervisor setup is a problem only once
-/// the engine flag is on: the engine needs fixing (a fault, or a required capability missing),
-/// no owner identity exists, or the last runtime install failed. An engine that is merely on its way (absent right after enabling, starting, or
-/// waiting without a fault) is a normal start and leaves `healthy` alone. With the flag off
-/// (fresh and legacy installs) it never affects `healthy`, nor on a standby, whose engine
-/// runs on the lease holder.
+/// [`status_report`] with the supervisor core given. Supervisor setup is a problem once an
+/// owner identity exists and the core cannot do its work (unavailable, needs a sign-in or a
+/// model), or when the last runtime install failed. A core that has not started yet, and a
+/// computer where no core can run, leave `healthy` alone, as does a standby, whose core runs
+/// on the lease holder.
 pub async fn status_report_with(
     pool: &sqlx::SqlitePool,
     live: &LiveHub,
-    engine: &crate::supervisor::setup::EngineView,
+    core: &crate::supervisor::setup::CoreReading,
 ) -> Value {
     let mut problems = Vec::new();
     let mut warnings = Vec::new();
@@ -760,27 +754,27 @@ pub async fn status_report_with(
     let measurements = crate::supervisor::measurements::health_summary(pool)
         .await
         .ok();
-    let setup = crate::supervisor::setup::setup_status(pool, engine.clone())
+    let setup = crate::supervisor::setup::setup_status(pool, core.clone())
         .await
         .ok();
-    // Goals that cannot launch fail `--check` whatever else the engine says: the work is not
+    // Goals that cannot launch fail `--check` whatever else the core says: the work is not
     // running.
     if let Ok(Some(fault)) = crate::supervisor::setup::goal_launch_fault(pool).await {
         problems.push(fault.message);
     }
-    if let Some(setup) = setup
-        .as_ref()
-        .filter(|setup| setup.engine_enabled && !standby)
-    {
-        if setup.next_action == crate::supervisor::setup::NextAction::FixEngine {
-            let why = setup.engine_fault.as_ref().map_or_else(
-                || setup.engine_state.clone(),
-                |fault| format!("{} ({})", setup.engine_state, fault.code),
-            );
-            problems.push(format!("supervisor engine is enabled but not ready: {why}"));
-        }
-        if setup.owner.is_none() {
-            problems.push("supervisor engine is enabled but no owner identity exists".to_owned());
+    if let Some(setup) = setup.as_ref().filter(|_| !standby) {
+        use crate::supervisor::setup::NextAction;
+        let blocked = matches!(
+            setup.next_action,
+            NextAction::SignIn | NextAction::FixCore | NextAction::ChooseModel
+        );
+        if blocked && setup.owner.is_some() {
+            let why = setup
+                .core
+                .reason
+                .as_deref()
+                .unwrap_or("no model is chosen for it");
+            problems.push(format!("the supervisor core is not ready: {why}"));
         }
         if let Some(fault) = &setup.mhc_install {
             problems.push(format!("{}: {}", fault.code, fault.message));
@@ -864,9 +858,10 @@ pub async fn status_report_with(
         "notify_mode": notify,
         "supervisor_intake": setup.as_ref().map(|setup| &setup.intake),
         "supervisor_setup": setup.as_ref().map(|setup| json!({
-            "engine_enabled": setup.engine_enabled,
-            "engine_state": setup.engine_state,
-            "engine_fault": setup.engine_fault.as_ref().map(|fault| fault.code.clone()),
+            "core": setup.core,
+            "core_model": setup.core_model,
+            "next_action": setup.next_action,
+            "fault": setup.fault.as_ref().map(|fault| fault.code.clone()),
             "mhc_install": setup.mhc_install.as_ref().map(|fault| json!({"code": fault.code, "message": fault.message})),
             "identity": setup.owner.is_some(),
             "intake": "unified",
@@ -1504,95 +1499,21 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn supervisor_setup_is_a_problem_only_once_the_engine_flag_is_on() {
-        use crate::meta::mhc_supervisor::{HealthState, SupervisorHealth};
-        use crate::supervisor::setup::EngineView;
-        let pool = crate::storage::memory().await.unwrap();
-        clear_stopped(&pool).await.unwrap();
-        let live = LiveHub {
-            running: true,
-            http_addr: "127.0.0.1:9119".into(),
-            http_bound: true,
-            version: "test".into(),
-            ..LiveHub::default()
-        };
-        // A fresh or legacy hub without the engine flag stays healthy.
-        let off = status_report_with(&pool, &live, &EngineView::default()).await;
-        assert_eq!(off["healthy"], true, "{off}");
-        assert_eq!(off["supervisor_setup"]["engine_enabled"], false);
-        assert_eq!(off["supervisor_setup"]["identity"], false);
-
-        // The flag is on but the running generation has no engine yet and no owner exists:
-        // the engine is on its way, the missing owner is the problem.
-        let enabled = EngineView {
-            enabled: true,
-            installed: false,
-            health: None,
-        };
-        let pending = status_report_with(&pool, &live, &enabled).await;
-        assert_eq!(pending["healthy"], false);
-        let problems = pending["problems"].to_string();
-        assert!(!problems.contains("not ready"), "{problems}");
-        assert!(problems.contains("no owner identity"), "{problems}");
-
-        let health = |state: HealthState, generation: u64, drop: Option<&str>| SupervisorHealth {
-            state,
-            generation,
-            pid: None,
-            capabilities: crate::meta::mhc_profile::REQUIRED_CAPABILITIES
-                .iter()
-                .filter(|capability| Some(**capability) != drop)
-                .map(|capability| (*capability).to_owned())
-                .collect(),
-            server_version: None,
-            fault: None,
-            detail: None,
-            queued_decisions: 0,
-        };
-        // An engine that has not started yet, without a fault, is a normal start.
-        let starting = EngineView {
-            enabled: true,
-            installed: true,
-            health: Some(health(HealthState::Stopped, 0, None)),
-        };
-        let problems = status_report_with(&pool, &live, &starting).await["problems"].to_string();
-        assert!(!problems.contains("not ready"), "{problems}");
-        // A ready engine short of a required capability needs fixing.
-        let short = EngineView {
-            enabled: true,
-            installed: true,
-            health: Some(health(HealthState::Ready, 1, Some("memory_forget"))),
-        };
-        let problems = status_report_with(&pool, &live, &short).await["problems"].to_string();
-        assert!(problems.contains("not ready"), "{problems}");
-        assert!(problems.contains("MHC_CAPABILITY_MISSING"), "{problems}");
-
-        // A ready engine with every capability and an owner, on an upgraded hub: the unified
-        // intake is the only one, so there is no cutover to wait for.
-        crate::supervisor::provision_identity(&pool, "local:owner")
-            .await
-            .unwrap();
-        crate::supervisor::cutover::note_import(&pool)
-            .await
-            .unwrap();
-        let ready = EngineView {
-            enabled: true,
-            installed: true,
-            health: Some(health(HealthState::Ready, 1, None)),
-        };
-        let done = status_report_with(&pool, &live, &ready).await;
-        assert_eq!(done["healthy"], true, "{done}");
-        assert_eq!(done["supervisorHealthy"], true, "{done}");
-        assert_eq!(done["supervisor_setup"]["intake"], "unified");
-        assert_eq!(done["supervisor_intake"]["unifiedOpen"], true, "{done}");
-        assert_eq!(done["supervisor_setup"]["engine_state"], "ready");
+    fn core_reading(available: bool) -> crate::supervisor::setup::CoreReading {
+        crate::supervisor::setup::CoreReading {
+            started: true,
+            unsupported: false,
+            status: crate::supervisor::core_agent::CoreStatus {
+                harness: Some("h".to_owned()),
+                available,
+                reason: (!available).then(|| "binary not found".to_owned()),
+                fallback: None,
+            },
+        }
     }
 
     #[tokio::test]
-    async fn a_degraded_engine_is_named_beside_the_hub_health_not_inside_it() {
-        use crate::meta::mhc_supervisor::{HealthState, SupervisorHealth};
-        use crate::supervisor::setup::{EngineView, NextAction};
+    async fn a_core_that_cannot_run_is_a_problem_only_once_an_owner_exists() {
         let pool = crate::storage::memory().await.unwrap();
         clear_stopped(&pool).await.unwrap();
         let live = LiveHub {
@@ -1602,33 +1523,39 @@ mod tests {
             version: "test".into(),
             ..LiveHub::default()
         };
-        let ready = EngineView {
-            enabled: true,
-            installed: true,
-            health: Some(SupervisorHealth {
-                state: HealthState::Ready,
-                generation: 1,
-                pid: None,
-                capabilities: crate::meta::mhc_profile::REQUIRED_CAPABILITIES
-                    .iter()
-                    .map(|capability| (*capability).to_owned())
-                    .collect(),
-                server_version: None,
-                fault: None,
-                detail: None,
-                queued_decisions: 0,
-            }),
-        };
-        // Everything else about this hub is fine, so `healthy` and `--check` answer for it alone.
+        let fresh = status_report_with(&pool, &live, &core_reading(false)).await;
+        assert_eq!(fresh["healthy"], true, "{fresh}");
+        assert_eq!(fresh["supervisor_setup"]["identity"], false);
+
         crate::supervisor::provision_identity(&pool, "local:owner")
             .await
             .unwrap();
-        let healthy = status_report_with(&pool, &live, &ready).await;
-        assert_eq!(healthy["healthy"], true, "{healthy}");
-        assert_eq!(healthy["supervisorHealthy"], true, "{healthy}");
+        let down = status_report_with(&pool, &live, &core_reading(false)).await;
+        assert_eq!(down["healthy"], false, "{down}");
+        assert_eq!(down["supervisor_setup"]["next_action"], "fix_core");
+        assert_eq!(down["supervisor_setup"]["core"]["harness"], "h");
 
-        // The engine calls it records decide: three exits in a row are degraded, the hub
-        // process itself stays healthy and `--check` keeps passing.
+        let ready = status_report_with(&pool, &live, &core_reading(true)).await;
+        assert_eq!(ready["healthy"], true, "{ready}");
+        assert_eq!(ready["supervisorHealthy"], true, "{ready}");
+        assert_eq!(ready["supervisor_setup"]["intake"], "unified");
+    }
+
+    #[tokio::test]
+    async fn failing_core_calls_are_named_beside_the_hub_health_not_inside_it() {
+        let pool = crate::storage::memory().await.unwrap();
+        clear_stopped(&pool).await.unwrap();
+        let live = LiveHub {
+            running: true,
+            http_addr: "127.0.0.1:9119".into(),
+            http_bound: true,
+            version: "test".into(),
+            ..LiveHub::default()
+        };
+        crate::supervisor::provision_identity(&pool, "local:owner")
+            .await
+            .unwrap();
+        // Three exits in a row make the supervisor unhealthy; the hub process stays healthy.
         for _ in 0..3 {
             sqlx::query(
                 "INSERT INTO supervisor_model_calls(cause, role, prompt_bytes, outcome, ms, created_at)
@@ -1639,21 +1566,12 @@ mod tests {
             .await
             .unwrap();
         }
-        let degraded = status_report_with(&pool, &live, &ready).await;
-        assert_eq!(degraded["supervisorHealthy"], false, "{degraded}");
-        assert_eq!(degraded["healthy"], true, "{degraded}");
-        assert!(reply_healthy(&degraded.to_string()));
-        assert_eq!(degraded["supervisor_setup"]["engine_state"], "degraded");
-        assert_eq!(
-            degraded["supervisor_setup"]["engine_fault"],
-            "MHC_ENGINE_EXITED"
-        );
-        let setup = crate::supervisor::setup::setup_status(&pool, ready)
-            .await
-            .unwrap();
-        assert!(!setup.supervisor_healthy);
-        // The step it was on is untouched: the failing calls only name the engine.
-        assert_eq!(setup.next_action, NextAction::MapProjects);
+        let failing = status_report_with(&pool, &live, &core_reading(true)).await;
+        assert_eq!(failing["supervisorHealthy"], false, "{failing}");
+        assert_eq!(failing["healthy"], true, "{failing}");
+        assert!(reply_healthy(&failing.to_string()));
+        assert_eq!(failing["supervisor_setup"]["fault"], "MHC_ENGINE_EXITED");
+        assert_eq!(failing["supervisor_setup"]["next_action"], "map_projects");
     }
 
     #[tokio::test]
@@ -1671,7 +1589,7 @@ mod tests {
             version: "test".into(),
             ..LiveHub::default()
         };
-        let engine = crate::supervisor::setup::EngineView::default();
+        let core = crate::supervisor::setup::CoreReading::default();
         crate::supervisor::provision_owner(
             &pool,
             "local:owner",
@@ -1729,14 +1647,14 @@ mod tests {
         set("degraded", "VERIFIER_FAILED: verify.sh exited 1")
             .await
             .unwrap();
-        let verifier = status_report_with(&pool, &live, &engine).await;
+        let verifier = status_report_with(&pool, &live, &core).await;
         assert_eq!(verifier["healthy"], true, "{verifier}");
         assert_eq!(verifier["supervisorHealthy"], true, "{verifier}");
 
         let detail =
             "LAUNCH_FAILED: FERRYX_HUB_WORKSPACE is required before the hub can launch a pane";
         set("degraded", detail).await.unwrap();
-        let failed = status_report_with(&pool, &live, &engine).await;
+        let failed = status_report_with(&pool, &live, &core).await;
         assert_eq!(failed["supervisorHealthy"], false, "{failed}");
         assert_eq!(failed["healthy"], false, "{failed}");
         assert!(!reply_healthy(&failed.to_string()));
@@ -1745,12 +1663,12 @@ mod tests {
             json!([format!("1 goal(s) failed to launch: {detail}")])
         );
         assert_eq!(
-            failed["supervisor_setup"]["engine_fault"],
+            failed["supervisor_setup"]["fault"],
             "GOAL_LAUNCH_FAILED"
         );
 
         set("running", detail).await.unwrap();
-        let running = status_report_with(&pool, &live, &engine).await;
+        let running = status_report_with(&pool, &live, &core).await;
         assert_eq!(running["healthy"], true, "{running}");
         assert_eq!(running["supervisorHealthy"], true, "{running}");
     }

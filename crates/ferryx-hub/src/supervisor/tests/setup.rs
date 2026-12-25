@@ -291,119 +291,89 @@ mod status {
     }
 
     use super::*;
-    use crate::meta::mhc_fault::SupervisorFault;
-    use crate::meta::mhc_profile::REQUIRED_CAPABILITIES;
-    use crate::meta::mhc_supervisor::{HealthState, SupervisorHealth};
-    use crate::supervisor::setup::{set_setup_flags, setup_status, EngineView, NextAction};
+    use crate::supervisor::core_agent::CoreStatus;
+    use crate::supervisor::setup::{
+        set_setup_flags, setup_status, CoreReading, NextAction, MODEL_REQUIRED_KEY,
+    };
 
-    fn health(state: HealthState, drop: Option<&str>) -> SupervisorHealth {
-        SupervisorHealth {
-            state,
-            generation: 1,
-            pid: None,
-            capabilities: REQUIRED_CAPABILITIES
-                .iter()
-                .filter(|capability| Some(**capability) != drop)
-                .map(|capability| (*capability).to_owned())
-                .collect(),
-            server_version: None,
-            fault: None,
-            detail: None,
-            queued_decisions: 0,
+    fn ready() -> CoreReading {
+        CoreReading {
+            started: true,
+            unsupported: false,
+            status: CoreStatus {
+                harness: Some("h".to_owned()),
+                available: true,
+                reason: None,
+                fallback: None,
+            },
         }
     }
 
-    fn ready() -> EngineView {
-        EngineView {
-            enabled: true,
-            installed: true,
-            health: Some(health(HealthState::Ready, None)),
-        }
+    fn down(reason: &str) -> CoreReading {
+        let mut core = ready();
+        core.status.available = false;
+        core.status.reason = Some(reason.to_owned());
+        core
     }
 
-    async fn next(pool: &SqlitePool, engine: EngineView) -> NextAction {
-        setup_status(pool, engine).await.unwrap().next_action
+    async fn next(pool: &SqlitePool, core: CoreReading) -> NextAction {
+        setup_status(pool, core).await.unwrap().next_action
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn the_async_engine_view_reads_off_the_runtime_and_falls_back_to_off() {
-        // The reader runs on the blocking pool even on a single-threaded runtime.
-        let read = EngineView::read_with(ready).await;
-        assert_eq!(read, ready());
-        // A reader that cannot finish counts as off; no engine is installed in tests.
-        let failed = EngineView::read_with(|| panic!("the hub env file read failed")).await;
+    #[tokio::test]
+    async fn the_core_steps_come_first_and_say_what_is_missing() {
+        let pool = crate::storage::memory().await.unwrap();
         assert_eq!(
-            failed,
-            EngineView {
-                enabled: false,
-                installed: false,
-                health: None
-            }
+            next(&pool, CoreReading::default()).await,
+            NextAction::WaitCore
+        );
+        let unsupported = CoreReading {
+            unsupported: true,
+            ..down("unsupported")
+        };
+        assert_eq!(
+            next(&pool, unsupported).await,
+            NextAction::UnsupportedPlatform
+        );
+        let signed_out = setup_status(&pool, down("not logged in: run the login command"))
+            .await
+            .unwrap();
+        assert_eq!(
+            (signed_out.next_action, signed_out.sign_in_required),
+            (NextAction::SignIn, true)
+        );
+        assert!(!signed_out.supervisor_healthy);
+        let broken = setup_status(&pool, down("binary not found")).await.unwrap();
+        assert_eq!(
+            (broken.next_action, broken.sign_in_required),
+            (NextAction::FixCore, false)
         );
     }
 
     #[tokio::test]
-    async fn the_engine_steps_come_first_and_name_the_fault() {
+    async fn a_refused_turn_asks_for_a_model_until_one_is_chosen() {
         let pool = crate::storage::memory().await.unwrap();
+        crate::supervisor::core_agent::write_meta(&pool, MODEL_REQUIRED_KEY, &"h")
+            .await
+            .unwrap();
+        let missing = setup_status(&pool, ready()).await.unwrap();
         assert_eq!(
-            next(&pool, EngineView::default()).await,
-            NextAction::EnableEngine
+            (missing.next_action, missing.model_required),
+            (NextAction::ChooseModel, true)
         );
-        let restart = setup_status(
-            &pool,
-            EngineView {
-                enabled: true,
-                installed: false,
-                health: None,
+        let settings = crate::supervisor::core_agent::CoreSettings {
+            core: crate::supervisor::core_agent::CoreChoice {
+                harness: "h".to_owned(),
+                model: Some("m".to_owned()),
             },
-        )
-        .await
-        .unwrap();
-        assert_eq!(restart.next_action, NextAction::RestartRequired);
-        assert!(restart.restart_required);
-        assert_eq!(restart.engine_state, "absent");
-        let mut waiting = ready();
-        waiting.health = Some(health(HealthState::Waiting, None));
-        assert_eq!(next(&pool, waiting).await, NextAction::WaitEngine);
-        // A lead the hub slept after an idle stretch is a wait, never a fault to fix.
-        let mut sleeping = ready();
-        sleeping.health = Some(health(HealthState::Sleeping, None));
-        let asleep = setup_status(&pool, sleeping).await.unwrap();
-        assert_eq!(
-            (asleep.engine_state.as_str(), asleep.next_action),
-            ("sleeping", NextAction::WaitEngine)
-        );
-        assert!(
-            asleep.engine_fault.is_none(),
-            "a hub-chosen sleep is not a fault"
-        );
-        assert!(asleep.supervisor_healthy);
-        let mut never_started = ready();
-        never_started.health = Some(SupervisorHealth {
-            generation: 0,
-            ..health(HealthState::Stopped, None)
-        });
-        let starting = setup_status(&pool, never_started).await.unwrap();
-        assert_eq!(
-            (starting.engine_state.as_str(), starting.next_action),
-            ("starting", NextAction::WaitEngine)
-        );
-
-        let mut short = ready();
-        short.health = Some(health(HealthState::Ready, Some("memory_forget")));
-        let fix = setup_status(&pool, short).await.unwrap();
-        assert_eq!(fix.next_action, NextAction::FixEngine);
-        assert_eq!(fix.missing_capabilities, ["memory_forget"]);
-        assert_eq!(fix.engine_fault.unwrap().code, "MHC_CAPABILITY_MISSING");
-        let mut degraded = ready();
-        degraded.health = Some(SupervisorHealth {
-            fault: Some(SupervisorFault::missing_executable("mhc")),
-            ..health(HealthState::Degraded, None)
-        });
-        let fault = setup_status(&pool, degraded).await.unwrap();
-        assert_eq!(fault.next_action, NextAction::FixEngine);
-        assert_eq!(fault.engine_state, "degraded");
-        assert_eq!(fault.engine_fault.unwrap().code, "MHC_MISSING_EXECUTABLE");
+            fallback: None,
+        };
+        crate::supervisor::core_agent::save_settings(&pool, &settings)
+            .await
+            .unwrap();
+        let chosen = setup_status(&pool, ready()).await.unwrap();
+        assert_eq!(chosen.core_model.as_deref(), Some("m"));
+        assert!(!chosen.model_required);
     }
 
     #[tokio::test]
@@ -507,7 +477,7 @@ mod status {
     #[tokio::test]
     async fn the_status_wire_shape_is_camel_case_with_snake_case_actions() {
         let pool = crate::storage::memory().await.unwrap();
-        let value = serde_json::to_value(setup_status(&pool, EngineView::default()).await.unwrap())
+        let value = serde_json::to_value(setup_status(&pool, CoreReading::default()).await.unwrap())
             .unwrap();
         let mut keys: Vec<&str> = value
             .as_object()
@@ -522,28 +492,24 @@ mod status {
                 "adoptable",
                 "autoCutover",
                 "core",
-                "engineEnabled",
-                "engineFault",
-                "engineInstalled",
-                "engineState",
+                "coreModel",
+                "fault",
                 "intake",
                 "memoryImport",
                 "mhcInstall",
-                "mhcModels",
-                "missingCapabilities",
+                "modelRequired",
                 "nextAction",
                 "owner",
                 "projects",
-                "restartRequired",
                 "retiredModelKeys",
+                "signInRequired",
                 "supervisorHealthy",
             ]
         );
         assert!(value["mhcInstall"].is_null());
-        assert!(value["mhcModels"].is_null(), "no probe recorded yet");
-        assert_eq!(value["nextAction"], "enable_engine");
-        assert_eq!(value["engineState"], "absent");
-        assert!(value["owner"].is_null() && value["engineFault"].is_null());
+        assert_eq!(value["nextAction"], "wait_core");
+        assert_eq!(value["core"]["available"], false);
+        assert!(value["owner"].is_null() && value["fault"].is_null());
         assert_eq!(value["supervisorHealthy"], true);
         assert_eq!(
             value["intake"],
@@ -573,48 +539,21 @@ mod status {
     }
 
     #[tokio::test]
-    async fn setup_reports_the_models_mhc_resolved_and_names_an_unresolved_one() {
-        use crate::model_policy::{record, MhcModels, MHC_MODEL_UNRESOLVED};
-        let pool = crate::storage::memory().await.unwrap();
-        let models = MhcModels {
-            default_model: "hms/deepseek-v4.1-flash-free".into(),
-            model_fallback: true,
-            fallback_chain: vec!["mahoquot/gemini-4-neon-xhigh".into()],
-        };
-        record(&pool, &Ok(models.clone())).await.unwrap();
-        let status = setup_status(&pool, EngineView::default()).await.unwrap();
-        assert_eq!(
-            status.mhc_models.and_then(|probe| probe.models),
-            Some(models)
-        );
-        assert!(status.engine_fault.is_none());
-        record(&pool, &Err("mhc resolved no default model".into()))
-            .await
-            .unwrap();
-        let status = setup_status(&pool, EngineView::default()).await.unwrap();
-        let fault = status.engine_fault.expect("unresolved model fault");
-        assert_eq!(
-            (fault.code.as_str(), fault.message.as_str()),
-            (MHC_MODEL_UNRESOLVED, "mhc resolved no default model")
-        );
-    }
-
-    #[tokio::test]
-    async fn a_failed_runtime_install_is_the_engine_fault_until_one_succeeds() {
+    async fn a_failed_runtime_install_is_the_fault_until_one_succeeds() {
         let pool = crate::storage::memory().await.unwrap();
         crate::supervisor::setup::record_mhc_install(&pool, Some("bad signature"))
             .await
             .unwrap();
-        let status = setup_status(&pool, EngineView::default()).await.unwrap();
+        let status = setup_status(&pool, CoreReading::default()).await.unwrap();
         let fault = status.mhc_install.clone().expect("install fault");
         assert_eq!(fault.code, crate::supervisor::setup::MHC_INSTALL_FAILED);
         assert!(fault.message.contains("bad signature"), "{}", fault.message);
-        assert_eq!(status.engine_fault, Some(fault));
+        assert_eq!(status.fault, Some(fault));
         crate::supervisor::setup::record_mhc_install(&pool, None)
             .await
             .unwrap();
-        let status = setup_status(&pool, EngineView::default()).await.unwrap();
-        assert_eq!((status.mhc_install, status.engine_fault), (None, None));
+        let status = setup_status(&pool, CoreReading::default()).await.unwrap();
+        assert_eq!((status.mhc_install, status.fault), (None, None));
     }
 
     /// One recorded engine turn of this installation, `minutes_ago` minutes old.
@@ -632,40 +571,30 @@ mod status {
     }
 
     #[tokio::test]
-    async fn a_ready_engine_that_keeps_failing_its_calls_is_degraded() {
+    async fn a_core_that_keeps_failing_its_calls_is_unhealthy() {
         let pool = crate::storage::memory().await.unwrap();
         let before = setup_status(&pool, ready()).await.unwrap();
-        assert_eq!(
-            (before.engine_state.as_str(), before.supervisor_healthy),
-            ("ready", true)
-        );
-        assert!(before.engine_fault.is_none());
+        assert!(before.supervisor_healthy);
+        assert!(before.fault.is_none());
 
         // Two of five failing is not more than half: the engine stays healthy.
         for outcome in ["ok", "ok", "ok", "MHC_PROVIDER", "MHC_TIMEOUT"] {
             record_call(&pool, outcome, 1).await;
         }
         let half = setup_status(&pool, ready()).await.unwrap();
-        assert_eq!(
-            (half.engine_state.as_str(), half.supervisor_healthy),
-            ("ready", true)
-        );
+        assert!(half.supervisor_healthy);
 
         // Exactly half failing is still not more than half.
         record_call(&pool, "MHC_PROVIDER", 0).await;
         let half = setup_status(&pool, ready()).await.unwrap();
-        assert_eq!(
-            (half.engine_state.as_str(), half.supervisor_healthy),
-            ("ready", true)
-        );
+        assert!(half.supervisor_healthy);
 
         // Past half, the newest calls make the engine degraded with the dominant code, and the
         // setup order it had is untouched.
         record_call(&pool, "MHC_PROVIDER", 0).await;
         let degraded = setup_status(&pool, ready()).await.unwrap();
-        assert_eq!(degraded.engine_state, "degraded");
         assert!(!degraded.supervisor_healthy);
-        let fault = degraded.engine_fault.unwrap();
+        let fault = degraded.fault.unwrap();
         assert_eq!(fault.code, "MHC_PROVIDER");
         assert!(
             fault.message.contains("4 of the last 7"),
@@ -680,14 +609,8 @@ mod status {
             record_call(&pool, "ok", 0).await;
         }
         let recovered = setup_status(&pool, ready()).await.unwrap();
-        assert_eq!(
-            (
-                recovered.engine_state.as_str(),
-                recovered.supervisor_healthy
-            ),
-            ("ready", true)
-        );
-        assert!(recovered.engine_fault.is_none());
+        assert!(recovered.supervisor_healthy);
+        assert!(recovered.fault.is_none());
     }
 
     #[tokio::test]
@@ -698,7 +621,6 @@ mod status {
             record_call(&pool, "MHC_PROVIDER", 31).await;
         }
         let old = setup_status(&pool, ready()).await.unwrap();
-        assert_eq!(old.engine_state, "ready");
         assert!(old.supervisor_healthy);
 
         // The window keeps the newest twenty: failures that fell out of it do not count.
@@ -709,11 +631,8 @@ mod status {
             record_call(&pool, "ok", 1).await;
         }
         let windowed = setup_status(&pool, ready()).await.unwrap();
-        assert_eq!(
-            (windowed.engine_state.as_str(), windowed.supervisor_healthy),
-            ("ready", true)
-        );
-        assert!(windowed.engine_fault.is_none());
+        assert!(windowed.supervisor_healthy);
+        assert!(windowed.fault.is_none());
     }
 
     #[tokio::test]
@@ -729,35 +648,16 @@ mod status {
             record_call(&pool, outcome, 1).await;
         }
         let cancelled = setup_status(&pool, ready()).await.unwrap();
-        assert_eq!(
-            (
-                cancelled.engine_state.as_str(),
-                cancelled.supervisor_healthy
-            ),
-            ("ready", true)
-        );
+        assert!(cancelled.supervisor_healthy);
 
         for _ in 0..3 {
             record_call(&pool, "MHC_ENGINE_EXITED", 0).await;
         }
         let exited = setup_status(&pool, ready()).await.unwrap();
-        assert_eq!(exited.engine_state, "degraded");
         assert!(!exited.supervisor_healthy);
-        assert_eq!(exited.engine_fault.unwrap().code, "MHC_ENGINE_EXITED");
+        assert_eq!(exited.fault.unwrap().code, "MHC_ENGINE_EXITED");
     }
 
-    #[tokio::test]
-    async fn an_engine_that_is_not_installed_never_reads_degraded_from_call_rows() {
-        let pool = crate::storage::memory().await.unwrap();
-        for _ in 0..3 {
-            record_call(&pool, "MHC_ENGINE_EXITED", 0).await;
-        }
-        let value = setup_status(&pool, EngineView::default()).await.unwrap();
-        assert_eq!(value.engine_state, "absent");
-        assert!(value.supervisor_healthy);
-    }
-
-    /// Admits one goal for the provisioned owner and moves it to `state` with `detail`.
     async fn goal_in(pool: &SqlitePool, message_id: &str, state: &str, detail: &str) -> String {
         use crate::goals::contract::RequirementSpec;
         use crate::supervisor::admission::{
@@ -830,18 +730,14 @@ mod status {
         .await;
         let verifier = setup_status(&pool, ready()).await.unwrap();
         assert!(verifier.supervisor_healthy);
-        assert!(verifier.engine_fault.is_none());
+        assert!(verifier.fault.is_none());
 
         let detail =
             "LAUNCH_FAILED: FERRYX_HUB_WORKSPACE is required before the hub can launch a pane";
         let launch = goal_in(&pool, "m-launch", "degraded", detail).await;
         let failed = setup_status(&pool, ready()).await.unwrap();
         assert!(!failed.supervisor_healthy);
-        assert_eq!(
-            failed.engine_state, "ready",
-            "the engine itself is not degraded"
-        );
-        let fault = failed.engine_fault.unwrap();
+        let fault = failed.fault.unwrap();
         assert_eq!(fault.code, "GOAL_LAUNCH_FAILED");
         assert_eq!(
             fault.message,
@@ -877,6 +773,6 @@ mod status {
         set_goal(&pool, &launch, "running", detail).await;
         let running = setup_status(&pool, ready()).await.unwrap();
         assert!(running.supervisor_healthy);
-        assert!(running.engine_fault.is_none());
+        assert!(running.fault.is_none());
     }
 }

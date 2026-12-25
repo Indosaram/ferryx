@@ -347,7 +347,7 @@ async fn a_late_delivery_of_the_answer_closes_the_request() {
 /// An explicit silence is the owner's answer: nothing is posted and health stays clean.
 #[tokio::test]
 async fn a_chosen_silence_answers_the_request() {
-    use crate::supervisor::setup::{setup_status, EngineView};
+    use crate::supervisor::setup::{setup_status, CoreReading};
 
     let (pool, id) = setup().await;
     let request = OpenRequest::hold(&pool, "slack", "M1");
@@ -355,7 +355,7 @@ async fn a_chosen_silence_answers_the_request() {
     let ob = load(&pool, id).await.unwrap().unwrap();
     assert!(ob.answered_at.is_some(), "the silence answered the owner");
     assert_eq!(ob.delivery_state, "delivered");
-    let status = setup_status(&pool, EngineView::default()).await.unwrap();
+    let status = setup_status(&pool, CoreReading::default()).await.unwrap();
     assert!(status.supervisor_healthy);
 }
 

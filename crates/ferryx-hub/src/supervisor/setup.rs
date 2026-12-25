@@ -2,15 +2,15 @@
 //! runs on its own, in the order the owner (or the app's setup driver) has to do it.
 //!
 //! [`setup_status`] reads only; it is the shared `SetupStatus` contract of the desktop app,
-//! the daemon, the phone and the CLI. Its `nextAction` is the first unmet step: turn the
-//! engine on, restart the hub generation so it is installed, wait for it, fix it, create the
-//! owner, map a project, seed owner memory (when opted in), adopt old lanes. There is no cutover
-//! step: every hub generation converts a legacy installation at startup
+//! the daemon, the phone and the CLI. Its `nextAction` is the first unmet step: wait for the
+//! supervisor core, sign in to its harness, fix it or choose its model, create the owner, map a
+//! project, seed owner memory (when opted in), adopt old lanes. There is no cutover step: every
+//! hub generation converts a legacy installation at startup
 //! ([`super::cutover::convert_at_startup`]).
 //!
-//! The engine state also reads the calls the engine actually made
-//! ([`recorded_call_fault`]): an engine that reports itself ready while its turns keep failing
-//! is `degraded`, and `supervisorHealthy` says so.
+//! `supervisorHealthy` also reads the calls the core actually made
+//! ([`recorded_call_fault`]): a core that reports itself available while its turns keep
+//! failing is not healthy.
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -21,9 +21,9 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
+use super::core_agent::{self, CoreStatus};
 use super::{identities, SupervisorError, ADOPT_MESSAGE_PREFIX, LANE_KEY_PREFIX};
-use crate::meta::mhc_profile::REQUIRED_CAPABILITIES;
-use crate::meta::mhc_supervisor::{HealthState, SupervisorHealth};
+use crate::meta::mhc_fault::SupervisorFault;
 
 /// `hub_meta` key: `1` when the owner opted in to seeding owner memory from earlier sessions.
 pub const MEMORY_IMPORT_KEY: &str = "supervisor_memory_import";
@@ -31,7 +31,7 @@ pub const MEMORY_IMPORT_KEY: &str = "supervisor_memory_import";
 /// `hub_meta` key: why the last on-demand install of the supervisor runtime failed; absent once
 /// one succeeded or an mhc is otherwise present.
 pub const MHC_INSTALL_KEY: &str = "supervisor_mhc_install_failed";
-/// `engineFault.code` of a failed on-demand install of the supervisor runtime.
+/// `fault.code` of a failed on-demand install of the supervisor runtime.
 pub const MHC_INSTALL_FAILED: &str = "MHC_INSTALL_FAILED";
 
 /// Longest owner principal ([`super::provision_identity`] refuses longer ones).
@@ -41,6 +41,9 @@ const MAX_PRINCIPAL_CHARS: usize = 256;
 /// (`local:<OS account>`); [`super::rekey_local_owner`] moves such an identity to the Slack
 /// owner once the hub knows him.
 pub const LOCAL_OWNER_PREFIX: &str = "local:";
+
+/// `hub_meta` key: the harness whose last turn was refused because no model could be chosen.
+pub const MODEL_REQUIRED_KEY: &str = "supervisor_core_model_required";
 
 /// How far back the recorded engine calls are read, and how many of the newest count.
 const CALL_WINDOW_MINUTES: i64 = 30;
@@ -54,74 +57,24 @@ const CALL_OK: &str = "ok";
 const CALL_CANCELLED: &str = "MHC_CANCELLED";
 const EXITED: &str = "MHC_ENGINE_EXITED";
 
-/// The `engineState` of an engine whose recorded calls are failing.
-const DEGRADED: &str = "degraded";
-
-/// What the caller knows about the engine of this process.
+/// What the caller knows about the supervisor core of this process.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct EngineView {
-    /// The engine is on for this process: the hub env file turns it on
-    /// (`FERRYX_HUB_MHC_SUPERVISOR`) and this process's environment does not turn it off
-    /// ([`Self::enabled_for`]).
-    pub enabled: bool,
-    /// An engine is installed in the running hub generation.
-    pub installed: bool,
-    /// Its health, when installed.
-    pub health: Option<SupervisorHealth>,
+pub struct CoreReading {
+    /// A core is installed in the running hub generation.
+    pub started: bool,
+    /// No harness can run on this computer at all.
+    pub unsupported: bool,
+    pub status: CoreStatus,
 }
 
-impl EngineView {
-    /// Whether the engine is on as [`crate::meta::mhc_profile::MhcProfileConfig::from_env_in`]
-    /// decides it: `shared` (the hub env file entries) turns it on and `process` (this
-    /// process's `FERRYX_HUB_MHC_SUPERVISOR`) does not turn it off. A process value never
-    /// turns it on.
-    pub fn enabled_for(
-        shared: &std::collections::BTreeMap<String, String>,
-        process: Option<&str>,
-    ) -> bool {
-        let process_off = process.is_some_and(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "no" | "off"
-            )
-        });
-        crate::meta::mhc_profile::MhcProfileConfig::enabled_in(shared) && !process_off
-    }
-
-    /// The engine as this process sees it now: the hub env file read fresh, and the engine
-    /// installed in this process, if any. Reads a file: call it off the async runtime threads.
-    pub fn current() -> Self {
-        let installed = crate::meta::mhc_supervisor::installed();
-        let process = crate::hub_env::process_setting(crate::meta::mhc_profile::ENABLE_KEY);
+impl CoreReading {
+    /// The core as this process sees it now.
+    pub async fn current() -> Self {
+        let installed = core_agent::installed();
         Self {
-            enabled: Self::enabled_for(&crate::hub_env::read_file_env(), process.as_deref()),
-            installed: installed.is_some(),
-            health: installed.map(|engine| engine.health()),
-        }
-    }
-
-    /// [`Self::current`] for async callers: the hub env file is read on the blocking pool so
-    /// a slow disk never stalls a runtime worker. When that read cannot finish (its task
-    /// panicked or was cancelled) the engine counts as off, and the installed engine is still
-    /// reported as it is.
-    pub async fn read() -> Self {
-        Self::read_with(Self::current).await
-    }
-
-    /// [`Self::read`] with the blocking reader given (tests pass one that never touches the
-    /// developer's hub env file).
-    pub(crate) async fn read_with(reader: impl FnOnce() -> Self + Send + 'static) -> Self {
-        match crate::running_bot::spawn_blocking(reader).await {
-            Ok(view) => view,
-            Err(error) => {
-                tracing::warn!(%error, "the hub env file was not read; the supervisor engine counts as off");
-                let installed = crate::meta::mhc_supervisor::installed();
-                Self {
-                    enabled: false,
-                    installed: installed.is_some(),
-                    health: installed.map(|engine| engine.health()),
-                }
-            }
+            started: installed.is_some(),
+            unsupported: installed.is_some_and(|core| core.host().unsupported().is_some()),
+            status: core_agent::status().await,
         }
     }
 }
@@ -130,10 +83,12 @@ impl EngineView {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NextAction {
-    EnableEngine,
-    RestartRequired,
-    WaitEngine,
-    FixEngine,
+    /// No core can run on this computer; the owner runs the hub on another one.
+    UnsupportedPlatform,
+    WaitCore,
+    SignIn,
+    FixCore,
+    ChooseModel,
     CreateOwner,
     MapProjects,
     ImportMemory,
@@ -143,7 +98,7 @@ pub enum NextAction {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct EngineFault {
+pub struct SetupFault {
     pub code: String,
     pub message: String,
 }
@@ -187,21 +142,23 @@ pub struct MemoryImportStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetupStatus {
-    /// Whether the supervisor core can take a turn on this computer, and why not.
+    /// The core's harness, whether it can take a turn on this computer, and why not.
     #[serde(default)]
-    pub core: super::core_agent::CoreStatus,
-    pub engine_enabled: bool,
-    pub engine_installed: bool,
-    /// `absent`, `starting`, `ready`, `sleeping`, `waiting`, `degraded`, `stopped` or `exited`.
-    /// `sleeping` is the hub's own idle sleep: the engine ended and its sessions are kept, so the
-    /// next use relaunches it and it is a wait, never a fault.
-    pub engine_state: String,
-    pub engine_fault: Option<EngineFault>,
-    /// False when the engine's own health, or its recorded calls, say it is failing. Unknown
-    /// call history never makes it false.
+    pub core: CoreStatus,
+    /// The model the owner chose for the core; `None` leaves it to the harness.
+    #[serde(default)]
+    pub core_model: Option<String>,
+    /// The core's harness refused a turn until the owner chooses a model.
+    #[serde(default)]
+    pub model_required: bool,
+    /// The harness is unavailable because it needs a sign-in.
+    #[serde(default)]
+    pub sign_in_required: bool,
+    #[serde(default)]
+    pub fault: Option<SetupFault>,
+    /// False when the core cannot run, its recorded calls are failing, or work the owner asked
+    /// for is stuck. Unknown call history never makes it false.
     pub supervisor_healthy: bool,
-    pub missing_capabilities: Vec<String>,
-    pub restart_required: bool,
     pub owner: Option<SetupOwner>,
     pub projects: i64,
     pub intake: SetupIntake,
@@ -212,11 +169,7 @@ pub struct SetupStatus {
     pub next_action: NextAction,
     /// The last on-demand install of the supervisor runtime failed ([`MHC_INSTALL_FAILED`]).
     #[serde(default)]
-    pub mhc_install: Option<EngineFault>,
-    /// mhc's model configuration as the last hub setup probed it: the default model every turn
-    /// runs on and the fallback chain mhc walks for it. `None` before the first probe.
-    #[serde(default)]
-    pub mhc_models: Option<crate::model_policy::ModelProbe>,
+    pub mhc_install: Option<SetupFault>,
     /// Retired model keys the hub env file still sets; nothing reads them.
     #[serde(default)]
     pub retired_model_keys: Vec<String>,
@@ -236,14 +189,6 @@ impl SetupIntake {
             legacy_history,
         }
     }
-}
-
-/// How the engine stands for setup.
-enum EngineStep {
-    Absent,
-    Wait,
-    Fix,
-    Ready,
 }
 
 /// The newest recorded engine calls inside the window, newest first. Outcomes are `ok` or the
@@ -291,7 +236,7 @@ fn dominant_code<'a>(failures: &[&'a str]) -> Option<&'a str> {
 /// No call in the window is an unknown engine, not a broken one: it stays as its own health
 /// reports it. More than half the newest calls failing makes the engine degraded, as does a
 /// newest run of [`EXITED_STREAK`] exits.
-fn call_fault(outcomes: &[String]) -> Option<EngineFault> {
+fn call_fault(outcomes: &[String]) -> Option<SetupFault> {
     let failures: Vec<&str> = outcomes
         .iter()
         .map(String::as_str)
@@ -311,22 +256,22 @@ fn call_fault(outcomes: &[String]) -> Option<EngineFault> {
         dominant_code(&failures).unwrap_or(EXITED)
     };
     let message = if exited_run {
-        format!("the supervisor engine exited on the last {EXITED_STREAK} calls")
+        format!("the supervisor core exited on the last {EXITED_STREAK} calls")
     } else {
         format!(
-            "{} of the last {} supervisor engine calls failed",
+            "{} of the last {} supervisor core calls failed",
             failures.len(),
             outcomes.len()
         )
     };
-    Some(EngineFault {
+    Some(SetupFault {
         code: code.to_owned(),
         message: format!("{message} ({code})"),
     })
 }
 
 /// [`call_fault`] over what this installation recorded.
-async fn recorded_call_fault(pool: &SqlitePool) -> Result<Option<EngineFault>, SupervisorError> {
+async fn recorded_call_fault(pool: &SqlitePool) -> Result<Option<SetupFault>, SupervisorError> {
     Ok(call_fault(&recorded_call_outcomes(pool).await?))
 }
 
@@ -348,7 +293,7 @@ pub async fn supervisor_degraded(pool: &SqlitePool) -> bool {
 /// `LAUNCH_FAILED` prefix the dispatcher writes), retried or not: work the owner asked for is
 /// not running. Other degraded goals (a failed verifier) and held or finished goals are not
 /// counted. The message names the count and the oldest failure's detail.
-pub async fn goal_launch_fault(pool: &SqlitePool) -> Result<Option<EngineFault>, SupervisorError> {
+pub async fn goal_launch_fault(pool: &SqlitePool) -> Result<Option<SetupFault>, SupervisorError> {
     let prefix = super::dispatcher::LAUNCH_FAILED;
     let (count, first): (i64, Option<String>) = sqlx::query_as(
         "SELECT COUNT(*),
@@ -361,70 +306,13 @@ pub async fn goal_launch_fault(pool: &SqlitePool) -> Result<Option<EngineFault>,
     .bind(prefix)
     .fetch_one(pool)
     .await?;
-    Ok((count > 0).then(|| EngineFault {
+    Ok((count > 0).then(|| SetupFault {
         code: "GOAL_LAUNCH_FAILED".to_owned(),
         message: format!(
             "{count} goal(s) failed to launch: {}",
             first.unwrap_or_default()
         ),
     }))
-}
-
-/// (state text, fault, missing capabilities, step) of the engine view.
-fn engine_reading(engine: &EngineView) -> (String, Option<EngineFault>, Vec<String>, EngineStep) {
-    if !engine.installed {
-        return ("absent".into(), None, Vec::new(), EngineStep::Absent);
-    }
-    let Some(health) = &engine.health else {
-        return ("starting".into(), None, Vec::new(), EngineStep::Wait);
-    };
-    let fault = health.fault.as_ref().map(|fault| EngineFault {
-        code: fault.code().to_owned(),
-        message: fault.to_string(),
-    });
-    let missing: Vec<String> = REQUIRED_CAPABILITIES
-        .iter()
-        .filter(|capability| !health.capabilities.iter().any(|have| have == *capability))
-        .map(|capability| (*capability).to_owned())
-        .collect();
-    match health.state {
-        HealthState::Ready if missing.is_empty() => {
-            ("ready".into(), fault, missing, EngineStep::Ready)
-        }
-        HealthState::Ready => {
-            let fault = fault.or_else(|| {
-                Some(EngineFault {
-                    code: "MHC_CAPABILITY_MISSING".into(),
-                    message: format!(
-                        "the mhc supervisor engine does not advertise {}",
-                        missing.join(", ")
-                    ),
-                })
-            });
-            ("ready".into(), fault, missing, EngineStep::Fix)
-        }
-        HealthState::Degraded => ("degraded".into(), fault, Vec::new(), EngineStep::Fix),
-        // Never launched yet: the engine starts with the hub generation or its first use.
-        HealthState::Stopped if health.generation == 0 && fault.is_none() => {
-            ("starting".into(), None, Vec::new(), EngineStep::Wait)
-        }
-        // The hub ended the engine after an idle stretch and kept its sessions: the next use
-        // relaunches it, so this is a normal wait, never a fault to fix.
-        HealthState::Sleeping => ("sleeping".into(), fault, Vec::new(), EngineStep::Wait),
-        HealthState::Stopped | HealthState::Waiting | HealthState::Exited => {
-            let state = match health.state {
-                HealthState::Stopped => "stopped",
-                HealthState::Waiting => "waiting",
-                _ => "exited",
-            };
-            let step = if fault.is_some() {
-                EngineStep::Fix
-            } else {
-                EngineStep::Wait
-            };
-            (state.into(), fault, Vec::new(), step)
-        }
-    }
 }
 
 async fn meta_flag(pool: &SqlitePool, key: &str) -> Result<bool, SupervisorError> {
@@ -462,12 +350,12 @@ pub async fn record_mhc_install(
     Ok(())
 }
 
-async fn mhc_install_fault(pool: &SqlitePool) -> Result<Option<EngineFault>, SupervisorError> {
+async fn mhc_install_fault(pool: &SqlitePool) -> Result<Option<SetupFault>, SupervisorError> {
     let reason: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
         .bind(MHC_INSTALL_KEY)
         .fetch_optional(pool)
         .await?;
-    Ok(reason.map(|reason| EngineFault {
+    Ok(reason.map(|reason| SetupFault {
         code: MHC_INSTALL_FAILED.to_owned(),
         message: format!("the supervisor runtime (mhc) was not installed: {reason}"),
     }))
@@ -510,42 +398,47 @@ pub async fn adoptable_lane_keys(pool: &SqlitePool) -> Result<Vec<String>, Super
 /// step ever asks for a cutover.
 pub async fn setup_status(
     pool: &SqlitePool,
-    engine: EngineView,
+    core: CoreReading,
 ) -> Result<SetupStatus, SupervisorError> {
-    let (mut engine_state, mut engine_fault, missing_capabilities, step) = engine_reading(&engine);
-    // An installed engine that keeps failing its turns is degraded whatever it says about
-    // itself. Its own fault, when it named one, stays the more specific diagnosis.
-    if engine.installed {
-        if let Some(fault) = recorded_call_fault(pool).await? {
-            engine_state = DEGRADED.to_owned();
-            engine_fault.get_or_insert(fault);
-        }
-    }
+    let storage = |error: crate::error::HubError| SupervisorError::Storage(error.to_string());
+    let settings = core_agent::load_settings(pool).await.map_err(storage)?;
+    let core_model = settings.and_then(|settings| settings.core.model);
+    let refused: Option<String> = core_agent::read_meta(pool, MODEL_REQUIRED_KEY)
+        .await
+        .map_err(storage)?;
+    let model_required = core_model.is_none() && refused.is_some() && refused == core.status.harness;
+    let down = core.started && !core.status.available;
+    let sign_in_required = down
+        && !core.unsupported
+        && core.status.reason.as_deref().is_some_and(|reason| {
+            matches!(
+                SupervisorFault::from_turn_error(reason),
+                SupervisorFault::Auth { .. }
+            )
+        });
+    let recorded = recorded_call_fault(pool).await?;
     let undelivered_answers = super::obligations::undelivered_answers(pool)
         .await
         .map_err(|error| SupervisorError::Storage(error.to_string()))?;
     let launch_fault = goal_launch_fault(pool).await?;
-    let supervisor_healthy =
-        engine_state != DEGRADED && undelivered_answers.is_empty() && launch_fault.is_none();
-    if !undelivered_answers.is_empty() {
-        engine_fault.get_or_insert(EngineFault {
-            code: "OWNER_ANSWER_UNCERTAIN".to_owned(),
-            message: format!(
-                "{} answer(s) to the owner may not have reached him",
-                undelivered_answers.len()
-            ),
-        });
-    }
-    if let Some(fault) = launch_fault {
-        engine_fault.get_or_insert(fault);
-    }
-    let mhc_models = crate::model_policy::recorded(pool).await?;
-    if let Some(error) = mhc_models.as_ref().and_then(|probe| probe.error.clone()) {
-        engine_fault.get_or_insert(EngineFault {
-            code: crate::model_policy::MHC_MODEL_UNRESOLVED.to_owned(),
-            message: error,
-        });
-    }
+    let supervisor_healthy = !down
+        && recorded.is_none()
+        && undelivered_answers.is_empty()
+        && launch_fault.is_none();
+    let undelivered = (!undelivered_answers.is_empty()).then(|| SetupFault {
+        code: "OWNER_ANSWER_UNCERTAIN".to_owned(),
+        message: format!(
+            "{} answer(s) to the owner may not have reached him",
+            undelivered_answers.len()
+        ),
+    });
+    // A failed runtime install explains a missing or failing core better than anything else.
+    let mhc_install = mhc_install_fault(pool).await?;
+    let fault = mhc_install
+        .clone()
+        .or(recorded)
+        .or(undelivered)
+        .or(launch_fault);
     let retired_model_keys = match crate::hub_env::env_file_path() {
         Some(path) => tokio::fs::read_to_string(path)
             .await
@@ -555,13 +448,6 @@ pub async fn setup_status(
             .unwrap_or_default(),
         None => Vec::new(),
     };
-    // A failed runtime install explains a missing or failing engine better than its own fault
-    // (a missing executable), so it is named first.
-    let mhc_install = mhc_install_fault(pool).await?;
-    if let Some(fault) = &mhc_install {
-        engine_fault = Some(fault.clone());
-    }
-    let restart_required = engine.enabled && !engine.installed;
     let owner = identities(pool)
         .await?
         .into_iter()
@@ -601,32 +487,34 @@ pub async fn setup_status(
         ),
     };
     let adoptable = adoptable_lanes(pool).await?;
-    let next_action = if !engine.enabled {
-        NextAction::EnableEngine
-    } else if restart_required {
-        NextAction::RestartRequired
+    let next_action = if core.unsupported {
+        NextAction::UnsupportedPlatform
+    } else if !core.started {
+        NextAction::WaitCore
+    } else if sign_in_required {
+        NextAction::SignIn
+    } else if down {
+        NextAction::FixCore
+    } else if model_required {
+        NextAction::ChooseModel
+    } else if owner.is_none() {
+        NextAction::CreateOwner
+    } else if projects == 0 {
+        NextAction::MapProjects
+    } else if memory_import.enabled && memory_import.last_at.is_none() {
+        NextAction::ImportMemory
+    } else if adoptable > 0 {
+        NextAction::Adopt
     } else {
-        match step {
-            EngineStep::Absent | EngineStep::Wait => NextAction::WaitEngine,
-            EngineStep::Fix => NextAction::FixEngine,
-            EngineStep::Ready if owner.is_none() => NextAction::CreateOwner,
-            EngineStep::Ready if projects == 0 => NextAction::MapProjects,
-            EngineStep::Ready if memory_import.enabled && memory_import.last_at.is_none() => {
-                NextAction::ImportMemory
-            }
-            EngineStep::Ready if adoptable > 0 => NextAction::Adopt,
-            EngineStep::Ready => NextAction::None,
-        }
+        NextAction::None
     };
     Ok(SetupStatus {
-        core: super::core_agent::status().await,
-        engine_enabled: engine.enabled,
-        engine_installed: engine.installed,
-        engine_state,
-        engine_fault,
+        core: core.status,
+        core_model,
+        model_required,
+        sign_in_required,
+        fault,
         supervisor_healthy,
-        missing_capabilities,
-        restart_required,
         owner,
         projects,
         intake: SetupIntake::of(
@@ -638,7 +526,6 @@ pub async fn setup_status(
         adoptable,
         next_action,
         mhc_install,
-        mhc_models,
         retired_model_keys,
     })
 }

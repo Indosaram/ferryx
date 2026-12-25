@@ -687,37 +687,29 @@ mod import {
 
     #[tokio::test]
     async fn an_import_that_finds_nothing_still_completes_setup_memory_step() {
-        use crate::meta::mhc_profile::REQUIRED_CAPABILITIES;
-        use crate::meta::mhc_supervisor::{HealthState, SupervisorHealth};
-        use crate::supervisor::setup::{set_setup_flags, setup_status, EngineView, NextAction};
+        use crate::supervisor::core_agent::CoreStatus;
+        use crate::supervisor::setup::{set_setup_flags, setup_status, CoreReading, NextAction};
 
         let fixture = fixture().await;
-        let engine = || EngineView {
-            enabled: true,
-            installed: true,
-            health: Some(SupervisorHealth {
-                state: HealthState::Ready,
-                generation: 1,
-                pid: None,
-                capabilities: REQUIRED_CAPABILITIES
-                    .iter()
-                    .map(|c| (*c).to_owned())
-                    .collect(),
-                server_version: None,
-                fault: None,
-                detail: None,
-                queued_decisions: 0,
-            }),
+        let core = || CoreReading {
+            started: true,
+            unsupported: false,
+            status: CoreStatus {
+                harness: Some("h".to_owned()),
+                available: true,
+                reason: None,
+                fallback: None,
+            },
         };
         set_setup_flags(&fixture.pool, Some(true)).await.unwrap();
-        let before = setup_status(&fixture.pool, engine()).await.unwrap();
+        let before = setup_status(&fixture.pool, core()).await.unwrap();
         assert_eq!(before.next_action, NextAction::ImportMemory);
 
         let report = import_sessions(&fixture.pool, OWNER, Vec::new(), ImportBounds::default())
             .await
             .unwrap();
         assert_eq!((report.sessions, report.turns_ingested), (0, 0));
-        let after = setup_status(&fixture.pool, engine()).await.unwrap();
+        let after = setup_status(&fixture.pool, core()).await.unwrap();
         assert_ne!(after.next_action, NextAction::ImportMemory);
         assert_eq!(
             (after.memory_import.sessions, after.memory_import.turns),
