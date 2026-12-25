@@ -1771,7 +1771,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn with_no_paired_host_the_panel_lists_only_this_computer() {
         let state = one_pane_gateway();
-        let watcher = watch(&state, PairedPeers { hosts: Vec::new() });
+        let watcher = watch(
+            &state,
+            PairedPeers {
+                hosts: Vec::new(),
+                pending: None,
+            },
+        );
 
         let snapshot = super::super::supervisor_panel(&state).await;
         let refs: Vec<_> = snapshot

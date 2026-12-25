@@ -10,8 +10,7 @@ use super::store::{
     ensure_run_in, load, load_in, note_fingerprint, record_usage_total, store_deadline_in, totals,
 };
 use super::{
-    deadline, decide, reminder_text, stuck, stuck_text, AgentState, Backend, Due,
-    StateSource,
+    deadline, decide, reminder_text, stuck, stuck_text, AgentState, Backend, Due, StateSource,
 };
 use crate::agent_control::{AgentControl, AgentOp, LOCAL_HOST_ID};
 use crate::error::Result;
@@ -114,7 +113,6 @@ impl Oversight {
             effects,
         }
     }
-
 }
 
 impl Oversight {

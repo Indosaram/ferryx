@@ -1219,7 +1219,15 @@ mod tests {
 
     #[test]
     fn resume_text_known_agents_only() {
-        for agent in ["claude", "claude-code", "codex", "mhc", "maho", "omo", "omp"] {
+        for agent in [
+            "claude",
+            "claude-code",
+            "codex",
+            "mhc",
+            "maho",
+            "omo",
+            "omp",
+        ] {
             assert_eq!(resume_text(agent), Some("continue"), "{agent}");
         }
         assert_eq!(resume_text("bash"), None);

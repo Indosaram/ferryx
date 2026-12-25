@@ -21,8 +21,8 @@ use regex::Regex;
 
 use crate::lanes::oversight::Backend;
 
-use super::panel_contract::{Unsupervised, 
-    FleetSession, HealthClassifier, HealthKind, RuleKind, StandingRule, TypedReading,
+use super::panel_contract::{
+    FleetSession, HealthClassifier, HealthKind, RuleKind, StandingRule, TypedReading, Unsupervised,
 };
 
 /// How many trailing lines of a supervisor error text [`reset_at_from_text`] inspects.

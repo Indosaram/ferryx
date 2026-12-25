@@ -1407,7 +1407,7 @@ pub mod fixtures {
 
     /// Every measured fixture, with the state its event must report. The desktop's tests
     /// (`cli/agent_hook.rs`) read it from here.
-    pub const EXPECTED: [(&str, &str, &str, Option<&str>); 41] = [
+    pub const EXPECTED: [(&str, &str, &str, Option<&str>); 42] = [
         (
             "claude",
             "SessionStart",
@@ -1435,12 +1435,7 @@ pub mod fixtures {
         ),
         ("claude", "Notification", "claude-Notification", None),
         ("claude", "Stop", "claude-Stop", Some("idle")),
-        (
-            "claude",
-            "StopFailure",
-            "claude-StopFailure",
-            Some("idle"),
-        ),
+        ("claude", "StopFailure", "claude-StopFailure", Some("idle")),
         ("claude", "SessionEnd", "claude-SessionEnd", Some("idle")),
         ("claude", "SubagentStop", "claude-SubagentStop", None),
         ("codex", "SessionStart", "codex-SessionStart", Some("idle")),

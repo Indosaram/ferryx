@@ -202,10 +202,7 @@ mod tests {
         );
         let login = json!({"type": "assistant", "isApiErrorMessage": true,
             "error": "authentication_failed"});
-        assert_eq!(
-            read(kind, &[login]),
-            Some(failed("authentication_failed"))
-        );
+        assert_eq!(read(kind, &[login]), Some(failed("authentication_failed")));
         assert_eq!(read(kind, &[limit.clone(), json!({"type": "user"})]), None);
         let mut subagent = limit;
         subagent["isSidechain"] = json!(true);
@@ -215,9 +212,7 @@ mod tests {
     #[test]
     fn codex_failures_are_read_from_the_turn_that_completed() {
         let kind = ReferenceNativeHistoryKind::Codex;
-        let done = |error: Value| {
-            json!({"type": "event_msg", "payload": {"type": "task_complete", "error": error}})
-        };
+        let done = |error: Value| json!({"type": "event_msg", "payload": {"type": "task_complete", "error": error}});
         assert_eq!(
             read(
                 kind,

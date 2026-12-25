@@ -504,7 +504,6 @@ pub(super) async fn spawn_generation(
     let watch_idle = Arc::clone(&idle);
     let watch_hub = Arc::clone(&launch.hub);
     let watch_bridge = launch.bridge.clone();
-    let watch_server = Arc::clone(&launch.server);
     let watch_supervisor = Arc::clone(&supervisor);
     // The omo session poller reports omo panes (by omo session id, on every host), so the pane
     // observer leaves them to it instead of sending a second notice under the pane id.
