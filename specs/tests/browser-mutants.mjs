@@ -50,3 +50,21 @@ checkMutants("BrowserAgentPipe", {
     "presences \\cup {c}",
   ],
 });
+
+checkMutants("BrowserDriverLease", {
+  rejected_claim_keeps_admission: [
+    "SettledLeasesMatch",
+    "roll back admission even if wasRenewal\n               /\\ IF admStillActive THEN",
+    "roll back admission even if wasRenewal\n               /\\ IF FALSE THEN",
+  ],
+  stale_renewal_keeps_admission: [
+    "ClaimSettlesBothBrokers",
+    "IF e < svcEpochCounter THEN\n               /\\ IF admStillActive THEN",
+    "IF e < svcEpochCounter THEN\n               /\\ IF FALSE THEN",
+  ],
+  granted_after_admission_expired: [
+    "ClaimSettlesBothBrokers",
+    "ELSE IF admStillActive THEN",
+    "ELSE IF TRUE THEN",
+  ],
+});

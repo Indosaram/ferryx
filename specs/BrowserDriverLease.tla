@@ -105,6 +105,8 @@ CompleteClaim(c) ==
     /\ LET b == inflight[c].browser
            e == inflight[c].epoch
            admStillActive == (admOwner = c /\ admBrowser = b /\ admLeaseEpoch = e)
+           \* A failed claim ends the lease the socket holds only when it was renewing it
+           lostEpoch == IF inflight[c].wasRenewal THEN [wsLeaseEpoch EXCEPT ![c] = 0] ELSE wsLeaseEpoch
        IN
        IF svcOwner # None THEN
            IF svcOwner = c /\ svcBrowser = b /\ e = svcLeaseEpoch THEN
@@ -118,7 +120,7 @@ CompleteClaim(c) ==
                    /\ svcOwner' = None
                    /\ svcBrowser' = None
                    /\ svcLeaseEpoch' = 0
-                   /\ wsLeaseEpoch' = [wsLeaseEpoch EXCEPT ![c] = 0]
+                   /\ wsLeaseEpoch' = lostEpoch
                    /\ inflight' = [inflight EXCEPT ![c] = [active |-> FALSE, browser |-> None, epoch |-> 0, wasRenewal |-> FALSE]]
                    /\ UNCHANGED <<admEpochCounter, admOwner, admBrowser, admLeaseEpoch, svcEpochCounter, svcReclaimed>>
            ELSE
@@ -129,7 +131,7 @@ CompleteClaim(c) ==
                       /\ admLeaseEpoch' = 0
                   ELSE
                       UNCHANGED <<admOwner, admBrowser, admLeaseEpoch>>
-               /\ wsLeaseEpoch' = [wsLeaseEpoch EXCEPT ![c] = 0]
+               /\ wsLeaseEpoch' = lostEpoch
                /\ inflight' = [inflight EXCEPT ![c] = [active |-> FALSE, browser |-> None, epoch |-> 0, wasRenewal |-> FALSE]]
                /\ UNCHANGED <<admEpochCounter, svcEpochCounter, svcOwner, svcBrowser, svcLeaseEpoch, svcReclaimed>>
        ELSE
@@ -140,7 +142,7 @@ CompleteClaim(c) ==
                       /\ admLeaseEpoch' = 0
                   ELSE
                       UNCHANGED <<admOwner, admBrowser, admLeaseEpoch>>
-               /\ wsLeaseEpoch' = [wsLeaseEpoch EXCEPT ![c] = 0]
+               /\ wsLeaseEpoch' = lostEpoch
                /\ inflight' = [inflight EXCEPT ![c] = [active |-> FALSE, browser |-> None, epoch |-> 0, wasRenewal |-> FALSE]]
                /\ UNCHANGED <<admEpochCounter, svcEpochCounter, svcOwner, svcBrowser, svcLeaseEpoch, svcReclaimed>>
            ELSE IF admStillActive THEN
@@ -160,7 +162,7 @@ CompleteClaim(c) ==
                /\ svcOwner' = None
                /\ svcBrowser' = None
                /\ svcLeaseEpoch' = 0
-               /\ wsLeaseEpoch' = [wsLeaseEpoch EXCEPT ![c] = 0]
+               /\ wsLeaseEpoch' = lostEpoch
                /\ inflight' = [inflight EXCEPT ![c] = [active |-> FALSE, browser |-> None, epoch |-> 0, wasRenewal |-> FALSE]]
                /\ UNCHANGED <<admEpochCounter, admOwner, admBrowser, admLeaseEpoch>>
 
@@ -176,15 +178,22 @@ DesktopReclaim ==
     /\ svcEpochCounter' = svcEpochCounter + 1
     /\ UNCHANGED <<admEpochCounter, wsLeaseEpoch, inflight>>
 
-LeaseExpire ==
-    /\ (admOwner # None \/ svcOwner # None)
+\* Each broker stamps its lease from its own clock read, so either one can expire first
+AdmissionExpire ==
+    /\ admOwner # None
     /\ admOwner' = None
     /\ admBrowser' = None
     /\ admLeaseEpoch' = 0
+    /\ UNCHANGED <<admEpochCounter, svcEpochCounter, svcOwner, svcBrowser, svcLeaseEpoch,
+                   svcReclaimed, wsLeaseEpoch, inflight>>
+
+ServiceExpire ==
+    /\ svcOwner # None
     /\ svcOwner' = None
     /\ svcBrowser' = None
     /\ svcLeaseEpoch' = 0
-    /\ UNCHANGED <<admEpochCounter, svcEpochCounter, svcReclaimed, wsLeaseEpoch, inflight>>
+    /\ UNCHANGED <<admEpochCounter, admOwner, admBrowser, admLeaseEpoch, svcEpochCounter,
+                   svcReclaimed, wsLeaseEpoch, inflight>>
 
 Stutter == UNCHANGED vars
 
@@ -192,20 +201,27 @@ Next ==
     \/ \E c \in Clients, b \in Browsers : StartClaim(c, b)
     \/ \E c \in Clients : CompleteClaim(c)
     \/ DesktopReclaim
-    \/ LeaseExpire
+    \/ AdmissionExpire
+    \/ ServiceExpire
     \/ Stutter
 
 Spec == Init /\ [][Next]_vars
 
-\* ---- Safety Invariants ----
-BrokersAgreeWhenQuiescent ==
-    (\A c \in Clients : ~inflight[c].active) =>
+\* ---- Safety Invariants & Action Properties ----
+\* Either lease may be gone, but once the admission owner's claim has settled, two live leases match.
+SettledLeasesMatch ==
+    (admOwner # None /\ svcOwner # None /\ ~inflight[admOwner].active) =>
         /\ admOwner = svcOwner
         /\ admBrowser = svcBrowser
         /\ admLeaseEpoch = svcLeaseEpoch
 
-NoConflictingOwners ==
-    (admOwner # None /\ svcOwner # None) => (admOwner = svcOwner)
-
 ServiceEpochBounded == svcLeaseEpoch <= MaxEpoch
+
+\* A granted claim leaves its lease on both brokers, and any other outcome leaves it on neither.
+ClaimSettlesBothBrokers ==
+    [][\A c \in Clients : (inflight[c].active /\ ~inflight'[c].active) =>
+        LET e == inflight[c].epoch
+            onAdmission == admOwner' = c /\ admLeaseEpoch' = e
+            onService == svcOwner' = c /\ svcLeaseEpoch' = e
+        IN IF wsLeaseEpoch'[c] = e THEN onAdmission /\ onService ELSE ~onAdmission /\ ~onService]_vars
 ====
