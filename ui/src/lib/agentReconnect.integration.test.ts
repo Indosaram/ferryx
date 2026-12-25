@@ -40,7 +40,7 @@ describe("agent reconnect cross-layer contracts", () => {
         layoutsByTabId: { tab: { root: { type: "leaf", leafId: "original-leaf" },
           activeLeafId: "original-leaf", expandedLeafId: null,
           sessionIdsByLeafId: { "original-leaf": session.id } } } },
-      unreadTabIds: {}, unreadWorktreePaths: {},
+
     };
     const layout = state.layout;
     await reconnectAgentSession(session.id, {

@@ -11,11 +11,9 @@ use crate::mcp::config::mcp_config_path_in_dir;
 use crate::mcp::protocol::McpToolCallResult;
 use crate::mcp::tools::{require_generation, McpBackend, McpToolError, McpToolFuture};
 use crate::mcp::{McpClientSnippetsDto, McpManager, McpRotateTokenDto, McpStatusDto};
-use crate::notification::model::{
-    DispatchNotificationRequest, NotificationSource, NotificationTarget,
-};
 use crate::terminal::TerminalSignal;
 use crate::worktree::{WorkspaceRegistry, WorktreeIdentity};
+use ferryx_notify::{NavigationTarget, SystemNoticeKind};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -76,27 +74,6 @@ fn parse_signal(raw: &str) -> Result<TerminalSignal, McpToolError> {
             "INVALID_SIGNAL",
             format!("unsupported signal `{other}`; expected interrupt, terminate, or kill"),
         )),
-    }
-}
-
-fn notification_request(args: &Value) -> DispatchNotificationRequest {
-    let text = |key: &str| {
-        args.get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    };
-    DispatchNotificationRequest {
-        source: NotificationSource::McpMessage,
-        message_title: text("title"),
-        message_body: text("body"),
-        target: Some(NotificationTarget {
-            workspace_id: text("workspaceId").unwrap_or_else(|| "mcp".to_string()),
-            session_id: text("sessionId").unwrap_or_else(|| "mcp".to_string()),
-            mail: None,
-        }),
-        ..Default::default()
     }
 }
 
@@ -569,21 +546,64 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
 
                 // --- Notifications ---
                 "ferryx_notification_send" => {
-                    let request = notification_request(&args);
-                    let seq = crate::ipc::notifications::notification_order_fence().next_seq();
-                    let result = run_blocking(move || {
-                        Ok(
-                            crate::ipc::notifications::service_for(&app).dispatch_sequenced(
-                                &request,
-                                crate::ipc::notifications::notification_order_fence(),
-                                seq,
-                            ),
-                        )
-                    })
-                    .await
-                    .map_err(ipc_to_mcp)?;
-                    let value = serde_json::to_value(result)
-                        .map_err(|e| McpToolError::internal("SERIALIZE_ERROR", e.to_string()))?;
+                    let title = args
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("MCP Notification")
+                        .to_string();
+                    let body = args
+                        .get("body")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("")
+                        .to_string();
+                    let session_id = args
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let workspace_id = args
+                        .get("workspaceId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let target = session_id
+                        .as_deref()
+                        .filter(|sid| *sid != "mcp")
+                        .map(|sid| NavigationTarget::Session {
+                            host_id: "local".to_string(),
+                            backend_session_id: sid.to_string(),
+                            workspace_hint: workspace_id.clone(),
+                        });
+                    let sanitized_title = crate::notification::truncate_text(
+                        &crate::notification::sanitize_text(&title),
+                        crate::notification::MAX_TITLE_LEN,
+                    );
+                    let sanitized_body = crate::notification::truncate_text(
+                        &crate::notification::sanitize_text(&body),
+                        crate::notification::MAX_BODY_LEN,
+                    );
+                    let id = format!("mcp-{}", uuid::Uuid::new_v4());
+                    let submitted = if let Some(actor) =
+                        app.try_state::<crate::notification::DesktopNotificationActor>()
+                    {
+                        actor.submit_system_notice(
+                            SystemNoticeKind::Mcp,
+                            id,
+                            sanitized_title,
+                            sanitized_body,
+                            target,
+                        );
+                        true
+                    } else {
+                        false
+                    };
+                    let value = serde_json::json!({ "submitted": submitted });
                     Ok(McpToolCallResult::ok_json(&value))
                 }
 
@@ -655,23 +675,4 @@ pub async fn cmd_mcp_audit_list(
 pub async fn cmd_mcp_audit_clear(manager: State<'_, McpManager>) -> Result<(), IpcError> {
     manager.audit_clear();
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::notification::model::format_notification;
-
-    #[test]
-    fn a_notification_shows_the_title_and_body_the_client_sent() {
-        let request = notification_request(&json!({
-            "title": "Deploy failed",
-            "body": "staging",
-            "sessionId": "s-1"
-        }));
-        let content = format_notification(&request);
-        assert_eq!(content.title, "Deploy failed");
-        assert_eq!(content.body, "staging");
-        assert_eq!(content.target.unwrap().session_id, "s-1");
-    }
 }

@@ -43,6 +43,35 @@ object NotificationTapBridge {
   @JvmStatic
   external fun nativeOnTap(url: String)
 
+  /**
+   * Returns an existing valid 32-byte base64url seal key for [grant] from private storage, or
+   * persists and returns [candidateKeyB64] synchronously so upload + FCM decryption stay aligned.
+   */
+  @JvmStatic
+  fun ensurePushSealKey(context: Context, grant: String, candidateKeyB64: String): String {
+    val trimmedGrant = grant.trim()
+    if (trimmedGrant.isEmpty()) {
+      throw IllegalArgumentException("INVALID_GRANT")
+    }
+    val prefs = context.getSharedPreferences(PushPayloadDecoder.SEAL_KEY_PREFS, Context.MODE_PRIVATE)
+    val prefKey = PushPayloadDecoder.sealKeyPrefKey(trimmedGrant)
+    val existing = prefs.getString(prefKey, null)?.trim()
+    if (!existing.isNullOrEmpty()) {
+      try {
+        PushPayloadDecoder.decodeKeyB64(existing)
+        return existing
+      } catch (_: Exception) {
+        // Corrupt entry; replace with fresh candidate key below.
+      }
+    }
+    PushPayloadDecoder.decodeKeyB64(candidateKeyB64)
+    val normalized = candidateKeyB64.trim()
+    if (!prefs.edit().putString(prefKey, normalized).commit()) {
+      throw IllegalStateException("SEAL_KEY_STORE_FAILED")
+    }
+    return normalized
+  }
+
   /** The unsealed attach identity, or null before the first [storeDeviceKey]. */
   @JvmStatic
   fun loadDeviceKey(context: Context): ByteArray? {

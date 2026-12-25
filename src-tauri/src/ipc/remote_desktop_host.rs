@@ -302,10 +302,27 @@ pub async fn follow_mic_guests<R: Runtime>(
         );
     }
     for guest in started {
-        let notify_app = app.clone();
-        tauri::async_runtime::spawn_blocking(ferryx_foundation::task::boxed_job(move || {
-            crate::ipc::notifications::notify_remote_microphone(&notify_app, &guest);
-        }));
+        if let Some(actor) =
+            tauri::Manager::try_state::<crate::notification::DesktopNotificationActor>(app)
+        {
+            let clean_guest = crate::notification::sanitize_text(&guest);
+            let display_guest = if clean_guest.is_empty() {
+                "A remote desktop guest".to_string()
+            } else {
+                clean_guest
+            };
+            let body = crate::notification::truncate_text(
+                &format!("{display_guest} is talking into Ferryx Microphone"),
+                crate::notification::MAX_BODY_LEN,
+            );
+            actor.submit_system_notice(
+                ferryx_notify::SystemNoticeKind::RemoteMicrophone,
+                format!("mic:{display_guest}"),
+                "Microphone in use".to_string(),
+                body,
+                None,
+            );
+        }
     }
 }
 

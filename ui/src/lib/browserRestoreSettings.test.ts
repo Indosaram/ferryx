@@ -27,8 +27,6 @@ function stateWithBrowser(): WorkspaceState {
         lifecycle: "working",
       },
     },
-    unreadTabIds: {},
-    unreadWorktreePaths: {},
     activityBySessionId: {},
     layout: {
       tabs: [

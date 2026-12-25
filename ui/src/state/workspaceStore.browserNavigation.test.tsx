@@ -38,7 +38,7 @@ function initialState(parent: "terminal" | "browser"): WorkspaceState {
   };
   return {
     workspaceId, worktrees: [], activeWorktreePath: null, sessions: {}, layout,
-    unreadTabIds: {}, unreadWorktreePaths: {},
+
   };
 }
 

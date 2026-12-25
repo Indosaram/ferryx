@@ -42,8 +42,6 @@ describe("SSH same-process reattachment", () => {
       activityBySessionId: {
         pane: { state: "working", title: "Claude", isAgent: true, agentType: "claude" },
       },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
     };
 
     const rebound = workspaceReducer(state, {
@@ -94,8 +92,6 @@ describe("SSH same-process reattachment", () => {
         split: "none",
         layoutsByTabId: {},
       },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
     };
 
     const disconnected = workspaceReducer(state, {
@@ -141,7 +137,7 @@ describe("SSH same-process reattachment", () => {
       workspaceId: "ssh:host-one:project", worktrees: [], activeWorktreePath: "/srv/project",
       sessions: { pane: { id: "pane", workspaceId: "ssh:host-one:project", cwd: "/srv/project", worktree: null,
         backendSessionId, lifecycle: "working", daemonEpoch: "target", lastOutputSequence: "12" } },
-      layout: createLayoutState(), unreadTabIds: {}, unreadWorktreePaths: {},
+      layout: createLayoutState(), 
     };
     const next = workspaceReducer(state, { type: "SESSION_REMOTE_STATUS", daemonEpoch: "serving",
       status: { sessionId: backendSessionId, state: "connected", generation: 3, failure: null, replayGap: null } });
@@ -153,7 +149,7 @@ describe("SSH same-process reattachment", () => {
       workspaceId: "ssh:host-one:project", worktrees: [], activeWorktreePath: "/srv/project",
       sessions: { pane: { id: "pane", workspaceId: "ssh:host-one:project", cwd: "/srv/project", worktree: null,
         backendSessionId: "active-backend", lifecycle: "working", daemonEpoch: "epoch" } },
-      layout: createLayoutState(), unreadTabIds: {}, unreadWorktreePaths: {},
+      layout: createLayoutState(), 
     };
     const action = { type: "SESSION_REMOTE_STATUS" as const, daemonEpoch: "epoch",
       status: { sessionId: "active-backend", state: "disconnected" as const, generation: 3,
@@ -191,8 +187,6 @@ describe("SSH same-process reattachment", () => {
         split: "none",
         layoutsByTabId: {},
       },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
     };
 
     const result = workspaceReducer(state, {
@@ -231,8 +225,6 @@ describe("SSH same-process reattachment", () => {
         },
       },
       layout: createLayoutState(),
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
     };
 
     const action = {

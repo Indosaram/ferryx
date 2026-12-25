@@ -177,19 +177,17 @@ describe("screen-rule agent detection contract (ui/src/state/screenActivity.test
     }
   });
 
-  it("4. idle after working maps to done and marks a NON-VISIBLE tab + its worktree unread", () => {
+  it("4. idle after working maps to done with seen=false on a non-visible tab", () => {
     // tab-b is the active tab, so tab-a is non-visible
     let state = stateWithSession("tab-b");
     state = workspaceReducer(state, screenAction("working", "rule_working"));
     expect(state.activityBySessionId?.["session-a"]?.state).toBe("working");
-    expect(state.unreadTabIds["tab-a"]).toBeUndefined();
 
     state = workspaceReducer(state, screenAction("idle", "rule_idle"));
     const activity = state.activityBySessionId?.["session-a"];
     expect(activity?.state).toBe("done");
     expect(activity?.source).toBe("screen");
-    expect(state.unreadTabIds["tab-a"]).toBe(true);
-    expect(state.unreadWorktreePaths[worktree.path]).toBe(true);
+    expect(activity?.seen).toBe(false);
   });
 
   it("5. idle with no previous entry creates NO entry", () => {
@@ -199,10 +197,8 @@ describe("screen-rule agent detection contract (ui/src/state/screenActivity.test
 
     state = workspaceReducer(state, screenAction("idle", "rule_idle"));
     expect(state.activityBySessionId?.["session-a"]).toBeUndefined();
-    expect(state.unreadTabIds["tab-a"]).toBeUndefined();
-    expect(state.unreadWorktreePaths[worktree.path]).toBeUndefined();
 
-    // Also: if previous is already done, idle does not change state or trigger duplicate unread marks
+    // Also: if previous is already done, idle does not change state
     state = workspaceReducer(state, screenAction("working", "rule_working"));
     state = workspaceReducer(state, screenAction("idle", "rule_idle"));
     expect(state.activityBySessionId?.["session-a"]?.state).toBe("done");
@@ -328,7 +324,7 @@ describe("screen-rule agent detection contract (ui/src/state/screenActivity.test
     state = workspaceReducer(state, screenAction("idle", "prompt_idle", "omo"));
 
     const summary = selectTabActivitySummaries(state)["tab-a"];
-    expect(summary).toMatchObject({ hasDone: true, doneCount: 1, hasWorking: true, hasUnread: true });
+    expect(summary).toMatchObject({ hasDone: true, doneCount: 1, hasWorking: true });
     // Live work wins the indicator while Inbox/badges still track the unseen completion.
     expect(resolveActivityIndicator(summary)).toBe("working");
   });
@@ -342,7 +338,7 @@ describe("screen-rule agent detection contract (ui/src/state/screenActivity.test
     state = workspaceReducer(state, screenActionForSession("tab-a", "session-b", "idle", "prompt_idle"));
 
     const summary = selectWorktreeActivitySummaries(state)[worktree.path];
-    expect(summary).toMatchObject({ hasDone: true, doneCount: 1, hasWorking: true, hasUnread: true });
+    expect(summary).toMatchObject({ hasDone: true, doneCount: 1, hasWorking: true });
     expect(resolveActivityIndicator(summary)).toBe("working");
   });
 
@@ -358,11 +354,10 @@ describe("screen-rule agent detection contract (ui/src/state/screenActivity.test
     state = workspaceReducer(state, titleAction("codex: src/lib/activity.ts"));
     expect(state.activityBySessionId?.["session-a"]?.state).toBe("working");
 
-    // Title sets done -> marks non-visible tab and worktree unread
+    // Title sets done -> marks non-visible session activity unseen
     state = workspaceReducer(state, titleAction("codex: done"));
     expect(state.activityBySessionId?.["session-a"]?.state).toBe("done");
-    expect(state.unreadTabIds["tab-a"]).toBe(true);
-    expect(state.unreadWorktreePaths[worktree.path]).toBe(true);
+    expect(state.activityBySessionId?.["session-a"]?.seen).toBe(false);
 
     // Bare agent title deletes activity for title-only session
     state = workspaceReducer(state, titleAction("codex"));
@@ -370,15 +365,13 @@ describe("screen-rule agent detection contract (ui/src/state/screenActivity.test
   });
 
   describe("MARK_SESSION_ACTIVITY_SEEN", () => {
-    it("flips an unseen done activity to seen while leaving unreadTabIds and unreadWorktreePaths untouched", () => {
+    it("flips an unseen done activity to seen", () => {
       let state = stateWithSession("tab-b");
       state = workspaceReducer(state, screenAction("working", "spinner_working", "omo"));
       state = workspaceReducer(state, screenAction("idle", "prompt_idle", "omo"));
 
       expect(state.activityBySessionId?.["session-a"]).toMatchObject({ state: "done" });
       expect(state.activityBySessionId?.["session-a"]?.seen).toBeFalsy();
-      expect(state.unreadTabIds["tab-a"]).toBe(true);
-      expect(state.unreadWorktreePaths[worktree.path]).toBe(true);
 
       const nextState = workspaceReducer(state, {
         type: "MARK_SESSION_ACTIVITY_SEEN",
@@ -387,9 +380,6 @@ describe("screen-rule agent detection contract (ui/src/state/screenActivity.test
 
       expect(nextState.activityBySessionId?.["session-a"]?.seen).toBe(true);
       expect(nextState.activityBySessionId?.["session-a"]?.state).toBe("done");
-      // unreadTabIds / unreadWorktreePaths are owned by tab-switch flow and must not be touched
-      expect(nextState.unreadTabIds["tab-a"]).toBe(true);
-      expect(nextState.unreadWorktreePaths[worktree.path]).toBe(true);
     });
 
     it("leaves working, already-seen entries and unknown session ids untouched (referential equality); waiting is dismissible", () => {
@@ -435,14 +425,13 @@ describe("screen-rule agent detection contract (ui/src/state/screenActivity.test
       ).toBe(seenState);
     });
 
-    it("RESET_AGENT_STATE clears stuck working activity and unread attention", () => {
+    it("RESET_AGENT_STATE clears stuck working activity", () => {
       let state = stateWithSession("tab-b");
       state = workspaceReducer(state, screenAction("working", "spinner_working", "omo"));
       expect(state.activityBySessionId?.["session-a"]?.state).toBe("working");
 
       state = workspaceReducer(state, { type: "RESET_AGENT_STATE", sessionId: "session-a" });
       expect(state.activityBySessionId?.["session-a"]).toBeUndefined();
-      expect(state.unreadTabIds["tab-a"]).toBeUndefined();
     });
   });
 });

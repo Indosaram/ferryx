@@ -96,8 +96,6 @@ function createTestState(session: TerminalSession, activity?: TerminalActivity):
     activeWorktreePath: "/repo",
     layout: createLayoutState([tab], "tab-1"),
     worktreeLayouts: {},
-    unreadTabIds: {},
-    unreadWorktreePaths: {},
     sessions: {
       [session.id]: session,
     },

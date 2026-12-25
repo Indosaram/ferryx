@@ -2,7 +2,7 @@ import { Profiler, useMemo, useRef, useState } from "react";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { AttentionBySessionId } from "../lib/attentionGroup";
+import type { AttentionBySessionId } from "../lib/supervisorPanel/sessionAttention";
 import type { LayoutState, NativeTerminalAgentStatePayload, NativeTerminalBellPayload, NativeTerminalTitlePayload, TerminalSession, Worktree } from "../lib/types";
 import { TerminalSplitView } from "../components/TerminalSplitView";
 import { clearHmrWorkspaceState } from "./hmrWorkspaceState";
@@ -145,7 +145,6 @@ function Harness({ handle, onSplitCommit }: { handle: { current: Store | null };
       <TerminalSplitView
         layout={store.state.layout}
         sessions={store.state.sessions}
-        unreadTabIds={store.state.unreadTabIds}
         activityByTabId={store.tabActivity}
         activityBySessionId={paneActivity}
         onActivateTab={store.activateTab}
@@ -274,8 +273,6 @@ describe("selectPaneActivityBySessionId", () => {
         "session-2": session("session-2", "backend-2"),
       },
       layout: { tabs: [], activeTabId: null, layoutsByTabId: {} },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId,
     };
   }

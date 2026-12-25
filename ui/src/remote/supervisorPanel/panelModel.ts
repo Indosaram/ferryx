@@ -1,6 +1,6 @@
 // What the phone panel renders, derived from one PanelSnapshot: each session appears in exactly
 // one section (decisions, handling, sessions), and `panel.*` owner frames fold into the snapshot.
-import { groupOf } from "../../lib/attentionGroup";
+import { groupOf } from "../../lib/supervisorPanel/sessionAttention";
 import { isLaneLifecycleModel, laneLifecycleKey, QUALIFIED_LANE_KEY_FORMAT, type LaneLifecycleModel } from "../../lib/sidebarPersistence";
 import type { SidebarModel } from "../../components/sidebar/sidebarModel";
 import type {

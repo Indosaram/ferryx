@@ -117,6 +117,23 @@ pub struct GhosttyString {
     pub len: usize,
 }
 
+/// OSC 9 / OSC 777 desktop notification matching `DesktopNotification` in `ghostty/vt/terminal.h`.
+/// Strings are borrowed and only valid during the callback.
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct GhosttyDesktopNotification {
+    pub size: usize,
+    pub title: GhosttyString,
+    pub body: GhosttyString,
+}
+
+/// C callback for desktop notification requests (OSC 9 / OSC 777).
+pub type GhosttyTerminalDesktopNotificationFn = unsafe extern "C" fn(
+    terminal: GhosttyTerminal,
+    userdata: *mut c_void,
+    notification: *const GhosttyDesktopNotification,
+);
+
 /// Caller-provided byte buffer matching `include/ghostty/vt/types.h`.
 #[repr(C)]
 #[derive(Debug)]
@@ -572,4 +589,6 @@ const _: () = {
     assert!(std::mem::size_of::<GhosttyTerminalSemanticPrompt>() == 56);
     assert!(std::mem::offset_of!(GhosttyTerminalSemanticPrompt, _exit_code) == 20);
     assert!(std::mem::offset_of!(GhosttyTerminalSemanticPrompt, _command) == 24);
+    // size(8) + title GhosttyString(16) + body GhosttyString(16)
+    assert!(std::mem::size_of::<GhosttyDesktopNotification>() == 40);
 };

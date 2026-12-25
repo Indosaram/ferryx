@@ -13,7 +13,7 @@ function fixture(): WorkspaceState {
     workspaceId: "automation-attention-test",
     worktrees: [{ path: "/repo", head: "abc", branch: "main", bare: false, detached: false, locked: null, prunable: null }],
     activeWorktreePath: "/repo",
-    sessions: {}, layout: createLayoutState(), unreadTabIds: {}, unreadWorktreePaths: {},
+    sessions: {}, layout: createLayoutState(),
   };
   // Two tabs so the observed session's tab stays backgrounded (the second ADD activates "b"):
   // assertions here must not ride on active-tab auto-acknowledgment.
@@ -51,7 +51,6 @@ describe("automation turn attention", () => {
     const replay = screen(working, "idle");
     expect(first.activityBySessionId?.a).toMatchObject({ state: "done", seen: false, notificationSuppressed: false });
     expect(replay.activityBySessionId?.a).toEqual(first.activityBySessionId?.a);
-    expect(replay.unreadTabIds).toEqual(first.unreadTabIds);
   });
 
   it("does not share completion episodes between independent workspace states", () => {

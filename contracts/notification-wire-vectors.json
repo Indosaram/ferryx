@@ -1,0 +1,256 @@
+{
+  "schemaVersion": 1,
+  "attentionSnapshot": {
+    "revision": 7,
+    "items": [
+      {
+        "key": {
+          "type": "session",
+          "hostId": "local",
+          "backendSessionId": "sess-abc"
+        },
+        "kind": "approval",
+        "shelf": "stage",
+        "status": {
+          "type": "active"
+        },
+        "title": "Claude needs input",
+        "body": "ferryx / feat-notify",
+        "episodeId": "prompt:p-1",
+        "workspaceLabel": "ferryx",
+        "worktreeLabel": "feat-notify",
+        "agentLabel": "Claude",
+        "target": {
+          "type": "session",
+          "hostId": "local",
+          "backendSessionId": "sess-abc",
+          "workspaceHint": "ws-1"
+        },
+        "promptAction": {
+          "type": "toolApproval",
+          "toolName": "bash",
+          "summary": "Run cargo test"
+        },
+        "createdAtMs": 1700000000000,
+        "updatedAtMs": 1700000001000,
+        "turnDurationMs": 72000,
+        "bannerShown": true,
+        "muted": false
+      },
+      {
+        "key": {
+          "type": "mail",
+          "accountId": "acc-1",
+          "emailId": "msg-42"
+        },
+        "kind": "mail",
+        "shelf": "center",
+        "status": {
+          "type": "active"
+        },
+        "title": "Alice",
+        "body": "Review ready",
+        "episodeId": null,
+        "workspaceLabel": null,
+        "worktreeLabel": null,
+        "agentLabel": null,
+        "target": {
+          "type": "mail",
+          "accountId": "acc-1",
+          "emailId": "msg-42"
+        },
+        "promptAction": null,
+        "createdAtMs": 1700000000500,
+        "updatedAtMs": 1700000000500,
+        "turnDurationMs": null,
+        "bannerShown": true,
+        "muted": false
+      }
+    ],
+    "stage": [
+      {
+        "key": {
+          "type": "session",
+          "hostId": "local",
+          "backendSessionId": "sess-abc"
+        },
+        "kind": "approval",
+        "shelf": "stage",
+        "status": {
+          "type": "active"
+        },
+        "title": "Claude needs input",
+        "body": "ferryx / feat-notify",
+        "episodeId": "prompt:p-1",
+        "workspaceLabel": "ferryx",
+        "worktreeLabel": "feat-notify",
+        "agentLabel": "Claude",
+        "target": {
+          "type": "session",
+          "hostId": "local",
+          "backendSessionId": "sess-abc",
+          "workspaceHint": "ws-1"
+        },
+        "promptAction": {
+          "type": "toolApproval",
+          "toolName": "bash",
+          "summary": "Run cargo test"
+        },
+        "createdAtMs": 1700000000000,
+        "updatedAtMs": 1700000001000,
+        "turnDurationMs": 72000,
+        "bannerShown": true,
+        "muted": false
+      }
+    ],
+    "center": [
+      {
+        "key": {
+          "type": "mail",
+          "accountId": "acc-1",
+          "emailId": "msg-42"
+        },
+        "kind": "mail",
+        "shelf": "center",
+        "status": {
+          "type": "active"
+        },
+        "title": "Alice",
+        "body": "Review ready",
+        "episodeId": null,
+        "workspaceLabel": null,
+        "worktreeLabel": null,
+        "agentLabel": null,
+        "target": {
+          "type": "mail",
+          "accountId": "acc-1",
+          "emailId": "msg-42"
+        },
+        "promptAction": null,
+        "createdAtMs": 1700000000500,
+        "updatedAtMs": 1700000000500,
+        "turnDurationMs": null,
+        "bannerShown": true,
+        "muted": false
+      }
+    ],
+    "counts": {
+      "dockBadge": 1,
+      "trayCount": 1,
+      "inboxStage": 1,
+      "inboxCenter": 1,
+      "supervisorNeedsYou": 1,
+      "worktreesBadge": 1,
+      "mailBadge": 1
+    },
+    "chattyPrompt": {
+      "sessionRef": "local:sess-chatty",
+      "count": 10,
+      "muted": false
+    },
+    "mutedSessions": [
+      "local:sess-muted"
+    ]
+  },
+  "navigationTargets": [
+    {
+      "type": "session",
+      "hostId": "local",
+      "backendSessionId": "sess-abc",
+      "workspaceHint": "ws-1"
+    },
+    {
+      "type": "mail",
+      "accountId": "acc-1",
+      "emailId": "msg-42"
+    },
+    {
+      "type": "browserApproval",
+      "approvalId": "appr-7",
+      "browserId": "br-1"
+    },
+    {
+      "type": "supervisorChat",
+      "threadId": "thread-9"
+    },
+    {
+      "type": "supervisorDecision",
+      "sessionRef": "local:sess-abc",
+      "promptId": "p-1"
+    }
+  ],
+  "notificationSettings": {
+    "enabled": true,
+    "agentTaskComplete": true,
+    "terminalBell": false,
+    "oscNotifications": true,
+    "attentionFrame": true,
+    "includeMailInDockBadge": false,
+    "customSoundId": "custom",
+    "customSoundPath": "/Users/example/Sounds/chime.wav",
+    "customSoundVolume": 0.75,
+    "privacySilence": false,
+    "phoneNeedsInput": true,
+    "phoneFinishedMode": "longTurns",
+    "phoneErrorEnabled": true,
+    "phoneLoudness": {
+      "decision": "timeSensitive",
+      "finished": "passive",
+      "error": "active"
+    }
+  },
+  "sealedPush": {
+    "hkdfInfo": "ferryx-push-seal-v1",
+    "aadFormat": "{grant}\\0{id}\\0{kind}",
+    "masterKeyB64url": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+    "derivedKeyB64url": "tBY7fMdiwMfUND8ke2DvroDfhcWNL0-v8OFqs2V_zRk",
+    "iosUserInfoUrlKey": "url",
+    "androidDeepLinkExtra": "ferryx_deep_link",
+    "alert": {
+      "apns": {
+        "aps": {
+          "alert": {
+            "title": "Ferryx",
+            "body": "New notification"
+          },
+          "mutable-content": 1,
+          "interruption-level": "time-sensitive",
+          "thread-id": "decision:sess-abc:tool_approval"
+        },
+        "envelope": {
+          "v": 1,
+          "grant": "dev-grant-01",
+          "id": "notif-0001",
+          "kind": "decision",
+          "seq": 42,
+          "structural_key": "decision:sess-abc:tool_approval",
+          "nonce": "AAECAwQFBgcICQoL",
+          "ct": "MbjVKG3m4CJDMnfFb2LRwjM0poeSqfagVIrbVMSpMK76iCHjL-AkYC3SuuACeKUVZHdINAqqDAi2_GBQ_g0CTpu0gDbfi-27XzndXhvrdNwpd9quoLesLzQ-PokQjEyDttxASs1euEMpyu7_BQQGmlMRCuyfBik6eOqwaI4GwEuXQzTDAFP0tzRiezwOnGv9y9wPVOfXhBZvHg_k7X1UXM-0hHsdQZabUiR3WbPYdrcOPLk9eHkk3lEuLJeNFja8U4jcBBDw6O1Y7x3D1IT1gfgBc-bHaFDLbdQdE6F2gPxKOVkM-ZXY1EhAeDgA"
+        }
+      },
+      "plaintext": "{\"agent_id\":\"mac:sess-abc\",\"agent_name\":\"Claude\",\"worktree\":\"feature-x\",\"state\":\"decision\",\"title\":\"Decision needed\",\"body\":\"Claude in feature-x\",\"url\":\"/?panel=decision&session=mac%3Asess-abc\",\"loudness\":\"timeSensitive\"}",
+      "expectedUrl": "/?panel=decision&session=mac%3Asess-abc",
+      "expectedLoudness": "timeSensitive"
+    },
+    "clear": {
+      "apns": {
+        "aps": {
+          "content-available": 1,
+          "mutable-content": 1,
+          "thread-id": "decision:sess-abc:tool_approval"
+        },
+        "envelope": {
+          "v": 1,
+          "grant": "dev-grant-01",
+          "id": "notif-0002",
+          "kind": "clear",
+          "seq": 43,
+          "structural_key": "decision:sess-abc:tool_approval",
+          "nonce": "AQIDBAUGBwgJCgsM",
+          "ct": "UPTmkFNgh2Hqle2ghoXSj6_zn6riWgZjey_KtdpgStN4"
+        }
+      },
+      "plaintext": "{\"state\":\"clear\"}"
+    }
+  }
+}

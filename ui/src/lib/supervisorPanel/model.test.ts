@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 
 import type { ActionEntry, Escalation, FleetSession, PanelEvent, PanelSnapshot, SessionHealth } from "./contract";
 import { panelSnapshotFixture } from "./fixtures";
-import { selectUnifiedAttentionCounts, selectUnifiedInboxItems } from "../attentionProjection";
 import { buildAllSessionsList } from "./allSessions";
 import {
   applyPanelEvent,
@@ -710,12 +709,9 @@ describe("needs-you count agrees with the Dock, Inbox and rail", () => {
 
   const counts = (snapshot: PanelSnapshot) => {
     const view = buildPanelView(snapshot, options);
-    const surfaces = selectUnifiedAttentionCounts(
-      selectUnifiedInboxItems({ snapshot, nowMs: NOW, isAcknowledged: () => false }),
-    );
     return {
       view,
-      all: [needsYouCount(view), surfaces.dockBadge, surfaces.inboxCount, surfaces.worktreesBadge],
+      needsYou: needsYouCount(view),
     };
   };
 
@@ -726,9 +722,9 @@ describe("needs-you count agrees with the Dock, Inbox and rail", () => {
     ["C3c decision on a lease-stale session", leaseStale, true],
   ])("%s counts nowhere and stays visible as a row", (_name, session, decided) => {
     const snapshot = { ...withSessions([session]), decisions: decided ? [decisionFor(session.sessionRef)] : [] };
-    const { view, all } = counts(snapshot);
+    const { view, needsYou } = counts(snapshot);
 
-    expect(all).toEqual([0, 0, 0, 0]);
+    expect(needsYou).toBe(0);
     expect(view.decisions).toEqual([]);
     expect(view.blockers).toEqual([]);
     expect(view.sessions).toMatchObject([{ sessionRef: session.sessionRef, waiting: false }]);
@@ -736,17 +732,17 @@ describe("needs-you count agrees with the Dock, Inbox and rail", () => {
   });
 
   it("C3d a decision whose session left the fleet counts nowhere", () => {
-    const { view, all } = counts({ ...withSessions([]), decisions: [decisionFor("local:gone")] });
+    const { view, needsYou } = counts({ ...withSessions([]), decisions: [decisionFor("local:gone")] });
 
-    expect(all).toEqual([0, 0, 0, 0]);
+    expect(needsYou).toBe(0);
     expect(view.decisions).toEqual([]);
   });
 
-  it("counts a live decision once everywhere", () => {
+  it("counts a live decision once", () => {
     const session = blocked({});
-    const { view, all } = counts({ ...withSessions([session]), decisions: [decisionFor(session.sessionRef)] });
+    const { view, needsYou } = counts({ ...withSessions([session]), decisions: [decisionFor(session.sessionRef)] });
 
-    expect(all).toEqual([1, 1, 1, 1]);
+    expect(needsYou).toBe(1);
     expect(view.decisions).toHaveLength(1);
   });
 });

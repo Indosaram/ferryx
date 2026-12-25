@@ -140,8 +140,6 @@ describe("TerminalPane exit attach integration", () => {
         worktrees: [],
         activeWorktreePath: "/repo/path",
         worktreeLayouts: {},
-        unreadTabIds: {},
-        unreadWorktreePaths: {},
         sessions: {
           [currentSession.id]: currentSession,
         },

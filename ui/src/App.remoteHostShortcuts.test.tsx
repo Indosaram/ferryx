@@ -81,7 +81,23 @@ vi.mock("./lib/tauri", async (importOriginal) => ({
   onRemoteSelectionRequested: async () => () => undefined,
   listenDagRunUpdated: async () => () => undefined,
   publishFocusedTerminal: async () => undefined,
-  setBadgeCount: async () => ({ supported: false, count: 0 }),
+  observeAttention: async () => undefined,
+  dispatchAttentionAction: async () => undefined,
+  getAttentionSnapshot: async () => ({
+    revision: 0,
+    items: [],
+    stage: [],
+    center: [],
+    counts: { dockBadge: 0, trayCount: 0, inboxStage: 0, inboxCenter: 0, supervisorNeedsYou: 0, worktreesBadge: 0, mailBadge: 0 },
+    chattyPrompt: null,
+    mutedSessions: [],
+  }),
+  onAttentionSnapshotUpdated: async () => () => undefined,
+  onAttentionNavigate: async () => () => undefined,
+  markAttentionNavigationReady: async () => undefined,
+  onNotificationSettingsChanged: async () => () => undefined,
+  getNotificationSettings: async () => ({}),
+  setNotificationSettings: async (s: unknown) => s,
 }));
 
 vi.mock("./remote/RemoteApp", () => ({
@@ -171,8 +187,6 @@ const workspace = {
       },
     },
     worktrees: [{ path: "/local", branch: "main", head: "", bare: false, detached: false, locked: null, prunable: null }],
-    unreadTabIds: {},
-    unreadWorktreePaths: {},
   } satisfies WorkspaceState,
 };
 

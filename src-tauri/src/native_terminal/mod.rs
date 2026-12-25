@@ -46,6 +46,7 @@ pub use composition::{
     CellMetrics, CompositorTargetKind, LogicalBounds, PhysicalBounds, PlatformCompositorDescriptor,
     SurfaceCompositionLayout,
 };
+pub use ferryx_native_vt::bell::DesktopNotificationEvent;
 #[cfg(test)]
 pub(crate) use ferryx_native_vt::instances_created_on_this_thread;
 pub use ferryx_native_vt::{

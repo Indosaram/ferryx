@@ -1824,6 +1824,10 @@ async fn test_push_auth() {
             token: "a".repeat(64),
             phone_needs_input: true,
             sandbox: true,
+            phone_finished_mode: None,
+            phone_error_enabled: None,
+            phone_loudness: None,
+            seal_key_b64: None,
         }),
     )
     .await;
@@ -1867,7 +1871,7 @@ async fn push_routes_answer_under_api_v1_like_their_aliases() {
         (
             "apns",
             Some(serde_json::json!({ "token": "a".repeat(64), "sandbox": true })),
-            StatusCode::NO_CONTENT,
+            StatusCode::OK,
         ),
         (
             "preferences",

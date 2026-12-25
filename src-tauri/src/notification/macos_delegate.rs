@@ -1,4 +1,4 @@
-//! macOS `UNUserNotificationCenter` click delegate.
+//! macOS `UNUserNotificationCenter` click & presentation delegate.
 //!
 //! The notification center holds its delegate *weakly*, so the app keeps the
 //! sole strong reference alive for the process lifetime through managed state.
@@ -7,7 +7,7 @@
 //! completion handler, never AppKit.
 
 use super::activation::{route_activation, ActivationAction, NotificationActivations};
-use super::macos_submission::TARGET_USER_INFO_KEY;
+use super::macos_submission::{PRESENT_IN_FOREGROUND_KEY, TARGET_USER_INFO_KEY};
 use block2::DynBlock;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -38,17 +38,16 @@ define_class!(
     unsafe impl NSObjectProtocol for FerryxNotificationDelegate {}
 
     unsafe impl UNUserNotificationCenterDelegate for FerryxNotificationDelegate {
-        // Preserve the "no automatic foreground banners" policy: when the app
-        // is frontmost the frontend already shows in-app state, so present
-        // nothing. Always invoke the completion handler.
         #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
         fn will_present(
             &self,
             _center: &UNUserNotificationCenter,
-            _notification: &objc2_user_notifications::UNNotification,
+            notification: &objc2_user_notifications::UNNotification,
             completion_handler: &DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
         ) {
-            completion_handler.call((UNNotificationPresentationOptions::empty(),));
+            let content = notification.request().content();
+            let options = presentation_options_for_content(&content);
+            completion_handler.call((options,));
         }
 
         #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
@@ -67,7 +66,7 @@ define_class!(
 );
 
 impl FerryxNotificationDelegate {
-    pub fn new(activations: Arc<NotificationActivations>) -> Retained<Self> {
+    pub(super) fn new(activations: Arc<NotificationActivations>) -> Retained<Self> {
         let this = Self::alloc().set_ivars(DelegateIvars { activations });
         // SAFETY: `this` is a freshly allocated, ivars-initialized instance of
         // this class; `init` on NSObject is always valid and returns the same
@@ -75,9 +74,6 @@ impl FerryxNotificationDelegate {
         unsafe { msg_send![super(this), init] }
     }
 
-    /// Classify the response and route its carried target. Delegates the whole
-    /// extraction+decode+enqueue path to [`route_from_content`] so the same
-    /// production code is exercised by tests that build a real content object.
     fn handle_response(&self, response: &UNNotificationResponse) {
         let action = classify_action(&response.actionIdentifier());
         let content = response.notification().request().content();
@@ -85,9 +81,32 @@ impl FerryxNotificationDelegate {
     }
 }
 
-/// Map an action identifier to our default-vs-dismiss decision. Only the system
-/// default-action identifier routes focus; the dismiss identifier and any
-/// custom action are treated as non-routing.
+/// Decision 1-A: read `ferryx.present_in_foreground` (`"banner_sound" | "banner_silent" | "none"`)
+/// off `UNNotificationContent.userInfo` so foregrounded test probes, remote mic alerts, and
+/// background-tab/window alerts present visibly while Ferryx is frontmost.
+pub(crate) fn presentation_options_for_content(
+    content: &UNNotificationContent,
+) -> UNNotificationPresentationOptions {
+    let key = NSString::from_str(PRESENT_IN_FOREGROUND_KEY);
+    let mode = content
+        .userInfo()
+        .objectForKey(&key)
+        .and_then(|obj| obj.downcast::<NSString>().ok())
+        .map(|s| s.to_string());
+    match mode.as_deref() {
+        Some("banner_sound") => {
+            UNNotificationPresentationOptions::Banner
+                | UNNotificationPresentationOptions::List
+                | UNNotificationPresentationOptions::Sound
+        }
+        Some("banner_silent") => {
+            UNNotificationPresentationOptions::Banner | UNNotificationPresentationOptions::List
+        }
+        _ => UNNotificationPresentationOptions::empty(),
+    }
+}
+
+/// Map an action identifier to our default-vs-dismiss decision.
 fn classify_action(identifier: &NSString) -> ActivationAction {
     // SAFETY: `UNNotificationDefaultActionIdentifier` is an immutable framework
     // global string constant, valid for the process lifetime; `isEqual:`
@@ -101,10 +120,6 @@ fn classify_action(identifier: &NSString) -> ActivationAction {
 }
 
 /// Production routing path shared by the delegate callback and its tests.
-///
-/// Reads the canonical userInfo key off a real `UNNotificationContent`, decodes
-/// it with [`route_activation`], and enqueues only on a default action
-/// with a well-formed target. Returns `true` iff a target was enqueued.
 fn route_from_content(
     queue: &NotificationActivations,
     action: ActivationAction,
@@ -124,10 +139,7 @@ fn route_from_content(
 
 /// Install the delegate on the shared notification center and keep the strong
 /// reference alive by handing it back to the caller (managed app state).
-///
-/// The center retains the delegate only weakly, so dropping the returned value
-/// would silently disable click routing.
-pub fn install_delegate(
+pub(super) fn install_delegate(
     activations: Arc<NotificationActivations>,
 ) -> Retained<FerryxNotificationDelegate> {
     let delegate = FerryxNotificationDelegate::new(activations);
@@ -137,8 +149,6 @@ pub fn install_delegate(
     }))
     .is_err()
     {
-        // A failure here means clicks will never route; make it visible rather
-        // than silently losing every activation.
         tracing::error!(
             "failed to install UNUserNotificationCenter delegate; notification clicks will not route"
         );
@@ -150,27 +160,51 @@ pub fn install_delegate(
 mod tests {
     use super::*;
     use crate::notification::macos_submission::test_support::native_content_for_test;
-    use crate::notification::model::{
-        format_notification, DispatchNotificationRequest, NotificationSource, NotificationTarget,
-    };
+    use crate::notification::model::NotificationContent;
+    use ferryx_notify::{AttentionKey, BannerContent, NavigationTarget};
 
-    fn content_with_target(target: Option<NotificationTarget>) -> Retained<UNNotificationContent> {
-        // Build a real content object through the production encoder so the test
-        // exercises userInfo write + read + decode end to end.
-        let request = DispatchNotificationRequest {
-            source: NotificationSource::AgentTaskComplete,
-            agent_label: Some("Claude".into()),
-            target,
-            ..Default::default()
+    fn content_for(
+        target: Option<NavigationTarget>,
+        present_in_foreground: bool,
+        sound: bool,
+    ) -> Retained<UNNotificationContent> {
+        let key = AttentionKey::Session {
+            host_id: "local".into(),
+            backend_session_id: "bk-1".into(),
         };
-        let mutable = native_content_for_test(&format_notification(&request));
-        // Upcast the mutable subclass to the immutable base the delegate sees.
+        let content = NotificationContent::from_banner(
+            &key,
+            &BannerContent {
+                title: "Claude".into(),
+                body: "ws".into(),
+                target,
+                prompt_action: None,
+            },
+            present_in_foreground,
+            sound,
+        );
+        let mutable = native_content_for_test(&content);
         Retained::into_super(mutable)
     }
 
     #[test]
+    fn will_present_options_follow_foreground_flag() {
+        let banner_sound = presentation_options_for_content(&content_for(None, true, true));
+        assert!(banner_sound.contains(UNNotificationPresentationOptions::Banner));
+        assert!(banner_sound.contains(UNNotificationPresentationOptions::List));
+        assert!(banner_sound.contains(UNNotificationPresentationOptions::Sound));
+
+        let banner_silent = presentation_options_for_content(&content_for(None, true, false));
+        assert!(banner_silent.contains(UNNotificationPresentationOptions::Banner));
+        assert!(banner_silent.contains(UNNotificationPresentationOptions::List));
+        assert!(!banner_silent.contains(UNNotificationPresentationOptions::Sound));
+
+        let none = presentation_options_for_content(&content_for(None, false, true));
+        assert_eq!(none, UNNotificationPresentationOptions::empty());
+    }
+
+    #[test]
     fn classify_action_matches_the_system_default_identifier() {
-        // SAFETY: framework global constant string, valid for the process.
         let default_id = unsafe { UNNotificationDefaultActionIdentifier };
         assert_eq!(classify_action(default_id), ActivationAction::Default);
         assert_eq!(
@@ -180,33 +214,32 @@ mod tests {
     }
 
     #[test]
-    fn default_action_with_valid_target_reads_user_info_and_enqueues() {
+    fn default_action_with_canonical_target_reads_user_info_and_enqueues() {
         let queue = NotificationActivations::new();
-        let content = content_with_target(Some(NotificationTarget {
-            workspace_id: "ws".into(),
-            session_id: "fe".into(),
-            mail: None,
-        }));
+        let nav = NavigationTarget::Session {
+            host_id: "local".into(),
+            backend_session_id: "bk-1".into(),
+            workspace_hint: Some("ws".into()),
+        };
+        let content = content_for(Some(nav.clone()), true, true);
 
         assert!(route_from_content(
             &queue,
             ActivationAction::Default,
             &content
         ));
-        let drained = queue.drain();
-        assert_eq!(drained.len(), 1);
-        assert_eq!(drained[0].workspace_id, "ws");
-        assert_eq!(drained[0].session_id, "fe");
+        assert_eq!(queue.drain(), vec![nav]);
     }
 
     #[test]
     fn dismiss_action_never_routes_even_with_a_valid_target() {
         let queue = NotificationActivations::new();
-        let content = content_with_target(Some(NotificationTarget {
-            workspace_id: "ws".into(),
-            session_id: "fe".into(),
-            mail: None,
-        }));
+        let nav = NavigationTarget::Session {
+            host_id: "local".into(),
+            backend_session_id: "bk-1".into(),
+            workspace_hint: None,
+        };
+        let content = content_for(Some(nav), true, true);
         assert!(!route_from_content(
             &queue,
             ActivationAction::Dismiss,
@@ -217,9 +250,8 @@ mod tests {
 
     #[test]
     fn default_action_without_a_target_key_does_not_route() {
-        // Test / id-less notifications carry no userInfo target.
         let queue = NotificationActivations::new();
-        let content = content_with_target(None);
+        let content = content_for(None, true, true);
         assert!(!route_from_content(
             &queue,
             ActivationAction::Default,

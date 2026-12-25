@@ -314,8 +314,6 @@ describe("advanced features progressive disclosure", () => {
         layoutsByTabId: {},
       },
       sessions: {},
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
     });
 
     const second = render(<SettingsDialog open onClose={vi.fn()} />);

@@ -339,7 +339,7 @@ pub fn get_system_permissions_status_with_daemon(
         ),
     };
 
-    let notif_raw = crate::notification::platform_permission_provider().status();
+    let notif_raw = crate::notification::query_fresh_permission_status();
     let notifications = notification_item(&platform, &notif_raw);
 
     let fda_granted = fda_status == PermissionStatus::Granted;
@@ -357,7 +357,7 @@ pub fn get_system_permissions_status_with_daemon(
     #[cfg(target_os = "macos")]
     let all_granted = fda_granted && ax_granted && sr_granted && notif_granted;
     #[cfg(not(target_os = "macos"))]
-    let all_granted = notif_granted;
+    let all_granted = !notif_raw.is_blocked() && (notif_granted || !notif_raw.authoritative);
 
     #[cfg(target_os = "macos")]
     let deep_links = true;

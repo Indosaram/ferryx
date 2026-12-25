@@ -22,7 +22,21 @@ object PushPayloadDecoder {
     const val NONCE_LEN = 12
     const val GCM_TAG_BITS = 128
     const val MAX_RECENT_IDS = 128
+    const val SEAL_KEY_PREFS = "ferryx_push_seal"
+    const val MASTER_KEY_PREF = "master_key_b64url"
+    const val SEAL_KEY_PREF_PREFIX = "seal_key_"
     val PUSH_SEAL_INFO: ByteArray = "ferryx-push-seal-v1".toByteArray(StandardCharsets.UTF_8)
+
+    fun sealKeyPrefKey(grant: String): String {
+        val trimmed = grant.trim()
+        return if (trimmed.isEmpty()) MASTER_KEY_PREF else "$SEAL_KEY_PREF_PREFIX$trimmed"
+    }
+
+    fun resolveDeepLink(url: String?, actionUrl: String?): String {
+        val primary = url?.trim().orEmpty()
+        if (primary.isNotEmpty()) return primary
+        return actionUrl?.trim().orEmpty()
+    }
 
     data class SealedEnvelope(
         val v: Int,

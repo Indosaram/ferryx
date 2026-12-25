@@ -18,7 +18,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, use
 import { toast } from "sonner";
 
 import type { ActivitySummary } from "../lib/activity";
-import type { UnifiedInboxItem } from "../lib/attentionProjection";
+import type { AttentionItem } from "../lib/attentionTypes";
 import { projectRootWorktree } from "../lib/projectIdentity";
 import { groupProjects } from "../lib/projectGrouping";
 import { deduplicateSidebarProjects } from "./sidebar/sidebarDedup";
@@ -218,9 +218,9 @@ type SidebarProps = {
   contextChip?: React.ReactNode;
   /** Decisions waiting on the owner, shown on the titlebar's Inbox button. */
   inboxCount?: number;
-  inboxItems?: readonly UnifiedInboxItem[];
-  onFocusInboxItem?: (item: UnifiedInboxItem) => void;
-  onAcknowledgeInboxItem?: (item: UnifiedInboxItem) => void;
+  inboxItems?: readonly AttentionItem[];
+  onFocusInboxItem?: (item: AttentionItem) => void;
+  onAcknowledgeInboxItem?: (item: AttentionItem) => void;
   onAcknowledgeAllInbox?: () => void;
   /** Optional controlled per-machine `> N worktrees` expansion set preserved across drawer toggles. */
   openMachines?: ReadonlySet<string>;
@@ -1117,7 +1117,7 @@ export function Sidebar({
                 active={live.rows[worktreeSortableId(activeDrag.workspaceId, activeWorktreeOverlay.path, activeWorktreeOverlay.workspaceId)]?.active ?? false}
                 agent={agents.find((agent) => agent.worktreePath === activeWorktreeOverlay.path)}
                 status={statuses[activeWorktreeOverlay.path]}
-                unread={Boolean(unreadWorktreePaths?.[activeWorktreeOverlay.path])}
+                unread={Boolean(unreadWorktreePaths?.[activeWorktreeOverlay.path] || activityByWorktreePath?.[activeWorktreeOverlay.path]?.hasUnread)}
                 activitySummary={activityByWorktreePath?.[activeWorktreeOverlay.path]}
                 onSelect={noop}
                 onDelete={noop}

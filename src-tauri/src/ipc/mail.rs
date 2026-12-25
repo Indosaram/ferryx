@@ -351,6 +351,7 @@ async fn start_mail_watch<R: tauri::Runtime>(
                     }
                     subscribed_before = true;
                     while let Some(event) = events.recv().await {
+                        route_mail_event_to_attention(&app, &client, &event);
                         if let Err(error) = app.emit(MAIL_EVENT, &event) {
                             tracing::debug!(%error, "mail event was not emitted");
                         }
@@ -372,6 +373,227 @@ async fn start_mail_watch<R: tauri::Runtime>(
             "mail event forwarder ended before subscribing",
         ))
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MailAttentionPrefs {
+    desktop_notifications: bool,
+    sound_enabled: bool,
+    notification_preview: String,
+}
+
+impl Default for MailAttentionPrefs {
+    fn default() -> Self {
+        Self {
+            desktop_notifications: true,
+            sound_enabled: true,
+            notification_preview: "sender_subject".to_string(),
+        }
+    }
+}
+
+fn parse_mail_attention_prefs(value: &serde_json::Value) -> MailAttentionPrefs {
+    let ok = value.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    if !ok {
+        return MailAttentionPrefs::default();
+    }
+    let Some(result_json) = value.get("resultJson").and_then(|v| v.as_str()) else {
+        return MailAttentionPrefs::default();
+    };
+    let Ok(raw) = serde_json::from_str::<serde_json::Value>(result_json) else {
+        return MailAttentionPrefs::default();
+    };
+    let parsed_obj = match raw {
+        serde_json::Value::String(inner) => serde_json::from_str::<serde_json::Value>(&inner).ok(),
+        obj @ serde_json::Value::Object(_) => Some(obj),
+        _ => None,
+    };
+    let Some(obj) = parsed_obj.and_then(|v| v.as_object().cloned()) else {
+        return MailAttentionPrefs::default();
+    };
+    let preview = obj
+        .get("notification_preview")
+        .and_then(|v| v.as_str())
+        .filter(|s| matches!(*s, "full" | "sender_subject" | "sender_only" | "none"))
+        .unwrap_or("sender_subject")
+        .to_string();
+    MailAttentionPrefs {
+        desktop_notifications: obj
+            .get("desktop_notifications")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+        sound_enabled: obj
+            .get("sound_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+        notification_preview: preview,
+    }
+}
+
+async fn load_mail_attention_prefs(client: &DaemonClient) -> MailAttentionPrefs {
+    let req = DaemonRequest::Mail {
+        method: "GetAppSetting".to_string(),
+        args: serde_json::json!(["mail_behavior_prefs"]),
+    };
+    match client.send_request_one_shot(req).await {
+        Ok(DaemonResponse::MailOk { value }) => parse_mail_attention_prefs(&value),
+        _ => MailAttentionPrefs::default(),
+    }
+}
+
+async fn is_mail_thread_muted(client: &DaemonClient, account_id: &str, message_id: &str) -> bool {
+    if message_id.trim().is_empty() {
+        return false;
+    }
+    let ids_json = serde_json::to_string(&[message_id]).unwrap_or_else(|_| "[]".to_string());
+    let req = DaemonRequest::Mail {
+        method: "FilterMutedMessageIds".to_string(),
+        args: serde_json::json!([account_id, ids_json]),
+    };
+    let Ok(DaemonResponse::MailOk { value }) = client.send_request_one_shot(req).await else {
+        return false;
+    };
+    if !value.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return false;
+    }
+    let Some(result_json) = value.get("resultJson").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    serde_json::from_str::<Vec<serde_json::Value>>(result_json)
+        .map(|unmuted| unmuted.is_empty())
+        .unwrap_or(false)
+}
+
+fn route_mail_event_to_attention<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    client: &Arc<DaemonClient>,
+    event: &ferryx_mail::host::MailEvent,
+) {
+    use ferryx_mail::host::MailEvent;
+    use tauri::Manager;
+
+    if app
+        .try_state::<crate::notification::DesktopNotificationActor>()
+        .is_none()
+    {
+        return;
+    }
+
+    match event {
+        MailEvent::NewMail {
+            account_id,
+            email_id,
+            message_id,
+            sender,
+            subject,
+            ..
+        } => {
+            let app = app.clone();
+            let client = Arc::clone(client);
+            let account_id = account_id.clone();
+            let email_id = email_id.clone();
+            let message_id = message_id.clone();
+            let sender = sender.clone();
+            let subject = subject.clone();
+            tauri::async_runtime::spawn(async move {
+                let prefs = load_mail_attention_prefs(&client).await;
+                if !prefs.desktop_notifications {
+                    return;
+                }
+                if is_mail_thread_muted(&client, &account_id, &message_id).await {
+                    return;
+                }
+                let Some(actor) = app.try_state::<crate::notification::DesktopNotificationActor>()
+                else {
+                    return;
+                };
+                let sound = if prefs.sound_enabled {
+                    crate::notification::NotificationSound::System
+                } else {
+                    crate::notification::NotificationSound::Silent
+                };
+                let formatted = crate::notification::format_notification(
+                    &crate::notification::DispatchNotificationRequest {
+                        source: crate::notification::NotificationSource::MailArrival,
+                        sound,
+                        mail_sender: Some(sender),
+                        mail_subject: Some(subject),
+                        mail_preview: Some(prefs.notification_preview),
+                        ..Default::default()
+                    },
+                );
+                actor
+                    .submit_mail_alert(
+                        account_id,
+                        email_id,
+                        formatted.title,
+                        formatted.body,
+                        Some(sound),
+                    )
+                    .await;
+            });
+        }
+        MailEvent::Scheduler {
+            event: sched_event,
+            item_id,
+            account_id,
+            email_id,
+            ..
+        } if sched_event == "reminderTriggered" || sched_event == "snoozeTriggered" => {
+            let source = if sched_event == "reminderTriggered" {
+                crate::notification::NotificationSource::MailReminder
+            } else {
+                crate::notification::NotificationSource::MailSnooze
+            };
+            let resolved_account = account_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default")
+                .to_string();
+            let resolved_email = email_id.clone().unwrap_or_else(|| item_id.clone());
+            if resolved_email.trim().is_empty() {
+                return;
+            }
+            let reminder_episode = format!("{sched_event}:{item_id}");
+            let app = app.clone();
+            let client = Arc::clone(client);
+            tauri::async_runtime::spawn(async move {
+                let prefs = load_mail_attention_prefs(&client).await;
+                if !prefs.desktop_notifications {
+                    return;
+                }
+                let Some(actor) = app.try_state::<crate::notification::DesktopNotificationActor>()
+                else {
+                    return;
+                };
+                let sound = if prefs.sound_enabled {
+                    crate::notification::NotificationSound::System
+                } else {
+                    crate::notification::NotificationSound::Silent
+                };
+                let formatted = crate::notification::format_notification(
+                    &crate::notification::DispatchNotificationRequest {
+                        source,
+                        sound,
+                        mail_preview: Some(prefs.notification_preview),
+                        ..Default::default()
+                    },
+                );
+                actor
+                    .submit_mail_reminder(
+                        resolved_account,
+                        resolved_email,
+                        reminder_episode,
+                        formatted.title,
+                        formatted.body,
+                        Some(sound),
+                    )
+                    .await;
+            });
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]

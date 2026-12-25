@@ -2,8 +2,8 @@
 use crate::daemon::protocol::restore_segmented_history;
 use crate::daemon::protocol::{
     DaemonRemoteEvent, DaemonRemoteStatus, DaemonRequest, DaemonResponse, DaemonSessionDetails,
-    DaemonStreamMessage, SessionSummaryEntry, TerminalStartup, DAEMON_PROTOCOL_VERSION,
-    HANDSHAKE_FULL_CAPABILITIES_V1, LIST_SESSION_SUMMARIES_CAPABILITY,
+    DaemonStreamMessage, DesktopPresenceUpdate, SessionSummaryEntry, TerminalStartup,
+    DAEMON_PROTOCOL_VERSION, HANDSHAKE_FULL_CAPABILITIES_V1, LIST_SESSION_SUMMARIES_CAPABILITY,
 };
 use crate::daemon::protocol::{
     LocalSplitEnvelope, PreparedLocalSplit, SplitDelivery, SplitIdentity, SplitOperationResult,
@@ -663,6 +663,7 @@ pub fn request_is_retry_safe(req: &DaemonRequest) -> bool {
             | DaemonRequest::LoadSession
             | DaemonRequest::RemoteSetActiveSelection { .. }
             | DaemonRequest::RemoteSetWindowFocused { .. }
+            | DaemonRequest::UpdateDesktopPresence { .. }
             | DaemonRequest::SetSessionVisibility { .. }
             | DaemonRequest::SessionMute { .. }
             | DaemonRequest::PairedTerminalDescriptor { .. }
@@ -902,6 +903,7 @@ pub fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::RemoteSetActiveSelection { .. } => "remoteSetActiveSelection",
         DaemonRequest::RemoteGetActiveSelection => "remoteGetActiveSelection",
         DaemonRequest::RemoteSetWindowFocused { .. } => "remoteSetWindowFocused",
+        DaemonRequest::UpdateDesktopPresence { .. } => "updateDesktopPresence",
         DaemonRequest::SetSessionVisibility { .. } => "setSessionVisibility",
         DaemonRequest::SessionMute { .. } => "sessionMute",
         DaemonRequest::SubscribeRemoteEvents => "subscribeRemoteEvents",
@@ -6804,6 +6806,52 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         }
     }
 
+    /// Syncs full per-window desktop presence to the daemon, falling back cleanly to
+    /// `RemoteSetWindowFocused` when speaking to an older daemon that predates
+    /// `UpdateDesktopPresence`.
+    pub async fn update_desktop_presence(
+        &self,
+        presence: DesktopPresenceUpdate,
+    ) -> Result<(), IpcError> {
+        self.update_desktop_presence_native(presence)
+            .await
+            .map(|_| ())
+    }
+
+    /// Like [`Self::update_desktop_presence`], returning `Ok(true)` when the daemon accepted
+    /// `UpdateDesktopPresence` natively and `Ok(false)` when it fell back to legacy
+    /// `RemoteSetWindowFocused`.
+    pub async fn update_desktop_presence_native(
+        &self,
+        presence: DesktopPresenceUpdate,
+    ) -> Result<bool, IpcError> {
+        let fallback_focused = presence.any_focused && presence.active_recently;
+        let resp = self
+            .send_request(DaemonRequest::UpdateDesktopPresence { presence })
+            .await?;
+        match resp {
+            DaemonResponse::UpdateDesktopPresenceOk => Ok(true),
+            DaemonResponse::Error { code: None, .. } => {
+                self.remote_set_window_focused(fallback_focused).await?;
+                Ok(false)
+            }
+            DaemonResponse::Error {
+                code: Some(ref code),
+                ..
+            } if matches!(code.as_str(), "UNKNOWN_REQUEST" | "UNSUPPORTED") => {
+                self.remote_set_window_focused(fallback_focused).await?;
+                Ok(false)
+            }
+            DaemonResponse::Error { message, .. } => {
+                Err(IpcError::new(IpcErrorCode::InternalError, message))
+            }
+            _ => Err(IpcError::new(
+                IpcErrorCode::InternalError,
+                "Unexpected daemon response",
+            )),
+        }
+    }
+
     pub async fn remote_get_active_selection(
         &self,
     ) -> Result<Option<RemoteActiveDesktopSelection>, IpcError> {
@@ -6942,5 +6990,116 @@ mod forwarded_timeout_tests {
             request_timeout(&forwarded),
             SUPERVISOR_CHAT_TURN_REQUEST_TIMEOUT
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod desktop_presence_tests {
+    use super::*;
+
+    #[derive(Clone)]
+    struct TestLifecycle;
+
+    impl DaemonLifecycle for TestLifecycle {
+        async fn connect_or_spawn(client: &DaemonClient<Self>) -> Result<DaemonStream, IpcError> {
+            DaemonClient::<Self>::connect_socket(&client.socket_path)
+                .await
+                .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))
+        }
+        async fn classify_silent_handshake(_socket_path: &Path) -> IpcError {
+            IpcError::new(IpcErrorCode::DaemonBusy, "silent handshake")
+        }
+        async fn report_daemon_busy(_error: &IpcError) {}
+        async fn enter_update_pending(
+            _client: &DaemonClient<Self>,
+            _running_version: Option<String>,
+        ) -> IpcError {
+            IpcError::new(IpcErrorCode::DaemonUpgradeRequired, "update pending")
+        }
+        fn trigger_upgrade_if_stale(
+            _client: &DaemonClient<Self>,
+            _daemon_version: Option<String>,
+            _daemon_mtime_ms: Option<u64>,
+        ) {
+        }
+    }
+
+    #[tokio::test]
+    async fn update_desktop_presence_uses_new_request_and_falls_back_on_legacy_daemon() {
+        for legacy in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let socket = root.path().join("presence.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let client = DaemonClient::<TestLifecycle>::new_with_socket(socket);
+            let peer = async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                let mut lines = BufReader::new(reader).lines();
+                let handshake: DaemonRequest =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert!(matches!(handshake, DaemonRequest::Handshake { .. }));
+                let ok = json!({
+                    "type": "handshakeOk", "version": DAEMON_PROTOCOL_VERSION,
+                    "pid": 1, "epoch": 1, "capabilities": [HANDSHAKE_FULL_CAPABILITIES_V1],
+                });
+                writer
+                    .write_all(format!("{ok}\n").as_bytes())
+                    .await
+                    .unwrap();
+
+                let req: DaemonRequest =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert!(matches!(req, DaemonRequest::UpdateDesktopPresence { .. }));
+                if !legacy {
+                    writer
+                        .write_all(
+                            format!(
+                                "{}\n",
+                                serde_json::to_string(&DaemonResponse::UpdateDesktopPresenceOk)
+                                    .unwrap()
+                            )
+                            .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                } else {
+                    writer
+                        .write_all(b"{\"type\":\"error\",\"message\":\"Malformed request\"}\n")
+                        .await
+                        .unwrap();
+                    let fallback: DaemonRequest =
+                        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                    assert!(matches!(
+                        fallback,
+                        DaemonRequest::RemoteSetWindowFocused { focused: true }
+                    ));
+                    writer
+                        .write_all(
+                            format!(
+                                "{}\n",
+                                serde_json::to_string(&DaemonResponse::RemoteSetWindowFocusedOk)
+                                    .unwrap()
+                            )
+                            .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                }
+            };
+            let mut windows = ferryx_notify::DesktopPresenceMap::new();
+            windows.set_focus("main", true, 100);
+            let action = client.update_desktop_presence(DesktopPresenceUpdate {
+                any_focused: true,
+                active_recently: true,
+                observed_session: Some("local:s1".into()),
+                windows,
+                privacy_silence: false,
+            });
+            let (_, res) =
+                tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(peer, action) })
+                    .await
+                    .unwrap();
+            res.expect("update_desktop_presence should succeed");
+        }
     }
 }

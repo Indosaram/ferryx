@@ -87,14 +87,13 @@ describe("agent activity survives non-status terminal titles", () => {
     expect(state.activityBySessionId?.["session-a"]?.state).toBe("working");
   });
 
-  it("still records the attention marker when a background session reaches done", () => {
+  it("still records the unseen done marker when a background session reaches done", () => {
     let state = stateWithSession("tab-b");
     state = workspaceReducer(state, titleAction("\u280b codex: running tests"));
     state = workspaceReducer(state, titleAction("codex: done"));
 
     expect(state.activityBySessionId?.["session-a"]?.state).toBe("done");
-    expect(state.unreadTabIds["tab-a"]).toBe(true);
-    expect(state.unreadWorktreePaths[worktree.path]).toBe(true);
+    expect(state.activityBySessionId?.["session-a"]?.seen).toBe(false);
   });
 
   it("clears prior agentType when a completed agent session returns to a non-agent shell title", () => {

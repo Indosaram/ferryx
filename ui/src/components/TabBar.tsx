@@ -879,7 +879,7 @@ export function TabBar({
                 groupId={groupId}
                 index={index}
                 active={active}
-                unread={Boolean(unreadTabIds?.[tab.id] && !active)}
+                unread={Boolean((unreadTabIds?.[tab.id] || activityByTabId?.[tab.id]?.hasUnread) && !active)}
                 sleeping={sleeping}
                 activity={activityByTabId?.[tab.id]}
                 supervisorActing={Boolean(supervisorActingTabIds?.[tab.id])}

@@ -3195,6 +3195,7 @@ fn take_native_terminal_events(
         }
     }
     let count = session.terminal.take_bell_count();
+    let _ = session.terminal.take_desktop_notifications();
     if count > 0 {
         events.push(NativeTerminalEvent::Bell(NativeTerminalBellPayload {
             session_id: session_id.to_string(),
@@ -4522,19 +4523,25 @@ fn feed_attachment_history(
     history: &[u8],
     segments: &[HistorySegment],
 ) -> Result<(), NativeTerminalError> {
-    if segments.is_empty() {
-        return terminal.feed(history);
-    }
-    for segment in segments {
-        if let (Some(cols), Some(rows)) = (segment.cols, segment.rows) {
-            if terminal.dimensions()? != (cols, rows) {
-                let metrics = font_manager::derived_cell_metrics();
-                terminal.resize(cols, rows, metrics.width_px, metrics.height_px)?;
-            }
+    terminal.set_bell_and_notify_muted(true);
+    let result = (|| {
+        if segments.is_empty() {
+            return terminal.feed(history);
         }
-        terminal.feed(&segment.bytes)?;
-    }
-    Ok(())
+        for segment in segments {
+            if let (Some(cols), Some(rows)) = (segment.cols, segment.rows) {
+                if terminal.dimensions()? != (cols, rows) {
+                    let metrics = font_manager::derived_cell_metrics();
+                    terminal.resize(cols, rows, metrics.width_px, metrics.height_px)?;
+                }
+            }
+            terminal.feed(&segment.bytes)?;
+        }
+        Ok(())
+    })();
+    terminal.discard_bell_and_notifications();
+    terminal.set_bell_and_notify_muted(false);
+    result
 }
 
 fn emit_native_terminal_event<A: SurfaceApp>(
@@ -5500,6 +5507,7 @@ impl NativeTerminalSurfaceHostState {
                     // buffered writes so scrollback queries are not re-emitted.
                     session.terminal.discard_buffered_pty_writes();
                     session.terminal.set_pty_writes_suppressed(true);
+                    session.terminal.set_bell_and_notify_muted(true);
                     if verdict == ReplayVerdict::Rebuild {
                         session.rows_cut_above_reader = 0;
                         if attachment.gap.is_some()
@@ -5524,6 +5532,8 @@ impl NativeTerminalSurfaceHostState {
                             &attachment.history_segments,
                         )?;
                     }
+                    session.terminal.discard_bell_and_notifications();
+                    session.terminal.set_bell_and_notify_muted(false);
                     session
                         .terminal
                         .set_pty_writes_suppressed(host_answers_vt_queries);
@@ -6191,6 +6201,7 @@ impl NativeTerminalSurfaceHostState {
                                 let was_bracketed = sess.bracketed_paste_seen
                                     || sess.terminal.bracketed_paste_enabled().unwrap_or(false);
                                 sess.terminal.set_pty_writes_suppressed(true);
+                                sess.terminal.set_bell_and_notify_muted(true);
                                 if verdict == ReplayVerdict::Rebuild {
                                     // Keep the grid and scrollback: a reset wiped every line the
                                     // user was reading. Return the VT parser to ground (CAN, ST,
@@ -6223,6 +6234,8 @@ impl NativeTerminalSurfaceHostState {
                                         );
                                     }
                                 }
+                                sess.terminal.discard_bell_and_notifications();
+                                sess.terminal.set_bell_and_notify_muted(false);
                                 sess.terminal
                                     .set_pty_writes_suppressed(sess.host_answers_vt_queries);
                                 sess.terminal.discard_buffered_pty_writes();
@@ -6297,6 +6310,7 @@ impl NativeTerminalSurfaceHostState {
                                 let was_bracketed = sess.bracketed_paste_seen
                                     || sess.terminal.bracketed_paste_enabled().unwrap_or(false);
                                 sess.terminal.set_pty_writes_suppressed(true);
+                                sess.terminal.set_bell_and_notify_muted(true);
                                 // Sanitize parser state without obliterating the screen or scrollback:
                                 // 1. \x18 (CAN) resets VT parser state to ground from any escape/CSI/OSC/DCS/APC.
                                 // 2. \x1b\ (ST) terminates any open string sequence cleanly.
@@ -6307,6 +6321,8 @@ impl NativeTerminalSurfaceHostState {
                                 let _ = sess.terminal.feed_str(
                                     "\r\n\x1b[33m[Ferryx: output stream gap — some terminal output was missed]\x1b[0m\r\n",
                                 );
+                                sess.terminal.discard_bell_and_notifications();
+                                sess.terminal.set_bell_and_notify_muted(false);
                                 sess.terminal
                                     .set_pty_writes_suppressed(sess.host_answers_vt_queries);
                                 sess.terminal.discard_buffered_pty_writes();

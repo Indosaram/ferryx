@@ -54,8 +54,6 @@ function connectedWorkspace(): WorkspaceState {
     activityBySessionId: {
       pane: { state: "working", title: "Claude", isAgent: true, agentType: "claude" },
     },
-    unreadTabIds: {},
-    unreadWorktreePaths: {},
   };
 }
 

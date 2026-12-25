@@ -16,20 +16,6 @@
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "macos")]
-mod macos;
-#[cfg(target_os = "windows")]
-mod windows;
-
-#[cfg(target_os = "linux")]
-use linux as platform;
-#[cfg(target_os = "macos")]
-use macos as platform;
-#[cfg(target_os = "windows")]
-use windows as platform;
-
 /// What is known about screen capture. There is no "not recording" value: the absence of a
 /// capture signal is `Unknown`, never proof that nothing is recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,17 +45,10 @@ impl CaptureState {
     }
 }
 
-/// This desktop's own capture state. Always `Unknown` on macOS, Windows and Linux (see the
-/// platform modules for why each OS offers no reliable signal), and on any other target.
+/// This desktop's own capture state. Always `Unknown` on macOS, Windows and Linux (and on any
+/// other target): none of the desktop platforms expose a reliable public signal.
 pub fn desktop_capture_state() -> CaptureState {
-    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-    {
-        platform::capture_state()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-    {
-        CaptureState::Unknown
-    }
+    CaptureState::Unknown
 }
 
 /// One device's capture and privacy flags, as its `panel-presence` report carries them.

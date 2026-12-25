@@ -122,11 +122,25 @@ const native = {
   menuHandler: null as null | (() => void),
   closeMenuHandler: null as null | (() => void),
   publishFocusedTerminal: vi.fn().mockResolvedValue(undefined),
-  setBadgeCount: vi.fn().mockResolvedValue({ supported: true, count: 0 }),
+  observeAttention: vi.fn().mockResolvedValue(undefined),
+  dispatchAttentionAction: vi.fn().mockResolvedValue(undefined),
+  getAttentionSnapshot: vi.fn().mockResolvedValue({
+    revision: 0,
+    items: [],
+    stage: [],
+    center: [],
+    counts: { dockBadge: 0, trayCount: 0, inboxStage: 0, inboxCenter: 0, supervisorNeedsYou: 0, worktreesBadge: 0, mailBadge: 0 },
+    chattyPrompt: null,
+    mutedSessions: [],
+  }),
+  onAttentionSnapshotUpdated: vi.fn().mockResolvedValue(() => {}),
+  onAttentionNavigate: vi.fn().mockResolvedValue(() => {}),
+  markAttentionNavigationReady: vi.fn().mockResolvedValue(undefined),
+  onNotificationSettingsChanged: vi.fn().mockResolvedValue(() => {}),
+  getNotificationSettings: vi.fn().mockResolvedValue({}),
+  setNotificationSettings: vi.fn(async (s: unknown) => s),
   onRemoteSelectionRequested: vi.fn(),
   remoteSelectionHandler: null as null | ((payload: any) => void),
-  onNotificationActivated: vi.fn().mockResolvedValue(() => {}),
-  takeNotificationActivations: vi.fn().mockResolvedValue([]),
   getSystemPermissionsStatus: vi.fn(async () => ({
     platform: "web",
     allGranted: true,
@@ -215,8 +229,6 @@ const workspace = {
       { path: "/repo/docs", branch: "refs/heads/docs" },
     ] as Array<{ path: string; branch: string | null }>,
     activityBySessionId: {} as Record<string, TerminalActivity>,
-    unreadTabIds: {} as Record<string, boolean>,
-    unreadWorktreePaths: {} as Record<string, boolean>,
   },
 };
 
@@ -310,7 +322,15 @@ vi.mock("./lib/tauri", () => ({
   onTerminalOutput: native.onTerminalOutput,
   onTerminalRemoteStatus: vi.fn(async () => () => undefined),
   publishFocusedTerminal: native.publishFocusedTerminal,
-  setBadgeCount: native.setBadgeCount,
+  observeAttention: native.observeAttention,
+  dispatchAttentionAction: native.dispatchAttentionAction,
+  getAttentionSnapshot: native.getAttentionSnapshot,
+  onAttentionSnapshotUpdated: native.onAttentionSnapshotUpdated,
+  onAttentionNavigate: native.onAttentionNavigate,
+  markAttentionNavigationReady: native.markAttentionNavigationReady,
+  onNotificationSettingsChanged: native.onNotificationSettingsChanged,
+  getNotificationSettings: native.getNotificationSettings,
+  setNotificationSettings: native.setNotificationSettings,
   onRemoteSelectionRequested: native.onRemoteSelectionRequested,
   onNativeTerminalAgentState: vi.fn(async () => () => {}),
   onNativeTerminalBell: vi.fn(async () => () => {}),
@@ -320,9 +340,6 @@ vi.mock("./lib/tauri", () => ({
   // the visibility provider, so the mock must expose it or every App render throws.
   setNativeTerminalDomOverlayInput: vi.fn(async () => undefined),
   onWorktreeChanged: vi.fn(async () => () => {}),
-  onNotificationActivated: native.onNotificationActivated,
-  takeNotificationActivations: native.takeNotificationActivations,
-  withdrawNotification: vi.fn(async () => undefined),
   bootTrace: vi.fn(async () => undefined),
   toIpcError: (error: unknown) => error,
   isStructuredIpcError: (_error: unknown) => false,
@@ -611,8 +628,6 @@ function seedSidebarBrowserTab(workspaceId: string) {
       url: "about:blank",
       browserId: `${workspaceId}-browser`,
     }]),
-    unreadTabIds: {},
-    unreadWorktreePaths: {},
   });
 }
 
@@ -736,14 +751,8 @@ describe("App project workspace flow", () => {
         if (native.remoteSelectionHandler === handler) native.remoteSelectionHandler = null;
       };
     });
-    native.onNotificationActivated.mockReset();
-    native.onNotificationActivated.mockResolvedValue(() => {});
-    native.takeNotificationActivations.mockReset();
-    native.takeNotificationActivations.mockResolvedValue([]);
     native.publishFocusedTerminal.mockReset();
     native.publishFocusedTerminal.mockResolvedValue(undefined);
-    native.setBadgeCount.mockReset();
-    native.setBadgeCount.mockResolvedValue({ supported: true, count: 0 });
     workspace.reportRuntimeError.mockReset();
     workspace.openTab.mockReset();
     workspace.openTab.mockResolvedValue("tab-new");
@@ -4706,8 +4715,6 @@ describe("App project workspace flow", () => {
       const load = () => import("./lib/continuitySelection");
       const outgoingState = {
         workspaceId: "project-1",
-        unreadTabIds: {},
-        unreadWorktreePaths: {},
         activeWorktreePath: "/repo/p1",
         layout: {
           activeTabId: "tab-old",
@@ -4721,8 +4728,6 @@ describe("App project workspace flow", () => {
       } as any;
       const incomingState = {
         workspaceId: "project-2",
-        unreadTabIds: {},
-        unreadWorktreePaths: {},
         activeWorktreePath: "/repo/p2",
         layout: {
           activeTabId: "tab-new",
@@ -4778,8 +4783,6 @@ describe("App project workspace flow", () => {
     it("derives focused terminal payload through focused group -> active tab -> active leaf -> session -> backendSessionId", async () => {
       const { deriveFocusedTerminal } = await import("./App");
       const sampleState: any = {
-        unreadTabIds: {},
-        unreadWorktreePaths: {},
         activeWorktreePath: "/repo/main",
         layout: {
           focusedGroupId: "group-2",
@@ -4871,8 +4874,6 @@ describe("App project workspace flow", () => {
     it("publishes terminal tabs from every worktree with safe labels", async () => {
       const { deriveFocusedTerminal } = await import("./App");
       const result = deriveFocusedTerminal("orca-lite", {
-        unreadTabIds: {},
-        unreadWorktreePaths: {},
         activeWorktreePath: "/repo/main",
         layout: {
           activeTabId: "tab-active",
@@ -4915,8 +4916,6 @@ describe("App project workspace flow", () => {
     it("publishes the primary worktree with no managed slug", async () => {
       const { deriveFocusedTerminal } = await import("./App");
       const result = deriveFocusedTerminal("orca-lite", {
-        unreadTabIds: {},
-        unreadWorktreePaths: {},
         activeWorktreePath: "/repo/main",
         layout: {
           activeTabId: "tab-main",
@@ -4983,8 +4982,6 @@ describe("App project workspace flow", () => {
     it("exposes every split pane of a tab as its own remote entry addressed by leaf", async () => {
       const { deriveFocusedTerminal } = await import("./App");
       const splitState: any = {
-        unreadTabIds: {},
-        unreadWorktreePaths: {},
         activeWorktreePath: "/repo/main",
         layout: {
           activeTabId: "tab-1",
@@ -5044,8 +5041,6 @@ describe("App project workspace flow", () => {
     it("keeps a single-pane tab addressed by its plain tab id", async () => {
       const { deriveFocusedTerminal } = await import("./App");
       const singleState: any = {
-        unreadTabIds: {},
-        unreadWorktreePaths: {},
         activeWorktreePath: "/repo/main",
         layout: {
           activeTabId: "tab-1",
@@ -5072,8 +5067,6 @@ describe("App project workspace flow", () => {
     it("derives per-tab activityState and agentType when present in activityBySessionId", async () => {
       const { deriveFocusedTerminal } = await import("./App");
       const sampleState: any = {
-        unreadTabIds: {},
-        unreadWorktreePaths: {},
         activeWorktreePath: "/repo/main",
         layout: {
           activeTabId: "tab-1",
@@ -5124,8 +5117,6 @@ describe("App project workspace flow", () => {
       const { fillExitedAgentTab } = await import("../../scripts/qa/fixtures/exited-agent-tab.mjs");
       const { workspaceReducer } = await import("./state/workspaceStore");
       const running: any = {
-        unreadTabIds: {},
-        unreadWorktreePaths: {},
         activeWorktreePath: "/repo/main",
         layout: {
           activeTabId: "tab-1",
@@ -5221,8 +5212,6 @@ describe("App project workspace flow", () => {
     it("keeps publishing the terminal inventory with an empty focus when a browser tab is active", async () => {
       const { deriveFocusedTerminal } = await import("./App");
       const sampleState: any = {
-        unreadTabIds: {},
-        unreadWorktreePaths: {},
         activeWorktreePath: "/repo/main",
         layout: {
           activeTabId: "browser-tab-1",
@@ -5249,8 +5238,6 @@ describe("App project workspace flow", () => {
     it("returns null only when the desktop has no terminal tab at all", async () => {
       const { deriveFocusedTerminal } = await import("./App");
       const result = deriveFocusedTerminal("orca-lite", {
-        unreadTabIds: {},
-        unreadWorktreePaths: {},
         activeWorktreePath: "/repo/main",
         layout: {
           activeTabId: "browser-tab-1",
@@ -5271,7 +5258,7 @@ describe("App project workspace flow", () => {
       expect(count).toBeGreaterThan(0);
       const previous = workspace.storeState;
       try {
-        workspace.storeState = { ...previous, unreadTabIds: { "tab-2": true } };
+        workspace.storeState = { ...previous, worktrees: [...previous.worktrees] };
         await act(async () => { view?.rerender(<App />); });
         expect(native.publishFocusedTerminal).toHaveBeenCalledTimes(count);
         workspace.storeState = { ...workspace.storeState, layout: { ...previous.layout, activeTabId: "tab-2" } };
@@ -5788,137 +5775,6 @@ describe("App project workspace flow", () => {
         workspace.storeState.layout.layoutsByTabId["tab-1"] = previousTabLayout;
         delete mutableSessions["sess-1b"];
       }
-    });
-  });
-
-  describe("badge count synchronization", () => {
-    it("synchronizes badge count from unique true unreadTabIds in workspace state", async () => {
-      localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([{ workspaceId: "orca-lite", repoRoot: "/repo/orca-lite" }]));
-      localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, "orca-lite");
-      native.registerProject.mockResolvedValue({ workspaceId: "orca-lite", repoRoot: "/repo/orca-lite" });
-
-      const unreadState = {
-        ...workspace.storeState,
-        unreadTabIds: { "tab-1": true, "tab-2": true, "tab-3": false },
-      };
-      const unreadActivity = workspaceActivityDouble(() => unreadState as never);
-      storeSpy.mockImplementation(() => ({
-        state: unreadState,
-        activity: unreadActivity,
-        dispatch: vi.fn(),
-        openTab: workspace.openTab,
-        ensureTabForWorktree: workspace.ensureTabForWorktree,
-        ensureTabForNewWorktree: workspace.ensureTabForNewWorktree,
-        activateTab: workspace.activateTab,
-        closeTab: workspace.closeTab,
-        splitPane: workspace.splitPane,
-        closePane: workspace.closePane,
-        focusPane: workspace.focusPane,
-        setPaneRatio: workspace.setPaneRatio,
-        swapPanes: workspace.swapPanes,
-        syncWorktrees: workspace.syncWorktrees,
-        restoreWorkspace: workspace.restoreWorkspace,
-        createBrowserTab: workspace.createBrowserTab,
-        subscribeTerminalBell: () => () => undefined,
-        subscribeActivityNotification: () => () => undefined,
-      }));
-
-      render(<App />);
-
-      await waitFor(() => expect(native.setBadgeCount).toHaveBeenCalledWith(2));
-    });
-
-    it("deduplicates repeated badge synchronization errors until a write succeeds", async () => {
-      localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([{ workspaceId: "orca-lite", repoRoot: "/repo/orca-lite" }]));
-      localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, "orca-lite");
-      native.registerProject.mockResolvedValue({ workspaceId: "orca-lite", repoRoot: "/repo/orca-lite" });
-      const badgeError = new Error("Native badge unsupported");
-      native.setBadgeCount.mockRejectedValue(badgeError);
-      const reportedBefore = workspace.reportRuntimeError.mock.calls.length;
-      const reports = () =>
-        workspace.reportRuntimeError.mock.calls.slice(reportedBefore).filter(([error]) => error === badgeError).length;
-
-      let unread = true;
-      const states = [{}, { "tab-1": true }].map((unreadTabIds) => ({ ...workspace.storeState, unreadTabIds }));
-      const unreadState = () => states[unread ? 1 : 0]!;
-      const unreadActivity = workspaceActivityDouble(() => unreadState() as never);
-      storeSpy.mockImplementation(() => ({
-        state: unreadState(),
-        activity: unreadActivity,
-        dispatch: vi.fn(),
-        openTab: workspace.openTab,
-        ensureTabForWorktree: workspace.ensureTabForWorktree,
-        ensureTabForNewWorktree: workspace.ensureTabForNewWorktree,
-        activateTab: workspace.activateTab,
-        closeTab: workspace.closeTab,
-        splitPane: workspace.splitPane,
-        closePane: workspace.closePane,
-        focusPane: workspace.focusPane,
-        setPaneRatio: workspace.setPaneRatio,
-        swapPanes: workspace.swapPanes,
-        syncWorktrees: workspace.syncWorktrees,
-        restoreWorkspace: workspace.restoreWorkspace,
-        createBrowserTab: workspace.createBrowserTab,
-        subscribeTerminalBell: () => () => undefined,
-        subscribeActivityNotification: () => () => undefined,
-      }));
-
-      const view = render(<App />);
-      await waitFor(() => expect(native.setBadgeCount).toHaveBeenLastCalledWith(1));
-      await waitFor(() => expect(reports()).toBe(1));
-
-      unread = false;
-      view.rerender(<App />);
-      await waitFor(() => expect(native.setBadgeCount).toHaveBeenLastCalledWith(0));
-      expect(reports()).toBe(1);
-
-      native.setBadgeCount.mockResolvedValueOnce({ supported: true, count: 1 });
-      unread = true;
-      view.rerender(<App />);
-      await waitFor(() => expect(native.setBadgeCount).toHaveBeenLastCalledWith(1));
-      expect(reports()).toBe(1);
-
-      unread = false;
-      view.rerender(<App />);
-      await waitFor(() => expect(reports()).toBe(2));
-    });
-
-    it("routes native badge synchronization errors to reportRuntimeError", async () => {
-      localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([{ workspaceId: "orca-lite", repoRoot: "/repo/orca-lite" }]));
-      localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, "orca-lite");
-      native.registerProject.mockResolvedValue({ workspaceId: "orca-lite", repoRoot: "/repo/orca-lite" });
-      const badgeError = new Error("Native badge unsupported");
-      native.setBadgeCount.mockRejectedValue(badgeError);
-
-      const unreadState = {
-        ...workspace.storeState,
-        unreadTabIds: { "tab-1": true },
-      };
-      const unreadActivity = workspaceActivityDouble(() => unreadState as never);
-      storeSpy.mockImplementation(() => ({
-        state: unreadState,
-        activity: unreadActivity,
-        dispatch: vi.fn(),
-        openTab: workspace.openTab,
-        ensureTabForWorktree: workspace.ensureTabForWorktree,
-        ensureTabForNewWorktree: workspace.ensureTabForNewWorktree,
-        activateTab: workspace.activateTab,
-        closeTab: workspace.closeTab,
-        splitPane: workspace.splitPane,
-        closePane: workspace.closePane,
-        focusPane: workspace.focusPane,
-        setPaneRatio: workspace.setPaneRatio,
-        swapPanes: workspace.swapPanes,
-        syncWorktrees: workspace.syncWorktrees,
-        restoreWorkspace: workspace.restoreWorkspace,
-        createBrowserTab: workspace.createBrowserTab,
-        subscribeTerminalBell: () => () => undefined,
-        subscribeActivityNotification: () => () => undefined,
-      }));
-
-      render(<App />);
-
-      await waitFor(() => expect(workspace.reportRuntimeError).toHaveBeenCalledWith(badgeError));
     });
   });
 

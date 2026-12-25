@@ -179,8 +179,6 @@ describe("useWorkspaceStore browser lifecycle", () => {
           },
         },
       },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {},
     };
 
@@ -248,8 +246,6 @@ describe("useWorkspaceStore browser lifecycle", () => {
           },
         },
       },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {},
     };
 
@@ -342,8 +338,6 @@ describe("useWorkspaceStore browser lifecycle", () => {
           },
         },
       },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {},
     };
 
@@ -406,8 +400,6 @@ describe("useWorkspaceStore browser lifecycle", () => {
           },
         },
       },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {},
     };
 
@@ -493,8 +485,6 @@ describe("useWorkspaceStore browser lifecycle", () => {
           },
         },
       },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {},
     };
 
@@ -540,8 +530,6 @@ describe("useWorkspaceStore browser lifecycle", () => {
           },
         },
       },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {},
     };
 

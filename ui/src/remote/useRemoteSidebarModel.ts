@@ -5,7 +5,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { SidebarLiveSignals, SidebarModel, SidebarProjectNode, SidebarWorktreeNode } from "../components/sidebar/sidebarModel";
 import { worktreeSortableId } from "../components/sidebar/sidebarRows";
-import type { AttentionBySessionId } from "../lib/attentionGroup";
+import type { AttentionBySessionId } from "../lib/supervisorPanel/sessionAttention";
 import type { HostPlatform } from "../lib/platform";
 import { remoteSidebarSignals, type RemoteSidebarSelection, type RemoteSidebarSupervisor } from "./remoteSidebarLive";
 import { loadRemoteSidebar, SIDEBAR_OFFLINE, type RemoteSidebarResult, type SidebarFetch } from "./remoteSidebarSource";

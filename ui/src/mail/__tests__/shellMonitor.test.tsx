@@ -17,11 +17,13 @@ import {
   outboxArgs,
 } from "../app/mojo_client";
 
-const dispatchNotificationMock = vi.fn(async (_req: unknown) => ({ submitted: true }));
+const submitLocalAttentionMock = vi.fn(async (_input: unknown) => undefined);
+const isTauriRuntimeMock = vi.fn(() => false);
 
 vi.mock("@/lib/tauri", () => ({
+  isTauriRuntime: () => isTauriRuntimeMock(),
   toIpcError: (e: unknown) => ({ code: "INTERNAL", message: String(e), details: {} }),
-  dispatchNotification: (req: unknown) => dispatchNotificationMock(req),
+  submitLocalAttention: (input: unknown) => submitLocalAttentionMock(input),
 }));
 
 function createFakeTransport(initialStatus: MailStatus = { configured: true, opened: true }) {
@@ -75,14 +77,12 @@ function createFakeTransport(initialStatus: MailStatus = { configured: true, ope
 
 function Harness({
   enabled = true,
-  isPrimary = true,
   onOpenEmail = vi.fn(),
 }: {
   enabled?: boolean;
-  isPrimary?: boolean;
   onOpenEmail?: (target: { accountId: string; emailId: string }) => void;
 }) {
-  const monitor = useMailShellMonitor({ enabled, isPrimary, onOpenEmail });
+  const monitor = useMailShellMonitor({ enabled, onOpenEmail });
   const unread = useMailUnreadCount();
   return (
     <div>
@@ -99,6 +99,7 @@ function Harness({
 describe("useMailShellMonitor & Wave 1 event wiring", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    isTauriRuntimeMock.mockReturnValue(false);
     setMailUnreadCount(0);
     setMailTransport(null);
   });
@@ -168,21 +169,60 @@ describe("useMailShellMonitor & Wave 1 event wiring", () => {
       fake.emit(newMail);
     });
 
-    await waitFor(() => expect(dispatchNotificationMock).toHaveBeenCalledTimes(1));
-    expect(dispatchNotificationMock).toHaveBeenCalledWith(
+    await waitFor(() => expect(submitLocalAttentionMock).toHaveBeenCalledTimes(1));
+    expect(submitLocalAttentionMock).toHaveBeenCalledWith(
       expect.objectContaining({
+        type: "mailAlert",
         source: "mailArrival",
         sound: "system",
-        mailSender: "Alice",
-        mailSubject: "Launch checklist",
-        mailPreview: "sender_subject",
-        target: {
-          workspaceId: "",
-          sessionId: "",
-          mail: { accountId: "acc-1", emailId: "em-99" },
-        },
+        sender: "Alice",
+        subject: "Launch checklist",
+        preview: "sender_subject",
+        accountId: "acc-1",
+        emailId: "em-99",
       }),
     );
+  });
+
+  it("skips submitLocalAttention for newMail and scheduler events in desktop Tauri shell while keeping unread count updates", async () => {
+    isTauriRuntimeMock.mockReturnValue(true);
+    const fake = createFakeTransport({ configured: true, opened: true });
+    setMailTransport(fake.transport);
+
+    render(<Harness />);
+    await waitFor(() => expect(screen.getByTestId("unread-count").textContent).toBe("5"));
+
+    await act(async () => {
+      fake.emit({
+        kind: "newMail",
+        accountId: "acc-1",
+        emailId: "em-100",
+        messageId: "<m100@example.com>",
+        sender: "Bob",
+        subject: "Desktop dedup",
+        cursor: 2,
+        epoch: 1,
+      });
+      fake.emit({
+        kind: "scheduler",
+        accountId: "acc-1",
+        emailId: "em-101",
+        itemId: "rem-1",
+        event: "reminderTriggered",
+      });
+      fake.emit({
+        kind: "scheduler",
+        accountId: "acc-1",
+        emailId: "em-102",
+        itemId: "snz-1",
+        event: "snoozeTriggered",
+      });
+      fake.emit({ kind: "unreadChanged", totalUnread: 9 });
+      await Promise.resolve();
+    });
+
+    expect(submitLocalAttentionMock).not.toHaveBeenCalled();
+    expect(screen.getByTestId("unread-count").textContent).toBe("9");
   });
 
   it("renders MailOtpBanner on otpDetected and supports copy and open-email", async () => {

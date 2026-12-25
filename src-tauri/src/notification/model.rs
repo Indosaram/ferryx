@@ -21,8 +21,18 @@ pub const CHATTY_THRESHOLD: u32 = 10;
 /// Rolling window (in seconds) used by the per-session chatty burst tracker.
 pub const CHATTY_WINDOW_SECS: u64 = 60;
 /// Audio extensions matching the enabled `rodio` decoder feature set.
-pub const SUPPORTED_AUDIO_EXTENSIONS: &[&str] =
-    &["wav", "mp3", "flac", "ogg", "oga", "m4a", "mp4", "aac"];
+pub const SUPPORTED_AUDIO_EXTENSIONS: &[&str] = &["wav", "mp3", "flac", "ogg", "oga", "m4a", "mp4"];
+
+/// Format an unread count into an application badge label.
+///
+/// Returns `Some(decimal_string)` when count > 0, and `None` when count == 0.
+pub fn format_badge_label(count: u32) -> Option<String> {
+    if count == 0 {
+        None
+    } else {
+        Some(count.to_string())
+    }
+}
 
 /// Signal emitted when a background session reaches [`CHATTY_THRESHOLD`] alerts
 /// within [`CHATTY_WINDOW_SECS`], inviting the UI to offer one-click session mute.
@@ -122,9 +132,6 @@ pub enum NotificationSource {
     /// A remote desktop guest started talking into this host's virtual microphone;
     /// `agent_label` carries the guest's device name.
     RemoteMicrophone,
-    /// Text an MCP client sent with `ferryx_notification_send`, shown in the client's own words
-    /// (`message_title`, `message_body`).
-    McpMessage,
     #[default]
     Test,
 }
@@ -184,10 +191,6 @@ pub struct DispatchNotificationRequest {
     /// `"sender_only"`, or `"none"`.
     #[serde(default)]
     pub mail_preview: Option<String>,
-    #[serde(default)]
-    pub message_title: Option<String>,
-    #[serde(default)]
-    pub message_body: Option<String>,
     /// Pane or mail message to re-select when the user clicks the delivered notification.
     ///
     /// `None` for test and id-less notifications, which must not route focus.
@@ -276,9 +279,47 @@ pub struct NotificationContent {
     pub title: String,
     pub body: String,
     pub sound: NotificationSound,
-    /// Carried verbatim to the native payload; echoed back on click.
+    /// Legacy click target for compatibility helpers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<NotificationTarget>,
+    /// Canonical navigation target carrying `backend_session_id` (not frontend ID).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navigation_target: Option<ferryx_notify::NavigationTarget>,
+    /// Stable injective tag (`AttentionKey::stable_id()`) for OS banner replacement & withdrawal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_tag: Option<String>,
+    /// Whether the OS banner presents visibly when Ferryx is frontmost (Decision 1-A).
+    #[serde(default)]
+    pub present_in_foreground: bool,
+}
+
+impl NotificationContent {
+    pub fn from_banner(
+        key: &ferryx_notify::AttentionKey,
+        banner: &ferryx_notify::BannerContent,
+        present_in_foreground: bool,
+        sound: bool,
+    ) -> Self {
+        let title = truncate_text(&sanitize_text(&banner.title), MAX_TITLE_LEN);
+        let body = truncate_text(&sanitize_text(&banner.body), MAX_BODY_LEN);
+        Self {
+            title: if title.is_empty() {
+                "Ferryx".to_string()
+            } else {
+                title
+            },
+            body,
+            sound: if sound {
+                NotificationSound::System
+            } else {
+                NotificationSound::Silent
+            },
+            target: None,
+            navigation_target: banner.target.clone(),
+            stable_tag: Some(key.stable_id()),
+            present_in_foreground,
+        }
+    }
 }
 
 /// Host platform, reported so the UI can explain platform differences.
@@ -632,12 +673,6 @@ pub fn format_notification(request: &DispatchNotificationRequest) -> Notificatio
                 agent.as_deref().unwrap_or("A remote desktop guest")
             ),
         ),
-        NotificationSource::McpMessage => (
-            clean_field(request.message_title.as_deref())
-                .unwrap_or_else(|| "MCP message".to_string()),
-            clean_field(request.message_body.as_deref())
-                .unwrap_or_else(|| "Sent by an MCP client".to_string()),
-        ),
         NotificationSource::Test => (
             "Ferryx notifications are working".to_string(),
             "Test notification".to_string(),
@@ -649,6 +684,12 @@ pub fn format_notification(request: &DispatchNotificationRequest) -> Notificatio
         body: truncate_text(&body, MAX_BODY_LEN),
         sound: request.sound,
         target: request.target.clone(),
+        navigation_target: None,
+        stable_tag: None,
+        present_in_foreground: matches!(
+            request.source,
+            NotificationSource::Test | NotificationSource::RemoteMicrophone
+        ),
     }
 }
 
@@ -709,6 +750,12 @@ pub fn audio_display_name(path: &Path) -> String {
         .and_then(|name| name.to_str())
         .map(|name| name.to_string())
         .unwrap_or_else(|| path.to_string_lossy().to_string())
+}
+
+/// Build a picker result from a chosen path.
+pub fn picked_audio_file(path: PathBuf) -> PickedAudioFile {
+    let display_name = audio_display_name(&path);
+    PickedAudioFile { path, display_name }
 }
 
 #[cfg(test)]
@@ -915,5 +962,19 @@ mod target_tests {
         assert!(!muted.submitted);
         assert!(muted.muted);
         assert!(muted.reason.is_none());
+    }
+
+    #[test]
+    fn format_badge_label_handles_zero_and_positive_counts() {
+        assert_eq!(format_badge_label(0), None);
+        assert_eq!(format_badge_label(1), Some("1".to_string()));
+        assert_eq!(format_badge_label(42), Some("42".to_string()));
+        assert_eq!(format_badge_label(10_000), Some("10000".to_string()));
+    }
+
+    #[test]
+    fn raw_aac_is_not_advertised_as_supported_audio_extension() {
+        assert!(!SUPPORTED_AUDIO_EXTENSIONS.contains(&"aac"));
+        assert!(!is_supported_audio_extension(Path::new("sound.aac")));
     }
 }

@@ -21,7 +21,7 @@ import { emitNativeTerminalPresentation, getDurableNativeBinding, resetNativeTer
 import { createLayoutState } from "./layout";
 import { clearHmrWorkspaceState } from "./hmrWorkspaceState";
 import { clearWorkspaceSnapshot, setWorkspaceSnapshot } from "./workspaceSnapshotCache";
-const { canonicalWorktreeKey, useWorkspaceStore, workspaceReducer, selectGlobalUnreadBadgeCount, hasNavigableSession, PROVIDER_SESSION_PROBE_AGENTS } = await import("./workspaceStore");
+const { canonicalWorktreeKey, useWorkspaceStore, workspaceReducer, hasNavigableSession, PROVIDER_SESSION_PROBE_AGENTS } = await import("./workspaceStore");
 type WorkspaceServices = import("./workspaceStore").WorkspaceServices;
 type WorkspaceState = import("./workspaceStore").WorkspaceState;
 
@@ -200,8 +200,6 @@ function restoredSplitState(): WorkspaceState {
         },
       },
     },
-    unreadTabIds: {},
-    unreadWorktreePaths: {},
     activityBySessionId: {},
   };
 }
@@ -243,8 +241,6 @@ function restoredTwoTabState(activeTabId = "tab-primary"): WorkspaceState {
         },
       },
     },
-    unreadTabIds: {},
-    unreadWorktreePaths: {},
     activityBySessionId: {},
   };
 }
@@ -422,7 +418,6 @@ describe("useWorkspaceStore terminal ownership", () => {
     act(() =>
       result.current.restoreWorkspace({
         ...restoredSplitState(),
-        unreadTabIds: { "tab-primary": true },
         activityBySessionId: {
           "session-1": { state: "done", title: "Task 1", isAgent: true, seen: false },
           "session-2": { state: "waiting", title: "Task 2", isAgent: true, seen: false },
@@ -431,7 +426,6 @@ describe("useWorkspaceStore terminal ownership", () => {
     );
     expect(result.current.state.activityBySessionId?.["session-1"]?.seen).toBe(false);
     expect(result.current.state.activityBySessionId?.["session-2"]?.seen).toBe(false);
-    expect(selectGlobalUnreadBadgeCount(result.current.state)).toBe(2);
   });
 
   it("splits a pane by creating an independent backend PTY and local session", async () => {
@@ -1060,7 +1054,6 @@ describe("session activity attention transitions and seen carry-over", () => {
     const activity = nextState.activityBySessionId?.["session-2"];
     expect(activity?.state).toBe("waiting");
     expect(activity?.seen).toBe(false);
-    expect(nextState.unreadTabIds["tab-secondary"]).toBe(true);
   });
 
   it("does not carry over seen status when transitioning from restored done to waiting via title activity", () => {
@@ -1086,7 +1079,6 @@ describe("session activity attention transitions and seen carry-over", () => {
     const activity = nextState.activityBySessionId?.["session-2"];
     expect(activity?.state).toBe("waiting");
     expect(activity?.seen).toBe(false);
-    expect(nextState.unreadTabIds["tab-secondary"]).toBe(true);
   });
 
   it("preserves seen status when updating title within the same attention state", () => {
@@ -1113,7 +1105,6 @@ describe("session activity attention transitions and seen carry-over", () => {
     const activity = nextState.activityBySessionId?.["session-2"];
     expect(activity?.state).toBe("waiting");
     expect(activity?.seen).toBe(true);
-    expect(nextState.unreadTabIds["tab-secondary"]).toBeUndefined();
   });
 });
 
@@ -1235,8 +1226,6 @@ describe("session title activity", () => {
           },
         },
       },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {},
     };
   }
@@ -1412,8 +1401,6 @@ describe("worktree tab and session isolation", () => {
       },
       layout: createLayoutState([alphaTab], alphaTab.id),
       worktreeLayouts: {},
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {},
     };
 
@@ -1426,8 +1413,6 @@ describe("worktree tab and session isolation", () => {
       },
       layout: createLayoutState([betaTab], betaTab.id),
       worktreeLayouts: {},
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {},
     };
 
@@ -1808,8 +1793,6 @@ describe("worktree tab and session isolation", () => {
       sessions,
       layout: createLayoutState([primaryTab], primaryTab.id),
       worktreeLayouts,
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {},
     };
 
@@ -1940,8 +1923,6 @@ describe("worktree tab and session isolation", () => {
           },
         },
       },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {},
     };
 
@@ -1993,8 +1974,6 @@ describe("worktree tab and session isolation", () => {
           { kind: "terminal", id: "tab-1", label: "Tab 1", sessionId: "session-target" },
           { kind: "terminal", id: "tab-2", label: "Tab 2", sessionId: "session-other" },
         ]),
-        unreadTabIds: {},
-        unreadWorktreePaths: {},
       };
 
       const updatedState = workspaceReducer(initialTerminalState, {
@@ -2049,8 +2028,6 @@ describe("worktree tab and session isolation", () => {
         layout: createLayoutState([
           { kind: "terminal", id: "tab-1", label: "Tab 1", sessionId: "paired-pane" },
         ]),
-        unreadTabIds: {},
-        unreadWorktreePaths: {},
       };
 
       const nextState = workspaceReducer(initialState, {
@@ -2092,8 +2069,6 @@ describe("worktree tab and session isolation", () => {
         layout: createLayoutState([
           { kind: "terminal", id: "tab-remote", label: "SSH", sessionId: "remote-pane" },
         ]),
-        unreadTabIds: {},
-        unreadWorktreePaths: {},
         activityBySessionId: {
           "remote-pane": { state: "working", title: "Claude", isAgent: true, agentType: "claude" },
         },
@@ -2156,8 +2131,6 @@ describe("worktree tab and session isolation", () => {
           { kind: "terminal", id: "tab-2", label: "Tab 2", sessionId: "session-2" },
           { kind: "terminal", id: "tab-3", label: "Tab 3", sessionId: "session-live" },
         ]),
-        unreadTabIds: {},
-        unreadWorktreePaths: {},
       };
 
       act(() => {
@@ -2232,8 +2205,6 @@ describe("worktree tab and session isolation", () => {
           },
         },
         layout: createLayoutState([{ kind: "terminal", id: "tab-1", label: "Tab 1", sessionId: "session-inflight" }]),
-        unreadTabIds: {},
-        unreadWorktreePaths: {},
       };
 
       act(() => {
@@ -2482,8 +2453,6 @@ describe("FOCUS_EXISTING_SESSION navigation", () => {
       worktreeLayouts: {
         [featureWorktree.path]: createLayoutState([parkedTab], parkedTab.id),
       },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {},
     };
 
@@ -2543,7 +2512,7 @@ describe("FOCUS_EXISTING_SESSION navigation", () => {
     expect(workspaceReducer(base, { type: "FOCUS_EXISTING_SESSION", sessionId: "session-2" })).toBe(base);
   });
 
-  it("badge seam: focusing the exact target lowers the count while an unseen sibling stays counted", () => {
+  it("focusing the exact target acknowledges only that pane while an unseen sibling remains unseen", () => {
     const base: WorkspaceState = {
       ...restoredSplitState(),
       workspaceId: "ws-main",
@@ -2553,13 +2522,9 @@ describe("FOCUS_EXISTING_SESSION navigation", () => {
       },
     };
 
-    // Background attention on both split panes raises the badge to two.
-    expect(selectGlobalUnreadBadgeCount(base, "ws-main")).toBe(2);
-
     const focused = workspaceReducer(base, { type: "FOCUS_EXISTING_SESSION", sessionId: "session-1" });
 
-    // Acknowledging exactly the focused pane drops the count by one; the sibling remains.
-    expect(selectGlobalUnreadBadgeCount(focused, "ws-main")).toBe(1);
+    expect(focused.activityBySessionId?.["session-1"]?.seen).toBe(true);
     expect(focused.activityBySessionId?.["session-2"]?.seen).toBe(false);
   });
 });
@@ -2608,117 +2573,6 @@ describe("canonicalWorktreeKey and SET_WORKTREES verbatim prefix tolerance", () 
     });
     expect(next.sessions["session-1"]?.backendSessionId).toBe("backend-1");
     expect(next.layout.tabs).toHaveLength(1);
-  });
-});
-
-describe("bell unread badge lifecycle", () => {
-  /** Two terminal tabs in two tab groups, both carrying a bell badge. */
-  function bellState(): WorkspaceState {
-    const primary: TerminalTab = { id: "tab-primary", label: "primary", sessionId: "session-1" };
-    const secondary: TerminalTab = { id: "tab-secondary", label: "secondary", sessionId: "session-2" };
-    return {
-      worktrees: [worktree],
-      activeWorktreePath: worktree.path,
-      sessions: {
-        "session-1": restoredSession("session-1", "restored-backend-1"),
-        "session-2": restoredSession("session-2", "restored-backend-2"),
-      },
-      layout: {
-        tabs: [primary, secondary],
-        activeTabId: primary.id,
-        layoutsByTabId: {
-          [primary.id]: {
-            root: { type: "leaf", leafId: "leaf-primary" },
-            activeLeafId: "leaf-primary",
-            expandedLeafId: null,
-            sessionIdsByLeafId: { "leaf-primary": "session-1" },
-          },
-          [secondary.id]: {
-            root: { type: "leaf", leafId: "leaf-secondary" },
-            activeLeafId: "leaf-secondary",
-            expandedLeafId: null,
-            sessionIdsByLeafId: { "leaf-secondary": "session-2" },
-          },
-        },
-        tabGroups: {
-          G1: { id: "G1", tabIds: [primary.id], activeTabId: primary.id },
-          G2: { id: "G2", tabIds: [secondary.id], activeTabId: secondary.id },
-        },
-        tabGroupLayout: {
-          type: "split", direction: "horizontal", ratio: 0.5,
-          first: { type: "group", groupId: "G1" },
-          second: { type: "group", groupId: "G2" },
-        },
-        focusedGroupId: "G1",
-      },
-      unreadTabIds: {},
-      bellUnreadTabIds: { "tab-primary": true, "tab-secondary": true },
-      unreadWorktreePaths: {},
-      activityBySessionId: {},
-    };
-  }
-
-  it("clears the closed tab's bell and leaves the surviving tab's badge", () => {
-    const next = workspaceReducer(bellState(), { type: "CLOSE_TAB", tabId: "tab-secondary" });
-
-    expect(next.layout.tabs.map((tab) => tab.id)).toEqual(["tab-primary"]);
-    expect(next.bellUnreadTabIds?.["tab-secondary"]).toBeUndefined();
-    expect(next.bellUnreadTabIds?.["tab-primary"]).toBe(true);
-  });
-
-  it("clears the bell when a tab is activated", () => {
-    const next = workspaceReducer(bellState(), { type: "ACTIVATE_TAB", tabId: "tab-secondary" });
-
-    expect(next.layout.activeTabId).toBe("tab-secondary");
-    expect(next.bellUnreadTabIds?.["tab-secondary"]).toBeUndefined();
-    expect(next.bellUnreadTabIds?.["tab-primary"]).toBe(true);
-  });
-
-  it("clears the bell when a tab moves to another group", () => {
-    const next = workspaceReducer(bellState(), {
-      type: "MOVE_TAB_TO_GROUP",
-      sourceTabId: "tab-secondary",
-      targetGroupId: "G1",
-    });
-
-    expect(next.layout.activeTabId).toBe("tab-secondary");
-    expect(next.bellUnreadTabIds?.["tab-secondary"]).toBeUndefined();
-    expect(next.bellUnreadTabIds?.["tab-primary"]).toBe(true);
-  });
-
-  it("clears the bell when a tab moves into a split group", () => {
-    const next = workspaceReducer(bellState(), {
-      type: "MOVE_TAB_TO_SPLIT",
-      sourceTabId: "tab-secondary",
-      targetGroupId: "G1",
-      direction: "horizontal",
-    });
-
-    expect(next.layout.activeTabId).toBe("tab-secondary");
-    expect(next.bellUnreadTabIds?.["tab-secondary"]).toBeUndefined();
-    expect(next.bellUnreadTabIds?.["tab-primary"]).toBe(true);
-  });
-
-  it("clears the bell when a tab moves into a pane split", () => {
-    const next = workspaceReducer(bellState(), {
-      type: "MOVE_TAB_TO_PANE_SPLIT",
-      sourceTabId: "tab-secondary",
-      targetTabId: "tab-primary",
-      targetLeafId: "leaf-primary",
-      direction: "horizontal",
-    });
-
-    expect(next.layout.tabs.map((tab) => tab.id)).toEqual(["tab-primary"]);
-    expect(next.bellUnreadTabIds?.["tab-secondary"]).toBeUndefined();
-    expect(next.bellUnreadTabIds?.["tab-primary"]).toBe(true);
-  });
-
-  it("clears the bell when focusing an existing session", () => {
-    const next = workspaceReducer(bellState(), { type: "FOCUS_EXISTING_SESSION", sessionId: "session-2" });
-
-    expect(next.layout.activeTabId).toBe("tab-secondary");
-    expect(next.bellUnreadTabIds?.["tab-secondary"]).toBeUndefined();
-    expect(next.bellUnreadTabIds?.["tab-primary"]).toBe(true);
   });
 });
 

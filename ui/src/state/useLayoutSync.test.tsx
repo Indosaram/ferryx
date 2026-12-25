@@ -95,8 +95,6 @@ function stateWith(
     activeWorktreePath,
     sessions: {},
     layout: createLayoutState(),
-    unreadTabIds: {},
-    unreadWorktreePaths: {},
   };
 }
 
@@ -626,8 +624,6 @@ function makeState(
     activeWorktreePath: null,
     sessions,
     layout,
-    unreadTabIds: {},
-    unreadWorktreePaths: {},
   };
 }
 

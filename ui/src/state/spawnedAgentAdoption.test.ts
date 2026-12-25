@@ -12,7 +12,7 @@ function fixture(): WorkspaceState {
     workspaceId: WORKSPACE,
     worktrees: [{ path: "/repo", head: "abc", branch: "main", bare: false, detached: false, locked: null, prunable: null }],
     activeWorktreePath: "/repo",
-    sessions: {}, layout: createLayoutState(), unreadTabIds: {}, unreadWorktreePaths: {},
+    sessions: {}, layout: createLayoutState(), 
   };
   state = workspaceReducer(state, { type: "ADD_TAB_WITH_SESSION",
     tab: { id: "tab-parent", label: "parent", sessionId: "parent" },

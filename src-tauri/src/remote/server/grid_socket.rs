@@ -611,6 +611,7 @@ pub(super) async fn handle_terminal_grid_socket(
                                     &read_state,
                                     &session_id_clone,
                                 );
+                                read_state.acknowledge_push(&session_id_clone).await;
                                 if let Err(error) = session_backend
                                     .acknowledge_agent_outcome(&session_id_clone)
                                     .await

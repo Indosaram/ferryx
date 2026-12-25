@@ -1,5 +1,5 @@
-import { backendSessionIdOf } from '../../lib/attentionGroup';
 import { owningBackendSessionId } from '../../lib/pairedSessionOwners';
+import { backendSessionIdOf } from '../../lib/supervisorPanel/sessionAttention';
 import type { WorkspaceState } from '../../state/workspaceStore';
 
 /** The daemon session id a `local:<backendSessionId>` ref names on this computer, else null. */

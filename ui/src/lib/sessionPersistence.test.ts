@@ -74,8 +74,6 @@ function workspaceState(): WorkspaceState {
         lifecycle: "working",
       },
     },
-    unreadTabIds: {},
-    unreadWorktreePaths: {},
     activityBySessionId: {},
     layout: {
       tabs: [
@@ -692,8 +690,6 @@ describe("sessionPersistence v3 serialization and migration", () => {
           lifecycle: "working",
         },
       },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {},
       layout: {
         tabs: [
@@ -951,8 +947,6 @@ describe("sessionPersistence v3 serialization and migration", () => {
           lifecycle: "working",
         },
       },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {},
       layout: {
         tabs: [
