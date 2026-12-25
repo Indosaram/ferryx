@@ -934,6 +934,7 @@ jobs:
           AttentionLifecycleTrace attention_lifecycle.negative.NoStaleBannerAfterAck.ndjson NoStaleBannerAfterAck
           AttentionLifecycleTrace attention_lifecycle.negative.BadgeMatchesSnapshot.ndjson BadgeMatchesSnapshot
           AttentionLifecycleTrace attention_lifecycle.negative.CaptureGuardSuppressesAllPushKinds.ndjson CaptureGuardSuppressesAllPushKinds
+          AttentionLifecycleTrace attention_lifecycle.negative.SessionMatchesModel.ndjson SessionMatchesModel
           PAIRS
 
   # The traces the app crate exports need the Ghostty submodule, Zig and the FFmpeg SDK, which only

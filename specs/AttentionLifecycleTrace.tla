@@ -6,8 +6,10 @@
  * Each step in the trace records ONLY raw action inputs and observed kernel
  * outputs/snapshots. This module steps the TLA+ state machine (`winFocused`,
  * `sessStatus`, `sessKind`, `sessBanner`, `bellShown`, `bellCooldown`,
- * `mailActive`, `approvalActive`, `curEpAlerts`) and checks all 6 invariants
- * directly against the observed outputs on every transition.
+ * `mailActive`, `approvalActive`, `curEpAlerts`) and checks all 7 invariants
+ * directly against the observed outputs on every transition. `SessionMatchesModel` compares the
+ * recorded session status and banner with the stepped model, so a transition the kernel skipped
+ * is rejected at that step even when the badge still agrees.
  *)
 EXTENDS Naturals, Integers, Sequences, FiniteSets, Json, IOUtils, TLC
 
@@ -53,7 +55,8 @@ Init ==
         unfocused |-> FALSE,
         staleBanner |-> FALSE,
         badge |-> FALSE,
-        captureGuard |-> FALSE
+        captureGuard |-> FALSE,
+        session |-> FALSE
        ]
 
 ApplyEvent(e) ==
@@ -159,6 +162,13 @@ ApplyEvent(e) ==
                e.badgeCount # expectedBadge
            guardHit ==
                (e.screenCaptured \/ e.privacySilence) /\ e.pushEmitted
+           \* Leaves out what the unfocused and stale flags already report.
+           sessionHit ==
+               /\ e.event \in {"observe", "bell", "agentCompleted", "agentNeedsYou", "settleTick",
+                              "ack", "resumeWorking"}
+               /\ ~unfocusedHit /\ ~staleHit
+               /\ \/ e.sessionStatus # (IF nextSessStatus = "idle" THEN "none" ELSE nextSessStatus)
+                  \/ e.sessionBannerShown # nextSessBanner
        IN
        /\ winFocused' = nextWinFocused
        /\ sessStatus' = nextSessStatus
@@ -175,7 +185,8 @@ ApplyEvent(e) ==
             unfocused |-> viol.unfocused \/ unfocusedHit,
             staleBanner |-> viol.staleBanner \/ staleHit,
             badge |-> viol.badge \/ badgeHit,
-            captureGuard |-> viol.captureGuard \/ guardHit
+            captureGuard |-> viol.captureGuard \/ guardHit,
+            session |-> viol.session \/ sessionHit
           ]
 
 Next ==
@@ -192,5 +203,6 @@ NoAutoAckWhenUnfocused == ~viol.unfocused
 NoStaleBannerAfterAck == ~viol.staleBanner
 BadgeMatchesSnapshot == ~viol.badge
 CaptureGuardSuppressesAllPushKinds == ~viol.captureGuard
+SessionMatchesModel == ~viol.session
 
 ====
