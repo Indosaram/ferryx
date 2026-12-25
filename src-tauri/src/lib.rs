@@ -82,9 +82,7 @@ use crate::native_terminal::surface_host::NATIVE_TERMINAL_FOCUS_EVENT;
 #[cfg(feature = "desktop")]
 use ipc::*;
 #[cfg(feature = "desktop")]
-use notification::activation::{NotificationActivations, NOTIFICATION_ACTIVATED_EVENT};
-#[cfg(feature = "desktop")]
-use notification::audio::NotificationAudioPlayer;
+use notification::{DesktopNotificationActor, NotificationActivations};
 #[cfg(feature = "desktop")]
 use std::sync::Arc;
 #[cfg(feature = "desktop")]
@@ -2042,12 +2040,68 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
         };
         loop {
             match daemon_client.subscribe_remote_events().await {
-                Ok(mut events) => {
+                Ok(events) => {
                     let _ = app.emit("desktop_local_projects_resync", ());
                     let opened = std::time::Instant::now();
-                    let relay = |event: crate::daemon::protocol::DaemonRemoteEvent| {
+                    let saw_attention_delta = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let (conn_stop_tx, mut conn_stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+                    // Rolling-upgrade fallback: if connected to an older daemon that does not emit
+                    // `agent_attention_delta` on `SubscribeRemoteEvents`, poll `SupervisorReadAction::Panel`
+                    // cleanly without restarting the daemon.
+                    {
+                        let poll_app = app.clone();
+                        let poll_client = Arc::clone(&daemon_client);
+                        let poll_saw_delta = Arc::clone(&saw_attention_delta);
+                        tauri::async_runtime::spawn(async move {
+                            tokio::select! {
+                                _ = &mut conn_stop_rx => return,
+                                _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                            }
+                            while !poll_saw_delta.load(std::sync::atomic::Ordering::Acquire) {
+                                if let Ok(crate::daemon::protocol::DaemonResponse::SupervisorReadV1Ok {
+                                    value,
+                                }) = poll_client
+                                    .send_request(crate::daemon::protocol::DaemonRequest::SupervisorReadV1 {
+                                        request: crate::daemon::protocol::SupervisorReadAction::Panel,
+                                        supervisor_id: None,
+                                    })
+                                    .await
+                                {
+                                    if let Some(actor) = poll_app.try_state::<DesktopNotificationActor>() {
+                                        actor.ingest_panel_fallback(value);
+                                    }
+                                }
+                                tokio::select! {
+                                    _ = &mut conn_stop_rx => break,
+                                    _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {}
+                                }
+                            }
+                        });
+                    }
+
+                    let relay_app = app.clone();
+                    let relay_saw_delta = Arc::clone(&saw_attention_delta);
+                    let relay = move |event: crate::daemon::protocol::DaemonRemoteEvent| {
+                        if event.event
+                            == crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
+                        {
+                            relay_saw_delta.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        if matches!(
+                            event.event.as_str(),
+                            crate::daemon::protocol::DAEMON_EVENT_TERMINAL_BELL
+                                | crate::daemon::protocol::DAEMON_EVENT_DESKTOP_NOTIFICATION
+                                | crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
+                                | crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_REMOVED
+                                | crate::daemon::server::SUPERVISOR_PANEL_EVENT
+                        ) {
+                            if let Some(actor) = relay_app.try_state::<DesktopNotificationActor>() {
+                                actor.ingest_remote_event(event.clone());
+                            }
+                        }
                         crate::ipc::debug::record_webview_emit(&event.event, &event.payload);
-                        if let Err(error) = app.emit(event.event.as_str(), event.payload) {
+                        if let Err(error) = relay_app.emit(event.event.as_str(), event.payload) {
                             tracing::debug!("Failed to relay remote event: {error}");
                         }
                     };
@@ -2061,11 +2115,13 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
                     .await;
                     #[cfg(not(feature = "remote-desktop"))]
                     {
-                        let mut relay = relay;
+                        let mut events = events;
+                        let relay = relay;
                         while let Some(event) = events.recv().await {
                             relay(event);
                         }
                     }
+                    let _ = conn_stop_tx.send(());
                     // Only a subscription that stayed up resets the backoff: the daemon sends an
                     // event right after accepting, so one that accepts and closes must not spin.
                     if opened.elapsed() >= MAX_RETRY {
@@ -2087,83 +2143,29 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
 #[cfg(feature = "desktop")]
 /// Wire notification-click routing at app setup.
 ///
-/// Installs the app-wide wake sink (emitting [`NOTIFICATION_ACTIVATED_EVENT`]
-/// so the frontend drains the activation queue) and, on macOS, installs the
-/// `UNUserNotificationCenter` delegate. The center holds its delegate weakly,
-/// so the strong reference is parked in managed state for the process lifetime.
+/// Installs the app-wide wake sink into [`DesktopNotificationActor::handle_os_click`]
+/// and, on macOS, installs the `UNUserNotificationCenter` delegate.
 fn install_notification_activation_routing<R: tauri::Runtime>(
     app: &tauri::App<R>,
     activations: Arc<NotificationActivations>,
 ) -> tauri::Result<()> {
-    // The wake sink fires only when a real click enqueues a target (startup
-    // drain never pushes), so foregrounding here cannot hijack focus on launch.
     let app_handle = app.handle().clone();
-    let wake_activations = Arc::downgrade(&activations);
-    activations.set_wake_sink(Arc::new(move || {
-        // Peeked before the wake event: the frontend drains the queue as soon as it hears it.
-        let clicked_session = wake_activations
-            .upgrade()
-            .and_then(|queue| queue.latest_session_id());
-        if let Err(error) = app_handle.emit(NOTIFICATION_ACTIVATED_EVENT, ()) {
-            tracing::error!("notification activation event failed: {error}");
-        }
-        if let Some(window) =
-            notification_activation_window(&app_handle, clicked_session.as_deref())
-        {
-            // AppKit/window ops must run on the main thread; schedule rather
-            // than touch the window from the notification callback thread.
-            let main_window = window.clone();
-            let reveal_app = app_handle.clone();
-            if let Err(error) = window.run_on_main_thread(move || {
-                // The primary window shares the startup reveal latch, so a click during startup
-                // shows it once and the deadline does not show it again.
-                if main_window.label() == window_registry::PRIMARY_WINDOW_LABEL {
-                    reveal_main_window(&reveal_app, MainWindowRevealReason::NotificationActivation);
-                    return;
-                }
-                let result = main_window
-                    .unminimize()
-                    .and_then(|_| main_window.show())
-                    .and_then(|_| main_window.set_focus());
-                if let Err(error) = result {
-                    tracing::error!("notification window activation failed: {error}");
-                }
-            }) {
-                tracing::error!("notification window scheduling failed: {error}");
-            }
+    activations.set_wake_sink(Arc::new(move |target| {
+        if let Some(actor) = app_handle.try_state::<DesktopNotificationActor>() {
+            actor.handle_os_click(target);
+        } else {
+            window_registry::dispatch_attention_navigation(&app_handle, target);
         }
     }));
 
     #[cfg(target_os = "macos")]
     {
-        // Only meaningful for a bundled .app that can actually receive
-        // notifications; skip silently otherwise so dev runs still launch.
-        if notification::permission::macos::has_bundle_identity() {
-            let delegate = notification::macos_delegate::install_delegate(Arc::clone(&activations));
+        if let Some(delegate) = notification::install_macos_notification_delegate(activations) {
             app.manage(delegate);
         }
     }
 
     Ok(())
-}
-
-/// The window a notification click raises: the live owner of the clicked session when the
-/// registry knows it, else the focused window (the primary window when nothing is focused).
-/// Notification targets carry the frontend session id, which matches a registry owner only when
-/// the frontend uses the backend id; otherwise the focused window is the best target.
-#[cfg(feature = "desktop")]
-fn notification_activation_window<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    session_id: Option<&str>,
-) -> Option<tauri::Window<R>> {
-    session_id
-        .and_then(|session_id| {
-            app.try_state::<window_registry::WindowRegistry>()?
-                .owner(session_id)
-        })
-        .filter(|label| window_registry::is_app_window_label(label))
-        .and_then(|label| app.get_window(&label))
-        .or_else(|| window_registry::focused_window(app))
 }
 
 #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
@@ -2290,10 +2292,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         &daemon_client,
     )));
     let workspace_registry = WorkspaceRegistry::new();
-    // Lazily initialized: a machine with no audio output device must still launch.
-    let notification_audio = Arc::new(NotificationAudioPlayer::new());
-    // Thread-safe queue of pending notification-click targets. Fed by the
-    // platform click callback, drained by the frontend over IPC.
+    // Thread-safe bridge from OS notification click callbacks to DesktopNotificationActor.
     let notification_activations = Arc::new(NotificationActivations::new());
     let browser_manager = Arc::new(browser::BrowserManager::new());
     let browser_cli_manager = Arc::clone(&browser_manager);
@@ -2357,19 +2356,6 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         );
     }
 
-    // A window closed under a label and built again takes badge writes once its page loads.
-    let builder = builder.on_page_load(|webview, payload| {
-        if payload.event() == tauri::webview::PageLoadEvent::Started
-            && window_registry::is_app_window_label(webview.label())
-        {
-            crate::ipc::notifications::observe_badge_window_event(
-                webview.app_handle(),
-                webview.label(),
-                crate::ipc::notifications::BadgeWindowEvent::Opened,
-            );
-        }
-    });
-
     let builder = builder.on_window_event(|window, event| {
         match event {
             tauri::WindowEvent::Destroyed => {
@@ -2407,23 +2393,24 @@ pub fn create_app_with_options<R: tauri::Runtime>(
             }
             _ => {}
         }
-        // The backend decides the badge leader from native focus, so two windows never both lead.
+        // Route app window focus/destroy into DesktopNotificationActor (ignoring popouts/guest panes).
         if window_registry::is_app_window_label(window.label()) {
-            let badge_event = match event {
-                tauri::WindowEvent::Focused(focused) => Some(
-                    crate::ipc::notifications::BadgeWindowEvent::Focused(*focused),
-                ),
-                tauri::WindowEvent::Destroyed => {
-                    Some(crate::ipc::notifications::BadgeWindowEvent::Closed)
+            match event {
+                tauri::WindowEvent::Focused(focused) => {
+                    if let Some(actor) = window.try_state::<DesktopNotificationActor>() {
+                        actor.observe_window_focus(window.label(), *focused);
+                    }
                 }
-                _ => None,
-            };
-            if let Some(badge_event) = badge_event {
-                crate::ipc::notifications::observe_badge_window_event(
-                    window.app_handle(),
-                    window.label(),
-                    badge_event,
-                );
+                tauri::WindowEvent::Destroyed => {
+                    window_registry::forget_attention_navigation_window(
+                        window.app_handle(),
+                        window.label(),
+                    );
+                    if let Some(actor) = window.try_state::<DesktopNotificationActor>() {
+                        actor.observe_window_closed(window.label());
+                    }
+                }
+                _ => {}
             }
         }
         // The GUI watchdog paces its heartbeat by window visibility and focus.
@@ -2644,6 +2631,12 @@ pub fn create_app_with_options<R: tauri::Runtime>(
             }
             #[cfg(all(target_os = "windows", feature = "native-terminal"))]
             install_windows_terminal_focus_monitor(app)?;
+            let notification_actor = DesktopNotificationActor::start(
+                app.handle().clone(),
+                (!demo_mode).then(|| app.state::<Arc<DaemonClient>>().inner().clone()),
+                Arc::clone(&setup_activations),
+            );
+            app.manage(notification_actor);
             if !demo_mode {
                 ipc::browser_cli::start_browser_cli_server(
                     app.handle().clone(),
@@ -2738,9 +2731,8 @@ pub fn create_app_with_options<R: tauri::Runtime>(
             app.manage(mcp_manager);
             Ok(())
         })
-        // Rust-side plugins only. The frontend uses rorca's own typed commands,
+        // Rust-side plugins only. The frontend uses Ferryx's own typed commands,
         // so no broad JavaScript guest capability needs to be granted.
-        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         // The summon hotkey (`tray::hotkey`) registers through this plugin; without it
@@ -2780,7 +2772,6 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         .manage(ipc::worktree_disk::WorktreeDiskScans::default())
         .manage(ipc::terminal_grid::TerminalGridStreams::default())
         .manage(ipc::paired_browser::PairedBrowserStreams::default())
-        .manage(notification_audio)
         .manage(notification_activations)
         .manage(driver_broker)
         .manage(browser_remote_service)
@@ -2790,6 +2781,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         .manage(in_process_backend)
         .manage(crate::ipc::updater::UpdaterDownloadState::default());
     let builder = builder.manage(window_registry::WindowRegistry::default());
+    let builder = builder.manage(window_registry::AttentionNavigationQueue::default());
     #[cfg(not(target_os = "linux"))]
     let builder = builder.manage(AppMenuTable::default());
     let builder = builder.manage(crate::ipc::window::PendingWindowAdoptions::default());
@@ -3058,17 +3050,20 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         cmd_worktree_disk_scan_start,
         cmd_worktree_disk_scan_cancel,
         cmd_worktree_disk_scan_result,
-        cmd_notification_dispatch,
-        cmd_notification_withdraw,
+        cmd_attention_get_snapshot,
+        cmd_attention_observe,
+        cmd_attention_action,
+        cmd_attention_submit_local,
+        cmd_attention_navigation_ready,
+        cmd_notification_settings_get,
+        cmd_notification_settings_set,
         cmd_notification_get_permission_status,
         cmd_notification_request_permission,
         cmd_notification_probe_delivery,
         cmd_notification_open_system_settings,
         cmd_notification_play_sound,
         cmd_notification_pick_audio,
-        cmd_notification_page_generation,
-        cmd_notification_set_badge_count,
-        cmd_notification_take_activations,
+        cmd_notification_diagnostics,
         crate::ipc::permissions::cmd_permissions_get_platform,
         cmd_permissions_get_status,
         cmd_permissions_open_settings,

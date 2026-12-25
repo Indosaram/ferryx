@@ -175,6 +175,12 @@ jobs:
       - name: Test multi-window policy gate
         run: bun test scripts/multi-window-policy.test.mjs
 
+      - name: Verify notification boundary policy
+        run: bun scripts/check-notification-boundaries.mjs
+
+      - name: Test notification boundary policy gate
+        run: bun test scripts/check-notification-boundaries.test.mjs
+
       # ---- Unit and integration suites ----
       - name: Test CI process supervision
         run: python3 -m unittest discover -s scripts -p 'ci_*_test.py'
@@ -797,6 +803,7 @@ jobs:
             --test native_terminal_input_boundary_contract \
             --test native_terminal_surface_host_contract \
             --test native_terminal_wayland_subsurface_contract \
+            --test notification_seam_e2e \
             --test rorca_native_contract \
             --test session_persistence_integration \
             --test updater_config_contract \
@@ -871,7 +878,7 @@ jobs:
         with:
           workspaces: |
             ./crates/ferryx-core -> target
-            ./crates/ferryx-hub -> target
+            ./crates/ferryx-notify -> target
 
       - name: Run TLC runner self-tests
         run: bun test specs/tests/run-tlc.test.mjs
@@ -890,22 +897,12 @@ jobs:
           FERRYX_TRACE_OUT_DIR: /tmp/ferryx-traces
         run: |
           cargo test --manifest-path crates/ferryx-core/Cargo.toml -- trace_export
-          cargo test --manifest-path crates/ferryx-hub/Cargo.toml --lib -- trace_export_attention_group
-
-      - name: Export UI NDJSON traces
-        env:
-          FERRYX_TRACE_OUT_DIR: /tmp/ferryx-traces
-        working-directory: ui
-        run: |
-          bun install --frozen-lockfile
-          bun run test src/lib/attentionGroup.trace src/lib/attentionProjection.trace src/lib/notificationCoordinator.trace
+          cargo test --manifest-path crates/ferryx-notify/Cargo.toml -- trace_export_attention_lifecycle
 
       - name: Check spec mutants are caught by their named property
         run: |
           bun specs/tests/agent-state-mutants.mjs
-          bun specs/tests/attention-group-mutants.mjs
-          bun specs/tests/badge-consistency-mutants.mjs
-          bun specs/tests/notification-delivery-mutants.mjs
+          bun specs/tests/attention-lifecycle-mutants.mjs
 
       - name: Validate positive NDJSON traces against TLA+ trace specs
         run: |
@@ -918,12 +915,7 @@ jobs:
           for t in agent_state.valid agent_state.hub agent_state.ingress; do
             bun scripts/run-tlc.mjs --trace AgentStateTrace "$T/$t.ndjson"
           done
-          bun scripts/run-tlc.mjs --trace AttentionGroupTrace $T/attention_group.rust.valid.ndjson
-          bun scripts/run-tlc.mjs --trace AttentionGroupTrace $T/attention_group.ui.valid.ndjson
-          bun scripts/run-tlc.mjs --trace BadgeConsistencyTrace $T/badge_count.valid.ndjson
-          bun scripts/run-tlc.mjs --trace BadgeConsistencyTrace $T/badge_order.valid.ndjson
-          bun scripts/run-tlc.mjs --trace NotificationDeliveryTrace $T/notification_coordinator.valid.ndjson
-          bun scripts/run-tlc.mjs --trace NotificationDeliveryTrace $T/notification_fence.valid.ndjson
+          bun scripts/run-tlc.mjs --trace AttentionLifecycleTrace $T/attention_lifecycle.valid.ndjson
 
       # Each mutated trace must be rejected as an invariant violation (TLC exit 12), and on
       # the invariant it was written to break; "-" accepts any violated invariant. "~Name" is a
@@ -965,32 +957,12 @@ jobs:
           AgentStateTrace agent_state.negative_report_after_reset.ndjson ReportAlwaysApplies
           AgentStateTrace agent_state.hub.negative.ndjson ProtocolNeverOverridesAgent
           AgentStateTrace agent_state.hub.negative_manual_reset.ndjson ManualResetReleases
-          AttentionGroupTrace attention_group.rust.negative.DemandWakes.ndjson DemandWakes
-          AttentionGroupTrace attention_group.rust.negative.JudgmentsMatchModel.ndjson JudgmentsMatchModel
-          AttentionGroupTrace attention_group.rust.negative.NeedsYouLeavesOnlyByResolution.ndjson NeedsYouLeavesOnlyByResolution
-          AttentionGroupTrace attention_group.rust.negative.RunningTurnIsWorking.ndjson RunningTurnIsWorking
-          AttentionGroupTrace attention_group.rust.negative.SupervisorOwnedNeverNeedsYou.ndjson SupervisorOwnedNeverNeedsYou
-          AttentionGroupTrace attention_group.rust.negative.TriageHidesOnlyUnread.ndjson TriageHidesOnlyUnread
-          AttentionGroupTrace attention_group.ui.negative.ExpiredLeaseNotWorking.ndjson ExpiredLeaseNotWorking
-          AttentionGroupTrace attention_group.ui.negative.JudgmentsMatchModel.ndjson JudgmentsMatchModel
-          AttentionGroupTrace attention_group.ui.negative.LocalWorkBeatsOldSeen.ndjson LocalWorkBeatsOldSeen
-          AttentionGroupTrace attention_group.ui.negative.NoResurrectedSeen.ndjson NoResurrectedSeen
-          AttentionGroupTrace attention_group.ui.negative.NoStaleFrameAccepted.ndjson NoStaleFrameAccepted
-          AttentionGroupTrace attention_group.ui.negative.StaleNeverLive.ndjson StaleNeverLive
-          AttentionGroupTrace attention_group.ui.negative.StaleFollowsHost.ndjson StaleFollowsHost
-          AttentionGroupTrace attention_group.ui.negative.SupervisorSnapshotNeverPings.ndjson SupervisorSnapshotNeverPings
-          AttentionGroupTrace attention_group.ui.negative.SummaryMatchesModel.ndjson SummaryMatchesModel
-          BadgeConsistencyTrace badge_count.stale_counted.negative.ndjson ProjectionMatchesDefinition
-          BadgeConsistencyTrace badge_count.stale_decision.negative.ndjson DecisionCountMatchesDefinition
-          BadgeConsistencyTrace badge_order.stale_shown.negative.ndjson NonNewerWriteDropped
-          BadgeConsistencyTrace badge_order.recorded_as_shown.negative.ndjson WriteDecisionsMatch
-          BadgeConsistencyTrace badge_order.follower_on_dock.negative.ndjson DockShowsLeaderCount
-          BadgeConsistencyTrace badge_order.old_page_shown.negative.ndjson OldPageWriteDropped
-          BadgeConsistencyTrace badge_order.close_keeps_count.negative.ndjson ClosedLeaderFallsBack
-          NotificationDeliveryTrace notification_coordinator.negative_double_dispatch.ndjson NoDuplicatePerEdge
-          NotificationDeliveryTrace notification_coordinator.negative_dropped_withdraw.ndjson RecallReachesOs
-          NotificationDeliveryTrace notification_fence.negative_resurrected_dispatch.ndjson NoStaleResurrection
-          NotificationDeliveryTrace notification_fence.negative_dropped_withdraw.ndjson NoBannerAfterWithdraw
+          AttentionLifecycleTrace attention_lifecycle.negative.NoDuplicateAlertPerEpisode.ndjson NoDuplicateAlertPerEpisode
+          AttentionLifecycleTrace attention_lifecycle.negative.NoBellSilencingAgentWhenBellOff.ndjson NoBellSilencingAgentWhenBellOff
+          AttentionLifecycleTrace attention_lifecycle.negative.NoAutoAckWhenUnfocused.ndjson NoAutoAckWhenUnfocused
+          AttentionLifecycleTrace attention_lifecycle.negative.NoStaleBannerAfterAck.ndjson NoStaleBannerAfterAck
+          AttentionLifecycleTrace attention_lifecycle.negative.BadgeMatchesSnapshot.ndjson BadgeMatchesSnapshot
+          AttentionLifecycleTrace attention_lifecycle.negative.CaptureGuardSuppressesAllPushKinds.ndjson CaptureGuardSuppressesAllPushKinds
           PAIRS
           [ "$fail" -eq 0 ] || exit 1
           echo "All negative traces rejected as expected."

@@ -30,6 +30,239 @@ pub const NONCE_LEN: usize = 12;
 pub const PUSH_SEAL_INFO: &[u8] = b"ferryx-push-seal-v1";
 /// Maximum recent message IDs retained per grant for duplicate replay detection.
 pub const MAX_RECENT_IDS: usize = 128;
+/// Shared iOS App Group Keychain service for E2EE push seal keys.
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+pub const KEYCHAIN_SERVICE: &str = "com.ferryx.mobile.push-seal";
+/// Legacy single-key Keychain account fallback.
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+pub const KEYCHAIN_MASTER_KEY_ACCOUNT: &str = "master-key-v1";
+/// Per-grant Keychain account prefix (`"seal-key:<grant>"`).
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+pub const KEYCHAIN_SEAL_KEY_PREFIX: &str = "seal-key:";
+
+/// Returns the Keychain account name for `grant` (`"seal-key:<grant>"`, or
+/// [`KEYCHAIN_MASTER_KEY_ACCOUNT`] when blank).
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+pub fn seal_key_account(grant: &str) -> String {
+    let trimmed = grant.trim();
+    if trimmed.is_empty() {
+        KEYCHAIN_MASTER_KEY_ACCOUNT.to_string()
+    } else {
+        format!("{KEYCHAIN_SEAL_KEY_PREFIX}{trimmed}")
+    }
+}
+
+/// Validates a device grant identifier before using it as a Keychain/preference key.
+pub fn validate_grant(grant: &str) -> Result<String, String> {
+    let trimmed = grant.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 200
+        || !trimmed.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err("invalid push grant identifier".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Generates a fresh CSPRNG 32-byte push seal key encoded as base64url (no padding).
+#[cfg_attr(not(any(target_os = "ios", target_os = "android", test)), allow(dead_code))]
+pub fn generate_seal_key_b64() -> String {
+    let mut raw = Zeroizing::new([0u8; KEY_LEN]);
+    OsRng.fill_bytes(raw.as_mut());
+    URL_SAFE_NO_PAD.encode(raw.as_ref())
+}
+
+/// Storage abstraction for persisting per-grant 32-byte push seal keys across platforms/tests.
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+pub trait SealKeyStore {
+    fn load(&self, grant: &str) -> Result<Option<String>, String>;
+    fn store(&self, grant: &str, seal_key_b64: &str) -> Result<(), String>;
+}
+
+/// Returns an existing valid 32-byte base64url seal key for `grant`, or generates and persists a
+/// new one.
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+pub fn ensure_push_seal_key_with_store(
+    store: &dyn SealKeyStore,
+    grant: &str,
+) -> Result<String, String> {
+    let grant = validate_grant(grant)?;
+    if let Some(existing) = store.load(&grant)? {
+        if let Ok(decoded) = decode_key_b64(&existing) {
+            return Ok(URL_SAFE_NO_PAD.encode(decoded.as_ref()));
+        }
+    }
+    let generated = generate_seal_key_b64();
+    store.store(&grant, &generated)?;
+    Ok(generated)
+}
+
+#[cfg(target_os = "ios")]
+struct IosKeychainSealStore;
+
+#[cfg(target_os = "ios")]
+impl IosKeychainSealStore {
+    fn cf_key(constant: security_framework_sys::base::CFStringRef) -> core_foundation::string::CFString {
+        use core_foundation::base::TCFType;
+        // SAFETY: Security.framework key constants are immortal CFStrings.
+        unsafe { core_foundation::string::CFString::wrap_under_get_rule(constant) }
+    }
+
+    fn base_query(account: &str) -> Vec<(core_foundation::string::CFString, core_foundation::base::CFType)> {
+        use core_foundation::base::TCFType;
+        use core_foundation::string::CFString;
+        use security_framework_sys::item::{
+            kSecAttrAccount, kSecAttrService, kSecClass, kSecClassGenericPassword,
+        };
+        vec![
+            (Self::cf_key(unsafe { kSecClass }), Self::cf_key(unsafe { kSecClassGenericPassword }).as_CFType()),
+            (Self::cf_key(unsafe { kSecAttrService }), CFString::new(KEYCHAIN_SERVICE).as_CFType()),
+            (Self::cf_key(unsafe { kSecAttrAccount }), CFString::new(account).as_CFType()),
+        ]
+    }
+}
+
+#[cfg(target_os = "ios")]
+impl SealKeyStore for IosKeychainSealStore {
+    fn load(&self, grant: &str) -> Result<Option<String>, String> {
+        use core_foundation::base::{CFTypeRef, TCFType};
+        use core_foundation::boolean::CFBoolean;
+        use core_foundation::data::{CFData, CFDataRef};
+        use core_foundation::dictionary::CFDictionary;
+        use security_framework_sys::base::{errSecItemNotFound, errSecSuccess};
+        use security_framework_sys::item::{kSecMatchLimit, kSecMatchLimitOne, kSecReturnData};
+        use security_framework_sys::keychain_item::SecItemCopyMatching;
+
+        let account = seal_key_account(grant);
+        let mut pairs = Self::base_query(&account);
+        pairs.push((Self::cf_key(unsafe { kSecReturnData }), CFBoolean::true_value().as_CFType()));
+        pairs.push((Self::cf_key(unsafe { kSecMatchLimit }), Self::cf_key(unsafe { kSecMatchLimitOne }).as_CFType()));
+        let query = CFDictionary::from_CFType_pairs(&pairs);
+        let mut result: CFTypeRef = std::ptr::null();
+        // SAFETY: valid CFDictionary query and out-pointer.
+        let status = unsafe { SecItemCopyMatching(query.as_concrete_TypeRef(), &mut result) };
+        if status == errSecItemNotFound {
+            return Ok(None);
+        }
+        if status != errSecSuccess || result.is_null() {
+            return Err(format!("iOS keychain read failed (status {status})"));
+        }
+        // SAFETY: with kSecReturnData, result is an owned CFDataRef.
+        let data = unsafe { CFData::wrap_under_create_rule(result as CFDataRef) };
+        let bytes = data.bytes();
+        if bytes.len() != KEY_LEN {
+            return Ok(None);
+        }
+        Ok(Some(URL_SAFE_NO_PAD.encode(bytes)))
+    }
+
+    fn store(&self, grant: &str, seal_key_b64: &str) -> Result<(), String> {
+        use core_foundation::base::TCFType;
+        use core_foundation::data::CFData;
+        use core_foundation::dictionary::CFDictionary;
+        use security_framework_sys::base::{errSecDuplicateItem, errSecSuccess};
+        use security_framework_sys::item::{
+            kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly, kSecValueData,
+        };
+        use security_framework_sys::keychain_item::{SecItemAdd, SecItemDelete};
+
+        let raw = decode_key_b64(seal_key_b64).map_err(|e| e.to_string())?;
+        let account = seal_key_account(grant);
+        let existing = CFDictionary::from_CFType_pairs(&Self::base_query(&account));
+        // SAFETY: removes any stale/corrupt item before adding the fresh key.
+        let _ = unsafe { SecItemDelete(existing.as_concrete_TypeRef()) };
+
+        let mut attrs = Self::base_query(&account);
+        attrs.push((Self::cf_key(unsafe { kSecValueData }), CFData::from_buffer(raw.as_ref()).as_CFType()));
+        attrs.push((
+            Self::cf_key(unsafe { kSecAttrAccessible }),
+            Self::cf_key(unsafe { kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly }).as_CFType(),
+        ));
+        let attrs = CFDictionary::from_CFType_pairs(&attrs);
+        // SAFETY: valid CFDictionary attributes; no output ref requested.
+        let status = unsafe { SecItemAdd(attrs.as_concrete_TypeRef(), std::ptr::null_mut()) };
+        if status == errSecSuccess || status == errSecDuplicateItem {
+            Ok(())
+        } else {
+            Err(format!("iOS keychain write failed (status {status})"))
+        }
+    }
+}
+
+/// Ensures a 32-byte push seal key exists for `grant` in shared iOS App Group Keychain or
+/// Android private storage, returning its base64url encoding.
+#[cfg(target_os = "ios")]
+pub fn ensure_push_seal_key(grant: &str) -> Result<String, String> {
+    ensure_push_seal_key_with_store(&IosKeychainSealStore, grant)
+}
+
+/// Ensures a 32-byte push seal key exists for `grant` in Android private `SharedPreferences` via
+/// `com.ferryx.mobile.NotificationTapBridge.ensurePushSealKey`, returning its base64url encoding.
+#[cfg(target_os = "android")]
+pub fn ensure_push_seal_key(grant: &str) -> Result<String, String> {
+    use jni::objects::{JClass, JObject, JString, JValue};
+    use jni::{JNIEnv, JavaVM};
+
+    const BRIDGE_CLASS: &str = "com.ferryx.mobile.NotificationTapBridge";
+    let grant = validate_grant(grant)?;
+    let candidate = generate_seal_key_b64();
+
+    let context = ndk_context::android_context();
+    // SAFETY: ndk-context exposes the live JavaVM and Android application context.
+    let vm = unsafe { JavaVM::from_raw(context.vm().cast()) }
+        .map_err(|e| format!("Android JVM unavailable: {e}"))?;
+    let app_context = unsafe { JObject::from_raw(context.context().cast()) };
+    let mut guard = vm
+        .attach_current_thread()
+        .map_err(|e| format!("Android JNI attach failed: {e}"))?;
+    let env: &mut JNIEnv = &mut guard;
+    let outcome = (|| -> jni::errors::Result<String> {
+        let loader = env
+            .call_method(&app_context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+            .l()?;
+        let class_name = env.new_string(BRIDGE_CLASS)?;
+        let class = env
+            .call_method(
+                &loader,
+                "loadClass",
+                "(Ljava/lang/String;)Ljava/lang/Class;",
+                &[JValue::Object(&class_name)],
+            )?
+            .l()?;
+        let j_grant = env.new_string(&grant)?;
+        let j_candidate = env.new_string(&candidate)?;
+        let returned = env
+            .call_static_method(
+                &JClass::from(class),
+                "ensurePushSealKey",
+                "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                &[
+                    JValue::Object(&app_context),
+                    JValue::Object(&j_grant),
+                    JValue::Object(&j_candidate),
+                ],
+            )?
+            .l()?;
+        Ok(String::from(env.get_string(&JString::from(returned))?))
+    })();
+    match outcome {
+        Ok(encoded) => {
+            let decoded = decode_key_b64(&encoded).map_err(|e| e.to_string())?;
+            Ok(URL_SAFE_NO_PAD.encode(decoded.as_ref()))
+        }
+        Err(err) => {
+            let _ = env.exception_clear();
+            Err(format!("Android seal key storage failed: {err}"))
+        }
+    }
+}
+
+/// Non-mobile host fallback (`cargo test` / desktop check).
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub fn ensure_push_seal_key(grant: &str) -> Result<String, String> {
+    let _ = validate_grant(grant)?;
+    Err("push seal key storage is only available on iOS and Android".to_string())
+}
 
 /// Typed errors produced by push sealing, unsealing, and replay ledger operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -547,5 +780,92 @@ mod tests {
         let std_b64 = base64::engine::general_purpose::STANDARD.encode(key);
         assert_eq!(decode_key_b64(&std_b64).unwrap().as_ref(), &key);
         assert_eq!(decode_key_b64("short"), Err(PushSealError::InvalidKey));
+    }
+
+    #[test]
+    fn seal_key_account_and_store_persist_and_reuse_32_byte_keys() {
+        use std::cell::RefCell;
+
+        assert_eq!(seal_key_account("dev-grant-01"), "seal-key:dev-grant-01");
+        assert_eq!(seal_key_account("   "), "master-key-v1");
+        assert!(validate_grant("").is_err());
+        assert!(validate_grant("bad grant").is_err());
+        assert!(validate_grant("dev-grant-01").is_ok());
+
+        struct MemStore(RefCell<BTreeMap<String, String>>);
+        impl SealKeyStore for MemStore {
+            fn load(&self, grant: &str) -> Result<Option<String>, String> {
+                Ok(self.0.borrow().get(grant).cloned())
+            }
+            fn store(&self, grant: &str, seal_key_b64: &str) -> Result<(), String> {
+                self.0
+                    .borrow_mut()
+                    .insert(grant.to_string(), seal_key_b64.to_string());
+                Ok(())
+            }
+        }
+
+        let store = MemStore(RefCell::new(BTreeMap::new()));
+        let first = ensure_push_seal_key_with_store(&store, "dev-grant-01").unwrap();
+        let decoded = decode_key_b64(&first).unwrap();
+        assert_eq!(decoded.len(), KEY_LEN);
+        assert_eq!(
+            ensure_push_seal_key_with_store(&store, "dev-grant-01").unwrap(),
+            first,
+            "reuses existing key for same grant"
+        );
+
+        let second = ensure_push_seal_key_with_store(&store, "dev-grant-02").unwrap();
+        assert_ne!(second, first, "distinct grants receive distinct keys");
+
+        // Corrupt entry is replaced cleanly.
+        store.store("dev-grant-03", "not-a-valid-key").unwrap();
+        let repaired = ensure_push_seal_key_with_store(&store, "dev-grant-03").unwrap();
+        assert_eq!(decode_key_b64(&repaired).unwrap().len(), KEY_LEN);
+
+        // Generated key seals/unseals envelopes end-to-end.
+        let envelope = seal_push_envelope(
+            &decoded,
+            "dev-grant-01",
+            "id-1",
+            "decision",
+            1,
+            "decision:sess:tool",
+            br#"{"url":"/?panel=decision&session=mac%3As1"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            unseal_push_envelope(&decoded, &envelope).unwrap(),
+            br#"{"url":"/?panel=decision&session=mac%3As1"}"#
+        );
+    }
+
+    #[test]
+    fn contracts_wire_vectors_round_trip_in_mobile_push_seal() {
+        let raw = include_str!("../../../contracts/notification-wire-vectors.json");
+        let root: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let sealed = &root["sealedPush"];
+        let master = decode_key_b64(sealed["masterKeyB64url"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            URL_SAFE_NO_PAD.encode(derive_default_push_key(&master).as_ref()),
+            sealed["derivedKeyB64url"].as_str().unwrap()
+        );
+
+        let mut ledger = SeqLedger::new();
+        let alert_env: SealedEnvelope =
+            serde_json::from_value(sealed["alert"]["apns"]["envelope"].clone()).unwrap();
+        let alert_pt = unseal_with_ledger(&master, &alert_env, &mut ledger).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&alert_pt).unwrap(),
+            sealed["alert"]["plaintext"].as_str().unwrap()
+        );
+
+        let clear_env: SealedEnvelope =
+            serde_json::from_value(sealed["clear"]["apns"]["envelope"].clone()).unwrap();
+        let clear_pt = unseal_with_ledger(&master, &clear_env, &mut ledger).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&clear_pt).unwrap(),
+            sealed["clear"]["plaintext"].as_str().unwrap()
+        );
     }
 }

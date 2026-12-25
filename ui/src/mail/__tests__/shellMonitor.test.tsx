@@ -17,11 +17,11 @@ import {
   outboxArgs,
 } from "../app/mojo_client";
 
-const dispatchNotificationMock = vi.fn(async (_req: unknown) => ({ submitted: true }));
+const submitLocalAttentionMock = vi.fn(async (_input: unknown) => undefined);
 
 vi.mock("@/lib/tauri", () => ({
   toIpcError: (e: unknown) => ({ code: "INTERNAL", message: String(e), details: {} }),
-  dispatchNotification: (req: unknown) => dispatchNotificationMock(req),
+  submitLocalAttention: (input: unknown) => submitLocalAttentionMock(input),
 }));
 
 function createFakeTransport(initialStatus: MailStatus = { configured: true, opened: true }) {
@@ -75,14 +75,12 @@ function createFakeTransport(initialStatus: MailStatus = { configured: true, ope
 
 function Harness({
   enabled = true,
-  isPrimary = true,
   onOpenEmail = vi.fn(),
 }: {
   enabled?: boolean;
-  isPrimary?: boolean;
   onOpenEmail?: (target: { accountId: string; emailId: string }) => void;
 }) {
-  const monitor = useMailShellMonitor({ enabled, isPrimary, onOpenEmail });
+  const monitor = useMailShellMonitor({ enabled, onOpenEmail });
   const unread = useMailUnreadCount();
   return (
     <div>
@@ -168,19 +166,17 @@ describe("useMailShellMonitor & Wave 1 event wiring", () => {
       fake.emit(newMail);
     });
 
-    await waitFor(() => expect(dispatchNotificationMock).toHaveBeenCalledTimes(1));
-    expect(dispatchNotificationMock).toHaveBeenCalledWith(
+    await waitFor(() => expect(submitLocalAttentionMock).toHaveBeenCalledTimes(1));
+    expect(submitLocalAttentionMock).toHaveBeenCalledWith(
       expect.objectContaining({
+        type: "mailAlert",
         source: "mailArrival",
         sound: "system",
-        mailSender: "Alice",
-        mailSubject: "Launch checklist",
-        mailPreview: "sender_subject",
-        target: {
-          workspaceId: "",
-          sessionId: "",
-          mail: { accountId: "acc-1", emailId: "em-99" },
-        },
+        sender: "Alice",
+        subject: "Launch checklist",
+        preview: "sender_subject",
+        accountId: "acc-1",
+        emailId: "em-99",
       }),
     );
   });

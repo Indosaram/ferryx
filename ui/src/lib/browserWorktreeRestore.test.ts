@@ -44,8 +44,6 @@ function createMockWorkspace(): WorkspaceState {
     sessions: {},
     layout: createLayoutState(),
     worktreeLayouts: {},
-    unreadTabIds: {},
-    unreadWorktreePaths: {},
     activityBySessionId: {},
   };
 }

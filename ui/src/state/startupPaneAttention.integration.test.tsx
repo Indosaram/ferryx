@@ -98,8 +98,6 @@ describe("app startup pane attention frame integration", () => {
       activeWorktreePath: "/repo",
       sessions,
       layout: splitLayout,
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {
         "sess-1": {
           state: "working",

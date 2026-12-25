@@ -19,18 +19,52 @@ if (typeof window === "undefined") {
   globalThis.removeEventListener = dom.window.removeEventListener.bind(dom.window);
 }
 
+if (!(window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) {
+  (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {
+    invoke: (cmd: string) => Promise.resolve(cmd === "cmd_browser_download_list" ? [] : undefined),
+    transformCallback: () => 1,
+  };
+}
+if (!(window as { __TAURI_EVENT_PLUGIN_INTERNALS__?: unknown }).__TAURI_EVENT_PLUGIN_INTERNALS__) {
+  (window as { __TAURI_EVENT_PLUGIN_INTERNALS__?: unknown }).__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+    unregisterListener: () => {},
+  };
+}
+
 const { act, cleanup, fireEvent, render, renderHook, waitFor } = await import("@testing-library/react");
 const { afterEach, beforeEach, describe, expect, it, vi } = await import("vitest");
 await import("./test/setup");
 
-const { saveNotificationSettings } = await import("./lib/notificationSettings");
-const { isMacShortcutPlatform } = await import("./lib/shortcuts");
+import type { AttentionSnapshot, NavigationTarget } from "./lib/attentionTypes";
+
+const EMPTY_SNAPSHOT: AttentionSnapshot = {
+  revision: 0,
+  items: [],
+  stage: [],
+  center: [],
+  counts: {
+    dockBadge: 0,
+    trayCount: 0,
+    inboxStage: 0,
+    inboxCenter: 0,
+    supervisorNeedsYou: 0,
+    worktreesBadge: 0,
+    mailBadge: 0,
+  },
+  chattyPrompt: null,
+  mutedSessions: [],
+};
 
 let nativeFocusChanged: ((event: { payload: boolean }) => void) | null = null;
 let resolveNativeFocusTrackingReady: (() => void) | null = null;
-const nativeFocusTrackingReady = new Promise<void>((resolve) => {
+let nativeFocusTrackingReady = new Promise<void>((resolve) => {
   resolveNativeFocusTrackingReady = resolve;
 });
+
+vi.mock("@tauri-apps/api/event", () => ({
+  emit: async () => undefined,
+  listen: async () => () => undefined,
+}));
 
 vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({
@@ -40,97 +74,87 @@ vi.mock("@tauri-apps/api/window", () => ({
       resolveNativeFocusTrackingReady?.();
       return () => {};
     },
+    setFocus: async () => undefined,
   }),
 }));
 
-let notificationActivationListener: (() => void) | null = null;
-let activationQueue: Array<{ workspaceId: string; sessionId: string }> = [];
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((resolvePromise) => { resolve = resolvePromise; });
-  return { promise, resolve };
-}
+let attentionNavigateListener: ((target: NavigationTarget) => void) | null = null;
+let attentionSnapshotListener: ((snapshot: AttentionSnapshot) => void) | null = null;
 
 const grantedPermission = {
   status: "granted" as const, granted: true, canRequest: false,
   canOpenSettings: true, description: "",
 };
 
-// Legacy wiring assertions exercise immediate dispatch; grace coverage uses the real default.
-let completionSettleMs = 0;
-vi.mock("./lib/notificationCoordinator", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("./lib/notificationCoordinator")>();
-  return { ...actual, NotificationCoordinator: class extends actual.NotificationCoordinator {
-    constructor(options: import("./lib/notificationCoordinator").NotificationCoordinatorOptions) {
-      super({ ...options, completionSettleMs });
-    }
-  } };
-});
-
-// The Supervisor panel's snapshot and event feed, which the collapsed sidebar's badge counts.
-const panel = {
+const panel = vi.hoisted(() => ({
   load: vi.fn<() => Promise<import("./lib/supervisorPanel/contract").PanelSnapshot>>(),
   subscribe: vi.fn<(handler: (event: import("./lib/supervisorPanel/contract").PanelEvent) => void) => Promise<() => void>>(),
   handlers: [] as Array<(event: import("./lib/supervisorPanel/contract").PanelEvent) => void>,
-};
+}));
 
-const native = {
+const native = vi.hoisted(() => ({
   createWorktree: vi.fn(),
   getWorktreeStatus: vi.fn(),
-  getInitialProject: vi.fn().mockResolvedValue({ workspaceId: "orca-lite", repoRoot: "/repo/orca-lite" }),
-  listWorktrees: vi.fn().mockResolvedValue([]),
+  getInitialProject: vi.fn(),
+  listWorktrees: vi.fn(),
   registerProject: vi.fn(),
   signalTerminal: vi.fn(),
   resetAgentState: vi.fn<(sessionId: string) => Promise<void>>(),
-  saveSession: vi.fn().mockResolvedValue(undefined),
-  loadSession: vi.fn().mockResolvedValue(null),
-  clearSession: vi.fn().mockResolvedValue(undefined),
-  listTerminalSessions: vi.fn().mockResolvedValue([]),
-  spawnTerminal: vi.fn().mockResolvedValue("mock-spawn-id"),
-  detectAgents: vi.fn().mockResolvedValue([]),
-  writeTerminal: vi.fn().mockResolvedValue(undefined),
+  saveSession: vi.fn(),
+  loadSession: vi.fn(),
+  clearSession: vi.fn(),
+  listTerminalSessions: vi.fn(),
+  spawnTerminal: vi.fn(),
+  detectAgents: vi.fn(),
+  writeTerminal: vi.fn(),
   isTauriRuntime: vi.fn(() => true),
-  onNewTerminalTabMenu: vi.fn().mockResolvedValue(() => {}),
-  onNewWindowMenu: vi.fn().mockResolvedValue(() => {}),
-  onCloseTabMenu: vi.fn().mockResolvedValue(() => {}),
-  onSelectTabMenu: vi.fn().mockResolvedValue(() => {}),
-  onNextTabMenu: vi.fn().mockResolvedValue(() => {}),
-  onPrevTabMenu: vi.fn().mockResolvedValue(() => {}),
-  onSplitRightMenu: vi.fn().mockResolvedValue(() => {}),
-  onSplitDownMenu: vi.fn().mockResolvedValue(() => {}),
-  onCommandPaletteMenu: vi.fn().mockResolvedValue(() => {}),
-  onToggleSidebarMenu: vi.fn().mockResolvedValue(() => {}),
-  onOpenSettingsMenu: vi.fn().mockResolvedValue(() => {}),
-  onSelectActivityModeMenu: vi.fn().mockResolvedValue(() => {}),
-  onSelectWorktreeMenu: vi.fn().mockResolvedValue(() => {}),
-  onTerminalLifecycle: vi.fn().mockResolvedValue(() => {}),
-  onTerminalOutput: vi.fn().mockResolvedValue(() => {}),
-  publishFocusedTerminal: vi.fn().mockResolvedValue(undefined),
-  setBadgeCount: vi.fn().mockResolvedValue({ supported: true, count: 0 }),
-  onRemoteSelectionRequested: vi.fn().mockResolvedValue(() => {}),
-  onWorktreeChanged: vi.fn().mockResolvedValue(() => {}),
+  onNewTerminalTabMenu: vi.fn(),
+  onNewWindowMenu: vi.fn(),
+  onCloseTabMenu: vi.fn(),
+  onSelectTabMenu: vi.fn(),
+  onNextTabMenu: vi.fn(),
+  onPrevTabMenu: vi.fn(),
+  onSplitRightMenu: vi.fn(),
+  onSplitDownMenu: vi.fn(),
+  onCommandPaletteMenu: vi.fn(),
+  onToggleSidebarMenu: vi.fn(),
+  onOpenSettingsMenu: vi.fn(),
+  onSelectActivityModeMenu: vi.fn(),
+  onSelectWorktreeMenu: vi.fn(),
+  onTerminalLifecycle: vi.fn(),
+  onTerminalOutput: vi.fn(),
+  onTerminalRemoteStatus: vi.fn(),
+  publishFocusedTerminal: vi.fn(),
+  onRemoteSelectionRequested: vi.fn(),
+  onWorktreeChanged: vi.fn(),
+  reportDesktopWindowFocus: vi.fn(),
   toIpcError: (error: unknown) => error,
   isStructuredIpcError: (_error: unknown) => false,
-  dispatchNotification: vi.fn().mockResolvedValue(undefined),
-  withdrawNotification: vi.fn().mockResolvedValue(undefined),
-  acknowledgeAgentOutcome: vi.fn().mockResolvedValue(undefined),
-  playNotificationSound: vi.fn().mockResolvedValue(undefined),
-  onNotificationActivated: vi.fn(async (cb: () => void) => {
-    notificationActivationListener = cb;
+  observeAttention: vi.fn(),
+  dispatchAttentionAction: vi.fn(),
+  getAttentionSnapshot: vi.fn(),
+  onAttentionSnapshotUpdated: vi.fn(async (cb: (snapshot: AttentionSnapshot) => void) => {
+    attentionSnapshotListener = cb;
     return () => {
-      notificationActivationListener = null;
+      if (attentionSnapshotListener === cb) attentionSnapshotListener = null;
     };
   }),
-  takeNotificationActivations: vi.fn(async () => {
-    const drained = activationQueue;
-    activationQueue = [];
-    return drained;
+  onAttentionNavigate: vi.fn(async (cb: (target: NavigationTarget) => void) => {
+    attentionNavigateListener = cb;
+    return () => {
+      if (attentionNavigateListener === cb) attentionNavigateListener = null;
+    };
   }),
-};
+  markAttentionNavigationReady: vi.fn(),
+  getNotificationSettings: vi.fn(),
+  setNotificationSettings: vi.fn(async (s: unknown) => s),
+  onNotificationSettingsChanged: vi.fn(),
+  acknowledgeAgentOutcome: vi.fn(),
+  playNotificationSound: vi.fn(),
+}));
 
-
-vi.mock("./lib/tauri", () => ({
+vi.mock("./lib/tauri", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./lib/tauri")>()),
   isDemoMode: vi.fn(async () => false),
   listExternalWorktrees: vi.fn(async () => []),
   discardWindowSession: vi.fn(async () => undefined),
@@ -145,8 +169,6 @@ vi.mock("./lib/tauri", () => ({
   openNewWindow: vi.fn(async () => undefined),
   listenDagRunUpdated: vi.fn(() => Promise.resolve(() => undefined)),
   listenDagWatchStatus: vi.fn(async () => () => undefined),
-  // The notification coordinator re-consults the authoritative OS permission status before it
-  // trusts an earlier denial, so the mock has to answer it or every dispatch rejects.
   getNotificationPermissionStatus: vi.fn(async () => ({ authorization: "authorized" })),
   requestNotificationPermission: vi.fn(async () => ({ granted: true })),
   watchDagProject: vi.fn((projectPath: string) => Promise.resolve({ projectPath, runs: [] })),
@@ -206,15 +228,16 @@ vi.mock("./lib/tauri", () => ({
   onSelectActivityModeMenu: native.onSelectActivityModeMenu,
   onSelectWorktreeMenu: native.onSelectWorktreeMenu,
   onTerminalLifecycle: native.onTerminalLifecycle,
+  onTerminalRemoteStatus: native.onTerminalRemoteStatus,
   onNativeTerminalTitle: async () => () => {},
   onNativeTerminalBell: async () => () => {},
   onNativeTerminalAgentState: async () => () => {},
   onNativeTerminalFocus: async () => () => {},
   onTerminalOutput: native.onTerminalOutput,
   publishFocusedTerminal: native.publishFocusedTerminal,
-  setBadgeCount: native.setBadgeCount,
   onRemoteSelectionRequested: native.onRemoteSelectionRequested,
   onWorktreeChanged: vi.fn().mockResolvedValue(() => {}),
+  reportDesktopWindowFocus: native.reportDesktopWindowFocus,
   bootTrace: vi.fn(async () => undefined),
   setNativeTerminalDomOverlayInput: vi.fn(async () => undefined),
   getCliLauncherStatus: vi.fn(async () => ({
@@ -235,17 +258,20 @@ vi.mock("./lib/tauri", () => ({
   })),
   toIpcError: (error: unknown) => error,
   isStructuredIpcError: (_error: unknown) => false,
-  dispatchNotification: native.dispatchNotification,
-  withdrawNotification: native.withdrawNotification,
+  observeAttention: native.observeAttention,
+  dispatchAttentionAction: native.dispatchAttentionAction,
+  getAttentionSnapshot: native.getAttentionSnapshot,
+  onAttentionSnapshotUpdated: native.onAttentionSnapshotUpdated,
+  onAttentionNavigate: native.onAttentionNavigate,
+  markAttentionNavigationReady: native.markAttentionNavigationReady,
+  getNotificationSettings: native.getNotificationSettings,
+  setNotificationSettings: native.setNotificationSettings,
+  onNotificationSettingsChanged: native.onNotificationSettingsChanged,
   acknowledgeAgentOutcome: native.acknowledgeAgentOutcome,
   playNotificationSound: native.playNotificationSound,
-  onNotificationActivated: native.onNotificationActivated,
-  takeNotificationActivations: native.takeNotificationActivations,
   getSupervisorPanel: panel.load,
   getSupervisorPrs: vi.fn(async () => ({ prs: [], outage: null, refreshedAtMs: 0 })),
   onSupervisorPanelEvent: panel.subscribe,
-  // Team-machine desktop APIs: the summon hotkey registers once on mount, and the panel's
-  // triage port sends through agent-control team ops.
   setGlobalHotkey: vi.fn(async () => ({ status: "unbound" as const })),
   agentControlTeam: vi.fn(async () => ({})),
 }));
@@ -257,19 +283,10 @@ const { setLaneLifecycleTransport } = await import("./lib/sidebarPersistence");
 const { resetAgentOutcomeAcksForTest } = await import("./lib/agentOutcomeAck");
 const { clearHmrWorkspaceState } = await import("./state/hmrWorkspaceState");
 const { toast } = await import("sonner");
-type ActivityNotificationTarget = import("./state/workspaceStore").ActivityNotificationTarget;
 type WorkspaceState = import("./state/workspaceStore").WorkspaceState;
-type ActivityNotificationEvent = import("./state/workspaceStore").ActivityNotificationEvent;
 type LaneLifecycleModel = import("./lib/sidebarPersistence").LaneLifecycleModel;
 type LaneLifecycleTransport = import("./lib/sidebarPersistence").LaneLifecycleTransport;
 
-/**
- * The store reads its server-owned lane lifecycle model through this endpoint on restore and on
- * every worktree-listing change. Left to the default HTTP transport it is a real request to a hub
- * that is not running here, so each read rejects and the store correctly reports "Could not load
- * lane state" - once per read, which the notification assertions see as a second error toast.
- * Answer it the way a hub with no stored lifecycle does: an empty model, no rows to reorder.
- */
 const emptyLaneLifecycleModel: LaneLifecycleModel = { sections: [], revision: 0 };
 function laneView(request: { worktreeKey: string; workspaceId: string; path: string }) {
   return {
@@ -293,38 +310,11 @@ const laneLifecycleEndpoint: LaneLifecycleTransport = {
   importOrder: async () => true,
   reorder: async () => undefined,
 };
-const activityListeners = new Set<(event: ActivityNotificationEvent) => void>();
-function emitActivityTargets(): void {
-  for (const target of currentActivityTargets) {
-    for (const listener of activityListeners) listener({ ...target, previousState: "working" });
-  }
-}
 
-/**
- * The store acknowledges a session the user came back to (input, pane focus, tab activation)
- * through this feed, and the window that announced it has to pull its banner back down.
- */
-const sessionActivitySeenListeners = new Set<(event: { workspaceId: string; sessionId: string }) => void>();
-function emitSessionActivitySeen(workspaceId: string, sessionId: string): void {
-  for (const listener of sessionActivitySeenListeners) listener({ workspaceId, sessionId });
-}
-
-const markTabUnread = vi.fn();
-const markWorktreeUnread = vi.fn();
 const markSessionActivitySeen = vi.fn();
 const dispatchWorkspaceAction = vi.fn();
 const adoptBackendSession = vi.fn();
-// The real store memoizes this callback. Recreating it per render would restart
-// restoration whenever the subscribed restore status changes.
 const restoreWorkspace = vi.fn();
-/**
- * The bell reaches App through the store's global native subscription, so the test fires it the
- * same way the store does rather than through a pane prop that only the foreground tab would have.
- */
-const bellListeners = new Set<(sessionId: string, tabId: string, target?: ActivityNotificationTarget) => void>();
-function emitTerminalBell(sessionId = "sess-1", tabId = "tab-1", target?: ActivityNotificationTarget): void {
-  for (const listener of bellListeners) listener(sessionId, tabId, target);
-}
 
 const storeState = {
   activeWorktreePath: "/repo/main",
@@ -351,11 +341,8 @@ const storeState = {
     { path: "/repo/main", branch: "refs/heads/main" },
     { path: "/repo/feature", branch: "refs/heads/feature" },
   ],
-  unreadTabIds: {} as Record<string, boolean>,
-  unreadWorktreePaths: {} as Record<string, boolean>,
 };
 
-let currentActivityTargets: ActivityNotificationTarget[] = [];
 let storeSpy: any;
 
 const runtime = {
@@ -402,6 +389,37 @@ vi.mock("./components/TerminalSplitView", () => ({
   },
 }));
 
+vi.mock("./components/OnboardingWizard", () => ({
+  OnboardingWizard: () => null,
+  isOnboardingCompleted: () => true,
+  markOnboardingCompleted: () => {},
+}));
+
+vi.mock("./components/ProjectDialogs", () => ({
+  AddProjectDialog: () => null,
+  AddWorktreeDialog: () => null,
+  RemoveProjectDialog: () => null,
+}));
+
+vi.mock("./lib/updater", () => ({
+  startUpdatePolling: () => undefined,
+  registerWindowCloseGuard: () => () => undefined,
+  applyStagedUpdate: async () => undefined,
+  checkForUpdate: async () => undefined,
+  downloadAndInstallUpdate: async () => undefined,
+  getBackgroundUpdateDownload: () => false,
+  getCurrentVersion: async () => null,
+  getUpdateChannel: () => "stable",
+  getUpdateStatus: () => ({ state: "idle" }),
+  setBackgroundUpdateDownload: () => undefined,
+  setUpdateChannel: async () => undefined,
+  stageAvailableUpdate: async () => undefined,
+  subscribeUpdateStatus: () => () => undefined,
+  updatesManagedExternally: async () => false,
+  cancelUpdateDownload: async () => undefined,
+  relaunchApp: async () => undefined,
+}));
+
 const flashedSessions = vi.hoisted(() => [] as string[]);
 const paneFlashSessions = () => [...flashedSessions];
 vi.mock("./lib/paneFlash", async (importOriginal) => ({
@@ -409,16 +427,17 @@ vi.mock("./lib/paneFlash", async (importOriginal) => ({
   flashPane: (sessionId: string) => { flashedSessions.push(sessionId); },
 }));
 
+const { saveNotificationSettings } = await import("./lib/notificationSettings");
+const { isMacShortcutPlatform } = await import("./lib/shortcuts");
 const { emptyPanelSnapshot } = await import("./lib/supervisorPanel/emptySnapshot");
-const { panelSnapshotFixture } = await import("./lib/supervisorPanel/fixtures");
-const { resetDaemonAttentionForTest } = await import("./lib/attentionFeed");
-const { resetNotificationLeaderForTests } = await import("./lib/notificationLeader");
+const { resetAttentionStoreForTests } = await import("./lib/attentionStore");
+const { stopNativeWindowFocusTracking } = await import("./lib/nativeWindowFocus");
 const { App } = await import("./App");
 const { getWorkspaceRestoreStatus, resetWorkspaceRestore } = await import("./state/workspaceRestore");
 const { getWorkspaceSnapshot, setWorkspaceSnapshot, clearWorkspaceSnapshot } = await import("./state/workspaceSnapshotCache");
 const { PROJECTS_STORAGE_KEY, ACTIVE_PROJECT_STORAGE_KEY } = await import("./lib/storageKeys");
 
-function parkedProjectSnapshot(sessionId: string | null): import("./state/workspaceStore").WorkspaceState {
+function parkedProjectSnapshot(sessionId: string | null): WorkspaceState {
   const sessions = sessionId
     ? {
         [sessionId]: {
@@ -454,10 +473,8 @@ function parkedProjectSnapshot(sessionId: string | null): import("./state/worksp
         : {},
     },
     worktreeLayouts: {},
-    unreadTabIds: {},
-    unreadWorktreePaths: {},
     activityBySessionId: {},
-  };
+  } as unknown as WorkspaceState;
 }
 
 function seedTwoProjects() {
@@ -471,11 +488,21 @@ function seedTwoProjects() {
   localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, "default");
 }
 
-describe("App notification coordinator wiring", () => {
+function snapshotWithCounts(counts: Partial<AttentionSnapshot["counts"]>, revision = 1): AttentionSnapshot {
+  return {
+    ...EMPTY_SNAPSHOT,
+    revision,
+    counts: {
+      ...EMPTY_SNAPSHOT.counts,
+      ...counts,
+    },
+  };
+}
+
+describe("App notification & attention wiring", () => {
   beforeEach(() => {
-    completionSettleMs = 0;
-    resetDaemonAttentionForTest();
-    resetNotificationLeaderForTests();
+    stopNativeWindowFocusTracking();
+    resetAttentionStoreForTests();
     resetAgentOutcomeAcksForTest();
     native.acknowledgeAgentOutcome.mockReset().mockResolvedValue(undefined);
     flashedSessions.length = 0;
@@ -504,62 +531,52 @@ describe("App notification coordinator wiring", () => {
     native.loadSession.mockResolvedValue(null);
     native.listTerminalSessions.mockReset();
     native.listTerminalSessions.mockResolvedValue([]);
-    native.setBadgeCount.mockReset();
-    native.setBadgeCount.mockResolvedValue({ supported: true, count: 0 });
-    native.onNewTerminalTabMenu.mockReset();
-    native.onNewTerminalTabMenu.mockResolvedValue(() => {});
-    native.onCloseTabMenu.mockReset();
-    native.onCloseTabMenu.mockResolvedValue(() => {});
-    native.onSelectTabMenu.mockReset();
-    native.onSelectTabMenu.mockResolvedValue(() => {});
-    native.onNextTabMenu.mockReset();
-    native.onNextTabMenu.mockResolvedValue(() => {});
-    native.onPrevTabMenu.mockReset();
-    native.onPrevTabMenu.mockResolvedValue(() => {});
-    native.onSplitRightMenu.mockReset();
-    native.onSplitRightMenu.mockResolvedValue(() => {});
-    native.onSplitDownMenu.mockReset();
-    native.onSplitDownMenu.mockResolvedValue(() => {});
-    native.onCommandPaletteMenu.mockReset();
-    native.onCommandPaletteMenu.mockResolvedValue(() => {});
-    native.onToggleSidebarMenu.mockReset();
-    native.onToggleSidebarMenu.mockResolvedValue(() => {});
-    native.onOpenSettingsMenu.mockReset();
-    native.onOpenSettingsMenu.mockResolvedValue(() => {});
-    native.onSelectActivityModeMenu.mockReset();
-    native.onSelectActivityModeMenu.mockResolvedValue(() => {});
-    native.onSelectWorktreeMenu.mockReset();
-    native.onSelectWorktreeMenu.mockResolvedValue(() => {});
-    native.onTerminalLifecycle.mockReset();
-    native.onTerminalLifecycle.mockResolvedValue(() => {});
-    native.onTerminalOutput.mockReset();
-    native.onTerminalOutput.mockResolvedValue(() => {});
-    native.onRemoteSelectionRequested.mockReset();
-    native.onRemoteSelectionRequested.mockResolvedValue(() => {});
-    native.dispatchNotification.mockReset();
-    native.withdrawNotification.mockReset();
-    native.withdrawNotification.mockResolvedValue(undefined);
+    native.onNewTerminalTabMenu.mockReset().mockResolvedValue(() => {});
+    native.onNewWindowMenu.mockReset().mockResolvedValue(() => {});
+    native.onCloseTabMenu.mockReset().mockResolvedValue(() => {});
+    native.onSelectTabMenu.mockReset().mockResolvedValue(() => {});
+    native.onNextTabMenu.mockReset().mockResolvedValue(() => {});
+    native.onPrevTabMenu.mockReset().mockResolvedValue(() => {});
+    native.onSplitRightMenu.mockReset().mockResolvedValue(() => {});
+    native.onSplitDownMenu.mockReset().mockResolvedValue(() => {});
+    native.onCommandPaletteMenu.mockReset().mockResolvedValue(() => {});
+    native.onToggleSidebarMenu.mockReset().mockResolvedValue(() => {});
+    native.onOpenSettingsMenu.mockReset().mockResolvedValue(() => {});
+    native.onSelectActivityModeMenu.mockReset().mockResolvedValue(() => {});
+    native.onSelectWorktreeMenu.mockReset().mockResolvedValue(() => {});
+    native.onTerminalLifecycle.mockReset().mockResolvedValue(() => {});
+    native.onTerminalOutput.mockReset().mockResolvedValue(() => {});
+    native.onTerminalRemoteStatus.mockReset().mockResolvedValue(() => {});
+    native.onRemoteSelectionRequested.mockReset().mockResolvedValue(() => {});
+    native.onWorktreeChanged.mockReset().mockResolvedValue(() => {});
+    native.reportDesktopWindowFocus.mockReset().mockResolvedValue(undefined);
+    native.publishFocusedTerminal.mockReset().mockResolvedValue(undefined);
+    native.observeAttention.mockReset().mockResolvedValue(undefined);
+    native.dispatchAttentionAction.mockReset().mockResolvedValue(undefined);
+    native.getAttentionSnapshot.mockReset().mockResolvedValue(EMPTY_SNAPSHOT);
+    native.onAttentionSnapshotUpdated.mockClear();
+    native.onAttentionNavigate.mockClear();
+    native.markAttentionNavigationReady.mockReset().mockResolvedValue(undefined);
+    native.getNotificationSettings.mockReset().mockResolvedValue({});
+    native.setNotificationSettings.mockReset().mockImplementation(async (s: unknown) => s);
+    native.onNotificationSettingsChanged.mockReset().mockResolvedValue(() => {});
     native.playNotificationSound.mockReset();
-    markTabUnread.mockReset();
-    markWorktreeUnread.mockReset();
+    attentionNavigateListener = null;
+    attentionSnapshotListener = null;
+    nativeFocusChanged = null;
+    nativeFocusTrackingReady = new Promise<void>((resolve) => {
+      resolveNativeFocusTrackingReady = resolve;
+    });
     markSessionActivitySeen.mockReset();
     dispatchWorkspaceAction.mockReset();
     adoptBackendSession.mockReset();
     adoptBackendSession.mockResolvedValue("tab-adopted");
     restoreWorkspace.mockReset();
-    native.onNotificationActivated.mockClear();
-    native.takeNotificationActivations.mockClear();
-    notificationActivationListener = null;
-    activationQueue = [];
-    bellListeners.clear();
-    activityListeners.clear();
-    sessionActivitySeenListeners.clear();
-    currentActivityTargets = [];
 
     vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
 
     let mountedState = storeState as unknown as WorkspaceState;
-    const storeActivity = workspaceActivityDouble(() => mountedState, () => ({ activityNotificationTargets: currentActivityTargets }));
+    const storeActivity = workspaceActivityDouble(() => mountedState);
     storeSpy = vi.spyOn(workspaceStoreModule, "useWorkspaceStore").mockImplementation((options) => ({
       state: mountedState = getWorkspaceSnapshot(options?.workspaceId ?? "default")
         ?? { ...storeState, workspaceId: options?.workspaceId ?? "default" } as unknown as WorkspaceState,
@@ -568,20 +585,8 @@ describe("App notification coordinator wiring", () => {
       agents: [],
       tabActivity: {},
       worktreeActivity: {},
-      activityNotificationTargets: currentActivityTargets,
-      subscribeActivityNotification: (listener: (event: ActivityNotificationEvent) => void) => {
-        activityListeners.add(listener);
-        return () => { activityListeners.delete(listener); };
-      },
-      subscribeSessionActivitySeen: (listener: (event: { workspaceId: string; sessionId: string }) => void) => {
-        sessionActivitySeenListeners.add(listener);
-        return () => { sessionActivitySeenListeners.delete(listener); };
-      },
-      markTabUnread,
-      markWorktreeUnread,
+      subscribeSessionActivitySeen: () => () => undefined,
       markSessionActivitySeen,
-      clearTabUnread: vi.fn(),
-      clearWorktreeUnread: vi.fn(),
       activateTab: vi.fn(),
       closeTab: vi.fn(),
       closeOtherTabs: vi.fn(),
@@ -609,12 +614,6 @@ describe("App notification coordinator wiring", () => {
       syncWorktrees: vi.fn(),
       restoreWorkspace,
       updateSessionTitleActivity: vi.fn(),
-      subscribeTerminalBell: (listener: (sessionId: string, tabId: string, target?: ActivityNotificationTarget) => void) => {
-        bellListeners.add(listener);
-        return () => {
-          bellListeners.delete(listener);
-        };
-      },
       dispatchWorkspaceAction,
       adoptBackendSession,
     } as any));
@@ -623,8 +622,8 @@ describe("App notification coordinator wiring", () => {
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
-    resetDaemonAttentionForTest();
-    resetNotificationLeaderForTests();
+    stopNativeWindowFocusTracking();
+    resetAttentionStoreForTests();
     setLaneLifecycleTransport(null);
     clearHmrWorkspaceState();
     clearWorkspaceSnapshot();
@@ -738,111 +737,32 @@ describe("App notification coordinator wiring", () => {
     }
   });
 
-  it("withdraws a non-agent terminal bell through the session acknowledgment feed", async () => {
+  it("reports window presence and active session to Rust via observeAttention on native focus once per focus event", async () => {
+    native.isTauriRuntime.mockReturnValue(true);
     vi.spyOn(document, "hasFocus").mockReturnValue(false);
+
     await act(async () => { render(<App />); });
     await nativeFocusTrackingReady;
-    act(() => { nativeFocusChanged?.({ payload: false }); });
+
+    expect(native.observeAttention).toHaveBeenCalledWith({
+      windowLabel: "main",
+      activityMode: "worktrees",
+      activeSessionRef: "local:backend-sess-1",
+      interactedAtMs: null,
+    });
+
+    native.observeAttention.mockClear();
     await act(async () => {
-      emitTerminalBell("sess-1", "tab-1", {
-        workspaceId: "default", sessionId: "sess-1", tabId: "tab-1",
-        worktreePath: "/repo/main", worktreeLabel: "main", terminalTitle: "shell",
-        agentLabel: undefined, state: "done",
-      });
+      nativeFocusChanged?.({ payload: true });
     });
-    expect(native.dispatchNotification).toHaveBeenCalledWith(expect.objectContaining({
-      source: "terminal-bell", notificationId: expect.any(String),
-      target: { workspaceId: "default", sessionId: "sess-1" },
-    }));
-    await act(async () => { emitSessionActivitySeen("default", "sess-1"); });
-    expect(native.withdrawNotification).toHaveBeenCalledWith({ workspaceId: "default", sessionId: "sess-1" });
-  });
 
-  it("settles a background completion for 2s and cancels a working bounce", async () => {
-    vi.useFakeTimers();
-    completionSettleMs = 2000;
-    vi.spyOn(document, "hasFocus").mockReturnValue(false);
-    await act(async () => { render(<App />); });
-    await nativeFocusTrackingReady;
-    act(() => { nativeFocusChanged?.({ payload: false }); });
-    const edge: ActivityNotificationEvent = {
-      workspaceId: "default", sessionId: "sess-1", tabId: "tab-1",
-      worktreePath: "/repo/main", worktreeLabel: "main", terminalTitle: "codex",
-      agentLabel: "Codex", previousState: "working", state: "done",
-    };
-    const emit = (event: ActivityNotificationEvent) => act(() => {
-      for (const listener of activityListeners) listener(event);
+    expect(native.observeAttention).toHaveBeenCalledTimes(1);
+    expect(native.observeAttention).toHaveBeenCalledWith({
+      windowLabel: "main",
+      activityMode: "worktrees",
+      activeSessionRef: "local:backend-sess-1",
+      interactedAtMs: expect.any(Number),
     });
-    emit(edge);
-    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
-    emit({ ...edge, previousState: "done", state: "working" });
-    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
-    expect(native.dispatchNotification).not.toHaveBeenCalled();
-    expect(native.playNotificationSound).not.toHaveBeenCalled();
-    emit(edge);
-    await act(async () => { await vi.advanceTimersByTimeAsync(1999); });
-    expect(native.dispatchNotification).not.toHaveBeenCalled();
-    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
-    expect(native.dispatchNotification).toHaveBeenCalledTimes(1);
-    expect(native.playNotificationSound).toHaveBeenCalledTimes(1);
-  });
-
-  it.each(["native", "dom"])("%s focus acknowledges only the active split episode despite permission denial", async (surface) => {
-    vi.spyOn(document, "hasFocus").mockReturnValue(false);
-    nativeFocusChanged?.({ payload: false });
-    const statusStore = await import("./lib/sessionStatusStore");
-    statusStore.resetSessionStatusStoreForTests();
-    panel.load.mockResolvedValue({ ...emptyPanelSnapshot(), setupRequired: false });
-    const hook = resetFixture(2);
-    const original = storeSpy.getMockImplementation();
-    storeSpy.mockImplementation((options: { workspaceId: string }) => ({
-      ...original(options), state: hook.result.current.state,
-      markSessionActivitySeen: hook.result.current.markSessionActivitySeen,
-    }));
-    native.acknowledgeAgentOutcome.mockRejectedValue(new Error("offline"));
-    native.withdrawNotification.mockRejectedValue(new Error("permission denied"));
-    native.dispatchNotification.mockResolvedValue({ submitted: false, reason: "blocked-by-system" });
-    await act(async () => { render(<App />); });
-    await nativeFocusTrackingReady;
-    act(() => { nativeFocusChanged?.({ payload: false }); });
-    const session: import("./lib/supervisorPanel/contract").FleetSession = {
-      ...panelSnapshotFixture.sessions[0], sessionRef: "local:backend-1",
-      episodeId: "episode-active", pendingPrompt: null, updatedAtMs: Date.now(),
-      attention: { axes: panelSnapshotFixture.sessions[0].attention?.axes ?? {
-        demand: "none", activity: "stopped", completion: "none", read: "read", ownership: "owner",
-      }, group: "unread" },
-    };
-    act(() => { statusStore.applySessionStatusEvent({ type: "panel.session", session }); });
-    native.acknowledgeAgentOutcome.mockClear();
-    await act(async () => {
-      if (surface === "native") nativeFocusChanged?.({ payload: true });
-      else window.dispatchEvent(new Event("focus"));
-    });
-    expect(native.acknowledgeAgentOutcome).toHaveBeenCalledWith("backend-1", "episode-active");
-    expect(native.acknowledgeAgentOutcome.mock.calls.every(([id]) => id === "backend-1")).toBe(true);
-    expect(native.withdrawNotification).toHaveBeenCalledWith({ workspaceId: "default", sessionId: "sess-1" });
-    expect(hook.result.current.state.activityBySessionId?.["sess-1"]?.seen).toBe(true);
-    expect(hook.result.current.state.activityBySessionId?.["sess-2"]?.seen).toBe(false);
-    expect(statusStore.getSessionStatusSnapshot().sessionsByRef.get(session.sessionRef)?.attention?.group).toBe("seen");
-  });
-
-  it("CRITERION 2: clicking the bell button while the window is UNFOCUSED calls dispatchNotification with source: 'terminal-bell' and marks tab and worktree unread", async () => {
-    vi.spyOn(document, "hasFocus").mockReturnValue(false);
-
-    render(<App />);
-
-    emitTerminalBell();
-
-    expect(native.dispatchNotification).toHaveBeenCalledTimes(1);
-    expect(native.dispatchNotification).toHaveBeenCalledWith(
-      expect.objectContaining({
-        source: "terminal-bell",
-        workspaceLabel: "default",
-      }),
-    );
-    expect(native.playNotificationSound).toHaveBeenCalledTimes(1);
-    expect(markTabUnread).toHaveBeenCalledWith("tab-1", undefined);
-    expect(markWorktreeUnread).toHaveBeenCalledWith("/repo/main", undefined);
   });
 
   it("starts DAG subscriptions when the registered project list is remote-only", async () => {
@@ -857,238 +777,7 @@ describe("App notification coordinator wiring", () => {
     expect(dagBridge.watchDagPairedProject).toHaveBeenCalledWith(pairedWorkspace, "/srv/paired-dag");
   });
 
-  it.each([
-    { repoRoot: "/srv/Orca/", hostLabel: "Build machine", grouped: false, expected: "Orca (Build machine)" },
-    { repoRoot: "C:\\work\\Orca\\", hostLabel: "Build machine", grouped: false, expected: "Orca (Build machine)" },
-    { repoRoot: "/", hostLabel: undefined, grouped: false, expected: "/ (build)" },
-    { repoRoot: "/srv/Orca", hostLabel: "Build machine", grouped: true, expected: "Orca" },
-  ])("forwards SSH labels for agent completion and both bell paths: $expected at $repoRoot", async ({ repoRoot, hostLabel, grouped, expected }) => {
-    vi.spyOn(document, "hasFocus").mockReturnValue(false);
-    const workspaceId = "ssh:build:orca";
-    const gitRemote = "git@github.com:example/orca.git";
-    localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([
-      { workspaceId: "default", repoRoot: ".", gitRoot: null },
-      { workspaceId, repoRoot, hostLabel, target: { kind: "ssh", hostId: "build" }, gitRemote },
-      ...(grouped ? [{ workspaceId: "local-orca", repoRoot: "/local/orca", gitRemote }] : []),
-    ]));
-    const snapshot = parkedProjectSnapshot("sess-remote");
-    snapshot.workspaceId = workspaceId;
-    snapshot.activityBySessionId = {
-      "sess-remote": { state: "done", title: "codex run", isAgent: true, agentType: "codex" },
-    };
-    const [target] = workspaceStoreModule.selectActivityNotificationTargets(snapshot);
-    expect(target).toMatchObject({ workspaceId, workspaceLabel: expected });
-    currentActivityTargets = [target];
-
-    render(<App />);
-    await nativeFocusTrackingReady;
-    nativeFocusChanged?.({ payload: false });
-    emitActivityTargets();
-    expect(native.dispatchNotification).toHaveBeenLastCalledWith(expect.objectContaining({
-      source: "agent-task-complete", workspaceLabel: expected,
-      target: { workspaceId, sessionId: "sess-remote" },
-    }));
-
-    // Explicit event targets belong to the emitting workspace, not the mounted project.
-    emitTerminalBell("bell-remote", "tab-r", { ...target, sessionId: "bell-remote" });
-    expect(native.dispatchNotification).toHaveBeenLastCalledWith(expect.objectContaining({
-      source: "terminal-bell", workspaceLabel: expected,
-      target: { workspaceId, sessionId: "bell-remote" },
-    }));
-
-    cleanup();
-    currentActivityTargets = [];
-    setWorkspaceSnapshot("default", snapshot);
-    render(<App />);
-    emitTerminalBell("sess-remote", "tab-r");
-    expect(native.dispatchNotification).toHaveBeenLastCalledWith(expect.objectContaining({
-      source: "terminal-bell", workspaceLabel: expected,
-    }));
-  });
-
-  it("CRITERION 2b: clicking the bell button while the window is FOCUSED calls dispatchNotification ZERO times", async () => {
-    vi.spyOn(document, "hasFocus").mockReturnValue(true);
-
-    render(<App />);
-    await nativeFocusTrackingReady;
-    nativeFocusChanged?.({ payload: true });
-
-    emitTerminalBell();
-
-    expect(native.dispatchNotification).not.toHaveBeenCalled();
-    expect(native.playNotificationSound).not.toHaveBeenCalled();
-    expect(markTabUnread).not.toHaveBeenCalled();
-    expect(markWorktreeUnread).not.toHaveBeenCalled();
-  });
-
-  it("CRITERION 1: a background agent transitioning working -> done calls dispatchNotification with source: 'agent-task-complete' while unfocused", async () => {
-    vi.spyOn(document, "hasFocus").mockReturnValue(false);
-
-    currentActivityTargets = [
-      {
-        sessionId: "sess-1",
-        tabId: "tab-1",
-        worktreePath: "/repo/main",
-        worktreeLabel: "main",
-        agentLabel: "codex",
-        terminalTitle: "codex run",
-        state: "working",
-      },
-    ];
-
-    const { rerender } = render(<App />);
-    await nativeFocusTrackingReady;
-    nativeFocusChanged?.({ payload: false });
-
-    expect(native.dispatchNotification).not.toHaveBeenCalled();
-
-    currentActivityTargets = [
-      {
-        sessionId: "sess-1",
-        tabId: "tab-1",
-        worktreePath: "/repo/main",
-        worktreeLabel: "main",
-        agentLabel: "codex",
-        terminalTitle: "codex run",
-        state: "done",
-      },
-    ];
-
-    emitActivityTargets();
-    rerender(<App />);
-
-    expect(native.dispatchNotification).toHaveBeenCalledTimes(1);
-    expect(native.dispatchNotification).toHaveBeenCalledWith(
-      expect.objectContaining({
-        source: "agent-task-complete",
-        worktreeLabel: "main",
-        terminalTitle: "codex run",
-        agentLabel: "codex",
-      }),
-    );
-    expect(native.playNotificationSound).toHaveBeenCalledTimes(1);
-    expect(markTabUnread).toHaveBeenCalledWith("tab-1", undefined);
-    expect(markWorktreeUnread).toHaveBeenCalledWith("/repo/main", undefined);
-  });
-
-  it("uses native background focus when the DOM incorrectly reports focused", async () => {
-    vi.spyOn(document, "hasFocus").mockReturnValue(true);
-    Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
-
-    currentActivityTargets = [
-      {
-        sessionId: "sess-1",
-        tabId: "tab-1",
-        worktreePath: "/repo/main",
-        worktreeLabel: "main",
-        agentLabel: "codex",
-        terminalTitle: "codex run",
-        state: "working",
-      },
-    ];
-
-    const { rerender } = render(<App />);
-    await nativeFocusTrackingReady;
-    nativeFocusChanged?.({ payload: false });
-
-    currentActivityTargets = [
-      {
-        sessionId: "sess-1",
-        tabId: "tab-1",
-        worktreePath: "/repo/main",
-        worktreeLabel: "main",
-        agentLabel: "codex",
-        terminalTitle: "codex run",
-        state: "done",
-      },
-    ];
-
-    emitActivityTargets();
-    rerender(<App />);
-
-    expect(native.dispatchNotification).toHaveBeenCalledWith(
-      expect.objectContaining({ source: "agent-task-complete" }),
-    );
-    expect(markTabUnread).toHaveBeenCalledWith("tab-1", undefined);
-    expect(markWorktreeUnread).toHaveBeenCalledWith("/repo/main", undefined);
-  });
-
-  it("CRITERION 1b: a background agent transitioning working -> done while FOCUSED dispatches nothing", async () => {
-    vi.spyOn(document, "hasFocus").mockReturnValue(true);
-
-    currentActivityTargets = [
-      {
-        sessionId: "sess-1",
-        tabId: "tab-1",
-        worktreePath: "/repo/main",
-        worktreeLabel: "main",
-        agentLabel: "codex",
-        terminalTitle: "codex run",
-        state: "working",
-      },
-    ];
-
-    const { rerender } = render(<App />);
-    await nativeFocusTrackingReady;
-    nativeFocusChanged?.({ payload: true });
-
-    expect(native.dispatchNotification).not.toHaveBeenCalled();
-
-    currentActivityTargets = [
-      {
-        sessionId: "sess-1",
-        tabId: "tab-1",
-        worktreePath: "/repo/main",
-        worktreeLabel: "main",
-        agentLabel: "codex",
-        terminalTitle: "codex run",
-        state: "done",
-      },
-    ];
-
-    emitActivityTargets();
-    rerender(<App />);
-
-    expect(native.dispatchNotification).not.toHaveBeenCalled();
-    expect(native.playNotificationSound).not.toHaveBeenCalled();
-    expect(markTabUnread).not.toHaveBeenCalled();
-    expect(markWorktreeUnread).not.toHaveBeenCalled();
-  });
-
-  it("withdraws the banner it raised once the user acknowledges that session", async () => {
-    vi.spyOn(document, "hasFocus").mockReturnValue(false);
-    currentActivityTargets = [
-      {
-        workspaceId: "default",
-        workspaceLabel: "default",
-        sessionId: "sess-1",
-        tabId: "tab-1",
-        worktreePath: "/repo/main",
-        worktreeLabel: "main",
-        agentLabel: "codex",
-        terminalTitle: "codex run",
-        state: "done",
-      },
-    ];
-
-    await act(async () => { render(<App />); });
-    await nativeFocusTrackingReady;
-    nativeFocusChanged?.({ payload: false });
-    await act(async () => { emitActivityTargets(); });
-    expect(native.dispatchNotification).toHaveBeenCalledWith(
-      expect.objectContaining({ target: { workspaceId: "default", sessionId: "sess-1" } }),
-    );
-    expect(native.withdrawNotification).not.toHaveBeenCalled();
-
-    // Coming back to the pane acknowledges the session, and the banner announcing it must go.
-    await act(async () => { emitSessionActivitySeen("default", "sess-1"); });
-    expect(native.withdrawNotification).toHaveBeenCalledWith({ workspaceId: "default", sessionId: "sess-1" });
-  });
-
   describe("supervisor panel navigation and the collapsed badge", () => {
-    // A Supervisor panel row names its session `<hostId>:<backendSessionId>`; the desktop focuses
-    // the open pane behind it through the same path a notification uses. A session no open pane
-    // runs has a backend id nothing resolves, so its row can lead nowhere.
     const openBackendIds: Record<string, string> = { "default/sess-1": "backend-sess-1", "other/sess-remote": "backend-other" };
     const backendOf = (workspaceId: string, sessionId: string) =>
       openBackendIds[`${workspaceId}/${sessionId}`] ?? `backend-gone-${workspaceId}-${sessionId}`;
@@ -1115,12 +804,9 @@ describe("App notification coordinator wiring", () => {
       },
     );
 
-    // A session an agent or the supervisor started on this computer has no pane yet: its row
-    // attaches it as the active tab by backend id (nothing is spawned), instead of a dead end.
     it("attaches a local daemon session that no pane shows as the active tab", async () => {
       native.listTerminalSessions.mockResolvedValue([{ sessionId: "backend-new", worktreePath: null, running: true }]);
       const info = vi.spyOn(toast, "info");
-      // Adoption waits for the active project's restore, like a window-move adoption does.
       seedTwoProjects();
       await act(async () => { render(<App />); });
       await waitFor(() => expect(getWorkspaceRestoreStatus("default")).toBe("restored"));
@@ -1220,15 +906,18 @@ describe("App notification coordinator wiring", () => {
       expect(view.queryByTestId("attention-inbox")).toBeNull();
     });
 
-    it("hands the sidebar the panel's decision count for its Inbox button", async () => {
-      panel.load.mockResolvedValue(panelSnapshotFixture);
+    it("hands the sidebar the AttentionSnapshot inbox count for its Inbox button", async () => {
+      native.isTauriRuntime.mockReturnValue(true);
       render(<App />);
-      await act(async () => { await Promise.all(panel.load.mock.results.map((result) => result.value)); });
+      await waitFor(() => expect(attentionSnapshotListener).not.toBeNull());
 
-      expect(sidebarProps.inboxCount).toBe(panelSnapshotFixture.decisions.length);
+      act(() => {
+        attentionSnapshotListener?.(snapshotWithCounts({ inboxStage: 2, inboxCenter: 1 }, 2));
+      });
+
+      expect(sidebarProps.inboxCount).toBe(3);
     });
 
-    // Defect 2: non-mac platforms use ctrlKey instead of metaKey
     it("reveals the collapsed sidebar with the notifications shortcut instead of opening an inbox", async () => {
       const isMac = isMacShortcutPlatform();
       const view = render(<App />);
@@ -1243,7 +932,6 @@ describe("App notification coordinator wiring", () => {
       key("KeyI", true);
       expect(view.getByTestId("desktop-supervisor-workspace")).toBeInTheDocument();
 
-      // Already open: the shortcut leaves it open.
       key("KeyI", true);
       expect(view.getByTestId("desktop-supervisor-workspace")).toBeInTheDocument();
     });
@@ -1255,133 +943,99 @@ describe("App notification coordinator wiring", () => {
       }));
     });
 
-    it("counts the panel's decisions on the Activity Bar and opens the Supervisor workspace from it", async () => {
-      panel.load.mockResolvedValue(panelSnapshotFixture);
+    it("counts attention.counts.supervisorNeedsYou on the Activity Bar and opens the Supervisor workspace from it", async () => {
+      native.isTauriRuntime.mockReturnValue(true);
       const view = render(<App />);
-      await act(async () => { await Promise.all(panel.load.mock.results.map((result) => result.value)); });
+      await waitFor(() => expect(attentionSnapshotListener).not.toBeNull());
+      act(() => {
+        attentionSnapshotListener?.(snapshotWithCounts({ supervisorNeedsYou: 2 }, 3));
+      });
       collapse();
       expect(view.queryByTestId("mock-sidebar")).toBeNull();
-      // The rail stays visible when Cmd+B hides the drawer, and carries the decision count.
-      expect(view.getByTestId("collapsed-attention-badge")).toHaveTextContent(String(panelSnapshotFixture.decisions.length));
+      expect(view.getByTestId("collapsed-attention-badge")).toHaveTextContent("2");
 
       fireEvent.click(view.getByRole("tab", { name: "Supervisor" }));
 
       expect(view.getByTestId("desktop-supervisor-workspace")).toBeInTheDocument();
     });
 
-    it("counts waiting sessions like the Supervisor screen, never double-counts their decisions and ignores agent completions", async () => {
-      currentActivityTargets = [{
-        workspaceId: "default", workspaceLabel: "Project", sessionId: "sess-1", tabId: "tab-1",
-        worktreePath: "/repo/main", worktreeLabel: "main", agentLabel: "Codex", terminalTitle: "Task", state: "done",
-      }];
-      panel.load.mockResolvedValue({ ...panelSnapshotFixture, decisions: [] });
-      const view = render(<App />);
-      await act(async () => { await Promise.all(panel.load.mock.results.map((result) => result.value)); });
-      await nativeFocusTrackingReady;
-      nativeFocusChanged?.({ payload: false });
-      act(() => { emitActivityTargets(); });
-      collapse();
-      // The rail counts what the Supervisor screen's Needs you counts: the two blocked sessions
-      // waiting on the owner. A finished agent is a desktop notification, never part of it.
-      const waiting = String(panelSnapshotFixture.sessions.filter((session) => session.state === "blocked").length);
-      expect(view.getByTestId("collapsed-attention-badge")).toHaveTextContent(waiting);
-      expect(view.getByRole("tab", { name: "Supervisor" })).toBeInTheDocument();
-
-      // A decision on a waiting session is the same thing waiting, not one more.
-      const [decision] = panelSnapshotFixture.decisions;
-      act(() => { panel.handlers.forEach((handler) => handler({ type: "panel.decision", sessionRef: decision.sessionRef, decision })); });
-      expect(view.getByTestId("collapsed-attention-badge")).toHaveTextContent(waiting);
-
-      act(() => { panel.handlers.forEach((handler) => handler({ type: "panel.decision", sessionRef: decision.sessionRef, decision: null })); });
-      expect(view.getByTestId("collapsed-attention-badge")).toHaveTextContent(waiting);
-    });
-
     it("writes no per-desktop notification history to storage", async () => {
-      currentActivityTargets = [{
-        workspaceId: "default", workspaceLabel: "Project", sessionId: "sess-1", tabId: "tab-1",
-        worktreePath: "/repo/main", worktreeLabel: "main", agentLabel: "Codex", terminalTitle: "Task", state: "done",
-      }];
       await act(async () => { render(<App />); });
-      await nativeFocusTrackingReady;
-      nativeFocusChanged?.({ payload: false });
-      act(() => { emitActivityTargets(); emitTerminalBell(); });
       window.dispatchEvent(new Event("pagehide"));
       const keys = Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i) ?? "");
       expect(keys.filter((key) => key.includes("notifications.history"))).toEqual([]);
     });
   });
 
-  describe("activation navigation", () => {
-    it("recovers a startup click and focuses the active project's target", async () => {
-      activationQueue = [{ workspaceId: "default", sessionId: "sess-1" }];
+  describe("attention_navigate routing", () => {
+    it("registers attention_navigate listener, signals readiness, and navigates on session target", async () => {
+      native.isTauriRuntime.mockReturnValue(true);
       await act(async () => { render(<App />); });
-      expect(dispatchWorkspaceAction).toHaveBeenCalledWith({ type: "FOCUS_EXISTING_SESSION", sessionId: "sess-1" });
-      expect(native.onNotificationActivated.mock.invocationCallOrder[0])
-        .toBeLessThan(native.takeNotificationActivations.mock.invocationCallOrder[0]);
-    });
+      await waitFor(() => expect(attentionNavigateListener).not.toBeNull());
+      expect(native.markAttentionNavigationReady).toHaveBeenCalledTimes(1);
 
-    it("navigates on a live click by draining the same queue", async () => {
-      await act(async () => { render(<App />); });
       dispatchWorkspaceAction.mockClear();
-      activationQueue = [{ workspaceId: "default", sessionId: "sess-2" }];
-      await act(async () => { notificationActivationListener?.(); });
-      expect(dispatchWorkspaceAction).toHaveBeenCalledWith({ type: "FOCUS_EXISTING_SESSION", sessionId: "sess-2" });
-    });
+      await act(async () => {
+        attentionNavigateListener?.({
+          type: "session",
+          hostId: "local",
+          backendSessionId: "backend-sess-1",
+          workspaceHint: "default",
+        });
+      });
 
-    it.each([
-      { workspaceId: "ghost-project", sessionId: "sess-1" },
-      { workspaceId: "default", sessionId: "ghost-session" },
-    ])("rejects a stale click $workspaceId/$sessionId without navigating", async (target) => {
-      await act(async () => { render(<App />); });
-      dispatchWorkspaceAction.mockClear();
-      activationQueue = [target];
-      await act(async () => { notificationActivationListener?.(); });
-      expect(native.takeNotificationActivations).toHaveBeenCalledTimes(2);
-      expect(dispatchWorkspaceAction).not.toHaveBeenCalled();
+      expect(native.dispatchAttentionAction).toHaveBeenCalledWith({
+        type: "acknowledge",
+        key: { type: "session", hostId: "local", backendSessionId: "backend-sess-1" },
+      });
+      expect(dispatchWorkspaceAction).toHaveBeenCalledWith({
+        type: "FOCUS_EXISTING_SESSION",
+        sessionId: "sess-1",
+      });
+      expect(paneFlashSessions()).toContain("sess-1");
     });
 
     it("switches to a parked project and focuses its target after the workspace mounts", async () => {
+      native.isTauriRuntime.mockReturnValue(true);
       seedTwoProjects();
       setWorkspaceSnapshot("other", parkedProjectSnapshot("sess-remote"));
-      activationQueue = [{ workspaceId: "other", sessionId: "sess-remote" }];
       await act(async () => { render(<App />); });
+      await waitFor(() => expect(attentionNavigateListener).not.toBeNull());
+
+      await act(async () => {
+        attentionNavigateListener?.({
+          type: "session",
+          hostId: "local",
+          backendSessionId: "backend-other",
+          workspaceHint: "other",
+        });
+      });
+
       expect(localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY)).toBe("other");
-      expect(dispatchWorkspaceAction).toHaveBeenCalledWith({ type: "FOCUS_EXISTING_SESSION", sessionId: "sess-remote" });
+      expect(dispatchWorkspaceAction).toHaveBeenCalledWith({
+        type: "FOCUS_EXISTING_SESSION",
+        sessionId: "sess-remote",
+      });
     });
 
-    it("does not switch projects for a closed target in another project", async () => {
-      seedTwoProjects();
-      setWorkspaceSnapshot("other", parkedProjectSnapshot(null));
-      const restoreStarted = deferred<void>();
-      const savedSession = deferred<null>();
-      native.loadSession.mockImplementation(() => {
-        restoreStarted.resolve();
-        return savedSession.promise;
-      });
-      await act(async () => { render(<App />); });
-      await restoreStarted.promise;
-      expect(getWorkspaceRestoreStatus("default")).toBe("loading");
-      await act(async () => { savedSession.resolve(null); await savedSession.promise; });
-      expect(getWorkspaceRestoreStatus("default")).toBe("restored");
-      expect(native.loadSession).toHaveBeenCalledTimes(1);
+    it("routes mail navigation target to Mail mode and acknowledges the key", async () => {
+      native.isTauriRuntime.mockReturnValue(true);
+      const view = render(<App />);
+      await waitFor(() => expect(attentionNavigateListener).not.toBeNull());
 
-      dispatchWorkspaceAction.mockClear();
-      const drainStarted = deferred<void>();
-      const activations = deferred<typeof activationQueue>();
-      native.takeNotificationActivations.mockImplementationOnce(() => {
-        drainStarted.resolve();
-        return activations.promise;
-      });
-      expect(notificationActivationListener).not.toBeNull();
-      await act(async () => { notificationActivationListener!(); await drainStarted.promise; });
       await act(async () => {
-        activations.resolve([{ workspaceId: "other", sessionId: "sess-remote" }]);
-        await activations.promise;
+        attentionNavigateListener?.({
+          type: "mail",
+          accountId: "acc-1",
+          emailId: "msg-42",
+        });
       });
-      expect(native.takeNotificationActivations).toHaveBeenCalledTimes(2);
-      expect(localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY)).not.toBe("other");
-      expect(localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY)).toBe("default");
-      expect(dispatchWorkspaceAction).not.toHaveBeenCalled();
+
+      expect(native.dispatchAttentionAction).toHaveBeenCalledWith({
+        type: "acknowledge",
+        key: { type: "mail", accountId: "acc-1", emailId: "msg-42" },
+      });
+      expect(view.getByRole("tab", { name: "Mail" })).toHaveAttribute("aria-selected", "true");
     });
   });
 });

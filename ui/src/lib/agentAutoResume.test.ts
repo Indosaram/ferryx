@@ -49,8 +49,6 @@ function createMockState(overrides: Partial<WorkspaceState> = {}): WorkspaceStat
         },
       },
     },
-    unreadTabIds: {},
-    unreadWorktreePaths: {},
     sessions: {},
     ...overrides,
   };

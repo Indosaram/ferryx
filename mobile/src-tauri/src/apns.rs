@@ -324,6 +324,16 @@ pub fn register_at_launch(app: tauri::AppHandle) {
     });
 }
 
+/// Ensures a 32-byte E2EE push seal key exists for `grant` in shared App Group Keychain (iOS)
+/// or app-private storage (Android), returning its base64url encoding for upload during APNs
+/// registration.
+#[tauri::command]
+pub async fn cmd_mobile_ensure_push_seal_key(grant: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::push_seal::ensure_push_seal_key(&grant))
+        .await
+        .map_err(|error| format!("push seal key worker failed: {error}"))?
+}
+
 /// Asks for alert permission, registers with APNs, and returns the registered token and the
 /// APNs environment that token belongs to.
 ///
@@ -1104,5 +1114,13 @@ mod tests {
         if !state.supported {
             assert!(!state.captured);
         }
+    }
+
+    #[test]
+    fn wire_vector_expected_url_is_accepted_by_validate_tap_url() {
+        let raw = include_str!("../../../contracts/notification-wire-vectors.json");
+        let root: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let url = root["sealedPush"]["alert"]["expectedUrl"].as_str().unwrap();
+        assert_eq!(validate_tap_url(url).as_deref(), Some(url));
     }
 }

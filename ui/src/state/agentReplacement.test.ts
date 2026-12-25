@@ -15,8 +15,6 @@ function fixture(agentType: string | null, providerSession: AgentProviderSession
     activeWorktreePath: "/repo",
     sessions: {},
     layout: createLayoutState(),
-    unreadTabIds: {},
-    unreadWorktreePaths: {},
   };
   return workspaceReducer(state, {
     type: "ADD_TAB_WITH_SESSION",

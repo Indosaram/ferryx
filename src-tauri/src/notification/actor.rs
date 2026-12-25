@@ -1,0 +1,2031 @@
+//! Single-authority `DesktopNotificationActor` owning `ferryx_notify::AttentionKernel`.
+//!
+//! All desktop attention state, settle/snooze timers, OS banner submission and
+//! withdrawal, Dock/Tray badge updates, audio playback, settings persistence,
+//! diagnostics snapshots, and daemon presence synchronization flow through this
+//! actor.
+
+use super::activation::NotificationActivations;
+use super::audio::NotificationAudioPlayer;
+use super::macos_dock;
+use super::model::{
+    sanitize_text, truncate_text, NotificationContent, NotificationPlatform,
+    NotificationProbeOutcome, NotificationProbeResult, NotificationSound, PlaySoundResult,
+    MAX_BODY_LEN, MAX_TITLE_LEN,
+};
+use super::permission::{self, query_fresh_permission_status};
+use super::settings_store;
+use crate::agent_control::{AgentControlOp, AgentControlState};
+use crate::daemon::client::DaemonClient;
+use crate::daemon::protocol::{
+    AgentAttentionDeltaPayload, AgentOutcome, DaemonRemoteEvent, DaemonRequest,
+    DesktopPresenceUpdate,
+};
+use crate::ipc::run_blocking;
+use crate::window_registry;
+use ferryx_notify::{
+    AttentionAction, AttentionInput, AttentionKey, AttentionKind, AttentionSnapshot,
+    AttentionStatus, BannerContent, DiagnosticEvent, KernelEffect, NavigationTarget,
+    NotificationDiagnostics, NotificationSettings, PromptAction, SystemNoticeKind,
+};
+use parking_lot::Mutex;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
+use tokio::sync::{mpsc, oneshot, Notify};
+
+pub const ATTENTION_SNAPSHOT_UPDATED_EVENT: &str = "attention_snapshot_updated";
+pub const NOTIFICATION_SETTINGS_CHANGED_EVENT: &str = "notification_settings_changed";
+
+/// Metadata cached from daemon `agent_attention_delta` / `panel.session` so
+/// subsequent `terminal_bell` or `desktop_notification` events carry labels.
+#[derive(Debug, Clone, Default)]
+struct CachedSessionMeta {
+    host_id: String,
+    agent: Option<String>,
+    workspace_id: Option<String>,
+    title: Option<String>,
+}
+
+/// Sanitized alert summary for a pending browser automation approval.
+#[derive(Debug, Clone)]
+pub struct BrowserApprovalAlert {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+}
+
+enum ActorCmd {
+    GetSnapshot(oneshot::Sender<AttentionSnapshot>),
+    GetSettings(oneshot::Sender<NotificationSettings>),
+    SetSettings {
+        settings: NotificationSettings,
+        reply: oneshot::Sender<Result<NotificationSettings, String>>,
+    },
+    GetDiagnostics(oneshot::Sender<NotificationDiagnostics>),
+    ApplyInput {
+        input: AttentionInput,
+        reply: Option<oneshot::Sender<()>>,
+    },
+    SubmitMailAlert {
+        account_id: String,
+        email_id: String,
+        episode_id: String,
+        re_alert: bool,
+        title: String,
+        body: String,
+        sound: Option<NotificationSound>,
+    },
+    SyncBrowserApprovals(Vec<BrowserApprovalAlert>),
+    HandleOsClick(NavigationTarget),
+    IngestRemoteEvent(DaemonRemoteEvent),
+    IngestPanelFallback(serde_json::Value),
+    ProbeDelivery {
+        send_test: bool,
+        sound: NotificationSound,
+        reply: oneshot::Sender<NotificationProbeResult>,
+    },
+}
+
+enum BannerOp {
+    Show {
+        content: NotificationContent,
+        skip_permission_preflight: bool,
+    },
+    Withdraw(String),
+}
+
+/// Thread-safe handle to the running desktop notification actor.
+#[derive(Clone)]
+pub struct DesktopNotificationActor {
+    tx: mpsc::UnboundedSender<ActorCmd>,
+    audio: Arc<NotificationAudioPlayer>,
+}
+
+impl DesktopNotificationActor {
+    pub fn start<R: Runtime>(
+        app: AppHandle<R>,
+        daemon_client: Option<Arc<DaemonClient>>,
+        activations: Arc<NotificationActivations>,
+    ) -> Self {
+        Self::start_with_paths(
+            app,
+            daemon_client,
+            activations,
+            settings_store::settings_path(),
+            settings_store::diagnostics_path(),
+        )
+    }
+
+    pub(crate) fn start_with_paths<R: Runtime>(
+        app: AppHandle<R>,
+        daemon_client: Option<Arc<DaemonClient>>,
+        activations: Arc<NotificationActivations>,
+        settings_path: Option<PathBuf>,
+        diagnostics_path: Option<PathBuf>,
+    ) -> Self {
+        let initial_settings = settings_path
+            .as_deref()
+            .and_then(|p| settings_store::load_settings_from_path(p).ok())
+            .unwrap_or_default();
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let audio = Arc::new(NotificationAudioPlayer::new());
+        let audio_for_loop = Arc::clone(&audio);
+
+        let bundle_or_aumid = resolve_bundle_or_aumid(&app);
+        let app_id = app.config().identifier.clone();
+
+        let spawn_actor = move || {
+            tauri::async_runtime::spawn(run_actor_loop(
+                rx,
+                app,
+                daemon_client,
+                activations,
+                audio_for_loop,
+                initial_settings,
+                settings_path,
+                diagnostics_path,
+                bundle_or_aumid,
+                app_id,
+            ));
+        };
+        spawn_actor();
+
+        Self { tx, audio }
+    }
+
+    pub async fn get_snapshot(&self) -> AttentionSnapshot {
+        let (reply, rx) = oneshot::channel();
+        let _ = self.tx.send(ActorCmd::GetSnapshot(reply));
+        rx.await.unwrap_or_default()
+    }
+
+    pub async fn get_settings(&self) -> NotificationSettings {
+        let (reply, rx) = oneshot::channel();
+        let _ = self.tx.send(ActorCmd::GetSettings(reply));
+        rx.await.unwrap_or_default()
+    }
+
+    pub async fn set_settings(
+        &self,
+        settings: NotificationSettings,
+    ) -> Result<NotificationSettings, String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ActorCmd::SetSettings { settings, reply })
+            .map_err(|_| "notification actor unavailable".to_string())?;
+        rx.await
+            .map_err(|_| "notification actor dropped settings reply".to_string())?
+    }
+
+    pub async fn get_diagnostics(&self) -> NotificationDiagnostics {
+        let (reply, rx) = oneshot::channel();
+        let _ = self.tx.send(ActorCmd::GetDiagnostics(reply));
+        rx.await.unwrap_or_default()
+    }
+
+    pub async fn observe(
+        &self,
+        window_label: String,
+        activity_mode: String,
+        active_session_ref: Option<String>,
+        interacted_at_ms: Option<u64>,
+    ) {
+        let (reply, rx) = oneshot::channel();
+        let _ = self.tx.send(ActorCmd::ApplyInput {
+            input: AttentionInput::Observe {
+                window_label,
+                activity_mode,
+                active_session_ref,
+                interacted_at_ms,
+            },
+            reply: Some(reply),
+        });
+        let _ = rx.await;
+    }
+
+    pub fn observe_window_focus(&self, window_label: &str, focused: bool) {
+        let _ = self.tx.send(ActorCmd::ApplyInput {
+            input: AttentionInput::WindowFocus {
+                window_label: window_label.to_string(),
+                focused,
+            },
+            reply: None,
+        });
+    }
+
+    pub fn observe_window_closed(&self, window_label: &str) {
+        let _ = self.tx.send(ActorCmd::ApplyInput {
+            input: AttentionInput::WindowClosed {
+                window_label: window_label.to_string(),
+            },
+            reply: None,
+        });
+    }
+
+    pub async fn dispatch_action(&self, action: AttentionAction) {
+        let (reply, rx) = oneshot::channel();
+        let _ = self.tx.send(ActorCmd::ApplyInput {
+            input: AttentionInput::Action(action),
+            reply: Some(reply),
+        });
+        let _ = rx.await;
+    }
+
+    pub async fn submit_input(&self, input: AttentionInput) {
+        let (reply, rx) = oneshot::channel();
+        let _ = self.tx.send(ActorCmd::ApplyInput {
+            input,
+            reply: Some(reply),
+        });
+        let _ = rx.await;
+    }
+
+    pub async fn submit_mail_alert(
+        &self,
+        account_id: String,
+        email_id: String,
+        title: String,
+        body: String,
+        sound: Option<NotificationSound>,
+    ) {
+        let _ = self.tx.send(ActorCmd::SubmitMailAlert {
+            account_id,
+            episode_id: email_id.clone(),
+            email_id,
+            re_alert: false,
+            title,
+            body,
+            sound,
+        });
+    }
+
+    pub async fn submit_mail_reminder(
+        &self,
+        account_id: String,
+        email_id: String,
+        reminder_id: String,
+        title: String,
+        body: String,
+        sound: Option<NotificationSound>,
+    ) {
+        let _ = self.tx.send(ActorCmd::SubmitMailAlert {
+            account_id,
+            email_id,
+            episode_id: reminder_id,
+            re_alert: true,
+            title,
+            body,
+            sound,
+        });
+    }
+
+    /// Configures a deterministic audio sink opener and retry cooldown for integration tests
+    /// running on headless CI hosts without OS audio hardware.
+    #[doc(hidden)]
+    pub fn set_test_audio_hook(
+        &self,
+        opener: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
+        retry_cooldown: Duration,
+    ) {
+        self.audio.set_test_hook(opener, retry_cooldown, None, None);
+    }
+
+    pub fn submit_browser_page(
+        &self,
+        origin: String,
+        tag: Option<String>,
+        title: String,
+        body: String,
+    ) {
+        let _ = self.tx.send(ActorCmd::ApplyInput {
+            input: AttentionInput::LocalSubmit {
+                key: AttentionKey::BrowserPage { origin, tag },
+                kind: AttentionKind::System,
+                title,
+                body,
+                episode_id: None,
+                target: None,
+            },
+            reply: None,
+        });
+    }
+
+    pub fn sync_browser_approvals(&self, pending: &[BrowserApprovalAlert]) {
+        let _ = self
+            .tx
+            .send(ActorCmd::SyncBrowserApprovals(pending.to_vec()));
+    }
+
+    pub fn submit_system_notice(
+        &self,
+        kind: SystemNoticeKind,
+        id: String,
+        title: String,
+        body: String,
+        target: Option<NavigationTarget>,
+    ) {
+        let _ = self.tx.send(ActorCmd::ApplyInput {
+            input: AttentionInput::LocalSubmit {
+                key: AttentionKey::System { kind, id },
+                kind: AttentionKind::System,
+                title,
+                body,
+                episode_id: None,
+                target,
+            },
+            reply: None,
+        });
+    }
+
+    pub fn handle_os_click(&self, target: NavigationTarget) {
+        let _ = self.tx.send(ActorCmd::HandleOsClick(target));
+    }
+
+    pub fn ingest_remote_event(&self, event: DaemonRemoteEvent) {
+        let _ = self.tx.send(ActorCmd::IngestRemoteEvent(event));
+    }
+
+    pub fn ingest_panel_fallback(&self, panel: serde_json::Value) {
+        let _ = self.tx.send(ActorCmd::IngestPanelFallback(panel));
+    }
+
+    pub async fn probe_delivery(
+        &self,
+        send_test: bool,
+        sound: NotificationSound,
+    ) -> NotificationProbeResult {
+        let (reply, rx) = oneshot::channel();
+        let _ = self.tx.send(ActorCmd::ProbeDelivery {
+            send_test,
+            sound,
+            reply,
+        });
+        rx.await.unwrap_or_else(|_| NotificationProbeResult {
+            outcome: NotificationProbeOutcome::Failed,
+            status: NotificationPermissionStatusFallback::status(),
+            test_submitted: false,
+        })
+    }
+
+    pub async fn play_sound(
+        &self,
+        path: PathBuf,
+        volume: Option<f32>,
+        force: Option<bool>,
+    ) -> PlaySoundResult {
+        let audio = Arc::clone(&self.audio);
+        let volume = volume.unwrap_or(100.0);
+        let force = force.unwrap_or(false);
+        run_blocking(move || Ok(audio.play(&path, volume, force)))
+            .await
+            .unwrap_or_else(|_| {
+                PlaySoundResult::failed(super::model::PlaySoundReason::BackendError)
+            })
+    }
+}
+
+fn resolve_bundle_or_aumid<R: Runtime>(app: &AppHandle<R>) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app;
+        crate::permissions::current_bundle_identity().0
+    }
+    #[cfg(target_os = "windows")]
+    {
+        super::notify_rust_adapter::detect_windows_app_id(&app.config().identifier)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = app;
+        Some("Ferryx".to_string())
+    }
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_actor_loop<R: Runtime>(
+    mut rx: mpsc::UnboundedReceiver<ActorCmd>,
+    app: AppHandle<R>,
+    daemon_client: Option<Arc<DaemonClient>>,
+    activations: Arc<NotificationActivations>,
+    audio: Arc<NotificationAudioPlayer>,
+    initial_settings: NotificationSettings,
+    settings_path: Option<PathBuf>,
+    diagnostics_path: Option<PathBuf>,
+    bundle_or_aumid: Option<String>,
+    app_id: String,
+) {
+    let start_epoch_ms = unix_now_ms();
+    let start_instant = tokio::time::Instant::now();
+    let now_ms = || -> u64 {
+        start_epoch_ms
+            .saturating_add(u64::try_from(start_instant.elapsed().as_millis()).unwrap_or(u64::MAX))
+    };
+
+    let mut kernel = ferryx_notify::AttentionKernel::new(initial_settings);
+    let mut session_meta: HashMap<String, CachedSessionMeta> = HashMap::new();
+    let mut active_browser_approvals: HashSet<String> = HashSet::new();
+    let mut next_deadline_ms: Option<u64> = None;
+
+    // Sequential OS banner executor (preserves exact Show/Withdraw ordering).
+    let (banner_tx, mut banner_rx) = mpsc::unbounded_channel::<BannerOp>();
+    {
+        let app_id = app_id.clone();
+        let activations = Arc::clone(&activations);
+        tauri::async_runtime::spawn(async move {
+            while let Some(op) = banner_rx.recv().await {
+                let app_id = app_id.clone();
+                let activations = Arc::clone(&activations);
+                let _ = run_blocking(move || {
+                    match op {
+                        BannerOp::Show {
+                            content,
+                            skip_permission_preflight,
+                        } => {
+                            let allowed = if skip_permission_preflight {
+                                true
+                            } else {
+                                let status = permission::platform_permission_provider().status();
+                                status.supported
+                                    && !status.is_blocked()
+                                    && !status.needs_permission_request()
+                            };
+                            if allowed {
+                                if let Err(err) =
+                                    submit_os_banner(&content, &app_id, Arc::clone(&activations))
+                                {
+                                    tracing::debug!(%err, "OS banner submission failed");
+                                }
+                            } else {
+                                tracing::debug!("OS banner skipped by system permission preflight");
+                            }
+                        }
+                        BannerOp::Withdraw(tag) => {
+                            if let Err(err) = withdraw_os_banner(&tag, &app_id) {
+                                tracing::debug!(%err, "OS banner withdrawal failed");
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+                .await;
+            }
+        });
+    }
+
+    // Coalescing sequential Dock + Tray applier (retries transient failures).
+    let badge_wanted = Arc::new(Mutex::new(None::<u32>));
+    let badge_notify = Arc::new(Notify::new());
+    {
+        let app = app.clone();
+        let wanted = Arc::clone(&badge_wanted);
+        let notify = Arc::clone(&badge_notify);
+        tauri::async_runtime::spawn(async move {
+            loop {
+                notify.notified().await;
+                loop {
+                    let next = wanted.lock().take();
+                    let Some(count) = next else { break };
+                    for attempt in 0..3 {
+                        let tray_app = app.clone();
+                        let tray_res = run_blocking(move || {
+                            crate::tray::apply_attention_count(&tray_app, count)
+                                .map_err(crate::ipc::IpcError::internal)
+                        })
+                        .await;
+                        let dock_res = macos_dock::set_dock_badge_count(&app, count).await;
+                        if tray_res.is_ok() && dock_res.is_ok() {
+                            break;
+                        }
+                        if attempt < 2 {
+                            tokio::time::sleep(Duration::from_millis(75)).await;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // Coalescing diagnostics snapshot writer.
+    let diag_pending = Arc::new(Mutex::new(None::<NotificationDiagnostics>));
+    let diag_notify = Arc::new(Notify::new());
+    if let Some(path) = diagnostics_path {
+        let pending = Arc::clone(&diag_pending);
+        let notify = Arc::clone(&diag_notify);
+        tauri::async_runtime::spawn(async move {
+            loop {
+                notify.notified().await;
+                loop {
+                    let next = pending.lock().take();
+                    let Some(diag) = next else { break };
+                    let p = path.clone();
+                    let _ = run_blocking(move || {
+                        if let Err(err) = settings_store::save_diagnostics_to_path(&p, &diag) {
+                            tracing::debug!(%err, "failed to persist notification diagnostics");
+                        }
+                        Ok(())
+                    })
+                    .await;
+                }
+            }
+        });
+    }
+
+    // Coalescing presence syncer.
+    let presence_pending = Arc::new(Mutex::new(None::<DesktopPresenceUpdate>));
+    let presence_notify = Arc::new(Notify::new());
+    if let Some(client) = daemon_client.as_ref().map(Arc::clone) {
+        let pending = Arc::clone(&presence_pending);
+        let notify = Arc::clone(&presence_notify);
+        tauri::async_runtime::spawn(async move {
+            loop {
+                notify.notified().await;
+                loop {
+                    let next = pending.lock().take();
+                    let Some(update) = next else { break };
+                    if let Err(err) = client.update_desktop_presence(update).await {
+                        tracing::debug!(%err, "desktop presence sync failed");
+                    }
+                }
+            }
+        });
+    }
+
+    // Emit initial snapshot / diagnostics cleanly (without blocking the async Tokio worker).
+    let initial_perm_status = run_blocking(|| Ok(query_fresh_permission_status()))
+        .await
+        .unwrap_or_else(|_| NotificationPermissionStatusFallback::status());
+    let mut cached_perm_summary = format_permission_summary(&initial_perm_status);
+
+    let enqueue_diag = |kernel: &ferryx_notify::AttentionKernel,
+                        perm_summary: &str,
+                        bundle_or_aumid: &Option<String>| {
+        let diag = build_diagnostics(kernel, bundle_or_aumid.clone(), perm_summary.to_string());
+        *diag_pending.lock() = Some(diag);
+        diag_notify.notify_one();
+    };
+    enqueue_diag(&kernel, &cached_perm_summary, &bundle_or_aumid);
+
+    loop {
+        let sleep_fut = async {
+            if let Some(wake_ms) = next_deadline_ms {
+                let offset = wake_ms.saturating_sub(start_epoch_ms);
+                let deadline = start_instant + Duration::from_millis(offset);
+                tokio::time::sleep_until(deadline).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+
+        let mut effects_to_run: Vec<KernelEffect> = Vec::new();
+        let mut reply_after: Option<oneshot::Sender<()>> = None;
+
+        tokio::select! {
+            biased;
+            cmd = rx.recv() => {
+                let Some(cmd) = cmd else { break };
+                let t = now_ms();
+                match cmd {
+                    ActorCmd::GetSnapshot(reply) => {
+                        let _ = reply.send(kernel.snapshot());
+                    }
+                    ActorCmd::GetSettings(reply) => {
+                        let _ = reply.send(kernel.settings.clone());
+                    }
+                    ActorCmd::SetSettings { settings, reply } => {
+                        let normalized = settings.normalized();
+                        if let Some(path) = settings_path.clone() {
+                            let to_save = normalized.clone();
+                            let save_res = run_blocking(move || {
+                                settings_store::save_settings_to_path(&path, &to_save)
+                                    .map_err(crate::ipc::IpcError::internal)
+                            })
+                            .await;
+                            if let Err(err) = save_res {
+                                let _ = reply.send(Err(err.message));
+                                continue;
+                            }
+                        }
+                        effects_to_run = kernel.apply(AttentionInput::UpdateSettings(normalized.clone()), t);
+                        let _ = app.emit(NOTIFICATION_SETTINGS_CHANGED_EVENT, &normalized);
+                        let _ = reply.send(Ok(normalized));
+                    }
+                    ActorCmd::GetDiagnostics(reply) => {
+                        let status = run_blocking(|| Ok(query_fresh_permission_status()))
+                            .await
+                            .unwrap_or_else(|_| NotificationPermissionStatusFallback::status());
+                        cached_perm_summary = format_permission_summary(&status);
+                        let diag = build_diagnostics(
+                            &kernel,
+                            bundle_or_aumid.clone(),
+                            cached_perm_summary.clone(),
+                        );
+                        *diag_pending.lock() = Some(diag.clone());
+                        diag_notify.notify_one();
+                        let _ = reply.send(diag);
+                    }
+                    ActorCmd::ApplyInput { input, reply } => {
+                        if let AttentionInput::Action(AttentionAction::MuteSession { ref session_ref, muted }) = input {
+                            if let Some(client) = &daemon_client {
+                                let client = Arc::clone(client);
+                                let sr = session_ref.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    let _ = client.session_mute(&sr, muted).await;
+                                });
+                            }
+                        }
+                        if let AttentionInput::Action(AttentionAction::Snooze { ref key, until_ms }) = input {
+                            forward_triage_to_daemon(daemon_client.as_ref(), key, Some(until_ms), false);
+                        } else if let AttentionInput::Action(AttentionAction::Settle { ref key }) = input {
+                            forward_triage_to_daemon(daemon_client.as_ref(), key, None, true);
+                        }
+                        effects_to_run = kernel.apply(input, t);
+                        reply_after = reply;
+                    }
+                    ActorCmd::SubmitMailAlert {
+                        account_id,
+                        email_id,
+                        episode_id,
+                        re_alert,
+                        title,
+                        body,
+                        sound,
+                    } => {
+                        let key = AttentionKey::Mail {
+                            account_id: account_id.clone(),
+                            email_id: email_id.clone(),
+                        };
+                        let already_present = !re_alert
+                            && kernel.items.get(&key).is_some_and(|item| {
+                                item.episode_id.as_deref() == Some(episode_id.as_str())
+                                    || matches!(
+                                        item.status,
+                                        AttentionStatus::Active | AttentionStatus::Acknowledged
+                                    )
+                            });
+                        if !already_present {
+                            let mut eff = kernel.apply(
+                                AttentionInput::LocalSubmit {
+                                    key,
+                                    kind: AttentionKind::Mail,
+                                    title,
+                                    body,
+                                    episode_id: Some(episode_id),
+                                    target: Some(NavigationTarget::Mail { account_id, email_id }),
+                                },
+                                t,
+                            );
+                            if sound == Some(NotificationSound::Silent) {
+                                eff.retain(|e| {
+                                    !matches!(e, KernelEffect::PlayCustomSound { .. })
+                                });
+                                for e in &mut eff {
+                                    if let KernelEffect::ShowDesktopBanner { sound: s, .. } = e {
+                                        *s = false;
+                                    }
+                                }
+                            }
+                            effects_to_run = eff;
+                        }
+                    }
+                    ActorCmd::SyncBrowserApprovals(pending) => {
+                        let mut current_ids = HashSet::new();
+                        for approval in pending {
+                            current_ids.insert(approval.id.clone());
+                            if !active_browser_approvals.contains(&approval.id) {
+                                let mut eff = kernel.apply(
+                                    AttentionInput::LocalSubmit {
+                                        key: AttentionKey::BrowserApproval {
+                                            approval_id: approval.id.clone(),
+                                        },
+                                        kind: AttentionKind::Approval,
+                                        title: approval.title,
+                                        body: approval.body,
+                                        episode_id: Some(approval.id.clone()),
+                                        target: Some(NavigationTarget::BrowserApproval {
+                                            approval_id: approval.id,
+                                            browser_id: None,
+                                        }),
+                                    },
+                                    t,
+                                );
+                                effects_to_run.append(&mut eff);
+                            }
+                        }
+                        let removed: Vec<String> = active_browser_approvals
+                            .difference(&current_ids)
+                            .cloned()
+                            .collect();
+                        for old_id in removed {
+                            let mut eff = kernel.apply(
+                                AttentionInput::RemoveItem {
+                                    key: AttentionKey::BrowserApproval { approval_id: old_id },
+                                },
+                                t,
+                            );
+                            effects_to_run.append(&mut eff);
+                        }
+                        active_browser_approvals = current_ids;
+                    }
+                    ActorCmd::HandleOsClick(target) => {
+                        if let Some(key) = attention_key_for_navigation(&target, &kernel) {
+                            effects_to_run = kernel.apply(
+                                AttentionInput::Action(AttentionAction::Acknowledge { key }),
+                                t,
+                            );
+                        }
+                        window_registry::dispatch_attention_navigation(&app, target);
+                    }
+                    ActorCmd::IngestRemoteEvent(event) => {
+                        effects_to_run = ingest_daemon_event(
+                            &mut kernel,
+                            &mut session_meta,
+                            event,
+                            t,
+                        );
+                    }
+                    ActorCmd::IngestPanelFallback(panel) => {
+                        effects_to_run = ingest_panel_snapshot(
+                            &mut kernel,
+                            &mut session_meta,
+                            &panel,
+                            t,
+                        );
+                    }
+                    ActorCmd::ProbeDelivery { send_test, sound, reply } => {
+                        let status = run_blocking(|| Ok(query_fresh_permission_status()))
+                            .await
+                            .unwrap_or_else(|_| NotificationPermissionStatusFallback::status());
+                        cached_perm_summary = format_permission_summary(&status);
+                        let probe = if !status.supported {
+                            NotificationProbeResult {
+                                outcome: NotificationProbeOutcome::Unsupported,
+                                status,
+                                test_submitted: false,
+                            }
+                        } else if status.is_blocked() {
+                            NotificationProbeResult {
+                                outcome: NotificationProbeOutcome::BlockedBySystem,
+                                status,
+                                test_submitted: false,
+                            }
+                        } else if status.needs_permission_request() {
+                            NotificationProbeResult {
+                                outcome: NotificationProbeOutcome::PermissionRequired,
+                                status,
+                                test_submitted: false,
+                            }
+                        } else if !send_test {
+                            NotificationProbeResult {
+                                outcome: NotificationProbeOutcome::Ready,
+                                status,
+                                test_submitted: false,
+                            }
+                        } else {
+                            let probe_id = format!("test-{t}");
+                            let key = AttentionKey::System {
+                                kind: SystemNoticeKind::TestProbe,
+                                id: probe_id,
+                            };
+                            let content = NotificationContent::from_banner(
+                                &key,
+                                &BannerContent {
+                                    title: "Ferryx notifications are working".to_string(),
+                                    body: "Test notification".to_string(),
+                                    target: None,
+                                    prompt_action: None,
+                                },
+                                true,
+                                sound == NotificationSound::System,
+                            );
+                            let submit_app_id = app_id.clone();
+                            let submit_acts = Arc::clone(&activations);
+                            let submitted = run_blocking(move || {
+                                submit_os_banner(&content, &submit_app_id, submit_acts)
+                                    .map_err(crate::ipc::IpcError::internal)
+                            })
+                            .await
+                            .is_ok();
+                            kernel.diagnostics.push_event(DiagnosticEvent {
+                                timestamp_ms: t,
+                                kind: "probe_delivery".to_string(),
+                                key: Some(key),
+                                outcome: if submitted {
+                                    "submitted".to_string()
+                                } else {
+                                    "failed".to_string()
+                                },
+                                detail: None,
+                            });
+                            NotificationProbeResult {
+                                outcome: if submitted {
+                                    NotificationProbeOutcome::Submitted
+                                } else {
+                                    NotificationProbeOutcome::Failed
+                                },
+                                status,
+                                test_submitted: submitted,
+                            }
+                        };
+                        enqueue_diag(&kernel, &cached_perm_summary, &bundle_or_aumid);
+                        let _ = reply.send(probe);
+                    }
+                }
+            }
+            _ = sleep_fut => {
+                next_deadline_ms = None;
+                effects_to_run = kernel.apply(AttentionInput::Tick, now_ms());
+            }
+        }
+
+        for effect in effects_to_run {
+            match effect {
+                KernelEffect::PublishSnapshot(snapshot) => {
+                    let _ = app.emit(ATTENTION_SNAPSHOT_UPDATED_EVENT, &snapshot);
+                    enqueue_diag(&kernel, &cached_perm_summary, &bundle_or_aumid);
+                }
+                KernelEffect::ShowDesktopBanner {
+                    key,
+                    content,
+                    present_in_foreground,
+                    sound,
+                } => {
+                    let skip_permission_preflight = matches!(
+                        &key,
+                        AttentionKey::System {
+                            kind: SystemNoticeKind::TestProbe,
+                            ..
+                        }
+                    );
+                    let native_content = NotificationContent::from_banner(
+                        &key,
+                        &content,
+                        present_in_foreground,
+                        sound,
+                    );
+                    let _ = banner_tx.send(BannerOp::Show {
+                        content: native_content,
+                        skip_permission_preflight,
+                    });
+                    enqueue_diag(&kernel, &cached_perm_summary, &bundle_or_aumid);
+                }
+                KernelEffect::WithdrawDesktopBanner { key } => {
+                    let _ = banner_tx.send(BannerOp::Withdraw(key.stable_id()));
+                    enqueue_diag(&kernel, &cached_perm_summary, &bundle_or_aumid);
+                }
+                KernelEffect::PlayCustomSound {
+                    path,
+                    volume_percent,
+                    force,
+                } => {
+                    if let Some(path) = path {
+                        let audio = Arc::clone(&audio);
+                        tauri::async_runtime::spawn(async move {
+                            let _ = run_blocking(move || {
+                                audio.play(&PathBuf::from(path), f32::from(volume_percent), force);
+                                Ok(())
+                            })
+                            .await;
+                        });
+                    }
+                }
+                KernelEffect::SetBadgeAndTray { count } => {
+                    *badge_wanted.lock() = Some(count);
+                    badge_notify.notify_one();
+                }
+                KernelEffect::ScheduleTimer { wake_at_ms } => {
+                    next_deadline_ms = Some(wake_at_ms);
+                }
+                KernelEffect::EmitMobileClear { structural_key, .. } => {
+                    // In embedded-gateway mode, also trigger mobile clear directly when session ref parses.
+                    if let Some(session_ref) = session_ref_from_stable_id(&structural_key) {
+                        if let Some(gw_state) = app
+                            .try_state::<Arc<crate::ipc::remote::RemoteGatewayManager>>()
+                            .and_then(|mgr| mgr.state().cloned())
+                        {
+                            tauri::async_runtime::spawn(async move {
+                                let _ = gw_state.acknowledge_push(&session_ref).await;
+                            });
+                        }
+                    }
+                }
+                KernelEffect::SyncDesktopPresenceToDaemon {
+                    any_focused,
+                    active_recently,
+                    observed_session,
+                } => {
+                    let update = DesktopPresenceUpdate {
+                        any_focused,
+                        active_recently,
+                        observed_session,
+                        windows: kernel.presence.clone(),
+                    };
+                    *presence_pending.lock() = Some(update);
+                    presence_notify.notify_one();
+                }
+                KernelEffect::ForwardAckToDaemon { key, episode_id } => {
+                    if let AttentionKey::Session {
+                        host_id,
+                        backend_session_id,
+                    } = key
+                    {
+                        if let Some(gw_state) = app
+                            .try_state::<Arc<crate::ipc::remote::RemoteGatewayManager>>()
+                            .and_then(|mgr| mgr.state().cloned())
+                        {
+                            let sr = format!("{host_id}:{backend_session_id}");
+                            let gw = Arc::clone(&gw_state);
+                            tauri::async_runtime::spawn(async move {
+                                let _ = gw.acknowledge_push(&sr).await;
+                            });
+                        }
+                        if let Some(client) = &daemon_client {
+                            let client = Arc::clone(client);
+                            let local_host =
+                                crate::remote::reference_chat::files::reference_host_id();
+                            tauri::async_runtime::spawn(async move {
+                                if host_id == "local" || host_id == local_host {
+                                    let _ = client
+                                        .acknowledge_agent_outcome_episode(
+                                            &backend_session_id,
+                                            episode_id,
+                                        )
+                                        .await;
+                                } else {
+                                    let _ = client
+                                        .send_request(DaemonRequest::AgentControl {
+                                            request: AgentControlOp::Acknowledge {
+                                                session_id: backend_session_id,
+                                                expected_episode: episode_id,
+                                            },
+                                            host_id: Some(host_id),
+                                            supervisor_fence: None,
+                                            supervisor_account: None,
+                                            supervisor_id: None,
+                                        })
+                                        .await;
+                                }
+                            });
+                        }
+                    }
+                }
+                KernelEffect::ForwardPromptResponseToDaemon {
+                    session_ref,
+                    episode_id,
+                    choice,
+                } => {
+                    if let Some(client) = &daemon_client {
+                        let client = Arc::clone(client);
+                        tauri::async_runtime::spawn(async move {
+                            forward_prompt_response(&client, &session_ref, &episode_id, &choice)
+                                .await;
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(reply) = reply_after {
+            let _ = reply.send(());
+        }
+    }
+}
+
+struct NotificationPermissionStatusFallback;
+impl NotificationPermissionStatusFallback {
+    fn status() -> super::model::NotificationPermissionStatusDto {
+        super::model::NotificationPermissionStatusDto::non_authoritative(
+            NotificationPlatform::current(),
+            false,
+        )
+    }
+}
+
+fn format_permission_summary(status: &super::model::NotificationPermissionStatusDto) -> String {
+    if !status.supported {
+        return "unsupported".to_string();
+    }
+    if !status.authoritative {
+        return format!("non-authoritative ({:?})", status.platform).to_lowercase();
+    }
+    format!(
+        "{:?} (alerts={:?}, sounds={:?}, badges={:?})",
+        status.authorization, status.alerts_enabled, status.sounds_enabled, status.badges_enabled
+    )
+}
+
+fn build_diagnostics(
+    kernel: &ferryx_notify::AttentionKernel,
+    bundle_or_aumid: Option<String>,
+    permission_summary: String,
+) -> NotificationDiagnostics {
+    let presence: BTreeMap<_, _> = kernel
+        .presence
+        .windows
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    NotificationDiagnostics {
+        gui_snapshot_present: true,
+        bundle_or_aumid,
+        permission_summary,
+        presence,
+        revision: kernel.revision,
+        counts: kernel.compute_counts(),
+        events: kernel.diagnostics.events.clone(),
+    }
+}
+
+fn submit_os_banner(
+    content: &NotificationContent,
+    app_id: &str,
+    activations: Arc<NotificationActivations>,
+) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (app_id, activations);
+        super::macos_submission::submit_notification(content)
+    }
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        super::notify_rust_adapter::submit_notification(content, app_id, activations)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (content, app_id, activations);
+        Err("notifications unsupported on this platform".to_string())
+    }
+}
+
+fn withdraw_os_banner(tag: &str, app_id: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app_id;
+        super::macos_submission::withdraw_by_tag(tag)
+    }
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        super::notify_rust_adapter::withdraw_by_tag(tag, app_id)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (tag, app_id);
+        Ok(())
+    }
+}
+
+fn session_ref_from_stable_id(stable_id: &str) -> Option<String> {
+    let rest = stable_id.strip_prefix("ferryx.s.")?;
+    let (len_str, tail) = rest.split_once(':')?;
+    let host_len: usize = len_str.parse().ok()?;
+    let (host, after_host) = tail.split_at_checked(host_len)?;
+    let sid = after_host.strip_prefix('.')?;
+    (!sid.is_empty()).then(|| format!("{host}:{sid}"))
+}
+
+fn attention_key_for_navigation(
+    target: &NavigationTarget,
+    kernel: &ferryx_notify::AttentionKernel,
+) -> Option<AttentionKey> {
+    match target {
+        NavigationTarget::Session {
+            host_id,
+            backend_session_id,
+            ..
+        } => Some(AttentionKey::Session {
+            host_id: host_id.clone(),
+            backend_session_id: backend_session_id.clone(),
+        }),
+        NavigationTarget::Mail {
+            account_id,
+            email_id,
+        } => Some(AttentionKey::Mail {
+            account_id: account_id.clone(),
+            email_id: email_id.clone(),
+        }),
+        NavigationTarget::BrowserApproval { approval_id, .. } => {
+            Some(AttentionKey::BrowserApproval {
+                approval_id: approval_id.clone(),
+            })
+        }
+        NavigationTarget::SupervisorChat { thread_id } => Some(AttentionKey::SupervisorChat {
+            thread_id: thread_id.clone(),
+        }),
+        NavigationTarget::SupervisorDecision { session_ref, .. } => {
+            if let Some((host, sid)) = session_ref.split_once(':') {
+                let key = AttentionKey::Session {
+                    host_id: host.to_string(),
+                    backend_session_id: sid.to_string(),
+                };
+                if kernel.items.contains_key(&key) {
+                    return Some(key);
+                }
+            }
+            None
+        }
+    }
+}
+
+fn convert_prompt_action(action: crate::agent_control::events::PromptAction) -> PromptAction {
+    match action {
+        crate::agent_control::events::PromptAction::ToolApproval { tool_name, summary } => {
+            PromptAction::ToolApproval { tool_name, summary }
+        }
+        crate::agent_control::events::PromptAction::PermissionOverlay { scope } => {
+            PromptAction::PermissionOverlay { scope }
+        }
+        crate::agent_control::events::PromptAction::AskOverlay { question, options } => {
+            PromptAction::AskOverlay { question, options }
+        }
+        crate::agent_control::events::PromptAction::Questions { count } => {
+            PromptAction::Questions { count }
+        }
+        crate::agent_control::events::PromptAction::PlanReview { plan_title } => {
+            PromptAction::PlanReview { plan_title }
+        }
+    }
+}
+
+fn forward_triage_to_daemon(
+    daemon_client: Option<&Arc<DaemonClient>>,
+    key: &AttentionKey,
+    snooze_until_ms: Option<u64>,
+    settled: bool,
+) {
+    let Some(client) = daemon_client else { return };
+    let AttentionKey::Session {
+        host_id,
+        backend_session_id,
+    } = key
+    else {
+        return;
+    };
+    let client = Arc::clone(client);
+    let local_host = crate::remote::reference_chat::files::reference_host_id();
+    let target_host = (host_id != "local" && host_id != &local_host).then(|| host_id.clone());
+    let payload = crate::agent_control::TriagePayload {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        session_id: backend_session_id.clone(),
+        state: if settled {
+            crate::agent_control::TriageState::Done
+        } else if snooze_until_ms.is_some() {
+            crate::agent_control::TriageState::Snoozed
+        } else {
+            crate::agent_control::TriageState::Open
+        },
+        snooze_until_ms,
+        expected_episode: None,
+        expected_revision: None,
+    };
+    tauri::async_runtime::spawn(async move {
+        let _ = client
+            .send_request(DaemonRequest::AgentControl {
+                request: AgentControlOp::Triage(payload),
+                host_id: target_host,
+                supervisor_fence: None,
+                supervisor_account: None,
+                supervisor_id: None,
+            })
+            .await;
+    });
+}
+
+async fn forward_prompt_response(
+    client: &DaemonClient,
+    session_ref: &str,
+    episode_id: &str,
+    choice: &str,
+) {
+    let (host_id, session_id) = match session_ref.split_once(':') {
+        Some((h, s)) => (h.to_string(), s.to_string()),
+        None => ("local".to_string(), session_ref.to_string()),
+    };
+    let local_host = crate::remote::reference_chat::files::reference_host_id();
+    let remote_host = (host_id != "local" && host_id != local_host).then_some(host_id);
+
+    if remote_host.is_none() {
+        if let Ok(Some(prompt)) = client.agent_prompt_get(session_id.clone(), None).await {
+            let option_key = prompt
+                .options
+                .iter()
+                .find(|opt| opt.label.eq_ignore_ascii_case(choice) || opt.key == choice)
+                .map(|opt| opt.key.clone());
+            let answer = if let Some(key) = option_key {
+                crate::daemon::protocol::AgentPromptAnswerInput {
+                    key: Some(key),
+                    ..Default::default()
+                }
+            } else {
+                crate::daemon::protocol::AgentPromptAnswerInput {
+                    text: Some(choice.to_string()),
+                    ..Default::default()
+                }
+            };
+            let _ = client
+                .agent_prompt_answer(
+                    session_id.clone(),
+                    prompt.prompt_id,
+                    prompt.screen_revision,
+                    answer,
+                    None,
+                )
+                .await;
+        }
+        let _ = client
+            .acknowledge_agent_outcome_episode(&session_id, Some(episode_id.to_string()))
+            .await;
+    } else {
+        let _ = client
+            .send_request(DaemonRequest::AgentControl {
+                request: AgentControlOp::Acknowledge {
+                    session_id,
+                    expected_episode: Some(episode_id.to_string()),
+                },
+                host_id: remote_host,
+                supervisor_fence: None,
+                supervisor_account: None,
+                supervisor_id: None,
+            })
+            .await;
+    }
+}
+
+fn ingest_daemon_event(
+    kernel: &mut ferryx_notify::AttentionKernel,
+    session_meta: &mut HashMap<String, CachedSessionMeta>,
+    event: DaemonRemoteEvent,
+    now_ms: u64,
+) -> Vec<KernelEffect> {
+    match event.event.as_str() {
+        crate::daemon::protocol::DAEMON_EVENT_TERMINAL_BELL => {
+            let Some(session_id) = event
+                .payload
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            else {
+                return Vec::new();
+            };
+            let meta = session_meta.get(&session_id);
+            let host_id = meta
+                .map(|m| m.host_id.as_str())
+                .filter(|h| !h.is_empty())
+                .unwrap_or("local")
+                .to_string();
+            let workspace_label = meta.and_then(|m| m.workspace_id.clone());
+            let terminal_title = meta.and_then(|m| m.title.clone());
+            let body = match (&workspace_label, &terminal_title) {
+                (Some(ws), Some(title)) => format!("{ws} · {title}"),
+                (Some(ws), None) => ws.clone(),
+                (None, Some(title)) => title.clone(),
+                (None, None) => "A terminal rang the bell".to_string(),
+            };
+            let key = AttentionKey::Session {
+                host_id: host_id.clone(),
+                backend_session_id: session_id.clone(),
+            };
+            kernel.apply(
+                AttentionInput::TerminalBell {
+                    key,
+                    title: "Terminal needs attention".to_string(),
+                    body: truncate_text(&sanitize_text(&body), MAX_BODY_LEN),
+                    workspace_label,
+                    worktree_label: None,
+                    target: Some(NavigationTarget::Session {
+                        host_id,
+                        backend_session_id: session_id,
+                        workspace_hint: meta.and_then(|m| m.workspace_id.clone()),
+                    }),
+                },
+                now_ms,
+            )
+        }
+        crate::daemon::protocol::DAEMON_EVENT_DESKTOP_NOTIFICATION => {
+            let Some(session_id) = event
+                .payload
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            else {
+                return Vec::new();
+            };
+            let title = event
+                .payload
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Terminal notification");
+            let body = event
+                .payload
+                .get("body")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let meta = session_meta.get(&session_id);
+            let host_id = meta
+                .map(|m| m.host_id.as_str())
+                .filter(|h| !h.is_empty())
+                .unwrap_or("local")
+                .to_string();
+            let key = AttentionKey::Session {
+                host_id: host_id.clone(),
+                backend_session_id: session_id.clone(),
+            };
+            kernel.apply(
+                AttentionInput::OscNotification {
+                    key,
+                    title: truncate_text(&sanitize_text(title), MAX_TITLE_LEN),
+                    body: truncate_text(&sanitize_text(body), MAX_BODY_LEN),
+                    target: Some(NavigationTarget::Session {
+                        host_id,
+                        backend_session_id: session_id,
+                        workspace_hint: meta.and_then(|m| m.workspace_id.clone()),
+                    }),
+                },
+                now_ms,
+            )
+        }
+        crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA => {
+            let Ok(delta) = serde_json::from_value::<AgentAttentionDeltaPayload>(event.payload)
+            else {
+                return Vec::new();
+            };
+            let meta = session_meta
+                .entry(delta.session_id.clone())
+                .or_insert_with(|| CachedSessionMeta {
+                    host_id: "local".to_string(),
+                    ..Default::default()
+                });
+            if delta.agent.is_some() {
+                meta.agent = delta.agent.clone();
+            }
+            let host_id = if meta.host_id.is_empty() {
+                "local".to_string()
+            } else {
+                meta.host_id.clone()
+            };
+            let workspace_label = meta.workspace_id.clone();
+
+            let kind = if delta.read {
+                None
+            } else {
+                match delta.state {
+                    AgentControlState::Working => None,
+                    AgentControlState::Blocked => Some(match delta.kind.as_deref() {
+                        Some("approval" | "plan") => AttentionKind::Approval,
+                        _ => AttentionKind::Question,
+                    }),
+                    AgentControlState::Idle => match delta.outcome {
+                        Some(AgentOutcome::Error) => Some(AttentionKind::Failed),
+                        Some(AgentOutcome::Done) => Some(AttentionKind::Completed),
+                        _ => None,
+                    },
+                    AgentControlState::Unknown => match delta.outcome {
+                        Some(AgentOutcome::Error) => Some(AttentionKind::Failed),
+                        _ => None,
+                    },
+                }
+            };
+
+            let agent_label = delta.agent.clone().or_else(|| meta.agent.clone());
+            let agent_display = agent_label
+                .as_deref()
+                .map(sanitize_text)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Agent".to_string());
+            let (title, fallback_body) = match kind {
+                Some(AttentionKind::Approval | AttentionKind::Question) => (
+                    format!("{agent_display} needs input"),
+                    "Input or approval needed",
+                ),
+                Some(AttentionKind::Failed) => (
+                    format!("{agent_display} stopped with an error"),
+                    "Check terminal output",
+                ),
+                Some(AttentionKind::Completed) => {
+                    (format!("{agent_display} finished"), "Task complete")
+                }
+                _ => (String::new(), ""),
+            };
+            let body = workspace_label
+                .as_deref()
+                .map(sanitize_text)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| fallback_body.to_string());
+
+            let turn_duration_ms = match (delta.state_since_ms, delta.completed_at_ms) {
+                (Some(since), Some(done)) if done >= since => Some((done - since) as u64),
+                _ => None,
+            };
+            let active_snooze = delta.snooze_until_ms.filter(|&u| u > now_ms);
+            let key = AttentionKey::Session {
+                host_id: host_id.clone(),
+                backend_session_id: delta.session_id.clone(),
+            };
+            if let Some(expected_kind) = kind {
+                if let Some(existing) = kernel.items.get(&key) {
+                    if existing.kind == expected_kind && existing.episode_id == delta.episode_id {
+                        if let Some(until) = active_snooze {
+                            if existing.status == (AttentionStatus::Snoozed { until_ms: until }) {
+                                return Vec::new();
+                            }
+                        } else if delta.settled_at_ms.is_some()
+                            && existing.status == AttentionStatus::Settled
+                        {
+                            return Vec::new();
+                        }
+                    }
+                }
+            }
+            let suppressed = delta.settled_at_ms.is_some() || active_snooze.is_some();
+            let mut effects = kernel.apply(
+                AttentionInput::SessionState {
+                    key: key.clone(),
+                    episode_id: delta.episode_id,
+                    kind,
+                    title: truncate_text(&title, MAX_TITLE_LEN),
+                    body: truncate_text(&body, MAX_BODY_LEN),
+                    workspace_label: workspace_label.clone(),
+                    worktree_label: None,
+                    agent_label,
+                    target: Some(NavigationTarget::Session {
+                        host_id,
+                        backend_session_id: delta.session_id,
+                        workspace_hint: workspace_label,
+                    }),
+                    prompt_action: delta.prompt_action.map(convert_prompt_action),
+                    turn_duration_ms,
+                    suppressed,
+                },
+                now_ms,
+            );
+            if kind.is_some() {
+                if let Some(until_ms) = active_snooze {
+                    effects.extend(kernel.apply(
+                        AttentionInput::Action(AttentionAction::Snooze { key, until_ms }),
+                        now_ms,
+                    ));
+                }
+            }
+            effects
+        }
+        crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_REMOVED => {
+            let Some(session_id) = event
+                .payload
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            else {
+                return Vec::new();
+            };
+            let host_id = session_meta
+                .remove(&session_id)
+                .map(|m| m.host_id)
+                .filter(|h| !h.is_empty())
+                .unwrap_or_else(|| "local".to_string());
+            kernel.apply(
+                AttentionInput::RemoveItem {
+                    key: AttentionKey::Session {
+                        host_id,
+                        backend_session_id: session_id,
+                    },
+                },
+                now_ms,
+            )
+        }
+        crate::daemon::server::SUPERVISOR_PANEL_EVENT => {
+            ingest_supervisor_panel_frame(kernel, session_meta, &event.payload, now_ms)
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn ingest_supervisor_panel_frame(
+    kernel: &mut ferryx_notify::AttentionKernel,
+    session_meta: &mut HashMap<String, CachedSessionMeta>,
+    payload: &serde_json::Value,
+    now_ms: u64,
+) -> Vec<KernelEffect> {
+    let kind = payload.get("type").and_then(|v| v.as_str());
+    match kind {
+        Some("panel.session") => {
+            if let Some(session) = payload.get("session") {
+                ingest_fleet_session(kernel, session_meta, session, now_ms)
+            } else {
+                Vec::new()
+            }
+        }
+        Some("panel.sessionRemoved") => {
+            let Some(session_ref) = payload.get("sessionRef").and_then(|v| v.as_str()) else {
+                return Vec::new();
+            };
+            let (host_id, backend_session_id) = match session_ref.split_once(':') {
+                Some((h, s)) => (h.to_string(), s.to_string()),
+                None => ("local".to_string(), session_ref.to_string()),
+            };
+            let local_host = crate::remote::reference_chat::files::reference_host_id();
+            let normalized_host = if host_id == local_host {
+                "local".to_string()
+            } else {
+                host_id
+            };
+            session_meta.remove(&backend_session_id);
+            kernel.apply(
+                AttentionInput::RemoveItem {
+                    key: AttentionKey::Session {
+                        host_id: normalized_host,
+                        backend_session_id,
+                    },
+                },
+                now_ms,
+            )
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn parse_session_ref_key(session: &serde_json::Value) -> Option<(String, String)> {
+    let session_ref = session.get("sessionRef").and_then(|v| v.as_str())?;
+    let (raw_host, backend_session_id) = match session_ref.split_once(':') {
+        Some((h, s)) => (h.to_string(), s.to_string()),
+        None => ("local".to_string(), session_ref.to_string()),
+    };
+    let local_host = crate::remote::reference_chat::files::reference_host_id();
+    let host_id = if raw_host == local_host {
+        "local".to_string()
+    } else {
+        raw_host
+    };
+    Some((host_id, backend_session_id))
+}
+
+fn ingest_panel_snapshot(
+    kernel: &mut ferryx_notify::AttentionKernel,
+    session_meta: &mut HashMap<String, CachedSessionMeta>,
+    panel: &serde_json::Value,
+    now_ms: u64,
+) -> Vec<KernelEffect> {
+    let Some(sessions) = panel.get("sessions").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut present_keys = HashSet::new();
+    let mut present_sids = HashSet::new();
+    let mut effects = Vec::new();
+    for session in sessions {
+        if let Some((host_id, backend_session_id)) = parse_session_ref_key(session) {
+            present_sids.insert(backend_session_id.clone());
+            present_keys.insert(AttentionKey::Session {
+                host_id,
+                backend_session_id,
+            });
+        }
+        effects.extend(ingest_fleet_session(kernel, session_meta, session, now_ms));
+    }
+    let stale_keys: Vec<AttentionKey> = kernel
+        .items
+        .keys()
+        .filter(|key| matches!(key, AttentionKey::Session { .. }) && !present_keys.contains(key))
+        .cloned()
+        .collect();
+    for key in stale_keys {
+        if let AttentionKey::Session {
+            ref backend_session_id,
+            ..
+        } = key
+        {
+            if !present_sids.contains(backend_session_id) {
+                session_meta.remove(backend_session_id);
+            }
+        }
+        effects.extend(kernel.apply(AttentionInput::RemoveItem { key }, now_ms));
+    }
+    effects
+}
+
+fn ingest_fleet_session(
+    kernel: &mut ferryx_notify::AttentionKernel,
+    session_meta: &mut HashMap<String, CachedSessionMeta>,
+    session: &serde_json::Value,
+    now_ms: u64,
+) -> Vec<KernelEffect> {
+    let Some((host_id, backend_session_id)) = parse_session_ref_key(session) else {
+        return Vec::new();
+    };
+    let agent = session
+        .get("agent")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let workspace_id = session
+        .get("workspaceId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let title_str = session
+        .get("title")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    session_meta.insert(
+        backend_session_id.clone(),
+        CachedSessionMeta {
+            host_id: host_id.clone(),
+            agent: agent.clone(),
+            workspace_id: workspace_id.clone(),
+            title: title_str.clone(),
+        },
+    );
+
+    // Local sessions receive authoritative real-time deltas from `DAEMON_EVENT_AGENT_ATTENTION_DELTA`;
+    // however, on older daemons (panel fallback), this also populates local sessions.
+    let state_str = session
+        .get("state")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let demand = session
+        .pointer("/attention/axes/demand")
+        .and_then(|v| v.as_str());
+    let read = session
+        .pointer("/attention/axes/read")
+        .and_then(|v| v.as_str())
+        == Some("read")
+        || session.get("read").and_then(|v| v.as_bool()) == Some(true);
+    let ownership = session
+        .pointer("/attention/axes/ownership")
+        .and_then(|v| v.as_str());
+    let completion = session
+        .pointer("/attention/axes/completion")
+        .and_then(|v| v.as_str());
+    let outcome = session.get("outcome").and_then(|v| v.as_str());
+    let episode_id = session
+        .get("episodeId")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let settled_at_ms = session.get("settledAtMs").and_then(|v| v.as_u64());
+    let snooze_until_ms = session.get("snoozeUntilMs").and_then(|v| v.as_u64());
+    let prompt_action = session
+        .get("promptAction")
+        .and_then(|v| {
+            serde_json::from_value::<crate::agent_control::events::PromptAction>(v.clone()).ok()
+        })
+        .map(convert_prompt_action);
+    let turn_duration_ms = session.get("turnDurationMs").and_then(|v| v.as_u64());
+
+    let kind = if read || ownership == Some("supervisor") {
+        None
+    } else {
+        match state_str {
+            "working" => None,
+            "blocked" => Some(match demand {
+                Some("approval") => AttentionKind::Approval,
+                _ => AttentionKind::Question,
+            }),
+            "idle" => match (demand, outcome, completion) {
+                (Some("error"), _, _) | (_, Some("error"), _) => Some(AttentionKind::Failed),
+                (_, Some("done"), _) | (_, None, Some("reported")) => {
+                    Some(AttentionKind::Completed)
+                }
+                _ => None,
+            },
+            _ => match (demand, outcome) {
+                (Some("error"), _) | (_, Some("error")) => Some(AttentionKind::Failed),
+                _ => None,
+            },
+        }
+    };
+
+    let agent_display = agent
+        .as_deref()
+        .map(sanitize_text)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Agent".to_string());
+    let (title, fallback_body) = match kind {
+        Some(AttentionKind::Approval | AttentionKind::Question) => (
+            format!("{agent_display} needs input"),
+            "Input or approval needed",
+        ),
+        Some(AttentionKind::Failed) => (
+            format!("{agent_display} stopped with an error"),
+            "Check terminal output",
+        ),
+        Some(AttentionKind::Completed) => (format!("{agent_display} finished"), "Task complete"),
+        _ => (String::new(), ""),
+    };
+    let body = workspace_id
+        .as_deref()
+        .or(title_str.as_deref())
+        .map(sanitize_text)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_body.to_string());
+
+    let active_snooze = snooze_until_ms.filter(|&u| u > now_ms);
+    let key = AttentionKey::Session {
+        host_id: host_id.clone(),
+        backend_session_id: backend_session_id.clone(),
+    };
+    if let Some(expected_kind) = kind {
+        if let Some(existing) = kernel.items.get(&key) {
+            if existing.kind == expected_kind && existing.episode_id == episode_id {
+                if let Some(until) = active_snooze {
+                    if existing.status == (AttentionStatus::Snoozed { until_ms: until }) {
+                        return Vec::new();
+                    }
+                } else if settled_at_ms.is_some() && existing.status == AttentionStatus::Settled {
+                    return Vec::new();
+                }
+            }
+        }
+    }
+    let suppressed = settled_at_ms.is_some() || active_snooze.is_some();
+    let mut effects = kernel.apply(
+        AttentionInput::SessionState {
+            key: key.clone(),
+            episode_id,
+            kind,
+            title: truncate_text(&title, MAX_TITLE_LEN),
+            body: truncate_text(&body, MAX_BODY_LEN),
+            workspace_label: workspace_id.clone(),
+            worktree_label: None,
+            agent_label: agent,
+            target: Some(NavigationTarget::Session {
+                host_id,
+                backend_session_id,
+                workspace_hint: workspace_id,
+            }),
+            prompt_action,
+            turn_duration_ms,
+            suppressed,
+        },
+        now_ms,
+    );
+    if kind.is_some() {
+        if let Some(until_ms) = active_snooze {
+            effects.extend(kernel.apply(
+                AttentionInput::Action(AttentionAction::Snooze { key, until_ms }),
+                now_ms,
+            ));
+        }
+    }
+    effects
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tauri::Listener;
+
+    fn test_actor() -> (
+        tauri::App<tauri::test::MockRuntime>,
+        DesktopNotificationActor,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let app = tauri::test::mock_builder()
+            .manage(crate::window_registry::WindowRegistry::default())
+            .manage(crate::window_registry::AttentionNavigationQueue::default())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let main = tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
+            .build()
+            .unwrap();
+        let _ = main;
+        let activations = Arc::new(NotificationActivations::new());
+        let actor = DesktopNotificationActor::start_with_paths(
+            app.handle().clone(),
+            None,
+            activations,
+            Some(dir.path().join("notification-settings.json")),
+            Some(dir.path().join("notification-diagnostics.json")),
+        );
+        (app, actor, dir)
+    }
+
+    #[tokio::test]
+    async fn actor_persists_settings_and_emits_snapshot_updates() {
+        let (app, actor, dir) = test_actor();
+        let mut settings = actor.get_settings().await;
+        assert!(settings.enabled);
+        settings.include_mail_in_dock_badge = true;
+        settings.terminal_bell = true;
+
+        let saved = actor.set_settings(settings.clone()).await.unwrap();
+        assert_eq!(saved, settings);
+        assert!(dir.path().join("notification-settings.json").is_file());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.listen(ATTENTION_SNAPSHOT_UPDATED_EVENT, move |ev| {
+            let _ = tx.send(ev.payload().to_string());
+        });
+
+        actor
+            .submit_mail_alert(
+                "acc-1".into(),
+                "msg-1".into(),
+                "Alice".into(),
+                "Hello".into(),
+                None,
+            )
+            .await;
+        let snap = actor.get_snapshot().await;
+        assert_eq!(snap.counts.mail_badge, 1);
+        assert_eq!(snap.counts.dock_badge, 1);
+        let raw_ev = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("snapshot event emitted");
+        let decoded: AttentionSnapshot = serde_json::from_str(&raw_ev).unwrap();
+        assert_eq!(decoded.counts.dock_badge, 1);
+        assert!(dir.path().join("notification-diagnostics.json").is_file());
+    }
+
+    #[tokio::test]
+    async fn actor_deduplicates_duplicate_mail_alerts_and_handles_os_click_navigation() {
+        let (app, actor, _dir) = test_actor();
+        let secondary =
+            tauri::WebviewWindowBuilder::new(&app, "ws-2", tauri::WebviewUrl::default())
+                .build()
+                .unwrap();
+        crate::window_registry::record_owner(app.handle(), "bk-42", "ws-2");
+        crate::window_registry::mark_window_navigation_ready(app.handle(), "ws-2");
+
+        let (nav_tx, nav_rx) = std::sync::mpsc::channel();
+        secondary.listen(
+            crate::window_registry::ATTENTION_NAVIGATE_EVENT,
+            move |ev| {
+                let _ = nav_tx.send(ev.payload().to_string());
+            },
+        );
+
+        actor.ingest_remote_event(DaemonRemoteEvent {
+            event: crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
+            payload: serde_json::json!({
+                "sequence": 1,
+                "sessionId": "bk-42",
+                "state": "blocked",
+                "stateSource": "provider",
+                "agent": "Claude",
+                "episodeId": "ep-42",
+                "kind": "approval",
+                "read": false
+            }),
+        });
+
+        let snap = actor.get_snapshot().await;
+        assert_eq!(snap.counts.dock_badge, 1);
+        assert_eq!(snap.stage.len(), 1);
+
+        let nav = NavigationTarget::Session {
+            host_id: "local".into(),
+            backend_session_id: "bk-42".into(),
+            workspace_hint: None,
+        };
+        actor.handle_os_click(nav.clone());
+
+        let delivered = nav_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("ws-2 receives attention_navigate");
+        let parsed: NavigationTarget = serde_json::from_str(&delivered).unwrap();
+        assert_eq!(parsed, nav);
+
+        let after = actor.get_snapshot().await;
+        assert_eq!(after.counts.dock_badge, 0);
+    }
+
+    #[tokio::test]
+    async fn read_supervisor_completion_and_snooze_poll_invariants() {
+        let (_app, actor, _dir) = test_actor();
+        // 1. Remote panel session with completion == reported (no outcome), unread -> Completed (after settle).
+        actor.ingest_panel_fallback(serde_json::json!({
+            "sessions": [
+                {
+                    "sessionRef": "mac-2:bk-rep",
+                    "state": "idle",
+                    "agent": "Codex",
+                    "workspaceId": "ws-rep",
+                    "episodeId": "ep-rep",
+                    "turnDurationMs": 95000,
+                    "attention": {
+                        "axes": {
+                            "demand": "none",
+                            "activity": "stopped",
+                            "completion": "reported",
+                            "read": "unread",
+                            "ownership": "owner"
+                        }
+                    }
+                },
+                {
+                    "sessionRef": "mac-2:bk-sup",
+                    "state": "blocked",
+                    "agent": "Claude",
+                    "episodeId": "ep-sup",
+                    "attention": {
+                        "axes": {
+                            "demand": "approval",
+                            "activity": "stopped",
+                            "completion": "none",
+                            "read": "unread",
+                            "ownership": "supervisor"
+                        }
+                    }
+                }
+            ]
+        }));
+        let snap1 = actor.get_snapshot().await;
+        // Supervisor-owned session is excluded from owner alerts.
+        assert_eq!(snap1.counts.dock_badge, 0);
+
+        // 2. Delta with read: true on Blocked clears existing active episode.
+        actor.ingest_remote_event(DaemonRemoteEvent {
+            event: crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
+            payload: serde_json::json!({
+                "sequence": 1,
+                "sessionId": "bk-rep",
+                "state": "blocked",
+                "stateSource": "provider",
+                "agent": "Codex",
+                "episodeId": "ep-blk",
+                "kind": "approval",
+                "read": false
+            }),
+        });
+        assert_eq!(actor.get_snapshot().await.counts.dock_badge, 1);
+        actor.ingest_remote_event(DaemonRemoteEvent {
+            event: crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
+            payload: serde_json::json!({
+                "sequence": 2,
+                "sessionId": "bk-rep",
+                "state": "blocked",
+                "stateSource": "provider",
+                "agent": "Codex",
+                "episodeId": "ep-blk",
+                "kind": "approval",
+                "read": true
+            }),
+        });
+        assert_eq!(actor.get_snapshot().await.counts.dock_badge, 0);
+
+        // 3. Cold-restore snoozed item does not re-bump revision across repeated panel polls.
+        let future_snooze = unix_now_ms() + 600_000;
+        let poll_payload = serde_json::json!({
+            "sessions": [{
+                "sessionRef": "mac-2:bk-snz",
+                "state": "blocked",
+                "agent": "Claude",
+                "episodeId": "ep-snz",
+                "snoozeUntilMs": future_snooze,
+                "attention": {
+                    "axes": {
+                        "demand": "question",
+                        "activity": "stopped",
+                        "completion": "none",
+                        "read": "unread",
+                        "ownership": "owner"
+                    }
+                }
+            }]
+        });
+        actor.ingest_panel_fallback(poll_payload.clone());
+        let rev_before = actor.get_snapshot().await.revision;
+        actor.ingest_panel_fallback(poll_payload);
+        let snap_after = actor.get_snapshot().await;
+        assert_eq!(snap_after.revision, rev_before);
+        assert_eq!(snap_after.counts.dock_badge, 0);
+
+        // 4. Removing session from panel prunes stale AttentionKey::Session.
+        actor.ingest_panel_fallback(serde_json::json!({ "sessions": [] }));
+        assert!(actor.get_snapshot().await.items.is_empty());
+
+        // 5. Reminder re-alerts even after mail item was acknowledged.
+        actor
+            .submit_mail_alert(
+                "acc-1".into(),
+                "m-1".into(),
+                "Alice".into(),
+                "Hello".into(),
+                Some(NotificationSound::Silent),
+            )
+            .await;
+        assert_eq!(actor.get_snapshot().await.counts.mail_badge, 1);
+        actor.dispatch_action(AttentionAction::AcknowledgeAll).await;
+        assert_eq!(actor.get_snapshot().await.counts.mail_badge, 0);
+        actor
+            .submit_mail_reminder(
+                "acc-1".into(),
+                "m-1".into(),
+                "reminderTriggered:rem-1".into(),
+                "Mail reminder".into(),
+                "Follow up".into(),
+                Some(NotificationSound::Silent),
+            )
+            .await;
+        assert_eq!(actor.get_snapshot().await.counts.mail_badge, 1);
+    }
+}

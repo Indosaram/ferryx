@@ -18,8 +18,6 @@ function workspace(workspaceId: string, hasTabs = false): WorkspaceState {
       url: "about:blank",
       browserId: "browser",
     }] : []),
-    unreadTabIds: {},
-    unreadWorktreePaths: {},
   };
 }
 

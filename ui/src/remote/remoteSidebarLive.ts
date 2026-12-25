@@ -7,7 +7,7 @@ import { worktreeActivityKey, type SidebarLiveSignals, type SidebarModel } from 
 import { supervisorTypingIn } from "../components/sidebar/sidebarSupervisor";
 import type { SupervisorSnapshot } from "../lib/supervisorModel";
 import { summarizeActivities, type ActivitySummary, type TerminalActivity } from "../lib/activity";
-import { attentionBySessionIdOf, type AttentionBySessionId } from "../lib/attentionGroup";
+import { attentionBySessionIdOf, type AttentionBySessionId } from "../lib/supervisorPanel/sessionAttention";
 import type { FleetSession } from "../lib/supervisorPanel/contract";
 import {
   entryMatchesWorktreeScope,

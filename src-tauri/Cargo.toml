@@ -93,7 +93,6 @@ desktop = [
     # The cross-platform tray (src/tray) and its summon hotkey are GUI-only.
     "tauri/tray-icon",
     "dep:tauri-plugin-global-shortcut",
-    "dep:tauri-plugin-notification",
     "dep:tauri-plugin-dialog",
     "dep:tauri-plugin-process",
     "dep:tauri-plugin-window-state",
@@ -184,6 +183,7 @@ ferryx-daemon-client = { path = "../crates/ferryx-daemon-client" }
 ferryx-paired-host = { path = "../crates/ferryx-paired-host" }
 ferryx-remote-core = { path = "../crates/ferryx-remote-core" }
 ferryx-foundation = { path = "../crates/ferryx-foundation" }
+ferryx-notify = { path = "../crates/ferryx-notify" }
 ferryx-remote-chat = { path = "../crates/ferryx-remote-chat" }
 ferryx-cloud-host = { path = "../crates/ferryx-cloud-host" }
 ferryx-vault = { path = "../crates/ferryx-vault" }
@@ -274,7 +274,6 @@ winit = { version = "0.30", optional = true }
 png = "0.18"
 bytemuck = { version = "1", features = ["derive"], optional = true }
 pollster = { version = "1", optional = true }
-tauri-plugin-notification = { version = "2", optional = true }
 tauri-plugin-dialog = { version = "2", optional = true }
 tauri-plugin-process = { version = "2", optional = true }
 # 2.5 requires tauri ^2.12; stay on 2.4.x until tauri itself is bumped.
@@ -459,7 +458,7 @@ windows-sys = { version = "0.59", default-features = false, features = [
 # Trusted browser bridge (src/browser/bridge/windows.rs). Same versions wry 0.55 already
 # pulls in (Cargo.lock: webview2-com 0.38.2, windows 0.61.3), so no second copy is built.
 webview2-com = "0.38"
-windows = { version = "0.61", default-features = false, features = ["Win32_UI_Input_KeyboardAndMouse", "Security_Credentials_UI", "Win32_Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage"] }
+windows = { version = "0.61", default-features = false, features = ["Win32_UI_Input_KeyboardAndMouse", "Security_Credentials_UI", "Win32_Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "UI_Notifications", "Foundation"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ferryx-rd-decode = { path = "../crates/ferryx-rd/ferryx-rd-decode", optional = true, features = ["ffmpeg", "vaapi"] }

@@ -254,6 +254,44 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
 
 pub(super) fn notify_approvals<R: tauri::Runtime>(app: &AppHandle<R>) {
     let pending = SERVICE.lock().state.pending_approvals(Instant::now());
+    #[cfg(feature = "desktop")]
+    if let Some(actor) =
+        tauri::Manager::try_state::<crate::notification::DesktopNotificationActor>(app)
+    {
+        use super::protocol::ApprovalKind;
+        use crate::notification::actor::BrowserApprovalAlert;
+        use crate::notification::{sanitize_text, truncate_text, MAX_BODY_LEN, MAX_TITLE_LEN};
+
+        let alerts: Vec<BrowserApprovalAlert> = pending
+            .iter()
+            .map(|approval| {
+                let (title, raw_body) = match &approval.kind {
+                    ApprovalKind::PairController { label, .. } => (
+                        "Browser agent pairing request".to_string(),
+                        format!("{label} requests browser access"),
+                    ),
+                    ApprovalKind::OriginGrant { origin, .. } => (
+                        "Browser access requested".to_string(),
+                        format!("Allow browser agent on {origin}"),
+                    ),
+                    ApprovalKind::FileCapability { tool, path, .. } => (
+                        "Browser file access requested".to_string(),
+                        format!("{tool:?}: {path}"),
+                    ),
+                    ApprovalKind::NativeCapability { tool, .. } => (
+                        "Browser capability requested".to_string(),
+                        format!("Allow {tool:?}"),
+                    ),
+                };
+                BrowserApprovalAlert {
+                    id: approval.id.to_string(),
+                    title: truncate_text(&sanitize_text(&title), MAX_TITLE_LEN),
+                    body: truncate_text(&sanitize_text(&raw_body), MAX_BODY_LEN),
+                }
+            })
+            .collect();
+        actor.sync_browser_approvals(&alerts);
+    }
     let _ = app.emit(BROWSER_AGENT_APPROVALS_EVENT, pending);
     RESOLVED.notify_waiters();
 }

@@ -19,8 +19,6 @@ function fixture(agentType: string | null): WorkspaceState {
     activeWorktreePath: "/repo",
     sessions: {},
     layout: createLayoutState(),
-    unreadTabIds: {},
-    unreadWorktreePaths: {},
   };
   state = workspaceReducer(state, {
     type: "ADD_TAB_WITH_SESSION",
@@ -72,7 +70,6 @@ describe("identity correction in the reducer", () => {
     expect(state.sessions.a.agentType).toBe("maho");
     expect(state.sessions.a.providerSession).toEqual(MHC);
     expect(state.activityBySessionId?.a).toEqual(activityBefore);
-    expect(state.unreadTabIds).toEqual({});
   });
 
   it("does not correct without a launcher witness on the same report", () => {

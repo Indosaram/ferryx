@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use super::error::NativeTerminalError;
 use super::sys::constants::{GHOSTTY_COLOR_SCHEME_DARK, GHOSTTY_COLOR_SCHEME_LIGHT};
 use super::sys::ffi::ghostty_color_scheme_report_encode;
-use super::sys::types::GhosttyTerminal;
+use super::sys::types::{GhosttyDesktopNotification, GhosttyString, GhosttyTerminal};
 use ferryx_terminal_types::preferences::TerminalAppearance;
 
 /// Start of the OSC 7501 support query reply (`OSC 7501 ; ? : states=...`).
@@ -16,6 +16,14 @@ pub(crate) const PROGRAM_STATUS_REPLY_PREFIX: &[u8] = b"\x1b]7501;?";
 #[cfg(test)]
 #[path = "color_scheme_tests.rs"]
 mod color_scheme_tests;
+
+/// Desktop notification captured from OSC 9 / OSC 777 via libghostty-vt.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopNotificationEvent {
+    pub title: String,
+    pub body: String,
+}
 
 /// A pending or in-flight PTY write record holding its observed generation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,6 +35,9 @@ pub struct PtyWriteRecord {
 /// Shared thread-safe event context attached via GHOSTTY_TERMINAL_OPT_USERDATA.
 pub struct TerminalContext {
     pub bell_counter: AtomicU64,
+    /// When set, BEL (0x07) and OSC 9/777 desktop notification callbacks drop events (replay mute).
+    pub bell_and_notify_muted: AtomicBool,
+    pub desktop_notifications: Mutex<Vec<DesktopNotificationEvent>>,
     pub title_updated: AtomicBool,
     pub pty_writes_suppressed: AtomicBool,
     pub remote_generation: Mutex<Option<u64>>,
@@ -109,7 +120,56 @@ pub unsafe extern "C" fn terminal_bell_callback(_terminal: GhosttyTerminal, user
     // SAFETY: FFI pointer dereference invariant.
     // userdata is guaranteed by NativeTerminal to point to a valid pinned heap TerminalContext.
     let ctx = unsafe { &*(userdata as *const TerminalContext) };
+    if ctx.bell_and_notify_muted.load(Ordering::Acquire) {
+        return;
+    }
     ctx.bell_counter.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Safe C callback for OSC 9 / OSC 777 desktop notification requests.
+///
+/// Prevents unwinding across the foreign ABI and makes no re-entrant terminal calls.
+pub unsafe extern "C" fn terminal_desktop_notification_callback(
+    _terminal: GhosttyTerminal,
+    userdata: *mut c_void,
+    notification: *const GhosttyDesktopNotification,
+) {
+    if userdata.is_null() || notification.is_null() {
+        return;
+    }
+    // SAFETY: FFI pointer dereference invariant.
+    // userdata is guaranteed by NativeTerminal to point to a valid pinned heap TerminalContext.
+    let ctx = unsafe { &*(userdata as *const TerminalContext) };
+    if ctx.bell_and_notify_muted.load(Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: libghostty-vt passes a valid pointer for the duration of the callback.
+    let n = unsafe { &*notification };
+    let slice = |s: GhosttyString| -> &[u8] {
+        if s.ptr.is_null() || s.len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(s.ptr, s.len) }
+        }
+    };
+    let cut = |b: &[u8], max: usize| -> String {
+        let mut text = String::from_utf8_lossy(&b[..b.len().min(max)]).into_owned();
+        while text.len() > max {
+            text.pop();
+        }
+        text
+    };
+    let title = cut(slice(n.title), 256);
+    let body = cut(slice(n.body), 4096);
+    if title.is_empty() && body.is_empty() {
+        return;
+    }
+    const MAX_PENDING_DESKTOP_NOTIFICATIONS: usize = 32;
+    let mut queue = ctx.desktop_notifications.lock();
+    if queue.len() >= MAX_PENDING_DESKTOP_NOTIFICATIONS {
+        queue.remove(0);
+    }
+    queue.push(DesktopNotificationEvent { title, body });
 }
 
 /// Safe C callback that denies every clipboard write a running program requests.

@@ -1,8 +1,6 @@
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { getDaemonAttention, resetDaemonAttentionForTest, startDaemonAttentionFeed } from "./attentionFeed";
-import { attentionBySessionIdOf, isPairedSessionStale } from "./attentionGroup";
-import { selectUnifiedInboxItems } from "./attentionProjection";
+import { attentionBySessionIdOf, isPairedSessionStale } from "./supervisorPanel/sessionAttention";
 import { emptyPanelSnapshot } from "./supervisorPanel/emptySnapshot";
 import { panelSnapshotFixture } from "./supervisorPanel/fixtures";
 import type { FleetSession, PanelEvent, PanelSnapshot } from "./supervisorPanel/contract";
@@ -36,7 +34,6 @@ function source(load = vi.fn<() => Promise<PanelSnapshot>>(async () => ({ ...emp
 
 afterEach(() => {
   cleanup();
-  resetDaemonAttentionForTest();
   resetSessionStatusStoreForTests();
   vi.useRealTimers();
 });
@@ -45,7 +42,7 @@ describe("sessionStatusStore", () => {
   it("shares one subscription and removes sessions and decisions for every consumer", async () => {
     const transport = source();
     const hooks = renderHook(() => ({ attention: usePanelAttention(), count: usePanelDecisionCount() }));
-    await act(async () => { await startDaemonAttentionFeed(); });
+    await act(async () => { await startSessionStatusStore(); });
     expect(transport.subscribe).toHaveBeenCalledTimes(1);
     expect(transport.reachability).toHaveBeenCalledTimes(1);
     expect(transport.load).toHaveBeenCalledTimes(1);
@@ -57,11 +54,11 @@ describe("sessionStatusStore", () => {
     });
     expect(hooks.result.current.attention.s1.group).toBe("needsYou");
     expect(hooks.result.current.count).toBe(1);
-    expect(getDaemonAttention("s1")?.group).toBe("needsYou");
+    expect(getSessionStatusSnapshot().sessionsByBackendId.get("s1")?.attention?.group).toBe("needsYou");
     act(() => transport.emit({ type: "panel.sessionRemoved", sessionRef: row.sessionRef }));
     expect(hooks.result.current.attention.s1).toBeUndefined();
     expect(hooks.result.current.count).toBe(0);
-    expect(getDaemonAttention("s1")).toBeUndefined();
+    expect(getSessionStatusSnapshot().sessionsByBackendId.get("s1")).toBeUndefined();
     expect(getSessionStatusSnapshot().decisions).toEqual([]);
   });
 
@@ -270,7 +267,7 @@ describe("sessionStatusStore", () => {
     expect(effectiveSessionAttentionGroup(nextDone)).toBe("unread");
   });
 
-  it("keeps daemon-acknowledged and optimistically acked error/failed sessions in seen and out of Inbox (F2-B2)", async () => {
+  it("keeps daemon-acknowledged and optimistically acked error/failed sessions in seen (F2-B2)", async () => {
     source();
     await startSessionStatusStore();
     const daemonAckedFailed = session("local:err-daemon", {
@@ -288,7 +285,6 @@ describe("sessionStatusStore", () => {
       },
     });
     expect(effectiveSessionAttentionGroup(daemonAckedFailed)).toBe("seen");
-    expect(selectUnifiedInboxItems({ snapshot: { ...emptyPanelSnapshot(), sessions: [daemonAckedFailed] } })).toEqual([]);
 
     const unackedFailed = session("local:err-optimistic", {
       state: "idle",
@@ -305,13 +301,12 @@ describe("sessionStatusStore", () => {
       },
     });
     applySessionStatusEvent({ type: "panel.session", session: unackedFailed });
-    expect(selectUnifiedInboxItems({ snapshot: getSessionStatusSnapshot() })).toHaveLength(1);
+    expect(effectiveSessionAttentionGroup(getSessionStatusSnapshot().sessionsByRef.get("local:err-optimistic")!)).toBe("needsYou");
 
     recordOptimisticAck("local:err-optimistic", "err:2");
     const acked = getSessionStatusSnapshot().sessionsByRef.get("local:err-optimistic")!;
     expect(acked.attention?.group).toBe("seen");
     expect(acked.attention?.axes.read).toBe("read");
     expect(effectiveSessionAttentionGroup(acked)).toBe("seen");
-    expect(selectUnifiedInboxItems({ snapshot: getSessionStatusSnapshot() })).toEqual([]);
   });
 });

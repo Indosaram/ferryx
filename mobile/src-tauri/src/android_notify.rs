@@ -33,6 +33,12 @@ mod tests {
         let bridge = include_str!("../../android-templates/NotificationTapBridge.kt");
         assert!(bridge.contains(&format!("\"{DEEP_LINK_EXTRA}\"")));
         assert!(bridge.contains("external fun nativeOnTap(url: String)"));
+        assert!(bridge.contains("fun ensurePushSealKey(context: Context, grant: String, candidateKeyB64: String): String"));
+
+        let fcm = include_str!("../../android-templates/FerryxMessagingService.kt");
+        assert!(fcm.contains("NotificationTapBridge.DEEP_LINK_EXTRA"));
+        assert!(fcm.contains("PushPayloadDecoder.sealKeyPrefKey"));
+        assert!(fcm.contains("PushPayloadDecoder.resolveDeepLink"));
     }
 
     #[test]

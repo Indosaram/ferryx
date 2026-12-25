@@ -106,7 +106,9 @@ pub(crate) async fn acknowledge_outcome_episode(
         }
         // The unguarded SSH mirror wire must not erase a newer remote outcome.
         // Its read watermark is authoritative on this observing daemon.
-        return Ok(());
+        if state.terminal_service.remote().contains(session_id) {
+            return Ok(());
+        }
     }
     match state
         .session_backend
@@ -114,6 +116,7 @@ pub(crate) async fn acknowledge_outcome_episode(
         .await
     {
         Err(OutcomeAckError::NoMirror) => Ok(()),
+        Err(OutcomeAckError::Unsupported) if expected_episode.is_some() => Ok(()),
         result => result,
     }
 }
@@ -433,6 +436,8 @@ async fn observe_entry(
     // Episode, completion, read state and the frame's stamp come from one reading of the bus,
     // so a frame never claims a later observedAt than a frame whose contents are newer.
     let record = state.agent_events.attention_record(session_id);
+    let triage = state.agent_events.triage(session_id);
+    let prompt_action = state.agent_events.prompt_action(session_id);
     let completed_at_ms = record
         .completed_at_ms
         .or_else(|| failed.then_some(state_since).flatten());
@@ -463,8 +468,14 @@ async fn observe_entry(
         .latest(session_id)
         .is_some_and(|seen| seen.state_source == AgentStateSource::Provider);
     let completion_reported = state.agent_events.completion(session_id).is_some();
-    let inbox =
-        team_machine_open(state).and_then(|team| team.open_asks.lock().get(session_id).copied());
+    let (inbox, inbox_item) = team_machine_open(state)
+        .map(|team| {
+            (
+                team.open_asks.lock().get(session_id).copied(),
+                team.open_ask_items.lock().get(session_id).cloned(),
+            )
+        })
+        .unwrap_or((None, None));
     // The transcript and branch reads have no timeout and decide nothing about the state, so no
     // other observer of this session waits for them.
     drop(observing);
@@ -531,6 +542,26 @@ async fn observe_entry(
     if let Some(branch) = branch {
         entry["branch"] = serde_json::json!(branch);
     }
+    if let Some(settled_at_ms) = triage.settled_at_ms {
+        entry["settledAtMs"] = serde_json::json!(settled_at_ms);
+    }
+    if let Some(snooze_until_ms) = triage.snooze_until_ms {
+        entry["snoozeUntilMs"] = serde_json::json!(snooze_until_ms);
+    }
+    if let Some(triage_revision) = triage.triage_revision {
+        entry["triageRevision"] = serde_json::json!(triage_revision);
+    }
+    if let Some((action_episode_id, action)) = prompt_action {
+        entry["promptAction"] = serde_json::json!({
+            "episodeId": action_episode_id,
+            "action": action,
+        });
+    }
+    if let Some(ask) = &inbox_item {
+        if pending.is_none() {
+            entry["pending"] = inbox_item_to_pending_json(ask);
+        }
+    }
     // A pane agent control spawned as another pane's child names its parent and depth, and is
     // delegated; every other pane is the person's own (depth 0).
     entry["parent"] = serde_json::json!(lineage.as_ref().map(|lineage| lineage.parent.clone()));
@@ -578,7 +609,8 @@ async fn observe_entry(
                 .as_ref()
                 .map(|prompt| prompt.question.as_str())
                 .filter(|question| !question.trim().is_empty())
-                .or(pending.as_ref().map(|prompt| prompt.title.as_str())),
+                .or(pending.as_ref().map(|prompt| prompt.title.as_str()))
+                .or(inbox_item.as_ref().map(|ask| ask.question.as_str())),
             last_assistant_line.as_deref().or(screen_line.as_deref()),
             cause,
         );
@@ -1503,6 +1535,11 @@ async fn dispatch_with_runtime(
             expected_episode,
         } => {
             live(state, &session_id).await?;
+            let current_episode = state.agent_events.episode_id(&session_id);
+            let should_clear_push = match expected_episode.as_deref() {
+                Some(expected) => current_episode.as_deref() == Some(expected),
+                None => true,
+            };
             if crate::terminal::paired_runtime::Runtime::owns(&session_id) {
                 acknowledge_outcome_episode(state, &session_id, expected_episode.as_deref())
                     .await
@@ -1511,6 +1548,9 @@ async fn dispatch_with_runtime(
                     })?;
             } else {
                 acknowledge_read_episode(state, &session_id, expected_episode.as_deref());
+            }
+            if should_clear_push {
+                let _ = state.acknowledge_push(&session_id).await;
             }
             Ok(serde_json::json!({
                 "session": { "sessionId": session_id, "read": state.agent_events.read_state(&session_id) }
@@ -1935,6 +1975,45 @@ pub(crate) struct TeamMachine {
     /// Per session, what its open inbox asks demand. Refreshed after every inbox change, so a
     /// list or a read never touches the disk for it.
     open_asks: parking_lot::Mutex<std::collections::HashMap<String, InboxDemand>>,
+    /// Per session, the highest-priority open [`InboxItem`] for surfacing `InboxAsk` /
+    /// `InboxSecret` onto `observe_entry` / `FleetSession` without touching disk on reads.
+    open_ask_items: parking_lot::Mutex<
+        std::collections::HashMap<String, crate::agent_control::inbox::InboxItem>,
+    >,
+}
+
+fn inbox_item_to_pending_json(ask: &crate::agent_control::inbox::InboxItem) -> serde_json::Value {
+    use crate::agent_control::inbox::InboxKind;
+    let (origin, secret_meta) = match &ask.kind {
+        InboxKind::Question => ("inboxAsk", None),
+        InboxKind::SecretRequest {
+            secret_name,
+            ephemeral_pubkey_b64,
+            machine_attach_pubkey_b64,
+        } => (
+            "inboxSecret",
+            Some(serde_json::json!({
+                "name": secret_name,
+                "ephemeralPubkeyB64": ephemeral_pubkey_b64,
+                "machineAttachPubkeyB64": machine_attach_pubkey_b64,
+            })),
+        ),
+    };
+    let mut value = serde_json::json!({
+        "id": ask.item_id,
+        "kind": "question",
+        "question": ask.question,
+        "options": ask.options.iter().map(|label| serde_json::json!({ "label": label })).collect::<Vec<_>>(),
+        "origin": origin,
+        "blocking": ask.blocking,
+    });
+    if let Some(replace_key) = &ask.replace_key {
+        value["replaceKey"] = serde_json::json!(replace_key);
+    }
+    if let Some(meta) = secret_meta {
+        value["secretMeta"] = meta;
+    }
+    value
 }
 
 impl TeamMachine {
@@ -1955,6 +2034,10 @@ impl TeamMachine {
             }
         };
         let mut asks = std::collections::HashMap::new();
+        let mut ask_items: std::collections::HashMap<
+            String,
+            crate::agent_control::inbox::InboxItem,
+        > = std::collections::HashMap::new();
         for item in crate::agent_control::send_queue::inbox_items(&state) {
             if item.status != crate::agent_control::inbox::InboxStatus::Open {
                 continue;
@@ -1964,12 +2047,26 @@ impl TeamMachine {
             } else {
                 InboxDemand::NonBlocking
             };
-            let held = asks.entry(item.session_id).or_insert(demand);
+            let held = asks.entry(item.session_id.clone()).or_insert(demand);
             if demand == InboxDemand::Blocking {
                 *held = InboxDemand::Blocking;
             }
+            let replace = ask_items.get(&item.session_id).is_none_or(|existing| {
+                let rank = |it: &crate::agent_control::inbox::InboxItem| {
+                    let is_secret = matches!(
+                        it.kind,
+                        crate::agent_control::inbox::InboxKind::SecretRequest { .. }
+                    );
+                    (it.blocking, is_secret, it.updated_at_ms, it.created_at_ms)
+                };
+                rank(&item) > rank(existing)
+            });
+            if replace {
+                ask_items.insert(item.session_id.clone(), item);
+            }
         }
         *self.open_asks.lock() = asks;
+        *self.open_ask_items.lock() = ask_items;
     }
 }
 
@@ -2082,6 +2179,7 @@ pub(crate) async fn team_machine(
         inbox,
         worker,
         open_asks: parking_lot::Mutex::new(std::collections::HashMap::new()),
+        open_ask_items: parking_lot::Mutex::new(std::collections::HashMap::new()),
     });
     let (team, fresh) = {
         let mut machines = team_machines().lock();
@@ -10401,5 +10499,345 @@ mod tests {
         }
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn acknowledge_outcome_episode_runs_screen_mirror_ack_when_expected_episode_matches() {
+        use crate::remote::backend::{OutcomeAckError, RemoteSessionBackend};
+
+        struct MirrorBackend {
+            session_id: String,
+            hub: Arc<crate::terminal::TerminalOutputHub>,
+            ack_calls: std::sync::atomic::AtomicUsize,
+            cleared: std::sync::atomic::AtomicBool,
+        }
+
+        impl RemoteSessionBackend for MirrorBackend {
+            fn list_sessions(&self) -> futures_util::future::BoxFuture<'_, Vec<String>> {
+                Box::pin(async move { vec![self.session_id.clone()] })
+            }
+            fn describe_session<'a>(
+                &'a self,
+                session_id: &'a str,
+            ) -> futures_util::future::BoxFuture<'a, Result<RemoteSessionDetails, String>>
+            {
+                Box::pin(async move {
+                    Ok(RemoteSessionDetails {
+                        session_id: session_id.to_string(),
+                        workspace_id: None,
+                        worktree_label: None,
+                        worktree_path: None,
+                        running: true,
+                        cols: 80,
+                        rows: 24,
+                        hub_owned: true,
+                    })
+                })
+            }
+            fn attach_with_sequence<'a>(
+                &'a self,
+                _session_id: &'a str,
+                _after_sequence: Option<u64>,
+            ) -> futures_util::future::BoxFuture<
+                'a,
+                Result<crate::terminal::SessionAttachment, String>,
+            > {
+                Box::pin(async { Err("unused".into()) })
+            }
+            fn write_input<'a>(
+                &'a self,
+                _session_id: &'a str,
+                _data: &'a [u8],
+            ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn resize<'a>(
+                &'a self,
+                _session_id: &'a str,
+                _cols: u16,
+                _rows: u16,
+            ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn signal<'a>(
+                &'a self,
+                _session_id: &'a str,
+                _signal: crate::terminal::TerminalSignal,
+            ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn acknowledge_agent_outcome<'a>(
+                &'a self,
+                session_id: &'a str,
+            ) -> futures_util::future::BoxFuture<'a, Result<(), OutcomeAckError>> {
+                self.ack_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let hub = Arc::clone(&self.hub);
+                let session_id = session_id.to_owned();
+                let cleared = match hub.acknowledge_program_outcome(&session_id) {
+                    Some(None) => {
+                        self.cleared
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
+                    }
+                    Some(Some(_)) => Ok(()),
+                    None => Err(OutcomeAckError::NoMirror),
+                };
+                Box::pin(async move { cleared })
+            }
+        }
+
+        let session_id = "ack-mirror-episode";
+        let hub = Arc::new(crate::terminal::TerminalOutputHub::new(64 * 1024));
+        hub.register_session(session_id);
+        assert!(hub.enable_program_status(session_id));
+        hub.publish(session_id, b"\x1b]7501;done:id=t1:app=claude\x07".to_vec());
+
+        let backend = Arc::new(MirrorBackend {
+            session_id: session_id.to_string(),
+            hub: Arc::clone(&hub),
+            ack_calls: std::sync::atomic::AtomicUsize::new(0),
+            cleared: std::sync::atomic::AtomicBool::new(false),
+        });
+        let state = Arc::new(RemoteGatewayState::new_with_backend(
+            Arc::clone(&backend) as Arc<dyn RemoteSessionBackend>,
+            crate::worktree::registry::WorkspaceRegistry::new(),
+        ));
+        state.agent_events.publish(reading(
+            session_id,
+            AgentControlState::Working,
+            AgentStateSource::Provider,
+        ));
+        state.agent_events.publish(reading(
+            session_id,
+            AgentControlState::Idle,
+            AgentStateSource::Provider,
+        ));
+        let episode = state
+            .agent_events
+            .episode_id(session_id)
+            .expect("completion episode");
+
+        // Stale episode must NOT invoke ScreenMirror ack.
+        acknowledge_outcome_episode(&state, session_id, Some("stale-episode"))
+            .await
+            .expect("stale ack succeeds cleanly");
+        assert!(
+            !state.agent_events.read_state(session_id),
+            "stale episode keeps read state false"
+        );
+        assert_eq!(
+            backend.ack_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "stale expected_episode must not call ScreenMirror ack"
+        );
+
+        // Matching expected_episode MUST invoke ScreenMirror ack and clear OSC 7501 done.
+        acknowledge_outcome_episode(&state, session_id, Some(&episode))
+            .await
+            .expect("matching episode ack");
+        assert!(state.agent_events.read_state(session_id));
+        assert_eq!(
+            backend.ack_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "matching expected_episode must call ScreenMirror ack"
+        );
+        assert!(
+            backend.cleared.load(std::sync::atomic::Ordering::SeqCst),
+            "ScreenMirror::acknowledge_program_status cleared done status"
+        );
+    }
+
+    #[tokio::test]
+    async fn observe_entry_surfaces_triage_prompt_action_and_inbox_ask_secret() {
+        use crate::agent_control::events::{PromptAction, TriageChange};
+        use crate::agent_control::secret_seal::RecipientKey;
+        use crate::agent_control::{AskHold, AskPayload, AskSecretRequest, TriageState};
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use ferryx_hub::supervisor::panel_contract::PromptOrigin;
+
+        let session_id = "observe-triage-inbox";
+        let (_backend, state, _dir) = team_pane(session_id);
+
+        // 1. Open a blocking secret ask so refresh_asks caches InboxSecret in open_ask_items.
+        let team = team_machine(&state).await.expect("team machine");
+        let key = RecipientKey::generate();
+        let secret_hold = AskHold {
+            blocking: true,
+            replace_key: Some("gh-token".into()),
+            secret_request: Some(AskSecretRequest {
+                secret_name: "GITHUB_TOKEN".into(),
+                ephemeral_pubkey_b64: key.public_b64(),
+                machine_attach_pubkey_b64: STANDARD.encode([9u8; 32]),
+            }),
+        };
+        let state_bg = Arc::clone(&state);
+        let secret_task = tokio::spawn(async move {
+            team_ask(
+                &state_bg,
+                AskPayload {
+                    request_id: "ask-secret-obs".into(),
+                    session_id: session_id.into(),
+                    question: "Enter token".into(),
+                    options: Vec::new(),
+                    expires_at_ms: None,
+                    hold: secret_hold,
+                },
+                secret_hold_clone_for_test(&key),
+            )
+            .await
+        });
+        fn secret_hold_clone_for_test(key: &RecipientKey) -> AskHold {
+            AskHold {
+                blocking: true,
+                replace_key: Some("gh-token".into()),
+                secret_request: Some(AskSecretRequest {
+                    secret_name: "GITHUB_TOKEN".into(),
+                    ephemeral_pubkey_b64: key.public_b64(),
+                    machine_attach_pubkey_b64: STANDARD.encode([9u8; 32]),
+                }),
+            }
+        }
+        // Wait until open_ask_items reflects the open ask.
+        for _ in 0..50 {
+            if team.open_ask_items.lock().contains_key(session_id) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(team.open_ask_items.lock().contains_key(session_id));
+
+        // 2. Seed an episode, triage mark, and PromptAction.
+        state.agent_events.publish(reading(
+            session_id,
+            AgentControlState::Working,
+            AgentStateSource::Provider,
+        ));
+        state.agent_events.publish(reading(
+            session_id,
+            AgentControlState::Idle,
+            AgentStateSource::Provider,
+        ));
+        let episode = state.agent_events.episode_id(session_id).expect("episode");
+        let triage = state
+            .agent_events
+            .apply_triage(
+                session_id,
+                &TriageChange {
+                    state: TriageState::Snoozed,
+                    snooze_until_ms: Some(9_999_999_999_999),
+                    expected_episode: Some(episode.clone()),
+                    expected_revision: None,
+                },
+                1_000,
+            )
+            .expect("apply triage");
+        state.agent_events.set_prompt_action(
+            session_id,
+            &episode,
+            PromptAction::ToolApproval {
+                tool_name: "bash".into(),
+                summary: "cargo test".into(),
+            },
+        );
+
+        let read = handle(
+            &state,
+            AgentControlOp::Read {
+                session_id: session_id.to_string(),
+            },
+        )
+        .await
+        .expect("read");
+        let session = &read["session"];
+        assert_eq!(session["snoozeUntilMs"], 9_999_999_999_999u64);
+        assert_eq!(session["triageRevision"], triage.revision());
+        assert_eq!(session["promptAction"]["episodeId"], episode);
+        assert_eq!(session["promptAction"]["action"]["type"], "toolApproval");
+        assert_eq!(session["pending"]["origin"], "inboxSecret");
+        assert_eq!(session["pending"]["replaceKey"], "gh-token");
+        assert_eq!(session["pending"]["blocking"], true);
+        assert_eq!(session["pending"]["secretMeta"]["name"], "GITHUB_TOKEN");
+
+        let labels = std::collections::HashMap::from([("local".to_string(), "Local".to_string())]);
+        let fleet = ferryx_hub::fleet::merge_sessions(
+            &labels,
+            &[ferryx_hub::fleet::InventoryEntry {
+                host_id: "local".into(),
+                sessions: vec![session.clone()],
+                error: None,
+                stale: false,
+            }],
+            2_000,
+        );
+        assert_eq!(fleet.len(), 1);
+        assert_eq!(fleet[0].snooze_until_ms, Some(9_999_999_999_999));
+        assert_eq!(fleet[0].triage_revision, Some(triage.revision()));
+        let prompt = fleet[0].pending_prompt.as_ref().expect("pending prompt");
+        assert_eq!(prompt.origin, PromptOrigin::InboxSecret);
+        assert_eq!(prompt.replace_key.as_deref(), Some("gh-token"));
+        assert!(prompt.blocking);
+        assert_eq!(
+            prompt.secret_meta.as_ref().map(|m| m.name.as_str()),
+            Some("GITHUB_TOKEN")
+        );
+
+        secret_task.abort();
+    }
+
+    #[tokio::test]
+    async fn agent_control_acknowledge_clears_push_only_when_episode_matches() {
+        let session_id = "ack-push-match";
+        let (_backend, state) = pane(session_id, "$ ");
+        state.agent_events.publish(reading(
+            session_id,
+            AgentControlState::Working,
+            AgentStateSource::Provider,
+        ));
+        state.agent_events.publish(reading(
+            session_id,
+            AgentControlState::Idle,
+            AgentStateSource::Provider,
+        ));
+        let episode = state
+            .agent_events
+            .episode_id(session_id)
+            .expect("completion episode");
+
+        state.decision_gate.admit(
+            session_id,
+            "p-held",
+            false,
+            false,
+            std::time::Instant::now(),
+        );
+
+        // Stale episode must NOT clear the held push state.
+        handle(
+            &state,
+            AgentControlOp::Acknowledge {
+                session_id: session_id.into(),
+                expected_episode: Some("stale-episode".into()),
+            },
+        )
+        .await
+        .expect("stale ack succeeds without clearing");
+        assert!(!state.agent_events.read_state(session_id));
+
+        // Matching episode marks read AND invokes state.acknowledge_push().
+        handle(
+            &state,
+            AgentControlOp::Acknowledge {
+                session_id: session_id.into(),
+                expected_episode: Some(episode),
+            },
+        )
+        .await
+        .expect("matching ack succeeds");
+        assert!(state.agent_events.read_state(session_id));
+        assert!(
+            !state.decision_gate.left_needs_you(session_id),
+            "matching AgentControlOp::Acknowledge must clear held push state via acknowledge_push"
+        );
     }
 }

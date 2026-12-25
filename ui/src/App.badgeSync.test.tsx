@@ -35,13 +35,36 @@ const { act, cleanup, fireEvent, render, screen, waitFor, within } = await impor
 const { afterEach, beforeEach, describe, expect, it, vi } = await import("vitest");
 await import("./test/setup");
 
+import type { AttentionItem, AttentionSnapshot } from "./lib/attentionTypes";
+
+const EMPTY_SNAPSHOT: AttentionSnapshot = {
+  revision: 0,
+  items: [],
+  stage: [],
+  center: [],
+  counts: {
+    dockBadge: 0,
+    trayCount: 0,
+    inboxStage: 0,
+    inboxCenter: 0,
+    supervisorNeedsYou: 0,
+    worktreesBadge: 0,
+    mailBadge: 0,
+  },
+  chattyPrompt: null,
+  mutedSessions: [],
+};
+
 const native = vi.hoisted(() => ({
   registerProject: vi.fn(),
   listWorktrees: vi.fn(),
   loadSession: vi.fn(),
   saveSession: vi.fn(),
   isTauriRuntime: vi.fn(),
-  setBadgeCount: vi.fn().mockResolvedValue({ supported: true, count: 0 }),
+  observeAttention: vi.fn(async () => undefined),
+  dispatchAttentionAction: vi.fn(async () => undefined),
+  getAttentionSnapshot: vi.fn(async () => EMPTY_SNAPSHOT),
+  snapshotHandlers: [] as Array<(snapshot: AttentionSnapshot) => void>,
   acknowledgeAgentOutcome: vi.fn().mockResolvedValue(undefined),
   getSupervisorPanel: vi.fn(),
   panelHandlers: [] as Array<(event: import("./lib/supervisorPanel/contract").PanelEvent) => void>,
@@ -54,7 +77,21 @@ vi.mock("./lib/tauri", async (importOriginal) => ({
   loadSession: native.loadSession,
   saveSession: native.saveSession,
   isTauriRuntime: native.isTauriRuntime,
-  setBadgeCount: native.setBadgeCount,
+  observeAttention: native.observeAttention,
+  dispatchAttentionAction: native.dispatchAttentionAction,
+  getAttentionSnapshot: native.getAttentionSnapshot,
+  onAttentionSnapshotUpdated: async (handler: (snapshot: AttentionSnapshot) => void) => {
+    native.snapshotHandlers.push(handler);
+    return () => {
+      const idx = native.snapshotHandlers.indexOf(handler);
+      if (idx >= 0) native.snapshotHandlers.splice(idx, 1);
+    };
+  },
+  onAttentionNavigate: async () => () => undefined,
+  markAttentionNavigationReady: async () => undefined,
+  onNotificationSettingsChanged: async () => () => undefined,
+  getNotificationSettings: async () => ({}),
+  setNotificationSettings: async (s: unknown) => s,
   acknowledgeAgentOutcome: native.acknowledgeAgentOutcome,
   getSupervisorPanel: native.getSupervisorPanel,
   onSupervisorPanelEvent: async (handler: (event: import("./lib/supervisorPanel/contract").PanelEvent) => void) => {
@@ -145,13 +182,8 @@ const {
   SIDEBAR_OPEN_STORAGE_KEY,
 } = await import("./lib/storageKeys");
 const { emptyPanelSnapshot } = await import("./lib/supervisorPanel/emptySnapshot");
-const { resetSessionStatusStoreForTests, applySessionStatusEvent } = await import("./lib/sessionStatusStore");
-const {
-  publishWindowAttentionItems,
-  removeWindowAttentionItems,
-  resetNotificationLeaderForTests,
-} = await import("./lib/notificationLeader");
-const { selectUnifiedInboxItems } = await import("./lib/attentionProjection");
+const { resetSessionStatusStoreForTests } = await import("./lib/sessionStatusStore");
+const { resetAttentionStoreForTests } = await import("./lib/attentionStore");
 
 type WorkspaceState = import("./state/workspaceStore").WorkspaceState;
 
@@ -183,9 +215,52 @@ function createBaseWorkspaceState(): WorkspaceState {
     },
     worktrees: [{ path: "/local", branch: "main", head: "", bare: false, detached: false, locked: null, prunable: null }],
     activityBySessionId: {},
-    unreadTabIds: {},
-    unreadWorktreePaths: {},
   } as unknown as WorkspaceState;
+}
+
+function makeItem(backendSessionId: string, kind: AttentionItem["kind"], title: string): AttentionItem {
+  const shelf = kind === "completed" || kind === "bell" ? "center" : "stage";
+  return {
+    key: { type: "session", hostId: "local", backendSessionId },
+    kind,
+    shelf,
+    status: { type: "active" },
+    title,
+    body: "local / main",
+    episodeId: `ep-${backendSessionId}`,
+    workspaceLabel: "local",
+    worktreeLabel: "main",
+    agentLabel: "Claude",
+    target: { type: "session", hostId: "local", backendSessionId, workspaceHint: "local" },
+    promptAction: null,
+    createdAtMs: 1_000,
+    updatedAtMs: 2_000,
+    turnDurationMs: null,
+    bannerShown: true,
+    muted: false,
+  };
+}
+
+function makeSnapshot(revision: number, items: AttentionItem[]): AttentionSnapshot {
+  const stage = items.filter((i) => i.shelf === "stage");
+  const center = items.filter((i) => i.shelf === "center");
+  return {
+    revision,
+    items,
+    stage,
+    center,
+    counts: {
+      dockBadge: items.length,
+      trayCount: items.length,
+      inboxStage: stage.length,
+      inboxCenter: center.length,
+      supervisorNeedsYou: stage.length,
+      worktreesBadge: items.length,
+      mailBadge: 0,
+    },
+    chattyPrompt: null,
+    mutedSessions: [],
+  };
 }
 
 function readWorktreesBadgeCount(): number {
@@ -198,43 +273,19 @@ function readInboxBadgeCount(): number {
   return badge ? Number(badge.textContent ?? "0") : 0;
 }
 
-function lastDockBadgeCount(): number | undefined {
-  const calls = native.setBadgeCount.mock.calls;
-  return calls.length > 0 ? calls[calls.length - 1]?.[0] : undefined;
+function readCollapsedSupervisorBadgeCount(): number {
+  const badge = screen.queryByTestId("collapsed-attention-badge");
+  return badge ? Number(badge.textContent ?? "0") : 0;
 }
 
-describe("App badge synchronization across Dock, Inbox, and Worktrees rail", () => {
+describe("App badge synchronization from Rust AttentionSnapshot", () => {
   let storeState: WorkspaceState;
-  const markSessionActivitySeen = vi.fn((sessionId: string) => {
-    const prev = storeState.activityBySessionId?.[sessionId];
-    if (!prev) return;
-    storeState = {
-      ...storeState,
-      activityBySessionId: {
-        ...storeState.activityBySessionId,
-        [sessionId]: { ...prev, seen: true },
-      },
-    };
-  });
-  const dispatchWorkspaceAction = vi.fn((action: { type: string; tabId?: string }) => {
-    if (action.type === "CLEAR_TAB_UNREAD" && action.tabId) {
-      const nextUnread = { ...storeState.unreadTabIds };
-      delete nextUnread[action.tabId];
-      storeState = { ...storeState, unreadTabIds: nextUnread };
-    }
-  });
 
   const emptyAgents: unknown[] = [];
   const emptyActivity: Record<string, never> = {};
-  const emptyTargets: unknown[] = [];
   const subscribeNoop = () => () => undefined;
   const stableWorkspaceActions = {
-    markTabUnread: vi.fn(),
-    markWorktreeUnread: vi.fn(),
-    subscribeTerminalBell: subscribeNoop,
-    subscribeActivityNotification: subscribeNoop,
-    subscribeSessionActivitySeen: subscribeNoop,
-    markSessionActivitySeen,
+    markSessionActivitySeen: vi.fn(),
     parkedActivityVersion: 0,
     openTab: vi.fn(async () => "tab-new"),
     createBrowserTab: vi.fn(async () => "tab-browser"),
@@ -272,18 +323,20 @@ describe("App badge synchronization across Dock, Inbox, and Worktrees rail", () 
     resetAgentState: vi.fn(),
     resetWorktreeAgentState: vi.fn(),
     ensureSessionBackends: vi.fn(async () => undefined),
-    dispatchWorkspaceAction,
+    dispatchWorkspaceAction: vi.fn(),
     markBackendSessionUnavailable: vi.fn(),
     beginLaneLifecycle: vi.fn(),
     cancelLaneLifecycle: vi.fn(),
     refreshLaneLifecycles: vi.fn(async () => undefined),
+    subscribeSessionActivitySeen: subscribeNoop,
   };
 
   beforeEach(() => {
     localStorage.clear();
+    resetAttentionStoreForTests();
     resetSessionStatusStoreForTests();
-    resetNotificationLeaderForTests();
     native.panelHandlers.length = 0;
+    native.snapshotHandlers.length = 0;
     vi.clearAllMocks();
 
     localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([{ workspaceId: "local", repoRoot: "/local", gitRoot: null }]));
@@ -296,7 +349,7 @@ describe("App badge synchronization across Dock, Inbox, and Worktrees rail", () 
     native.listWorktrees.mockResolvedValue([{ path: "/local", branch: "main", head: "", bare: false, detached: false, locked: null, prunable: null }]);
     native.loadSession.mockResolvedValue(null);
     native.saveSession.mockResolvedValue(undefined);
-    native.setBadgeCount.mockResolvedValue({ supported: true, count: 0 });
+    native.getAttentionSnapshot.mockResolvedValue(EMPTY_SNAPSHOT);
     native.acknowledgeAgentOutcome.mockResolvedValue(undefined);
     native.getSupervisorPanel.mockResolvedValue({ ...emptyPanelSnapshot(), setupRequired: false });
 
@@ -309,7 +362,6 @@ describe("App badge synchronization across Dock, Inbox, and Worktrees rail", () 
       agents: emptyAgents,
       tabActivity: emptyActivity,
       worktreeActivity: emptyActivity,
-      activityNotificationTargets: emptyTargets,
       ...stableWorkspaceActions,
     })) as unknown as typeof workspaceStoreModule.useWorkspaceStore);
   });
@@ -317,166 +369,69 @@ describe("App badge synchronization across Dock, Inbox, and Worktrees rail", () 
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+    resetAttentionStoreForTests();
     resetSessionStatusStoreForTests();
-    resetNotificationLeaderForTests();
   });
 
-  it("keeps dockBadge === inboxBadge === worktreesBadge === unifiedInboxItems.length across waiting, failed, completed, bell, unopened daemon session, peer union, dismiss, and mark-all-read", async () => {
-    const view = render(<App />);
+  function pushSnapshot(snapshot: AttentionSnapshot) {
+    act(() => {
+      for (const handler of native.snapshotHandlers) handler(snapshot);
+    });
+  }
+
+  it("keeps Inbox, Worktrees, and collapsed Supervisor badges synchronized with Rust AttentionSnapshot across waiting, failed, completed, bell, dismiss, and mark-all-read", async () => {
+    render(<App />);
 
     await waitFor(() => {
       expect(screen.getByTestId("inbox-open-button")).toBeInTheDocument();
-      expect(lastDockBadgeCount()).toBe(0);
+      expect(native.snapshotHandlers.length).toBeGreaterThan(0);
     });
     expect(readInboxBadgeCount()).toBe(0);
     expect(readWorktreesBadgeCount()).toBe(0);
+    expect(readCollapsedSupervisorBadgeCount()).toBe(0);
 
-    // 1. Waiting session
-    storeState = {
-      ...storeState,
-      activityBySessionId: {
-        ...storeState.activityBySessionId,
-        "sess-wait": { state: "waiting", title: "Wait session", isAgent: true, seen: false, episodeAtMs: 10 },
-      },
-    };
-    view.rerender(<App />);
-    await waitFor(() => expect(lastDockBadgeCount()).toBe(1));
+    const waitItem = makeItem("b-wait", "question", "Wait session");
+    const failItem = makeItem("b-fail", "failed", "Fail session");
+    const doneItem = makeItem("b-done", "completed", "Done session");
+    const bellItem = makeItem("b-bell", "bell", "Bell session");
+    const daemonItem = makeItem("daemon-unopened", "approval", "Unopened daemon task");
+
+    pushSnapshot(makeSnapshot(1, [waitItem]));
     expect(readInboxBadgeCount()).toBe(1);
     expect(readWorktreesBadgeCount()).toBe(1);
+    expect(readCollapsedSupervisorBadgeCount()).toBe(1);
 
-    // 2. Failed session
-    storeState = {
-      ...storeState,
-      activityBySessionId: {
-        ...storeState.activityBySessionId,
-        "sess-fail": { state: "done", title: "Fail session", isAgent: true, failed: true, seen: false, completedAtMs: 20 },
-      },
-    };
-    view.rerender(<App />);
-    await waitFor(() => expect(lastDockBadgeCount()).toBe(2));
-    expect(readInboxBadgeCount()).toBe(2);
-    expect(readWorktreesBadgeCount()).toBe(2);
-
-    // 3. Completed session
-    storeState = {
-      ...storeState,
-      activityBySessionId: {
-        ...storeState.activityBySessionId,
-        "sess-done": { state: "done", title: "Done session", isAgent: true, seen: false, completedAtMs: 30 },
-      },
-    };
-    view.rerender(<App />);
-    await waitFor(() => expect(lastDockBadgeCount()).toBe(3));
-    expect(readInboxBadgeCount()).toBe(3);
-    expect(readWorktreesBadgeCount()).toBe(3);
-
-    // 4. Bell on a tab
-    storeState = {
-      ...storeState,
-      unreadTabIds: { "tab-bell": true },
-    };
-    view.rerender(<App />);
-    await waitFor(() => expect(lastDockBadgeCount()).toBe(4));
-    expect(readInboxBadgeCount()).toBe(4);
-    expect(readWorktreesBadgeCount()).toBe(4);
-
-    // 5. Unopened daemon session (in sessionStatusStore, not in workspaceStore)
-    act(() => {
-      applySessionStatusEvent({
-        type: "panel.session",
-        session: {
-          sessionRef: "local:daemon-unopened",
-          hostId: "local",
-          hostLabel: "This computer",
-          workspaceId: "other-ws",
-          cwd: "/other/wt",
-          title: "Unopened daemon task",
-          agent: "codex",
-          state: "blocked",
-          stateSource: "daemon",
-          screenChangedAtMs: null,
-          stale: false,
-          pendingPrompt: {
-            promptId: "p-daemon", kind: "permission", question: "Run tests?", command: null,
-            options: ["Allow", "Deny"], screenRevision: null,
-          },
-          reason: "Run tests?",
-          lastAssistantLine: null,
-          episodeId: "ep-daemon",
-          completedAtMs: null,
-          lastSeenAtMs: null,
-          stateSinceMs: 40,
-          updatedAtMs: 40,
-          leaseExpiresAtMs: Date.now() + 60_000,
-          outcome: null,
-          attention: {
-            axes: { demand: "approval", activity: "stopped", completion: "none", read: "unread", ownership: "owner" },
-            group: "needsYou",
-          },
-        },
-      });
-    });
-    await waitFor(() => expect(lastDockBadgeCount()).toBe(5));
+    pushSnapshot(makeSnapshot(2, [waitItem, failItem, doneItem, bellItem, daemonItem]));
     expect(readInboxBadgeCount()).toBe(5);
     expect(readWorktreesBadgeCount()).toBe(5);
+    expect(readCollapsedSupervisorBadgeCount()).toBe(3);
 
-    // 6. Peer window union: overlapping sessionRef counts as 0 extra, distinct session adds +1
-    const overlappingFromPeer = selectUnifiedInboxItems({
-      snapshot: emptyPanelSnapshot(),
-      workspaces: [{
-        workspaceId: "local",
-        hostId: "local",
-        sessions: [{ sessionId: "sess-wait", backendSessionId: "b-wait", title: "Wait session" }],
-        activityBySessionId: { "sess-wait": { state: "waiting", title: "Wait session", isAgent: true } },
-      }],
-    });
-    act(() => {
-      publishWindowAttentionItems(overlappingFromPeer, { windowId: "ws-2" });
-    });
-    expect(readInboxBadgeCount()).toBe(5);
-    expect(readWorktreesBadgeCount()).toBe(5);
-    expect(lastDockBadgeCount()).toBe(5);
-
-    const distinctFromPeer = selectUnifiedInboxItems({
-      snapshot: emptyPanelSnapshot(),
-      workspaces: [{
-        workspaceId: "ws-peer-only",
-        hostId: "local",
-        sessions: [{ sessionId: "sess-peer", backendSessionId: "b-peer", title: "Peer-only session" }],
-        activityBySessionId: { "sess-peer": { state: "waiting", title: "Peer-only session", isAgent: true } },
-      }],
-    });
-    act(() => {
-      publishWindowAttentionItems([...overlappingFromPeer, ...distinctFromPeer], { windowId: "ws-2" });
-    });
-    await waitFor(() => expect(lastDockBadgeCount()).toBe(6));
-    expect(readInboxBadgeCount()).toBe(6);
-    expect(readWorktreesBadgeCount()).toBe(6);
-
-    // Closing peer window drops count back to 5
-    act(() => {
-      removeWindowAttentionItems("ws-2");
-    });
-    await waitFor(() => expect(lastDockBadgeCount()).toBe(5));
-    expect(readInboxBadgeCount()).toBe(5);
-    expect(readWorktreesBadgeCount()).toBe(5);
-
-    // 7. Open Inbox and dismiss one item -> all three badges drop atomically from 5 -> 4
+    // Open Inbox and dismiss one item -> routes acknowledge action to Rust and drops badges when snapshot updates
     fireEvent.click(screen.getByTestId("inbox-open-button"));
     const popup = await screen.findByTestId("inbox-popover");
     expect(within(popup).getAllByRole("region", { name: /^Inbox item for/ })).toHaveLength(5);
 
     fireEvent.click(within(popup).getByRole("button", { name: "Dismiss Unopened daemon task" }));
-    await waitFor(() => expect(lastDockBadgeCount()).toBe(4));
+    await waitFor(() =>
+      expect(native.dispatchAttentionAction).toHaveBeenCalledWith({
+        type: "acknowledge",
+        key: daemonItem.key,
+      }),
+    );
+    pushSnapshot(makeSnapshot(3, [waitItem, failItem, doneItem, bellItem]));
     expect(readInboxBadgeCount()).toBe(4);
     expect(readWorktreesBadgeCount()).toBe(4);
-    expect(native.acknowledgeAgentOutcome).toHaveBeenCalledWith("daemon-unopened", "ep-daemon");
+    expect(readCollapsedSupervisorBadgeCount()).toBe(2);
 
-    // 8. Click "Mark all read" -> all three badges drop atomically to 0
+    // Click "Mark all read" -> dispatches acknowledgeAll and drops all badges to 0 when snapshot empties
     fireEvent.click(within(popup).getByRole("button", { name: "Mark all read" }));
-    await waitFor(() => expect(lastDockBadgeCount()).toBe(0));
+    await waitFor(() =>
+      expect(native.dispatchAttentionAction).toHaveBeenCalledWith({ type: "acknowledgeAll" }),
+    );
+    pushSnapshot(makeSnapshot(4, []));
     expect(readInboxBadgeCount()).toBe(0);
     expect(readWorktreesBadgeCount()).toBe(0);
+    expect(readCollapsedSupervisorBadgeCount()).toBe(0);
     expect(within(popup).getByTestId("inbox-empty")).toBeInTheDocument();
   });
 });

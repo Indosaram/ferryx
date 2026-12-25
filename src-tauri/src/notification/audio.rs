@@ -5,68 +5,289 @@
 //! `convertFileSrc(...)` scope, and no CSP expansion for local media. It also
 //! makes preview and real notification playback share one code path with one
 //! volume normalization point.
+//!
+//! Uses a single reusable `"ferryx-audio-worker"` OS thread that holds the
+//! lazily-opened `MixerDeviceSink`, releases it after [`IDLE_CLOSE_GRACE`] of
+//! silence, recovers from device unavailability after [`RETRY_COOLDOWN`], and
+//! cancels previous previews when `force: true`.
 
-use super::model::{
-    audio_display_name, normalize_volume, validate_audio_path, PickedAudioFile, PlaySoundReason,
-    PlaySoundResult,
-};
+use super::model::{normalize_volume, validate_audio_path, PlaySoundReason, PlaySoundResult};
 use parking_lot::Mutex;
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 /// Automatic sounds fired closer together than this collapse into one.
-///
-/// An agent completion and an adjacent terminal bell should not stack into a
-/// double alert. Settings preview bypasses this with `force`.
 pub const DEDUPE_WINDOW: Duration = Duration::from_millis(400);
 
 /// How long the OS audio output sink remains open after the last notification
-/// playback completes. Dropping the idle sink lets OS audio hardware sleep
-/// instead of waking at ~86 Hz indefinitely after one alert.
+/// playback completes before releasing OS audio hardware.
 pub const IDLE_CLOSE_GRACE: Duration = Duration::from_secs(10);
 
-/// Lazily-initialized audio output plus playback state.
-///
-/// Initialization is deferred so a machine with no audio output device can
-/// still launch rorca, and the sink is released after [`IDLE_CLOSE_GRACE`] of
-/// silence and reopened lazily on the next [`play`](Self::play).
-pub struct NotificationAudioPlayer {
-    output: Arc<Mutex<OutputState>>,
-    generation: Arc<AtomicU64>,
-    active_playbacks: Arc<AtomicUsize>,
-    last_played_at: Mutex<Option<Instant>>,
-    idle_grace: Duration,
+/// Cooldown before retrying audio device initialization after an open failure.
+pub const RETRY_COOLDOWN: Duration = Duration::from_secs(5);
+
+const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+pub(super) type TestAudioOpener = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+#[derive(Clone)]
+struct TestAudioHook {
+    opener: TestAudioOpener,
+    retry_cooldown: Duration,
+    idle_grace: Option<Duration>,
+    mock_play_duration: Duration,
 }
 
-enum OutputState<S = MixerDeviceSink> {
-    /// No attempt made yet, or released after idle grace; next `play()` reopens lazily.
+trait ActiveSoundHandle: Send {
+    fn empty(&self) -> bool;
+    fn stop(&self);
+}
+
+struct RodioHandle(Player);
+
+impl ActiveSoundHandle for RodioHandle {
+    fn empty(&self) -> bool {
+        self.0.empty()
+    }
+
+    fn stop(&self) {
+        self.0.stop();
+    }
+}
+
+struct MockHandle {
+    stopped: AtomicBool,
+    expires_at: Instant,
+}
+
+impl ActiveSoundHandle for MockHandle {
+    fn empty(&self) -> bool {
+        self.stopped.load(Ordering::Acquire) || Instant::now() >= self.expires_at
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+}
+
+enum WorkerSink {
+    Rodio(MixerDeviceSink),
+    Mock { play_duration: Duration },
+}
+
+impl WorkerSink {
+    fn play(&self, decoder: Decoder<BufReader<File>>, volume: f32) -> Box<dyn ActiveSoundHandle> {
+        match self {
+            Self::Rodio(sink) => {
+                let player = Player::connect_new(sink.mixer());
+                player.set_volume(volume);
+                player.append(decoder);
+                Box::new(RodioHandle(player))
+            }
+            Self::Mock { play_duration } => {
+                let _ = (decoder, volume);
+                Box::new(MockHandle {
+                    stopped: AtomicBool::new(false),
+                    expires_at: Instant::now() + *play_duration,
+                })
+            }
+        }
+    }
+}
+
+enum OutputState<S = WorkerSink> {
     Uninitialized,
     Ready(S),
-    /// A previous attempt failed; do not retry on every notification.
-    Unavailable,
+    Unavailable { failed_at: Instant },
+}
+
+impl<S> OutputState<S> {
+    fn should_retry_unavailable(failed_at: Instant, cooldown: Duration) -> bool {
+        failed_at.elapsed() >= cooldown
+    }
+}
+
+struct AudioPlayJob {
+    decoder: Decoder<BufReader<File>>,
+    volume: f32,
+    force: bool,
+    reply: mpsc::SyncSender<Result<(), PlaySoundReason>>,
+}
+
+enum AudioWorkerCmd {
+    Play(AudioPlayJob),
+    StopPreview,
 }
 
 fn maybe_close_idle_sink<S>(
-    output: &Mutex<OutputState<S>>,
-    generation: &AtomicU64,
-    active_playbacks: &AtomicUsize,
-    expected_gen: u64,
+    output: &mut OutputState<S>,
+    active_empty: bool,
+    idle_since: Option<Instant>,
+    idle_grace: Duration,
 ) -> bool {
-    let mut guard = output.lock();
-    if generation.load(Ordering::Acquire) == expected_gen
-        && active_playbacks.load(Ordering::Acquire) == 0
-        && matches!(*guard, OutputState::Ready(_))
+    if active_empty
+        && matches!(*output, OutputState::Ready(_))
+        && idle_since.is_some_and(|since| since.elapsed() >= idle_grace)
     {
-        *guard = OutputState::Uninitialized;
+        *output = OutputState::Uninitialized;
         true
     } else {
         false
     }
+}
+
+fn run_audio_worker(
+    rx: mpsc::Receiver<AudioWorkerCmd>,
+    default_idle_grace: Duration,
+    test_hook: Option<TestAudioHook>,
+) {
+    let mut output: OutputState<WorkerSink> = OutputState::Uninitialized;
+    let mut active_players: Vec<Box<dyn ActiveSoundHandle>> = Vec::new();
+    let mut preview_player: Option<Box<dyn ActiveSoundHandle>> = None;
+    let mut idle_since: Option<Instant> = None;
+
+    let idle_grace = test_hook
+        .as_ref()
+        .and_then(|h| h.idle_grace)
+        .unwrap_or(default_idle_grace);
+    let retry_cooldown = test_hook
+        .as_ref()
+        .map(|h| h.retry_cooldown)
+        .unwrap_or(RETRY_COOLDOWN);
+
+    loop {
+        // Prune finished notification and preview players before idle check.
+        active_players.retain(|p| !p.empty());
+        if preview_player.as_ref().is_some_and(|p| p.empty()) {
+            preview_player = None;
+        }
+        let is_idle = active_players.is_empty() && preview_player.is_none();
+
+        if is_idle && matches!(output, OutputState::Ready(_)) {
+            if idle_since.is_none() {
+                idle_since = Some(Instant::now());
+            }
+        } else {
+            idle_since = None;
+        }
+
+        if maybe_close_idle_sink(&mut output, is_idle, idle_since, idle_grace) {
+            idle_since = None;
+        }
+
+        let cmd = if !is_idle {
+            match rx
+                .recv_timeout(WORKER_POLL_INTERVAL.min(idle_grace.max(Duration::from_millis(1))))
+            {
+                Ok(cmd) => cmd,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else if let Some(since) = idle_since {
+            let remaining = idle_grace.saturating_sub(since.elapsed());
+            match rx.recv_timeout(remaining.max(Duration::from_millis(1))) {
+                Ok(cmd) => cmd,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(cmd) => cmd,
+                Err(mpsc::RecvError) => break,
+            }
+        };
+
+        match cmd {
+            AudioWorkerCmd::StopPreview => {
+                if let Some(prev) = preview_player.take() {
+                    prev.stop();
+                }
+            }
+            AudioWorkerCmd::Play(job) => {
+                if let OutputState::Unavailable { failed_at } = output {
+                    if OutputState::<WorkerSink>::should_retry_unavailable(
+                        failed_at,
+                        retry_cooldown,
+                    ) {
+                        output = OutputState::Uninitialized;
+                    }
+                }
+                if matches!(output, OutputState::Uninitialized) {
+                    output = match &test_hook {
+                        Some(hook) => match (hook.opener)() {
+                            Ok(()) => OutputState::Ready(WorkerSink::Mock {
+                                play_duration: hook.mock_play_duration,
+                            }),
+                            Err(error) => {
+                                tracing::warn!(
+                                    "simulated audio output device unavailable: {error}"
+                                );
+                                OutputState::Unavailable {
+                                    failed_at: Instant::now(),
+                                }
+                            }
+                        },
+                        None => match DeviceSinkBuilder::open_default_sink() {
+                            Ok(mut sink) => {
+                                sink.log_on_drop(false);
+                                OutputState::Ready(WorkerSink::Rodio(sink))
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    "no audio output device for notification sound: {error}"
+                                );
+                                OutputState::Unavailable {
+                                    failed_at: Instant::now(),
+                                }
+                            }
+                        },
+                    };
+                }
+
+                let sink = match &output {
+                    OutputState::Ready(sink) => sink,
+                    OutputState::Unavailable { .. } => {
+                        let _ = job.reply.send(Err(PlaySoundReason::NoOutputDevice));
+                        continue;
+                    }
+                    OutputState::Uninitialized => {
+                        let _ = job.reply.send(Err(PlaySoundReason::BackendError));
+                        continue;
+                    }
+                };
+
+                if job.force {
+                    if let Some(prev) = preview_player.take() {
+                        prev.stop();
+                    }
+                }
+
+                let player = sink.play(job.decoder, job.volume);
+                if job.force {
+                    if !player.empty() {
+                        preview_player = Some(player);
+                    }
+                } else if !player.empty() {
+                    active_players.push(player);
+                }
+                idle_since = None;
+                let _ = job.reply.send(Ok(()));
+            }
+        }
+    }
+}
+
+/// Lazily-initialized audio output backed by one reusable `"ferryx-audio-worker"` thread.
+pub(super) struct NotificationAudioPlayer {
+    worker_tx: Mutex<Option<mpsc::Sender<AudioWorkerCmd>>>,
+    last_played_at: Mutex<Option<Instant>>,
+    idle_grace: Duration,
+    test_hook: Mutex<Option<TestAudioHook>>,
 }
 
 impl Default for NotificationAudioPlayer {
@@ -76,29 +297,64 @@ impl Default for NotificationAudioPlayer {
 }
 
 impl NotificationAudioPlayer {
-    pub fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
-            output: Arc::new(Mutex::new(OutputState::Uninitialized)),
-            generation: Arc::new(AtomicU64::new(0)),
-            active_playbacks: Arc::new(AtomicUsize::new(0)),
+            worker_tx: Mutex::new(None),
             last_played_at: Mutex::new(None),
             idle_grace: IDLE_CLOSE_GRACE,
+            test_hook: Mutex::new(None),
         }
+    }
+
+    pub(super) fn set_test_hook(
+        &self,
+        opener: TestAudioOpener,
+        retry_cooldown: Duration,
+        idle_grace: Option<Duration>,
+        mock_play_duration: Option<Duration>,
+    ) {
+        *self.test_hook.lock() = Some(TestAudioHook {
+            opener,
+            retry_cooldown,
+            idle_grace,
+            mock_play_duration: mock_play_duration.unwrap_or_else(|| Duration::from_millis(20)),
+        });
+        // Reset any running worker so the next playback uses the updated test hook cleanly.
+        *self.worker_tx.lock() = None;
+    }
+
+    fn ensure_worker(&self) -> Result<mpsc::Sender<AudioWorkerCmd>, PlaySoundReason> {
+        let mut guard = self.worker_tx.lock();
+        if let Some(tx) = guard.as_ref() {
+            return Ok(tx.clone());
+        }
+        let (tx, rx) = mpsc::channel();
+        let idle_grace = self.idle_grace;
+        let test_hook = self.test_hook.lock().clone();
+        std::thread::Builder::new()
+            .name("ferryx-audio-worker".into())
+            .spawn(move || run_audio_worker(rx, idle_grace, test_hook))
+            .map_err(|_| PlaySoundReason::BackendError)?;
+        *guard = Some(tx.clone());
+        Ok(tx)
     }
 
     /// Decode and play `path` at `volume_percent` (`0..=100`).
     ///
-    /// Never panics on a moved or deleted file: every failure is reported as a
-    /// structured [`PlaySoundResult`].
-    pub fn play(&self, path: &Path, volume_percent: f32, force: bool) -> PlaySoundResult {
-        if !force && self.is_deduped() {
-            return PlaySoundResult::failed(PlaySoundReason::Deduped);
+    /// Atomically checks and stamps [`DEDUPE_WINDOW`] under one mutex before
+    /// touching disk or decoding audio.
+    pub(super) fn play(&self, path: &Path, volume_percent: f32, force: bool) -> PlaySoundResult {
+        {
+            let mut last = self.last_played_at.lock();
+            if !force && last.is_some_and(|at| at.elapsed() < DEDUPE_WINDOW) {
+                return PlaySoundResult::failed(PlaySoundReason::Deduped);
+            }
+            *last = Some(Instant::now());
         }
 
         let canonical = match validate_audio_path(path) {
             Ok(canonical) => canonical,
             Err(reason) => {
-                // Log the failure kind, never the full user path.
                 tracing::debug!("notification sound rejected: {:?}", reason);
                 return PlaySoundResult::failed(reason);
             }
@@ -106,8 +362,11 @@ impl NotificationAudioPlayer {
 
         let volume = normalize_volume(volume_percent);
         if volume <= 0.0 {
-            // Muted: treat as a successful no-op rather than a device error.
-            self.mark_played();
+            if force {
+                if let Some(tx) = self.worker_tx.lock().as_ref() {
+                    let _ = tx.send(AudioWorkerCmd::StopPreview);
+                }
+            }
             return PlaySoundResult::played();
         }
 
@@ -124,96 +383,33 @@ impl NotificationAudioPlayer {
             }
         };
 
-        let mut output = self.output.lock();
-        if matches!(*output, OutputState::Uninitialized) {
-            *output = match DeviceSinkBuilder::open_default_sink() {
-                Ok(mut sink) => {
-                    // Silence rodio's stderr message when the process exits.
-                    sink.log_on_drop(false);
-                    OutputState::Ready(sink)
-                }
-                Err(error) => {
-                    tracing::warn!("no audio output device for notification sound: {error}");
-                    OutputState::Unavailable
-                }
-            };
-        }
-
-        let sink = match &*output {
-            OutputState::Ready(sink) => sink,
-            OutputState::Unavailable => {
-                return PlaySoundResult::failed(PlaySoundReason::NoOutputDevice)
-            }
-            OutputState::Uninitialized => {
-                return PlaySoundResult::failed(PlaySoundReason::BackendError)
-            }
+        let tx = match self.ensure_worker() {
+            Ok(tx) => tx,
+            Err(reason) => return PlaySoundResult::failed(reason),
         };
 
-        let player = Player::connect_new(sink.mixer());
-        player.set_volume(volume);
-        player.append(decoder);
-        self.generation.fetch_add(1, Ordering::AcqRel);
-        self.active_playbacks.fetch_add(1, Ordering::AcqRel);
-        drop(output);
-
-        // Wait for playback to finish off the caller's thread, then drop the
-        // idle sink after `idle_grace` unless another playback superseded it.
-        let output_weak = Arc::downgrade(&self.output);
-        let generation_arc = Arc::clone(&self.generation);
-        let active_arc = Arc::clone(&self.active_playbacks);
-        let idle_grace = self.idle_grace;
-        let player_slot = Arc::new(Mutex::new(Some(player)));
-        let thread_player_slot = Arc::clone(&player_slot);
-        if std::thread::Builder::new()
-            .name("ferryx-audio-reaper".into())
-            .spawn(move || {
-                if let Some(player) = thread_player_slot.lock().take() {
-                    player.sleep_until_end();
-                    drop(player);
-                }
-                let end_gen = {
-                    let Some(output_arc) = output_weak.upgrade() else {
-                        active_arc.fetch_sub(1, Ordering::AcqRel);
-                        return;
-                    };
-                    let _guard = output_arc.lock();
-                    let remaining = active_arc.fetch_sub(1, Ordering::AcqRel) - 1;
-                    if remaining > 0 {
-                        return;
-                    }
-                    generation_arc.fetch_add(1, Ordering::AcqRel) + 1
-                };
-                std::thread::sleep(idle_grace);
-                if let Some(output_arc) = output_weak.upgrade() {
-                    maybe_close_idle_sink(&output_arc, &generation_arc, &active_arc, end_gen);
-                }
-            })
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if tx
+            .send(AudioWorkerCmd::Play(AudioPlayJob {
+                decoder,
+                volume,
+                force,
+                reply: reply_tx,
+            }))
             .is_err()
         {
-            if let Some(player) = player_slot.lock().take() {
-                player.detach();
-            }
-            let _guard = self.output.lock();
-            self.active_playbacks.fetch_sub(1, Ordering::AcqRel);
-            self.generation.fetch_add(1, Ordering::AcqRel);
+            // Worker exited unexpectedly; clear slot so next call respawns it.
+            *self.worker_tx.lock() = None;
+            return PlaySoundResult::failed(PlaySoundReason::BackendError);
         }
 
-        self.mark_played();
-        PlaySoundResult::played()
+        match reply_rx.recv() {
+            Ok(Ok(())) => PlaySoundResult::played(),
+            Ok(Err(reason)) => PlaySoundResult::failed(reason),
+            Err(_) => PlaySoundResult::failed(PlaySoundReason::BackendError),
+        }
     }
 
-    fn is_deduped(&self) -> bool {
-        self.last_played_at
-            .lock()
-            .map(|last| last.elapsed() < DEDUPE_WINDOW)
-            .unwrap_or(false)
-    }
-
-    fn mark_played(&self) {
-        *self.last_played_at.lock() = Some(Instant::now());
-    }
-
-    /// Test-only hook to age the dedupe window.
     #[cfg(test)]
     fn set_last_played(&self, at: Option<Instant>) {
         *self.last_played_at.lock() = at;
@@ -227,16 +423,12 @@ impl std::fmt::Debug for NotificationAudioPlayer {
     }
 }
 
-/// Build a picker result from a chosen path.
-pub fn picked_audio_file(path: PathBuf) -> PickedAudioFile {
-    let display_name = audio_display_name(&path);
-    PickedAudioFile { path, display_name }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use tempfile::TempDir;
 
     fn write_file(dir: &TempDir, name: &str, bytes: &[u8]) -> PathBuf {
@@ -246,7 +438,6 @@ mod tests {
         path
     }
 
-    /// Minimal valid 16-bit PCM WAV: one sample of silence.
     fn tiny_wav_bytes() -> Vec<u8> {
         let sample_rate: u32 = 44_100;
         let data: [u8; 2] = [0, 0];
@@ -255,13 +446,13 @@ mod tests {
         wav.extend_from_slice(&(36u32 + data.len() as u32).to_le_bytes());
         wav.extend_from_slice(b"WAVE");
         wav.extend_from_slice(b"fmt ");
-        wav.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
-        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM format
-        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
         wav.extend_from_slice(&sample_rate.to_le_bytes());
-        wav.extend_from_slice(&(sample_rate * 2).to_le_bytes()); // byte rate
-        wav.extend_from_slice(&2u16.to_le_bytes()); // block align
-        wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+        wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
         wav.extend_from_slice(b"data");
         wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
         wav.extend_from_slice(&data);
@@ -291,7 +482,6 @@ mod tests {
     #[test]
     fn corrupt_audio_reports_decode_failure_not_a_crash() {
         let dir = TempDir::new().expect("tempdir");
-        // Valid extension, garbage contents.
         let path = write_file(&dir, "broken.wav", b"definitely not a wav file");
 
         let player = NotificationAudioPlayer::new();
@@ -302,18 +492,16 @@ mod tests {
     }
 
     #[test]
-    fn zero_volume_short_circuits_before_touching_the_audio_device() {
+    fn zero_volume_short_circuits_before_spawning_worker() {
         let dir = TempDir::new().expect("tempdir");
         let path = write_file(&dir, "sound.wav", &tiny_wav_bytes());
 
         let player = NotificationAudioPlayer::new();
         let result = player.play(&path, 0.0, true);
 
-        // Muted playback must succeed on machines with no audio device,
-        // which is the normal case in CI.
         assert!(result.played);
         assert!(result.reason.is_none());
-        assert!(matches!(*player.output.lock(), OutputState::Uninitialized));
+        assert!(player.worker_tx.lock().is_none());
     }
 
     #[test]
@@ -322,24 +510,21 @@ mod tests {
         let path = write_file(&dir, "sound.wav", &tiny_wav_bytes());
         let player = NotificationAudioPlayer::new();
 
-        // Negative clamps to 0 -> muted no-op, never a device error.
         assert!(player.play(&path, -30.0, true).played);
     }
 
     #[test]
-    fn rapid_automatic_sounds_are_deduped_but_force_still_plays() {
+    fn rapid_automatic_sounds_are_deduped_atomically_but_force_still_plays() {
         let dir = TempDir::new().expect("tempdir");
         let path = write_file(&dir, "sound.wav", &tiny_wav_bytes());
         let player = NotificationAudioPlayer::new();
 
-        // Simulate a sound that just played, without sleeping.
         player.set_last_played(Some(Instant::now()));
 
         let automatic = player.play(&path, 0.0, false);
         assert!(!automatic.played);
         assert_eq!(automatic.reason, Some(PlaySoundReason::Deduped));
 
-        // Settings preview bypasses the dedupe window.
         let forced = player.play(&path, 0.0, true);
         assert!(forced.played);
     }
@@ -360,13 +545,15 @@ mod tests {
 
     #[test]
     fn picked_file_exposes_only_path_and_display_name() {
-        let picked = picked_audio_file(PathBuf::from("/Users/someone/Music/ding.wav"));
+        let picked = crate::notification::model::picked_audio_file(PathBuf::from(
+            "/Users/someone/Music/ding.wav",
+        ));
 
         assert_eq!(picked.display_name, "ding.wav");
         assert_eq!(picked.path, PathBuf::from("/Users/someone/Music/ding.wav"));
     }
 
-    struct DropSentinel(Arc<std::sync::atomic::AtomicBool>);
+    struct DropSentinel(Arc<AtomicBool>);
 
     impl Drop for DropSentinel {
         fn drop(&mut self) {
@@ -375,37 +562,130 @@ mod tests {
     }
 
     #[test]
-    fn idle_close_drops_sink_when_generation_matches_and_no_active_playback() {
-        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let output = Mutex::new(OutputState::Ready(DropSentinel(Arc::clone(&dropped))));
-        let generation = AtomicU64::new(4);
-        let active = AtomicUsize::new(0);
+    fn idle_close_drops_sink_after_grace_when_no_active_playback() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut output = OutputState::Ready(DropSentinel(Arc::clone(&dropped)));
+        let past = Instant::now().checked_sub(Duration::from_secs(11)).unwrap();
 
-        assert!(maybe_close_idle_sink(&output, &generation, &active, 4));
-        assert!(dropped.load(Ordering::Acquire), "idle sink must be dropped");
-        assert!(matches!(*output.lock(), OutputState::Uninitialized));
+        assert!(maybe_close_idle_sink(
+            &mut output,
+            true,
+            Some(past),
+            Duration::from_secs(10)
+        ));
+        assert!(dropped.load(Ordering::Acquire));
+        assert!(matches!(output, OutputState::Uninitialized));
     }
 
     #[test]
-    fn idle_close_skips_when_superseded_active_or_unavailable() {
-        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let output = Mutex::new(OutputState::Ready(DropSentinel(Arc::clone(&dropped))));
-        let generation = AtomicU64::new(5);
-        let active = AtomicUsize::new(0);
+    fn idle_close_skips_when_active_or_before_grace_or_unavailable() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut output = OutputState::Ready(DropSentinel(Arc::clone(&dropped)));
+        let past = Instant::now().checked_sub(Duration::from_secs(11)).unwrap();
 
-        // Superseded by a newer playback generation.
-        assert!(!maybe_close_idle_sink(&output, &generation, &active, 4));
+        assert!(!maybe_close_idle_sink(
+            &mut output,
+            false,
+            Some(past),
+            Duration::from_secs(10)
+        ));
         assert!(!dropped.load(Ordering::Acquire));
 
-        // Still actively playing.
-        active.store(1, Ordering::Release);
-        assert!(!maybe_close_idle_sink(&output, &generation, &active, 5));
+        let recent = Instant::now();
+        assert!(!maybe_close_idle_sink(
+            &mut output,
+            true,
+            Some(recent),
+            Duration::from_secs(10)
+        ));
         assert!(!dropped.load(Ordering::Acquire));
 
-        // Unavailable state stays unavailable (does not reset to Uninitialized).
-        let unavailable: Mutex<OutputState<()>> = Mutex::new(OutputState::Unavailable);
-        let zero = AtomicUsize::new(0);
-        assert!(!maybe_close_idle_sink(&unavailable, &generation, &zero, 5));
-        assert!(matches!(*unavailable.lock(), OutputState::Unavailable));
+        let mut unavailable: OutputState<()> = OutputState::Unavailable {
+            failed_at: Instant::now(),
+        };
+        assert!(!maybe_close_idle_sink(
+            &mut unavailable,
+            true,
+            Some(past),
+            Duration::from_secs(10)
+        ));
+        assert!(matches!(unavailable, OutputState::Unavailable { .. }));
+    }
+
+    #[test]
+    fn unavailable_state_recovers_after_retry_cooldown() {
+        let recent = Instant::now();
+        assert!(!OutputState::<()>::should_retry_unavailable(
+            recent,
+            RETRY_COOLDOWN
+        ));
+        let expired = Instant::now()
+            .checked_sub(RETRY_COOLDOWN + Duration::from_millis(50))
+            .unwrap();
+        assert!(OutputState::<()>::should_retry_unavailable(
+            expired,
+            RETRY_COOLDOWN
+        ));
+    }
+
+    #[test]
+    fn worker_keeps_sink_alive_while_preview_is_playing_and_recovers_after_cooldown() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = TempDir::new().expect("tempdir");
+        let path = write_file(&dir, "sound.wav", &tiny_wav_bytes());
+        let player = NotificationAudioPlayer::new();
+
+        let fail_open = Arc::new(AtomicBool::new(true));
+        let opens = Arc::new(AtomicUsize::new(0));
+        let fail_open_cb = Arc::clone(&fail_open);
+        let opens_cb = Arc::clone(&opens);
+        player.set_test_hook(
+            Arc::new(move || {
+                opens_cb.fetch_add(1, Ordering::SeqCst);
+                if fail_open_cb.load(Ordering::SeqCst) {
+                    Err("no audio device".into())
+                } else {
+                    Ok(())
+                }
+            }),
+            Duration::from_millis(80),
+            Some(Duration::from_millis(60)),
+            Some(Duration::from_millis(160)),
+        );
+
+        let err = player.play(&path, 80.0, true);
+        assert!(!err.played);
+        assert_eq!(err.reason, Some(PlaySoundReason::NoOutputDevice));
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        // Inside retry cooldown, opener is NOT invoked again.
+        let throttled = player.play(&path, 80.0, true);
+        assert!(!throttled.played);
+        assert_eq!(throttled.reason, Some(PlaySoundReason::NoOutputDevice));
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        // After retry cooldown, sink recovers and plays.
+        fail_open.store(false, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(100));
+        let ok = player.play(&path, 80.0, true);
+        assert!(ok.played, "expected recovery after cooldown: {ok:?}");
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+
+        // While preview (160ms) is still playing past idle_grace (60ms), sink stays open.
+        std::thread::sleep(Duration::from_millis(90));
+        let second = player.play(&path, 80.0, true);
+        assert!(second.played);
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            2,
+            "active preview must keep sink open past idle_grace"
+        );
+
+        // After preview finishes + idle_grace, sink drops and next play reopens it.
+        std::thread::sleep(Duration::from_millis(260));
+        let reopened = player.play(&path, 80.0, true);
+        assert!(reopened.played);
+        assert_eq!(opens.load(Ordering::SeqCst), 3);
     }
 }

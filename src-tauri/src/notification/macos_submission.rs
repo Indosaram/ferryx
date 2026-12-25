@@ -5,8 +5,8 @@ use super::model::{
 };
 use block2::{Block, RcBlock};
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
-use objc2_foundation::{NSArray, NSCopying, NSDictionary, NSError, NSString};
+use objc2::runtime::AnyObject;
+use objc2_foundation::{NSArray, NSDictionary, NSError, NSString};
 use objc2_user_notifications::{
     UNMutableNotificationContent, UNNotificationRequest, UNNotificationSound,
     UNUserNotificationCenter,
@@ -19,13 +19,34 @@ static SUBMISSION_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Canonical, ferryx-namespaced userInfo key carrying the click-routing target.
 ///
-/// The target is stored as one JSON `NSString` under this single key so the
-/// delegate can round-trip it back to a typed [`NotificationTarget`] on click.
+/// Stores canonical [`ferryx_notify::NavigationTarget`] JSON (using
+/// `backend_session_id`, never a frontend ID) so the delegate can round-trip
+/// it back to `DesktopNotificationActor` on click.
 pub(crate) const TARGET_USER_INFO_KEY: &str = "ferryx.notification.target";
 
-#[cfg(test)]
-pub(crate) fn decode_target(raw: &str) -> Option<NotificationTarget> {
-    serde_json::from_str::<NotificationTarget>(raw).ok()
+/// Canonical, ferryx-namespaced userInfo key controlling foreground presentation
+/// in [`super::macos_delegate::FerryxNotificationDelegate`]:
+/// `"banner_sound" | "banner_silent" | "none"`.
+pub(crate) const PRESENT_IN_FOREGROUND_KEY: &str = "ferryx.present_in_foreground";
+
+pub(crate) fn foreground_mode_value(content: &NotificationContent) -> &'static str {
+    if !content.present_in_foreground {
+        "none"
+    } else if content.sound == NotificationSound::System {
+        "banner_sound"
+    } else {
+        "banner_silent"
+    }
+}
+
+fn encoded_target_json(content: &NotificationContent) -> Option<String> {
+    if let Some(target) = &content.navigation_target {
+        return serde_json::to_string(target).ok();
+    }
+    if let Some(target) = &content.target {
+        return serde_json::to_string(target).ok();
+    }
+    None
 }
 
 fn native_content(content: &NotificationContent) -> Retained<UNMutableNotificationContent> {
@@ -36,15 +57,27 @@ fn native_content(content: &NotificationContent) -> Retained<UNMutableNotificati
         NotificationSound::System => native.setSound(Some(&UNNotificationSound::defaultSound())),
         NotificationSound::Silent => native.setSound(None),
     }
-    if let Some(target) = &content.target {
-        let json = serde_json::to_string(target).unwrap_or_default();
-        let value = NSString::from_str(&json);
-        let key = NSString::from_str(TARGET_USER_INFO_KEY);
-        let key_copying = ProtocolObject::<dyn NSCopying>::from_ref(&*key);
-        // SAFETY: Both NSStrings are live and retained by the immutable dictionary.
-        let user_info: Retained<NSDictionary> =
-            unsafe { NSDictionary::dictionaryWithObject_forKey(&value, key_copying) };
-        // SAFETY: userInfo accepts this immutable NSString-to-NSString dictionary.
+
+    let fg_key = NSString::from_str(PRESENT_IN_FOREGROUND_KEY);
+    let fg_val = NSString::from_str(foreground_mode_value(content));
+
+    if let Some(json) = encoded_target_json(content) {
+        let target_key = NSString::from_str(TARGET_USER_INFO_KEY);
+        let target_val = NSString::from_str(&json);
+        let fg_obj: &AnyObject = &fg_val;
+        let target_obj: &AnyObject = &target_val;
+        let dict = NSDictionary::from_slices(&[&*fg_key, &*target_key], &[fg_obj, target_obj]);
+        // SAFETY: `NSDictionary<NSString, AnyObject>` has identical layout to untyped `NSDictionary`
+        // and all keys/values are `NSString` instances retained by the dictionary.
+        let user_info: Retained<NSDictionary> = unsafe { Retained::cast_unchecked(dict) };
+        // SAFETY: `userInfo` accepts this immutable NSString-keyed dictionary.
+        unsafe { native.setUserInfo(&user_info) };
+    } else {
+        let fg_obj: &AnyObject = &fg_val;
+        let dict = NSDictionary::from_slices(&[&*fg_key], &[fg_obj]);
+        // SAFETY: same as above.
+        let user_info: Retained<NSDictionary> = unsafe { Retained::cast_unchecked(dict) };
+        // SAFETY: same as above.
         unsafe { native.setUserInfo(&user_info) };
     }
     native
@@ -69,11 +102,11 @@ fn await_submission(
         .map_err(|_| "UNUserNotificationCenter submission completion unavailable".to_string())?
 }
 
-pub fn submit_notification(content: &NotificationContent) -> Result<(), String> {
+pub(super) fn submit_notification(content: &NotificationContent) -> Result<(), String> {
     if !super::permission::macos::has_bundle_identity() {
         return Err("notifications require a bundled .app".into());
     }
-    let identifier = submission_identifier(content.target.as_ref());
+    let identifier = submission_identifier(content);
     await_submission(|handler| {
         objc2::exception::catch(std::panic::AssertUnwindSafe(|| {
             let native = native_content(content);
@@ -90,40 +123,47 @@ pub fn submit_notification(content: &NotificationContent) -> Result<(), String> 
 }
 
 /// Identifier for one submission request.
-///
-/// A target-keyed identifier is stable across prompts for the same pane, which
-/// is what makes replacement and withdrawal addressable. Target-less
-/// notifications (test / id-less) get a unique identifier so they never
-/// overwrite one another.
-fn submission_identifier(target: Option<&NotificationTarget>) -> String {
-    match target {
-        Some(target) => notification_identifier_for_target(target),
-        None => format!(
-            "ferryx-{}-{}",
-            std::process::id(),
-            SUBMISSION_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ),
+fn submission_identifier(content: &NotificationContent) -> String {
+    if let Some(tag) = content
+        .stable_tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return tag.to_string();
     }
+    if let Some(target) = &content.target {
+        return notification_identifier_for_target(target);
+    }
+    format!(
+        "ferryx-{}-{}",
+        std::process::id(),
+        SUBMISSION_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
-/// Remove the delivered notification for `target` from Notification Center.
-///
-/// An unbundled binary has no bundle proxy, so asking
-/// `UNUserNotificationCenter` for its center raises an Objective-C exception
-/// that no Rust guard can catch. There is nothing delivered in that process
-/// either, so the withdrawal is a clean no-op.
-pub fn withdraw_notification(target: &NotificationTarget) -> Result<(), String> {
+/// Remove the delivered notification with `identifier` from Notification Center.
+pub(super) fn withdraw_by_tag(identifier: &str) -> Result<(), String> {
     if !super::permission::macos::has_bundle_identity() {
         return Ok(());
     }
-    let identifier = notification_identifier_for_target(target);
+    let identifier = identifier.trim();
+    if identifier.is_empty() {
+        return Ok(());
+    }
     objc2::exception::catch(std::panic::AssertUnwindSafe(|| {
-        let id_ns = NSString::from_str(&identifier);
+        let id_ns = NSString::from_str(identifier);
         let ids = NSArray::from_retained_slice(&[id_ns]);
         UNUserNotificationCenter::currentNotificationCenter()
             .removeDeliveredNotificationsWithIdentifiers(&ids);
     }))
     .map_err(|_| "UNUserNotificationCenter withdrawal raised an exception".to_string())
+}
+
+/// Remove the delivered notification for legacy `target` from Notification Center.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn withdraw_notification(target: &NotificationTarget) -> Result<(), String> {
+    withdraw_by_tag(&notification_identifier_for_target(target))
 }
 
 #[cfg(test)]
@@ -142,12 +182,15 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notification::activation::parse_navigation_target;
     use crate::notification::model::{format_notification, DispatchNotificationRequest};
+    use ferryx_notify::{AttentionKey, BannerContent, NavigationTarget};
 
-    fn user_info_target_json(
+    fn user_info_string(
         content: &objc2_user_notifications::UNMutableNotificationContent,
+        key: &str,
     ) -> Option<String> {
-        let key = NSString::from_str(TARGET_USER_INFO_KEY);
+        let key = NSString::from_str(key);
         content
             .userInfo()
             .objectForKey(&key)
@@ -156,61 +199,87 @@ mod tests {
     }
 
     #[test]
-    fn native_content_encodes_target_into_user_info_and_round_trips() {
-        let request = DispatchNotificationRequest {
-            source: crate::notification::model::NotificationSource::AgentTaskComplete,
-            agent_label: Some("Claude".into()),
-            target: Some(NotificationTarget {
-                workspace_id: "ws-5".into(),
-                session_id: "fe-11".into(),
-                mail: None,
-            }),
-            ..Default::default()
+    fn native_content_encodes_canonical_navigation_target_and_foreground_mode() {
+        let key = AttentionKey::Session {
+            host_id: "local".into(),
+            backend_session_id: "bk-11".into(),
         };
-        let native = native_content(&format_notification(&request));
-        let raw = user_info_target_json(&native).expect("userInfo carries the target key");
-        assert_eq!(decode_target(&raw), request.target);
+        let nav = NavigationTarget::Session {
+            host_id: "local".into(),
+            backend_session_id: "bk-11".into(),
+            workspace_hint: Some("ws-5".into()),
+        };
+        let content = NotificationContent::from_banner(
+            &key,
+            &BannerContent {
+                title: "Claude needs input".into(),
+                body: "ws-5".into(),
+                target: Some(nav.clone()),
+                prompt_action: None,
+            },
+            true,
+            true,
+        );
+        let native = native_content(&content);
+        assert_eq!(
+            user_info_string(&native, PRESENT_IN_FOREGROUND_KEY).as_deref(),
+            Some("banner_sound")
+        );
+        let raw_target =
+            user_info_string(&native, TARGET_USER_INFO_KEY).expect("userInfo carries target");
+        assert_eq!(parse_navigation_target(&raw_target), Some(nav));
     }
 
     #[test]
-    fn native_content_without_target_omits_the_user_info_key() {
-        // Test / id-less notifications must not carry a routing key.
+    fn native_content_encodes_banner_silent_and_none_foreground_modes() {
+        let key = AttentionKey::Session {
+            host_id: "local".into(),
+            backend_session_id: "bk-12".into(),
+        };
+        let silent = NotificationContent::from_banner(
+            &key,
+            &BannerContent {
+                title: "t".into(),
+                body: "b".into(),
+                target: None,
+                prompt_action: None,
+            },
+            true,
+            false,
+        );
+        assert_eq!(
+            user_info_string(&native_content(&silent), PRESENT_IN_FOREGROUND_KEY).as_deref(),
+            Some("banner_silent")
+        );
+        let none = NotificationContent::from_banner(
+            &key,
+            &BannerContent {
+                title: "t".into(),
+                body: "b".into(),
+                target: None,
+                prompt_action: None,
+            },
+            false,
+            true,
+        );
+        assert_eq!(
+            user_info_string(&native_content(&none), PRESENT_IN_FOREGROUND_KEY).as_deref(),
+            Some("none")
+        );
+    }
+
+    #[test]
+    fn native_content_without_target_omits_the_target_user_info_key() {
         let request: DispatchNotificationRequest = serde_json::from_value(serde_json::json!({
             "source": "test"
         }))
         .unwrap();
         let native = native_content(&format_notification(&request));
-        assert_eq!(user_info_target_json(&native), None);
-    }
-
-    #[test]
-    fn decode_target_rejects_malformed_payloads() {
-        assert!(decode_target("not json").is_none());
-        assert!(decode_target(r#"{\"workspaceId\":\"ws\"}"#).is_none());
+        assert_eq!(user_info_string(&native, TARGET_USER_INFO_KEY), None);
         assert_eq!(
-            decode_target(r#"{"workspaceId":"w","sessionId":"s"}"#),
-            Some(NotificationTarget {
-                workspace_id: "w".into(),
-                session_id: "s".into(),
-                mail: None,
-            })
+            user_info_string(&native, PRESENT_IN_FOREGROUND_KEY).as_deref(),
+            Some("banner_sound")
         );
-    }
-
-    #[test]
-    fn native_content_uses_only_the_selected_sound() {
-        for (sound, expected) in [("system", true), ("silent", false)] {
-            let request: DispatchNotificationRequest = serde_json::from_value(serde_json::json!({
-                "source": "test", "sound": sound
-            }))
-            .unwrap();
-            assert_eq!(
-                native_content(&format_notification(&request))
-                    .sound()
-                    .is_some(),
-                expected
-            );
-        }
     }
 
     #[test]
@@ -245,51 +314,30 @@ mod tests {
     }
 
     #[test]
-    fn submission_identifier_is_stable_for_a_targeted_prompt() {
-        let target = NotificationTarget {
-            workspace_id: "ws-5".into(),
-            session_id: "fe-11".into(),
-            mail: None,
+    fn submission_identifier_uses_stable_tag_when_present() {
+        let key = AttentionKey::Session {
+            host_id: "local".into(),
+            backend_session_id: "bk-99".into(),
         };
-        let first = submission_identifier(Some(&target));
-        let second = submission_identifier(Some(&target));
-
-        assert_eq!(first, second);
-        assert_eq!(first, notification_identifier_for_target(&target));
+        let content = NotificationContent::from_banner(
+            &key,
+            &BannerContent {
+                title: "t".into(),
+                body: "b".into(),
+                target: None,
+                prompt_action: None,
+            },
+            true,
+            true,
+        );
+        assert_eq!(submission_identifier(&content), key.stable_id());
     }
 
     #[test]
-    fn submission_identifier_is_unique_without_a_target() {
-        let first = submission_identifier(None);
-        let second = submission_identifier(None);
-
-        assert_ne!(first, second);
-    }
-
-    #[test]
-    fn targeted_identifiers_never_collide_with_target_less_ones() {
-        // Withdrawal names only target-keyed identifiers; a test notification
-        // must stay out of that namespace.
-        let targeted = submission_identifier(Some(&NotificationTarget {
-            workspace_id: "ws".into(),
-            session_id: "s".into(),
-            mail: None,
-        }));
-
-        assert_ne!(targeted, submission_identifier(None));
-    }
-
-    #[test]
-    fn withdraw_notification_is_a_clean_no_op_without_a_bundle() {
+    fn withdraw_by_tag_is_a_clean_no_op_without_a_bundle() {
         if super::super::permission::macos::has_bundle_identity() {
             return;
         }
-        let target = NotificationTarget {
-            workspace_id: "ws-5".into(),
-            session_id: "fe-11".into(),
-            mail: None,
-        };
-
-        assert_eq!(withdraw_notification(&target), Ok(()));
+        assert_eq!(withdraw_by_tag("ferryx.s.5:local.bk-1"), Ok(()));
     }
 }

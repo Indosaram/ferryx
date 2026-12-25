@@ -232,6 +232,14 @@ pub struct PushApnsSubscribeRequest {
     pub phone_needs_input: bool,
     #[serde(default)]
     pub sandbox: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone_finished_mode: Option<FinishedMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone_error_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone_loudness: Option<LoudnessOverrides>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal_key_b64: Option<String>,
 }
 
 /// Body of `POST /api/push/preferences`. Absent fields keep their stored value.
@@ -354,26 +362,39 @@ impl PushStore {
         )
     }
 
-    /// Registers or rotates the E2EE push seal key for `device_id`, resetting its sequence
-    /// counter so the next sealed envelope begins cleanly at `seq = 1`.
+    /// Registers or rotates the E2EE push seal key for `device_id`. If the key changed, its
+    /// sequence counter resets so the next sealed envelope begins cleanly at `seq = 1`; if the
+    /// same key is re-uploaded, the existing monotonic sequence floor is preserved.
     pub fn set_device_seal_key(
         &self,
         device_id: &str,
         seal_key_b64: Option<String>,
     ) -> Result<(), PushStoreError> {
-        if let Some(ref key) = seal_key_b64 {
-            crate::remote::push_seal::decode_key_b64(key)
-                .map_err(|_| PushStoreError::InvalidEndpoint)?;
-        }
+        use base64::Engine as _;
+        let normalized = match seal_key_b64 {
+            Some(ref key) => {
+                let decoded = crate::remote::push_seal::decode_key_b64(key)
+                    .map_err(|_| PushStoreError::InvalidEndpoint)?;
+                Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(decoded.as_ref()))
+            }
+            None => None,
+        };
         let apns = self.apns.lock();
         let muted = self.muted.lock();
+        let prev_keys;
+        let prev_seqs;
         {
             let mut keys = self.seal_keys.lock();
             let mut seqs = self.seal_seqs.lock();
-            match seal_key_b64 {
+            prev_keys = keys.clone();
+            prev_seqs = seqs.clone();
+            match normalized {
                 Some(key) => {
+                    let unchanged = keys.get(device_id).is_some_and(|existing| existing == &key);
                     keys.insert(device_id.to_string(), key);
-                    seqs.remove(device_id);
+                    if !unchanged {
+                        seqs.remove(device_id);
+                    }
                 }
                 None => {
                     keys.remove(device_id);
@@ -381,7 +402,11 @@ impl PushStore {
                 }
             }
         }
-        self.persist(&apns, &muted)?;
+        if let Err(error) = self.persist(&apns, &muted) {
+            *self.seal_keys.lock() = prev_keys;
+            *self.seal_seqs.lock() = prev_seqs;
+            return Err(error.into());
+        }
         Ok(())
     }
 
@@ -390,12 +415,37 @@ impl PushStore {
         self.seal_keys.lock().get(device_id).cloned()
     }
 
-    /// Advances and returns the next monotonic sequence number (`1, 2, 3, ...`) for `device_id`.
-    pub fn next_seal_seq(&self, device_id: &str) -> u64 {
-        let mut seqs = self.seal_seqs.lock();
-        let entry = seqs.entry(device_id.to_string()).or_insert(0);
-        *entry = entry.saturating_add(1);
-        *entry
+    /// Advances, persists, and returns the next monotonic sequence number (`1, 2, 3, ...`) for
+    /// `device_id` so daemon restarts never reuse a sequence number. Fails closed (rolling back
+    /// the in-memory increment) if persistence fails.
+    pub fn next_seal_seq(&self, device_id: &str) -> Result<u64, PushStoreError> {
+        let apns = self.apns.lock();
+        let muted = self.muted.lock();
+        let (prev_seq, next) = {
+            let mut seqs = self.seal_seqs.lock();
+            let prev = seqs.get(device_id).copied();
+            let entry = seqs.entry(device_id.to_string()).or_insert(0);
+            *entry = entry.saturating_add(1);
+            (prev, *entry)
+        };
+        if let Err(error) = self.persist(&apns, &muted) {
+            let mut seqs = self.seal_seqs.lock();
+            match prev_seq {
+                Some(prev) => {
+                    seqs.insert(device_id.to_string(), prev);
+                }
+                None => {
+                    seqs.remove(device_id);
+                }
+            }
+            return Err(error.into());
+        }
+        Ok(next)
+    }
+
+    /// Snapshot of all muted session refs in the store.
+    pub fn muted_sessions(&self) -> Vec<String> {
+        self.muted.lock().iter().cloned().collect()
     }
 
     /// Mutes or unmutes one session and persists; a failed write rolls the change back.
@@ -658,34 +708,38 @@ impl PushService {
 
     /// Test-only: installs the sender the env probe would have built, so a test can point APNs
     /// at a local mock instead of Apple. Must run before the first [`Self::apns`] call.
-    #[cfg(test)]
-    pub(crate) fn install_apns_for_test(&self, sender: crate::remote::apns::SharedApns) {
+    #[doc(hidden)]
+    pub fn install_apns_for_test(&self, sender: crate::remote::apns::SharedApns) {
         let _ = self.apns.set(Some(sender));
     }
 
     /// Test-only: pins the probe to "not configured". Without it, a test asserting the
     /// unconfigured path would depend on the ambient `FERRYX_APNS_*` of the machine it runs on.
-    #[cfg(test)]
-    pub(crate) fn install_no_apns_for_test(&self) {
+    #[doc(hidden)]
+    pub fn install_no_apns_for_test(&self) {
         let _ = self.apns.set(None);
     }
 
-    /// Posts one APNs alert, dropping the token when Apple says it is dead.
-    pub async fn send_apns(
+    async fn allocate_seal_seq(self: &Arc<Self>, device_id: &str) -> Result<u64, String> {
+        let service = Arc::clone(self);
+        let device_id = device_id.to_string();
+        crate::ipc::run_blocking(move || {
+            service
+                .store
+                .next_seal_seq(&device_id)
+                .map_err(crate::ipc::IpcError::internal)
+        })
+        .await
+        .map_err(|error| error.message)
+    }
+
+    async fn dispatch_apns_payload(
         self: &Arc<Self>,
         sender: &crate::remote::apns::SharedApns,
         sub: &crate::remote::apns::ApnsSubscription,
-        notif: &AgentStateNotification,
+        payload: &crate::remote::apns::ApnsPayload,
     ) -> SendOutcome {
-        let notif = notif.public();
-        let payload = crate::remote::apns::ApnsPayload::alert(
-            &notif.title,
-            &notif.body,
-            notif.url.clone(),
-            Some(notif.agent_id.clone()).filter(|id| !id.is_empty()),
-            notif.loudness(&sub.loudness),
-        );
-        let outcome = sender.send(sub, &payload).await;
+        let outcome = sender.send(sub, payload).await;
         if outcome == crate::remote::apns::ApnsOutcome::Gone {
             let service = Arc::clone(self);
             let token = sub.token.clone();
@@ -707,6 +761,126 @@ impl PushService {
             crate::remote::apns::ApnsOutcome::Failed(error) => SendOutcome::Failed(error),
         }
     }
+
+    /// Posts one APNs alert, sealing into an E2EE `SealedEnvelope` when `sub.device_id` has a
+    /// registered seal key, and dropping the token when Apple says it is dead.
+    pub async fn send_apns(
+        self: &Arc<Self>,
+        sender: &crate::remote::apns::SharedApns,
+        sub: &crate::remote::apns::ApnsSubscription,
+        notif: &AgentStateNotification,
+    ) -> SendOutcome {
+        let loudness = notif.loudness(&sub.loudness);
+        let skey =
+            crate::remote::push_seal::structural_key(&notif.state, &notif.agent_id, &notif.state);
+        self.send_apns_with_options(sender, sub, notif, loudness, &skey)
+            .await
+    }
+
+    /// Posts one APNs alert with explicit `loudness` and `structural_key`, sealing when a
+    /// per-device seal key is registered.
+    pub async fn send_apns_with_options(
+        self: &Arc<Self>,
+        sender: &crate::remote::apns::SharedApns,
+        sub: &crate::remote::apns::ApnsSubscription,
+        notif: &AgentStateNotification,
+        loudness: AlertLoudness,
+        structural_key: &str,
+    ) -> SendOutcome {
+        let notif = notif.public();
+        let payload = if let Some(seal_key_b64) = self.store.device_seal_key(&sub.device_id) {
+            let seq = match self.allocate_seal_seq(&sub.device_id).await {
+                Ok(seq) => seq,
+                Err(error) => return SendOutcome::Failed(error),
+            };
+            let envelope = match seal_payload(
+                &sub.device_id,
+                &seal_key_b64,
+                seq,
+                &notif,
+                loudness,
+                structural_key,
+            ) {
+                Ok(envelope) => envelope,
+                Err(error) => return SendOutcome::Failed(error),
+            };
+            crate::remote::apns::ApnsPayload::sealed(envelope, loudness)
+        } else {
+            crate::remote::apns::ApnsPayload::alert(
+                &notif.title,
+                &notif.body,
+                notif.url.clone(),
+                Some(notif.agent_id.clone()).filter(|id| !id.is_empty()),
+                loudness,
+            )
+        };
+        self.dispatch_apns_payload(sender, sub, &payload).await
+    }
+
+    /// Dispatches a silent `kind: "clear"` sealed push to `sub` instructing the mobile NSE to
+    /// withdraw delivered notifications matching `structural_key`. Returns `Delivered` as a
+    /// no-op if the device has no registered seal key.
+    pub async fn send_clear_apns(
+        self: &Arc<Self>,
+        sender: &crate::remote::apns::SharedApns,
+        sub: &crate::remote::apns::ApnsSubscription,
+        structural_key: &str,
+    ) -> SendOutcome {
+        let Some(seal_key_b64) = self.store.device_seal_key(&sub.device_id) else {
+            return SendOutcome::Delivered;
+        };
+        let key = match crate::remote::push_seal::decode_key_b64(&seal_key_b64) {
+            Ok(key) => key,
+            Err(error) => return SendOutcome::Failed(format!("invalid push seal key: {error}")),
+        };
+        let seq = match self.allocate_seal_seq(&sub.device_id).await {
+            Ok(seq) => seq,
+            Err(error) => return SendOutcome::Failed(error),
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        let envelope = match crate::remote::push_seal::seal_push_envelope(
+            &key,
+            &sub.device_id,
+            &id,
+            "clear",
+            seq,
+            structural_key,
+            br#"{"state":"clear"}"#,
+        ) {
+            Ok(envelope) => envelope,
+            Err(error) => {
+                return SendOutcome::Failed(format!("push clear sealing failed: {error}"))
+            }
+        };
+        let payload = crate::remote::apns::ApnsPayload::clear(envelope);
+        self.dispatch_apns_payload(sender, sub, &payload).await
+    }
+}
+
+/// Seals a scrubbed [`AgentStateNotification`] (carrying canonical `"url"` and `"loudness"`)
+/// into a [`SealedEnvelope`](crate::remote::push_seal::SealedEnvelope) for `grant`.
+pub fn seal_payload(
+    grant: &str,
+    seal_key_b64: &str,
+    seq: u64,
+    notif: &AgentStateNotification,
+    loudness: AlertLoudness,
+    structural_key: &str,
+) -> Result<crate::remote::push_seal::SealedEnvelope, String> {
+    let key = crate::remote::push_seal::decode_key_b64(seal_key_b64)
+        .map_err(|e| format!("invalid push seal key: {e}"))?;
+    let inner = format_agent_push_payload_with_loudness(notif, loudness)?;
+    let id = uuid::Uuid::new_v4().to_string();
+    crate::remote::push_seal::seal_push_envelope(
+        &key,
+        grant,
+        &id,
+        &notif.state,
+        seq,
+        structural_key,
+        inner.as_bytes(),
+    )
+    .map_err(|e| format!("push sealing failed: {e}"))
 }
 
 /// Seals a scrubbed notification payload under `seal_key_b64` with AES-256-GCM + AAD,

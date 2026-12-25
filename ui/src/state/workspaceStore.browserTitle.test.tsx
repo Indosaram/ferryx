@@ -36,7 +36,7 @@ describe("browser tab title on same-tab navigation", () => {
   it("follows the new page title even when the engine reports an empty title in between", async () => {
     const { result } = renderHook(() => useWorkspaceStore({ workspaceId, services }));
     act(() => result.current.restoreWorkspace({
-      workspaceId, worktrees: [], activeWorktreePath: null, sessions: {}, unreadTabIds: {}, unreadWorktreePaths: {},
+      workspaceId, worktrees: [], activeWorktreePath: null, sessions: {}, 
       layout: createLayoutState([{
         kind: "browser", id: "tab", label: "rust at DuckDuckGo", title: "rust at DuckDuckGo",
         browserId: "b1", url: "https://duckduckgo.com/?q=rust",
@@ -57,7 +57,7 @@ describe("browser tab title on same-tab navigation", () => {
   it("keeps a label the user renamed", async () => {
     const { result } = renderHook(() => useWorkspaceStore({ workspaceId, services }));
     act(() => result.current.restoreWorkspace({
-      workspaceId, worktrees: [], activeWorktreePath: null, sessions: {}, unreadTabIds: {}, unreadWorktreePaths: {},
+      workspaceId, worktrees: [], activeWorktreePath: null, sessions: {}, 
       layout: createLayoutState([{
         kind: "browser", id: "tab", label: "My docs", title: "Docs", browserId: "b1", url: "https://docs.example/",
       }]),

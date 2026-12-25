@@ -97,6 +97,7 @@ import {
 } from "./RemoteFileViewerSheet";
 import { listedWorktreeSessions, type RemoteSidebarTarget } from "./RemoteSidebar";
 import { PhoneAlertsSettings } from "../components/settings/NotificationsSection";
+import { useNotificationSettings } from "../lib/notificationSettings";
 import { useApplyAppearanceSettings } from "../lib/appearanceSettings";
 import { RemoteAppearanceButton, RemoteAppearanceSheet } from "./appearance/RemoteAppearanceSheet";
 import { forgetPhoneAlerts, muteSessionPush, type PushRequest } from "../lib/pushSubscription";
@@ -8214,9 +8215,15 @@ export const RemoteHostConnection: React.FC<{
       }
     : undefined;
   /* The panel is the screen: tell the gateway, so decision pushes are held back. */
+  const { settings: remoteNotificationSettings } = useNotificationSettings();
   const panelIsScreen = (phoneHome && phoneNav.screen.kind === "home" && phoneNav.destination === "supervisor")
     || (desktopSidebar && isAccountMode && sidebarView === "supervisor");
-  usePanelPresence(token ? phonePushRequest : null, panelIsScreen);
+  usePanelPresence(
+    token ? phonePushRequest : null,
+    panelIsScreen,
+    undefined,
+    remoteNotificationSettings.privacySilence,
+  );
   const sessionMute = useMemo<SessionMute | null>(
     () => (token ? (sessionRef, muted) => muteSessionPush(phonePushRequest, sessionRef, muted) : null),
     [token, phonePushRequest],
@@ -10475,7 +10482,11 @@ export const RemoteHostConnection: React.FC<{
         >
           <div className="px-2 pb-3">
             {/* The computer the request reaches: an account connection names its machine. */}
-            <PhoneAlertsSettings hostId={activeTunnelConnection?.machine.machineId ?? hostId} request={phonePushRequest} />
+            <PhoneAlertsSettings
+              hostId={activeTunnelConnection?.machine.machineId ?? hostId}
+              request={phonePushRequest}
+              showPrivacySilence
+            />
           </div>
         </MobileSheet>
       ) : null}

@@ -87,8 +87,6 @@ describe("useWorkspaceStore browser tab to terminal pane drop", () => {
           },
         },
       },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {},
     };
 
@@ -190,8 +188,6 @@ describe("useWorkspaceStore browser tab to terminal pane drop", () => {
           } as any,
         },
       },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {},
     };
 

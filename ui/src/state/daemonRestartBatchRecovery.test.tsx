@@ -71,8 +71,6 @@ describe("Daemon restart batch recovery & fresh shell fallback", () => {
         "shell-sess": shellSession,
         "agent-sess": agentSession,
       },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {
         "agent-sess": { state: "working", seen: false, title: "agent", isAgent: true },
       },
@@ -125,8 +123,6 @@ describe("Daemon restart batch recovery & fresh shell fallback", () => {
         activeWorktreePath: null,
         layout: { tabs: [], activeTabId: null, layoutsByTabId: {} },
         sessions: { "sess-agent": sessionWithAgent },
-        unreadTabIds: {},
-        unreadWorktreePaths: {},
         activityBySessionId: {
           "sess-agent": { state: "working", seen: false, title: "agent", isAgent: true },
         },
@@ -176,8 +172,6 @@ describe("Daemon restart batch recovery & fresh shell fallback", () => {
       activeWorktreePath: null,
       layout: { tabs: [], activeTabId: null, layoutsByTabId: {} },
       sessions,
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
     });
     const { result } = renderHook(() => useWorkspaceStore({ workspaceId: "ws-batch", services }));
     act(() => {
@@ -228,7 +222,7 @@ describe("Daemon restart batch recovery & fresh shell fallback", () => {
       result.current.restoreWorkspace({
         workspaceId: "ws-amb", worktrees: [], activeWorktreePath: null,
         layout: { tabs: [], activeTabId: null, layoutsByTabId: {} },
-        sessions: { a: shell("a"), b: shell("b") }, unreadTabIds: {}, unreadWorktreePaths: {},
+        sessions: { a: shell("a"), b: shell("b") }, 
       });
     });
     await act(async () => {
@@ -255,7 +249,7 @@ describe("Daemon restart batch recovery & fresh shell fallback", () => {
         workspaceId: "ws-one", worktrees: [], activeWorktreePath: null,
         layout: { tabs: [], activeTabId: null, layoutsByTabId: {} },
         sessions: { s: { id: "s", backendSessionId: null, lifecycle: "exited", workspaceId: "ws-one", worktree: null, cwd: "/repo" } },
-        unreadTabIds: {}, unreadWorktreePaths: {},
+
       });
     });
     let ensure!: Promise<void>;
@@ -320,8 +314,6 @@ describe("Daemon restart batch recovery & fresh shell fallback", () => {
           "sess-resumable": resumableSession,
           "sess-unresumable": unresumableSession,
         },
-        unreadTabIds: {},
-        unreadWorktreePaths: {},
       });
     });
 

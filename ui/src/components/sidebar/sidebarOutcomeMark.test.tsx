@@ -70,10 +70,13 @@ function finish(outcome?: "done" | "error"): WorkspaceState {
   return workspaceReducer(working, frame("idle", outcome ? { outcome } : {}));
 }
 
-function renderRow(state: WorkspaceState) {
+function renderRow(
+  state: WorkspaceState,
+  unreadWorktreePaths: Record<string, boolean> = {},
+) {
   const live = worktreeRowLive({ path: worktree.path }, false, {
     activityByWorktreePath: selectWorktreeActivitySummaries(state),
-    unreadWorktreePaths: state.unreadWorktreePaths,
+    unreadWorktreePaths,
   });
   render(<SidebarWorktreeRow node={{ path: worktree.path, label: "main", hostLabel: null, stale: false }} live={live} />);
   return live;
@@ -162,8 +165,7 @@ describe("program outcome mark on sidebar rows", () => {
     cleanup();
 
     // A bell-only unread row keeps the unread dot and renders no outcome mark unless an outcome is attached.
-    const bellUnread = workspaceReducer(background(), { type: "MARK_TAB_UNREAD", tabId: "tab-a", observed: false });
-    renderRow(bellUnread);
+    renderRow(background(), { [worktree.path]: true });
     expect(screen.getByTestId("worktree-status-dot")).toHaveAttribute("data-slot-state", "unread");
     expect(screen.queryByTestId("worktree-outcome-mark")).toBeNull();
   });

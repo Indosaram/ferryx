@@ -1056,6 +1056,13 @@ pub struct PairedDagBinding {
     pub remote_workspace_id: String,
 }
 
+/// Desktop-directed remote event names emitted on `SubscribeRemoteEvents` without bumping
+/// `DAEMON_PROTOCOL_VERSION`.
+pub const DAEMON_EVENT_TERMINAL_BELL: &str = "terminal_bell";
+pub const DAEMON_EVENT_DESKTOP_NOTIFICATION: &str = "desktop_notification";
+pub const DAEMON_EVENT_AGENT_ATTENTION_DELTA: &str = "agent_attention_delta";
+pub const DAEMON_EVENT_AGENT_ATTENTION_REMOVED: &str = "agent_attention_removed";
+
 /// One desktop-directed remote event, streamed after `SubscribeRemoteEventsOk`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

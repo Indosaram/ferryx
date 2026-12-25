@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { resolveActivityIndicator, summarizeActivities } from "../lib/activity";
-import { attentionBySessionIdOf } from "../lib/attentionGroup";
+import { attentionBySessionIdOf } from "../lib/supervisorPanel/sessionAttention";
 import type { FleetSession } from "../lib/supervisorPanel/contract";
 import type { RegisteredProject, Worktree } from "../lib/types";
 import { worktreeActivityKey } from "../components/sidebar/sidebarModel";

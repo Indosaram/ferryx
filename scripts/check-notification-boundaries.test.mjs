@@ -1,0 +1,211 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { checkNotificationBoundaries } from "./check-notification-boundaries.mjs";
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const SCRIPT_PATH = join(REPO_ROOT, "scripts", "check-notification-boundaries.mjs");
+
+let sandbox;
+
+function createCleanFixture() {
+  const dir = mkdtempSync(join(tmpdir(), "notify-boundaries-"));
+  mkdirSync(join(dir, "src-tauri", "src", "notification"), { recursive: true });
+  mkdirSync(join(dir, "src-tauri", "src", "ipc"), { recursive: true });
+  mkdirSync(join(dir, "src-tauri", "capabilities"), { recursive: true });
+  mkdirSync(join(dir, "ui", "src", "mail", "app", "hooks"), { recursive: true });
+  mkdirSync(join(dir, "ui", "src", "components"), { recursive: true });
+  mkdirSync(join(dir, "crates", "ferryx-notify", "src"), { recursive: true });
+  mkdirSync(join(dir, "contracts"), { recursive: true });
+
+  writeFileSync(
+    join(dir, "src-tauri", "Cargo.toml"),
+    '[package]\nname = "ferryx"\n# tauri-plugin-notification comment is ignored\n',
+  );
+  writeFileSync(
+    join(dir, "src-tauri", "capabilities", "default.json"),
+    JSON.stringify({ identifier: "default", permissions: ["core:default"] }),
+  );
+  writeFileSync(
+    join(dir, "src-tauri", "src", "notification", "actor.rs"),
+    "use objc2_user_notifications::UNUserNotificationCenter;\n",
+  );
+  writeFileSync(
+    join(dir, "src-tauri", "src", "ipc", "ok.rs"),
+    "pub fn ok() {}\n#[cfg(test)]\nmod tests { fn t() { let _ = stringify!(UNUserNotificationCenter); } }\n",
+  );
+  writeFileSync(
+    join(dir, "ui", "src", "mail", "app", "hooks", "useNotifications.ts"),
+    'export function notify(t: string) { new Notification(t); }\n',
+  );
+  writeFileSync(
+    join(dir, "ui", "src", "components", "Ok.tsx"),
+    "export function Ok() { return null; }\n",
+  );
+  cpSync(
+    join(REPO_ROOT, "crates", "ferryx-notify", "src", "model.rs"),
+    join(dir, "crates", "ferryx-notify", "src", "model.rs"),
+  );
+  cpSync(
+    join(REPO_ROOT, "contracts", "notification-wire-vectors.json"),
+    join(dir, "contracts", "notification-wire-vectors.json"),
+  );
+
+  return dir;
+}
+
+beforeEach(() => {
+  sandbox = createCleanFixture();
+});
+
+afterEach(() => {
+  if (sandbox) rmSync(sandbox, { recursive: true, force: true });
+});
+
+test(
+  "clean repository exits 0 with zero boundary violations",
+  () => {
+    const proc = Bun.spawnSync(["bun", SCRIPT_PATH], {
+      cwd: REPO_ROOT,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(proc.exitCode).toBe(0);
+    expect(checkNotificationBoundaries(sandbox)).toEqual([]);
+  },
+  60_000,
+);
+
+test("Rule 1: rejects OS notification calls outside src-tauri/src/notification/", () => {
+  writeFileSync(
+    join(sandbox, "src-tauri", "src", "ipc", "bad_adapter.rs"),
+    [
+      "pub fn leak() {",
+      "    let _ = UNUserNotificationCenter::currentNotificationCenter();",
+      '    let _ = notify_rust::Notification::new();',
+      "    let _ = apply_dock_badge_label(None);",
+      "    let _ = NotificationAudioPlayer::play();",
+      "}",
+    ].join("\n"),
+  );
+  const violations = checkNotificationBoundaries(sandbox);
+  expect(violations.length).toBe(4);
+  expect(violations.every((v) => v.startsWith("[Rule 1]"))).toBe(true);
+
+  const proc = Bun.spawnSync(["bun", SCRIPT_PATH, sandbox], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  expect(proc.exitCode).not.toBe(0);
+});
+
+test("Rule 2: rejects tauri-plugin-notification in Cargo.toml, Rust src, and capabilities", () => {
+  writeFileSync(
+    join(sandbox, "src-tauri", "Cargo.toml"),
+    '[dependencies]\ntauri-plugin-notification = "2"\n',
+  );
+  writeFileSync(
+    join(sandbox, "src-tauri", "src", "ipc", "bad_plugin.rs"),
+    "pub fn f() { let _ = tauri_plugin_notification::init(); }\n",
+  );
+  writeFileSync(
+    join(sandbox, "src-tauri", "capabilities", "default.json"),
+    JSON.stringify({ permissions: ["notification:default"] }),
+  );
+  const violations = checkNotificationBoundaries(sandbox);
+  expect(violations.filter((v) => v.startsWith("[Rule 2]")).length).toBe(3);
+});
+
+test("Rule 3: rejects BroadcastChannel, localStorage attention sync, and legacy ferryx:// channels", () => {
+  writeFileSync(
+    join(sandbox, "ui", "src", "components", "BadSync.tsx"),
+    [
+      'const ch = new BroadcastChannel("ferryx-attention-sync");',
+      'localStorage.setItem("ferryx.window-badge", "1");',
+      'const ev = "ferryx://window-attention";',
+      'const ev2 = "ferryx://window-sessions";',
+      'const ev3 = "ferryx://window-badge";',
+    ].join("\n"),
+  );
+  const violations = checkNotificationBoundaries(sandbox);
+  expect(violations.filter((v) => v.startsWith("[Rule 3]")).length).toBe(5);
+});
+
+test("Rule 4: rejects raw Notification API and legacy dispatch IPC outside exempted Mail fallback", () => {
+  writeFileSync(
+    join(sandbox, "ui", "src", "components", "BadNotif.tsx"),
+    [
+      'export function Bad() { new Notification("hi"); return null; }',
+      'export function BadIpc() { return invoke("cmd_notification_dispatch"); }',
+    ].join("\n"),
+  );
+  const violations = checkNotificationBoundaries(sandbox);
+  expect(violations.filter((v) => v.startsWith("[Rule 4]")).length).toBe(2);
+});
+
+test("Rule 5: rejects NotificationSettings or AttentionItem field missing from wire vectors", () => {
+  const vectorsPath = join(sandbox, "contracts", "notification-wire-vectors.json");
+  const vectors = JSON.parse(readFileSync(vectorsPath, "utf8"));
+  delete vectors.notificationSettings.includeMailInDockBadge;
+  delete vectors.attentionSnapshot.items[0].bannerShown;
+  writeFileSync(vectorsPath, JSON.stringify(vectors, null, 2));
+
+  const violations = checkNotificationBoundaries(sandbox);
+  expect(violations).toEqual([
+    "[Rule 5] contracts/notification-wire-vectors.json attentionSnapshot.items[0] missing AttentionItem field `bannerShown`",
+    "[Rule 5] contracts/notification-wire-vectors.json missing NotificationSettings field `includeMailInDockBadge`",
+  ]);
+});
+
+test("Rule 1: catches braced/aliased notify_rust, post-#[cfg(test)] code, and crates/ leakage", () => {
+  writeFileSync(
+    join(sandbox, "src-tauri", "src", "ipc", "post_cfg_leak.rs"),
+    [
+      "#[cfg(test)]",
+      "mod tests {",
+      "    fn ok() { let _ = UNUserNotificationCenter::currentNotificationCenter(); }",
+      "}",
+      "pub fn leak_after_test() {",
+      "    let _ = UNUserNotificationCenter::currentNotificationCenter();",
+      "}",
+    ].join("\n"),
+  );
+  writeFileSync(
+    join(sandbox, "src-tauri", "src", "ipc", "braced.rs"),
+    "use notify_rust::{Notification};\n",
+  );
+  writeFileSync(
+    join(sandbox, "src-tauri", "src", "ipc", "aliased.rs"),
+    "use notify_rust as nr;\n",
+  );
+  mkdirSync(join(sandbox, "crates", "other-crate", "src"), { recursive: true });
+  writeFileSync(
+    join(sandbox, "crates", "other-crate", "src", "lib.rs"),
+    "pub fn f() { let _ = notify_rust::Notification::new(); }\n",
+  );
+  const violations = checkNotificationBoundaries(sandbox);
+  expect(violations.filter((v) => v.startsWith("[Rule 1]")).length).toBe(4);
+});
+
+test("Rule 3 & Rule 4: catches multiline sync listeners, ferryx.attention.*, and globalThis/self Notification", () => {
+  writeFileSync(
+    join(sandbox, "ui", "src", "components", "MultilineAndGlobal.tsx"),
+    [
+      "const ch = new BroadcastChannel(",
+      '  "ferryx-attention"',
+      ");",
+      'window.addEventListener("storage", (e) => {',
+      '  if (e.key === "attention") syncBadge();',
+      "});",
+      'localStorage.setItem("ferryx.attention.unread", "3");',
+      'new globalThis.Notification("hi");',
+      'new self.Notification("hi");',
+    ].join("\n"),
+  );
+  const violations = checkNotificationBoundaries(sandbox);
+  expect(violations.filter((v) => v.startsWith("[Rule 3]")).length).toBe(3);
+  expect(violations.filter((v) => v.startsWith("[Rule 4]")).length).toBe(2);
+});

@@ -20,6 +20,7 @@ use crate::program_status::{ProgramStatusRecords, ProgramStatusSummary};
 use crate::program_status_ingest::{
     apply_event, next_revision, ProgramStatusChange, ProgramStatusIngest,
 };
+use ferryx_native_vt::bell::DesktopNotificationEvent;
 use ferryx_native_vt::{
     CompressionScheduler, CompressionStep, NativeTerminal, NativeTerminalError, TerminalEngine,
 };
@@ -61,6 +62,20 @@ pub struct ScreenMirror {
     /// Whether live `feed` calls capture general VT query replies (DSR/CPR, DA, DECRQM, etc.)
     /// when no native terminal surface owns query replies for the session.
     vt_query_replies_enabled: bool,
+}
+
+/// Terminal alerts (BEL + OSC 9/777 desktop notifications) drained from [`ScreenMirror`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalAlerts {
+    pub bell_count: u64,
+    pub notifications: Vec<DesktopNotificationEvent>,
+}
+
+impl TerminalAlerts {
+    pub fn is_empty(&self) -> bool {
+        self.bell_count == 0 && self.notifications.is_empty()
+    }
 }
 
 /// Owned rows shared by grid readers. Unchanged rows retain their allocation between generations.
@@ -357,18 +372,30 @@ impl ScreenMirror {
     }
 
     /// Feeds bytes that already reached the program before (seed, retained history, a gap seam):
-    /// no program status report is ingested and no query reply is kept.
+    /// no program status report is ingested, no query reply is kept, and BEL / OSC 9·777
+    /// notifications are muted and discarded (Bug #4).
     pub fn feed_replay(&mut self, bytes: &[u8]) {
         self.epoch = super::program_status_ingest::next_revision();
         self.terminal.set_program_status_muted(true);
+        self.terminal.set_bell_and_notify_muted(true);
         self.terminal.set_program_status_reply_capture(false);
         self.terminal.set_vt_query_reply_capture(false);
         self.feed(bytes);
+        self.terminal.discard_bell_and_notifications();
+        self.terminal.set_bell_and_notify_muted(false);
         self.terminal.set_program_status_muted(false);
         self.terminal
             .set_program_status_reply_capture(self.program_status.is_some());
         self.terminal
             .set_vt_query_reply_capture(self.vt_query_replies_enabled);
+    }
+
+    /// Drains BEL counts and OSC 9/777 desktop notifications captured since the last call.
+    pub fn take_terminal_alerts(&mut self) -> TerminalAlerts {
+        TerminalAlerts {
+            bell_count: self.terminal.take_bell_count(),
+            notifications: self.terminal.take_desktop_notifications(),
+        }
     }
 
     /// Drains the query replies kept since the last call and reports the summary when it changed.
@@ -1120,5 +1147,53 @@ mod tests {
             mirror.take_program_status().replies.is_empty(),
             "disabling capture stops daemon VT query replies"
         );
+    }
+
+    #[test]
+    fn screen_mirror_captures_bel_and_osc_9_777_live_and_mutes_during_replay() {
+        let mut mirror = ScreenMirror::new(80, 24).expect("screen mirror");
+
+        // Replay must mute BEL + OSC 9/777 completely.
+        mirror.feed_replay(b"\x07\x1b]9;Old OSC 9\x07\x1b]777;notify;Old Title;Old Body\x07");
+        assert!(
+            mirror.take_terminal_alerts().is_empty(),
+            "replay feed must not emit BEL or OSC 9/777 alerts"
+        );
+
+        // Live feed captures BEL + OSC 9 + OSC 777.
+        mirror.feed(b"\x07");
+        mirror.feed(b"\x1b]9;Build finished\x07");
+        mirror.feed(b"\x1b]777;notify;Agent;Ready for review\x1b\\");
+        let alerts = mirror.take_terminal_alerts();
+        assert_eq!(alerts.bell_count, 1);
+        assert_eq!(
+            alerts.notifications,
+            vec![
+                DesktopNotificationEvent {
+                    title: String::new(),
+                    body: "Build finished".to_string(),
+                },
+                DesktopNotificationEvent {
+                    title: "Agent".to_string(),
+                    body: "Ready for review".to_string(),
+                },
+            ]
+        );
+        assert!(
+            mirror.take_terminal_alerts().is_empty(),
+            "second take_terminal_alerts must be empty"
+        );
+
+        // Seed reconstruction replays via feed_replay and must emit zero alerts.
+        let seed = mirror.seed().expect("seed");
+        let mut rebuilt = ScreenMirror::from_seed(&seed).expect("rebuilt from seed");
+        assert!(rebuilt.take_terminal_alerts().is_empty());
+
+        // Live feed after replay captures again.
+        rebuilt.feed(b"\x07\x1b]9;After seed\x07");
+        let after = rebuilt.take_terminal_alerts();
+        assert_eq!(after.bell_count, 1);
+        assert_eq!(after.notifications.len(), 1);
+        assert_eq!(after.notifications[0].body, "After seed");
     }
 }

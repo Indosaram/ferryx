@@ -568,8 +568,6 @@ describe("browserStore", () => {
           activeTabId: "tab-browser",
           layoutsByTabId: {},
         },
-        unreadTabIds: {},
-        unreadWorktreePaths: {},
         worktreeLayouts: { [worktree.path]: splitLayout },
       };
 

@@ -1679,6 +1679,153 @@ async fn test_subscribe_remote_events_streams_desktop_directed_events() {
 }
 
 #[tokio::test]
+async fn test_subscribe_remote_events_emits_terminal_alerts_attention_delta_and_presence() {
+    let server = Arc::new(DaemonServer::new());
+    let (client_stream, server_stream) = UnixStream::pair().expect("unix pair");
+    let server_clone = Arc::clone(&server);
+    tokio::spawn(async move {
+        server_clone.handle_client(server_stream).await;
+    });
+
+    let (read_half, mut write_half) = client_stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+
+    let mut json = serde_json::to_string(&DaemonRequest::SubscribeRemoteEvents).unwrap();
+    json.push('\n');
+    write_half.write_all(json.as_bytes()).await.unwrap();
+    reader.read_line(&mut line).await.unwrap();
+    assert!(matches!(
+        serde_json::from_str::<DaemonResponse>(line.trim()).unwrap(),
+        DaemonResponse::SubscribeRemoteEventsOk
+    ));
+    let event = next_desktop_event(&mut reader).await;
+    assert_eq!(event.event, "desktop_local_projects_resync");
+
+    // 1. Terminal BEL + OSC 9/777 from ScreenMirror stream over SubscribeRemoteEvents.
+    server
+        .terminal_service
+        .output_hub()
+        .register_session("sess-alerts");
+    server
+        .terminal_service
+        .output_hub()
+        .publish("sess-alerts", b"\x07\x1b]9;Build ok\x07".to_vec());
+
+    let bell = next_desktop_event(&mut reader).await;
+    assert_eq!(
+        bell.event,
+        crate::daemon::protocol::DAEMON_EVENT_TERMINAL_BELL
+    );
+    assert_eq!(bell.payload["sessionId"], "sess-alerts");
+    assert_eq!(bell.payload["count"], 1);
+
+    let osc = next_desktop_event(&mut reader).await;
+    assert_eq!(
+        osc.event,
+        crate::daemon::protocol::DAEMON_EVENT_DESKTOP_NOTIFICATION
+    );
+    assert_eq!(osc.payload["sessionId"], "sess-alerts");
+    assert_eq!(osc.payload["body"], "Build ok");
+
+    // 2. AgentAttentionDelta streams when agent_events publishes.
+    server
+        .remote_state
+        .agent_events
+        .publish(crate::agent_control::events::ObservationDraft {
+            session_id: "sess-alerts".into(),
+            state: crate::agent_control::AgentControlState::Idle,
+            state_source: crate::agent_control::AgentStateSource::Provider,
+            tier: crate::agent_control::AgentTier::Native,
+            prompt_id: None,
+            kind: None,
+            screen_revision: None,
+            workspace_id: None,
+            outcome: Some(crate::daemon::protocol::AgentOutcome::Done),
+            interrupted: false,
+            lease_expires_at_ms: None,
+        });
+
+    let delta = next_desktop_event(&mut reader).await;
+    assert_eq!(
+        delta.event,
+        crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
+    );
+    assert_eq!(delta.payload["sessionId"], "sess-alerts");
+    assert_eq!(delta.payload["state"], "idle");
+    assert_eq!(delta.payload["outcome"], "done");
+
+    // 3. UpdateDesktopPresence updates both daemon and RemoteGatewayState presence without protocol bump.
+    let mut windows = ferryx_notify::DesktopPresenceMap::new();
+    windows.set_focus("ws-2", true, 500);
+    let req = DaemonRequest::UpdateDesktopPresence {
+        presence: crate::daemon::protocol::DesktopPresenceUpdate {
+            any_focused: true,
+            active_recently: true,
+            observed_session: Some("local:sess-alerts".into()),
+            windows,
+        },
+    };
+    let (req_client, req_server) = UnixStream::pair().expect("unix pair 2");
+    let server_clone2 = Arc::clone(&server);
+    tokio::spawn(async move {
+        server_clone2.handle_client(req_server).await;
+    });
+    let (req_r, mut req_w) = req_client.into_split();
+    let mut req_reader = BufReader::new(req_r);
+    let mut req_line = serde_json::to_string(&req).unwrap();
+    req_line.push('\n');
+    req_w.write_all(req_line.as_bytes()).await.unwrap();
+    let mut resp_line = String::new();
+    req_reader.read_line(&mut resp_line).await.unwrap();
+    assert!(matches!(
+        serde_json::from_str::<DaemonResponse>(resp_line.trim()).unwrap(),
+        DaemonResponse::UpdateDesktopPresenceOk
+    ));
+    let summary = server
+        .session_service
+        .desktop_presence
+        .summary(std::time::Duration::from_secs(30));
+    assert!(summary.any_focused);
+    assert!(summary.active_recently);
+    let remote_summary = server
+        .remote_state
+        .desktop_presence_summary(std::time::Instant::now());
+    assert!(remote_summary.any_focused);
+    assert!(remote_summary.active_recently);
+    assert!(server.remote_state.desktop_window_focus_suppresses_push());
+
+    // 4. AcknowledgeAgentOutcome notifies RemoteGatewayState::acknowledge_push.
+    server.remote_state.decision_gate.admit(
+        "sess-alerts",
+        "p-ack",
+        false,
+        false,
+        std::time::Instant::now(),
+    );
+    let ack_req = DaemonRequest::AcknowledgeAgentOutcome {
+        session_id: "sess-alerts".into(),
+        expected_episode: None,
+    };
+    let mut ack_line = serde_json::to_string(&ack_req).unwrap();
+    ack_line.push('\n');
+    req_w.write_all(ack_line.as_bytes()).await.unwrap();
+    resp_line.clear();
+    req_reader.read_line(&mut resp_line).await.unwrap();
+    assert!(matches!(
+        serde_json::from_str::<DaemonResponse>(resp_line.trim()).unwrap(),
+        DaemonResponse::AcknowledgeAgentOutcomeOk
+    ));
+    assert!(
+        !server
+            .remote_state
+            .decision_gate
+            .left_needs_you("sess-alerts"),
+        "AcknowledgeAgentOutcome must trigger remote_state.acknowledge_push"
+    );
+}
+
+#[tokio::test]
 async fn test_daemon_remote_gateway_lifecycle_and_commands() {
     let server = Arc::new(DaemonServer::new());
 

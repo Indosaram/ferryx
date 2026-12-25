@@ -19,6 +19,7 @@ pub mod billing;
 pub mod direct;
 pub mod direct_trust;
 pub mod join_link;
+pub mod notify_diag;
 pub mod run_window;
 pub mod supervisor_bots;
 pub mod supervisor_dispatch;

@@ -36,8 +36,6 @@ function stateWith(
       layoutsByTabId: options.layoutsByTabId ?? createLayoutState(tabs, activeTabId).layoutsByTabId,
     },
     worktreeLayouts: {},
-    unreadTabIds: {},
-    unreadWorktreePaths: {},
     activityBySessionId: {},
   };
 }

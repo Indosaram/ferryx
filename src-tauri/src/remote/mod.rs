@@ -40,6 +40,7 @@ pub mod mail_api;
 pub mod mirror;
 pub mod protocol;
 pub mod push;
+pub mod push_actor;
 pub mod push_seal;
 pub mod reference_chat;
 pub mod relay_client;

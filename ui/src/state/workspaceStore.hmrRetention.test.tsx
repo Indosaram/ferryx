@@ -189,8 +189,6 @@ function buildTestWorkspaceState(workspaceId = "ws-1"): WorkspaceState {
         },
       },
     },
-    unreadTabIds: { "tab-browser-feature": true },
-    unreadWorktreePaths: { "/repo/feature": true },
     activityBySessionId: {},
   };
 }

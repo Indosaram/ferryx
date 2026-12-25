@@ -10,7 +10,7 @@ const pr: LanePullRequestView = {
   headBranch: "lane/review", observedAt: "2026-11-15T00:00:00Z",
 };
 function initial(): WorkspaceState {
-  return { worktrees: [], activeWorktreePath: null, sessions: {}, layout: createLayoutState([]), unreadTabIds: {}, unreadWorktreePaths: {} };
+  return { worktrees: [], activeWorktreePath: null, sessions: {}, layout: createLayoutState([]) };
 }
 
 describe("server-owned PR observations in workspace state", () => {

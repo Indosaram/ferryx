@@ -4,7 +4,7 @@ import type { WorkspaceState } from "../state/workspaceStore";
 
 function workspace(id: string, state: "working" | "waiting" | "done", seen = false): WorkspaceState {
   return {
-    workspaceId: id, activeWorktreePath: `/${id}`, unreadTabIds: {}, unreadWorktreePaths: {},
+    workspaceId: id, activeWorktreePath: `/${id}`, 
     worktrees: [{ path: `/${id}`, head: "abc", branch: "main", bare: false, detached: false, locked: null, prunable: null }],
     sessions: { [id]: { id, cwd: `/${id}`, workspaceId: id, backendSessionId: `backend-${id}`, worktree: null, lifecycle: "working" } },
     layout: { tabs: [{ id, label: id, sessionId: id }], activeTabId: id, layoutsByTabId: {} },

@@ -49,6 +49,7 @@ import { useAdvancedFeatures } from "../lib/advancedFeatures";
 import { remoteHostStore } from "../state/remoteHostStore";
 
 type TerminalPaneProps = {
+  hostId?: string;
   session: TerminalSession;
   sessions?: Readonly<Record<string, TerminalSession>> | readonly TerminalSession[];
   active: boolean;
@@ -119,6 +120,7 @@ function resolveAffordanceErrorDescription(affordance: ReturnType<typeof getAgen
 }
 
 export function TerminalPane({
+  hostId,
   session,
   sessions,
   active,
@@ -762,6 +764,7 @@ export function TerminalPane({
         {nativeRendererUnavailable && session.backendSessionId && !isStandbyBackendSessionId(session.backendSessionId) ? (
           <CompatibilityTerminal backendSessionId={session.backendSessionId} />
         ) : <NativeTerminalPane
+          hostId={hostId}
           sessionId={session.id}
           session={session}
           splitAttempt={splitIntent ? { frontendSessionId: session.id, generation: splitIntent.generation } : undefined}

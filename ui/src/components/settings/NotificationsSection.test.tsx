@@ -29,9 +29,11 @@ const native = vi.hoisted(() => ({
   playNotificationSound: vi.fn(),
   probeNotificationDelivery: vi.fn(),
   requestNotificationPermission: vi.fn(),
+  getNotificationDiagnostics: vi.fn(),
 }));
 
 vi.mock("../../lib/tauri", () => ({
+  isTauriRuntime: () => false,
   getNotificationPermissionStatus: native.getNotificationPermissionStatus,
   openNotificationSystemSettings: native.openNotificationSystemSettings,
   pickNotificationAudio: native.pickNotificationAudio,
@@ -39,6 +41,10 @@ vi.mock("../../lib/tauri", () => ({
   probeNotificationDelivery: native.probeNotificationDelivery,
   requestNotificationPermission: native.requestNotificationPermission,
   requestNativePushPermission: () => mockPushState.permission(),
+  getNotificationSettings: vi.fn(),
+  setNotificationSettings: vi.fn(),
+  onNotificationSettingsChanged: vi.fn(async () => () => undefined),
+  getNotificationDiagnostics: native.getNotificationDiagnostics,
 }));
 
 describe("NotificationsSection", () => {
@@ -332,6 +338,54 @@ describe("NotificationsSection", () => {
     expect(screen.getByTestId("notification-permission-status")).toHaveTextContent("Blocked");
     expect(screen.queryByRole("button", { name: /request permission/i })).not.toBeInTheDocument();
   });
+
+  it("keeps attentionFrame enabled even when OS alert notifications are disabled, exposes new toggles, and loads diagnostics", async () => {
+    saveNotificationSettings({
+      enabled: false,
+      attentionFrame: true,
+      customSoundId: "system",
+    });
+    native.getNotificationDiagnostics.mockResolvedValue({
+      guiSnapshotPresent: true,
+      bundleOrAumid: "dev.ferryx.app",
+      permissionSummary: "authorized",
+      presence: { main: { focused: true, activityMode: "worktrees", activeSessionRef: null, lastHumanInputMs: 1 } },
+      revision: 12,
+      counts: {
+        dockBadge: 1,
+        trayCount: 1,
+        inboxStage: 1,
+        inboxCenter: 0,
+        supervisorNeedsYou: 1,
+        worktreesBadge: 1,
+        mailBadge: 0,
+      },
+      events: [{ timestampMs: 10, kind: "dispatch", outcome: "dispatched approval", detail: null }],
+    });
+
+    await act(async () => { render(<NotificationsSection />); });
+
+    const borderToggle = screen.getByRole("switch", { name: /pane attention border/i });
+    expect(borderToggle).not.toBeDisabled();
+    fireEvent.click(borderToggle);
+    expect(loadNotificationSettings().attentionFrame).toBe(false);
+
+    const oscToggle = screen.getByRole("switch", { name: "Terminal OSC Notifications" });
+    const mailBadgeToggle = screen.getByRole("switch", { name: "Include Mail in Dock Badge" });
+    const privacyToggle = screen.getByRole("switch", { name: "Privacy Silence" });
+    expect(oscToggle).toBeInTheDocument();
+    expect(mailBadgeToggle).toBeInTheDocument();
+    expect(privacyToggle).toBeInTheDocument();
+
+    const volumeSlider = screen.getByRole("slider");
+    expect(volumeSlider).toHaveAttribute("data-disabled");
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /diagnostics/i }));
+    });
+    await waitFor(() => expect(native.getNotificationDiagnostics).toHaveBeenCalledTimes(1));
+    expect(await screen.findByTestId("notification-diagnostics-drawer")).toHaveTextContent("dispatched approval");
+  });
 });
 
 describe("PhoneAlertsSettings", () => {
@@ -366,16 +420,31 @@ describe("PhoneAlertsSettings", () => {
     expect(requestPermission).toHaveBeenCalledTimes(1);
     expect(request).toHaveBeenCalledWith("/api/v1/push/apns", expect.objectContaining({
       method: "POST",
-      body: JSON.stringify({ token: "ab".repeat(32), sandbox: true, phoneNeedsInput: true, phoneFinishedMode: "longTurns" }),
+      body: JSON.stringify({
+        token: "ab".repeat(32),
+        sandbox: true,
+        phoneNeedsInput: true,
+        phoneFinishedMode: "longTurns",
+        phoneErrorEnabled: true,
+        phoneLoudness: {},
+      }),
     }));
     expect(screen.getByRole("switch", { name: "Phone alerts" })).toHaveAttribute("data-state", "checked");
 
     await act(async () => {
-      fireEvent.change(screen.getByRole("combobox", { name: /finishes/i }), { target: { value: "everyTurn" } });
+      fireEvent.click(screen.getByRole("combobox", { name: /finishes/i }));
+    });
+    await act(async () => {
+      fireEvent.click(await screen.findByRole("option", { name: "Every turn" }));
     });
     expect(loadNotificationSettings().phoneFinishedMode).toBe("everyTurn");
     expect(request).toHaveBeenCalledWith("/api/v1/push/preferences", expect.objectContaining({
-      body: JSON.stringify({ phoneNeedsInput: true, phoneFinishedMode: "everyTurn" }),
+      body: JSON.stringify({
+        phoneNeedsInput: true,
+        phoneFinishedMode: "everyTurn",
+        phoneErrorEnabled: true,
+        phoneLoudness: {},
+      }),
     }));
 
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: /send test to this phone/i })); });

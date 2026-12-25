@@ -19,8 +19,6 @@ function workspaceState(customLabel?: string): WorkspaceState {
         lifecycle: "working",
       },
     },
-    unreadTabIds: {},
-    unreadWorktreePaths: {},
     activityBySessionId: {},
     layout: {
       tabs: [{ id: "tab-1", label: "main", sessionId: "sess-1", ...(customLabel ? { customLabel } : {}) }],

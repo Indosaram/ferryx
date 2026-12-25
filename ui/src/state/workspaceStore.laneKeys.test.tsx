@@ -107,7 +107,7 @@ describe("machine-qualified lane identities", () => {
     await act(async () => { result.current.restoreWorkspace({
       workspaceId: "ferryx", worktrees: [root], activeWorktreePath: root.path, sessions: {},
       layout: createLayoutState([{ id: "tab", kind: "browser", label: "Browser", browserId: "browser", url: "about:blank", worktreePath: root.path }]),
-      unreadTabIds: {}, unreadWorktreePaths: {},
+
     }); });
     const writePinTabs = vi.spyOn(hub.transport, "writePinTabs");
     await act(async () => { result.current.setTabPinned("tab", true); });
@@ -139,7 +139,7 @@ describe("machine-qualified lane identities", () => {
   });
 
   it("does not switch back when a later frame has no keyFormat", () => {
-    const initial: WorkspaceState = { worktrees: [], activeWorktreePath: null, sessions: {}, layout: createLayoutState([]), unreadTabIds: {}, unreadWorktreePaths: {} };
+    const initial: WorkspaceState = { worktrees: [], activeWorktreePath: null, sessions: {}, layout: createLayoutState([]) };
     const frame = { type: "SET_LANE_LIFECYCLE_MODEL" as const, rows: {}, pinnedTabs: {}, order: {} };
     expect(workspaceReducer(initial, frame).laneKeyFormat).toBeUndefined();
     const qualified = workspaceReducer(initial, { ...frame, keyFormat: 2 });

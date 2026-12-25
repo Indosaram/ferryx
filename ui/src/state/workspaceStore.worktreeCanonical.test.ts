@@ -25,7 +25,7 @@ function browserLayout(browserId: string): LayoutState {
 function state(overrides: Partial<WorkspaceState> = {}): WorkspaceState {
   return {
     worktrees: [main, feature], activeWorktreePath: main.path, sessions: {},
-    layout: createLayoutState(), worktreeLayouts: {}, unreadTabIds: {}, unreadWorktreePaths: {},
+    layout: createLayoutState(), worktreeLayouts: {}, 
     ...overrides,
   };
 }
@@ -33,19 +33,15 @@ function state(overrides: Partial<WorkspaceState> = {}): WorkspaceState {
 afterEach(() => vi.restoreAllMocks());
 
 describe("canonical worktree layout ownership", () => {
-  it("preserves parked tabs and unread marks across Windows slash/case changes", () => {
+  it("preserves parked tabs across Windows slash/case changes", () => {
     const parked = browserLayout("parked");
     parked.tabs.push({ id: "terminal", label: "Shell", sessionId: "session" });
     const next = workspaceReducer(state({
       sessions: { session: session({ id: "session", cwd: storedPath, worktreePath: storedPath, backendSessionId: "backend" }) },
       worktreeLayouts: { [storedPath]: parked },
-      unreadWorktreePaths: { [storedPath]: true, "C:/Repo/deleted": true },
-      unreadTabIds: { "tab-parked": true },
     }), { type: "SET_WORKTREES", worktrees: [main, feature] });
 
     expect(next.worktreeLayouts).toEqual({ [storedPath]: parked });
-    expect(next.unreadWorktreePaths).toEqual({ [storedPath]: true });
-    expect(next.unreadTabIds).toEqual({ "tab-parked": true });
     expect(next.sessions.session.backendSessionId).toBe("backend");
   });
 
@@ -99,12 +95,10 @@ describe("canonical worktree layout ownership", () => {
     ];
     const next = workspaceReducer(state({
       activeWorktreePath: storedPath, layout: { ...createLayoutState(), tabs },
-      unreadTabIds: { file: true },
     }), { type: "SET_WORKTREES", worktrees: [main] });
 
     expect(next.activeWorktreePath).toBe(main.path);
     expect(next.layout).toEqual(createLayoutState());
-    expect(next.unreadTabIds).toEqual({});
   });
 
   it.each([false, true])("closes removed browser tabs and split webviews once (saved fallback: %s)", async (savedFallback) => {

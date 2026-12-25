@@ -2,8 +2,7 @@
 // The remote loader still validates them. Nothing renders them any more: this guards only the wire.
 import { describe, expect, it } from "vitest";
 
-import { PUBLISHED_ATTENTION_ROWS_CAP, sidebarSessionSignals } from "../components/sidebar/sidebarSessionSignals";
-import type { AttentionRow } from "../features/ferryx/attention/attentionModel";
+import { PUBLISHED_ATTENTION_ROWS_CAP, sidebarSessionSignals, type AttentionRow } from "../components/sidebar/sidebarSessionSignals";
 import { loadRemoteSidebar } from "./remoteSidebarSource";
 import { sidebarModelFixture } from "./remoteSidebarTestUtils";
 

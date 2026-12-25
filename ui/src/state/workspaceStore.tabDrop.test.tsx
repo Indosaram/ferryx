@@ -92,8 +92,6 @@ function restoredState(activeTabId = "tab-target"): WorkspaceState {
         },
       },
     },
-    unreadTabIds: {},
-    unreadWorktreePaths: {},
     activityBySessionId: {},
   };
 }

@@ -97,8 +97,6 @@ describe("initial PTY geometry callers", () => {
           visible: { id: "visible", backendSessionId: null, lifecycle: "exited", workspaceId: "ws-geo", worktree: null, cwd: worktree.path },
           hidden: { id: "hidden", backendSessionId: null, lifecycle: "exited", workspaceId: "ws-geo", worktree: null, cwd: worktree.path },
         },
-        unreadTabIds: {},
-        unreadWorktreePaths: {},
       });
     });
 

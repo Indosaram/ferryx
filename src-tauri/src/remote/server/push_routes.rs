@@ -26,29 +26,88 @@ pub(super) async fn push_store_write<T: Send + 'static>(
         .map_err(push_store_error)
 }
 
-/// `POST /api/v1/push/apns`: an iOS install registers its APNs device token.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PushRegisterResponse {
+    pub(super) ok: bool,
+    pub(super) grant: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PushSealKeyRequest {
+    pub(super) seal_key_b64: String,
+}
+
+/// `POST /api/v1/push/apns`: an iOS install registers its APNs device token (and optional
+/// E2EE `sealKeyB64`), returning `{ ok: true, grant }`.
 pub(super) async fn push_apns_subscribe(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
     Json(payload): Json<crate::remote::push::PushApnsSubscribeRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<Json<PushRegisterResponse>, (StatusCode, String)> {
     use crate::remote::apns::ApnsEnvironment;
     let device = authenticate_bearer(&state, &headers).await?;
+    let device_id = device.id.clone();
     let environment = if payload.sandbox {
         ApnsEnvironment::Sandbox
     } else {
         ApnsEnvironment::Production
     };
     push_store_write(&state, move |store| {
+        if let Some(ref seal_key_b64) = payload.seal_key_b64 {
+            crate::remote::push_seal::decode_key_b64(seal_key_b64)
+                .map_err(|_| crate::remote::push::PushStoreError::InvalidEndpoint)?;
+        }
         store.subscribe_apns(
-            &device.id,
+            &device_id,
             &payload.token,
             environment,
             payload.phone_needs_input,
-        )
+        )?;
+        if payload.phone_finished_mode.is_some()
+            || payload.phone_error_enabled.is_some()
+            || payload.phone_loudness.is_some()
+        {
+            store.set_preferences(
+                &device_id,
+                &crate::remote::push::PushPreferences {
+                    phone_needs_input: Some(payload.phone_needs_input),
+                    phone_finished_mode: payload.phone_finished_mode,
+                    phone_error_enabled: payload.phone_error_enabled,
+                    phone_loudness: payload.phone_loudness,
+                },
+            )?;
+        }
+        if let Some(seal_key_b64) = payload.seal_key_b64 {
+            store.set_device_seal_key(&device_id, Some(seal_key_b64))?;
+        }
+        Ok(())
     })
     .await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(Json(PushRegisterResponse {
+        ok: true,
+        grant: device.id,
+    }))
+}
+
+/// `POST /api/v1/push/seal-key`: registers or rotates the calling device's 32-byte E2EE push
+/// seal key (`{ sealKeyB64 }`), returning `{ ok: true, grant }`.
+pub(super) async fn push_seal_key(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    Json(payload): Json<PushSealKeyRequest>,
+) -> Result<Json<PushRegisterResponse>, (StatusCode, String)> {
+    let device = authenticate_bearer(&state, &headers).await?;
+    let device_id = device.id.clone();
+    push_store_write(&state, move |store| {
+        store.set_device_seal_key(&device_id, Some(payload.seal_key_b64))
+    })
+    .await?;
+    Ok(Json(PushRegisterResponse {
+        ok: true,
+        grant: device.id,
+    }))
 }
 
 /// `POST /api/v1/push/apns/unsubscribe`: the iOS install stops receiving alerts. Apple has no
@@ -185,12 +244,11 @@ pub(super) async fn push_test(
         body: "Phone alerts are working.".into(),
         url: None,
     };
-    let outcomes = futures_util::future::join_all(
-        apns_targets
-            .iter()
-            .map(|sub| state.push.send_apns(&sender, sub, &notification)),
-    )
-    .await;
+    // Dispatch sequentially so per-device seal_seqs are never delivered out of order.
+    let mut outcomes = Vec::with_capacity(apns_targets.len());
+    for sub in &apns_targets {
+        outcomes.push(state.push.send_apns(&sender, sub, &notification).await);
+    }
     let delivered = outcomes
         .iter()
         .filter(|o| **o == SendOutcome::Delivered)

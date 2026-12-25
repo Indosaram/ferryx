@@ -26,6 +26,8 @@ const BUDGET_ENFORCE_INTERVAL: std::time::Duration = std::time::Duration::from_m
 /// Overshoot past a ceiling or the daemon budget that is enforced immediately, not deferred.
 const BUDGET_ENFORCE_SLACK_BYTES: usize = 1024 * 1024;
 pub type ExitStatusSlot = Arc<RwLock<Option<i32>>>;
+pub type TerminalAlertPublisher =
+    Arc<dyn Fn(&str, super::screen_mirror::TerminalAlerts) + Send + Sync>;
 
 /// Output after which the screen holds nothing drawn earlier: a full reset (RIS), an erase of
 /// the whole display (ED 2), or entering the alternate screen, which starts blank.
@@ -1204,6 +1206,8 @@ pub struct TerminalOutputHub {
     /// Receives program status summary changes; installed by the daemon at startup.
     program_status_publisher:
         Arc<RwLock<Option<Arc<dyn super::program_status_ingest::ProgramStatusPublisher>>>>,
+    /// Receives live BEL + OSC 9/777 terminal alerts drained from each session's `ScreenMirror`.
+    terminal_alert_publisher: Arc<RwLock<Option<TerminalAlertPublisher>>>,
     /// The durable admission charge. Absent leaves the ceiling as the only bound, as before.
     admission: Arc<parking_lot::Mutex<Option<Arc<super::admission_store::AdmissionLedger>>>>,
     /// Why admission is refused outright, when it is. Set when the durable log could not be opened
@@ -1323,6 +1327,7 @@ impl TerminalOutputHub {
             budget: Arc::new(parking_lot::Mutex::new(budget)),
             budget_events: broadcast::channel(64).0,
             program_status_publisher: Arc::new(RwLock::new(None)),
+            terminal_alert_publisher: Arc::new(RwLock::new(None)),
             admission: Arc::new(parking_lot::Mutex::new(None)),
             admission_refusal: Arc::new(parking_lot::Mutex::new(None)),
             activity: Arc::new(SessionActivity {
@@ -1771,6 +1776,22 @@ impl TerminalOutputHub {
         *self.program_status_publisher.write() = Some(publisher);
     }
 
+    /// Installs where live BEL and OSC 9/777 terminal alerts from [`ScreenMirror`] are published.
+    pub fn set_terminal_alert_publisher(&self, publisher: TerminalAlertPublisher) {
+        *self.terminal_alert_publisher.write() = Some(publisher);
+    }
+
+    /// Drains pending BEL and OSC 9/777 alerts from `session_id`'s [`ScreenMirror`], if present.
+    pub fn take_terminal_alerts(
+        &self,
+        session_id: &str,
+    ) -> Option<super::screen_mirror::TerminalAlerts> {
+        let session_hub = self.sessions.read().get(session_id).cloned()?;
+        let hub = session_hub.read();
+        let mut screen = hub.screen.as_ref()?.lock();
+        Some(screen.take_terminal_alerts())
+    }
+
     /// Makes the session's screen mirror its OSC 7501 consumer and support query replier. Only
     /// for sessions this daemon answers for: local PTYs and SSH bridge sessions, never a paired
     /// proxy. Returns false when the session or its mirror is missing or the parser refused.
@@ -2067,11 +2088,14 @@ impl TerminalOutputHub {
         let chunk = hub
             .buffer
             .push_with_read_timestamp(chunk_bytes, metrics_read_unix_micros)?;
-        let ingest = hub.screen.as_ref().map(|screen| {
-            let mut screen = screen.lock();
-            screen.feed(&chunk.bytes);
-            screen.take_program_status()
-        });
+        let (ingest, alerts) = match hub.screen.as_ref() {
+            Some(screen) => {
+                let mut screen = screen.lock();
+                screen.feed(&chunk.bytes);
+                (screen.take_program_status(), screen.take_terminal_alerts())
+            }
+            None => (Default::default(), Default::default()),
+        };
         hub.replay_gap = None;
         if hub.history_incomplete && resets_whole_screen(&chunk.bytes) {
             hub.history_incomplete = false;
@@ -2091,7 +2115,6 @@ impl TerminalOutputHub {
         // number `retained_bytes` would return, without a second map lookup and session lock.
         let retained = hub.buffer.retained.retained_bytes();
         drop(hub);
-        let ingest = ingest.unwrap_or_default();
         if let Some(revision) = ingest.transient_applied {
             let publisher = self.program_status_publisher.read().clone();
             if let Some(publisher) = publisher {
@@ -2100,6 +2123,12 @@ impl TerminalOutputHub {
         }
         if let Some(change) = ingest.summary.as_ref() {
             self.publish_program_status(session_id, change);
+        }
+        if !alerts.is_empty() {
+            let publisher = self.terminal_alert_publisher.read().clone();
+            if let Some(publisher) = publisher {
+                publisher(session_id, alerts);
+            }
         }
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         crate::qa_liveness::observe_published_output(

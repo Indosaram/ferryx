@@ -21,7 +21,7 @@ use ferryx_hub::supervisor::push_policy::{ChatReplyPush, ChatReplyWatch};
 use ferryx_hub::supervisor_chat::ChatStreamEvent;
 use tokio::sync::broadcast;
 
-use crate::remote::push::{AgentStateNotification, PushKind, SendOutcome};
+use crate::remote::push::{AgentStateNotification, PushKind};
 use crate::remote::state::RemoteGatewayState;
 
 /// Starts the generation's chat push forwarder; it ends with the generation's tasks.
@@ -89,6 +89,7 @@ impl ChatPushSink for GatewaySink {
 
 /// The notification for a reply: a `finished` alert tagged by its thread, so a newer reply in
 /// the same thread replaces the older one.
+#[cfg(test)]
 fn notification(push: &ChatReplyPush) -> AgentStateNotification {
     AgentStateNotification {
         agent_id: push.thread_id.clone(),
@@ -101,35 +102,13 @@ fn notification(push: &ChatReplyPush) -> AgentStateNotification {
     }
 }
 
-/// One push for a reply to every live device whose finished-turn setting admits a turn of
-/// `push.turn`. Returns the sends made.
+/// Forwards a supervisor chat reply into [`PushActor`](crate::remote::push_actor::PushActor)
+/// so `CaptureGuard`, `MuteStore`, `AlertLoudness`, and at-most-once claims apply uniformly.
 async fn deliver(state: &Arc<RemoteGatewayState>, push: &ChatReplyPush) -> usize {
-    let notification = notification(push);
-    let turn_ms = Some(u64::try_from(push.turn.as_millis()).unwrap_or(u64::MAX));
-    let Some(sender) = state.push.apns().await else {
-        return 0;
-    };
-    let subs: Vec<_> = state
-        .push
-        .store
-        .list_apns()
-        .into_iter()
-        .filter(|sub| {
-            PushKind::Finished.wanted_by_apns(sub, turn_ms)
-                && state.auth_manager.live_device(&sub.device_id).is_some()
-        })
-        .collect();
-    let mut sends = Vec::new();
-    for sub in &subs {
-        sends.push(state.push.send_apns(&sender, sub, &notification));
-    }
-    let outcomes = futures_util::future::join_all(sends).await;
-    for outcome in &outcomes {
-        if let SendOutcome::Failed(error) = outcome {
-            tracing::warn!("supervisor chat push failed: {error}");
-        }
-    }
-    outcomes.len()
+    state
+        .push_actor
+        .dispatch_chat_reply(state, push, Instant::now())
+        .await
 }
 
 #[cfg(test)]
@@ -411,5 +390,62 @@ mod tests {
             2,
             "a long reply alerts both phones"
         );
+    }
+
+    #[tokio::test]
+    async fn capture_guard_suppresses_chat_reply_push() {
+        use crate::notification::capture_guard::CaptureGuard;
+        let dir = tempfile::tempdir().unwrap();
+        let state = gateway(dir.path());
+        let mut mock = MockApns::start().await;
+        mock.install(&state);
+
+        let dev_cap = paired_device(&state, "Captured");
+        let dev_priv = paired_device(&state, "Silenced");
+        let dev_ok = paired_device(&state, "Allowed");
+        for (dev, token) in [
+            (&dev_cap, "c".repeat(64)),
+            (&dev_priv, "e".repeat(64)),
+            (&dev_ok, "d".repeat(64)),
+        ] {
+            state
+                .push
+                .store
+                .subscribe_apns(dev, &token, ApnsEnvironment::Sandbox, true)
+                .unwrap();
+            state
+                .push
+                .store
+                .set_preferences(
+                    dev,
+                    &PushPreferences {
+                        phone_finished_mode: Some(FinishedMode::EveryTurn),
+                        ..PushPreferences::default()
+                    },
+                )
+                .unwrap();
+        }
+        state.set_panel_presence(&dev_cap, false, CaptureGuard::from_report(Some(true), None));
+        state.set_panel_presence(
+            &dev_priv,
+            false,
+            CaptureGuard::from_report(None, Some(true)),
+        );
+        state.set_panel_presence(&dev_ok, false, CaptureGuard::default());
+
+        let reply = ChatReplyPush {
+            thread_id: "thr-cap".into(),
+            title: "Supervisor replied",
+            body: "Open Ferryx to read the reply.",
+            url: ferryx_hub::supervisor::push_policy::supervisor_chat_deep_link("thr-cap"),
+            turn: Duration::from_secs(5),
+        };
+        assert_eq!(deliver(&state, &reply).await, 1);
+        let (token, _) = tokio::time::timeout(WAIT, mock.sends.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(token, "d".repeat(64));
+        assert!(mock.sends.try_recv().is_err());
     }
 }

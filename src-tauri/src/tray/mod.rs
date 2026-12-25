@@ -1,9 +1,9 @@
 //! Cross-platform desktop tray icon.
 //!
 //! The tray shows one attention count, and that count has exactly one source:
-//! `cmd_notification_set_badge_count` (`src/ipc/notifications.rs`), which feeds the macOS
-//! Dock badge and calls [`set_attention_count`] from the same invocation. There is no second
-//! attention-count IPC.
+//! `DesktopNotificationActor` (`src/notification/actor.rs`), which feeds the macOS
+//! Dock badge and calls [`apply_attention_count`] from the same sequential applier. There is no
+//! second attention-count IPC.
 //!
 //! The menu is deliberately small: Show/Hide Ferryx, a disabled attention label
 //! (`"Ferryx"` at 0, `"Ferryx (N)"` above), and Quit. Platform details live in the
@@ -312,7 +312,20 @@ pub fn tray_status<R: Runtime>(app: &AppHandle<R>) -> TrayStatus {
     controller(app).status()
 }
 
-/// Feeds the attention count to the tray. Called only by `cmd_notification_set_badge_count`.
+/// Feeds the attention count to the tray, returning `Err` when an installed tray's OS update
+/// failed (for actor retry scheduling) and `Ok(status)` otherwise.
+pub fn apply_attention_count<R: Runtime>(
+    app: &AppHandle<R>,
+    count: u32,
+) -> Result<TrayStatus, String> {
+    let status = controller(app).apply_count(count);
+    if status.reason.as_deref() == Some(REASON_UPDATE_FAILED) {
+        return Err("tray update failed".to_string());
+    }
+    Ok(status)
+}
+
+/// Feeds the attention count to the tray. Called by [`apply_attention_count`] and tests.
 ///
 /// Blocking: an installed tray marshals the update to the main thread and waits for it, so
 /// async callers run this through `ferryx_foundation::blocking::run_blocking`.

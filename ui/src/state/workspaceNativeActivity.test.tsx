@@ -46,6 +46,16 @@ vi.mock("../lib/tauri", () => ({
   }),
   getSupervisorPanel: vi.fn(async () => ({ decisions: [], handling: [], sessions: [], log: [], rules: [], paused: false, setupRequired: true })),
   onSupervisorPanelEvent: vi.fn(async () => () => undefined),
+  onAttentionSnapshotUpdated: vi.fn(async () => () => undefined),
+  getAttentionSnapshot: vi.fn(async () => ({
+    revision: 0,
+    items: [],
+    stage: [],
+    center: [],
+    counts: { dockBadge: 0, trayCount: 0, inboxStage: 0, inboxCenter: 0, supervisorNeedsYou: 0, worktreesBadge: 0, mailBadge: 0 },
+    chattyPrompt: null,
+    mutedSessions: [],
+  })),
 }));
 
 const { useWorkspaceStore } = await import("./workspaceStore");
@@ -102,10 +112,6 @@ function emitNativeTitle(payload: NativeTerminalTitlePayload): void {
   for (const listener of nativeListeners.title) listener(payload);
 }
 
-function emitNativeBell(payload: NativeTerminalBellPayload): void {
-  for (const listener of nativeListeners.bell) listener(payload);
-}
-
 function emitNativeAgentState(payload: NativeTerminalAgentStatePayload): void {
   for (const listener of nativeListeners.agentState) listener(payload);
 }
@@ -140,21 +146,13 @@ describe("workspace store native activity subscription", () => {
       emitNativeAgentState({ sessionId: "backend-1", state: "idle", ruleId: "test", manifestId: "omo" });
     });
     expect(Object.values(result.current.state.activityBySessionId ?? {})[0]?.seen).toBe(false);
-    expect(result.current.unreadBadgeCount).toBe(1);
   });
 
-  it("restores mounted agent snapshots quietly, then reports the next live completion once", async () => {
+  it("restores mounted agent snapshots quietly, then marks the next live completion unseen", async () => {
     vi.spyOn(document, "hasFocus").mockReturnValue(false);
     const { result } = renderHook(() => useWorkspaceStore({ workspaceId: "mounted", initialWorktrees: [worktree], services: services() }));
     await act(async () => { await result.current.openTab(worktree); });
     await waitFor(() => expect(nativeListeners.agentState.size).toBeGreaterThan(0));
-
-    const received: Array<{ state: string; previousState?: string; suppressed?: boolean }> = [];
-    result.current.subscribeActivityNotification((event) => received.push({
-      state: event.state,
-      previousState: event.previousState,
-      suppressed: event.notificationSuppressed,
-    }));
 
     act(() => {
       emitNativeAgentState({ sessionId: "backend-1", state: "idle", ruleId: "prompt", manifestId: "omo", isSnapshot: true });
@@ -163,8 +161,6 @@ describe("workspace store native activity subscription", () => {
     expect(result.current.state.activityBySessionId?.[localSessionId]).toMatchObject({
       state: "done", agentType: "omo", seen: true, notificationSuppressed: true,
     });
-    expect(result.current.unreadBadgeCount).toBe(0);
-    expect(result.current.state.unreadTabIds).toEqual({});
 
     act(() => {
       emitNativeAgentState({ sessionId: "backend-1", state: "working", ruleId: "run", manifestId: "omo", isSnapshot: true });
@@ -178,7 +174,6 @@ describe("workspace store native activity subscription", () => {
     expect(result.current.state.activityBySessionId?.[localSessionId]).toMatchObject({
       state: "waiting", seen: true, notificationSuppressed: true,
     });
-    expect(result.current.unreadBadgeCount).toBe(0);
 
     act(() => {
       emitNativeAgentState({ sessionId: "backend-1", state: "working", ruleId: "run", manifestId: "omo" });
@@ -187,11 +182,9 @@ describe("workspace store native activity subscription", () => {
     expect(result.current.state.activityBySessionId?.[localSessionId]).toMatchObject({
       state: "done", seen: false, notificationSuppressed: false,
     });
-    expect(result.current.unreadBadgeCount).toBe(1);
-    expect(received.filter((event) => event.state === "done" && event.suppressed !== true)).toHaveLength(1);
   });
 
-  it("clears stale unread completion edges when a mounted idle snapshot is replayed", async () => {
+  it("clears stale unseen completion when a mounted idle snapshot is replayed", async () => {
     vi.spyOn(document, "hasFocus").mockReturnValue(false);
     const { result } = renderHook(() => useWorkspaceStore({ workspaceId: "stale", initialWorktrees: [worktree], services: services() }));
     await act(async () => { await result.current.openTab(worktree); });
@@ -200,7 +193,7 @@ describe("workspace store native activity subscription", () => {
       emitNativeAgentState({ sessionId: "backend-1", state: "working", ruleId: "run", manifestId: "omo" });
       emitNativeAgentState({ sessionId: "backend-1", state: "idle", ruleId: "prompt", manifestId: "omo" });
     });
-    expect(result.current.unreadBadgeCount).toBe(1);
+    expect(Object.values(result.current.state.activityBySessionId ?? {})[0]?.seen).toBe(false);
 
     act(() => {
       emitNativeAgentState({ sessionId: "backend-1", state: "idle", ruleId: "prompt", manifestId: "omo", isSnapshot: true });
@@ -209,9 +202,6 @@ describe("workspace store native activity subscription", () => {
     expect(Object.values(result.current.state.activityBySessionId ?? {})[0]).toMatchObject({
       state: "done", seen: true, notificationSuppressed: true,
     });
-    expect(result.current.state.unreadTabIds).toEqual({});
-    expect(result.current.state.unreadWorktreePaths).toEqual({});
-    expect(result.current.unreadBadgeCount).toBe(0);
   });
 
   it("restores an initial blocked snapshot as already-seen attention", async () => {
@@ -226,20 +216,14 @@ describe("workspace store native activity subscription", () => {
     expect(Object.values(result.current.state.activityBySessionId ?? {})[0]).toMatchObject({
       state: "waiting", agentType: "omo", seen: true, notificationSuppressed: true,
     });
-    expect(result.current.state.unreadTabIds).toEqual({});
-    expect(result.current.unreadBadgeCount).toBe(0);
   });
 
-  it("restores parked snapshots quietly and preserves the next live notification edge", async () => {
+  it("restores parked snapshots quietly and preserves the next live attention transition", async () => {
     vi.spyOn(document, "hasFocus").mockReturnValue(false);
     const svc = services();
     const { result, rerender } = renderHook(({ workspaceId }) => useWorkspaceStore({ workspaceId, initialWorktrees: [worktree], services: svc }),
       { initialProps: { workspaceId: "project-a" } });
     await act(async () => { await result.current.openTab(worktree); });
-    const received: Array<{ workspaceId?: string; state: string; suppressed?: boolean }> = [];
-    result.current.subscribeActivityNotification((event) => received.push({
-      workspaceId: event.workspaceId, state: event.state, suppressed: event.notificationSuppressed,
-    }));
     rerender({ workspaceId: "project-b" });
 
     act(() => {
@@ -248,7 +232,6 @@ describe("workspace store native activity subscription", () => {
     expect(Object.values(getWorkspaceSnapshot("project-a")?.activityBySessionId ?? {})[0]).toMatchObject({
       state: "done", agentType: "omo", seen: true, notificationSuppressed: true,
     });
-    expect(result.current.unreadBadgeCount).toBe(0);
 
     act(() => {
       emitNativeAgentState({ sessionId: "backend-1", state: "working", ruleId: "run", manifestId: "omo" });
@@ -257,31 +240,22 @@ describe("workspace store native activity subscription", () => {
     expect(Object.values(getWorkspaceSnapshot("project-a")?.activityBySessionId ?? {})[0]).toMatchObject({
       state: "waiting", seen: false, notificationSuppressed: false,
     });
-    expect(result.current.unreadBadgeCount).toBe(1);
-    expect(received.filter((event) => event.state === "waiting" && event.suppressed !== true)).toHaveLength(1);
   });
 
-  it("routes parked project edges and bells immediately without replay on project switch", async () => {
+  it("routes parked project native state immediately without replay on project switch", async () => {
     vi.spyOn(document, "hasFocus").mockReturnValue(true);
     const svc = services();
     const { result, rerender } = renderHook(({ workspaceId }) => useWorkspaceStore({ workspaceId, initialWorktrees: [worktree], services: svc }),
       { initialProps: { workspaceId: "project-a" } });
     await act(async () => { await result.current.openTab(worktree); });
-    const received: string[] = [];
-    const bells = vi.fn();
-    result.current.subscribeActivityNotification((event) => received.push(`${event.workspaceId}:${event.previousState}:${event.state}`));
-    result.current.subscribeTerminalBell(bells);
     rerender({ workspaceId: "project-b" });
     act(() => {
       emitNativeAgentState({ sessionId: "backend-1", state: "working", ruleId: "test", manifestId: "omo" });
       emitNativeAgentState({ sessionId: "backend-1", state: "idle", ruleId: "test", manifestId: "omo" });
-      emitNativeBell({ sessionId: "backend-1", count: 1 });
     });
     expect(Object.values(getWorkspaceSnapshot("project-a")?.activityBySessionId ?? {})[0]?.seen).toBe(false);
-    expect(received).toEqual(["project-a:undefined:working", "project-a:working:done"]);
-    expect(bells).toHaveBeenCalledTimes(1);
     rerender({ workspaceId: "project-a" });
-    expect(received).toHaveLength(2);
+    expect(Object.values(result.current.state.activityBySessionId ?? {})[0]?.seen).toBe(false);
   });
 
   it("turns a native title event addressed by BACKEND session id into tab activity", async () => {
@@ -301,19 +275,14 @@ describe("workspace store native activity subscription", () => {
     });
 
     expect(result.current.tabActivity[tabId]).toMatchObject({ hasWorking: true });
-    expect(result.current.activityNotificationTargets).toHaveLength(1);
-    expect(result.current.activityNotificationTargets[0]).toMatchObject({
-      tabId,
-      state: "working",
-      agentLabel: "Codex",
-    });
   });
 
   it("ignores a native title event for a backend session no local session owns", async () => {
     const { result } = renderHook(() => useWorkspaceStore({ initialWorktrees: [worktree], services: services() }));
 
+    let tabId = "";
     await act(async () => {
-      await result.current.openTab(worktree);
+      tabId = (await result.current.openTab(worktree))!;
     });
     await waitFor(() => expect(nativeListeners.title.size).toBeGreaterThan(0));
 
@@ -321,46 +290,7 @@ describe("workspace store native activity subscription", () => {
       emitNativeTitle({ sessionId: "backend-does-not-exist", title: "\u280b omo: working" });
     });
 
-    expect(result.current.activityNotificationTargets).toHaveLength(0);
-  });
-
-  it("delivers a native bell to subscribers with the LOCAL session id and its tab id", async () => {
-    const { result } = renderHook(() => useWorkspaceStore({ initialWorktrees: [worktree], services: services() }));
-
-    let tabId = "";
-    await act(async () => {
-      const opened = await result.current.openTab(worktree);
-      if (!opened) throw new Error("expected openTab to return a tab id");
-      tabId = opened;
-    });
-
-    const openedTab = result.current.state.layout.tabs.find((candidate) => candidate.id === tabId);
-    const localSessionId = openedTab && openedTab.kind !== "browser" && openedTab.kind !== "file" ? openedTab.sessionId : "";
-    expect(localSessionId).not.toBe("");
-
-    await waitFor(() => expect(nativeListeners.bell.size).toBeGreaterThan(0));
-
-    const received: Array<[string, string]> = [];
-    let unsubscribe = () => undefined as void;
-    act(() => {
-      unsubscribe = result.current.subscribeTerminalBell((sessionId, bellTabId) => {
-        received.push([sessionId, bellTabId]);
-      });
-    });
-
-    act(() => {
-      emitNativeBell({ sessionId: "backend-1", count: 1 });
-    });
-
-    expect(received).toEqual([[localSessionId, tabId]]);
-    expect(localSessionId).not.toBe("backend-1");
-
-    act(() => {
-      unsubscribe();
-      emitNativeBell({ sessionId: "backend-1", count: 2 });
-    });
-
-    expect(received).toHaveLength(1);
+    expect(result.current.tabActivity[tabId]).toMatchObject({ hasWorking: false });
   });
 
   it("marks a finished session's activity as seen when native focus event is emitted for its backend session", async () => {
@@ -449,39 +379,6 @@ describe("workspace store native activity subscription", () => {
       emitNativeAgentState({ sessionId: "backend-1", state: "idle", ruleId: "r2", manifestId: "omo" });
     });
     expect(Object.values(result.current.state.activityBySessionId ?? {})[0]?.seen).toBe(true);
-    expect(result.current.unreadBadgeCount).toBe(0);
-  });
-
-  it("preserves independent terminal bell unread when quiet snapshot arrives", async () => {
-    vi.spyOn(document, "hasFocus").mockReturnValue(false);
-    const { result } = renderHook(() => useWorkspaceStore({ workspaceId: "bell-test", initialWorktrees: [worktree], services: services() }));
-    let tabId = "";
-    await act(async () => {
-      const opened = await result.current.openTab(worktree);
-      if (!opened) throw new Error("expected openTab to return tabId");
-      tabId = opened;
-    });
-
-    // Agent finishes
-    act(() => {
-      emitNativeAgentState({ sessionId: "backend-1", state: "working", ruleId: "r1", manifestId: "omo" });
-      emitNativeAgentState({ sessionId: "backend-1", state: "idle", ruleId: "r2", manifestId: "omo" });
-    });
-    expect(result.current.unreadBadgeCount).toBe(1);
-
-    // Later terminal bell marks tab unread
-    act(() => {
-      result.current.markTabUnread(tabId);
-    });
-    expect(result.current.unreadBadgeCount).toBe(1);
-
-    // Replay quiet idle snapshot for backend-1
-    act(() => {
-      emitNativeAgentState({ sessionId: "backend-1", state: "idle", ruleId: "r2", manifestId: "omo", isSnapshot: true });
-    });
-    // Bell unread must be preserved!
-    expect(result.current.unreadBadgeCount).toBe(1);
-    expect(result.current.state.unreadTabIds[tabId]).toBe(true);
   });
 
   it("syncs store focus to clicked pane when native focus event is emitted for its backend session", async () => {

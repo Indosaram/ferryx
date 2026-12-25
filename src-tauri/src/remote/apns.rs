@@ -76,8 +76,8 @@ impl ApnsCredentials {
     }
 
     /// Test-only: credentials from a PEM already in memory, so a test needs no `.p8` on disk.
-    #[cfg(test)]
-    pub(crate) fn for_test(key_pem: String, key_id: &str, team_id: &str) -> Self {
+    #[doc(hidden)]
+    pub fn for_test(key_pem: String, key_id: &str, team_id: &str) -> Self {
         Self {
             key_pem,
             key_id: key_id.to_string(),
@@ -246,25 +246,30 @@ pub enum ApnsOutcome {
     Failed(String),
 }
 
-/// `url` is the panel deep link a tap opens.
+/// `url` is the panel deep link a tap opens; `envelope` carries the E2EE sealed push payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApnsPayload {
     pub aps: Aps,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     /// The backend session id, so a tap can target the exact card.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
+    /// E2EE sealed envelope (AES-256-GCM + AAD) unsealed by the mobile Notification Service
+    /// Extension when a per-grant seal key is registered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope: Option<crate::remote::push_seal::SealedEnvelope>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Aps {
-    pub alert: ApsAlert,
-    /// Absent for a passive alert: it is listed quietly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alert: Option<ApsAlert>,
+    /// Absent for a passive alert or silent clear: it is listed quietly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sound: Option<String>,
-    /// Collapse several decisions for one session into the newest.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Collapse several decisions or alerts for one structural key / session into the newest.
+    #[serde(rename = "thread-id", default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
     /// How hard the alert interrupts (`passive`, `active`, `time-sensitive`), decoupled from the
     /// alert's severity.
@@ -274,6 +279,18 @@ pub struct Aps {
         skip_serializing_if = "Option::is_none"
     )]
     pub interruption_level: Option<String>,
+    #[serde(
+        rename = "mutable-content",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mutable_content: Option<u8>,
+    #[serde(
+        rename = "content-available",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub content_available: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -310,16 +327,66 @@ impl ApnsPayload {
         let passive = loudness == crate::remote::push::AlertLoudness::Passive;
         Self {
             aps: Aps {
-                alert: ApsAlert {
+                alert: Some(ApsAlert {
                     title: title.to_string(),
                     body: body.to_string(),
-                },
+                }),
                 sound: (!passive).then(|| "default".to_string()),
                 thread_id: agent_id.clone(),
                 interruption_level: Some(loudness.interruption_level().to_string()),
+                mutable_content: None,
+                content_available: None,
             },
             url,
             agent_id,
+            envelope: None,
+        }
+    }
+
+    /// E2EE sealed alert payload: scrubbed fallback alert + `mutable-content: 1` +
+    /// `thread-id: structural_key` + `envelope`. The mobile NSE decrypts the plaintext JSON
+    /// (carrying title, body, canonical `"url"`, and `"loudness"`).
+    pub fn sealed(
+        envelope: crate::remote::push_seal::SealedEnvelope,
+        loudness: crate::remote::push::AlertLoudness,
+    ) -> Self {
+        let thread_id =
+            (!envelope.structural_key.is_empty()).then(|| envelope.structural_key.clone());
+        Self {
+            aps: Aps {
+                alert: Some(ApsAlert {
+                    title: "Ferryx".to_string(),
+                    body: "New notification".to_string(),
+                }),
+                sound: None,
+                thread_id,
+                interruption_level: Some(loudness.interruption_level().to_string()),
+                mutable_content: Some(1),
+                content_available: None,
+            },
+            url: None,
+            agent_id: None,
+            envelope: Some(envelope),
+        }
+    }
+
+    /// Silent withdrawal payload (`kind: "clear"`) instructing the mobile NSE to remove
+    /// delivered notifications matching `envelope.structural_key`.
+    pub fn clear(envelope: crate::remote::push_seal::SealedEnvelope) -> Self {
+        let thread_id =
+            (!envelope.structural_key.is_empty()).then(|| envelope.structural_key.clone());
+        Self {
+            aps: Aps {
+                alert: None,
+                sound: None,
+                thread_id,
+                interruption_level: None,
+                mutable_content: Some(1),
+                content_available: Some(1),
+            },
+            url: None,
+            agent_id: None,
+            envelope: Some(envelope),
         }
     }
 
@@ -334,9 +401,8 @@ pub struct ApnsSender {
     client: reqwest::Client,
     /// The app's bundle id, which APNs requires as `apns-topic`.
     topic: String,
-    /// Test-only: a local mock stands in for Apple, so a test can prove the send path without
-    /// reaching the network. Production always posts to [`ApnsEnvironment::host`].
-    #[cfg(test)]
+    /// Test-only: a local loopback mock stands in for Apple, so tests can prove the send path
+    /// without reaching the network. Production always posts to [`ApnsEnvironment::host`].
     base_url: Option<String>,
 }
 
@@ -346,19 +412,24 @@ impl ApnsSender {
             tokens: ApnsTokenCache::new(credentials),
             client,
             topic,
-            #[cfg(test)]
             base_url: None,
         }
     }
 
-    /// Test-only: a sender that posts to a local mock instead of Apple's host.
-    #[cfg(test)]
-    pub(crate) fn for_test(
+    /// Test-only: a sender that posts to a local loopback mock instead of Apple's host.
+    #[doc(hidden)]
+    pub fn for_test(
         credentials: ApnsCredentials,
         topic: String,
         client: reqwest::Client,
         base_url: String,
     ) -> Self {
+        assert!(
+            base_url.starts_with("http://127.0.0.1:")
+                || base_url.starts_with("http://[::1]:")
+                || base_url.starts_with("http://localhost:"),
+            "ApnsSender::for_test only permits loopback mock URLs"
+        );
         Self {
             tokens: ApnsTokenCache::new(credentials),
             client,
@@ -369,7 +440,6 @@ impl ApnsSender {
 
     /// Where this send goes: Apple's host for the app's environment, or the test mock.
     fn host_for(&self, environment: ApnsEnvironment) -> &str {
-        #[cfg(test)]
         if let Some(base) = self.base_url.as_deref() {
             return base;
         }
@@ -402,6 +472,14 @@ impl ApnsSender {
             Ok(body) => body,
             Err(error) => return ApnsOutcome::Failed(error.to_string()),
         };
+        let is_silent_clear =
+            payload.aps.alert.is_none() && payload.aps.content_available == Some(1);
+        let push_type = if is_silent_clear {
+            "background"
+        } else {
+            "alert"
+        };
+        let priority = if is_silent_clear { "5" } else { "10" };
         let url = format!("{}/3/device/{}", self.host_for(sub.environment), sub.token);
         let request = self
             .client
@@ -409,8 +487,8 @@ impl ApnsSender {
             .timeout(APNS_TIMEOUT)
             .header("authorization", format!("bearer {token}"))
             .header("apns-topic", &self.topic)
-            .header("apns-push-type", "alert")
-            .header("apns-priority", "10")
+            .header("apns-push-type", push_type)
+            .header("apns-priority", priority)
             .header("apns-expiration", apns_expiration())
             .header("content-type", "application/json")
             .body(body);
@@ -764,5 +842,32 @@ mod tests {
         base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(input)
             .unwrap()
+    }
+
+    #[test]
+    fn sealed_and_clear_payloads_match_notification_wire_vectors() {
+        use crate::remote::push::AlertLoudness;
+        use crate::remote::push_seal::SealedEnvelope;
+
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../contracts/notification-wire-vectors.json"
+        ))
+        .unwrap();
+
+        let alert_expected = &vectors["sealedPush"]["alert"]["apns"];
+        let alert_env: SealedEnvelope =
+            serde_json::from_value(alert_expected["envelope"].clone()).unwrap();
+        let sealed = ApnsPayload::sealed(alert_env, AlertLoudness::TimeSensitive);
+        let sealed_json: serde_json::Value =
+            serde_json::from_str(&sealed.to_json().unwrap()).unwrap();
+        assert_eq!(sealed_json, *alert_expected);
+
+        let clear_expected = &vectors["sealedPush"]["clear"]["apns"];
+        let clear_env: SealedEnvelope =
+            serde_json::from_value(clear_expected["envelope"].clone()).unwrap();
+        let clear = ApnsPayload::clear(clear_env);
+        let clear_json: serde_json::Value =
+            serde_json::from_str(&clear.to_json().unwrap()).unwrap();
+        assert_eq!(clear_json, *clear_expected);
     }
 }

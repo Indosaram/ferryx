@@ -38,7 +38,23 @@ vi.mock("./lib/tauri", async (importOriginal) => ({
   },
   listenDagRunUpdated: async () => () => undefined,
   publishFocusedTerminal: async () => undefined,
-  setBadgeCount: async () => ({ supported: false, count: 0 }),
+  observeAttention: async () => undefined,
+  dispatchAttentionAction: async () => undefined,
+  getAttentionSnapshot: async () => ({
+    revision: 0,
+    items: [],
+    stage: [],
+    center: [],
+    counts: { dockBadge: 0, trayCount: 0, inboxStage: 0, inboxCenter: 0, supervisorNeedsYou: 0, worktreesBadge: 0, mailBadge: 0 },
+    chattyPrompt: null,
+    mutedSessions: [],
+  }),
+  onAttentionSnapshotUpdated: async () => () => undefined,
+  onAttentionNavigate: async () => () => undefined,
+  markAttentionNavigationReady: async () => undefined,
+  onNotificationSettingsChanged: async () => () => undefined,
+  getNotificationSettings: async () => ({}),
+  setNotificationSettings: async (s: unknown) => s,
   getSupervisorPanel: async () => ({ decisions: [], handling: [], sessions: [], log: [], rules: [], paused: false, setupRequired: true }),
   onSupervisorPanelEvent: async () => () => undefined,
 }));
@@ -122,8 +138,7 @@ import { saveGeneralSettings } from "./lib/generalSettings";
 import { remoteHostStore } from "./state/remoteHostStore";
 import { clearWorkspaceSnapshot } from "./state/workspaceSnapshotCache";
 import { clearHmrWorkspaceState } from "./state/hmrWorkspaceState";
-import { resetDaemonAttentionForTest } from "./lib/attentionFeed";
-import { resetNotificationLeaderForTests } from "./lib/notificationLeader";
+import { resetAttentionStoreForTests } from "./lib/attentionStore";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -152,7 +167,7 @@ async function selectProjectRoot(header: string, groupId: string, row: string) {
 beforeEach(() => {
   localStorage.clear(); resetWorkspaceRestore(); vi.clearAllMocks(); hosts.current = [];
   clearWorkspaceSnapshot(); clearHmrWorkspaceState(); remoteHostStore.reset();
-  resetDaemonAttentionForTest(); resetNotificationLeaderForTests();
+  resetAttentionStoreForTests();
   native.listPairedProjectWorktrees.mockReset();
   native.listPairedProjectWorktrees.mockResolvedValue([]);
   // clearAllMocks keeps implementations; a connected status from one test must not settle the next.
@@ -188,7 +203,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   remoteHostStore.reset(); clearWorkspaceSnapshot(); clearHmrWorkspaceState();
-  resetDaemonAttentionForTest(); resetNotificationLeaderForTests();
+  resetAttentionStoreForTests();
   vi.clearAllTimers();
   vi.useRealTimers();
 });

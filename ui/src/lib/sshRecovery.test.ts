@@ -18,7 +18,7 @@ describe("SSH recovery", () => {
   };
 
   it("retains stable identity on lifecycle loss and accepts remote status without replacing the pane", () => {
-    const state: WorkspaceState = { worktrees: [], activeWorktreePath: "/srv", layout: createLayoutState(), unreadTabIds: {}, unreadWorktreePaths: {}, sessions: { pane: session } };
+    const state: WorkspaceState = { worktrees: [], activeWorktreePath: "/srv", layout: createLayoutState(), sessions: { pane: session } };
     const lost = workspaceReducer(state, { type: "SESSION_LIFECYCLE", backendSessionId: "stable", lifecycle: "exited" });
     expect(lost.sessions.pane.backendSessionId).toBe("stable");
     const recovered = workspaceReducer(lost, { type: "SESSION_REMOTE_STATUS", status: { ...sshAuthority, sessionId: "stable", state: "connected", generation: 2, failure: null, replayGap: null }, daemonEpoch: "new" });
@@ -72,7 +72,7 @@ describe("SSH recovery", () => {
   it.each([null, [], [{ sessionId: "stable", daemonEpoch: "new", running: false }]])("restores SSH identity without treating list availability or epoch as process loss: %j", live => {
     const layout = createLayoutState();
     layout.tabs = [{ id: "tab", sessionId: "pane", label: "SSH" }];
-    const state: WorkspaceState = { workspaceId: session.workspaceId, worktrees: [], activeWorktreePath: "/srv", layout, unreadTabIds: {}, unreadWorktreePaths: {}, sessions: { pane: session } };
+    const state: WorkspaceState = { workspaceId: session.workspaceId, worktrees: [], activeWorktreePath: "/srv", layout, sessions: { pane: session } };
     const saved = serializeWorkspaceState(session.workspaceId, "/srv", state);
     const restored = deserializeWorkspaceState(session.workspaceId, saved, live)!;
     expect(restored.sessions.pane).toMatchObject({ backendSessionId: "stable", agentSessionId: "agent-owned", providerSession: session.providerSession });
@@ -82,7 +82,7 @@ describe("SSH recovery", () => {
 
   it("keeps genuine expired loss distinct from a transport outage", () => {
     const state: WorkspaceState = { worktrees: [], activeWorktreePath: "/srv",
-      layout: createLayoutState(), unreadTabIds: {}, unreadWorktreePaths: {},
+      layout: createLayoutState(), 
       sessions: { pane: session } };
     const status = { ...sshAuthority, sessionId: "stable", state: "expired" as const, generation: 3,
       replayGap: null };
@@ -112,7 +112,7 @@ describe("SSH recovery", () => {
     ["expired", null],
   ] as const)("does not read %s with failure %j as process loss", (stateName, failure) => {
     const state: WorkspaceState = { worktrees: [], activeWorktreePath: "/srv",
-      layout: createLayoutState(), unreadTabIds: {}, unreadWorktreePaths: {},
+      layout: createLayoutState(), 
       sessions: { pane: session } };
     const next = workspaceReducer(state, { type: "SESSION_REMOTE_STATUS", status: {
       ...sshAuthority, sessionId: "stable", state: stateName, generation: 3, failure,
@@ -126,13 +126,13 @@ describe("SSH recovery", () => {
   });
 
   it("treats an unknown-to-this-daemon session as recoverable rather than dead", () => {
-    const state: WorkspaceState = { worktrees: [], activeWorktreePath: "/srv", layout: createLayoutState(), unreadTabIds: {}, unreadWorktreePaths: {}, sessions: { pane: session } };
+    const state: WorkspaceState = { worktrees: [], activeWorktreePath: "/srv", layout: createLayoutState(), sessions: { pane: session } };
     const next = workspaceReducer(state, { type: "SESSION_REMOTE_STATUS", status: { ...sshAuthority, sessionId: "stable", state: "missing", generation: 3, failure: null, replayGap: null } });
     expect(next.sessions.pane).toMatchObject({ backendSessionId: "stable", lifecycle: session.lifecycle, remoteConnectionState: "missing", agentSessionId: "agent-owned" });
   });
 
   it("turns a confirmed missing session into a standby pane that resumes on the same host", () => {
-    const state: WorkspaceState = { worktrees: [], activeWorktreePath: "/srv", layout: createLayoutState(), unreadTabIds: {}, unreadWorktreePaths: {}, sessions: { pane: session } };
+    const state: WorkspaceState = { worktrees: [], activeWorktreePath: "/srv", layout: createLayoutState(), sessions: { pane: session } };
     const failure = { kind: "missing" as const, message: "This machine no longer has the session" };
     const next = workspaceReducer(state, { type: "SESSION_REMOTE_STATUS", status: { ...sshAuthority, sessionId: "stable", state: "expired", generation: 0, failure, replayGap: null } });
     expect(next.sessions.pane).toMatchObject({
@@ -143,7 +143,7 @@ describe("SSH recovery", () => {
   });
 
   it("does not preserve agent references when an arbitrary different SSH backend is assigned", () => {
-    const state: WorkspaceState = { worktrees: [], activeWorktreePath: "/srv", layout: createLayoutState(), unreadTabIds: {}, unreadWorktreePaths: {}, sessions: { pane: session } };
+    const state: WorkspaceState = { worktrees: [], activeWorktreePath: "/srv", layout: createLayoutState(), sessions: { pane: session } };
     const next = workspaceReducer(state, { type: "REBIND_SESSION_BACKEND", sessionId: "pane", backendSessionId: "different" });
     expect(next.sessions.pane).toMatchObject({ agentType: null, agentSessionId: null, providerSession: null });
   });
@@ -2058,7 +2058,7 @@ describe("SSH recovery auto-retry limit", () => {
 
   it("stores the pause on the SSH session and clears it on connected", () => {
     const state: WorkspaceState = { worktrees: [], activeWorktreePath: "/srv", layout: createLayoutState(),
-      unreadTabIds: {}, unreadWorktreePaths: {},
+
       sessions: { pane: { ...session, remoteConnectionState: "disconnected", remoteGeneration: 100 } } };
     const pausedState = workspaceReducer(state, { type: "SESSION_REMOTE_RECOVERY_PAUSED", backendSessionId: "stable", paused: true });
     expect(pausedState.sessions.pane.remoteAutoRetryPaused).toBe(true);

@@ -11,8 +11,6 @@ function deferred<T>() {
 }
 
 vi.mock("./tauri", () => ({
-  dispatchNotification: vi.fn(() => Promise.resolve({ submitted: true })),
-  playNotificationSound: vi.fn(() => Promise.resolve({ played: true })),
   reportDesktopWindowFocus: vi.fn(() => Promise.resolve()),
 }));
 
@@ -143,7 +141,7 @@ describe("nativeWindowFocus", () => {
     { focused: true, rejects: false },
     { focused: false, rejects: true },
     { focused: true, rejects: true },
-  ])("uses latest focus $focused for bell decisions after snapshot rejection=$rejects", async ({ focused, rejects }) => {
+  ])("keeps latest focus $focused after snapshot rejection=$rejects", async ({ focused, rejects }) => {
     const snapshot = deferred<boolean>();
     const queryStarted = deferred<void>();
     let focusCallback: ((event: { payload: boolean }) => void) | undefined;
@@ -156,15 +154,6 @@ describe("nativeWindowFocus", () => {
       return snapshot.promise;
     });
     const { startNativeWindowFocusTracking, getNativeWindowFocused } = await import("./nativeWindowFocus");
-    const { NotificationCoordinator } = await import("./notificationCoordinator");
-    const { DEFAULT_NOTIFICATION_SETTINGS } = await import("./notificationSettings");
-    const { dispatchNotification, playNotificationSound } = await import("./tauri");
-    const unread = vi.fn();
-    const coordinator = new NotificationCoordinator({
-      isWindowFocused: () => getNativeWindowFocused() ?? false,
-      getSettings: () => ({ ...DEFAULT_NOTIFICATION_SETTINGS, enabled: true, terminalBell: true }),
-      onMarkTabUnread: unread,
-    });
     startNativeWindowFocusTracking();
     await queryStarted.promise;
     try {
@@ -174,10 +163,6 @@ describe("nativeWindowFocus", () => {
       if (rejects) snapshot.reject(new Error("Focus query failed"));
       else snapshot.resolve(!focused);
       await snapshot.promise.catch(() => {});
-      expect(coordinator.handleTerminalBell({ sessionId: "session", tabId: "tab" })).toEqual({ accepted: true });
-      expect(unread).toHaveBeenCalledTimes(focused ? 0 : 1);
-      expect(dispatchNotification).toHaveBeenCalledTimes(focused ? 0 : 1);
-      expect(playNotificationSound).toHaveBeenCalledTimes(focused ? 0 : 1);
       expect(getNativeWindowFocused()).toBe(focused);
     } finally {
       snapshot.resolve(false);

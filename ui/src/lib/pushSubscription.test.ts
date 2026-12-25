@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 const nativeShellState = vi.hoisted(() => ({
   mobile: false,
   permission: (async () => null) as () => Promise<unknown>,
+  ensureSealKey: vi.fn(async (_grant: string): Promise<unknown> => "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"),
 }));
 
 vi.mock("./clientRuntime", () => ({
@@ -17,10 +18,15 @@ vi.mock("./clientRuntime", () => ({
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
-  invoke: (command: string) =>
-    command === "request_push_permission"
-      ? nativeShellState.permission()
-      : Promise.reject(new Error(`unexpected command ${command}`)),
+  invoke: (command: string, args?: Record<string, unknown>) => {
+    if (command === "request_push_permission") {
+      return nativeShellState.permission();
+    }
+    if (command === "cmd_mobile_ensure_push_seal_key") {
+      return nativeShellState.ensureSealKey(String(args?.grant ?? ""));
+    }
+    return Promise.reject(new Error(`unexpected command ${command}`));
+  },
   isTauri: () => true,
 }));
 
@@ -29,13 +35,17 @@ import {
   enablePhoneAlerts,
   readPhoneAlertState,
   updatePhoneAlertPreferences,
+  type PhoneAlertPreferences,
 } from "./pushSubscription";
+import wireVectors from "../../../contracts/notification-wire-vectors.json";
 
 afterEach(() => {
   vi.unstubAllGlobals();
   localStorage.clear();
   nativeShellState.mobile = false;
   nativeShellState.permission = async () => null;
+  nativeShellState.ensureSealKey.mockReset();
+  nativeShellState.ensureSealKey.mockImplementation(async () => wireVectors.sealedPush.masterKeyB64url);
 });
 
 describe("pushSubscription on the native iOS shell", () => {
@@ -120,6 +130,59 @@ describe("pushSubscription on the native iOS shell", () => {
     await expect(disablePhoneAlerts(request as never, "host-a")).resolves.toBe("error");
     expect(request).toHaveBeenCalledWith("/api/v1/push/apns/unsubscribe", expect.objectContaining({ method: "POST" }));
   });
+
+  it("provisions the per-grant E2EE seal key when /api/v1/push/apns returns a grant", async () => {
+    nativeShellState.mobile = true;
+    nativeShellState.permission = async () => ({ token: "ab".repeat(32), sandbox: false });
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const request = vi.fn(async (path: string, init?: RequestInit) => {
+      calls.push({ path, body: init?.body ? JSON.parse(String(init.body)) : null });
+      if (path === "/api/v1/push/apns") {
+        return new Response(JSON.stringify({ ok: true, grant: "dev-grant-01" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true, grant: "dev-grant-01" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    await expect(
+      enablePhoneAlerts(
+        request as never,
+        {
+          phoneNeedsInput: true,
+          phoneFinishedMode: "longTurns",
+          phoneErrorEnabled: true,
+          phoneLoudness: wireVectors.notificationSettings.phoneLoudness as PhoneAlertPreferences["phoneLoudness"],
+        },
+        "host-a",
+      ),
+    ).resolves.toBe("enabled");
+
+    expect(nativeShellState.ensureSealKey).toHaveBeenCalledWith("dev-grant-01");
+    expect(calls.map((c) => c.path)).toEqual(["/api/v1/push/apns", "/api/v1/push/seal-key"]);
+    expect(calls[1].body).toEqual({ sealKeyB64: wireVectors.sealedPush.masterKeyB64url });
+    await expect(readPhoneAlertState("host-a")).resolves.toBe("enabled");
+  });
+
+  it("reports error and does not remember opt-in when seal-key upload fails", async () => {
+    nativeShellState.mobile = true;
+    nativeShellState.permission = async () => ({ token: "ab".repeat(32), sandbox: true });
+    const request = vi.fn(async (path: string) => {
+      if (path === "/api/v1/push/apns") {
+        return new Response(JSON.stringify({ ok: true, grant: "dev-grant-01" }), { status: 200 });
+      }
+      return new Response(null, { status: 500 });
+    });
+
+    await expect(
+      enablePhoneAlerts(request as never, { phoneNeedsInput: true, phoneFinishedMode: "longTurns" }, "host-a"),
+    ).resolves.toBe("error");
+    await expect(readPhoneAlertState("host-a")).resolves.toBe("disabled");
+  });
 });
 
 describe("phone alerts outside the native shell and preferences", () => {
@@ -131,14 +194,18 @@ describe("phone alerts outside the native shell and preferences", () => {
     await expect(disablePhoneAlerts(vi.fn(), "host-a")).resolves.toBe("unsupported");
   });
 
-  it("posts preference changes to the gateway", async () => {
+  it("posts preference changes including phoneErrorEnabled and phoneLoudness matching wire vectors", async () => {
     const request = vi.fn(async () => new Response(null, { status: 204 }));
-    await expect(
-      updatePhoneAlertPreferences(request, { phoneNeedsInput: false, phoneFinishedMode: "everyTurn" }),
-    ).resolves.toBe(true);
+    const prefs: PhoneAlertPreferences = {
+      phoneNeedsInput: wireVectors.notificationSettings.phoneNeedsInput,
+      phoneFinishedMode: wireVectors.notificationSettings.phoneFinishedMode as PhoneAlertPreferences["phoneFinishedMode"],
+      phoneErrorEnabled: wireVectors.notificationSettings.phoneErrorEnabled,
+      phoneLoudness: wireVectors.notificationSettings.phoneLoudness as PhoneAlertPreferences["phoneLoudness"],
+    };
+    await expect(updatePhoneAlertPreferences(request, prefs)).resolves.toBe(true);
     expect(request).toHaveBeenCalledWith("/api/v1/push/preferences", expect.objectContaining({
       method: "POST",
-      body: JSON.stringify({ phoneNeedsInput: false, phoneFinishedMode: "everyTurn" }),
+      body: JSON.stringify(prefs),
     }));
   });
 });

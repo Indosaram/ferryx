@@ -1,0 +1,2873 @@
+use crate::arbitrator::{select_clear_withdrawals, BoundedLru, MobileDeliveryDecision, PushKind};
+use crate::diagnostics::{DiagnosticEvent, NotificationDiagnostics};
+use crate::model::{
+    AlertLoudness, AttentionCounts, AttentionItem, AttentionKey, AttentionKind, AttentionShelf,
+    AttentionSnapshot, AttentionStatus, ChattyPrompt, NavigationTarget, NotificationSettings,
+    PromptAction, SystemNoticeKind,
+};
+use crate::mute::MuteStore;
+use crate::presence::DesktopPresenceMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Settle delay before an unobserved `Completed` turn raises an OS banner and enters `Active`.
+pub const DONE_SETTLE_MS: u64 = 2_000;
+/// Window within which a Bell and an Agent completion coalesce into a single alert.
+pub const BELL_COALESCE_WINDOW_MS: u64 = 1_500;
+/// Minimum interval between consecutive accepted TerminalBell alerts for the same session.
+pub const BELL_THROTTLE_MS: u64 = 1_000;
+/// Capacity of the `(episode_id, device_id)` surface claim LRU.
+pub const SURFACE_CLAIM_CAPACITY: usize = 4_096;
+/// Capacity of the `(key_stable_id, episode_id)` alert counter LRU.
+pub const EPISODE_ALERT_CAPACITY: usize = 4_096;
+
+/// Rendered banner payload emitted to the OS adapter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BannerContent {
+    pub title: String,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<NavigationTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_action: Option<PromptAction>,
+}
+
+/// User or system actions dispatched into [`AttentionKernel`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum AttentionAction {
+    #[serde(rename_all = "camelCase")]
+    Acknowledge {
+        key: AttentionKey,
+    },
+    AcknowledgeAll,
+    #[serde(rename_all = "camelCase")]
+    Snooze {
+        key: AttentionKey,
+        until_ms: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    Settle {
+        key: AttentionKey,
+    },
+    #[serde(rename_all = "camelCase")]
+    MuteSession {
+        session_ref: String,
+        muted: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    RespondPromptAction {
+        session_ref: String,
+        episode_id: String,
+        choice: String,
+    },
+}
+
+/// Inputs accepted by [`AttentionKernel::apply`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum AttentionInput {
+    #[serde(rename_all = "camelCase")]
+    SessionState {
+        key: AttentionKey,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        episode_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<AttentionKind>,
+        title: String,
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<NavigationTarget>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_action: Option<PromptAction>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_duration_ms: Option<u64>,
+        #[serde(default)]
+        suppressed: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    TerminalBell {
+        key: AttentionKey,
+        title: String,
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<NavigationTarget>,
+    },
+    #[serde(rename_all = "camelCase")]
+    OscNotification {
+        key: AttentionKey,
+        title: String,
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<NavigationTarget>,
+    },
+    #[serde(rename_all = "camelCase")]
+    LocalSubmit {
+        key: AttentionKey,
+        kind: AttentionKind,
+        title: String,
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        episode_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<NavigationTarget>,
+    },
+    #[serde(rename_all = "camelCase")]
+    RemoveItem {
+        key: AttentionKey,
+    },
+    #[serde(rename_all = "camelCase")]
+    WindowFocus {
+        window_label: String,
+        focused: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    WindowClosed {
+        window_label: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Observe {
+        window_label: String,
+        activity_mode: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_session_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interacted_at_ms: Option<u64>,
+    },
+    Action(AttentionAction),
+    UpdateSettings(NotificationSettings),
+    Tick,
+}
+
+/// Pure side-effect intents emitted by [`AttentionKernel::apply`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum KernelEffect {
+    PublishSnapshot(AttentionSnapshot),
+    #[serde(rename_all = "camelCase")]
+    ShowDesktopBanner {
+        key: AttentionKey,
+        content: BannerContent,
+        present_in_foreground: bool,
+        sound: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    WithdrawDesktopBanner {
+        key: AttentionKey,
+    },
+    #[serde(rename_all = "camelCase")]
+    PlayCustomSound {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        volume_percent: u8,
+        force: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    SetBadgeAndTray {
+        count: u32,
+    },
+    #[serde(rename_all = "camelCase")]
+    ScheduleTimer {
+        wake_at_ms: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    EmitMobileClear {
+        device_id: String,
+        structural_key: String,
+        loudness: AlertLoudness,
+    },
+    #[serde(rename_all = "camelCase")]
+    SyncDesktopPresenceToDaemon {
+        any_focused: bool,
+        active_recently: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        observed_session: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    ForwardAckToDaemon {
+        key: AttentionKey,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        episode_id: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    ForwardPromptResponseToDaemon {
+        session_ref: String,
+        episode_id: String,
+        choice: String,
+    },
+}
+
+/// Deterministic trace event emitted for `specs/AttentionLifecycleTrace.tla`.
+///
+/// Carries only raw inputs and observed kernel outputs/snapshots; `AttentionLifecycleTrace.tla`
+/// steps the formal model state from these events and checks all 6 invariants directly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KernelTraceEvent {
+    pub step: usize,
+    pub event: String,
+    pub now_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push_kind: Option<PushKind>,
+    pub bell_enabled: bool,
+    pub include_mail: bool,
+    pub observed: bool,
+    pub focused: bool,
+    pub screen_captured: bool,
+    pub privacy_silence: bool,
+    pub emitted_banners: usize,
+    pub withdrawn_banners: usize,
+    pub emitted_sound: bool,
+    pub active_count: usize,
+    pub badge_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_status: Option<String>,
+    pub session_banner_shown: bool,
+    pub push_emitted: bool,
+}
+
+/// Pure single-authority attention state machine.
+#[derive(Debug, Clone)]
+pub struct AttentionKernel {
+    pub items: BTreeMap<AttentionKey, AttentionItem>,
+    pub presence: DesktopPresenceMap,
+    pub settings: NotificationSettings,
+    pub mutes: MuteStore,
+    pub surface_claims: BoundedLru<(String, String), MobileDeliveryDecision>,
+    pub diagnostics: NotificationDiagnostics,
+    pub revision: u64,
+    /// Keys created by OSC 9/777 (governed by `osc_notifications` rather than `terminal_bell`).
+    osc_keys: BTreeSet<AttentionKey>,
+    last_bell_ms: BTreeMap<AttentionKey, u64>,
+    last_agent_completed_ms: BTreeMap<AttentionKey, u64>,
+    last_chatty_prompt: Option<ChattyPrompt>,
+    last_synced_presence: Option<(bool, bool, Option<String>)>,
+    last_published_badge: Option<u32>,
+    last_scheduled_wake: Option<u64>,
+    delivered_mobile_push_keys: BTreeMap<String, Vec<String>>,
+    /// Bounded LRU tracking episode alert counts per `(key_id, episode_id)`.
+    episode_alert_counts: BoundedLru<(String, String), u32>,
+}
+
+impl Default for AttentionKernel {
+    fn default() -> Self {
+        Self::new(NotificationSettings::default())
+    }
+}
+
+impl AttentionKernel {
+    pub fn new(settings: NotificationSettings) -> Self {
+        Self {
+            items: BTreeMap::new(),
+            presence: DesktopPresenceMap::new(),
+            settings: settings.normalized(),
+            mutes: MuteStore::new(),
+            surface_claims: BoundedLru::new(SURFACE_CLAIM_CAPACITY),
+            diagnostics: NotificationDiagnostics::default(),
+            revision: 0,
+            osc_keys: BTreeSet::new(),
+            last_bell_ms: BTreeMap::new(),
+            last_agent_completed_ms: BTreeMap::new(),
+            last_chatty_prompt: None,
+            last_synced_presence: Some((false, false, None)),
+            last_published_badge: Some(0),
+            last_scheduled_wake: None,
+            delivered_mobile_push_keys: BTreeMap::new(),
+            episode_alert_counts: BoundedLru::new(EPISODE_ALERT_CAPACITY),
+        }
+    }
+
+    pub fn record_mobile_push_delivered(&mut self, structural_key: &str, device_id: &str) {
+        let entry = self
+            .delivered_mobile_push_keys
+            .entry(structural_key.to_string())
+            .or_default();
+        if !entry.iter().any(|d| d == device_id) {
+            entry.push(device_id.to_string());
+        }
+    }
+
+    pub fn active_banner_count(&self) -> usize {
+        self.items.values().filter(|item| item.banner_shown).count()
+    }
+
+    pub fn alerts_for_episode(&self, key: &AttentionKey, episode_id: &str) -> u32 {
+        self.episode_alert_counts
+            .get(&(key.stable_id(), episode_id.to_string()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn record_episode_alert(&mut self, key: &AttentionKey, episode_id: &str) {
+        let k = (key.stable_id(), episode_id.to_string());
+        let next = self.episode_alert_counts.get(&k).copied().unwrap_or(0) + 1;
+        self.episode_alert_counts.insert(k, next);
+    }
+
+    pub fn compute_counts(&self) -> AttentionCounts {
+        let mut counts = AttentionCounts::default();
+        for item in self.items.values() {
+            if !item.status.is_active() {
+                continue;
+            }
+            let counts_as_bell_or_osc = item.kind != AttentionKind::Bell
+                || self.settings.terminal_bell
+                || self.osc_keys.contains(&item.key);
+
+            match item.shelf {
+                AttentionShelf::Stage => counts.inbox_stage += 1,
+                AttentionShelf::Center => counts.inbox_center += 1,
+            }
+            if item.kind.is_needs_you() {
+                counts.supervisor_needs_you += 1;
+            }
+            match &item.key {
+                AttentionKey::Session { .. } => {
+                    if counts_as_bell_or_osc {
+                        counts.worktrees_badge += 1;
+                        counts.dock_badge += 1;
+                    }
+                }
+                AttentionKey::BrowserApproval { .. } => {
+                    counts.dock_badge += 1;
+                }
+                AttentionKey::Mail { .. } => {
+                    counts.mail_badge += 1;
+                    if self.settings.include_mail_in_dock_badge {
+                        counts.dock_badge += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        counts.tray_count = counts.dock_badge;
+        counts
+    }
+
+    pub fn snapshot(&self) -> AttentionSnapshot {
+        let counts = self.compute_counts();
+        let mut items: Vec<AttentionItem> = self
+            .items
+            .values()
+            .filter(|item| {
+                matches!(
+                    item.status,
+                    AttentionStatus::Active | AttentionStatus::Snoozed { .. }
+                )
+            })
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| a.key.cmp(&b.key))
+        });
+
+        let mut stage = Vec::new();
+        let mut center = Vec::new();
+        for item in &items {
+            if item.status.is_active() {
+                match item.shelf {
+                    AttentionShelf::Stage => stage.push(item.clone()),
+                    AttentionShelf::Center => center.push(item.clone()),
+                }
+            }
+        }
+
+        AttentionSnapshot {
+            revision: self.revision,
+            items,
+            stage,
+            center,
+            counts,
+            chatty_prompt: self.last_chatty_prompt.clone(),
+            muted_sessions: self.mutes.muted_list(),
+        }
+    }
+
+    pub fn apply(&mut self, input: AttentionInput, now_ms: u64) -> Vec<KernelEffect> {
+        tracing::trace!(now_ms, "AttentionKernel::apply");
+        let mut effects = Vec::new();
+        let prev_snapshot = self.snapshot();
+
+        match input {
+            AttentionInput::SessionState {
+                key,
+                episode_id,
+                kind,
+                title,
+                body,
+                workspace_label,
+                worktree_label,
+                agent_label,
+                target,
+                prompt_action,
+                turn_duration_ms,
+                suppressed,
+            } => {
+                self.handle_session_state(
+                    key,
+                    episode_id,
+                    kind,
+                    title,
+                    body,
+                    workspace_label,
+                    worktree_label,
+                    agent_label,
+                    target,
+                    prompt_action,
+                    turn_duration_ms,
+                    suppressed,
+                    now_ms,
+                    &mut effects,
+                );
+            }
+            AttentionInput::TerminalBell {
+                key,
+                title,
+                body,
+                workspace_label,
+                worktree_label,
+                target,
+            } => {
+                self.handle_terminal_bell(
+                    key,
+                    title,
+                    body,
+                    workspace_label,
+                    worktree_label,
+                    target,
+                    now_ms,
+                    &mut effects,
+                );
+            }
+            AttentionInput::OscNotification {
+                key,
+                title,
+                body,
+                target,
+            } => {
+                self.handle_osc_notification(key, title, body, target, now_ms, &mut effects);
+            }
+            AttentionInput::LocalSubmit {
+                key,
+                kind,
+                title,
+                body,
+                episode_id,
+                target,
+            } => {
+                self.handle_local_submit(
+                    key,
+                    kind,
+                    title,
+                    body,
+                    episode_id,
+                    target,
+                    now_ms,
+                    &mut effects,
+                );
+            }
+            AttentionInput::RemoveItem { key } => {
+                self.remove_item(&key, now_ms, &mut effects);
+            }
+            AttentionInput::WindowFocus {
+                window_label,
+                focused,
+            } => {
+                if self.presence.set_focus(&window_label, focused, now_ms) {
+                    self.push_diag(
+                        now_ms,
+                        "window_focus",
+                        None,
+                        if focused { "focused" } else { "blurred" },
+                        Some(window_label),
+                    );
+                }
+            }
+            AttentionInput::WindowClosed { window_label } => {
+                if self.presence.remove_window(&window_label) {
+                    self.push_diag(now_ms, "window_closed", None, "removed", Some(window_label));
+                }
+            }
+            AttentionInput::Observe {
+                window_label,
+                activity_mode,
+                active_session_ref,
+                interacted_at_ms,
+            } => {
+                self.handle_observe(
+                    window_label,
+                    activity_mode,
+                    active_session_ref,
+                    interacted_at_ms,
+                    now_ms,
+                    &mut effects,
+                );
+            }
+            AttentionInput::Action(action) => {
+                self.handle_action(action, now_ms, &mut effects);
+            }
+            AttentionInput::UpdateSettings(next) => {
+                self.settings = next.normalized();
+                self.push_diag(now_ms, "settings_updated", None, "applied", None);
+            }
+            AttentionInput::Tick => {
+                self.handle_tick(now_ms, &mut effects);
+            }
+        }
+
+        self.maybe_emit_presence_sync(now_ms, &mut effects);
+        self.maybe_emit_snapshot_and_badge(&prev_snapshot, &mut effects);
+        self.maybe_emit_next_timer(now_ms, &mut effects);
+        effects
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_session_state(
+        &mut self,
+        key: AttentionKey,
+        episode_id: Option<String>,
+        kind: Option<AttentionKind>,
+        title: String,
+        body: String,
+        workspace_label: Option<String>,
+        worktree_label: Option<String>,
+        agent_label: Option<String>,
+        target: Option<NavigationTarget>,
+        prompt_action: Option<PromptAction>,
+        turn_duration_ms: Option<u64>,
+        suppressed: bool,
+        now_ms: u64,
+        effects: &mut Vec<KernelEffect>,
+    ) {
+        let Some(kind) = kind else {
+            // Returning to working/idle with no unread attention cancels PendingSettle without residue
+            // and withdraws any live banner for the session.
+            if let Some(existing) = self.items.remove(&key) {
+                self.osc_keys.remove(&key);
+                if existing.banner_shown {
+                    effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
+                }
+                self.push_diag(
+                    now_ms,
+                    "session_cleared",
+                    Some(key),
+                    match existing.status {
+                        AttentionStatus::PendingSettle { .. } => "pending_settle_cancelled",
+                        _ => "withdrawn",
+                    },
+                    None,
+                );
+            }
+            return;
+        };
+
+        // Check idempotency for exact same active/pending/acknowledged/snoozed/settled episode.
+        if let Some(existing) = self.items.get(&key) {
+            if existing.kind == kind
+                && existing.episode_id == episode_id
+                && matches!(
+                    existing.status,
+                    AttentionStatus::PendingSettle { .. }
+                        | AttentionStatus::Active
+                        | AttentionStatus::Acknowledged
+                        | AttentionStatus::Snoozed { .. }
+                        | AttentionStatus::Settled
+                )
+            {
+                return;
+            }
+        }
+
+        let session_ref = key.session_ref();
+        let muted = session_ref
+            .as_deref()
+            .is_some_and(|sr| self.mutes.is_muted(sr));
+        let observed = self.presence.is_key_observed(&key, now_ms);
+
+        // Coalesce with a recent *actually shown* Bell banner (< 1500ms).
+        let upgrade_recent_bell = self.items.get(&key).is_some_and(|existing| {
+            existing.kind == AttentionKind::Bell
+                && !self.osc_keys.contains(&key)
+                && existing.banner_shown
+                && now_ms.saturating_sub(existing.created_at_ms) < BELL_COALESCE_WINDOW_MS
+        });
+
+        self.osc_keys.remove(&key);
+
+        if suppressed {
+            let prev_banner = self.items.get(&key).is_some_and(|i| i.banner_shown);
+            if prev_banner {
+                effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
+            }
+            let item = AttentionItem {
+                key: key.clone(),
+                kind,
+                shelf: kind.default_shelf(),
+                status: if observed {
+                    AttentionStatus::Acknowledged
+                } else {
+                    AttentionStatus::Active
+                },
+                title,
+                body,
+                episode_id,
+                workspace_label,
+                worktree_label,
+                agent_label,
+                target,
+                prompt_action,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+                turn_duration_ms,
+                banner_shown: false,
+                muted,
+            };
+            self.items.insert(key.clone(), item);
+            self.push_diag(
+                now_ms,
+                "session_state",
+                Some(key),
+                "suppressed_restore",
+                None,
+            );
+            return;
+        }
+
+        if observed {
+            let prev_banner = self.items.get(&key).is_some_and(|i| i.banner_shown);
+            if prev_banner {
+                effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
+            }
+            let item = AttentionItem {
+                key: key.clone(),
+                kind,
+                shelf: kind.default_shelf(),
+                status: AttentionStatus::Acknowledged,
+                title,
+                body,
+                episode_id,
+                workspace_label,
+                worktree_label,
+                agent_label,
+                target,
+                prompt_action,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+                turn_duration_ms,
+                banner_shown: false,
+                muted,
+            };
+            self.items.insert(key.clone(), item);
+            self.push_diag(now_ms, "session_state", Some(key), "observed_acked", None);
+            return;
+        }
+
+        if upgrade_recent_bell {
+            let mut item = AttentionItem {
+                key: key.clone(),
+                kind,
+                shelf: kind.default_shelf(),
+                status: AttentionStatus::Active,
+                title: title.clone(),
+                body: body.clone(),
+                episode_id: episode_id.clone(),
+                workspace_label,
+                worktree_label,
+                agent_label,
+                target: target.clone(),
+                prompt_action: prompt_action.clone(),
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+                turn_duration_ms,
+                banner_shown: true,
+                muted,
+            };
+            if kind == AttentionKind::Completed {
+                self.last_agent_completed_ms.insert(key.clone(), now_ms);
+            }
+            if !muted && self.settings.enabled && self.settings.agent_task_complete {
+                if let Some(ref ep) = episode_id {
+                    self.record_episode_alert(&key, ep);
+                }
+                effects.push(KernelEffect::ShowDesktopBanner {
+                    key: key.clone(),
+                    content: BannerContent {
+                        title,
+                        body,
+                        target,
+                        prompt_action,
+                    },
+                    present_in_foreground: true,
+                    sound: false,
+                });
+            } else {
+                item.banner_shown = false;
+                effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
+            }
+            self.items.insert(key.clone(), item);
+            self.push_diag(
+                now_ms,
+                "session_state",
+                Some(key),
+                "upgraded_recent_bell_silently",
+                episode_id,
+            );
+            return;
+        }
+
+        if kind == AttentionKind::Completed {
+            self.last_agent_completed_ms.insert(key.clone(), now_ms);
+            let prev_banner = self.items.get(&key).is_some_and(|i| i.banner_shown);
+            if prev_banner {
+                effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
+            }
+            let fires_at_ms = now_ms.saturating_add(DONE_SETTLE_MS);
+            let item = AttentionItem {
+                key: key.clone(),
+                kind,
+                shelf: kind.default_shelf(),
+                status: AttentionStatus::PendingSettle { fires_at_ms },
+                title,
+                body,
+                episode_id,
+                workspace_label,
+                worktree_label,
+                agent_label,
+                target,
+                prompt_action,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+                turn_duration_ms,
+                banner_shown: false,
+                muted,
+            };
+            self.items.insert(key.clone(), item);
+            self.push_diag(now_ms, "session_state", Some(key), "pending_settle", None);
+            return;
+        }
+
+        // NeedsYou (`Approval | Question | Failed`) fires immediately.
+        let prev_banner = self.items.get(&key).is_some_and(|i| i.banner_shown);
+        let mut banner_shown = false;
+        if !muted && self.settings.enabled && self.settings.agent_task_complete {
+            self.emit_banner_and_sound(
+                &key,
+                episode_id.as_deref(),
+                &title,
+                &body,
+                target.clone(),
+                prompt_action.clone(),
+                true,
+                now_ms,
+                effects,
+            );
+            banner_shown = true;
+            if let Some(sr) = session_ref.as_deref() {
+                if let Some(prompt) = self.mutes.record_background_alert(sr, now_ms) {
+                    self.last_chatty_prompt = Some(prompt);
+                }
+            }
+        } else if prev_banner {
+            effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
+        }
+        let item = AttentionItem {
+            key: key.clone(),
+            kind,
+            shelf: kind.default_shelf(),
+            status: AttentionStatus::Active,
+            title,
+            body,
+            episode_id,
+            workspace_label,
+            worktree_label,
+            agent_label,
+            target,
+            prompt_action,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            turn_duration_ms,
+            banner_shown,
+            muted,
+        };
+        self.items.insert(key.clone(), item);
+        self.push_diag(
+            now_ms,
+            "session_state",
+            Some(key),
+            if banner_shown {
+                "needs_you_banner_shown"
+            } else {
+                "needs_you_active_silent"
+            },
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_terminal_bell(
+        &mut self,
+        key: AttentionKey,
+        title: String,
+        body: String,
+        workspace_label: Option<String>,
+        worktree_label: Option<String>,
+        target: Option<NavigationTarget>,
+        now_ms: u64,
+        effects: &mut Vec<KernelEffect>,
+    ) {
+        // Strict no-op when master or terminal_bell is disabled: never interferes with agent completions.
+        if !self.settings.enabled || !self.settings.terminal_bell {
+            self.push_diag(now_ms, "terminal_bell", Some(key), "noop_disabled", None);
+            return;
+        }
+        if self.presence.is_key_observed(&key, now_ms) {
+            self.push_diag(now_ms, "terminal_bell", Some(key), "noop_observed", None);
+            return;
+        }
+        // Richer active/pending Agent item or recent agent completion wins.
+        if self.items.get(&key).is_some_and(|existing| {
+            existing.kind.is_agent() && existing.status.is_pending_or_active()
+        }) {
+            self.push_diag(
+                now_ms,
+                "terminal_bell",
+                Some(key),
+                "noop_agent_item_active",
+                None,
+            );
+            return;
+        }
+        if self
+            .last_agent_completed_ms
+            .get(&key)
+            .is_some_and(|ts| now_ms.saturating_sub(*ts) < BELL_COALESCE_WINDOW_MS)
+        {
+            self.push_diag(
+                now_ms,
+                "terminal_bell",
+                Some(key),
+                "noop_recent_agent_completion",
+                None,
+            );
+            return;
+        }
+        if self
+            .last_bell_ms
+            .get(&key)
+            .is_some_and(|ts| now_ms.saturating_sub(*ts) < BELL_THROTTLE_MS)
+        {
+            self.push_diag(now_ms, "terminal_bell", Some(key), "noop_throttled", None);
+            return;
+        }
+
+        self.last_bell_ms.insert(key.clone(), now_ms);
+        self.osc_keys.remove(&key);
+        let session_ref = key.session_ref();
+        let muted = session_ref
+            .as_deref()
+            .is_some_and(|sr| self.mutes.is_muted(sr));
+        let mut banner_shown = false;
+        if !muted {
+            self.emit_banner_and_sound(
+                &key,
+                None,
+                &title,
+                &body,
+                target.clone(),
+                None,
+                true,
+                now_ms,
+                effects,
+            );
+            banner_shown = true;
+            if let Some(sr) = session_ref.as_deref() {
+                if let Some(prompt) = self.mutes.record_background_alert(sr, now_ms) {
+                    self.last_chatty_prompt = Some(prompt);
+                }
+            }
+        }
+
+        let item = AttentionItem {
+            key: key.clone(),
+            kind: AttentionKind::Bell,
+            shelf: AttentionKind::Bell.default_shelf(),
+            status: AttentionStatus::Active,
+            title,
+            body,
+            episode_id: None,
+            workspace_label,
+            worktree_label,
+            agent_label: None,
+            target,
+            prompt_action: None,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            turn_duration_ms: None,
+            banner_shown,
+            muted,
+        };
+        self.items.insert(key.clone(), item);
+        self.push_diag(
+            now_ms,
+            "terminal_bell",
+            Some(key),
+            if banner_shown {
+                "banner_shown"
+            } else {
+                "muted_active"
+            },
+            None,
+        );
+    }
+
+    fn handle_osc_notification(
+        &mut self,
+        key: AttentionKey,
+        title: String,
+        body: String,
+        target: Option<NavigationTarget>,
+        now_ms: u64,
+        effects: &mut Vec<KernelEffect>,
+    ) {
+        if !self.settings.enabled || !self.settings.osc_notifications {
+            self.push_diag(now_ms, "osc_notification", Some(key), "noop_disabled", None);
+            return;
+        }
+        if self.presence.is_key_observed(&key, now_ms) {
+            self.push_diag(now_ms, "osc_notification", Some(key), "noop_observed", None);
+            return;
+        }
+        if self.items.get(&key).is_some_and(|existing| {
+            existing.kind.is_agent() && existing.status.is_pending_or_active()
+        }) {
+            return;
+        }
+        let session_ref = key.session_ref();
+        let muted = session_ref
+            .as_deref()
+            .is_some_and(|sr| self.mutes.is_muted(sr));
+        let mut banner_shown = false;
+        if !muted {
+            self.emit_banner_and_sound(
+                &key,
+                None,
+                &title,
+                &body,
+                target.clone(),
+                None,
+                true,
+                now_ms,
+                effects,
+            );
+            banner_shown = true;
+            if let Some(sr) = session_ref.as_deref() {
+                if let Some(prompt) = self.mutes.record_background_alert(sr, now_ms) {
+                    self.last_chatty_prompt = Some(prompt);
+                }
+            }
+        }
+        self.osc_keys.insert(key.clone());
+        let item = AttentionItem {
+            key: key.clone(),
+            kind: AttentionKind::Bell,
+            shelf: AttentionShelf::Center,
+            status: AttentionStatus::Active,
+            title,
+            body,
+            episode_id: None,
+            workspace_label: None,
+            worktree_label: None,
+            agent_label: None,
+            target,
+            prompt_action: None,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            turn_duration_ms: None,
+            banner_shown,
+            muted,
+        };
+        self.items.insert(key.clone(), item);
+        self.push_diag(now_ms, "osc_notification", Some(key), "banner_shown", None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_local_submit(
+        &mut self,
+        key: AttentionKey,
+        kind: AttentionKind,
+        title: String,
+        body: String,
+        episode_id: Option<String>,
+        target: Option<NavigationTarget>,
+        now_ms: u64,
+        effects: &mut Vec<KernelEffect>,
+    ) {
+        if episode_id.is_some() {
+            if let Some(existing) = self.items.get(&key) {
+                if existing.kind == kind && existing.episode_id == episode_id {
+                    return;
+                }
+            }
+        }
+
+        let force_foreground = matches!(
+            &key,
+            AttentionKey::System { kind: sk, .. } if sk.always_present_in_foreground()
+        );
+        let is_test_probe = matches!(
+            &key,
+            AttentionKey::System {
+                kind: SystemNoticeKind::TestProbe,
+                ..
+            }
+        );
+        let observed = !force_foreground && self.presence.is_key_observed(&key, now_ms);
+        let prev_banner = self.items.get(&key).is_some_and(|i| i.banner_shown);
+
+        if observed {
+            if prev_banner {
+                effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
+            }
+            let item = AttentionItem {
+                key: key.clone(),
+                kind,
+                shelf: kind.default_shelf(),
+                status: AttentionStatus::Acknowledged,
+                title,
+                body,
+                episode_id,
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target,
+                prompt_action: None,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+                turn_duration_ms: None,
+                banner_shown: false,
+                muted: false,
+            };
+            self.items.insert(key.clone(), item);
+            self.push_diag(now_ms, "local_submit", Some(key), "observed_acked", None);
+            return;
+        }
+
+        let should_banner = is_test_probe || self.settings.enabled;
+        let mut banner_shown = false;
+        if should_banner {
+            self.emit_banner_and_sound(
+                &key,
+                episode_id.as_deref(),
+                &title,
+                &body,
+                target.clone(),
+                None,
+                force_foreground || !observed,
+                now_ms,
+                effects,
+            );
+            banner_shown = true;
+        } else if prev_banner {
+            effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
+        }
+        let item = AttentionItem {
+            key: key.clone(),
+            kind,
+            shelf: kind.default_shelf(),
+            status: AttentionStatus::Active,
+            title,
+            body,
+            episode_id,
+            workspace_label: None,
+            worktree_label: None,
+            agent_label: None,
+            target,
+            prompt_action: None,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            turn_duration_ms: None,
+            banner_shown,
+            muted: false,
+        };
+        self.items.insert(key.clone(), item);
+        self.push_diag(
+            now_ms,
+            "local_submit",
+            Some(key),
+            if banner_shown {
+                "banner_shown"
+            } else {
+                "active_silent"
+            },
+            None,
+        );
+    }
+
+    fn remove_item(&mut self, key: &AttentionKey, now_ms: u64, effects: &mut Vec<KernelEffect>) {
+        self.osc_keys.remove(key);
+        if let Some(removed) = self.items.remove(key) {
+            if removed.banner_shown {
+                effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
+            }
+            self.push_diag(
+                now_ms,
+                "remove_item",
+                Some(key.clone()),
+                "removed",
+                removed.episode_id,
+            );
+        }
+    }
+
+    fn handle_observe(
+        &mut self,
+        window_label: String,
+        activity_mode: String,
+        active_session_ref: Option<String>,
+        interacted_at_ms: Option<u64>,
+        now_ms: u64,
+        effects: &mut Vec<KernelEffect>,
+    ) {
+        self.presence.observe(
+            &window_label,
+            activity_mode,
+            active_session_ref,
+            interacted_at_ms,
+        );
+        let Some(window) = self.presence.windows.get(&window_label) else {
+            return;
+        };
+        // Only genuinely focused windows with human interaction may auto-acknowledge.
+        if !window.is_active_at(now_ms) || interacted_at_ms.is_none() {
+            return;
+        }
+        let matching_keys: Vec<AttentionKey> = self
+            .items
+            .iter()
+            .filter(|(key, item)| {
+                item.status.is_pending_or_active() && self.presence.is_key_observed(key, now_ms)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+
+        for key in matching_keys {
+            self.acknowledge_key(&key, now_ms, "observed_auto_ack", effects);
+        }
+    }
+
+    fn handle_action(
+        &mut self,
+        action: AttentionAction,
+        now_ms: u64,
+        effects: &mut Vec<KernelEffect>,
+    ) {
+        match action {
+            AttentionAction::Acknowledge { key } => {
+                self.acknowledge_key(&key, now_ms, "user_ack", effects);
+            }
+            AttentionAction::AcknowledgeAll => {
+                let keys: Vec<AttentionKey> = self
+                    .items
+                    .iter()
+                    .filter(|(_, item)| item.status.is_pending_or_active())
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                for key in keys {
+                    self.acknowledge_key(&key, now_ms, "user_ack_all", effects);
+                }
+            }
+            AttentionAction::Snooze { key, until_ms } => {
+                if let Some(item) = self.items.get_mut(&key) {
+                    let had_banner = item.banner_shown;
+                    item.status = AttentionStatus::Snoozed { until_ms };
+                    item.banner_shown = false;
+                    item.updated_at_ms = now_ms;
+                    if had_banner {
+                        effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
+                    }
+                    self.push_diag(now_ms, "action_snooze", Some(key), "snoozed", None);
+                }
+            }
+            AttentionAction::Settle { key } => {
+                if let Some(item) = self.items.get_mut(&key) {
+                    let had_banner = item.banner_shown;
+                    item.status = AttentionStatus::Settled;
+                    item.banner_shown = false;
+                    item.updated_at_ms = now_ms;
+                    if had_banner {
+                        effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
+                    }
+                    self.push_diag(now_ms, "action_settle", Some(key), "settled", None);
+                }
+            }
+            AttentionAction::MuteSession { session_ref, muted } => {
+                self.mutes.set_muted(&session_ref, muted);
+                if let Some(prompt) = &mut self.last_chatty_prompt {
+                    if prompt.session_ref == session_ref {
+                        prompt.muted = muted;
+                    }
+                }
+                let keys_to_withdraw: Vec<AttentionKey> = self
+                    .items
+                    .iter_mut()
+                    .filter_map(|(key, item)| {
+                        if key.session_ref().as_deref() == Some(session_ref.as_str()) {
+                            item.muted = muted;
+                            if muted && item.banner_shown {
+                                item.banner_shown = false;
+                                return Some(key.clone());
+                            }
+                        }
+                        None
+                    })
+                    .collect();
+                for key in keys_to_withdraw {
+                    effects.push(KernelEffect::WithdrawDesktopBanner { key });
+                }
+                self.push_diag(
+                    now_ms,
+                    "action_mute",
+                    None,
+                    if muted { "muted" } else { "unmuted" },
+                    Some(session_ref),
+                );
+            }
+            AttentionAction::RespondPromptAction {
+                session_ref,
+                episode_id,
+                choice,
+            } => {
+                effects.push(KernelEffect::ForwardPromptResponseToDaemon {
+                    session_ref: session_ref.clone(),
+                    episode_id: episode_id.clone(),
+                    choice: choice.clone(),
+                });
+                let matching: Vec<AttentionKey> = self
+                    .items
+                    .iter()
+                    .filter(|(key, item)| {
+                        key.session_ref().as_deref() == Some(session_ref.as_str())
+                            && item.episode_id.as_deref() == Some(episode_id.as_str())
+                    })
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                for key in matching {
+                    self.acknowledge_key(&key, now_ms, "prompt_responded", effects);
+                }
+            }
+        }
+    }
+
+    fn acknowledge_key(
+        &mut self,
+        key: &AttentionKey,
+        now_ms: u64,
+        reason: &str,
+        effects: &mut Vec<KernelEffect>,
+    ) {
+        let Some(item) = self.items.get_mut(key) else {
+            return;
+        };
+        if matches!(
+            item.status,
+            AttentionStatus::Acknowledged | AttentionStatus::Settled
+        ) && !item.banner_shown
+        {
+            return;
+        }
+        let had_banner = item.banner_shown;
+        let episode_id = item.episode_id.clone();
+        item.status = AttentionStatus::Acknowledged;
+        item.banner_shown = false;
+        item.updated_at_ms = now_ms;
+
+        if had_banner {
+            effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
+        }
+        if let Some(ref ep) = episode_id {
+            effects.push(KernelEffect::ForwardAckToDaemon {
+                key: key.clone(),
+                episode_id: Some(ep.clone()),
+            });
+        } else if matches!(key, AttentionKey::Session { .. }) {
+            effects.push(KernelEffect::ForwardAckToDaemon {
+                key: key.clone(),
+                episode_id: None,
+            });
+        }
+        let skey = key.stable_id();
+        for device_id in select_clear_withdrawals(&mut self.delivered_mobile_push_keys, &skey) {
+            effects.push(KernelEffect::EmitMobileClear {
+                device_id,
+                structural_key: skey.clone(),
+                loudness: AlertLoudness::Passive,
+            });
+        }
+        self.push_diag(now_ms, "acknowledge", Some(key.clone()), reason, episode_id);
+    }
+
+    fn handle_tick(&mut self, now_ms: u64, effects: &mut Vec<KernelEffect>) {
+        let due_settle: Vec<AttentionKey> = self
+            .items
+            .iter()
+            .filter_map(|(key, item)| match item.status {
+                AttentionStatus::PendingSettle { fires_at_ms } if fires_at_ms <= now_ms => {
+                    Some(key.clone())
+                }
+                _ => None,
+            })
+            .collect();
+
+        for key in due_settle {
+            let observed = self.presence.is_key_observed(&key, now_ms);
+            let Some(existing) = self.items.get(&key).cloned() else {
+                continue;
+            };
+            if observed {
+                if let Some(item) = self.items.get_mut(&key) {
+                    item.status = AttentionStatus::Acknowledged;
+                    item.banner_shown = false;
+                    item.updated_at_ms = now_ms;
+                }
+                self.push_diag(
+                    now_ms,
+                    "settle_fired",
+                    Some(key),
+                    "observed_acked",
+                    existing.episode_id,
+                );
+                continue;
+            }
+            let session_ref = key.session_ref();
+            let muted = existing.muted
+                || session_ref
+                    .as_deref()
+                    .is_some_and(|sr| self.mutes.is_muted(sr));
+            let mut banner_shown = false;
+            if !muted && self.settings.enabled && self.settings.agent_task_complete {
+                self.emit_banner_and_sound(
+                    &key,
+                    existing.episode_id.as_deref(),
+                    &existing.title,
+                    &existing.body,
+                    existing.target.clone(),
+                    existing.prompt_action.clone(),
+                    true,
+                    now_ms,
+                    effects,
+                );
+                banner_shown = true;
+                if let Some(sr) = session_ref.as_deref() {
+                    if let Some(prompt) = self.mutes.record_background_alert(sr, now_ms) {
+                        self.last_chatty_prompt = Some(prompt);
+                    }
+                }
+            }
+            if let Some(item) = self.items.get_mut(&key) {
+                item.status = AttentionStatus::Active;
+                item.banner_shown = banner_shown;
+                item.muted = muted;
+                item.updated_at_ms = now_ms;
+            }
+            self.push_diag(
+                now_ms,
+                "settle_fired",
+                Some(key),
+                if banner_shown {
+                    "banner_shown"
+                } else {
+                    "active_silent"
+                },
+                existing.episode_id,
+            );
+        }
+
+        let due_snooze: Vec<AttentionKey> = self
+            .items
+            .iter()
+            .filter_map(|(key, item)| match item.status {
+                AttentionStatus::Snoozed { until_ms } if until_ms <= now_ms => Some(key.clone()),
+                _ => None,
+            })
+            .collect();
+
+        for key in due_snooze {
+            let observed = self.presence.is_key_observed(&key, now_ms);
+            let Some(existing) = self.items.get(&key).cloned() else {
+                continue;
+            };
+            if observed {
+                if let Some(item) = self.items.get_mut(&key) {
+                    item.status = AttentionStatus::Acknowledged;
+                    item.banner_shown = false;
+                    item.updated_at_ms = now_ms;
+                }
+                continue;
+            }
+            let muted = existing.muted
+                || key
+                    .session_ref()
+                    .as_deref()
+                    .is_some_and(|sr| self.mutes.is_muted(sr));
+            let mut banner_shown = false;
+            if !muted && self.settings.enabled {
+                self.emit_banner_and_sound(
+                    &key,
+                    existing.episode_id.as_deref(),
+                    &existing.title,
+                    &existing.body,
+                    existing.target.clone(),
+                    existing.prompt_action.clone(),
+                    true,
+                    now_ms,
+                    effects,
+                );
+                banner_shown = true;
+            }
+            if let Some(item) = self.items.get_mut(&key) {
+                item.status = AttentionStatus::Active;
+                item.banner_shown = banner_shown;
+                item.updated_at_ms = now_ms;
+            }
+            self.push_diag(now_ms, "snooze_expired", Some(key), "reactivated", None);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_banner_and_sound(
+        &mut self,
+        key: &AttentionKey,
+        episode_id: Option<&str>,
+        title: &str,
+        body: &str,
+        target: Option<NavigationTarget>,
+        prompt_action: Option<PromptAction>,
+        present_in_foreground: bool,
+        _now_ms: u64,
+        effects: &mut Vec<KernelEffect>,
+    ) {
+        if let Some(ep) = episode_id {
+            self.record_episode_alert(key, ep);
+        }
+        let use_custom =
+            self.settings.custom_sound_id == "custom" && self.settings.custom_sound_path.is_some();
+        let system_sound = self.settings.custom_sound_id == "system";
+        effects.push(KernelEffect::ShowDesktopBanner {
+            key: key.clone(),
+            content: BannerContent {
+                title: title.to_string(),
+                body: body.to_string(),
+                target,
+                prompt_action,
+            },
+            present_in_foreground,
+            sound: system_sound,
+        });
+        if use_custom {
+            let vol = (self.settings.custom_sound_volume.clamp(0.0, 1.0) * 100.0).round() as u8;
+            effects.push(KernelEffect::PlayCustomSound {
+                path: self.settings.custom_sound_path.clone(),
+                volume_percent: vol,
+                force: false,
+            });
+        }
+    }
+
+    fn maybe_emit_presence_sync(&mut self, now_ms: u64, effects: &mut Vec<KernelEffect>) {
+        let state = (
+            self.presence.any_focused(),
+            self.presence.is_desktop_active(now_ms),
+            self.presence.observed_session(now_ms),
+        );
+        if self.last_synced_presence.as_ref() != Some(&state) {
+            self.last_synced_presence = Some(state.clone());
+            effects.push(KernelEffect::SyncDesktopPresenceToDaemon {
+                any_focused: state.0,
+                active_recently: state.1,
+                observed_session: state.2,
+            });
+        }
+    }
+
+    fn maybe_emit_snapshot_and_badge(
+        &mut self,
+        prev_snapshot: &AttentionSnapshot,
+        effects: &mut Vec<KernelEffect>,
+    ) {
+        let mut next = self.snapshot();
+        let changed = next.items != prev_snapshot.items
+            || next.counts != prev_snapshot.counts
+            || next.chatty_prompt != prev_snapshot.chatty_prompt
+            || next.muted_sessions != prev_snapshot.muted_sessions;
+        if changed {
+            self.revision += 1;
+            next.revision = self.revision;
+            let badge = next.counts.dock_badge;
+            effects.push(KernelEffect::PublishSnapshot(next));
+            if self.last_published_badge != Some(badge) {
+                self.last_published_badge = Some(badge);
+                effects.push(KernelEffect::SetBadgeAndTray { count: badge });
+            }
+        }
+    }
+
+    fn maybe_emit_next_timer(&mut self, now_ms: u64, effects: &mut Vec<KernelEffect>) {
+        let item_wake = self
+            .items
+            .values()
+            .filter_map(|item| match item.status {
+                AttentionStatus::PendingSettle { fires_at_ms } => Some(fires_at_ms),
+                AttentionStatus::Snoozed { until_ms } => Some(until_ms),
+                _ => None,
+            })
+            .min();
+        let away_wake = self.presence.next_away_deadline_ms(now_ms);
+        let next_wake = match (item_wake, away_wake) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(wake) = next_wake {
+            if self.last_scheduled_wake != Some(wake) {
+                self.last_scheduled_wake = Some(wake);
+                effects.push(KernelEffect::ScheduleTimer { wake_at_ms: wake });
+            }
+        } else {
+            self.last_scheduled_wake = None;
+        }
+    }
+
+    fn push_diag(
+        &mut self,
+        timestamp_ms: u64,
+        kind: &str,
+        key: Option<AttentionKey>,
+        outcome: &str,
+        detail: Option<String>,
+    ) {
+        self.diagnostics.push_event(DiagnosticEvent {
+            timestamp_ms,
+            kind: kind.to_string(),
+            key,
+            outcome: outcome.to_string(),
+            detail,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arbitrator::{
+        arbitrate_mobile_delivery, CaptureGuard, DesktopPresenceSummary, MobileDevicePresence,
+        MobilePushPrefs, SuppressReason,
+    };
+    use proptest::prelude::*;
+
+    fn sess(id: &str) -> AttentionKey {
+        AttentionKey::Session {
+            host_id: "local".to_string(),
+            backend_session_id: id.to_string(),
+        }
+    }
+
+    fn sess_target(id: &str) -> NavigationTarget {
+        NavigationTarget::Session {
+            host_id: "local".to_string(),
+            backend_session_id: id.to_string(),
+            workspace_hint: Some("ws-1".to_string()),
+        }
+    }
+
+    #[test]
+    fn unfocused_active_pane_completes_never_auto_acked() {
+        let mut kernel = AttentionKernel::default();
+        // Window is focused on "local:s1", then blurs.
+        kernel.apply(
+            AttentionInput::WindowFocus {
+                window_label: "main".into(),
+                focused: true,
+            },
+            100,
+        );
+        kernel.apply(
+            AttentionInput::Observe {
+                window_label: "main".into(),
+                activity_mode: "worktrees".into(),
+                active_session_ref: Some("local:s1".into()),
+                interacted_at_ms: Some(100),
+            },
+            100,
+        );
+        kernel.apply(
+            AttentionInput::WindowFocus {
+                window_label: "main".into(),
+                focused: false,
+            },
+            200,
+        );
+
+        let effects = kernel.apply(
+            AttentionInput::SessionState {
+                key: sess("s1"),
+                episode_id: Some("ep-1".into()),
+                kind: Some(AttentionKind::Completed),
+                title: "Claude finished".into(),
+                body: "ws-1".into(),
+                workspace_label: Some("ws-1".into()),
+                worktree_label: None,
+                agent_label: Some("Claude".into()),
+                target: Some(sess_target("s1")),
+                prompt_action: None,
+                turn_duration_ms: Some(12_000),
+                suppressed: false,
+            },
+            300,
+        );
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, KernelEffect::ScheduleTimer { wake_at_ms: 2300 })));
+        assert_eq!(kernel.compute_counts().dock_badge, 0);
+
+        let tick_effects = kernel.apply(AttentionInput::Tick, 2300);
+        assert!(tick_effects
+            .iter()
+            .any(|e| matches!(e, KernelEffect::ShowDesktopBanner { .. })));
+        assert!(tick_effects
+            .iter()
+            .any(|e| matches!(e, KernelEffect::SetBadgeAndTray { count: 1 })));
+        assert_eq!(
+            kernel.items.get(&sess("s1")).unwrap().status,
+            AttentionStatus::Active
+        );
+    }
+
+    #[test]
+    fn settle_cancelled_when_working_resumes_before_deadline() {
+        let mut kernel = AttentionKernel::default();
+        kernel.apply(
+            AttentionInput::SessionState {
+                key: sess("s1"),
+                episode_id: Some("ep-1".into()),
+                kind: Some(AttentionKind::Completed),
+                title: "Claude finished".into(),
+                body: "ws-1".into(),
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target: None,
+                prompt_action: None,
+                turn_duration_ms: None,
+                suppressed: false,
+            },
+            1_000,
+        );
+        let clear = kernel.apply(
+            AttentionInput::SessionState {
+                key: sess("s1"),
+                episode_id: None,
+                kind: None,
+                title: String::new(),
+                body: String::new(),
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target: None,
+                prompt_action: None,
+                turn_duration_ms: None,
+                suppressed: false,
+            },
+            1_500,
+        );
+        assert!(!clear
+            .iter()
+            .any(|e| matches!(e, KernelEffect::ShowDesktopBanner { .. })));
+        assert!(kernel.items.is_empty());
+        assert_eq!(kernel.compute_counts().dock_badge, 0);
+        let tick = kernel.apply(AttentionInput::Tick, 3_500);
+        assert!(!tick
+            .iter()
+            .any(|e| matches!(e, KernelEffect::ShowDesktopBanner { .. })));
+    }
+
+    #[test]
+    fn bell_off_never_silences_agent_completion() {
+        let mut settings = NotificationSettings::default();
+        settings.terminal_bell = false;
+        let mut kernel = AttentionKernel::new(settings);
+
+        let bell_effects = kernel.apply(
+            AttentionInput::TerminalBell {
+                key: sess("s1"),
+                title: "Bell".into(),
+                body: "Terminal bell".into(),
+                workspace_label: None,
+                worktree_label: None,
+                target: None,
+            },
+            1_000,
+        );
+        assert!(bell_effects.is_empty());
+
+        kernel.apply(
+            AttentionInput::SessionState {
+                key: sess("s1"),
+                episode_id: Some("ep-2".into()),
+                kind: Some(AttentionKind::Completed),
+                title: "Claude finished".into(),
+                body: "Done".into(),
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target: None,
+                prompt_action: None,
+                turn_duration_ms: None,
+                suppressed: false,
+            },
+            1_150,
+        );
+        let tick = kernel.apply(AttentionInput::Tick, 3_150);
+        assert!(tick
+            .iter()
+            .any(|e| matches!(e, KernelEffect::ShowDesktopBanner { sound: true, .. })));
+    }
+
+    #[test]
+    fn bell_on_coalesces_silently_into_agent_upgrade() {
+        let mut settings = NotificationSettings::default();
+        settings.terminal_bell = true;
+        let mut kernel = AttentionKernel::new(settings);
+
+        let bell = kernel.apply(
+            AttentionInput::TerminalBell {
+                key: sess("s1"),
+                title: "Bell".into(),
+                body: "Terminal bell".into(),
+                workspace_label: None,
+                worktree_label: None,
+                target: None,
+            },
+            1_000,
+        );
+        assert!(bell
+            .iter()
+            .any(|e| matches!(e, KernelEffect::ShowDesktopBanner { sound: true, .. })));
+
+        let upgrade = kernel.apply(
+            AttentionInput::SessionState {
+                key: sess("s1"),
+                episode_id: Some("ep-3".into()),
+                kind: Some(AttentionKind::Approval),
+                title: "Claude needs input".into(),
+                body: "Approve tool?".into(),
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target: None,
+                prompt_action: None,
+                turn_duration_ms: None,
+                suppressed: false,
+            },
+            1_200,
+        );
+        assert!(upgrade
+            .iter()
+            .any(|e| matches!(e, KernelEffect::ShowDesktopBanner { sound: false, .. })));
+    }
+
+    #[test]
+    fn window_focus_switch_out_of_order_stays_focused() {
+        let mut kernel = AttentionKernel::default();
+        kernel.apply(
+            AttentionInput::WindowFocus {
+                window_label: "win-a".into(),
+                focused: true,
+            },
+            1_000,
+        );
+        kernel.apply(
+            AttentionInput::WindowFocus {
+                window_label: "win-b".into(),
+                focused: true,
+            },
+            1_100,
+        );
+        // Late blur from win-a arrives after win-b gained focus.
+        kernel.apply(
+            AttentionInput::WindowFocus {
+                window_label: "win-a".into(),
+                focused: false,
+            },
+            1_200,
+        );
+        assert!(kernel.presence.is_desktop_active(1_200));
+        assert!(kernel.presence.any_focused());
+    }
+
+    #[test]
+    fn mail_badge_respects_include_mail_in_dock_badge_setting() {
+        let mut kernel = AttentionKernel::default();
+        let mail_key = AttentionKey::Mail {
+            account_id: "acc-1".into(),
+            email_id: "msg-1".into(),
+        };
+        kernel.apply(
+            AttentionInput::LocalSubmit {
+                key: mail_key.clone(),
+                kind: AttentionKind::Mail,
+                title: "Alice".into(),
+                body: "Hello".into(),
+                episode_id: None,
+                target: None,
+            },
+            1_000,
+        );
+        let counts_off = kernel.compute_counts();
+        assert_eq!(counts_off.mail_badge, 1);
+        assert_eq!(counts_off.dock_badge, 0);
+
+        let mut next = kernel.settings.clone();
+        next.include_mail_in_dock_badge = true;
+        kernel.apply(AttentionInput::UpdateSettings(next), 1_100);
+        assert_eq!(kernel.compute_counts().dock_badge, 1);
+
+        // BrowserApproval always counts in dock_badge regardless of mail toggle.
+        kernel.apply(
+            AttentionInput::LocalSubmit {
+                key: AttentionKey::BrowserApproval {
+                    approval_id: "ba-1".into(),
+                },
+                kind: AttentionKind::Approval,
+                title: "Browser approval".into(),
+                body: "Allow origin".into(),
+                episode_id: None,
+                target: None,
+            },
+            1_200,
+        );
+        assert_eq!(kernel.compute_counts().dock_badge, 2);
+    }
+
+    #[test]
+    fn ack_withdraws_banner_and_emits_mobile_clear() {
+        let mut kernel = AttentionKernel::default();
+        let k = sess("s1");
+        kernel.apply(
+            AttentionInput::SessionState {
+                key: k.clone(),
+                episode_id: Some("ep-9".into()),
+                kind: Some(AttentionKind::Question),
+                title: "Question".into(),
+                body: "Pick option".into(),
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target: Some(sess_target("s1")),
+                prompt_action: None,
+                turn_duration_ms: None,
+                suppressed: false,
+            },
+            1_000,
+        );
+        kernel.record_mobile_push_delivered(&k.stable_id(), "dev-phone-1");
+
+        let ack_effects = kernel.apply(
+            AttentionInput::Action(AttentionAction::Acknowledge { key: k.clone() }),
+            1_500,
+        );
+        assert!(ack_effects
+            .iter()
+            .any(|e| matches!(e, KernelEffect::WithdrawDesktopBanner { key } if key == &k)));
+        assert!(ack_effects.iter().any(|e| matches!(
+            e,
+            KernelEffect::EmitMobileClear { device_id, .. } if device_id == "dev-phone-1"
+        )));
+        assert!(!kernel.items.get(&k).unwrap().banner_shown);
+        assert_eq!(kernel.compute_counts().dock_badge, 0);
+    }
+
+    #[test]
+    fn chatty_tracker_triggers_at_threshold_within_window() {
+        let mut settings = NotificationSettings::default();
+        settings.terminal_bell = true;
+        let mut kernel = AttentionKernel::new(settings);
+        for i in 0..10u64 {
+            kernel.apply(
+                AttentionInput::TerminalBell {
+                    key: sess("chatty-1"),
+                    title: "Bell".into(),
+                    body: "Ping".into(),
+                    workspace_label: None,
+                    worktree_label: None,
+                    target: None,
+                },
+                1_000 + i * 1_100,
+            );
+        }
+        let snap = kernel.snapshot();
+        let prompt = snap.chatty_prompt.expect("chatty prompt at 10 bells");
+        assert_eq!(prompt.session_ref, "local:chatty-1");
+        assert_eq!(prompt.count, 10);
+        assert!(!prompt.muted);
+    }
+
+    #[test]
+    fn snooze_expires_and_reactivates_item() {
+        let mut kernel = AttentionKernel::default();
+        let k = sess("s-snooze");
+        kernel.apply(
+            AttentionInput::SessionState {
+                key: k.clone(),
+                episode_id: Some("ep-s".into()),
+                kind: Some(AttentionKind::Approval),
+                title: "Approval".into(),
+                body: "Run?".into(),
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target: None,
+                prompt_action: None,
+                turn_duration_ms: None,
+                suppressed: false,
+            },
+            1_000,
+        );
+        kernel.apply(
+            AttentionInput::Action(AttentionAction::Snooze {
+                key: k.clone(),
+                until_ms: 5_000,
+            }),
+            1_500,
+        );
+        assert_eq!(kernel.compute_counts().dock_badge, 0);
+        let wake = kernel.apply(AttentionInput::Tick, 5_000);
+        assert!(wake
+            .iter()
+            .any(|e| matches!(e, KernelEffect::ShowDesktopBanner { key, .. } if key == &k)));
+        assert_eq!(kernel.compute_counts().dock_badge, 1);
+    }
+
+    #[test]
+    fn capture_guard_suppresses_all_mobile_push_kinds() {
+        let device = MobileDevicePresence {
+            device_id: "ios-1".into(),
+            foreground: false,
+            capture_guard: CaptureGuard {
+                screen_captured: false,
+                privacy_silence: false,
+            },
+            last_report_ms: 1_000,
+        };
+        let prefs = MobilePushPrefs {
+            needs_input: true,
+            finished_mode: crate::model::FinishedMode::EveryTurn,
+            error_enabled: true,
+            loudness: Default::default(),
+        };
+        for kind in [
+            PushKind::Decision,
+            PushKind::Finished,
+            PushKind::Error,
+            PushKind::GoalReport,
+            PushKind::ChatReply,
+        ] {
+            let cap = arbitrate_mobile_delivery(
+                kind,
+                false,
+                false,
+                CaptureGuard {
+                    screen_captured: true,
+                    privacy_silence: false,
+                },
+                &device,
+                DesktopPresenceSummary::default(),
+                &prefs,
+                Some(90_000),
+            );
+            assert_eq!(
+                cap,
+                MobileDeliveryDecision::Suppress {
+                    reason: SuppressReason::ScreenCaptured
+                }
+            );
+            let priv_sil = arbitrate_mobile_delivery(
+                kind,
+                false,
+                false,
+                CaptureGuard {
+                    screen_captured: false,
+                    privacy_silence: true,
+                },
+                &device,
+                DesktopPresenceSummary::default(),
+                &prefs,
+                Some(90_000),
+            );
+            assert_eq!(
+                priv_sil,
+                MobileDeliveryDecision::Suppress {
+                    reason: SuppressReason::PrivacySilence
+                }
+            );
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn prop_unfocused_never_auto_acks_and_badge_matches_active_items(
+            bell_enabled in any::<bool>(),
+            include_mail in any::<bool>(),
+            events in prop::collection::vec(0u8..5, 1..25),
+        ) {
+            let mut settings = NotificationSettings::default();
+            settings.terminal_bell = bell_enabled;
+            settings.include_mail_in_dock_badge = include_mail;
+            let mut kernel = AttentionKernel::new(settings);
+            let mut now = 1_000u64;
+
+            for op in events {
+                now += 400;
+                match op {
+                    0 => {
+                        kernel.apply(AttentionInput::TerminalBell {
+                            key: sess("s1"),
+                            title: "Bell".into(),
+                            body: "B".into(),
+                            workspace_label: None,
+                            worktree_label: None,
+                            target: None,
+                        }, now);
+                    }
+                    1 => {
+                        kernel.apply(AttentionInput::SessionState {
+                            key: sess("s1"),
+                            episode_id: Some(format!("ep-{now}")),
+                            kind: Some(AttentionKind::Completed),
+                            title: "Done".into(),
+                            body: "D".into(),
+                            workspace_label: None,
+                            worktree_label: None,
+                            agent_label: None,
+                            target: None,
+                            prompt_action: None,
+                            turn_duration_ms: Some(5000),
+                            suppressed: false,
+                        }, now);
+                    }
+                    2 => {
+                        kernel.apply(AttentionInput::LocalSubmit {
+                            key: AttentionKey::Mail {
+                                account_id: "a".into(),
+                                email_id: format!("m-{now}"),
+                            },
+                            kind: AttentionKind::Mail,
+                            title: "Mail".into(),
+                            body: "M".into(),
+                            episode_id: None,
+                            target: None,
+                        }, now);
+                    }
+                    3 => {
+                        kernel.apply(AttentionInput::Tick, now + 2_000);
+                    }
+                    _ => {
+                        // Observe while unfocused must NEVER auto-acknowledge.
+                        kernel.apply(AttentionInput::Observe {
+                            window_label: "main".into(),
+                            activity_mode: "worktrees".into(),
+                            active_session_ref: Some("local:s1".into()),
+                            interacted_at_ms: Some(now),
+                        }, now);
+                        if let Some(item) = kernel.items.get(&sess("s1")) {
+                            prop_assert_ne!(&item.status, &AttentionStatus::Acknowledged);
+                        }
+                    }
+                }
+                let snap = kernel.snapshot();
+                let expected_mail = if include_mail { snap.counts.mail_badge } else { 0 };
+                prop_assert_eq!(snap.counts.dock_badge, snap.counts.worktrees_badge + expected_mail);
+                prop_assert_eq!(snap.counts.tray_count, snap.counts.dock_badge);
+            }
+        }
+    }
+
+    #[test]
+    fn session_state_redelivery_preserves_snoozed_and_settled() {
+        let mut kernel = AttentionKernel::default();
+        let k = sess("s-triage");
+        kernel.apply(
+            AttentionInput::SessionState {
+                key: k.clone(),
+                episode_id: Some("ep-t1".into()),
+                kind: Some(AttentionKind::Approval),
+                title: "Approve".into(),
+                body: "Run?".into(),
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target: Some(sess_target("s-t1")),
+                prompt_action: None,
+                turn_duration_ms: None,
+                suppressed: false,
+            },
+            1_000,
+        );
+        // Snooze the item, then re-deliver the exact same (kind, episode_id) frame.
+        kernel.apply(
+            AttentionInput::Action(AttentionAction::Snooze {
+                key: k.clone(),
+                until_ms: 10_000,
+            }),
+            1_200,
+        );
+        let redeliver_snoozed = kernel.apply(
+            AttentionInput::SessionState {
+                key: k.clone(),
+                episode_id: Some("ep-t1".into()),
+                kind: Some(AttentionKind::Approval),
+                title: "Approve".into(),
+                body: "Run?".into(),
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target: Some(sess_target("s-t1")),
+                prompt_action: None,
+                turn_duration_ms: None,
+                suppressed: false,
+            },
+            1_500,
+        );
+        assert!(redeliver_snoozed.is_empty());
+        assert_eq!(
+            kernel.items.get(&k).unwrap().status,
+            AttentionStatus::Snoozed { until_ms: 10_000 }
+        );
+        assert_eq!(kernel.compute_counts().dock_badge, 0);
+
+        // Settle the item, then re-deliver the exact same (kind, episode_id) frame.
+        kernel.apply(
+            AttentionInput::Action(AttentionAction::Settle { key: k.clone() }),
+            2_000,
+        );
+        let redeliver_settled = kernel.apply(
+            AttentionInput::SessionState {
+                key: k.clone(),
+                episode_id: Some("ep-t1".into()),
+                kind: Some(AttentionKind::Approval),
+                title: "Approve".into(),
+                body: "Run?".into(),
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target: Some(sess_target("s-t1")),
+                prompt_action: None,
+                turn_duration_ms: None,
+                suppressed: false,
+            },
+            2_500,
+        );
+        assert!(redeliver_settled.is_empty());
+        assert_eq!(
+            kernel.items.get(&k).unwrap().status,
+            AttentionStatus::Settled
+        );
+    }
+
+    #[test]
+    fn mute_and_unmute_updates_chatty_prompt_muted_flag() {
+        let mut settings = NotificationSettings::default();
+        settings.terminal_bell = true;
+        let mut kernel = AttentionKernel::new(settings);
+        for i in 0..10u64 {
+            kernel.apply(
+                AttentionInput::TerminalBell {
+                    key: sess("chatty-unmute"),
+                    title: "Bell".into(),
+                    body: "Ping".into(),
+                    workspace_label: None,
+                    worktree_label: None,
+                    target: None,
+                },
+                1_000 + i * 1_100,
+            );
+        }
+        assert!(!kernel.snapshot().chatty_prompt.unwrap().muted);
+
+        kernel.apply(
+            AttentionInput::Action(AttentionAction::MuteSession {
+                session_ref: "local:chatty-unmute".into(),
+                muted: true,
+            }),
+            20_000,
+        );
+        assert!(kernel.snapshot().chatty_prompt.unwrap().muted);
+
+        kernel.apply(
+            AttentionInput::Action(AttentionAction::MuteSession {
+                session_ref: "local:chatty-unmute".into(),
+                muted: false,
+            }),
+            21_000,
+        );
+        assert!(!kernel.snapshot().chatty_prompt.unwrap().muted);
+    }
+
+    #[test]
+    fn banner_shown_true_to_false_withdraws_and_episode_counts_stay_bounded() {
+        let mut settings = NotificationSettings::default();
+        settings.terminal_bell = true;
+        settings.agent_task_complete = true;
+        let mut kernel = AttentionKernel::new(settings);
+
+        let k = sess("s-bell-withdraw");
+        // 1. Bell shows banner.
+        kernel.apply(
+            AttentionInput::TerminalBell {
+                key: k.clone(),
+                title: "Bell".into(),
+                body: "Ring".into(),
+                workspace_label: None,
+                worktree_label: None,
+                target: None,
+            },
+            1_000,
+        );
+        assert!(kernel.items.get(&k).unwrap().banner_shown);
+
+        // 2. Turn agent_task_complete off, then upgrade within coalesce window -> must withdraw Bell banner.
+        let mut next_settings = kernel.settings.clone();
+        next_settings.agent_task_complete = false;
+        kernel.apply(AttentionInput::UpdateSettings(next_settings), 1_100);
+        let upgrade_off = kernel.apply(
+            AttentionInput::SessionState {
+                key: k.clone(),
+                episode_id: Some("ep-off".into()),
+                kind: Some(AttentionKind::Completed),
+                title: "Done".into(),
+                body: "Done".into(),
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target: None,
+                prompt_action: None,
+                turn_duration_ms: None,
+                suppressed: false,
+            },
+            1_200,
+        );
+        assert!(upgrade_off
+            .iter()
+            .any(|e| matches!(e, KernelEffect::WithdrawDesktopBanner { key } if key == &k)));
+        assert!(!kernel.items.get(&k).unwrap().banner_shown);
+
+        // 3. Bell -> Agent upgrade when enabled increments episode_alert_counts.
+        let mut enabled_settings = kernel.settings.clone();
+        enabled_settings.agent_task_complete = true;
+        kernel.apply(AttentionInput::UpdateSettings(enabled_settings), 2_000);
+        let k2 = sess("s-bell-count");
+        kernel.apply(
+            AttentionInput::TerminalBell {
+                key: k2.clone(),
+                title: "Bell".into(),
+                body: "Ring".into(),
+                workspace_label: None,
+                worktree_label: None,
+                target: None,
+            },
+            3_000,
+        );
+        kernel.apply(
+            AttentionInput::SessionState {
+                key: k2.clone(),
+                episode_id: Some("ep-coal".into()),
+                kind: Some(AttentionKind::Approval),
+                title: "Approve".into(),
+                body: "Run?".into(),
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target: None,
+                prompt_action: None,
+                turn_duration_ms: None,
+                suppressed: false,
+            },
+            3_200,
+        );
+        assert_eq!(kernel.alerts_for_episode(&k2, "ep-coal"), 1);
+
+        // 4. LocalSubmit observed after earlier banner_shown == true withdraws banner.
+        let mail_key = AttentionKey::Mail {
+            account_id: "acc-1".into(),
+            email_id: "m-obs".into(),
+        };
+        kernel.apply(
+            AttentionInput::LocalSubmit {
+                key: mail_key.clone(),
+                kind: AttentionKind::Mail,
+                title: "Mail".into(),
+                body: "Body".into(),
+                episode_id: Some("mail-1".into()),
+                target: None,
+            },
+            4_000,
+        );
+        assert!(kernel.items.get(&mail_key).unwrap().banner_shown);
+        // Focus mail mode, then submit new episode for same mail key -> observed withdraws banner.
+        kernel.apply(
+            AttentionInput::WindowFocus {
+                window_label: "main".into(),
+                focused: true,
+            },
+            4_100,
+        );
+        kernel.apply(
+            AttentionInput::Observe {
+                window_label: "main".into(),
+                activity_mode: "mail".into(),
+                active_session_ref: None,
+                interacted_at_ms: None,
+            },
+            4_100,
+        );
+        let obs_effects = kernel.apply(
+            AttentionInput::LocalSubmit {
+                key: mail_key.clone(),
+                kind: AttentionKind::Mail,
+                title: "Mail".into(),
+                body: "Reminder".into(),
+                episode_id: Some("mail-2".into()),
+                target: None,
+            },
+            4_200,
+        );
+        assert!(obs_effects
+            .iter()
+            .any(|e| matches!(e, KernelEffect::WithdrawDesktopBanner { key } if key == &mail_key)));
+        assert!(!kernel.items.get(&mail_key).unwrap().banner_shown);
+
+        // 5. episode_alert_counts stays bounded at EPISODE_ALERT_CAPACITY.
+        for idx in 0..(EPISODE_ALERT_CAPACITY + 25) {
+            kernel.record_episode_alert(&k2, &format!("ep-cap-{idx}"));
+        }
+        assert!(kernel.episode_alert_counts.len() <= EPISODE_ALERT_CAPACITY);
+    }
+
+    #[test]
+    fn local_submit_dedupes_matching_episode_and_re_alerts_on_new_episode() {
+        let mut kernel = AttentionKernel::default();
+        let mail_key = AttentionKey::Mail {
+            account_id: "acc-1".into(),
+            email_id: "m-dedupe".into(),
+        };
+        let first = kernel.apply(
+            AttentionInput::LocalSubmit {
+                key: mail_key.clone(),
+                kind: AttentionKind::Mail,
+                title: "Alice".into(),
+                body: "Initial".into(),
+                episode_id: Some("ep-1".into()),
+                target: None,
+            },
+            1_000,
+        );
+        assert!(first
+            .iter()
+            .any(|e| matches!(e, KernelEffect::ShowDesktopBanner { .. })));
+
+        // Re-submit same (key, kind, episode_id) -> strictly deduplicated.
+        let dup = kernel.apply(
+            AttentionInput::LocalSubmit {
+                key: mail_key.clone(),
+                kind: AttentionKind::Mail,
+                title: "Alice".into(),
+                body: "Initial".into(),
+                episode_id: Some("ep-1".into()),
+                target: None,
+            },
+            1_100,
+        );
+        assert!(dup.is_empty());
+
+        // Acknowledge, then re-submit same episode_id -> still deduplicated.
+        kernel.apply(
+            AttentionInput::Action(AttentionAction::Acknowledge {
+                key: mail_key.clone(),
+            }),
+            1_200,
+        );
+        let dup_after_ack = kernel.apply(
+            AttentionInput::LocalSubmit {
+                key: mail_key.clone(),
+                kind: AttentionKind::Mail,
+                title: "Alice".into(),
+                body: "Initial".into(),
+                episode_id: Some("ep-1".into()),
+                target: None,
+            },
+            1_300,
+        );
+        assert!(dup_after_ack.is_empty());
+
+        // New episode_id (e.g. reminder/snooze trigger) replaces Acknowledged and re-alerts.
+        let reminder = kernel.apply(
+            AttentionInput::LocalSubmit {
+                key: mail_key.clone(),
+                kind: AttentionKind::Mail,
+                title: "Alice".into(),
+                body: "Reminder".into(),
+                episode_id: Some("ep-reminder-2".into()),
+                target: None,
+            },
+            2_000,
+        );
+        assert!(reminder
+            .iter()
+            .any(|e| matches!(e, KernelEffect::ShowDesktopBanner { .. })));
+        assert_eq!(
+            kernel.items.get(&mail_key).unwrap().status,
+            AttentionStatus::Active
+        );
+    }
+
+    #[test]
+    fn trace_export_attention_lifecycle() {
+        let mut settings = NotificationSettings::default();
+        settings.terminal_bell = false;
+        settings.include_mail_in_dock_badge = false;
+        let mut kernel = AttentionKernel::new(settings);
+
+        let mut events: Vec<KernelTraceEvent> = Vec::new();
+        let mut step = 0usize;
+        #[allow(clippy::too_many_arguments)]
+        let mut push_step = |ev: &str,
+                             now_ms: u64,
+                             key: Option<&AttentionKey>,
+                             win: Option<&str>,
+                             ep: Option<&str>,
+                             pk: Option<PushKind>,
+                             k: &AttentionKernel,
+                             effects: &[KernelEffect],
+                             observed: bool,
+                             focused: bool,
+                             screen_captured: bool,
+                             privacy_silence: bool,
+                             push_emitted: bool| {
+            step += 1;
+            let mut emitted_banners = 0usize;
+            let mut withdrawn_banners = 0usize;
+            let mut emitted_sound = false;
+            for eff in effects {
+                match eff {
+                    KernelEffect::ShowDesktopBanner { sound, .. } => {
+                        emitted_banners += 1;
+                        if *sound {
+                            emitted_sound = true;
+                        }
+                    }
+                    KernelEffect::WithdrawDesktopBanner { .. } => {
+                        withdrawn_banners += 1;
+                    }
+                    _ => {}
+                }
+            }
+            let active_count = k
+                .items
+                .values()
+                .filter(|item| item.status.is_active())
+                .count();
+            let (session_status, session_banner_shown) = match key.and_then(|ak| k.items.get(ak)) {
+                Some(item) => {
+                    let st = match item.status {
+                        AttentionStatus::PendingSettle { .. } => "pending",
+                        AttentionStatus::Active => "active",
+                        AttentionStatus::Acknowledged => "acked",
+                        AttentionStatus::Snoozed { .. } => "snoozed",
+                        AttentionStatus::Settled => "settled",
+                    };
+                    (Some(st.to_string()), item.banner_shown)
+                }
+                None => (Some("none".to_string()), false),
+            };
+            events.push(KernelTraceEvent {
+                step,
+                event: ev.to_string(),
+                now_ms,
+                key: key.map(AttentionKey::stable_id),
+                window: win.map(str::to_string),
+                episode_id: ep.map(str::to_string),
+                push_kind: pk,
+                bell_enabled: k.settings.terminal_bell,
+                include_mail: k.settings.include_mail_in_dock_badge,
+                observed,
+                focused,
+                screen_captured,
+                privacy_silence,
+                emitted_banners,
+                withdrawn_banners,
+                emitted_sound,
+                active_count,
+                badge_count: k.compute_counts().dock_badge,
+                session_status,
+                session_banner_shown,
+                push_emitted,
+            });
+        };
+
+        let s1 = sess("s1");
+        // Step 1: Window "main" focuses, then blurs.
+        let eff1 = kernel.apply(
+            AttentionInput::WindowFocus {
+                window_label: "main".into(),
+                focused: true,
+            },
+            100,
+        );
+        push_step(
+            "focus",
+            100,
+            None,
+            Some("main"),
+            None,
+            None,
+            &kernel,
+            &eff1,
+            false,
+            true,
+            false,
+            false,
+            false,
+        );
+
+        let eff2 = kernel.apply(
+            AttentionInput::WindowFocus {
+                window_label: "main".into(),
+                focused: false,
+            },
+            200,
+        );
+        push_step(
+            "blur",
+            200,
+            None,
+            Some("main"),
+            None,
+            None,
+            &kernel,
+            &eff2,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+
+        // Step 3: Bell while bell_enabled == false (strict no-op).
+        let eff3 = kernel.apply(
+            AttentionInput::TerminalBell {
+                key: s1.clone(),
+                title: "Bell".into(),
+                body: "Ring".into(),
+                workspace_label: None,
+                worktree_label: None,
+                target: None,
+            },
+            300,
+        );
+        push_step(
+            "bell",
+            300,
+            Some(&s1),
+            None,
+            None,
+            None,
+            &kernel,
+            &eff3,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+
+        // Step 4: Agent completion 150ms after disabled bell -> PendingSettle.
+        let eff4 = kernel.apply(
+            AttentionInput::SessionState {
+                key: s1.clone(),
+                episode_id: Some("ep-1".into()),
+                kind: Some(AttentionKind::Completed),
+                title: "Claude finished".into(),
+                body: "Done".into(),
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target: None,
+                prompt_action: None,
+                turn_duration_ms: Some(70_000),
+                suppressed: false,
+            },
+            450,
+        );
+        push_step(
+            "agentCompleted",
+            450,
+            Some(&s1),
+            None,
+            Some("ep-1"),
+            None,
+            &kernel,
+            &eff4,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+
+        // Step 5: Observe while unfocused on a real pending item -> must NOT auto-ack.
+        let eff5 = kernel.apply(
+            AttentionInput::Observe {
+                window_label: "main".into(),
+                activity_mode: "worktrees".into(),
+                active_session_ref: Some("local:s1".into()),
+                interacted_at_ms: Some(500),
+            },
+            500,
+        );
+        push_step(
+            "observe",
+            500,
+            Some(&s1),
+            Some("main"),
+            Some("ep-1"),
+            None,
+            &kernel,
+            &eff5,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+
+        // Step 6: Settle tick fires banner + sound + badge 1.
+        let eff6 = kernel.apply(AttentionInput::Tick, 2_450);
+        push_step(
+            "settleTick",
+            2_450,
+            Some(&s1),
+            None,
+            Some("ep-1"),
+            None,
+            &kernel,
+            &eff6,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+
+        // Step 7: Observe while unfocused on the now-active item -> still must NOT auto-ack.
+        let eff7 = kernel.apply(
+            AttentionInput::Observe {
+                window_label: "main".into(),
+                activity_mode: "worktrees".into(),
+                active_session_ref: Some("local:s1".into()),
+                interacted_at_ms: Some(2_460),
+            },
+            2_460,
+        );
+        push_step(
+            "observe",
+            2_460,
+            Some(&s1),
+            Some("main"),
+            Some("ep-1"),
+            None,
+            &kernel,
+            &eff7,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+
+        // Step 8: CaptureGuard suppresses mobile push across push kinds.
+        let dev = MobileDevicePresence {
+            device_id: "phone-1".into(),
+            foreground: false,
+            capture_guard: CaptureGuard::default(),
+            last_report_ms: 2_450,
+        };
+        let decision = arbitrate_mobile_delivery(
+            PushKind::ChatReply,
+            false,
+            false,
+            CaptureGuard {
+                screen_captured: true,
+                privacy_silence: false,
+            },
+            &dev,
+            DesktopPresenceSummary::default(),
+            &MobilePushPrefs::default(),
+            None,
+        );
+        let pushed = matches!(decision, MobileDeliveryDecision::EmitMobilePush { .. });
+        push_step(
+            "arbitratePush",
+            2_500,
+            Some(&s1),
+            None,
+            Some("ep-1"),
+            Some(PushKind::ChatReply),
+            &kernel,
+            &[],
+            false,
+            false,
+            true,
+            false,
+            pushed,
+        );
+
+        // Step 9: Mail arrival does not increment dock_badge when include_mail_in_dock_badge is false.
+        let mail_key = AttentionKey::Mail {
+            account_id: "acc-1".into(),
+            email_id: "m-1".into(),
+        };
+        let eff9 = kernel.apply(
+            AttentionInput::LocalSubmit {
+                key: mail_key.clone(),
+                kind: AttentionKind::Mail,
+                title: "Mail".into(),
+                body: "Hello".into(),
+                episode_id: None,
+                target: None,
+            },
+            2_600,
+        );
+        push_step(
+            "mailSubmit",
+            2_600,
+            Some(&mail_key),
+            None,
+            None,
+            None,
+            &kernel,
+            &eff9,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+
+        // Step 10: Acknowledge s1 -> withdraws banner, dock_badge drops to 0.
+        let eff10 = kernel.apply(
+            AttentionInput::Action(AttentionAction::Acknowledge { key: s1.clone() }),
+            2_700,
+        );
+        push_step(
+            "ack",
+            2_700,
+            Some(&s1),
+            None,
+            Some("ep-1"),
+            None,
+            &kernel,
+            &eff10,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+
+        assert_eq!(kernel.compute_counts().dock_badge, 0);
+        assert!(!kernel.items.get(&s1).unwrap().banner_shown);
+        assert_eq!(kernel.active_banner_count(), 1);
+        assert_eq!(kernel.alerts_for_episode(&s1, "ep-1"), 1);
+
+        let Some(out_dir) = std::env::var_os("FERRYX_TRACE_OUT_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(out_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write_ndjson = |name: &str, rows: &[KernelTraceEvent]| {
+            let body: String = rows
+                .iter()
+                .map(|r| format!("{}\n", serde_json::to_string(r).unwrap()))
+                .collect();
+            std::fs::write(dir.join(name), body).unwrap();
+        };
+
+        write_ndjson("attention_lifecycle.valid.ndjson", &events);
+
+        // Negative traces: mutate raw observed outputs so AttentionLifecycleTrace.tla catches each
+        // violation directly via its stepped formal model invariants.
+        let mut neg_dup = events.clone();
+        neg_dup[5].emitted_banners = 2;
+        write_ndjson(
+            "attention_lifecycle.negative.NoDuplicateAlertPerEpisode.ndjson",
+            &neg_dup,
+        );
+
+        let mut neg_bell = events.clone();
+        neg_bell[5].emitted_banners = 0;
+        neg_bell[5].emitted_sound = false;
+        write_ndjson(
+            "attention_lifecycle.negative.NoBellSilencingAgentWhenBellOff.ndjson",
+            &neg_bell,
+        );
+
+        let mut neg_unfocused = events.clone();
+        neg_unfocused[4].session_status = Some("acked".to_string());
+        neg_unfocused[4].withdrawn_banners = 1;
+        write_ndjson(
+            "attention_lifecycle.negative.NoAutoAckWhenUnfocused.ndjson",
+            &neg_unfocused,
+        );
+
+        let mut neg_stale = events.clone();
+        neg_stale[9].session_banner_shown = true;
+        neg_stale[9].withdrawn_banners = 0;
+        write_ndjson(
+            "attention_lifecycle.negative.NoStaleBannerAfterAck.ndjson",
+            &neg_stale,
+        );
+
+        let mut neg_badge = events.clone();
+        neg_badge[8].badge_count = 2;
+        write_ndjson(
+            "attention_lifecycle.negative.BadgeMatchesSnapshot.ndjson",
+            &neg_badge,
+        );
+
+        let mut neg_guard = events.clone();
+        neg_guard[7].push_emitted = true;
+        write_ndjson(
+            "attention_lifecycle.negative.CaptureGuardSuppressesAllPushKinds.ndjson",
+            &neg_guard,
+        );
+    }
+}

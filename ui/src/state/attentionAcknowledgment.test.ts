@@ -1,15 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { summarizeActivities } from "../lib/activity";
 import { createLayoutState } from "./layout";
-import { selectGlobalUnreadBadgeCount, workspaceReducer, type WorkspaceState } from "./workspaceStore";
+import { workspaceReducer, type WorkspaceState } from "./workspaceStore";
 
 function fixture(): WorkspaceState {
   let state: WorkspaceState = {
     workspaceId: "attention-test",
     worktrees: [{ path: "/repo", head: "abc", branch: "main", bare: false, detached: false, locked: null, prunable: null }],
     activeWorktreePath: "/repo",
-    sessions: {}, layout: createLayoutState(), unreadTabIds: {}, unreadWorktreePaths: {},
-  };
+    sessions: {}, layout: createLayoutState(),
+  } as unknown as WorkspaceState;
   for (const id of ["a", "b"]) {
     state = workspaceReducer(state, { type: "ADD_TAB_WITH_SESSION",
       tab: { id, label: id, sessionId: id },
@@ -25,9 +25,6 @@ describe("attention acknowledgment episodes", () => {
     state = workspaceReducer(state, { type: "SESSION_SCREEN_ACTIVITY", tabId: "b", sessionId: "b", state: "working", ruleId: "test", observed: false });
     state = workspaceReducer(state, { type: "SESSION_SCREEN_ACTIVITY", tabId: "b", sessionId: "b", state: "idle", ruleId: "test", observed: false });
     expect(state.activityBySessionId?.b).toMatchObject({ state: "done", seen: false });
-    expect(state.unreadTabIds.b).toBe(true);
-    expect(state.unreadWorktreePaths["/repo"]).toBe(true);
-    expect(selectGlobalUnreadBadgeCount(state, "attention-test")).toBeGreaterThanOrEqual(1);
   });
 
   it("keeps inactive split leaves unread across tab activation and worktree selection", () => {
@@ -73,13 +70,10 @@ describe("attention acknowledgment episodes", () => {
     expect(state.activityBySessionId?.c.seen).toBe(true);
   });
 
-  it("worktree selection reads only the active tab, retaining hidden bell unread", () => {
+  it("worktree selection marks the active tab session activity as seen", () => {
     let state = fixture();
-    state = { ...state, unreadTabIds: { a: true, b: true }, unreadWorktreePaths: { "/repo": true },
-      activityBySessionId: { b: { state: "done", title: "", isAgent: true, seen: false } } };
+    state = { ...state, activityBySessionId: { b: { state: "done", title: "", isAgent: true, seen: false } } };
     state = workspaceReducer(state, { type: "SELECT_WORKTREE", path: "/repo" });
     expect(state.activityBySessionId?.b.seen).toBe(true);
-    expect(state.unreadTabIds).toEqual({ a: true });
-    expect(state.unreadWorktreePaths["/repo"]).toBe(true);
   });
 });

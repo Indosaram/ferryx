@@ -91,7 +91,7 @@ import {
 import { TerminalPane } from "./TerminalPane";
 import { actingSessionIds, useSupervisor } from "../lib/supervisor";
 import { IconButton } from "./ui/IconButton";
-import { groupOf } from "../lib/attentionGroup";
+import { groupOf } from "../lib/supervisorPanel/sessionAttention";
 
 const MIN_PANE_SIZE_PX = 80;
 

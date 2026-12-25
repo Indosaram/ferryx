@@ -3,10 +3,44 @@
 // publisher sends the same object inside the snapshot, so the remote derives its rows, project
 // slots and footer from the identical inputs instead of reconstructing them.
 import type { ActivitySummary } from "../../lib/activity";
-import type { AttentionRow } from "../../features/ferryx/attention/attentionModel";
+import { sessionPreview, type SessionPreviewSource } from "../../lib/sessionPreview";
 import type { AgentState } from "../../lib/types";
 import type { SidebarModel } from "./sidebarModel";
 import { worktreeActivityKey } from "./sidebarModel";
+
+export type AttentionState = "needs-you" | "done";
+export type AttentionBlockedKind = "permission" | "question" | "auth";
+
+export type AttentionRow = {
+  id: string;
+  revision: number;
+  workspaceId: string;
+  sessionId: string;
+  state: AttentionState;
+  who: string;
+  location?: string;
+  text?: string;
+  at?: number;
+  supervisorLabel?: string;
+  unavailable?: string;
+  kind?: AttentionBlockedKind;
+};
+
+export function withSessionPreview(
+  row: AttentionRow,
+  activity?: SessionPreviewSource | null,
+  summariesEnabled = false,
+): AttentionRow {
+  const preview = sessionPreview({
+    title: row.who,
+    activity: { ...activity, lastAction: activity?.lastAction ?? row.text },
+    summariesEnabled,
+  });
+  if (preview) return { ...row, text: preview.text };
+  const withoutText = { ...row };
+  delete withoutText.text;
+  return withoutText;
+}
 
 /** At most this many Inbox rows an older desktop put in one snapshot (its first, most urgent rows). */
 export const PUBLISHED_ATTENTION_ROWS_CAP = 50;

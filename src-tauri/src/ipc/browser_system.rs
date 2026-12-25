@@ -1019,24 +1019,15 @@ pub fn handle_page_notification<R: Runtime>(
             }));
         }
         PageNotificationAction::Show { title, body } => {
-            let backend = crate::ipc::notifications::TauriNotificationBackend::new(app.clone());
-            tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
-                let result = run_blocking(move || {
-                    use crate::notification::NativeNotificationBackend;
-                    backend
-                        .submit(&crate::notification::NotificationContent {
-                            title,
-                            body,
-                            sound: crate::notification::NotificationSound::System,
-                            target: None,
-                        })
-                        .map_err(IpcError::internal)
-                })
-                .await;
-                if let Err(error) = result {
-                    tracing::warn!(%error, "a page notification could not be shown");
-                }
-            }));
+            if let Some(actor) = app.try_state::<crate::notification::DesktopNotificationActor>() {
+                let origin = url::Url::parse(url)
+                    .ok()
+                    .and_then(|parsed| parsed.host_str().map(str::to_string))
+                    .unwrap_or_else(|| "website".to_string());
+                actor.submit_browser_page(origin, None, title, body);
+            } else {
+                tracing::debug!("page notification dropped: DesktopNotificationActor unavailable");
+            }
         }
     }
 }

@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { muteSessionPush, type PushRequest } from "../lib/pushSubscription";
 import { PANEL_PRESENCE_HEARTBEAT_MS, readScreenCaptured, reportPanelVisible, SCREEN_CAPTURE_EVENT, SCREEN_CAPTURED_COMMAND, usePanelPresence } from "./panelPresence";
 
-function sent(request: ReturnType<typeof vi.fn>): Array<{ visible: boolean; screenCaptured?: boolean }> {
+function sent(request: ReturnType<typeof vi.fn>): Array<{ visible: boolean; screenCaptured?: boolean; privacySilence?: boolean }> {
   return request.mock.calls.map(([, init]) => JSON.parse(String((init as RequestInit).body)));
 }
 
@@ -110,6 +110,40 @@ describe("panel presence", () => {
     expect(sent(request)).toEqual([
       { visible: true, screenCaptured: false },
       { visible: true, screenCaptured: true },
+    ]);
+  });
+
+  it("forwards privacySilence in reportPanelVisible and re-reports when toggled", () => {
+    const request = vi.fn(async () => new Response(null, { status: 204 }));
+    const { rerender, unmount } = renderHook(
+      ({ silence }) => usePanelPresence(request, true, () => null, silence),
+      { initialProps: { silence: false } },
+    );
+    expect(sent(request)).toEqual([
+      { visible: true, screenCaptured: false, privacySilence: false },
+    ]);
+
+    rerender({ silence: true });
+    expect(sent(request)).toEqual([
+      { visible: true, screenCaptured: false, privacySilence: false },
+      { visible: true, screenCaptured: false, privacySilence: true },
+    ]);
+
+    unmount();
+    expect(sent(request)).toEqual([
+      { visible: true, screenCaptured: false, privacySilence: false },
+      { visible: true, screenCaptured: false, privacySilence: true },
+      { visible: false, screenCaptured: false, privacySilence: true },
+    ]);
+  });
+
+  it("sends privacySilence via reportPanelVisible when explicitly specified", async () => {
+    const request = vi.fn(async () => new Response(null, { status: 204 }));
+    await expect(
+      reportPanelVisible(request, true, { screenCaptured: false, privacySilence: true }),
+    ).resolves.toBe(true);
+    expect(sent(request)).toEqual([
+      { visible: true, screenCaptured: false, privacySilence: true },
     ]);
   });
 });

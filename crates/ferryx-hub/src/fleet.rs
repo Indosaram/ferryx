@@ -14,8 +14,8 @@ use crate::error::{HubError, Result};
 use crate::storage::WriteTx;
 use crate::supervisor::panel_contract::{
     attention_group, ActionEntry, ActionLog, Attention, AttentionOwnership, Escalation,
-    FleetSession, HealthKind, PanelSnapshot, PendingPrompt, RuleStore, SessionRef, StandingRule,
-    WorkItem, WorkSource,
+    FleetSession, HealthKind, PanelSnapshot, PendingPrompt, PromptOrigin, RuleStore,
+    SecretPromptMeta, SessionRef, StandingRule, WorkItem, WorkSource,
 };
 
 /// One host in a fleet list. A failure is an entry, not an error for the whole list.
@@ -368,9 +368,9 @@ fn fleet_session(
         lease_expires_at_ms: millis("leaseExpiresAtMs"),
         outcome: text("outcome").map(str::to_owned),
         workspace_id: text("workspaceId").map(str::to_owned),
-        settled_at_ms: None,
-        snooze_until_ms: None,
-        triage_revision: None,
+        settled_at_ms: value.get("settledAtMs").and_then(Value::as_u64),
+        snooze_until_ms: value.get("snoozeUntilMs").and_then(Value::as_u64),
+        triage_revision: value.get("triageRevision").and_then(Value::as_u64),
         last_action: None,
         summary_text: None,
         summary_updated_at_ms: None,
@@ -461,7 +461,7 @@ pub async fn overlay_attention_all(
     sessions
 }
 
-/// The daemon's `pending` card (a reference prompt) as the panel's prompt.
+/// The daemon's `pending` card (a reference prompt or open inbox ask) as the panel's prompt.
 pub fn pending_prompt(pending: &Value, screen_revision: Option<&str>) -> Option<PendingPrompt> {
     let text = |key: &str| {
         pending
@@ -469,16 +469,29 @@ pub fn pending_prompt(pending: &Value, screen_revision: Option<&str>) -> Option<
             .and_then(Value::as_str)
             .filter(|text| !text.is_empty())
     };
-    let prompt_id = text("id")?.to_owned();
+    let prompt_id = text("id").or_else(|| text("promptId"))?.to_owned();
     let kind = match text("kind") {
         Some("approval" | "plan") => "approval",
+        Some("permission") => "permission",
         _ => "question",
     };
+    let origin = pending
+        .get("origin")
+        .and_then(|value| serde_json::from_value::<PromptOrigin>(value.clone()).ok())
+        .unwrap_or(PromptOrigin::Screen);
+    let replace_key = text("replaceKey").map(str::to_owned);
+    let blocking = pending
+        .get("blocking")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let secret_meta = pending
+        .get("secretMeta")
+        .and_then(|value| serde_json::from_value::<SecretPromptMeta>(value.clone()).ok());
     Some(PendingPrompt {
-        origin: crate::supervisor::panel_contract::PromptOrigin::Screen,
-        replace_key: None,
-        blocking: false,
-        secret_meta: None,
+        origin,
+        replace_key,
+        blocking,
+        secret_meta,
         prompt_id,
         kind: kind.to_owned(),
         question: text("question")
@@ -486,7 +499,7 @@ pub fn pending_prompt(pending: &Value, screen_revision: Option<&str>) -> Option<
             .unwrap_or_default()
             .to_owned(),
         command: (kind == "approval")
-            .then(|| text("body").map(str::to_owned))
+            .then(|| text("body").or_else(|| text("command")).map(str::to_owned))
             .flatten(),
         options: pending
             .get("options")
@@ -494,12 +507,18 @@ pub fn pending_prompt(pending: &Value, screen_revision: Option<&str>) -> Option<
             .map(|options| {
                 options
                     .iter()
-                    .filter_map(|option| option.get("label").and_then(Value::as_str))
+                    .filter_map(|option| {
+                        option
+                            .as_str()
+                            .or_else(|| option.get("label").and_then(Value::as_str))
+                    })
                     .map(str::to_owned)
                     .collect()
             })
             .unwrap_or_default(),
-        screen_revision: screen_revision.map(str::to_owned),
+        screen_revision: screen_revision
+            .or_else(|| text("screenRevision"))
+            .map(str::to_owned),
     })
 }
 
@@ -1560,6 +1579,75 @@ mod tests {
                 .map(|e| e.sessions[0]["sessionId"].as_str().unwrap())
                 .collect::<Vec<_>>(),
             vec!["sess-h3", "sess-h1", "sess-h2"]
+        );
+    }
+
+    #[test]
+    fn merge_sessions_propagates_triage_and_inbox_prompt_origins() {
+        let labels = HashMap::from([("local".to_string(), "This Mac".to_string())]);
+        let entries = vec![host_entry(
+            "local",
+            vec![
+                json!({
+                    "sessionId": "s-ask",
+                    "state": "blocked",
+                    "settledAtMs": 1234,
+                    "snoozeUntilMs": 5678,
+                    "triageRevision": 3,
+                    "pending": {
+                        "id": "inbox-v1:1",
+                        "kind": "question",
+                        "question": "Deploy now?",
+                        "options": [{ "label": "yes" }, { "label": "no" }],
+                        "origin": "inboxAsk",
+                        "replaceKey": "deploy",
+                        "blocking": true,
+                    }
+                }),
+                json!({
+                    "sessionId": "s-secret",
+                    "state": "blocked",
+                    "triageRevision": 1,
+                    "pending": {
+                        "id": "inbox-v1:2",
+                        "kind": "question",
+                        "question": "Provide GITHUB_TOKEN",
+                        "options": [],
+                        "origin": "inboxSecret",
+                        "blocking": true,
+                        "secretMeta": {
+                            "name": "GITHUB_TOKEN",
+                            "ephemeralPubkeyB64": "pub-a",
+                            "machineAttachPubkeyB64": "pub-b",
+                        }
+                    }
+                }),
+            ],
+            None,
+            false,
+        )];
+
+        let merged = merge_sessions(&labels, &entries, 99);
+        assert_eq!(merged.len(), 2);
+
+        let ask = &merged[0];
+        assert_eq!(ask.settled_at_ms, Some(1234));
+        assert_eq!(ask.snooze_until_ms, Some(5678));
+        assert_eq!(ask.triage_revision, Some(3));
+        let p_ask = ask.pending_prompt.as_ref().expect("ask prompt");
+        assert_eq!(p_ask.origin, PromptOrigin::InboxAsk);
+        assert_eq!(p_ask.replace_key.as_deref(), Some("deploy"));
+        assert!(p_ask.blocking);
+        assert_eq!(p_ask.options, vec!["yes", "no"]);
+
+        let secret = &merged[1];
+        assert_eq!(secret.triage_revision, Some(1));
+        let p_secret = secret.pending_prompt.as_ref().expect("secret prompt");
+        assert_eq!(p_secret.origin, PromptOrigin::InboxSecret);
+        assert!(p_secret.blocking);
+        assert_eq!(
+            p_secret.secret_meta.as_ref().map(|m| m.name.as_str()),
+            Some("GITHUB_TOKEN")
         );
     }
 }

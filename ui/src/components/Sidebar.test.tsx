@@ -4,8 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Worktree } from "../lib/types";
-import { selectUnifiedInboxItems } from "../lib/attentionProjection";
-import { panelSnapshotFixture } from "../lib/supervisorPanel/fixtures";
+import type { AttentionItem } from "../lib/attentionTypes";
 import { resetSessionStatusStoreForTests } from "../lib/sessionStatusStore";
 import { contrastRatio, type ThemeRgbColor } from "../lib/themePalettes";
 import { clearWorkspaceSnapshot, getWorkspaceSnapshot, setWorkspaceSnapshot } from "../state/workspaceSnapshotCache";
@@ -608,22 +607,39 @@ describe("Sidebar navigation", () => {
     }
   });
 
-  it("passes unified Inbox items and focus and dismissal handlers to the popup", async () => {
-    const items = selectUnifiedInboxItems({ snapshot: panelSnapshotFixture });
+  it("passes AttentionItems and focus and dismissal handlers to the popup", async () => {
+    const item: AttentionItem = {
+      key: { type: "session", hostId: "mac", backendSessionId: "relay" },
+      kind: "approval",
+      shelf: "stage",
+      status: { type: "active" },
+      title: "Fix relay reconnect",
+      body: "mac / main",
+      episodeId: "prompt:relay-1",
+      workspaceLabel: "ferryx",
+      worktreeLabel: "main",
+      agentLabel: "Claude",
+      target: { type: "session", hostId: "mac", backendSessionId: "relay", workspaceHint: null },
+      promptAction: null,
+      createdAtMs: 1_000,
+      updatedAtMs: 2_000,
+      turnDurationMs: null,
+      bannerShown: true,
+      muted: false,
+    };
+    const items: AttentionItem[] = [item];
     const onFocusInboxItem = vi.fn();
     const onAcknowledgeInboxItem = vi.fn();
     const onAcknowledgeAllInbox = vi.fn();
     renderSidebar({ inboxItems: items, onFocusInboxItem, onAcknowledgeInboxItem, onAcknowledgeAllInbox });
     fireEvent.click(screen.getByTestId("inbox-open-button"));
     const popup = await screen.findByTestId("inbox-popover");
-    const item = items[0]!;
     fireEvent.click(within(popup).getByRole("button", { name: new RegExp(`^${item.title}`) }));
     expect(onFocusInboxItem).toHaveBeenCalledWith(item);
     fireEvent.click(within(popup).getByRole("button", { name: `Dismiss ${item.title}` }));
     expect(onAcknowledgeInboxItem).toHaveBeenCalledWith(item);
     fireEvent.click(within(popup).getByRole("button", { name: "Mark all read" }));
     expect(onAcknowledgeAllInbox).toHaveBeenCalledOnce();
-    expect(within(popup).getByTestId("inbox-empty")).toBeInTheDocument();
   });
 
   it("closes the Inbox popup from its close button and from Escape", async () => {

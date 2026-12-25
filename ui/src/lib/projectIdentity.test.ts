@@ -9,7 +9,7 @@ import type { RegisteredProject } from "./types";
 const remote: RegisteredProject = { workspaceId: "ssh:opaque", repoRoot: "/repo", gitRoot: "/repo", target: { kind: "ssh", hostId: "build" } };
 const local: RegisteredProject = { workspaceId: "local", repoRoot: "/repo", gitRoot: null };
 function state(project: RegisteredProject): WorkspaceState {
-  return { workspaceId: project.workspaceId, worktrees: [projectRootWorktree(project)], activeWorktreePath: project.repoRoot, layout: createLayoutState(), sessions: {}, unreadTabIds: {}, unreadWorktreePaths: {} };
+  return { workspaceId: project.workspaceId, worktrees: [projectRootWorktree(project)], activeWorktreePath: project.repoRoot, layout: createLayoutState(), sessions: {} };
 }
 
 describe("project target identity", () => {

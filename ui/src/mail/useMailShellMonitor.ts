@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { dispatchNotification } from "@/lib/tauri";
+import { submitLocalAttention } from "@/lib/tauri";
 import {
   callMail,
   DEFAULT_MAIL_SHELL_PREFS,
@@ -26,8 +26,6 @@ export interface ActiveMailOtp {
 export interface UseMailShellMonitorOptions {
   /** True only in desktop runtime (or remote runtime with mailV1). */
   readonly enabled: boolean;
-  /** True for the primary window (coordinates OS notifications & Web Lock ownership). */
-  readonly isPrimary: boolean;
   /** Invoked when the user clicks "Open email" on the OTP banner. */
   readonly onOpenEmail?: (target: MailOpenTarget) => void;
 }
@@ -39,23 +37,6 @@ export interface UseMailShellMonitorResult {
 }
 
 const MAX_SEEN_IDS = 256;
-const ALERT_LOCK_NAME = "ferryx.mail.alert-owner";
-
-async function withAlertLock(run: () => Promise<void>): Promise<void> {
-  const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
-  if (!locks?.request) {
-    await run();
-    return;
-  }
-  try {
-    await locks.request(ALERT_LOCK_NAME, { ifAvailable: true }, async (lock) => {
-      if (!lock) return;
-      await run();
-    });
-  } catch {
-    await run();
-  }
-}
 
 async function isThreadMuted(accountId: string, messageId: string): Promise<boolean> {
   if (!messageId) return false;
@@ -72,17 +53,17 @@ async function isThreadMuted(accountId: string, messageId: string): Promise<bool
 /**
  * Always-on shell monitor for Ferryx Mail.
  *
- * Mounts in the app shell without importing `MailRoot`:
+ * Mounts in every desktop window without importing `MailRoot`:
  * - Subscribes passively (`cmd_mail_watch_passive`), so machines that never configured Mail
  *   never create `mail.db` or trigger an OS keystore prompt.
  * - Keeps the activity rail unread badge live from startup.
- * - Dispatches native OS notifications for new unmuted mail, reminders, and returned snoozes
- *   (respecting `mail_behavior_prefs` and deduplicated across windows via Web Locks).
+ * - Routes unmuted new mail, reminders, and returned snoozes into Rust's
+ *   `DesktopNotificationActor` (`cmd_attention_submit_local`), which deduplicates
+ *   and owns delivery regardless of which window is open.
  * - Surfaces freshly detected verification codes (`otpDetected`) for `MailOtpBanner`.
  */
 export function useMailShellMonitor({
   enabled,
-  isPrimary,
   onOpenEmail,
 }: UseMailShellMonitorOptions): UseMailShellMonitorResult {
   const [activeOtp, setActiveOtp] = useState<ActiveMailOtp | null>(null);
@@ -106,7 +87,6 @@ export function useMailShellMonitor({
     onOpenEmailRef.current?.(target);
   }, [activeOtp]);
 
-  // Auto-clear OTP banner once its expiry timestamp elapses.
   useEffect(() => {
     if (!activeOtp) return;
     const remainingMs = activeOtp.expiresAtMs - Date.now();
@@ -125,9 +105,7 @@ export function useMailShellMonitor({
   useEffect(() => {
     if (!enabled) return;
     let cancelled = false;
-    if (isPrimary) {
-      setShellOwnsMailAlerts(true);
-    }
+    setShellOwnsMailAlerts(true);
 
     const rememberAlertKey = (key: string): boolean => {
       const seen = seenAlertKeysRef.current;
@@ -190,55 +168,41 @@ export function useMailShellMonitor({
           }
           break;
         case "newMail": {
-          if (!isPrimary) break;
           const dedupKey = `new:${event.emailId || event.messageId}`;
           if (!rememberAlertKey(dedupKey)) break;
-          void withAlertLock(async () => {
+          void (async () => {
             if (cancelled || !prefsRef.current.desktopNotifications) return;
             if (await isThreadMuted(event.accountId, event.messageId)) return;
             if (cancelled) return;
-            await dispatchNotification({
+            await submitLocalAttention({
+              type: "mailAlert",
+              accountId: event.accountId,
+              emailId: event.emailId,
               source: "mailArrival",
+              sender: event.sender,
+              subject: event.subject,
+              preview: prefsRef.current.notificationPreview,
               sound: prefsRef.current.soundEnabled ? "system" : "silent",
-              mailSender: event.sender,
-              mailSubject: event.subject,
-              mailPreview: prefsRef.current.notificationPreview,
-              target: {
-                workspaceId: "",
-                sessionId: "",
-                mail: {
-                  accountId: event.accountId,
-                  emailId: event.emailId,
-                },
-              },
             }).catch(() => undefined);
-          });
+          })();
           break;
         }
         case "scheduler": {
-          if (!isPrimary) break;
           if (event.event !== "reminderTriggered" && event.event !== "snoozeTriggered") break;
           const emailId = event.emailId ?? event.itemId;
           const dedupKey = `sched:${event.event}:${event.itemId}:${emailId}`;
           if (!rememberAlertKey(dedupKey)) break;
-          void withAlertLock(async () => {
+          void (async () => {
             if (cancelled || !prefsRef.current.desktopNotifications) return;
-            await dispatchNotification({
+            await submitLocalAttention({
+              type: "mailAlert",
+              accountId: event.accountId ?? "default",
+              emailId,
               source: event.event === "reminderTriggered" ? "mailReminder" : "mailSnooze",
+              preview: prefsRef.current.notificationPreview,
               sound: prefsRef.current.soundEnabled ? "system" : "silent",
-              mailPreview: prefsRef.current.notificationPreview,
-              target: event.accountId && emailId
-                ? {
-                    workspaceId: "",
-                    sessionId: "",
-                    mail: {
-                      accountId: event.accountId,
-                      emailId,
-                    },
-                  }
-                : undefined,
             }).catch(() => undefined);
-          });
+          })();
           break;
         }
         default:
@@ -248,7 +212,6 @@ export function useMailShellMonitor({
 
     const unsubscribe = onMailEvent(handleEvent, { passive: true });
 
-    // Only query unread/prefs if mail is already configured on this machine.
     void getMailStatus().then((status) => {
       if (cancelled) return;
       if (status.configured || status.opened) {
@@ -259,11 +222,9 @@ export function useMailShellMonitor({
     return () => {
       cancelled = true;
       unsubscribe();
-      if (isPrimary) {
-        setShellOwnsMailAlerts(false);
-      }
+      setShellOwnsMailAlerts(false);
     };
-  }, [enabled, isPrimary]);
+  }, [enabled]);
 
   return {
     activeOtp,

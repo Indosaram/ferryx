@@ -1,5 +1,4 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { publishWindowFocus, startWindowFocusBroadcast } from "./notificationLeader";
 import { reportDesktopWindowFocus } from "./tauri";
 
 const FOCUS_REPORT_INTERVAL_MS = 60_000;
@@ -28,7 +27,6 @@ function syncFocusReporting(focused: boolean | null): void {
     focusReportTimer = null;
   }
   if (disposed || focused === null) return;
-  publishWindowFocus(focused);
   void reportFocus(focused);
   if (focused) {
     focusReportTimer = setInterval(() => {
@@ -58,7 +56,6 @@ export function startNativeWindowFocusTracking(): void {
   trackingStarted = true;
   const generation = ++trackingGeneration;
   const isStale = () => disposed || generation !== trackingGeneration;
-  startWindowFocusBroadcast();
 
   void (async () => {
     let receivedFocusEvent = false;

@@ -1,7 +1,7 @@
 // Pure helpers the phone shell still needs after the supervisor panel became the home: the
 // per-machine supervisor view the feed produces, one time format, and the lookup that turns a
 // machine's session id into an openable account option. No React, no transport.
-import { formatAttentionTime } from "../../features/ferryx/attention/attentionModel";
+import { formatAttentionTime } from "../../lib/formatAttentionTime";
 import type { SupervisorSnapshot } from "../../lib/supervisorModel";
 import type { RemoteSupervisorEntry } from "../remoteSupervisor";
 import type { AccountWorktreeOption } from "../useAccountWorktrees";

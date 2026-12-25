@@ -102,25 +102,25 @@ describe("retired supervisor surfaces", () => {
     expect(sources["./lib/storageKeys.ts"]).toMatch(/RETIRED_STORAGE_KEYS[^\n]*=\s*\[\s*"ferryx\.notifications\.history:v1"/);
   });
 
-  it("counts the collapsed sidebar's badge from unifiedCounts.supervisorNeedsYouCount", () => {
+  it("counts the collapsed sidebar's badge from attention.counts.supervisorNeedsYou", () => {
     const app = sources["./App.tsx"];
     expect(app).not.toMatch(/\busePanelDecisionCount\b/);
-    expect(app).toMatch(/collapsed-attention-badge[\s\S]{0,400}unifiedCounts\.supervisorNeedsYouCount/);
+    expect(app).toMatch(/collapsed-attention-badge[\s\S]{0,400}attention\.counts\.supervisorNeedsYou/);
   });
 
-  it("computes Inbox, Worktrees, and Dock badges exclusively through selectUnifiedAttentionCounts", () => {
+  it("reads Inbox and Worktrees badges from the Rust-backed attentionStore", () => {
     const app = sources["./App.tsx"];
     const inbox = sources["./components/sidebar/InboxPopover.tsx"];
     expect(app).toBeDefined();
     expect(inbox).toBeDefined();
-    expect(app).toMatch(/import\s*\{[^}]*\bselectUnifiedAttentionCounts\b[^}]*\}\s*from\s*["']\.\/lib\/attentionProjection["']/);
-    expect(app).toContain("selectUnifiedAttentionCounts(unifiedInboxItems)");
-    expect(app).toContain("setBadgeCount(unifiedCounts.dockBadge)");
-    expect(app).toMatch(/worktreesBadge=\{unifiedCounts\.worktreesBadge\b/);
-    expect(app).toMatch(/inboxCount=\{unifiedCounts\.inboxCount\}/);
+    expect(app).toMatch(/import\s*\{[^}]*\buseAttentionStore\b[^}]*\}\s*from\s*["']\.\/lib\/attentionStore["']/);
+    expect(app).toMatch(/worktreesBadge=\{attention\.counts\.worktreesBadge\b/);
+    expect(app).toMatch(/inboxCount=\{attention\.counts\.inboxStage \+ attention\.counts\.inboxCenter\}/);
     expect(app).not.toMatch(/\bselectGlobalUnreadBadgeCount\b/);
-    expect(inbox).toContain("selectUnifiedInboxItems");
-    expect(inbox).toContain("useSessionStatusSnapshot");
+    expect(app).not.toMatch(/\bNotificationCoordinator\b/);
+    expect(app).not.toMatch(/\bsetBadgeCount\b/);
+    expect(inbox).toContain("useAttentionStore");
+    expect(inbox).toContain("dispatchAttentionAction");
   });
 
   it("keeps App.tsx and InboxPopover.tsx free of duplicate onSupervisorPanelEvent listeners", () => {

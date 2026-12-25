@@ -41,7 +41,7 @@ it("disposes and reinstalls the actual snapshot owner without closing retained P
       cwd: "/repo", backendSessionId: "backend", incarnation: "process", daemonEpoch: "old",
       lifecycle: "running", remoteConnectionState: "reconnecting" } },
     layout: { tabs: [], activeTabId: null, primaryTabId: null, secondaryTabId: null, split: "none", layoutsByTabId: {} },
-    unreadTabIds: {}, unreadWorktreePaths: {},
+
   };
   cache.setWorkspaceSnapshot("hmr", state);
   const persist = vi.fn(async () => {});

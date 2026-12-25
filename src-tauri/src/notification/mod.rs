@@ -1,40 +1,57 @@
-//! Native notification domain.
+//! Native notification and desktop attention domain.
 //!
-//! Rust decides *how* to talk to the OS safely; the frontend decides *whether*
-//! an application event should notify. React state, active-tab knowledge, and
-//! user-event dedupe deliberately stay out of this module.
+//! [`actor::DesktopNotificationActor`] owns the single-authority
+//! [`ferryx_notify::AttentionKernel`]. OS banner submission, audio playback, and
+//! Dock/tray badge mutations stay `pub(super)` inside this module so no
+//! external caller can bypass the actor.
 
 pub mod activation;
 #[cfg(feature = "desktop")]
-pub mod audio;
-pub mod badge;
+pub mod actor;
+#[cfg(feature = "desktop")]
+mod audio;
 /// Screen-capture / privacy suppression of alerts; desktop capture is honestly `Unknown`.
 pub mod capture_guard;
 #[cfg(target_os = "macos")]
-pub mod macos_delegate;
+mod macos_delegate;
+#[cfg(feature = "desktop")]
+mod macos_dock;
 #[cfg(target_os = "macos")]
 mod macos_submission;
 pub mod model;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
-pub mod notify_rust_adapter;
+mod notify_rust_adapter;
 pub mod permission;
-pub mod service;
-
-pub use activation::*;
 #[cfg(feature = "desktop")]
-pub use audio::*;
-pub use badge::*;
+pub mod settings_store;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub mod waiter_registry;
+
+pub use activation::NotificationActivations;
+#[cfg(feature = "desktop")]
+pub use actor::{
+    DesktopNotificationActor, ATTENTION_SNAPSHOT_UPDATED_EVENT, NOTIFICATION_SETTINGS_CHANGED_EVENT,
+};
 pub use model::*;
 pub use permission::*;
-pub use service::*;
 
-/// Open the OS notification settings for rorca.
+/// Installs the macOS `UNUserNotificationCenter` delegate for click & foreground
+/// presentation handling.
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+pub fn install_macos_notification_delegate(
+    activations: std::sync::Arc<NotificationActivations>,
+) -> Option<objc2::rc::Retained<macos_delegate::FerryxNotificationDelegate>> {
+    if permission::macos::has_bundle_identity() {
+        Some(macos_delegate::install_delegate(activations))
+    } else {
+        None
+    }
+}
+
+/// Open the OS notification settings for Ferryx.
 ///
 /// Deliberately narrow: the target is fixed per platform and never accepted
 /// from the frontend, so this cannot become a general URI-open primitive.
-/// On macOS 13 and later the target is the app's own Notifications pane entry,
-/// keyed by the bundle identifier this process is actually running under; the
-/// identifier is read from `NSBundle`, never from IPC.
 pub fn open_system_notification_settings() -> OpenSystemSettingsResult {
     open_system_notification_settings_with_launcher(|program, args| {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -55,10 +72,6 @@ pub const MACOS_LEGACY_NOTIFICATION_SETTINGS_URL: &str =
     "x-apple.systempreferences:com.apple.preference.notifications";
 
 /// Notification settings deep link for a given macOS version and bundle identity.
-///
-/// macOS 13 (Ventura) moved notification settings into System Settings, where
-/// each app's pane is addressable by bundle identifier. Earlier releases only
-/// expose the shared legacy pane, so they keep the fallback target.
 pub fn macos_notification_settings_url(major_version: isize, bundle_id: Option<&str>) -> String {
     if major_version >= 13 {
         if let Some(id) = bundle_id.map(str::trim).filter(|id| !id.is_empty()) {
@@ -80,8 +93,6 @@ pub fn open_system_notification_settings_with_launcher(
         let major_version = NSProcessInfo::processInfo()
             .operatingSystemVersion()
             .majorVersion;
-        // An unbundled binary (dev run, `cargo test`) has no bundle identity and
-        // must not claim an app-specific pane it cannot own.
         let bundle_id = permission::macos::has_bundle_identity()
             .then(|| {
                 NSBundle::mainBundle()
@@ -107,7 +118,6 @@ pub fn open_system_notification_settings_with_launcher(
         }
     }
 
-    // Linux desktop environments have no single notification settings target.
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = launch;
@@ -118,12 +128,6 @@ pub fn open_system_notification_settings_with_launcher(
     }
 }
 
-/// Launch the macOS notification settings pane for an already-resolved
-/// version/bundle pair.
-///
-/// Kept separate from [`open_system_notification_settings_with_launcher`] so the
-/// version gate and the exact `open` invocation can be exercised by a recording
-/// launcher instead of the real `open` binary.
 pub fn open_macos_notification_settings_for(
     major_version: isize,
     bundle_id: Option<&str>,

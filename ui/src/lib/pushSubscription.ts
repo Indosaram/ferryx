@@ -1,3 +1,5 @@
+import { invoke, isTauri } from "@tauri-apps/api/core";
+
 import { requestNativePushPermission } from "./tauri";
 import { isMobileCompanion } from "./clientRuntime";
 import { remotePhoneAlertsStorageKey } from "./storageKeys";
@@ -6,11 +8,20 @@ import { remotePhoneAlertsStorageKey } from "./storageKeys";
 type NativePushRegistration = { token: string; sandbox: boolean };
 
 export type PhoneFinishedMode = "off" | "longTurns" | "everyTurn";
+export type AlertLoudness = "passive" | "active" | "timeSensitive";
+
+export type LoudnessOverrides = {
+  decision?: AlertLoudness;
+  finished?: AlertLoudness;
+  error?: AlertLoudness;
+};
 
 /** What the gateway pushes to this phone; sent with the device token and on every change. */
 export type PhoneAlertPreferences = {
   phoneNeedsInput: boolean;
   phoneFinishedMode: PhoneFinishedMode;
+  phoneErrorEnabled?: boolean;
+  phoneLoudness?: LoudnessOverrides;
 };
 
 /** One gateway request (path relative to the gateway, bearer already attached by the caller). */
@@ -31,6 +42,24 @@ export async function readPhoneAlertState(hostId: string): Promise<PhoneAlertSta
 /** Drops a host's remembered opt-in, for when this phone stops holding that host's device token. */
 export function forgetPhoneAlerts(hostId: string): void {
   localStorage.removeItem(remotePhoneAlertsStorageKey(hostId));
+}
+
+/** Ensures a 32-byte per-grant E2EE seal key in native mobile storage and returns base64url. */
+export async function ensureMobilePushSealKey(grant: string): Promise<string | null> {
+  if (!isTauri()) return null;
+  const trimmedGrant = grant.trim();
+  if (!trimmedGrant) return null;
+  const raw = await invoke<unknown>("cmd_mobile_ensure_push_seal_key", { grant: trimmedGrant });
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    return raw.trim();
+  }
+  if (raw && typeof raw === "object" && "sealKeyB64" in raw) {
+    const value = (raw as { sealKeyB64?: unknown }).sealKeyB64;
+    if (typeof value === "string" && value.trim().length > 0) {
+      return value.trim();
+    }
+  }
+  return null;
 }
 
 /** The "Phone alerts" tap: asks for permission (only here) and registers the APNs token. */
@@ -56,6 +85,24 @@ export async function enablePhoneAlerts(
       jsonPost({ token: registration.token, sandbox: registration.sandbox, ...preferences }),
     );
     if (!res.ok) return "error";
+    const rawBody = await res.text().catch(() => "");
+    let grant: string | null = null;
+    if (rawBody.trim().length > 0) {
+      try {
+        const parsed = JSON.parse(rawBody) as { grant?: unknown };
+        if (typeof parsed?.grant === "string" && parsed.grant.trim().length > 0) {
+          grant = parsed.grant.trim();
+        }
+      } catch {
+        // Non-JSON 2xx response; preserve backwards-compatible registration.
+      }
+    }
+    if (grant !== null) {
+      const sealKeyB64 = await ensureMobilePushSealKey(grant);
+      if (!sealKeyB64) return "error";
+      const sealRes = await request("/api/v1/push/seal-key", jsonPost({ sealKeyB64 }));
+      if (!sealRes.ok) return "error";
+    }
     localStorage.setItem(remotePhoneAlertsStorageKey(hostId), "1");
     return "enabled";
   } catch {

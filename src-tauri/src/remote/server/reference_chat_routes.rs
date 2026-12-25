@@ -940,6 +940,7 @@ pub(super) async fn reference_chat_acknowledge_outcome(
     // The phone's acknowledgement marks the daemon's read state too; a pane without a program
     // status mirror is then still acknowledged.
     let read = agent_control_service::acknowledge_read(&state, &session_id);
+    state.acknowledge_push(&session_id).await;
     match state
         .session_backend
         .acknowledge_agent_outcome(&session_id)

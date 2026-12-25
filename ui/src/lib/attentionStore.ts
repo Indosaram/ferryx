@@ -1,0 +1,422 @@
+import { useSyncExternalStore } from "react";
+
+import { useExternalSelector } from "../state/workspaceStateStore";
+import type { ActivitySummary, TerminalActivity } from "./activity";
+import {
+  EMPTY_ATTENTION_SNAPSHOT,
+  attentionKindToTerminalActivityState,
+  isAttentionItemActive,
+  type AttentionCounts,
+  type AttentionItem,
+  type AttentionKey,
+  type AttentionSnapshot,
+} from "./attentionTypes";
+import { getAttentionSnapshot as fetchAttentionSnapshot, isTauriRuntime, onAttentionSnapshotUpdated } from "./tauri";
+import type { LayoutState, TerminalSession, Worktree } from "./types";
+
+let currentSnapshot: AttentionSnapshot = EMPTY_ATTENTION_SNAPSHOT;
+const listeners = new Set<() => void>();
+let started = false;
+let generation = 0;
+let unlistenFn: (() => void) | null = null;
+let testOverrideActive = false;
+
+function notifyListeners(): void {
+  for (const listener of [...listeners]) {
+    listener();
+  }
+}
+
+function applySnapshot(next: AttentionSnapshot, force = false): void {
+  if (!next || typeof next !== "object") return;
+  if (!force && next.revision < currentSnapshot.revision) return;
+  if (next === currentSnapshot) return;
+  currentSnapshot = next;
+  notifyListeners();
+}
+
+function start(): void {
+  if (started || testOverrideActive || !isTauriRuntime()) return;
+  started = true;
+  const epoch = ++generation;
+
+  void onAttentionSnapshotUpdated((snapshot) => {
+    if (epoch !== generation || testOverrideActive) return;
+    applySnapshot(snapshot);
+  }).then(
+    (unlisten) => {
+      if (epoch !== generation || !started) {
+        unlisten();
+        return;
+      }
+      unlistenFn = unlisten;
+    },
+    () => undefined,
+  );
+
+  void fetchAttentionSnapshot().then(
+    (snapshot) => {
+      if (epoch !== generation || testOverrideActive) return;
+      applySnapshot(snapshot);
+    },
+    () => undefined,
+  );
+}
+
+export function stopAttentionStore(): void {
+  generation += 1;
+  started = false;
+  if (unlistenFn) {
+    const unlisten = unlistenFn;
+    unlistenFn = null;
+    unlisten();
+  }
+}
+
+export function subscribeAttentionSnapshot(listener: () => void): () => void {
+  listeners.add(listener);
+  if (!started) start();
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size === 0) {
+      stopAttentionStore();
+    }
+  };
+}
+
+export function getAttentionSnapshot(): AttentionSnapshot {
+  return currentSnapshot;
+}
+
+export function useAttentionStore(): AttentionSnapshot {
+  return useSyncExternalStore(
+    subscribeAttentionSnapshot,
+    getAttentionSnapshot,
+    getAttentionSnapshot,
+  );
+}
+
+export function useAttentionSelector<T>(
+  selector: (snapshot: AttentionSnapshot) => T,
+  isEqual: (a: T, b: T) => boolean = Object.is,
+): T {
+  return useExternalSelector(
+    subscribeAttentionSnapshot,
+    getAttentionSnapshot,
+    selector,
+    isEqual,
+  );
+}
+
+const selectCounts = (snapshot: AttentionSnapshot): AttentionCounts => snapshot.counts;
+
+export function useAttentionCounts(): AttentionCounts {
+  return useAttentionSelector(selectCounts);
+}
+
+export function setAttentionSnapshotForTests(snapshot: AttentionSnapshot): void {
+  testOverrideActive = true;
+  stopAttentionStore();
+  currentSnapshot = snapshot;
+  notifyListeners();
+}
+
+export function resetAttentionStoreForTests(): void {
+  testOverrideActive = false;
+  stopAttentionStore();
+  currentSnapshot = EMPTY_ATTENTION_SNAPSHOT;
+  listeners.clear();
+}
+
+function itemPriority(item: AttentionItem): number {
+  switch (item.kind) {
+    case "approval":
+    case "question":
+    case "failed":
+      return 3;
+    case "completed":
+      return 2;
+    case "bell":
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+export function selectAttentionByBackendSessionId(
+  snapshot: AttentionSnapshot,
+): Map<string, AttentionItem> {
+  const byBackendId = new Map<string, AttentionItem>();
+  for (const item of snapshot.items) {
+    if (item.key.type !== "session" || !isAttentionItemActive(item)) continue;
+    const bid = item.key.backendSessionId;
+    const existing = byBackendId.get(bid);
+    if (!existing || itemPriority(item) > itemPriority(existing) || (itemPriority(item) === itemPriority(existing) && item.updatedAtMs > existing.updatedAtMs)) {
+      byBackendId.set(bid, item);
+    }
+  }
+  return byBackendId;
+}
+
+export function selectAttentionItemForSession(
+  snapshot: AttentionSnapshot,
+  backendSessionId: string | null | undefined,
+  hostId?: string | null,
+): AttentionItem | null {
+  if (!backendSessionId) return null;
+  let fallback: AttentionItem | null = null;
+  for (const item of snapshot.items) {
+    if (item.key.type !== "session" || item.key.backendSessionId !== backendSessionId || !isAttentionItemActive(item)) {
+      continue;
+    }
+    if (hostId && item.key.hostId === hostId) return item;
+    if (!fallback || itemPriority(item) > itemPriority(fallback)) {
+      fallback = item;
+    }
+  }
+  return fallback;
+}
+
+export function selectAttentionForKey(
+  snapshot: AttentionSnapshot,
+  key: AttentionKey,
+): AttentionItem | null {
+  for (const item of snapshot.items) {
+    if (item.key.type !== key.type) continue;
+    if (
+      key.type === "session" &&
+      item.key.type === "session" &&
+      item.key.hostId === key.hostId &&
+      item.key.backendSessionId === key.backendSessionId
+    ) {
+      return item;
+    }
+    if (
+      key.type === "mail" &&
+      item.key.type === "mail" &&
+      item.key.accountId === key.accountId &&
+      item.key.emailId === key.emailId
+    ) {
+      return item;
+    }
+    if (
+      key.type === "browserApproval" &&
+      item.key.type === "browserApproval" &&
+      item.key.approvalId === key.approvalId
+    ) {
+      return item;
+    }
+  }
+  return null;
+}
+
+/**
+ * Overlays Rust's authoritative active attention onto per-pane `TerminalActivity`
+ * keyed by `backendSessionId`, so pane borders, tab indicators, and worktree dots
+ * reflect Rust's state without duplicating unread bookkeeping in React.
+ */
+export function overlayAttentionOnPaneActivity(
+  snapshot: AttentionSnapshot,
+  sessions: Readonly<Record<string, TerminalSession>>,
+  localActivityBySessionId: Readonly<Record<string, TerminalActivity | undefined>>,
+): Record<string, TerminalActivity> {
+  const byBackendId = selectAttentionByBackendSessionId(snapshot);
+  const result: Record<string, TerminalActivity> = {};
+  for (const [sessionId, session] of Object.entries(sessions)) {
+    const local = localActivityBySessionId[sessionId];
+    const activeItem = session.backendSessionId ? byBackendId.get(session.backendSessionId) : undefined;
+    if (!activeItem) {
+      if (local) {
+        // Local working state stays visible; any stale local done/waiting without an active
+        // Rust attention item is cleared when Rust owns the snapshot (revision > 0).
+        result[sessionId] = snapshot.revision > 0 && local.state !== "working"
+          ? { ...local, seen: true }
+          : local;
+      }
+      continue;
+    }
+    const mappedState = attentionKindToTerminalActivityState(activeItem.kind);
+    if (!mappedState) {
+      if (local) result[sessionId] = local;
+      continue;
+    }
+    // Live local working state takes precedence visually if the pane is actively spinning.
+    if (local?.state === "working" && mappedState === "done") {
+      result[sessionId] = local;
+      continue;
+    }
+    result[sessionId] = {
+      ...(local ?? {
+        state: mappedState,
+        title: activeItem.title,
+        isAgent: activeItem.kind !== "bell",
+        ...(activeItem.agentLabel ? { agentType: activeItem.agentLabel.toLowerCase() } : {}),
+      }),
+      state: mappedState,
+      seen: false,
+      failed: activeItem.kind === "failed",
+      ...(activeItem.kind === "approval" ? { kind: "permission" as const } : activeItem.kind === "question" ? { kind: "question" as const } : {}),
+      ...(activeItem.episodeId ? { episodeId: activeItem.episodeId } : {}),
+    };
+  }
+  return result;
+}
+
+export function overlayAttentionOnTabSummaries(
+  snapshot: AttentionSnapshot,
+  layout: LayoutState,
+  sessions: Readonly<Record<string, TerminalSession>>,
+  localTabActivity: Readonly<Record<string, ActivitySummary | undefined>>,
+): Record<string, ActivitySummary | undefined> {
+  if (snapshot.items.length === 0 && snapshot.revision === 0) return { ...localTabActivity };
+  const byBackendId = selectAttentionByBackendSessionId(snapshot);
+  if (byBackendId.size === 0 && snapshot.revision === 0) return { ...localTabActivity };
+  const result: Record<string, ActivitySummary | undefined> = { ...localTabActivity };
+
+  for (const tab of layout.tabs) {
+    const paneLayout = layout.layoutsByTabId?.[tab.id];
+    const sids = new Set<string>();
+    if (paneLayout) {
+      for (const sid of Object.values(paneLayout.sessionIdsByLeafId)) sids.add(sid);
+    } else if ("sessionId" in tab && tab.sessionId) {
+      sids.add(tab.sessionId);
+    }
+
+    let waitingCount = 0;
+    let doneCount = 0;
+    let failedCount = 0;
+    let hasUnread = false;
+    for (const sid of sids) {
+      const bid = sessions[sid]?.backendSessionId;
+      const item = bid ? byBackendId.get(bid) : undefined;
+      if (!item) continue;
+      if (item.kind === "failed") {
+        failedCount += 1;
+        waitingCount += 1;
+      } else if (item.kind === "approval" || item.kind === "question") {
+        waitingCount += 1;
+      } else if (item.kind === "completed") {
+        doneCount += 1;
+        hasUnread = true;
+      } else if (item.kind === "bell") {
+        hasUnread = true;
+      }
+    }
+
+    const base = result[tab.id];
+    if (waitingCount === 0 && doneCount === 0 && failedCount === 0 && !hasUnread) {
+      if (base && snapshot.revision > 0 && (base.hasWaiting || base.hasDone || base.hasUnread || base.hasFailed)) {
+        result[tab.id] = {
+          ...base,
+          waitingCount: 0,
+          doneCount: 0,
+          failedCount: 0,
+          hasWaiting: false,
+          hasDone: false,
+          hasUnread: false,
+          hasFailed: false,
+        };
+      }
+      continue;
+    }
+
+    result[tab.id] = {
+      workingCount: base?.workingCount ?? 0,
+      runningCount: base?.runningCount ?? 0,
+      hasWorking: base?.hasWorking ?? false,
+      waitingCount: Math.max(base?.waitingCount ?? 0, waitingCount),
+      doneCount: Math.max(base?.doneCount ?? 0, doneCount),
+      failedCount: Math.max(base?.failedCount ?? 0, failedCount),
+      hasWaiting: (base?.hasWaiting ?? false) || waitingCount > 0,
+      hasDone: (base?.hasDone ?? false) || doneCount > 0,
+      hasUnread: (base?.hasUnread ?? false) || hasUnread,
+      hasFailed: (base?.hasFailed ?? false) || failedCount > 0,
+      ...(base?.agentType ? { agentType: base.agentType } : {}),
+      ...(failedCount > 0 ? { outcome: "error" as const } : base?.outcome ? { outcome: base.outcome } : {}),
+    };
+  }
+  return result;
+}
+
+export function overlayAttentionOnWorktreeSummaries(
+  snapshot: AttentionSnapshot,
+  worktrees: readonly Worktree[],
+  sessions: Readonly<Record<string, TerminalSession>>,
+  localWorktreeActivity: Readonly<Record<string, ActivitySummary | undefined>>,
+): Record<string, ActivitySummary | undefined> {
+  if (snapshot.items.length === 0 && snapshot.revision === 0) return { ...localWorktreeActivity };
+  const byBackendId = selectAttentionByBackendSessionId(snapshot);
+  const result: Record<string, ActivitySummary | undefined> = { ...localWorktreeActivity };
+
+  const itemsByWorktreePath = new Map<string, AttentionItem[]>();
+  for (const session of Object.values(sessions)) {
+    const item = session.backendSessionId ? byBackendId.get(session.backendSessionId) : undefined;
+    if (!item) continue;
+    const wtPath = session.worktreePath ?? session.cwd;
+    if (!wtPath) continue;
+    const list = itemsByWorktreePath.get(wtPath) ?? [];
+    list.push(item);
+    itemsByWorktreePath.set(wtPath, list);
+  }
+
+  for (const wt of worktrees) {
+    const items = itemsByWorktreePath.get(wt.path) ?? [];
+    const base = result[wt.path];
+    if (items.length === 0) {
+      if (base && snapshot.revision > 0 && (base.hasWaiting || base.hasDone || base.hasUnread || base.hasFailed)) {
+        result[wt.path] = {
+          ...base,
+          waitingCount: 0,
+          doneCount: 0,
+          failedCount: 0,
+          hasWaiting: false,
+          hasDone: false,
+          hasUnread: false,
+          hasFailed: false,
+        };
+      }
+      continue;
+    }
+
+    let waitingCount = 0;
+    let doneCount = 0;
+    let failedCount = 0;
+    let hasUnread = false;
+    for (const item of items) {
+      if (item.kind === "failed") {
+        failedCount += 1;
+        waitingCount += 1;
+      } else if (item.kind === "approval" || item.kind === "question") {
+        waitingCount += 1;
+      } else if (item.kind === "completed") {
+        doneCount += 1;
+        hasUnread = true;
+      } else if (item.kind === "bell") {
+        hasUnread = true;
+      }
+    }
+
+    result[wt.path] = {
+      workingCount: base?.workingCount ?? 0,
+      runningCount: base?.runningCount ?? 0,
+      hasWorking: base?.hasWorking ?? false,
+      waitingCount: Math.max(base?.waitingCount ?? 0, waitingCount),
+      doneCount: Math.max(base?.doneCount ?? 0, doneCount),
+      failedCount: Math.max(base?.failedCount ?? 0, failedCount),
+      hasWaiting: (base?.hasWaiting ?? false) || waitingCount > 0,
+      hasDone: (base?.hasDone ?? false) || doneCount > 0,
+      hasUnread: (base?.hasUnread ?? false) || hasUnread,
+      hasFailed: (base?.hasFailed ?? false) || failedCount > 0,
+      ...(base?.agentType ? { agentType: base.agentType } : {}),
+      ...(failedCount > 0 ? { outcome: "error" as const } : base?.outcome ? { outcome: base.outcome } : {}),
+    };
+  }
+  return result;
+}
+
+if (import.meta.hot) {
+  import.meta.hot.dispose(() => {
+    stopAttentionStore();
+    listeners.clear();
+  });
+}

@@ -8,9 +8,6 @@ import type { WorkspaceState } from "./workspaceStore";
  */
 const VOLATILE_KEYS: ReadonlySet<string> = new Set<keyof WorkspaceState>([
   "activityBySessionId",
-  "unreadTabIds",
-  "bellUnreadTabIds",
-  "unreadWorktreePaths",
   "attentionEpisodeAtBySession",
   "attentionSuppressions",
 ]);

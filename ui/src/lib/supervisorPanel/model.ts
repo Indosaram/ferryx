@@ -2,7 +2,7 @@
 // `applyPanelEvent` folds owner event frames into a PanelSnapshot and
 // `buildPanelView` derives the sections the panel renders. No I/O, no clocks:
 // callers pass `nowMs`.
-import { backendSessionIdOf, effectiveAttentionGroup, groupOf, hostIdOf, isDemandLive, type AttentionGroup } from "../attentionGroup";
+import { backendSessionIdOf, effectiveAttentionGroup, groupOf, hostIdOf, isDemandLive, type AttentionGroup } from "./sessionAttention";
 import {
   failedDeliveryState,
   isOutcomeUnknownCode,

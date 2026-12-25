@@ -1242,10 +1242,20 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::AcknowledgeAgentOutcome { session_id, expected_episode }) => {
+                    let current_episode = self.remote_state.agent_events.episode_id(&session_id);
+                    let should_clear_push = match expected_episode.as_deref() {
+                        Some(expected) => current_episode.as_deref() == Some(expected),
+                        None => true,
+                    };
                     match crate::remote::server::agent_control_service::acknowledge_outcome_episode(
                         &self.remote_state, &session_id, expected_episode.as_deref(),
                     ).await {
-                        Ok(()) => DaemonResponse::AcknowledgeAgentOutcomeOk,
+                        Ok(()) => {
+                            if should_clear_push {
+                                let _ = self.remote_state.acknowledge_push(&session_id).await;
+                            }
+                            DaemonResponse::AcknowledgeAgentOutcomeOk
+                        }
                         Err(crate::remote::backend::OutcomeAckError::UnknownSession) => {
                             daemon_session_not_found(&session_id, "daemon_acknowledge_outcome")
                         }
@@ -2712,8 +2722,18 @@ impl DaemonServer {
                     DaemonResponse::RemoteGetActiveSelectionOk { selection }
                 }
                 Ok(DaemonRequest::RemoteSetWindowFocused { focused }) => {
+                    self.session_service
+                        .desktop_presence
+                        .set_legacy_focused(focused);
                     self.remote_state.set_desktop_window_focused(focused);
                     DaemonResponse::RemoteSetWindowFocusedOk
+                }
+                Ok(DaemonRequest::UpdateDesktopPresence { presence }) => {
+                    self.session_service
+                        .desktop_presence
+                        .update(presence.clone());
+                    self.remote_state.update_desktop_presence(presence);
+                    DaemonResponse::UpdateDesktopPresenceOk
                 }
                 Ok(DaemonRequest::SetSessionVisibility { session_id, visible }) => {
                     self.stream_attachments

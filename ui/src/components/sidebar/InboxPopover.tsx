@@ -2,47 +2,65 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createPortal } from "react-dom";
 import { ChevronDown, ChevronRight, Ellipsis, X } from "lucide-react";
 
+import { useAttentionStore } from "../../lib/attentionStore";
+import {
+  attentionKeyString,
+  attentionLocationLabel,
+  sessionRefOfKey,
+  type AttentionItem,
+  type AttentionKind,
+  type ChattyPrompt,
+  type RespondPromptAction,
+} from "../../lib/attentionTypes";
 import { cn } from "../../lib/cn";
+import { formatAttentionTime } from "../../lib/formatAttentionTime";
+import { useSessionStatusSnapshot, refreshSessionStatusStore } from "../../lib/sessionStatusStore";
 import { floatingSurface } from "../../lib/surface";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import type { PanelEvent, PanelSnapshot } from "../../lib/supervisorPanel/contract";
 import { desktopPanelActions } from "../../lib/supervisorPanel/desktopActions";
 import { desktopSessionTriagePort } from "../../lib/supervisorPanel/desktopTriagePort";
-import { useSessionTriage, type SessionTriagePort } from "../../lib/supervisorPanel/usePanelAttention";
-import {
-  partitionAttentionShelves,
-  selectUnifiedInboxItems,
-  type ChattyPrompt,
-  type RespondPromptAction,
-  type UnifiedAttentionKind,
-  type UnifiedInboxItem,
-} from "../../lib/attentionProjection";
-import { isEpisodeOptimisticallyAcked, recordOptimisticAck, refreshSessionStatusStore, useSessionStatusSnapshot } from "../../lib/sessionStatusStore";
-import { formatAttentionTime } from "../../features/ferryx/attention/attentionModel";
-import { PromptActionControls, type PromptActionRespondResult } from "../notification/AttentionAskPanel";
+import { buildPanelView } from "../../lib/supervisorPanel/model";
+import { type SessionTriagePort } from "../../lib/supervisorPanel/usePanelAttention";
+import { dispatchAttentionAction } from "../../lib/tauri";
+import { requestOpenMailEmail } from "../../mail/shellTransport";
+import { PromptActionControls, type PromptActionRespondResult } from "../notification/PromptActionControls";
+import { LiveDecision } from "../supervisorPanel/LiveDecision";
+import { useDesktopSecretRequest } from "../supervisorPanel/DesktopSecretRequest";
+import { OverflowMenu } from "../supervisorPanel/controls";
+import { triageMenuItems } from "../supervisorPanel/Rows";
+import { useModalDialog } from "../useModalDialog";
 import { IconButton } from "../ui/IconButton";
 import { SuccessCheck } from "../ui/sonner";
-import { useModalDialog } from "../useModalDialog";
-import { LiveDecision } from "../supervisorPanel/LiveDecision";
-import { OverflowMenu } from "../supervisorPanel/controls";
-import { useDesktopSecretRequest } from "../supervisorPanel/DesktopSecretRequest";
-import { triageControlsFor, triageMenuItems } from "../supervisorPanel/Rows";
 
-const KIND_LABEL: Record<UnifiedAttentionKind, string> = {
+const KIND_LABEL: Record<AttentionKind, string> = {
   approval: "Approval",
   question: "Question",
   failed: "Failed",
   completed: "Done",
   bell: "Bell",
+  mail: "Mail",
+  system: "Notice",
 };
 
-const KIND_STYLE: Record<UnifiedAttentionKind, string> = {
+const KIND_STYLE: Record<AttentionKind, string> = {
   approval: "bg-status-warning/15 text-status-warning",
   question: "bg-status-warning/15 text-status-warning",
   failed: "bg-destructive/15 text-destructive",
   completed: "bg-status-success/15 text-status-success",
   bell: "bg-status-working/15 text-status-working",
+  mail: "bg-primary/15 text-primary",
+  system: "bg-muted text-muted-foreground",
 };
+
+function nextMorning0900Ms(nowMs: number): number {
+  const date = new Date(nowMs);
+  date.setHours(9, 0, 0, 0);
+  if (date.getTime() <= nowMs) {
+    date.setDate(date.getDate() + 1);
+  }
+  return date.getTime();
+}
 
 export type InboxPopoverProps = {
   onClose: () => void;
@@ -50,32 +68,26 @@ export type InboxPopoverProps = {
   load?: () => Promise<PanelSnapshot>;
   subscribe?: (handler: (event: PanelEvent) => void) => Promise<() => void>;
   actionsFor?: (input: { openSession: (sessionRef: string) => void; onChanged: () => void }) => PanelActions;
-  /** Session Done / Snooze / Undo and inbox answers; the default is this daemon's agent control. */
   triagePortFor?: (input: { onChanged: () => void }) => SessionTriagePort | null;
   now?: () => number;
-  items?: readonly UnifiedInboxItem[];
-  onFocusItem?: (item: UnifiedInboxItem) => void;
-  onAcknowledgeItem?: (item: UnifiedInboxItem) => void;
+  items?: readonly AttentionItem[];
+  onFocusItem?: (item: AttentionItem) => void;
+  onAcknowledgeItem?: (item: AttentionItem) => void;
   onAcknowledgeAll?: () => void;
-  /** Signal emitted when a background session reaches CHATTY_THRESHOLD (10) alerts. */
   chattyPrompt?: ChattyPrompt | null;
-  /** Callback wired to backend `mute_session_notifications(session_id, muted)`. */
-  onMuteSessionNotifications?: (sessionId: string, muted: boolean) => Promise<void> | void;
-  /** Optional externally managed set of muted session IDs. */
+  onMuteSessionNotifications?: (sessionRef: string, muted: boolean) => Promise<void> | void;
   mutedSessionIds?: ReadonlySet<string>;
-  /** Callback wired to backend `respond_prompt_action(session_id, request)`. */
   onRespondPromptAction?: (
     request: RespondPromptAction,
-    context: { sessionId: string | null; item: UnifiedInboxItem },
+    context: { sessionRef: string | null; item: AttentionItem },
   ) => Promise<PromptActionRespondResult> | PromptActionRespondResult;
-  /** Optional jump handler when clicking Review plan on a PlanReview PromptAction. */
-  onReviewPlan?: (item: UnifiedInboxItem) => void;
+  onReviewPlan?: (item: AttentionItem) => void;
 };
 
 /**
- * One unread queue for local, fleet and peer-window attention, split into an action-first Stage
- * shelf and a collapsible secondary Center shelf. Escalations use the same guarded answer
- * controls as the Supervisor panel, inline with the session that needs the owner.
+ * Stateless Attention Inbox rendered from `useAttentionStore()` (`stage`, `center`,
+ * `chattyPrompt`, `mutedSessions`) with actions routed straight to Rust via
+ * `dispatchAttentionAction`.
  */
 export function InboxPopover({
   onClose,
@@ -89,16 +101,15 @@ export function InboxPopover({
   onFocusItem,
   onAcknowledgeItem,
   onAcknowledgeAll,
-  chattyPrompt = null,
+  chattyPrompt: providedChattyPrompt,
   onMuteSessionNotifications,
   mutedSessionIds,
   onRespondPromptAction,
   onReviewPlan,
 }: InboxPopoverProps) {
+  const attention = useAttentionStore();
   const snapshot = useSessionStatusSnapshot({ load, subscribe });
   const [refreshed, setRefreshed] = useState<{ baseline: PanelSnapshot; next: PanelSnapshot } | null>(null);
-  const [dismissed, setDismissed] = useState<ReadonlySet<string>>(() => new Set());
-  const [localMutedOverrides, setLocalMutedOverrides] = useState<ReadonlyMap<string, boolean>>(() => new Map());
   const [centerOpen, setCenterOpen] = useState(true);
   const [reconcileNotice, setReconcileNotice] = useState<string | null>(null);
   const [host, setHost] = useState<HTMLElement | null>(null);
@@ -114,8 +125,6 @@ export function InboxPopover({
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
-  // A press anywhere outside the popup closes it. The Inbox button is excluded so its own click
-  // toggles instead of closing and reopening, and so is any other dialog stacked above it.
   useEffect(() => {
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target;
@@ -127,8 +136,6 @@ export function InboxPopover({
     return () => document.removeEventListener("pointerdown", handlePointerDown, true);
   }, []);
 
-  // Portalled to <body> so the popup sits above the sidebar's scroller; role="dialog" is what
-  // makes a native terminal surface yield to it.
   useLayoutEffect(() => {
     const element = document.createElement("div");
     element.setAttribute("data-testid", "inbox-popover-host");
@@ -139,28 +146,27 @@ export function InboxPopover({
     };
   }, []);
 
-  // The sidebar clips its own children, so the popup cannot be a child of the button. It opens
-  // beside the button it belongs to instead of at the window's right edge, and flips to the
-  // button's left when the window has no room on the right.
   useLayoutEffect(() => {
-    const trigger = document.querySelector<HTMLElement>('[data-testid="inbox-open-button"]');
-    if (!trigger) return;
-    const rect = trigger.getBoundingClientRect();
-    const margin = 8;
-    const width = Math.min(380, window.innerWidth - margin * 2);
-    const right = rect.right + margin;
-    const left = right + width <= window.innerWidth - margin ? right : Math.max(margin, rect.left - width - margin);
-    setPosition({ left, top: Math.min(rect.bottom + 6, Math.max(margin, window.innerHeight - 120)) });
+    const computePosition = () => {
+      const trigger = document.querySelector<HTMLElement>('[data-testid="inbox-open-button"]');
+      if (!trigger) return;
+      const rect = trigger.getBoundingClientRect();
+      const margin = 8;
+      const width = Math.min(380, window.innerWidth - margin * 2);
+      const right = rect.right + margin;
+      const left = right + width <= window.innerWidth - margin ? right : Math.max(margin, rect.left - width - margin);
+      setPosition({ left, top: Math.min(rect.bottom + 6, Math.max(margin, window.innerHeight - 120)) });
+    };
+    computePosition();
+    window.addEventListener("resize", computePosition);
+    return () => window.removeEventListener("resize", computePosition);
   }, []);
 
-
-  // Ages ("waiting 23 min") move without an event; one slow tick keeps them honest.
   useEffect(() => {
     const timer = window.setInterval(() => setTick(now()), 30_000);
     return () => window.clearInterval(timer);
   }, [now]);
 
-  // Default live mode refreshes the shared store, never creates a second panel subscription.
   const reload = useCallback(() => {
     const read = loadRef.current;
     if (!read) { void refreshSessionStatusStore(); return; }
@@ -173,158 +179,228 @@ export function InboxPopover({
 
   const actions = useMemo(() => actionsFor({ openSession: onFocusSession, onChanged: reload }), [actionsFor, onFocusSession, reload]);
   const triagePort = useMemo(() => triagePortFor({ onChanged: reload }), [triagePortFor, reload]);
-  const triage = useSessionTriage(triagePort, snapshot.sessions);
-  const source = refreshed?.baseline === snapshot ? refreshed.next : snapshot;
-  const { apply: applyTriage } = triage;
-  const shown = useMemo(() => applyTriage(source), [applyTriage, source]);
+  const shown = refreshed?.baseline === snapshot ? refreshed.next : snapshot;
   const secretRequestFor = useDesktopSecretRequest(shown, triagePort);
-  const triageItemsFor = (sessionRef: string | null | undefined) => {
-    const session = sessionRef ? shown.sessions.find((candidate) => candidate.sessionRef === sessionRef) : undefined;
-    return session ? triageMenuItems(triageControlsFor(triage, session)) : [];
-  };
+  const decisionsByRef = useMemo(() => {
+    const decisions = buildPanelView(shown, { nowMs: tick }).decisions;
+    return new Map(decisions.map((decision) => [decision.sessionRef, decision]));
+  }, [shown, tick]);
 
-  const occurrence = (item: UnifiedInboxItem) => JSON.stringify([item.key, item.promptId ?? item.episodeId]);
+  const chattyPrompt = providedChattyPrompt !== undefined ? providedChattyPrompt : (attention.chattyPrompt ?? null);
   const effectiveMutedSessions = useMemo(() => {
-    const next = new Set<string>(mutedSessionIds ?? []);
-    if (chattyPrompt?.muted) next.add(chattyPrompt.sessionId);
-    for (const [sessionId, muted] of localMutedOverrides) {
-      if (muted) next.add(sessionId);
-      else next.delete(sessionId);
+    const next = new Set<string>(attention.mutedSessions);
+    if (mutedSessionIds) {
+      for (const id of mutedSessionIds) next.add(id);
     }
+    if (chattyPrompt?.muted) next.add(chattyPrompt.sessionRef);
     return next;
-  }, [chattyPrompt, localMutedOverrides, mutedSessionIds]);
+  }, [attention.mutedSessions, chattyPrompt, mutedSessionIds]);
 
   const isChattyMuted = chattyPrompt
-    ? localMutedOverrides.get(chattyPrompt.sessionId) ?? (mutedSessionIds?.has(chattyPrompt.sessionId) || chattyPrompt.muted)
+    ? chattyPrompt.muted || effectiveMutedSessions.has(chattyPrompt.sessionRef)
     : false;
 
   const toggleChattyMute = async () => {
     if (!chattyPrompt) return;
     const nextMuted = !isChattyMuted;
-    setLocalMutedOverrides((current) => {
-      const next = new Map(current);
-      next.set(chattyPrompt.sessionId, nextMuted);
-      return next;
-    });
     try {
-      await onMuteSessionNotifications?.(chattyPrompt.sessionId, nextMuted);
+      if (onMuteSessionNotifications) {
+        await onMuteSessionNotifications(chattyPrompt.sessionRef, nextMuted);
+      } else {
+        await dispatchAttentionAction({
+          type: "muteSession",
+          sessionRef: chattyPrompt.sessionRef,
+          muted: nextMuted,
+        });
+      }
     } catch (error) {
       console.warn("mute session notifications failed", error);
     }
   };
 
-  const items = (providedItems ?? selectUnifiedInboxItems({ snapshot: shown, nowMs: tick }))
-    .filter((item) => !dismissed.has(occurrence(item))
-      && !isEpisodeOptimisticallyAcked(item.sessionRef ?? item.key, item.promptId ? undefined : item.episodeId, item.promptId));
-  const shelves = useMemo(
-    () => partitionAttentionShelves(items, { nowMs: tick, mutedSessionIds: effectiveMutedSessions }),
-    [items, tick, effectiveMutedSessions],
-  );
-
-  const acknowledge = (item: UnifiedInboxItem) => {
-    recordOptimisticAck(item.sessionRef ?? item.key, item.episodeId, item.promptId);
-    setDismissed((current) => new Set([...current, occurrence(item)]));
-    onAcknowledgeItem?.(item);
-  };
-  const acknowledgeAll = () => {
-    for (const item of items) {
-      recordOptimisticAck(item.sessionRef ?? item.key, item.episodeId, item.promptId);
+  const stageItems = useMemo(() => {
+    if (providedItems !== undefined) {
+      return providedItems.filter((item) => item.status.type === "active" && item.shelf === "stage");
     }
-    setDismissed((current) => new Set([...current, ...items.map(occurrence)]));
-    if (onAcknowledgeAll) onAcknowledgeAll();
-    else for (const item of items) onAcknowledgeItem?.(item);
+    return attention.stage;
+  }, [attention.stage, providedItems]);
+
+  const centerItems = useMemo(() => {
+    if (providedItems !== undefined) {
+      return providedItems.filter((item) => item.status.type === "active" && item.shelf === "center");
+    }
+    return attention.center;
+  }, [attention.center, providedItems]);
+
+  const totalCount = stageItems.length + centerItems.length;
+
+  const acknowledge = (item: AttentionItem) => {
+    if (onAcknowledgeItem) {
+      onAcknowledgeItem(item);
+    } else {
+      void dispatchAttentionAction({ type: "acknowledge", key: item.key });
+    }
   };
-  // Clearing the last item while the popup is open earns the one-shot check; opening an
-  // already-empty inbox shows the plain empty state.
+
+  const acknowledgeAll = () => {
+    if (onAcknowledgeAll) {
+      onAcknowledgeAll();
+    } else {
+      void dispatchAttentionAction({ type: "acknowledgeAll" });
+    }
+  };
+
   const [caughtUp, setCaughtUp] = useState(false);
   const hadItemsRef = useRef(false);
   useLayoutEffect(() => {
-    if (items.length > 0) {
+    if (totalCount > 0) {
       hadItemsRef.current = true;
       setCaughtUp(false);
     } else if (hadItemsRef.current) {
       hadItemsRef.current = false;
       setCaughtUp(true);
     }
-  }, [items.length]);
-  const focus = (item: UnifiedInboxItem) => {
-    if (onFocusItem) onFocusItem(item);
-    else if (item.sessionRef) onFocusSession(item.sessionRef);
+  }, [totalCount]);
+
+  const focus = (item: AttentionItem) => {
+    if (onFocusItem) {
+      onFocusItem(item);
+      return;
+    }
+    acknowledge(item);
+    if (item.target?.type === "session") {
+      onFocusSession(`${item.target.hostId}:${item.target.backendSessionId}`);
+      return;
+    }
+    if (item.target?.type === "supervisorDecision") {
+      onFocusSession(item.target.sessionRef);
+      return;
+    }
+    if (item.target?.type === "mail") {
+      requestOpenMailEmail({ accountId: item.target.accountId, emailId: item.target.emailId });
+      onClose();
+      return;
+    }
+    if (item.key.type === "mail") {
+      requestOpenMailEmail({ accountId: item.key.accountId, emailId: item.key.emailId });
+      onClose();
+      return;
+    }
+    const ref = sessionRefOfKey(item.key);
+    if (ref) {
+      onFocusSession(ref);
+      return;
+    }
+    onClose();
   };
 
-  const handlePromptActionSettled = (item: UnifiedInboxItem) => {
+  const handlePromptActionSettled = (item: AttentionItem) => {
     setReconcileNotice(`"${item.title}" was already settled. Shelf state refreshed.`);
-    setDismissed((current) => new Set([...current, occurrence(item)]));
+    void dispatchAttentionAction({ type: "settle", key: item.key });
     reload();
   };
 
-  const renderItem = (item: UnifiedInboxItem) => (
-    <li key={occurrence(item)}>
-      <section aria-label={`Inbox item for ${item.title}`} className="group relative rounded-lg border border-border bg-card">
-        <button
-          type="button"
-          aria-label={[item.title, KIND_LABEL[item.kind], item.locationLabel].filter(Boolean).join(", ")}
-          className="flex w-full min-w-0 flex-col rounded-lg py-2 pl-2.5 pr-8 text-left transition-colors hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          onClick={() => focus(item)}
-        >
-          <span className="flex min-w-0 items-center gap-1.5">
-            <span className={cn("shrink-0 rounded px-1.5 py-px text-[11px] font-semibold", KIND_STYLE[item.kind])}>
-              {KIND_LABEL[item.kind]}
+  const triageItemsFor = (item: AttentionItem) => {
+    if (item.key.type !== "session") return [];
+    return triageMenuItems({
+      pending: false,
+      onDone: () => void dispatchAttentionAction({ type: "settle", key: item.key }),
+      onSnooze1h: () =>
+        void dispatchAttentionAction({ type: "snooze", key: item.key, untilMs: now() + 3_600_000 }),
+      onSnoozeUntil0900: () =>
+        void dispatchAttentionAction({ type: "snooze", key: item.key, untilMs: nextMorning0900Ms(now()) }),
+    });
+  };
+
+  const renderItem = (item: AttentionItem) => {
+    const itemKey = attentionKeyString(item.key);
+    const sessionRef = sessionRefOfKey(item.key);
+    const location = attentionLocationLabel(item);
+    const decision = sessionRef ? decisionsByRef.get(sessionRef) ?? null : null;
+    const isSnoozed = item.status.type === "snoozed";
+    const hostLabel = item.key.type === "session" && item.key.hostId !== "local" ? item.key.hostId : null;
+    const triageItems = triageItemsFor(item);
+
+    return (
+      <li key={itemKey}>
+        <section aria-label={`Inbox item for ${item.title}`} className="group relative rounded-lg border border-border bg-card">
+          <button
+            type="button"
+            aria-label={[item.title, KIND_LABEL[item.kind], location].filter(Boolean).join(", ")}
+            className="flex w-full min-w-0 flex-col rounded-lg py-2 pl-2.5 pr-8 text-left transition-colors hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            onClick={() => focus(item)}
+          >
+            <span className="flex min-w-0 items-center gap-1.5">
+              <span className={cn("shrink-0 rounded px-1.5 py-px text-[11px] font-semibold", KIND_STYLE[item.kind])}>
+                {KIND_LABEL[item.kind]}
+              </span>
+              {!decision ? <span className="min-w-0 truncate text-[12px] font-semibold text-foreground">{item.title}</span> : null}
+              {!decision && hostLabel ? <span className="shrink-0 rounded bg-muted px-1 text-[11px] text-muted-foreground">{hostLabel}</span> : null}
+              {isSnoozed ? (
+                <span className="shrink-0 rounded bg-muted px-1 text-[11px] text-muted-foreground">Snoozed</span>
+              ) : null}
+              <time className="ml-auto shrink-0 text-[11px] tabular-nums text-muted-foreground">{formatAttentionTime(item.updatedAtMs, tick)}</time>
             </span>
-            {!item.decision ? <span className="min-w-0 truncate text-[12px] font-semibold text-foreground">{item.title}</span> : null}
-            {!item.decision && item.hostLabel ? <span className="shrink-0 rounded bg-muted px-1 text-[11px] text-muted-foreground">{item.hostLabel}</span> : null}
-            {item.triageState === "snoozed" ? (
-              <span className="shrink-0 rounded bg-muted px-1 text-[11px] text-muted-foreground">Snoozed</span>
+            {location ? <span className="mt-0.5 min-w-0 truncate text-[11px] text-muted-foreground">{location}</span> : null}
+            {!decision && !item.promptAction && item.body && item.body !== location ? (
+              <span title={item.body} className="mt-1 line-clamp-2 min-w-0 break-words rounded border border-border bg-background/40 px-1.5 py-0.5 font-mono text-[11px] leading-snug text-foreground/85">
+                {item.body}
+              </span>
             ) : null}
-            <time className="ml-auto shrink-0 text-[11px] tabular-nums text-muted-foreground">{formatAttentionTime(item.returnAtMs, tick)}</time>
-          </span>
-          {item.locationLabel ? <span className="mt-0.5 min-w-0 truncate text-[11px] text-muted-foreground">{item.locationLabel}</span> : null}
-          {!item.decision && !item.promptAction && item.reason ? (
-            <span title={item.reason} className="mt-1 line-clamp-2 min-w-0 break-words rounded border border-border bg-background/40 px-1.5 py-0.5 font-mono text-[11px] leading-snug text-foreground/85">
-              {item.reason}
-            </span>
+          </button>
+          <IconButton
+            label={`Dismiss ${item.title}`}
+            size="sm"
+            onClick={() => acknowledge(item)}
+            className="absolute right-1 top-1.5 opacity-0 focus-visible:opacity-100 group-hover:opacity-100"
+          >
+            <X className="size-3" />
+          </IconButton>
+          {item.promptAction ? (
+            <div className="px-2 pb-2">
+              <PromptActionControls
+                action={item.promptAction}
+                episodeId={item.episodeId ?? itemKey}
+                sessionId={sessionRef}
+                onRespond={
+                  onRespondPromptAction
+                    ? (request, ctx) => onRespondPromptAction(request, { sessionRef: ctx.sessionId, item })
+                    : sessionRef
+                      ? async (request) => {
+                          await dispatchAttentionAction({
+                            type: "respondPromptAction",
+                            sessionRef,
+                            episodeId: request.episodeId,
+                            choice: request.actionChoice,
+                          });
+                          return { ok: true as const };
+                        }
+                      : undefined
+                }
+                onReviewPlan={onReviewPlan ? () => onReviewPlan(item) : undefined}
+                onSettled={() => handlePromptActionSettled(item)}
+              />
+            </div>
           ) : null}
-        </button>
-        <IconButton
-          label={`Dismiss ${item.title}`}
-          size="sm"
-          onClick={() => acknowledge(item)}
-          className="absolute right-1 top-1.5 opacity-0 focus-visible:opacity-100 group-hover:opacity-100"
-        >
-          <X className="size-3" />
-        </IconButton>
-        {item.promptAction ? (
-          <div className="px-2 pb-2">
-            <PromptActionControls
-              action={item.promptAction}
-              episodeId={item.episodeId ?? item.promptId ?? item.key}
-              sessionId={item.sessionId ?? item.backendSessionId ?? item.sessionRef}
-              onRespond={onRespondPromptAction
-                ? (request, ctx) => onRespondPromptAction(request, { sessionId: ctx.sessionId, item })
-                : undefined}
-              onReviewPlan={onReviewPlan ? () => onReviewPlan(item) : undefined}
-              onSettled={() => handlePromptActionSettled(item)}
-            />
-          </div>
-        ) : null}
-        {item.decision ? (
-          <div className="px-1 pb-1">
-            <LiveDecision decision={item.decision} actions={actions} renderSecretRequest={secretRequestFor(item.decision)} />
-          </div>
-        ) : null}
-        {triageItemsFor(item.sessionRef).length > 0 ? (
-          <div className="flex justify-end px-1 pb-1">
-            <OverflowMenu
-              label={`Triage ${item.title}`}
-              trigger={<Ellipsis aria-hidden className="size-3.5" />}
-              triggerClassName="min-h-6 min-w-6 rounded-md px-1"
-              items={triageItemsFor(item.sessionRef)}
-            />
-          </div>
-        ) : null}
-      </section>
-    </li>
-  );
+          {decision ? (
+            <div className="px-1 pb-1">
+              <LiveDecision decision={decision} actions={actions} renderSecretRequest={secretRequestFor(decision)} />
+            </div>
+          ) : null}
+          {triageItems.length > 0 ? (
+            <div className="flex justify-end px-1 pb-1">
+              <OverflowMenu
+                label={`Triage ${item.title}`}
+                trigger={<Ellipsis aria-hidden className="size-3.5" />}
+                triggerClassName="min-h-6 min-w-6 rounded-md px-1"
+                items={triageItems}
+              />
+            </div>
+          ) : null}
+        </section>
+      </li>
+    );
+  };
 
   if (!host) return null;
   return createPortal(
@@ -342,10 +418,10 @@ export function InboxPopover({
       <div className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2">
         <h2 className="text-[12px] font-semibold text-foreground">Inbox</h2>
         <span className="text-[11px] text-muted-foreground tabular-nums">
-          {items.length > 0 ? `${items.length} unread` : "All caught up"}
+          {totalCount > 0 ? `${totalCount} unread` : "All caught up"}
         </span>
         <span className="flex-1" />
-        {items.length > 0 ? (
+        {totalCount > 0 ? (
           <button
             type="button"
             className="h-6 rounded-md px-2 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
@@ -367,7 +443,7 @@ export function InboxPopover({
           >
             <span className="min-w-0 leading-snug text-status-warning">
               {isChattyMuted
-                ? `Background alerts muted for ${chattyPrompt.sessionId}.`
+                ? `Background alerts muted for ${chattyPrompt.sessionRef}.`
                 : "This session sent 10+ background alerts — Mute?"}
             </span>
             <button
@@ -390,7 +466,7 @@ export function InboxPopover({
             {reconcileNotice}
           </p>
         ) : null}
-        {items.length === 0 ? (
+        {totalCount === 0 ? (
           <div data-testid="inbox-empty" className="flex flex-col items-center px-4 py-6 text-center">
             {caughtUp ? <SuccessCheck animate className="mb-2 size-6 text-status-success" /> : null}
             <p className="text-[12px] font-semibold text-foreground">Nothing is waiting on you.</p>
@@ -400,23 +476,23 @@ export function InboxPopover({
           </div>
         ) : (
           <>
-            {shelves.stage.length > 0 ? (
+            {stageItems.length > 0 ? (
               <section aria-label="Stage" data-testid="attention-shelf-stage">
                 <h3 className="flex items-center gap-1.5 px-0.5 pb-1.5 text-[11px] font-semibold text-status-warning">
                   <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-status-warning" />
                   Stage
-                  <span className="ml-auto font-normal tabular-nums text-muted-foreground">{shelves.stage.length}</span>
+                  <span className="ml-auto font-normal tabular-nums text-muted-foreground">{stageItems.length}</span>
                 </h3>
                 <ul className="flex flex-col gap-1.5">
-                  {shelves.stage.map(renderItem)}
+                  {stageItems.map(renderItem)}
                 </ul>
               </section>
             ) : null}
-            {shelves.center.length > 0 ? (
+            {centerItems.length > 0 ? (
               <section
                 aria-label="Center"
                 data-testid="attention-shelf-center"
-                className={shelves.stage.length > 0 ? "mt-3.5" : undefined}
+                className={stageItems.length > 0 ? "mt-3.5" : undefined}
               >
                 <button
                   type="button"
@@ -427,11 +503,11 @@ export function InboxPopover({
                   {centerOpen ? <ChevronDown className="size-3 shrink-0" /> : <ChevronRight className="size-3 shrink-0" />}
                   <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-status-success" />
                   Center
-                  <span className="ml-auto font-normal tabular-nums text-muted-foreground">{shelves.center.length}</span>
+                  <span className="ml-auto font-normal tabular-nums text-muted-foreground">{centerItems.length}</span>
                 </button>
                 {centerOpen ? (
                   <ul className="flex flex-col gap-1.5">
-                    {shelves.center.map(renderItem)}
+                    {centerItems.map(renderItem)}
                   </ul>
                 ) : null}
               </section>

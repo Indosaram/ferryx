@@ -276,6 +276,25 @@ impl NativeTerminal {
             .store(muted, Ordering::Release);
     }
 
+    /// Suppresses BEL (0x07) and OSC 9/777 desktop notification callbacks while `muted`
+    /// (for history, snapshot, seed, and gap replay).
+    pub fn set_bell_and_notify_muted(&self, muted: bool) {
+        self.context
+            .bell_and_notify_muted
+            .store(muted, Ordering::Release);
+    }
+
+    /// Drains pending OSC 9/777 desktop notifications captured by callbacks, oldest first.
+    pub fn take_desktop_notifications(&self) -> Vec<super::bell::DesktopNotificationEvent> {
+        std::mem::take(&mut *self.context.desktop_notifications.lock())
+    }
+
+    /// Drains and discards any BEL counts and OSC 9/777 desktop notifications accumulated so far.
+    pub fn discard_bell_and_notifications(&self) {
+        self.context.bell_counter.store(0, Ordering::Release);
+        self.context.desktop_notifications.lock().clear();
+    }
+
     /// While PTY writes are suppressed, keeps OSC 7501 support query replies for
     /// [`Self::take_program_status_replies`] instead of dropping them. Every other write stays
     /// suppressed, so an engine that is not the client can answer this one query alone.

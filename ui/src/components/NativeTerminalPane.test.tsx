@@ -1871,6 +1871,8 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
     );
     const screenRule: TerminalActivity = { isAgent: true, state: "done", title: "omo", outcome: "done" };
     const { rerender } = await renderNative(<NativeTerminalPane sessionId="term-session-local-ack" session={session} activity={screenRule} active />);
+    expect(acknowledgements()).toHaveLength(0);
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
     await waitFor(() => expect(acknowledgements()).toHaveLength(1));
     expect(acknowledgements()[0]).toEqual(["cmd_agent_acknowledge_outcome", { sessionId: "daemon-pty-local-ack" }]);
 
@@ -1884,6 +1886,39 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
       });
     }
     expect(acknowledgements()).toHaveLength(1);
+  });
+
+  it("resolves target.hostId for daemon:<sha256> projects when sending observeAttention on focus", async () => {
+    const digestWorkspaceId = `daemon:${"a".repeat(64)}`;
+    localStorage.setItem(
+      "ferryx.projects",
+      JSON.stringify([
+        {
+          workspaceId: digestWorkspaceId,
+          repoRoot: "/srv/repo",
+          target: { kind: "pairedDaemon", hostId: "omarchy", repoPath: "/srv/repo" },
+        },
+      ]),
+    );
+    try {
+      const session: TerminalSession = {
+        ...createSession("term-session-paired", "daemon-pty-omarchy"),
+        workspaceId: digestWorkspaceId,
+      };
+      await renderNative(<NativeTerminalPane sessionId="term-session-paired" session={session} active />);
+      await act(async () => {
+        window.dispatchEvent(new Event("focus"));
+      });
+      const observeCalls = tauriCoreMocks.invoke.mock.calls.filter(([cmd]) => cmd === "cmd_attention_observe");
+      expect(observeCalls.length).toBeGreaterThan(0);
+      expect(observeCalls[observeCalls.length - 1]?.[1]).toMatchObject({
+        args: {
+          activeSessionRef: "omarchy:daemon-pty-omarchy",
+        },
+      });
+    } finally {
+      localStorage.removeItem("ferryx.projects");
+    }
   });
 
   it("positions the IME input sink at the native cursor receipt", async () => {

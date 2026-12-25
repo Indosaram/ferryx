@@ -1,48 +1,104 @@
-//! Windows/Linux native notification click routing via `notify-rust`.
+//! Windows/Linux native notification delivery & click routing via `notify-rust`.
 //!
-//! `tauri-plugin-notification`'s desktop path shows a toast and discards the
-//! `NotificationHandle`, so the user's click never reaches us. `notify-rust`
-//! 4.18.0 exposes `wait_for_response`, which resolves when the user activates
-//! (or closes) the toast. We register a default action, show the notification,
-//! then wait on a dedicated OS thread; a default activation enqueues the
-//! originating pane target through the same [`route_activation`] seam the macOS
-//! delegate uses.
-//!
-//! The waiter runs on its own `std::thread`, never a Tokio worker, so blocking
-//! on the D-Bus/WinRT response cannot starve the async runtime. The thread's
-//! lifetime is bounded by the notification: the platform wait returns on
-//! activation, dismissal, or timeout/close.
-//!
-//! On Linux a newer notification for the same pane replaces the old banner
-//! instead of stacking a second one: the waiter registry signals the previous
-//! waiter, which closes its own banner over D-Bus and routes nothing. Windows
-//! toasts cannot be withdrawn; see [`withdraw_routed_notification`].
+//! Unifies ALL Windows and Linux notifications (targeted alerts as well as
+//! targetless test probes) through a single `notify-rust` path:
+//! - On Linux, notifications run on a dedicated single-thread Tokio runtime with
+//!   `LocalSet` (never spawning `zbus::block_on` on main Tokio async workers)
+//!   and `WaiterRegistry` cancels superseded/withdrawn banners over D-Bus.
+//! - On Windows, notifications use `detect_windows_app_id` (supporting
+//!   `FERRYX_AUMID`, MSIX `PackageFamilyName`, and Start-Menu packaged checks),
+//!   drive click waiters through a bounded worker runtime registered in
+//!   `WaiterRegistry`, and withdraw via WinRT `ToastNotificationManager::History()`.
 
 use super::activation::{route_activation, ActivationAction, NotificationActivations};
 use super::model::{
-    NotificationContent, NotificationPlatform, NotificationSound, NotificationTarget,
+    notification_identifier_for_target, NotificationContent, NotificationPlatform,
+    NotificationSound, NotificationTarget,
 };
-use super::service::show_unless_superseded;
-use notify_rust::{Notification, NotificationResponse};
-use std::sync::Arc;
-
+use super::waiter_registry;
+use ferryx_notify::NavigationTarget;
 #[cfg(target_os = "linux")]
-#[path = "waiter_registry.rs"]
-mod waiter_registry;
-#[cfg(target_os = "linux")]
-use std::sync::OnceLock;
+use notify_rust::Notification;
+#[cfg(any(target_os = "linux", test))]
+use notify_rust::NotificationResponse;
+use std::sync::{Arc, OnceLock};
 
 /// Canonical default-action identifier registered on every routed notification.
+#[cfg(any(target_os = "linux", test))]
 const DEFAULT_ACTION_ID: &str = "default";
 
-/// Process-wide registry of live Linux click waiters.
-///
-/// One registry per process, so a dispatch for a pane can withdraw the banner a
-/// previous dispatch left waiting for that same pane.
-#[cfg(target_os = "linux")]
-fn linux_registry() -> &'static waiter_registry::WaiterRegistry {
+/// Windows toast group identifier used for both `ToastNotification::SetGroup`
+/// and Action Center withdrawal (`ToastNotificationHistory::RemoveGroupedTagWithId`).
+#[cfg(target_os = "windows")]
+const WINDOWS_TOAST_GROUP: &str = "ferryx";
+
+/// Fallback AppUserModelID matching `tauri-winrt-notification` when running an
+/// unregistered dev binary without a Start-Menu shortcut or `FERRYX_AUMID`.
+#[cfg(target_os = "windows")]
+const POWERSHELL_FALLBACK_APP_ID: &str =
+    r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe";
+
+#[cfg(target_os = "windows")]
+const WINDOWS_WAITER_QUEUE_CAP: usize = 256;
+
+#[cfg(target_os = "windows")]
+const WINDOWS_WAITER_TTL: std::time::Duration = std::time::Duration::from_secs(900);
+
+/// Matches `<Application Id="Ferryx" ...>` in `src-tauri/windows/msix/AppxManifest.xml`.
+pub const MSIX_APPLICATION_ID: &str = "Ferryx";
+
+/// Sound name that asks Windows for the platform default alert.
+pub(crate) const DEFAULT_SOUND_NAME: &str = "Default";
+
+fn waiter_registry() -> &'static waiter_registry::WaiterRegistry {
     static REGISTRY: OnceLock<waiter_registry::WaiterRegistry> = OnceLock::new();
     REGISTRY.get_or_init(waiter_registry::WaiterRegistry::new)
+}
+
+#[derive(Clone)]
+enum RoutedPayload {
+    Navigation(NavigationTarget),
+    Legacy(NotificationTarget),
+}
+
+impl RoutedPayload {
+    fn to_json(&self) -> String {
+        match self {
+            Self::Navigation(nav) => serde_json::to_string(nav).unwrap_or_default(),
+            Self::Legacy(target) => serde_json::to_string(target).unwrap_or_default(),
+        }
+    }
+}
+
+fn routed_payload_and_key(
+    content: &NotificationContent,
+) -> Option<((String, String), RoutedPayload)> {
+    let payload = if let Some(nav) = &content.navigation_target {
+        RoutedPayload::Navigation(nav.clone())
+    } else if let Some(target) = &content.target {
+        RoutedPayload::Legacy(target.clone())
+    } else {
+        return None;
+    };
+
+    let key = if let Some(tag) = content
+        .stable_tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        tag_waiter_key(tag)
+    } else if let Some(target) = &content.target {
+        target.fence_key()
+    } else {
+        return None;
+    };
+
+    Some((key, payload))
+}
+
+fn tag_waiter_key(tag: &str) -> (String, String) {
+    ("tag".to_string(), tag.to_string())
 }
 
 #[cfg(target_os = "linux")]
@@ -51,13 +107,10 @@ struct LinuxClickWaiterJob {
     key: (String, String),
     token: u64,
     cancel_rx: tokio::sync::oneshot::Receiver<()>,
-    target: NotificationTarget,
+    payload: RoutedPayload,
     activations: Arc<NotificationActivations>,
 }
 
-/// Shared, lazily-initialized current-thread Tokio runtime for all Linux
-/// notification click waiters, avoiding spawning a fresh OS thread and runtime
-/// per live notification.
 #[cfg(target_os = "linux")]
 fn linux_waiter_sender(
 ) -> Result<&'static tokio::sync::mpsc::UnboundedSender<LinuxClickWaiterJob>, String> {
@@ -88,10 +141,6 @@ fn linux_waiter_sender(
                     runtime.block_on(local.run_until(async move {
                         while let Some(job) = rx.recv().await {
                             tokio::task::spawn_local(async move {
-                                // Both futures hold a shared borrow of the handle rather than the
-                                // handle itself: the platform wait only needs `&self`, and the
-                                // response is borrowed for its callback only, so the classified
-                                // action is copied out and never outlives the reference.
                                 let wait_handle = &job.handle;
                                 let close_handle = &job.handle;
                                 let wait_fut = async move {
@@ -107,7 +156,7 @@ fn linux_waiter_sender(
                                     close_handle.close_async().await;
                                 };
                                 let outcome = waiter_registry::drive_cancellable_waiter(
-                                    linux_registry(),
+                                    waiter_registry(),
                                     job.key.clone(),
                                     job.token,
                                     wait_fut,
@@ -115,12 +164,10 @@ fn linux_waiter_sender(
                                     job.cancel_rx,
                                 )
                                 .await;
-                                // A withdrawn waiter has already closed its own banner and routes
-                                // nothing; only a surviving default activation is routable.
                                 if let waiter_registry::WaiterOutcome::Action(Some(action)) =
                                     outcome
                                 {
-                                    route_action(action, &job.target, job.activations.as_ref());
+                                    route_payload(action, &job.payload, job.activations.as_ref());
                                 }
                             });
                         }
@@ -136,30 +183,180 @@ fn linux_waiter_sender(
         .map_err(Clone::clone)
 }
 
-/// Sound name that asks Windows for the platform default alert.
-///
-/// `tauri-winrt-notification` parses it into `Sound::Default`, which leaves the
-/// toast without an `<audio>` element and so plays the system alert. An unset
-/// name renders `<audio silent="true"/>` instead, so the default choice has to
-/// name it explicitly.
-pub(crate) const DEFAULT_SOUND_NAME: &str = "Default";
+#[cfg(target_os = "windows")]
+struct WindowsClickWaiterJob {
+    resp_rx: tokio::sync::oneshot::Receiver<ActivationAction>,
+    key: (String, String),
+    token: u64,
+    cancel_rx: tokio::sync::oneshot::Receiver<()>,
+    toast_tag: String,
+    app_id: String,
+    payload: RoutedPayload,
+    activations: Arc<NotificationActivations>,
+}
+
+/// Bounded async click-waiter runtime on Windows backed by WinRT event callbacks
+/// (no blocking OS threads).
+#[cfg(target_os = "windows")]
+fn windows_waiter_sender(
+) -> Result<&'static tokio::sync::mpsc::Sender<WindowsClickWaiterJob>, String> {
+    static SENDER: OnceLock<Result<tokio::sync::mpsc::Sender<WindowsClickWaiterJob>, String>> =
+        OnceLock::new();
+    SENDER
+        .get_or_init(|| {
+            let (tx, mut rx) =
+                tokio::sync::mpsc::channel::<WindowsClickWaiterJob>(WINDOWS_WAITER_QUEUE_CAP);
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+            std::thread::Builder::new()
+                .name("ferryx-notify-win-click".into())
+                .spawn(move || {
+                    let runtime = match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(runtime) => {
+                            let _ = ready_tx.send(Ok(()));
+                            runtime
+                        }
+                        Err(error) => {
+                            let _ = ready_tx.send(Err(error.to_string()));
+                            return;
+                        }
+                    };
+                    let local = tokio::task::LocalSet::new();
+                    runtime.block_on(local.run_until(async move {
+                        while let Some(job) = rx.recv().await {
+                            tokio::task::spawn_local(async move {
+                                let wait_fut = async move {
+                                    tokio::time::timeout(WINDOWS_WAITER_TTL, job.resp_rx)
+                                        .await
+                                        .ok()
+                                        .and_then(|res| res.ok())
+                                };
+                                let toast_tag = job.toast_tag.clone();
+                                let app_id = job.app_id.clone();
+                                let close_fut = move || async move {
+                                    remove_windows_toast_from_history(&toast_tag, Some(&app_id));
+                                };
+                                let outcome = waiter_registry::drive_cancellable_waiter(
+                                    waiter_registry(),
+                                    job.key.clone(),
+                                    job.token,
+                                    wait_fut,
+                                    close_fut,
+                                    job.cancel_rx,
+                                )
+                                .await;
+                                if let waiter_registry::WaiterOutcome::Action(Some(action)) =
+                                    outcome
+                                {
+                                    route_payload(action, &job.payload, job.activations.as_ref());
+                                }
+                            });
+                        }
+                    }));
+                })
+                .map_err(|error| error.to_string())?;
+            ready_rx.recv().map_err(|_| {
+                "windows notification click waiter thread exited before starting".to_string()
+            })??;
+            Ok(tx)
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_toast_tag(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.encode_utf16().count() <= 64 {
+        return trimmed.to_string();
+    }
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for &b in trimmed.as_bytes() {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x0100_0000_01b3);
+        h2 = h2.wrapping_mul(0x0100_0000_01b3);
+        h2 ^= u64::from(b).wrapping_add(0x9e);
+    }
+    format!("fx.{h1:016x}{h2:016x}")
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn escape_xml(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn build_windows_toast_xml(
+    content: &NotificationContent,
+    has_action: bool,
+    silent: bool,
+) -> String {
+    let title = escape_xml(&content.title);
+    let body = escape_xml(&content.body);
+    let actions = if has_action {
+        r#"<actions><action content="Open" arguments="default" activationType="foreground"/></actions>"#
+    } else {
+        ""
+    };
+    let audio = if silent {
+        r#"<audio silent="true"/>"#
+    } else {
+        r#"<audio src="ms-winsoundevent:Notification.Default"/>"#
+    };
+    format!(
+        r#"<toast><visual><binding template="ToastGeneric"><text>{title}</text><text>{body}</text></binding></visual>{actions}{audio}</toast>"#
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn remove_windows_toast_from_history(tag: &str, app_id: Option<&str>) {
+    use windows::core::HSTRING;
+    use windows::UI::Notifications::ToastNotificationManager;
+
+    let Ok(history) = ToastNotificationManager::History() else {
+        return;
+    };
+    let normalized_tag = windows_toast_tag(tag);
+    if normalized_tag.is_empty() {
+        return;
+    }
+    let tag_h = HSTRING::from(normalized_tag);
+    let group_h = HSTRING::from(WINDOWS_TOAST_GROUP);
+    let effective_id = app_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(POWERSHELL_FALLBACK_APP_ID);
+    let id_h = HSTRING::from(effective_id);
+    let _ = history.RemoveGroupedTagWithId(&tag_h, &group_h, &id_h);
+    if app_id.is_some() {
+        let _ = history.RemoveGroupedTag(&tag_h, &group_h);
+        let _ = history.Remove(&tag_h);
+    }
+}
 
 /// Alert fields a platform backend needs to honour the user's sound setting.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SoundPolicy {
-    /// Sound name to request; `None` leaves the platform default in place.
     sound_name: Option<&'static str>,
-    /// XDG `suppress-sound` hint.
     suppress: bool,
 }
 
-/// Map the user's sound setting onto the Windows/Linux alert fields.
-///
-/// Windows renders an unset sound name as a *silent* toast, so the default
-/// `System` choice has to name the platform default explicitly; `Silent` stays
-/// unset, which is already silent there. Linux alerts by default and expresses
-/// `Silent` through the XDG `suppress-sound` hint, and is never sent a sound
-/// name because `"Default"` is not a valid freedesktop sound name.
+#[cfg(any(target_os = "linux", test))]
 fn sound_policy(sound: NotificationSound, platform: NotificationPlatform) -> SoundPolicy {
     match (sound, platform) {
         (NotificationSound::System, NotificationPlatform::Windows) => SoundPolicy {
@@ -170,8 +367,6 @@ fn sound_policy(sound: NotificationSound, platform: NotificationPlatform) -> Sou
             sound_name: None,
             suppress: true,
         },
-        // `Silent` on Windows rides the unset name and `System` on Linux the
-        // server default; macOS applies its own policy in `macos_submission`.
         _ => SoundPolicy {
             sound_name: None,
             suppress: false,
@@ -179,13 +374,10 @@ fn sound_policy(sound: NotificationSound, platform: NotificationPlatform) -> Sou
     }
 }
 
-/// Matches `<Application Id="Ferryx" ...>` in `src-tauri/windows/msix/AppxManifest.xml`.
-pub const MSIX_APPLICATION_ID: &str = "Ferryx";
-
 /// Resolves the Windows AppUserModelID for toast delivery:
 /// - MSIX Store installs: `<PackageFamilyName>!Ferryx`
-/// - Packaged NSIS/MSI installs: `bundle_id` (`com.ferryx.app`, registered on Start-Menu `.lnk` by NSIS)
-/// - Dev builds (`target/debug` or `target/release`): `None` (no registered shortcut)
+/// - Packaged NSIS/MSI installs: `bundle_id` (`com.ferryx.app`, registered on Start-Menu `.lnk`)
+/// - Dev builds: `None` (no registered shortcut)
 pub fn resolve_windows_app_id(
     bundle_id: &str,
     package_family_name: Option<&str>,
@@ -201,135 +393,127 @@ pub fn resolve_windows_app_id(
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-/// Does `dir` look like a cargo dev output directory (`target/debug` or
-/// `target/release`)?
-///
-/// Only dev runs skip the AppUserModelID: a `cargo run` binary has no
-/// Start-Menu shortcut, so applying an unregistered identifier there would
-/// only lose the toast.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn is_dev_output_dir(dir: &std::path::Path) -> bool {
-    dir.ends_with("target/debug") || dir.ends_with("target/release")
+/// Pure resolver combining `FERRYX_AUMID`, MSIX PFN, `cfg!(debug_assertions)`, and Start-Menu shortcut presence.
+pub fn resolve_windows_app_id_with(
+    bundle_id: &str,
+    env_aumid: Option<&str>,
+    package_family_name: Option<&str>,
+    is_debug: bool,
+    has_start_menu_shortcut: bool,
+) -> Option<String> {
+    if let Some(explicit) = env_aumid.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(explicit.to_string());
+    }
+    if let Some(pfn) = package_family_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(format!("{pfn}!{MSIX_APPLICATION_ID}"));
+    }
+    if is_debug || !has_start_menu_shortcut {
+        return None;
+    }
+    resolve_windows_app_id(bundle_id, None, false)
 }
 
-/// Show a notification and, when it carries a routing target, wait for the
-/// user's click on a dedicated thread and route it.
-///
-/// The user's sound setting is applied before showing, since `notify-rust`
-/// leaves the alert entirely to the platform default otherwise.
-///
-/// `app_id` is the Windows AppUserModelID applied to the toast; it is ignored
-/// on Linux. Windows only shows the toast when that identifier matches the
-/// `System.AppUserModel.ID` of an installed Start-Menu shortcut, and this repo
-/// registers none yet, so the NSIS/MSI packaging must register `app_id` before
-/// packaged Windows toasts can be relied on.
-///
-/// `superseded` answers whether the order fence already withdrew this dispatch. On Linux the
-/// waiter slot is registered *before* the banner is shown, so the check runs after that
-/// registration and before `show()`: a withdrawal that landed in between found no slot to close,
-/// and this is where the fresh banner is refused instead of outliving the fence that recorded it.
-pub fn submit_with_click_routing(
+#[cfg(target_os = "windows")]
+fn has_windows_start_menu_shortcut() -> bool {
+    let roots = [std::env::var_os("APPDATA"), std::env::var_os("ProgramData")];
+    for root in roots.into_iter().flatten() {
+        let programs = std::path::PathBuf::from(root)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs");
+        if programs.join("Ferryx").join("Ferryx.lnk").is_file()
+            || programs.join("Ferryx.lnk").is_file()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "windows"))]
+#[allow(dead_code)]
+fn has_windows_start_menu_shortcut() -> bool {
+    false
+}
+
+/// Detects the effective Windows AppUserModelID for the running process.
+pub fn detect_windows_app_id(bundle_id: &str) -> Option<String> {
+    let env_aumid = std::env::var("FERRYX_AUMID").ok();
+    #[cfg(feature = "desktop")]
+    let pfn = crate::ipc::updater::current_package_family_name();
+    #[cfg(not(feature = "desktop"))]
+    let pfn: Option<String> = None;
+    resolve_windows_app_id_with(
+        bundle_id,
+        env_aumid.as_deref(),
+        pfn.as_deref(),
+        cfg!(debug_assertions),
+        has_windows_start_menu_shortcut(),
+    )
+}
+
+/// Show a Windows/Linux notification and, when it carries a routing target,
+/// register a cancellable click waiter and route clicks through [`NotificationActivations`].
+pub(super) fn submit_notification(
     content: &NotificationContent,
-    _app_id: &str,
+    app_id: &str,
     activations: Arc<NotificationActivations>,
-    superseded: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<(), String> {
-    let mut builder = Notification::new();
-    builder.summary(&content.title).body(&content.body);
-    #[cfg(target_os = "windows")]
-    {
-        let exe = std::env::current_exe().map_err(|error| error.to_string())?;
-        let dev_output = exe.parent().is_some_and(is_dev_output_dir);
-        let pfn = crate::util::current_package_family_name();
-        if let Some(app_id) = resolve_windows_app_id(_app_id, pfn.as_deref(), dev_output) {
-            builder.app_id(&app_id);
-        }
-    }
-    #[cfg(target_os = "linux")]
-    builder.appname("Ferryx");
-
-    // The user's sound setting reaches neither notify-rust nor the tauri plugin
-    // on its own (macOS applies it in `macos_submission`), so apply it here.
-    let policy = sound_policy(content.sound, NotificationPlatform::current());
-    if let Some(name) = policy.sound_name {
-        #[cfg(target_os = "windows")]
-        builder.sound_name(name);
-        // Linux never carries a name: `"Default"` is not a freedesktop sound.
-        #[cfg(not(target_os = "windows"))]
-        let _ = name;
-    }
-    if policy.suppress {
-        // Windows expresses `Silent` by leaving the sound name unset instead.
-        #[cfg(target_os = "linux")]
-        builder.hint(notify_rust::Hint::SuppressSound(true));
-    }
-
-    // Only notifications with a real destination need a click handler; test /
-    // id-less notifications show without one and route nothing.
-    let target = content.target.clone();
-    if target.is_some() {
-        // Registering the default action makes a body click resolve as
-        // `NotificationResponse::Default` on both XDG and Windows.
-        builder.action(DEFAULT_ACTION_ID, "Open");
-    }
-
-    // Register the Linux waiter *before* showing: an immediate withdrawal (a
-    // newer banner for the same pane, or a closed pane) must find the slot in
-    // place, or it would race `show()` and the banner would outlive it.
-    #[cfg(target_os = "linux")]
-    let registration = target.as_ref().map(|target| {
-        let key = target.fence_key();
-        let (token, cancel_rx) = linux_registry().register(key.clone());
-        (key, token, cancel_rx)
-    });
-
-    // The slot exists now, so a withdrawal that settled between the fence claim and that
-    // registration has nothing left to close: release the slot and show nothing.
-    #[cfg(target_os = "linux")]
-    let release = |registration: Option<(_, _, _)>| {
-        if let Some((key, token, _)) = &registration {
-            linux_registry().finish_token(key, *token);
-        }
-    };
-    #[cfg(not(target_os = "linux"))]
-    let (registration, release) = ((), drop::<()>);
-    let Some((registration, handle)) =
-        show_unless_superseded(registration, superseded, release, || {
-            builder.show().map_err(|error| error.to_string())
-        })?
-    else {
-        return Ok(());
-    };
-    #[cfg(not(target_os = "linux"))]
-    let () = registration;
-
-    let Some(target) = target else {
-        return Ok(());
-    };
-
     #[cfg(target_os = "linux")]
     {
+        let _ = app_id;
+        let mut builder = Notification::new();
+        builder
+            .summary(&content.title)
+            .body(&content.body)
+            .appname("Ferryx");
+
+        let policy = sound_policy(content.sound, NotificationPlatform::current());
+        if policy.suppress {
+            builder.hint(notify_rust::Hint::SuppressSound(true));
+        }
+
+        let routed = routed_payload_and_key(content);
+        if routed.is_some() {
+            builder.action(DEFAULT_ACTION_ID, "Open");
+        }
+
+        let registration = routed.as_ref().map(|(key, _)| {
+            let (token, cancel_rx) = waiter_registry().register(key.clone());
+            (key.clone(), token, cancel_rx)
+        });
+
+        let handle = match builder.show() {
+            Ok(handle) => handle,
+            Err(error) => {
+                if let Some((key, token, _)) = &registration {
+                    waiter_registry().finish_token(key, *token);
+                }
+                return Err(error.to_string());
+            }
+        };
+
+        let Some((_, payload)) = routed else {
+            return Ok(());
+        };
         let Some((key, token, mut cancel_rx)) = registration else {
             return Ok(());
         };
 
-        // A withdrawal that landed while `show()` was in flight already fired the
-        // cancel: close the fresh banner now and route nothing.
         if !matches!(
             cancel_rx.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         ) {
             handle.close();
-            linux_registry().finish_token(&key, token);
+            waiter_registry().finish_token(&key, token);
             return Ok(());
         }
 
         let sender = match linux_waiter_sender() {
             Ok(sender) => sender,
             Err(error) => {
-                // Nothing can wait without a runtime; release the slot so a
-                // later withdrawal is not a no-op on a dead registration.
-                linux_registry().finish_token(&key, token);
+                waiter_registry().finish_token(&key, token);
                 tracing::error!("notification click waiter runtime failed: {error}");
                 return Err(error);
             }
@@ -340,12 +524,12 @@ pub fn submit_with_click_routing(
                 key: key.clone(),
                 token,
                 cancel_rx,
-                target,
+                payload,
                 activations,
             })
             .is_err()
         {
-            linux_registry().finish_token(&key, token);
+            waiter_registry().finish_token(&key, token);
             let error = "notification click waiter channel closed".to_string();
             tracing::error!("{error}");
             return Err(error);
@@ -355,68 +539,194 @@ pub fn submit_with_click_routing(
 
     #[cfg(target_os = "windows")]
     {
-        let spawned = std::thread::Builder::new()
-            .name("ferryx-notify-click".into())
-            .spawn(move || {
-                if let Err(error) =
-                    handle.wait_for_response(move |response: &NotificationResponse| {
-                        route_action(classify_action(response), &target, activations.as_ref());
-                    })
-                {
-                    tracing::error!("notification click response failed: {error}");
-                }
-            });
+        use windows::core::HSTRING;
+        use windows::Data::Xml::Dom::XmlDocument;
+        use windows::Foundation::TypedEventHandler;
+        use windows::UI::Notifications::{
+            ToastDismissalReason, ToastNotification, ToastNotificationManager,
+        };
 
-        spawned.map(|_| ()).map_err(|error| error.to_string())
+        let resolved_app_id = detect_windows_app_id(app_id);
+        let effective_app_id = resolved_app_id
+            .as_deref()
+            .unwrap_or(POWERSHELL_FALLBACK_APP_ID)
+            .to_string();
+
+        let routed = routed_payload_and_key(content);
+        let silent = content.sound == NotificationSound::Silent;
+        let xml_str = build_windows_toast_xml(content, routed.is_some(), silent);
+
+        let xml = XmlDocument::new().map_err(|e| e.to_string())?;
+        xml.LoadXml(&HSTRING::from(xml_str))
+            .map_err(|e| e.to_string())?;
+        let toast = ToastNotification::CreateToastNotification(&xml).map_err(|e| e.to_string())?;
+
+        let raw_tag = content
+            .stable_tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| routed.as_ref().map(|(k, _)| k.1.as_str()))
+            .unwrap_or("ferryx-notice");
+        let toast_tag = windows_toast_tag(raw_tag);
+        if !toast_tag.is_empty() {
+            toast
+                .SetTag(&HSTRING::from(&toast_tag))
+                .map_err(|e| e.to_string())?;
+            toast
+                .SetGroup(&HSTRING::from(WINDOWS_TOAST_GROUP))
+                .map_err(|e| e.to_string())?;
+        }
+
+        let registration = routed.as_ref().map(|(key, _)| {
+            let (token, cancel_rx) = waiter_registry().register(key.clone());
+            (key.clone(), token, cancel_rx)
+        });
+
+        let resp_rx = if routed.is_some() {
+            let (resp_tx, resp_rx) = tokio::sync::oneshot::channel::<ActivationAction>();
+            let resp_tx = Arc::new(parking_lot::Mutex::new(Some(resp_tx)));
+            {
+                let tx = Arc::clone(&resp_tx);
+                toast
+                    .Activated(&TypedEventHandler::new(move |_sender, _args| {
+                        if let Some(sender) = tx.lock().take() {
+                            let _ = sender.send(ActivationAction::Default);
+                        }
+                        Ok(())
+                    }))
+                    .map_err(|e| e.to_string())?;
+            }
+            {
+                let tx = Arc::clone(&resp_tx);
+                toast
+                    .Dismissed(&TypedEventHandler::new(move |_sender, args| {
+                        let should_finish = args
+                            .as_ref()
+                            .and_then(|a| a.Reason().ok())
+                            .is_none_or(|reason| reason != ToastDismissalReason::TimedOut);
+                        if should_finish {
+                            if let Some(sender) = tx.lock().take() {
+                                let _ = sender.send(ActivationAction::Dismiss);
+                            }
+                        }
+                        Ok(())
+                    }))
+                    .map_err(|e| e.to_string())?;
+            }
+            {
+                let tx = Arc::clone(&resp_tx);
+                toast
+                    .Failed(&TypedEventHandler::new(move |_sender, _args| {
+                        if let Some(sender) = tx.lock().take() {
+                            let _ = sender.send(ActivationAction::Dismiss);
+                        }
+                        Ok(())
+                    }))
+                    .map_err(|e| e.to_string())?;
+            }
+            Some(resp_rx)
+        } else {
+            None
+        };
+
+        let notifier =
+            ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(&effective_app_id))
+                .map_err(|e| e.to_string())?;
+        if let Err(error) = notifier.Show(&toast) {
+            if let Some((key, token, _)) = &registration {
+                waiter_registry().finish_token(key, *token);
+            }
+            return Err(error.to_string());
+        }
+
+        let (Some((_, payload)), Some((key, token, mut cancel_rx)), Some(resp_rx)) =
+            (routed, registration, resp_rx)
+        else {
+            return Ok(());
+        };
+
+        if !matches!(
+            cancel_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ) {
+            remove_windows_toast_from_history(&toast_tag, Some(&effective_app_id));
+            waiter_registry().finish_token(&key, token);
+            return Ok(());
+        }
+
+        let sender = match windows_waiter_sender() {
+            Ok(sender) => sender,
+            Err(error) => {
+                waiter_registry().finish_token(&key, token);
+                tracing::error!("windows notification click waiter runtime failed: {error}");
+                return Err(error);
+            }
+        };
+        if sender
+            .try_send(WindowsClickWaiterJob {
+                resp_rx,
+                key: key.clone(),
+                token,
+                cancel_rx,
+                toast_tag,
+                app_id: effective_app_id,
+                payload,
+                activations,
+            })
+            .is_err()
+        {
+            waiter_registry().finish_token(&key, token);
+            tracing::warn!("windows notification click waiter queue full or closed");
+        }
+        Ok(())
     }
 }
 
-/// Withdraw the routed notification banner for `target`, if one is live.
-///
-/// The waiter for that pane stops waiting, closes its own banner, and routes no
-/// activation, so a superseded notification can never steal focus later.
-pub fn withdraw_routed_notification(target: &NotificationTarget) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    {
-        linux_registry().withdraw(&target.fence_key());
-        Ok(())
+/// Withdraw the routed notification banner for `tag`, cancelling any pending click waiter
+/// and closing/removing the OS banner.
+pub(super) fn withdraw_by_tag(tag: &str, app_id: &str) -> Result<(), String> {
+    let tag = tag.trim();
+    if tag.is_empty() {
+        return Ok(());
     }
+    waiter_registry().withdraw(&tag_waiter_key(tag));
     #[cfg(target_os = "windows")]
     {
-        // A Windows toast cannot be withdrawn from here: the toast needs a
-        // registered AppUserModelID, which this repo does not install yet, and
-        // `notify-rust`'s Windows `NotificationHandle` exposes neither `close()`
-        // nor `id()`, so there is no handle to address the live toast with. The
-        // waiter therefore ends when the user acts or the toast expires.
-        let _ = target;
-        Ok(())
+        let resolved_app_id = detect_windows_app_id(app_id);
+        remove_windows_toast_from_history(tag, resolved_app_id.as_deref());
     }
+    #[cfg(not(target_os = "windows"))]
+    let _ = app_id;
+    Ok(())
 }
 
-/// Apply the shared default-vs-dismiss policy to a `notify-rust` response.
-///
-/// The response is borrowed for the platform callback only, so the decision is
-/// copied out here rather than the reference being kept alive.
+/// Legacy target withdrawal helper kept for tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn withdraw_routed_notification(
+    target: &NotificationTarget,
+    app_id: &str,
+) -> Result<(), String> {
+    waiter_registry().withdraw(&target.fence_key());
+    let tag = notification_identifier_for_target(target);
+    withdraw_by_tag(&tag, app_id)
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn classify_action(response: &NotificationResponse) -> ActivationAction {
     match response {
         NotificationResponse::Default => ActivationAction::Default,
         NotificationResponse::Action(id) if id == DEFAULT_ACTION_ID => ActivationAction::Default,
-        // Named non-default actions, inline replies, and closes never route.
         _ => ActivationAction::Dismiss,
     }
 }
 
-/// Route an already classified action for `target` through the shared seam.
-///
-/// The target is typed here (it was carried in-process, not through the OS
-/// payload), so it only has to be re-encoded for the queue. Returns `true` iff a
-/// target was enqueued.
-fn route_action(
+fn route_payload(
     action: ActivationAction,
-    target: &NotificationTarget,
+    payload: &RoutedPayload,
     activations: &NotificationActivations,
 ) -> bool {
-    let json = serde_json::to_string(target).unwrap_or_default();
+    let json = payload.to_json();
     route_activation(activations, action, Some(&json))
 }
 
@@ -425,39 +735,41 @@ mod tests {
     use super::*;
     use notify_rust::CloseReason;
 
-    fn target() -> NotificationTarget {
-        NotificationTarget {
-            workspace_id: "ws".into(),
-            session_id: "fe".into(),
-            mail: None,
+    fn nav_target() -> NavigationTarget {
+        NavigationTarget::Session {
+            host_id: "local".into(),
+            backend_session_id: "bk-1".into(),
+            workspace_hint: Some("ws".into()),
         }
     }
 
     fn route_response(
         response: &NotificationResponse,
-        target: &NotificationTarget,
+        payload: &RoutedPayload,
         activations: &NotificationActivations,
     ) -> bool {
-        route_action(classify_action(response), target, activations)
+        route_payload(classify_action(response), payload, activations)
     }
 
     #[test]
-    fn default_response_routes_the_target() {
+    fn default_response_routes_canonical_navigation_target() {
         let queue = NotificationActivations::new();
+        let payload = RoutedPayload::Navigation(nav_target());
         assert!(route_response(
             &NotificationResponse::Default,
-            &target(),
+            &payload,
             &queue
         ));
-        assert_eq!(queue.drain().len(), 1);
+        assert_eq!(queue.drain(), vec![nav_target()]);
     }
 
     #[test]
     fn default_named_action_routes_the_target() {
         let queue = NotificationActivations::new();
+        let payload = RoutedPayload::Navigation(nav_target());
         assert!(route_response(
             &NotificationResponse::Action(DEFAULT_ACTION_ID.into()),
-            &target(),
+            &payload,
             &queue
         ));
         assert_eq!(queue.drain().len(), 1);
@@ -466,14 +778,15 @@ mod tests {
     #[test]
     fn close_and_other_actions_do_not_route() {
         let queue = NotificationActivations::new();
+        let payload = RoutedPayload::Navigation(nav_target());
         assert!(!route_response(
             &NotificationResponse::Closed(CloseReason::Dismissed),
-            &target(),
+            &payload,
             &queue
         ));
         assert!(!route_response(
             &NotificationResponse::Action("some-other".into()),
-            &target(),
+            &payload,
             &queue
         ));
         assert_eq!(queue.len(), 0);
@@ -485,7 +798,6 @@ mod tests {
         assert_eq!(windows.sound_name, Some(DEFAULT_SOUND_NAME));
         assert!(!windows.suppress);
 
-        // Linux alerts by default and rejects `"Default"` as a sound name.
         let linux = sound_policy(NotificationSound::System, NotificationPlatform::Linux);
         assert_eq!(linux.sound_name, None);
         assert!(!linux.suppress);
@@ -497,24 +809,9 @@ mod tests {
         assert!(linux.suppress);
         assert_eq!(linux.sound_name, None);
 
-        // Windows renders an unset sound name as a silent toast already.
         let windows = sound_policy(NotificationSound::Silent, NotificationPlatform::Windows);
         assert_eq!(windows.sound_name, None);
         assert!(!windows.suppress);
-    }
-
-    #[test]
-    fn dev_output_detection_classifies_target_and_installed_dirs() {
-        assert!(is_dev_output_dir(std::path::Path::new(
-            "/repo/src-tauri/target/debug"
-        )));
-        assert!(is_dev_output_dir(std::path::Path::new(
-            "/repo/src-tauri/target/release"
-        )));
-        // A packaged install runs from its own directory, not a cargo target.
-        assert!(!is_dev_output_dir(std::path::Path::new(
-            r"C:\Users\dev\AppData\Local\Ferryx"
-        )));
     }
 
     #[test]
@@ -543,11 +840,87 @@ mod tests {
         assert_eq!(resolve_windows_app_id("   ", None, false), None);
     }
 
+    #[test]
+    fn windows_app_id_with_honors_explicit_aumid_debug_flag_and_start_menu() {
+        assert_eq!(
+            resolve_windows_app_id_with("com.ferryx.app", Some("Custom.AUMID"), None, true, false),
+            Some("Custom.AUMID".to_string())
+        );
+        assert_eq!(
+            resolve_windows_app_id_with("com.ferryx.app", None, Some("Pkg_123"), true, false),
+            Some("Pkg_123!Ferryx".to_string())
+        );
+        // Debug build without explicit AUMID or MSIX PFN stays None even if shortcut exists.
+        assert_eq!(
+            resolve_windows_app_id_with("com.ferryx.app", None, None, true, true),
+            None
+        );
+        // Release build without Start-Menu shortcut stays None.
+        assert_eq!(
+            resolve_windows_app_id_with("com.ferryx.app", None, None, false, false),
+            None
+        );
+        // Packaged release build with Start-Menu shortcut resolves bundle_id.
+        assert_eq!(
+            resolve_windows_app_id_with("com.ferryx.app", None, None, false, true),
+            Some("com.ferryx.app".to_string())
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_click_waiter_reuses_single_shared_runtime_sender() {
         let first = linux_waiter_sender().expect("shared waiter runtime initializes");
         let second = linux_waiter_sender().expect("shared waiter runtime reuses singleton");
         assert!(std::ptr::eq(first, second));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_click_waiter_reuses_single_shared_runtime_sender() {
+        let first = windows_waiter_sender().expect("shared windows waiter runtime initializes");
+        let second =
+            windows_waiter_sender().expect("shared windows waiter runtime reuses singleton");
+        assert!(std::ptr::eq(first, second));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_withdraw_by_tag_handles_unregistered_dev_binary_cleanly() {
+        assert_eq!(
+            withdraw_by_tag("ferryx.s.5:local.bk-test", "com.ferryx.app"),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn windows_toast_tag_and_xml_escaping_are_safe() {
+        let short = "ferryx.s.5:local.bk-1";
+        assert_eq!(windows_toast_tag(short), short);
+
+        let long = format!("ferryx.bp.60:{}.tag", "a".repeat(80));
+        let hashed = windows_toast_tag(&long);
+        assert!(hashed.encode_utf16().count() <= 64);
+        assert_eq!(hashed, windows_toast_tag(&long));
+
+        let mut content = NotificationContent::from_banner(
+            &ferryx_notify::AttentionKey::System {
+                kind: ferryx_notify::SystemNoticeKind::TestProbe,
+                id: "t1".into(),
+            },
+            &ferryx_notify::BannerContent {
+                title: "A & B <tag>".into(),
+                body: r#"Quote "here" & 'there'"#.into(),
+                target: None,
+                prompt_action: None,
+            },
+            true,
+            false,
+        );
+        content.sound = NotificationSound::Silent;
+        let xml = build_windows_toast_xml(&content, true, true);
+        assert!(xml.contains("A &amp; B &lt;tag&gt;"));
+        assert!(xml.contains(r#"&quot;here&quot; &amp; &apos;there&apos;"#));
+        assert!(xml.contains(r#"<audio silent="true"/>"#));
     }
 }

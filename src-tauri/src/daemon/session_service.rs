@@ -1191,6 +1191,47 @@ impl Drop for SplitGate {
     }
 }
 
+/// Thread-safe daemon holder for desktop presence pushed over `UpdateDesktopPresence`.
+#[derive(Debug, Default)]
+pub struct DesktopPresenceState {
+    inner: parking_lot::RwLock<Option<(crate::daemon::protocol::DesktopPresenceUpdate, Instant)>>,
+}
+
+impl DesktopPresenceState {
+    pub fn update(&self, update: crate::daemon::protocol::DesktopPresenceUpdate) {
+        *self.inner.write() = Some((update, Instant::now()));
+    }
+
+    pub fn set_legacy_focused(&self, focused: bool) {
+        let mut guard = self.inner.write();
+        let update = crate::daemon::protocol::DesktopPresenceUpdate {
+            any_focused: focused,
+            active_recently: focused,
+            observed_session: None,
+            windows: Default::default(),
+        };
+        *guard = Some((update, Instant::now()));
+    }
+
+    pub fn snapshot(&self) -> Option<(crate::daemon::protocol::DesktopPresenceUpdate, Instant)> {
+        self.inner.read().clone()
+    }
+
+    pub fn summary(&self, stale_after: Duration) -> ferryx_notify::DesktopPresenceSummary {
+        let guard = self.inner.read();
+        let Some((update, at)) = guard.as_ref() else {
+            return ferryx_notify::DesktopPresenceSummary::default();
+        };
+        if at.elapsed() > stale_after {
+            return ferryx_notify::DesktopPresenceSummary::default();
+        }
+        ferryx_notify::DesktopPresenceSummary {
+            any_focused: update.any_focused,
+            active_recently: update.active_recently,
+        }
+    }
+}
+
 /// Headless session authority; owns metadata, claims and spawn idempotency.
 /// Holds no server/gateway or AppHandle. Handover is weak to avoid a callback cycle.
 pub struct DaemonSessionService {
@@ -1240,6 +1281,8 @@ pub struct DaemonSessionService {
     pub(super) agent_watch: Mutex<Option<Arc<crate::daemon::agent_observer::AgentObserverHub>>>,
     /// Explicit pane removal, never an agent exit inside a still-open shell.
     pub(super) session_removed_sink: Mutex<Option<crate::agent_control::events::RemovalSink>>,
+    /// Authoritative per-window desktop presence synced via `UpdateDesktopPresence`.
+    pub(crate) desktop_presence: DesktopPresenceState,
     #[cfg(test)]
     pub(super) test_shell_command: parking_lot::Mutex<Option<portable_pty::CommandBuilder>>,
     /// Runs in the spawn worker of a local spawn right before the PTY fork.

@@ -1548,6 +1548,11 @@ pub enum DaemonRequest {
     RemoteSetWindowFocused {
         focused: bool,
     },
+    /// Authoritative per-window desktop presence map pushed by `DesktopNotificationActor`.
+    #[serde(rename_all = "camelCase")]
+    UpdateDesktopPresence {
+        presence: DesktopPresenceUpdate,
+    },
     /// Hints whether a session currently has a visible desktop viewport. When false and no
     /// other active viewer is attached, remote SSH sessions downgrade to low-frequency
     /// coalesced background polling so hidden tabs cannot saturate narrow links.
@@ -2510,6 +2515,7 @@ pub enum DaemonResponse {
     },
     RemoteSetActiveSelectionOk,
     RemoteSetWindowFocusedOk,
+    UpdateDesktopPresenceOk,
     SetSessionVisibilityOk,
     SessionMuteOk,
     #[serde(rename_all = "camelCase")]
@@ -2623,6 +2629,52 @@ pub enum DaemonResponse {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         details: Option<serde_json::Value>,
     },
+}
+
+/// Live desktop window focus/observation state pushed from DesktopNotificationActor to the daemon.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopPresenceUpdate {
+    pub any_focused: bool,
+    pub active_recently: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_session: Option<String>,
+    #[serde(default)]
+    pub windows: ferryx_notify::DesktopPresenceMap,
+}
+
+/// Slim attention-change delta streamed on `SubscribeRemoteEvents` as
+/// [`DAEMON_EVENT_AGENT_ATTENTION_DELTA`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentAttentionDeltaPayload {
+    pub sequence: u64,
+    pub session_id: String,
+    pub state: ferryx_agent_control_proto::AgentControlState,
+    pub state_source: ferryx_agent_control_proto::AgentStateSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<AgentOutcome>,
+    pub read: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_since_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snooze_until_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triage_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_action: Option<ferryx_agent_control_proto::events::PromptAction>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

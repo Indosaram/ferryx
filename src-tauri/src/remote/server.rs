@@ -904,6 +904,7 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         .route("/api/v1/push/panel-presence", post(push_panel_presence))
         .route("/api/v1/push/apns", post(push_apns_subscribe))
         .route("/api/v1/push/apns/unsubscribe", post(push_apns_unsubscribe))
+        .route("/api/v1/push/seal-key", post(push_seal_key))
         .route("/api/v1/push/preferences", post(push_preferences))
         .route("/api/push/apns", post(push_apns_subscribe))
         .route("/api/push/apns/unsubscribe", post(push_apns_unsubscribe))

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useSyncExternalStore } from "react";
-import { backendSessionIdOf, groupOf, isSessionLeaseStale, sessionLeaseExpiresAtMs } from "./attentionGroup";
+import { backendSessionIdOf, groupOf, isSessionLeaseStale, sessionLeaseExpiresAtMs } from "./supervisorPanel/sessionAttention";
 import { subscribePairedHostReachability } from "./pairedHostReachability";
 import * as tauri from "./tauri";
 import type { AttentionGroup, Escalation, FleetSession, PanelEvent, PanelSnapshot } from "./supervisorPanel/contract";

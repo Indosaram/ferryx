@@ -25,7 +25,7 @@ final class NotificationService: UNNotificationServiceExtension {
 
         guard
             let envelope = extractEnvelope(from: request.content.userInfo),
-            let masterKey = loadMasterKeyFromKeychain(),
+            let sealKey = loadSealKeyFromKeychain(grant: envelope.grant),
             let ledgerURL = sharedLedgerURL()
         else {
             applyScrubbedFallback(to: mutable)
@@ -36,7 +36,7 @@ final class NotificationService: UNNotificationServiceExtension {
         do {
             var ledger = try SeqLedger.load(from: ledgerURL)
             let plaintext = try SealedPush.unsealWithLedger(
-                masterKey: masterKey,
+                masterKey: sealKey,
                 envelope: envelope,
                 ledger: &ledger
             )
@@ -48,6 +48,9 @@ final class NotificationService: UNNotificationServiceExtension {
                     mutable.body = ""
                     mutable.sound = nil
                     mutable.badge = nil
+                    if #available(iOS 15.0, macOS 12.0, *) {
+                        mutable.interruptionLevel = .passive
+                    }
                     contentHandler(mutable)
                 }
                 return
@@ -61,9 +64,10 @@ final class NotificationService: UNNotificationServiceExtension {
             mutable.userInfo["ferryx_grant"] = envelope.grant
             mutable.userInfo["ferryx_id"] = envelope.id
             mutable.userInfo["ferryx_kind"] = envelope.kind
-            if let actionURL = payload?.action_url {
-                mutable.userInfo["ferryx_url"] = actionURL
+            if let url = payload?.resolvedURL {
+                mutable.userInfo["url"] = url
             }
+            applyLoudness(payload?.loudness, to: mutable)
             contentHandler(mutable)
         } catch {
             applyScrubbedFallback(to: mutable)
@@ -111,12 +115,50 @@ final class NotificationService: UNNotificationServiceExtension {
             .appendingPathComponent(FerryxSharedConstants.seqLedgerRelativePath)
     }
 
-    private func loadMasterKeyFromKeychain() -> Data? {
+    private func applyLoudness(_ loudness: String?, to content: UNMutableNotificationContent) {
+        let normalized = nonEmpty(loudness)?.lowercased()
+        switch normalized {
+        case "passive":
+            content.sound = nil
+            if #available(iOS 15.0, macOS 12.0, *) {
+                content.interruptionLevel = .passive
+            }
+        case "active":
+            if content.sound == nil {
+                content.sound = .default
+            }
+            if #available(iOS 15.0, macOS 12.0, *) {
+                content.interruptionLevel = .active
+            }
+        case "timesensitive", "time-sensitive":
+            if content.sound == nil {
+                content.sound = .default
+            }
+            if #available(iOS 15.0, macOS 12.0, *) {
+                content.interruptionLevel = .timeSensitive
+            }
+        default:
+            break
+        }
+    }
+
+    private func loadSealKeyFromKeychain(grant: String) -> Data? {
+        let perGrantAccount = FerryxSharedConstants.sealKeyAccount(grant: grant)
+        if let perGrant = loadKeychainItem(account: perGrantAccount) {
+            return perGrant
+        }
+        if perGrantAccount != FerryxSharedConstants.keychainMasterKeyAccount {
+            return loadKeychainItem(account: FerryxSharedConstants.keychainMasterKeyAccount)
+        }
+        return nil
+    }
+
+    private func loadKeychainItem(account: String) -> Data? {
         #if canImport(Security)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: FerryxSharedConstants.keychainService,
-            kSecAttrAccount as String: FerryxSharedConstants.keychainMasterKeyAccount,
+            kSecAttrAccount as String: account,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]

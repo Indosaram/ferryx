@@ -29,6 +29,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             share::share_text_file,
             apns::request_push_permission,
+            apns::cmd_mobile_ensure_push_seal_key,
             apns::take_pending_notification_url,
             apns::get_screen_captured,
             attach_bridge::get_client_attach_public_key,

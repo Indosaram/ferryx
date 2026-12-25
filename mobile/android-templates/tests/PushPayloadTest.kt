@@ -1,5 +1,6 @@
 package com.ferryx.mobile
 
+import java.io.File
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import javax.crypto.Cipher
@@ -43,7 +44,7 @@ private fun sealDeterministic(
     )
 }
 
-fun main() {
+fun main(args: Array<String>) {
     // 1. Task 7 exact Rust deterministic vector verification
     val masterKey = ByteArray(32) { it.toByte() }
     val nonce = ByteArray(12) { it.toByte() }
@@ -116,5 +117,194 @@ fun main() {
         tmpFile.delete()
     }
 
-    println("PushPayloadTest: PASS (5 checks)")
+    println("PushPayloadTest: PASS (5 core checks)")
+
+    // 6. Wire vector verification against contracts/notification-wire-vectors.json
+    val vectorsFile = resolveVectorsFile(args)
+    val vectorsJson = vectorsFile.readText(StandardCharsets.UTF_8)
+    verifyWireVectors(vectorsJson)
+}
+
+private fun resolveVectorsFile(args: Array<String>): File {
+    if (args.isNotEmpty()) {
+        val candidate = File(args[0])
+        if (candidate.exists()) return candidate
+    }
+    val candidates = listOf(
+        File("contracts/notification-wire-vectors.json"),
+        File("../contracts/notification-wire-vectors.json"),
+        File("../../contracts/notification-wire-vectors.json"),
+        File("../../../contracts/notification-wire-vectors.json"),
+    )
+    return candidates.firstOrNull { it.exists() }
+        ?: throw AssertionError("Could not locate contracts/notification-wire-vectors.json")
+}
+
+private class MiniJson(private val src: String) {
+    private var pos = 0
+
+    fun parseValue(): Any? {
+        skipWs()
+        if (pos >= src.length) throw AssertionError("unexpected EOF")
+        return when (src[pos]) {
+            '{' -> parseObject()
+            '[' -> parseArray()
+            '"' -> parseString()
+            't', 'f' -> parseBoolean()
+            'n' -> { pos += 4; null }
+            else -> parseNumber()
+        }
+    }
+
+    private fun skipWs() {
+        while (pos < src.length && src[pos].isWhitespace()) pos++
+    }
+
+    private fun parseObject(): Map<String, Any?> {
+        pos++ // '{'
+        val map = linkedMapOf<String, Any?>()
+        skipWs()
+        if (src[pos] == '}') { pos++; return map }
+        while (true) {
+            skipWs()
+            val key = parseString()
+            skipWs()
+            if (src[pos] != ':') throw AssertionError("expected ':' at $pos")
+            pos++
+            map[key] = parseValue()
+            skipWs()
+            when (src[pos]) {
+                ',' -> pos++
+                '}' -> { pos++; return map }
+                else -> throw AssertionError("expected ',' or '}' at $pos")
+            }
+        }
+    }
+
+    private fun parseArray(): List<Any?> {
+        pos++ // '['
+        val list = mutableListOf<Any?>()
+        skipWs()
+        if (src[pos] == ']') { pos++; return list }
+        while (true) {
+            list.add(parseValue())
+            skipWs()
+            when (src[pos]) {
+                ',' -> pos++
+                ']' -> { pos++; return list }
+                else -> throw AssertionError("expected ',' or ']' at $pos")
+            }
+        }
+    }
+
+    private fun parseString(): String {
+        pos++ // '"'
+        val sb = StringBuilder()
+        while (pos < src.length) {
+            val ch = src[pos++]
+            if (ch == '"') return sb.toString()
+            if (ch == '\\') {
+                val esc = src[pos++]
+                when (esc) {
+                    '"', '\\', '/' -> sb.append(esc)
+                    'b' -> sb.append('\b')
+                    'f' -> sb.append('\u000C')
+                    'n' -> sb.append('\n')
+                    'r' -> sb.append('\r')
+                    't' -> sb.append('\t')
+                    'u' -> {
+                        val hex = src.substring(pos, pos + 4)
+                        pos += 4
+                        sb.append(hex.toInt(16).toChar())
+                    }
+                    else -> throw AssertionError("invalid escape \\$esc")
+                }
+            } else {
+                sb.append(ch)
+            }
+        }
+        throw AssertionError("unterminated string")
+    }
+
+    private fun parseBoolean(): Boolean {
+        return if (src.startsWith("true", pos)) {
+            pos += 4; true
+        } else {
+            pos += 5; false
+        }
+    }
+
+    private fun parseNumber(): Number {
+        val start = pos
+        while (pos < src.length && (src[pos].isDigit() || src[pos] in "-+.eE")) pos++
+        val raw = src.substring(start, pos)
+        return if (raw.contains('.') || raw.contains('e') || raw.contains('E')) raw.toDouble() else raw.toLong()
+    }
+}
+
+@Suppress("UNCHECKED_CAST")
+private fun verifyWireVectors(vectorsJson: String) {
+    val root = MiniJson(vectorsJson).parseValue() as Map<String, Any?>
+    val sealedPush = root["sealedPush"] as Map<String, Any?>
+
+    val masterKeyB64 = sealedPush["masterKeyB64url"] as String
+    val expectedDerivedB64 = sealedPush["derivedKeyB64url"] as String
+    val masterKey = PushPayloadDecoder.decodeKeyB64(masterKeyB64)
+    val derived = PushPayloadDecoder.derivePushKey(masterKey)
+    assertEq(PushPayloadDecoder.base64UrlEncode(derived), expectedDerivedB64, "wire vector derivedKeyB64url")
+    assertEq(sealedPush["androidDeepLinkExtra"] as String, "ferryx_deep_link", "wire vector androidDeepLinkExtra")
+
+    // Per-grant key naming + url/action_url resolution
+    assertEq(PushPayloadDecoder.sealKeyPrefKey("dev-grant-01"), "seal_key_dev-grant-01", "sealKeyPrefKey")
+    assertEq(PushPayloadDecoder.sealKeyPrefKey("  "), "master_key_b64url", "sealKeyPrefKey blank fallback")
+    assertEq(
+        PushPayloadDecoder.resolveDeepLink("/?panel=decision&session=mac%3As1", "/?panel=session&session=mac%3As2"),
+        "/?panel=decision&session=mac%3As1",
+        "resolveDeepLink prefers url",
+    )
+    assertEq(
+        PushPayloadDecoder.resolveDeepLink("", "/?panel=session&session=mac%3As2"),
+        "/?panel=session&session=mac%3As2",
+        "resolveDeepLink falls back to action_url",
+    )
+
+    fun toEnvelope(map: Map<String, Any?>): PushPayloadDecoder.SealedEnvelope =
+        PushPayloadDecoder.SealedEnvelope(
+            v = (map["v"] as Number).toInt(),
+            grant = map["grant"] as String,
+            id = map["id"] as String,
+            kind = map["kind"] as String,
+            seq = (map["seq"] as Number).toLong(),
+            structuralKey = map["structural_key"] as String,
+            nonce = map["nonce"] as String,
+            ct = map["ct"] as String,
+        )
+
+    val ledger = PushPayloadDecoder.SeqLedger()
+
+    // Alert golden vector
+    val alert = sealedPush["alert"] as Map<String, Any?>
+    val alertApns = alert["apns"] as Map<String, Any?>
+    val alertEnv = toEnvelope(alertApns["envelope"] as Map<String, Any?>)
+    val alertResult = PushPayloadDecoder.unsealWithLedger(masterKey, alertEnv, ledger)
+    assertTrue(alertResult is PushPayloadDecoder.DecodeResult.Alert, "wire alert decodes as Alert")
+    val alertPlaintext = (alertResult as PushPayloadDecoder.DecodeResult.Alert).plaintextJson
+    assertEq(alertPlaintext, alert["plaintext"] as String, "wire alert plaintext")
+    val alertPayload = MiniJson(alertPlaintext).parseValue() as Map<String, Any?>
+    assertEq(
+        PushPayloadDecoder.resolveDeepLink(alertPayload["url"] as? String, alertPayload["action_url"] as? String),
+        alert["expectedUrl"] as String,
+        "wire alert expectedUrl",
+    )
+    assertEq(alertPayload["loudness"] as? String, alert["expectedLoudness"] as String, "wire alert expectedLoudness")
+
+    // Clear golden vector
+    val clear = sealedPush["clear"] as Map<String, Any?>
+    val clearApns = clear["apns"] as Map<String, Any?>
+    val clearEnv = toEnvelope(clearApns["envelope"] as Map<String, Any?>)
+    val clearResult = PushPayloadDecoder.unsealWithLedger(masterKey, clearEnv, ledger)
+    assertTrue(clearResult is PushPayloadDecoder.DecodeResult.Clear, "wire clear decodes as Clear")
+    assertEq((clearResult as PushPayloadDecoder.DecodeResult.Clear).structuralKey, clearEnv.structuralKey, "wire clear structuralKey")
+
+    println("PushPayloadTest: PASS (wire vectors verified)")
 }

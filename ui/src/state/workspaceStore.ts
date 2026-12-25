@@ -11,16 +11,15 @@ import {
   type TerminalActivityState,
 } from "../lib/activity";
 import { resolveAgentLogo } from "../lib/agentIcon";
-import { attentionBySessionIdOf, backendSessionIdOf, isPairedSessionStale, LOCAL_HOST_ID, withAttention, type AttentionBySessionId } from "../lib/attentionGroup";
+import { attentionBySessionIdOf, backendSessionIdOf, isPairedSessionStale, LOCAL_HOST_ID, withAttention, type AttentionBySessionId } from "../lib/supervisorPanel/sessionAttention";
 import { effectiveSessionAttentionGroup, getSessionStatusSnapshot, startSessionStatusStore, subscribeSessionStatusStore, type SessionStatusSnapshot } from "../lib/sessionStatusStore";
-import { agentDisplayNameForType, classifyTerminalTitleActivity, formatTabLabelFromTitle, isBareAgentTitle, normalizeTerminalTitle, parseAgentTitle } from "../lib/agentTitle";
-import { workspaceName } from "../lib/branchFilter";
+import { classifyTerminalTitleActivity, formatTabLabelFromTitle, isBareAgentTitle, normalizeTerminalTitle, parseAgentTitle } from "../lib/agentTitle";
 import { onPairedBrowserTitle } from "../lib/pairedBrowserTabs";
 import { browserTabIdForBrowserId, closeBrowser, createBrowser, createPopupBrowser, navigateBrowser, onBrowserStateChanged, reloadBrowser, type BrowserReloadOptions, type BrowserSessionCreatedPayload } from "../lib/browserTauri";
 import { browserTabNavigation } from "../lib/browserTabNavigation";
 import { registerWorktreeBrowserTab } from "../lib/worktreeBrowserBridge";
 import { browserStore } from "./browserStore";
-import { closeTerminal, describeTerminal, DEFAULT_WORKSPACE_ID, discoverAgentProviderSession, getTerminalCwd, onNativeTerminalAgentState, onNativeTerminalBell, onNativeTerminalFocus, onNativeTerminalTitle, spawnTerminal, toIpcError, waitForTerminalExit, type SpawnTerminalRequest } from "../lib/tauri";
+import { closeTerminal, describeTerminal, DEFAULT_WORKSPACE_ID, discoverAgentProviderSession, getTerminalCwd, onNativeTerminalAgentState, onNativeTerminalFocus, onNativeTerminalTitle, spawnTerminal, toIpcError, waitForTerminalExit, type SpawnTerminalRequest } from "../lib/tauri";
 import * as tauriIpc from "../lib/tauri";
 import { onAgentSpawned, type AgentSpawnedEvent } from "../lib/agentSpawned";
 import { ensureTerminalEvents, terminalEventBus } from "../lib/terminalEvents";
@@ -40,9 +39,13 @@ import { spawnFailureReason } from "../lib/recoveryReasonCopy";
 import { canCaptureAuthoritativeProviderSession, continuationOutcomeUnknown, continuationUnknownHeld, holdContinuationUnknown, isAgentReplacement, isEngineAgentType, isIdentityCorrection } from "../lib/agentResume";
 import { getAgentReconnectAffordance } from "../lib/agentResumeAffordance";
 import { getNativeWindowFocused } from "../lib/nativeWindowFocus";
-import { isWindowForegroundFocused } from "../lib/notificationCoordinator";
-import { getDaemonAttention, listDaemonAttentions, subscribeDaemonAttention } from "../lib/attentionFeed";
-import { groupOf } from "../lib/attentionGroup";
+import {
+  getAttentionSnapshot,
+  overlayAttentionOnPaneActivity,
+  overlayAttentionOnTabSummaries,
+  overlayAttentionOnWorktreeSummaries,
+  subscribeAttentionSnapshot,
+} from "../lib/attentionStore";
 import { worktreeActivityKey } from "../components/sidebar/sidebarModel";
 import type { AttentionGroup, FleetSession } from "../lib/supervisorPanel/contract";
 import { listFilePreviewIds, releaseFilePreview, retainFilePreview } from "../lib/filePreviewTabRegistry";
@@ -799,9 +802,6 @@ export type WorkspaceState = {
   sessions: Record<string, TerminalSession>;
   layout: LayoutState;
   worktreeLayouts?: Record<string, LayoutState>;
-  unreadTabIds: Record<string, boolean>;
-  bellUnreadTabIds?: Record<string, boolean>;
-  unreadWorktreePaths: Record<string, boolean>;
   /**
    * The server's lifecycle state per worktree key (`w:<wsId>/<slug>` or `p:<ws>/<path>`). Filled
    * from the server read, so a pin/settle/snooze/archive outlives this window and an app restart.
@@ -1122,10 +1122,6 @@ export type WorkspaceAction =
       authoritativeIdentity?: boolean;
     }
   | { type: "RESET_AGENT_STATE"; sessionId: string }
-  | { type: "MARK_TAB_UNREAD"; tabId: string; observed?: boolean; bell?: boolean }
-  | { type: "CLEAR_TAB_UNREAD"; tabId: string }
-  | { type: "MARK_WORKTREE_UNREAD"; worktreePath: string }
-  | { type: "CLEAR_WORKTREE_UNREAD"; worktreePath: string }
   | { type: "MARK_SESSION_ACTIVITY_SEEN"; sessionId: string }
   | { type: "SUPPRESS_NEXT_ATTENTION"; sessionId: string }
   | { type: "FOCUS_EXISTING_SESSION"; sessionId: string };
@@ -1208,8 +1204,6 @@ export type WorkspaceActivityViews = {
   tabActivity: ReturnType<typeof selectTabActivitySummaries>;
   worktreeActivity: WorktreeActivityViews["worktreeActivity"];
   worktreeActivityByKey: WorktreeActivityViews["worktreeActivityByKey"];
-  unreadBadgeCount: number;
-  activityNotificationTargets: ActivityNotificationTarget[];
   paneActivityBySessionId: Record<string, TerminalActivity> | undefined;
 };
 
@@ -1293,17 +1287,11 @@ export function createWorkspaceActivitySource(
   const mountedSummariesMemo = createMemo<WorkspaceActivityViews["worktreeActivity"]>();
   const scopedSummariesMemo = createMemo<WorkspaceActivityViews["worktreeActivity"]>();
   const worktreeActivityMemo = createMemo<WorktreeActivityViews>();
-  const targetsMemo = createMemo<ActivityNotificationTarget[]>();
-  const badgeMemo = createMemo<number>();
   const paneActivityMemo = createMemo<WorkspaceActivityViews["paneActivityBySessionId"]>();
   const listeners = new Set<() => void>();
   const notify = () => {
     for (const listener of [...listeners]) listener();
   };
-  // The daemon attention feed syncs from the session status store in a listener of its own, which
-  // may run after ours: views read from the feed are recomputed once it announces its change.
-  let daemonAttentionVersion = 0;
-  let stopDaemonAttention: (() => void) | null = null;
   let views: WorkspaceActivityViews | null = null;
   let viewsKey: readonly unknown[] = [];
 
@@ -1311,7 +1299,8 @@ export function createWorkspaceActivitySource(
     const state = store.getState();
     const sessionStatus = getSessionStatusSnapshot();
     const parkedSnapshots = parkedEntries();
-    const key = [state, sessionStatus, parkedSnapshots, inputs, daemonAttentionVersion];
+    const attentionSnapshot = getAttentionSnapshot();
+    const key = [state, sessionStatus, parkedSnapshots, inputs, attentionSnapshot];
     if (views && key.every((entry, index) => Object.is(entry, viewsKey[index]))) return views;
     viewsKey = key;
     const { registeredProjects, inactiveProjectWorktrees } = inputs;
@@ -1319,7 +1308,7 @@ export function createWorkspaceActivitySource(
     const mountedId = state.workspaceId ?? workspaceId;
     const attention = attentionMemo([sessionStatus, registeredProjects], () => attentionBySessionIdFor(sessionStatus, registeredProjects));
     const summaryDeps = [state.layout, state.worktreeLayouts, state.sessions, state.worktrees, state.activityBySessionId,
-      state.unreadTabIds, state.unreadWorktreePaths, state.workspaceId, workspaceId, parkedSnapshots, attention];
+      state.workspaceId, workspaceId, parkedSnapshots, attention, attentionSnapshot];
     const mountedSummaries = mountedSummariesMemo(summaryDeps, () => ({
       ...selectWorktreeActivitySummariesAcrossWorkspaces(mountedId, attention),
       ...selectWorktreeActivitySummaries(state, attention),
@@ -1354,17 +1343,11 @@ export function createWorkspaceActivitySource(
       attentionBySessionId: attention,
       agents: agentsMemo([state.layout, state.worktreeLayouts, state.sessions, state.worktrees, state.activityBySessionId],
         () => selectAgents(state)),
-      tabActivity: tabActivityMemo([state.layout, state.sessions, state.activityBySessionId, state.unreadTabIds, attention],
+      tabActivity: tabActivityMemo([state.layout, state.sessions, state.activityBySessionId, attention, attentionSnapshot],
         () => selectTabActivitySummaries(state, attention)),
       worktreeActivity,
       worktreeActivityByKey,
-      unreadBadgeCount: badgeMemo([state, workspaceId, parkedSnapshots, sessionStatus, daemonAttentionVersion],
-        () => selectGlobalUnreadBadgeCount(state, workspaceId)),
-      activityNotificationTargets: targetsMemo(
-        [state.layout, state.worktreeLayouts, state.worktrees, state.activityBySessionId, state.sessions],
-        () => selectActivityNotificationTargets(state),
-      ),
-      paneActivityBySessionId: paneActivityMemo([state.sessions, state.activityBySessionId, attention], () => {
+      paneActivityBySessionId: paneActivityMemo([state.sessions, state.activityBySessionId, attention, attentionSnapshot], () => {
         const next = selectPaneActivityBySessionId(state, attention, previousPaneActivity);
         previousPaneActivity = next;
         return next;
@@ -1378,18 +1361,15 @@ export function createWorkspaceActivitySource(
     getViews,
     subscribe: (listener) => {
       listeners.add(listener);
-      stopDaemonAttention ??= subscribeDaemonAttention(() => {
-        daemonAttentionVersion += 1;
-        notify();
-      });
-      const unsubscribers = [store.subscribe(listener), subscribeWorkspaceSnapshots(listener), subscribeSessionStatusStore(listener)];
+      const unsubscribers = [
+        store.subscribe(listener),
+        subscribeWorkspaceSnapshots(listener),
+        subscribeSessionStatusStore(listener),
+        subscribeAttentionSnapshot(listener),
+      ];
       return () => {
         listeners.delete(listener);
         for (const unsubscribe of unsubscribers) unsubscribe();
-        if (listeners.size === 0) {
-          stopDaemonAttention?.();
-          stopDaemonAttention = null;
-        }
       };
     },
     setInputs: (next) => {
@@ -1457,8 +1437,6 @@ function useWorkspaceStoreCore({
   useEffect(() => { void startSessionStatusStore(); }, []);
   // Dispatch nesting depth: the seen diff below runs once a dispatch has fully published.
   const dispatchDepthRef = useRef(0);
-  const seenDiffPendingRef = useRef(false);
-  const runSeenDiffRef = useRef<() => void>(() => undefined);
   /**
    * The incoming workspace of a project switch, rendered before the store holds it. It is cached
    * per (outgoing state, workspace) so a repeated or StrictMode render shows the same object, and
@@ -1471,24 +1449,7 @@ function useWorkspaceStoreCore({
     recoveredFromHmr: boolean;
   } | null>(null);
   const spawningSessionIdsRef = useRef(new Set<string>());
-  /**
-   * Bell subscribers keyed by nothing: the native bell event is global, so App registers one
-   * listener here instead of a per-pane prop that only exists for the mounted foreground tab.
-   */
-  const bellListenersRef = useRef(new Set<(sessionId: string, tabId: string, target?: ActivityNotificationTarget) => void>());
-  const activityListenersRef = useRef(new Set<(event: ActivityNotificationEvent) => void>());
   const mountedWorkspaceIdRef = useRef(workspaceId);
-  /** Acknowledgment subscribers: the notification coordinator recalls the banner they name. */
-  const sessionSeenListenersRef = useRef(new Set<(event: SessionActivitySeenEvent) => void>());
-  /**
-   * The unseen attention every workspace showed on the previous run, so an acknowledgment is
-   * diffed rather than declared. `workspaceId` guards a project switch: a snapshot moving between
-   * mounted and parked is navigation, not a read, so the first run after it only re-baselines.
-   */
-  const sessionSeenBaselineRef = useRef<{
-    workspaceId: string;
-    unseenByWorkspaceId: Map<string, Set<string>>;
-  } | null>(null);
   // Provenance belongs to the workspace currently mounted; keeping the first
   // one would make restore pick the wrong HMR-vs-disk path after a switch. It is
   // state (not a ref) so the swap below can set it during render without mutating
@@ -1551,67 +1512,17 @@ function useWorkspaceStoreCore({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the switch only; dispatch owns later updates
   }, [workspaceId]);
 
-  const emitActivityChanges = useCallback((previous: WorkspaceState, next: WorkspaceState) => {
-    for (const target of selectActivityNotificationTargets(next)) {
-      const previousState = previous.activityBySessionId?.[target.sessionId]?.state;
-      if (previousState === target.state) continue;
-      // A session the daemon judges is notified by its group frames only; this local edge
-      // carries the unchanged group so it can never notify a second time.
-      const daemon = getDaemonAttention(next.sessions[target.sessionId]?.backendSessionId);
-      const groups = daemon ? { group: daemon.group, previousGroup: daemon.group } : {};
-      for (const listener of activityListenersRef.current) listener({ ...target, previousState, ...groups });
-    }
-  }, []);
-
-  // The daemon's group is the badge's and the notifications' source: a group change re-counts the
-  // badge, and entering a group is announced once. A reason change alone announces nothing.
-  useEffect(() => subscribeDaemonAttention((changes, baseline) => {
-    if (baseline) return;
-    const mounted = stateRef.current;
-    const mountedWorkspaceId = mounted.workspaceId ?? mountedWorkspaceIdRef.current;
-    const states = [mounted, ...listWorkspaceSnapshots()
-      .filter(([id]) => id !== mountedWorkspaceId)
-      .map(([, snapshot]) => snapshot)];
-    for (const change of changes) {
-      const group = change.next?.group;
-      const previousGroup = change.previous?.group;
-      if (!group || group === previousGroup) continue;
-      for (const owner of states) {
-        const session = Object.values(owner.sessions).find((candidate) => candidate.backendSessionId === change.backendSessionId);
-        const tabId = session ? findTabIdForSession(owner, session.id) : null;
-        if (!session || !tabId) continue;
-        const target = notificationTarget(owner, session.id, tabId);
-        const event: ActivityNotificationEvent = {
-          ...target,
-          state: activityStateForGroup(group, target.state),
-          previousState: previousGroup ? activityStateForGroup(previousGroup, target.state) : undefined,
-          // The daemon's own episodes decide; a restore's quiet flag belongs to local edges.
-          notificationSuppressed: false,
-          group,
-          previousGroup,
-        };
-        for (const listener of activityListenersRef.current) listener(event);
-        break;
-      }
-    }
-  }), []);
-
   const dispatch = useCallback(
     (action: WorkspaceAction) => {
       recordDispatch(action.type);
       dispatchDepthRef.current += 1;
       try {
         const previous = stateRef.current;
-        // A frontmost window with nobody at it is not watching, so the pane keeps its frame.
-        const contextualAction = action.type === "SESSION_TITLE_ACTIVITY" || action.type === "SESSION_SCREEN_ACTIVITY" || action.type === "MARK_TAB_UNREAD"
-          ? { ...action, observed: action.observed ?? ((getNativeWindowFocused() ?? isWindowForegroundFocused()) && hasRecentObservationInteraction()) }
+        const contextualAction = action.type === "SESSION_TITLE_ACTIVITY" || action.type === "SESSION_SCREEN_ACTIVITY"
+          ? { ...action, observed: action.observed ?? ((getNativeWindowFocused() ?? (typeof document !== "undefined" && typeof document.hasFocus === "function" && document.hasFocus())) && hasRecentObservationInteraction()) }
           : action;
-        // Ids are minted on the action, so the one reduction below is a pure function of the state
-        // and the action, and the leaf/group id a follow-up action reads from `stateRef` is the one
-        // every reader of the store sees.
         const preparedAction = withPreMintedActionIds(contextualAction);
         const nextState = workspaceReducer(previous, preparedAction);
-        // A no-op reduction has nothing to publish and renders nothing.
         const changed = nextState !== previous;
         stateRef.current = nextState;
         const owningWorkspaceId = nextState.workspaceId ?? mountedWorkspaceIdRef.current;
@@ -1620,12 +1531,7 @@ function useWorkspaceStoreCore({
           setWorkspaceSnapshot(owningWorkspaceId, nextState);
           workspaceStateStore.setState(nextState);
         }
-        if (changed && (action.type === "SESSION_TITLE_ACTIVITY" || action.type === "SESSION_SCREEN_ACTIVITY")) {
-          emitActivityChanges(previous, nextState);
-        }
 
-        // Explicit user navigation boundary: acknowledge notifications for the newly active session
-        // directly and synchronously, independent of agent classifier activity.
         if (action.type === "ACTIVATE_TAB" || action.type === "FOCUS_PANE" || action.type === "SELECT_WORKTREE") {
           const activeTabId = nextState.layout.activeTabId;
           const activeTab = activeTabId ? nextState.layout.tabs.find((t) => t.id === activeTabId) : undefined;
@@ -1644,7 +1550,6 @@ function useWorkspaceStoreCore({
         }
       } finally {
         dispatchDepthRef.current -= 1;
-        if (dispatchDepthRef.current === 0 && seenDiffPendingRef.current) runSeenDiffRef.current();
       }
     },
     [workspaceStateStore],
@@ -1654,82 +1559,10 @@ function useWorkspaceStoreCore({
     if (!owner || owner === mountedWorkspaceIdRef.current) { dispatch(action); return; }
     const snapshot = getWorkspaceSnapshot(owner);
     if (!snapshot) return;
-    const next = workspaceReducer(snapshot, action.type === "MARK_TAB_UNREAD" ? { ...action, observed: false } : action);
+    const next = workspaceReducer(snapshot, action);
     setWorkspaceSnapshot(owner, next);
     setHmrWorkspaceState(owner, next);
   }, [dispatch]);
-
-  // A release is the one attention edge the daemon cannot report: only the user's own read can
-  // tell a delivered banner that it is stale. Diffing the unseen set per workspace covers every
-  // path that clears attention -- MARK_SESSION_ACTIVITY_SEEN (pane interaction and native focus),
-  // acknowledgeTabCompletions (tab activation and pane focus) and RESET_AGENT_STATE -- without
-  // teaching the reducer a second responsibility it would have to keep in sync forever.
-  // The diff runs on every change of the mounted state, a parked snapshot or the session status,
-  // not on a render: a structure subscriber does not re-render for activity. A run requested
-  // while a dispatch is still publishing waits until it returns, and a run that re-enters through
-  // a listener's own dispatch repeats instead of nesting.
-  useEffect(() => {
-    let running = false;
-    const diff = () => {
-      const mounted = stateRef.current;
-      const mountedActivityWorkspaceId = mounted.workspaceId ?? mountedWorkspaceIdRef.current;
-      const unseenByWorkspaceId = new Map<string, Set<string>>();
-      const collectUnseen = (ownerWorkspaceId: string, activityBySessionId: WorkspaceState["activityBySessionId"]) => {
-        const unseen = new Set<string>();
-        for (const [sessionId, activity] of Object.entries(activityBySessionId ?? {})) {
-          const isAttention =
-            activity.state === "waiting" || activity.state === "done" || activity.failed === true || activity.outcome === "error";
-          const unacked =
-            !activity.seen ||
-            (activity.completedAtMs != null && (activity.lastSeenAtMs == null || activity.lastSeenAtMs < activity.completedAtMs));
-          if (isAttention && unacked) unseen.add(sessionId);
-        }
-        unseenByWorkspaceId.set(ownerWorkspaceId, unseen);
-      };
-      collectUnseen(mountedActivityWorkspaceId, mounted.activityBySessionId);
-      for (const [ownerWorkspaceId, snapshot] of listWorkspaceSnapshots()) {
-        if (ownerWorkspaceId !== mountedActivityWorkspaceId) collectUnseen(ownerWorkspaceId, snapshot.activityBySessionId);
-      }
-
-      const previous = sessionSeenBaselineRef.current;
-      sessionSeenBaselineRef.current = { workspaceId: mountedActivityWorkspaceId, unseenByWorkspaceId };
-      // A project switch moves a snapshot between the mounted state and the parked cache; that is
-      // navigation, not a read, so the first run after it only re-establishes the baseline.
-      if (!previous || previous.workspaceId !== mountedActivityWorkspaceId) return;
-
-      for (const [ownerWorkspaceId, previouslyUnseen] of previous.unseenByWorkspaceId) {
-        const stillUnseen = unseenByWorkspaceId.get(ownerWorkspaceId);
-        // A workspace that vanished from view (closed project) released nothing the user read.
-        if (!stillUnseen) continue;
-        for (const sessionId of previouslyUnseen) {
-          if (stillUnseen.has(sessionId)) continue;
-          for (const listener of [...sessionSeenListenersRef.current]) {
-            listener({ workspaceId: ownerWorkspaceId, sessionId });
-          }
-        }
-      }
-    };
-    const run = () => {
-      seenDiffPendingRef.current = true;
-      if (running || dispatchDepthRef.current > 0) return;
-      running = true;
-      try {
-        while (seenDiffPendingRef.current && dispatchDepthRef.current === 0) {
-          seenDiffPendingRef.current = false;
-          diff();
-        }
-      } finally {
-        running = false;
-      }
-    };
-    runSeenDiffRef.current = run;
-    run();
-    const unsubscribe = activitySource.subscribe(run);
-    return () => {
-      unsubscribe();
-      runSeenDiffRef.current = () => undefined;
-    };
-  }, [activitySource]);
 
   useLayoutEffect(() => {
     localRecoveryAdmissions.set(workspaceId, dispatch);
@@ -1786,9 +1619,6 @@ function useWorkspaceStoreCore({
         if (nextState === snapshot) return true;
         setWorkspaceSnapshot(snapshotWorkspaceId, nextState);
         setHmrWorkspaceState(snapshotWorkspaceId, nextState);
-        // Lifecycle-driven settling is bookkeeping about a dead PTY, not an agent reporting a
-        // result, so it must stay as silent in a parked project as it is in the mounted one.
-        if (isActivityAction) emitActivityChanges(snapshot, nextState);
         return true;
       }
       return false;
@@ -1820,14 +1650,11 @@ function useWorkspaceStoreCore({
     });
 
     let unlistenTitle: (() => void) | undefined;
-    let unlistenBell: (() => void) | undefined;
     let unlistenAgentState: (() => void) | undefined;
     let unlistenFocus: (() => void) | undefined;
     const fallbackProbesByAgent = new Map<string, { inFlight: boolean; startedAt: number }>();
     let subscribed = true;
 
-    // Keystroke-rate: dispatch only when the active leaf still shows unseen attention, so typing
-    // clears its frame without a re-render per keystroke or acknowledging a stale sibling event.
     const onSessionInteractedForAttention = (event: Event) => {
       const sessionId = (event as CustomEvent<{ sessionId?: string }>).detail?.sessionId;
       if (!sessionId) return;
@@ -1858,27 +1685,10 @@ function useWorkspaceStoreCore({
         return;
       }
       dispatch({ type: "SESSION_TITLE_ACTIVITY", tabId: resolved.tabId, sessionId: resolved.sessionId, title: payload.title,
-        observed: Boolean(getNativeWindowFocused() ?? isWindowForegroundFocused()) });
+        observed: Boolean(getNativeWindowFocused() ?? (typeof document !== "undefined" && typeof document.hasFocus === "function" && document.hasFocus())) });
     })
       .then((unlisten) => {
         if (subscribed) unlistenTitle = unlisten;
-        else unlisten();
-      })
-      .catch(() => undefined);
-
-    void onNativeTerminalBell((payload) => {
-      const mounted = stateRef.current;
-      for (const snapshot of [mounted, ...listWorkspaceSnapshots()
-        .filter(([id]) => id !== mounted.workspaceId).map(([, state]) => state)]) {
-        const resolved = locateSession(snapshot, payload.sessionId);
-        if (!resolved) continue;
-        const target = notificationTarget(snapshot, resolved.sessionId, resolved.tabId);
-        bellListenersRef.current.forEach((listener) => listener(resolved.sessionId, resolved.tabId, target));
-        return;
-      }
-    })
-      .then((unlisten) => {
-        if (subscribed) unlistenBell = unlisten;
         else unlisten();
       })
       .catch(() => undefined);
@@ -1907,7 +1717,7 @@ function useWorkspaceStoreCore({
         type: "SESSION_SCREEN_ACTIVITY",
         tabId: resolved.tabId,
         sessionId: resolved.sessionId,
-        observed: Boolean(getNativeWindowFocused() ?? isWindowForegroundFocused()),
+        observed: Boolean(getNativeWindowFocused() ?? (typeof document !== "undefined" && typeof document.hasFocus === "function" && document.hasFocus())),
         state: payload.state,
         ruleId: payload.ruleId,
         manifestId: payload.manifestId,
@@ -2005,7 +1815,6 @@ function useWorkspaceStoreCore({
       window.removeEventListener("ferryx:session-interacted", onSessionInteractedForAttention);
       unsubscribeLifecycle();
       unlistenTitle?.();
-      unlistenBell?.();
       unlistenAgentState?.();
       unlistenFocus?.();
     };
@@ -3704,24 +3513,6 @@ function useWorkspaceStoreCore({
     [dispatch],
   );
 
-  const subscribeTerminalBell = useCallback((listener: (sessionId: string, tabId: string, target?: ActivityNotificationTarget) => void) => {
-    const listeners = bellListenersRef.current;
-    listeners.add(listener);
-    return () => {
-      listeners.delete(listener);
-    };
-  }, []);
-
-  const subscribeActivityNotification = useCallback((listener: (event: ActivityNotificationEvent) => void) => {
-    activityListenersRef.current.add(listener);
-    return () => { activityListenersRef.current.delete(listener); };
-  }, []);
-
-  const subscribeSessionActivitySeen = useCallback((listener: (event: SessionActivitySeenEvent) => void) => {
-    sessionSeenListenersRef.current.add(listener);
-    return () => { sessionSeenListenersRef.current.delete(listener); };
-  }, []);
-
   const createBrowserTab = useCallback(
     async (url = "http://localhost:3000", label?: string, options?: { worktreePath?: string; profileId?: string; browserId?: string; opener?: { browserId: string; handle: string }; background?: boolean }) => {
       const capturedWorktreePath = options?.worktreePath ?? stateRef.current.activeWorktreePath ?? undefined;
@@ -4250,14 +4041,6 @@ function useWorkspaceStoreCore({
       });
     },
     updateSessionTitleActivity,
-    subscribeTerminalBell,
-    subscribeActivityNotification,
-    subscribeSessionActivitySeen,
-    markTabUnread: (tabId: string, owner?: string) => dispatchToOwner({ type: "MARK_TAB_UNREAD", tabId }, owner),
-    markTabAgentUnread: (tabId: string, owner?: string) => dispatchToOwner({ type: "MARK_TAB_UNREAD", tabId, bell: false }, owner),
-    clearTabUnread: (tabId: string) => dispatch({ type: "CLEAR_TAB_UNREAD", tabId }),
-    markWorktreeUnread: (worktreePath: string, owner?: string) => dispatchToOwner({ type: "MARK_WORKTREE_UNREAD", worktreePath }, owner),
-    clearWorktreeUnread: (worktreePath: string) => dispatch({ type: "CLEAR_WORKTREE_UNREAD", worktreePath }),
     /** Acknowledges one session's pane attention in whichever workspace owns it (mounted or parked). */
     markSessionActivitySeen: (sessionId: string, owner?: string) =>
       dispatchToOwner({ type: "MARK_SESSION_ACTIVITY_SEEN", sessionId }, owner),
@@ -4266,14 +4049,8 @@ function useWorkspaceStoreCore({
 
 export type WorkspaceStructureStore = Omit<ReturnType<typeof useWorkspaceStoreCore>, "views">;
 export type WorkspaceActivityFields = Pick<WorkspaceActivityViews,
-  "agents" | "tabActivity" | "worktreeActivity" | "worktreeActivityByKey" | "attentionBySessionId" | "unreadBadgeCount"
-  | "activityNotificationTargets">;
+  "agents" | "tabActivity" | "worktreeActivity" | "worktreeActivityByKey" | "attentionBySessionId">;
 
-/**
- * The mounted workspace's store. By default the caller re-renders on every change and also gets
- * the activity views. With `subscription: "structure"` it re-renders only on structural changes
- * and must draw volatile data from `activity` through `useWorkspaceActivity`.
- */
 export function useWorkspaceStore(options: UseWorkspaceStoreOptions & { subscription: "structure" }): WorkspaceStructureStore;
 export function useWorkspaceStore(options?: UseWorkspaceStoreOptions): WorkspaceStructureStore & WorkspaceActivityFields;
 export function useWorkspaceStore(options: UseWorkspaceStoreOptions = {}): WorkspaceStructureStore | (WorkspaceStructureStore & WorkspaceActivityFields) {
@@ -4286,8 +4063,6 @@ export function useWorkspaceStore(options: UseWorkspaceStoreOptions = {}): Works
     worktreeActivity: views.worktreeActivity,
     worktreeActivityByKey: views.worktreeActivityByKey,
     attentionBySessionId: views.attentionBySessionId,
-    unreadBadgeCount: views.unreadBadgeCount,
-    activityNotificationTargets: views.activityNotificationTargets,
   };
 }
 
@@ -4486,11 +4261,21 @@ export function selectPaneActivityBySessionId(
   attentionBySessionId: AttentionBySessionId,
   previous: Readonly<Record<string, TerminalActivity>> | undefined,
 ): Record<string, TerminalActivity> | undefined {
-  if (Object.keys(attentionBySessionId).length === 0) return state.activityBySessionId;
-  const next: Record<string, TerminalActivity> = {};
+  const attentionSnapshot = getAttentionSnapshot();
+  const hasRustAttention = attentionSnapshot.revision > 0 || attentionSnapshot.items.length > 0;
+  if (Object.keys(attentionBySessionId).length === 0 && !hasRustAttention) {
+    return state.activityBySessionId;
+  }
+  const baseBySessionId: Record<string, TerminalActivity> = {};
   for (const sessionId of Object.keys(state.sessions)) {
     const activity = selectSessionActivity(state, sessionId, attentionBySessionId);
-    if (!activity) continue;
+    if (activity) baseBySessionId[sessionId] = activity;
+  }
+  const overlaid = hasRustAttention
+    ? overlayAttentionOnPaneActivity(attentionSnapshot, state.sessions, baseBySessionId)
+    : baseBySessionId;
+  const next: Record<string, TerminalActivity> = {};
+  for (const [sessionId, activity] of Object.entries(overlaid)) {
     const kept = previous?.[sessionId];
     next[sessionId] = kept && sameFields(kept, activity, "attention") ? kept : activity;
   }
@@ -4524,9 +4309,13 @@ export function selectTabActivitySummaries(
     const activities = [...sessionIds]
       .map((sessionId) => selectSessionActivity(state, sessionId, attentionBySessionId))
       .filter((activity): activity is TerminalActivity => Boolean(activity));
-    result[tab.id] = summarizeActivities(activities, Boolean(state.unreadTabIds?.[tab.id]));
+    result[tab.id] = summarizeActivities(activities, false);
   }
 
+  const attentionSnapshot = getAttentionSnapshot();
+  if (attentionSnapshot.revision > 0 || attentionSnapshot.items.length > 0) {
+    return overlayAttentionOnTabSummaries(attentionSnapshot, state.layout, state.sessions, result) as Record<string, ActivitySummary>;
+  }
   return result;
 }
 
@@ -4536,24 +4325,18 @@ export function selectWorktreeActivitySummaries(
 ): Record<string, ActivitySummary> {
   const result: Record<string, ActivitySummary> = {};
   const sessionIdsByWorktree = new Map<string, Set<string>>();
-  const unreadTabsByWorktree = new Set<string>();
   const allTabs = getAllTabs(state);
 
   for (const tab of allTabs) {
     const sessionIds = getTabSessionIds(state, tab.id);
     if (sessionIds.size === 0) continue;
-    const worktreePaths = new Set<string>();
     for (const sessionId of sessionIds) {
       const session = state.sessions[sessionId];
       if (!session) continue;
       const worktreePath = canonicalWorktreeKey(sessionWorktreePath(session));
-      worktreePaths.add(worktreePath);
       const bucket = sessionIdsByWorktree.get(worktreePath) ?? new Set<string>();
       bucket.add(sessionId);
       sessionIdsByWorktree.set(worktreePath, bucket);
-    }
-    if (state.unreadTabIds[tab.id]) {
-      for (const path of worktreePaths) unreadTabsByWorktree.add(path);
     }
   }
 
@@ -4563,12 +4346,13 @@ export function selectWorktreeActivitySummaries(
     const activities = [...sessionIds]
       .map((sessionId) => selectSessionActivity(state, sessionId, attentionBySessionId))
       .filter((activity): activity is TerminalActivity => Boolean(activity));
-    result[worktree.path] = summarizeActivities(
-      activities,
-      Boolean(Object.keys(state.unreadWorktreePaths).some((path) => canonicalWorktreeKey(path) === key) || unreadTabsByWorktree.has(key)),
-    );
+    result[worktree.path] = summarizeActivities(activities, false);
   }
 
+  const attentionSnapshot = getAttentionSnapshot();
+  if (attentionSnapshot.revision > 0 || attentionSnapshot.items.length > 0) {
+    return overlayAttentionOnWorktreeSummaries(attentionSnapshot, state.worktrees, state.sessions, result) as Record<string, ActivitySummary>;
+  }
   return result;
 }
 
@@ -4703,57 +4487,6 @@ export function mergeUnmountedDaemonWorktreeActivities({
   return { worktreeActivity, worktreeActivityByKey };
 }
 
-/**
- * Global Dock badge count: each workspace contributes the larger of (sessions whose attention
- * group is `needsYou` or `unread`, the daemon's group when it reports one, else `groupOf`'s
- * mapping of the pane's own state) and (bell-only unread tabs), summed across the live workspace,
- * every parked workspace snapshot, and any daemon-judged sessions (unopened projects or paired
- * hosts) not yet present in any loaded workspace snapshot.
- */
-export function selectGlobalUnreadBadgeCount(
-  currentState?: WorkspaceState,
-  currentWorkspaceId?: string,
-): number {
-  if (!currentState) return 0;
-
-  const seenBackendIds = new Set<string>();
-  const countAttention = (state: WorkspaceState): number => {
-    const sessionIds = new Set([...Object.keys(state.activityBySessionId ?? {}), ...Object.keys(state.sessions ?? {})]);
-    let count = 0;
-    for (const sessionId of sessionIds) {
-      const backendId = state.sessions?.[sessionId]?.backendSessionId;
-      if (backendId) seenBackendIds.add(backendId);
-      const group = sessionAttentionGroup(state, sessionId);
-      if (group === "needsYou" || group === "unread") count += 1;
-    }
-    return count;
-  };
-  const countUnreadTabs = (state: WorkspaceState): number =>
-    Object.values(state.unreadTabIds ?? {}).filter(Boolean).length;
-  const badgeFor = (state: WorkspaceState): number =>
-    Math.max(countAttention(state), countUnreadTabs(state));
-
-  let count = badgeFor(currentState);
-  const targetWsId = currentState.workspaceId ?? currentWorkspaceId;
-  for (const [workspaceId, snapshot] of listWorkspaceSnapshots()) {
-    if (workspaceId === targetWsId) continue;
-    count += badgeFor(snapshot);
-  }
-  for (const [backendId, attention] of listDaemonAttentions()) {
-    if (seenBackendIds.has(backendId)) continue;
-    if (attention.group === "needsYou" || attention.group === "unread") count += 1;
-  }
-  return count;
-}
-
-/** The group a pane shows: the daemon's for its backend session, else its own state mapped. */
-function sessionAttentionGroup(state: WorkspaceState, sessionId: string): AttentionGroup | null {
-  const activity = state.activityBySessionId?.[sessionId];
-  const attention = getDaemonAttention(state.sessions?.[sessionId]?.backendSessionId);
-  if (!activity && !attention) return null;
-  return groupOf({ attention, state: activity?.state, seen: activity?.seen });
-}
-
 /** The activity word a notification names for a daemon group. */
 function activityStateForGroup(group: AttentionGroup, fallback: TerminalActivityState): TerminalActivityState {
   if (group === "needsYou") return "waiting";
@@ -4761,32 +4494,6 @@ function activityStateForGroup(group: AttentionGroup, fallback: TerminalActivity
   if (group === "working") return "working";
   return fallback;
 }
-
-export type ActivityNotificationTarget = {
-  workspaceId?: string;
-  workspaceLabel?: string;
-  notificationSuppressed?: boolean;
-  sessionId: string;
-  tabId: string;
-  worktreePath: string;
-  worktreeLabel: string;
-  agentLabel: string | undefined;
-  terminalTitle: string;
-  state: TerminalActivityState;
-};
-
-export type ActivityNotificationEvent = ActivityNotificationTarget & {
-  previousState?: TerminalActivityState;
-  /** The daemon's attention group; when present it, not the state words, decides the edge. */
-  group?: AttentionGroup;
-  previousGroup?: AttentionGroup;
-};
-
-/**
- * A pane whose unseen attention the user has now released. The notification coordinator recalls
- * the banner it named, so this names the owning workspace rather than the mounted one.
- */
-export type SessionActivitySeenEvent = { workspaceId: string; sessionId: string };
 
 let notificationWorkspaceLabelCache: {
   source: readonly RegisteredProject[];
@@ -4839,57 +4546,6 @@ export function selectNotificationWorkspaceLabel(state: WorkspaceState): string 
   return labelsByWorkspaceId.get(workspaceId) ?? workspaceId;
 }
 
-function notificationTarget(state: WorkspaceState, sessionId: string, tabId: string): ActivityNotificationTarget {
-  const activity = state.activityBySessionId?.[sessionId];
-  const worktreePath = sessionWorktreePath(state.sessions[sessionId]);
-  const worktree = state.worktrees.find((candidate) => candidate.path === worktreePath);
-  const parsed = parseAgentTitle(activity?.title ?? "");
-  return {
-    workspaceId: state.workspaceId, sessionId, tabId, worktreePath,
-    workspaceLabel: selectNotificationWorkspaceLabel(state),
-    worktreeLabel: worktree ? workspaceName(worktree) : "",
-    agentLabel: parsed?.isAgent ? parsed.name : agentDisplayNameForType(activity?.isAgent ? activity.agentType : undefined),
-    terminalTitle: activity?.title ?? "", state: activity?.state ?? "done",
-    notificationSuppressed: activity?.notificationSuppressed,
-  };
-}
-
-export function selectActivityNotificationTargets(state: WorkspaceState): ActivityNotificationTarget[] {
-  const targets: ActivityNotificationTarget[] = [];
-  const workspaceLabel = selectNotificationWorkspaceLabel(state);
-  const activityBySessionId = state.activityBySessionId ?? {};
-
-  for (const [sessionId, activity] of Object.entries(activityBySessionId)) {
-    const tabId = findTabIdForSession(state, sessionId);
-    if (!tabId) continue;
-    const session = state.sessions[sessionId];
-    const worktreePath = sessionWorktreePath(session);
-    const worktree = state.worktrees.find((candidate) => candidate.path === worktreePath);
-    const worktreeLabel = worktree ? workspaceName(worktree) : "";
-    const parsed = parseAgentTitle(activity.title);
-    // An extension-reported state carries agentType but no agent name in the title, so fall back
-    // to the classified type rather than sending a nameless notification.
-    const agentLabel = parsed?.isAgent
-      ? parsed.name
-      : agentDisplayNameForType(activity.isAgent ? activity.agentType : undefined);
-
-    targets.push({
-      workspaceId: state.workspaceId,
-      workspaceLabel,
-      notificationSuppressed: activity.notificationSuppressed,
-      sessionId,
-      tabId,
-      worktreePath,
-      worktreeLabel,
-      agentLabel,
-      terminalTitle: activity.title,
-      state: activity.state,
-    });
-  }
-
-  return targets;
-}
-
 function initWorkspaceState({
   workspaceId,
   initialWorktrees,
@@ -4935,9 +4591,6 @@ export function createInitialState(worktrees: Worktree[], workspaceId?: string):
     sessions: {},
     layout: createLayoutState(),
     worktreeLayouts: {},
-    unreadTabIds: {},
-    bellUnreadTabIds: {},
-    unreadWorktreePaths: {},
     activityBySessionId: {},
   };
 }
@@ -5023,8 +4676,6 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         ) },
         workspaceId: action.state.workspaceId ?? state.workspaceId,
         worktreeLayouts: action.state.worktreeLayouts ?? {},
-        unreadTabIds: action.state.unreadTabIds ?? {},
-        unreadWorktreePaths: action.state.unreadWorktreePaths ?? {},
         activityBySessionId: action.state.activityBySessionId ?? {},
       };
     case "SET_WORKTREES": {
@@ -5083,13 +4734,6 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
           if (fallback) delete worktreeLayouts[fallback[0]];
         }
       }
-      const allTabs = [...layout.tabs, ...Object.values(worktreeLayouts).flatMap((l) => l.tabs)];
-      const unreadTabIds = Object.fromEntries(
-        Object.entries(state.unreadTabIds).filter(([tabId]) => allTabs.some((tab) => tab.id === tabId)),
-      );
-      const unreadWorktreePaths = Object.fromEntries(
-        Object.entries(state.unreadWorktreePaths).filter(([path]) => validWorktreePaths.has(canonicalWorktreeKey(path))),
-      );
       return {
         ...state,
         worktrees: action.worktrees,
@@ -5098,8 +4742,6 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         layout,
         worktreeLayouts,
         activityBySessionId,
-        unreadTabIds,
-        unreadWorktreePaths,
       };
     }
     case "UPDATE_BROWSER_TAB": {
@@ -5183,35 +4825,6 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       return nextLayout.activeTabId
         ? workspaceReducer(selected, { type: "ACTIVATE_TAB", tabId: nextLayout.activeTabId })
         : selected;
-    }
-    case "MARK_TAB_UNREAD": {
-      if (action.observed !== false && isTabVisible(state, action.tabId)) return state;
-      const worktreePath = getTabWorktreePath(state, action.tabId);
-      return {
-        ...state,
-        unreadTabIds: { ...state.unreadTabIds, [action.tabId]: true },
-        ...(action.bell !== false ? { bellUnreadTabIds: { ...state.bellUnreadTabIds, [action.tabId]: true } } : {}),
-        unreadWorktreePaths: worktreePath
-          ? { ...state.unreadWorktreePaths, [worktreePath]: true }
-          : state.unreadWorktreePaths,
-      };
-    }
-    case "CLEAR_TAB_UNREAD": {
-      const unreadTabIds = { ...state.unreadTabIds };
-      delete unreadTabIds[action.tabId];
-      const bellUnreadTabIds = { ...state.bellUnreadTabIds };
-      delete bellUnreadTabIds[action.tabId];
-      return clearWorktreeUnreadWhenRead({ ...state, unreadTabIds, bellUnreadTabIds }, action.tabId);
-    }
-    case "MARK_WORKTREE_UNREAD":
-      return {
-        ...state,
-        unreadWorktreePaths: { ...state.unreadWorktreePaths, [action.worktreePath]: true },
-      };
-    case "CLEAR_WORKTREE_UNREAD": {
-      const unreadWorktreePaths = { ...state.unreadWorktreePaths };
-      delete unreadWorktreePaths[action.worktreePath];
-      return { ...state, unreadWorktreePaths };
     }
     case "ADD_TAB_WITH_SESSION": {
       const sessions = action.session ? { ...state.sessions, [action.session.id]: action.session } : state.sessions;
@@ -5381,16 +4994,12 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
     case "MOVE_TAB_TO_GROUP": {
       const layout = layoutReducer(state.layout, action);
       if (layout === state.layout) return state;
-      const unreadTabIds = { ...state.unreadTabIds };
-      delete unreadTabIds[action.sourceTabId];
-      return { ...state, layout, unreadTabIds, bellUnreadTabIds: clearTabBellUnread(state.bellUnreadTabIds, action.sourceTabId) };
+      return { ...state, layout };
     }
     case "MOVE_TAB_TO_SPLIT": {
       const layout = layoutReducer(state.layout, action);
       if (layout === state.layout) return state;
-      const unreadTabIds = { ...state.unreadTabIds };
-      delete unreadTabIds[action.sourceTabId];
-      return { ...state, layout, unreadTabIds, bellUnreadTabIds: clearTabBellUnread(state.bellUnreadTabIds, action.sourceTabId) };
+      return { ...state, layout };
     }
     case "MOVE_TAB_TO_PANE_SPLIT": {
       const layout = moveTabIntoPaneSplit(
@@ -5404,9 +5013,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         action.movedLeafId,
       );
       if (layout === state.layout) return state;
-      const unreadTabIds = { ...state.unreadTabIds };
-      delete unreadTabIds[action.sourceTabId];
-      return { ...state, layout, unreadTabIds, bellUnreadTabIds: clearTabBellUnread(state.bellUnreadTabIds, action.sourceTabId) };
+      return { ...state, layout };
     }
     case "DETACH_PANE_TO_TAB": {
       const layout = layoutReducer(state.layout, action);
@@ -5475,8 +5082,6 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         delete activityBySessionId[sessionId];
       }
       if (action.replacement?.session) sessions[action.replacement.session.id] = action.replacement.session;
-      const unreadTabIds = { ...state.unreadTabIds };
-      delete unreadTabIds[action.tabId];
 
       const inActiveLayout = state.layout.tabs.some((t) => t.id === action.tabId);
       let layout = state.layout;
@@ -5502,16 +5107,13 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         worktreeLayouts = nextWorktreeLayouts;
       }
 
-      const nextState = {
+      return {
         ...state,
         sessions,
         activityBySessionId,
-        unreadTabIds,
-        bellUnreadTabIds: clearTabBellUnread(state.bellUnreadTabIds, action.tabId),
         layout,
         worktreeLayouts,
       };
-      return clearWorktreeUnreadWhenRead(nextState, action.tabId, state);
     }
     case "UPDATE_FILE_TAB":
       return {
@@ -5520,18 +5122,13 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       };
     case "ACTIVATE_TAB": {
       if (state.layout.tabs.some((tab) => tab.id === action.tabId)) {
-        const unreadTabIds = { ...state.unreadTabIds };
-        delete unreadTabIds[action.tabId];
-        const nextState = acknowledgeTabCompletions(
+        return acknowledgeTabCompletions(
           {
             ...state,
-            unreadTabIds,
-            bellUnreadTabIds: clearTabBellUnread(state.bellUnreadTabIds, action.tabId),
             layout: layoutReducer(state.layout, { type: "ACTIVATE_TAB", tabId: action.tabId }),
           },
           action.tabId,
         );
-        return clearWorktreeUnreadWhenRead(nextState, action.tabId, state);
       }
       for (const [wtPath, parkedLayout] of Object.entries(state.worktreeLayouts ?? {})) {
         if (parkedLayout.tabs.some((tab) => tab.id === action.tabId)) {
@@ -5542,23 +5139,15 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
           }
           delete nextWorktreeLayouts[wtPath];
           const nextLayout = layoutReducer(parkedLayout, { type: "ACTIVATE_TAB", tabId: action.tabId });
-          const unreadTabIds = { ...state.unreadTabIds };
-          delete unreadTabIds[action.tabId];
-          const unreadWorktreePaths = { ...state.unreadWorktreePaths };
-          delete unreadWorktreePaths[wtPath];
-          const nextState = acknowledgeTabCompletions(
+          return acknowledgeTabCompletions(
             {
               ...state,
               activeWorktreePath: wtPath,
               layout: nextLayout,
               worktreeLayouts: nextWorktreeLayouts,
-              unreadTabIds,
-              bellUnreadTabIds: clearTabBellUnread(state.bellUnreadTabIds, action.tabId),
-              unreadWorktreePaths,
             },
             action.tabId,
           );
-          return clearWorktreeUnreadWhenRead(nextState, action.tabId, state);
         }
       }
       return state;
@@ -5569,18 +5158,13 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
     }
     case "FOCUS_PANE": {
       const layout = layoutReducer(state.layout, { type: "FOCUS_PANE", tabId: action.tabId, leafId: action.leafId });
-      const focused = acknowledgeTabCompletions({ ...state, layout }, action.tabId);
-      return workspaceReducer(focused, { type: "CLEAR_TAB_UNREAD", tabId: action.tabId });
+      return acknowledgeTabCompletions({ ...state, layout }, action.tabId);
     }
     case "FOCUS_EXISTING_SESSION": {
-      // Navigate to a live session's exact pane using the current inventory. A stale or closed
-      // session is rejected with no navigation and no fallback selection or terminal spawn.
       if (!state.sessions[action.sessionId]) return state;
       const found = locateSessionAcrossLayouts(state, action.sessionId);
       if (!found) return state;
 
-      // Select the owning worktree first, parking the current active layout instead of discarding
-      // it. Every live session in either layout is preserved.
       let working = state;
       if (found.worktreePath && found.worktreePath !== state.activeWorktreePath) {
         const nextWorktreeLayouts = { ...(state.worktreeLayouts ?? {}) };
@@ -5590,16 +5174,10 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         working = { ...state, activeWorktreePath: found.worktreePath, layout: nextLayout, worktreeLayouts: nextWorktreeLayouts };
       }
 
-      // A single layout-level FOCUS_PANE activates the owning tab group, the tab, and the target
-      // leaf together. Setting the active leaf BEFORE acknowledging is what limits acknowledgment
-      // to the intended session: a split tab's sibling panes keep their unseen attention.
       let layout = found.leafId
         ? layoutReducer(working.layout, { type: "FOCUS_PANE", tabId: found.tabId, leafId: found.leafId })
         : layoutReducer(working.layout, { type: "ACTIVATE_TAB", tabId: found.tabId });
 
-      // FOCUS_PANE leaves expandedLeafId untouched, so a zoomed sibling would keep the target
-      // hidden. Move the expansion onto the target (existing TOGGLE_PANE_EXPANDED semantics) so
-      // it is actually visible; a tab with nothing expanded is left alone.
       if (found.leafId) {
         const tabLayout = layout.layoutsByTabId?.[found.tabId];
         if (tabLayout && tabLayout.expandedLeafId && tabLayout.expandedLeafId !== found.leafId) {
@@ -5607,13 +5185,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         }
       }
 
-      const unreadTabIds = { ...working.unreadTabIds };
-      delete unreadTabIds[found.tabId];
-      const acknowledged = acknowledgeTabCompletions(
-        { ...working, layout, unreadTabIds, bellUnreadTabIds: clearTabBellUnread(working.bellUnreadTabIds, found.tabId) },
-        found.tabId,
-      );
-      return clearWorktreeUnreadWhenRead(acknowledged, found.tabId, working);
+      return acknowledgeTabCompletions({ ...working, layout }, found.tabId);
     }
     case "TOGGLE_PANE_EXPANDED": {
       const layout = layoutReducer(state.layout, {
@@ -6342,20 +5914,6 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
           : {}),
       };
       nextState = applySessionActivity(nextState, action.tabId, action.sessionId, activity, action.observed);
-      const replacesUnseenAttention =
-        previous?.seen !== true && (previous?.state === "done" || previous?.state === "waiting");
-      if (action.isSnapshot && mappedState !== "working" && replacesUnseenAttention) {
-        const tabSessionIds = getTabSessionIds(nextState, action.tabId);
-        const hasOtherUnseenSessionInTab = [...tabSessionIds].some(
-          (sId) => sId !== action.sessionId && nextState.activityBySessionId?.[sId]?.seen !== true,
-        );
-        const hasBellUnread = Boolean(nextState.bellUnreadTabIds?.[action.tabId]);
-        if (!hasOtherUnseenSessionInTab && !hasBellUnread) {
-          const unreadTabIds = { ...nextState.unreadTabIds };
-          delete unreadTabIds[action.tabId];
-          nextState = clearWorktreeUnreadWhenRead({ ...nextState, unreadTabIds }, action.tabId);
-        }
-      }
       const session = nextState.sessions[action.sessionId];
       if (!session) return nextState;
 
@@ -6400,36 +5958,13 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       );
       if (!activity || !isAcknowledgeable || (activity.seen === true && !needsLastSeenAdvance)) return state;
       const lastSeenAtMs = Math.max(Date.now(), activity.completedAtMs ?? 0, activity.lastSeenAtMs ?? 0);
-      let nextState: WorkspaceState = {
+      return {
         ...state,
         activityBySessionId: {
           ...state.activityBySessionId,
           [action.sessionId]: { ...activity, seen: true, lastSeenAtMs },
         },
       };
-      const tabId = findTabIdForSession(nextState, action.sessionId);
-      if (tabId && nextState.unreadTabIds[tabId] && isTabVisible(nextState, tabId)) {
-        const tabSessionIds = getTabSessionIds(nextState, tabId);
-        const hasOtherUnseenSessionInTab = [...tabSessionIds].some((sId) => {
-          if (sId === action.sessionId) return false;
-          const other = nextState.activityBySessionId?.[sId];
-          if (!other) return false;
-          const otherAck =
-            other.state === "done" || other.state === "waiting" || other.failed === true || other.outcome === "error";
-          if (!otherAck) return false;
-          return (
-            other.seen !== true ||
-            (other.completedAtMs != null && (other.lastSeenAtMs == null || other.lastSeenAtMs < other.completedAtMs))
-          );
-        });
-        const hasBellUnread = Boolean(nextState.bellUnreadTabIds?.[tabId]);
-        if (!hasOtherUnseenSessionInTab && !hasBellUnread) {
-          const unreadTabIds = { ...nextState.unreadTabIds };
-          delete unreadTabIds[tabId];
-          nextState = clearWorktreeUnreadWhenRead({ ...nextState, unreadTabIds }, tabId);
-        }
-      }
-      return nextState;
     }
     case "RESET_AGENT_STATE": {
       let nextState = state;
@@ -6440,19 +5975,6 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         const activityBySessionId = { ...(nextState.activityBySessionId ?? {}) };
         delete activityBySessionId[action.sessionId];
         nextState = { ...nextState, activityBySessionId };
-      }
-      const tabId = findTabIdForSession(nextState, action.sessionId);
-      if (tabId && nextState.unreadTabIds[tabId]) {
-        const tabSessionIds = getTabSessionIds(nextState, tabId);
-        const hasOtherUnseenSessionInTab = [...tabSessionIds].some(
-          (sId) => sId !== action.sessionId && nextState.activityBySessionId?.[sId]?.seen !== true,
-        );
-        const hasBellUnread = Boolean(nextState.bellUnreadTabIds?.[tabId]);
-        if (!hasOtherUnseenSessionInTab && !hasBellUnread) {
-          const unreadTabIds = { ...nextState.unreadTabIds };
-          delete unreadTabIds[tabId];
-          nextState = clearWorktreeUnreadWhenRead({ ...nextState, unreadTabIds }, tabId);
-        }
       }
       return nextState;
     }
@@ -6767,7 +6289,7 @@ function applySessionActivity(
 
   // The flag is consumed by the first attention transition either way: an effective
   // suppression eats the resume blip, an expired one lets the genuine completion through.
-  let nextState: WorkspaceState = {
+  return {
     ...state,
     ...(freshAttentionEpisode && activity.notificationSuppressed !== true
       ? { attentionEpisodeAtBySession: { ...state.attentionEpisodeAtBySession, [sessionId]: Date.now() } }
@@ -6781,19 +6303,6 @@ function applySessionActivity(
         }
       : {}),
   };
-
-  if (freshAttentionEpisode && !stored.notificationSuppressed && (!observed || !isTabVisible(state, tabId))) {
-    const worktreePath = sessionWorktreePath(state.sessions[sessionId]) || getTabWorktreePath(state, tabId);
-    nextState = {
-      ...nextState,
-      unreadTabIds: { ...state.unreadTabIds, [tabId]: true },
-      unreadWorktreePaths: worktreePath
-        ? { ...state.unreadWorktreePaths, [worktreePath]: true }
-        : state.unreadWorktreePaths,
-    };
-  }
-
-  return nextState;
 }
 
 export function getAllTabs(state: WorkspaceState): WorkspaceTab[] {
@@ -7223,37 +6732,6 @@ export function planSpawnedAgentAdoption(
 
 export function hasNavigableSession(state: WorkspaceState, sessionId: string): boolean {
   return Boolean(state.sessions[sessionId]) && locateSessionAcrossLayouts(state, sessionId) !== null;
-}
-
-/**
- * Drop a tab's bell badge. The bell outlives the attention activity it was raised for, so every
- * path that reads or disposes a tab clears it here rather than relying on activity bookkeeping.
- */
-function clearTabBellUnread(
-  bellUnreadTabIds: Record<string, boolean> | undefined,
-  tabId: string,
-): Record<string, boolean> | undefined {
-  if (!bellUnreadTabIds || !bellUnreadTabIds[tabId]) return bellUnreadTabIds;
-  const next = { ...bellUnreadTabIds };
-  delete next[tabId];
-  return next;
-}
-
-function clearWorktreeUnreadWhenRead(
-  state: WorkspaceState,
-  tabId: string,
-  sourceState: WorkspaceState = state,
-): WorkspaceState {
-  const worktreePath = getTabWorktreePath(sourceState, tabId);
-  if (!worktreePath) return state;
-  const allTabs = getAllTabs(sourceState);
-  const hasOtherUnreadTab = allTabs.some(
-    (tab) => tab.id !== tabId && state.unreadTabIds[tab.id] && getTabWorktreePath(sourceState, tab.id) === worktreePath,
-  );
-  if (hasOtherUnreadTab) return state;
-  const unreadWorktreePaths = { ...state.unreadWorktreePaths };
-  delete unreadWorktreePaths[worktreePath];
-  return { ...state, unreadWorktreePaths };
 }
 
 // resolvePairedStartup is imported from ../lib/remoteProject

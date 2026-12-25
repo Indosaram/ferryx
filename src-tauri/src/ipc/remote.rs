@@ -696,20 +696,32 @@ pub async fn cmd_remote_get_active_selection(
     }
 }
 
-/// The desktop window's native focus, reported by the GUI. Phone pushes are held while it is
-/// focused; the GUI re-reports while focused because a stale report counts as unfocused.
+/// The desktop window's native focus, reported by the GUI. Phone pushes are held while the
+/// desktop is focused and recently active; routed through `DesktopNotificationActor` when
+/// managed so `DesktopPresenceMap` stays authoritative across all windows.
 #[cfg(feature = "desktop")]
 #[tauri::command]
-pub async fn cmd_remote_set_window_focused(
+pub async fn cmd_remote_set_window_focused<R: tauri::Runtime>(
+    window: tauri::Window<R>,
     manager: State<'_, Arc<RemoteGatewayManager>>,
     focused: bool,
 ) -> Result<(), IpcError> {
+    if let Some(actor) =
+        tauri::Manager::try_state::<crate::notification::DesktopNotificationActor>(&window)
+    {
+        actor.observe_window_focus(window.label(), focused);
+    }
     match &manager.inner {
         RemoteGatewayManagerInner::Daemon(client) => {
-            client.remote_set_window_focused(focused).await
+            if tauri::Manager::try_state::<crate::notification::DesktopNotificationActor>(&window)
+                .is_none()
+            {
+                client.remote_set_window_focused(focused).await?;
+            }
+            Ok(())
         }
         RemoteGatewayManagerInner::State { state, .. } => {
-            state.set_desktop_window_focused(focused);
+            state.set_desktop_window_focus(window.label(), focused);
             Ok(())
         }
     }

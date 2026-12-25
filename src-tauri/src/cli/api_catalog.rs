@@ -45,6 +45,7 @@ pub const CLI_GROUPS: &[&str] = &[
     "why",
     "run",
     "cloud",
+    "notify",
 ];
 
 /// A positional argument.
@@ -945,6 +946,17 @@ pub const CATALOG: &[Command] = &[
             ("2", "usage error, or a provider this build does not have or has no key for"),
             ("3", "no cloud machine of that name is in the catalog"),
             ("4", "refused: the verb is unavailable in this dispatch mode, or every relay slot is leased"),
+        ],
+    },
+    Command {
+        name: "notify",
+        summary: "Inspect desktop notification permissions, bundle/AUMID identity, settings, presence, and recent lifecycle events",
+        output: "text or json (--json)",
+        subcommands: &[sub!("diag", &[], &[JSON])],
+        exit_codes: &[
+            ("0", "ok"),
+            ("1", "failure reading notification diagnostics or settings"),
+            ("2", "usage error"),
         ],
     },
 ];

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { withSessionPreview, type AttentionRow } from "../features/ferryx/attention/attentionModel";
+import { withSessionPreview, type AttentionRow } from "../components/sidebar/sidebarSessionSignals";
 import {
   SESSION_PREVIEW_MAX_LENGTH,
   sessionPreview,

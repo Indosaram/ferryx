@@ -1,4 +1,4 @@
-import { groupOf, type SessionAttention } from "./attentionGroup";
+import { groupOf, type SessionAttention } from "./supervisorPanel/sessionAttention";
 import type { AgentBlockedKind, AgentOutcome, AgentState } from "./types";
 
 export type TerminalActivityState = "working" | "waiting" | "done";

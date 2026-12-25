@@ -1,10 +1,10 @@
 import { useMemo, useRef, useState } from "react";
 
-import { selectActivityNotificationTargets, type ActivityNotificationEvent, selectGlobalUnreadBadgeCount, selectTabActivitySummaries, selectWorktreeActivitySummaries, workspaceReducer, type WorkspaceAction, type WorkspaceState } from "../state/workspaceStore";
+import { selectTabActivitySummaries, selectWorktreeActivitySummaries, workspaceReducer, type WorkspaceAction, type WorkspaceState } from "../state/workspaceStore";
+import { overlayAttentionOnTabSummaries, overlayAttentionOnWorktreeSummaries, useAttentionStore } from "../lib/attentionStore";
 import { TabBar } from "../components/TabBar";
 import { WorktreeList } from "../components/WorktreeList";
 import type { Worktree } from "../lib/types";
-import { NotificationCoordinator } from "../lib/notificationCoordinator";
 
 const worktreeMain: Worktree = {
   path: "/repo/main",
@@ -71,8 +71,6 @@ function initialState(): WorkspaceState {
       },
     },
     worktreeLayouts: {},
-    unreadTabIds: {},
-    unreadWorktreePaths: {},
     activityBySessionId: {},
   } as unknown as WorkspaceState;
 }
@@ -85,25 +83,15 @@ function initialState(): WorkspaceState {
  */
 export function ActivitySurfaceHarness() {
   const [state, setState] = useState<WorkspaceState>(initialState);
+  const attention = useAttentionStore();
 
   const stateRef = useRef(state);
-  const [coordinator] = useState(() => new NotificationCoordinator({
-    // This browser-only QA surface records pre-focus decisions without invoking native IPC.
-    isWindowFocused: () => true,
-  }));
 
   const dispatch = (action: WorkspaceAction) => {
     const previous = stateRef.current;
     const next = workspaceReducer(previous, action);
     stateRef.current = next;
     setState(next);
-    // Mirror the workspace activity bus: derive real edges, then classify before recording.
-    for (const target of selectActivityNotificationTargets(next)) {
-      const previousState = previous.activityBySessionId?.[target.sessionId]?.state;
-      if (previousState === target.state) continue;
-      const event: ActivityNotificationEvent = { ...target, previousState };
-      coordinator.handleAgentStateChange({ ...event, nextState: event.state });
-    }
   };
 
   const title = (sessionId: string, tabId: string, value: string) =>
@@ -135,8 +123,14 @@ export function ActivitySurfaceHarness() {
   const rebind = (sessionId: string, backendSessionId: string) =>
     dispatch({ type: "REBIND_SESSION_BACKEND", sessionId, backendSessionId } as WorkspaceAction);
 
-  const tabActivity = useMemo(() => selectTabActivitySummaries(state), [state]);
-  const worktreeActivity = useMemo(() => selectWorktreeActivitySummaries(state), [state]);
+  const tabActivity = useMemo(
+    () => overlayAttentionOnTabSummaries(attention, state.layout, state.sessions, selectTabActivitySummaries(state)),
+    [attention, state],
+  );
+  const worktreeActivity = useMemo(
+    () => overlayAttentionOnWorktreeSummaries(attention, state.worktrees, state.sessions, selectWorktreeActivitySummaries(state)),
+    [attention, state],
+  );
 
   const scenarios: Array<{ id: string; label: string; run: () => void }> = [
     {
@@ -259,7 +253,6 @@ export function ActivitySurfaceHarness() {
     { id: "qa-reset", label: "reset", run: () => {
       stateRef.current = initialState();
       setState(stateRef.current);
-      coordinator.reset();
     } },
   ];
 
@@ -286,7 +279,6 @@ export function ActivitySurfaceHarness() {
           onActivate={(id) => dispatch({ type: "ACTIVATE_TAB", tabId: id } as WorkspaceAction)}
           onClose={() => undefined}
           onAdd={() => undefined}
-          unreadTabIds={state.unreadTabIds}
           activityByTabId={tabActivity}
         />
       </div>
@@ -297,7 +289,6 @@ export function ActivitySurfaceHarness() {
           activePath={state.activeWorktreePath ?? ""}
           agents={[]}
           statuses={{}}
-          unreadWorktreePaths={state.unreadWorktreePaths}
           activityByWorktreePath={worktreeActivity}
           onSelect={() => undefined}
           onDelete={() => undefined}
@@ -307,7 +298,7 @@ export function ActivitySurfaceHarness() {
       <pre data-testid="harness-state" className="mt-4 overflow-auto text-[10px] leading-tight text-muted-foreground">
         {JSON.stringify(
           {
-            badgeCount: selectGlobalUnreadBadgeCount(state),
+            badgeCount: attention.counts.dockBadge,
             activityBySessionId: state.activityBySessionId,
             sessionLifecycles: Object.fromEntries(
               Object.entries(state.sessions).map(([id, session]) => [
@@ -315,8 +306,6 @@ export function ActivitySurfaceHarness() {
                 { lifecycle: session.lifecycle, backendSessionId: session.backendSessionId },
               ]),
             ),
-            unreadTabIds: state.unreadTabIds,
-            unreadWorktreePaths: state.unreadWorktreePaths,
           },
           null,
           1,

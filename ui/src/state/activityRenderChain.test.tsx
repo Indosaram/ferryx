@@ -1,9 +1,69 @@
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { AttentionItem, AttentionSnapshot } from "../lib/attentionTypes";
+import {
+  overlayAttentionOnTabSummaries,
+  resetAttentionStoreForTests,
+  setAttentionSnapshotForTests,
+  useAttentionStore,
+} from "../lib/attentionStore";
 import type { NativeTerminalAgentStatePayload, NativeTerminalBellPayload, NativeTerminalTitlePayload, Worktree } from "../lib/types";
 import { TabBar } from "../components/TabBar";
 import { useWorkspaceStore, type WorkspaceServices } from "./workspaceStore";
+
+const EMPTY_SNAPSHOT: AttentionSnapshot = {
+  revision: 0,
+  items: [],
+  stage: [],
+  center: [],
+  counts: {
+    dockBadge: 0,
+    trayCount: 0,
+    inboxStage: 0,
+    inboxCenter: 0,
+    supervisorNeedsYou: 0,
+    worktreesBadge: 0,
+    mailBadge: 0,
+  },
+  chattyPrompt: null,
+  mutedSessions: [],
+};
+
+function completedSnapshotFor(backendSessionId: string, revision = 1): AttentionSnapshot {
+  const item: AttentionItem = {
+    key: { type: "session", hostId: "local", backendSessionId },
+    kind: "completed",
+    status: { type: "active" },
+    shelf: "center",
+    title: "omo: done",
+    body: "repo / main",
+    episodeId: `ep-${backendSessionId}-${revision}`,
+    workspaceLabel: "repo",
+    worktreeLabel: "main",
+    agentLabel: "omo",
+    target: { type: "session", hostId: "local", backendSessionId, workspaceHint: "default" },
+    promptAction: null,
+    createdAtMs: 1,
+    updatedAtMs: revision,
+    turnDurationMs: null,
+    bannerShown: true,
+    muted: false,
+  };
+  return {
+    ...EMPTY_SNAPSHOT,
+    revision,
+    items: [item],
+    center: [item],
+    counts: {
+      ...EMPTY_SNAPSHOT.counts,
+      dockBadge: 1,
+      trayCount: 1,
+      inboxCenter: 1,
+      worktreesBadge: 1,
+    },
+  };
+}
 
 const nativeListeners = vi.hoisted(() => ({
   title: new Set<(payload: NativeTerminalTitlePayload) => void>(),
@@ -40,6 +100,8 @@ vi.mock("../lib/tauri", () => ({
   }),
   onNativeTerminalFocus: vi.fn(async () => () => undefined),
   discoverAgentProviderSession: vi.fn(async () => null),
+  getAttentionSnapshot: vi.fn(async () => EMPTY_SNAPSHOT),
+  onAttentionSnapshotUpdated: vi.fn(async () => () => undefined),
 }));
 
 const worktree: Worktree = {
@@ -89,6 +151,13 @@ function RealWorkspaceTabBarHarness({
   services: WorkspaceServices;
 }) {
   const store = useWorkspaceStore({ initialWorktrees, services });
+  const attention = useAttentionStore();
+  const tabActivity = overlayAttentionOnTabSummaries(
+    attention,
+    store.state.layout,
+    store.state.sessions,
+    store.tabActivity,
+  );
   storeHandle.current = store;
 
   return (
@@ -100,8 +169,7 @@ function RealWorkspaceTabBarHarness({
         onActivate={store.activateTab}
         onClose={store.closeTab}
         onAdd={() => void store.openTab(initialWorktrees[0] ?? worktree)}
-        unreadTabIds={store.state.unreadTabIds}
-        activityByTabId={store.tabActivity}
+        activityByTabId={tabActivity}
       />
     </div>
   );
@@ -109,6 +177,7 @@ function RealWorkspaceTabBarHarness({
 
 describe("Activity render chain: native title -> workspace store -> TabBar -> StatusDot", () => {
   beforeEach(() => {
+    resetAttentionStoreForTests();
     nativeListeners.title.clear();
     nativeListeners.bell.clear();
     nativeWindow.startDragging.mockClear();
@@ -202,16 +271,16 @@ describe("Activity render chain: native title -> workspace store -> TabBar -> St
     expect(tab2WorkingDot).not.toBeNull();
     expect(tab2WorkingDot).toContainElement(workingIndicator as HTMLElement);
 
-    // 2. Dispatch completion title from agent to native title listener
+    // 2. Dispatch completion title from agent to native title listener + AttentionSnapshot update
     act(() => {
       emitNativeTitle({
         sessionId: "backend-2",
         title: "omo: done",
       });
+      setAttentionSnapshotForTests(completedSnapshotFor("backend-2", 1));
     });
 
     // Assert: Store reports tab 2 has unread attention because it was non-active
-    expect(storeHandle.current!.state.unreadTabIds[tab2Id]).toBe(true);
     expect(storeHandle.current!.tabActivity[tab2Id]).toMatchObject({
       hasDone: true,
       hasUnread: true,
@@ -357,9 +426,10 @@ describe("Activity render chain: native title -> workspace store -> TabBar -> St
         ruleId: "",
         manifestId: "omo",
       });
+      setAttentionSnapshotForTests(completedSnapshotFor("backend-2", 2));
     });
 
-    expect(storeHandle.current!.state.unreadTabIds[tab2Id]).toBe(true);
+    expect(storeHandle.current!.tabActivity[tab2Id]).toMatchObject({ hasUnread: true, hasWorking: false });
     expect(tab2Element.querySelector('[data-status-state="working"]')).toBeNull();
     expect(tab2Element.querySelector('[data-testid="tab-unread-dot"]')).not.toBeNull();
   });

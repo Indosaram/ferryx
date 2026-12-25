@@ -3,11 +3,15 @@ import {
   AlertTriangle,
   Bell,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   ExternalLink,
+  RefreshCw,
   RotateCcw,
 } from "lucide-react";
 
 import { Alert, AlertDescription } from "../ui/alert";
+import type { AlertLoudness, NotificationDiagnostics } from "../../lib/attentionTypes";
 import { useNotificationSettings } from "../../lib/notificationSettings";
 import {
   disablePhoneAlerts,
@@ -21,6 +25,7 @@ import {
   type PushRequest,
 } from "../../lib/pushSubscription";
 import {
+  getNotificationDiagnostics,
   getNotificationPermissionStatus,
   openNotificationSystemSettings,
   pickNotificationAudio,
@@ -86,11 +91,40 @@ const FINISHED_MODE_LABEL: Record<PhoneFinishedMode, string> = {
   everyTurn: "Every turn",
 };
 
+const LOUDNESS_LABEL: Record<"default" | AlertLoudness, string> = {
+  default: "Default",
+  passive: "Passive",
+  active: "Active",
+  timeSensitive: "Time Sensitive",
+};
+
+function extractErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (
+    typeof err === "object" &&
+    err !== null &&
+    "message" in err &&
+    typeof (err as { message?: unknown }).message === "string" &&
+    (err as { message: string }).message.trim().length > 0
+  ) {
+    return (err as { message: string }).message;
+  }
+  return fallback;
+}
+
 /**
  * Phone alerts for the paired mobile app: registers the device's APNs token and keeps the
  * gateway's copy of the alert preferences in step.
  */
-export function PhoneAlertsSettings({ request, hostId }: { request: PushRequest; hostId: string }) {
+export function PhoneAlertsSettings({
+  request,
+  hostId,
+  showPrivacySilence = false,
+}: {
+  request: PushRequest;
+  hostId: string;
+  showPrivacySilence?: boolean;
+}) {
   const { settings, updateSettings } = useNotificationSettings();
   const [state, setState] = useState<PhoneAlertState | null>(null);
   const [busy, setBusy] = useState(false);
@@ -98,6 +132,8 @@ export function PhoneAlertsSettings({ request, hostId }: { request: PushRequest;
   const preferences: PhoneAlertPreferences = {
     phoneNeedsInput: settings.phoneNeedsInput,
     phoneFinishedMode: settings.phoneFinishedMode,
+    phoneErrorEnabled: settings.phoneErrorEnabled,
+    phoneLoudness: settings.phoneLoudness,
   };
 
   useEffect(() => {
@@ -126,6 +162,16 @@ export function PhoneAlertsSettings({ request, hostId }: { request: PushRequest;
   const changePreferences = (partial: Partial<PhoneAlertPreferences>) => {
     updateSettings(partial);
     if (enabled) void updatePhoneAlertPreferences(request, { ...preferences, ...partial });
+  };
+
+  const changeLoudness = (kind: "decision" | "finished" | "error", value: "default" | AlertLoudness) => {
+    const nextLoudness = { ...settings.phoneLoudness };
+    if (value === "default") {
+      delete nextLoudness[kind];
+    } else {
+      nextLoudness[kind] = value;
+    }
+    changePreferences({ phoneLoudness: nextLoudness });
   };
 
   const handleTest = async () => {
@@ -167,17 +213,83 @@ export function PhoneAlertsSettings({ request, hostId }: { request: PushRequest;
         />
       </SettingRow>
       <SettingRow label="Finished" description="Alert when an agent finishes a turn. Long turns are one minute or more.">
-        <select
-          aria-label="Phone alert when an agent finishes"
+        <Select
           value={settings.phoneFinishedMode}
-          onChange={(event) => changePreferences({ phoneFinishedMode: event.target.value as PhoneFinishedMode })}
-          className="h-8 rounded-md border border-input bg-background px-2 text-[13px] text-foreground"
+          onValueChange={(value) => changePreferences({ phoneFinishedMode: value as PhoneFinishedMode })}
         >
-          {(Object.keys(FINISHED_MODE_LABEL) as PhoneFinishedMode[]).map((mode) => (
-            <option key={mode} value={mode}>{FINISHED_MODE_LABEL[mode]}</option>
-          ))}
-        </select>
+          <SelectTrigger aria-label="Phone alert when an agent finishes" className="h-8 w-[180px] text-[13px]">
+            <SelectValue placeholder="Finished alerts" />
+          </SelectTrigger>
+          <SelectContent>
+            {(Object.keys(FINISHED_MODE_LABEL) as PhoneFinishedMode[]).map((mode) => (
+              <SelectItem key={mode} value={mode}>{FINISHED_MODE_LABEL[mode]}</SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
       </SettingRow>
+      <SettingRow label="Errors" description="Alert when an agent stops with an error.">
+        <Switch
+          aria-label="Phone alert on error"
+          checked={settings.phoneErrorEnabled}
+          onCheckedChange={(checked) => changePreferences({ phoneErrorEnabled: checked })}
+        />
+      </SettingRow>
+      <SettingRow label="Alert Loudness" description="Interruption level overrides for phone push alerts.">
+        <div className="flex flex-wrap items-center gap-2">
+          <Select
+            value={settings.phoneLoudness.decision ?? "default"}
+            onValueChange={(val) => changeLoudness("decision", val as "default" | AlertLoudness)}
+          >
+            <SelectTrigger aria-label="Decision loudness" className="h-8 w-[140px] text-[12px]">
+              <SelectValue placeholder="Decision" />
+            </SelectTrigger>
+            <SelectContent>
+              {(Object.keys(LOUDNESS_LABEL) as ("default" | AlertLoudness)[]).map((level) => (
+                <SelectItem key={level} value={level}>Decision: {LOUDNESS_LABEL[level]}</SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <Select
+            value={settings.phoneLoudness.finished ?? "default"}
+            onValueChange={(val) => changeLoudness("finished", val as "default" | AlertLoudness)}
+          >
+            <SelectTrigger aria-label="Finished loudness" className="h-8 w-[140px] text-[12px]">
+              <SelectValue placeholder="Finished" />
+            </SelectTrigger>
+            <SelectContent>
+              {(Object.keys(LOUDNESS_LABEL) as ("default" | AlertLoudness)[]).map((level) => (
+                <SelectItem key={level} value={level}>Finished: {LOUDNESS_LABEL[level]}</SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <Select
+            value={settings.phoneLoudness.error ?? "default"}
+            onValueChange={(val) => changeLoudness("error", val as "default" | AlertLoudness)}
+          >
+            <SelectTrigger aria-label="Error loudness" className="h-8 w-[140px] text-[12px]">
+              <SelectValue placeholder="Error" />
+            </SelectTrigger>
+            <SelectContent>
+              {(Object.keys(LOUDNESS_LABEL) as ("default" | AlertLoudness)[]).map((level) => (
+                <SelectItem key={level} value={level}>Error: {LOUDNESS_LABEL[level]}</SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+      </SettingRow>
+      {showPrivacySilence ? (
+        <SettingRow
+          label="Privacy silence"
+          description="Hold back lock-screen notification details and chime while screen sharing or away."
+        >
+          <Switch
+            aria-label="Privacy silence"
+            data-testid="phone-alerts-privacy-silence"
+            checked={settings.privacySilence}
+            onCheckedChange={(checked) => updateSettings({ privacySilence: checked })}
+          />
+        </SettingRow>
+      ) : null}
       <SettingRow label="Test" description="Send a test alert from this computer to this phone.">
         <Button
           type="button"
@@ -205,6 +317,10 @@ export function NotificationsSection() {
   const [isTesting, setIsTesting] = useState(false);
   const [testResult, setTestResult] = useState<TestResult | null>(null);
   const [requestNotice, setRequestNotice] = useState<string | null>(null);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [diagnostics, setDiagnostics] = useState<NotificationDiagnostics | null>(null);
+  const [diagnosticsLoading, setDiagnosticsLoading] = useState(false);
+  const [diagnosticsError, setDiagnosticsError] = useState<string | null>(null);
 
   const refreshPermission = useCallback(async () => {
     try {
@@ -212,6 +328,19 @@ export function NotificationsSection() {
       setPermissionStatus(status);
     } catch (err) {
       console.error("Failed to retrieve notification permission status:", err);
+    }
+  }, []);
+
+  const loadDiagnostics = useCallback(async () => {
+    setDiagnosticsLoading(true);
+    setDiagnosticsError(null);
+    try {
+      const next = await getNotificationDiagnostics();
+      setDiagnostics(next);
+    } catch (err) {
+      setDiagnosticsError(extractErrorMessage(err, "Failed to load notification diagnostics."));
+    } finally {
+      setDiagnosticsLoading(false);
     }
   }, []);
 
@@ -228,9 +357,6 @@ export function NotificationsSection() {
 
   const isAuthorized = auth === "authorized" || auth === "provisional";
   const isDenied = auth === "denied";
-  // Only offer the OS permission prompt when the platform authoritatively tracks permission
-  // and has not yet been answered (or already authorized for macOS badge re-registration).
-  // Off-macOS (`authoritative === false`) and macOS `denied` have no prompt to trigger.
   const canRequestPermission =
     permissionStatus?.authoritative === true && auth !== "denied" && auth !== "unavailable";
 
@@ -244,20 +370,6 @@ export function NotificationsSection() {
           : auth === "unavailable"
             ? "Unavailable"
             : "Managed by OS";
-
-function extractErrorMessage(err: unknown, fallback: string): string {
-  if (err instanceof Error && err.message) return err.message;
-  if (
-    typeof err === "object" &&
-    err !== null &&
-    "message" in err &&
-    typeof (err as { message?: unknown }).message === "string" &&
-    (err as { message: string }).message.trim().length > 0
-  ) {
-    return (err as { message: string }).message;
-  }
-  return fallback;
-}
 
   const handleRequestPermission = async () => {
     const preClickAuth = auth;
@@ -325,15 +437,15 @@ function extractErrorMessage(err: unknown, fallback: string): string {
       if (result?.outcome === "permission-required") {
         const requested = await requestNotificationPermission();
         if (requested?.error) {
+          await refreshPermission();
           setTestResult({ tone: "error", message: requested.error });
           return;
         }
         result = await probeNotificationDelivery(true, settings.customSoundId === "system" ? "system" : "silent");
       }
+      await refreshPermission();
       setTestResult(describeProbeOutcome(result?.outcome));
-      // "system" delivers the OS default sound with the banner and "none" is muted;
-      // only an explicit custom file goes through the audio player.
-      if (settings.customSoundId === "custom" && settings.customSoundPath) {
+      if (result?.outcome === "submitted" && settings.customSoundId === "custom" && settings.customSoundPath) {
         await handlePreviewSound();
       }
     } catch (err) {
@@ -343,6 +455,14 @@ function extractErrorMessage(err: unknown, fallback: string): string {
       });
     } finally {
       setIsTesting(false);
+    }
+  };
+
+  const toggleDiagnostics = () => {
+    const next = !diagnosticsOpen;
+    setDiagnosticsOpen(next);
+    if (next) {
+      void loadDiagnostics();
     }
   };
 
@@ -498,7 +618,6 @@ function extractErrorMessage(err: unknown, fallback: string): string {
           <Switch
             aria-label="Pane attention border"
             checked={settings.attentionFrame}
-            disabled={!settings.enabled}
             onCheckedChange={(checked) =>
               updateSettings({ attentionFrame: checked })
             }
@@ -515,6 +634,46 @@ function extractErrorMessage(err: unknown, fallback: string): string {
             disabled={!settings.enabled}
             onCheckedChange={(checked) =>
               updateSettings({ terminalBell: checked })
+            }
+          />
+        </SettingRow>
+
+        <SettingRow
+          label="Terminal OSC Notifications"
+          description="Notify when a terminal emits OSC 9 or OSC 777 desktop notification sequences."
+        >
+          <Switch
+            aria-label="Terminal OSC Notifications"
+            checked={settings.oscNotifications}
+            disabled={!settings.enabled}
+            onCheckedChange={(checked) =>
+              updateSettings({ oscNotifications: checked })
+            }
+          />
+        </SettingRow>
+
+        <SettingRow
+          label="Include Mail in Dock Badge"
+          description="Count unread Mail alerts toward the application Dock and tray badge."
+        >
+          <Switch
+            aria-label="Include Mail in Dock Badge"
+            checked={settings.includeMailInDockBadge}
+            onCheckedChange={(checked) =>
+              updateSettings({ includeMailInDockBadge: checked })
+            }
+          />
+        </SettingRow>
+
+        <SettingRow
+          label="Privacy Silence"
+          description="Suppress desktop and mobile push alerts while screen sharing or when privacy silence is enabled."
+        >
+          <Switch
+            aria-label="Privacy Silence"
+            checked={settings.privacySilence}
+            onCheckedChange={(checked) =>
+              updateSettings({ privacySilence: checked })
             }
           />
         </SettingRow>
@@ -581,7 +740,7 @@ function extractErrorMessage(err: unknown, fallback: string): string {
 
         <SettingRow
           label="Volume"
-          description="Adjust the playback volume of notification alerts."
+          description="Adjust the playback volume of custom notification audio."
         >
           <div className="flex items-center gap-3">
             <Slider
@@ -590,7 +749,7 @@ function extractErrorMessage(err: unknown, fallback: string): string {
               max={1}
               step={0.05}
               value={[settings.customSoundVolume]}
-              disabled={!settings.enabled || settings.customSoundId === "none"}
+              disabled={!settings.enabled || settings.customSoundId !== "custom"}
               onValueChange={(val) => {
                 if (val[0] !== undefined) {
                   updateSettings({ customSoundVolume: val[0] });
@@ -632,6 +791,75 @@ function extractErrorMessage(err: unknown, fallback: string): string {
         ) : null}
       </div>
       </SettingsGroup>
+
+      <div className="mt-4">
+        <button
+          type="button"
+          data-testid="notification-diagnostics-toggle"
+          aria-expanded={diagnosticsOpen}
+          onClick={toggleDiagnostics}
+          className="flex items-center gap-1.5 text-[13px] font-medium text-muted-foreground transition-colors hover:text-foreground"
+        >
+          {diagnosticsOpen ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+          Diagnostics
+        </button>
+
+        {diagnosticsOpen ? (
+          <Card data-testid="notification-diagnostics-drawer" className="mt-2 rounded-lg border border-border bg-card p-3 text-[12px]">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <span className="font-medium text-foreground">Notification Subsystem Diagnostics</span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => { void loadDiagnostics(); }}
+                disabled={diagnosticsLoading}
+                className="h-6 gap-1 px-2 text-[12px]"
+              >
+                <RefreshCw className="size-3" />
+                {diagnosticsLoading ? "Refreshing..." : "Refresh"}
+              </Button>
+            </div>
+            {diagnosticsError ? (
+              <p role="alert" className="text-destructive">{diagnosticsError}</p>
+            ) : diagnostics ? (
+              <div className="space-y-2 font-mono text-[12px] text-muted-foreground">
+                <div>Permission: <span className="text-foreground">{diagnostics.permissionSummary}</span></div>
+                {diagnostics.bundleOrAumid ? (
+                  <div>Identity: <span className="text-foreground">{diagnostics.bundleOrAumid}</span></div>
+                ) : null}
+                <div>
+                  Revision: <span className="text-foreground">{diagnostics.revision}</span>
+                  {" · "}Dock: <span className="text-foreground">{diagnostics.counts.dockBadge}</span>
+                  {" · "}Stage: <span className="text-foreground">{diagnostics.counts.inboxStage}</span>
+                  {" · "}Center: <span className="text-foreground">{diagnostics.counts.inboxCenter}</span>
+                </div>
+                <div>
+                  Windows ({Object.keys(diagnostics.presence).length}):{" "}
+                  <span className="text-foreground">
+                    {Object.entries(diagnostics.presence)
+                      .map(([label, p]) => `${label}(${p.focused ? "focused" : "blur"}:${p.activityMode})`)
+                      .join(", ") || "none"}
+                  </span>
+                </div>
+                {diagnostics.events.length > 0 ? (
+                  <div className="max-h-40 overflow-y-auto rounded border border-border/60 bg-background/60 p-2">
+                    {diagnostics.events.slice(-10).reverse().map((ev, idx) => (
+                      <div key={`${ev.timestampMs}-${idx}`} className="truncate">
+                        [{ev.kind}] {ev.outcome}{ev.detail ? ` — ${ev.detail}` : ""}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div>No recent diagnostic events.</div>
+                )}
+              </div>
+            ) : (
+              <p className="text-muted-foreground">Loading diagnostics...</p>
+            )}
+          </Card>
+        ) : null}
+      </div>
     </section>
   );
 }

@@ -9,14 +9,17 @@
 //! is not managed (unit tests, headless harnesses) or a session has no live owner, the helpers fall
 //! back to today's single-window behaviour: the primary window, or a broadcast emit.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
+use ferryx_notify::NavigationTarget;
 use parking_lot::Mutex;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, Runtime, Window};
 
 pub const PRIMARY_WINDOW_LABEL: &str = "main";
 pub const SECONDARY_WINDOW_PREFIX: &str = "ws-";
+pub const ATTENTION_NAVIGATE_EVENT: &str = "attention_navigate";
+const MAX_PENDING_NAVIGATIONS: usize = 32;
 
 /// True for windows that host the Ferryx shell: `main` or a `ws-` secondary window.
 pub fn is_app_window_label(label: &str) -> bool {
@@ -271,10 +274,277 @@ pub fn record_owner<R: Runtime>(app: &AppHandle<R>, session_id: &str, window_lab
     }
 }
 
-/// Clears the owner of `session_id` when the registry is managed.
+/// Records `window_label` as the owner of `session_id` when the registry is managed.
 pub fn release_owner<R: Runtime>(app: &AppHandle<R>, session_id: &str) {
     if let Some(registry) = app.try_state::<WindowRegistry>() {
         registry.clear_owner(session_id);
+    }
+}
+
+/// Cold-boot readiness queue for `attention_navigate` events.
+///
+/// OS notification clicks arriving before a window has mounted its
+/// `attention_navigate` listener are buffered here and delivered as soon as the
+/// window signals readiness via `cmd_attention_navigation_ready`.
+#[derive(Debug, Default)]
+pub struct AttentionNavigationQueue {
+    inner: Mutex<AttentionNavQueueInner>,
+}
+
+#[derive(Debug, Default)]
+struct AttentionNavQueueInner {
+    ready_windows: HashSet<String>,
+    pending: VecDeque<(Option<String>, NavigationTarget)>,
+}
+
+impl AttentionNavigationQueue {
+    pub fn mark_ready(&self, window_label: &str) -> Vec<NavigationTarget> {
+        let mut inner = self.inner.lock();
+        inner.ready_windows.insert(window_label.to_string());
+        let mut deliver = Vec::new();
+        let mut keep = VecDeque::with_capacity(inner.pending.len());
+        while let Some((bound_label, target)) = inner.pending.pop_front() {
+            let matches = match bound_label.as_deref() {
+                Some(label) => label == window_label,
+                None => true,
+            };
+            if matches {
+                deliver.push(target);
+            } else {
+                keep.push_back((bound_label, target));
+            }
+        }
+        inner.pending = keep;
+        deliver
+    }
+
+    pub fn forget_window(&self, window_label: &str) {
+        let _ = self.forget_window_and_drain_if_ready(window_label, |_| true);
+    }
+
+    /// Removes `window_label` from readiness, unbinds any queued navigations
+    /// targeting it (or any non-live window), and if a live ready window survives,
+    /// drains all unbound queued navigations to that survivor immediately so no
+    /// cold-boot click can strand without another `mark_ready`.
+    pub fn forget_window_and_drain_if_ready<F>(
+        &self,
+        window_label: &str,
+        is_live: F,
+    ) -> Option<(String, Vec<NavigationTarget>)>
+    where
+        F: Fn(&str) -> bool,
+    {
+        let mut inner = self.inner.lock();
+        inner.ready_windows.remove(window_label);
+        inner.ready_windows.retain(|label| is_live(label));
+        for (bound_label, _) in &mut inner.pending {
+            if let Some(bound) = bound_label.as_deref() {
+                if bound == window_label || !is_live(bound) {
+                    *bound_label = None;
+                }
+            }
+        }
+        let survivor = if inner.ready_windows.contains(PRIMARY_WINDOW_LABEL) {
+            Some(PRIMARY_WINDOW_LABEL.to_string())
+        } else {
+            inner.ready_windows.iter().min().cloned()
+        }?;
+
+        let mut deliver = Vec::new();
+        let mut keep = VecDeque::with_capacity(inner.pending.len());
+        while let Some((bound_label, target)) = inner.pending.pop_front() {
+            if bound_label.is_none() || bound_label.as_deref() == Some(survivor.as_str()) {
+                deliver.push(target);
+            } else {
+                keep.push_back((bound_label, target));
+            }
+        }
+        inner.pending = keep;
+        (!deliver.is_empty()).then_some((survivor, deliver))
+    }
+
+    pub fn enqueue_or_ready(&self, window_label: Option<&str>, target: NavigationTarget) -> bool {
+        let mut inner = self.inner.lock();
+        if let Some(label) = window_label {
+            if inner.ready_windows.contains(label) {
+                return true;
+            }
+        }
+        if inner.pending.len() >= MAX_PENDING_NAVIGATIONS {
+            inner.pending.pop_front();
+        }
+        inner
+            .pending
+            .push_back((window_label.map(str::to_string), target));
+        false
+    }
+}
+
+fn backend_session_id_for_target(target: &NavigationTarget) -> Option<&str> {
+    match target {
+        NavigationTarget::Session {
+            backend_session_id, ..
+        } => Some(backend_session_id.as_str()),
+        NavigationTarget::SupervisorDecision { session_ref, .. } => {
+            Some(match session_ref.split_once(':') {
+                Some((_, sid)) => sid,
+                None => session_ref.as_str(),
+            })
+        }
+        NavigationTarget::Mail { .. }
+        | NavigationTarget::BrowserApproval { .. }
+        | NavigationTarget::SupervisorChat { .. } => None,
+    }
+}
+
+/// Resolves the best desktop window for an attention click:
+/// `owner(backend_session_id)` -> focused app window -> surviving app window -> `main`.
+pub fn resolve_attention_target_window<R: Runtime>(
+    app: &AppHandle<R>,
+    backend_session_id: Option<&str>,
+) -> Option<Window<R>> {
+    if let Some(sid) = backend_session_id {
+        if let Some(owner) = live_owner_window(app, sid) {
+            return Some(owner);
+        }
+    }
+
+    let noted = app
+        .try_state::<WindowRegistry>()
+        .and_then(|registry| registry.focused());
+    if let Some(window) = noted.and_then(|label| live_app_window(app, &label)) {
+        return Some(window);
+    }
+
+    let mut focused: Vec<(String, Window<R>)> = app
+        .windows()
+        .into_iter()
+        .filter(|(label, window)| {
+            is_app_window_label(label) && matches!(window.is_focused(), Ok(true))
+        })
+        .collect();
+    focused.sort_by(|a, b| a.0.cmp(&b.0));
+    if let Some((_, window)) = focused.into_iter().next() {
+        return Some(window);
+    }
+
+    // Any surviving app window (preferring `ws-*` if `main` closed, or `main` if open).
+    if let Some(main_win) = app.get_window(PRIMARY_WINDOW_LABEL) {
+        return Some(main_win);
+    }
+    let mut survivors: Vec<(String, Window<R>)> = app
+        .windows()
+        .into_iter()
+        .filter(|(label, _)| is_app_window_label(label))
+        .collect();
+    survivors.sort_by(|a, b| a.0.cmp(&b.0));
+    survivors.into_iter().next().map(|(_, w)| w)
+}
+
+/// Unminimizes, shows, and focuses `window`, updating the startup reveal latch when `main`.
+pub fn reveal_and_focus_window<R: Runtime>(app: &AppHandle<R>, window: &Window<R>) {
+    if window.label() == PRIMARY_WINDOW_LABEL {
+        crate::tray::mark_main_window_revealed(app);
+    }
+    if window.is_minimized().unwrap_or(false) {
+        if let Err(error) = window.unminimize() {
+            tracing::warn!(
+                label = window.label(),
+                "failed to unminimize window: {error}"
+            );
+        }
+    }
+    if let Err(error) = window.show() {
+        tracing::warn!(label = window.label(), "failed to show window: {error}");
+    }
+    if let Err(error) = window.set_focus() {
+        tracing::warn!(label = window.label(), "failed to focus window: {error}");
+    }
+}
+
+/// Reveals the target window for `target` and emits `attention_navigate` directly to it,
+/// queueing in [`AttentionNavigationQueue`] if the window is still cold-booting.
+pub fn dispatch_attention_navigation<R: Runtime>(
+    app: &AppHandle<R>,
+    target: NavigationTarget,
+) -> Option<String> {
+    let sid = backend_session_id_for_target(&target);
+    let target_window = resolve_attention_target_window(app, sid);
+    let target_label = target_window.as_ref().map(|w| w.label().to_string());
+
+    if let Some(window) = target_window {
+        let app_handle = app.clone();
+        let win_clone = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            reveal_and_focus_window(&app_handle, &win_clone);
+        });
+    }
+
+    let should_emit_now = match app.try_state::<AttentionNavigationQueue>() {
+        Some(queue) => queue.enqueue_or_ready(target_label.as_deref(), target.clone()),
+        None => target_label.is_some(),
+    };
+
+    if should_emit_now {
+        if let Some(label) = &target_label {
+            if let Err(error) = app.emit_to(label.as_str(), ATTENTION_NAVIGATE_EVENT, &target) {
+                tracing::warn!(%error, label, "failed to emit attention_navigate");
+            }
+        }
+    }
+
+    target_label
+}
+
+/// Marks `window_label` ready to receive `attention_navigate` events and flushes any
+/// cold-boot queued navigations targeting it.
+pub fn mark_window_navigation_ready<R: Runtime>(app: &AppHandle<R>, window_label: &str) {
+    if !is_app_window_label(window_label) {
+        return;
+    }
+    let Some(queue) = app.try_state::<AttentionNavigationQueue>() else {
+        return;
+    };
+    let queued = queue.mark_ready(window_label);
+    if queued.is_empty() {
+        return;
+    }
+    if let Some(window) = live_app_window(app, window_label) {
+        let app_handle = app.clone();
+        let win_clone = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            reveal_and_focus_window(&app_handle, &win_clone);
+        });
+    }
+    for target in queued {
+        if let Err(error) = app.emit_to(window_label, ATTENTION_NAVIGATE_EVENT, &target) {
+            tracing::warn!(%error, window_label, "failed to flush queued attention_navigate");
+        }
+    }
+}
+
+/// Drops readiness state when an app window closes and immediately flushes any
+/// unbound queued navigations to a surviving ready window (preventing lost wakeups).
+pub fn forget_attention_navigation_window<R: Runtime>(app: &AppHandle<R>, window_label: &str) {
+    let Some(queue) = app.try_state::<AttentionNavigationQueue>() else {
+        return;
+    };
+    let Some((survivor, queued)) = queue.forget_window_and_drain_if_ready(window_label, |label| {
+        label != window_label && live_app_window(app, label).is_some()
+    }) else {
+        return;
+    };
+    if let Some(window) = live_app_window(app, &survivor) {
+        let app_handle = app.clone();
+        let win_clone = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            reveal_and_focus_window(&app_handle, &win_clone);
+        });
+    }
+    for target in queued {
+        if let Err(error) = app.emit_to(survivor.as_str(), ATTENTION_NAVIGATE_EVENT, &target) {
+            tracing::warn!(%error, survivor, "failed to flush survivor attention_navigate");
+        }
     }
 }
 
@@ -503,5 +773,90 @@ mod tests {
         registry.add_viewer("shared", "ws-clone");
         assert!(registry.forget_window("ws-clone").is_empty());
         assert_eq!(registry.owner("shared").as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn resolve_attention_target_prefers_owner_then_focused_then_surviving() {
+        let (app, main, secondary) = two_window_app(true);
+        let handle = app.handle();
+        record_owner(handle, "s-ws", "ws-test");
+        assert_eq!(
+            resolve_attention_target_window(handle, Some("s-ws"))
+                .unwrap()
+                .label(),
+            "ws-test"
+        );
+
+        handle.state::<WindowRegistry>().note_focused("ws-test");
+        assert_eq!(
+            resolve_attention_target_window(handle, Some("s-unknown"))
+                .unwrap()
+                .label(),
+            "ws-test"
+        );
+
+        let _ = main;
+        let _ = secondary;
+    }
+
+    #[test]
+    fn cold_boot_navigation_queues_until_window_marks_ready() {
+        let (app, _main, secondary) = two_window_app(true);
+        app.manage(AttentionNavigationQueue::default());
+        let handle = app.handle();
+        record_owner(handle, "bk-1", "ws-test");
+        let events = record_payloads(&secondary, ATTENTION_NAVIGATE_EVENT);
+
+        let nav = NavigationTarget::Session {
+            host_id: "local".into(),
+            backend_session_id: "bk-1".into(),
+            workspace_hint: Some("ws".into()),
+        };
+
+        // Before readiness: queued, not emitted yet.
+        assert_eq!(
+            dispatch_attention_navigation(handle, nav.clone()).as_deref(),
+            Some("ws-test")
+        );
+        assert!(events.try_recv().is_err());
+
+        // Once ws-test signals ready, queued target delivers immediately.
+        mark_window_navigation_ready(handle, "ws-test");
+        let delivered: NavigationTarget =
+            serde_json::from_str(&events.try_recv().expect("flushed")).unwrap();
+        assert_eq!(delivered, nav);
+
+        // Subsequent dispatches deliver immediately without queueing.
+        dispatch_attention_navigation(handle, nav.clone());
+        assert!(events.try_recv().is_ok());
+    }
+
+    #[test]
+    fn closing_cold_boot_window_flushes_queued_navigation_to_ready_survivor() {
+        let (app, main, _secondary) = two_window_app(true);
+        app.manage(AttentionNavigationQueue::default());
+        let handle = app.handle();
+        mark_window_navigation_ready(handle, "main");
+        record_owner(handle, "bk-cold", "ws-test");
+        let main_events = record_payloads(&main, ATTENTION_NAVIGATE_EVENT);
+
+        let nav = NavigationTarget::Session {
+            host_id: "local".into(),
+            backend_session_id: "bk-cold".into(),
+            workspace_hint: Some("ws".into()),
+        };
+
+        // Queue while ws-test is cold-booting and main is already ready.
+        assert_eq!(
+            dispatch_attention_navigation(handle, nav.clone()).as_deref(),
+            Some("ws-test")
+        );
+        assert!(main_events.try_recv().is_err());
+
+        // Closing ws-test must immediately flush the queued navigation to main.
+        forget_attention_navigation_window(handle, "ws-test");
+        let delivered: NavigationTarget =
+            serde_json::from_str(&main_events.try_recv().expect("flushed to main")).unwrap();
+        assert_eq!(delivered, nav);
     }
 }
