@@ -889,11 +889,13 @@ async fn a_real_keeper_keeps_owning_the_pty_after_the_client_dies() {
 
     let mut client = KeeperClient::connect(&runtime).expect("handshake with the real keeper");
     let session = "p2-real-owner";
+    // `cat` writes nothing until it is written to, so the output head cannot move between the
+    // spawn reply and the discovery below. A shell prompt would race it.
     let spawn = client
         .spawn(
             session,
-            &["/bin/sh".to_string()],
-            &[("PS1".to_string(), "$ ".to_string())],
+            &["/bin/cat".to_string()],
+            &[],
             None,
             80,
             24,
