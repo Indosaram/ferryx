@@ -200,6 +200,7 @@ for (const [args, check] of [
   ["test --release --lib", "--release --lib"],
   // nextest's --profile names a nextest profile, which cargo check does not know.
   ["nextest run --profile ci --lib", "--profile test --lib"],
+  ["nextest run -P ci --lib", "--profile test --lib"],
   ["nextest run --profile=ci --cargo-profile release --lib", "--profile release --lib"],
   ["nextest run --cargo-profile=release --lib", "--profile=release --lib"],
 ]) {
@@ -617,6 +618,8 @@ test("nextest runs split crates too", async () => {
   const call = await splitCall("cargo nextest run --manifest-path src-tauri/Cargo.toml my_filter");
   expect(call).toStartWith("nextest run --no-tests=pass --manifest-path");
   expect(call).toEndWith("my_filter");
+  // The profile's name is not a test filter.
+  expect(await splitCall("cargo nextest run --manifest-path src-tauri/Cargo.toml -P ci --lib")).toEndWith(" -P ci --lib");
 });
 
 test("split crates get --all-features and only target selectors they have", async () => {

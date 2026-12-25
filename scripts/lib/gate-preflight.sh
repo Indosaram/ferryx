@@ -500,8 +500,8 @@ fx_preflight_cargo_wrapper() {
       --jobs=*)
         split_common_args+=("$tok")
         i=$((i + 1)) ;;
-      # nextest's own --profile is not a cargo profile; its --cargo-profile is.
-      --profile|--cargo-profile)
+      # nextest's own --profile (-P) is not a cargo profile; its --cargo-profile is.
+      --profile|--cargo-profile|-P)
         if [ "$subcmd" != "nextest" ] || [ "$tok" = "--cargo-profile" ]; then
           has_profile=1
           check_pkg_args+=(--profile "${args[$((i + 1))]:-}")
