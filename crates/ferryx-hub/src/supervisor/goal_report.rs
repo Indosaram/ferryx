@@ -154,6 +154,8 @@ struct Facts<'a> {
     /// A degraded goal held for a configuration launch failure with automatic retries left: it
     /// waits on setup and is not reported as failed.
     setup_wait: bool,
+    /// What finished and what did not, for a split goal.
+    parts: Option<String>,
 }
 
 /// The headline word and next step of a goal waiting on setup.
@@ -198,6 +200,10 @@ fn body_of(facts: &Facts<'_>) -> String {
         list_or_none(&facts.not_run),
         next,
     );
+    let text = match &facts.parts {
+        Some(parts) => format!("{text}\n{parts}"),
+        None => text,
+    };
     text.lines()
         .filter(|line| !looks_like_secret(line))
         .collect::<Vec<_>>()
@@ -268,6 +274,9 @@ enum Origin {
 /// The origin of the request that admitted `goal_id`. A goal with no request, or a chat request
 /// whose binding is gone, reports in the app transcript, which is always the owner's.
 async fn origin_of(pool: &SqlitePool, goal_id: &str) -> Result<Origin, SupervisorError> {
+    // A part answers where the owner gave the whole command.
+    let parent = super::parts_finish::parent_of(pool, goal_id).await?;
+    let goal_id = parent.as_deref().unwrap_or(goal_id);
     let origin: Option<(String, String, Option<String>)> = sqlx::query_as(
         "SELECT source_adapter, source_message_id, channel_binding_id
          FROM supervisor_requests WHERE goal_id = ? ORDER BY id LIMIT 1",
@@ -329,6 +338,10 @@ pub async fn report_retry(
     goal_id: &str,
     attempt: u32,
 ) -> Result<bool, SupervisorError> {
+    // A part's retries are progress, not something the owner asked to hear about.
+    if super::parts_finish::parent_of(pool, goal_id).await?.is_some() {
+        return Ok(false);
+    }
     let key = retry_key(goal_id, attempt);
     let body = format!(
         "Retrying after a setup error (attempt {attempt} of {})",
@@ -419,6 +432,12 @@ pub async fn report_settled(
     if !is_settled(goal.run_state) {
         return Ok(false);
     }
+    // A finished part is reported by its parent; a part that needs the owner still asks him.
+    if goal.run_state == RunState::Completed
+        && super::parts_finish::parent_of(pool, goal_id).await?.is_some()
+    {
+        return Ok(false);
+    }
     let title = view.title.clone();
     let pr: Option<(String, String)> =
         sqlx::query_as("SELECT url, state FROM lane_pull_requests WHERE lane_key = ?")
@@ -440,6 +459,7 @@ pub async fn report_settled(
         run,
         not_run,
         setup_wait,
+        parts: super::parts_finish::parts_summary(pool, goal_id).await?,
     });
     if body.trim().is_empty() {
         return Ok(false);

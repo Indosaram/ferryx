@@ -251,10 +251,19 @@ pub async fn complete_claim(
             record.goal_id
         )));
     }
+    if let Some(reason) = super::parts_finish::completion_block(pool, &goal_id)
+        .await
+        .map_err(to_hub)?
+    {
+        return Ok(ClaimClose::Stale(reason));
+    }
     match complete_in_tx(pool, rt, lane, &record, close_at).await {
         Ok(None) => {}
         Ok(Some(reason)) => return Ok(ClaimClose::Stale(reason)),
         Err(error) => return Err(to_hub(error)),
+    }
+    if let Err(error) = super::parts_finish::merge_when_allowed(pool, &goal_id).await {
+        tracing::warn!(%error, goal = %goal_id, "the allowed merge into the main branch failed");
     }
     super::after_settle(pool, rt, &goal_id, RunState::Completed).await;
     rt.changes().announce(&goal_id);
@@ -389,15 +398,21 @@ pub async fn reject_claim(
     };
     let line =
         format!("{SETTLE_REFUSED}: the done claim was refused: {detail}. Sent back to the worker.");
-    if let Err(error) = super::goal_report::report_line(
-        pool,
-        &goal.goal_id,
-        &refusal_key(&goal.goal_id, claim_at.as_deref().unwrap_or("claim")),
-        &line,
-    )
-    .await
+    // A part's refusals are progress; its parent reports once.
+    if super::parts_finish::parent_of(pool, &goal.goal_id)
+        .await?
+        .is_none()
     {
-        tracing::warn!(%error, goal = %goal.goal_id, "the claim refusal was not posted to the goal's thread");
+        if let Err(error) = super::goal_report::report_line(
+            pool,
+            &goal.goal_id,
+            &refusal_key(&goal.goal_id, claim_at.as_deref().unwrap_or("claim")),
+            &line,
+        )
+        .await
+        {
+            tracing::warn!(%error, goal = %goal.goal_id, "the claim refusal was not posted to the goal's thread");
+        }
     }
     let unmet: Vec<String> = record.verdicts.iter().map(|(id, _)| id.clone()).collect();
     let instruction = format!(

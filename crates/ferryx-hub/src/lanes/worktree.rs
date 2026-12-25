@@ -47,7 +47,7 @@ pub fn auto_enabled() -> bool {
     })
 }
 
-async fn git_raw(repo: &Path, args: &[&str]) -> Result<std::process::Output> {
+pub(crate) async fn git_raw(repo: &Path, args: &[&str]) -> Result<std::process::Output> {
     tokio::time::timeout(
         std::time::Duration::from_secs(60),
         crate::child_env::command("git")
@@ -67,7 +67,7 @@ async fn git_raw(repo: &Path, args: &[&str]) -> Result<std::process::Output> {
     .map_err(|error| HubError::message(error.to_string()))
 }
 
-async fn git(repo: &Path, args: &[&str]) -> Result<String> {
+pub(crate) async fn git(repo: &Path, args: &[&str]) -> Result<String> {
     let output = git_raw(repo, args).await?;
     if !output.status.success() {
         return Err(HubError::message(format!(
