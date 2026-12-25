@@ -515,12 +515,26 @@ pub(crate) async fn run_dashboard(
             text: text.to_owned(),
         }))
         .await;
-    let _turn = exchange.begin(&request, text).await;
-    let turn = match owner_turn::engine() {
-        None => Err(Failure::unavailable()),
-        Some(conversation) => {
-            dashboard_turn(pool, conversation.as_ref(), &storage_key, request_id, text).await
+    // An owner command waits for no turn and needs no engine.
+    let command = crate::supervisor::owner_commands::handle(pool, text).await;
+    let _turn = match command {
+        Some(_) => None,
+        None => Some(exchange.begin(&request, text).await),
+    };
+    let turn = match command {
+        Some(reply) => {
+            exchange.record("user", text).await;
+            Ok(Reply {
+                text: reply,
+                silent: false,
+            })
         }
+        None => match owner_turn::engine() {
+            None => Err(Failure::unavailable()),
+            Some(conversation) => {
+                dashboard_turn(pool, conversation.as_ref(), &storage_key, request_id, text).await
+            }
+        },
     };
     exchange.settle(&request, &turn).await;
     crate::dashboard_api::notify_messages_changed();

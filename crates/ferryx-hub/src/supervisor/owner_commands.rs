@@ -339,6 +339,17 @@ async fn run(pool: &SqlitePool, command: Command) -> Result<Option<String>> {
     }))
 }
 
+/// Whether `text` will be answered here, so a channel that takes messages one at a time must not
+/// queue it behind a running turn.
+pub async fn is_immediate(pool: &SqlitePool, text: &str) -> bool {
+    match parse(text) {
+        None => false,
+        // An unreadable stop state leaves "resume" to [`handle`], which reports the failure.
+        Some(Command::Resume) => is_stopped(pool).await.unwrap_or(true),
+        Some(_) => true,
+    }
+}
+
 /// Runs `text` when it is one of the owner's commands and returns the reply to post; `None` leaves
 /// the message to the normal turn. A command that fails says so instead of reaching a model.
 pub async fn handle(pool: &SqlitePool, text: &str) -> Option<String> {

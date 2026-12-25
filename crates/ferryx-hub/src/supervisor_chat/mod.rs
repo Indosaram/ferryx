@@ -997,6 +997,13 @@ pub(super) async fn send_turn_for_caller(
         Claim::Inserted(turn) => *turn,
         Claim::Existing(row) => return replay(pool, thread_id, &request_id, *row).await,
     };
+    // The owner's direct commands are answered here, with no harness. A webhook's text and a
+    // delegated child thread's text are not the owner's words.
+    if !is_webhook && thread.parent_thread_id.is_none() {
+        if let Some(reply) = crate::supervisor::owner_commands::handle(pool, &prompt).await {
+            return settle_command(pool, user_turn, &request_id, reply).await;
+        }
+    }
     // The claimed turn runs in its own task, so a caller that goes away (a dropped HTTP
     // connection, a cancelled IPC call) detaches from it instead of stranding it `running`.
     let pool = pool.clone();
@@ -1063,6 +1070,57 @@ pub(super) async fn send_turn_for_caller(
             "INTERNAL",
             format!("the supervisor chat turn stopped before it settled: {join}"),
         ))
+    })
+}
+
+/// Stores the hub's own answer to an owner command as the turn's reply.
+async fn settle_command(
+    pool: &SqlitePool,
+    mut user_turn: SupervisorTurn,
+    request_id: &str,
+    reply: String,
+) -> std::result::Result<SendTurnResult, RequestFailure> {
+    let assistant = SupervisorTurn {
+        turn_id: format!("turn-{}", uuid::Uuid::new_v4()),
+        role: "assistant".to_owned(),
+        content: reply,
+        status: TurnStatus::Completed.as_str().to_owned(),
+        created_at: now_rfc3339(),
+        ..user_turn.clone()
+    };
+    let mut tx = pool.begin_write().await.map_err(storage_failure)?;
+    sqlx::query(
+        "INSERT INTO supervisor_chat_turns
+            (turn_id, thread_id, role, content, status, recalled_memory_ids_json, created_at,
+             request_id)
+         VALUES (?, ?, 'assistant', ?, 'completed', '[]', ?, ?)",
+    )
+    .bind(&assistant.turn_id)
+    .bind(&assistant.thread_id)
+    .bind(&assistant.content)
+    .bind(&assistant.created_at)
+    .bind(request_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(storage_failure)?;
+    sqlx::query("UPDATE supervisor_chat_turns SET status = 'completed' WHERE turn_id = ?")
+        .bind(&user_turn.turn_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage_failure)?;
+    tx.commit().await.map_err(storage_failure)?;
+    user_turn.status = TurnStatus::Completed.as_str().to_owned();
+    Ok(SendTurnResult {
+        thread_id: assistant.thread_id.clone(),
+        request_id: request_id.to_owned(),
+        status: TurnStatus::Completed,
+        replayed: false,
+        user_turn,
+        assistant_turn: Some(assistant),
+        stamp: None,
+        error: None,
+        recalled_memories: Vec::new(),
+        session_event_id: None,
     })
 }
 

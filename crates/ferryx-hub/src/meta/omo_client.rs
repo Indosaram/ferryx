@@ -675,12 +675,35 @@ impl Rpc {
     /// anything policy would decline. Updates the turn's approval counters.
     async fn decide(&mut self, policy_frame: &Value, cwd: Option<&str>) -> bool {
         let retired = starts_retired_gateway(policy_frame);
+        // The owner's standing rule decides first: a deny is final, and an allow needs no card.
+        let ruled = match crate::judge::installed_pool() {
+            Some(pool) if !retired => {
+                match crate::supervisor::autonomy_rules::decide_frame(&pool, policy_frame, cwd).await
+                {
+                    Ok(decision) => decision,
+                    // Unreadable rules approve nothing by themselves; policy and the card decide.
+                    Err(error) => {
+                        tracing::warn!(%error, "the owner's autonomy rules were not read");
+                        crate::supervisor::autonomy_rules::Decision::Ask
+                    }
+                }
+            }
+            _ => crate::supervisor::autonomy_rules::Decision::Ask,
+        };
         let mut verdict = if retired {
             Some(RETIRED_GATEWAY_REASON.into())
         } else {
-            approval_verdict(policy_frame, cwd)
+            match ruled {
+                crate::supervisor::autonomy_rules::Decision::Allow => None,
+                crate::supervisor::autonomy_rules::Decision::Deny => {
+                    Some(crate::supervisor::autonomy_rules::DENIED_REASON.into())
+                }
+                crate::supervisor::autonomy_rules::Decision::Ask => {
+                    approval_verdict(policy_frame, cwd)
+                }
+            }
         };
-        if !retired {
+        if !retired && ruled == crate::supervisor::autonomy_rules::Decision::Ask {
             if let Some(reason) = verdict.clone() {
                 if let Ok(approver) = APPROVER.try_with(std::sync::Arc::clone) {
                     verdict = match approver.ask(policy_frame, cwd, &reason).await {

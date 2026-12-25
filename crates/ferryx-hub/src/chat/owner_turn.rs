@@ -306,7 +306,7 @@ impl Exchange<'_> {
         continuation.settle(self.pool, session, end).await;
     }
 
-    async fn record(&self, role: &str, text: &str) {
+    pub(crate) async fn record(&self, role: &str, text: &str) {
         if let Err(error) = super::transcript::record(self.pool, &self.transcript, role, text).await
         {
             tracing::warn!(%error, role, "a message of an owner chat was not stored");
@@ -364,6 +364,23 @@ impl<'a> OwnerMessage<'a> {
 
     pub(crate) fn replying_to(self, reply_to: Option<&'a str>) -> Self {
         Self { reply_to, ..self }
+    }
+
+    /// Runs the message when it is one of the owner's direct commands
+    /// ([`crate::supervisor::owner_commands`]). No engine takes part and it waits for no turn.
+    pub(crate) async fn command(&self, request: &OpenRequest) -> Option<Ended> {
+        if !self.channel.owner_authored {
+            return None;
+        }
+        let text = self.exchange.text;
+        let reply = crate::supervisor::owner_commands::handle(self.exchange.pool, text).await?;
+        request.started().await;
+        self.exchange.record("user", text).await;
+        let reply = Ok(Reply {
+            text: reply,
+            silent: false,
+        });
+        Some(self.exchange.settle(request, &reply).await)
     }
 
     /// Tells the owner that no ready engine can take the message.

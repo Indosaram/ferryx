@@ -373,6 +373,11 @@ static BREAKER: BotSlot<Breaker> = BotSlot::new();
 
 static POOL: BotSlot<SqlitePool> = BotSlot::new();
 
+/// The pool given to [`install_pool`], if the hub generation installed one.
+pub(crate) fn installed_pool() -> Option<SqlitePool> {
+    POOL.get()
+}
+
 /// The hub store every [`Judge::from_config`] records its calls and purpose breakers in.
 pub fn install_pool(pool: SqlitePool) {
     POOL.set(pool);

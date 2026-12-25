@@ -15,6 +15,7 @@
 
 use std::path::Path;
 
+use serde_json::Value;
 use sqlx::SqlitePool;
 
 use crate::effect::Effect;
@@ -335,6 +336,26 @@ pub async fn decide_command(
     })
 }
 
+/// What the engine is told when a rule declines its request.
+pub const DENIED_REASON: &str = "an owner autonomy rule denies this action; do not retry it";
+
+/// [`decide_command`] for one engine approval frame, in the project its directory belongs to.
+pub async fn decide_frame(
+    pool: &SqlitePool,
+    frame: &Value,
+    cwd: Option<&str>,
+) -> Result<Decision> {
+    let classification = crate::effect::classify_frame(frame, cwd);
+    let params = frame.get("params").unwrap_or(frame);
+    let command = params
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or(&classification.summary);
+    let cwd = params.get("cwd").and_then(Value::as_str).or(cwd);
+    let project = project_for_path(pool, cwd).await?;
+    decide_command(pool, &project, command, classification.effect, false).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,6 +403,16 @@ mod tests {
             verdict("cd repo && git -C . push origin feat/x", false).await,
             Decision::Deny
         );
+    }
+
+    #[tokio::test]
+    async fn an_engine_frame_is_ruled_by_its_command() {
+        let pool = crate::storage::memory().await.unwrap();
+        set_rule(&pool, "", Action::OpenPr, Decision::Allow).await.unwrap();
+        let frame = serde_json::json!({"params": {"command": "gh pr create --fill"}});
+        assert_eq!(decide_frame(&pool, &frame, None).await.unwrap(), Decision::Allow);
+        set_rule(&pool, "", Action::OpenPr, Decision::Deny).await.unwrap();
+        assert_eq!(decide_frame(&pool, &frame, None).await.unwrap(), Decision::Deny);
     }
 
     #[test]
