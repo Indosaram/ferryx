@@ -361,16 +361,22 @@ describe("pinned T3 ThemeFile boundaries and bridge", () => {
     let palette: HTMLStyleElement;
     beforeEach(() => {
       palette = document.createElement("style");
-      palette.textContent = `:root { --background: #000000; --foreground: #c8c8c8; --border: #ffffff12; }
+      palette.textContent = `:root { --background: #000000; --foreground: #c8c8c8; --border: #ffffff12;
+          --secondary: #ffffff1a; --secondary-foreground: #c8c8c8; --accent: #202020; --accent-foreground: #c8c8c8;
+          --sidebar-accent: #202020; --sidebar-accent-foreground: #c8c8c8;
+          --worktree-sidebar-accent: #202020; --worktree-sidebar-accent-foreground: #c8c8c8; }
         :root[data-theme="light"] { --background: #ffffff; --foreground: #646464; }
         .remote-app-root { --background: #000000; --foreground: #646464; }`;
       document.head.appendChild(palette);
     });
     afterEach(() => palette.remove());
 
-    function applied(selector: string) {
+    function appliedRule(selector: string) {
       const sheet = document.querySelector<HTMLStyleElement>("style[data-appearance-contrast]")?.sheet;
-      const rule = [...(sheet?.cssRules ?? [])].map((entry) => entry as CSSStyleRule).find((entry) => entry.selectorText === selector);
+      return [...(sheet?.cssRules ?? [])].map((entry) => entry as CSSStyleRule).find((entry) => entry.selectorText === selector);
+    }
+    function applied(selector: string) {
+      const rule = appliedRule(selector);
       return {
         foreground: rule?.style.getPropertyValue("--foreground-rgb").trim(),
         priority: rule?.style.getPropertyPriority("--foreground-rgb"),
@@ -394,6 +400,18 @@ describe("pinned T3 ThemeFile boundaries and bridge", () => {
 
       applyAppearanceSettings(DEFAULT_APPEARANCE_SETTINGS);
       expect(document.querySelector("style[data-appearance-contrast]")).toBeNull();
+    });
+
+    it.each(["dark", "light"] as const)("strengthens light text on dark buttons and selected rows in a %s theme", (theme) => {
+      applyAppearanceSettings({ ...DEFAULT_APPEARANCE_SETTINGS, theme, appearanceContrast: 150 });
+      for (const token of ["--accent-foreground", "--sidebar-accent-foreground", "--worktree-sidebar-accent-foreground"]) {
+        expect(appliedRule(":root")?.style.getPropertyValue(`${token}-rgb`).trim(), token).toBe("228 228 228");
+      }
+    });
+
+    it("judges text on a translucent surface by what shows through it", () => {
+      applyAppearanceSettings({ ...DEFAULT_APPEARANCE_SETTINGS, appearanceContrast: 150 });
+      expect(appliedRule(":root")?.style.getPropertyValue("--secondary-foreground-rgb").trim()).toBe("228 228 228");
     });
 
     it("overrides the tokens a custom theme writes inline", () => {

@@ -1,4 +1,5 @@
-import { parseThemeColor } from "./themeDocument";
+import { parseThemeColor, type ThemeColor } from "./themeDocument";
+import { mixRgb, relativeLuminance, type ThemeRgbColor } from "./themePalettes";
 
 /** Text tokens and the surface each one is read on. */
 const TEXT_TOKENS: ReadonlyArray<readonly [token: string, surface: string]> = [
@@ -6,8 +7,12 @@ const TEXT_TOKENS: ReadonlyArray<readonly [token: string, surface: string]> = [
   ["--muted-foreground", "--background"],
   ["--card-foreground", "--card"],
   ["--popover-foreground", "--popover"],
+  ["--secondary-foreground", "--secondary"],
+  ["--accent-foreground", "--accent"],
   ["--sidebar-foreground", "--sidebar"],
+  ["--sidebar-accent-foreground", "--sidebar-accent"],
   ["--worktree-sidebar-foreground", "--worktree-sidebar"],
+  ["--worktree-sidebar-accent-foreground", "--worktree-sidebar-accent"],
   ["--chat-foreground", "--chat-screen"],
   ["--chat-foreground-secondary", "--chat-screen"],
   ["--chat-foreground-tertiary", "--chat-screen"],
@@ -26,6 +31,23 @@ const BORDER_TOKENS = [
 /** The remote client re-declares part of the palette on its own root. */
 const REMOTE_ROOT_CLASS = "remote-app-root";
 
+const BLACK: ThemeRgbColor = { r: 0, g: 0, b: 0 };
+const WHITE: ThemeRgbColor = { r: 255, g: 255, b: 255 };
+
+/**
+ * Text colour at a contrast setting: towards its surface below 100%, and above it towards the end
+ * of the scale the text already leans to, so light text on a dark row stays light in a light theme.
+ */
+export function contrastTextColor(text: ThemeRgbColor, surface: ThemeRgbColor, contrast: number): ThemeRgbColor {
+  if (contrast <= 100) return mixRgb(surface, text, contrast / 100);
+  const target = relativeLuminance(text) >= relativeLuminance(surface) ? WHITE : BLACK;
+  return mixRgb(text, target, (contrast - 100) / 100);
+}
+
+function flatten([r, g, b, alpha]: ThemeColor, backdrop: ThemeRgbColor): ThemeRgbColor {
+  return mixRgb(backdrop, { r, g, b }, alpha);
+}
+
 function contrastDeclarations(scope: Element, contrast: number, target: 0 | 255): string {
   const computed = getComputedStyle(scope);
   const read = (token: string) => parseThemeColor(computed.getPropertyValue(token));
@@ -42,14 +64,16 @@ function contrastDeclarations(scope: Element, contrast: number, target: 0 | 255)
     );
   };
 
+  const page = target === 0 ? WHITE : BLACK;
+  const background = read("--background");
+  const canvas = background ? flatten(background, page) : page;
   for (const [token, surfaceToken] of TEXT_TOKENS) {
     const color = read(token);
     const surface = read(surfaceToken);
     if (!color || !surface) continue;
-    write(token, color.slice(0, 3).map((channel, index) => {
-      const faded = channel * kept + surface[index] * (1 - kept);
-      return faded + (target - faded) * boost;
-    }), color[3]);
+    const [r, g, b, alpha] = color;
+    const text = contrastTextColor({ r, g, b }, flatten(surface, canvas), contrast);
+    write(token, [text.r, text.g, text.b], alpha);
   }
 
   // Hairlines are mostly transparent, so a stronger border gains opacity as well as colour.
