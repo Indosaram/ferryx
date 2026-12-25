@@ -912,7 +912,7 @@ export function RemoteSection({
 
   return (
     <section aria-label="Remote" className="space-y-6">
-      <h1 className="text-xl font-semibold">Remote</h1>
+      <h1 className="text-[20px] font-semibold leading-7 tracking-[-0.015em]">Remote</h1>
 
       {!accountToken ? (
         <AccountSignIn
@@ -930,7 +930,7 @@ export function RemoteSection({
 
       {accountToken && pendingRequests.length > 0 ? (
         <section aria-label="Machines waiting for approval" className="space-y-2">
-          <h2 className="text-[13px] font-medium text-foreground">Waiting for approval</h2>
+          <h2 className="text-[15px] font-semibold leading-5 tracking-[-0.01em] text-foreground">Waiting for approval</h2>
           {pendingRequests.map((request) => (
             <MachineApprovalCard
               key={request.requestId}
@@ -950,7 +950,7 @@ export function RemoteSection({
         <div className="flex flex-wrap items-center gap-2">
           <span
             data-testid="remote-machine-filter-pill"
-            className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/40 py-0.5 pl-2.5 pr-1 text-[12px] text-muted-foreground"
+            className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/40 py-0.5 pl-2.5 pr-1 text-[13px] text-muted-foreground"
           >
             Showing SSH machines
             <button

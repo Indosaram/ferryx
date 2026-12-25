@@ -344,12 +344,12 @@ export function BrowserEngineGroup() {
         </SettingRow>
 
         {inactive ? (
-          <p className="border-b border-border/40 py-2 text-[12px] text-muted-foreground" data-testid="browser-engine-inactive">
+          <p className="border-b border-border/40 py-2 text-[13px] text-muted-foreground" data-testid="browser-engine-inactive">
             {inactive}
           </p>
         ) : null}
 
-        <dl className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-4 gap-y-1 border-b border-border/40 py-3 text-[12px]">
+        <dl className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-4 gap-y-1 border-b border-border/40 py-3 text-[13px]">
           <dt className="text-muted-foreground">Status</dt>
           <dd className="text-foreground" data-testid="browser-engine-platform">{platformStatus(status)}</dd>
           {installed ? (
@@ -421,7 +421,7 @@ export function BrowserEngineGroup() {
               />
             </div>
             {percent !== null ? (
-              <p className="text-[12px] text-muted-foreground" data-testid="browser-engine-percent">{percent}%</p>
+              <p className="text-[13px] text-muted-foreground" data-testid="browser-engine-percent">{percent}%</p>
             ) : null}
           </div>
         ) : null}
@@ -431,7 +431,7 @@ export function BrowserEngineGroup() {
             className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/40 px-3 py-2"
             data-testid="browser-engine-remove-confirm"
           >
-            <p className="min-w-0 text-[12.5px] text-foreground">
+            <p className="min-w-0 text-[13px] text-foreground">
               Remove engine? Open Chromium tabs keep running until closed.
             </p>
             <div className="flex items-center gap-2">
@@ -465,8 +465,8 @@ export function BrowserEngineGroup() {
             <div className="flex min-w-0 items-start gap-2">
               <AlertCircle className="mt-0.5 size-3.5 shrink-0 text-destructive" aria-hidden="true" />
               <div className="min-w-0">
-                <p className="text-[12.5px] text-foreground" data-testid="browser-engine-error-message">{failure.message}</p>
-                <p className="truncate text-[12px] text-muted-foreground" title={failure.code} data-testid="browser-engine-error-code">
+                <p className="text-[13px] text-foreground" data-testid="browser-engine-error-message">{failure.message}</p>
+                <p className="truncate text-[13px] text-muted-foreground" title={failure.code} data-testid="browser-engine-error-code">
                   {failure.code}
                 </p>
               </div>

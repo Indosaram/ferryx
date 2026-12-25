@@ -284,17 +284,17 @@ function SettingsDialogBody({ onClose, initialSection, hasActiveWorkspaceBrowser
     >
       <aside data-testid="settings-nav" className="flex w-[280px] shrink-0 flex-col border-r border-border bg-background">
         <div data-tauri-drag-region className="h-titlebar shrink-0" />
-        <div className="px-3 pb-3 pt-2">
+        <div className="flex min-h-0 flex-1 flex-col px-3 pb-3 pt-2">
           <button
             ref={backButtonRef}
             type="button"
             onClick={onClose}
-            className="no-drag mb-4 flex h-9 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            className="no-drag mb-3 flex h-9 w-full shrink-0 items-center gap-2 rounded-md px-2 text-left text-[14px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
           >
-            <ArrowLeft className="size-3.5" />
+            <ArrowLeft className="size-4" />
             Back to app
           </button>
-          <div className="mb-3 flex h-8 items-center gap-2 rounded-md border border-input bg-card px-2.5 text-muted-foreground">
+          <div className="mb-3 flex h-8 shrink-0 items-center gap-2 rounded-md border border-input bg-card px-2.5 text-muted-foreground">
             <Search className="size-3.5 shrink-0" />
             <input
               type="search"
@@ -302,10 +302,10 @@ function SettingsDialogBody({ onClose, initialSection, hasActiveWorkspaceBrowser
               onChange={(event) => setNavQuery(event.target.value)}
               placeholder="Search"
               aria-label="Search settings"
-              className="w-full bg-transparent text-[12.5px] text-foreground placeholder:text-muted-foreground/70 focus:outline-none"
+              className="w-full bg-transparent text-[13px] text-foreground placeholder:text-muted-foreground/70 focus:outline-none"
             />
           </div>
-          <nav aria-label="Settings sections" className="space-y-px overflow-y-auto">
+          <nav aria-label="Settings sections" className="min-h-0 flex-1 space-y-px overflow-y-auto scrollbar-sleek">
             {filteredNavGroups.map((group) => (
               <div key={group.heading}>
                 <NavCategoryHeading>{group.heading}</NavCategoryHeading>
@@ -324,7 +324,7 @@ function SettingsDialogBody({ onClose, initialSection, hasActiveWorkspaceBrowser
               </div>
             ))}
             {filteredNavGroups.length === 0 ? (
-              <div className="py-8 text-center text-[12px] text-muted-foreground">
+              <div className="py-8 text-center text-[13px] text-muted-foreground">
                 No settings matching &quot;{navQuery}&quot;.
               </div>
             ) : null}
@@ -465,7 +465,7 @@ const NAV_GROUPS: NavGroup[] = SETTINGS_NAV_GROUPS.map((group) => ({
 
 function NavCategoryHeading({ children }: { children: ReactNode }) {
   return (
-    <h3 className="mb-1 mt-5 px-2.5 text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground first:mt-0">
+    <h3 className="mb-1 mt-4 px-2.5 text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground first:mt-0">
       {children}
     </h3>
   );
@@ -508,7 +508,7 @@ function NavButton({
         {icon}
       </span>
       <span className="min-w-0">
-        <span className={`block truncate text-[13px] leading-[16px] ${
+        <span className={`block truncate text-[14px] leading-[18px] ${
           active
             ? "font-medium text-foreground"
             : disabled
@@ -517,7 +517,7 @@ function NavButton({
         }`}>
           {label}
         </span>
-        <span className={`block truncate text-[12px] leading-[14px] ${disabled ? "text-muted-foreground/60" : "text-muted-foreground"}`}>
+        <span className={`block truncate text-[12px] leading-[16px] ${disabled ? "text-muted-foreground/60" : "text-muted-foreground"}`}>
           {sub}
         </span>
       </span>
