@@ -8,7 +8,7 @@
 // handed before delegating.
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { PRIVATE_BROWSER_PROFILE, saveBrowserSettings } from "../../../lib/browserSettings";
 import { browserTabNavigation } from "../../../lib/browserTabNavigation";
@@ -603,7 +603,7 @@ describe("BrowserModeCanvas in-browser split", () => {
     expect(primary?.surfaceId).not.toBe(secondary?.surfaceId);
   });
 
-  it("swaps the panes without hiding either native surface", async () => {
+  it("swaps the panes, moving both native pages without hiding either", async () => {
     const store = makeStore();
     addTab(store, "browser-a");
     addTab(store, "browser-b");
@@ -611,14 +611,28 @@ describe("BrowserModeCanvas in-browser split", () => {
     store.touch("browser-a");
 
     const { container } = render(canvas(store));
+    // Both halves have the same size, so only their position tells them apart.
+    const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const pane = this.dataset.testid === "browser-viewport"
+        ? this.closest<HTMLElement>('[data-testid="browser-canvas-pane"]')
+        : null;
+      return pane ? new DOMRect(panes(container).indexOf(pane) * 500, 0, 500, 600) : new DOMRect();
+    });
+    onTestFinished(() => rectSpy.mockRestore());
     fireEvent.click(screen.getByRole("button", { name: "Split view" }));
     await waitFor(() => {
       expect(browserViewportCoordinator.getOwner("browser-a")).not.toBeNull();
       expect(browserViewportCoordinator.getOwner("browser-b")).not.toBeNull();
+      expect(browserMocks.setBrowserBounds).toHaveBeenCalledWith("browser-b", { x: 500, y: 0, width: 500, height: 600 });
     });
 
     browserMocks.setBrowserVisible.mockClear();
+    browserMocks.setBrowserBounds.mockClear();
     fireEvent.click(screen.getByRole("button", { name: "Swap split panes" }));
+    await waitFor(() => {
+      expect(browserMocks.setBrowserBounds).toHaveBeenCalledWith("browser-a", { x: 500, y: 0, width: 500, height: 600 });
+      expect(browserMocks.setBrowserBounds).toHaveBeenCalledWith("browser-b", { x: 0, y: 0, width: 500, height: 600 });
+    });
     await act(async () => undefined);
 
     // The swap reorders two mounted panes; a remount would release each surface and hide it.

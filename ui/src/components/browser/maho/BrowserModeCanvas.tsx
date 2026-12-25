@@ -580,6 +580,7 @@ export function BrowserModeCanvas({
                         visible
                         chromeMode="maho-minimal"
                         surfacePriority={isFocused ? 1 : 0}
+                        layoutKey={pane.role}
                         onNavigate={(url) => onNavigate?.(pane.tab.browserId, url)}
                         onReload={(options) => onReload?.(pane.tab.browserId, options)}
                       />
