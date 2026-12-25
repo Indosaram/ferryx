@@ -430,6 +430,145 @@ pub async fn apply_dispatch(
     control: &dyn crate::agent_control::AgentControl,
 ) -> Result<DiscordDispatch> {
     super::discord_supervisor::observe_ready(frame);
+    if frame.get("t").and_then(Value::as_str) == Some("READY") {
+        // A new gateway session redelivers nothing: read what arrived while there was none.
+        for missed in missed_frames(pool, messages_after).await {
+            if let Err(error) =
+                apply_frame(pool, &missed, meta_session_id, owner_id, profiles, control).await
+            {
+                tracing::warn!(%error, "a missed discord message was not applied");
+            }
+        }
+    }
+    apply_frame(pool, frame, meta_session_id, owner_id, profiles, control).await
+}
+
+/// `hub_meta` key prefix of a channel's last finished message.
+const CURSOR_PREFIX: &str = "discord_cursor:";
+
+/// Records `inbound` as finished: a catch-up reads from after it.
+async fn advance_cursor(pool: &sqlx::SqlitePool, inbound: &super::router::Inbound) {
+    let Some(id) = inbound.event_id.as_deref() else {
+        return;
+    };
+    let saved = sqlx::query(
+        "INSERT INTO hub_meta(key, value) VALUES(?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value
+         WHERE CAST(json_extract(hub_meta.value, '$.id') AS INTEGER)
+             < CAST(json_extract(excluded.value, '$.id') AS INTEGER)",
+    )
+    .bind(format!("{CURSOR_PREFIX}{}", inbound.channel_id))
+    .bind(serde_json::json!({ "id": id, "guild": inbound.guild_id }).to_string())
+    .execute(pool)
+    .await;
+    if let Err(error) = saved {
+        tracing::warn!(%error, "the discord channel cursor was not stored");
+    }
+}
+
+/// The messages newer than each bound channel's last finished one, as gateway frames, oldest
+/// first. `fetch` reads one page after a message id. A REST message names no guild, so the
+/// cursor's is put back: without it a channel message would read as a DM.
+async fn missed_frames<F, Fut>(pool: &sqlx::SqlitePool, fetch: F) -> Vec<Value>
+where
+    F: Fn(String, String) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<Value>>>,
+{
+    let cursors: Vec<(String, String)> = sqlx::query_as(
+        "SELECT DISTINCT b.channel_id, m.value FROM supervisor_channel_bindings b
+         JOIN hub_meta m ON m.key = ? || b.channel_id
+         WHERE b.provider = 'discord'",
+    )
+    .bind(CURSOR_PREFIX)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_else(|error| {
+        tracing::warn!(%error, "discord channel cursors were not read");
+        Vec::new()
+    });
+    let snowflake = |message: &Value| {
+        message
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|id| id.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let mut frames = Vec::new();
+    for (channel, cursor) in cursors {
+        let cursor: Value = serde_json::from_str(&cursor).unwrap_or(Value::Null);
+        let Some(mut after) = cursor.get("id").and_then(Value::as_str).map(str::to_owned) else {
+            continue;
+        };
+        loop {
+            let mut page = match fetch(channel.clone(), after.clone()).await {
+                Ok(page) => page,
+                Err(error) => {
+                    tracing::warn!(%error, %channel, "missed discord messages were not read");
+                    break;
+                }
+            };
+            page.sort_by_key(snowflake);
+            let full = page.len() >= CATCH_UP_PAGE;
+            let newest = page.last().map(snowflake).unwrap_or(0);
+            for mut message in page {
+                if let Some(guild) = cursor.get("guild").filter(|guild| guild.is_string()) {
+                    message["guild_id"] = guild.clone();
+                }
+                frames.push(serde_json::json!({"op": 0, "t": "MESSAGE_CREATE", "d": message}));
+            }
+            if !full || newest <= after.parse().unwrap_or(u64::MAX) {
+                break;
+            }
+            after = newest.to_string();
+        }
+    }
+    frames
+}
+
+const CATCH_UP_PAGE: usize = 100;
+
+/// One page of `channel`'s messages after `after`; empty without a bot token.
+async fn messages_after(channel: String, after: String) -> Result<Vec<Value>> {
+    #[cfg(feature = "hub-discord")]
+    {
+        let Some(token) = bot_token() else {
+            return Ok(Vec::new());
+        };
+        let url = format!(
+            "https://discord.com/api/v10/channels/{channel}/messages?after={after}&limit={CATCH_UP_PAGE}"
+        );
+        super::slack::refuse_live_endpoint(&url)?;
+        let response = reqwest::Client::new()
+            .get(&url)
+            .header("Authorization", format!("Bot {token}"))
+            .send()
+            .await
+            .map_err(|error| HubError::message(error.to_string()))?;
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            let body = response.text().await.unwrap_or_default();
+            return Err(refusal("message history", status, &body));
+        }
+        response
+            .json()
+            .await
+            .map_err(|error| HubError::message(error.to_string()))
+    }
+    #[cfg(not(feature = "hub-discord"))]
+    {
+        let _ = (channel, after);
+        Ok(Vec::new())
+    }
+}
+
+async fn apply_frame(
+    pool: &sqlx::SqlitePool,
+    frame: &Value,
+    meta_session_id: &str,
+    owner_id: &str,
+    profiles: &super::router::ProfileRouter,
+    control: &dyn crate::agent_control::AgentControl,
+) -> Result<DiscordDispatch> {
     let parsed = handle_dispatch(frame)?;
     match &parsed {
         DiscordDispatch::Inbound(inbound) => {
@@ -446,7 +585,11 @@ pub async fn apply_dispatch(
                     forwarded_from: facts.forwarded.then(|| "a Discord forward".to_owned()),
                 };
                 match intake(pool, Some(control), &ADAPTER, owner_id, &message).await {
-                    Intake::Duplicate | Intake::NoticeReply => return Ok(parsed),
+                    Intake::Duplicate => return Ok(parsed),
+                    Intake::NoticeReply => {
+                        advance_cursor(pool, inbound).await;
+                        return Ok(parsed);
+                    }
                     // Another author's message keeps the routing below.
                     Intake::Ignored | Intake::Turn { .. } => {}
                 }
@@ -521,6 +664,7 @@ pub async fn apply_dispatch(
 async fn keep_taken(pool: &sqlx::SqlitePool, inbound: &super::router::Inbound) {
     if let Some(message_id) = inbound.event_id.as_deref() {
         keep(pool, "discord", &inbound.channel_id, message_id).await;
+        advance_cursor(pool, inbound).await;
     }
 }
 
@@ -760,6 +904,20 @@ async fn answer_sessions(
 /// Posts `text` into the session's channel in as many messages as Discord's limit needs, the
 /// first as a reply to `reply_to` when given. Returns the first message.
 #[cfg(feature = "hub-discord")]
+/// The typed error of a Discord call answered with `status` and `body`.
+fn refusal(what: &'static str, status: u16, body: &str) -> HubError {
+    let code = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|body| body.get("code").and_then(Value::as_u64))
+        .unwrap_or(0);
+    HubError::DiscordRefused {
+        what,
+        status,
+        code,
+        detail: body.chars().take(300).collect(),
+    }
+}
+
 async fn post_message(
     session: &super::session::SessionKey,
     text: &str,
@@ -848,11 +1006,9 @@ async fn post_one(
             .map_err(|error| HubError::message(error.to_string()))?
     };
     if !response.status().is_success() {
-        let status = response.status();
+        let status = response.status().as_u16();
         let body = response.text().await.unwrap_or_default();
-        return Err(HubError::message(format!(
-            "discord channel message failed: {status} {body}"
-        )));
+        return Err(refusal("channel message", status, &body));
     }
     let posted: Value = response
         .json()
@@ -883,11 +1039,9 @@ async fn dm_channel(client: &reqwest::Client, token: &str, user_id: &str) -> Res
         .await
         .map_err(|error| HubError::message(error.to_string()))?;
     if !response.status().is_success() {
-        let status = response.status();
+        let status = response.status().as_u16();
         let body = response.text().await.unwrap_or_default();
-        return Err(HubError::message(format!(
-            "discord DM channel for {user_id} failed: {status} {body}"
-        )));
+        return Err(refusal("DM channel", status, &body));
     }
     let opened: Value = response
         .json()
@@ -1223,6 +1377,81 @@ async fn register_global_commands(token: &str) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_refused_post_is_permanent_only_when_sending_again_cannot_work() {
+        use crate::error::PermanentRefusal::{Address, Content};
+        for (status, body, expected) in [
+            (403, r#"{"message":"Missing Access","code":50001}"#, Some(Address)),
+            (403, r#"{"message":"Missing Permissions","code":50013}"#, Some(Address)),
+            (404, r#"{"message":"Unknown Channel","code":10003}"#, Some(Address)),
+            (403, r#"{"message":"Cannot send messages to this user","code":50007}"#, Some(Address)),
+            (400, r#"{"message":"Invalid Form Body","code":50035}"#, Some(Content)),
+            (413, r#"{"message":"Request entity too large","code":40005}"#, Some(Content)),
+            (403, "", Some(Address)),
+            (401, r#"{"message":"401: Unauthorized","code":0}"#, None),
+            (429, r#"{"message":"You are being rate limited.","retry_after":1.5}"#, None),
+            (500, "", None),
+            (502, "<html>Bad Gateway</html>", None),
+        ] {
+            assert_eq!(
+                refusal("channel message", status, body).permanent_refusal(),
+                expected,
+                "{status} {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_session_reads_what_followed_the_last_finished_message() {
+        let pool = crate::storage::memory().await.unwrap();
+        let identity = crate::supervisor::ensure_identity(&pool, "discord:owner")
+            .await
+            .unwrap();
+        let address = crate::supervisor::ChannelAddress {
+            provider: crate::supervisor::ChannelProvider::Discord,
+            workspace_id: String::new(),
+            account_id: String::new(),
+            channel_id: "900".into(),
+            thread_id: String::new(),
+            owner_principal: "discord:owner".into(),
+        };
+        crate::supervisor::bind_channel(&pool, &identity.supervisor_id, &address, None, None)
+            .await
+            .unwrap();
+        let finished = |id: &str| super::super::router::Inbound {
+            platform: PLATFORM.into(),
+            guild_id: Some("g1".into()),
+            channel_id: "900".into(),
+            thread_id: None,
+            user_id: "42".into(),
+            text: "done".into(),
+            parent_chat_id: None,
+            reply_to_message_id: None,
+            event_id: Some(id.into()),
+        };
+        advance_cursor(&pool, &finished("100")).await;
+        // An older message finishing late never moves the cursor back.
+        advance_cursor(&pool, &finished("99")).await;
+        let frames = missed_frames(&pool, |channel, after| async move {
+            assert_eq!((channel.as_str(), after.as_str()), ("900", "100"));
+            Ok(vec![
+                serde_json::json!({"id": "102", "channel_id": "900"}),
+                serde_json::json!({"id": "101", "channel_id": "900"}),
+            ])
+        })
+        .await;
+        let read: Vec<(&str, &str)> = frames
+            .iter()
+            .map(|frame| {
+                (
+                    frame["d"]["id"].as_str().unwrap(),
+                    frame["d"]["guild_id"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(read, [("101", "g1"), ("102", "g1")]);
+    }
 
     #[test]
     fn a_message_and_an_approval_interaction_parse() {
