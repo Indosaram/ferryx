@@ -88,6 +88,11 @@ function blank(source) {
   return out.join("");
 }
 
+// Items and statements that end at their body or `;`: a comma in one belongs to its generics or its
+// where clause. Fields, variants, arms and arguments end at the comma.
+const COMMA_INSIDE =
+  /^(?:\s|#\[[^\]]*\])*(?:pub(?:\([^)]*\))?\s+)?(?:(?:default|async|unsafe|const|extern)\s+)*(?:fn|impl|struct|enum|union|trait|type|const|static|let)\b/;
+
 // Removes every item behind #[cfg(test)] / #[cfg(all(test, ...))] and returns the file modules
 // declared that way, so their files are skipped too.
 function stripTests(text) {
@@ -97,6 +102,7 @@ function stripTests(text) {
   let match;
   while ((match = attr.exec(text))) {
     let i = match.index + match[0].length;
+    const commaInside = COMMA_INSIDE.test(text.slice(i));
     let depth = 0;
     let end = text.length;
     for (; i < text.length; i++) {
@@ -108,7 +114,7 @@ function stripTests(text) {
           end = depth < 0 ? i : i + 1;
           break;
         }
-      } else if (depth === 0 && (c === ";" || c === ",")) {
+      } else if (depth === 0 && (c === ";" || (c === "," && !commaInside))) {
         end = i + 1;
         break;
       }
