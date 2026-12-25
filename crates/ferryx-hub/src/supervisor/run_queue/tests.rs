@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,6 +26,9 @@ type Started = (RunRequest, mpsc::Sender<RunEvent>);
 struct FakeHost {
     runs: mpsc::UnboundedSender<Started>,
     stopped: Mutex<Vec<String>>,
+    steers: AtomicBool,
+    /// What the hub told the harness: `steer <text>`, `answer <json>`, `stop <thread>`.
+    calls: mpsc::UnboundedSender<String>,
 }
 
 #[async_trait]
@@ -36,6 +40,7 @@ impl AgentHost for FakeHost {
                 id: id.into(),
                 label: id.into(),
                 available: true,
+                steer: self.steers.load(Ordering::SeqCst),
                 ..HarnessInfo::default()
             })
             .collect())
@@ -45,14 +50,17 @@ impl AgentHost for FakeHost {
         let _ = self.runs.send((request, events));
         Ok(receiver)
     }
-    async fn steer(&self, _thread: &str, _text: &str) -> crate::error::Result<()> {
+    async fn steer(&self, _thread: &str, text: &str) -> crate::error::Result<()> {
+        let _ = self.calls.send(format!("steer {text}"));
         Ok(())
     }
-    async fn answer(&self, _thread: &str, _request_id: &str, _answer: Value) -> crate::error::Result<()> {
+    async fn answer(&self, _thread: &str, _request_id: &str, answer: Value) -> crate::error::Result<()> {
+        let _ = self.calls.send(format!("answer {answer}"));
         Ok(())
     }
     async fn stop(&self, thread: &str) -> crate::error::Result<()> {
         self.stopped.lock().unwrap().push(thread.to_owned());
+        let _ = self.calls.send(format!("stop {thread}"));
         Ok(())
     }
     async fn close(&self, _thread: &str) -> crate::error::Result<()> {
@@ -67,6 +75,7 @@ struct Fixture {
     dispatcher: Dispatcher,
     runs: mpsc::UnboundedReceiver<Started>,
     ended: mpsc::UnboundedReceiver<String>,
+    calls: mpsc::UnboundedReceiver<String>,
 }
 
 async fn fixture() -> Fixture {
@@ -76,9 +85,12 @@ async fn fixture() -> Fixture {
         .unwrap();
     let (run_tx, runs) = mpsc::unbounded_channel();
     let (ended_tx, ended) = mpsc::unbounded_channel();
+    let (call_tx, calls) = mpsc::unbounded_channel();
     let host = Arc::new(FakeHost {
         runs: run_tx,
         stopped: Mutex::default(),
+        steers: AtomicBool::new(false),
+        calls: call_tx,
     });
     let runtime = SupervisorRuntime::of_test_thread();
     let mut queue = RunQueue::new(pool.clone(), Arc::clone(&runtime), host.clone());
@@ -98,7 +110,69 @@ async fn fixture() -> Fixture {
         dispatcher,
         runs,
         ended,
+        calls,
     }
+}
+
+/// Drains one goal into a run that reported `thread`, once the queue recorded the start.
+async fn start(f: &mut Fixture, thread: &str) -> (RunRequest, mpsc::Sender<RunEvent>) {
+    let mut changes = f.queue.runtime.changes().subscribe();
+    f.dispatcher.drain().await;
+    let (request, events) = next(&mut f.runs).await;
+    events
+        .send(RunEvent::Started {
+            thread: thread.into(),
+        })
+        .await
+        .unwrap();
+    let recorded = "SELECT EXISTS(SELECT 1 FROM supervisor_dispatches
+                     WHERE state = 'started' AND provider_session_id = ?)";
+    until(&f.pool, &mut changes, recorded, thread).await;
+    (request, events)
+}
+
+/// Waits, on goal change announcements, until `query` of `value` is true.
+async fn until(
+    pool: &SqlitePool,
+    changes: &mut tokio::sync::broadcast::Receiver<String>,
+    query: &str,
+    value: &str,
+) {
+    timeout(DEADLINE, async {
+        while !sqlx::query_scalar::<_, bool>(query)
+            .bind(value)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        {
+            changes.recv().await.unwrap();
+        }
+    })
+    .await
+    .expect("the change in time");
+}
+
+/// What `correct_goal` leaves behind: a new revision with a ready intent.
+async fn correct(f: &Fixture, goal: &str) {
+    let mut tx = f.pool.begin_write().await.unwrap();
+    let revision = goal_of(&f.pool, goal).await.unwrap().unwrap().revision;
+    let revised = crate::supervisor::revise_goal_in(&mut tx, &f.queue.runtime, goal, revision)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO supervisor_dispatches(goal_id, goal_revision, ordinal, request_id,
+                generation, instruction, state, created_at, updated_at)
+         SELECT goal_id, ?, 1, 'corrected', generation, 'Write STEADY instead.', 'ready',
+                created_at, updated_at
+           FROM supervisor_dispatches WHERE goal_id = ? LIMIT 1",
+    )
+    .bind(revised.revision)
+    .bind(goal)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    f.queue.runtime.changes().announce(goal);
 }
 
 async fn admit(pool: &SqlitePool, message_id: &str) -> String {
@@ -253,6 +327,125 @@ async fn a_restart_stops_the_live_run_before_queueing_the_goal_again() {
     assert_eq!(run_states(&f.pool, &goal).await, [("alpha".into(), "stopped".into())]);
     let queued = goal_of(&f.pool, &goal).await.unwrap().unwrap();
     assert_eq!(queued.run_state, RunState::Ready);
+}
+
+#[tokio::test]
+async fn a_run_reports_as_itself_and_its_usage_and_response_are_kept() {
+    let mut f = fixture().await;
+    sqlx::query("INSERT INTO supervisor_usage_limits(scope, max_tokens) VALUES('day', 10)")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let goal = admit(&f.pool, "m-1").await;
+    let (request, events) = start(&mut f, "thread-1").await;
+    let run: String = sqlx::query_scalar("SELECT run_id FROM supervisor_goal_runs")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(request.env, [("FERRYX_SESSION_ID".to_owned(), run)]);
+    for tokens in [6, 7] {
+        events.send(RunEvent::Usage { tokens }).await.unwrap();
+    }
+    let response = "result.txt written".to_owned();
+    events
+        .send(RunEvent::Ended(RunEnd::Succeeded { response: response.clone() }))
+        .await
+        .unwrap();
+    next(&mut f.ended).await;
+    let used: i64 = sqlx::query_scalar("SELECT tokens FROM supervisor_run_usage")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(used, 13);
+    assert_eq!(final_response(&f.pool, &goal).await.unwrap(), Some(response));
+
+    admit(&f.pool, "m-2").await;
+    let results = f.dispatcher.drain().await;
+    assert!(
+        matches!(results.as_slice(), [DispatchResult::Skipped { code, .. }] if code == RUN_QUEUED),
+        "{results:?}"
+    );
+}
+
+async fn ask(f: &mut Fixture, goal: &str, events: &mpsc::Sender<RunEvent>) -> String {
+    let mut changes = f.queue.runtime.changes().subscribe();
+    events
+        .send(RunEvent::NeedsAnswer {
+            request_id: "q-1".into(),
+            prompt: serde_json::json!({
+                "request_kind": "question",
+                "title": "Which word?",
+                "options": [{"optionId": "a", "name": "READY"}, {"optionId": "b", "name": "STEADY"}],
+            }),
+        })
+        .await
+        .unwrap();
+    let waiting = "SELECT COALESCE(instr(state_detail, 'RUN_NEEDS_ANSWER') = 1, 0)
+                     FROM supervisor_goals WHERE goal_id = ?";
+    until(&f.pool, &mut changes, waiting, goal).await;
+    sqlx::query_scalar("SELECT json_extract(value, '$.code') FROM hub_meta WHERE key = ?")
+        .bind(format!("run_question:{goal}"))
+        .fetch_one(&f.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_question_is_answered_by_its_code_and_the_run_goes_on() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    let (_, events) = start(&mut f, "thread-1").await;
+    let code = ask(&mut f, &goal, &events).await;
+    assert!(f.queue.answer_by_code(&code, "2").await.unwrap().is_some());
+    assert_eq!(next(&mut f.calls).await, r#"answer {"optionId":"b"}"#);
+    assert!(f.queue.answer_by_code(&code, "2").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_question_of_a_run_lost_in_a_restart_is_closed() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    let (_, events) = start(&mut f, "thread-1").await;
+    let code = ask(&mut f, &goal, &events).await;
+    f.queue.recover().await.unwrap();
+    assert!(f.queue.answer_by_code(&code, "1").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_correction_is_steered_into_a_run_that_can_take_it() {
+    let mut f = fixture().await;
+    f.host.steers.store(true, Ordering::SeqCst);
+    let goal = admit(&f.pool, "m-1").await;
+    let (_, events) = start(&mut f, "thread-1").await;
+    correct(&f, &goal).await;
+    assert_eq!(next(&mut f.calls).await, "steer Write STEADY instead.");
+    events
+        .send(RunEvent::Ended(RunEnd::Succeeded { response: "done".into() }))
+        .await
+        .unwrap();
+    next(&mut f.ended).await;
+    let state: String = sqlx::query_scalar(
+        "SELECT state FROM supervisor_dispatches WHERE request_id = 'corrected'",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "settled");
+}
+
+#[tokio::test]
+async fn a_correction_restarts_a_run_that_cannot_be_steered() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    let (_, events) = start(&mut f, "thread-1").await;
+    correct(&f, &goal).await;
+    assert_eq!(next(&mut f.calls).await, "stop thread-1");
+    events.send(RunEvent::Ended(RunEnd::Stopped)).await.unwrap();
+    next(&mut f.ended).await;
+    f.dispatcher.drain().await;
+    let (request, _events) = next(&mut f.runs).await;
+    assert!(request.prompt.contains("result.txt containing READY"));
+    assert!(request.prompt.contains("Write STEADY instead."));
 }
 
 #[test]
