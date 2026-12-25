@@ -914,14 +914,65 @@ describe("ReferencePromptCard approval keyboard shortcuts", () => {
     expect(onAnswer.mock.calls[1]?.[0]?.answer).toEqual({ optionIndex: 1 });
   });
 
-  it("answers Allow once / Allow for session / Decline with 1 / 2 / 3", async () => {
+  it("answers a wider approval with the digits its rows show, and ignores the others", async () => {
     const onAnswer = accepted();
     renderCard({ prompt: approval(), onAnswer });
-    for (const [digit, index] of [["1", 0], ["2", 1], ["3", 2]] as const) {
-      fireEvent.keyDown(document, { key: digit });
-      await waitFor(() => expect(onAnswer).toHaveBeenCalledTimes(index + 1));
-      expect(onAnswer.mock.calls[index]?.[0]?.answer).toEqual({ optionIndex: index });
+    expect(screen.getByTestId("approval-accept")).toHaveTextContent("1Allow once");
+    expect(screen.getByTestId("approval-decline")).toHaveTextContent("2Decline");
+    // the third option sits in the menu without a number
+    fireEvent.keyDown(document, { key: "3" });
+    await act(async () => {});
+    expect(onAnswer).not.toHaveBeenCalled();
+    fireEvent.keyDown(document, { key: "2" });
+    await waitFor(() => expect(onAnswer).toHaveBeenCalledTimes(1));
+    expect(onAnswer.mock.calls[0]?.[0]?.answer).toEqual({ optionIndex: 2 });
+    fireEvent.keyDown(document, { key: "1" });
+    await waitFor(() => expect(onAnswer).toHaveBeenCalledTimes(2));
+    expect(onAnswer.mock.calls[1]?.[0]?.answer).toEqual({ optionIndex: 0 });
+  });
+
+  it("never puts a remembered choice on a primary row, whatever its screen order", async () => {
+    // Grok's captured four-option approval lists always-approve first
+    const onAnswer = accepted();
+    renderCard({
+      prompt: approval({
+        options: [
+          { label: "Yes, and don't ask again for anything (always-approve mode)" },
+          { label: "Yes, proceed" },
+          { label: "No, reject (type to add feedback)" },
+          { label: "Never allow: rm -f" },
+        ],
+      }),
+      onAnswer,
+    });
+    expect(screen.getByTestId("approval-accept")).toHaveTextContent("Yes, proceed");
+    expect(screen.getByTestId("approval-decline")).toHaveTextContent("No, reject");
+    fireEvent.click(screen.getByTestId("approval-more-options"), { detail: 1 });
+    for (const index of [0, 3]) {
+      expect(screen.getByTestId(`approval-option-${index}`)).toHaveAttribute(
+        "aria-description",
+        "Remembered for later requests.",
+      );
     }
+    fireEvent.keyDown(document, { key: "1" });
+    await waitFor(() => expect(onAnswer).toHaveBeenCalledTimes(1));
+    expect(onAnswer.mock.calls[0]?.[0]?.answer).toEqual({ optionIndex: 1 });
+    fireEvent.keyDown(document, { key: "2" });
+    await waitFor(() => expect(onAnswer).toHaveBeenCalledTimes(2));
+    expect(onAnswer.mock.calls[1]?.[0]?.answer).toEqual({ optionIndex: 2 });
+  });
+
+  it("lists the options with a Send step when no one-off approval is offered", () => {
+    const { onAnswer } = renderCard({
+      prompt: approval({ options: [{ label: "Always allow" }, { label: "Block" }] }),
+    });
+    expect(screen.queryByTestId("approval-accept")).not.toBeInTheDocument();
+    expect(screen.getByTestId("reference-prompt-option-0")).toHaveTextContent(
+      "Remembered for later requests",
+    );
+    fireEvent.click(screen.getByTestId("reference-prompt-option-0"), { detail: 1 });
+    expect(onAnswer).not.toHaveBeenCalled();
+    expect(screen.getByTestId("reference-prompt-submit")).toBeEnabled();
   });
 
   it("never takes a number typed in the answer field as an option pick", async () => {
@@ -1009,7 +1060,7 @@ describe("ReferencePromptCard approval keyboard shortcuts", () => {
     await act(async () => {});
     expect(onAnswer).not.toHaveBeenCalled();
     // and the plain digit still answers
-    fireEvent.keyDown(document.body, { key: "3" });
+    fireEvent.keyDown(document.body, { key: "2" });
     await waitFor(() => expect(onAnswer).toHaveBeenCalledTimes(1));
     expect(onAnswer.mock.calls[0]?.[0]?.answer).toEqual({ optionIndex: 2 });
   });

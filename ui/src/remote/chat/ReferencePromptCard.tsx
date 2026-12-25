@@ -119,11 +119,11 @@ function queuedCopy(agent: string, queued: "open" | "collapsed"): string {
     : `${name} keeps working meanwhile. Answer here; the message box still talks to ${name === "The agent" ? "the agent" : name}.`;
 }
 
-/** An option that turns a one-off answer into a standing permission. */
-const REMEMBERS_CHOICE = /\b(always|don'?t ask again|for this session|remember)\b/i;
+/** An option that turns a one-off answer into a standing permission or refusal. */
+const REMEMBERS_CHOICE = /\b(always|never allow|don'?t ask again|for (this )?session|remember)\b/i;
 
 /** An option that refuses an approval request, used to pair Decline beside Approve. */
-const DECLINE_CHOICE = /\b(no|deny|decline|reject)\b/i;
+const DECLINE_CHOICE = /\b(no|deny|decline|reject|block)\b/i;
 
 const FALLBACK_HINT =
   "This session is waiting, but Ferryx can't read its question. Answer it in the terminal.";
@@ -405,7 +405,9 @@ export function ReferencePromptCard({
 
   // Approvals without a custom-text row use ApprovalActionCard: the two primary accept/decline
   // choices sit first, and any wider options (3+ such as "Always allow" / "Cancel") live inside
-  // ApprovalMoreOptionsMenu via `extraOptions` + `onChooseOption`.
+  // ApprovalMoreOptionsMenu via `extraOptions` + `onChooseOption`. The primary rows answer on one
+  // press and carry no warning, so a remembered choice is never one of them, whatever its place on
+  // the agent's screen; without a one-off choice for each row the list below shows the prompt.
   const approvalLayout = (() => {
     if (
       prompt.kind !== "approval" ||
@@ -415,13 +417,14 @@ export function ReferencePromptCard({
     ) {
       return null;
     }
-    const acceptIndex = selectableIndices[0]!;
-    const declineIndex =
-      selectableIndices.length === 2
-        ? selectableIndices[1]!
-        : (selectableIndices.find(
-            (idx) => idx !== acceptIndex && DECLINE_CHOICE.test(prompt.options[idx]?.label ?? ""),
-          ) ?? selectableIndices[selectableIndices.length - 1]!);
+    const declines = (idx: number): boolean => DECLINE_CHOICE.test(prompt.options[idx]?.label ?? "");
+    const oneOffIndices = selectableIndices.filter(
+      (idx) => !REMEMBERS_CHOICE.test(prompt.options[idx]?.label ?? ""),
+    );
+    const acceptIndex = oneOffIndices.find((idx) => !declines(idx));
+    const otherIndices = oneOffIndices.filter((idx) => idx !== acceptIndex);
+    const declineIndex = otherIndices.find(declines) ?? otherIndices[otherIndices.length - 1];
+    if (acceptIndex === undefined || declineIndex === undefined) return null;
     const extraIndices = selectableIndices.filter((idx) => idx !== acceptIndex && idx !== declineIndex);
     const extraOptions: readonly ApprovalExtraOption[] = extraIndices.map((idx) => {
       const option = prompt.options[idx];
@@ -447,6 +450,8 @@ export function ReferencePromptCard({
   // the question is answerable. A single-select goes out right away, as t3code's digit
   // shortcut answers it; a multiple choice only toggles. Nothing fires from a text field
   // (type "1" into the answer freely), from an IME-confirming Enter, or under a modifier.
+  // A digit always picks the row that shows it: the approval card numbers only its accept and
+  // decline rows, the lists number every option in screen order.
   useEffect(() => {
     if (
       pending ||
@@ -458,8 +463,13 @@ export function ReferencePromptCard({
       return;
     }
     const handler = (event: KeyboardEvent): void => {
-      const index = decisionShortcutIndex(event, cardRef.current);
-      if (index === null || !selectableIndices.includes(index)) return;
+      const row = decisionShortcutIndex(event, cardRef.current);
+      if (row === null) return;
+      const index =
+        approvalLayout !== null
+          ? [approvalLayout.acceptIndex, approvalLayout.declineIndex][row]
+          : row;
+      if (index === undefined || !selectableIndices.includes(index)) return;
       event.preventDefault();
       if (prompt.multiSelect) toggle(index);
       else submitChoice(index);
@@ -475,6 +485,7 @@ export function ReferencePromptCard({
     typedAnswer,
     answerHeldForUploads,
     selectableIndices,
+    approvalLayout,
     submitChoice,
   ]);
 
