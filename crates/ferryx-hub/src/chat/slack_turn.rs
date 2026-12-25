@@ -2217,14 +2217,14 @@ pub(crate) async fn run_admitted_turn(
     // The owner's DM and the channels/threads the owner bound to the supervisor are the
     // supervisor's conversation once its engine is ready; every other message keeps the omo
     // app-server turn.
-    let engine = super::slack_supervisor::engine();
-    let (text, thread_root) = if engine.is_ok() {
+    let engine = super::owner_turn::engine();
+    let (text, thread_root) = if engine.is_some() {
         Box::pin(prepare_supervised_prompt(pool, &admitted)).await
     } else {
         (Box::pin(prepare_prompt(pool, &admitted)).await, None)
     };
     let supervised = match engine {
-        Ok(conversation) => Box::pin(super::slack_supervisor::try_handle(
+        Some(conversation) => Box::pin(super::slack_supervisor::try_handle(
             config,
             pool,
             &admitted,
@@ -2236,7 +2236,7 @@ pub(crate) async fn run_admitted_turn(
         .is_some(),
         // The owner's messages belong to the supervisor; with no ready engine they get an
         // explicit unavailable reply, never an omo turn. Other users keep their omo turn.
-        Err(_) => super::slack_supervisor::refuse_without_engine(pool, &admitted).await,
+        None => super::slack_supervisor::refuse_without_engine(pool, &admitted).await,
     };
     if supervised {
         return;

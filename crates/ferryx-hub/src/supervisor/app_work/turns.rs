@@ -27,12 +27,6 @@ impl TurnRegistry {
         }
     }
 
-    /// Turns bound to no generation (an engine no hub generation has bound yet): runtime id 0 is
-    /// never issued, so the work tools of every generation refuse their tokens.
-    pub fn unbound() -> Arc<Self> {
-        Arc::new(Self::new(0))
-    }
-
     pub(super) fn lock(&self) -> MutexGuard<'_, Registry> {
         self.turns.lock().unwrap_or_else(PoisonError::into_inner)
     }

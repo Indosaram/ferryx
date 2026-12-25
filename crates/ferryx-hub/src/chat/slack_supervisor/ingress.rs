@@ -1,5 +1,6 @@
 use super::*;
 use crate::chat::slack_turn::{reply_session, say};
+use crate::chat::owner_turn::{Ended, Exchange, Failure, Reply};
 use crate::supervisor::obligations::{self, OpenRequest, OwnerRequest, Resume, TurnEnd};
 
 /// Swaps the read receipt of the owner's message for how its turn ended.
@@ -47,7 +48,7 @@ pub async fn try_handle(
     admitted: &Admitted,
     prepared: &str,
     thread_root: Option<&Value>,
-    conversation: &dyn SupervisorConversation,
+    conversation: &dyn Conversation,
 ) -> Option<String> {
     let routed = match route_owner(pool, admitted).await {
         SlackRoute::Supervisor(routed) => routed,
@@ -135,17 +136,10 @@ pub async fn try_handle(
         }
     }
     let storage_key = admitted.key.storage_key();
-    let request = open_owner_request(pool, admitted, &routed.source_message_id, &owner_text).await;
-    let session = reply_session(&admitted.channel, admitted.reply_thread.as_deref());
-    let lock = super::owner_turn::session_lock(&storage_key);
-    let _turn = lock.lock().await;
-    request.started().await;
+    let exchange = exchange(pool, admitted, &routed.source_message_id, &owner_text);
+    let request = open_request(admitted, &exchange).await;
     persist_session(pool, &admitted.key).await;
-    if !request.resumed() {
-        if let Err(error) = super::transcript::record(pool, &storage_key, "user", prepared).await {
-            tracing::warn!(%error, "supervisor slack message was not stored");
-        }
-    }
+    let _turn = exchange.begin(&request, prepared).await;
     let actor = ActorContext {
         principal: routed.principal.clone(),
         source_adapter: ChannelProvider::Slack,
@@ -282,18 +276,14 @@ pub async fn try_handle(
             }
         }
     }
-    let (model, failure) = match reply {
-        Ok(text) => (super::slack_turn::outgoing_text(&text), None),
+    let model = match &reply {
+        Ok(text) => super::slack_turn::outgoing_text(text),
         Err(error) => {
             tracing::warn!(%error, "supervisor conversation turn failed");
-            (
-                crate::meta::omo_client::owner_failure_text(&error),
-                Some(error),
-            )
+            crate::meta::omo_client::owner_failure_text(error)
         }
     };
     let (model, claims) = super::report_claims::strip_reply(&model);
-    let chose_silence = super::reply::is_explicit_silence(&model);
     let cited = owned_goals_cited(pool, &routed.principal, &model).await;
     record.cites_owned_goal = !cited.is_empty();
     record.stalled = stalled_goal(
@@ -305,96 +295,114 @@ pub async fn try_handle(
     )
     .await;
     let text = render_reply(&model, &record);
-    if text.trim().is_empty() {
-        if chose_silence {
-            // The turn left nothing the owner must read: the silence is his answer.
-            request.settle(None, TurnEnd::Silence).await;
-            close_receipt(&admitted.channel, &admitted.message_ts, "white_check_mark").await;
-        } else {
-            // An empty turn answered nothing: the request stays open (and keeps its read
-            // receipt) and the lead continues once.
-            request.settle(None, TurnEnd::Nothing).await;
+    let turn = match reply {
+        Ok(_) => Ok(Reply {
+            text,
+            silent: super::reply::is_explicit_silence(&model),
+        }),
+        Err(error) => Err(Failure {
+            error,
+            notice: text,
+        }),
+    };
+    let ended = exchange.settle(&request, &turn).await;
+    if matches!(ended, Ended::Answered { .. } | Ended::Failed { .. }) {
+        let target = super::report_claims::Target {
+            session_key: storage_key,
+            channel: admitted.channel.clone(),
+            thread: admitted.reply_thread.clone(),
+            cwd: crate::hub_env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_default(),
+        };
+        let delay = super::report_claims::delay();
+        super::report_claims::record_and_schedule(pool, &target, claims, delay).await;
+    }
+    match ended {
+        // The request stays open and keeps its read receipt; the lead continues once.
+        Ended::Nothing => {}
+        Ended::Failed { .. } | Ended::NoOwner => {
+            close_receipt(&admitted.channel, &admitted.message_ts, "x").await;
         }
-        continue_open_requests(pool, admitted, &routed, conversation).await;
-        return Some(String::new());
+        Ended::Answered { .. } | Ended::Silent => {
+            close_receipt(&admitted.channel, &admitted.message_ts, "white_check_mark").await;
+        }
     }
-    let (end, done) = match &failure {
-        Some(error) => (
-            TurnEnd::Failed {
-                error,
-                notice: &text,
-            },
-            "x",
-        ),
-        None => (TurnEnd::Answer(&text), "white_check_mark"),
-    };
-    let posted = request.settle(Some(&session), end).await;
-    if let Some(ts) = posted
-        .and_then(|posted| posted.ts)
-        .filter(|_| failure.is_none())
-    {
-        remember_question(pool, &routed, &ts).await;
-    }
-    if let Err(error) = super::transcript::record(pool, &storage_key, "assistant", &text).await {
-        tracing::warn!(%error, "supervisor slack reply was not stored");
-    }
-    let target = super::report_claims::Target {
-        session_key: storage_key.clone(),
-        channel: admitted.channel.clone(),
-        thread: admitted.reply_thread.clone(),
-        cwd: crate::hub_env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_default(),
-    };
-    super::report_claims::record_and_schedule(pool, &target, claims, super::report_claims::delay())
+    // The continuation carries no owner turn, so its work tools act for nobody: it answers from
+    // what it knows and starts nothing.
+    exchange
+        .continue_open_requests(|notice| async move {
+            let cause = crate::usage::CallCause::new("owner_continuation:slack")
+                .events([format!("slack:{}", routed.source_message_id)]);
+            let turn = conversation.converse(&routed.scope, 0, &notice);
+            slack_reply(crate::usage::with_cause(cause, turn).await)
+        })
         .await;
-    super::slack_turn::react(&admitted.channel, &admitted.message_ts, "eyes", false).await;
-    super::slack_turn::react(&admitted.channel, &admitted.message_ts, done, true).await;
-    continue_open_requests(pool, admitted, &routed, conversation).await;
-    Some(text)
+    Some(match turn {
+        Ok(reply) => reply.text,
+        Err(failure) => failure.notice,
+    })
 }
 
-/// Remembers the message that carried the newest open question of this conversation, so the
-/// owner's reply to it answers the question.
-async fn remember_question(pool: &SqlitePool, routed: &Routed, ts: &str) {
-    if let Err(error) = sqlx::query(
-        "UPDATE supervisor_questions SET question_message_ts = ? WHERE question_id = (
-            SELECT question_id FROM supervisor_questions
-             WHERE owner_principal = ? AND adapter = 'slack' AND conversation_id = ?
-               AND status = 'open' AND question_message_ts IS NULL
-             ORDER BY created_at DESC LIMIT 1)",
-    )
-    .bind(ts)
-    .bind(&routed.principal)
-    .bind(routed.scope.key())
-    .execute(pool)
-    .await
-    {
-        tracing::warn!(%error, "supervisor question message reference was not stored");
+/// The engine's answer as Slack posts it.
+fn slack_reply(answer: Result<String, String>) -> Result<Reply, Failure> {
+    match answer {
+        Ok(text) => {
+            let silent = super::reply::is_explicit_silence(&text);
+            let text = match silent {
+                true => String::new(),
+                false => super::slack_turn::outgoing_text(&text),
+            };
+            Ok(Reply { text, silent })
+        }
+        Err(error) => {
+            let notice = crate::meta::omo_client::owner_failure_text(&error);
+            Err(Failure { error, notice })
+        }
+    }
+}
+
+/// The owner's message as an exchange in its Slack thread. `text` is what he wrote himself.
+fn exchange<'a>(
+    pool: &'a SqlitePool,
+    admitted: &'a Admitted,
+    source_message_id: &str,
+    text: &'a str,
+) -> Exchange<'a> {
+    let thread_id = admitted.reply_thread.as_deref();
+    Exchange {
+        pool,
+        adapter: ChannelProvider::Slack,
+        conversation_id: admitted.channel.clone(),
+        source_message_id: source_message_id.to_owned(),
+        channel_id: Some(&admitted.channel),
+        thread_id,
+        text,
+        transcript: admitted.key.storage_key(),
+        reply: Some(reply_session(&admitted.channel, thread_id)),
     }
 }
 
 /// Acknowledges the owner's message and opens its request, which can run its turn again.
-pub(super) async fn open_owner_request(
+async fn open_request(admitted: &Admitted, exchange: &Exchange<'_>) -> OpenRequest {
+    super::slack_turn::react(&admitted.channel, &admitted.message_ts, "eyes", true).await;
+    let resume = Resume::Slack(Box::new(admitted.clone()));
+    exchange.open(Some(&resume)).await
+}
+
+/// Answers the owner's message with `failure` instead of a turn, in its own thread.
+async fn refuse(
     pool: &SqlitePool,
     admitted: &Admitted,
     source_message_id: &str,
-    owner_text: &str,
-) -> OpenRequest {
-    super::slack_turn::react(&admitted.channel, &admitted.message_ts, "eyes", true).await;
-    obligations::open_and_arm(
-        pool,
-        &OwnerRequest {
-            adapter: super::slack_turn::PLATFORM,
-            conversation_id: &admitted.channel,
-            source_message_id,
-            channel_id: Some(&admitted.channel),
-            thread_id: admitted.reply_thread.as_deref(),
-            text: owner_text,
-            resume: Some(&Resume::Slack(Box::new(admitted.clone()))),
-        },
-    )
-    .await
+    failure: Failure,
+) {
+    let owner_text = owner_authored_text(&admitted.event, &admitted.bot_user);
+    let exchange = exchange(pool, admitted, source_message_id, &owner_text);
+    let request = open_request(admitted, &exchange).await;
+    persist_session(pool, &admitted.key).await;
+    exchange.settle(&request, &Err(failure)).await;
+    close_receipt(&admitted.channel, &admitted.message_ts, "x").await;
 }
 
 /// The owner's message is the supervisor's but its thread could not be bound: the owner is
@@ -404,76 +412,12 @@ pub(super) async fn refuse_unbound(
     admitted: &Admitted,
     source_message_id: &str,
 ) -> String {
-    let owner_text = owner_authored_text(&admitted.event, &admitted.bot_user);
-    let request = open_owner_request(pool, admitted, source_message_id, &owner_text).await;
-    request
-        .settle(
-            Some(&reply_session(
-                &admitted.channel,
-                admitted.reply_thread.as_deref(),
-            )),
-            TurnEnd::Failed {
-                error: "BIND_FAILED",
-                notice: BIND_FAILED_NOTICE,
-            },
-        )
-        .await;
-    close_receipt(&admitted.channel, &admitted.message_ts, "x").await;
+    let failure = Failure {
+        error: "BIND_FAILED".to_owned(),
+        notice: BIND_FAILED_NOTICE.to_owned(),
+    };
+    refuse(pool, admitted, source_message_id, failure).await;
     BIND_FAILED_NOTICE.to_owned()
-}
-
-/// Cataly's stop gate for this channel: when the lead turn settled and owner requests here are
-/// still unanswered, it continues once with the notice listing them, in the thread of the
-/// message whose turn just settled. The continuation carries no owner turn, so its work tools
-/// act for nobody: it answers from what it knows and starts nothing. A delivered answer answers
-/// every listed request.
-pub(super) async fn continue_open_requests(
-    pool: &SqlitePool,
-    admitted: &Admitted,
-    routed: &Routed,
-    conversation: &dyn SupervisorConversation,
-) {
-    let continuation = match crate::supervisor::obligations::take_continuation(
-        pool,
-        "slack",
-        &admitted.channel,
-        admitted.reply_thread.as_deref(),
-        chrono::Utc::now(),
-    )
-    .await
-    {
-        Ok(Some(continuation)) => continuation,
-        Ok(None) => return,
-        Err(error) => {
-            tracing::warn!(%error, "open Slack owner requests were not read");
-            return;
-        }
-    };
-    let attribution = crate::usage::CallCause::new("owner_continuation:slack")
-        .events([format!("slack:{}", routed.source_message_id)]);
-    let reply = crate::usage::with_cause(
-        attribution,
-        conversation.converse(&routed.scope, 0, &continuation.notice),
-    )
-    .await;
-    let reply = reply.map(|text| super::slack_turn::outgoing_text(&text));
-    let notice;
-    let end = match &reply {
-        Ok(text) if text.trim().is_empty() || super::reply::is_explicit_silence(text) => {
-            TurnEnd::Nothing
-        }
-        Ok(text) => TurnEnd::Answer(text),
-        Err(error) => {
-            tracing::warn!(%error, "slack lead continuation failed");
-            notice = crate::meta::omo_client::owner_failure_text(error);
-            TurnEnd::Failed {
-                error,
-                notice: &notice,
-            }
-        }
-    };
-    let session = reply_session(&admitted.channel, admitted.reply_thread.as_deref());
-    continuation.settle(pool, &session, end).await;
 }
 
 /// Acknowledges the owner's lane-routed message and opens its obligation; `None` (touching
@@ -556,74 +500,48 @@ pub(crate) async fn run_dashboard(
     text: &str,
 ) -> String {
     let storage_key = key.storage_key();
-    let request = obligations::open_and_arm(
+    let exchange = Exchange {
         pool,
-        &OwnerRequest {
-            adapter: ChannelProvider::Desktop.as_str(),
-            conversation_id: crate::supervisor::app_work::APP_CHANNEL,
-            source_message_id: request_id,
-            channel_id: None,
-            thread_id: None,
-            text,
-            resume: Some(&Resume::Dashboard {
-                key: key.clone(),
-                request_id: request_id.to_owned(),
-                text: text.to_owned(),
-            }),
-        },
-    )
-    .await;
-    let lock = super::owner_turn::session_lock(&storage_key);
-    let _turn = lock.lock().await;
-    if !request.resumed() {
-        if let Err(error) = super::transcript::record(pool, &storage_key, "user", text).await {
-            tracing::warn!(%error, "dashboard owner message was not stored");
-        }
-    }
-    let answer = match engine() {
-        Err(_) => Err((
-            "MHC_NOT_RUNNING".to_owned(),
-            ENGINE_UNAVAILABLE_NOTICE.to_owned(),
-        )),
-        Ok(conversation) => {
-            request.started().await;
-            dashboard_turn(pool, conversation.as_ref(), &storage_key, request_id, text)
-                .await
-                .map_err(|error| {
-                    tracing::warn!(%error, "dashboard supervisor turn failed");
-                    let notice = crate::meta::omo_client::owner_failure_text(&error);
-                    (error, notice)
-                })
+        adapter: ChannelProvider::Desktop,
+        conversation_id: crate::supervisor::app_work::APP_CHANNEL.to_owned(),
+        source_message_id: request_id.to_owned(),
+        channel_id: None,
+        thread_id: None,
+        text,
+        transcript: storage_key.clone(),
+        // The dashboard streams the transcript; a Slack session also reads it in its thread.
+        reply: (key.platform == super::slack_turn::PLATFORM)
+            .then(|| reply_session(&key.channel_id, key.thread_id.as_deref())),
+    };
+    let request = exchange
+        .open(Some(&Resume::Dashboard {
+            key: key.clone(),
+            request_id: request_id.to_owned(),
+            text: text.to_owned(),
+        }))
+        .await;
+    let _turn = exchange.begin(&request, text).await;
+    let turn = match owner_turn::engine() {
+        None => Err(Failure::unavailable()),
+        Some(conversation) => {
+            dashboard_turn(pool, conversation.as_ref(), &storage_key, request_id, text).await
         }
     };
-    let (reply, end) = match &answer {
-        Ok((reply, true)) if reply.trim().is_empty() => (reply, TurnEnd::Silence),
-        Ok((reply, false)) if reply.trim().is_empty() => (reply, TurnEnd::Nothing),
-        Ok((reply, _)) => (reply, TurnEnd::Answer(reply)),
-        Err((error, notice)) => (notice, TurnEnd::Failed { error, notice }),
-    };
-    if !reply.trim().is_empty() {
-        if let Err(error) = super::transcript::record(pool, &storage_key, "assistant", reply).await
-        {
-            tracing::warn!(%error, "dashboard supervisor reply was not stored");
-        }
-    }
-    // The dashboard streams the transcript; a Slack session also reads it in its thread.
-    let session = (key.platform == super::slack_turn::PLATFORM)
-        .then(|| reply_session(&key.channel_id, key.thread_id.as_deref()));
-    request.settle(session.as_ref(), end).await;
+    exchange.settle(&request, &turn).await;
     crate::dashboard_api::notify_messages_changed();
-    reply.clone()
+    match turn {
+        Ok(reply) => reply.text,
+        Err(failure) => failure.notice,
+    }
 }
 
-/// The rendered reply, and whether the supervisor chose silence.
 async fn dashboard_turn(
     pool: &SqlitePool,
-    conversation: &dyn SupervisorConversation,
+    conversation: &dyn Conversation,
     storage_key: &str,
     request_id: &str,
     text: &str,
-) -> Result<(String, bool), String> {
+) -> Result<Reply, Failure> {
     let guard = crate::supervisor::app_work::AppTurnGuard::begin(
         conversation.runtime().turns(),
         request_id,
@@ -635,63 +553,25 @@ async fn dashboard_turn(
     let message =
         crate::supervisor::project_record::owner_turn_message(pool, text, text, chrono::Utc::now())
             .await;
-    let answer = crate::usage::with_cause(
-        cause,
-        conversation.converse(
-            &crate::supervisor::app_work::app_scope(),
-            guard.token(),
-            &message,
-        ),
-    )
-    .await?;
-    let outcomes = guard.outcomes();
-    let silent = super::reply::is_explicit_silence(&answer);
-    let model = if silent {
-        String::new()
-    } else {
-        super::slack_turn::outgoing_text(&answer)
-    };
-    Ok((
-        super::owner_turn::render_reply(&model, &outcomes),
-        silent,
-    ))
+    let scope = crate::supervisor::app_work::app_scope();
+    let turn = conversation.converse(&scope, guard.token(), &message);
+    let answer = slack_reply(crate::usage::with_cause(cause, turn).await)?;
+    Ok(Reply {
+        text: owner_turn::render_reply(&answer.text, &guard.outcomes()),
+        ..answer
+    })
 }
 
-/// Code and text of the reply an owner message gets when no ready mhc engine runs in this
-/// daemon to take it.
-pub const ENGINE_UNAVAILABLE_NOTICE: &str = "MHC_NOT_RUNNING: the supervisor engine is not running on this hub, so new work cannot be started. Earlier conversations stay readable; nothing was registered.";
-
 /// Answers an owner message the supervisor owns ([`route`]: the owner, a DM or bound channel)
-/// with [`ENGINE_UNAVAILABLE_NOTICE`] when no ready engine can take it, whether the engine is
+/// with [`owner_turn::ENGINE_UNAVAILABLE_NOTICE`] when no ready engine can take it, whether the engine is
 /// absent or not ready: the legacy omo turn never answers the owner instead. Returns false,
 /// touching nothing, for a message that is not the owner's (it keeps its omo turn).
 pub async fn refuse_without_engine(pool: &SqlitePool, admitted: &Admitted) -> bool {
     if matches!(route_owner(pool, admitted).await, SlackRoute::Legacy) {
         return false;
     }
-    let storage_key = admitted.key.storage_key();
-    persist_session(pool, &admitted.key).await;
-    if let Err(error) =
-        super::transcript::record(pool, &storage_key, "assistant", ENGINE_UNAVAILABLE_NOTICE).await
-    {
-        tracing::warn!(%error, "supervisor unavailable reply was not stored");
-    }
-    let owner_text = owner_authored_text(&admitted.event, &admitted.bot_user);
     let source = format!("{}/{}", admitted.channel, admitted.message_ts);
-    let request = open_owner_request(pool, admitted, &source, &owner_text).await;
-    request
-        .settle(
-            Some(&reply_session(
-                &admitted.channel,
-                admitted.reply_thread.as_deref(),
-            )),
-            TurnEnd::Failed {
-                error: "MHC_NOT_RUNNING",
-                notice: ENGINE_UNAVAILABLE_NOTICE,
-            },
-        )
-        .await;
-    close_receipt(&admitted.channel, &admitted.message_ts, "x").await;
+    refuse(pool, admitted, &source, Failure::unavailable()).await;
     true
 }
 

@@ -5,7 +5,7 @@ async fn a_cron_briefing_rides_on_one_successful_supervisor_turn_and_is_marked()
     let (pool, _, _) = owner_pool().await;
     let config = slack_config(false);
     let fake = FakeConversation::new(&pool, false, "Thanks.");
-    let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+    let conversation: Arc<dyn Conversation> = fake.clone();
     let event = |ts: &str| {
         admit(
             &config,
@@ -70,7 +70,7 @@ async fn a_failed_turn_posts_its_failure_in_the_same_thread() {
     let config = slack_config(false);
     let fake = FakeConversation::new(&pool, false, "never posted");
     fake.fail.store(true, Ordering::SeqCst);
-    let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+    let conversation: Arc<dyn Conversation> = fake.clone();
     let admitted = admit(
         &config,
         &mention("UOWNER", "CFAIL", "7951.000001", WORK),
@@ -123,7 +123,7 @@ async fn no_owner_reply_failed_event_for_a_supervised_message() {
     let config = slack_config(false);
     let fake = FakeConversation::new(&pool, false, "never posted");
     fake.fail.store(true, Ordering::SeqCst);
-    let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+    let conversation: Arc<dyn Conversation> = fake.clone();
     let admitted = admit(
         &config,
         &dm("UOWNER", "DFAIL2", "7961.000001", WORK),
@@ -257,7 +257,7 @@ async fn an_owner_slash_turn_never_runs_omo_and_gets_a_typed_notice() {
             crate::storage::memory().await.unwrap()
         };
         let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
-        let fake: Arc<dyn SupervisorConversation> =
+        let fake: Arc<dyn Conversation> =
             FakeConversation::new(&pool, false, "should not run");
         let turn = handle(&config, &pool, slash("UOWNER", channel, "8101.000001"));
         let handled = with_test_api(base, "xoxb-test".into(), async {
@@ -302,7 +302,7 @@ async fn a_local_owner_identity_takes_the_owner_dm_once_it_moved_to_the_slack_ow
             assert_eq!(identity.owner_principal, OWNER);
         }
         let fake = FakeConversation::new(&pool, false, "Thanks.");
-        let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+        let conversation: Arc<dyn Conversation> = fake.clone();
         let admitted = admit(
             &config,
             &dm("UOWNER", channel, "8201.000001", "how did it go?"),
@@ -391,24 +391,24 @@ async fn an_installed_engine_that_is_not_ready_refuses_the_owner_with_the_notice
         false,
     )
     .unwrap();
-    let fake: Arc<dyn SupervisorConversation> = FakeConversation::new(&pool, true, "On it.");
+    let fake: Arc<dyn Conversation> = FakeConversation::new(&pool, true, "On it.");
     // The installed engine is short of a capability: it does not get the turn.
-    let gap = TEST_CONVERSATION
+    let refused = TEST_CONVERSATION
         .scope(fake.clone(), async {
             TEST_ENGINE_HEALTH
                 .scope(
                     engine_health(HealthState::Ready, Some("memory_forget")),
-                    async { engine().err() },
+                    async { owner_turn::engine().is_none() },
                 )
                 .await
         })
         .await;
-    assert_eq!(gap, Some(EngineGap::NotReady));
+    assert!(refused);
     let ready = TEST_CONVERSATION
         .scope(fake, async {
             TEST_ENGINE_HEALTH
                 .scope(engine_health(HealthState::Ready, None), async {
-                    engine().is_ok()
+                    owner_turn::engine().is_some()
                 })
                 .await
         })
@@ -1015,7 +1015,7 @@ async fn a_no_reply_turn_posts_nothing_in_slack() {
     let (pool, _, _) = owner_pool().await;
     let config = slack_config(false);
     let fake = FakeConversation::new(&pool, false, "NO_REPLY");
-    let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+    let conversation: Arc<dyn Conversation> = fake.clone();
     let admitted = admit(
         &config,
         &dm("UOWNER", "D15", "7115.000001", "ok thanks"),
@@ -1202,7 +1202,7 @@ async fn an_unanswered_lead_turn_is_continued_once_with_the_open_request() {
     let (pool, _, _) = owner_pool().await;
     let config = slack_config(false);
     let fake = FakeConversation::new(&pool, false, "");
-    let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+    let conversation: Arc<dyn Conversation> = fake.clone();
     let admitted = admit(
         &config,
         &dm("UOWNER", "D17", "7117.000001", "what is running?"),
@@ -1330,7 +1330,7 @@ async fn without_an_engine_the_dashboard_chat_answers_with_the_notice() {
 async fn the_dashboard_chat_is_a_supervisor_turn() {
     let (pool, _, _) = owner_pool().await;
     let fake = FakeConversation::new(&pool, false, "Two goals are running.");
-    let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+    let conversation: Arc<dyn Conversation> = fake.clone();
     let key = crate::chat::session::SessionKey::new(
         "web",
         None::<String>,
@@ -1375,7 +1375,7 @@ async fn the_dashboard_chat_closes_the_record_items_the_owner_names() {
         .await
         .unwrap();
     let fake = FakeConversation::new(&pool, false, "Noted.");
-    let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+    let conversation: Arc<dyn Conversation> = fake.clone();
     let key = crate::chat::session::SessionKey::new(
         "web",
         None::<String>,

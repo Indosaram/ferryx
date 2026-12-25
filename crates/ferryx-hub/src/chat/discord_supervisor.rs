@@ -204,19 +204,21 @@ fn owner_message<'a>(
     message_id: &'a str,
     prompt: &'a str,
 ) -> owner_turn::OwnerMessage<'a> {
-    owner_turn::OwnerMessage {
+    let channel = if facts.forwarded {
+        quoted_channel(&inbound.channel_id)
+    } else {
+        owner_channel(&inbound.channel_id)
+    };
+    owner_turn::OwnerMessage::new(
         pool,
-        channel: if facts.forwarded {
-            quoted_channel(&inbound.channel_id)
-        } else {
-            owner_channel(&inbound.channel_id)
-        },
-        session: session(&inbound.channel_id),
+        channel,
+        session(&inbound.channel_id),
         message_id,
-        text: &inbound.text,
-        prompt,
-        reply_to: inbound.reply_to_message_id.as_deref(),
-    }
+        &inbound.channel_id,
+        &inbound.text,
+    )
+    .read_as(prompt)
+    .replying_to(inbound.reply_to_message_id.as_deref())
 }
 
 /// What the engine reads of `inbound`: a forward is marked as quoted.
@@ -333,7 +335,7 @@ async fn open(
         inbound: Box::new(inbound.clone()),
         facts,
     });
-    turn.open(resume.as_ref()).await
+    turn.exchange.open(resume.as_ref()).await
 }
 
 /// Runs the owner's message again: its earlier turn failed or was cut off.
@@ -427,14 +429,14 @@ async fn converse(
     let done = match ended {
         Ended::NoOwner => return Handled::Refused,
         Ended::Failed { .. } => "\u{274C}",
-        Ended::Answered { .. } | Ended::Silent => "\u{2705}",
+        Ended::Answered { .. } | Ended::Silent | Ended::Nothing => "\u{2705}",
     };
     let channel = &turn.session.channel_id;
     super::discord::react(channel, turn.message_id, READ_RECEIPT_EMOJI, false).await;
     super::discord::react(channel, turn.message_id, done, true).await;
     match ended {
         Ended::Answered { posted } | Ended::Failed { posted } => Handled::Conversed { posted },
-        Ended::Silent | Ended::NoOwner => Handled::Silent,
+        Ended::Silent | Ended::Nothing | Ended::NoOwner => Handled::Silent,
     }
 }
 

@@ -149,7 +149,7 @@ async fn natural_hold_prose_and_unbound_threads_still_reach_the_supervisor() {
     let (pool, _, _) = owner_pool().await;
     let config = slack_config(false);
     let fake = FakeConversation::new(&pool, false, "supervisor answered");
-    let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+    let conversation: Arc<dyn Conversation> = fake.clone();
     let (base, _calls) = serve_scripted("UBOT", Vec::new()).await;
 
     // 1. Top-level DM with standalone "멈춰" must stay supervised (never drop to legacy None).

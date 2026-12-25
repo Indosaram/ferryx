@@ -701,10 +701,9 @@ mod slack {
     use serde_json::Value;
 
     use super::*;
+    use crate::chat::owner_turn::{Conversation, TEST_CONVERSATION};
     use crate::chat::slack::with_test_api;
-    use crate::chat::slack_supervisor::{
-        route, SlackWorkTools, SupervisorConversation, TEST_CONVERSATION,
-    };
+    use crate::chat::slack_supervisor::{route, SlackWorkTools};
     use crate::chat::slack_turn::{admit, handle, known_thread, AllowBots, SlackTurnConfig};
     use crate::chat::slack_web::mock::{serve_scripted, Calls};
     use crate::meta::mhc_profile::ConversationScope;
@@ -793,7 +792,7 @@ mod slack {
     }
 
     #[async_trait]
-    impl SupervisorConversation for FollowsUp {
+    impl Conversation for FollowsUp {
         async fn converse(
             &self,
             scope: &ConversationScope,
@@ -842,10 +841,6 @@ mod slack {
             }
         }
 
-        async fn ingest_owner(&self, _source_message_id: &str, _text: &str) -> Result<(), String> {
-            Ok(())
-        }
-
         fn runtime(&self) -> Arc<crate::supervisor::SupervisorRuntime> {
             crate::supervisor::SupervisorRuntime::of_test_thread()
         }
@@ -864,7 +859,7 @@ mod slack {
             requirement: "result.txt contains READY | check: command [\"cargo\",\"test\"]",
             first_turn_fails: false,
         });
-        let conversation: Arc<dyn SupervisorConversation> = engine.clone();
+        let conversation: Arc<dyn Conversation> = engine.clone();
         let root = mention(
             "CBHV11",
             "8011.000001",
@@ -950,7 +945,7 @@ mod slack {
             requirement: r#"result.txt contains READY | check: command ["sh","verify.sh"]"#,
             first_turn_fails: true,
         });
-        let conversation: Arc<dyn SupervisorConversation> = engine.clone();
+        let conversation: Arc<dyn Conversation> = engine.clone();
         let message = mention(
             "CBHV21",
             "8021.000001",
@@ -1103,12 +1098,12 @@ async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
         use std::sync::Arc;
 
         use crate::chat::slack::with_test_api;
-        use crate::chat::slack_supervisor::{SupervisorConversation, TEST_CONVERSATION};
+        use crate::chat::owner_turn::{Conversation, TEST_CONVERSATION};
         use crate::chat::slack_turn::{admit, handle};
         use crate::chat::slack_web::mock::serve_scripted;
         let pool = slack::slack_pool().await;
         let config = slack::config();
-        let conversation: Arc<dyn SupervisorConversation> = Arc::new(supervisor.clone());
+        let conversation: Arc<dyn Conversation> = Arc::new(supervisor.clone());
         let admitted = admit(
             &config,
             &slack::direct("DBHV12", "8012.000001", "SAY_NOTHING, thanks"),

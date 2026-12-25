@@ -2,6 +2,9 @@ use super::*;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use crate::chat::owner_turn::{
+    ENGINE_UNAVAILABLE_NOTICE, TEST_CONVERSATION, TEST_ENGINE_HEALTH,
+};
 use crate::chat::slack::with_test_api;
 use crate::chat::slack_turn::{admit, handle, AllowBots};
 use crate::chat::slack_web::mock::{serve_scripted, Calls};
@@ -50,7 +53,6 @@ struct FakeConversation {
     recommend: Option<usize>,
     turns: AtomicUsize,
     messages: Mutex<Vec<String>>,
-    ingested: Mutex<Vec<(String, String)>>,
 }
 
 impl FakeConversation {
@@ -69,7 +71,6 @@ impl FakeConversation {
             recommend: None,
             turns: AtomicUsize::new(0),
             messages: Mutex::new(Vec::new()),
-            ingested: Mutex::new(Vec::new()),
         })
     }
 
@@ -99,7 +100,6 @@ impl FakeConversation {
             recommend: None,
             turns: AtomicUsize::new(0),
             messages: Mutex::new(Vec::new()),
-            ingested: Mutex::new(Vec::new()),
         })
     }
 
@@ -119,16 +119,11 @@ impl FakeConversation {
             recommend: None,
             turns: AtomicUsize::new(0),
             messages: Mutex::new(Vec::new()),
-            ingested: Mutex::new(Vec::new()),
         })
     }
 
     fn turns(&self) -> usize {
         self.turns.load(Ordering::SeqCst)
-    }
-
-    fn ingested(&self) -> Vec<(String, String)> {
-        self.ingested.lock().unwrap().clone()
     }
 
     fn messages(&self) -> Vec<String> {
@@ -137,7 +132,7 @@ impl FakeConversation {
 }
 
 #[async_trait]
-impl SupervisorConversation for FakeConversation {
+impl Conversation for FakeConversation {
     async fn converse(
         &self,
         scope: &ConversationScope,
@@ -201,14 +196,6 @@ impl SupervisorConversation for FakeConversation {
             }
         }
         Ok(self.reply.clone())
-    }
-
-    async fn ingest_owner(&self, source_message_id: &str, text: &str) -> Result<(), String> {
-        self.ingested
-            .lock()
-            .unwrap()
-            .push((source_message_id.to_owned(), text.to_owned()));
-        Ok(())
     }
 
     fn runtime(&self) -> Arc<crate::supervisor::SupervisorRuntime> {
@@ -435,7 +422,7 @@ async fn mention_then_follow_up(
     ts: &str,
 ) -> (Routed, Routed, Calls) {
     let config = slack_config(false);
-    let conversation: Arc<dyn SupervisorConversation> = fake;
+    let conversation: Arc<dyn Conversation> = fake;
     let root_ts = format!("{ts}.000001");
     let root = mention("UOWNER", channel, &root_ts, WORK);
     let follow = thread_message(

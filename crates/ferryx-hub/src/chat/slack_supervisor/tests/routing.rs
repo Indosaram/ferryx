@@ -5,7 +5,7 @@ async fn owner_dm_work_becomes_one_admitted_goal_and_a_duplicate_delivery_adds_n
     let (pool, _, _) = owner_pool().await;
     let config = slack_config(false);
     let fake = FakeConversation::new(&pool, true, "On it.");
-    let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+    let conversation: Arc<dyn Conversation> = fake.clone();
     let admitted = admit(
         &config,
         &dm("UOWNER", "D1", "7101.000001", WORK),
@@ -47,10 +47,6 @@ async fn owner_dm_work_becomes_one_admitted_goal_and_a_duplicate_delivery_adds_n
         vec![("slack:D1/7101.000001".to_owned(), WORK.to_owned())],
         "owner learning is queued once, with the owner's own text"
     );
-    assert!(
-        fake.ingested().is_empty(),
-        "no engine turn per owner message"
-    );
     let replies = posted(&calls);
     assert_eq!(replies.len(), 1, "{replies:?}");
     assert_eq!(replies[0]["channel"], "D1");
@@ -90,8 +86,7 @@ async fn a_foreign_user_yields_no_goal_and_no_learned_fact() {
     assert_eq!(handled, None, "the stranger keeps the legacy path");
     assert_eq!(fake.turns(), 0);
     assert!(
-        fake.ingested().is_empty()
-            && crate::supervisor::memory::queued_owner_text(&pool)
+        crate::supervisor::memory::queued_owner_text(&pool)
                 .await
                 .unwrap()
                 .is_empty(),
@@ -136,7 +131,7 @@ async fn an_owner_reply_keeps_the_owner_thread_root_as_the_request() {
     let (pool, _, _) = owner_pool().await;
     let config = slack_config(false);
     let fake = FakeConversation::new(&pool, true, "On it.");
-    let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+    let conversation: Arc<dyn Conversation> = fake.clone();
     // No bot mention, so channel context fetches nothing; the topic fetch is
     // conversations.info, never conversations.replies.
     let reply = thread_message(
@@ -686,7 +681,7 @@ async fn an_unmentioned_owner_reply_in_a_bound_supervisor_thread_is_admitted_and
     .unwrap();
     let config = slack_config(false);
     let fake = FakeConversation::new(&pool, false, "Noted.");
-    let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+    let conversation: Arc<dyn Conversation> = fake.clone();
     let root = mention("UOWNER", "CTHREAD", "7501.000001", "what is running?");
     let reply = json!({"team_id": "T1", "authorizations": [{"user_id": "UBOT"}], "event": {
         "type": "message", "team": "T1", "user": "UOWNER", "channel": "CTHREAD",
@@ -879,7 +874,7 @@ async fn forwarded_and_quoted_text_never_reaches_owner_learning_or_the_goal() {
     let (pool, _, _) = owner_pool().await;
     let config = slack_config(false);
     let fake = FakeConversation::new(&pool, true, "On it.");
-    let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+    let conversation: Arc<dyn Conversation> = fake.clone();
     let own = "Please fix the login bug.";
     let payload = json!({"team_id": "T1", "authorizations": [{"user_id": "UBOT"}], "event": {
         "type": "message", "channel_type": "im", "team": "T1", "user": "UOWNER",

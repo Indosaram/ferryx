@@ -71,8 +71,8 @@ impl Conversation for Scripted {
         self.reply.clone()
     }
 
-    fn turns(&self) -> Arc<crate::supervisor::app_work::TurnRegistry> {
-        crate::supervisor::app_work::TurnRegistry::unbound()
+    fn runtime(&self) -> Arc<crate::supervisor::SupervisorRuntime> {
+        crate::supervisor::SupervisorRuntime::of_test_thread()
     }
 }
 
@@ -389,8 +389,8 @@ async fn an_empty_turn_continues_once_with_the_open_request_and_its_answer_close
                 "Here is the answer.".to_owned()
             })
         }
-        fn turns(&self) -> Arc<crate::supervisor::app_work::TurnRegistry> {
-            crate::supervisor::app_work::TurnRegistry::unbound()
+        fn runtime(&self) -> Arc<crate::supervisor::SupervisorRuntime> {
+            crate::supervisor::SupervisorRuntime::of_test_thread()
         }
     }
     let engine = Arc::new(EmptyThenAnswer(AtomicUsize::new(0), Mutex::new(Vec::new())));

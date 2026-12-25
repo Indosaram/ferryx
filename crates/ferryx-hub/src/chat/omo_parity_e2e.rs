@@ -356,7 +356,7 @@ async fn an_unanswered_card_expires_and_a_stale_click_clears_it() {
 /// omo turn answers instead.
 #[tokio::test]
 async fn e2e_dashboard_chat_without_an_engine_answers_with_the_notice_for_web_and_slack_sessions() {
-    use super::slack_supervisor::ENGINE_UNAVAILABLE_NOTICE;
+    use super::owner_turn::ENGINE_UNAVAILABLE_NOTICE;
     let pool = crate::storage::memory().await.unwrap();
     let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
 
@@ -842,7 +842,7 @@ struct GatedConversation {
 }
 
 #[async_trait::async_trait]
-impl super::slack_supervisor::SupervisorConversation for GatedConversation {
+impl super::owner_turn::Conversation for GatedConversation {
     async fn converse(
         &self,
         _scope: &crate::meta::mhc_profile::ConversationScope,
@@ -851,10 +851,6 @@ impl super::slack_supervisor::SupervisorConversation for GatedConversation {
     ) -> Result<String, String> {
         self.release.notified().await;
         Ok("supervised answer".into())
-    }
-
-    async fn ingest_owner(&self, _source: &str, _text: &str) -> Result<(), String> {
-        Ok(())
     }
 
     fn runtime(&self) -> std::sync::Arc<crate::supervisor::SupervisorRuntime> {
@@ -876,14 +872,14 @@ async fn e2e_a_supervised_owner_dm_posts_no_status_line_and_never_reaches_omo() 
         "channel": "D1", "ts": "8801.000001", "text": "push   it"}});
     let admitted = admit(&config, &payload, "UBOT", false).expect("the owner's DM");
     let release = std::sync::Arc::new(tokio::sync::Notify::new());
-    let conversation: std::sync::Arc<dyn super::slack_supervisor::SupervisorConversation> =
+    let conversation: std::sync::Arc<dyn super::owner_turn::Conversation> =
         std::sync::Arc::new(GatedConversation {
             release: release.clone(),
         });
     let handled = with_test_api(base, "xoxb-test".into(), async {
         super::turn_status::INTERVAL_OVERRIDE
             .scope(std::time::Duration::from_millis(150), async {
-                super::slack_supervisor::TEST_CONVERSATION
+                super::owner_turn::TEST_CONVERSATION
                     .scope(conversation, async {
                         let owner = async {
                             // Time is the behaviour here: let several status intervals pass so
@@ -1096,7 +1092,7 @@ async fn a_dashboard_turn_without_an_engine_queues_no_owner_notice() {
         run_dashboard_turn(&pool, web.clone(), "deploy it".into()).await
     })
     .await;
-    assert_eq!(reply, super::slack_supervisor::ENGINE_UNAVAILABLE_NOTICE);
+    assert_eq!(reply, super::owner_turn::ENGINE_UNAVAILABLE_NOTICE);
     assert_eq!(outbox_texts(&pool).await, Vec::<String>::new());
     assert_eq!(ack_notice_states(&pool).await, Vec::<String>::new());
     assert_eq!(
@@ -1112,6 +1108,6 @@ async fn a_dashboard_turn_without_an_engine_queues_no_owner_notice() {
     .unwrap();
     assert_eq!(
         stored,
-        vec![super::slack_supervisor::ENGINE_UNAVAILABLE_NOTICE.to_owned()]
+        vec![super::owner_turn::ENGINE_UNAVAILABLE_NOTICE.to_owned()]
     );
 }

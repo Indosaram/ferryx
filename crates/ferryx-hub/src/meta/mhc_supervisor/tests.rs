@@ -1329,7 +1329,7 @@ async fn a_callers_deadline_is_a_timeout_not_a_cancellation() {
     }
 }
 
-/// Health alone tells the Slack gate (`chat::slack_supervisor::engine_ready`) whether an
+/// Health alone tells the Slack gate (`supervisor::cutover::takes_turns`) whether an
 /// exited engine may take a turn, since it lets an exit without a fault through: an early
 /// exit keeps its fault there until the backoff ends and the supervising loop relaunches the
 /// engine, while an exit after STABLE_UPTIME has no fault, so its next use relaunches it.

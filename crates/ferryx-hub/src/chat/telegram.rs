@@ -930,21 +930,23 @@ impl Telegram {
     /// receipt.
     async fn converse(&self, message: &OwnerText) -> Handled {
         let message_id = message.message_id.to_string();
-        let turn = OwnerMessage {
-            pool: &self.pool,
-            channel: if message.owner_authored {
-                owner_channel(&message.chat)
-            } else {
-                quoted_channel(&message.chat)
-            },
-            session: Self::session(&message.chat),
-            message_id: &message_id,
-            text: &message.text,
-            prompt: &message.text,
-            reply_to: None,
+        let channel = if message.owner_authored {
+            owner_channel(&message.chat)
+        } else {
+            quoted_channel(&message.chat)
         };
+        let turn = OwnerMessage::new(
+            &self.pool,
+            channel,
+            Self::session(&message.chat),
+            &message_id,
+            &message.chat,
+            &message.text,
+        );
         acknowledge_receipt(&message.chat, message.message_id).await;
-        let request = turn.open(Some(&Resume::Telegram(message.clone()))).await;
+        let request = turn
+            .exchange
+            .open(Some(&Resume::Telegram(message.clone()))).await;
         let Some(engine) = self.engine.resolve() else {
             turn.unavailable(&request).await;
             return Handled::Unavailable;
@@ -952,7 +954,7 @@ impl Telegram {
         let binding = self.binding(&message.chat).await;
         match turn.answer(&request, engine.as_ref(), binding).await {
             Ended::Answered { posted } | Ended::Failed { posted } => Handled::Conversed { posted },
-            Ended::Silent => Handled::Silent,
+            Ended::Silent | Ended::Nothing => Handled::Silent,
             Ended::NoOwner => Handled::Unavailable,
         }
     }
@@ -2019,8 +2021,8 @@ pub(crate) mod stub_tests {
             Ok(self.reply.clone())
         }
 
-        fn turns(&self) -> Arc<crate::supervisor::app_work::TurnRegistry> {
-            crate::supervisor::app_work::TurnRegistry::unbound()
+        fn runtime(&self) -> Arc<crate::supervisor::SupervisorRuntime> {
+            crate::supervisor::SupervisorRuntime::of_test_thread()
         }
     }
 
@@ -2552,8 +2554,8 @@ pub(crate) mod stub_tests {
             std::future::pending().await
         }
 
-        fn turns(&self) -> Arc<crate::supervisor::app_work::TurnRegistry> {
-            crate::supervisor::app_work::TurnRegistry::unbound()
+        fn runtime(&self) -> Arc<crate::supervisor::SupervisorRuntime> {
+            crate::supervisor::SupervisorRuntime::of_test_thread()
         }
     }
 
@@ -2631,8 +2633,8 @@ pub(crate) mod stub_tests {
             Ok("ok".into())
         }
 
-        fn turns(&self) -> Arc<crate::supervisor::app_work::TurnRegistry> {
-            crate::supervisor::app_work::TurnRegistry::unbound()
+        fn runtime(&self) -> Arc<crate::supervisor::SupervisorRuntime> {
+            crate::supervisor::SupervisorRuntime::of_test_thread()
         }
     }
 
@@ -2761,8 +2763,8 @@ pub(crate) mod stub_tests {
             Ok("NO_REPLY".into())
         }
 
-        fn turns(&self) -> Arc<crate::supervisor::app_work::TurnRegistry> {
-            Arc::clone(self.tools.runtime.turns())
+        fn runtime(&self) -> Arc<crate::supervisor::SupervisorRuntime> {
+            self.tools.runtime.clone()
         }
     }
 
@@ -2876,8 +2878,8 @@ pub(crate) mod stub_tests {
             Ok("noted".into())
         }
 
-        fn turns(&self) -> Arc<crate::supervisor::app_work::TurnRegistry> {
-            Arc::clone(self.tools.runtime.turns())
+        fn runtime(&self) -> Arc<crate::supervisor::SupervisorRuntime> {
+            self.tools.runtime.clone()
         }
     }
 
