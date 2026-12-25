@@ -78,6 +78,7 @@ import {
   safeCreateObjectUrl,
   safeRevokeObjectUrl,
   setStagedImages,
+  showView,
   stagedImages,
 } from "./composerKeep";
 import { FoldedChildrenSection } from "./FoldedChildrenSection";
@@ -345,9 +346,10 @@ export function SupervisorChatSurface({
   const chatPreferences = usePaneChatPreferences();
   const imageActions = useMemo(() => imageActionHandlers(), []);
   const supervisorKey = client.botId ?? DEFAULT_BOT_ID;
-  // This view was drawn anew (another computer serves the bot, or the link to its computer dropped or
-  // came back): the same conversation stays open.
-  const [keptThread] = useState(() => (threadId === undefined ? openConversation(supervisorKey) : null));
+  const viewKey = JSON.stringify([supervisorKey, variant, compact]);
+  const [kept] = useState(() => (threadId === undefined ? openConversation(supervisorKey, viewKey) : null));
+  const keptThread = kept?.threadId ?? null;
+  useEffect(() => showView(viewKey), [viewKey]);
   const initialSelected = threadId ?? (keptThread || null);
   const [selectedId, setSelectedId] = useState<string | null>(initialSelected);
   const selectedRef = useRef<string | null>(initialSelected);
@@ -478,12 +480,17 @@ export function SupervisorChatSurface({
     };
   }, [threadPickerOpen]);
 
-  const applySelection = useCallback((id: string | null) => {
+  const applySelection = useCallback((id: string | null, chosen = true) => {
     selectedRef.current = id;
     setSelectedId(id);
     const target = draftTargetRef.current;
     if (id === null) forgetOpenConversation(target.supervisorId);
-    else keepOpenConversation({ ...target, threadId: id });
+    else keepOpenConversation({ ...target, threadId: id }, chosen);
+  }, []);
+
+  // The thread a link opened this view on.
+  useEffect(() => {
+    if (lastThreadIdProp.current) keepOpenConversation({ ...draftTargetRef.current, threadId: lastThreadIdProp.current });
   }, []);
 
   const selectThread = useCallback(
@@ -502,7 +509,8 @@ export function SupervisorChatSurface({
     const next = threadId ?? null;
     if (next === lastThreadIdProp.current) return;
     lastThreadIdProp.current = next;
-    applySelection(next);
+    // The host names the thread this view opened itself.
+    if (next !== selectedRef.current) applySelection(next);
   }, [applySelection, threadId]);
 
   // Read through refs so a thread switch does not re-create the loader and refetch everything.
@@ -513,6 +521,7 @@ export function SupervisorChatSurface({
   // The first list lands in the latest conversation once; after that, going back stays back. A new
   // chat that was being written before the view was drawn anew stays open too.
   const autoOpened = useRef(keptThread === NEW_THREAD_KEY);
+  const keptLatest = useRef(kept?.chosen === false);
   useEffect(() => {
     if (keptThread) onThreadChangeRef.current?.(keptThread);
   }, [keptThread]);
@@ -527,15 +536,19 @@ export function SupervisorChatSurface({
       setThreadsError(null);
       // Lands in the latest conversation unless the host opens a thread itself.
       const latest = result.value.threads[0];
-      if (!autoOpened.current && threadIdProp.current === undefined && selectedRef.current === null && latest) {
+      const shown = selectedRef.current;
+      // A thread that was itself opened as the latest gives way to a newer one, unless it is written in.
+      const free = shown === null ? threadIdProp.current === undefined : keptLatest.current && shown === keptThread && !stagedImages(supervisorKey, shown).length && !draftRef.current;
+      if (!autoOpened.current && free && latest) {
         autoOpened.current = true;
-        applySelection(latest.threadId);
+        if (latest.threadId === shown) return;
+        applySelection(latest.threadId, false);
         onThreadChangeRef.current?.(latest.threadId);
       }
     } else {
       setThreadsError(result.error.message);
     }
-  }, [applySelection, client, projectBinding]);
+  }, [applySelection, client, keptThread, projectBinding, supervisorKey]);
 
   // The supervisor moved to another computer, which has this thread too: the unconfirmed sends follow.
   const bringUnconfirmed = useCallback((id: string) => {
@@ -1150,6 +1163,7 @@ export function SupervisorChatSurface({
             : null,
       );
       if (staged.length === 0) return;
+      keepOpenConversation(draftTargetRef.current);
       setStagedImages(draftTargetRef.current, [
         ...images,
         ...staged.map((file, index) => ({

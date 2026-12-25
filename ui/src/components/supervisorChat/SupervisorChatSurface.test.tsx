@@ -954,7 +954,10 @@ describe("SupervisorChatSurface", () => {
       const view = render(surface("mac-a"));
       await waitFor(() => expect(row("thr-latest")).toHaveAttribute("aria-current", "true"));
       fireEvent.click(row("thr-older"));
-      return { fake, onThreadChange, move: () => view.rerender(surface("mac-b")) };
+      const away = () => view.rerender(<div />);
+      const show = (threadId?: string) =>
+        view.rerender(<SupervisorChatSurface client={client} variant="desktop" hostId="mac-a" threadId={threadId} />);
+      return { fake, onThreadChange, away, show, redraw: () => view.rerender(<SupervisorChatSurface key="down" client={client} variant="desktop" hostId="mac-a" />), move: () => view.rerender(surface("mac-b")) };
     }
 
     it("keeps the older thread open with what is being written in it", async () => {
@@ -965,6 +968,36 @@ describe("SupervisorChatSurface", () => {
       await waitFor(() => expect(row("thr-older")).toHaveAttribute("aria-current", "true"));
       expect(screen.getByTestId("chat-composer-input")).toHaveValue("half a sentence");
       expect(onThreadChange.mock.calls).toEqual([["thr-older"]]);
+    });
+
+    it("keeps the older thread when the link to the same computer drops", async () => {
+      const { redraw } = await openOlder();
+      redraw();
+      await waitFor(() => expect(row("thr-older")).toHaveAttribute("aria-current", "true"));
+    });
+
+    it("opens the latest thread after a tab switch, or the one still being written in", async () => {
+      const { away, show } = await openOlder();
+      away();
+      show();
+      await waitFor(() => expect(row("thr-latest")).toHaveAttribute("aria-current", "true"));
+      fireEvent.click(row("thr-older"));
+      fireEvent.change(screen.getByTestId("chat-composer-input"), { target: { value: "unsent" } });
+      away();
+      show();
+      await waitFor(() => expect(row("thr-older")).toHaveAttribute("aria-current", "true"));
+      expect(screen.getByTestId("chat-composer-input")).toHaveValue("unsent");
+    });
+
+    it("keeps the thread a link opened, not one remembered before it", async () => {
+      const { fake, away, show, redraw } = await openOlder();
+      await seedThread(fake, "thr-pushed", "Pushed");
+      away();
+      show("thr-pushed");
+      await waitFor(() => expect(row("thr-pushed")).toHaveAttribute("aria-current", "true"));
+      redraw();
+      await waitFor(() => expect(row("thr-pushed")).toHaveAttribute("aria-current", "true"));
+      expect(row("thr-older")).not.toHaveAttribute("aria-current");
     });
 
     it("opens the latest thread when the new computer does not have the older one", async () => {
