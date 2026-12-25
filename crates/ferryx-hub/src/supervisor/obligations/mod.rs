@@ -347,7 +347,7 @@ pub async fn open_owner_request(
 pub async fn open_and_arm(pool: &SqlitePool, request: &OwnerRequest<'_>) -> OpenRequest {
     let mut open = OpenRequest::hold(pool, request.adapter, request.source_message_id);
     match open_armed(pool, request).await {
-        Ok(resumed) => open.set_resumed(resumed),
+        Ok(resumed) => open.set_recorded(resumed),
         Err(error) => {
             tracing::error!(%error, adapter = request.adapter, "owner answer obligation was not recorded");
         }

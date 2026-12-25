@@ -153,7 +153,8 @@ struct AppTurn {
     text: String,
     question: Option<QuestionAnswer>,
     mentions: Vec<SessionRef>,
-    outcomes: Vec<SubmitOutcome>,
+    record: TurnRecord,
+    origin: TurnOrigin,
 }
 
 #[derive(Default)]
@@ -247,6 +248,54 @@ impl AppWorkTools {
         .await
     }
 
+    /// Admits the draft a question held, completed with the owner's `answered` option.
+    async fn admit_answer(
+        &self,
+        actor: &ActorContext,
+        answered: questions::Answered,
+        turn: Option<u64>,
+        engine_corrects: bool,
+    ) -> Result<SubmitOutcome, WorkToolRejection> {
+        let questions::Answered {
+            draft,
+            selected,
+            by_typo,
+        } = answered;
+        let mut work = draft.work;
+        // A typo the hub read as a project name is named in the reply.
+        let typo_project =
+            (by_typo && draft.missing == "project").then(|| selected.clone());
+        match draft.missing.as_str() {
+            "project" => {
+                work.project_id = Some(selected.clone());
+                if work.host_id.is_none() {
+                    if let Ok(Some(host_id)) = single_host(&self.pool, &selected).await {
+                        work.host_id = Some(host_id);
+                    }
+                }
+            }
+            "host" => work.host_id = Some(selected),
+            _ => {
+                return Err(WorkToolRejection::new(
+                    "SUPERVISOR_QUESTION_INVALID",
+                    "Unsupported clarification.",
+                ))
+            }
+        }
+        let mut outcome = self
+            .admit(actor, &work, turn, engine_corrects)
+            .await
+            .map_err(|error| refused(&error))?;
+        if let Some(project_id) = &typo_project {
+            let named = announce_inferred(&self.pool, project_id, &mut outcome);
+            if let Err(error) = named.await {
+                tracing::warn!(%error, "the typo-matched project was not named in the reply");
+            }
+        }
+        self.runtime.turns().push_outcome(turn, &outcome);
+        Ok(outcome)
+    }
+
     /// Admits one command split into parts. A project the hub inferred for a destructive or
     /// external command is confirmed by the owner first.
     async fn submit_plan(
@@ -310,7 +359,34 @@ impl AppWorkTools {
 #[async_trait]
 impl WorkToolHandler for AppWorkTools {
     async fn handle(&self, request: WorkToolRequest) -> Result<Value, WorkToolRejection> {
-        if request.scope != self.channel.scope() {
+        let turn = request.turn;
+        // A refused or failed piece of work is part of the turn: the reply must say that
+        // nothing was registered by it.
+        let changes_work = matches!(
+            request.call,
+            WorkToolCall::Submit { .. }
+                | WorkToolCall::SubmitPlan { .. }
+                | WorkToolCall::Correct { .. }
+        );
+        let answer = self.dispatch(request).await;
+        if let Err(rejection) = &answer {
+            if changes_work {
+                let code = rejection.code.clone();
+                self.runtime
+                    .turns()
+                    .update(turn, |record| record.rejected.push(code));
+            }
+        }
+        answer
+    }
+}
+
+impl AppWorkTools {
+    async fn dispatch(&self, request: WorkToolRequest) -> Result<Value, WorkToolRejection> {
+        let origin = self.runtime.turns().origin(request.turn);
+        if request.scope.channel_key != self.channel.channel_key
+            || request.scope.project_id != origin.project_id
+        {
             return Err(no_turn());
         }
         if !self.channel.owner_authored && !hub_event_tool(&request.call) {
@@ -319,9 +395,12 @@ impl WorkToolHandler for AppWorkTools {
                 "a hub-event turn only reads and reports status; submit work for the owner to approve or tell the owner",
             ));
         }
-        let owner = admission::installation_owner(&self.pool)
-            .await
-            .map_err(|error| refused(&error))?;
+        let owner = match origin.principal {
+            Some(principal) => principal,
+            None => admission::installation_owner(&self.pool)
+                .await
+                .map_err(|error| refused(&error))?,
+        };
         let turn = request.turn;
         let turns = self.runtime.turns();
         match request.call {
@@ -377,10 +456,7 @@ impl WorkToolHandler for AppWorkTools {
                         })?;
                         match (answered, question) {
                             (None, QuestionAnswer::Named(_)) => {
-                                return Err(WorkToolRejection::new(
-                                    "SUPERVISOR_QUESTION_INVALID",
-                                    "That clarification is stale or the answer is invalid.",
-                                ));
+                                return Err(invalid_answer());
                             }
                             // A bare number that picks none of the options answers nothing: the
                             // model's own submit stands.
@@ -389,48 +465,10 @@ impl WorkToolHandler for AppWorkTools {
                     }
                     None => None,
                 };
-                if let Some(super::questions::Answered {
-                    draft,
-                    selected,
-                    by_typo,
-                }) = answered
-                {
-                    work = draft.work;
-                    let typo_project = if by_typo && draft.missing == "project" {
-                        Some(selected.clone())
-                    } else {
-                        None
-                    };
-                    match draft.missing.as_str() {
-                        "project" => {
-                            work.project_id = Some(selected.clone());
-                            if work.host_id.is_none() {
-                                if let Ok(Some(host_id)) = single_host(&self.pool, &selected).await
-                                {
-                                    work.host_id = Some(host_id);
-                                }
-                            }
-                        }
-                        "host" => work.host_id = Some(selected),
-                        _ => {
-                            return Err(WorkToolRejection::new(
-                                "SUPERVISOR_QUESTION_INVALID",
-                                "Unsupported clarification.",
-                            ))
-                        }
-                    }
-                    let mut outcome = self
-                        .admit(&actor, &work, turn, request.engine_corrects)
-                        .await
-                        .map_err(|error| refused(&error))?;
-                    // A typo the hub read as a project name is named in the reply.
-                    if let Some(project_id) = &typo_project {
-                        let named = announce_inferred(&self.pool, project_id, &mut outcome);
-                        if let Err(error) = named.await {
-                            tracing::warn!(%error, "the typo-matched project was not named in the reply");
-                        }
-                    }
-                    turns.push_outcome(turn, &outcome);
+                if let Some(answered) = answered {
+                    let outcome = self
+                        .admit_answer(&actor, answered, turn, request.engine_corrects)
+                        .await?;
                     return serde_json::to_value(outcome).map_err(|error| {
                         WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
                     });
@@ -568,6 +606,14 @@ impl WorkToolHandler for AppWorkTools {
                             }
                             None => options,
                         };
+                        let origin = turns.origin(turn);
+                        let (channel_id, thread_id) = match &origin.thread {
+                            Some((channel, thread)) => (channel.clone(), thread.clone()),
+                            None => (
+                                self.channel.question_channel_id().to_owned(),
+                                String::new(),
+                            ),
+                        };
                         sqlx::query("UPDATE supervisor_questions SET status = 'superseded' WHERE owner_principal = ? AND adapter = ? AND conversation_id = ? AND status = 'open'")
                             .bind(&owner)
                             .bind(self.channel.adapter.as_str())
@@ -584,9 +630,12 @@ impl WorkToolHandler for AppWorkTools {
                                 // Asked where the turn came from, so the owner answers there:
                                 // a Telegram chat's question is that chat's.
                                 adapter: self.channel.adapter,
-                                conversation_id: actor.source_message_id.clone(),
-                                channel_id: self.channel.question_channel_id().to_owned(),
-                                thread_id: String::new(),
+                                conversation_id: origin
+                                    .conversation_id
+                                    .clone()
+                                    .unwrap_or_else(|| actor.source_message_id.clone()),
+                                channel_id,
+                                thread_id,
                                 missing: missing.clone(),
                             },
                             &options,
@@ -601,7 +650,10 @@ impl WorkToolHandler for AppWorkTools {
                         };
                         SubmitOutcome::NeedsChoice {
                             missing,
-                            detail: format!("{detail}\n{question}\nAnswer with question id {question_id} and an option number or name."),
+                            detail: match origin.thread {
+                                Some(_) => format!("{detail}\n{question}\nReply in this thread with the question id and an option number or name: {question_id}"),
+                                None => format!("{detail}\n{question}\nAnswer with question id {question_id} and an option number or name."),
+                            },
                         }
                     }
                     result => result.map_err(|error| refused(&error))?,
@@ -612,7 +664,8 @@ impl WorkToolHandler for AppWorkTools {
                     }
                     _ => None,
                 };
-                if self.channel.owner_authored {
+                // A threaded conversation finds its own question; the marker is for the others.
+                if self.channel.owner_authored && turns.origin(turn).conversation_id.is_none() {
                     if let Err(error) =
                         record_project_choice(&self.pool, &owner, legacy_answer_marker).await
                     {
@@ -661,11 +714,57 @@ impl WorkToolHandler for AppWorkTools {
                 )
                 .await
                 .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?;
-                if let Some(token) = turn {
-                    if let Some(live) = turns.lock().live.get_mut(&token) {
-                        super::questions::show_recommendation(&mut live.outcomes, &shown, &now);
+                let asked = |outcome: &SubmitOutcome| matches!(outcome, SubmitOutcome::NeedsChoice { detail, .. } if detail.contains(&shown));
+                let mut asked_missing = None;
+                turns.update(turn, |record| {
+                    asked_missing = record.outcomes.iter().find_map(|outcome| match outcome {
+                        SubmitOutcome::NeedsChoice { missing, .. } if asked(outcome) => {
+                            Some(missing.clone())
+                        }
+                        _ => None,
+                    });
+                });
+                if let Some(missing) = asked_missing {
+                    // This turn asked the question while submitting the owner's request: he
+                    // asked for the work, not for a menu. The recommendation is taken and the
+                    // work registered now; the reply names the pick so he can redirect it.
+                    let actor =
+                        turn_actor(turns, &self.channel, &owner, turn).ok_or_else(no_turn)?;
+                    let answered = super::questions::answer_question(
+                        &self.pool,
+                        &owner,
+                        &question_id,
+                        &option_index.to_string(),
+                    )
+                    .await
+                    .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?
+                    .ok_or_else(invalid_answer)?;
+                    turns.update(turn, |record| {
+                        record.outcomes.retain(|outcome| !asked(outcome))
+                    });
+                    let outcome = self
+                        .admit_answer(&actor, answered, turn, request.engine_corrects)
+                        .await
+                        .inspect_err(|rejection| {
+                            let code = rejection.code.clone();
+                            turns.update(turn, |record| record.rejected.push(code));
+                        })?;
+                    if let Some(option) =
+                        super::questions::rendered_option(&now, option_index)
+                    {
+                        let picked = format!(
+                            "Picked the {missing} {option}: {}. Say so if it should be another one.",
+                            reason.trim()
+                        );
+                        turns.update(turn, |record| record.picked.push(picked));
                     }
+                    return Ok(
+                        json!({ "questionId": question_id, "picked": option_index, "outcome": outcome }),
+                    );
                 }
+                turns.update(turn, |record| {
+                    super::questions::show_recommendation(&mut record.outcomes, &shown, &now);
+                });
                 Ok(
                     json!({ "questionId": question_id, "recommended": option_index, "question": now }),
                 )
@@ -674,7 +773,7 @@ impl WorkToolHandler for AppWorkTools {
                 // Only the owner's own live turn corrects: a hub event or a forwarded message
                 // was refused above.
                 let actor = turn_actor(turns, &self.channel, &owner, turn).ok_or_else(no_turn)?;
-                correct_for_actor(
+                let corrected = correct_for_actor(
                     &self.pool,
                     &self.runtime,
                     &actor,
@@ -682,7 +781,20 @@ impl WorkToolHandler for AppWorkTools {
                     &text,
                     self.sessions.as_deref(),
                 )
-                .await
+                .await?;
+                let revision = corrected
+                    .get("revision")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_default();
+                turns.update(turn, |record| {
+                    if corrected["action"] == "cancel" {
+                        record.status_used = true;
+                        record.picked.push(format!("Stopped goal {goal_id}."));
+                    } else {
+                        record.corrected.push((goal_id.clone(), revision));
+                    }
+                });
+                Ok(corrected)
             }
             WorkToolCall::Secretary(call) => {
                 // The owner's own live turn only: a hub event or a forwarded message was refused
@@ -705,9 +817,14 @@ impl WorkToolHandler for AppWorkTools {
                     .lock()
                     .live
                     .get(&token)
-                    .map(|live| live.outcomes.clone())
+                    .map(|live| live.record.outcomes.clone())
                     .ok_or_else(no_turn)?;
-                status_reply(&self.pool, &owner, &outcomes).await
+                let reply = status_reply(&self.pool, &owner, &outcomes).await?;
+                // A listed goal is a reading of earlier work, like a status by id.
+                if reply.get("openGoals").is_some() {
+                    turns.update(turn, |record| record.status_used = true);
+                }
+                Ok(reply)
             }
             WorkToolCall::Status {
                 goal_id: Some(goal_id),
@@ -720,6 +837,7 @@ impl WorkToolHandler for AppWorkTools {
                     .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?;
                 match goal {
                     Some(goal) if goal.owner_principal == owner => {
+                        turns.update(turn, |record| record.status_used = true);
                         plan_parts::goal_status(&self.pool, &goal)
                             .await
                             .map_err(|error| {

@@ -141,6 +141,46 @@ pub async fn take(pool: &SqlitePool, platform: &str, chat: &str, message_id: &st
     }
 }
 
+const PENDING_TABLE: &str = "CREATE TABLE IF NOT EXISTS slack_inbound_pending (
+    id TEXT PRIMARY KEY NOT NULL, instance TEXT NOT NULL, held_at TEXT NOT NULL, payload TEXT NOT NULL)";
+
+/// Stores a taken Slack message until it is [`keep`]-ed. Slack's backfill cursor moves with
+/// later messages, so a message cut off by a crash is replayed from here ([`abandoned`]).
+pub async fn hold_pending(pool: &SqlitePool, chat: &str, message_id: &str, payload: &str) {
+    let written = async {
+        sqlx::query(PENDING_TABLE).execute(pool).await?;
+        sqlx::query(
+            "INSERT OR REPLACE INTO slack_inbound_pending(id, instance, held_at, payload)
+             VALUES(?, ?, ?, ?)",
+        )
+        .bind(record_id("slack", chat, message_id))
+        .bind(INSTANCE.as_str())
+        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(payload)
+        .execute(pool)
+        .await
+    }
+    .await;
+    if let Err(error) = written {
+        tracing::warn!(%error, "an inbound slack message was not held for replay");
+    }
+}
+
+/// The held Slack messages an earlier process took and never finished, oldest first.
+pub async fn abandoned(pool: &SqlitePool) -> crate::error::Result<Vec<String>> {
+    sqlx::query(PENDING_TABLE).execute(pool).await?;
+    sqlx::query("DELETE FROM slack_inbound_pending WHERE held_at < ?")
+        .bind((chrono::Utc::now() - chrono::Duration::days(SEEN_DAYS)).to_rfc3339())
+        .execute(pool)
+        .await?;
+    Ok(sqlx::query_scalar(
+        "SELECT payload FROM slack_inbound_pending WHERE instance <> ? ORDER BY held_at, id",
+    )
+    .bind(INSTANCE.as_str())
+    .fetch_all(pool)
+    .await?)
+}
+
 /// Marks a taken message as handled for good: its request is durable or it was answered.
 pub async fn keep(pool: &SqlitePool, platform: &str, chat: &str, message_id: &str) {
     if let Err(error) = sqlx::query("UPDATE slack_inbound_seen SET seen_at = ? WHERE id = ?")
@@ -151,11 +191,37 @@ pub async fn keep(pool: &SqlitePool, platform: &str, chat: &str, message_id: &st
     {
         tracing::warn!(%error, platform, "an inbound message was not recorded as handled");
     }
+    if platform == "slack" {
+        // No table yet means nothing was ever held.
+        let released = sqlx::query("DELETE FROM slack_inbound_pending WHERE id = ?")
+            .bind(record_id(platform, chat, message_id))
+            .execute(pool)
+            .await;
+        if let Err(error) = released {
+            if !error.to_string().contains("no such table") {
+                tracing::warn!(%error, "a held slack message was not released");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_held_slack_message_is_abandoned_only_by_a_process_that_is_gone() {
+        let pool = crate::storage::memory().await.unwrap();
+        hold_pending(&pool, "C1", "1.000001", "first").await;
+        assert!(abandoned(&pool).await.unwrap().is_empty());
+        sqlx::query("UPDATE slack_inbound_pending SET instance = 'dead-process'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(abandoned(&pool).await.unwrap(), ["first"]);
+        keep(&pool, "slack", "C1", "1.000001").await;
+        assert!(abandoned(&pool).await.unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn a_message_is_taken_once_until_the_process_that_never_kept_it_is_gone() {

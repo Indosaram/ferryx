@@ -11,6 +11,7 @@ use sqlx::SqlitePool;
 
 use super::autonomy_rules::{self, Action, Decision};
 use super::orchestration::AgentHost;
+use super::run_queue::RunQueue;
 use super::usage_limits::{self, Scope};
 use crate::agent_control::{AgentControl, AgentOp, LOCAL_HOST_ID};
 use crate::error::Result;
@@ -19,6 +20,7 @@ use crate::storage::now_rfc3339;
 
 static HOST: BotSlot<Arc<dyn AgentHost>> = BotSlot::new();
 static CONTROL: BotSlot<Arc<dyn AgentControl>> = BotSlot::new();
+static QUEUE: BotSlot<RunQueue> = BotSlot::new();
 
 /// Gives "stop everything" the host whose runs it must stop.
 pub fn install_agent_host(host: Arc<dyn AgentHost>) {
@@ -28,6 +30,21 @@ pub fn install_agent_host(host: Arc<dyn AgentHost>) {
 /// Gives "stop everything" the control that stops workers running in terminal panes.
 pub fn install_agent_control(control: Arc<dyn AgentControl>) {
     CONTROL.set(control);
+}
+
+/// Gives `answer <code> ...` the queue whose runs ask.
+pub fn install_run_queue(queue: RunQueue) {
+    QUEUE.set(queue);
+}
+
+/// `answer <code> <reply>`, with the reply as written.
+fn parse_answer(text: &str) -> Option<(&str, &str)> {
+    let (verb, rest) = text.trim().split_once(char::is_whitespace)?;
+    if !(verb.eq_ignore_ascii_case("answer") || verb == "답") {
+        return None;
+    }
+    let (code, reply) = rest.trim().split_once(char::is_whitespace)?;
+    Some((code, reply.trim()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,11 +162,19 @@ pub async fn stop_all(pool: &SqlitePool) -> Result<Stopped> {
            JOIN supervisor_dispatches d
              ON d.goal_id = b.goal_id AND d.generation = b.generation
             AND d.provider_session_id = b.provider_session_id
-          WHERE d.state = 'started'",
+          WHERE d.state = 'started'
+            AND NOT EXISTS(SELECT 1 FROM supervisor_goal_runs r
+                 WHERE r.fap_thread = b.provider_session_id)",
     )
     .fetch_all(pool)
     .await?;
     let mut outcome = Stopped::default();
+    // A bot turn already under way is work too.
+    outcome.stopped +=
+        crate::chat::turns::stop_all(crate::chat::turns::current_key().as_deref());
+    if let Some(core) = super::core_agent::installed() {
+        outcome.failed.extend(core.stop_running_turns().await);
+    }
     let host = HOST.get();
     for (run_id, thread) in runs {
         // A run without a thread never reached its harness; marking it stopped is all.
@@ -186,11 +211,14 @@ pub async fn stop_all(pool: &SqlitePool) -> Result<Stopped> {
 
 /// Returns whether a stop was in force.
 pub async fn resume(pool: &SqlitePool) -> Result<bool> {
-    Ok(sqlx::query("DELETE FROM supervisor_stop")
+    let stopped = sqlx::query("DELETE FROM supervisor_stop")
         .execute(pool)
         .await?
         .rows_affected()
-        > 0)
+        > 0;
+    // Cron jobs that fell due under the stop run now.
+    crate::schedule::poke_scheduler();
+    Ok(stopped)
 }
 
 async fn status(pool: &SqlitePool) -> Result<String> {
@@ -342,6 +370,10 @@ async fn run(pool: &SqlitePool, command: Command) -> Result<Option<String>> {
 /// Whether `text` will be answered here, so a channel that takes messages one at a time must not
 /// queue it behind a running turn.
 pub async fn is_immediate(pool: &SqlitePool, text: &str) -> bool {
+    // The run that asked is waiting, so its answer must not wait behind a turn.
+    if parse_answer(text).is_some() && QUEUE.get().is_some() {
+        return true;
+    }
     match parse(text) {
         None => false,
         // An unreadable stop state leaves "resume" to [`handle`], which reports the failure.
@@ -353,16 +385,23 @@ pub async fn is_immediate(pool: &SqlitePool, text: &str) -> bool {
 /// Runs `text` when it is one of the owner's commands and returns the reply to post; `None` leaves
 /// the message to the normal turn. A command that fails says so instead of reaching a model.
 pub async fn handle(pool: &SqlitePool, text: &str) -> Option<String> {
+    let failed = |error: String| {
+        tracing::warn!(%error, "an owner command failed");
+        Some(crate::locale::text(
+            &format!("명령을 처리하지 못했습니다: {error}"),
+            &format!("The command failed: {error}"),
+        ))
+    };
+    if let (Some((code, reply)), Some(queue)) = (parse_answer(text), QUEUE.get()) {
+        return queue
+            .answer_by_code(code, reply)
+            .await
+            .unwrap_or_else(|error| failed(error.to_string()));
+    }
     let command = parse(text)?;
     match run(pool, command).await {
         Ok(reply) => reply,
-        Err(error) => {
-            tracing::warn!(%error, "an owner command failed");
-            Some(crate::locale::text(
-                &format!("명령을 처리하지 못했습니다: {error}"),
-                &format!("The command failed: {error}"),
-            ))
-        }
+        Err(error) => failed(error.to_string()),
     }
 }
 
@@ -421,10 +460,24 @@ mod tests {
             .await
             .unwrap();
         }
+        sqlx::query(
+            "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at, delivery_json)
+             VALUES('job', 'every 10m', '{}', 1, '2020-01-01T00:00:00Z', '[]')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let _turn = crate::chat::turns::begin("turn-under-way", "C1");
+        let cancelled = crate::chat::turns::cancelled("turn-under-way").unwrap();
         assert!(handle(&pool, "resume").await.is_none());
         assert!(handle(&pool, "stop everything").await.is_some());
         assert!(is_stopped(&pool).await.unwrap());
         assert!(usage_limits::may_start(&pool, "r2").await.unwrap().is_some());
+        assert!(*cancelled.borrow());
+        assert!(crate::control::is_paused(&pool).await.unwrap());
+        let now = chrono::Utc::now();
+        assert!(crate::schedule::claim_due(&pool, now, 1).await.unwrap().is_empty());
+        assert!(!crate::schedule::next_wait(&pool, now).await.unwrap().is_zero());
         let states: Vec<String> =
             sqlx::query_scalar("SELECT state FROM supervisor_goal_runs ORDER BY run_id")
                 .fetch_all(&pool)
@@ -434,5 +487,10 @@ mod tests {
         assert!(handle(&pool, "resume").await.is_some());
         assert!(!is_stopped(&pool).await.unwrap());
         assert_eq!(usage_limits::may_start(&pool, "r2").await.unwrap(), None);
+        assert!(!crate::control::is_paused(&pool).await.unwrap());
+        assert_eq!(
+            crate::schedule::claim_due(&pool, chrono::Utc::now(), 1).await.unwrap().len(),
+            1
+        );
     }
 }

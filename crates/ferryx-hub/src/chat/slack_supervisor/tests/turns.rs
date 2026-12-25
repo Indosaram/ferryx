@@ -1070,7 +1070,7 @@ async fn a_no_reply_turn_posts_nothing_in_slack() {
 #[tokio::test]
 async fn a_slack_follow_up_corrects_the_running_goal() {
     let (pool, _, _) = owner_pool().await;
-    let tools = SlackWorkTools::new(
+    let tools = ChatWorkTools::new(
         pool.clone(),
         crate::supervisor::SupervisorRuntime::of_test_thread(),
     );
@@ -1087,13 +1087,13 @@ async fn a_slack_follow_up_corrects_the_running_goal() {
         channel_binding_id: None,
         choices: OwnerChoices::default(),
     };
-    let first = TurnGuard::register(&scope, actor("D16/1.1", WORK), None);
+    let first = slack_turn(&scope, actor("D16/1.1", WORK), None);
     let submitted = tools
         .handle(WorkToolRequest {
             engine_corrects: false,
             request_id: "req-w".into(),
             scope: scope.clone(),
-            turn: Some(first.generation),
+            turn: Some(first.token()),
             call: WorkToolCall::Submit {
                 title: "Write result.txt".into(),
                 requirements: vec![
@@ -1109,13 +1109,13 @@ async fn a_slack_follow_up_corrects_the_running_goal() {
         .unwrap();
     drop(first);
     let goal_id = submitted["receipt"]["goal_id"].as_str().unwrap().to_owned();
-    let follow = TurnGuard::register(&scope, actor("D16/1.2", "Use DONE instead of READY"), None);
+    let follow = slack_turn(&scope, actor("D16/1.2", "Use DONE instead of READY"), None);
     let corrected = tools
         .handle(WorkToolRequest {
             engine_corrects: false,
             request_id: "req-c".into(),
             scope: scope.clone(),
-            turn: Some(follow.generation),
+            turn: Some(follow.token()),
             call: WorkToolCall::Correct {
                 goal_id: goal_id.clone(),
                 text: "Use DONE instead of READY".into(),
@@ -1140,13 +1140,13 @@ async fn a_slack_follow_up_corrects_the_running_goal() {
 
     // A refused correction reached no goal: the record keeps its code, so the reply shows
     // the refusal instead of the model's claim alone.
-    let refused_turn = TurnGuard::register(&scope, actor("D16/1.3", "Also log it"), None);
+    let refused_turn = slack_turn(&scope, actor("D16/1.3", "Also log it"), None);
     let refused = tools
         .handle(WorkToolRequest {
             engine_corrects: false,
             request_id: "req-n".into(),
             scope: scope.clone(),
-            turn: Some(refused_turn.generation),
+            turn: Some(refused_turn.token()),
             call: WorkToolCall::Correct {
                 goal_id: "goal-missing".into(),
                 text: "Also log it".into(),

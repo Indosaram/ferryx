@@ -14,6 +14,7 @@ pub mod mrkdwn;
 pub mod notice_reply;
 #[cfg(all(test, unix, feature = "hub-slack"))]
 mod omo_parity_e2e;
+pub mod owner_reply;
 pub mod owner_turn;
 pub mod reply;
 #[cfg(feature = "hub-slack")]

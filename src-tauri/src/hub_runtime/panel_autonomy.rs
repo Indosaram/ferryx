@@ -50,7 +50,7 @@ pub(super) fn uninstall() {
     super::slot_set(&super::PANEL_AUTONOMY, None);
 }
 
-/// The session tools to hand the engine's work handler (`SlackWorkTools::with_sessions`).
+/// The session tools to hand the engine's work handler (`ChatWorkTools::with_sessions`).
 pub fn session_tools() -> Option<Arc<ferryx_hub::supervisor::session_tools::SessionTools>> {
     current().map(|installed| installed.session_tools)
 }

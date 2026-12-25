@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
 use super::intake::{intake, Incoming, Intake};
+use crate::supervisor::ChannelProvider;
 use super::session::{SessionKey, SessionState};
 use crate::error::Result;
 use crate::meta::omo_client::{self, OmoClientConfig, TurnRequest};
@@ -2160,6 +2161,19 @@ pub async fn handle(config: &SlackTurnConfig, pool: &SqlitePool, admitted: Admit
     let taken = take_delivery(control, config, pool, &admitted).await;
     if taken == Intake::Duplicate {
         return false;
+    }
+    // Cut off between storing its request and releasing it: the request runs again by itself.
+    let source = format!("{}/{}", admitted.channel, admitted.message_ts);
+    if super::owner_turn::already_owned(pool, ChannelProvider::Slack, &source).await {
+        super::intake::keep(pool, PLATFORM, &admitted.channel, &admitted.message_ts).await;
+        return false;
+    }
+    match serde_json::to_string(&admitted) {
+        Ok(payload) => {
+            super::intake::hold_pending(pool, &admitted.channel, &admitted.message_ts, &payload)
+                .await;
+        }
+        Err(error) => tracing::warn!(%error, "an inbound slack message was not held for replay"),
     }
     let cursor = (
         admitted.bot_user.clone(),

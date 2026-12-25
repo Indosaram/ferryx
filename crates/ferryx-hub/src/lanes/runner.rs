@@ -53,6 +53,11 @@ impl LaneRunner {
         if super::pause::is_paused(&self.pool, key).await? {
             return Err(HubError::message(format!("lane {key} is paused")));
         }
+        if crate::supervisor::owner_commands::is_stopped(&self.pool).await? {
+            return Err(HubError::message(format!(
+                "lane {key} waits: the owner stopped everything"
+            )));
+        }
         // A lane of legacy origin, or under a legacy goal contract, was the owner's legacy
         // supervision. That intake no longer exists, so the lane is never driven again: only an
         // adoption moves its work. Lanes created since (cron remediation, tracker issues) run.
