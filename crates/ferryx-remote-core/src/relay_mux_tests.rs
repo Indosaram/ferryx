@@ -200,6 +200,40 @@ async fn transport_loss_closes_open_streams_with_eof() {
     assert!(!mux.is_live());
 }
 
+/// Ending the runtime that drives a mux drops its reader without a transport error. The mux must
+/// still report dead: the registry would otherwise hand its streams to another runtime, where
+/// they wait for bytes nobody reads.
+#[test]
+fn a_mux_whose_runtime_is_gone_is_not_live() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mux = runtime.block_on(async {
+        let (addr, _) = start_echo_server().await;
+        let (client_secure, server_secure) = encrypted_pair().await;
+        tokio::spawn(async move {
+            serve_secure_gateway(server_secure, move || async move {
+                tokio::net::TcpStream::connect(addr).await
+            })
+            .await
+        });
+        RelayMuxClient::handshake(
+            client_secure,
+            Duration::from_secs(30),
+            Duration::from_secs(90),
+        )
+        .await
+        .expect("mux handshake")
+    });
+    assert!(mux.is_live());
+
+    drop(runtime);
+
+    assert!(!mux.is_live());
+    assert!(mux.open_stream().is_err());
+}
+
 /// A gateway that stops reading one channel must not stall the mux read loop: once that
 /// channel's backlog reaches its hard cap it is reset, while Pong and every other channel keep
 /// flowing.

@@ -145,6 +145,46 @@ fn a_store_file_alone_never_raises_a_report_to_an_admitted_identity() {
     }
 }
 
+/// A pane program that runs as `mhc`: `cat` under that name prints a marker, then idles on the PTY.
+///
+/// A spawn returns once the child's exec is under way, which on Linux is before the new argv is
+/// in place: the process table then shows `[comm]` and the owner walk proves nothing. The marker
+/// is written by the program itself, so reading it is proof the walk can see `mhc`.
+#[cfg(unix)]
+fn mhc_command(bin: &std::path::Path) -> portable_pty::CommandBuilder {
+    let marker = bin.join("running");
+    std::fs::write(&marker, MHC_RUNNING).unwrap();
+    let mhc = bin.join("mhc");
+    std::os::unix::fs::symlink("/bin/cat", &mhc).unwrap();
+    let mut command = portable_pty::CommandBuilder::new(&mhc);
+    command.arg(&marker);
+    command.arg("-");
+    command
+}
+
+#[cfg(unix)]
+const MHC_RUNNING: &str = "mhc-pane-running";
+
+#[cfg(unix)]
+async fn await_mhc_running(server: &DaemonServer, session_id: &str) {
+    let (mut output, mut live) = server
+        .terminal_service()
+        .output_hub()
+        .observe_for_test(session_id)
+        .expect("the pane publishes output");
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while !output
+            .windows(MHC_RUNNING.len())
+            .any(|window| window == MHC_RUNNING.as_bytes())
+        {
+            let chunk = live.recv().await.expect("the pane stays open");
+            output.extend_from_slice(&chunk.bytes);
+        }
+    })
+    .await
+    .expect("the pane runs mhc");
+}
+
 /// Registers a workspace and spawns one pane whose PTY root really is `mhc`, so the process
 /// walk proves ownership the way it does in production rather than through a stub. The
 /// returned directories are keep-alives: the workspace and the launcher's own directory must
@@ -169,11 +209,9 @@ async fn server_with_mhc_owned_pane(
         .unwrap();
     // A symlink keeps `argv[0]` spelled `mhc` while the body is a real program that idles.
     let bin = tempfile::tempdir().unwrap();
-    let mhc = bin.path().join("mhc");
-    std::os::unix::fs::symlink("/bin/sleep", &mhc).unwrap();
-    let mut command = portable_pty::CommandBuilder::new(&mhc);
-    command.arg("300");
-    server.session_service().set_test_shell_command(command);
+    server
+        .session_service()
+        .set_test_shell_command(mhc_command(bin.path()));
     let session_id = server
         .handle_spawn(
             request_id,
@@ -189,6 +227,7 @@ async fn server_with_mhc_owned_pane(
         )
         .await
         .unwrap();
+    await_mhc_running(&server, &session_id).await;
     (server, repo, bin, session_id)
 }
 
@@ -495,11 +534,7 @@ async fn machine_owned_mhc_ingress_child() {
         .workspace_service
         .register_machine(project.to_str().unwrap())
         .unwrap();
-    let mhc = root.join("bin/mhc");
-    std::os::unix::fs::symlink("/bin/sleep", &mhc).unwrap();
-    let mut command = portable_pty::CommandBuilder::new(&mhc);
-    command.arg("300");
-    sessions.set_test_shell_command(command);
+    sessions.set_test_shell_command(mhc_command(&root.join("bin")));
     let session_id = sessions
         .spawn_machine(
             crate::remote::machine_protocol::CreateSessionRequest {
@@ -526,6 +561,7 @@ async fn machine_owned_mhc_ingress_child() {
         )
         .await
         .unwrap();
+    await_mhc_running(&server, &session_id).await;
     let provider_id = "01a29b8a-167e-7b31-9eb3-1950adfab473";
     let transcript = root.join(format!(
         ".omo/agent/sessions/project/2026-12-22T02-17-27-934Z_{provider_id}.jsonl"
