@@ -15,7 +15,7 @@ src-tauri/src/remote/relay_server/tests/home_relay_base_answers.txt text eol=lf
 scripts/relay/** text eol=lf
 # Signed engine manifest fixtures (current and previous release): the signatures cover these exact
 # bytes, so never convert them.
-src-tauri/src/browser/fixtures/engine-release*/** -text
+crates/ferryx-browser/src/browser/fixtures/engine-release*/** -text
 # Page scripts the browser host embeds with include_str!: tests and injected
 # scripts compare their text, so a CRLF checkout (core.autocrlf on Windows) must not change it.
 src-tauri/src/browser/**/*.js text eol=lf

@@ -418,6 +418,8 @@ async fn local_rows_stay_local_on_a_standby() {
             supervisor_id: None,
         },
         agent_control(None, answer_op("air-pane")),
+        agent_control(None, triage_op()),
+        agent_control(Some(&win_on_air()), triage_op()),
         agent_control(
             Some(&win_on_air()),
             AgentControlOp::Stop {
@@ -518,28 +520,6 @@ async fn pane_origin_agent_control_never_rides_the_peer_route() {
     assert_eq!(sent[0]["control"]["operation"]["op"], "stop");
 }
 
-/// Triage of a holder pane reaches the holder with its own `local` host and the bare backend
-/// session id the agent-control service looks up.
-#[tokio::test]
-async fn triage_of_a_holder_pane_is_forwarded_with_the_bare_session_id() {
-    let standby = Standby::seeded().await;
-    let op = AgentControlOp::Send {
-        session_id: "s9".into(),
-        text: "carry on".into(),
-        request_id: Some("t1".into()),
-    };
-    let answer = standby.respond(&agent_control(Some(&pro()), op)).await;
-    assert!(
-        matches!(answer, Some(DaemonResponse::AgentControlOk { .. })),
-        "{answer:?}"
-    );
-    let sent = standby.sent();
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0]["control"]["hostId"], "local");
-    assert_eq!(sent[0]["control"]["operation"]["op"], "send");
-    assert_eq!(sent[0]["control"]["operation"]["sessionId"], "s9");
-}
-
 fn team_op(body: Value) -> AgentControlOp {
     serde_json::from_value(body).expect("a team operation")
 }
@@ -557,7 +537,16 @@ async fn team_triage_and_draft_clear_of_a_holder_pane_reach_the_holder_once() {
     let clear = team_op(
         json!({ "op": "clearUnknownDraft", "requestId": "c1", "sessionId": "s9", "draftRequestId": "d1" }),
     );
-    for (op, name) in [(triage_op(), "triage"), (clear, "clearUnknownDraft")] {
+    let send = AgentControlOp::Send {
+        session_id: "s9".into(),
+        text: "carry on".into(),
+        request_id: Some("t2".into()),
+    };
+    for (op, name) in [
+        (send, "send"),
+        (triage_op(), "triage"),
+        (clear, "clearUnknownDraft"),
+    ] {
         standby.hosts.sent.lock().clear();
         let answer = standby.respond(&agent_control(Some(&pro()), op)).await;
         assert!(
@@ -571,22 +560,6 @@ async fn team_triage_and_draft_clear_of_a_holder_pane_reach_the_holder_once() {
         assert_eq!(sent[0]["control"]["operation"]["op"], name);
         assert_eq!(sent[0]["control"]["operation"]["sessionId"], "s9");
     }
-}
-
-/// Triage of this machine's own row, or of a machine this standby paired itself, never goes
-/// to the holder.
-#[tokio::test]
-async fn team_triage_of_a_local_row_stays_local_on_a_standby() {
-    let standby = Standby::seeded().await;
-    assert!(standby
-        .respond(&agent_control(None, triage_op()))
-        .await
-        .is_none());
-    assert!(standby
-        .respond(&agent_control(Some(&win_on_air()), triage_op()))
-        .await
-        .is_none());
-    assert!(standby.sent().is_empty(), "nothing went to the holder");
 }
 
 /// An inbox answer names its ask, never a pane: an ask this machine's inbox holds is answered

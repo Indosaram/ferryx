@@ -15,8 +15,11 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub use ferryx_daemon_client::daemon::resource_usage::{
+    HostResourceSnapshot, MemoryPressureLevel, ProcessListSnapshot, ProcessResourceInfo,
+    ProcessResourceUsage, SessionResourceUsage,
+};
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
 
 /// Maximum number of host-wide processes returned in one snapshot.
 pub const MAX_REPORTED_PROCESSES: usize = 1000;
@@ -24,34 +27,6 @@ pub const MAX_REPORTED_PROCESSES: usize = 1000;
 /// Two CPU counter readings closer together than this are differenced over too short an interval
 /// to be meaningful, so the previous utilization is reported instead of counter noise.
 const MIN_CPU_DELTA: Duration = Duration::from_millis(500);
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProcessResourceInfo {
-    pub pid: u32,
-    pub parent_pid: u32,
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started_at: Option<u64>,
-    pub cpu_percent: Option<f32>,
-    pub resident_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub protected: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProcessListSnapshot {
-    pub sampled_at_ms: u64,
-    pub platform: String,
-    pub total_count: u32,
-    pub truncated: bool,
-    pub processes: Vec<ProcessResourceInfo>,
-    #[serde(default)]
-    pub unavailable: Vec<String>,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum KillProcessError {
@@ -81,96 +56,8 @@ const MAX_SESSION_PROCESSES: usize = 12;
 const MAX_TOP_PROCESSES: usize = 12;
 const MAX_HOST_ADDRESSES: usize = 8;
 
-/// One process's resource reading, carrying only its sanitized executable name (never a full
-/// command line or filesystem path).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProcessResourceUsage {
-    pub pid: u32,
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cpu_percent: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resident_bytes: Option<u64>,
-}
-
-/// Every field is optional: a session whose process exited between the listing and the
-/// aggregation, or a platform that cannot report one of these, reports `None` rather than `0`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionResourceUsage {
-    pub session_id: String,
-    pub pid: Option<u32>,
-    pub worktree_path: Option<String>,
-    /// Summed over the session's process tree, as a share of one core.
-    pub cpu_percent: Option<f32>,
-    pub resident_bytes: Option<u64>,
-    pub process_count: Option<u32>,
-    /// Primary running process in this session's tree (prefers active non-shell descendants
-    /// over shell wrappers, falling back to the root process). Additive.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub process_name: Option<String>,
-    /// Top processes inside this session's process tree, ordered by cost. Additive.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub processes: Vec<ProcessResourceUsage>,
-}
-
-/// The operating system's own verdict on memory pressure, normalized across platforms:
-/// macOS `kern.memorystatus_vm_pressure_level`, Linux PSI `some avg10`, Windows
-/// `dwMemoryLoad`. A host that cannot say reports `None`, never `Nominal`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MemoryPressureLevel {
-    Nominal,
-    Warning,
-    Critical,
-}
-
 /// Name pushed into [`HostResourceSnapshot::unavailable`] when the OS supplies no pressure level.
 pub const MEMORY_PRESSURE_UNAVAILABLE: &str = "memory_pressure";
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HostResourceSnapshot {
-    pub sampled_at_ms: u64,
-    pub platform: String,
-    pub cpu_count: u32,
-    /// Share of the whole machine's CPU, `0.0..=1.0`, differenced from two counter readings
-    /// (the first sample takes its own baseline): `None` when the host has no CPU counters.
-    pub cpu_utilization: Option<f32>,
-    /// Idle share of the whole machine's CPU, `0.0..=1.0`: the complement of
-    /// `cpu_utilization`, and `None` exactly when it is. Additive (`resourcePressureV1`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cpu_idle_ratio: Option<f64>,
-    /// Informational only: placement never gates on it.
-    pub load_average_1m: Option<f32>,
-    /// Additive (`resourcePressureV1`); `None` is named `memory_pressure` in `unavailable`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory_pressure: Option<MemoryPressureLevel>,
-    pub memory_total_bytes: Option<u64>,
-    pub memory_used_bytes: Option<u64>,
-    pub swap_total_bytes: Option<u64>,
-    pub swap_used_bytes: Option<u64>,
-    pub uptime_seconds: Option<u64>,
-    pub disk_total_bytes: Option<u64>,
-    pub disk_free_bytes: Option<u64>,
-    pub process_count: Option<u32>,
-    pub sessions: Vec<SessionResourceUsage>,
-    /// Top named processes across the host, ordered by cost. Empty on host-only placement
-    /// samples (`sample_host`) and older daemons. Additive.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub top_processes: Vec<ProcessResourceUsage>,
-    /// Private/Tailscale IP addresses currently held by this host (tailnet first, then RFC 1918
-    /// LAN; never loopback, link-local, or public). Lets a client match SSH host aliases to this
-    /// paired or local machine even in relay mode. Additive.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub host_addresses: Vec<String>,
-    /// This host's system hostname (`gethostname` / `COMPUTERNAME`), sanitized. Additive.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_name: Option<String>,
-    /// Metric names this host could not read, so a UI can say which gap it is showing instead
-    /// of rendering a missing number as zero. Empty when every field above is populated.
-    pub unavailable: Vec<String>,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuCounters {
@@ -521,13 +408,7 @@ pub fn admission_reading(disk_path: &Path) -> AdmissionReading {
     admission_from(memory, disk_free_bytes)
 }
 
-/// This machine's physical memory, read once per process (`hw.memsize`, `/proc/meminfo`
-/// `MemTotal`, `GlobalMemoryStatusEx`); `None` where it cannot be read. A kernel query or a
-/// procfs read, never disk I/O, so it is safe on any thread.
-pub fn physical_memory_bytes() -> Option<u64> {
-    static TOTAL: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *TOTAL.get_or_init(platform::physical_memory)
-}
+pub use ferryx_terminal::preferences::physical_memory_bytes;
 
 fn admission_from(memory: MemoryReading, disk_free_bytes: Option<u64>) -> AdmissionReading {
     let memory_available_bytes = match (memory.total_bytes, memory.used_bytes) {
@@ -653,7 +534,7 @@ pub fn is_protected_pid(pid: u32, daemon_pid: u32, extra_protected_pids: &[u32])
 
 /// Immediately force-terminates `pid` (`SIGKILL` on Unix, `TerminateProcess` on Windows) after
 /// verifying protection rules and optional `expected_started_at` process identity.
-/// Blocking: must be called via `crate::ipc::run_blocking`.
+/// Blocking: must be called via `ferryx_foundation::blocking::run_blocking`.
 pub fn kill_process(
     pid: u32,
     expected_started_at: Option<u64>,
@@ -1491,12 +1372,6 @@ fn unix_disk_usage(path: &Path) -> (Option<u64>, Option<u64>) {
 mod platform {
     use super::*;
 
-    pub(super) fn physical_memory() -> Option<u64> {
-        std::fs::read_to_string("/proc/meminfo")
-            .ok()
-            .and_then(|text| parse_meminfo(&text).total_bytes)
-    }
-
     pub(super) fn admission(disk_path: &Path) -> (MemoryReading, (Option<u64>, Option<u64>)) {
         let memory = std::fs::read_to_string("/proc/meminfo")
             .map(|text| parse_meminfo(&text))
@@ -1681,10 +1556,6 @@ mod platform {
             }
             info
         })
-    }
-
-    pub(super) fn physical_memory() -> Option<u64> {
-        sysctl_value::<u64>(c"hw.memsize")
     }
 
     pub(super) fn admission(disk_path: &Path) -> (MemoryReading, (Option<u64>, Option<u64>)) {
@@ -2149,10 +2020,6 @@ mod platform {
         })
     }
 
-    pub(super) fn physical_memory() -> Option<u64> {
-        memory().0.total_bytes
-    }
-
     pub(super) fn admission(disk_path: &Path) -> (MemoryReading, (Option<u64>, Option<u64>)) {
         (memory().0, disk_usage(disk_path))
     }
@@ -2334,10 +2201,6 @@ mod platform {
             pid,
             message: "process termination is unsupported on this platform".to_string(),
         })
-    }
-
-    pub(super) fn physical_memory() -> Option<u64> {
-        None
     }
 
     pub(super) fn admission(_: &Path) -> (MemoryReading, (Option<u64>, Option<u64>)) {

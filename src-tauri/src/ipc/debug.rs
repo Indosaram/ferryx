@@ -586,7 +586,7 @@ pub(crate) fn log_native_switch_debug(entry: Value) {
     // Callers include threads outside any Tokio runtime, so the headless build uses a plain
     // thread where the desktop build uses Tauri's runtime-independent blocking pool.
     #[cfg(feature = "desktop")]
-    tauri::async_runtime::spawn_blocking(persist);
+    tauri::async_runtime::spawn_blocking(ferryx_foundation::task::boxed_job(persist));
     #[cfg(not(feature = "desktop"))]
     std::thread::spawn(persist);
 }

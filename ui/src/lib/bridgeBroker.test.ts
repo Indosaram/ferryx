@@ -3,13 +3,13 @@ import { resolve } from 'node:path';
 import { JSDOM } from 'jsdom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-// Executes the real isolated-world broker (src-tauri/src/browser/bridge/broker.js) under
+// Executes the real isolated-world broker (crates/ferryx-browser/src/browser/bridge/broker.js) under
 // jsdom. The only rewrite is the inert `const hooks = null;` declaration, pointed at a
 // per-test stub controlling the channel and event.isTrusted. Each test runs the broker
 // against its own document, window event target and global object, so no state leaks.
 // The broker hears intents in the window capture phase; the fake window is not on the
 // document's event path, so a test posts an intent at the window directly.
-const BROKER_PATH = resolve(__dirname, '../../../src-tauri/src/browser/bridge/broker.js');
+const BROKER_PATH = resolve(__dirname, '../../../crates/ferryx-browser/src/browser/bridge/broker.js');
 const HOOK_DECL = 'const hooks = null;';
 
 type Hooks = {

@@ -34,11 +34,11 @@ use super::remote_lease::{
     sha256_hex, RemoteExecPin, RemoteExecPinStore, RemoteLeaseError, RemotePinParam,
 };
 use super::{cloud_run_secret, cloud_secrets};
-use crate::ipc::error::{IpcError, IpcErrorCode};
 use crate::ipc::vault_mcp::{mcp_error_to_ipc, set_agent_registration, SetMcpRequest};
 use crate::paired_host::client as paired_host_client;
 use crate::paired_host::service::PairedHostService;
 use crate::vault::mcp_register::{self, McpAgent};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 
 pub(crate) mod audit_sink;
 pub(crate) use audit_sink::BrokerAuditSink;
@@ -137,7 +137,7 @@ async fn dispatch_mcp_in(
 ) -> OwnerResult {
     match method {
         "mcp.list" => {
-            let value = crate::ipc::run_blocking(move || {
+            let value = ferryx_foundation::blocking::run_blocking(move || {
                 let items = mcp_register::list_registrations(home_override.as_deref())
                     .map_err(mcp_error_to_ipc)?;
                 serde_json::to_value(items).map_err(IpcError::internal)
@@ -160,7 +160,7 @@ async fn dispatch_mcp_in(
                         "mcp.set requires a boolean `enabled` parameter",
                     )
                 })?;
-            let value = crate::ipc::run_blocking(move || {
+            let value = ferryx_foundation::blocking::run_blocking(move || {
                 let request = SetMcpRequest {
                     agent: parsed.as_str(),
                     enabled,
@@ -271,7 +271,7 @@ pub async fn dispatch_with_presence(
     }
     if is_device_sync_method(&method) {
         let broker = Arc::clone(broker);
-        let result = tokio::task::spawn_blocking(move || {
+        let result = ferryx_foundation::task::spawn_blocking(move || {
             dispatch_device_sync(&broker, presence.as_ref(), &method, &params)
         })
         .await
@@ -281,7 +281,7 @@ pub async fn dispatch_with_presence(
     }
     if is_cloud_method(&method) {
         let broker = Arc::clone(broker);
-        return tokio::task::spawn_blocking(move || {
+        return ferryx_foundation::task::spawn_blocking(move || {
             dispatch_cloud_secrets(&broker, presence.as_ref(), &method, &params)
         })
         .await
@@ -291,7 +291,7 @@ pub async fn dispatch_with_presence(
         // The pin file lives in the vault home beside the pin key the master's lease route reads
         // it with, and every call touches the filesystem, so it runs on a blocking worker.
         let home = broker.home().to_path_buf();
-        return tokio::task::spawn_blocking(move || {
+        return ferryx_foundation::task::spawn_blocking(move || {
             dispatch_remote_pins(
                 &RemoteExecPinStore::new(home),
                 presence.as_ref(),

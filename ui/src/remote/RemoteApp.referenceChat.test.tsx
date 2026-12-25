@@ -1,4 +1,5 @@
 import { openRemoteTerminalView } from "./testOpenTerminal";
+import { RELAY_ATTACH_INFO, stubRelayTunnels } from "../test/relayTunnel";
 /**
  * Integration regression source for the reference chat lane (plan task 12).
  *
@@ -26,8 +27,6 @@ import { referenceDrafts } from "./chat/referenceDraft";
 import { referenceQueues } from "./chat/referenceQueue";
 import type { ReferenceTargetRef } from "./chat/referenceTypes";
 import { bindReferencePayloadRoute } from "./chat/referencePayload";
-import { registerRelayE2E } from "./relayE2E";
-import type { TunnelWebSocket } from "./attachTunnel";
 
 vi.mock("./RemoteTerminal", () => ({
   RemoteTerminal: ({
@@ -1556,12 +1555,6 @@ function promptBody(id: string, multiSelect: boolean): Record<string, unknown> {
 }
 
 describe("reference chat lane review fixes", () => {
-  let unregisterMovedRelayE2E: (() => void) | null = null;
-  function clearMovedRelayE2E(): void {
-    unregisterMovedRelayE2E?.();
-    unregisterMovedRelayE2E = null;
-  }
-
   beforeEach(() => {
     StubWebSocket.instances = [];
     localStorage.clear();
@@ -1571,7 +1564,6 @@ describe("reference chat lane review fixes", () => {
   });
 
   afterEach(() => {
-    clearMovedRelayE2E();
     vi.useRealTimers();
     cleanup();
     localStorage.clear();
@@ -1874,8 +1866,8 @@ describe("reference chat lane review fixes", () => {
   const MOVED_HOST_ID = `${window.location.origin}/host/mach-1`;
 
   /** The connection is a saved machine record that does not yet name its relay origin. */
-  function seedSavedHost(): void {
-    clearMovedRelayE2E();
+  function seedSavedHost(): ReturnType<typeof stubRelayTunnels> {
+    const tunnels = stubRelayTunnels();
     remoteHostStore.reset();
     remoteHostStore.upsertHost({
       hostId: MOVED_HOST_ID,
@@ -1885,6 +1877,7 @@ describe("reference chat lane review fixes", () => {
       deviceToken: "test-token",
     } as unknown as Parameters<typeof remoteHostStore.upsertHost>[0]);
     remoteHostStore.setActiveHost(MOVED_HOST_ID);
+    return tunnels;
   }
 
   /**
@@ -1893,25 +1886,6 @@ describe("reference chat lane review fixes", () => {
    * gateway answer is scoped to the old base, so the chat target is null until it re-answers.
    */
   function moveTransportBase(): void {
-    clearMovedRelayE2E();
-    unregisterMovedRelayE2E = registerRelayE2E(MOVED_HOST_ID, {
-      fetchLike: async (pathAndQuery, init) => {
-        const response = await fetch(`${MOVED_HOST_ID}${pathAndQuery}`, {
-          method: init?.method,
-          headers: init?.headers,
-          body: init?.body as BodyInit | undefined,
-          signal: init?.signal,
-        });
-        const text = await response.text();
-        return {
-          status: response.status,
-          headers: { "Content-Type": "application/json" },
-          body: new TextEncoder().encode(text),
-        };
-      },
-      openWebSocket: async (pathAndQuery) =>
-        new StubWebSocket(`${MOVED_HOST_ID}${pathAndQuery}`) as unknown as TunnelWebSocket,
-    });
     act(() => {
       remoteHostStore.upsertHost({
         hostId: MOVED_HOST_ID,
@@ -1919,6 +1893,7 @@ describe("reference chat lane review fixes", () => {
         address: window.location.origin,
         machineId: "mach-1",
         relayOrigin: window.location.origin,
+        ...RELAY_ATTACH_INFO,
       } as unknown as Parameters<typeof remoteHostStore.upsertHost>[0]);
     });
   }
@@ -1943,6 +1918,55 @@ describe("reference chat lane review fixes", () => {
       expect(calls.filter((call) => call.method === "DELETE" && call.url.includes("/files/"))).toEqual([]);
       expect(screen.getByTestId("attachment-preview-att-1")).toBeInTheDocument();
       expect((screen.getByTestId("chat-composer-textarea") as HTMLTextAreaElement).value).toContain("@notes.txt");
+    } finally {
+      remoteHostStore.reset();
+    }
+  });
+
+  it("releases a file staged on a departed relay-paired host, without an account, through a tunnel to that host", async () => {
+    try {
+      const tunnels = seedSavedHost();
+      moveTransportBase();
+      let ownerId = REFERENCE_OWNER_ID;
+      const calls = installLane(({ url }) =>
+        url.includes("/api/v1/capabilities")
+          ? jsonResponse({ apiVersion: 1, machineId: "mach-1", daemonEpoch: DAEMON_EPOCH, referenceOwnerId: ownerId })
+          : undefined,
+      );
+      render(<RemoteApp />);
+      await laneReady();
+      await stageNotes();
+      await screen.findByTestId("attachment-preview-att-1");
+      const openedBeforeDeparture = tunnels.open.mock.calls.length;
+
+      // The record drops its relay origin, so the same page is now a plain gateway: the relay
+      // host's tunnel closes and another owner answers, which departs the lane target.
+      ownerId = "owner-pub-2";
+      act(() => {
+        remoteHostStore.upsertHost({
+          hostId: MOVED_HOST_ID,
+          name: "mach-1",
+          address: window.location.origin,
+          machineId: "mach-1",
+        } as unknown as Parameters<typeof remoteHostStore.upsertHost>[0]);
+      });
+
+      const released = () => tunnels.of("mach-1").fetchLike.mock.calls.filter(
+        ([path, init]) => init?.method === "DELETE" && path.includes(`/reference-chat/${SESSION_ID}/files/att-1`),
+      );
+      await waitFor(() => expect(released()).toHaveLength(1));
+      expect(released()[0]![0]).toContain(`ownerId=${REFERENCE_OWNER_ID}`);
+      expect(released()[0]![1]?.headers).toEqual({ Authorization: "Bearer test-token" });
+      // A tunnel of its own, to the departed host, closed again once the host answered.
+      expect(tunnels.open.mock.calls.slice(openedBeforeDeparture)).toEqual([
+        [expect.objectContaining({ relayOrigin: window.location.origin, machineId: "mach-1", bearer: "test-token" })],
+      ]);
+      const releaseTunnel = tunnels.open.mock.results[openedBeforeDeparture]!.value as { isClosed: boolean };
+      await waitFor(() => expect(releaseTunnel.isClosed).toBe(true));
+      // The only DELETE that left the page is the one the tunnel carried.
+      expect(calls.filter((call) => call.method === "DELETE").map((call) => call.url)).toEqual([
+        `${window.location.origin}/host/mach-1${released()[0]![0]}`,
+      ]);
     } finally {
       remoteHostStore.reset();
     }

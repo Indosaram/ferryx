@@ -1,7 +1,16 @@
 //! Same-target remote terminal runtime. SSH child ownership remains in `ssh::bridge`.
 use super::output_hub::TerminalOutputHub;
 use crate::scoped_contracts::TargetRef;
-use crate::ssh::{bridge::*, helper_setup::HelperLocation, runtime::RemoteEnvironment, SshHost};
+use crate::ssh::bridge::*;
+#[cfg(test)]
+use crate::ssh::{helper_setup::HelperLocation, runtime::RemoteEnvironment, SshHost};
+#[cfg(feature = "local-split-qa")]
+pub(crate) use ferryx_daemon_client::terminal::remote::TransportQaOwnerEvent;
+pub(crate) use ferryx_daemon_client::terminal::remote::INPUT_QUEUE_TIMEOUT;
+pub use ferryx_daemon_client::terminal::remote::{
+    RemoteConnectionState, RemoteReplayGap, RemoteSessionConfig, RemoteSessionDescriptor,
+    RemoteSessionDetails,
+};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -16,57 +25,14 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
 type Rpc<'a, T> = Pin<Box<dyn Future<Output = Result<T, BridgeError>> + Send + 'a>>;
 pub type RemoteOperation = Pin<Box<dyn Future<Output = Result<(), RemoteFailure>> + Send>>;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteSessionConfig {
-    pub host: SshHost,
-    pub environment: RemoteEnvironment,
-    pub helper: HelperLocation,
-    pub project_id: String,
-    pub project_path: String,
-    pub worktree: Option<String>,
-    /// Opaque launcher identity; never interpreted as an agent resume command.
-    pub agent_identity: Option<serde_json::Value>,
-}
+pub use ferryx_terminal::{RemoteFailure, RemoteFailureKind};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteSessionDescriptor {
-    pub backend_session_id: String,
-    pub target: TargetRef,
-    pub config: RemoteSessionConfig,
-    pub client_request_id: String,
-    pub remote_cursor: RemoteCursor,
-    pub cols: u16,
-    pub rows: u16,
+/// Classifies a bridge error. The failure type lives below the SSH bridge, so this is a trait.
+pub trait RemoteFailureFromBridge {
+    fn from_bridge(error: &BridgeError) -> Self;
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum RemoteFailureKind {
-    Transport,
-    Authentication,
-    Missing,
-    Expired,
-    Protocol,
-    Busy,
-    StaleGeneration,
-    Disconnected,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
-#[error("{kind:?}: {message}")]
-pub struct RemoteFailure {
-    pub kind: RemoteFailureKind,
-    pub message: String,
-}
-impl RemoteFailure {
-    fn new(kind: RemoteFailureKind, message: impl Into<String>) -> Self {
-        Self {
-            kind,
-            message: message.into(),
-        }
-    }
-    pub fn from_bridge(error: &BridgeError) -> Self {
+impl RemoteFailureFromBridge for RemoteFailure {
+    fn from_bridge(error: &BridgeError) -> Self {
         let text = error.to_string();
         let kind = match error {
             BridgeError::TargetNotFound => RemoteFailureKind::Missing,
@@ -79,9 +45,9 @@ impl RemoteFailure {
                 let stage = details
                     .and_then(|d| d.get("stage"))
                     .and_then(|v| v.as_str());
-                if error.code == crate::ipc::IpcErrorCode::CliExecutableNotFound {
+                if error.code == ferryx_foundation::ipc_error::IpcErrorCode::CliExecutableNotFound {
                     RemoteFailureKind::Missing
-                } else if error.code != crate::ipc::IpcErrorCode::IoError {
+                } else if error.code != ferryx_foundation::ipc_error::IpcErrorCode::IoError {
                     RemoteFailureKind::Protocol
                 } else if stage == Some("transport") {
                     RemoteFailureKind::Transport
@@ -126,32 +92,6 @@ fn ssh_stderr_failure_kind(stderr: &str) -> RemoteFailureKind {
         RemoteFailureKind::Transport
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum RemoteConnectionState {
-    Connected,
-    Reconnecting,
-    Disconnected,
-    Expired,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteReplayGap {
-    pub requested_after_cursor: RemoteCursor,
-    pub available_from_cursor: RemoteCursor,
-}
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteSessionDetails {
-    pub descriptor: RemoteSessionDescriptor,
-    pub state: RemoteConnectionState,
-    pub generation: u64,
-    pub attempts: u32,
-    pub failure: Option<RemoteFailure>,
-    pub replay_gap: Option<RemoteReplayGap>,
-    pub pid: Option<RemotePid>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteExportState {
@@ -161,6 +101,8 @@ pub struct RemoteExportState {
     pub pid: Option<RemotePid>,
     pub bridge_transfer: Option<SshBridgeTransferState>,
 }
+
+pub(crate) use ferryx_terminal::output_hub::clean_replay;
 
 pub(crate) trait AgentStateSink: Send + Sync {
     /// Synchronously accept an agent state update. Returns true if accepted (or already in that state).
@@ -347,8 +289,6 @@ pub(crate) struct Session {
 }
 const MAX_PENDING_OPERATIONS: usize = 17;
 const MAX_PENDING_BYTES: usize = 256 * 1024;
-pub(crate) const INPUT_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
-
 struct QueuePermits {
     allocated_entries: usize,
     allocated_bytes: usize,
@@ -421,17 +361,6 @@ pub struct RemoteRuntime {
     transport_qa_audit: Arc<parking_lot::Mutex<HashMap<String, Vec<TransportQaOwnerEvent>>>>,
 }
 
-#[cfg(feature = "local-split-qa")]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct TransportQaOwnerEvent {
-    pub sequence: u64,
-    pub operation: String,
-    pub outcome: String,
-    pub backend_session_id: String,
-    pub target: TargetRef,
-    pub generation: Option<u64>,
-}
 /// Transport outages are retried with a bounded backoff (250 ms doubling up to
 /// 2^MAX_BACKOFF_SHIFT, i.e. 32 s) until the host answers, the user closes the session, a
 /// non-transport failure pauses recovery. Transport failures never prove process death, so
@@ -918,7 +847,7 @@ impl RemoteRuntime {
             queue_permits: permits,
             demand,
         });
-        tokio::spawn(queue_worker(
+        ferryx_foundation::task::spawn(queue_worker(
             queue_rx,
             Arc::downgrade(&entry),
             self.hub.clone(),
@@ -1124,7 +1053,7 @@ impl RemoteRuntime {
         let sink = Arc::clone(&self.agent_sink);
         let bg_slots = Arc::clone(&self.background_read_slots);
         let bg_interval = self.background_coalesce_interval;
-        state.task = Some(tokio::spawn(async move {
+        state.task = Some(ferryx_foundation::task::spawn(async move {
             run(
                 e,
                 hub,
@@ -1572,7 +1501,7 @@ impl RemoteRuntime {
             queue_permits: permits,
             demand,
         });
-        tokio::spawn(queue_worker(
+        ferryx_foundation::task::spawn(queue_worker(
             queue_rx,
             Arc::downgrade(&entry),
             self.hub.clone(),
@@ -2455,74 +2384,6 @@ async fn queue_worker(
             let _ = drained.reply.send(outcome.clone());
         }
     }
-}
-
-/// Cleans a remote replay in place and remaps the segment offsets onto the cleaned bytes.
-///
-/// Segments address the flat history by byte offset, so offsets and bytes must move together:
-/// removing bytes from the middle would otherwise leave a later segment pointing at the wrong
-/// place, and `feed_attachment_history` would resize the parser for one segment while feeding it
-/// another's bytes. `removed` is ascending and disjoint, so subtracting the bytes removed before
-/// an offset yields a monotone map that preserves the partition.
-pub(crate) fn clean_replay(
-    attachment: &mut crate::terminal::output_hub::SessionAttachment,
-    ranges: Vec<crate::terminal::output_hub::HistoryRange>,
-    after_sequence: Option<u64>,
-) -> Vec<crate::terminal::output_hub::HistoryRange> {
-    let start = attachment.snapshot.history_start_sequence;
-    clean_replay_history(
-        &mut attachment.snapshot.history,
-        start,
-        ranges,
-        after_sequence,
-    )
-}
-
-/// [`clean_replay`] for history read without an attachment (the grid mirror's deep-scroll parse).
-pub(crate) fn clean_replay_history(
-    history: &mut Vec<u8>,
-    history_start_sequence: Option<u64>,
-    ranges: Vec<crate::terminal::output_hub::HistoryRange>,
-    after_sequence: Option<u64>,
-) -> Vec<crate::terminal::output_hub::HistoryRange> {
-    use crate::terminal::output_hub::{retained_history, HistoryRange};
-
-    let original = std::mem::take(history);
-    let cleanup =
-        retained_history::ReplayCleanup::for_request(after_sequence, history_start_sequence);
-    let (cleaned, removed) = retained_history::clean_replay_bytes(&original, cleanup);
-    if removed.is_empty() {
-        *history = original;
-        return ranges;
-    }
-    // Bytes removed strictly before `offset`; the part of a run `offset` falls inside also
-    // counts, because those bytes precede it in the cleaned buffer.
-    let shifted = |offset: usize| -> usize {
-        removed
-            .iter()
-            .map(|(start, len)| {
-                let end = start + len;
-                if offset >= end {
-                    *len
-                } else {
-                    offset.saturating_sub(*start)
-                }
-            })
-            .sum()
-    };
-    *history = cleaned;
-    ranges
-        .into_iter()
-        .map(|range| HistoryRange {
-            cols: range.cols,
-            rows: range.rows,
-            start: range.start - shifted(range.start),
-            // A segment wholly inside a removed run collapses to empty. Keeping it is
-            // deliberate: the hub emits empty ranges of its own to carry geometry, and
-            // dropping one here would change which size the parser ends at.
-            end: (range.end - shifted(range.end)).max(range.start - shifted(range.start)),
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -3512,95 +3373,5 @@ mod tests {
             guard1.terminate_and_wait();
             guard2.terminate_and_wait();
         }
-    }
-
-    #[test]
-    fn clean_replay_strips_queries_and_remaps_segment_offsets() {
-        use crate::terminal::output_hub::{HistoryRange, SessionAttachment};
-
-        // Given: a replay split into two segments where the first segment holds a complete query,
-        // so the bytes before the second segment's start shrink. The boundary is a unit boundary,
-        // which is what the hub's resize ledger produces - never the middle of a sequence.
-        let history = b"prompt \x1b[5nsecond-segment".to_vec();
-        let boundary = 7 + b"\x1b[5n".len();
-        let ranges = vec![
-            HistoryRange {
-                cols: Some(80),
-                rows: Some(24),
-                start: 0,
-                end: boundary,
-            },
-            HistoryRange {
-                cols: Some(100),
-                rows: Some(30),
-                start: boundary,
-                end: history.len(),
-            },
-        ];
-        let (tx, receiver) = tokio::sync::broadcast::channel(4);
-        drop(tx);
-        let mut attachment = SessionAttachment {
-            snapshot: crate::terminal::output_hub::AttachmentSnapshot {
-                session_id: "remap".into(),
-                history_start_sequence: Some(1),
-                history_end_sequence: Some(2),
-                history,
-                history_segments: Vec::new(),
-                gap: None,
-                history_incomplete: false,
-            },
-            receiver,
-        };
-
-        // When: the replay is cleaned.
-        let mapped = clean_replay(&mut attachment, ranges, None);
-
-        // Then: the query is gone and the second segment still starts exactly where its bytes do,
-        // so slicing the cleaned history by these offsets yields the original segment text.
-        assert!(!attachment
-            .snapshot
-            .history
-            .windows(4)
-            .any(|w| w == b"\x1b[5n"));
-        let second = &attachment.snapshot.history[mapped[1].start..mapped[1].end];
-        assert_eq!(
-            second, b"second-segment",
-            "offsets point at the wrong bytes"
-        );
-        assert_eq!(
-            &attachment.snapshot.history[mapped[0].start..mapped[0].end],
-            b"prompt "
-        );
-    }
-
-    #[test]
-    fn clean_replay_leaves_a_query_free_replay_byte_identical() {
-        use crate::terminal::output_hub::{HistoryRange, SessionAttachment};
-
-        let history = b"no queries here\r\n".to_vec();
-        let ranges = vec![HistoryRange {
-            cols: Some(80),
-            rows: Some(24),
-            start: 0,
-            end: history.len(),
-        }];
-        let (tx, receiver) = tokio::sync::broadcast::channel(4);
-        drop(tx);
-        let mut attachment = SessionAttachment {
-            snapshot: crate::terminal::output_hub::AttachmentSnapshot {
-                session_id: "clean".into(),
-                history_start_sequence: Some(1),
-                history_end_sequence: Some(1),
-                history: history.clone(),
-                history_segments: Vec::new(),
-                gap: None,
-                history_incomplete: false,
-            },
-            receiver,
-        };
-        let mapped = clean_replay(&mut attachment, ranges, None);
-        assert_eq!(attachment.snapshot.history, history);
-        assert_eq!(mapped[0].start, 0);
-        assert_eq!(mapped[0].end, history.len());
     }
 }

@@ -1140,13 +1140,13 @@ fn install_pty_resize_dispatcher(
             tracing::warn!(session_id, %error, "Failed to queue native terminal PTY redraw");
         }
     }));
-    tauri::async_runtime::spawn(async move {
+    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
         dispatch_pty_resizes(receiver, |session_id, cols, rows| {
             let daemon_client = Arc::clone(&daemon_client);
             async move { daemon_client.resize_terminal(&session_id, cols, rows).await }
         })
         .await;
-    });
+    }));
 }
 
 /// Optional replay cursor (audit M6): when the caller knows the engine already holds
@@ -1157,11 +1157,11 @@ fn notify_session_visibility<R: Runtime>(app: &AppHandle<R>, session_id: &str, v
     };
     let daemon_client = Arc::clone(daemon_client.inner());
     let session_id = session_id.to_owned();
-    tauri::async_runtime::spawn(async move {
+    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
         let _ = daemon_client
             .set_session_visibility(&session_id, visible)
             .await;
-    });
+    }));
 }
 
 #[tauri::command]
@@ -2250,7 +2250,7 @@ fn schedule_native_terminal_input_receipt<R: Runtime>(
     let receipt_app = app.clone();
     let receipt_state = state.clone();
     let receipt_session = session_id.to_string();
-    tauri::async_runtime::spawn(async move {
+    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
         loop {
             {
                 let mut pending = PENDING_INPUT_RECEIPTS.lock();
@@ -2284,7 +2284,7 @@ fn schedule_native_terminal_input_receipt<R: Runtime>(
                 }
             }
         }
-    });
+    }));
 }
 
 /// Sessions with an input-receipt delivery task in flight; the flag is true when another
@@ -2798,9 +2798,12 @@ pub async fn cmd_native_terminal_copy_selection<R: Runtime>(
         let _ = app;
         if !text.is_empty() {
             let selection = text.clone();
-            let written = tokio::task::spawn_blocking(move || write_native_clipboard(&selection))
-                .await
-                .map_err(|err| IpcError::internal(format!("Clipboard write task failed: {err}")))?;
+            let written =
+                ferryx_foundation::task::spawn_blocking(move || write_native_clipboard(&selection))
+                    .await
+                    .map_err(|err| {
+                        IpcError::internal(format!("Clipboard write task failed: {err}"))
+                    })?;
             if !written {
                 return Err(IpcError::internal(
                     "Failed to write selection to Windows clipboard",
@@ -2813,9 +2816,12 @@ pub async fn cmd_native_terminal_copy_selection<R: Runtime>(
         let _ = app;
         if !text.is_empty() {
             let selection = text.clone();
-            let written = tokio::task::spawn_blocking(move || write_native_clipboard(&selection))
-                .await
-                .map_err(|err| IpcError::internal(format!("Clipboard write task failed: {err}")))?;
+            let written =
+                ferryx_foundation::task::spawn_blocking(move || write_native_clipboard(&selection))
+                    .await
+                    .map_err(|err| {
+                        IpcError::internal(format!("Clipboard write task failed: {err}"))
+                    })?;
             if !written {
                 return Err(IpcError::internal(
                     "Failed to write selection to Linux system clipboard (no Wayland/X11 clipboard helper accepted the selection)",
@@ -2862,7 +2868,7 @@ pub async fn cmd_clipboard_write_text<R: Runtime>(
     #[cfg(not(target_os = "macos"))]
     let written = {
         let _ = app;
-        tokio::task::spawn_blocking(move || write_native_clipboard(&text))
+        ferryx_foundation::task::spawn_blocking(move || write_native_clipboard(&text))
             .await
             .map_err(|err| IpcError::internal(format!("Clipboard write task failed: {err}")))?
     };
@@ -4373,7 +4379,7 @@ pub async fn cmd_native_terminal_clipboard_content<R: Runtime>(
     #[cfg(target_os = "windows")]
     {
         let _ = window;
-        let (content, types) = tokio::task::spawn_blocking(read_native_pasteboard)
+        let (content, types) = ferryx_foundation::task::spawn_blocking(read_native_pasteboard)
             .await
             .unwrap_or_else(|_| (NativeTerminalClipboardContent::Empty, Vec::new()));
         if cfg!(debug_assertions)
@@ -4417,7 +4423,7 @@ pub async fn cmd_native_terminal_clipboard_content<R: Runtime>(
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = window;
-        let (content, types) = tokio::task::spawn_blocking(read_native_pasteboard)
+        let (content, types) = ferryx_foundation::task::spawn_blocking(read_native_pasteboard)
             .await
             .unwrap_or_else(|_| (NativeTerminalClipboardContent::Empty, Vec::new()));
         if cfg!(debug_assertions)
@@ -5215,7 +5221,7 @@ mod tests {
         let (_output_tx, messages) = tokio::sync::mpsc::channel(1);
         let stream_task = tokio::spawn(std::future::pending());
         state
-            .attach_daemon_attachment_with_bounds::<tauri::test::MockRuntime>(
+            .attach_daemon_attachment_with_bounds::<tauri::AppHandle<tauri::test::MockRuntime>>(
                 "session-test-barrier",
                 crate::daemon::DaemonAttachment {
                     session_id: "session-test-barrier".into(),
@@ -5804,51 +5810,6 @@ mod tests {
     }
 
     #[test]
-    fn authoritative_mouse_event_uses_rendered_physical_size_and_cell_metrics() {
-        let bounds = LogicalBounds {
-            x: 0.0,
-            y: 0.0,
-            width: 800.0,
-            height: 600.0,
-            scale_factor: 2.0,
-        };
-        let cell_metrics = crate::native_terminal::composition::CellMetrics {
-            width_px: 10,
-            height_px: 20,
-        };
-
-        let event = authoritative_mouse_event(&test_mouse_event(None), &bounds, &cell_metrics)
-            .expect("authoritative mouse event");
-        let size = event.size.expect("authoritative renderer size");
-
-        assert_eq!(size.screen_width, 1600);
-        assert_eq!(size.screen_height, 1200);
-        assert_eq!(size.cell_width, 10);
-        assert_eq!(size.cell_height, 20);
-    }
-
-    #[test]
-    fn authoritative_mouse_event_scales_logical_position_to_physical_pixels() {
-        let bounds = LogicalBounds {
-            x: 0.0,
-            y: 0.0,
-            width: 800.0,
-            height: 600.0,
-            scale_factor: 2.0,
-        };
-        let cell_metrics = crate::native_terminal::composition::CellMetrics {
-            width_px: 10,
-            height_px: 20,
-        };
-
-        let event = authoritative_mouse_event(&test_mouse_event(None), &bounds, &cell_metrics)
-            .expect("authoritative mouse event");
-
-        assert_eq!(event.position.x, 21.0);
-        assert_eq!(event.position.y, 40.5);
-    }
-
-    #[test]
     fn authoritative_mouse_event_replaces_frontend_renderer_size() {
         let bounds = LogicalBounds {
             x: 0.0,
@@ -5871,24 +5832,25 @@ mod tests {
             padding_right: 8,
             padding_left: 8,
         };
+        let expected_size = Some(MouseRendererSize {
+            screen_width: 1600,
+            screen_height: 1200,
+            cell_width: 10,
+            cell_height: 20,
+            padding_top: 0,
+            padding_bottom: 0,
+            padding_right: 0,
+            padding_left: 0,
+        });
 
-        let event =
-            authoritative_mouse_event(&test_mouse_event(Some(bogus_size)), &bounds, &cell_metrics)
-                .expect("authoritative mouse event");
-
-        assert_eq!(
-            event.size,
-            Some(MouseRendererSize {
-                screen_width: 1600,
-                screen_height: 1200,
-                cell_width: 10,
-                cell_height: 20,
-                padding_top: 0,
-                padding_bottom: 0,
-                padding_right: 0,
-                padding_left: 0,
-            })
-        );
+        for initial_size in [None, Some(bogus_size)] {
+            let event =
+                authoritative_mouse_event(&test_mouse_event(initial_size), &bounds, &cell_metrics)
+                    .expect("authoritative mouse event");
+            assert_eq!(event.position.x, 21.0);
+            assert_eq!(event.position.y, 40.5);
+            assert_eq!(event.size, expected_size);
+        }
     }
 
     #[test]
@@ -5909,60 +5871,62 @@ mod tests {
 
     #[test]
     fn test_classify_clipboard_content_prefers_non_empty_text() {
-        assert_eq!(
-            classify_clipboard_content(Some("hello".to_string()), &[]),
-            NativeTerminalClipboardContent::Text {
-                text: "hello".to_string()
-            }
-        );
-        assert_eq!(
-            classify_clipboard_content(Some("hello".to_string()), &["public.png".to_string()]),
-            NativeTerminalClipboardContent::Text {
-                text: "hello".to_string()
-            }
-        );
-        assert_eq!(
-            classify_clipboard_content(Some("hello".to_string()), &["public.file-url".to_string()]),
-            NativeTerminalClipboardContent::Text {
-                text: "hello".to_string()
-            }
-        );
-    }
-
-    #[test]
-    fn test_classify_clipboard_content_image_when_image_uti_or_non_empty_types() {
-        assert_eq!(
-            classify_clipboard_content(None, &["public.png".to_string()]),
-            NativeTerminalClipboardContent::Image
-        );
-        assert_eq!(
-            classify_clipboard_content(Some("".to_string()), &["public.png".to_string()]),
-            NativeTerminalClipboardContent::Image
-        );
-        assert_eq!(
-            classify_clipboard_content(None, &["public.jpeg".to_string()]),
-            NativeTerminalClipboardContent::Image
-        );
-        assert_eq!(
-            classify_clipboard_content(None, &["public.file-url".to_string()]),
-            NativeTerminalClipboardContent::Image
-        );
-        assert_eq!(
-            classify_clipboard_content(Some("".to_string()), &["public.file-url".to_string()]),
-            NativeTerminalClipboardContent::Image
-        );
-    }
-
-    #[test]
-    fn test_classify_clipboard_content_empty_when_no_text_and_empty_types() {
-        assert_eq!(
-            classify_clipboard_content(None, &[]),
-            NativeTerminalClipboardContent::Empty
-        );
-        assert_eq!(
-            classify_clipboard_content(Some("".to_string()), &[]),
-            NativeTerminalClipboardContent::Empty
-        );
+        for (text, types, expected) in [
+            (
+                Some("hello"),
+                vec![],
+                NativeTerminalClipboardContent::Text {
+                    text: "hello".to_string(),
+                },
+            ),
+            (
+                Some("hello"),
+                vec!["public.png"],
+                NativeTerminalClipboardContent::Text {
+                    text: "hello".to_string(),
+                },
+            ),
+            (
+                Some("hello"),
+                vec!["public.file-url"],
+                NativeTerminalClipboardContent::Text {
+                    text: "hello".to_string(),
+                },
+            ),
+            (
+                None,
+                vec!["public.png"],
+                NativeTerminalClipboardContent::Image,
+            ),
+            (
+                Some(""),
+                vec!["public.png"],
+                NativeTerminalClipboardContent::Image,
+            ),
+            (
+                None,
+                vec!["public.jpeg"],
+                NativeTerminalClipboardContent::Image,
+            ),
+            (
+                None,
+                vec!["public.file-url"],
+                NativeTerminalClipboardContent::Image,
+            ),
+            (
+                Some(""),
+                vec!["public.file-url"],
+                NativeTerminalClipboardContent::Image,
+            ),
+            (None, vec![], NativeTerminalClipboardContent::Empty),
+            (Some(""), vec![], NativeTerminalClipboardContent::Empty),
+        ] {
+            let owned_types: Vec<String> = types.into_iter().map(str::to_string).collect();
+            assert_eq!(
+                classify_clipboard_content(text.map(str::to_string), &owned_types),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -6208,55 +6172,65 @@ mod tests {
 
     #[test]
     fn test_classify_windows_clipboard_prefers_text() {
-        let text = Some("Hello Windows".to_string());
-        let format_ids = vec![CF_UNICODETEXT_ID, CF_BITMAP_ID];
-        let format_names = vec!["PNG".to_string()];
-        assert_eq!(
-            classify_windows_clipboard(text, &format_ids, &format_names),
-            NativeTerminalClipboardContent::Text {
-                text: "Hello Windows".to_string()
-            }
-        );
-    }
-
-    #[test]
-    fn test_classify_windows_clipboard_image_when_bitmap_dib_hdrop_or_custom_image() {
-        assert_eq!(
-            classify_windows_clipboard(None, &[CF_BITMAP_ID], &[]),
-            NativeTerminalClipboardContent::Image
-        );
-        assert_eq!(
-            classify_windows_clipboard(None, &[CF_DIB_ID], &[]),
-            NativeTerminalClipboardContent::Image
-        );
-        assert_eq!(
-            classify_windows_clipboard(None, &[CF_DIBV5_ID], &[]),
-            NativeTerminalClipboardContent::Image
-        );
-        assert_eq!(
-            classify_windows_clipboard(None, &[CF_HDROP_ID], &[]),
-            NativeTerminalClipboardContent::Image
-        );
-        assert_eq!(
-            classify_windows_clipboard(None, &[49152], &["PNG".to_string()]),
-            NativeTerminalClipboardContent::Image
-        );
-        assert_eq!(
-            classify_windows_clipboard(Some("".to_string()), &[CF_BITMAP_ID], &[]),
-            NativeTerminalClipboardContent::Image
-        );
-    }
-
-    #[test]
-    fn test_classify_windows_clipboard_empty_when_no_text_or_image() {
-        assert_eq!(
-            classify_windows_clipboard(None, &[], &[]),
-            NativeTerminalClipboardContent::Empty
-        );
-        assert_eq!(
-            classify_windows_clipboard(Some("".to_string()), &[], &[]),
-            NativeTerminalClipboardContent::Empty
-        );
+        for (text, format_ids, format_names, expected) in [
+            (
+                Some("Hello Windows"),
+                vec![CF_UNICODETEXT_ID, CF_BITMAP_ID],
+                vec!["PNG"],
+                NativeTerminalClipboardContent::Text {
+                    text: "Hello Windows".to_string(),
+                },
+            ),
+            (
+                None,
+                vec![CF_BITMAP_ID],
+                vec![],
+                NativeTerminalClipboardContent::Image,
+            ),
+            (
+                None,
+                vec![CF_DIB_ID],
+                vec![],
+                NativeTerminalClipboardContent::Image,
+            ),
+            (
+                None,
+                vec![CF_DIBV5_ID],
+                vec![],
+                NativeTerminalClipboardContent::Image,
+            ),
+            (
+                None,
+                vec![CF_HDROP_ID],
+                vec![],
+                NativeTerminalClipboardContent::Image,
+            ),
+            (
+                None,
+                vec![49152],
+                vec!["PNG"],
+                NativeTerminalClipboardContent::Image,
+            ),
+            (
+                Some(""),
+                vec![CF_BITMAP_ID],
+                vec![],
+                NativeTerminalClipboardContent::Image,
+            ),
+            (None, vec![], vec![], NativeTerminalClipboardContent::Empty),
+            (
+                Some(""),
+                vec![],
+                vec![],
+                NativeTerminalClipboardContent::Empty,
+            ),
+        ] {
+            let owned_names: Vec<String> = format_names.into_iter().map(str::to_string).collect();
+            assert_eq!(
+                classify_windows_clipboard(text.map(str::to_string), &format_ids, &owned_names),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -6344,51 +6318,49 @@ mod tests {
 
     #[test]
     fn test_classify_linux_clipboard_prefers_text_over_image_types() {
-        assert_eq!(
-            classify_linux_clipboard(
-                Some("Hello Linux".to_string()),
-                &["image/png".to_string(), "text/plain".to_string()]
+        for (text, types, expected) in [
+            (
+                Some("Hello Linux"),
+                vec!["image/png", "text/plain"],
+                NativeTerminalClipboardContent::Text {
+                    text: "Hello Linux".to_string(),
+                },
             ),
-            NativeTerminalClipboardContent::Text {
-                text: "Hello Linux".to_string()
-            }
-        );
-    }
-
-    #[test]
-    fn test_classify_linux_clipboard_image_only_for_image_types() {
-        assert_eq!(
-            classify_linux_clipboard(None, &["image/png".to_string()]),
-            NativeTerminalClipboardContent::Image
-        );
-        assert_eq!(
-            classify_linux_clipboard(Some("".to_string()), &["image/jpeg".to_string()]),
-            NativeTerminalClipboardContent::Image
-        );
-        assert_eq!(
-            classify_linux_clipboard(None, &["text/uri-list".to_string()]),
-            NativeTerminalClipboardContent::Empty
-        );
-        assert_eq!(
-            classify_linux_clipboard(None, &[]),
-            NativeTerminalClipboardContent::Empty
-        );
-    }
-
-    #[test]
-    fn test_classify_linux_clipboard_image_wins_when_only_image_types_advertised() {
-        // The untyped text read can emit raw image bytes; the lossy decode makes them non-empty.
-        assert_eq!(
-            classify_linux_clipboard(Some("PNG\u{fffd}".to_string()), &["image/png".to_string()]),
-            NativeTerminalClipboardContent::Image
-        );
-        assert_eq!(
-            classify_linux_clipboard(
-                Some("garbage".to_string()),
-                &["image/jpeg".to_string(), "image/bmp".to_string()]
+            (
+                None,
+                vec!["image/png"],
+                NativeTerminalClipboardContent::Image,
             ),
-            NativeTerminalClipboardContent::Image
-        );
+            (
+                Some(""),
+                vec!["image/jpeg"],
+                NativeTerminalClipboardContent::Image,
+            ),
+            (
+                None,
+                vec!["text/uri-list"],
+                NativeTerminalClipboardContent::Empty,
+            ),
+            (None, vec![], NativeTerminalClipboardContent::Empty),
+            // The untyped text read can emit raw image bytes; the lossy decode makes them
+            // non-empty, so image-only advertised types still classify as Image.
+            (
+                Some("PNG\u{fffd}"),
+                vec!["image/png"],
+                NativeTerminalClipboardContent::Image,
+            ),
+            (
+                Some("garbage"),
+                vec!["image/jpeg", "image/bmp"],
+                NativeTerminalClipboardContent::Image,
+            ),
+        ] {
+            let owned_types: Vec<String> = types.into_iter().map(str::to_string).collect();
+            assert_eq!(
+                classify_linux_clipboard(text.map(str::to_string), &owned_types),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -6584,7 +6556,6 @@ mod tests {
         use crate::ipc::qa_barrier::{
             active_channel, deactivate, install, QaBarrierChannel, PRODUCER_ID, WRITE_BARRIER,
         };
-        use serde_json::Value;
 
         const RUN_ID: &str = "qa-run-writer";
         const OPERATION_ID: &str = "qa-op-writer";
@@ -6650,7 +6621,7 @@ mod tests {
             let (_output_tx, messages) = tokio::sync::mpsc::channel(1);
             let stream_task = tokio::spawn(std::future::pending());
             state
-                .attach_daemon_attachment_with_bounds::<tauri::test::MockRuntime>(
+                .attach_daemon_attachment_with_bounds::<tauri::AppHandle<tauri::test::MockRuntime>>(
                     "session-qa-writer",
                     crate::daemon::DaemonAttachment {
                         session_id: "session-qa-writer".into(),
@@ -6777,7 +6748,7 @@ mod tests {
             let (_output_tx, messages) = tokio::sync::mpsc::channel(1);
             let stream_task = tokio::spawn(std::future::pending());
             state
-                .attach_daemon_attachment_with_bounds::<tauri::test::MockRuntime>(
+                .attach_daemon_attachment_with_bounds::<tauri::AppHandle<tauri::test::MockRuntime>>(
                     "session-qa-wrong-op",
                     crate::daemon::DaemonAttachment {
                         session_id: "session-qa-wrong-op".into(),
@@ -6838,7 +6809,7 @@ mod tests {
             let (_output_tx, messages) = tokio::sync::mpsc::channel(1);
             let stream_task = tokio::spawn(std::future::pending());
             state
-                .attach_daemon_attachment_with_bounds::<tauri::test::MockRuntime>(
+                .attach_daemon_attachment_with_bounds::<tauri::AppHandle<tauri::test::MockRuntime>>(
                     "session-qa-no-channel",
                     crate::daemon::DaemonAttachment {
                         session_id: "session-qa-no-channel".into(),

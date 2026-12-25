@@ -20,8 +20,8 @@ use ferryx_hub::supervisor::session_control::AgentSessionControl;
 use ferryx_hub::supervisor::Admission;
 
 use super::HubLaunch;
-use crate::agent_control::AgentControlOp;
 use crate::remote::state::RemoteGatewayState;
+use ferryx_agent_control_proto::AgentControlOp;
 
 /// The autonomy service of one opened hub and everything built over its stores: the recovery
 /// scheduler and the engine's session tools. Held in the swappable
@@ -374,10 +374,11 @@ pub async fn fleet_sessions(state: &Arc<RemoteGatewayState>) -> Vec<FleetSession
     // Opt-in rolling summaries (T24): only written summary rows, only with the switch on. The
     // switch is read fresh from the hub env file, so off the runtime.
     if let Some(installed) = current() {
-        let enabled =
-            ferryx_hub::running_bot::spawn_blocking(ferryx_hub::sessions::summary::enabled_now)
-                .await
-                .unwrap_or(false);
+        let enabled = ferryx_hub::running_bot::spawn_blocking(ferryx_foundation::task::boxed_job(
+            ferryx_hub::sessions::summary::enabled_now,
+        ))
+        .await
+        .unwrap_or(false);
         ferryx_hub::fleet::apply_summaries(&installed.hub.pool, &mut overlaid, enabled).await;
     }
     overlaid
@@ -635,7 +636,7 @@ pub fn observed(
     let blocked = observation.prompt_id.is_some()
         || matches!(
             observation.state,
-            crate::agent_control::AgentControlState::Blocked
+            ferryx_agent_control_proto::AgentControlState::Blocked
         );
     if !blocked {
         let host = crate::remote::reference_chat::files::reference_host_id();
@@ -643,7 +644,9 @@ pub fn observed(
         return;
     }
     let (state, session_id) = (Arc::clone(state), observation.session_id.clone());
-    ferryx_hub::running_bot::spawn(async move { observe(&state, &session_id).await });
+    ferryx_hub::running_bot::spawn(ferryx_foundation::task::boxed(async move {
+        observe(&state, &session_id).await
+    }));
 }
 
 #[cfg(test)]

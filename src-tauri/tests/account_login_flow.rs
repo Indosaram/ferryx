@@ -1,9 +1,15 @@
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use std::sync::Arc;
 
 use ferryx_lib::account::mailer::{FileMailer, Mailer, MailerError};
 use ferryx_lib::account::service::AccountState;
 use ferryx_lib::account::store::{now_secs, token_hash, AccountStore, LoginCodeRecord};
 use serde_json::{json, Value};
+
+#[path = "support/account_store_scan.rs"]
+mod account_store_scan;
+use account_store_scan::persisted;
 
 struct FailingMailer;
 
@@ -107,9 +113,11 @@ async fn account_login_flow() {
 
     let store = AccountStore::load(data_dir.path()).expect("store");
     assert!(
-        !std::fs::read_to_string(data_dir.path().join("account-store.json"))
-            .expect("raw store")
-            .contains(&token),
+        persisted(data_dir.path(), &token_hash(&token)),
+        "the session is persisted by the hash of its bearer"
+    );
+    assert!(
+        !persisted(data_dir.path(), &token),
         "the session bearer must never be persisted in the clear"
     );
     assert_eq!(store.users.len(), 1);

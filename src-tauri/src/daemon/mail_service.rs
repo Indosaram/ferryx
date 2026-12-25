@@ -25,13 +25,13 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::browser::vault::keystore::{self, KeyStore};
-use crate::ipc::{IpcError, IpcErrorCode};
+pub use ferryx_daemon_client::daemon::mail_service::{
+    send_dedupe_key, MailStatus, MAIL_CAPABILITY,
+};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 
 /// The keystore account of the mail store key.
 const KEY_ACCOUNT: &str = "ferryx-mail-store-key";
-
-/// Advertised in `GetCapabilities` by a daemon that serves `Mail` and `SubscribeMail`.
-pub const MAIL_CAPABILITY: &str = "mailV1";
 
 /// Wire code of a mail method refused to a process inside a Ferryx pane.
 pub const MAIL_OWNER_ONLY: &str = "MAIL_OWNER_ONLY";
@@ -137,16 +137,6 @@ fn open_at(
     })
 }
 
-/// Read-only readiness state of the daemon-owned mail store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MailStatus {
-    /// True once `<data>/mail/mail.db` exists on disk (or the store is already open).
-    pub configured: bool,
-    /// True once the store is open and sync/scheduler workers are running.
-    pub opened: bool,
-}
-
 /// Returns whether mail has been configured on this machine and whether it is currently open,
 /// without creating `mail.db` or touching the OS keystore.
 pub async fn status() -> MailStatus {
@@ -156,7 +146,7 @@ pub async fn status() -> MailStatus {
             opened: true,
         };
     }
-    let configured = crate::ipc::run_blocking(|| {
+    let configured = ferryx_foundation::blocking::run_blocking(|| {
         Ok(data_dir().is_some_and(|dir| ferryx_mail::host::db_path(&dir).exists()))
     })
     .await
@@ -178,7 +168,7 @@ pub async fn open_if_configured() -> bool {
     if OPENED.get().is_some() {
         return true;
     }
-    let used = crate::ipc::run_blocking(|| {
+    let used = ferryx_foundation::blocking::run_blocking(|| {
         Ok(data_dir().is_some_and(|dir| ferryx_mail::host::db_path(&dir).exists()))
     })
     .await
@@ -227,7 +217,7 @@ pub async fn ensure_open() -> Result<ferryx_mail::host::EventSender, IpcError> {
             return Err(error);
         }
     }
-    let opened = crate::ipc::run_blocking(|| {
+    let opened = ferryx_foundation::blocking::run_blocking(|| {
         let dir = data_dir().ok_or_else(|| {
             IpcError::new(
                 IpcErrorCode::Custom("MAIL_UNAVAILABLE".into()),
@@ -322,7 +312,7 @@ pub async fn import_legacy(
         .as_slice()
         .try_into()
         .map_err(|_| failed("the Maho credential key must be 32 bytes".into()))?;
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         let dir = data_dir().ok_or_else(|| failed("no Ferryx data directory".into()))?;
         let keystore = keystore::platform(&dir.join("mail"));
         let result = store_key(keystore.as_ref()).and_then(|key| {
@@ -394,7 +384,7 @@ impl ferryx_hub::inbox_mail::MailSource for HubMailSource {
             MailCursor::Seq(seq) => (seq, None),
             MailCursor::LegacyDate(at) => (0, Some(at.to_rfc3339())),
         };
-        let rows = crate::ipc::run_blocking(move || {
+        let rows = ferryx_foundation::blocking::run_blocking(move || {
             let ctx =
                 ferryx_mail::state::ctx().map_err(|error| IpcError::internal(error.to_string()))?;
             ferryx_mail::read::inbox_after_seq(&ctx, after_seq, not_before.as_deref(), limit as i64)
@@ -439,7 +429,7 @@ impl ferryx_hub::inbox_mail::MailSource for HubMailSource {
         if OPENED.get().is_none() {
             return Ok(Vec::new());
         }
-        crate::ipc::run_blocking(|| {
+        ferryx_foundation::blocking::run_blocking(|| {
             let ctx =
                 ferryx_mail::state::ctx().map_err(|error| IpcError::internal(error.to_string()))?;
             ferryx_mail::read::ai_excluded_accounts(&ctx)
@@ -454,7 +444,7 @@ impl ferryx_hub::inbox_mail::MailSource for HubMailSource {
             return Ok(None);
         }
         let email_id = email_id.to_owned();
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             let ctx =
                 ferryx_mail::state::ctx().map_err(|error| IpcError::internal(error.to_string()))?;
             ferryx_mail::read::body_text(&ctx, &email_id)
@@ -506,34 +496,6 @@ fn sends() -> std::sync::MutexGuard<'static, HashMap<[u8; 32], SendSlot>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// The idempotency key of a call that sends mail (`SendEmail`, `CallBackend` `SendEmail` /
-/// `AgentSendEmail`): a digest of the method and its exact arguments. `None` for every other
-/// method.
-///
-/// A client gives a mail method `MAIL_REQUEST_TIMEOUT` (120 s) and reports an ambiguous
-/// delivery when it runs out, while the daemon keeps sending; the user's retry carries the
-/// same arguments, so it joins the running send or gets the delivered send's answer instead
-/// of sending a second copy.
-pub fn send_dedupe_key(method: &str, args: &serde_json::Value) -> Option<[u8; 32]> {
-    use sha2::{Digest, Sha256};
-    let sends = match method {
-        "SendEmail" => true,
-        "CallBackend" => matches!(
-            args.get(0).and_then(serde_json::Value::as_str),
-            Some("SendEmail" | "AgentSendEmail")
-        ),
-        _ => false,
-    };
-    if !sends {
-        return None;
-    }
-    let mut digest = Sha256::new();
-    digest.update(method.as_bytes());
-    digest.update([0u8]);
-    digest.update(serde_json::to_vec(args).unwrap_or_default());
-    Some(digest.finalize().into())
-}
-
 /// Runs `send` at most once per key while it runs and for [`SENT_REPLAY_WINDOW`] after it
 /// succeeded. The send runs on its own task, so a client that hangs up cannot cancel it
 /// half-way. A failed send is forgotten: retrying it sends again.
@@ -577,7 +539,7 @@ where
             }
         },
         Role::Run(tx) => {
-            let task = tokio::spawn(async move {
+            let task = ferryx_foundation::task::spawn(async move {
                 let result = send.await;
                 {
                     let mut slots = sends();

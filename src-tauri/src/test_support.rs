@@ -3,6 +3,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+/// Every lib test runs under a throwaway home; see the module.
+#[path = "../tests/support/hermetic_home.rs"]
+pub(crate) mod hermetic_home;
+
 pub(crate) fn ferryx_cli_binary() -> &'static Path {
     static CLI: OnceLock<PathBuf> = OnceLock::new();
     CLI.get_or_init(|| {
@@ -207,6 +211,46 @@ pub(crate) fn remove_root(root: tempfile::TempDir) -> std::io::Result<()> {
     }
 }
 
+/// A pane program that runs as `mhc`: `cat` under that name prints a marker, then idles on the PTY.
+///
+/// A spawn returns once the child's exec is under way, which on Linux is before the new argv is
+/// in place: the process table then shows `[comm]` and the owner walk proves nothing. The marker
+/// is written by the program itself, so reading it is proof the walk can see `mhc`.
+#[cfg(unix)]
+pub(crate) fn mhc_command(bin: &std::path::Path) -> portable_pty::CommandBuilder {
+    let marker = bin.join("running");
+    std::fs::write(&marker, MHC_RUNNING).unwrap();
+    let mhc = bin.join("mhc");
+    std::os::unix::fs::symlink("/bin/cat", &mhc).unwrap();
+    let mut command = portable_pty::CommandBuilder::new(&mhc);
+    command.arg(&marker);
+    command.arg("-");
+    command
+}
+
+#[cfg(unix)]
+const MHC_RUNNING: &str = "mhc-pane-running";
+
+#[cfg(unix)]
+pub(crate) async fn await_mhc_running(server: &crate::daemon::DaemonServer, session_id: &str) {
+    let (mut output, mut live) = server
+        .terminal_service()
+        .output_hub()
+        .observe_for_test(session_id)
+        .expect("the pane publishes output");
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while !output
+            .windows(MHC_RUNNING.len())
+            .any(|window| window == MHC_RUNNING.as_bytes())
+        {
+            let chunk = live.recv().await.expect("the pane stays open");
+            output.extend_from_slice(&chunk.bytes);
+        }
+    })
+    .await
+    .expect("the pane runs mhc");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,6 +258,18 @@ mod tests {
     fn assert_layout(exe: &str, profile: &str) {
         let cli = Path::new(profile).join(format!("ferryx-cli{}", std::env::consts::EXE_SUFFIX));
         assert_eq!(cli_next_to_test(Path::new(exe)), Some(cli));
+    }
+
+    /// Without the pre-`main` hook the suite reads the machine's own `~/.ferryx`.
+    #[test]
+    fn lib_tests_never_resolve_the_real_ferryx_data() {
+        let dir = ferryx_foundation::remote_paths::resolve_canonical_remote_dir(|key| {
+            (key != "FERRYX_DATA_DIR")
+                .then(|| std::env::var_os(key))
+                .flatten()
+        })
+        .unwrap();
+        assert!(dir.starts_with(std::env::temp_dir()), "{}", dir.display());
     }
 
     #[test]

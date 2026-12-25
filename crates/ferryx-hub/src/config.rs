@@ -359,9 +359,12 @@ fn secret_named(name: &str, bot: &crate::supervisor_home::SupervisorId) -> Optio
             home.as_deref(),
         );
     }
-    if cfg!(any(test, feature = "test-env-isolation")) {
-        return None;
-    }
+    // Under test isolation a non-default bot reads only an explicitly isolated home.
+    let home = if cfg!(any(test, feature = "test-env-isolation")) {
+        crate::hub_env::bot_files_home()
+    } else {
+        home
+    };
     let bot_home = crate::supervisor_home::supervisor_home_in(&home?, bot);
     secret_from_env_for(name, &bot_home, bot)
 }

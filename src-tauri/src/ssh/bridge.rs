@@ -2,7 +2,6 @@
 
 #[cfg(windows)]
 use super::transport_windows::{ChildSpec, TransportChild, TransportOwner, TransportStdout};
-use crate::ipc::IpcError;
 use crate::scoped_contracts::{Epoch, TargetRef};
 use crate::ssh::direct;
 use crate::ssh::helper_setup::HelperLocation;
@@ -13,9 +12,12 @@ use crate::ssh::SshHost;
 #[cfg(any(unix, windows))]
 use crate::terminal::shell::ShellCommandPlan;
 use base64::prelude::*;
+pub use ferryx_daemon_client::ssh::bridge::RemoteCursor;
+pub use ferryx_daemon_client::ssh::bridge::SpawnParams;
+pub(crate) use ferryx_daemon_client::ssh::bridge::DEFAULT_RPC_TIMEOUT;
+use ferryx_foundation::ipc_error::IpcError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
 #[cfg(windows)]
 use std::ffi::OsString;
 #[cfg(unix)]
@@ -33,7 +35,6 @@ use tokio::sync::Mutex;
 
 pub const MAX_FRAME: usize = 1024 * 1024;
 pub const PROTOCOL_VERSION: u32 = 1;
-pub(crate) const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 /// Interval at which an otherwise idle control connection sends a no-op request.
 ///
 /// The remote `bridge --stdio` exits after 180 s without a request, which is what reaps bridges
@@ -41,97 +42,7 @@ pub(crate) const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 
-/// Remote process identifier on the SSH host.
-///
-/// Intentionally isolated: must NEVER be exposed or converted as a local POSIX
-/// pid or signal target. Remote lifecycle must be controlled exclusively via
-/// framed helper RPC (`pty.stop`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct RemotePid(pub u32);
-
-impl RemotePid {
-    pub fn as_u32(&self) -> u32 {
-        self.0
-    }
-}
-
-impl std::fmt::Display for RemotePid {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-/// Canonical decimal u64 remote ring-buffer cursor.
-///
-/// Guarantees that remote cursors are validated and preserved as non-negative
-/// integers, preventing unvalidated string propagation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RemoteCursor(pub u64);
-
-impl RemoteCursor {
-    pub fn as_u64(&self) -> u64 {
-        self.0
-    }
-}
-
-impl std::fmt::Display for RemoteCursor {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl std::ops::Deref for RemoteCursor {
-    type Target = u64;
-    fn deref(&self) -> &u64 {
-        &self.0
-    }
-}
-
-impl From<u64> for RemoteCursor {
-    fn from(v: u64) -> Self {
-        Self(v)
-    }
-}
-
-impl Serialize for RemoteCursor {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.0.to_string())
-    }
-}
-
-impl<'de> Deserialize<'de> for RemoteCursor {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct CursorVisitor;
-        impl<'de> serde::de::Visitor<'de> for CursorVisitor {
-            type Value = RemoteCursor;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                formatter.write_str("canonical decimal u64 string or non-negative integer")
-            }
-
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                let n = v.parse::<u64>().map_err(E::custom)?;
-                if n.to_string() != v {
-                    return Err(E::custom("cursor string must be canonical decimal u64"));
-                }
-                Ok(RemoteCursor(n))
-            }
-
-            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                Ok(RemoteCursor(v))
-            }
-
-            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                if v < 0 {
-                    return Err(E::custom("cursor cannot be negative"));
-                }
-                Ok(RemoteCursor(v as u64))
-            }
-        }
-        deserializer.deserialize_any(CursorVisitor)
-    }
-}
+pub use ferryx_daemon_protocol::RemotePid;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -143,30 +54,6 @@ pub struct HandshakeResult {
     pub epoch: Epoch,
     pub os: String,
     pub arch: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct SpawnParams {
-    pub project_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub worktree: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cols: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rows: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub program: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub args: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub env: Option<HashMap<String, String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub client_request_id: Option<String>,
-    /// The daemon-held agent integration setting. `Some(false)` tells the helper to give the
-    /// pane no agent-state registration, port, or token; absent keeps the helper's default.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub agent_integration: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1110,7 +997,7 @@ impl BridgeConnection {
                 .collect();
         let program = plan.program.clone();
         let args = plan.args.clone();
-        let handle = tokio::task::spawn_blocking(move || {
+        let handle = ferryx_foundation::task::spawn_blocking(move || {
             transport_unix::default_mux_pool().spawn_transport(&program, &args, &envs, None)
         })
         .await
@@ -1282,7 +1169,7 @@ impl BridgeConnection {
         #[cfg(test)]
         let stderr_notify_clone = Arc::clone(&stderr_capture_notify);
 
-        let stderr_task = tokio::spawn(async move {
+        let stderr_task = ferryx_foundation::task::spawn(async move {
             let mut buf = [0u8; 4096];
             while let Ok(n) = stderr.read(&mut buf).await {
                 if n == 0 {
@@ -1931,7 +1818,7 @@ impl BridgeConnection {
             let stderr_capture_notify = Arc::new(tokio::sync::Notify::new());
             #[cfg(test)]
             let stderr_notify_clone = Arc::clone(&stderr_capture_notify);
-            let stderr_task = tokio::spawn(async move {
+            let stderr_task = ferryx_foundation::task::spawn(async move {
                 let mut buf = [0u8; 4096];
                 let mut stderr = tokio_stderr;
                 while let Ok(n) = stderr.read(&mut buf).await {
@@ -2078,7 +1965,7 @@ impl SshBridgeClient {
             return;
         };
         let connections = [Arc::downgrade(&self.control), Arc::downgrade(&self.reader)];
-        runtime.spawn(async move {
+        runtime.spawn(ferryx_foundation::task::boxed(async move {
             let mut ticker = tokio::time::interval_at(
                 tokio::time::Instant::now() + KEEPALIVE_INTERVAL,
                 KEEPALIVE_INTERVAL,
@@ -2098,7 +1985,7 @@ impl SshBridgeClient {
                     }
                 }
             }
-        });
+        }));
     }
 
     /// Connects to an already running remote helper over SSH, establishing dual independent

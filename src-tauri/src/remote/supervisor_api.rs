@@ -8,9 +8,11 @@
 use super::*;
 
 use crate::hub_runtime::{HubStartError, LanePauseError};
-
-/// Capability a machine Control device sees while this daemon has the hub open.
-pub(crate) const SUPERVISOR_CAPABILITY: &str = "supervisorV1";
+pub(crate) use ferryx_daemon_client::remote::server::supervisor_api::{
+    SUPERVISOR_AGENT_MEMORY_SYNC_CAPABILITY, SUPERVISOR_CAPABILITY,
+    SUPERVISOR_CHAT_PEER_CAPABILITY, SUPERVISOR_LANE_LIFECYCLE_CAPABILITY,
+    SUPERVISOR_MEMORY_SYNC_CAPABILITY, SUPERVISOR_OBSERVE_CAPABILITY, SUPERVISOR_PEER_CAPABILITY,
+};
 
 /// The wire code an ended lane (closed, failed or verified done) is refused with.
 pub(crate) const SUPERVISOR_INVALID_STATE_CODE: &str = "INVALID_STATE";
@@ -21,30 +23,8 @@ pub(crate) const SUPERVISOR_UNAVAILABLE_CODE: &str = "SUPERVISOR_UNAVAILABLE";
 /// The wire code a standby daemon answers with: another machine holds the supervisor lease.
 pub(crate) const SUPERVISOR_STANDBY_CODE: &str = "SUPERVISOR_STANDBY";
 
-/// Capability of a holder that applies a standby's pane observations (`POST supervisor/observe`).
-pub(crate) const SUPERVISOR_OBSERVE_CAPABILITY: &str = "supervisorObserveV1";
-
-/// Capability of a holder that serves forwarded lane lifecycle operations (`POST supervisor/lane-lifecycle`).
-pub(crate) const SUPERVISOR_LANE_LIFECYCLE_CAPABILITY: &str = "supervisorLaneLifecycleV1";
-
-/// Capability of a holder that serves a standby desktop's reads, converse and panel controls
-/// (`POST supervisor/peer/{read,converse,control}`).
-pub(crate) const SUPERVISOR_PEER_CAPABILITY: &str = "supervisorPeerV1";
-
-/// Capability of a holder that runs a standby's supervisor chat ops (`POST supervisor/peer/chat`,
-/// end-to-end only; `remote/supervisor_chat_peer_api.rs`).
-pub(crate) const SUPERVISOR_CHAT_PEER_CAPABILITY: &str = "supervisorChatPeerV1";
-
-/// Capability of a machine that serves one synced-memory exchange round on any lease role
-/// (`POST supervisor/peer/memory-sync`, end-to-end only; `remote/supervisor_memory_peer_api.rs`).
-pub(crate) const SUPERVISOR_MEMORY_SYNC_CAPABILITY: &str = "supervisorMemorySyncV1";
-
 #[path = "supervisor_bots_api.rs"]
 pub(crate) mod bots;
-
-/// Capability of a machine whose memory exchange also carries the memory of its agent harnesses
-/// (`agentMemory` in the same rounds). Which harnesses it supports is in each round, not here.
-pub(crate) const SUPERVISOR_AGENT_MEMORY_SYNC_CAPABILITY: &str = "supervisorAgentMemorySyncV1";
 
 #[path = "supervisor_peer_api.rs"]
 pub(crate) mod peer;
@@ -176,7 +156,7 @@ pub(crate) struct LaneLifecycleBody {
     body: serde_json::Value,
     #[serde(
         default,
-        deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+        deserialize_with = "ferryx_agent_control_proto::fence::deserialize_optional_supervisor_id"
     )]
     supervisor_id: Option<String>,
 }
@@ -244,7 +224,7 @@ pub(crate) struct PauseBody {
     paused: bool,
     #[serde(
         default,
-        deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
     )]
     supervisor_id: Option<String>,
 }
@@ -1113,7 +1093,7 @@ pub(crate) struct AdoptArchivedBody {
     goal_ids: Option<Vec<String>>,
     #[serde(
         default,
-        deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
     )]
     supervisor_id: Option<String>,
 }
@@ -1236,7 +1216,7 @@ pub(crate) struct ReleaseToBody {
     target_machine_id: String,
     #[serde(
         default,
-        deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
     )]
     supervisor_id: Option<String>,
 }
@@ -1367,7 +1347,7 @@ pub(crate) async fn checkpoint_answer(
         (Err(failure), _) => return service_refusal(&failure),
     };
     let read = match dir_of(&bot).map(crate::supervisor_checkpoint::CheckpointStore::new) {
-        Some(store) => tokio::task::spawn_blocking(move || {
+        Some(store) => ferryx_foundation::task::spawn_blocking(move || {
             let newest = store.newest()?;
             let bytes = std::fs::read(store.path_of(&newest.id)).ok()?;
             Some((newest.id, bytes))

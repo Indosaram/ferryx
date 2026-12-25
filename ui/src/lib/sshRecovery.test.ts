@@ -4,7 +4,7 @@ import { deserializeWorkspaceState, serializeWorkspaceState } from "./sessionPer
 import { workspaceReducer, type WorkspaceState } from "../state/workspaceStore";
 import { createLayoutState } from "../state/layout";
 import type { RemoteConnectionState, RemoteSessionStatusResponse, TerminalRemoteStatus } from "./types";
-import type { RecoveryOutcome } from "./sessionRecovery";
+import type { RecoveryClock, RecoveryOutcome } from "./sessionRecovery";
 import { REMOTE_SESSION_GONE_REASON } from "./sessionLifecycle";
 
 describe("SSH recovery", () => {

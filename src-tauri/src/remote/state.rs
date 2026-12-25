@@ -5,8 +5,11 @@ use crate::remote::browser_backend::RemoteBrowserBackend;
 use crate::remote::protocol::{RemoteActiveDesktopSelection, RemoteEventMessage};
 use crate::terminal::TerminalService;
 use crate::worktree::WorkspaceRegistry;
+use ferryx_daemon_client::remote::state::PersistedRemoteGatewayConfig;
+pub use ferryx_daemon_client::remote::state::{
+    RemoteGatewayConfig, RemoteNetworkMode, RemoteRestartPolicy, REMOTE_GATEWAY_PORT,
+};
 use parking_lot::RwLock;
-use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,64 +21,6 @@ use tokio::sync::{broadcast, watch};
 pub type DesktopEventSink = Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
 pub const REMOTE_ACTIVE_SELECTION_CHANGED_EVENT: &str = "remote_active_selection_changed";
 pub const DEFAULT_RELAY_URL: &str = "https://relay.ferryx.dev";
-#[cfg(not(test))]
-pub const REMOTE_GATEWAY_PORT: u16 = 43821;
-#[cfg(test)]
-pub const REMOTE_GATEWAY_PORT: u16 = 0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum RemoteNetworkMode {
-    Off,
-    LocalNetwork,
-    Tailscale,
-    Relay,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub enum RemoteRestartPolicy {
-    SessionOnly,
-    #[default]
-    RestoreListener,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteGatewayConfig {
-    pub mode: RemoteNetworkMode,
-    pub port: u16,
-    pub allow_control: bool,
-    #[serde(default)]
-    pub relay_url: Option<String>,
-}
-
-impl Default for RemoteGatewayConfig {
-    fn default() -> Self {
-        Self {
-            mode: RemoteNetworkMode::Off,
-            port: REMOTE_GATEWAY_PORT,
-            allow_control: true,
-            relay_url: None,
-        }
-    }
-}
-
-impl RemoteGatewayConfig {
-    pub fn restart_policy(&self) -> RemoteRestartPolicy {
-        RemoteRestartPolicy::RestoreListener
-    }
-
-    fn persisted_snapshot(&self) -> PersistedRemoteGatewayConfig {
-        PersistedRemoteGatewayConfig {
-            mode: self.mode,
-            port: self.port,
-            allow_control: self.allow_control,
-            restart_policy: self.restart_policy(),
-            relay_url: self.relay_url.clone(),
-        }
-    }
-}
 
 /// Resolves the network interface address a `RemoteNetworkMode` should bind
 /// to, beyond the always-on loopback listener.
@@ -721,18 +666,6 @@ impl InterfaceResolver for SystemInterfaceResolver {
             .find(|addr| is_tailscale_cgnat_address(addr) && verify_active_trusted_overlay(addr))
             .ok_or_else(|| "no active Tailscale IPv4 interface found".into())
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PersistedRemoteGatewayConfig {
-    mode: RemoteNetworkMode,
-    port: u16,
-    allow_control: bool,
-    #[serde(default)]
-    restart_policy: RemoteRestartPolicy,
-    #[serde(default)]
-    relay_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1476,7 +1409,7 @@ impl RemoteGatewayState {
         let build_counter = Arc::clone(&self.snapshot_build_count);
         #[cfg(test)]
         let post_build_hook = Arc::clone(&self.snapshot_post_build_hook);
-        let snapshot = tokio::task::spawn_blocking(move || {
+        let snapshot = ferryx_foundation::task::spawn_blocking(move || {
             #[cfg(test)]
             build_counter.fetch_add(1, Ordering::AcqRel);
             let snapshot = crate::remote::server::WorkspaceSnapshotCache::build(&registry);
@@ -1653,7 +1586,7 @@ impl RemoteGatewayState {
             return;
         }
         let state = Arc::downgrade(self);
-        runtime.spawn(async move {
+        runtime.spawn(ferryx_foundation::task::boxed(async move {
             loop {
                 let frame = match frames.recv().await {
                     Ok(frame) => frame,
@@ -1666,7 +1599,7 @@ impl RemoteGatewayState {
                 let Some(state) = state.upgrade() else { return };
                 state.handle_panel_frame(&frame).await;
             }
-        });
+        }));
     }
 
     /// Feeds one owner-channel panel frame to phone push. Only a `panel.decision` frame that
@@ -1744,7 +1677,7 @@ impl RemoteGatewayState {
     ) -> tokio::task::JoinHandle<()> {
         let mut notices = supervisor.reports().subscribe();
         let state = Arc::downgrade(self);
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             loop {
                 let notice = match notices.recv().await {
                     Ok(notice) => notice,
@@ -1924,7 +1857,7 @@ impl RemoteGatewayState {
         }
         for (key, wait) in flushes {
             let state = Arc::downgrade(self);
-            tokio::spawn(async move {
+            ferryx_foundation::task::spawn(async move {
                 tokio::time::sleep(wait).await;
                 if let Some(state) = state.upgrade() {
                     state
@@ -2079,7 +2012,7 @@ impl RemoteGatewayState {
             Admission::Held { flush_in } => {
                 if let Some(wait) = flush_in {
                     let state = Arc::downgrade(self);
-                    tokio::spawn(async move {
+                    ferryx_foundation::task::spawn(async move {
                         tokio::time::sleep(wait).await;
                         if let Some(state) = state.upgrade() {
                             state.flush_decision_batch(std::time::Instant::now()).await;
@@ -2110,24 +2043,24 @@ impl RemoteGatewayState {
         self: &Arc<Self>,
         session_ref: &str,
         muted: bool,
-    ) -> Result<(), crate::ipc::IpcError> {
+    ) -> Result<(), ferryx_foundation::ipc_error::IpcError> {
         ferryx_hub::supervisor::panel_contract::SessionRef::parse(session_ref).map_err(
             |error| {
-                crate::ipc::IpcError::new(
-                    crate::ipc::IpcErrorCode::InvalidRequest,
+                ferryx_foundation::ipc_error::IpcError::new(
+                    ferryx_foundation::ipc_error::IpcErrorCode::InvalidRequest,
                     error.to_string(),
                 )
             },
         )?;
         let state = Arc::clone(self);
         let session_ref = session_ref.to_string();
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             state
                 .push
                 .store
                 .set_session_muted(&session_ref, muted)
                 .map(|_| ())
-                .map_err(crate::ipc::IpcError::internal)
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
     }

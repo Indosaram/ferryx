@@ -30,6 +30,7 @@ fx_batch_setup() {
     # Every step is checked: set -e is ignored in a list on the left of ||.
     PATH="$PATH:$HOME/.bun/bin"
     cd "$2" || exit 1
+    [ ! -f scripts/sccache/ci-profile.sh ] || sh scripts/sccache/ci-profile.sh || exit 1
     if [ -f .gitmodules ] && grep -q 'src-tauri/vendor/ghostty' .gitmodules; then
       fx_submodule_checkout "$1" src-tauri/vendor/ghostty || exit 1
     fi

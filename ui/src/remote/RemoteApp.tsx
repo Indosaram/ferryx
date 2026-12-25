@@ -382,6 +382,7 @@ import {
   isPermanentRelayE2EFailure,
   openRelayE2ETransport,
   registerRelayE2E,
+  relayE2EFor,
   remoteFetchE2E,
   RelayE2EError,
   RelayRepairRequiredError,
@@ -1080,11 +1081,48 @@ function relayEndpoint(url: string): CandidateEndpoint {
  */
 const REFERENCE_CHAT_DEFAULT_HOST_ID = "local";
 
+type MachineLink = { readonly transport: Pick<TunnelTransport, "fetchLike">; readonly deviceToken: string };
+
+/**
+ * Borrows the pooled tunnel when there is one, which keeps the sidebar's link open so its refetch
+ * sees the change; otherwise links the computer for this use only. Null when it cannot be reached.
+ */
+async function overMachineLink<T>(
+  discovery: Pick<ReturnType<typeof useAccountWorktrees>, "peekConnection" | "acquireConnection">,
+  machineId: string,
+  use: (link: MachineLink) => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T | null> {
+  const pooled = discovery.peekConnection(machineId);
+  if (pooled) return use(pooled);
+  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+  const connection = await discovery.acquireConnection(machineId);
+  if (!connection) return null;
+  try {
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    return await use(connection);
+  } finally {
+    try { connection.close(); } catch {}
+  }
+}
+
 /** Where a lane's own host answers: its base URL and the bearer it accepts. */
 interface ChatLaneRoute {
   readonly baseUrl: string;
   readonly token: string | null;
+  /** How to reach the host again once the screen has left it; null when `baseUrl` is dialed directly. */
+  readonly computer: ChatLaneComputer | null;
 }
+
+type ChatLaneComputer =
+  | { readonly kind: "account"; readonly machineId: string }
+  | {
+      readonly kind: "relay";
+      readonly relayOrigin: string;
+      readonly machineId: string;
+      readonly enrollmentEpoch: string | number;
+      readonly machineAttachPublicKey: string;
+    };
 
 /**
  * The identity the owning host publishes for itself, as `/api/v1/capabilities` answers it.
@@ -5489,6 +5527,19 @@ export const RemoteHostConnection: React.FC<{
   chatBaseUrlRef.current = transportBaseUrl;
   const chatTokenRef = useRef(token);
   chatTokenRef.current = token;
+  const chatComputer: ChatLaneComputer | null = activeTunnelConnection && accountHostBaseUrl
+    ? { kind: "account", machineId: activeTunnelConnection.machine.machineId }
+    : e2eRelayOrigin && e2eMachineId && e2eEnrollmentEpoch && e2eMachineKey
+      ? {
+          kind: "relay",
+          relayOrigin: e2eRelayOrigin,
+          machineId: e2eMachineId,
+          enrollmentEpoch: e2eEnrollmentEpoch,
+          machineAttachPublicKey: e2eMachineKey,
+        }
+      : null;
+  const chatComputerRef = useRef(chatComputer);
+  chatComputerRef.current = chatComputer;
   const chatAgentTypeRef = useRef<string | null>(null);
   chatAgentTypeRef.current = chatAgentType;
   const chatStagedFilesRef = useRef<readonly ReferenceFileReceipt[]>([]);
@@ -5507,13 +5558,13 @@ export const RemoteHostConnection: React.FC<{
    * target IS the lane target (a live target always pairs with the current base and token), so
    * once another host's target replaces it, this still names the host that holds its files.
    */
-  const chatLaneRouteRef = useRef<ChatLaneRoute>({ baseUrl: transportBaseUrl, token });
+  const chatLaneRouteRef = useRef<ChatLaneRoute>({ baseUrl: transportBaseUrl, token, computer: chatComputer });
   if (
     chatReferenceTarget !== null &&
     chatLaneTargetRef.current !== null &&
     sameReferenceTarget(chatReferenceTarget, chatLaneTargetRef.current)
   ) {
-    chatLaneRouteRef.current = { baseUrl: transportBaseUrl, token };
+    chatLaneRouteRef.current = { baseUrl: transportBaseUrl, token, computer: chatComputer };
   }
   /** Aborted when the lane resets, so nothing started for one pane lands in another. */
   const chatLaneAbortRef = useRef(new AbortController());
@@ -5797,6 +5848,33 @@ export const RemoteHostConnection: React.FC<{
   }, [activeTunnelConnection, chatSessionRowsTick, effectiveSessionId, token, transportBaseUrl]);
 
   /**
+   * Runs `use` with a DELETE sender for the host `route` names. Leaving a relay host closes its
+   * tunnel and the relay carries no plaintext, so a departed host is reached through a tunnel again.
+   */
+  const withReleaseChannel = useCallback(async <T,>(
+    route: ChatLaneRoute,
+    bearer: string,
+    use: (release: (path: string) => Promise<boolean>) => Promise<T>,
+  ): Promise<T | null> => {
+    const overTunnel = (link: MachineLink) => use(async (path) => {
+      const { status } = await link.transport.fetchLike(path, { method: "DELETE", headers: { Authorization: `Bearer ${link.deviceToken}` } });
+      return status >= 200 && status < 300;
+    });
+    const { computer } = route;
+    if (!computer || relayE2EFor(route.baseUrl)) {
+      return use(async (path) =>
+        (await remoteFetch(route.baseUrl, path, { method: "DELETE", headers: { Authorization: `Bearer ${bearer}` } })).ok);
+    }
+    if (computer.kind === "account") return overMachineLink(accountDiscoveryRef.current, computer.machineId, overTunnel);
+    const tunnel = openRelayE2ETransport({ ...computer, attachKey: getOrCreateAttachKey(), bearer });
+    try {
+      return await overTunnel({ transport: tunnel, deviceToken: bearer });
+    } finally {
+      tunnel.close();
+    }
+  }, []);
+
+  /**
    * Release files staged for a target and never sent, on the host `route` reaches. The route is
    * the owning pane's own, so this never depends on which pane is current by the time it runs.
    * Resolves to the ids the host confirmed it let go of.
@@ -5810,28 +5888,21 @@ export const RemoteHostConnection: React.FC<{
       const bearer = route.token;
       if (!bearer || files.length === 0) return new Set();
       const query = referenceChatReadQuery({ target: target.target }, canonicalReferenceRegistryId(chatAgentTypeRef.current ?? ""), undefined, null);
-      const answers = await Promise.all(
+      const releaseEach = (release: (path: string) => Promise<boolean>) => Promise.all(
         files.map(async (file) => {
           const id = file.receipt.attachmentId;
           // Both departure and a late definite submit refusal reach this path. Read the owning
           // target's live queue, not the displayed rows (which a pane switch already cleared).
           if (heldChatFileIsReferenced(target, file)) return null;
-          try {
-            const response = await remoteFetch(
-              route.baseUrl,
-              `${referenceChatRoute(target.target.backendSessionId, `files/${encodeURIComponent(id)}`)}?${query}`,
-              { method: "DELETE", headers: { Authorization: `Bearer ${bearer}` } },
-            );
-            return response.ok ? id : null;
-          } catch {
-            /* the host prunes what it was not told about on its own schedule */
-            return null;
-          }
+          const path = `${referenceChatRoute(target.target.backendSessionId, `files/${encodeURIComponent(id)}`)}?${query}`;
+          /* the host prunes what it was not told about on its own schedule */
+          return (await release(path).catch(() => false)) ? id : null;
         }),
       );
-      return new Set(answers.filter((id): id is string => id !== null));
+      const answers = await withReleaseChannel(route, bearer, releaseEach).catch(() => null);
+      return new Set((answers ?? []).filter((id): id is string => id !== null));
     },
-    [],
+    [withReleaseChannel],
   );
 
   /** The transcript side of the lane: what the pane's history and prompt said. */
@@ -5913,7 +5984,7 @@ export const RemoteHostConnection: React.FC<{
     if (previous !== null && sameReferenceTarget(previous, chatReferenceTarget)) return;
     resetChatLane();
     chatLaneTargetRef.current = chatReferenceTarget;
-    chatLaneRouteRef.current = { baseUrl: chatBaseUrlRef.current, token: chatTokenRef.current };
+    chatLaneRouteRef.current = { baseUrl: chatBaseUrlRef.current, token: chatTokenRef.current, computer: chatComputerRef.current };
     referenceDrafts.refresh(chatReferenceTarget);
     referenceQueues.refresh(chatReferenceTarget);
     setChatDraftText(referenceDrafts.read(chatReferenceTarget).text);
@@ -6487,7 +6558,7 @@ export const RemoteHostConnection: React.FC<{
         return [...prev, pending];
       });
       const payload: ReferenceSubmitPayload = { text, attachmentIds: [], origin: "chat" };
-      const route: ChatLaneRoute = { baseUrl: chatBaseUrlRef.current, token: bearer };
+      const route: ChatLaneRoute = { baseUrl: chatBaseUrlRef.current, token: bearer, computer: chatComputerRef.current };
       const mentioned = (entry: ReferenceFileReceipt): boolean => {
         const path = referenceMentionPathOf(entry.mentionText);
         return path !== null && text.includes(referenceMentionFor(path).trimEnd());
@@ -6829,7 +6900,7 @@ export const RemoteHostConnection: React.FC<{
       setChatAttachError(null);
       // The host these upload to: an abandoned upload is released there, not on whatever host
       // the lane has moved to by then.
-      const route: ChatLaneRoute = { baseUrl: chatBaseUrlRef.current, token: chatTokenRef.current };
+      const route: ChatLaneRoute = { baseUrl: chatBaseUrlRef.current, token: chatTokenRef.current, computer: chatComputerRef.current };
       const staged: ReferenceFileReceipt[] = [];
       const stagedPairs: Array<{ readonly receipt: ReferenceFileReceipt; readonly file: File }> = [];
       let failure: string | null = null;
@@ -7891,18 +7962,7 @@ export const RemoteHostConnection: React.FC<{
       });
       return { status: response.status, body: new TextDecoder().decode(response.body) };
     };
-    // Borrowing the pooled tunnel keeps the sidebar's link open, so its refetch sees the change.
-    const pooled = accountDiscovery.peekConnection(machineId);
-    if (pooled) return send(pooled);
-    if (init.signal?.aborted) throw new DOMException("Aborted", "AbortError");
-    const connection = await accountDiscovery.acquireConnection(machineId);
-    if (!connection) return null;
-    try {
-      if (init.signal?.aborted) throw new DOMException("Aborted", "AbortError");
-      return await send(connection);
-    } finally {
-      try { connection.close(); } catch {}
-    }
+    return overMachineLink(accountDiscovery, machineId, send, init.signal);
   }, [accountDiscovery, activeMachineId, isAccountMode, token, transportBaseUrl]);
   const submitNewWorktree = useCallback(async () => {
     const target = newWorktreeTarget ?? (model.context.workspaceId ? { machineId: activeMachineId, workspaceId: model.context.workspaceId } : null);

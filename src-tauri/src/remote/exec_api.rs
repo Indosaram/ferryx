@@ -22,9 +22,8 @@ use tokio::sync::mpsc;
 
 use super::auth::{DeviceAccessScope, DevicePermission};
 use super::state::RemoteGatewayState;
+pub use ferryx_daemon_client::remote::exec_api::{EXEC_CAPABILITY, EXEC_SOCKET_TARGET};
 
-pub const EXEC_CAPABILITY: &str = "execV1";
-pub const EXEC_SOCKET_TARGET: &str = "/api/v1/exec/stream";
 pub const EXEC_CHUNK_MAX_BYTES: usize = 32 * 1024;
 pub const EXEC_FRAME_STDIN: u8 = 0x01;
 pub const EXEC_FRAME_STDOUT: u8 = 0x01;
@@ -386,7 +385,7 @@ where
 {
     let tx = tx.clone();
     let mut exited = exited.clone();
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         let mut buf = vec![0u8; EXEC_CHUNK_MAX_BYTES];
         let mut draining = *exited.borrow();
         loop {
@@ -429,7 +428,7 @@ fn spawn_stdin_writer(
     mut pipe: tokio::process::ChildStdin,
 ) -> (mpsc::Sender<Vec<u8>>, tokio::task::JoinHandle<()>) {
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(EXEC_STDIN_QUEUE);
-    let task = tokio::spawn(async move {
+    let task = ferryx_foundation::task::spawn(async move {
         while let Some(chunk) = rx.recv().await {
             if pipe.write_all(&chunk).await.is_err() {
                 break;
@@ -443,7 +442,7 @@ async fn serve_exec(socket: WebSocket, machine: Arc<crate::daemon::MachineServic
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(64);
 
-    let writer_task = tokio::spawn(async move {
+    let writer_task = ferryx_foundation::task::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
             if ws_tx.send(msg).await.is_err() {
                 break;
@@ -481,7 +480,7 @@ async fn serve_exec(socket: WebSocket, machine: Arc<crate::daemon::MachineServic
         let machine = Arc::clone(&machine);
         let ws = start_req.workspace_id.clone();
         let cwd = start_req.cwd.clone();
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             Ok(resolve_exec_cwd(&machine, ws.as_deref(), cwd.as_deref()))
         })
         .await

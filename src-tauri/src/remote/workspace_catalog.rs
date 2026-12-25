@@ -1,5 +1,6 @@
 //! Private durable registration state, independent of GUI and SSH snapshots.
 use crate::{remote::machine_protocol::Availability, scoped_contracts::Epoch};
+pub use ferryx_daemon_client::remote::workspace_catalog::{CatalogProject, DesktopLocalProject};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -12,21 +13,6 @@ pub struct CatalogRow {
     pub repo_root: PathBuf,
     pub mirror_exposed: bool,
     pub availability: Availability,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DesktopLocalProject {
-    pub workspace_id: String,
-    pub repo_root: PathBuf,
-}
-
-/// One registered workspace as `ListCatalogProjects` reports it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CatalogProject {
-    pub workspace_id: String,
-    pub repo_root: PathBuf,
 }
 
 impl Catalog {
@@ -190,7 +176,7 @@ thread_local! {
 mod tests {
     #[tokio::test]
     async fn v1_migration_retains_legacy_rows_observations_and_empty_authority_distinction() {
-        crate::ipc::run_blocking(|| {
+        ferryx_foundation::blocking::run_blocking(|| {
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("catalog");
             let missing = root.path().join("missing-volume/repo");

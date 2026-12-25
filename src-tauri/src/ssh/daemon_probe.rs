@@ -11,8 +11,8 @@
 
 use super::runtime::{self, RemoteExecutor};
 use super::{direct, master::ConnectionKey, SshHost};
-use crate::ipc::{IpcError, IpcErrorCode};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};

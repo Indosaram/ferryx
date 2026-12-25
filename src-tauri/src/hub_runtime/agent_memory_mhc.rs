@@ -59,7 +59,7 @@ impl MhcPort {
         work: impl FnOnce(&Runner) -> Result<T, PortError> + Send + 'static,
     ) -> Result<T, PortError> {
         let run = Arc::clone(&self.run);
-        crate::ipc::run_blocking(move || Ok(work(&run)))
+        ferryx_foundation::blocking::run_blocking(move || Ok(work(&run)))
             .await
             .map_err(|error| PortError::new("INTERNAL", error.message))?
     }

@@ -364,7 +364,7 @@ fn agent_control_wait_budget(path: &str) -> Option<Duration> {
             .then(|| value.parse::<u64>().ok())
             .flatten()
     })?;
-    let clamped = timeout_ms.min(crate::agent_control::policy::AGENT_CONTROL_TIMEOUT_MAX_MS);
+    let clamped = timeout_ms.min(ferryx_agent_control_proto::policy::AGENT_CONTROL_TIMEOUT_MAX_MS);
     Some(Duration::from_millis(clamped) + Duration::from_secs(15))
 }
 
@@ -3007,7 +3007,7 @@ impl StreamingResponse {
         }
         let state = state.clone();
         let machine = machine.to_owned();
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             let _guard = guard;
             match pump_streamed_body(self, &tx, &mut suspension, max_response).await {
                 Ok(reusable) => {
@@ -3805,7 +3805,7 @@ async fn healthz_handler(State(state): State<RelayState>) -> Response {
 /// Spawns the background task that periodically evicts sessions which
 /// never paired within [`SESSION_PAIRING_TIMEOUT`].
 pub fn spawn_session_reaper(state: RelayState) {
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         loop {
             tokio::time::sleep(SESSION_SWEEP_INTERVAL).await;
             state.sweep_expired_sessions();
@@ -3827,7 +3827,7 @@ fn spawn_suspension_sweeper_with_interval(
     state: RelayState,
     interval: Duration,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         loop {
             tokio::time::sleep(interval).await;
             match state.sweep_suspended_owners_at(None).await {
@@ -8972,9 +8972,9 @@ pub(crate) mod tests {
                 .timeout(Duration::from_secs(5))
                 .build()
                 .unwrap();
-            let client_pubkey = crate::ipc::run_blocking(|| {
+            let client_pubkey = ferryx_foundation::blocking::run_blocking(|| {
                 crate::paired_host::secure_http::client_attach_public_key()
-                    .map_err(|error| crate::ipc::IpcError::internal(error.code))
+                    .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.code))
             })
             .await
             .unwrap();

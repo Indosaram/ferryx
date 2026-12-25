@@ -91,8 +91,11 @@ impl Slot {
 }
 
 /// The routes of the hosts this process has opened. Never held across I/O.
-static ROUTES: LazyLock<parking_lot::Mutex<HashMap<String, Slot>>> =
-    LazyLock::new(Default::default);
+static ROUTES: LazyLock<parking_lot::Mutex<HashMap<String, Slot>>> = LazyLock::new(|| {
+    // Every route is recorded through this map, so the check is installed before any exists.
+    ferryx_paired_host::relay_mux::set_home_currency(home_current);
+    Default::default()
+});
 
 /// A missing or invalid file holds no routes. A file that cannot be read is an error: it may hold
 /// the routes of other hosts.
@@ -351,38 +354,16 @@ impl Drop for DialAttempt {
 
 /// How an established session reached its machine. A relay session belongs to the origin and epoch
 /// it was dialed on.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DialedVia {
-    pub(crate) path: AttachPath,
-    pub(crate) home: Option<HomeRelay>,
-    /// The epoch of the direct route a `Direct` session was dialed on.
-    pub(crate) direct_epoch: Option<u64>,
-}
+pub use ferryx_paired_host::relay_mux::DialedVia;
 
-impl From<AttachPath> for DialedVia {
-    fn from(path: AttachPath) -> Self {
-        Self {
-            path,
-            home: None,
-            direct_epoch: None,
-        }
+/// A canonical session outlives the pause of a home that has not served since it failed.
+fn home_current(host_id: &str, home: Option<&HomeRelay>) -> bool {
+    if home.is_some() {
+        return home == dialed_home(host_id).as_ref();
     }
-}
-
-impl DialedVia {
-    /// Whether a new request may still use the session. A direct path outlives a relay move, and a
-    /// canonical session outlives the pause of a home that has not served since it failed.
-    pub(crate) fn is_current(&self, host_id: &str) -> bool {
-        if self.path != AttachPath::Relay {
-            return true;
-        }
-        if self.home.is_some() {
-            return self.home == dialed_home(host_id);
-        }
-        let routes = ROUTES.lock();
-        let slot = routes.get(host_id);
-        slot.is_none_or(|slot| slot.route.is_none() || slot.failures > 0)
-    }
+    let routes = ROUTES.lock();
+    let slot = routes.get(host_id);
+    slot.is_none_or(|slot| slot.route.is_none() || slot.failures > 0)
 }
 
 /// Whether `code` can mean that a home node did not serve the machine. The canonical relay is asked

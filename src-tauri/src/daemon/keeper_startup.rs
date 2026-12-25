@@ -261,9 +261,9 @@ pub fn start_production(
             return false;
         }
         let principal = principal.to_owned();
-        handle.spawn(async move {
+        handle.spawn(ferryx_foundation::task::boxed(async move {
             slot.spawn_tracked_revocation(principal, String::new(), String::new());
-        });
+        }));
         true
     }));
     let service_for_restore = std::sync::Arc::clone(&terminal_service);

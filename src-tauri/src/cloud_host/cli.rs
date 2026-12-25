@@ -874,7 +874,8 @@ async fn run(command: CloudCliCommand) -> i32 {
     if let Err(error) = hydrate_vault_secrets().await {
         return fail(EXIT_FAILURE, &error);
     }
-    let registry = match crate::ipc::run_blocking(|| Ok(registry_from_env())).await {
+    let registry = match ferryx_foundation::blocking::run_blocking(|| Ok(registry_from_env())).await
+    {
         Ok(registry) => registry,
         Err(error) => return fail(EXIT_FAILURE, &error.message),
     };
@@ -1352,10 +1353,14 @@ async fn hydrate_vault_secrets() -> Result<(), String> {
 async fn list_providers(json: bool) -> i32 {
     let statuses = match vault_provider_statuses().await {
         Ok(Some(statuses)) => statuses,
-        Ok(None) => match crate::ipc::run_blocking(|| Ok(secrets::provider_statuses())).await {
-            Ok(statuses) => statuses,
-            Err(error) => return fail(EXIT_FAILURE, &error.message),
-        },
+        Ok(None) => {
+            match ferryx_foundation::blocking::run_blocking(|| Ok(secrets::provider_statuses()))
+                .await
+            {
+                Ok(statuses) => statuses,
+                Err(error) => return fail(EXIT_FAILURE, &error.message),
+            }
+        }
         Err(error) => return fail(EXIT_FAILURE, &error),
     };
     if json {
@@ -1404,9 +1409,9 @@ async fn vault_provider_statuses() -> Result<Option<Vec<secrets::ProviderStatus>
 }
 
 async fn cloud_vault_client() -> Result<Option<crate::daemon::client::DaemonClient>, String> {
-    crate::ipc::run_blocking(|| {
+    ferryx_foundation::blocking::run_blocking(|| {
         cloud_vault_client_at(&crate::vault::vault_home())
-            .map_err(crate::ipc::error::IpcError::internal)
+            .map_err(ferryx_foundation::ipc_error::IpcError::internal)
     })
     .await
     .map_err(|error| error.message)
@@ -2437,7 +2442,7 @@ async fn update_row_state(
     sandbox_id: &str,
     state: SandboxState,
     touched_at: Option<i64>,
-) -> Result<(), crate::ipc::IpcError> {
+) -> Result<(), ferryx_foundation::ipc_error::IpcError> {
     let name = name.to_string();
     let sandbox_id = sandbox_id.to_string();
     catalog
@@ -2545,7 +2550,7 @@ async fn wait_for_scoped_socket(
     let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let drain_task = child.stderr.take().map(|mut stderr| {
         let captured = std::sync::Arc::clone(&captured);
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             use tokio::io::AsyncReadExt as _;
             let mut chunk = [0u8; 2048];
             loop {
@@ -2770,7 +2775,7 @@ async fn hold(registry: &ProviderRegistry, name: &str) -> i32 {
                     let files = files.clone();
                     let box_home = home.clone();
                     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
-                    let mut bridge = tokio::spawn(async move {
+                    let mut bridge = ferryx_foundation::task::spawn(async move {
                         serve_model_bridge(&program, &files, &box_home, Some(ready_tx)).await
                     });
                     // Wait until `model-bridge.py` binds its loopback listener and sends its
@@ -2985,7 +2990,7 @@ async fn serve_model_bridge(
         let client = client.clone();
         let origin = origin.clone();
         let base_path = base_path.clone();
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             let id = frame.get("id").cloned().unwrap_or(Value::Null);
             match forward_one(&client, &origin, &base_path, &frame, &writer, &id).await {
                 Ok(()) => {}
@@ -4400,7 +4405,7 @@ pub async fn cmd_cloud_host_providers() -> Result<Vec<secrets::ProviderStatus>, 
             serde_json::from_value(result).map_err(|error| error.to_string())
         }
         Ok(crate::daemon::protocol::DaemonResponse::Error { message, .. }) => Err(message),
-        Ok(_) | Err(_) => crate::ipc::run_blocking(|| {
+        Ok(_) | Err(_) => ferryx_foundation::blocking::run_blocking(|| {
             Ok(crate::vault::cloud_secrets::provider_statuses_from_sources())
         })
         .await
@@ -4439,9 +4444,9 @@ pub async fn cmd_cloud_host_set_secret(
             if code.as_deref() == Some(crate::vault::cloud_secrets::NO_VAULT_ITEM_CODE) =>
         {
             let _ = message;
-            crate::ipc::run_blocking(move || {
+            ferryx_foundation::blocking::run_blocking(move || {
                 secrets::save_var(&key, value.as_deref())
-                    .map_err(crate::ipc::error::IpcError::internal)?;
+                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
                 Ok(secrets::provider_statuses())
             })
             .await
@@ -4459,7 +4464,7 @@ pub async fn cmd_cloud_host_set_secret(
 #[tauri::command]
 pub async fn cmd_cloud_host_delete(name: String) -> Result<(), String> {
     validate_name(&name)?;
-    let registry = crate::ipc::run_blocking(|| Ok(registry_from_env()))
+    let registry = ferryx_foundation::blocking::run_blocking(|| Ok(registry_from_env()))
         .await
         .map_err(|error| error.message)?;
     let catalog = catalog_store()?;

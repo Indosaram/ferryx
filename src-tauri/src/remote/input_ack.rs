@@ -22,11 +22,12 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::companion_state::{CompanionStateError, CompanionStateStore, InputDedupSnapshot};
 use super::protocol::{ClientControlMessage, ServerControlMessage};
+pub use ferryx_daemon_client::remote::input_ack::InputStreamKey;
+use ferryx_daemon_client::remote::input_ack::SNAPSHOT_KEY_PREFIX;
 
 /// Sequences whose payload digest the host remembers per stream.
 pub const MAX_DEDUP_RING_LEN: usize = 1_024;
@@ -35,45 +36,12 @@ pub const MAX_INFLIGHT_INPUT_BYTES: usize = 256 * 1024;
 /// Admitted but not yet committed frames per stream before admission answers `Backpressure`.
 pub const MAX_INFLIGHT_INPUT_FRAMES: usize = 1_024;
 
-/// `CompanionState.input_dedup` keys owned by this module start with this prefix and continue
-/// with the JSON of the [`InputStreamKey`]; rows under other keys are left alone.
-const SNAPSHOT_KEY_PREFIX: &str = "inputAckV1:";
 const FIELD_ACCEPTED: &str = "acceptedSeq";
 const FIELD_COMMITTED: &str = "committedSeq";
 const FIELD_WRITE_IN_FLIGHT: &str = "writeInFlightSeq";
 const FIELD_AMBIGUOUS: &str = "ambiguous";
 /// Digest rows are `digest:<seq>:<lowercase hex sha256>` mapped to the sequence.
 const DIGEST_FIELD_PREFIX: &str = "digest:";
-
-/// The authority over one input stream. `pty_incarnation` is the PTY's incarnation string as the
-/// wire carries it (`RemoteWrite.ptyIncarnation`, `PtySession::incarnation`); the socket
-/// `generation` is deliberately not part of it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct InputStreamKey {
-    pub client_instance_id: String,
-    pub backend_session_id: String,
-    pub pty_incarnation: String,
-    pub input_epoch: u64,
-}
-
-impl InputStreamKey {
-    fn client_session(&self) -> (String, String) {
-        (
-            self.client_instance_id.clone(),
-            self.backend_session_id.clone(),
-        )
-    }
-
-    fn snapshot_key(&self) -> String {
-        let json = serde_json::to_string(self).expect("InputStreamKey serializes to JSON");
-        format!("{SNAPSHOT_KEY_PREFIX}{json}")
-    }
-
-    fn from_snapshot_key(key: &str) -> Option<Self> {
-        serde_json::from_str(key.strip_prefix(SNAPSHOT_KEY_PREFIX)?).ok()
-    }
-}
 
 /// Per-stream sequencing state.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

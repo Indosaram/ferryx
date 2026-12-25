@@ -4,7 +4,10 @@
 # RUSTC_WRAPPER/CARGO_BUILD_RUSTC_WRAPPER, and refuses to run (exit 6) when the wrapper is gone.
 # build-remote.sh appends `fx_scc_report "$?"` after the command: it prints what this run asked
 # of the cache server and exits with the command's own status.
-fx_scc_wrap=$HOME/.local/bin/sccache-wrap
+# This run's own copy of the wrapper (ensure-host.sh), which no other checkout on the host
+# replaces; build-remote.sh sets fx_scc_sum.
+fx_scc_wrap=$HOME/.local/share/sccache/0.21.0/wrap-${fx_scc_sum:-none}/sccache-wrap
+[ -f "$fx_scc_wrap" ] || fx_scc_wrap=$HOME/.local/bin/sccache-wrap
 if ! fx_scc_env=$(sh "$fx_scc_wrap" --fx-env 2>&1); then
   printf '%s\n' "$fx_scc_env" >&2
   echo "build-remote: sccache is not set up on this host ($fx_scc_wrap); refusing to build uncached" >&2

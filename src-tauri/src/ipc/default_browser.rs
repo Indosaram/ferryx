@@ -222,7 +222,7 @@ pub fn on_cef_address<R: Runtime>(
     };
     let app = app.clone();
     let manager = Arc::clone(manager);
-    tauri::async_runtime::spawn(async move {
+    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
         let profile_id = handoff.profile_id.clone();
         match sync_sign_in_cookies(&app, &manager, &handoff).await {
             Ok(count) => {
@@ -238,7 +238,7 @@ pub fn on_cef_address<R: Runtime>(
                 );
             }
         }
-    });
+    }));
 }
 
 /// Reads the signed-in site's and the identity provider's cookies from the Chromium tab and

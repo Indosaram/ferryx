@@ -17,6 +17,11 @@ use std::path::Path;
 use parking_lot::{Mutex, MutexGuard, RwLock};
 use serde::{Deserialize, Serialize};
 
+pub use ferryx_agent_control_proto::policy::{
+    is_agent_control_refusal, AGENT_CONTROL_HTTP_BODY_MAX, AGENT_CONTROL_REFUSAL,
+    AGENT_CONTROL_TIMEOUT_MAX_MS, REFUSAL_DETAIL,
+};
+
 use crate::remote::auth::{DeviceAccessScope, DeviceInfo, DevicePermission};
 use crate::scoped_contracts::{ScopeError, ScopeErrorCode};
 
@@ -24,15 +29,13 @@ use super::{AgentControlOp, TeamMachineOp};
 use crate::agent_detect::{
     refuse_unless_rollback_for, ProviderAdapter, ProviderCapability, ProviderRefusal,
 };
-
-/// The largest JSON body an agent-control mutation route accepts.
-pub const AGENT_CONTROL_HTTP_BODY_MAX: usize = 64 * 1024;
+pub use ferryx_daemon_client::agent_control::policy::{
+    audit_op_name, audit_request, audit_session, audit_text, AgentControlSettings, AuditRecord,
+    AUDIT_TEXT_MAX_CHARS,
+};
 
 /// A person who typed in the pane inside this window blocks supervisor input.
 pub const HUMAN_TYPING_WINDOW_MS: u64 = 3_000;
-
-/// `wait` never blocks longer than this, whatever the caller asked.
-pub const AGENT_CONTROL_TIMEOUT_MAX_MS: u64 = 300_000;
 
 /// The file, beside the remote auth store, that holds the agent-control setting.
 pub const AGENT_CONTROL_FILE: &str = "agent-control.json";
@@ -69,16 +72,6 @@ impl PersistedAgentControl {
             restricted_device_ids: Some(allowed),
         }
     }
-}
-
-/// The Settings card's view: the switch, the excluded devices and the newest audit records.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentControlSettings {
-    pub enabled: bool,
-    pub excluded_device_ids: Vec<String>,
-    /// Newest first, at most [`AGENT_CONTROL_SETTINGS_AUDIT_LIMIT`].
-    pub audit: Vec<AuditRecord>,
 }
 
 #[derive(Debug)]
@@ -280,19 +273,6 @@ pub fn authorize_agent_control(
     Ok(())
 }
 
-/// The `details` key of a machine-peer route's agent-control access refusal, and its value.
-/// A same-account standby repairs its grant on the holder only on this refusal.
-pub const REFUSAL_DETAIL: &str = "refusal";
-pub const AGENT_CONTROL_REFUSAL: &str = "agentControl";
-
-/// True when a machine error's `details` mark it as the agent-control access refusal.
-pub fn is_agent_control_refusal(details: &serde_json::Map<String, serde_json::Value>) -> bool {
-    details
-        .get(REFUSAL_DETAIL)
-        .and_then(serde_json::Value::as_str)
-        == Some(AGENT_CONTROL_REFUSAL)
-}
-
 pub fn refusal(code: ScopeErrorCode, message: impl Into<String>) -> ScopeError {
     ScopeError {
         code,
@@ -358,47 +338,6 @@ pub fn clamp_wait_timeout(timeout_ms: u64) -> Result<u64, ScopeError> {
     Ok(timeout_ms.min(AGENT_CONTROL_TIMEOUT_MAX_MS))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AuditRecord {
-    pub device_id: String,
-    pub op: String,
-    pub session_id: Option<String>,
-    pub request_id: Option<String>,
-    pub code: String,
-    /// Wall-clock milliseconds when the operation finished.
-    pub at_ms: u64,
-    /// What the operation put into the pane, shortened: the sent text or the chosen answer.
-    pub text: Option<String>,
-}
-
-/// The longest excerpt of supervisor input an audit line keeps.
-pub const AUDIT_TEXT_MAX_CHARS: usize = 160;
-
-impl AuditRecord {
-    pub fn for_op(device_id: &str, op: &AgentControlOp, code: impl Into<String>) -> Self {
-        Self {
-            device_id: device_id.to_string(),
-            op: audit_op_name(op).to_string(),
-            session_id: audit_session(op),
-            request_id: audit_request(op),
-            code: code.into(),
-            at_ms: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |elapsed| elapsed.as_millis() as u64),
-            text: audit_text(op),
-        }
-    }
-
-    /// Send, answer, stop, spawn and a scheduled send change a pane; the rest only look at it.
-    pub fn is_input(&self) -> bool {
-        matches!(
-            self.op.as_str(),
-            "send" | "answer" | "stop" | "spawn" | "scheduledSend"
-        )
-    }
-}
-
 #[derive(Debug, Default)]
 pub struct AgentControlAudit {
     records: Mutex<VecDeque<AuditRecord>>,
@@ -429,74 +368,6 @@ impl AgentControlAudit {
     }
 }
 
-pub fn audit_op_name(op: &AgentControlOp) -> &'static str {
-    match op {
-        AgentControlOp::List => "list",
-        AgentControlOp::Read { .. } => "read",
-        // A delivery is a send whose reply also carries the start receipt.
-        AgentControlOp::Send { .. } | AgentControlOp::Deliver { .. } => "send",
-        AgentControlOp::Answer { .. } => "answer",
-        AgentControlOp::Stop { .. } => "stop",
-        AgentControlOp::Wait { .. } => "wait",
-        AgentControlOp::Events { .. } => "events",
-        AgentControlOp::Acknowledge { .. } => "ack",
-        AgentControlOp::Spawn { .. } => "spawn",
-        AgentControlOp::Ask(_) => TeamMachineOp::Ask.op_name(),
-        AgentControlOp::InboxAnswer(_) => TeamMachineOp::InboxAnswer.op_name(),
-        AgentControlOp::InboxCancel(_) => TeamMachineOp::InboxCancel.op_name(),
-        AgentControlOp::Triage(_) => TeamMachineOp::Triage.op_name(),
-        AgentControlOp::ScheduledSend(_) => TeamMachineOp::ScheduledSend.op_name(),
-        AgentControlOp::ClearUnknownDraft(_) => TeamMachineOp::ClearUnknownDraft.op_name(),
-        AgentControlOp::HostResources(_) => TeamMachineOp::HostResources.op_name(),
-    }
-}
-
-pub fn audit_session(op: &AgentControlOp) -> Option<String> {
-    match op {
-        AgentControlOp::Read { session_id }
-        | AgentControlOp::Send { session_id, .. }
-        | AgentControlOp::Deliver { session_id, .. }
-        | AgentControlOp::Answer { session_id, .. }
-        | AgentControlOp::Stop { session_id, .. }
-        | AgentControlOp::Wait { session_id, .. }
-        | AgentControlOp::Acknowledge { session_id, .. } => Some(session_id.clone()),
-        AgentControlOp::Spawn {
-            parent_session_id, ..
-        } => parent_session_id.clone(),
-        AgentControlOp::Ask(_)
-        | AgentControlOp::Triage(_)
-        | AgentControlOp::ScheduledSend(_)
-        | AgentControlOp::ClearUnknownDraft(_) => op.team_session_id().map(str::to_string),
-        AgentControlOp::InboxAnswer(_) | AgentControlOp::InboxCancel(_) => None,
-        AgentControlOp::List | AgentControlOp::Events { .. } | AgentControlOp::HostResources(_) => {
-            None
-        }
-    }
-}
-
-pub fn audit_request(op: &AgentControlOp) -> Option<String> {
-    match op {
-        AgentControlOp::Send { request_id, .. }
-        | AgentControlOp::Answer { request_id, .. }
-        | AgentControlOp::Stop { request_id, .. } => request_id.clone(),
-        AgentControlOp::Deliver { request_id, .. } | AgentControlOp::Spawn { request_id, .. } => {
-            Some(request_id.clone())
-        }
-        AgentControlOp::Ask(_)
-        | AgentControlOp::InboxAnswer(_)
-        | AgentControlOp::InboxCancel(_)
-        | AgentControlOp::Triage(_)
-        | AgentControlOp::ScheduledSend(_)
-        | AgentControlOp::ClearUnknownDraft(_) => op.mutation_request_id(),
-        AgentControlOp::List
-        | AgentControlOp::Read { .. }
-        | AgentControlOp::Wait { .. }
-        | AgentControlOp::Events { .. }
-        | AgentControlOp::Acknowledge { .. }
-        | AgentControlOp::HostResources(_) => None,
-    }
-}
-
 /// Whether the machine's agent-control switch governs `op`. An ask types nothing and is how an
 /// agent reaches the person at all, so it stays allowed while the switch is off (A7).
 pub fn governed_by_switch(op: &AgentControlOp) -> bool {
@@ -519,54 +390,6 @@ pub fn authorize_agent_control_op(
         mutation,
         agent_control_allowed || !governed_by_switch(op),
     )
-}
-
-/// The input an operation types, shortened to one line of at most AUDIT_TEXT_MAX_CHARS.
-pub fn audit_text(op: &AgentControlOp) -> Option<String> {
-    let raw = match op {
-        AgentControlOp::Send { text, .. } | AgentControlOp::Deliver { text, .. } => text.clone(),
-        AgentControlOp::Answer { answer, .. } => match (
-            &answer.custom_text,
-            &answer.option_indices,
-            answer.option_index,
-        ) {
-            (Some(custom), _, _) if !custom.trim().is_empty() => custom.clone(),
-            (_, Some(indices), _) if !indices.is_empty() => format!(
-                "options {}",
-                indices
-                    .iter()
-                    .map(|index| (index + 1).to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            (_, _, Some(index)) => format!("option {}", index + 1),
-            _ => return None,
-        },
-        AgentControlOp::Stop { .. } => "Ctrl-C".to_string(),
-        AgentControlOp::ScheduledSend(payload) => payload.text.clone(),
-        AgentControlOp::Ask(payload) => payload.question.clone(),
-        AgentControlOp::List
-        | AgentControlOp::Read { .. }
-        | AgentControlOp::Wait { .. }
-        | AgentControlOp::Events { .. }
-        | AgentControlOp::Acknowledge { .. }
-        | AgentControlOp::Spawn { .. }
-        | AgentControlOp::InboxAnswer(_)
-        | AgentControlOp::InboxCancel(_)
-        | AgentControlOp::Triage(_)
-        | AgentControlOp::ClearUnknownDraft(_)
-        | AgentControlOp::HostResources(_) => return None,
-    };
-    let line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if line.is_empty() {
-        return None;
-    }
-    if line.chars().count() <= AUDIT_TEXT_MAX_CHARS {
-        return Some(line);
-    }
-    let mut short: String = line.chars().take(AUDIT_TEXT_MAX_CHARS - 1).collect();
-    short.push('…');
-    Some(short)
 }
 
 #[cfg(test)]

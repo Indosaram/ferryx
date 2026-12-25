@@ -92,11 +92,11 @@ pub async fn start_static(
     key_path: PathBuf,
 ) -> Result<TlsAcceptorMode, String> {
     let (files, config) =
-        tokio::task::spawn_blocking(move || CertificateFiles::open(cert_path, key_path))
+        ferryx_foundation::task::spawn_blocking(move || CertificateFiles::open(cert_path, key_path))
             .await
             .map_err(|err| format!("TLS setup task failed: {err}"))??;
     let (current, served) = watch::channel(config);
-    tokio::spawn(reload_certificate(files, current));
+    ferryx_foundation::task::spawn(reload_certificate(files, current));
     Ok(TlsAcceptorMode::Static(served))
 }
 
@@ -151,7 +151,7 @@ async fn reload_certificate(
             () = current.closed() => return,
             () = tokio::time::sleep(CERT_RELOAD_INTERVAL) => {}
         }
-        let looked = tokio::task::spawn_blocking(move || {
+        let looked = ferryx_foundation::task::spawn_blocking(move || {
             let outcome = files.look();
             (files, outcome)
         })
@@ -292,7 +292,7 @@ pub fn start_acme(settings: AcmeSettings) -> Result<TlsAcceptorMode, String> {
         "ferryx-relay: tls: managing certificate for {label} via {directory} (TLS-ALPN-01), cache {}",
         settings.cache_dir.display()
     );
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         while let Some(event) = state.next().await {
             match event {
                 Ok(ok) => eprintln!("ferryx-relay: tls: {label}: {}", describe_event(&ok)),
@@ -351,7 +351,7 @@ where
     loop {
         // `Listener::accept` already retries transient accept errors with a back-off.
         let (io, peer) = listener.accept().await;
-        tokio::spawn(serve_connection(
+        ferryx_foundation::task::spawn(serve_connection(
             io,
             peer,
             router.clone(),
@@ -401,7 +401,7 @@ impl TlsListener {
         let local_addr = tcp.local_addr()?;
         let (tx, accepted) = mpsc::channel(ACCEPTED_BACKLOG);
         let handshakes = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT_HANDSHAKES));
-        let accept_task = tokio::spawn(accept_loop(tcp, mode, tx, handshakes));
+        let accept_task = ferryx_foundation::task::spawn(accept_loop(tcp, mode, tx, handshakes));
         Ok(Self {
             accepted,
             local_addr,
@@ -460,7 +460,7 @@ async fn accept_loop(
         let _ = stream.set_nodelay(true);
         let tx = tx.clone();
         let mode = mode.clone();
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             let outcome = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(stream, &mode)).await;
             // The slot covers the handshake only, not the wait for the HTTP server.
             drop(permit);

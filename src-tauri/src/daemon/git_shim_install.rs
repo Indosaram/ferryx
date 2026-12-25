@@ -21,9 +21,9 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use crate::ipc::IpcError;
 use crate::ssh::helper_runtime::git_shim_stage;
 use crate::terminal::spawn_env::{compose_pane_env, PaneEnvInputs};
+use ferryx_foundation::ipc_error::IpcError;
 
 /// Upper bound for the login-shell PATH self-check.
 pub const PATH_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -49,7 +49,7 @@ pub fn install_git_shims(dir: &Path, bypass_log: &Path) -> std::io::Result<usize
 
 /// Stages the shim at daemon start on a blocking worker and returns the shim directory.
 pub async fn stage_git_shims(data_dir: PathBuf, runtime_dir: PathBuf) -> Result<PathBuf, IpcError> {
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         let dir = git_shims_dir(&data_dir);
         install_git_shims(&dir, &bypass_log_path(&runtime_dir)).map_err(|error| {
             IpcError::internal(format!("cannot stage the git shim: {}", error.kind()))
@@ -245,7 +245,7 @@ pub async fn check_login_shell_path_order(
         };
     };
     let env = compose_pane_env(&inherited, &inputs, cfg!(windows)).env;
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         Ok(probe_login_shell_git(
             &shell,
             &env,

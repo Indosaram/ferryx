@@ -565,7 +565,7 @@ impl crate::supervisor_move::SecureChannel for OrdinaryPairing {
     ) -> Result<HttpResponse, crate::paired_host::client::ClientError> {
         assert_eq!(machine_id, "owned-machine");
         if path == "/api/v1/capabilities" {
-            let bots = crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY;
+            let bots = ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY;
             return Ok(HttpResponse {
                 status: 200,
                 headers: Vec::new(),

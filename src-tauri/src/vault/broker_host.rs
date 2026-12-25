@@ -12,14 +12,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+pub use ferryx_daemon_client::vault::broker_host::{
+    VaultBrokerErrorCode, VaultBrokerStatus, VAULT_BROKER_CAPABILITY,
+};
 use keyferryx_core::presence::Presence;
 use keyferryx_core::service::protocol::{Envelope, Principal};
 use keyferryx_core::service::{device_id, identity_store, Broker, BrokerConfig};
-use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
-/// Capability advertised only while this daemon holds the broker writer lock.
-pub const VAULT_BROKER_CAPABILITY: &str = "vaultBrokerV1";
 /// Unix rendezvous of the broker's agent surface, beside `daemon.sock`.
 pub const VAULT_AGENT_SOCKET_FILE: &str = "vault-agent.sock";
 /// Windows rendezvous of the broker's loopback agent surface.
@@ -57,42 +57,6 @@ const REVOCATION_DRAIN_TIMEOUT: Duration = Duration::from_millis(750);
 /// holds `broker.lock` next honors whatever survives. An unflushed revocation therefore has to
 /// outlive the process that failed it instead of being logged and forgotten.
 pub const PENDING_REVOCATIONS_FILE: &str = "vault-pending-revocations.json";
-
-/// Degraded-start reasons. A broker failure never stops the Ferryx daemon.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum VaultBrokerErrorCode {
-    KeychainUnavailable,
-    BrokerBusy,
-    BrokerUnavailable,
-}
-
-/// Observable broker state, also carried by `VaultStatusV1`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VaultBrokerStatus {
-    pub ready: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code: Option<VaultBrokerErrorCode>,
-    pub writer_epoch: u64,
-    /// When a remote lease surface stopped itself for a security reason, its stable stop code.
-    /// `None` for normal local-broker status or healthy remote mode.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remote_stop_reason: Option<String>,
-}
-
-impl VaultBrokerStatus {
-    /// The state of a daemon whose broker is not (or no longer) running.
-    #[must_use]
-    pub const fn unavailable() -> Self {
-        Self {
-            ready: false,
-            code: Some(VaultBrokerErrorCode::BrokerUnavailable),
-            writer_epoch: 0,
-            remote_stop_reason: None,
-        }
-    }
-}
 
 /// Host errors are typed at the IPC boundary; their messages never carry secrets.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -154,7 +118,7 @@ where
     E: From<VaultBrokerError> + Send + 'static,
     F: FnOnce() -> Result<T, E> + Send + 'static,
 {
-    match tokio::task::spawn_blocking(operation).await {
+    match ferryx_foundation::task::spawn_blocking(operation).await {
         Ok(result) => result,
         Err(error) => {
             tracing::error!(%error, "Vault blocking worker failed");
@@ -584,7 +548,7 @@ async fn serve_agent_surface(
     let mut tasks = JoinSet::new();
     let mut shutdown = broker.shutdown_signal();
     let serving = Arc::clone(&broker);
-    tasks.spawn(async move {
+    tasks.spawn(ferryx_foundation::task::boxed(async move {
         loop {
             tokio::select! {
                 _ = shutdown.changed() => break,
@@ -592,13 +556,13 @@ async fn serve_agent_surface(
                     let Ok((stream, _)) = accepted else { break };
                     let serving = Arc::clone(&serving);
                     let token = Arc::clone(bridge.token());
-                    tokio::spawn(async move {
+                    ferryx_foundation::task::spawn(async move {
                         loopback::serve(serving, stream, token).await;
                     });
                 }
             }
         }
-    });
+    }));
     Ok(tasks)
 }
 
@@ -761,7 +725,7 @@ impl VaultBrokerSlot {
         };
         let mut changes = broker.subscribe_approvals();
         let broker = Arc::downgrade(broker);
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             loop {
                 let Some(live) = broker.upgrade() else { break };
                 match live.owner_approvals_list() {
@@ -1058,7 +1022,7 @@ impl VaultBrokerSlot {
         self.revocations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .spawn(async move {
+            .spawn(ferryx_foundation::task::boxed(async move {
                 if slot
                     .revoke_session_capability(&principal, &capability)
                     .await
@@ -1066,7 +1030,7 @@ impl VaultBrokerSlot {
                     slot.confirm_pending_revocation(&principal);
                 }
                 tracing::debug!(session_id, "Session vault capability revoked on exit");
-            });
+            }));
     }
 
     /// Bounds the close-time revocation flush. A revocation still running when the broker stops
@@ -1161,7 +1125,9 @@ impl VaultBrokerSlot {
     async fn retry_recorded_revocations(&self, home: &Path) {
         let read = home.join(PENDING_REVOCATIONS_FILE);
         let recorded =
-            match tokio::task::spawn_blocking(move || read_pending_revocations(&read)).await {
+            match ferryx_foundation::task::spawn_blocking(move || read_pending_revocations(&read))
+                .await
+            {
                 Ok(principals) => principals,
                 Err(error) => {
                     tracing::warn!(%error, "Pending session revocations could not be read");

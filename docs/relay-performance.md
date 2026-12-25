@@ -170,8 +170,8 @@ daemon keeps the duplex bridge. Never force a daemon restart to speed this up.
 
 ## Paired-host connections that survive a drop
 
-Code: `src-tauri/src/remote/resume_pipe.rs`, `src-tauri/src/remote/relay_mux.rs`,
-`src-tauri/src/paired_host/resume_link.rs`, `src-tauri/src/paired_host/relay_mux.rs`.
+Code: `crates/ferryx-remote-core/src/resume_pipe.rs`, `crates/ferryx-remote-core/src/relay_mux.rs`,
+`crates/ferryx-paired-host/src/resume_link.rs`, `crates/ferryx-paired-host/src/relay_mux.rs`.
 
 A desktop or CLI client carries all requests to a paired host as channels of one multiplexed
 connection. With `FXMUX2` that multiplexer runs on a byte stream that outlives its connection:

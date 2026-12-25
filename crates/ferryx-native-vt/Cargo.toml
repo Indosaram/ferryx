@@ -1,0 +1,35 @@
+[package]
+name = "ferryx-native-vt"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Headless libghostty-vt terminal: parser, snapshots, selection, search and input encoding"
+license = "MIT"
+publish = false
+
+[features]
+# Test-only instrumentation for the crates that depend on this one.
+test-support = []
+
+[dependencies]
+# Same versions and features src-tauri already resolves.
+ferryx-foundation = { path = "../ferryx-foundation" }
+ferryx-terminal-types = { path = "../ferryx-terminal-types" }
+# Owns the libghostty-vt build and its link directives (`links = "ghostty-vt"`).
+ferryx-vt = { path = "../ferryx-vt" }
+parking_lot = "0.12"
+png = "0.18"
+regex = "1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+thiserror = "2.0"
+tokio = { version = "1.53", features = ["sync", "time"] }
+tracing = "0.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", features = ["exception"] }
+
+[dev-dependencies]
+ferryx-terminal-types = { path = "../ferryx-terminal-types", features = ["test-support"] }
+
+[workspace]

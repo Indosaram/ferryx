@@ -458,7 +458,7 @@ pub(crate) async fn directories(
     // worker has finished, including queued/excess workers and panic unwinds.
     #[cfg(test)]
     let auth_completed = AuthCompleted(limits.4.lock().clone());
-    let auth_work = crate::ipc::run_blocking(move || {
+    let auth_work = ferryx_foundation::blocking::run_blocking(move || {
         #[cfg(test)]
         let _completed = auth_completed;
         let permit = auth_permit;
@@ -508,7 +508,7 @@ pub(crate) async fn directories(
     let flag = cancel.0.clone();
 
     let started = Instant::now();
-    let work = crate::ipc::run_blocking(move || {
+    let work = ferryx_foundation::blocking::run_blocking(move || {
         let _permit = permit; // Cancellation cannot free a still-blocked worker slot.
         #[cfg(test)]
         let home = state.browse_home.read().clone();

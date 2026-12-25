@@ -3850,7 +3850,12 @@ describe("remote terminal grid contract", () => {
       const base = "https://relay.example.test/host/machine-e2e";
       const tunnelSocket = new MockWebSocket("tunnel://terminal");
       const openWebSocket = vi.fn(async () => tunnelSocket);
-      const unregister = registerRelayE2E(base, { fetchLike: vi.fn(), openWebSocket });
+      const fetchLike = vi.fn(async () => ({
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+        body: new TextEncoder().encode(JSON.stringify(FALLBACK_PREFERENCES)),
+      }));
+      const unregister = registerRelayE2E(base, { fetchLike, openWebSocket });
       try {
         const view = render(<RemoteTerminal sessionId="session-e2e" token="relay-device-token" transportUrl={base} />);
         await tunnelSocket.waitForHandlers();
@@ -3858,8 +3863,12 @@ describe("remote terminal grid contract", () => {
           "/api/v1/terminal/session-e2e?render=grid&cols=80&rows=20&inputAck=1",
           { Authorization: "Bearer relay-device-token" },
         );
-        // Terminal preferences still load over plain fetch; only a plaintext socket ticket is forbidden.
-        expect(ticketFetch.mock.calls.filter(([url]) => String(url).includes("/socket-ticket"))).toEqual([]);
+        expect(fetchLike).toHaveBeenCalledWith(
+          "/api/v1/terminal/preferences",
+          expect.objectContaining({ headers: expect.objectContaining({ Authorization: "Bearer relay-device-token" }) }),
+        );
+        // Neither the preferences nor a socket ticket leaves the tunnel.
+        expect(ticketFetch).not.toHaveBeenCalled();
         view.unmount();
       } finally {
         unregister();

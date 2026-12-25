@@ -1,3 +1,5 @@
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 

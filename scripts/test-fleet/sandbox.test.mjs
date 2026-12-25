@@ -368,3 +368,10 @@ test("box.sh reads the URLs from the file and fails a run that left no shard res
     expect(JSON.parse(readFileSync(join(box, "result.json"), "utf8")).rc).toBe(withShard ? 0 : 1);
   }
 });
+
+test("delete removes only boxes carrying our prefix", async () => {
+  const destroyed = [];
+  const names = await (await import("./sandbox.mjs")).deleteOurs({ list: async () => [{ id: "1", name: "dbf4-x" }, { id: "2", name: "other" }, { id: "3", name: "" }], destroy: async id => destroyed.push(id) });
+  expect(names).toEqual(["dbf4-x"]);
+  expect(destroyed).toEqual(["1"]);
+});

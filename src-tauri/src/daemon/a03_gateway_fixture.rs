@@ -134,13 +134,13 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     // Mirrors the daemon's GetCapabilities surface: handover advertises ownership transfer.
     #[cfg(unix)]
     capabilities.push("sessionOwnershipTransferV1");
-    capabilities.push(crate::agent_control::AGENT_CONTROL_CAPABILITY);
-    capabilities.push(crate::agent_control::AGENT_CONTROL_REMOTE_CAPABILITY);
-    capabilities.push(crate::agent_control::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY);
-    capabilities.push(crate::agent_control::AGENT_CONTROL_RECEIPTS_CAPABILITY);
-    capabilities.push(crate::agent_control::AGENT_CONTROL_ACK_CAPABILITY);
-    capabilities.push(crate::agent_control::AGENT_CONTROL_EPISODE_ACK_CAPABILITY);
-    capabilities.push(crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY);
+    capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_CAPABILITY);
+    capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_REMOTE_CAPABILITY);
+    capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY);
+    capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_RECEIPTS_CAPABILITY);
+    capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_ACK_CAPABILITY);
+    capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_EPISODE_ACK_CAPABILITY);
+    capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_SPAWN_CAPABILITY);
     capabilities.push(crate::hub_runtime::SUPERVISOR_DISPATCH_CAPABILITY);
     capabilities.push(crate::hub_runtime::SUPERVISOR_GOAL_CAPABILITY);
     capabilities.push(crate::hub_runtime::SUPERVISOR_REQUEST_CAPABILITY);
@@ -151,7 +151,7 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     capabilities.push(crate::hub_runtime::SUPERVISOR_CONVERSE_CAPABILITY);
     capabilities.push(crate::daemon::protocol::SUPERVISOR_CHAT_CAPABILITY);
     capabilities.push(crate::hub_runtime::SUPERVISOR_SETUP_CAPABILITY);
-    capabilities.push(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
+    capabilities.push(ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY);
     capabilities.push(crate::daemon::protocol::PASTE_CANCEL_CAPABILITY);
     capabilities.push(crate::hub_runtime::SUPERVISOR_ENGINE_CAPABILITY);
     capabilities.push(crate::hub_runtime::SUPERVISOR_CONTROL_CAPABILITY);
@@ -190,6 +190,7 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     }
     capabilities.push(crate::daemon::protocol::LIST_SESSION_SUMMARIES_CAPABILITY);
     capabilities.push(crate::daemon::protocol::RESOURCE_PROCESSES_CAPABILITY);
+    capabilities.push(crate::daemon::protocol::DAEMON_PERMISSIONS_CAPABILITY);
     capabilities.push(crate::daemon::protocol::HANDSHAKE_FULL_CAPABILITIES_V1);
     capabilities.push(crate::daemon::protocol::LOCAL_SPLIT_LIFECYCLE_CAPABILITY);
     capabilities.push(crate::daemon::protocol::CLOSE_WORKSPACE_SESSIONS_CAPABILITY);
@@ -319,15 +320,15 @@ async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
             capabilities.push(crate::remote::exec_api::EXEC_CAPABILITY);
             capabilities.push(crate::remote::tcp_forward::TCP_FORWARD_CAPABILITY);
             capabilities.push(crate::remote::ssh_server::SSH_CAPABILITY);
-            capabilities.push(crate::agent_control::AGENT_CONTROL_CAPABILITY);
-            capabilities.push(crate::agent_control::AGENT_CONTROL_REMOTE_CAPABILITY);
-            capabilities.push(crate::agent_control::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY);
-            capabilities.push(crate::agent_control::AGENT_CONTROL_RECEIPTS_CAPABILITY);
-            capabilities.push(crate::agent_control::AGENT_CONTROL_ACK_CAPABILITY);
-            capabilities.push(crate::agent_control::AGENT_CONTROL_EPISODE_ACK_CAPABILITY);
-            capabilities.push(crate::agent_control::fence::SUPERVISOR_FENCE_CAPABILITY);
-            capabilities.push(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
-            capabilities.push(crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY);
+            capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_CAPABILITY);
+            capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_REMOTE_CAPABILITY);
+            capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY);
+            capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_RECEIPTS_CAPABILITY);
+            capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_ACK_CAPABILITY);
+            capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_EPISODE_ACK_CAPABILITY);
+            capabilities.push(ferryx_agent_control_proto::fence::SUPERVISOR_FENCE_CAPABILITY);
+            capabilities.push(ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY);
+            capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_SPAWN_CAPABILITY);
             capabilities.push(crate::remote::machine_protocol::PANEL_SESSION_EVENTS_CAPABILITY);
             capabilities.push(crate::remote::machine_protocol::MACHINE_EVENTS_HEARTBEAT_CAPABILITY);
             // One browser command per request, on the same backend the remote UI drives.
@@ -464,6 +465,10 @@ fn a03_private_gateway_surface() -> anyhow::Result<()> {
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
                 .env("A03_PRIVATE_ROOT", &private_root)
+                .env(
+                    crate::test_support::hermetic_home::ISOLATED_HOME_ENV,
+                    private_root.join("home"),
+                )
                 .env("FERRYX_SESSION_DIR", private_root.join("sessions"))
                 .env(
                     "FERRYX_AGENT_STATE_SOCKET",

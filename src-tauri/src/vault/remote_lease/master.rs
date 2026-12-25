@@ -39,7 +39,7 @@ async fn handle_remote_lease_request_inner(
 ) -> Result<VaultLeaseGrantV1, RemoteLeaseError> {
     validate_identity(principal, request)?;
     let (pins_home, pins_key) = (home.to_path_buf(), pin_key.to_vec());
-    let pins = tokio::task::spawn_blocking(move || load_pins(&pins_home, &pins_key))
+    let pins = ferryx_foundation::task::spawn_blocking(move || load_pins(&pins_home, &pins_key))
         .await
         .map_err(|_| RemoteLeaseError::BrokerUnavailable)??;
     let pin = resolve_pin(
@@ -49,7 +49,7 @@ async fn handle_remote_lease_request_inner(
         &request.remote_machine_id,
     )?;
     let verified = pin.clone();
-    tokio::task::spawn_blocking(move || verify_pinned_bytes(&verified))
+    ferryx_foundation::task::spawn_blocking(move || verify_pinned_bytes(&verified))
         .await
         .map_err(|_| RemoteLeaseError::BrokerUnavailable)??;
 
@@ -91,7 +91,7 @@ async fn handle_remote_lease_request_inner(
     let prompt = lease_prompt(pin, request, principal, &title);
     let reveal_broker = Arc::clone(broker);
     let reveal_item = item_id.clone();
-    let secret = tokio::task::spawn_blocking(move || {
+    let secret = ferryx_foundation::task::spawn_blocking(move || {
         with_lease_prompt(prompt, || reveal_broker.owner_reveal(&reveal_item))
     })
     .await
@@ -267,7 +267,7 @@ async fn record_remote_lease_audit(
     };
     let broker = Arc::clone(broker);
     let home = home.to_path_buf();
-    let appended = tokio::task::spawn_blocking(move || {
+    let appended = ferryx_foundation::task::spawn_blocking(move || {
         let identity = match load_identity(&home) {
             Ok(identity) => identity,
             Err(error) => {

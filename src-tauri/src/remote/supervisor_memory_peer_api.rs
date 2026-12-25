@@ -7,8 +7,8 @@
 //! that rule admitted, never the `fromMachineId` the body names. Unlike the other peer routes it
 //! is served on **every** lease role and never answers `SUPERVISOR_STANDBY`, so a machine that
 //! just lost the lease still hands over its newest rows. End-to-end only: the standby's client
-//! marks `Operation::SupervisorPeerMemorySync` `e2e_only` and the relay keeps the route in
-//! `relay_server::E2E_ONLY_ROUTES`.
+//! marks `Operation::SupervisorPeerMemorySync` `e2e_only` and the relay refuses every plaintext
+//! `/host/*` request.
 use super::*;
 
 use crate::hub_runtime::chat_seams::MemoryBackend;

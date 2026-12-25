@@ -373,7 +373,7 @@ describe("PermissionsSection", () => {
   it("renders macOS Screen Recording row and requests permission when clicked", async () => {
     const withScreenRecording: SystemPermissionsStatus = {
       ...mockStatusNotGranted,
-      daemonTccSource: true,
+      daemonTccSource: "daemon",
       daemonBundleName: "Ferryx Daemon",
       screenRecording: {
         status: "denied",

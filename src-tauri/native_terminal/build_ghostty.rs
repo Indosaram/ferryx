@@ -561,19 +561,16 @@ pub fn build_ghostty_vt_with_env(
     build_ghostty_vt_with_target_and_env(manifest_dir, out_dir, &cargo_target, zig_override)
 }
 
-pub fn build_ghostty_vt() -> Result<GhosttyBuildConfig, String> {
-    let manifest_dir = PathBuf::from(
-        env::var("CARGO_MANIFEST_DIR")
-            .map_err(|e| format!("CARGO_MANIFEST_DIR environment variable is not set: {e}"))?,
-    );
+/// Builds libghostty-vt from `<manifest_dir>/vendor/ghostty` and emits the Cargo directives that
+/// link it. Called only by the build script of `crates/ferryx-vt`, which owns the Ghostty build.
+pub fn build_ghostty_vt(manifest_dir: &Path) -> Result<GhosttyBuildConfig, String> {
     let out_dir = PathBuf::from(
         env::var("OUT_DIR").map_err(|e| format!("OUT_DIR environment variable is not set: {e}"))?,
     );
     let cargo_target =
         env::var("TARGET").map_err(|e| format!("TARGET environment variable is not set: {e}"))?;
 
-    let config =
-        build_ghostty_vt_with_target_and_env(&manifest_dir, &out_dir, &cargo_target, None)?;
+    let config = build_ghostty_vt_with_target_and_env(manifest_dir, &out_dir, &cargo_target, None)?;
 
     // Export link search path and library
     println!(
@@ -597,11 +594,18 @@ pub fn build_ghostty_vt() -> Result<GhosttyBuildConfig, String> {
     );
 
     // Watch triggers for Cargo
-    println!("cargo:rerun-if-changed=native_terminal/build_ghostty.rs");
-    println!("cargo:rerun-if-changed=native_terminal/ghostty_source_lock.json");
-    println!("cargo:rerun-if-changed=vendor/ghostty/build.zig");
-    println!("cargo:rerun-if-changed=vendor/ghostty/src");
-    println!("cargo:rerun-if-changed=vendor/ghostty/include");
+    for watched in [
+        "native_terminal/build_ghostty.rs",
+        "native_terminal/ghostty_source_lock.json",
+        "vendor/ghostty/build.zig",
+        "vendor/ghostty/src",
+        "vendor/ghostty/include",
+    ] {
+        println!(
+            "cargo:rerun-if-changed={}",
+            manifest_dir.join(watched).display()
+        );
+    }
     println!("cargo:rerun-if-env-changed=TARGET");
     println!("cargo:rerun-if-env-changed=HOST");
     println!("cargo:rerun-if-env-changed=ZIG");

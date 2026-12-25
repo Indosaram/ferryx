@@ -2,6 +2,13 @@
 use super::paired_daemon::Proxy;
 use crate::remote::resume_pipe::ResumeState;
 use crate::scoped_contracts::Epoch;
+#[cfg(feature = "local-split-qa")]
+pub use ferryx_daemon_client::terminal::paired_runtime::{
+    PairedDialAudit, PairedRecoveryAttemptReceipt,
+};
+pub use ferryx_daemon_client::terminal::paired_runtime::{
+    PairedRecoveryOutcome, PairedSessionStatus, RetryOwnedResult,
+};
 use parking_lot::Mutex;
 use std::{
     collections::HashMap,
@@ -356,7 +363,7 @@ impl DescriptorPersister {
             }
             return;
         };
-        handle.spawn(async move {
+        handle.spawn(ferryx_foundation::task::boxed(async move {
             let mut reset_guard = DriverResetGuard {
                 persister: Arc::clone(&persister),
                 disarmed: false,
@@ -390,7 +397,7 @@ impl DescriptorPersister {
 
                 let descriptors = Arc::clone(&persister.descriptors);
                 let store_path = Arc::clone(&persister.store_path);
-                let _ = tokio::task::spawn_blocking(move || {
+                let _ = ferryx_foundation::task::spawn_blocking(move || {
                     persist_snapshot(&descriptors, &store_path);
                 })
                 .await;
@@ -411,7 +418,7 @@ impl DescriptorPersister {
                     }
                 }
             }
-        });
+        }));
     }
 }
 
@@ -502,21 +509,6 @@ pub struct Runtime {
     status_events: tokio::sync::broadcast::Sender<StatusEvent>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RetryOwnedResult {
-    pub admitted: bool,
-    pub owner_unavailable: bool,
-    pub stale_tuple: bool,
-    pub blocked: bool,
-    pub affirmative_exit: bool,
-    /// The owner's own reason for blocking (`CONTROL_CONFLICT`, `PAIRED_HOST_UNAUTHORIZED`, ...).
-    /// The boolean alone cannot distinguish a revoked pairing from a protocol rejection, so the
-    /// UI could only ever say "identity conflict". Carried verbatim to the pane.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blocked_code: Option<String>,
-}
-
 #[cfg(feature = "local-split-qa")]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -528,106 +520,6 @@ pub struct PairedOwnerSnapshot {
     pub state: String,
     pub blocked_reason: Option<String>,
     pub exit_code: Option<i32>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PairedRecoveryOutcome {
-    pub backend_session_id: String,
-    pub daemon_epoch: String,
-    pub incarnation: String,
-    pub generation: Option<u64>,
-    pub state: String,
-    pub blocked_reason: Option<String>,
-    pub exit_code: Option<i32>,
-}
-
-impl PairedRecoveryOutcome {
-    /// This outcome in the connection terms SSH panes report.
-    pub(crate) fn connection(
-        &self,
-    ) -> (
-        super::remote::RemoteConnectionState,
-        Option<super::remote::RemoteFailure>,
-    ) {
-        use super::remote::{RemoteConnectionState, RemoteFailure, RemoteFailureKind};
-        if let Some(reason) = self
-            .blocked_reason
-            .as_deref()
-            .filter(|code| is_remote_session_gone_code(code))
-        {
-            return (
-                RemoteConnectionState::Expired,
-                Some(RemoteFailure {
-                    kind: RemoteFailureKind::Expired,
-                    message: reason.into(),
-                }),
-            );
-        }
-        let state = match self.state.as_str() {
-            "proxy_attached" => RemoteConnectionState::Connected,
-            "affirmative_exit" => RemoteConnectionState::Expired,
-            "blocked" => RemoteConnectionState::Disconnected,
-            _ => RemoteConnectionState::Reconnecting,
-        };
-        let reason = self
-            .blocked_reason
-            .clone()
-            .or_else(|| (self.state == "blocked").then(|| "blocked".to_owned()));
-        let failure = reason.map(|message| RemoteFailure {
-            kind: RemoteFailureKind::Disconnected,
-            message,
-        });
-        (state, failure)
-    }
-}
-
-/// Connection status of a paired proxy, as `RemoteSessionDetails` answers it.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PairedSessionStatus {
-    pub state: super::remote::RemoteConnectionState,
-    pub generation: u64,
-    pub failure: Option<super::remote::RemoteFailure>,
-}
-
-impl PairedSessionStatus {
-    /// The target's daemon is known but no proxy runs for it here; a retry installs one.
-    pub(crate) fn owner_unavailable() -> Self {
-        Self {
-            state: super::remote::RemoteConnectionState::Disconnected,
-            generation: 0,
-            failure: Some(super::remote::RemoteFailure {
-                kind: super::remote::RemoteFailureKind::Disconnected,
-                message: "OWNER_UNAVAILABLE".into(),
-            }),
-        }
-    }
-}
-
-/// Codes proving the remote daemon no longer holds this exact target session (e.g. remote host
-/// rebooted, daemon restarted with a new epoch, or PTY was reaped). Retrying attach can never
-/// succeed; the UI transitions the pane to `REMOTE_SESSION_GONE` so it can auto-resume or respawn.
-pub(crate) fn is_remote_session_gone_code(code: &str) -> bool {
-    matches!(
-        code,
-        "SESSION_EXPIRED" | "SESSION_NOT_FOUND" | "STALE_EPOCH"
-    )
-}
-
-impl From<&PairedRecoveryOutcome> for PairedSessionStatus {
-    fn from(outcome: &PairedRecoveryOutcome) -> Self {
-        use super::remote::RemoteConnectionState;
-        let (mut state, failure) = outcome.connection();
-        if state == RemoteConnectionState::Connected && outcome.generation.is_none() {
-            state = RemoteConnectionState::Reconnecting;
-        }
-        Self {
-            state,
-            generation: outcome.generation.unwrap_or(0),
-            failure,
-        }
-    }
 }
 
 /// Publishes `next` only when it differs from the current outcome, so a subscriber wakes once
@@ -703,99 +595,6 @@ impl RecoveryFailureLog {
     /// Ends the streak; returns how many failures it held.
     fn recovered(&mut self) -> u64 {
         std::mem::take(self).failures
-    }
-}
-
-#[cfg(feature = "local-split-qa")]
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PairedDialAudit {
-    pub identity: PairedRecoveryOutcome,
-    pub pending_dial: bool,
-    pub cancellation_count: u64,
-    pub recovery_attempts: u64,
-    pub replay_cursor: Option<Epoch>,
-    pub recovery_event_start_sequence: u64,
-    pub recovery_events: Vec<PairedRecoveryAttemptReceipt>,
-}
-#[cfg(feature = "local-split-qa")]
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PairedRecoveryAttemptReceipt {
-    pub sequence: u64,
-    pub backend_session_id: String,
-    pub host_id: String,
-    pub target: crate::remote::machine_protocol::RemoteTerminalTarget,
-    pub incarnation: String,
-    pub generation: Option<u64>,
-    pub replay_cursor: Option<Epoch>,
-    pub kind: String,
-    pub failure_code: Option<String>,
-}
-impl RetryOwnedResult {
-    fn admitted() -> Self {
-        Self {
-            admitted: true,
-            owner_unavailable: false,
-            stale_tuple: false,
-            blocked: false,
-            affirmative_exit: false,
-            blocked_code: None,
-        }
-    }
-    pub(crate) fn owner_unavailable() -> Self {
-        Self {
-            admitted: false,
-            owner_unavailable: true,
-            stale_tuple: false,
-            blocked: false,
-            affirmative_exit: false,
-            blocked_code: None,
-        }
-    }
-    fn stale_tuple() -> Self {
-        Self {
-            admitted: false,
-            owner_unavailable: false,
-            stale_tuple: true,
-            blocked: false,
-            affirmative_exit: false,
-            blocked_code: None,
-        }
-    }
-    pub(crate) fn blocked(code: &str) -> Self {
-        Self {
-            admitted: false,
-            owner_unavailable: false,
-            stale_tuple: false,
-            blocked: true,
-            affirmative_exit: false,
-            blocked_code: Some(code.to_owned()),
-        }
-    }
-    fn affirmative_exit() -> Self {
-        Self {
-            admitted: false,
-            owner_unavailable: false,
-            stale_tuple: false,
-            blocked: false,
-            affirmative_exit: true,
-            blocked_code: None,
-        }
-    }
-    #[cfg(test)]
-    fn protocol_flags_valid(&self) -> bool {
-        [
-            self.admitted,
-            self.owner_unavailable,
-            self.stale_tuple,
-            self.blocked,
-            self.affirmative_exit,
-        ]
-        .into_iter()
-        .filter(|flag| *flag)
-        .count()
-            == 1
     }
 }
 
@@ -920,7 +719,7 @@ impl Runtime {
             .clone()
             .ok_or_else(|| "QA_DESCRIPTOR_STORE_REQUIRED".to_owned())?;
         let id = id.to_owned();
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             let restored = Runtime::new(Some(path));
             Ok(restored
                 .descriptor(&id)
@@ -963,7 +762,7 @@ impl Runtime {
     }
 
     pub fn owns(id: &str) -> bool {
-        id.starts_with("daemon-session:")
+        ferryx_terminal_types::session::is_paired_session_id(id)
     }
     pub fn contains(&self, id: &str) -> bool {
         self.owners
@@ -1218,7 +1017,7 @@ impl Runtime {
     pub(crate) async fn flush_descriptors(&self) -> Result<(), String> {
         let descriptors = self.descriptors.clone();
         let path = self.store_path.clone();
-        tokio::task::spawn_blocking(move || {
+        ferryx_foundation::task::spawn_blocking(move || {
             let _guard = PERSIST_MUTEX.lock().map_err(|error| error.to_string())?;
             let Some(path) = path.lock().clone() else {
                 return Ok(());
@@ -1282,7 +1081,7 @@ impl Runtime {
         let task_id = id.clone();
         let live = Arc::new(Mutex::new(proxy.live_state()));
         let task_live = live.clone();
-        let task = tokio::spawn(async move {
+        let task = ferryx_foundation::task::spawn(async move {
             let _reap = reap;
             let dirty = Arc::new(AtomicBool::new(false));
             let _persist_drop_guard = ActorPersistGuard {

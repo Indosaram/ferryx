@@ -1,3 +1,5 @@
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use std::borrow::Cow;
 
 use ferryx_lib::daemon::{DaemonAttachment, DaemonStreamMessage};
@@ -46,7 +48,7 @@ async fn production_input_boundary_rejects_detached_session_without_resurrecting
     let (_tx, attachment) = create_attachment(session_id);
 
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, attachment, None)
         .expect("attach native daemon stream state");
 
     let text_input = NativeTerminalInput::Text {
@@ -189,7 +191,7 @@ async fn production_paste_boundary_rejects_detached_and_unattached_session() {
     let (_tx, attachment) = create_attachment(session_id);
 
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, attachment, None)
         .expect("attach daemon stream state");
 
     let pasted = encode_attached_native_paste(&state, session_id, "hello paste")
@@ -222,7 +224,7 @@ async fn production_mouse_boundary_rejects_detached_and_unattached_session() {
     let (_tx, attachment) = create_attachment(session_id);
 
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, attachment, None)
         .expect("attach daemon stream state");
 
     let mouse_event = MouseEvent {
@@ -366,7 +368,7 @@ async fn attached_scrollbar_boundary_tracks_native_viewport_position() {
     let session_id = "native-scrollbar-boundary";
     let (tx, attachment) = create_attachment(session_id);
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, attachment, None)
         .expect("attach native session");
     let mut updates = state
         .subscribe_session_update(session_id)
@@ -455,7 +457,7 @@ async fn selection_and_search_boundaries_reject_detached_and_unattached_sessions
     let (tx, attachment) = create_attachment(session_id);
 
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, attachment, None)
         .expect("attach daemon stream state");
 
     let mut updates = state
@@ -610,7 +612,7 @@ async fn option_as_alt_disabled_strips_the_alt_modifier_from_encoded_keys() {
     let session_id = "native-option-as-alt";
     let (_tx, attachment) = create_attachment(session_id);
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, attachment, None)
         .expect("attach native daemon stream state");
 
     let alt_b: NativeTerminalInput = serde_json::from_str(
@@ -672,7 +674,7 @@ async fn production_input_boundary_encodes_ctrl_v_image_paste_shortcut_to_pty_by
     let session_id = "native-c2-ctrl-v";
     let (_tx, attachment) = create_attachment(session_id);
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, attachment, None)
         .expect("attach native daemon stream state");
 
     // Exact IPC payload produced by NativeTerminalPane on DOM image paste
@@ -747,7 +749,7 @@ async fn test_double_click_selection_via_surface_host_boundary() {
     let (_tx, attachment) = create_attachment(session_id);
 
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, attachment, None)
         .expect("attach native daemon stream state");
 
     // Feed text into session terminal
@@ -825,7 +827,7 @@ async fn test_double_click_on_url_selects_whole_url_via_surface_host_boundary() 
     let (_tx, attachment) = create_attachment(session_id);
 
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, attachment, None)
         .expect("attach native daemon stream state");
 
     state

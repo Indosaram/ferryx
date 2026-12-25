@@ -68,7 +68,7 @@ impl RemoteVaultAgentSurface {
             stop_reason: Arc::clone(&stop_reason),
             rendezvous: Arc::clone(&rendezvous),
         };
-        tokio::spawn(async move { accept_loop(listener, serving, master).await });
+        ferryx_foundation::task::spawn(async move { accept_loop(listener, serving, master).await });
         Ok(Self {
             broker,
             shutdown,
@@ -102,7 +102,9 @@ impl RemoteVaultAgentSurface {
             stop_reason: Arc::clone(&stop_reason),
             rendezvous: Arc::clone(&rendezvous),
         };
-        tokio::spawn(async move { accept_loop_loopback(bridge, serving, master).await });
+        ferryx_foundation::task::spawn(async move {
+            accept_loop_loopback(bridge, serving, master).await
+        });
         Ok(Self {
             broker,
             shutdown,
@@ -247,7 +249,7 @@ async fn accept_loop(
         let broker = Arc::clone(&surface.broker);
         let master = Arc::clone(&master);
         let shutdown = Arc::clone(&surface.shutdown);
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             let _ = serve_connection(&broker, master, stream, shutdown).await;
         });
     }
@@ -344,7 +346,7 @@ async fn accept_loop_loopback(
         let master = Arc::clone(&master);
         let shutdown = Arc::clone(&surface.shutdown);
         let token = Arc::clone(&bridge.token);
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             let (reader, writer) = stream.into_split();
             let _ = serve_stream(&broker, master, reader, writer, shutdown, Some(token)).await;
         });

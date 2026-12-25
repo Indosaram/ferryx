@@ -68,11 +68,15 @@ impl Drop for KickClaimGuard {
 
 use super::client::ClientError;
 use super::direct_connect::{
-    ensure_direct as start_direct, is_running, DirectAttempt, OfferTunnel,
+    ensure_direct as start_direct, is_running, DirectAttempt, GatewayReply, OfferTunnel,
 };
 use super::direct_route::{RouteState, GLOBAL_DIRECT_ROUTES};
 use super::direct_trust::{trusted_key, DirectTrustStore};
-use super::inventory::{CredentialLease, HostView};
+use super::inventory::{CredentialLease, HostAttach, HostView};
+use super::secure_http::{shared_request, SecureTarget, CLIENT_BUILD};
+use crate::remote::relay_server::SessionKind;
+use futures_util::future::BoxFuture;
+use std::sync::Arc;
 
 /// Base URL for one request/stream plus the direct epoch it used, if any.
 /// Callers must reuse one base for a ticket and the socket it authorizes.
@@ -211,8 +215,8 @@ pub(crate) fn kick(http: &reqwest::Client, host: &HostView, lease: &CredentialLe
     };
     let http = http.clone();
     let host = host.clone();
-    let tunnel = OfferTunnel::of(&host, lease);
-    tokio::spawn(async move {
+    let tunnel = HostTunnel::of(&host, lease, &bearer);
+    ferryx_foundation::task::spawn(async move {
         let mut claim = claim;
         let attempt = load_attempt(dir, &host, bearer, tunnel).await;
         if *cancelled.borrow_and_update() {
@@ -242,11 +246,83 @@ pub(crate) fn kick(http: &reqwest::Client, host: &HostView, lease: &CredentialLe
     });
 }
 
+/// A paired host's encrypted tunnel for the offer: the relay refuses plaintext requests.
+pub(crate) struct HostTunnel {
+    host: HostView,
+    attach: HostAttach,
+    generation: u64,
+    bearer: String,
+}
+
+impl HostTunnel {
+    /// `None` for a pairing without the machine's attach key.
+    pub(crate) fn of(host: &HostView, lease: &CredentialLease, bearer: &str) -> Option<Arc<Self>> {
+        Some(Arc::new(Self {
+            host: host.clone(),
+            attach: lease.attach()?.clone(),
+            generation: lease.generation().0,
+            bearer: bearer.to_owned(),
+        }))
+    }
+}
+
+impl OfferTunnel for HostTunnel {
+    fn request<'a>(
+        &'a self,
+        http: &'a reqwest::Client,
+        method: &'static str,
+        route: &'a [&'a str],
+        body: Option<Vec<u8>>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<GatewayReply, String>> {
+        Box::pin(async move {
+            let mut headers = vec![
+                ("Authorization", format!("Bearer {}", self.bearer)),
+                ("Accept", "application/json".to_owned()),
+                ("X-Ferryx-Client-Build", CLIENT_BUILD.to_owned()),
+            ];
+            if body.is_some() {
+                headers.push(("Content-Type", "application/json".to_owned()));
+            }
+            let relay_origin = crate::remote::relay_client::live_relay_url(&self.host.relay_origin);
+            let target = SecureTarget {
+                http,
+                host_id: &self.host.host_id,
+                generation: self.generation,
+                relay_origin: &relay_origin,
+                machine_id: &self.host.machine_id,
+                display_label: &self.host.display_label,
+                ssh_host_id: self.host.ssh_host_id.as_deref(),
+                attach: &self.attach,
+                bearer: &self.bearer,
+                published_origins: &self.host.published_origins,
+                session_kind: SessionKind::Http,
+            };
+            let path = format!("/api/v1/{}", route.join("/"));
+            let response = shared_request(
+                &target,
+                method,
+                &path,
+                &headers,
+                body.as_deref(),
+                limit,
+                method == "GET",
+            )
+            .await
+            .map_err(|error| error.code.to_string())?;
+            Ok(GatewayReply {
+                status: response.status,
+                body: response.body,
+            })
+        })
+    }
+}
+
 pub(crate) async fn load_attempt(
     dir: std::path::PathBuf,
     host: &HostView,
     bearer: String,
-    tunnel: Option<OfferTunnel>,
+    tunnel: Option<Arc<HostTunnel>>,
 ) -> Option<DirectAttempt> {
     // Read direct-trust.json once; a pinned host proceeds immediately without
     // waiting on account availability.
@@ -296,15 +372,15 @@ async fn load_attempt_with_pinned(
     bearer: String,
     pinned: Option<ed25519_dalek::VerifyingKey>,
     auto_trust: Option<(&reqwest::Client, &str)>,
-    tunnel: Option<OfferTunnel>,
+    tunnel: Option<Arc<HostTunnel>>,
 ) -> Option<DirectAttempt> {
     if pinned.is_none() && auto_trust.is_none() {
         return None;
     }
     let identity_dir = dir.clone();
-    let identity = crate::ipc::run_blocking(move || {
+    let identity = ferryx_foundation::blocking::run_blocking(move || {
         crate::remote::auth::load_or_generate_machine_identity(&identity_dir)
-            .map_err(crate::ipc::IpcError::internal)
+            .map_err(ferryx_foundation::ipc_error::IpcError::internal)
     })
     .await
     .ok()?;
@@ -313,7 +389,7 @@ async fn load_attempt_with_pinned(
         None => {
             let (http, account_public_key) = auto_trust?;
             let enrollment_dir = dir.clone();
-            let enrollment = crate::ipc::run_blocking(move || {
+            let enrollment = ferryx_foundation::blocking::run_blocking(move || {
                 Ok(crate::remote::direct_lease::load_host_enrollment(Some(
                     &enrollment_dir,
                 )))
@@ -361,7 +437,7 @@ async fn load_attempt_with_pinned(
         host_machine_id: host.machine_id.clone(),
         signing_key: ed25519_dalek::SigningKey::from_bytes(&seed),
         host_key,
-        tunnel,
+        tunnel: tunnel.map(|tunnel| tunnel as Arc<dyn OfferTunnel>),
     })
 }
 
@@ -421,7 +497,7 @@ mod tests {
                 machine_attach_public_key: relay.attach_public_key.clone(),
                 enrollment_epoch: String::new(),
             };
-            let (root, host) = crate::ipc::run_blocking(move || {
+            let (root, host) = ferryx_foundation::blocking::run_blocking(move || {
                 let root = tempfile::tempdir().unwrap();
                 let dir = root.path().join("remote");
                 crate::remote::auth::load_or_generate_machine_identity(&dir).unwrap();
@@ -521,7 +597,7 @@ mod tests {
             GLOBAL_DIRECT_ROUTES.reset(&self.host.host_id);
             self.direct.shutdown().await;
             self.relay.shutdown().await;
-            crate::ipc::run_blocking(move || {
+            ferryx_foundation::blocking::run_blocking(move || {
                 self.root.close().unwrap();
                 Ok(())
             })
@@ -540,7 +616,7 @@ mod tests {
             .capture_operation(fixture.host.host_id.clone(), fixture.host.generation)
             .await
             .unwrap();
-        let tunnel = OfferTunnel::of(&host, &lease);
+        let tunnel = HostTunnel::of(&host, &lease, "rd-bearer");
         assert!(tunnel.is_some());
         let dir = fixture.root.path().join("remote");
         let attempt = load_attempt(dir, &host, "rd-bearer".into(), tunnel)
@@ -1045,7 +1121,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
         let relay_origin = origin.clone();
-        let (root, host) = crate::ipc::run_blocking(move || {
+        let (root, host) = ferryx_foundation::blocking::run_blocking(move || {
             let root = tempfile::tempdir().unwrap();
             let mut inventory =
                 Inventory::open_test_loopback(&root.path().join("inventory")).unwrap();
@@ -1109,7 +1185,7 @@ mod tests {
         GLOBAL_DIRECT_ROUTES.reset(&host.host_id);
         server.abort();
         let _ = server.await;
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             root.close().unwrap();
             Ok(())
         })

@@ -17,15 +17,7 @@ use super::{
     start_generation, supervisor_launch, supervisor_view, Generation, HubStartError, HUB_TASKS,
 };
 use crate::remote::state::RemoteGatewayState;
-
-/// One project the owner asked setup to map: a display name and a local checkout path.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SetupProject {
-    #[serde(default)]
-    pub name: String,
-    pub path: String,
-}
+pub use ferryx_daemon_client::hub_runtime::setup::SetupProject;
 
 /// What one setup run does besides the steps it always takes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,7 +116,7 @@ pub(super) async fn hub_pool(
 async fn off_runtime<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, SetupError> {
-    ferryx_hub::running_bot::spawn_blocking(work)
+    ferryx_hub::running_bot::spawn_blocking(ferryx_foundation::task::boxed_job(work))
         .await
         .map_err(|error| SetupError::EnvFile(format!("blocking task failed: {error}")))
 }
@@ -364,9 +356,9 @@ async fn map_projects(
     let mut results = Vec::with_capacity(projects.len());
     for project in projects {
         let path = project.path.clone();
-        let resolved = ferryx_hub::running_bot::spawn_blocking(move || {
-            crate::cli::supervisor_goal::local_project_mapping(&path)
-        })
+        let resolved = ferryx_hub::running_bot::spawn_blocking(ferryx_foundation::task::boxed_job(
+            move || crate::cli::supervisor_goal::local_project_mapping(&path),
+        ))
         .await
         .unwrap_or_else(|error| Err(("INTERNAL", error.to_string())));
         let (repo_identity, git_common_dir) = match resolved {
@@ -533,12 +525,13 @@ pub(super) async fn ensure_runtime_on_start(pool: ferryx_hub::goals::SqlitePool)
             }
         }
     }
-    let resolves = ferryx_hub::running_bot::spawn_blocking(|| {
-        ferryx_hub::child_env::resolve_executable(&ferryx_hub::meta::supervisor::mhc_bin())
-            .is_some()
-    })
-    .await
-    .unwrap_or(true);
+    let resolves =
+        ferryx_hub::running_bot::spawn_blocking(ferryx_foundation::task::boxed_job(|| {
+            ferryx_hub::child_env::resolve_executable(&ferryx_hub::meta::supervisor::mhc_bin())
+                .is_some()
+        }))
+        .await
+        .unwrap_or(true);
     if resolves || TRIED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         record_mhc_models(&pool).await;
         return;
@@ -862,7 +855,8 @@ async fn memory_block_on(
         }
     }
     let identity = async {
-        let read = crate::ipc::run_blocking(move || Ok(repo_identity_of_dir(&cwd)));
+        let read =
+            ferryx_foundation::blocking::run_blocking(move || Ok(repo_identity_of_dir(&cwd)));
         if notes_on {
             // The owner notes need the identity too and have always waited for it; the picture
             // checks its deadline once the identity is in.
@@ -994,7 +988,7 @@ pub async fn supervisor_setup_run(
             if let Some(generation) = running.lock().await.as_mut() {
                 let state = std::sync::Arc::clone(state);
                 let pool = pool.clone();
-                let task = tokio::spawn(async move {
+                let task = ferryx_foundation::task::spawn(async move {
                     seed_if_wanted(&pool, &state, super::home_dir()).await;
                 });
                 HUB_TASKS.track(&task);

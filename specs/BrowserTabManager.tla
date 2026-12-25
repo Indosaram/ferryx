@@ -1,7 +1,7 @@
 ---- MODULE BrowserTabManager ----
 (*
  * Ferryx Browser Manager (superseding load guard & broker/native popup dedup) formal model.
- * Mirrors src-tauri/src/browser/manager.rs.
+ * Mirrors crates/ferryx-browser/src/browser/manager.rs.
  *)
 EXTENDS Naturals
 

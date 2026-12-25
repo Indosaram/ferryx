@@ -11,12 +11,12 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::ipc::{IpcError, IpcErrorCode};
 use crate::paired_host::direct_connect::{connect_once, diagnose_nat, DirectAttempt};
 use crate::paired_host::direct_metrics::percentiles;
 use crate::paired_host::inventory::{CredentialLease, HostView};
 use crate::paired_host::secure_http::{SecureHttpSession, CLIENT_BUILD, CLIENT_BUILD_HEADER};
 use crate::remote::relay_mux::{MuxHandshakeError, RELAY_MUX_PROBE_SPACING};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 
 pub const DIRECT_USAGE: &str = "expected `ferryx-cli direct <status [--json]|probe --machine <id> --route <relay|direct> [--samples <n>]|nat [--json]>`";
 
@@ -491,7 +491,7 @@ async fn probe(
     match route {
         ProbeRoute::Relay => probe_relay(&http, &host, &lease, &bearer, samples).await,
         ProbeRoute::Direct => {
-            let tunnel = crate::paired_host::direct_connect::OfferTunnel::of(&host, &lease);
+            let tunnel = crate::paired_host::direct_client::HostTunnel::of(&host, &lease, &bearer);
             let attempt =
                 crate::paired_host::direct_client::load_attempt(dir, &host, bearer.clone(), tunnel)
                     .await;

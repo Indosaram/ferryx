@@ -8,51 +8,51 @@ pub mod bridge;
     any(target_os = "windows", target_os = "macos", target_os = "linux")
 ))]
 pub mod cef_engine;
-pub mod certificate_overrides;
+pub use ferryx_browser::browser::certificate_overrides;
 #[cfg(feature = "desktop")]
 pub mod codec_fallback;
-pub mod cookies;
+pub use ferryx_browser::browser::cookies;
 pub mod data_paths;
 #[cfg(feature = "desktop")]
 pub mod default_browser;
 pub mod download;
-pub mod engine_install;
+pub use ferryx_browser::browser::engine_install;
 pub use ferryx_browser::browser::extensions;
 pub mod find;
 pub mod gestures;
-pub mod guest;
+pub use ferryx_browser::browser::guest;
 pub mod hard_reload;
-pub mod library;
+pub use ferryx_browser::browser::library;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
 pub mod linux;
-pub mod load_error;
+pub use ferryx_browser::browser::load_error;
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 pub mod macos_dialogs;
-pub mod manager;
+pub use ferryx_browser::browser::manager;
 pub mod media;
-pub mod model;
+pub use ferryx_browser::browser::model;
 #[cfg(all(
     feature = "desktop",
     any(target_os = "windows", target_os = "macos", target_os = "linux")
 ))]
 pub use ferryx_browser::browser::pick_hover;
 pub mod picker;
-pub mod popup;
+pub use ferryx_browser::browser::popup;
 pub use ferryx_browser::browser::remote_bridge_protocol;
 pub use ferryx_browser::browser::remote_driver;
-pub mod remote_input;
+pub use ferryx_browser::browser::remote_input;
 pub mod remote_service;
 #[cfg(test)]
 mod remote_service_tests;
 #[cfg(feature = "desktop")]
 pub mod screenshot;
 pub mod security;
-pub mod sign_in_handoff;
+pub use ferryx_browser::browser::sign_in_handoff;
 pub mod site_permissions;
 pub mod snapshot_source;
 #[cfg(test)]
 mod snapshot_source_tests;
-pub mod state_cookies;
+pub use ferryx_browser::browser::state_cookies;
 // End-to-end encrypted sync of bookmarks, history, open tabs and settings.
 pub mod sync;
 // Downloads, print, find, zoom, file chooser and page notifications (both engines).
@@ -91,4 +91,4 @@ pub use security::{default_desktop_user_agent, validate_url, BrowserError};
 pub use snapshot_source::*;
 pub use state_cookies::PersistedCookie;
 
-pub mod import;
+pub use ferryx_browser::browser::import;

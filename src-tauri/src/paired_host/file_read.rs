@@ -2,17 +2,18 @@
 //! remote-file cache. The peer already holds terminal control of the host, so this adds no
 //! authority beyond what the terminal grants; admission matches paste-upload.
 use crate::daemon::client::DaemonClient;
-use crate::ipc::{run_blocking, IpcError, IpcErrorCode};
 use crate::paired_host::client::{ClientError, Operation, OperationRequest, OperationResult};
 use crate::remote::machine_protocol as m;
 use crate::scoped_contracts::Epoch;
 use base64::Engine as _;
+pub use ferryx_daemon_client::paired_host::file_read::PAIRED_FILE_READ_CAPABILITY;
+use ferryx_foundation::blocking::run_blocking;
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-pub const PAIRED_FILE_READ_CAPABILITY: &str = "pairedFileReadV1";
 /// Advertised by a local daemon whose protocol carries [Operation::FileRead].
 pub const PAIRED_FILE_READ_PROXY_CAPABILITY: &str = "pairedFileReadProxyV1";
 const MAX_PATH_CHARS: usize = 4096;

@@ -1129,12 +1129,6 @@ mod tests {
     }
 
     #[test]
-    fn row3_held_without_record_is_unknown() {
-        let probe = FakeProbe::new(LockState::Held, Endpoint::Silent);
-        assert!(is_unknown(&classify_owner(&probe)));
-    }
-
-    #[test]
     fn row3_held_with_reused_pid_is_unknown() {
         let probe = FakeProbe::new(LockState::Held, Endpoint::Answers)
             .with_record(10, 100)

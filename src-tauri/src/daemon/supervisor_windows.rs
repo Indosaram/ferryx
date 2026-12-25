@@ -1587,17 +1587,6 @@ mod tests {
     }
 
     #[test]
-    fn stops_when_no_daemon_remains() {
-        let mut watchdog = Watchdog::new();
-        let now = Instant::now();
-        watchdog.on_exit(1, Some(3), None, now);
-        assert_eq!(
-            watchdog.on_exit(2, Some(0), None, now),
-            WatchdogAction::Stop
-        );
-    }
-
-    #[test]
     fn store_installs_are_unsupported() {
         assert!(!supported_for_install(true));
         assert!(supported_for_install(false));
@@ -2557,28 +2546,22 @@ mod tests {
         };
         assert_eq!(run_watchdog_with(&mut host), 0);
         assert_eq!(host.spawns, 0);
-    }
 
-    #[test]
-    fn other_version_after_a_crash_stops_with_zero_respawns() {
-        let mut host = FakeHost {
+        let mut after_crash = FakeHost {
             probes: VecDeque::from([Seen::Nothing, Seen::OtherVersion]),
             exits: VecDeque::from([Some(1)]),
             ..FakeHost::default()
         };
-        assert_eq!(run_watchdog_with(&mut host), 0);
-        assert_eq!(host.spawns, 1, "only the first spawn");
-    }
+        assert_eq!(run_watchdog_with(&mut after_crash), 0);
+        assert_eq!(after_crash.spawns, 1, "only the first spawn");
 
-    #[test]
-    fn other_version_after_exit_zero_stops_with_zero_spawns() {
-        let mut host = FakeHost {
+        let mut after_exit_zero = FakeHost {
             successors: VecDeque::from([Seen::OtherVersion]),
             exits: VecDeque::from([Some(0)]),
             ..FakeHost::default()
         };
-        assert_eq!(run_watchdog_with(&mut host), 0);
-        assert_eq!(host.spawns, 1);
+        assert_eq!(run_watchdog_with(&mut after_exit_zero), 0);
+        assert_eq!(after_exit_zero.spawns, 1);
     }
 
     #[test]

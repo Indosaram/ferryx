@@ -28,9 +28,7 @@ use super::{
     auth::{DeviceAccessScope, DeviceInfo, DevicePermission},
     state::RemoteGatewayState,
 };
-
-/// Socket route a mail-events ticket must be minted against.
-pub const MAIL_EVENTS_SOCKET_TARGET: &str = "/api/v1/mail/events";
+pub use ferryx_daemon_client::remote::mail_api::MAIL_EVENTS_SOCKET_TARGET;
 
 /// Body ceiling for `POST /api/v1/mail/call` (accommodates MIME attachments up to 25 MB base64).
 pub const MAIL_CALL_BODY_MAX: usize = 32 * 1024 * 1024;
@@ -65,8 +63,8 @@ fn authenticate_mail_owner(
 }
 
 /// Refuses a remote mail route with `error`'s code, message, and details on the machine error envelope.
-fn ipc_refusal(error: crate::ipc::IpcError) -> Response {
-    use crate::ipc::IpcErrorCode as Code;
+fn ipc_refusal(error: ferryx_foundation::ipc_error::IpcError) -> Response {
+    use ferryx_foundation::ipc_error::IpcErrorCode as Code;
     let status = match &error.code {
         Code::InvalidArgument | Code::InvalidRequest | Code::InvalidPath => StatusCode::BAD_REQUEST,
         Code::PermissionDenied => StatusCode::FORBIDDEN,
@@ -294,14 +292,17 @@ pub(super) async fn http_download_attachment(
         return refusal;
     }
     let token = query.token;
-    let resolved = match crate::ipc::run_blocking(move || {
+    let resolved = match ferryx_foundation::blocking::run_blocking(move || {
         let file = crate::daemon::mail_service::cached_attachment(&token)?;
         let meta = std::fs::metadata(&file).map_err(|error| {
-            crate::ipc::IpcError::new(crate::ipc::IpcErrorCode::IoError, error.to_string())
+            ferryx_foundation::ipc_error::IpcError::new(
+                ferryx_foundation::ipc_error::IpcErrorCode::IoError,
+                error.to_string(),
+            )
         })?;
         if meta.len() > MAX_DOWNLOAD_ATTACHMENT_BYTES {
-            return Err(crate::ipc::IpcError::new(
-                crate::ipc::IpcErrorCode::InvalidArgument,
+            return Err(ferryx_foundation::ipc_error::IpcError::new(
+                ferryx_foundation::ipc_error::IpcErrorCode::InvalidArgument,
                 "attachment exceeds remote download limit",
             ));
         }
@@ -310,7 +311,10 @@ pub(super) async fn http_download_attachment(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "attachment".into());
         let bytes = std::fs::read(&file).map_err(|error| {
-            crate::ipc::IpcError::new(crate::ipc::IpcErrorCode::IoError, error.to_string())
+            ferryx_foundation::ipc_error::IpcError::new(
+                ferryx_foundation::ipc_error::IpcErrorCode::IoError,
+                error.to_string(),
+            )
         })?;
         Ok((bytes, fallback_name))
     })

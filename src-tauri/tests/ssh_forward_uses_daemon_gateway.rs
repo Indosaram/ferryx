@@ -1,3 +1,5 @@
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use ferryx_lib::paired_host::inventory::{GrantScope, Inventory, Pairing};
 
 fn fixture_pairing(machine: &str) -> Pairing {

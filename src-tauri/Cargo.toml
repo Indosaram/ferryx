@@ -78,6 +78,7 @@ default = ["desktop", "hub-slack", "hub-discord", "hub-voice", "hub-telegram", "
 # resolves features recursively and overflows its stack on a cycle.
 desktop = [
     "native-terminal",
+    "ferryx-browser/desktop",
     "dep:tauri",
     # The cross-platform tray (src/tray) and its summon hotkey are GUI-only.
     "tauri/tray-icon",
@@ -104,23 +105,31 @@ desktop = [
 # Task 3 private QA barrier channel for the pane-liveness diagnostic
 # classifier headless harness. Compile-time gated; never enabled in release
 # builds. No code outside #[cfg(feature = "local-split-qa")] is reachable.
-local-split-qa = ["ferryx-foundation/local-split-qa"]
+local-split-qa = [
+    "ferryx-foundation/local-split-qa",
+    "ferryx-terminal/local-split-qa",
+    "ferryx-daemon-client/local-split-qa",
+    "ferryx-native-terminal?/local-split-qa",
+]
 # Gates the relay/account server binaries (`ferryx-relay`, `ferryx-account`). Off by default so
 # tauri-cli, which skips bins whose required features are off, keeps them out of the desktop
 # bundle. Build them with `--no-default-features --features server`.
 server = []
 # Todo 9 QA only: a genuinely incompatible daemon (DAEMON_PROTOCOL_VERSION 6) used as the old owner
 # against a normal build, so the update-pending path is exercised against a real process.
-qa-protocol-bump = ["local-split-qa"]
+qa-protocol-bump = ["local-split-qa", "ferryx-daemon-client/qa-protocol-bump"]
 # Phase 3 QA only: the same build with the *next* daemon protocol revision (DAEMON_PROTOCOL_VERSION
 # 7), used as the newer generation in the Phase 3 mixed-generation replacement case. It implies no
 # feature on purpose: `qa-protocol-bump` also turns on `local-split-qa`, which changes QA-barrier,
 # launchd-job, gateway-port and owner-probe behaviour, so a pair of those builds would differ in much
 # more than the protocol revision the case measures. Never enabled in a default or release build.
-qa-protocol-next = []
+qa-protocol-next = ["ferryx-daemon-client/qa-protocol-next"]
 # Native GPU presentation is optional; real libghostty-vt parsing is always built.
 apple-web-browser-entitlement = []
 native-terminal = [
+    "ferryx-terminal/native-terminal",
+    "dep:ferryx-native-terminal",
+    "dep:dpi",
     "dep:wgpu",
     "dep:raw-window-handle",
     "dep:winit",
@@ -156,6 +165,12 @@ qa-scripted-presence = ["vault-scripted-presence"]
 [dependencies]
 ferryx-browser = { path = "../crates/ferryx-browser" }
 ferryx-core = { path = "../crates/ferryx-core" }
+# Daemon wire protocol below the server (`daemon::{protocol, control, manifest}` re-export it).
+ferryx-daemon-protocol = { path = "../crates/ferryx-daemon-protocol" }
+ferryx-daemon-client = { path = "../crates/ferryx-daemon-client" }
+# The direct QUIC path and path selection (`paired_host` re-exports them).
+ferryx-paired-host = { path = "../crates/ferryx-paired-host" }
+ferryx-remote-core = { path = "../crates/ferryx-remote-core" }
 ferryx-foundation = { path = "../crates/ferryx-foundation" }
 ferryx-remote-chat = { path = "../crates/ferryx-remote-chat" }
 ferryx-cloud-host = { path = "../crates/ferryx-cloud-host" }
@@ -163,6 +178,13 @@ ferryx-vault = { path = "../crates/ferryx-vault" }
 ferryx-hub = { path = "../crates/ferryx-hub" }
 # Portable Noise IK attach transport shared with the mobile companion (mobile/src-tauri).
 ferryx-attach-core = { path = "../crates/ferryx-attach-core" }
+ferryx-agent-control-proto = { path = "../crates/ferryx-agent-control-proto" }
+ferryx-agent-detect = { path = "../crates/ferryx-agent-detect" }
+ferryx-native-vt = { path = "../crates/ferryx-native-vt" }
+# The renderer core (`native_terminal` re-exports it).
+ferryx-native-terminal = { path = "../crates/ferryx-native-terminal", optional = true }
+ferryx-terminal-types = { path = "../crates/ferryx-terminal-types" }
+ferryx-terminal = { path = "../crates/ferryx-terminal" }
 ferryx-calendar = { path = "../crates/ferryx-calendar" }
 keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74" }
 keyferryx = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74" }
@@ -174,7 +196,6 @@ ferryx-rd-decode = { path = "../crates/ferryx-rd/ferryx-rd-decode", optional = t
 ferryx-rd-render = { path = "../crates/ferryx-rd/ferryx-rd-render", optional = true }
 ferryx-rd-voice = { path = "../crates/ferryx-rd/ferryx-rd-voice", optional = true }
 ferryx-rd-app = { path = "../crates/ferryx-rd/ferryx-rd-app", optional = true, features = ["ffmpeg"] }
-ferryx-browser-import = { path = "../crates/ferryx-browser-import" }
 ferryx-mail = { path = "../crates/ferryx-mail" }
 ferryx-ptykeeper = { path = "../crates/ferryx-ptykeeper" }
 ferryx-browser-engine-protocol = { path = "../crates/browser-engine-protocol" }
@@ -233,6 +254,8 @@ cookie = "0.18"
 time = { version = "0.3", features = ["parsing"] }
 wgpu = { version = "30", optional = true }
 raw-window-handle = { version = "0.6", optional = true }
+# The version tauri re-exports, named directly so the surface host core needs no tauri.
+dpi = { version = "0.1", optional = true }
 winit = { version = "0.30", optional = true }
 # Also encodes Windows clipboard DIBs into the PNG that remote agents accept,
 # which is why it is not gated behind the native terminal feature.
@@ -292,7 +315,6 @@ tauri-plugin-global-shortcut = { version = "~2.3", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 ferryx-rd-decode = { path = "../crates/ferryx-rd/ferryx-rd-decode", optional = true, features = ["ffmpeg", "videotoolbox"] }
-security-framework = "3.7.0"
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFString", "CFURL", "CFBase", "CFAttributedString", "CFDictionary", "CFArray", "CFNumber"] }
 objc2-core-text = { version = "0.3", default-features = false, features = ["std", "CTFont", "CTFontDescriptor", "CTFontTraits", "CTLine", "CTStringAttributes"] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGGeometry"] }
@@ -437,24 +459,29 @@ javascriptcore = { package = "javascriptcore-rs", version = "=1.1.2", default-fe
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
 
 [dev-dependencies]
+# Test-only hooks of the split terminal crates.
+ferryx-native-vt = { path = "../crates/ferryx-native-vt", features = ["test-support"] }
+ferryx-native-terminal = { path = "../crates/ferryx-native-terminal", features = ["test-support"] }
+ferryx-terminal-types = { path = "../crates/ferryx-terminal-types", features = ["test-support"] }
+ferryx-terminal = { path = "../crates/ferryx-terminal", features = ["test-support"] }
+ferryx-browser = { path = "../crates/ferryx-browser", features = ["test-support"] }
 ferryx-vault = { path = "../crates/ferryx-vault", features = ["test-support"] }
+ferryx-paired-host = { path = "../crates/ferryx-paired-host", features = ["test-support"] }
+ferryx-remote-core = { path = "../crates/ferryx-remote-core", features = ["test-support"] }
+ferryx-daemon-client = { path = "../crates/ferryx-daemon-client", features = ["test-support"] }
 # Tests need the scripted OS-presence implementation without turning it on in production.
 keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74", features = ["scripted-presence"] }
 proptest = "1"
 tempfile = "3.17"
 tokio-test = "0.4"
 tokio = { version = "1.53", features = ["test-util"] }
-# The cookie tests drive the app-bound refusal path through the importer's test seam. The
-# `testing` feature opens that seam; release builds never see it because dev-dependencies are
-# not built for them.
-ferryx-browser-import = { path = "../crates/ferryx-browser-import", features = ["testing"] }
 # The remote-desktop loopback contract tests drive a real HostServer over TLS-PSK and
 # encrypted UDP without a physical display. The `testing` feature opens the synthetic
-# host seam; like the importer above it only exists for `cargo test`, never for a
+# host seam; it only exists for `cargo test`, never for a
 # release binary.
 ferryx-rd-host = { path = "../crates/ferryx-rd/ferryx-rd-host", features = ["testing"] }
 # The hub runtime's Telegram test polls a Bot API stand-in through the hub crate's
-# `telegram-stub-api` seam; like the two above it only exists for `cargo test`.
+# `telegram-stub-api` seam; like the one above it only exists for `cargo test`.
 ferryx-hub = { path = "../crates/ferryx-hub", features = ["telegram-stub-api", "test-env-isolation"] }
 
 # tests/wry_delegate_classes_macos.rs builds a wry webview directly; the same wry tauri runs on.
@@ -526,6 +553,21 @@ debug = 0
 debug = "line-tables-only"
 
 [profile.dev.package.ferryx-browser]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-agent-control-proto]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-agent-detect]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-native-vt]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-terminal-types]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-terminal]
 debug = "line-tables-only"
 
 [profile.dev.package.ferryx-foundation]

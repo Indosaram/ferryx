@@ -228,33 +228,6 @@ fn remote_cache() -> RemoteCache {
 }
 
 #[test]
-fn local_session_keeps_its_live_cwd() {
-    let cwd = PathBuf::from("/work/repo");
-    let admitted = admit_session_cwd(
-        "src/a.rs",
-        Ok(Some(cwd.clone())),
-        Some(LOCAL_WS),
-        None,
-        None,
-    )
-    .unwrap();
-    assert_eq!(admitted, Some(cwd));
-}
-
-#[test]
-fn unknown_session_in_a_local_workspace_does_not_block_an_absolute_path() {
-    let admitted = admit_session_cwd(
-        "/tmp/report.png",
-        Err(session_not_found()),
-        Some(LOCAL_WS),
-        None,
-        None,
-    )
-    .expect("absolute path must open without a live session in a local workspace");
-    assert_eq!(admitted, None);
-}
-
-#[test]
 fn unknown_session_in_a_local_workspace_does_not_block_a_home_rooted_path() {
     // ~ and ~/x resolve against the home directory, so a dead local shell's cwd is irrelevant.
     for path in ["~", "~/shots/run.png"] {

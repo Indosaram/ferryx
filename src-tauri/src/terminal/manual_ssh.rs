@@ -4,27 +4,14 @@
 //! (`tcgetpgrp`) and the true argv of the processes in it (`KERN_PROCARGS2` on macOS,
 //! `/proc/<pid>/cmdline` on Linux). Flattened `ps` args lose quoting and spaces, so they are
 //! never used. Agent detection (`foreground.rs`) is intentionally untouched.
-use serde::{Deserialize, Serialize};
 
-pub const CODE_AMBIGUOUS: &str = "MANUAL_SSH_AMBIGUOUS";
-pub const CODE_UNSUPPORTED: &str = "MANUAL_SSH_UNSUPPORTED";
-pub const CODE_CHANGED: &str = "MANUAL_SSH_CHANGED";
-/// Inspection itself failed (syscall/snapshot error); distinct from an old daemon's uncoded error.
-pub const CODE_IO: &str = "MANUAL_SSH_IO";
-
-/// The detected foreground SSH client. Compared field-for-field before and after an upload,
-/// so an ssh that exited or was replaced mid-transfer never yields a path.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ManualSshProcess {
-    pub pid: u32,
-    pub foreground_group: u32,
-    pub argv: Vec<String>,
-    /// The binary the kernel actually executed; argv[0] may be a bare or relative name that
-    /// the GUI's PATH/cwd would resolve to a different ssh.
-    pub executable: Option<String>,
-    pub cwd: Option<String>,
-}
+pub use ferryx_daemon_client::terminal::manual_ssh::ManualSshProcess;
+pub use ferryx_daemon_client::terminal::manual_ssh::{
+    CODE_AMBIGUOUS, CODE_CHANGED, CODE_IO, CODE_UNSUPPORTED,
+};
+pub use ferryx_terminal::foreground::parse_procargs2;
+#[cfg(target_os = "macos")]
+use ferryx_terminal::foreground::procargs;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DetectError {
@@ -137,26 +124,6 @@ pub fn select_candidate(processes: &[GroupProcess]) -> Result<Option<&GroupProce
     }
 }
 
-/// Parses `KERN_PROCARGS2`: `argc` (i32 native-endian), exec path, NUL padding, then argv.
-/// Returns `(exec_path, argv)`.
-pub fn parse_procargs2(buffer: &[u8]) -> Option<(String, Vec<String>)> {
-    let argc = i32::from_ne_bytes(buffer.get(..4)?.try_into().ok()?);
-    if argc <= 0 {
-        return None;
-    }
-    let mut rest = &buffer[4..];
-    let end = rest.iter().position(|b| *b == 0)?;
-    let exec = String::from_utf8(rest[..end].to_vec()).ok()?;
-    rest = &rest[end..];
-    let start = rest.iter().position(|b| *b != 0)?;
-    rest = &rest[start..];
-    let mut argv = Vec::with_capacity(argc as usize);
-    for part in rest.split(|b| *b == 0).take(argc as usize) {
-        argv.push(String::from_utf8(part.to_vec()).ok()?);
-    }
-    (argv.len() == argc as usize).then_some((exec, argv))
-}
-
 /// `proc_listpgrppids` returns a pid COUNT (libproc divides the byte count by `sizeof(int)`).
 /// A full buffer may be truncated, so it is refused rather than read as the whole group.
 pub fn listed_pids(buffer: &[i32], count: usize) -> Result<Vec<u32>, DetectError> {
@@ -182,43 +149,6 @@ pub fn parse_cmdline(buffer: &[u8]) -> Option<Vec<String>> {
         .split(|b| *b == 0)
         .map(|p| String::from_utf8(p.to_vec()).ok())
         .collect()
-}
-
-/// A macOS process's exec path and argv (`KERN_PROCARGS2`), `None` when it is unreadable
-/// (another user's process, a zombie, or one that exited).
-#[cfg(target_os = "macos")]
-pub(crate) fn procargs(pid: libc::pid_t) -> Option<(String, Vec<String>)> {
-    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
-    let mut len: libc::size_t = 0;
-    let ok = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            3,
-            std::ptr::null_mut(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if ok != 0 || len == 0 {
-        return None;
-    }
-    let mut buffer = vec![0u8; len];
-    let ok = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            3,
-            buffer.as_mut_ptr().cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if ok != 0 {
-        return None;
-    }
-    buffer.truncate(len);
-    parse_procargs2(&buffer)
 }
 
 /// Inspects one local daemon PTY. `Ok(None)` means a normal local foreground.
@@ -515,17 +445,6 @@ mod tests {
             ..proc(11, 10, &["vim", "x"])
         };
         assert_eq!(select_candidate(&[other]).unwrap(), None);
-    }
-
-    #[test]
-    fn procargs2_keeps_spaces_inside_arguments() {
-        let mut buf = 3i32.to_ne_bytes().to_vec();
-        buf.extend_from_slice(b"/usr/bin/ssh\0\0\0ssh\0-i\0/Users/a b/key\0env=x\0");
-        let (exec, argv) = parse_procargs2(&buf).unwrap();
-        assert_eq!(exec, "/usr/bin/ssh");
-        assert_eq!(argv, vec!["ssh", "-i", "/Users/a b/key"]);
-        assert_eq!(parse_procargs2(&0i32.to_ne_bytes()), None);
-        assert_eq!(parse_procargs2(&[1, 0]), None);
     }
 
     #[test]

@@ -1021,7 +1021,7 @@ describe("a sent message and the stored draft", () => {
     let answer: (refuse: boolean) => void = () => undefined;
     const run = ((op: ChatOp) => {
       if (op.op !== "sendTurn") return fake.run(op);
-      return new Promise((resolve) => {
+      return new Promise<unknown>((resolve) => {
         answer = (refuse) => resolve(refuse ? { ok: false, error: { code: "THREAD_BUSY", message: "busy" } } : fake.run(op));
       });
     }) as FakeChatTransport["run"];
@@ -1221,7 +1221,7 @@ describe("a send that was not confirmed", () => {
     const run = ((op: ChatOp) => {
       if (op.op === "cancelTurn") return Promise.resolve({ ok: true, value: { cancelled: true, status: "cancelling" } });
       if (op.op !== "sendTurn") return fake.run(op);
-      return new Promise((resolve) => {
+      return new Promise<unknown>((resolve) => {
         settle = resolve;
       });
     }) as FakeChatTransport["run"];

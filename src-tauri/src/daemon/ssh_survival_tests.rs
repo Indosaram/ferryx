@@ -988,7 +988,7 @@ async fn ssh_agent_screen_is_readable_once_retention_evicts_the_gap_seam() {
     let read = || async {
         crate::remote::server::agent_control_service::handle(
             &server.remote_state,
-            crate::agent_control::AgentControlOp::Read {
+            ferryx_agent_control_proto::AgentControlOp::Read {
                 session_id: "inline-agent-pane".into(),
             },
         )

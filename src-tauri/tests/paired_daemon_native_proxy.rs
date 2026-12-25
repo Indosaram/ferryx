@@ -1,4 +1,6 @@
 //! Resource contracts, not a renderer/UDS end-to-end claim.
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use ferryx_lib::{
     remote::{
         machine_protocol::RemoteTerminalTarget,

@@ -5,7 +5,7 @@ import { getBrowserState, onBrowserStateChanged } from "./browserTauri";
 /**
  * Whether each tab's engine loads its page past an untrusted certificate the user accepted, as
  * the host reports it (`BrowserState.certificateOverridden`, see
- * src-tauri/src/browser/certificate_overrides.rs). The host keeps those exceptions for the whole
+ * crates/ferryx-browser/src/browser/certificate_overrides.rs). The host keeps those exceptions for the whole
  * process, so a second window or a reloaded app webview reads them back from it: a tab seen for
  * the first time is asked once, and every later state change updates it.
  */

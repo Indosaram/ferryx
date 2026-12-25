@@ -17,6 +17,7 @@
 #     relay line `uname -s` asked through `ferryx-cli exec`. A line whose OS stays unknown
 #     (unknown transport, failed probe) is skipped. Unset, every line is a candidate.
 #   FERRYX_BUILD_NO_CLOUD=1   cloud lines are skipped (boxes are small and Linux only).
+#   FERRYX_BUILD_NO_METERED=1   instabox and codespace lines are skipped, for unattended runs.
 #   FERRYX_BUILD_RAM_FLOOR_GB=<n>   the least free RAM this job needs. A roster floor may raise
 #     it, never lower it; cloud lines are skipped because a box's RAM is not probed.
 #   FERRYX_BUILD_ONLY_HOST=<name>   for tests: consider only that roster line. It is still
@@ -69,6 +70,7 @@ fx_pid_alive "$OWNER" || {
   exit 2
 }
 NO_CLOUD=${FERRYX_BUILD_NO_CLOUD:-}
+NO_METERED=${FERRYX_BUILD_NO_METERED:-}
 RAM_FLOOR=${FERRYX_BUILD_RAM_FLOOR_GB:-0}
 case "$RAM_FLOOR" in *[!0-9]*) echo "picker: FERRYX_BUILD_RAM_FLOOR_GB must be a whole number of GB (got '$RAM_FLOOR')" >&2; exit 2 ;; esac
 ONLY_HOST=${FERRYX_BUILD_ONLY_HOST:-}; only_seen=0
@@ -292,6 +294,10 @@ while read -r h transport target f4 f5 _rest; do
     echo "$h: cloud line skipped (FERRYX_BUILD_NO_CLOUD=1)" >&2
     continue
   fi
+  if [ "$NO_METERED" = 1 ] && { [ "$transport" = instabox ] || [ "$transport" = codespace ]; }; then
+    echo "$h: metered $transport line skipped (FERRYX_BUILD_NO_METERED=1)" >&2
+    continue
+  fi
   if [ "$RAM_FLOOR" -gt 0 ] && [ "$transport" = cloud ]; then
     echo "$h: cloud line skipped (box RAM is not probed; FERRYX_BUILD_RAM_FLOOR_GB=$RAM_FLOOR)" >&2
     continue
@@ -428,20 +434,14 @@ if [ -z "$best" ] && [ "${#cloud_hosts[@]}" -gt 0 ]; then
   done
 fi
 
-# Paid fallbacks, in order. Both cost money for a real build; neither is a probe target.
-#   1. Docker Cloud Sandboxes ($250 credit, Medium 4 vCPU/8 GiB $0.280/h, expires 2027-05-06)
-#   2. XenoBox macOS runners (prepaid Project-Maho wallet)
+# The paid fallback costs money for a real build and is never a probe target.
 if [ -z "$best" ]; then
   [ -z "$WANT_OS" ] || echo "no idle host with os $WANT_OS (FERRYX_BUILD_OS=$WANT_OS); wait and retry, never another OS" >&2
   cat >&2 <<'MSG'
 no idle free host and no free cloud sandbox slot (roster lines `<name> cloud <provider> slots=<n>`).
-Paid fallbacks, in this order:
-  1. Docker Cloud Sandboxes  -> scripts/build-on-sbx.sh <slug> -- <command...>
-     $250 credit, Medium (4 vCPU / 8 GiB) at $0.280/h, expires 2027-05-06.
-     Requires: sbx daemon start, then sbx login (check: sbx --cloud diagnose).
-  2. XenoBox macOS runners   -> scripts/xenobox-gate.sh <slug> <rev> -- <command...>
-     macOS only; prepaid Project-Maho wallet (box status), checked before every run.
-Ask the user before spending on either.
+Paid fallback, XenoBox macOS runners -> scripts/xenobox-gate.sh <slug> <rev> -- <command...>
+  macOS only; prepaid Project-Maho wallet (box status), checked before every run.
+Ask the user before spending on it.
 MSG
   [ -z "$WANT_OS" ] || echo "(only $WANT_OS hosts were considered)" >&2
   exit 3

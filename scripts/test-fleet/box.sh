@@ -66,9 +66,10 @@ unpack_bundle() {
 
 run() {
   sudo apt-get update -qq
-  # openssh-client: the hosted runners have it and the ssh tunnel tests run it.
+  # openssh-client and -server: the hosted runners have both and the ssh tunnel tests run them.
   sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-    ca-certificates curl git iproute2 openssh-client tar gzip unzip time >/dev/null
+    ca-certificates curl git iproute2 openssh-client openssh-server tar gzip unzip time >/dev/null
+  sudo mkdir -p /run/sshd
   # The LAN-mode remote tests need a private IPv4, which a runner has and some microVMs do not.
   if ! ip -4 -o addr show | grep -qE 'inet (10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)'; then
     local dev

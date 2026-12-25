@@ -11,7 +11,7 @@
 //! nothing in Ferryx ever pushes it.
 //!
 //! Every function here is synchronous and spawns git subprocesses; callers on the async runtime
-//! must run them inside [`crate::ipc::run_blocking`] (see `ipc::worktree_custody`).
+//! must run them inside [`ferryx_foundation::blocking::run_blocking`] (see `ipc::worktree_custody`).
 
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
@@ -458,7 +458,7 @@ fn index_run(index: &TempIndex, root: &Path, args: &[&str]) -> Result<String, Wo
         .map_err(|error| ipc_to_worktree(&args.join(" "), error))
 }
 
-fn ipc_to_worktree(command: &str, error: crate::ipc::IpcError) -> WorktreeError {
+fn ipc_to_worktree(command: &str, error: ferryx_foundation::ipc_error::IpcError) -> WorktreeError {
     WorktreeError::GitError {
         command: format!("git {command}"),
         stderr: error.message,

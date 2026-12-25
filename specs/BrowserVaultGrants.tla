@@ -1,7 +1,7 @@
 ---- MODULE BrowserVaultGrants ----
 (*
  * Ferryx Browser Vault CredentialGrants & Fill Generation Fence formal model.
- * Mirrors src-tauri/src/browser/vault/grants.rs and agent_fill.rs.
+ * Mirrors crates/ferryx-browser/src/browser/vault/grants.rs and agent_fill.rs.
  *)
 EXTENDS Naturals
 

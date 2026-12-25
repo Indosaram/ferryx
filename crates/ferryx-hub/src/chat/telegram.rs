@@ -2195,7 +2195,7 @@ pub(crate) mod stub_tests {
     use super::*;
     use crate::agent_control::{AgentOp, RecordingControl};
     use crate::meta::mhc_supervisor::tests::{all_capabilities, Harness};
-    use crate::supervisor::system_work::tests::{owner_pool, OWNER};
+    use crate::supervisor::system_work::tests::{owner_pool, owner_pool_on, OWNER};
 
     pub(crate) const TOKEN: &str = "123456:stub-token";
     pub(crate) const OWNER_ID: i64 = 4242;
@@ -2749,7 +2749,12 @@ pub(crate) mod stub_tests {
 
     #[tokio::test]
     async fn a_409_conflict_backs_off_and_keeps_polling() {
-        let pool = owner_pool().await;
+        // A file database: stopping the poller can cancel a pool checkout, which drops the
+        // connection, and an in-memory database is lost with it.
+        let dir = std::env::temp_dir().join(format!("hub-tg-409-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let store = crate::storage::connect(&dir.join("hub.db")).await.unwrap();
+        let pool = owner_pool_on(store).await;
         let conflict = json!({"ok": false, "error_code": 409,
             "description": "Conflict: terminated by other getUpdates request; make sure that only one bot instance is running"});
         let (base, calls) = serve_stub(vec![("getUpdates", vec![(409, conflict)])]).await;
@@ -2774,15 +2779,26 @@ pub(crate) mod stub_tests {
             "the token never reaches an error"
         );
         // The loop waits and tries again; it neither returns nor panics.
+        static BACKED_OFF_AGAIN: std::sync::LazyLock<tokio::sync::Notify> =
+            std::sync::LazyLock::new(tokio::sync::Notify::new);
         let polling = with_test_api(
             base,
             TOKEN.into(),
-            telegram
-                .clone()
-                .poll_forever(|_| std::time::Duration::from_millis(20)),
+            telegram.clone().poll_forever(|failures| {
+                if failures >= 2 {
+                    BACKED_OFF_AGAIN.notify_one();
+                }
+                std::time::Duration::from_millis(20)
+            }),
         );
-        let outcome = tokio::time::timeout(std::time::Duration::from_millis(500), polling).await;
-        assert!(outcome.is_err(), "the poller keeps running");
+        let retried = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            BACKED_OFF_AGAIN.notified(),
+        );
+        tokio::select! {
+            () = polling => panic!("the poller keeps running"),
+            retried = retried => retried.expect("the poller retries after a conflict"),
+        }
         assert!(calls_of(&calls, "getUpdates").len() >= 3);
         // `hub status` shows the deleteWebhook hint while the conflict lasts.
         let status = connector_status();
@@ -2792,6 +2808,8 @@ pub(crate) mod stub_tests {
         assert_eq!(stored_offset(&pool).await.unwrap(), None);
         assert_eq!(reconnect_backoff(0), std::time::Duration::from_secs(2));
         assert_eq!(reconnect_backoff(9), std::time::Duration::from_secs(60));
+        pool.close().await;
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     const WAIT: std::time::Duration = std::time::Duration::from_secs(10);

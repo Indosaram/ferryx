@@ -1,6 +1,6 @@
 // Standalone rustc harness; no daemon, socket, PTY, or Cargo registration.
 #[cfg(not(a10_wire_red))]
-#[path = "../src/remote/terminal_wire.rs"]
+#[path = "../../crates/ferryx-remote-core/src/terminal_wire.rs"]
 mod terminal_wire;
 
 // Faithful byte forwarding from the existing browser transport. This is NOT a
