@@ -276,6 +276,7 @@ const REFERENCE_CHAT_READ_FIELDS = [
   "cursor",
   "cursorStream",
   "after",
+  "q",
 ];
 
 export const REFERENCE_READ_QUERY_FIELDS = {
