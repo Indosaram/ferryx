@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { hostEnv, hostScript } from "./fleet.mjs";
-import { chunk, lastStarted, merge, parseList, parseRun, shardOf } from "./shard.mjs";
+import { chunk, lastStarted, merge, parseList, parseRun, runNames, shardOf } from "./shard.mjs";
 
 const tests = Array.from({ length: 23 }, (_, i) => `m::t${i}`).sort();
 const result = (index, over = {}) => {
@@ -43,6 +43,39 @@ test("a process that died is blamed on the test it was running", () => {
   expect(lastStarted("test a::one ... ok\ntest fake::x ... ok\ntest a::two ... half a line", ["a::one", "a::two", "a::three"])).toBe("a::two");
   expect(lastStarted("no output", ["a::one"])).toBeUndefined();
 });
+
+// A stand-in for a libtest binary run with one thread: each test takes 0.6 s, "silent" never ends.
+// Elapsed time is what is under test here.
+async function fakeRun(names) {
+  const dir = mkdtempSync(join(tmpdir(), "fx-fleet-stuck-"));
+  try {
+    const bin = join(dir, "libtest");
+    writeFileSync(bin, `#!/bin/sh
+shift 2
+for name in "$@"; do
+  printf 'test %s ... ' "$name"
+  [ "$name" = silent ] && exec sleep 30
+  sleep 0.6
+  echo ok
+done
+printf '\\ntest result: ok. %s passed; 0 failed; 0 ignored; 0 measured\\n' "$#"
+`);
+    chmodSync(bin, 0o755);
+    return await runNames(bin, names, process.env, 2000);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test.skipIf(process.platform === "win32")("tests that together outlast the limit are not stuck", async () => {
+  const r = await fakeRun(["a", "b", "c", "d", "e"]);
+  expect([r.passed, r.failed, r.complete]).toEqual([5, [], true]);
+}, 30_000);
+
+test.skipIf(process.platform === "win32")("a test that never ends is named and the others still run", async () => {
+  const r = await fakeRun(["a", "silent", "b"]);
+  expect([r.passed, r.failed, r.complete]).toEqual([2, ["silent"], true]);
+}, 30_000);
 
 function gitCmd(cwd, args) {
   const r = Bun.spawnSync(["git", "-C", cwd, ...args], { stdout: "pipe", stderr: "pipe" });

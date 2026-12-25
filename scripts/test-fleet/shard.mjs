@@ -22,7 +22,8 @@ import { metadata, packageOf } from "../lib/crate-features.mjs";
 const SKIP = ["native_terminal::renderer::", "terminal::tests::test_spawn_startup_command_omo"];
 // Windows caps a command line at 32,767 characters.
 const MAX_ARGS = 24_000;
-// A whole shard takes one to three minutes, so a process still running after this is stuck.
+// A process in which no new test starts for this long is stuck. A whole library shard takes one to
+// three minutes; an integration target may take longer in total than this, one test at a time.
 const CHUNK_TIMEOUT_MS = 600_000;
 
 const listed = text => text.split(/\r?\n/).filter(l => l.endsWith(": test")).map(l => l.slice(0, -": test".length));
@@ -131,7 +132,7 @@ async function capture(cmd, opts = {}) {
 }
 
 // Children a killed test leaves behind keep the pipe open, so reading stops with the process.
-async function readUntilExit(stream, exited) {
+async function readUntilExit(stream, exited, onText = () => {}) {
   const reader = stream.getReader(), decoder = new TextDecoder();
   const gone = exited.then(() => Bun.sleep(1000)).then(() => ({ done: true }));
   let text = "";
@@ -139,6 +140,7 @@ async function readUntilExit(stream, exited) {
     const { done, value } = await Promise.race([reader.read(), gone]);
     if (done) { reader.cancel().catch(() => {}); return text + decoder.decode(); }
     text += decoder.decode(value, { stream: true });
+    onText(text);
   }
 }
 
@@ -203,14 +205,25 @@ async function build(out, bundle) {
 }
 
 // Runs the named tests of one libtest binary; a test that hangs or kills the process is failed by name.
-async function runNames(bin, tests, env) {
+export async function runNames(bin, tests, env, limit = CHUNK_TIMEOUT_MS) {
   const r = { passed: 0, ignored: 0, failed: [], complete: true, log: "" };
   for (let names of chunk(tests)) {
     for (;;) {
-      const p = Bun.spawn([bin, "--exact", "--test-threads=1", ...names], { cwd: "src-tauri", env, stdout: "pipe", stderr: "pipe", timeout: CHUNK_TIMEOUT_MS, killSignal: "SIGKILL" });
-      const [so, se] = await Promise.all([readUntilExit(p.stdout, p.exited), readUntilExit(p.stderr, p.exited)]);
+      const p = Bun.spawn([bin, "--exact", "--test-threads=1", ...names], { cwd: "src-tauri", env, stdout: "pipe", stderr: "pipe" });
+      // The limit starts again each time libtest announces the next test.
+      let stuck = setTimeout(() => p.kill("SIGKILL"), limit), running, scanned = 0;
+      const progress = text => {
+        const started = lastStarted(text.slice(text.lastIndexOf("\n", scanned) + 1), names);
+        scanned = text.length;
+        if (!started || started === running) return;
+        running = started;
+        clearTimeout(stuck);
+        stuck = setTimeout(() => p.kill("SIGKILL"), limit);
+      };
+      const [so, se] = await Promise.all([readUntilExit(p.stdout, p.exited, progress), readUntilExit(p.stderr, p.exited)]);
       // The pipes can close before the process is reaped, and only then is its status known.
       await p.exited;
+      clearTimeout(stuck);
       r.log += so + se;
       const c = parseRun(so, names.length);
       const culprit = c.complete ? undefined : lastStarted(so, names);
