@@ -149,6 +149,9 @@ type SendError = {
   readonly action: ErrorAction | null;
 };
 
+/** The holder, bot and thread a draft or an unconfirmed send is stored under. */
+type DraftTarget = { readonly hostId: string; readonly supervisorId: string; readonly threadId: string };
+
 type DeferredQueuedRow = {
   readonly requestId: string;
   readonly threadId: string;
@@ -274,6 +277,10 @@ function toChatWorkItems(toolCalls: readonly SupervisorToolCall[]): ChatWorkItem
   });
 }
 
+function sameTarget(a: DraftTarget, b: DraftTarget): boolean {
+  return a.hostId === b.hostId && a.supervisorId === b.supervisorId && a.threadId === b.threadId;
+}
+
 /** What a refused send tells the person, chosen by the refusal's code. */
 function sendErrorCopy(error: ChatError): string {
   if (error.userMessage) return error.userMessage;
@@ -364,7 +371,7 @@ export function SupervisorChatSurface({
    * The unconfirmed sends this view made, with their images: storage may be full or blocked, and
    * the message must not leave the screen with it.
    */
-  const ownSends = useRef(new Map<string, { readonly scope: string; readonly send: UnconfirmedSend; readonly images: Pick<PendingSend, "attachments" | "imageIds"> }>());
+  const ownSends = useRef(new Map<string, { readonly target: DraftTarget; readonly send: UnconfirmedSend; readonly images: Pick<PendingSend, "attachments" | "imageIds"> }>());
   const [runningTurn, setRunningTurn] = useState<{ readonly threadId: string; readonly requestId: string } | null>(null);
   const [stopError, setStopError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
@@ -517,12 +524,31 @@ export function SupervisorChatSurface({
     }
   }, [applySelection, client, projectBinding]);
 
+  // The supervisor moved to another computer, which has this thread too: the unconfirmed sends follow.
+  const bringUnconfirmed = useCallback((id: string) => {
+    const to: DraftTarget = { ...draftTargetRef.current, threadId: id };
+    const left = leftTargets.current.filter((from) => from.supervisorId === to.supervisorId && from.threadId === id);
+    if (left.length === 0) return;
+    leftTargets.current = leftTargets.current.filter((from) => !left.includes(from));
+    for (const from of left) {
+      if (from.hostId === to.hostId) continue;
+      const stored = loadUnconfirmed(window.localStorage, from);
+      for (const send of stored) keepUnconfirmed(window.localStorage, to, send);
+      dropUnconfirmed(window.localStorage, from, stored.map((send) => send.requestId));
+      for (const [requestId, own] of ownSends.current) {
+        if (sameTarget(own.target, from)) ownSends.current.set(requestId, { ...own, target: to });
+      }
+    }
+    setUnconfirmedRevision((revision) => revision + 1);
+  }, []);
+
   const reloadDetail = useCallback(
     async (id: string) => {
       const ticket = ++detailTicket.current;
       const result = await client.threadDetail(id);
       if (ticket !== detailTicket.current || selectedRef.current !== id) return;
       if (result.ok) {
+        bringUnconfirmed(id);
         setDetail(result.value);
         setDetailError(null);
         // A reply still running after its send answered is over once the thread says so.
@@ -533,7 +559,7 @@ export function SupervisorChatSurface({
         setDetailError(result.error.message);
       }
     },
-    [client],
+    [bringUnconfirmed, client],
   );
 
   const clearOutboxFull = useCallback(() => {
@@ -650,13 +676,15 @@ export function SupervisorChatSurface({
   const effectiveReadOnly = readOnly || revoked;
 
   // Target-scoped draft persistence across bot and thread switches (T2).
-  const draftTarget = useMemo(
+  const draftTarget = useMemo<DraftTarget>(
     () => ({ hostId, supervisorId: supervisorKey, threadId: threadKey }),
     [hostId, supervisorKey, threadKey],
   );
   const draftTargetRef = useRef(draftTarget);
   draftTargetRef.current = draftTarget;
-  const lastDraftTargetKey = useRef(`${hostId}\0${supervisorKey}\0${threadKey}`);
+  const lastDraftTarget = useRef(draftTarget);
+  /** Where unconfirmed sends may still be stored after the supervisor moved to another computer. */
+  const leftTargets = useRef<readonly DraftTarget[]>([]);
   useEffect(() => {
     const storage = typeof window !== "undefined" ? window.localStorage : null;
     if (revoked) {
@@ -665,10 +693,24 @@ export function SupervisorChatSurface({
       setImages([]);
       return;
     }
-    const nextKey = `${draftTarget.hostId}\0${draftTarget.supervisorId}\0${draftTarget.threadId}`;
-    if (nextKey !== lastDraftTargetKey.current) {
-      lastDraftTargetKey.current = nextKey;
+    const previous = lastDraftTarget.current;
+    if (!sameTarget(previous, draftTarget)) {
+      lastDraftTarget.current = draftTarget;
       draftTargetRef.current = draftTarget;
+      if (storage && previous.supervisorId === draftTarget.supervisorId && previous.threadId === draftTarget.threadId) {
+        // Only the holder changed: the conversation is the same, so what is being written stays.
+        const typed = draftRef.current;
+        const kept = loadDraft(storage, draftTarget).text;
+        const text = typed && kept && typed !== kept ? `${kept}\n${typed}` : typed || kept;
+        saveDraft(storage, draftTarget, { text, attachments: [] });
+        saveDraft(storage, previous, { text: "", attachments: [] });
+        setDraft(text);
+        if (draftTarget.threadId) {
+          leftTargets.current = [...leftTargets.current, previous];
+          void reloadDetail(draftTarget.threadId);
+        }
+        return;
+      }
       if (storage) {
         const loaded = loadDraft(storage, draftTarget);
         setDraft(loaded.text);
@@ -677,7 +719,7 @@ export function SupervisorChatSurface({
       }
       setImages([]);
     }
-  }, [draftTarget, revoked]);
+  }, [draftTarget, reloadDetail, revoked]);
 
   const draftRef = useRef(draft);
   draftRef.current = draft;
@@ -685,7 +727,8 @@ export function SupervisorChatSurface({
   // A sent message leaves the composer and the stored draft at the moment it is sent: what is typed
   // while the reply runs is a new message, and the surface may be gone (another bot chosen) before the
   // answer arrives, when a stored copy would offer the same message again.
-  const storedTarget = (threadId: string) => ({ hostId, supervisorId: supervisorKey, threadId });
+  // The holder is read when the target is used: the supervisor may move while a send is open.
+  const storedTarget = (threadId: string): DraftTarget => ({ hostId: draftTargetRef.current.hostId, supervisorId: supervisorKey, threadId });
   const clearStoredDraft = (threadId: string) => {
     if (typeof window !== "undefined") saveDraft(window.localStorage, storedTarget(threadId), { text: "", attachments: [] });
   };
@@ -823,10 +866,13 @@ export function SupervisorChatSurface({
     return thread.threadId;
   };
 
-  const scopeOf = (threadId: string) => `${hostId}\0${supervisorKey}\0${threadId}`;
   const forget = (threadId: string, requestIds: readonly string[]) => {
     if (typeof window === "undefined") return;
-    for (const id of requestIds) ownSends.current.delete(id);
+    for (const id of requestIds) {
+      const own = ownSends.current.get(id);
+      if (own) dropUnconfirmed(window.localStorage, own.target, [id]);
+      ownSends.current.delete(id);
+    }
     dropUnconfirmed(window.localStorage, storedTarget(threadId), requestIds);
     setUnconfirmedRevision((revision) => revision + 1);
   };
@@ -861,7 +907,7 @@ export function SupervisorChatSurface({
         hadImages: earlier?.hadImages ?? send.attachments.length > 0,
         sentAt: earlier?.sentAt ?? new Date().toISOString(),
       };
-      ownSends.current.set(send.requestId, { scope: scopeOf(send.threadId), send: kept, images: send });
+      ownSends.current.set(send.requestId, { target: storedTarget(send.threadId), send: kept, images: send });
       keepUnconfirmed(window.localStorage, storedTarget(send.threadId), kept);
     }
     setSendingId(send.requestId);
@@ -1151,10 +1197,10 @@ export function SupervisorChatSurface({
   const unconfirmed = useMemo(() => {
     if (revoked) ownSends.current.clear();
     if (selectedId === null || revoked || typeof window === "undefined") return [];
-    const stored = loadUnconfirmed(window.localStorage, { hostId, supervisorId: supervisorKey, threadId: selectedId });
-    const scope = `${hostId}\0${supervisorKey}\0${selectedId}`;
+    const target: DraftTarget = { hostId, supervisorId: supervisorKey, threadId: selectedId };
+    const stored = loadUnconfirmed(window.localStorage, target);
     const unsaved = [...ownSends.current.values()]
-      .filter((own) => own.scope === scope && !stored.some((item) => item.requestId === own.send.requestId))
+      .filter((own) => sameTarget(own.target, target) && !stored.some((item) => item.requestId === own.send.requestId))
       .map((own) => own.send);
     return [...stored, ...unsaved];
   }, [hostId, revoked, selectedId, supervisorKey, unconfirmedRevision, sendingId]);

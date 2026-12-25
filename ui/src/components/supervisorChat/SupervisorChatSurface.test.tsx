@@ -1203,7 +1203,7 @@ describe("a send that was not confirmed", () => {
       view.unmount();
       return mount();
     };
-    return { fake, client, remount };
+    return { fake, client, view, remount };
   }
 
   it("is retried after a remount with the same id and overrides, and runs once", async () => {
@@ -1284,6 +1284,30 @@ describe("a send that was not confirmed", () => {
     await screen.findByText("echo: deploy it");
     expect(new Set(sends(fake).map((op) => op.input.requestId)).size).toBe(1);
     expect(screen.getAllByText("echo: deploy it")).toHaveLength(1);
+  });
+
+  it.each([
+    ["follows the thread to the computer the supervisor moved to", true],
+    ["stays behind when that computer does not have the thread", false],
+  ])("%s, and the draft and its images stay", async (_name, found) => {
+    const { fake, client, view } = await lose();
+    fireEvent.change(input(), { target: { value: "and then this" } });
+    await waitFor(() => expect(screen.getByTestId("chat-attach")).toBeEnabled());
+    fireEvent.change(screen.getByTestId("chat-composer-file-input"), { target: { files: [new File(["png"], "shot.png", { type: "image/png" })] } });
+    await screen.findByTestId("chat-composer-attachment");
+    if (!found) fake.state.threads = [];
+    fake.calls.splice(0);
+
+    view.rerender(<SupervisorChatSurface client={client} variant="desktop" threadId="thr-a" hostId="mac-b" />);
+
+    await waitFor(() => expect(fake.calls).toContainEqual({ op: "threadDetail", threadId: "thr-a" }));
+    if (found) await waitFor(() => expect(unconfirmed()).toHaveTextContent("deploy it"));
+    else await waitFor(() => expect(screen.getByTestId("chat-detail-error")).toBeInTheDocument());
+    expect(input()).toHaveValue("and then this");
+    expect(screen.getByTestId("chat-composer-attachment")).toBeInTheDocument();
+    const keys = Object.keys(window.localStorage).filter((key) => key.startsWith("ferryx.chatDraft."));
+    expect(keys.filter((key) => key.endsWith(".sent")).map((key) => key.includes("mac-b"))).toEqual([found]);
+    expect(keys.filter((key) => !key.endsWith(".sent")).map((key) => key.includes("mac-b"))).toEqual([true]);
   });
 
   it("stays on screen when storage takes nothing", async () => {
