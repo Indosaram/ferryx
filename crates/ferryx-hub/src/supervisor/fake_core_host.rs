@@ -21,6 +21,8 @@ const HARNESS: &str = "fake";
 #[derive(Default)]
 pub(crate) struct FakeCoreHost {
     messages: Mutex<Vec<String>>,
+    /// Scripted answers, by a marker the message holds.
+    replies: Mutex<Vec<(String, String)>>,
     failing: AtomicBool,
 }
 
@@ -28,6 +30,13 @@ impl FakeCoreHost {
     /// The owner messages the core was asked to answer, oldest first.
     pub(crate) fn messages(&self) -> Vec<String> {
         self.messages.lock().expect("lock").clone()
+    }
+
+    /// Answers every later message holding `marker` with `text`, replacing an earlier script.
+    pub(crate) fn reply(&self, marker: &str, text: &str) {
+        let mut replies = self.replies.lock().expect("lock");
+        replies.retain(|(known, _)| known != marker);
+        replies.push((marker.to_owned(), text.to_owned()));
     }
 
     /// Every later run fails to start.
@@ -57,10 +66,17 @@ impl AgentHost for FakeCoreHost {
             .next()
             .unwrap_or_default()
             .to_owned();
-        let response = if message.contains("SAY_NOTHING") {
-            "NO_REPLY".to_owned()
-        } else {
-            format!("answer: {message}")
+        let scripted = self
+            .replies
+            .lock()
+            .expect("lock")
+            .iter()
+            .find(|(marker, _)| message.contains(marker.as_str()))
+            .map(|(_, text)| text.clone());
+        let response = match scripted {
+            Some(text) => text,
+            None if message.contains("SAY_NOTHING") => "NO_REPLY".to_owned(),
+            None => format!("answer: {message}"),
         };
         self.messages.lock().expect("lock").push(message);
         let (events, receiver) = mpsc::channel(2);
