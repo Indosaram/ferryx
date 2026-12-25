@@ -9,16 +9,20 @@ pub(super) struct UdpInputSink<'a> {
 }
 
 impl HostServer {
-    /// One reader and one c2h cipher serve every registered-peer datagram
-    /// type, so NACKs, input batches and microphone frames never consume or
-    /// desynchronize each other. `MicFrame`s are only queued here; the mic
-    /// hub's pacer decodes them.
+    /// The only consumer of a registered peer's datagrams. Socket reads are
+    /// owned by `UdpRecoveryRoutes::drain`; each packet is authenticated once
+    /// with the session c2h cipher and dispatched by type, so recovery NACKs,
+    /// input batches, direct path echoes and microphone frames never consume
+    /// or desynchronize each other. `echo` is given when the peer measures by
+    /// echo. `MicFrame`s are only queued here; the mic hub's pacer decodes
+    /// them.
     pub(super) fn receive_udp_datagrams(
         &self,
         peer: SocketAddr,
         cipher: &mut DatagramCipher,
         nacks: Option<&mpsc::SyncSender<ferryx_rd_proto::FrameNack>>,
         mut input: Option<UdpInputSink<'_>>,
+        mut echo: Option<&mut super::direct_path::DirectPathHost>,
         mut mic: Option<&mut MicGuest>,
     ) -> Result<(), SessionError> {
         let packets = self
@@ -31,6 +35,16 @@ impl HostServer {
                 continue;
             };
             match header.packet_type {
+                PacketType::Ping => {
+                    let Some(direct) = echo.as_deref_mut() else {
+                        continue;
+                    };
+                    if let Some(reply) =
+                        direct.answer_echo(peer, header.packet_type, &payload, Instant::now())
+                    {
+                        super::direct_path::send_echo_reply(&self.udp_socket, peer, reply);
+                    }
+                }
                 PacketType::FrameNack => {
                     let Some(tx) = nacks else { continue };
                     let Ok(nack) = ferryx_rd_proto::FrameNack::decode(&payload) else {
@@ -208,6 +222,7 @@ mod tests {
                     echo: false,
                     permissions,
                 }),
+                None,
                 None,
             )
             .unwrap();

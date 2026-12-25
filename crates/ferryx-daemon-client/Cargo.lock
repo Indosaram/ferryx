@@ -1518,6 +1518,7 @@ dependencies = [
  "serde_json",
  "snow",
  "socket2",
+ "thiserror 2.0.24",
  "tokio",
  "tokio-tungstenite",
  "tracing",

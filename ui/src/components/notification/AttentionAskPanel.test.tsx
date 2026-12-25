@@ -41,22 +41,22 @@ function services(overrides: Partial<AttentionAskServices> = {}): AttentionAskSe
 
 describe("isWithinRange", () => {
   it("keeps everything for the all range", () => {
-    expect(isWithinRange(entry({ entryKey: "a", modifiedMs: 1 }), { id: "all", label: "전체", ms: null }, NOW)).toBe(true);
+    expect(isWithinRange(entry({ entryKey: "a", modifiedMs: 1 }), { id: "all", label: "All", ms: null }, NOW)).toBe(true);
   });
 
   it("drops entries older than the range", () => {
-    const threeHours = { id: "3h", label: "3시간", ms: 3 * 60 * 60 * 1000 };
+    const threeHours = { id: "3h", label: "3h", ms: 3 * 60 * 60 * 1000 };
     expect(isWithinRange(entry({ entryKey: "a", modifiedMs: NOW - 60_000 }), threeHours, NOW)).toBe(true);
     expect(isWithinRange(entry({ entryKey: "b", modifiedMs: NOW - 4 * 60 * 60 * 1000 }), threeHours, NOW)).toBe(false);
   });
 
   it("keeps an entry whose age is unknown rather than hiding it", () => {
-    expect(isWithinRange(entry({ entryKey: "a", modifiedMs: null }), { id: "15m", label: "15분", ms: 900_000 }, NOW)).toBe(true);
+    expect(isWithinRange(entry({ entryKey: "a", modifiedMs: null }), { id: "15m", label: "15m", ms: 900_000 }, NOW)).toBe(true);
   });
 });
 
 describe("collectAskEvidence", () => {
-  const threeHours = { id: "3h", label: "3시간", ms: 3 * 60 * 60 * 1000 };
+  const threeHours = { id: "3h", label: "3h", ms: 3 * 60 * 60 * 1000 };
 
   it("queries every provider with a readable store and keeps only in-range entries", async () => {
     const search = vi.fn(async (request: { provider: string }) => ({
@@ -143,36 +143,46 @@ describe("collectAskEvidence", () => {
 });
 
 describe("AttentionAskPanel", () => {
-  it("defaults to the three hour range", () => {
+  it("defaults to the three hour range with English labels", () => {
     render(<AttentionAskPanel services={services()} />);
 
     expect(screen.getByTestId("ask-range-3h").getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByTestId("ask-range-3h").textContent).toBe("3h");
     expect(screen.getByTestId("ask-range-15m").getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByTestId("ask-range-all").textContent).toBe("All");
+    expect(screen.getByPlaceholderText("What are you looking for?")).toBeTruthy();
+    expect(screen.getByText(/Pick a time range and ask a question/)).toBeTruthy();
   });
 
   it("says there is no evidence when nothing matches in range", async () => {
     render(<AttentionAskPanel services={services()} />);
 
     await act(async () => {
-      fireEvent.change(screen.getByLabelText("Ask past conversations"), { target: { value: "카페24 라우터" } });
+      fireEvent.change(screen.getByLabelText("Ask past conversations"), { target: { value: "router config" } });
     });
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "질문" }));
+      fireEvent.click(screen.getByRole("button", { name: "Ask" }));
     });
 
-    expect(screen.getByRole("status").textContent).toContain("답변할 근거가 없습니다");
-    expect(screen.getByRole("status").textContent).toContain("카페24 라우터");
+    expect(screen.getByRole("status").textContent).toContain("nothing to base an answer on");
+    expect(screen.getByRole("status").textContent).toContain("in the last 3h");
+    expect(screen.getByRole("status").textContent).toContain("router config");
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("ask-range-all"));
+    });
+    expect(screen.getByRole("status").textContent).toContain("across all conversations");
   });
 
-  it("renders matched snippets as evidence", async () => {
+  it("renders matched snippets, summary metadata, and warnings in English", async () => {
     const search = vi.fn(async (request: { provider: string }) => ({
-      items: request.provider === "claude" ? [entry({ entryKey: "hit" })] : [],
+      items: request.provider === "claude" ? [entry({ entryKey: "hit", modifiedMs: null })] : [],
       nextCursor: null,
-      partial: false,
-      warnings: [],
+      partial: request.provider === "claude",
+      warnings: request.provider === "claude" ? ["SCAN_LIMIT"] : [],
     }));
     const read = vi.fn(async () => ({
-      items: [message("라우터 얘기는 여기서 나왔습니다")],
+      items: [message("router settings were updated here")],
       nextCursor: null,
       partial: false,
       warnings: [],
@@ -181,14 +191,17 @@ describe("AttentionAskPanel", () => {
     render(<AttentionAskPanel services={services({ search, read })} />);
 
     await act(async () => {
-      fireEvent.change(screen.getByLabelText("Ask past conversations"), { target: { value: "라우터" } });
+      fireEvent.change(screen.getByLabelText("Ask past conversations"), { target: { value: "router" } });
     });
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "질문" }));
+      fireEvent.click(screen.getByRole("button", { name: "Ask" }));
     });
 
     expect(screen.getByTestId("ask-evidence-hit")).toBeTruthy();
-    expect(screen.getByText("라우터 얘기는 여기서 나왔습니다")).toBeTruthy();
+    expect(screen.getByText("router settings were updated here")).toBeTruthy();
+    expect(screen.getByText("Last 3h · 1 match from 1 conversation · Partial search")).toBeTruthy();
+    expect(screen.getByText("No time information")).toBeTruthy();
+    expect(screen.getByText("1 warning")).toBeTruthy();
   });
 
   it("surfaces a search failure instead of showing an empty answer", async () => {
@@ -199,10 +212,10 @@ describe("AttentionAskPanel", () => {
     render(<AttentionAskPanel services={services({ search })} />);
 
     await act(async () => {
-      fireEvent.change(screen.getByLabelText("Ask past conversations"), { target: { value: "무엇이든" } });
+      fireEvent.change(screen.getByLabelText("Ask past conversations"), { target: { value: "anything" } });
     });
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "질문" }));
+      fireEvent.click(screen.getByRole("button", { name: "Ask" }));
     });
 
     expect(screen.getByRole("alert").textContent).toContain("history unavailable");
@@ -214,7 +227,7 @@ describe("AttentionAskPanel", () => {
     render(<AttentionAskPanel services={services({ search })} />);
 
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "질문" }));
+      fireEvent.click(screen.getByRole("button", { name: "Ask" }));
     });
 
     expect(search).not.toHaveBeenCalled();

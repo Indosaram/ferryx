@@ -9,6 +9,7 @@ use crate::{
     },
     remote::{
         machine_protocol as m,
+        resume_pipe::ResumeState,
         terminal_wire::{decode_frame, Metadata, HARD_RESET},
     },
     scoped_contracts::Epoch,
@@ -85,6 +86,13 @@ impl Transport {
             self.socket.get_ref(),
             MaybeTlsStream::Plain(PairedStream::Mux(_))
         )
+    }
+    /// The state of the resumable mux stream this socket rides, if it rides one.
+    fn mux_state(&self) -> Option<tokio::sync::watch::Receiver<ResumeState>> {
+        match self.socket.get_ref() {
+            MaybeTlsStream::Plain(PairedStream::Mux(stream)) => stream.resume_state(),
+            _ => None,
+        }
     }
 }
 /// Live identity of a paired proxy as its owner actor last observed it.
@@ -240,6 +248,9 @@ impl Proxy {
     }
     pub(crate) fn exited(&self) -> bool {
         self.exited
+    }
+    pub(crate) fn mux_state(&self) -> Option<tokio::sync::watch::Receiver<ResumeState>> {
+        self.transport.as_ref().and_then(Transport::mux_state)
     }
     pub(crate) fn set_recovery(&mut self, service: PairedHostService) {
         self.recovery = Some(service);

@@ -4,6 +4,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use ferryx_remote_core::test_support::make_delayed_mux;
 
 fn attempt(base_url: String) -> DirectAttempt {
     DirectAttempt {
@@ -14,6 +15,7 @@ fn attempt(base_url: String) -> DirectAttempt {
         host_machine_id: "host-machine".into(),
         signing_key: SigningKey::from_bytes(&[1; 32]),
         host_key: SigningKey::from_bytes(&[2; 32]).verifying_key(),
+        tunnel: None,
     }
 }
 
@@ -327,4 +329,41 @@ async fn client_sends_v1_to_host_without_v2_capability() {
         select_offer_version(&http, &attempt(new), false).await,
         OfferVersion::V1
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_direct_route_slower_than_the_relay_is_not_published() {
+    let cases = [
+        (60, 300, Publication::Refused),
+        (60, 40, Publication::Published),
+        (450, 3_000, Publication::Refused),
+        // A relay that answers no ping does not hold the host on it.
+        (3_600_000, 40, Publication::Published),
+    ];
+    for (relay_ms, direct_ms, expected) in cases {
+        let routes = DirectRoutes::new();
+        let epoch = routes.begin_attempt("host", Instant::now()).unwrap();
+        let relay = make_delayed_mux(Duration::from_millis(relay_ms)).await;
+
+        let publication = publish_unless_slower(
+            &routes,
+            "host",
+            epoch,
+            "http://127.0.0.1:1".into(),
+            DirectGuard::default(),
+            Duration::from_millis(direct_ms),
+            Some(relay),
+        )
+        .await;
+
+        let refused = expected == Publication::Refused;
+        assert_eq!(publication, expected, "{relay_ms} ms vs {direct_ms} ms");
+        assert_eq!(routes.origin_for("host").is_none(), refused);
+        assert_eq!(routes.in_backoff("host", Instant::now()), refused);
+        let status = routes.metrics().snapshot();
+        assert_eq!(
+            status.peers[0].failures.get("slowerThanRelay").copied(),
+            refused.then_some(1)
+        );
+    }
 }

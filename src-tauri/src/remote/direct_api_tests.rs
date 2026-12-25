@@ -501,6 +501,7 @@ async fn v2_symmetric_nat_skip_requires_both_ends() {
         host_machine_id: fx.host_id.clone(),
         signing_key: client_key(),
         host_key: host_key(&fx),
+        tunnel: None,
     };
     let envelope: DirectOfferEnvelopeV2 = serde_json::from_slice(&body).unwrap();
     let refused = tokio::time::timeout(
@@ -631,6 +632,7 @@ impl LiveHost {
             host_machine_id: self.fx.host_id.clone(),
             signing_key: client_key(),
             host_key: host_key(&self.fx),
+            tunnel: None,
         }
     }
 

@@ -58,6 +58,9 @@ impl Capabilities {
     /// The host says when it cannot inject keyboard and mouse input
     /// (`ControlMessage::InputUnavailable`), as opposed to refusing it by policy.
     pub const INPUT_STATUS: Self = Self(1 << 33);
+    /// The client measures direct path candidates with echo datagrams and names the one media
+    /// moves to; used only together with `DIRECT_PATH`.
+    pub const DIRECT_PATH_ECHO: Self = Self(1 << 34);
 
     pub const fn empty() -> Self {
         Self(0)
@@ -122,6 +125,7 @@ impl Capabilities {
                 | Self::CLOCK_CORRELATION.0
                 | Self::CURSOR_METADATA.0
                 | Self::DIRECT_PATH.0
+                | Self::DIRECT_PATH_ECHO.0
                 | Self::DISPLAY_MODE.0
                 | Self::INPUT_ECHO.0
                 | Self::CLIPBOARD_TEXT_CHUNK.0

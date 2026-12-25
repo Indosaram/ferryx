@@ -1268,6 +1268,38 @@ async fn an_acked_unfinished_turn_is_reported_not_resent() {
     assert_eq!(count(&harness.peer.frames(), "prompt", "hello"), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_acked_unfinished_turn_uses_english_notice_for_english_owner() {
+    let harness = Harness::new("acked-unfinished-en", all_capabilities());
+    let supervisor = harness.supervisor();
+    let scope = ConversationScope {
+        project_id: None,
+        channel_key: "slack:T1:B1:D1:1700.2".to_owned(),
+    };
+    harness
+        .peer
+        .flags
+        .disconnect_during_turn
+        .store(true, Ordering::SeqCst);
+    let fault = crate::locale::scope(
+        crate::locale::OwnerLocale::english_utc(),
+        tokio::time::timeout(WAIT, supervisor.converse(&scope, "hello")),
+    )
+    .await
+    .expect("bounded")
+    .unwrap_err();
+    assert_eq!(fault.code(), "MHC_ENGINE_EXITED");
+    match fault {
+        SupervisorFault::EngineExited { detail } => {
+            assert!(
+                detail.contains(crate::meta::omo_client::ENGINE_RESTARTED_PREFIX_EN),
+                "detail: {detail}"
+            );
+        }
+        other => panic!("expected EngineExited, got {other:?}"),
+    }
+}
+
 /// A resumed session comes back on the model it last ran on, because mhc ignores the default for
 /// a session with history. The hub moves it before the turn, once, and again when the owner
 /// changes the default under a live engine.

@@ -1,5 +1,6 @@
 use super::*;
-use crate::session_transport::serve_secure_gateway;
+use crate::resume_pipe::{mint_resume_id, ResumeConfig};
+use crate::session_transport::{serve_gateway, serve_secure_gateway};
 use crate::test_support::encrypted_pair;
 use std::sync::atomic::AtomicUsize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -520,6 +521,61 @@ async fn a_channel_over_its_byte_budget_waits_for_the_writer_to_drain() {
 }
 
 #[tokio::test]
+async fn measure_rtt_yields_one_sample_per_answered_ping() {
+    let (client_secure, server_secure) = encrypted_pair().await;
+    let server_task = tokio::spawn(async move {
+        serve_secure_gateway(server_secure, || async {
+            Err::<tokio::io::DuplexStream, _>(io::Error::other("no gateway"))
+        })
+        .await
+    });
+    let client = RelayMuxClient::handshake(
+        client_secure,
+        Duration::from_secs(30),
+        Duration::from_secs(90),
+    )
+    .await
+    .expect("handshake succeeds");
+
+    let rtts = client.measure_rtt(3, Duration::from_secs(5)).await;
+
+    assert_eq!(rtts.len(), 3);
+    server_task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_empty_pong_is_ignored_and_the_mux_stays_live() {
+    let (client_secure, mut server_secure) = encrypted_pair().await;
+    let server_task = tokio::spawn(async move {
+        let hello = server_secure.recv_frame().await.unwrap();
+        assert_eq!(hello.as_slice(), RELAY_MUX_HELLO);
+        server_secure.send_frame(RELAY_MUX_HELLO_OK).await.unwrap();
+        while let Ok(frame) = server_secure.recv_frame().await {
+            if let Some((0, MuxKind::Ping, _)) = decode_mux_frame(&frame) {
+                server_secure
+                    .send_frame(&encode_mux_frame(0, MuxKind::Pong, &[]))
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    let client = RelayMuxClient::handshake(
+        client_secure,
+        Duration::from_secs(30),
+        Duration::from_secs(90),
+    )
+    .await
+    .expect("handshake succeeds");
+
+    let rtts = client.measure_rtt(3, Duration::from_secs(1)).await;
+
+    assert!(rtts.is_empty());
+    assert!(client.is_live());
+    client.open_stream().expect("the mux still opens channels");
+    server_task.abort();
+}
+
+#[tokio::test]
 async fn probe_liveness_now_marks_silent_mux_dead_within_reprobe_grace() {
     let (client_secure, mut server_secure) = encrypted_pair().await;
     // Complete only the FXMUX1 hello handshake, then go completely silent (simulate half-open IP).
@@ -601,4 +657,256 @@ async fn back_to_back_probe_liveness_now_after_pong_still_evicts_when_peer_goes_
     .expect("second probe_liveness_now must arm a fresh reprobe window and evict silent mux");
 
     server_task.abort();
+}
+
+fn resume_host(enabled: bool) -> Arc<ResumeHost> {
+    Arc::new(ResumeHost {
+        streams: ResumeRegistry::default(),
+        enabled,
+    })
+}
+
+fn owner(device: u8, epoch: &str) -> ResumeOwner {
+    ResumeOwner {
+        device_key: [device; 32],
+        enrollment_epoch: epoch.to_owned(),
+    }
+}
+
+/// One attach session to `host`; the far end of every gateway connection it opens is handed out.
+async fn host_session(
+    host: &Arc<ResumeHost>,
+    owner: ResumeOwner,
+    gateways: mpsc::UnboundedSender<DuplexStream>,
+) -> SecureStream<DuplexStream> {
+    let (client, server) = encrypted_pair().await;
+    let host = Arc::clone(host);
+    tokio::spawn(async move {
+        serve_gateway(server, Some((host, owner)), move || {
+            let (gateway, far) = tokio::io::duplex(64 * 1024);
+            let handed_out = gateways.send(far);
+            async move {
+                handed_out.map_err(|_| io::Error::other("the test stopped listening"))?;
+                Ok::<_, io::Error>(gateway)
+            }
+        })
+        .await
+    });
+    client
+}
+
+async fn hello(client: &mut SecureStream<DuplexStream>, op: ResumeOp, id: &str) -> ResumeReply {
+    client
+        .send_frame(&resume_hello(op, id))
+        .await
+        .expect("send hello");
+    parse_resume_reply(&client.recv_frame().await.expect("hello answer"))
+}
+
+/// Attaches the client's stream to an accepted session and carries it in a task.
+async fn carry(
+    client: SecureStream<DuplexStream>,
+    pipe: &ResumePipe,
+) -> JoinHandle<AttachmentExit> {
+    let attachment = SecureAttachment::attach(client, pipe)
+        .await
+        .expect("attach");
+    tokio::spawn(attachment.run())
+}
+
+async fn send_mux(io: &mut ResumeIo, channel: u32, kind: MuxKind, payload: &[u8]) {
+    write_frame(io, &encode_mux_frame(channel, kind, payload))
+        .await
+        .expect("mux frame");
+}
+
+async fn expect_bytes(gateway: &mut DuplexStream, expected: &[u8]) {
+    let mut received = vec![0u8; expected.len()];
+    tokio::time::timeout(Duration::from_secs(5), gateway.read_exact(&mut received))
+        .await
+        .expect("gateway bytes in time")
+        .expect("gateway bytes");
+    assert_eq!(received, expected);
+}
+
+#[tokio::test]
+async fn a_gateway_connection_stays_open_across_a_detach() {
+    let host = resume_host(true);
+    let (gateways_tx, mut gateways) = mpsc::unbounded_channel();
+    let (pipe, mut io) = ResumePipe::new(ResumeConfig::client());
+    let id = mint_resume_id();
+
+    let mut client = host_session(&host, owner(1, "7"), gateways_tx.clone()).await;
+    assert_eq!(
+        hello(&mut client, ResumeOp::Open, &id).await,
+        ResumeReply::Accepted
+    );
+    let first = carry(client, &pipe).await;
+    send_mux(&mut io, 1, MuxKind::Open, &[]).await;
+    send_mux(&mut io, 1, MuxKind::Data, b"before").await;
+    let mut gateway = tokio::time::timeout(Duration::from_secs(5), gateways.recv())
+        .await
+        .expect("gateway opened in time")
+        .expect("gateway");
+    expect_bytes(&mut gateway, b"before").await;
+
+    first.abort();
+    assert!(first.await.expect_err("aborted").is_cancelled());
+    // The gateway keeps writing while no session carries the stream.
+    gateway.write_all(b"during").await.expect("gateway write");
+
+    let mut client = host_session(&host, owner(1, "7"), gateways_tx).await;
+    assert_eq!(
+        hello(&mut client, ResumeOp::Resume, &id).await,
+        ResumeReply::Accepted
+    );
+    let _second = carry(client, &pipe).await;
+    let frame = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_frame_or_end(&mut io, MAX_ATTACH_FRAME),
+    )
+    .await
+    .expect("output in time")
+    .expect("output")
+    .expect("the stream is still open");
+    assert_eq!(
+        decode_mux_frame(&frame),
+        Some((1, MuxKind::Data, &b"during"[..]))
+    );
+    send_mux(&mut io, 1, MuxKind::Data, b"after").await;
+    expect_bytes(&mut gateway, b"after").await;
+    assert!(gateways.try_recv().is_err(), "no second gateway connection");
+}
+
+#[tokio::test]
+async fn a_resume_by_another_device_or_epoch_is_refused_as_unknown() {
+    let host = resume_host(true);
+    let (gateways_tx, _gateways) = mpsc::unbounded_channel();
+    let id = mint_resume_id();
+    let mut client = host_session(&host, owner(1, "7"), gateways_tx.clone()).await;
+    assert_eq!(
+        hello(&mut client, ResumeOp::Open, &id).await,
+        ResumeReply::Accepted
+    );
+    drop(client);
+
+    for other in [owner(2, "7"), owner(1, "8")] {
+        let mut client = host_session(&host, other, gateways_tx.clone()).await;
+        assert_eq!(
+            hello(&mut client, ResumeOp::Resume, &id).await,
+            ResumeReply::Denied(ResumeDenial::Unknown)
+        );
+    }
+    let mut client = host_session(&host, owner(1, "7"), gateways_tx).await;
+    assert_eq!(
+        hello(&mut client, ResumeOp::Resume, &id).await,
+        ResumeReply::Accepted
+    );
+}
+
+#[tokio::test]
+async fn a_host_with_resume_switched_off_answers_reason_three() {
+    let host = resume_host(false);
+    let (gateways_tx, _gateways) = mpsc::unbounded_channel();
+    let mut client = host_session(&host, owner(1, "7"), gateways_tx).await;
+    assert_eq!(
+        hello(&mut client, ResumeOp::Open, &mint_resume_id()).await,
+        ResumeReply::Denied(ResumeDenial::Disabled)
+    );
+}
+
+#[tokio::test]
+async fn a_session_that_names_no_owner_hands_fxmux2_to_its_gateway() {
+    let (mut client, server) = encrypted_pair().await;
+    let (gateways_tx, mut gateways) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        serve_secure_gateway(server, move || {
+            let (gateway, far) = tokio::io::duplex(4096);
+            let handed_out = gateways_tx.send(far);
+            async move {
+                handed_out.map_err(|_| io::Error::other("the test stopped listening"))?;
+                Ok::<_, io::Error>(gateway)
+            }
+        })
+        .await
+    });
+    let hello = resume_hello(ResumeOp::Open, &mint_resume_id());
+    client.send_frame(&hello).await.expect("send hello");
+    let mut gateway = tokio::time::timeout(Duration::from_secs(5), gateways.recv())
+        .await
+        .expect("gateway opened in time")
+        .expect("gateway");
+    expect_bytes(&mut gateway, &hello).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_detached_for_45_seconds_closes_its_gateway_and_is_forgotten() {
+    let host = resume_host(true);
+    let (gateways_tx, mut gateways) = mpsc::unbounded_channel();
+    let (pipe, mut io) = ResumePipe::new(ResumeConfig::client());
+    let id = mint_resume_id();
+    let mut client = host_session(&host, owner(1, "7"), gateways_tx.clone()).await;
+    assert_eq!(
+        hello(&mut client, ResumeOp::Open, &id).await,
+        ResumeReply::Accepted
+    );
+    let attached = carry(client, &pipe).await;
+    send_mux(&mut io, 1, MuxKind::Open, &[]).await;
+    let mut gateway = gateways.recv().await.expect("gateway");
+
+    attached.abort();
+    let detached = tokio::time::Instant::now();
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(120), gateway.read(&mut byte))
+        .await
+        .expect("the gateway connection closes")
+        .expect("clean close");
+    assert_eq!(read, 0);
+    assert!(detached.elapsed() >= Duration::from_secs(45));
+
+    let mut client = host_session(&host, owner(1, "7"), gateways_tx).await;
+    assert_eq!(
+        hello(&mut client, ResumeOp::Resume, &id).await,
+        ResumeReply::Denied(ResumeDenial::Unknown)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_attachment_that_falls_silent_is_detached_after_45_seconds() {
+    let host = resume_host(true);
+    let (gateways_tx, _gateways) = mpsc::unbounded_channel();
+    let id = mint_resume_id();
+    let mut client = host_session(&host, owner(1, "7"), gateways_tx.clone()).await;
+    assert_eq!(
+        hello(&mut client, ResumeOp::Open, &id).await,
+        ResumeReply::Accepted
+    );
+    // One position exchange and then nothing: the resume hello is tag 1, received u64,
+    // window u32, eof u8.
+    let position = [
+        &[1u8][..],
+        &0u64.to_be_bytes(),
+        &1024u32.to_be_bytes(),
+        &[0],
+    ]
+    .concat();
+    let mut framed = Vec::new();
+    write_frame(&mut framed, &position).await.expect("frame");
+    client.send_frame(&framed).await.expect("position");
+
+    let silent_from = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(120), async {
+        while client.recv_frame().await.is_ok() {}
+    })
+    .await
+    .expect("the host lets the session go");
+    let silent_for = silent_from.elapsed();
+    assert!(silent_for >= Duration::from_secs(45) && silent_for < Duration::from_secs(60));
+
+    // Only the attachment ended: the stream itself still resumes.
+    let mut client = host_session(&host, owner(1, "7"), gateways_tx).await;
+    assert_eq!(
+        hello(&mut client, ResumeOp::Resume, &id).await,
+        ResumeReply::Accepted
+    );
 }

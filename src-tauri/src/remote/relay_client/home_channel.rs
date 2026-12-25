@@ -58,11 +58,17 @@ struct NodeChannel {
 }
 
 /// Follows `home`'s route until dropped, which also ends every node channel and its sessions.
-pub(super) async fn follow(client: &RelayClient, home: &HomeLink, identity: &MachineIdentity) {
+pub(super) async fn follow(
+    client: &RelayClient,
+    home: &HomeLink,
+    identity: &MachineIdentity,
+    local_route: LocalRouteLink,
+) {
     let mut routes = home.route.subscribe();
     let mut follower = Follower {
         client,
         identity,
+        local_route,
         current: None,
         channels: JoinSet::new(),
     };
@@ -81,6 +87,7 @@ pub(super) async fn follow(client: &RelayClient, home: &HomeLink, identity: &Mac
 struct Follower<'a> {
     client: &'a RelayClient,
     identity: &'a MachineIdentity,
+    local_route: LocalRouteLink,
     /// The node channel new sessions arrive on. It is replaced only after its successor was
     /// admitted.
     current: Option<NodeChannel>,
@@ -177,6 +184,7 @@ impl Follower<'_> {
         let (closing, closed) = oneshot::channel();
         let client = self.client.clone();
         let route = route.clone();
+        let local_route = self.local_route.clone();
         self.channels.spawn(async move {
             let mut sessions = JoinSet::new();
             let ended = client
@@ -184,6 +192,7 @@ impl Follower<'_> {
                     &route.origin,
                     socket,
                     active_local_ip,
+                    local_route,
                     retired,
                     &mut sessions,
                 )
@@ -247,6 +256,7 @@ impl RelayClient {
         origin: &str,
         socket: ControlSocket,
         active_local_ip: watch::Receiver<ActiveLocalIp>,
+        mut local_route: LocalRouteLink,
         mut retired: oneshot::Receiver<()>,
         sessions: &mut JoinSet<()>,
     ) -> anyhow::Result<String> {
@@ -254,6 +264,7 @@ impl RelayClient {
         let mut ping_interval = control_ping_interval();
         let mut last_inbound = tokio::time::Instant::now();
         let mut retiring = false;
+        let local_ip = active_local_ip.borrow().1;
         loop {
             if retiring && sessions.is_empty() {
                 send_control(&mut write, Message::Close(None)).await?;
@@ -267,6 +278,9 @@ impl RelayClient {
                 _ = ping_interval.tick() => {
                     ping_control(&mut write, last_inbound).await?;
                     continue;
+                }
+                () = local_route.address_gone(local_ip) => {
+                    return Err(ControlAddressGone.into());
                 }
                 Some(ended) = sessions.join_next(), if !sessions.is_empty() => {
                     log_failed_session(ended);

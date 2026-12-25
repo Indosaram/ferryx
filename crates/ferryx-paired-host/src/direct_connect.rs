@@ -12,9 +12,12 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
 use serde::Serialize;
 use url::Url;
+
+use ferryx_remote_core::relay_mux::RelayMuxClient;
 
 use super::direct::bridge::bridge_tcp_listener_to_quic;
 use super::direct::candidates::{
@@ -39,6 +42,7 @@ use super::direct_wire::{
     DirectAnswerEnvelope, DirectAnswerEnvelopeV2, DirectOfferEnvelope, DirectOfferEnvelopeV2,
     DirectOfferV2, DIRECT_OFFER_PATH, MAX_DIRECT_BODY_BYTES,
 };
+use super::relay_mux::{live_relay_client, slower_than_relay};
 
 /// Whole negotiation budget: STUN, offer round trip, punch and QUIC handshake.
 pub const DIRECT_ATTEMPT_BUDGET: Duration = Duration::from_secs(3);
@@ -160,13 +164,36 @@ fn transport(err: impl std::fmt::Display) -> DirectConnectError {
 #[derive(Clone)]
 pub struct DirectAttempt {
     pub host_id: String,
-    /// Relay (or host) base URL; the offer goes to `<base>/api/v1/direct/offer`.
+    /// Relay (or host) base URL; without a tunnel the offer goes to
+    /// `<base>/api/v1/direct/offer`.
     pub base_url: String,
     pub bearer: String,
     pub own_machine_id: String,
     pub host_machine_id: String,
     pub signing_key: SigningKey,
     pub host_key: VerifyingKey,
+    /// The host's encrypted tunnel, which carries the offer when present.
+    pub tunnel: Option<Arc<dyn OfferTunnel>>,
+}
+
+/// The paired host's encrypted tunnel, opened by whoever holds its credential.
+pub trait OfferTunnel: Send + Sync {
+    /// One request to `/api/v1/<route>` as the paired device, with the JSON `body` if any and an
+    /// answer of at most `limit` bytes. A failure is named by its error code.
+    fn request<'a>(
+        &'a self,
+        http: &'a reqwest::Client,
+        method: &'static str,
+        route: &'a [&'a str],
+        body: Option<Vec<u8>>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<GatewayReply, String>>;
+}
+
+/// What the host's gateway answered.
+pub struct GatewayReply {
+    pub status: u16,
+    pub body: Vec<u8>,
 }
 
 struct Worker {
@@ -217,6 +244,8 @@ pub fn ensure_direct<C>(
     let host_id = attempt.host_id.clone();
     // The task cannot observe WORKERS before this insert: it needs the lock we hold.
     let task = tokio::spawn(async move {
+        // A paired host with a worker is reason to watch for network changes, which wake it.
+        let _local_route = super::local_route::subscribe();
         tokio::select! {
             biased;
             _ = cancelled => {}
@@ -281,20 +310,28 @@ async fn run_worker(routes: &DirectRoutes, http: &reqwest::Client, attempt: &Dir
         }
         match outcome {
             Ok(Ok((origin, conn, guard))) => {
-                if !routes.publish(host_id, epoch, origin, guard) {
-                    continue;
+                let relay = live_relay_client(host_id);
+                let rtt = conn.rtt();
+                match publish_unless_slower(routes, host_id, epoch, origin, guard, rtt, relay).await
+                {
+                    Publication::Superseded => continue,
+                    // Falls through to the backoff of any failed attempt.
+                    Publication::Refused => {}
+                    Publication::Published => {
+                        metrics.record_success(DirectSide::Client, host_id);
+                        metrics.record_rtt(DirectSide::Client, host_id, conn.rtt());
+                        hold_direct_route(routes, host_id, epoch, &conn).await;
+                        // The route worked, so the next failure is the first of a new run and is
+                        // reported at info. When to re-punch is the route cache's call: a route
+                        // that died before `DIRECT_STABLE_HOLD` keeps its streak there and backs
+                        // off further.
+                        failures = 0;
+                        if sleep_unless_network_changed(RETRY_BASE, &mut network_seen).await {
+                            routes.clear_backoff(host_id);
+                        }
+                        continue;
+                    }
                 }
-                metrics.record_success(DirectSide::Client, host_id);
-                metrics.record_rtt(DirectSide::Client, host_id, conn.rtt());
-                hold_direct_route(routes, host_id, epoch, &conn).await;
-                // The route worked, so the next failure is the first of a new run and is
-                // reported at info. When to re-punch is the route cache's call: a route that
-                // died before `DIRECT_STABLE_HOLD` keeps its streak there and backs off further.
-                failures = 0;
-                if sleep_unless_network_changed(RETRY_BASE, &mut network_seen).await {
-                    routes.clear_backoff(host_id);
-                }
-                continue;
             }
             Ok(Err(err @ (DirectConnectError::Unsupported | DirectConnectError::SymmetricNat))) => {
                 let reason = DirectFailureReason::from_connect_error(&err);
@@ -335,6 +372,51 @@ async fn run_worker(routes: &DirectRoutes, http: &reqwest::Client, attempt: &Dir
             failures = 0;
             routes.clear_backoff(host_id);
         }
+    }
+}
+
+/// What became of a verified QUIC route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Publication {
+    Published,
+    /// A newer attempt or a reset owns the host now.
+    Superseded,
+    /// The live relay mux is faster.
+    Refused,
+}
+
+/// Publishes a verified route unless it is slower than the live relay mux (D20). A refused route
+/// is dropped, counted as a failed attempt and backed off like one.
+async fn publish_unless_slower(
+    routes: &DirectRoutes,
+    host_id: &str,
+    epoch: u64,
+    origin: String,
+    guard: DirectGuard,
+    rtt: Duration,
+    relay: Option<Arc<RelayMuxClient>>,
+) -> Publication {
+    if let Some(relay) = relay {
+        if let Some(refusal) = slower_than_relay(&relay, std::future::ready(Some(rtt))).await {
+            routes.metrics().record_failure(
+                DirectSide::Client,
+                host_id,
+                DirectFailureReason::SlowerThanRelay,
+            );
+            tracing::info!(
+                host_id,
+                direct_rtt = ?rtt,
+                relay_rtt = ?refusal.relay,
+                "direct route is slower than the relay; staying on relay"
+            );
+            routes.fail(host_id, epoch, Instant::now());
+            return Publication::Refused;
+        }
+    }
+    if routes.publish(host_id, epoch, origin, guard) {
+        Publication::Published
+    } else {
+        Publication::Superseded
     }
 }
 
@@ -461,20 +543,55 @@ async fn host_direct_capabilities(
     http: &reqwest::Client,
     attempt: &DirectAttempt,
 ) -> Option<HostDirectCapabilities> {
-    let mut response = http
-        .get(api_url(&attempt.base_url, &["capabilities"]).ok()?)
-        .bearer_auth(&attempt.bearer)
-        .send()
-        .await
-        .ok()?;
-    if !response.status().is_success() {
+    let response = exchange(
+        http,
+        attempt,
+        "GET",
+        &["capabilities"],
+        None,
+        MAX_CAPABILITIES_BYTES,
+    )
+    .await
+    .ok()?;
+    if response.status != 200 {
         return None;
     }
-    let body = read_capped(&mut response, MAX_CAPABILITIES_BYTES)
-        .await
-        .ok()
-        .flatten()?;
-    serde_json::from_slice(&body).ok()
+    serde_json::from_slice(&response.body).ok()
+}
+
+/// One request to the host's gateway. A host paired with an attach key is asked through its
+/// encrypted tunnel, because the relay refuses plaintext requests; the base URL alone serves a
+/// host without one. A plain body longer than `limit` comes back empty.
+async fn exchange(
+    http: &reqwest::Client,
+    attempt: &DirectAttempt,
+    method: &'static str,
+    route: &[&str],
+    body: Option<Vec<u8>>,
+    limit: usize,
+) -> Result<GatewayReply, DirectConnectError> {
+    if let Some(tunnel) = &attempt.tunnel {
+        return tunnel
+            .request(http, method, route, body, limit)
+            .await
+            .map_err(transport);
+    }
+    let url = api_url(&attempt.base_url, route)?;
+    let mut request = match body {
+        Some(body) => http
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body),
+        None => http.get(url),
+    };
+    request = request.bearer_auth(&attempt.bearer);
+    let mut response = request.send().await.map_err(transport)?;
+    let status = response.status().as_u16();
+    let body = read_capped(&mut response, limit).await.map_err(transport)?;
+    Ok(GatewayReply {
+        status,
+        body: body.unwrap_or_default(),
+    })
 }
 
 /// Reads a response body of at most `limit` bytes; `Ok(None)` when it is longer. A relay or
@@ -681,14 +798,17 @@ where
     Offer: Serialize,
     Answer: serde::de::DeserializeOwned,
 {
-    let mut response = http
-        .post(offer_url(&attempt.base_url)?)
-        .bearer_auth(&attempt.bearer)
-        .json(envelope)
-        .send()
-        .await
-        .map_err(transport)?;
-    let status = response.status();
+    let body = serde_json::to_vec(envelope).map_err(transport)?;
+    let response = exchange(
+        http,
+        attempt,
+        "POST",
+        &DIRECT_OFFER_PATH,
+        Some(body),
+        MAX_DIRECT_BODY_BYTES,
+    )
+    .await?;
+    let status = reqwest::StatusCode::from_u16(response.status).map_err(transport)?;
     // Older hosts/relays reject the unknown route: treat as "no direct", not an error.
     if matches!(status.as_u16(), 403..=405) {
         return Err(DirectConnectError::Unsupported);
@@ -699,34 +819,29 @@ where
     // "402 Payment Required" with no hint that the relay had answered. Unsupported is the same
     // class as 403..=405 — the host offers no usable direct route — and the worker's backoff
     // already treats it as a long-lived condition instead of a flapping one.
-    if status.as_u16() == 402 {
+    if status == 402 {
         // The relay names the reason in the body (REMOTE_SUSPENDED vs PLAN_LIMIT_REACHED) along
         // with the plan and grace deadline. Dropping it left the operator with a bare status code
         // and no way to tell a suspended account from an exhausted plan.
-        let body = read_capped(&mut response, MAX_DIRECT_BODY_BYTES)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
         tracing::warn!(
             %status,
-            detail = %String::from_utf8_lossy(&body).chars().take(512).collect::<String>(),
+            detail = %String::from_utf8_lossy(&response.body).chars().take(512).collect::<String>(),
             "relay refused the direct offer; staying on relay"
         );
         return Err(DirectConnectError::Unsupported);
     }
-    if status.as_u16() == 409 {
+    if status == 409 {
         // A v2 host refuses an offer whose both ends are endpoint-dependent NAT (D1.14).
-        let code = error_code(response).await;
+        let code = error_code(&response.body);
         if code.as_deref() == Some(DIRECT_SYMMETRIC_NAT_CODE) {
             return Err(DirectConnectError::SymmetricNat);
         }
         return Err(transport(format!("offer rejected: {status}")));
     }
-    if status.as_u16() == 429 {
+    if status == 429 {
         // The host's session pool is full. Any other 429 (the relay's admission answers
         // `RATE_LIMITED`) stays a transport failure, named by its code.
-        let code = error_code(response).await;
+        let code = error_code(&response.body);
         if code.as_deref() == Some(DIRECT_CAPACITY_CODE) {
             return Err(DirectConnectError::Capacity);
         }
@@ -738,20 +853,12 @@ where
     if !status.is_success() {
         return Err(transport(format!("offer rejected: {status}")));
     }
-    let body = read_capped(&mut response, MAX_DIRECT_BODY_BYTES)
-        .await
-        .map_err(transport)?
-        .ok_or(DirectConnectError::Untrusted)?;
-    serde_json::from_slice(&body).map_err(|_| DirectConnectError::Untrusted)
+    serde_json::from_slice(&response.body).map_err(|_| DirectConnectError::Untrusted)
 }
 
 /// The machine error code (`error.code`) of a refusal body, if it has one.
-async fn error_code(mut response: reqwest::Response) -> Option<String> {
-    let body = read_capped(&mut response, MAX_DIRECT_BODY_BYTES)
-        .await
-        .ok()
-        .flatten()?;
-    let value = serde_json::from_slice::<serde_json::Value>(&body).ok()?;
+fn error_code(body: &[u8]) -> Option<String> {
+    let value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
     value["error"]["code"].as_str().map(str::to_owned)
 }
 

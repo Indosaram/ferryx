@@ -675,7 +675,7 @@ async fn apply_interactive(
                 {
                     Ok(lines) => {
                         let text = if lines.is_empty() {
-                            "완료했습니다.".to_owned()
+                            crate::locale::text("완료했습니다.", "Done.")
                         } else {
                             lines.join("\n")
                         };
