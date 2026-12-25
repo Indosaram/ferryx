@@ -18,6 +18,53 @@ struct Table {
     kinds: HashMap<String, Kind>,
     /// The preset of each stored permission mode.
     presets: HashMap<String, String>,
+    /// What is proven about each harness id for a turn nobody with the owner's rights sent.
+    unattended: HashMap<String, Unattended>,
+}
+
+/// The limit a harness can be shown to hold on a guest's or a scheduled turn. A preset is
+/// named only when the harness enforces it whatever the machine's own settings allow.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Unattended {
+    /// Asks the host before every destructive or external tool call.
+    asks: Option<String>,
+    /// Can neither change anything nor reach outside the machine.
+    read_only: Option<String>,
+    /// Why neither is proven, as the person reads it.
+    reason: Option<String>,
+}
+
+/// The permission preset a guest or scheduled turn runs with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnattendedPreset {
+    /// Every destructive or external call comes to the host as a question.
+    Asks(String),
+    /// Nothing that changes anything can run; the person is told so.
+    ReadOnly(String),
+}
+
+impl Table {
+    fn unattended_preset(&self, harness: &str) -> std::result::Result<UnattendedPreset, String> {
+        let facts = self.unattended.get(harness);
+        if let Some(preset) = facts.and_then(|facts| facts.asks.clone()) {
+            return Ok(UnattendedPreset::Asks(preset));
+        }
+        if let Some(preset) = facts.and_then(|facts| facts.read_only.clone()) {
+            return Ok(UnattendedPreset::ReadOnly(preset));
+        }
+        let reason = facts
+            .and_then(|facts| facts.reason.as_deref())
+            .unwrap_or("nothing is known about its permission modes");
+        Err(format!(
+            "the harness {harness} cannot run a restricted turn: {reason}"
+        ))
+    }
+}
+
+/// The preset for a turn without the owner's rights on `harness`, or why it is refused.
+pub fn unattended_preset(harness: &str) -> std::result::Result<UnattendedPreset, String> {
+    TABLE.unattended_preset(harness)
 }
 
 #[derive(Default, Deserialize)]
@@ -231,6 +278,31 @@ impl From<HarnessKind> for String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_harness_without_a_proven_mode_is_refused() {
+        assert!(unattended_preset("never-heard-of-it").is_err());
+        for harness in TABLE.unattended.keys() {
+            assert!(unattended_preset(harness).is_err(), "{harness}");
+        }
+    }
+
+    #[test]
+    fn a_proven_asking_mode_wins_over_a_read_only_one() {
+        let table: Table = serde_json::from_str(
+            r#"{"kinds":{},"presets":{},"unattended":{
+                "both":{"asks":"a","readOnly":"r"},"reader":{"readOnly":"r"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            table.unattended_preset("both"),
+            Ok(UnattendedPreset::Asks("a".into()))
+        );
+        assert_eq!(
+            table.unattended_preset("reader"),
+            Ok(UnattendedPreset::ReadOnly("r".into()))
+        );
+    }
 
     #[test]
     fn stored_kinds_and_modes_load_as_harness_ids_and_presets() {
