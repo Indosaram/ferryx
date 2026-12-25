@@ -36,6 +36,11 @@ const HISTORY_TURNS: usize = 6;
 const HISTORY_CHARS: usize = 4_000;
 const TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+const CORE_STOPPED: &str = "CORE_STOPPED";
+/// What a harness says when it has no default model and none was named.
+const HARNESS_NEEDS_MODEL: &str = "model_required";
+const RESTARTED: &str = "The hub restarted while you were handling this message. Do not repeat \
+     anything you already did for it; finish it and answer.";
 const ROLE: &str = "You are the owner's supervisor. You answer the owner, and you get work done by \
      registering it with the hub's orchestration tools; the hub's records are the truth about tasks.";
 
@@ -105,8 +110,28 @@ struct ScopeState {
     /// Whether `thread` was created with the tools' MCP server, else with the CLI form.
     #[serde(default)]
     mcp: bool,
+    /// The work folder `thread` was created in.
+    #[serde(default)]
+    cwd: String,
     /// Owner message and reply, oldest first.
     history: Vec<(String, String)>,
+    /// The turn that is running, so a restart finds it.
+    #[serde(default)]
+    running: Option<Running>,
+    /// The last answered message id and its reply.
+    #[serde(default)]
+    answered: Option<(String, TurnReply)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Running {
+    request_id: Option<String>,
+    harness: String,
+    thread: String,
+    mcp: bool,
+    resume: bool,
+    cwd: String,
 }
 
 /// Whether the configured core can take a turn, and why not.
@@ -119,31 +144,74 @@ pub struct CoreStatus {
     pub fallback: Option<String>,
 }
 
+/// The error code of a turn that ran past its deadline; never a cancellation.
+pub const TURN_TIMED_OUT: &str = "CORE_TURN_TIMEOUT";
+/// The error code of a turn refused because no model can be chosen for the core.
+pub const MODEL_REQUIRED: &str = "CORE_MODEL_REQUIRED";
+
+/// One owner turn as the conversation's caller describes it.
+#[derive(Debug, Clone)]
+pub struct TurnRequest {
+    /// The id of the owner's message. A turn repeated for the same id after a restart continues
+    /// the interrupted one, or returns the reply it already produced.
+    pub request_id: Option<String>,
+    pub message: String,
+    pub image_paths: Vec<String>,
+    /// Used instead of the configured core model.
+    pub model: Option<String>,
+    /// The work folder; the hub data folder when absent.
+    pub cwd: Option<String>,
+    /// How long the turn may run.
+    pub deadline: Duration,
+    /// Receives the run's text, tool and question events as they happen.
+    pub events: Option<mpsc::Sender<RunEvent>>,
+}
+
+impl TurnRequest {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            request_id: None,
+            message: message.into(),
+            image_paths: Vec::new(),
+            model: None,
+            cwd: None,
+            deadline: TURN_TIMEOUT,
+            events: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnReply {
+    pub text: String,
+    /// The harness's question when the turn ended on one; `text` is its readable form. The
+    /// owner's next turn continues the same thread with the answer.
+    pub question: Option<Value>,
+}
+
 /// What callers need from a supervisor conversation, whatever harness it runs on.
 #[async_trait]
 pub trait SupervisorCore: Send + Sync {
-    /// One owner turn in `scope`; `token` is the live turn the orchestration tools act in. With
-    /// `events`, progress and questions are forwarded to it and a question waits for
-    /// [`Self::answer`]; without, the question is the reply, and the owner's next message
-    /// continues the same thread with the answer.
+    /// One owner turn in `scope`; `token` is the live turn the orchestration tools act in.
     async fn turn(
         &self,
         scope: &ConversationScope,
         token: u64,
-        message: &str,
-        events: Option<mpsc::Sender<RunEvent>>,
-    ) -> Result<String>;
-    /// One judgment in a fresh thread, with no history and no tools.
-    async fn decide(&self, prompt: &str) -> Result<String>;
+        request: TurnRequest,
+    ) -> Result<TurnReply>;
+    /// One judgment in a fresh thread, with no history and no tools, within `deadline`.
+    async fn decide(&self, prompt: &str, deadline: Duration) -> Result<String>;
     async fn stop(&self, scope: &ConversationScope) -> Result<()>;
-    async fn answer(&self, scope: &ConversationScope, request_id: &str, answer: Value)
-        -> Result<()>;
-    async fn status(&self) -> Result<CoreStatus>;
+    /// The models the configured core harness reports.
+    async fn models(&self) -> Result<Vec<String>>;
+    /// Whether the core can take a turn, and why not.
+    async fn readiness(&self) -> Result<CoreStatus>;
 }
 
 /// A turn that did not produce a reply; `acted` when the agent had already used a tool, so
 /// running it again elsewhere could repeat the effect.
 struct Failure {
+    code: &'static str,
     reason: String,
     acted: bool,
 }
@@ -151,8 +219,17 @@ struct Failure {
 impl Failure {
     fn before(reason: impl std::fmt::Display) -> Self {
         Self {
+            code: CORE_STOPPED,
             reason: reason.to_string(),
             acted: false,
+        }
+    }
+
+    fn timed_out(acted: bool) -> Self {
+        Self {
+            code: TURN_TIMED_OUT,
+            reason: "the turn ran past its deadline and was stopped".to_owned(),
+            acted,
         }
     }
 }
@@ -160,8 +237,17 @@ impl Failure {
 struct Reply {
     text: String,
     thread: String,
-    /// The text is the agent's question to the owner, not its result.
-    asked: bool,
+    /// The harness's question, when the turn ended on one.
+    question: Option<Value>,
+}
+
+/// What one attempt of a turn runs with.
+struct Attempt<'a> {
+    scope: &'a ConversationScope,
+    token: u64,
+    request: &'a TurnRequest,
+    cwd: &'a str,
+    deadline: tokio::time::Instant,
 }
 
 /// Lets the conversation's tool credential act until the turn ends, however it ends.
@@ -271,19 +357,42 @@ impl AgentCore {
     fn request(
         &self,
         choice: &CoreChoice,
+        cwd: &str,
         thread: Option<String>,
         prompt: String,
+        image_paths: Vec<String>,
         env: Vec<(String, String)>,
     ) -> RunRequest {
         RunRequest {
             run_id: uuid::Uuid::new_v4().to_string(),
             harness_id: choice.harness.clone(),
             model: choice.model.clone(),
-            cwd: self.cwd.clone(),
+            cwd: cwd.to_owned(),
             prompt,
             thread,
-            image_paths: Vec::new(),
+            image_paths,
             env,
+        }
+    }
+
+    /// Why no turn can run on this machine, whatever the harness.
+    fn runnable(&self) -> std::result::Result<(), Failure> {
+        match self.host.unsupported() {
+            Some(reason) => Err(Failure::before(reason)),
+            None => Ok(()),
+        }
+    }
+
+    /// The model a new thread of `choice` names: the chosen one, else the machine's configured
+    /// default for that harness; `None` leaves it to the harness.
+    async fn chosen(&self, choice: &CoreChoice) -> CoreChoice {
+        let model = match &choice.model {
+            Some(model) => Some(model.clone()),
+            None => self.host.default_model(&choice.harness).await,
+        };
+        CoreChoice {
+            harness: choice.harness.clone(),
+            model,
         }
     }
 
@@ -325,30 +434,53 @@ impl AgentCore {
     async fn attempt(
         &self,
         choice: &CoreChoice,
-        scope: &ConversationScope,
-        token: u64,
+        turn: &Attempt<'_>,
         state: &mut ScopeState,
-        message: &str,
-        events: Option<&mpsc::Sender<RunEvent>>,
     ) -> std::result::Result<Reply, Failure> {
-        let scope_key = scope.key();
-        let _live = LiveTurn::begin(scope, token);
-        if state.harness == choice.harness {
+        self.runnable()?;
+        let scope_key = turn.scope.key();
+        let _live = LiveTurn::begin(turn.scope, turn.token);
+        // A message cut off by a restart is finished, not started over.
+        let restarted = turn.request.request_id.is_some()
+            && state
+                .running
+                .as_ref()
+                .is_some_and(|running| running.request_id == turn.request.request_id);
+        let message = if restarted {
+            format!("{RESTARTED}\n\n{}", turn.request.message)
+        } else {
+            turn.request.message.clone()
+        };
+        if state.harness == choice.harness && state.cwd == turn.cwd {
             if let Some(thread) = state.thread.clone() {
                 if let Some(credential) = self.stored_credential(&scope_key).await {
-                    core_tools::bind(&credential, scope, &choice.harness);
+                    core_tools::bind(&credential, turn.scope, &choice.harness);
                     let tools = core_tools::tools(&credential);
                     let (servers, env): (&[McpServer], _) = if state.mcp {
                         (&tools.mcp, Vec::new())
                     } else {
                         (&[], tools.env.clone())
                     };
-                    let request =
-                        self.request(choice, Some(thread.clone()), message.to_owned(), env);
+                    let request = self.request(
+                        choice,
+                        turn.cwd,
+                        Some(thread.clone()),
+                        message.clone(),
+                        turn.request.image_paths.clone(),
+                        env,
+                    );
                     let run = request.run_id.clone();
                     match self.host.run_with_mcp(request, servers).await {
                         Ok(receiver) => {
-                            return self.collect(&scope_key, &run, receiver, events).await
+                            let running = Running {
+                                request_id: turn.request.request_id.clone(),
+                                harness: choice.harness.clone(),
+                                thread: thread.clone(),
+                                mcp: state.mcp,
+                                resume: true,
+                                cwd: turn.cwd.to_owned(),
+                            };
+                            return self.follow(turn, state, running, &run, receiver).await;
                         }
                         Err(error) => {
                             // The harness lost the thread: a new one is opened from the records.
@@ -374,12 +506,13 @@ impl AgentCore {
             ));
         }
         let credential = core_tools::new_credential();
-        core_tools::bind(&credential, scope, &choice.harness);
+        core_tools::bind(&credential, turn.scope, &choice.harness);
         let tools = core_tools::tools(&credential);
         let mut mcp = info.mcp && !tools.mcp.is_empty();
+        let mut choice = self.chosen(choice).await;
         let (run, receiver) = loop {
             let prompt = self
-                .opening(state, &tools, mcp, message)
+                .opening(state, &tools, mcp, &message)
                 .await
                 .map_err(Failure::before)?;
             let (servers, env): (&[McpServer], _) = if mcp {
@@ -387,21 +520,51 @@ impl AgentCore {
             } else {
                 (&[], tools.env.clone())
             };
-            let request = self.request(choice, None, prompt, env);
+            let request = self.request(
+                &choice,
+                turn.cwd,
+                None,
+                prompt,
+                turn.request.image_paths.clone(),
+                env,
+            );
             let run = request.run_id.clone();
             match self.host.run_with_mcp(request, servers).await {
                 Ok(receiver) => break (run, receiver),
                 // This agent takes no MCP server after all: the same tools as commands.
                 Err(error) if mcp && error.code() == Some(MCP_UNSUPPORTED) => mcp = false,
+                Err(error)
+                    if choice.model.is_none()
+                        && error.to_string().contains(HARNESS_NEEDS_MODEL) =>
+                {
+                    let models = self.host.models(&choice.harness).await;
+                    let Some(model) = models.into_iter().next() else {
+                        return Err(Failure {
+                            code: MODEL_REQUIRED,
+                            reason: format!(
+                                "no model is set for the core harness {0}. In the Ferryx app, \
+                                 open the supervisor's orchestration settings and choose a model \
+                                 for the core {0}.",
+                                info.label
+                            ),
+                            acted: false,
+                        });
+                    };
+                    choice.model = Some(model);
+                }
                 Err(error) => return Err(Failure::before(error)),
             }
         };
-        let reply = self.collect(&scope_key, &run, receiver, events).await?;
-        if let Some(old) = state.thread.take() {
-            self.close(&old).await;
-        }
-        state.harness = info.id;
-        state.mcp = mcp;
+        let old = state.thread.take();
+        let running = Running {
+            request_id: turn.request.request_id.clone(),
+            harness: info.id.clone(),
+            thread: String::new(),
+            mcp,
+            resume: info.resume,
+            cwd: turn.cwd.to_owned(),
+        };
+        // Stored before the run is followed, so a restarted turn can continue this thread.
         let kept = info.resume
             && match self.store_credential(&scope_key, credential).await {
                 Ok(()) => true,
@@ -410,6 +573,14 @@ impl AgentCore {
                     false
                 }
             };
+        let reply = self.follow(turn, state, running, &run, receiver).await;
+        if let Some(old) = old {
+            self.close(&old).await;
+        }
+        let reply = reply?;
+        state.harness = info.id;
+        state.mcp = mcp;
+        state.cwd = turn.cwd.to_owned();
         if kept {
             state.thread = Some(reply.thread.clone());
         } else {
@@ -418,10 +589,30 @@ impl AgentCore {
         Ok(reply)
     }
 
+    /// Collects a conversation run, keeping the stored record of the running turn.
+    async fn follow(
+        &self,
+        turn: &Attempt<'_>,
+        state: &mut ScopeState,
+        running: Running,
+        run_id: &str,
+        receiver: mpsc::Receiver<RunEvent>,
+    ) -> std::result::Result<Reply, Failure> {
+        let scope_key = turn.scope.key();
+        state.running = Some(running);
+        let events = turn.request.events.as_ref();
+        self.collect(&scope_key, run_id, receiver, turn.deadline, events, Some(state))
+            .await
+    }
+
     async fn close(&self, thread: &str) {
         if let Err(error) = self.host.close(thread).await {
             tracing::warn!(%error, thread, "a finished core thread was not closed");
         }
+    }
+
+    async fn save_state(&self, scope_key: &str, state: &ScopeState) -> Result<()> {
+        write_meta(&self.pool, &format!("{SCOPE_KEY_PREFIX}{scope_key}"), state).await
     }
 
     async fn collect(
@@ -429,19 +620,20 @@ impl AgentCore {
         scope_key: &str,
         run_id: &str,
         mut receiver: mpsc::Receiver<RunEvent>,
+        deadline: tokio::time::Instant,
         events: Option<&mpsc::Sender<RunEvent>>,
+        mut state: Option<&mut ScopeState>,
     ) -> std::result::Result<Reply, Failure> {
-        let deadline = tokio::time::Instant::now() + TURN_TIMEOUT;
         let mut thread = String::new();
         let mut acted = false;
-        let mut asked = false;
+        let mut question = None;
         let outcome = loop {
             let event = match tokio::time::timeout_at(deadline, receiver.recv()).await {
                 Ok(Some(event)) => event,
-                Ok(None) => break Err("the run ended without a result".to_owned()),
+                Ok(None) => break Err(Failure::before("the run ended without a result")),
                 Err(_) => {
                     self.interrupt(&thread).await;
-                    break Err("the turn took too long and was stopped".to_owned());
+                    break Err(Failure::timed_out(acted));
                 }
             };
             if let Some(events) = events {
@@ -453,21 +645,30 @@ impl AgentCore {
                 RunEvent::Started { thread: id } => {
                     self.live().insert(scope_key.to_owned(), id.clone());
                     thread = id;
+                    if let Some(state) = state.as_deref_mut() {
+                        if let Some(running) = state.running.as_mut() {
+                            running.thread.clone_from(&thread);
+                        }
+                        if let Err(error) = self.save_state(scope_key, state).await {
+                            tracing::warn!(%error, "the running core turn was not recorded");
+                        }
+                    }
                 }
                 RunEvent::Tool { .. } => acted = true,
-                RunEvent::NeedsAnswer { prompt, .. } if events.is_none() => {
+                RunEvent::NeedsAnswer { prompt, .. } => {
                     // The turn is ended here; the thread keeps the question for the answer.
                     self.interrupt(&thread).await;
-                    asked = true;
-                    break Ok(question_text(&prompt));
+                    let text = question_text(&prompt);
+                    question = Some(prompt);
+                    break Ok(text);
                 }
                 RunEvent::Ended(RunEnd::Succeeded { response }) => break Ok(response),
                 RunEvent::Ended(RunEnd::Failed { code, message }) => {
-                    break Err(format!("{code}: {message}"))
+                    break Err(Failure::before(format!("{code}: {message}")))
                 }
                 RunEvent::Ended(RunEnd::Stopped) => {
                     acted = true;
-                    break Err("the turn was stopped".to_owned());
+                    break Err(Failure::before("the turn was stopped"));
                 }
                 RunEvent::Usage { tokens } => {
                     if let Err(error) =
@@ -476,7 +677,7 @@ impl AgentCore {
                         tracing::warn!(%error, "the core turn's usage was not recorded");
                     }
                 }
-                RunEvent::Text(_) | RunEvent::NeedsAnswer { .. } => {}
+                RunEvent::Text(_) => {}
             }
         };
         self.live().remove(scope_key);
@@ -484,9 +685,9 @@ impl AgentCore {
             Ok(text) => Ok(Reply {
                 text,
                 thread,
-                asked,
+                question,
             }),
-            Err(reason) => Err(Failure { reason, acted }),
+            Err(failed) => Err(Failure { acted, ..failed }),
         }
     }
 
@@ -495,11 +696,28 @@ impl AgentCore {
             tracing::warn!(%error, thread, "a core turn was not stopped");
         }
     }
+
+    /// Stops the turn a restart left running and keeps its thread to continue.
+    async fn take_over(&self, state: &mut ScopeState) {
+        let Some(running) = state.running.clone() else {
+            return;
+        };
+        if running.thread.is_empty() {
+            return;
+        }
+        self.interrupt(&running.thread).await;
+        if running.resume {
+            state.thread = Some(running.thread);
+            state.harness = running.harness;
+            state.mcp = running.mcp;
+            state.cwd = running.cwd;
+        }
+    }
 }
 
 fn stopped(reason: impl std::fmt::Display) -> HubError {
     HubError::Agent {
-        code: "CORE_STOPPED",
+        code: CORE_STOPPED,
         message: format!("the supervisor core cannot run: {reason}"),
     }
 }
@@ -534,9 +752,8 @@ impl SupervisorCore for AgentCore {
         &self,
         scope: &ConversationScope,
         token: u64,
-        message: &str,
-        events: Option<mpsc::Sender<RunEvent>>,
-    ) -> Result<String> {
+        request: TurnRequest,
+    ) -> Result<TurnReply> {
         let settings = self.settings().await?;
         let scope_key = scope.key();
         let lock = self
@@ -549,59 +766,130 @@ impl SupervisorCore for AgentCore {
         let _turn = lock.lock().await;
         let meta_key = format!("{SCOPE_KEY_PREFIX}{scope_key}");
         let mut state: ScopeState = read_meta(&self.pool, &meta_key).await?.unwrap_or_default();
-        let events = events.as_ref();
-        let (reply, notice) = match self
-            .attempt(&settings.core, scope, token, &mut state, message, events)
-            .await
-        {
-            Ok(reply) => (reply, None),
-            Err(failed) => {
-                let primary = &settings.core.harness;
-                let Some(fallback) = settings.fallback.as_ref().filter(|_| !failed.acted) else {
-                    return Err(stopped(format!("{primary}: {}", failed.reason)));
-                };
-                tracing::warn!(core = primary, reason = failed.reason, "using the fallback core");
-                let reply = self
-                    .attempt(fallback, scope, token, &mut state, message, events)
-                    .await
-                    .map_err(|second| {
-                        stopped(format!(
-                            "{primary}: {}; fallback {}: {}",
-                            failed.reason, fallback.harness, second.reason
-                        ))
-                    })?;
-                let notice = format!(
-                    "Core {primary} is stopped ({}); the fallback {} answered.",
-                    failed.reason, fallback.harness
-                );
-                (reply, Some(notice))
+        if let (Some(id), Some((answered, reply))) = (&request.request_id, &state.answered) {
+            if id == answered {
+                return Ok(reply.clone());
             }
+        }
+        // A thread still recorded as running was cut off: nothing else holds this scope's lock.
+        self.take_over(&mut state).await;
+        let cwd = request.cwd.clone().unwrap_or_else(|| self.cwd.clone());
+        let attempt = Attempt {
+            scope,
+            token,
+            request: &request,
+            cwd: &cwd,
+            deadline: tokio::time::Instant::now() + request.deadline,
         };
-        state.history.push((clipped(message), clipped(&reply.text)));
+        // The named model, then the harness's default, then the owner's fallback core.
+        let mut choices = vec![CoreChoice {
+            harness: settings.core.harness.clone(),
+            model: request.model.clone().or(settings.core.model.clone()),
+        }];
+        if choices[0].model.is_some() {
+            choices.push(CoreChoice {
+                harness: settings.core.harness.clone(),
+                model: None,
+            });
+        }
+        choices.extend(settings.fallback.clone());
+        let mut failures: Vec<(CoreChoice, Failure)> = Vec::new();
+        let mut answer = None;
+        for choice in choices {
+            match self.attempt(&choice, &attempt, &mut state).await {
+                Ok(reply) => {
+                    answer = Some((choice, reply));
+                    break;
+                }
+                Err(failed) => {
+                    let last = failed.acted || failed.code == TURN_TIMED_OUT;
+                    tracing::warn!(core = choice.harness, reason = failed.reason, "a core turn failed");
+                    failures.push((choice, failed));
+                    if last {
+                        break;
+                    }
+                }
+            }
+        }
+        state.running = None;
+        let described = |(choice, failed): &(CoreChoice, Failure)| match &choice.model {
+            Some(model) => format!("{} ({model}): {}", choice.harness, failed.reason),
+            None => format!("{}: {}", choice.harness, failed.reason),
+        };
+        let Some((choice, reply)) = answer else {
+            self.save_state(&scope_key, &state).await?;
+            // A missing model or a deadline is what the owner can act on.
+            let code = failures
+                .iter()
+                .map(|(_, failed)| failed.code)
+                .find(|code| *code != CORE_STOPPED)
+                .unwrap_or(CORE_STOPPED);
+            let reasons: Vec<String> = failures.iter().map(described).collect();
+            return Err(HubError::Agent {
+                code,
+                message: format!("the supervisor core cannot run: {}", reasons.join("; ")),
+            });
+        };
+        let text = match failures.first() {
+            Some(first) => format!(
+                "Core {} did not answer; {}{} answered.\n\n{}",
+                described(first),
+                choice.harness,
+                choice
+                    .model
+                    .as_deref()
+                    .map(|model| format!(" ({model})"))
+                    .unwrap_or_default(),
+                reply.text
+            ),
+            None => reply.text,
+        };
+        let reply = TurnReply {
+            text,
+            question: reply.question,
+        };
+        state
+            .history
+            .push((clipped(&request.message), clipped(&reply.text)));
         let excess = state.history.len().saturating_sub(HISTORY_TURNS);
         state.history.drain(..excess);
-        write_meta(&self.pool, &meta_key, &state).await?;
-        Ok(match notice {
-            Some(notice) => format!("{notice}\n\n{}", reply.text),
-            None => reply.text,
-        })
+        state.answered = request.request_id.clone().map(|id| (id, reply.clone()));
+        self.save_state(&scope_key, &state).await?;
+        Ok(reply)
     }
 
-    async fn decide(&self, prompt: &str) -> Result<String> {
+    async fn decide(&self, prompt: &str, deadline: Duration) -> Result<String> {
         let settings = self.settings().await?;
+        let deadline = tokio::time::Instant::now() + deadline;
         let mut reasons = Vec::new();
+        let mut code = CORE_STOPPED;
         for choice in std::iter::once(&settings.core).chain(settings.fallback.as_ref()) {
             let key = format!("decide:{}", uuid::Uuid::new_v4());
-            let request = self.request(choice, None, prompt.to_owned(), Vec::new());
-            let id = request.run_id.clone();
-            let outcome = match self.host.run_with_mcp(request, &[]).await {
-                Ok(receiver) => self.collect(&key, &id, receiver, None).await,
-                Err(error) => Err(Failure::before(error)),
+            let outcome = match self.runnable() {
+                Ok(()) => {
+                    let choice = self.chosen(choice).await;
+                    let request = self.request(
+                        &choice,
+                        &self.cwd,
+                        None,
+                        prompt.to_owned(),
+                        Vec::new(),
+                        Vec::new(),
+                    );
+                    let id = request.run_id.clone();
+                    match self.host.run_with_mcp(request, &[]).await {
+                        Ok(receiver) => {
+                            self.collect(&key, &id, receiver, deadline, None, None).await
+                        }
+                        Err(error) => Err(Failure::before(error)),
+                    }
+                }
+                Err(failed) => Err(failed),
             };
             match outcome {
                 Ok(reply) => {
                     self.close(&reply.thread).await;
-                    if !reply.asked {
+                    if reply.question.is_none() {
                         return Ok(reply.text);
                     }
                     reasons.push(format!(
@@ -609,10 +897,19 @@ impl SupervisorCore for AgentCore {
                         choice.harness
                     ));
                 }
-                Err(failed) => reasons.push(format!("{}: {}", choice.harness, failed.reason)),
+                Err(failed) => {
+                    reasons.push(format!("{}: {}", choice.harness, failed.reason));
+                    if failed.code == TURN_TIMED_OUT {
+                        code = TURN_TIMED_OUT;
+                        break;
+                    }
+                }
             }
         }
-        Err(stopped(reasons.join("; ")))
+        Err(HubError::Agent {
+            code,
+            message: format!("the supervisor core cannot run: {}", reasons.join("; ")),
+        })
     }
 
     async fn stop(&self, scope: &ConversationScope) -> Result<()> {
@@ -620,17 +917,12 @@ impl SupervisorCore for AgentCore {
         self.host.stop(&thread).await
     }
 
-    async fn answer(
-        &self,
-        scope: &ConversationScope,
-        request_id: &str,
-        answer: Value,
-    ) -> Result<()> {
-        let thread = self.live_thread(scope)?;
-        self.host.answer(&thread, request_id, answer).await
+    async fn models(&self) -> Result<Vec<String>> {
+        let settings = self.settings().await?;
+        Ok(self.host.models(&settings.core.harness).await)
     }
 
-    async fn status(&self) -> Result<CoreStatus> {
+    async fn readiness(&self) -> Result<CoreStatus> {
         let Some(settings) = load_settings(&self.pool).await? else {
             return Ok(CoreStatus {
                 harness: None,
@@ -639,15 +931,20 @@ impl SupervisorCore for AgentCore {
                 fallback: None,
             });
         };
-        let info = self
-            .host
-            .listing()
-            .await?
-            .into_iter()
-            .find(|info| info.id == settings.core.harness);
-        let (available, reason) = match info {
-            Some(info) => (info.available, info.unavailable_reason),
-            None => (false, Some("the harness is not registered".to_owned())),
+        let (available, reason) = match self.host.unsupported() {
+            Some(reason) => (false, Some(reason)),
+            None => {
+                let info = self
+                    .host
+                    .listing()
+                    .await?
+                    .into_iter()
+                    .find(|info| info.id == settings.core.harness);
+                match info {
+                    Some(info) => (info.available, info.unavailable_reason),
+                    None => (false, Some("the harness is not registered".to_owned())),
+                }
+            }
         };
         Ok(CoreStatus {
             harness: Some(settings.core.harness),
@@ -758,6 +1055,19 @@ mod tests {
     #[derive(Default)]
     struct Echo {
         credentials: Mutex<Vec<String>>,
+        requests: Mutex<Vec<RunRequest>>,
+        stopped: Mutex<Vec<String>>,
+        /// Runs start and never end; their senders are kept here.
+        hang: bool,
+        open: Mutex<Vec<mpsc::Sender<RunEvent>>>,
+        /// A model whose runs fail.
+        dead_model: Option<String>,
+        /// Refuses a run that names no model.
+        needs_model: bool,
+        models: Vec<String>,
+        configured: Option<String>,
+        unsupported: Option<String>,
+        asks: bool,
     }
 
     #[async_trait]
@@ -782,11 +1092,26 @@ mod tests {
             let started = RunEvent::Started {
                 thread: request.thread.unwrap_or(request.run_id),
             };
-            let ended = RunEvent::Ended(RunEnd::Succeeded {
-                response: request.prompt,
-            });
-            for event in [started, ended] {
-                events.try_send(event).expect("room");
+            let ended = if request.model.is_some() && request.model == self.dead_model {
+                RunEvent::Ended(RunEnd::Failed {
+                    code: "dead".into(),
+                    message: "no answer".into(),
+                })
+            } else if self.asks {
+                RunEvent::NeedsAnswer {
+                    request_id: "q".into(),
+                    prompt: json!({"question": "Which?", "options": ["a", "b"]}),
+                }
+            } else {
+                RunEvent::Ended(RunEnd::Succeeded {
+                    response: request.prompt,
+                })
+            };
+            events.try_send(started).expect("room");
+            if self.hang {
+                self.open.lock().expect("lock").push(events);
+            } else {
+                events.try_send(ended).expect("room");
             }
             Ok(receiver)
         }
@@ -796,7 +1121,8 @@ mod tests {
         async fn answer(&self, _: &str, _: &str, _: Value) -> Result<()> {
             Ok(())
         }
-        async fn stop(&self, _: &str) -> Result<()> {
+        async fn stop(&self, thread: &str) -> Result<()> {
+            self.stopped.lock().expect("lock").push(thread.to_owned());
             Ok(())
         }
         async fn close(&self, _: &str) -> Result<()> {
@@ -811,13 +1137,31 @@ mod tests {
             request: RunRequest,
             servers: &[McpServer],
         ) -> Result<mpsc::Receiver<RunEvent>> {
-            let credential = servers[0].env[0].1.clone();
-            core_tools::hub()
-                .dispatch(&submit(&credential))
-                .await
-                .expect("a running turn submits work");
-            self.credentials.lock().expect("lock").push(credential);
+            self.requests.lock().expect("lock").push(request.clone());
+            if self.needs_model && request.model.is_none() {
+                return Err(HubError::Agent {
+                    code: "HARNESS_HOST_FAILED",
+                    message: "thread_create: model_required".into(),
+                });
+            }
+            if let Some(server) = servers.first() {
+                let credential = server.env[0].1.clone();
+                core_tools::hub()
+                    .dispatch(&submit(&credential))
+                    .await
+                    .expect("a running turn submits work");
+                self.credentials.lock().expect("lock").push(credential);
+            }
             self.run(request).await
+        }
+        fn unsupported(&self) -> Option<String> {
+            self.unsupported.clone()
+        }
+        async fn models(&self, _: &str) -> Vec<String> {
+            self.models.clone()
+        }
+        async fn default_model(&self, _: &str) -> Option<String> {
+            self.configured.clone()
         }
     }
 
@@ -832,6 +1176,10 @@ mod tests {
     }
 
     async fn agent(settings: CoreSettings) -> (AgentCore, Arc<Echo>, DataDir) {
+        agent_on(settings, Echo::default()).await
+    }
+
+    async fn agent_on(settings: CoreSettings, host: Echo) -> (AgentCore, Arc<Echo>, DataDir) {
         static HANDLER: std::sync::Once = std::sync::Once::new();
         HANDLER.call_once(|| core_tools::install(Arc::new(Accept)));
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -841,7 +1189,7 @@ mod tests {
             .expect("pool");
         sqlx::migrate!("./migrations").run(&pool).await.expect("migrate");
         save_settings(&pool, &settings).await.expect("settings");
-        let host = Arc::new(Echo::default());
+        let host = Arc::new(host);
         let data = DataDir(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
         let core = AgentCore::new(
             pool,
@@ -867,6 +1215,168 @@ mod tests {
         }
     }
 
+    fn only(harness: &str) -> CoreSettings {
+        CoreSettings {
+            core: choice(harness),
+            fallback: None,
+        }
+    }
+
+    fn models_run(host: &Echo) -> Vec<Option<String>> {
+        let requests = host.requests.lock().expect("lock");
+        requests.iter().map(|request| request.model.clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_turn_carries_images_model_folder_and_streams_events() {
+        let (core, host, _data) = agent(only("up")).await;
+        let (events, mut seen) = mpsc::channel(8);
+        let request = TurnRequest {
+            image_paths: vec!["a.png".into()],
+            model: Some("m".into()),
+            cwd: Some("work".into()),
+            events: Some(events),
+            ..TurnRequest::new("look")
+        };
+        core.turn(&scope(), 1, request).await.expect("turn");
+        let sent = host.requests.lock().expect("lock")[0].clone();
+        assert_eq!(sent.image_paths, ["a.png"]);
+        assert_eq!(sent.model.as_deref(), Some("m"));
+        assert_eq!(sent.cwd, "work");
+        assert!(matches!(seen.try_recv(), Ok(RunEvent::Started { .. })));
+    }
+
+    #[tokio::test]
+    async fn a_turn_past_its_deadline_is_a_timeout() {
+        let host = Echo {
+            hang: true,
+            ..Echo::default()
+        };
+        let (core, host, _data) = agent_on(only("up"), host).await;
+        let request = TurnRequest {
+            deadline: Duration::ZERO,
+            ..TurnRequest::new("slow")
+        };
+        let error = core.turn(&scope(), 1, request).await.expect_err("timeout");
+        assert_eq!(error.code(), Some(TURN_TIMED_OUT));
+        assert_eq!(host.stopped.lock().expect("lock").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_dead_model_falls_back_to_the_harness_default() {
+        let settings = CoreSettings {
+            core: CoreChoice {
+                harness: "up".into(),
+                model: Some("gone".into()),
+            },
+            fallback: Some(choice("other")),
+        };
+        let host = Echo {
+            dead_model: Some("gone".into()),
+            ..Echo::default()
+        };
+        let (core, host, _data) = agent_on(settings, host).await;
+        core.turn(&scope(), 1, TurnRequest::new("hi"))
+            .await
+            .expect("answered");
+        assert_eq!(models_run(&host), [Some("gone".to_owned()), None]);
+        assert_eq!(host.requests.lock().expect("lock")[1].harness_id, "up");
+    }
+
+    #[tokio::test]
+    async fn a_fresh_install_picks_a_model_or_says_what_to_select() {
+        for (configured, expected) in [(Some("set"), "set"), (None, "first")] {
+            let host = Echo {
+                needs_model: true,
+                configured: configured.map(str::to_owned),
+                models: vec!["first".into()],
+                ..Echo::default()
+            };
+            let (core, host, _data) = agent_on(only("up"), host).await;
+            core.turn(&scope(), 1, TurnRequest::new("hi"))
+                .await
+                .expect("answered");
+            let used = models_run(&host).pop().flatten();
+            assert_eq!(used.as_deref(), Some(expected));
+        }
+        let host = Echo {
+            needs_model: true,
+            ..Echo::default()
+        };
+        let (core, _, _data) = agent_on(only("up"), host).await;
+        let error = core
+            .turn(&scope(), 1, TurnRequest::new("hi"))
+            .await
+            .expect_err("no model");
+        assert_eq!(error.code(), Some(MODEL_REQUIRED));
+    }
+
+    #[tokio::test]
+    async fn a_machine_that_runs_no_core_says_so_without_running() {
+        let host = Echo {
+            unsupported: Some("unsupported here".into()),
+            ..Echo::default()
+        };
+        let (core, host, _data) = agent_on(only("up"), host).await;
+        let status = core.readiness().await.expect("status");
+        assert_eq!(status.reason.as_deref(), Some("unsupported here"));
+        core.turn(&scope(), 1, TurnRequest::new("hi"))
+            .await
+            .expect_err("unsupported");
+        assert!(host.requests.lock().expect("lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_restart_continues_the_thread_and_never_answers_twice() {
+        let (core, host, _data) = agent(only("up")).await;
+        let scope = scope();
+        let meta = format!("{SCOPE_KEY_PREFIX}{}", scope.key());
+        core.turn(&scope, 1, TurnRequest::new("first"))
+            .await
+            .expect("turn");
+        // What a hub killed during message `m` leaves behind.
+        let mut state: ScopeState = read_meta(&core.pool, &meta)
+            .await
+            .expect("read")
+            .expect("state");
+        let thread = state.thread.clone().expect("kept");
+        state.running = Some(Running {
+            request_id: Some("m".into()),
+            harness: "up".into(),
+            thread: thread.clone(),
+            mcp: true,
+            resume: true,
+            cwd: state.cwd.clone(),
+        });
+        write_meta(&core.pool, &meta, &state).await.expect("write");
+        let again = || TurnRequest {
+            request_id: Some("m".into()),
+            ..TurnRequest::new("do it")
+        };
+        let first = core.turn(&scope, 2, again()).await.expect("turn");
+        assert_eq!(*host.stopped.lock().expect("lock"), [thread.clone()]);
+        let continued = host.requests.lock().expect("lock")[1].thread.clone();
+        assert_eq!(continued, Some(thread));
+        let second = core.turn(&scope, 3, again()).await.expect("turn");
+        assert_eq!(first, second);
+        assert_eq!(host.requests.lock().expect("lock").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_question_ends_the_turn_with_its_options() {
+        let host = Echo {
+            asks: true,
+            ..Echo::default()
+        };
+        let (core, _, _data) = agent_on(only("up"), host).await;
+        let reply = core
+            .turn(&scope(), 1, TurnRequest::new("hi"))
+            .await
+            .expect("turn");
+        let prompt = reply.question.expect("question");
+        assert_eq!(prompt["options"], json!(["a", "b"]));
+    }
+
     #[tokio::test]
     async fn a_kept_thread_keeps_its_credential_until_the_core_is_swapped() {
         let (core, host, _data) = agent(CoreSettings {
@@ -875,8 +1385,8 @@ mod tests {
         })
         .await;
         let scope = scope();
-        core.turn(&scope, 1, "first", None).await.expect("turn");
-        core.turn(&scope, 2, "second", None).await.expect("turn");
+        core.turn(&scope, 1, TurnRequest::new("first")).await.expect("turn");
+        core.turn(&scope, 2, TurnRequest::new("second")).await.expect("turn");
         let held = host.credentials.lock().expect("lock").clone();
         assert_eq!(held[0], held[1]);
         let between = core_tools::hub().dispatch(&submit(&held[0])).await;
@@ -886,7 +1396,7 @@ mod tests {
             fallback: None,
         };
         save_settings(&core.pool, &swapped).await.expect("swap");
-        core.turn(&scope, 3, "third", None).await.expect("turn");
+        core.turn(&scope, 3, TurnRequest::new("third")).await.expect("turn");
         core_tools::begin_turn(&scope, 4, Grants::All);
         let old = core_tools::hub().dispatch(&submit(&held[0])).await;
         assert_eq!(old.expect_err("revoked").code, "UNAUTHORIZED");
@@ -900,13 +1410,13 @@ mod tests {
             fallback: None,
         })
         .await;
-        let refused = alone.turn(&scope(), 1, "hi", None).await.expect_err("stopped");
+        let refused = alone.turn(&scope(), 1, TurnRequest::new("hi")).await.expect_err("stopped");
         assert_eq!(refused.code(), Some("CORE_STOPPED"));
         let (covered, _, _other) = agent(CoreSettings {
             core: choice("down"),
             fallback: Some(choice("up")),
         })
         .await;
-        covered.turn(&scope(), 1, "hi", None).await.expect("fallback answers");
+        covered.turn(&scope(), 1, TurnRequest::new("hi")).await.expect("fallback answers");
     }
 }

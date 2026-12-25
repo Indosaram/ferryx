@@ -95,7 +95,7 @@ async fn core_up() -> bool {
     let Some(core) = super::core_agent::installed() else {
         return false;
     };
-    match core.status().await {
+    match core.readiness().await {
         Ok(status) => status.available,
         Err(error) => {
             tracing::warn!(%error, "the core's state was not read");

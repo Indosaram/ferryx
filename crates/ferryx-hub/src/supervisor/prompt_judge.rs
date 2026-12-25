@@ -82,11 +82,14 @@ pub fn parse_verdict(text: &str) -> Result<JudgeVerdict> {
     })
 }
 
+/// How long one judgment may take.
+const JUDGE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 /// The configured core as a [`PromptJudge`]: one fresh thread per prompt.
 #[async_trait]
 impl PromptJudge for AgentCore {
     async fn judge(&self, prompt: &str) -> Result<JudgeVerdict> {
-        parse_verdict(&SupervisorCore::decide(self, prompt).await?)
+        parse_verdict(&SupervisorCore::decide(self, prompt, JUDGE_DEADLINE).await?)
     }
 }
 

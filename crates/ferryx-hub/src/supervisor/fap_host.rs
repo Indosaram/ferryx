@@ -77,20 +77,10 @@ pub struct FapHostConfig {
 impl FapHostConfig {
     /// The running install's configuration.
     pub async fn bundled(pool: &SqlitePool, hub_data_dir: &Path) -> Result<Self> {
-        let mut bins = load_bins(pool).await?;
+        let bins = load_bins(pool).await?;
         // These check files or start a login shell.
-        let (assets, search_path, bins) = crate::running_bot::spawn_blocking(move || {
-            let bundled = crate::meta::supervisor::local_mhc_bin();
-            // Without a bundled runtime the entry is dropped and the driver locates one.
-            bins.retain(|_, bin| match (bin.as_str(), &bundled) {
-                (BUNDLED_BIN, Some(path)) => {
-                    bin.clone_from(path);
-                    true
-                }
-                (BUNDLED_BIN, None) => false,
-                _ => true,
-            });
-            (fap_assets(), crate::child_env::init().clone(), bins)
+        let (assets, search_path) = crate::running_bot::spawn_blocking(|| {
+            (fap_assets(), crate::child_env::init().clone())
         })
         .await
         .map_err(|error| failure("HARNESS_HOST_FAILED", error.to_string()))?;
@@ -101,6 +91,26 @@ impl FapHostConfig {
             search_path,
         })
     }
+}
+
+/// [`BUNDLED_BIN`] entries as the runtime's path; without one the entry is dropped and the driver
+/// locates a binary itself.
+fn resolve_bins(
+    mut bins: BTreeMap<String, String>,
+    bundled: impl FnOnce() -> Option<String>,
+) -> BTreeMap<String, String> {
+    if bins.values().any(|bin| bin == BUNDLED_BIN) {
+        let bundled = bundled();
+        bins.retain(|_, bin| match (bin.as_str(), &bundled) {
+            (BUNDLED_BIN, Some(path)) => {
+                bin.clone_from(path);
+                true
+            }
+            (BUNDLED_BIN, None) => false,
+            _ => true,
+        });
+    }
+    bins
 }
 
 /// fap-drivers takes whatever `bun` it finds first on `PATH`, so the bundled one leads.
@@ -139,6 +149,31 @@ pub trait CoreHost: AgentHost {
     /// [`AgentHost::harnesses`] without the model lists, which cost a process per harness.
     async fn listing(&self) -> Result<Vec<HarnessInfo>> {
         self.harnesses().await
+    }
+
+    /// Why no harness can run on this machine at all.
+    fn unsupported(&self) -> Option<String> {
+        None
+    }
+
+    /// The models `harness` reports; a harness that takes any model name reports none.
+    async fn models(&self, harness: &str) -> Vec<String> {
+        match self.harnesses().await {
+            Ok(listed) => listed
+                .into_iter()
+                .find(|info| info.id == harness)
+                .map(|info| info.models)
+                .unwrap_or_default(),
+            Err(error) => {
+                tracing::warn!(harness, %error, "the harness's models were not listed");
+                Vec::new()
+            }
+        }
+    }
+
+    /// The model this machine's own configuration names for `harness`.
+    async fn default_model(&self, _harness: &str) -> Option<String> {
+        None
     }
 }
 
@@ -194,7 +229,7 @@ impl FapHost {
             .map(|(name, value)| (name.clone(), Value::String(value.clone())))
             .collect();
         // On stdin, so handed environment values never appear in the process list.
-        let input = json!({"op": op, "params": params, "bins": self.config.bins, "env": env});
+        let input = json!({"op": op, "params": params, "bins": self.bins().await?, "env": env});
         let mut command = self.command(launcher)?;
         command.arg(scripts_dir);
         let mut child = command.spawn().map_err(|error| {
@@ -226,20 +261,14 @@ impl FapHost {
         parse_answer(op, answer)
     }
 
-    async fn models(&self, harness: &str) -> Vec<String> {
-        match self.call("models", json!({"harness": harness}), &[]).await {
-            Ok(answer) => answer["models"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|model| model["id"].as_str().map(str::to_owned))
-                .collect(),
-            Err(error) => {
-                // A harness that takes any model name lists none; that is not unavailability.
-                tracing::debug!(harness, %error, "harness lists no models");
-                Vec::new()
-            }
-        }
+    /// The configured binaries as they are now, so one installed after the hub started is used.
+    async fn bins(&self) -> Result<BTreeMap<String, String>> {
+        let bins = self.config.bins.clone();
+        crate::running_bot::spawn_blocking(move || {
+            resolve_bins(bins, crate::meta::supervisor::local_mhc_bin)
+        })
+        .await
+        .map_err(|error| failure("HARNESS_HOST_FAILED", error.to_string()))
     }
 
     /// Sends the request and returns `(thread, turn)`.
@@ -385,7 +414,7 @@ impl AgentHost for FapHost {
     async fn harnesses(&self) -> Result<Vec<HarnessInfo>> {
         let mut listed = self.listing().await?;
         for info in listed.iter_mut().filter(|info| info.available) {
-            info.models = self.models(&info.id).await;
+            info.models = CoreHost::models(self, &info.id).await;
         }
         Ok(listed)
     }
@@ -441,6 +470,39 @@ impl CoreHost for FapHost {
     ) -> Result<mpsc::Receiver<RunEvent>> {
         let (thread, turn) = self.start(&request, servers).await?;
         self.follow(thread, turn)
+    }
+
+    fn unsupported(&self) -> Option<String> {
+        match &self.config.assets {
+            Err(error @ FapAssetsError::UnsupportedPlatform) => Some(error.to_string()),
+            _ => None,
+        }
+    }
+
+    async fn models(&self, harness: &str) -> Vec<String> {
+        match self.call("models", json!({"harness": harness}), &[]).await {
+            Ok(answer) => answer["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|model| model["id"].as_str().map(str::to_owned))
+                .collect(),
+            Err(error) => {
+                // A harness that takes any model name lists none; that is not unavailability.
+                tracing::debug!(harness, %error, "harness lists no models");
+                Vec::new()
+            }
+        }
+    }
+
+    async fn default_model(&self, harness: &str) -> Option<String> {
+        // Only the bundled runtime reads the agent settings the owner configured a model in.
+        if self.config.bins.get(harness).map(String::as_str) != Some(BUNDLED_BIN) {
+            return None;
+        }
+        let settings = crate::meta::supervisor::agent_dir()?.join("settings.json");
+        let (provider, model) = crate::model_policy::configured_default(&settings).await?;
+        Some(format!("{provider}/{model}"))
     }
 
     async fn listing(&self) -> Result<Vec<HarnessInfo>> {
@@ -661,6 +723,19 @@ impl EventReader {
             }
             _ => Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod bin_tests {
+    use super::*;
+
+    #[test]
+    fn a_runtime_installed_later_is_used_by_the_next_call() {
+        let bins = BTreeMap::from([("core".to_owned(), BUNDLED_BIN.to_owned())]);
+        assert!(resolve_bins(bins.clone(), || None).is_empty());
+        let installed = resolve_bins(bins, || Some("/opt/agent".to_owned()));
+        assert_eq!(installed["core"], "/opt/agent");
     }
 }
 

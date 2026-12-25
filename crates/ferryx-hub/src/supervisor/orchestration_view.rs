@@ -365,7 +365,7 @@ pub async fn view(
     let tokens_today = usage_limits::used_today(pool, Utc::now()).await?;
     let core = core_agent::load_settings(pool).await?;
     let status = match core_agent::installed() {
-        Some(installed) => Some(installed.status().await.map_err(|error| error.to_string())),
+        Some(installed) => Some(installed.readiness().await.map_err(|error| error.to_string())),
         None => None,
     };
     let (core_state, core_reason) = live_core(core.as_ref(), status, &harnesses);
