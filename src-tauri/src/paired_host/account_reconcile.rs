@@ -893,7 +893,7 @@ impl PairedHostService {
     ) -> Vec<String> {
         let origin = origin.trim_end_matches('/');
         let (read_env, account) = (env.clone(), origin.to_owned());
-        let (local, enrollment, listed_relays) = ferryx_foundation::blocking::run_blocking(move || {
+        let (local, enrollment, listed) = ferryx_foundation::blocking::run_blocking(move || {
             Ok((
                 read_env.installation_id(),
                 read_env.load_enrollment_record(),
@@ -910,7 +910,7 @@ impl PairedHostService {
             .into_iter()
             .chain([origin])
             .filter_map(normalize_relay_origin)
-            .chain(listed_relays)
+            .chain(listed)
             .collect();
         let hosts = match self.account_sourced_hosts().await {
             Ok(hosts) => hosts,

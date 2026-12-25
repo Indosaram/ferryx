@@ -2237,8 +2237,7 @@ pub async fn run_delivery(pool: &SqlitePool, run_id: &str) -> Result<Option<RunD
         let Some(deadline) = deadline else {
             return Ok(Some(RunDelivery { error }));
         };
-        let in_flight = DateTime::parse_from_rfc3339(&deadline)
-            .is_ok_and(|end| Utc::now() < end);
+        let in_flight = DateTime::parse_from_rfc3339(&deadline).is_ok_and(|end| Utc::now() < end);
         if !in_flight {
             let error = "the delivery ended without a recorded outcome".to_owned();
             return Ok(Some(RunDelivery { error: Some(error) }));
