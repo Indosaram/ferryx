@@ -15,10 +15,10 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use async_trait::async_trait;
 use sqlx::SqlitePool;
 
+use super::owner_reply::finish_reply;
 use super::session::SessionKey;
 use crate::meta::mhc_profile::ConversationScope;
 use crate::meta::mhc_supervisor::MhcSupervisor;
-use crate::supervisor::admission::SubmitOutcome;
 use crate::supervisor::app_work::{AppTurnGuard, OwnerChannel, QuestionAnswer};
 use crate::supervisor::core_agent::{AgentCore, SupervisorCore};
 use crate::supervisor::obligations::{self, OpenRequest, Resume, TurnEnd};
@@ -412,14 +412,30 @@ impl<'a> OwnerMessage<'a> {
         Self { reply_to, ..self }
     }
 
-    /// Runs the message when it is one of the owner's direct commands
-    /// ([`crate::supervisor::owner_commands`]). No engine takes part and it waits for no turn.
-    pub(crate) async fn command(&self, request: &OpenRequest) -> Option<Ended> {
+    /// Runs the message when it is one of the owner's direct commands ([`hub_command`]). No
+    /// engine takes part and it waits for no turn. A reply names the thread it is in.
+    pub(crate) async fn command(
+        &self,
+        request: &OpenRequest,
+        engine: &Engine,
+    ) -> Option<Ended> {
         if !self.channel.owner_authored {
             return None;
         }
         let text = self.exchange.text;
-        let reply = crate::supervisor::owner_commands::handle(self.exchange.pool, text).await?;
+        let runtime = engine.resolve().map(|engine| engine.runtime());
+        let thread = self
+            .reply_to
+            .and_then(|at| Some((self.exchange.channel_id?, at)));
+        let principal = owner_principal(self.exchange.pool).await;
+        let reply = hub_command(
+            self.exchange.pool,
+            runtime.as_deref(),
+            thread,
+            principal.as_deref(),
+            text,
+        )
+        .await?;
         request.started().await;
         self.exchange.record("user", text).await;
         let reply = Ok(Reply {
@@ -479,8 +495,11 @@ impl<'a> OwnerMessage<'a> {
             binding,
             question,
         );
-        let turn = self.converse(engine, guard, &prompt, "owner_message").await;
+        let turn = self
+            .converse(engine, guard, &owner, &prompt, "owner_message")
+            .await;
         let ended = self.exchange.settle(request, &turn).await;
+        let owner = owner.as_str();
         self.exchange
             .continue_open_requests(|notice| async move {
                 let quoted = OwnerChannel {
@@ -490,7 +509,7 @@ impl<'a> OwnerMessage<'a> {
                 let turn_id = format!("{}:continue", self.message_id);
                 let runtime = engine.runtime();
                 let guard = AppTurnGuard::begin_on(runtime.turns(), quoted, &turn_id, &notice);
-                self.converse(engine, guard, &notice, "owner_continuation")
+                self.converse(engine, guard, &owner, &notice, "owner_continuation")
                     .await
             })
             .await;
@@ -502,6 +521,7 @@ impl<'a> OwnerMessage<'a> {
         &self,
         engine: &dyn Conversation,
         guard: AppTurnGuard,
+        owner: &str,
         prompt: &str,
         kind: &str,
     ) -> std::result::Result<Reply, Failure> {
@@ -520,10 +540,16 @@ impl<'a> OwnerMessage<'a> {
         // An explicit silence drops only the model's own words: what admission did (a receipt, a
         // question to answer) is still the owner's to read.
         let silent = super::reply::is_explicit_silence(&model);
-        Ok(Reply {
-            text: render_reply(if silent { "" } else { &model }, &guard.outcomes()),
-            silent,
-        })
+        let text = finish_reply(
+            self.exchange.pool,
+            owner,
+            if silent { "" } else { &model },
+            guard.record(),
+            self.channel.adapter,
+            None,
+        )
+        .await;
+        Ok(Reply { text, silent })
     }
 }
 
@@ -716,28 +742,78 @@ async fn remember_question_messages(
     }
 }
 
-/// The reply as the owner reads it: the model's answer, then what admission did this turn.
-pub(crate) fn render_reply(model: &str, outcomes: &[SubmitOutcome]) -> String {
-    let mut parts = vec![model.trim().to_owned()];
-    for outcome in outcomes {
-        let note = match outcome {
-            SubmitOutcome::Admitted(work) | SubmitOutcome::AwaitingOwner(work) => {
-                work.acknowledgment.clone()
+/// The words that hold or continue the lanes working in a chat thread.
+fn thread_hold_command(text: &str) -> Option<bool> {
+    let normalized = text
+        .trim()
+        .trim_end_matches(['.', '!'])
+        .trim()
+        .to_lowercase();
+    match normalized.as_str() {
+        "/hold" | "/pause" | "hold" | "pause" | "멈춰" | "기다려" => Some(true),
+        "/continue" | "continue" | "계속해" => Some(false),
+        _ => None,
+    }
+}
+
+/// Holds or continues the lanes of the thread `thread` when the owner's words ask for it and
+/// lanes work there; `None` for every other message.
+async fn thread_hold(
+    pool: &SqlitePool,
+    runtime: &crate::supervisor::SupervisorRuntime,
+    (chat, thread): (&str, &str),
+    principal: &str,
+    text: &str,
+) -> Option<String> {
+    let hold = thread_hold_command(text)?;
+    if !crate::supervisor::hold::thread_has_active_lane(pool, chat, thread)
+        .await
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let names = |held: Vec<String>| {
+        held.iter()
+            .map(|entry| entry.split_once(':').map_or(entry.as_str(), |(lane, _)| lane))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    Some(if hold {
+        match crate::supervisor::hold::slack_thread_command(pool, runtime, chat, thread, principal)
+            .await
+        {
+            Ok(held) if held.is_empty() => {
+                "No working lanes in this thread needed a hold.".to_owned()
             }
-            SubmitOutcome::NeedsChoice { missing, detail } => {
-                crate::supervisor::questions::not_registered_note(missing, detail)
-            }
-            SubmitOutcome::Conversational { .. } => continue,
-        };
-        if !note.trim().is_empty() && !parts.iter().any(|part| part.contains(note.trim())) {
-            parts.push(note);
+            Ok(held) => format!("Held lanes: {}.", names(held)),
+            Err(error) if error.message.starts_with("not held") => error.message,
+            Err(error) => format!("not held: {}", error.message),
+        }
+    } else {
+        match crate::supervisor::hold::resume_slack_thread(pool, chat, thread).await {
+            Ok(held) if held.is_empty() => "No held lanes in this thread to continue.".to_owned(),
+            Ok(held) => format!("Continued lanes: {}.", names(held)),
+            Err(error) => format!("continue failed: {error}"),
+        }
+    })
+}
+
+/// Runs the owner's own words when they are a command the hub carries out itself: a thread hold
+/// or one of [`crate::supervisor::owner_commands`]. No model is called. A hold needs the
+/// `runtime` whose claimed sends it revokes.
+pub(crate) async fn hub_command(
+    pool: &SqlitePool,
+    runtime: Option<&crate::supervisor::SupervisorRuntime>,
+    thread: Option<(&str, &str)>,
+    principal: Option<&str>,
+    text: &str,
+) -> Option<String> {
+    if let (Some(runtime), Some(thread), Some(principal)) = (runtime, thread, principal) {
+        if let Some(reply) = thread_hold(pool, runtime, thread, principal, text).await {
+            return Some(reply);
         }
     }
-    parts
-        .into_iter()
-        .filter(|part| !part.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n")
+    crate::supervisor::owner_commands::handle(pool, text).await
 }
 
 /// The owner-facing line of a failed turn: its code, never the raw engine error.
@@ -766,6 +842,20 @@ pub fn quote_forwarded(origin: &str, text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thread_hold_commands_are_owner_text_triggers() {
+        assert_eq!(thread_hold_command("멈춰"), Some(true));
+        assert_eq!(thread_hold_command("기다려!"), Some(true));
+        assert_eq!(thread_hold_command("/hold"), Some(true));
+        assert_eq!(thread_hold_command("계속해"), Some(false));
+        assert_eq!(thread_hold_command("/continue"), Some(false));
+        assert_eq!(thread_hold_command("빌드가 왜 멈춰 있어?"), None);
+        assert_eq!(thread_hold_command("잠깐 기다려 봐도 될까?"), None);
+        assert_eq!(thread_hold_command("이대로 계속해도 돼?"), None);
+        assert_eq!(thread_hold_command("멈춰?"), None);
+        assert_eq!(thread_hold_command("other"), None);
+    }
 
     #[test]
     fn session_lock_reuses_live_arc_and_prunes_dead_entries() {

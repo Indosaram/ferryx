@@ -7,6 +7,13 @@ pub(super) fn no_turn() -> WorkToolRejection {
     )
 }
 
+pub(super) fn invalid_answer() -> WorkToolRejection {
+    WorkToolRejection::new(
+        "SUPERVISOR_QUESTION_INVALID",
+        "That clarification is stale or the answer is invalid.",
+    )
+}
+
 pub(super) fn refused(error: &admission::AdmissionError) -> WorkToolRejection {
     WorkToolRejection::new(error.code(), &error.to_string())
 }
@@ -138,6 +145,7 @@ pub(super) async fn resolve_for_turn(
     let Some(identity) = identity_of(pool, owner).await? else {
         return Ok((work, false));
     };
+    let origin = turns.origin(turn);
     // A project the request or the owner already named keeps its own host: a name match could
     // otherwise attribute it to a different project.
     let resolved = match chosen_project {
@@ -148,11 +156,17 @@ pub(super) async fn resolve_for_turn(
         },
         None => {
             let mentions = turns.mentions(turn);
-            let asked = if channel.owner_authored {
-                project_question(pool, owner).await?
-            } else {
-                None
+            // A threaded conversation keeps its own open question; others mark the turn that
+            // asked.
+            let asked = match &origin.conversation_id {
+                Some(conversation) => Some(conversation.clone()),
+                None if channel.owner_authored => project_question(pool, owner).await?,
+                None => None,
             };
+            let chat = origin
+                .thread
+                .as_ref()
+                .map_or(channel.question_channel_id(), |(chat, _)| chat.as_str());
             // The open question that turn asked, whose option numbers this answer may use.
             let question_id = match &asked {
                 Some(conversation) => {
@@ -160,7 +174,7 @@ pub(super) async fn resolve_for_turn(
                         pool,
                         owner,
                         channel.adapter.as_str(),
-                        channel.question_channel_id(),
+                        chat,
                         Some(conversation.as_str()),
                     )
                     .await?
@@ -170,9 +184,15 @@ pub(super) async fn resolve_for_turn(
             let context = TurnContext {
                 mentions: &mentions,
                 sessions,
-                answering: asked.is_some(),
+                answering: match origin.conversation_id {
+                    Some(_) => question_id.is_some(),
+                    None => asked.is_some(),
+                },
                 question_id: question_id.as_deref(),
-                thread: None,
+                thread: origin
+                    .thread
+                    .as_ref()
+                    .map(|(chat, thread)| (chat.as_str(), thread.as_str())),
             };
             let Some(resolved) = resolve_project(
                 pool,

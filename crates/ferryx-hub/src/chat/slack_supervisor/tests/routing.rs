@@ -362,7 +362,7 @@ async fn a_degraded_goal_reports_its_retry_status() {
     let stalled = |root: &'static str| {
         let pool = pool.clone();
         async move {
-            stalled_goal(&pool, OWNER, &[], "CRETRY", Some(root))
+            stalled_goal(&pool, OWNER, &[], ChannelProvider::Slack, Some(("CRETRY", root)))
                 .await
                 .expect("degraded goal")
         }
@@ -388,7 +388,7 @@ async fn a_degraded_goal_reports_its_retry_status() {
     // A goal the reply cites is found without any thread.
     let cited = goal_of(&pool, &other).await.unwrap().unwrap();
     assert_eq!(
-        stalled_goal(&pool, OWNER, &[cited], "D0", None)
+        stalled_goal(&pool, OWNER, &[cited], ChannelProvider::Slack, None)
             .await
             .unwrap()
             .retry,
@@ -400,14 +400,21 @@ async fn a_degraded_goal_reports_its_retry_status() {
             &pool,
             "slack:T1:USOMEONE",
             &[],
-            "CRETRY",
-            Some("9203.000001")
+            ChannelProvider::Slack,
+            Some(("CRETRY", "9203.000001"))
         )
         .await,
         None
     );
     assert_eq!(
-        stalled_goal(&pool, OWNER, &[], "CRETRY", Some("9999.000001")).await,
+        stalled_goal(
+            &pool,
+            OWNER,
+            &[],
+            ChannelProvider::Slack,
+            Some(("CRETRY", "9999.000001"))
+        )
+        .await,
         None
     );
 
@@ -909,4 +916,87 @@ async fn forwarded_and_quoted_text_never_reaches_owner_learning_or_the_goal() {
     assert!(!owner_part.contains("always push to main"), "{message}");
     assert!(!owner_part.contains("deploy on friday"), "{message}");
     assert!(fenced.contains("always push to main"), "{message}");
+}
+
+#[tokio::test]
+async fn a_slack_plan_infers_its_project_from_the_message_like_a_single_submit() {
+    let (pool, _, _, _) = multi_project_pool().await;
+    let tools = ChatWorkTools::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+    );
+    let scope = ConversationScope {
+        project_id: None,
+        channel_key: "slack:T1:UBOT:D10:".into(),
+    };
+    let guard = slack_turn(
+        &scope,
+        ActorContext {
+            principal: OWNER.into(),
+            source_adapter: ChannelProvider::Slack,
+            source_message_id: "D10/2.1".into(),
+            source_body: "Create result.txt containing READY in ferryx.".into(),
+            original_body: None,
+            channel_binding_id: None,
+            choices: OwnerChoices::default(),
+        },
+        None,
+    );
+    let submitted = tools
+        .handle(WorkToolRequest {
+            engine_corrects: false,
+            request_id: "req-plan".into(),
+            scope,
+            turn: Some(guard.token()),
+            call: WorkToolCall::SubmitPlan {
+                title: "Write result.txt".into(),
+                requirements: vec![
+                    "result.txt contains READY | check: command [\"cargo\",\"test\"]".into(),
+                ],
+                worker: WorkerPreference::Any,
+                project: None,
+                cwd: None,
+                checks: Vec::new(),
+                parts: vec![json!({
+                    "key": "write",
+                    "title": "Write result.txt",
+                    "requirements": [
+                        "result.txt contains READY | check: command [\"cargo\",\"test\"]"
+                    ],
+                })],
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(submitted["outcome"], "admitted", "{submitted}");
+}
+
+#[tokio::test]
+async fn a_slack_hub_command_never_reaches_the_engine() {
+    let (pool, _, _) = owner_pool().await;
+    let config = slack_config(false);
+    let admitted = admit(
+        &config,
+        &dm("UOWNER", "D1", "7901.000001", "stop everything"),
+        "UBOT",
+        false,
+    )
+    .unwrap();
+    let fake = FakeConversation::new(&pool, true, CLAIM);
+    let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
+    with_test_api(base, "xoxb-test".into(), async {
+        try_handle(
+            &config,
+            &pool,
+            &admitted,
+            "stop everything",
+            None,
+            fake.as_ref(),
+        )
+        .await
+    })
+    .await
+    .expect("the hub answered");
+    assert_eq!(fake.turns(), 0);
+    assert_eq!(posted(&calls).len(), 1);
 }

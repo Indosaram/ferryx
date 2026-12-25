@@ -837,9 +837,9 @@ pub(super) async fn spawn_generation(
     });
     // Each conversation scope has exactly one work-tool handler, registered with the router:
     // the app conversation (`AppWorkTools`, independent of Slack), the hub's own events in the
-    // system scope (`SystemWorkTools`), the owner's Telegram and Discord chats
-    // (`TelegramWorkTools`), and Slack owner conversations (the Slack handler, which acts only
-    // for the authenticated Slack turn in flight). A scope with no handler is refused.
+    // system scope (`SystemWorkTools`), and the owner's Telegram, Discord and Slack chats
+    // (`ChatWorkTools`, which acts only for the authenticated turn in flight). A scope with
+    // no handler is refused.
     use ferryx_hub::meta::mhc_supervisor::{WorkScopeKind, WorkToolRouter};
     let sessions = panel_autonomy::session_tools();
     let mut work_tools = ferryx_hub::supervisor::app_work::AppWorkTools::new(
@@ -877,9 +877,9 @@ pub(super) async fn spawn_generation(
         WorkScopeKind::SupervisorChat,
         std::sync::Arc::new(supervisor_chat_tools),
     );
-    #[cfg(any(feature = "hub-telegram", feature = "hub-discord"))]
+    #[cfg(any(feature = "hub-telegram", feature = "hub-discord", feature = "hub-slack"))]
     {
-        let mut chats = ferryx_hub::chat::telegram::TelegramWorkTools::new(
+        let mut chats = ferryx_hub::chat::telegram::ChatWorkTools::new(
             launch.hub.pool.clone(),
             Arc::clone(&supervisor),
         );
@@ -890,18 +890,9 @@ pub(super) async fn spawn_generation(
         #[cfg(feature = "hub-telegram")]
         router.register(WorkScopeKind::Telegram, chats.clone());
         #[cfg(feature = "hub-discord")]
-        router.register(WorkScopeKind::Discord, chats);
-    }
-    #[cfg(feature = "hub-slack")]
-    {
-        let mut slack = ferryx_hub::chat::slack_supervisor::SlackWorkTools::new(
-            launch.hub.pool.clone(),
-            Arc::clone(&supervisor),
-        );
-        if let Some(sessions) = sessions {
-            slack = slack.with_sessions(sessions);
-        }
-        router.register(WorkScopeKind::Slack, std::sync::Arc::new(slack));
+        router.register(WorkScopeKind::Discord, chats.clone());
+        #[cfg(feature = "hub-slack")]
+        router.register(WorkScopeKind::Slack, chats);
     }
     // Every conversation engine calls the same router: a core turn's tools and, when it is
     // configured, the mhc engine.

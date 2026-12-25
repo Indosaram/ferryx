@@ -359,19 +359,19 @@ pub(crate) fn channel_of_scope(scope: &ConversationScope) -> Option<OwnerChannel
     (scope.project_id.is_none() && numeric).then(|| owner_channel(chat))
 }
 
-/// The typed work tools of Telegram and Discord owner conversations. A request of a
-/// `telegram:<chat id>` or `discord:<channel id>` scope is
+/// The typed work tools of Telegram, Discord and Slack owner conversations. A request of a
+/// `telegram:<chat id>`, `discord:<channel id>` or `slack:...` scope is
 /// answered by the app's handler on that chat's channel ([`AppWorkTools`]): the same
 /// scope-to-actor path as the app and the hub's own events, acting only for the live Telegram
 /// turn the request carries. Every other scope is refused.
-pub struct TelegramWorkTools {
+pub struct ChatWorkTools {
     pool: SqlitePool,
     /// The hub generation the tools act in (its turns and its admissions).
     runtime: Arc<crate::supervisor::SupervisorRuntime>,
     sessions: Option<Arc<SessionTools>>,
 }
 
-impl TelegramWorkTools {
+impl ChatWorkTools {
     pub fn new(pool: SqlitePool, runtime: Arc<crate::supervisor::SupervisorRuntime>) -> Self {
         Self {
             pool,
@@ -388,11 +388,28 @@ impl TelegramWorkTools {
 }
 
 #[async_trait]
-impl WorkToolHandler for TelegramWorkTools {
+impl WorkToolHandler for ChatWorkTools {
     async fn handle(
         &self,
         request: WorkToolRequest,
     ) -> std::result::Result<Value, WorkToolRejection> {
+        // A Slack conversation has a thread identity, so only its live turn names its channel.
+        if request.scope.channel_key.starts_with("slack:") {
+            let Some(live) =
+                crate::supervisor::app_work::live_turn_channel(self.runtime.turns(), request.turn)
+                    .filter(|live| live.channel_key == request.scope.channel_key)
+            else {
+                return Err(WorkToolRejection::new(
+                    "SUPERVISOR_WORK_SCOPE",
+                    "no authenticated owner message is in flight for this conversation turn",
+                ));
+            };
+            let mut tools = AppWorkTools::on(self.pool.clone(), Arc::clone(&self.runtime), live);
+            if let Some(sessions) = &self.sessions {
+                tools = tools.with_sessions(sessions.clone());
+            }
+            return tools.handle(request).await;
+        }
         // A Discord owner channel (`discord:<channel id>`) takes the same path: the owner chats
         // share one scope-to-actor handler, registered separately for both kinds by the router.
         let Some(channel) = channel_of_scope(&request.scope)
@@ -886,7 +903,7 @@ impl Telegram {
                 }
                 acknowledge_receipt(&message.chat, message.message_id).await;
                 let request = self.open(&turn, &message).await;
-                if let Some(ended) = turn.command(&request).await {
+                if let Some(ended) = turn.command(&request, &self.engine).await {
                     return done(match ended {
                         Ended::Answered { posted } | Ended::Failed { posted } => {
                             Handled::Conversed { posted }
@@ -1033,7 +1050,7 @@ pub(crate) async fn resume(pool: &SqlitePool, control: Arc<dyn AgentControl>, me
     let id = message.message_id.to_string();
     let turn = telegram.owner_message(message, &id);
     let request = telegram.open(&turn, message).await;
-    if turn.command(&request).await.is_none() {
+    if turn.command(&request, &telegram.engine).await.is_none() {
         let message = message.clone();
         telegram.run(Queued { message, request }).await;
     }
@@ -2194,7 +2211,7 @@ pub(crate) mod stub_tests {
         let supervisor = harness.supervisor();
         let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
         supervisor.set_work_handler(
-            Arc::new(TelegramWorkTools::new(pool.clone(), Arc::clone(&runtime))),
+            Arc::new(ChatWorkTools::new(pool.clone(), Arc::clone(&runtime))),
             Arc::clone(&runtime),
         );
         let (telegram, _) = connector(&pool, Engine::Fixed(Arc::new(supervisor)));
@@ -2772,7 +2789,7 @@ pub(crate) mod stub_tests {
     /// A conversation that submits work in its turn, as the engine would, then answers
     /// `NO_REPLY`.
     struct QuietSubmit {
-        tools: TelegramWorkTools,
+        tools: ChatWorkTools,
     }
 
     #[async_trait]
@@ -2818,7 +2835,7 @@ pub(crate) mod stub_tests {
         let pool = owner_pool().await;
         let (base, calls) = serve_stub(Vec::new()).await;
         let quiet = Arc::new(QuietSubmit {
-            tools: TelegramWorkTools::new(
+            tools: ChatWorkTools::new(
                 pool.clone(),
                 crate::supervisor::SupervisorRuntime::of_test_thread(),
             ),
@@ -2850,7 +2867,7 @@ pub(crate) mod stub_tests {
     /// A conversation that calls the chat's work tools in its turn, as the engine would, and
     /// records what each call returned.
     struct ToolProbe {
-        tools: TelegramWorkTools,
+        tools: ChatWorkTools,
         seen: Mutex<Vec<String>>,
         results: Mutex<Vec<(&'static str, std::result::Result<Value, WorkToolRejection>)>>,
     }
@@ -2931,7 +2948,7 @@ pub(crate) mod stub_tests {
         let pool = owner_pool().await;
         let (base, calls) = serve_stub(Vec::new()).await;
         let probe = Arc::new(ToolProbe {
-            tools: TelegramWorkTools::new(
+            tools: ChatWorkTools::new(
                 pool.clone(),
                 crate::supervisor::SupervisorRuntime::of_test_thread(),
             ),
