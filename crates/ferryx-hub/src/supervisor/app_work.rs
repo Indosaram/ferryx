@@ -312,10 +312,24 @@ impl WorkToolHandler for AppWorkTools {
                         })?;
                         match (answered, question) {
                             (None, QuestionAnswer::Named(_)) => {
-                                return Err(WorkToolRejection::new(
-                                    "SUPERVISOR_QUESTION_INVALID",
-                                    "That clarification is stale or the answer is invalid.",
-                                ));
+                                // A turn run again after its first run answered the question
+                                // gets the goal that run admitted.
+                                let Some(outcome) = admission::admitted_before(&self.pool, &actor)
+                                    .await
+                                    .map_err(|error| refused(&error))?
+                                else {
+                                    return Err(WorkToolRejection::new(
+                                        "SUPERVISOR_QUESTION_INVALID",
+                                        "That clarification is stale or the answer is invalid.",
+                                    ));
+                                };
+                                turns.push_outcome(turn, &outcome);
+                                return serde_json::to_value(outcome).map_err(|error| {
+                                    WorkToolRejection::new(
+                                        "SUPERVISOR_WORK_INVALID",
+                                        &error.to_string(),
+                                    )
+                                });
                             }
                             // A bare number that picks none of the options answers nothing: the
                             // model's own submit stands.

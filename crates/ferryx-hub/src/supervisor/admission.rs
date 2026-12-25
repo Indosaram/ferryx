@@ -278,6 +278,17 @@ struct Source<'a> {
     body: &'a str,
 }
 
+impl<'a> Source<'a> {
+    /// The owner's message `actor` acts on.
+    fn of(actor: &'a ActorContext) -> Self {
+        Self {
+            adapter: actor.source_adapter,
+            message_id: actor.source_message_id.clone(),
+            body: &actor.source_body,
+        }
+    }
+}
+
 /// A request scope resolved against the authentic source and the owner's choices.
 struct Scope {
     project_id: String,
@@ -441,11 +452,7 @@ async fn submit_scoped(
             reason: "the owner asked a question; a question is answered, not launched".into(),
         });
     }
-    let source = Source {
-        adapter: actor.source_adapter,
-        message_id: actor.source_message_id.clone(),
-        body: &actor.source_body,
-    };
+    let source = Source::of(actor);
     // A replay answers from its dedupe row first, so the goal it admitted never refuses it.
     if let Some(outcome) = replay(pool, &identity, &source).await? {
         return Ok(outcome);
@@ -512,11 +519,7 @@ pub async fn submit_hub_work(
 ) -> Result<SubmitOutcome, AdmissionError> {
     crate::lanes::reconcile::await_startup().await;
     let identity = authenticate(pool, actor).await?;
-    let source = Source {
-        adapter: actor.source_adapter,
-        message_id: actor.source_message_id.clone(),
-        body: &actor.source_body,
-    };
+    let source = Source::of(actor);
     admit_scoped(
         pool,
         rt,
@@ -850,6 +853,16 @@ pub async fn adopt_session(
         turn_limit: None,
     };
     admit_scoped(pool, rt, &identity, actor, &source, &work, None, None, None).await
+}
+
+/// The outcome of the goal `actor`'s message already admitted, `None` when it admitted none:
+/// what a turn run again answers with when its first run got that far.
+pub(super) async fn admitted_before(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+) -> Result<Option<SubmitOutcome>, AdmissionError> {
+    let identity = authenticate(pool, actor).await?;
+    replay(pool, &identity, &Source::of(actor)).await
 }
 
 /// The goal an earlier admission of this source message created. Checked before any scope is
