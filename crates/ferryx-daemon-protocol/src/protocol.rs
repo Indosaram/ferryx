@@ -47,7 +47,6 @@ pub struct DaemonPermissionsSnapshot {
     pub bundle_name: Option<String>,
 }
 
-
 /// Advertised in `HandshakeOk.capabilities` (and `GetCapabilities`) by a daemon whose
 /// handshake already carries its full capability list, so clients skip a follow-up
 /// `GetCapabilities` round trip when a capability is absent.
