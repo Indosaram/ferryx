@@ -68,6 +68,7 @@ import {
   type DesktopChatIdentity,
   type DesktopChatTransport,
 } from "./desktopChat";
+import type { TerminalActivityState } from "./activity";
 import type { TerminalSession } from "./types";
 import { chatHostRefusalOf, sameChatHostRefusal, type ChatHostRefusal } from "./chatHostRefusal";
 import {
@@ -90,6 +91,8 @@ export const DESKTOP_CHAT_DEFAULT_POLL_MS = 2000;
 
 export interface UseDesktopChatArgs {
   readonly session: TerminalSession;
+  /** The agent's own observed turn state. Without an observation the pane is not running. */
+  readonly activityState?: TerminalActivityState | null;
   readonly identity: DesktopChatIdentity;
   readonly transport: DesktopChatTransport;
   /** Reads run only while visible; state survives being hidden. */
@@ -288,12 +291,18 @@ const INITIAL_IDLE_CLOCK: FollowUpIdleClock = {
   answeredKey: null,
 };
 
-function paneActivityForIdle(session: TerminalSession, exited: boolean): string | null {
+/**
+ * What the idle check may believe about a pane. `lifecycle` describes the terminal process, never
+ * the agent's turn, so it only says that there is no agent to observe yet, or no longer.
+ */
+function paneActivityForIdle(
+  session: TerminalSession,
+  exited: boolean,
+  activityState: TerminalActivityState | null,
+): string | null {
   if (exited) return "exited";
-  if (session.lifecycle === "working") return "working";
-  if (session.lifecycle === "waiting") return "waiting";
   if (session.lifecycle === "starting") return "starting";
-  return "idle";
+  return activityState;
 }
 
 /** Mutations are never aborted: an aborted submit could still have landed. They are fenced instead. */
@@ -307,6 +316,7 @@ interface Lane {
 
 export function useDesktopChat({
   session,
+  activityState = null,
   identity,
   transport,
   visible,
@@ -1235,14 +1245,14 @@ export function useDesktopChat({
   const unknownHeld = target !== null && referenceDrafts.isUnknownHeld(target);
   const draft = target === null ? looseDraft : referenceDrafts.read(target).text;
   const prompt = exited ? null : live.prompt;
-  const isRunning = !exited && (session.lifecycle === "working" || prompt !== null);
+  const isRunning = !exited && (activityState === "working" || prompt !== null);
   isRunningRef.current = isRunning;
 
   const queuedMessages = target === null ? [] : referenceFollowUps.read(target);
   const canDrainFollowUps = !exited && live.page?.composer?.followUp.queue === true;
   const observedIdle = referenceChatObservedIdle({
     tabPresent: visible && target !== null && !exited,
-    activity: paneActivityForIdle(session, exited),
+    activity: paneActivityForIdle(session, exited, activityState),
     promptPresent: prompt !== null,
     promptKnown: live.promptKnown,
     requireExplicitIdle: target !== null && referenceFollowUps.requiresExplicitIdle(target),

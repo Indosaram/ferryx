@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { DesktopChatPane } from "./DesktopChatPane";
 import type { RenderChatPaneArgs } from "./TerminalSplitView";
+import type { TerminalActivityState } from "../lib/activity";
 import type { DesktopChatIdentity } from "../lib/desktopChat";
 import { desktopChatIdentity, desktopChatFileStagingTransport, desktopChatIpcTransport } from "../lib/desktopChatIpc";
 import { DESKTOP_CHAT_FILE_CAPABILITY, type DesktopChatFileStaging } from "../lib/desktopChatLane";
@@ -13,6 +14,7 @@ export function LocalChatPane({
   leafId,
   session,
   agentType,
+  activityState,
   active,
   visible,
   onShowTerminal,
@@ -25,7 +27,7 @@ export function LocalChatPane({
   continuationOffers,
   onContinueInNewPane,
   continuationHeld,
-}: RenderChatPaneArgs) {
+}: RenderChatPaneArgs & { activityState?: TerminalActivityState | null }) {
   const chatSession = useMemo(() => (session.agentType || !agentType ? session : { ...session, agentType }), [session, agentType]);
   const { toolCallVisibility, announceLevel } = usePaneChatPreferences();
   const [identity, setIdentity] = useState<DesktopChatIdentity | null>(null);
@@ -106,6 +108,7 @@ export function LocalChatPane({
     <ChatDensityProvider value="desktop">
       <DesktopChatPane
         session={chatSession}
+        activityState={activityState}
         visible={visible}
         active={active}
         onViewTerminal={onShowTerminal}

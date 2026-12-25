@@ -19,6 +19,7 @@ import type { HostSttOption } from "../remote/chat/useMultiDictation";
 import { usePaneChatPreferences } from "../lib/usePaneChatPreferences";
 import { desktopVoicePort } from "../lib/voiceCallPort";
 import { useVoiceConversation } from "../lib/useVoiceConversation";
+import type { TerminalActivityState } from "../lib/activity";
 import type { TerminalSession } from "../lib/types";
 
 function fallbackWorkspaceLabel(session: TerminalSession): string | undefined {
@@ -35,6 +36,8 @@ function fallbackWorkspaceLabel(session: TerminalSession): string | undefined {
 
 export interface DesktopChatPaneProps {
   readonly session: TerminalSession;
+  /** The agent's observed turn state; absent means nothing has been observed, not running. */
+  readonly activityState?: TerminalActivityState | null;
   readonly visible: boolean;
   /**
    * Whether the user is looking at this pane. A background tab or the other leaf of a split is
@@ -71,6 +74,7 @@ export interface DesktopChatPaneProps {
 
 export function DesktopChatPane({
   session,
+  activityState = null,
   visible,
   active,
   onViewTerminal,
@@ -95,7 +99,7 @@ export function DesktopChatPane({
   onCopyImage,
   headerActions,
 }: DesktopChatPaneProps) {
-  const lane = useDesktopChat({ session, identity, transport, visible, pollMs, fileStaging });
+  const lane = useDesktopChat({ session, activityState, identity, transport, visible, pollMs, fileStaging });
   // A pane nobody pointed at is not the active one; a caller that says nothing gets the
   // single-pane behaviour (visible implies active).
   const paneActive = active ?? visible;

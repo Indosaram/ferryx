@@ -11,6 +11,7 @@ import {
 import { DESKTOP_CHAT_FILE_CAPABILITY, type DesktopChatFileStaging } from "../lib/desktopChatLane";
 import { ReferenceFileError, referenceSha256Hex } from "../remote/chat/referenceFiles";
 import type { ReferenceHistoryPage, ReferencePrompt } from "../remote/chat/referenceTypes";
+import type { TerminalActivityState } from "../lib/activity";
 import type { TerminalSession } from "../lib/types";
 
 // Capture the workspace props each mount receives, then render the real component, so the
@@ -100,12 +101,12 @@ function handlers(overrides: Partial<MockHandlers> = {}): MockHandlers {
   };
 }
 
-function mount(s: TerminalSession, h = handlers(), onViewTerminal = vi.fn()) {
+function mount(s: TerminalSession, h = handlers(), onViewTerminal = vi.fn(), activityState?: TerminalActivityState) {
   const transport = desktopChatTransportFrom(h);
   capturedWorkspaceProps.calls.length = 0;
   capturedPromptProps.calls.length = 0;
   const view = render(
-    <DesktopChatPane session={s} visible onViewTerminal={onViewTerminal} transport={transport} identity={{ hostId: "local" }} pollMs={0} />,
+    <DesktopChatPane session={s} activityState={activityState} visible onViewTerminal={onViewTerminal} transport={transport} identity={{ hostId: "local" }} pollMs={0} />,
   );
   return { view, h, transport, onViewTerminal };
 }
@@ -182,13 +183,13 @@ describe("DesktopChatPane", () => {
   });
 
   it("stops a working agent with its provider interrupt, and refuses where the agent is unknown", async () => {
-    const working = mount(session({ lifecycle: "working" }));
+    const working = mount(session(), undefined, undefined, "working");
     fireEvent.click(await screen.findByTestId("stop-button"));
     await waitFor(() => expect(working.h.stop).toHaveBeenCalledTimes(1));
     expect(working.h.stop.mock.calls[0][0].params).toEqual({ capability: "providerInterrupt" });
     cleanup();
 
-    const shell = mount(session({ lifecycle: "working", agentType: null }));
+    const shell = mount(session({ agentType: null }), undefined, undefined, "working");
     fireEvent.click(await screen.findByTestId("stop-button"));
     expect(await screen.findByTestId("chat-history-warning")).toHaveTextContent("Stop isn't available");
     expect(shell.h.stop).not.toHaveBeenCalled();

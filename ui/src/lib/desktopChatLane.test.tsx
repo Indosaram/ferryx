@@ -8,6 +8,7 @@ import {
 } from "./desktopChatLane";
 import { ReferenceFileError, referenceSha256Hex } from "../remote/chat/referenceFiles";
 import type { ReferenceSubmitPayload } from "../remote/chat/referenceTypes";
+import type { TerminalActivityState } from "./activity";
 import type { TerminalSession } from "./types";
 
 let sequence = 0;
@@ -203,7 +204,7 @@ describe("desktopChatLane follow-up queue, controls, and workspace files", () =>
       workspaceId: "ws",
       worktree: null,
       backendSessionId: `queue-backend-${sequence}`,
-      lifecycle: "working",
+      lifecycle: "running",
       ownerId: "owner",
       daemonEpoch: "1",
       agentType: "claude",
@@ -238,15 +239,16 @@ describe("desktopChatLane follow-up queue, controls, and workspace files", () =>
     });
 
     const { result, rerender } = renderHook(
-      ({ session }: { session: TerminalSession }) =>
+      ({ activityState }: { activityState: TerminalActivityState }) =>
         useDesktopChat({
-          session,
+          session: baseSession,
+          activityState,
           identity: { hostId: "local" },
           transport,
           visible: true,
           pollMs: 0,
         }),
-      { initialProps: { session: baseSession } },
+      { initialProps: { activityState: "working" } as { activityState: TerminalActivityState } },
     );
 
     await vi.waitFor(() => expect(result.current.composerCapabilities?.followUp.queue).toBe(true));
@@ -269,10 +271,46 @@ describe("desktopChatLane follow-up queue, controls, and workspace files", () =>
     });
     expect(result.current.queuedMessages.map((row) => row.text)).toEqual(["edited follow-up"]);
 
-    rerender({ session: { ...baseSession, lifecycle: "running" } });
+    rerender({ activityState: "done" });
     await vi.waitFor(() => expect(submitted).toEqual(["edited follow-up"]));
     await vi.waitFor(() => expect(result.current.queuedMessages).toHaveLength(0));
   });
+
+  it.each([null, "done"] as const)(
+    "does not call a fresh pane running while its agent rests (activity %s)",
+    async (activityState) => {
+      sequence += 1;
+      const session: TerminalSession = {
+        id: `fresh-pane-${sequence}`, cwd: "/repo", workspaceId: "ws", worktree: null,
+        backendSessionId: `fresh-backend-${sequence}`,
+        // A spawned tab stays "working" for as long as its terminal process does.
+        lifecycle: "working", ownerId: "owner", daemonEpoch: "1", agentType: "claude",
+      };
+      const submitted: string[] = [];
+      const transport = desktopChatTransportFrom({
+        history: async () => ({ ok: true, data: {
+          source: "claude-transcript", availability: "native", turns: [], hasMore: false, generation: "g1",
+          composer: { models: null, options: [], slashCommands: [], followUp: { queue: true, steer: false } },
+        } }),
+        prompt: async () => ({ ok: true, data: { prompt: null, screenRevision: null } }),
+        submit: async (request) => {
+          submitted.push(request.params.text);
+          return { ok: true, data: null };
+        },
+        stop: async () => ({ ok: true, data: null }),
+        answer: async () => ({ ok: true, data: null }),
+        resolvePrompt: async () => ({ ok: true, data: null }),
+      });
+      const { result } = renderHook(() => useDesktopChat({
+        session, activityState, identity: { hostId: "local" }, transport, visible: true, pollMs: 0,
+      }));
+      await vi.waitFor(() => expect(result.current.composerCapabilities?.followUp.queue).toBe(true));
+      expect(result.current.isRunning).toBe(false);
+      expect(result.current.queueMessage("hello")).toBe(false);
+      await act(async () => { expect(result.current.send("hello")).toBe(true); });
+      await vi.waitFor(() => expect(submitted).toEqual(["hello"]));
+    },
+  );
 
   it("applies live controls, rejects start-only controls, and holds after an unknown outcome", async () => {
     sequence += 1;
