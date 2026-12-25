@@ -19,7 +19,7 @@ Ferryx can run in two primary launch modes:
 
 Background terminal PTY processes, workspace state, agent extension hooks, session persistence, and client connections are coordinated by the daemon over a local Unix domain socket (`src-tauri/src/daemon/server.rs:980-1093,1306-1380,1456-1523`). Live child PTY processes do not survive host reboots or daemon restarts. Session layouts and remote session descriptors are saved to disk (`src-tauri/src/daemon/server.rs:1013-1017,1896-1913`).
 
-When configured, the daemon also runs the remote gateway HTTP and WebSocket server (`src-tauri/src/remote/server.rs:2132-2161,2203-2380`). Web browsers or remote Ferryx desktop clients can connect over a local network, a Tailscale tailnet, or a reverse relay tunnel.
+When configured, the daemon also runs the remote gateway HTTP and WebSocket server (`src-tauri/src/remote/server.rs:2132-2161,2203-2380`). The Ferryx desktop app on another computer can connect over a local network, a Tailscale tailnet, or a reverse relay tunnel. The Ferryx mobile app connects through the default relay (`https://relay.ferryx.dev`) only. The gateway serves no web page; opening its address in a browser answers 404.
 
 ### Internal Identifiers and Compatibility Paths
 
@@ -387,7 +387,7 @@ systemd-run --user --unit=build-$$ --collect --quiet \
 
 ## 6. Remote Gateway Configuration
 
-The remote gateway allows external Ferryx desktop clients or web browsers to connect to your headless server.
+The remote gateway allows the Ferryx desktop and mobile apps to connect to your headless server. There is no browser client.
 
 ### Network Modes
 
@@ -539,7 +539,9 @@ in the desktop app with Add machine > SSH.
 ### Step 3: Clients
 
 A desktop signed in to the same account adds the machine by itself and redeems its grant inside the
-end-to-end encrypted attach tunnel. A phone or browser signs in with the same account.
+end-to-end encrypted attach tunnel. The Ferryx mobile app signs in
+with the same account, but currently only on the default relay (`https://relay.ferryx.dev`), so it cannot
+reach a machine enrolled with your own account service yet.
 
 ### Listing Paired Devices
 
@@ -639,15 +641,15 @@ Ferryx stores data across several categories:
   * Linux default: `$XDG_DATA_HOME/com.ferryx.app/ssh_hosts.json` or `$HOME/.local/share/com.ferryx.app/ssh_hosts.json` (`src-tauri/src/daemon/server.rs:861-873`). Only relocated to `<FERRYX_DATA_DIR>/ssh_hosts.json` when `FERRYX_DATA_DIR` is explicitly set.
 * **Worktree Caches:**
   * `.orca-worktrees/` inside git repositories (`src-tauri/src/worktree/manager.rs:15`).
-* **Client Browser Local Storage:**
-  * Client web browsers and desktop webviews store bearer tokens and UI preferences in `localStorage` (`ui/src/App.tsx:2826`, `ui/src/lib/remoteClient.ts:17`). These tokens remain on the client machine and are not affected by server directory deletion.
+* **Client App Storage:**
+  * The Ferryx desktop and mobile apps keep UI preferences in their webview's `localStorage`, and the mobile app also keeps its host access tokens there (`getRemoteAuthToken` in `ui/src/lib/remoteClient.ts`). This data stays on the client device and is not affected by server directory deletion.
 
 ### Storage Deletion Scope
 
 To reset server state, stop the daemon first to prevent it from rewriting files.
 Deleting `~/.ferryx/`, `$HOME/.local/share/rorca/` (or `$XDG_DATA_HOME/rorca/`), and `$HOME/.local/share/com.ferryx.app/` (or `$XDG_DATA_HOME/com.ferryx.app/`) removes configurations, keys, checkpoints, and SSH host records.
 Also remove `/tmp/rorca-<UID>/` to clear runtime session descriptors and sockets.
-Deleting server directories does not clear browser `localStorage` on client machines.
+Deleting server directories does not clear the app storage on client devices.
 
 ### Environment Variable Overrides
 

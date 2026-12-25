@@ -5,11 +5,11 @@ description: Complete operations guide for building, deploying, configuring, and
 
 Ferryx connects remote clients and headless daemons over WebSocket tunnels brokered by `ferryx-relay`. You can run your own relay instance on any standard Linux server, VPS, or container environment.
 
-This guide provides an end-to-end operational reference for building the binary from source, serving HTTPS (directly with built-in Let's Encrypt certificates, or behind a reverse proxy), managing environment variables, enrolling desktop and headless daemons, connecting mobile browsers, and maintaining daemon uptime.
+This guide provides an end-to-end operational reference for building the binary from source, serving HTTPS (directly with built-in Let's Encrypt certificates, or behind a reverse proxy), managing environment variables, enrolling desktop and headless daemons, connecting from the Ferryx desktop app, and maintaining daemon uptime.
 
 ### Relay and the direct path
 
-Every paired session starts on the relay. Between two Ferryx machines (not browsers), the relay also carries the signed offer/answer exchange for a direct, end-to-end encrypted QUIC path. When that path comes up, live terminal streams move onto it without restarting the session, and they fall back to the relay if it breaks. Your relay therefore still matters for direct sessions: it is the signaling channel and the fallback, but it does not carry the direct traffic itself.
+Every paired session starts on the relay. Between two Ferryx machines, the relay also carries the signed offer/answer exchange for a direct, end-to-end encrypted QUIC path. When that path comes up, live terminal streams move onto it without restarting the session, and they fall back to the relay if it breaks. Your relay therefore still matters for direct sessions: it is the signaling channel and the fallback, but it does not carry the direct traffic itself.
 
 The direct path needs outbound UDP and IPv4 on both machines; networks that block non-443 traffic keep the pair on the relay. On an account relay, the host also needs a valid account lease. Lease and peer records are verified against the account public key, which each machine pins from your relay's `/api/account/v1/public-key` when it enrolls (`FERRYX_RELAY_ACCOUNT_PUBLIC_KEY` overrides it). Machines enrolled to the same account trust each other's direct-path keys through a record signed by the account service; because that service runs inside `ferryx-relay`, whoever operates the relay host is part of that trust. Manually pinned keys (`ferryx direct-trust`) always take precedence, and `FERRYX_DIRECT_AUTO_TRUST=0` turns automatic trust off.
 
@@ -20,7 +20,7 @@ The Ferryx network topology separates authentication authority from data transpo
 ```text
 +-------------------------------------------------------------+
 |                     REMOTE CLIENT                           |
-|       (Mobile browser, desktop remote view, or web)         |
+|         (Ferryx desktop app on another computer)            |
 +------------------------------+------------------------------+
                                |
             1. Authenticate &  |  3. Attach via WebSocket
@@ -526,7 +526,7 @@ before it forwards anything to the host.
 
 In Ferryx, pseudoterminals (PTYs) belong strictly to the background daemon process (`ferryx --daemon`), not the GUI shell:
 
-- Closing the desktop window, quitting the GUI app, or disconnecting a mobile web session does **not** stop running terminal sessions.
+- Closing the desktop window, quitting the GUI app, or disconnecting a remote client does **not** stop running terminal sessions.
 - Commands like `pkill -f ferryx` or terminating background daemon PTY master file descriptors will abruptly kill all running agent workflows, compilers, and active child shells.
 - Never restart or terminate the background daemon during ordinary operations.
 - Upgrade through the supported rolling-handover procedure in the [local release runbook](https://github.com/Indosaram/ferryx/blob/main/docs/releases/LOCAL_RELEASE_RUNBOOK.md); do not restart a session-owning daemon as a configuration shortcut.
