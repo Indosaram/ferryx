@@ -29,7 +29,7 @@ use super::SupervisorRuntime;
 use crate::checkpoint_import::write_private_file;
 use crate::error::{HubError, Result};
 use crate::supervisor::scope::ConversationScope;
-use crate::supervisor::instructions::PLAN_INSTRUCTIONS;
+use crate::supervisor::instructions::{PLAN_INSTRUCTIONS, SUPERVISOR_INSTRUCTIONS};
 use crate::usage::ModelCall;
 use crate::running_bot::BotSlot;
 
@@ -527,7 +527,7 @@ impl AgentCore {
         mcp: bool,
         message: &str,
     ) -> Result<String> {
-        let mut out = format!("{ROLE}\n\n{PLAN_INSTRUCTIONS}\n\n");
+        let mut out = format!("{ROLE}\n\n{SUPERVISOR_INSTRUCTIONS}\n{PLAN_INSTRUCTIONS}");
         if mcp {
             let names: Vec<&str> = tools.mcp.iter().map(|server| server.name.as_str()).collect();
             out.push_str(&format!("Orchestration tools: MCP server {}.\n", names.join(", ")));
