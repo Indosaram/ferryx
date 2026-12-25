@@ -54,6 +54,8 @@ async fn panel_lanes_suppresses_identical_content_but_publishes_pr_and_settle_ch
         title: "Ledger".into(),
         head_branch: "lane/ledger".into(),
         observed_at: now.into(),
+        head_sha: None,
+        checks_state: None,
     });
     publish_panel_lanes(&model);
     let merged = next_lanes().expect("PR change frame");
