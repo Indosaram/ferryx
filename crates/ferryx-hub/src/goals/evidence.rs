@@ -664,9 +664,10 @@ pub async fn collect_for_run<C: AgentControl + ?Sized>(
                     .pop();
                     drop(pinned);
                     match check {
-                        Some(check) => {
-                            (check.passed, format!("{}: {}{own}", check.signal, check.detail))
-                        }
+                        Some(check) => (
+                            check.passed,
+                            format!("{}: {}{own}", check.signal, check.detail),
+                        ),
                         None => (false, "the check did not run".to_owned()),
                     }
                 }

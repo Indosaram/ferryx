@@ -375,7 +375,386 @@ fn command_result(
         Ok((true, _, stdout)) => SignalResult {
             signal: label,
             passed: stdout_regex.is_none_or(|pattern| {
-                regex::Regex::new(pattern).is_ok_and(|re| re.is_match(&stdout))
+                // `//! Done-signal grammar ported from omo-gateway. Checks of a local lane run here; checks of a
+//! paired-host lane read that host's worktree through [`crate::paired_lane`].
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+pub enum SignalParseError {
+    #[error("signals list is empty")]
+    Empty,
+    #[error("unknown signal kind: {0}")]
+    UnknownKind(String),
+    #[error("uncheckable command: {0}")]
+    UncheckableCommand(String),
+    #[error("malformed JSON value: {0}")]
+    MalformedJson(String),
+    #[error("invalid regex: {0}")]
+    InvalidRegex(String),
+    #[error("invalid syntax: {0}")]
+    InvalidSyntax(String),
+}
+
+/// One done check: the typed model lanes and supervisor goals share. Stored as JSON (the
+/// `kind` tag) in `lanes.done_signals` and in a goal requirement's `verifier`; the text grammar
+/// of [`parse_signals`] reads the older one-line form. Model-facing names are accepted as
+/// aliases: `pr_merged` (`repo`, `number` or `branch`), `file_hash`, `http` (`body_pattern`),
+/// `stdout_pattern`, `timeout`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DoneSignal {
+    /// A pull request is merged, named by number or by its head branch.
+    #[serde(alias = "pr_merged")]
+    Merged {
+        #[serde(alias = "repo")]
+        owner_repo: String,
+        #[serde(default, alias = "number", skip_serializing_if = "Option::is_none")]
+        pr_number: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+    },
+    Closed {
+        owner_repo: String,
+        issue_number: u64,
+    },
+    Published {
+        package: String,
+        version: String,
+    },
+    /// A program run without a shell (`argv`), in `cwd` (relative to the worktree), within
+    /// `timeout_secs` (at most [`MAX_COMMAND_TIMEOUT_SECS`]); it passes on exit 0 and, when
+    /// given, a stdout match of `stdout_regex`.
+    Command {
+        argv: Vec<String>,
+        #[serde(
+            default,
+            alias = "stdout_pattern",
+            skip_serializing_if = "Option::is_none"
+        )]
+        stdout_regex: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, alias = "timeout", skip_serializing_if = "Option::is_none")]
+        timeout_secs: Option<u64>,
+    },
+    /// A file's content: with `sha256` it is a `file_hash` check. A bare existence check is
+    /// something a worker can create itself, so admission never accepts one.
+    #[serde(alias = "file_hash")]
+    File {
+        path: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
+    },
+    /// A JSON file's field (`pointer`, RFC 6901) equals `equals`: a string field compares as
+    /// text, any other value by its JSON rendering.
+    JsonField {
+        path: PathBuf,
+        pointer: String,
+        equals: String,
+    },
+    #[serde(alias = "http")]
+    Url {
+        url: String,
+        #[serde(default = "default_http_status")]
+        status: u16,
+        #[serde(
+            default,
+            alias = "body_pattern",
+            skip_serializing_if = "Option::is_none"
+        )]
+        body_regex: Option<String>,
+    },
+    /// Nothing Ferryx can run: the owner answers `question`. The explicit last resort, held for
+    /// the owner after every other check passed; the owner's waiver is the confirmation.
+    OwnerConfirms {
+        question: String,
+    },
+}
+
+/// Longest a command check may run; a longer `timeout_secs` is refused at admission.
+pub const MAX_COMMAND_TIMEOUT_SECS: u64 = 120;
+
+fn default_http_status() -> u16 {
+    200
+}
+
+impl DoneSignal {
+    /// A command check with only an argv.
+    pub fn command(argv: Vec<String>) -> Self {
+        DoneSignal::Command {
+            argv,
+            stdout_regex: None,
+            cwd: None,
+            timeout_secs: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignalResult {
+    pub signal: String,
+    pub passed: bool,
+    pub detail: String,
+}
+
+/// Checks `signals` against the lane worktree `cwd` on the lane's host: here for a local lane,
+/// and on paired host `host_id` (where `cwd` is that host's path) otherwise.
+pub async fn check_signals_for_host(
+    signals: &[DoneSignal],
+    cwd: &Path,
+    host_id: Option<&str>,
+) -> Vec<SignalResult> {
+    match host_id.filter(|host| crate::paired_lane::is_paired(Some(host))) {
+        Some(host) => check_signals_on_host(signals, cwd, host).await,
+        None => check_signals(signals, cwd).await,
+    }
+}
+
+/// [`check_signals`] on paired host `host`, with the same rules: a command runs there without a
+/// shell within [`MAX_COMMAND_TIMEOUT_SECS`], a file is read from the lane worktree (a path that
+/// leaves it fails), and `pr_merged`/`http` checks, which read no worktree, run on this hub. A
+/// host that cannot run checks fails each one with
+/// [`crate::supervisor::completion::REMOTE_CHECK_UNAVAILABLE`] and its reason.
+async fn check_signals_on_host(
+    signals: &[DoneSignal],
+    cwd: &Path,
+    host: &str,
+) -> Vec<SignalResult> {
+    let paired = crate::paired_lane::current();
+    let mut results = Vec::with_capacity(signals.len());
+    for signal in signals {
+        let result = match signal {
+            DoneSignal::Merged { .. }
+            | DoneSignal::Url { .. }
+            | DoneSignal::OwnerConfirms { .. } => check_one(signal, cwd).await,
+            _ => check_one_on_host(paired.as_ref(), host, signal, cwd).await,
+        };
+        results.push(result);
+    }
+    results
+}
+
+/// `relative` inside `root` on a paired host: refused when absolute or when it climbs out.
+fn jailed(root: &Path, relative: &Path) -> Result<String, String> {
+    use std::path::Component;
+    let text = relative.to_string_lossy();
+    let escapes = relative.is_absolute()
+        || text.starts_with('/')
+        || text.starts_with('\\')
+        || text.get(1..2) == Some(":")
+        || relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
+        || text.split(['/', '\\']).any(|part| part == "..");
+    if escapes {
+        return Err(format!("{text} is outside the lane worktree"));
+    }
+    Ok(root.join(relative).to_string_lossy().into_owned())
+}
+
+async fn check_one_on_host(
+    paired: &dyn crate::paired_lane::PairedLaneHost,
+    host: &str,
+    signal: &DoneSignal,
+    cwd: &Path,
+) -> SignalResult {
+    use crate::supervisor::completion::REMOTE_CHECK_UNAVAILABLE;
+    let root = cwd.to_string_lossy();
+    let refused = |label: String, refusal: crate::paired_lane::HostRefusal| SignalResult {
+        signal: label,
+        passed: false,
+        detail: format!("{REMOTE_CHECK_UNAVAILABLE}: host {host}: {refusal}"),
+    };
+    match signal {
+        DoneSignal::File { path, sha256 } => {
+            let label = format!("file {}", path.display());
+            if let Err(refusal) = paired.check_capability(host).await {
+                return refused(label, refusal);
+            }
+            let read = read_on_host(paired, host, &root, path).await;
+            file_result(label, sha256.as_deref(), read, path.display().to_string())
+        }
+        DoneSignal::JsonField {
+            path,
+            pointer,
+            equals,
+        } => {
+            let label = format!("json_field {}{pointer}", path.display());
+            if let Err(refusal) = paired.check_capability(host).await {
+                return refused(label, refusal);
+            }
+            json_result(
+                label,
+                pointer,
+                equals,
+                read_on_host(paired, host, &root, path).await,
+            )
+        }
+        DoneSignal::Command {
+            argv,
+            stdout_regex,
+            cwd: subdir,
+            timeout_secs,
+        } => {
+            let label = format!("command {argv:?}");
+            if argv.is_empty() {
+                return SignalResult {
+                    signal: label,
+                    passed: false,
+                    detail: "empty argv".into(),
+                };
+            }
+            let dir = match subdir {
+                Some(subdir) => match jailed(cwd, Path::new(subdir)) {
+                    Ok(dir) => dir,
+                    Err(detail) => {
+                        return SignalResult {
+                            signal: label,
+                            passed: false,
+                            detail,
+                        }
+                    }
+                },
+                None => root.clone().into_owned(),
+            };
+            let limit = command_limit(*timeout_secs);
+            match paired.run_command(host, &dir, argv, limit).await {
+                Ok(run) => command_result(
+                    label,
+                    stdout_regex.as_deref(),
+                    Ok((
+                        run.exit_code == Some(0),
+                        run.exit_code
+                            .map_or_else(|| "a signal".to_owned(), |code| code.to_string()),
+                        run.stdout,
+                    )),
+                ),
+                Err(refusal) if refusal.code == "TIMED_OUT" => SignalResult {
+                    signal: label,
+                    passed: false,
+                    detail: "timed out".into(),
+                },
+                Err(refusal) => refused(label, refusal),
+            }
+        }
+        other => SignalResult {
+            signal: format!("{other:?}"),
+            passed: false,
+            detail: "not checked by the in-process hub".into(),
+        },
+    }
+}
+
+/// The bytes of `path` (relative, inside the worktree `root`) on paired host `host`.
+async fn read_on_host(
+    paired: &dyn crate::paired_lane::PairedLaneHost,
+    host: &str,
+    root: &str,
+    path: &Path,
+) -> Result<Vec<u8>, String> {
+    let relative = jailed(Path::new(""), path)?;
+    paired
+        .read_file(
+            host,
+            root,
+            &relative,
+            crate::paired_lane::CHECK_FILE_MAX_BYTES,
+        )
+        .await
+        .map_err(|refusal| refusal.to_string())
+}
+
+fn command_limit(timeout_secs: Option<u64>) -> Duration {
+    Duration::from_secs(
+        timeout_secs
+            .unwrap_or(MAX_COMMAND_TIMEOUT_SECS)
+            .clamp(1, MAX_COMMAND_TIMEOUT_SECS),
+    )
+}
+
+fn sha256_matches(bytes: &[u8], expected: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    let actual = Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    actual.eq_ignore_ascii_case(expected)
+}
+
+/// A file check's result from the bytes read (or why they were not).
+fn file_result(
+    label: String,
+    sha256: Option<&str>,
+    read: Result<Vec<u8>, String>,
+    shown: String,
+) -> SignalResult {
+    match read {
+        Err(detail) => SignalResult {
+            signal: label,
+            passed: false,
+            detail,
+        },
+        Ok(bytes) => SignalResult {
+            signal: label,
+            passed: sha256.is_none_or(|expected| sha256_matches(&bytes, expected)),
+            detail: shown,
+        },
+    }
+}
+
+/// A JSON field check's result from the bytes read (or why they were not).
+fn json_result(
+    label: String,
+    pointer: &str,
+    equals: &str,
+    read: Result<Vec<u8>, String>,
+) -> SignalResult {
+    let value = read.and_then(|bytes| {
+        serde_json::from_slice::<serde_json::Value>(&bytes)
+            .map_err(|error| format!("not JSON: {error}"))
+    });
+    match value {
+        Err(detail) => SignalResult {
+            signal: label,
+            passed: false,
+            detail,
+        },
+        Ok(value) => match value.pointer(pointer) {
+            None => SignalResult {
+                signal: label,
+                passed: false,
+                detail: format!("{pointer} is not in the file"),
+            },
+            Some(found) => {
+                let text = match found {
+                    serde_json::Value::String(text) => text.clone(),
+                    other => other.to_string(),
+                };
+                SignalResult {
+                    signal: label,
+                    passed: text == equals,
+                    detail: format!("found {text}"),
+                }
+            }
+        },
+    }
+}
+
+/// A command check's result from how it ended: (succeeded, the exit shown, stdout), or why it
+/// did not run.
+fn command_result(
+    label: String,
+    stdout_regex: Option<&str>,
+    ended: Result<(bool, String, String), String>,
+) -> SignalResult {
+    match ended {
+        Ok((true, _, stdout)) => SignalResult {
+            signal: label,
+            passed: stdout_regex.is_none_or(|pattern| {
+ does not match before a final newline, so the output counts without it too.
+                regex::Regex::new(pattern)
+                    .is_ok_and(|re| re.is_match(&stdout) || re.is_match(stdout.trim_end()))
             }),
             detail: stdout.trim().to_owned(),
         },

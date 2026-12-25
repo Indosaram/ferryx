@@ -56,5 +56,6 @@
     "plan": "read-only",
     "auto": "auto",
     "full_access": "full-access"
-  }
+  },
+  "configuredModel": ["codex", "codex-app", "omp"]
 }

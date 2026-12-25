@@ -793,7 +793,9 @@ impl AppWorkTools {
                     .get("revision")
                     .and_then(Value::as_i64)
                     .unwrap_or_default();
-                turns.update(turn, |record| record.corrected.push((goal_id.clone(), revision)));
+                turns.update(turn, |record| {
+                    record.corrected.push((goal_id.clone(), revision))
+                });
                 Ok(corrected)
             }
             WorkToolCall::Cancel { goal_id } => {

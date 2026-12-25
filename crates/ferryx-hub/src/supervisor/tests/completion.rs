@@ -706,10 +706,9 @@ async fn a_verifier_missing_from_the_admitted_revision_waits_for_the_owner() {
         .clone();
     requirement.verifier = product.into();
     let requirements = [requirement];
-    let unpinned =
-        crate::goals::evidence::unpinned_verifiers(&pool, &lane, None, &requirements)
-            .await
-            .unwrap();
+    let unpinned = crate::goals::evidence::unpinned_verifiers(&pool, &lane, None, &requirements)
+        .await
+        .unwrap();
     assert!(unpinned.is_empty(), "{unpinned:?}");
     for (output, passed) in [("echo WRONG", false), ("echo READY", true)] {
         std::fs::write(repo.0.join("check.sh"), output).unwrap();

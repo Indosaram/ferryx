@@ -20,6 +20,10 @@ struct Table {
     presets: HashMap<String, String>,
     /// What is proven about each harness id for a turn nobody with the owner's rights sent.
     unattended: HashMap<String, Unattended>,
+    /// Harness ids whose driver names a model of its own when none is asked for, but runs the one
+    /// the user configured in the harness when it is given an empty name.
+    #[serde(rename = "configuredModel")]
+    configured_model: Vec<String>,
 }
 
 /// The presets under which a harness keeps its own asking policy and has everything it still
@@ -81,6 +85,11 @@ pub fn unattended_preset(
     who: Unattendee,
 ) -> std::result::Result<&'static str, String> {
     TABLE.unattended_preset(harness, who)
+}
+
+/// Whether an empty model name makes `harness` run the model its own settings name.
+pub fn runs_configured_model(harness: &str) -> bool {
+    TABLE.configured_model.iter().any(|id| id == harness)
 }
 
 /// The harness arguments that limit a turn to `toolsets` (none for an empty list), or why the
