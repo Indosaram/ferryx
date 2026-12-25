@@ -807,6 +807,28 @@ describe("SupervisorChatSurface", () => {
     fireEvent.click(screen.getByTestId("chat-outbox-discard-oldest"));
 
     await waitFor(() => expect(fake.calls).toContainEqual({ op: "outboxDiscard", requestId: "req-old-f" }));
+    await waitFor(() => expect(screen.queryByTestId("chat-outbox-full-banner")).toBeNull());
+    expect(screen.queryByTestId("chat-send-error")).toBeNull();
+  });
+
+  it("drops the CHAT_OUTBOX_FULL banner once a queued message is delivered, not before", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Release plan");
+    fake.state.outbox = [outboxEntry("req-1", "queued"), outboxEntry("req-2", "queued")];
+    fake.failNext("sendTurn", { code: "CHAT_OUTBOX_FULL", message: "outbox full" });
+    render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" threadId="thr-a" />);
+    await waitFor(() => expect(screen.getAllByTestId("chat-queued-turn")).toHaveLength(2));
+    typeAndSend("overflow message");
+    await screen.findByTestId("chat-outbox-full-banner");
+
+    const outboxChanged = () => act(async () => fake.emit({ kind: "outboxChanged", machineId: "mach-fake", queued: 0, failed: 0 }));
+    await outboxChanged();
+    expect(screen.getByTestId("chat-outbox-full-banner")).toBeInTheDocument();
+
+    fake.state.outbox = [outboxEntry("req-2", "queued")];
+    await outboxChanged();
+    await waitFor(() => expect(screen.queryByTestId("chat-outbox-full-banner")).toBeNull());
+    expect(screen.queryByTestId("chat-send-error")).toBeNull();
   });
 
   it("explains 0 threads + holder unreachable while keeping synced memory accessible", async () => {

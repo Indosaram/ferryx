@@ -388,6 +388,8 @@ export function SupervisorChatSurface({
   const detailTicket = useRef(0);
   const threadsTicket = useRef(0);
   const outboxTicket = useRef(0);
+  /** Set while the outbox refuses sends: the entries the first read after the refusal showed. */
+  const outboxFullSince = useRef<{ entries: readonly string[] | null } | null>(null);
   const sendingRef = useRef(false);
 
   useEffect(() => {
@@ -532,6 +534,11 @@ export function SupervisorChatSurface({
     [client],
   );
 
+  const clearOutboxFull = useCallback(() => {
+    outboxFullSince.current = null;
+    setSendError((error) => (error?.code === CHAT_OUTBOX_FULL ? null : error));
+  }, []);
+
   const reloadOutbox = useCallback(async () => {
     const ticket = ++outboxTicket.current;
     const result = await client.outboxList();
@@ -539,6 +546,13 @@ export function SupervisorChatSurface({
     if (result.ok) {
       setOutbox(result.value);
       setOutboxError(null);
+      // An entry that left the full outbox made room.
+      const full = outboxFullSince.current;
+      if (full) {
+        const ids = result.value.entries.map((entry) => entry.requestId);
+        if (ids.length === 0 || full.entries?.some((id) => !ids.includes(id))) clearOutboxFull();
+        else full.entries ??= ids;
+      }
       // A queued answer means the send was already in the outbox, so a later read without it
       // means it was delivered or discarded: the stand-in row has nothing left to stand in for.
       setDeferredQueued((row) =>
@@ -553,7 +567,7 @@ export function SupervisorChatSurface({
     } else {
       setOutboxError(result.error.message);
     }
-  }, [client]);
+  }, [clearOutboxFull, client]);
 
   // Read again when the holder comes back: what failed while it was away must not stay on screen.
   const holderUnavailable = Boolean(holderUnavailableReason);
@@ -852,6 +866,7 @@ export function SupervisorChatSurface({
     setSending(true);
     setRunningTurn({ threadId: send.threadId, requestId: send.requestId });
     setStopError(null);
+    outboxFullSince.current = null;
     setSendError(null);
     const result = await client.sendTurn(send.threadId, {
       prompt: send.prompt,
@@ -890,6 +905,10 @@ export function SupervisorChatSurface({
         code: result.error.code,
         action: result.error.action ?? null,
       });
+      if (result.error.code === CHAT_OUTBOX_FULL) {
+        outboxFullSince.current = { entries: null };
+        void reloadOutbox();
+      }
       return "";
     }
     const answer = result.value;
@@ -1101,16 +1120,8 @@ export function SupervisorChatSurface({
       current ? { ...current, entries: current.entries.filter((entry) => entry.requestId !== requestId) } : current,
     );
     setDeferredQueued((row) => (row && row.requestId === requestId ? null : row));
-    const refreshed = await client.outboxList();
-    if (refreshed.ok) {
-      setOutbox(refreshed.value);
-      setOutboxError(null);
-      if (refreshed.value.entries.length < outboxCap) {
-        setSendError((error) => (error?.code === CHAT_OUTBOX_FULL ? null : error));
-      }
-    } else {
-      await reloadOutbox();
-    }
+    clearOutboxFull();
+    await reloadOutbox();
   };
 
   const outboxEntries = outbox?.entries ?? [];
