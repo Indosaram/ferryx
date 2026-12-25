@@ -272,12 +272,20 @@ impl WorkToolHandler for SlackWorkTools {
                         outcome
                     }
                     _ => {
-                        let mut admitted = admission::handle_message(
+                        let mut turn_goals = Vec::new();
+                        update_record(&request.scope, turn, |record| {
+                            turn_goals = admission::admitted_goals(&record.outcomes)
+                        });
+                        let mut admitted = admission::submit_turn_work(
                             &self.pool,
                             &self.runtime,
                             &actor,
-                            Some(&work),
-                            request.engine_corrects,
+                            &work,
+                            admission::TurnSubmit {
+                                admitted: &turn_goals,
+                                owner_hold: None,
+                                engine_corrects: request.engine_corrects,
+                            },
                         )
                         .await;
                         if let (true, Ok(outcome), Some(project_id)) =
@@ -399,6 +407,68 @@ impl WorkToolHandler for SlackWorkTools {
                     WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
                 })
             }
+            WorkToolCall::SubmitPlan {
+                title,
+                requirements,
+                worker,
+                project,
+                cwd,
+                checks,
+                parts,
+            } => {
+                let call = crate::supervisor::app_work::PlanCall {
+                    title,
+                    requirements,
+                    worker,
+                    project,
+                    cwd,
+                    checks,
+                    parts,
+                };
+                let mut admitted = Vec::new();
+                update_record(&request.scope, turn, |record| {
+                    admitted = admission::admitted_goals(&record.outcomes)
+                });
+                let submitted = match crate::supervisor::app_work::plan_from_call(
+                    &self.pool, &actor, call,
+                )
+                .await
+                {
+                    Ok((work, parts)) => admission::submit_turn_plan(
+                        &self.pool,
+                        &self.runtime,
+                        &actor,
+                        &work,
+                        &parts,
+                        admission::TurnSubmit {
+                            admitted: &admitted,
+                            owner_hold: None,
+                            engine_corrects: request.engine_corrects,
+                        },
+                    )
+                    .await
+                    .map_err(|error| {
+                        WorkToolRejection::new(error.code(), &error.to_string())
+                    }),
+                    Err(rejection) => Err(rejection),
+                };
+                let outcome = match submitted {
+                    Ok(outcome) => outcome,
+                    Err(rejection) => {
+                        let code = rejection.code.clone();
+                        update_record(&request.scope, turn, |record| {
+                            record.rejected.push(code)
+                        });
+                        return Err(rejection);
+                    }
+                };
+                update_record(&request.scope, turn, |record| {
+                    record.outcomes.push(outcome.clone())
+                });
+                serde_json::to_value(&outcome).map_err(|error| {
+                    WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
+                })
+            }
             WorkToolCall::Status { goal_id: None } => {
                 // This turn's own outcomes: not a statement about earlier work.
                 let mut outcomes = Vec::new();
@@ -416,9 +486,11 @@ impl WorkToolHandler for SlackWorkTools {
                 match goal {
                     Some(goal) if goal.owner_principal == actor.principal => {
                         update_record(&request.scope, turn, |record| record.status_used = true);
-                        serde_json::to_value(&goal).map_err(|error| {
-                            WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
-                        })
+                        crate::supervisor::plan_parts::goal_status(&self.pool, &goal)
+                            .await
+                            .map_err(|error| {
+                                WorkToolRejection::new(error.code(), &error.to_string())
+                            })
                     }
                     _ => Err(WorkToolRejection::new(
                         "NOT_FOUND",

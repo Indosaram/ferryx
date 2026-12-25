@@ -30,7 +30,9 @@ use super::admission::{
     self, ActorContext, AdmissionError, OperationClass, OwnerChoices, SubmitOutcome, SubmitWork,
 };
 use super::discovery;
+use super::orchestration::PlanPart;
 use super::panel_contract::SessionRef;
+use super::plan_parts::{self, PlanError};
 use super::{
     goal_of, handover, identity_of, ownership, questions, request, transcript, AdmitRequest,
     BoundSession, ChannelProvider, ExecutionKind, ExecutionTarget, SupervisorRuntime,
@@ -89,6 +91,7 @@ fn hub_event_tool(call: &WorkToolCall) -> bool {
     matches!(
         call,
         WorkToolCall::Submit { .. }
+            | WorkToolCall::SubmitPlan { .. }
             | WorkToolCall::Status { .. }
             | WorkToolCall::ListSessions
             | WorkToolCall::ReadSession { .. }
@@ -211,34 +214,96 @@ impl AppWorkTools {
         self
     }
 
-    /// Admits a turn's work: the owner's own turn through admission's rules, a hub event's
-    /// held for the owner whatever its scope ([`HUB_EVENT_NEEDS_OWNER`]). `engine_corrects` is
-    /// [`WorkToolRequest::engine_corrects`].
+    /// What admission needs to know about this turn: the goals it already registered, the
+    /// owner's-approval hold of a hub event, and [`WorkToolRequest::engine_corrects`].
+    fn turn_submit<'a>(
+        &self,
+        admitted: &'a [String],
+        engine_corrects: bool,
+    ) -> admission::TurnSubmit<'a> {
+        admission::TurnSubmit {
+            admitted,
+            owner_hold: (!self.channel.owner_authored).then(|| HUB_EVENT_NEEDS_OWNER.to_owned()),
+            engine_corrects: self.channel.owner_authored && engine_corrects,
+        }
+    }
+
+    /// Admits one piece of a turn's work.
     async fn admit(
         &self,
         actor: &ActorContext,
         work: &SubmitWork,
+        turn: Option<u64>,
         engine_corrects: bool,
     ) -> Result<SubmitOutcome, admission::AdmissionError> {
-        if self.channel.owner_authored {
-            admission::handle_message(
-                &self.pool,
-                &self.runtime,
-                actor,
-                Some(work),
-                engine_corrects,
-            )
-            .await
-        } else {
-            admission::submit_work_held(
-                &self.pool,
-                &self.runtime,
-                actor,
-                work,
-                HUB_EVENT_NEEDS_OWNER,
-            )
-            .await
-        }
+        let admitted = self.runtime.turns().admitted(turn);
+        admission::submit_turn_work(
+            &self.pool,
+            &self.runtime,
+            actor,
+            work,
+            self.turn_submit(&admitted, engine_corrects),
+        )
+        .await
+    }
+
+    /// Admits one command split into parts. A project the hub inferred for a destructive or
+    /// external command is confirmed by the owner first.
+    async fn submit_plan(
+        &self,
+        owner: &str,
+        turn: Option<u64>,
+        engine_corrects: bool,
+        call: PlanCall,
+    ) -> Result<Value, WorkToolRejection> {
+        let turns = self.runtime.turns();
+        let actor = turn_actor(turns, &self.channel, owner, turn).ok_or_else(no_turn)?;
+        let (work, parts) = plan_from_call(&self.pool, &actor, call).await?;
+        let (work, inferred) = resolve_for_turn(
+            &self.pool,
+            turns,
+            &self.channel,
+            owner,
+            &actor,
+            &work,
+            turn,
+            self.sessions.as_deref(),
+        )
+        .await
+        .map_err(|error| refused(&error))?;
+        let confirm = inferred
+            .then(|| inferred_needs_confirmation(&actor.source_body, &work))
+            .flatten();
+        let outcome = match (confirm, work.project_id.as_deref()) {
+            (Some(why), Some(project_id)) => confirm_inferred(&self.pool, project_id, why)
+                .await
+                .map_err(|error| refused(&error))?,
+            _ => {
+                let admitted = turns.admitted(turn);
+                let mut outcome = admission::submit_turn_plan(
+                    &self.pool,
+                    &self.runtime,
+                    &actor,
+                    &work,
+                    &parts,
+                    self.turn_submit(&admitted, engine_corrects),
+                )
+                .await
+                .map_err(|error| refused(&error))?;
+                if let (true, Some(project_id)) = (inferred, work.project_id.as_deref()) {
+                    if let Err(error) =
+                        announce_inferred(&self.pool, project_id, &mut outcome).await
+                    {
+                        tracing::warn!(%error, "the inferred project was not named in the reply");
+                    }
+                }
+                outcome
+            }
+        };
+        turns.push_outcome(turn, &outcome);
+        serde_json::to_value(&outcome).map_err(|error| {
+            WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
+        })
     }
 }
 
@@ -355,7 +420,7 @@ impl WorkToolHandler for AppWorkTools {
                         }
                     }
                     let mut outcome = self
-                        .admit(&actor, &work, request.engine_corrects)
+                        .admit(&actor, &work, turn, request.engine_corrects)
                         .await
                         .map_err(|error| refused(&error))?;
                     // A typo the hub read as a project name is named in the reply.
@@ -450,7 +515,9 @@ impl WorkToolHandler for AppWorkTools {
                         outcome
                     }
                     _ => {
-                        let mut outcome = self.admit(&actor, &work, request.engine_corrects).await;
+                        let mut outcome = self
+                            .admit(&actor, &work, turn, request.engine_corrects)
+                            .await;
                         if let (true, Ok(admitted), Some(project_id)) =
                             (inferred, outcome.as_mut(), work.project_id.as_deref())
                         {
@@ -557,6 +624,27 @@ impl WorkToolHandler for AppWorkTools {
                     WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
                 })
             }
+            WorkToolCall::SubmitPlan {
+                title,
+                requirements,
+                worker,
+                project,
+                cwd,
+                checks,
+                parts,
+            } => {
+                let call = PlanCall {
+                    title,
+                    requirements,
+                    worker,
+                    project,
+                    cwd,
+                    checks,
+                    parts,
+                };
+                self.submit_plan(&owner, turn, request.engine_corrects, call)
+                    .await
+            }
             WorkToolCall::RecommendOption {
                 question_id,
                 option_index,
@@ -622,10 +710,13 @@ impl WorkToolHandler for AppWorkTools {
                     .await
                     .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?;
                 match goal {
-                    Some(goal) if goal.owner_principal == owner => serde_json::to_value(&goal)
-                        .map_err(|error| {
-                            WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
-                        }),
+                    Some(goal) if goal.owner_principal == owner => {
+                        plan_parts::goal_status(&self.pool, &goal)
+                            .await
+                            .map_err(|error| {
+                                WorkToolRejection::new(error.code(), &error.to_string())
+                            })
+                    }
                     _ => Err(WorkToolRejection::new(
                         "NOT_FOUND",
                         "no such goal for this owner",

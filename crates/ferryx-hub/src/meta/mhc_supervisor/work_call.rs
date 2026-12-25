@@ -26,6 +26,19 @@ pub enum WorkToolCall {
         /// only `requirements`; then each requirement states its check inline.
         checks: Vec<Value>,
     },
+    /// One command split into independent parts ([`crate::supervisor::plan_parts`]): the
+    /// fields of `submit` describe the parent that checks the combined result, `parts` the
+    /// child goals. Nothing is stored unless every part is valid.
+    SubmitPlan {
+        title: String,
+        requirements: Vec<String>,
+        worker: WorkerPreference,
+        project: Option<String>,
+        cwd: Option<String>,
+        checks: Vec<Value>,
+        /// Untrusted [`crate::supervisor::orchestration::PlanPart`] objects.
+        parts: Vec<Value>,
+    },
     Status {
         goal_id: Option<String>,
     },
@@ -140,6 +153,12 @@ pub(crate) fn parse_work_call(data: &Value) -> Result<WorkToolCall, WorkToolReje
     match data.get("action").and_then(Value::as_str) {
         Some("submit") => {
             let payload: SubmitPayload = serde_json::from_value(payload).map_err(invalid)?;
+            if !payload.parts.is_empty() {
+                return Err(WorkToolRejection::new(
+                    "SUPERVISOR_WORK_INVALID",
+                    "submit takes no parts; send them with submit_plan",
+                ));
+            }
             Ok(WorkToolCall::Submit {
                 title: payload.title,
                 requirements: payload.requirements,
@@ -147,6 +166,18 @@ pub(crate) fn parse_work_call(data: &Value) -> Result<WorkToolCall, WorkToolReje
                 project: payload.project,
                 cwd: payload.cwd,
                 checks: payload.checks,
+            })
+        }
+        Some("submit_plan") => {
+            let payload: SubmitPayload = serde_json::from_value(payload).map_err(invalid)?;
+            Ok(WorkToolCall::SubmitPlan {
+                title: payload.title,
+                requirements: payload.requirements,
+                worker: payload.worker.unwrap_or(WorkerPreference::Any),
+                project: payload.project,
+                cwd: payload.cwd,
+                checks: payload.checks,
+                parts: payload.parts,
             })
         }
         Some("status") => {
