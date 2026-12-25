@@ -1215,6 +1215,20 @@ pub(super) async fn spawn_generation(
             launch.hub.owner_session().storage_key(),
         )),
     ));
+    // Owner commands stop terminal workers through this bridge; the watchdog and the sleep hold
+    // work without the supervisor's core.
+    ferryx_hub::supervisor::owner_commands::install_agent_control(launch.bridge.clone());
+    tasks.push(ferryx_foundation::task::spawn(
+        ferryx_hub::running_bot::carry(ferryx_hub::supervisor::core_watch::serve(
+            launch.hub.pool.clone(),
+            launch.hub.owner_session().storage_key(),
+        )),
+    ));
+    tasks.push(ferryx_foundation::task::spawn(
+        ferryx_hub::running_bot::carry(super::awake::keep_awake_while_running(
+            launch.hub.pool.clone(),
+        )),
+    ));
     // One owner alert per low crossing of the hub data volume, and one when it has space again.
     tasks.push(ferryx_foundation::task::spawn(
         ferryx_hub::running_bot::carry(ferryx_hub::readiness::serve_disk_watch(

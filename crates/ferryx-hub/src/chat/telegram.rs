@@ -948,6 +948,15 @@ impl Telegram {
             .exchange
             .open(Some(&Resume::Telegram(message.clone())))
             .await;
+        if let Some(ended) = turn.command(&request).await {
+            return match ended {
+                Ended::Answered { posted } | Ended::Failed { posted } => {
+                    Handled::Conversed { posted }
+                }
+                Ended::Silent | Ended::Nothing => Handled::Silent,
+                Ended::NoOwner => Handled::Unavailable,
+            };
+        }
         let Some(engine) = self.engine.resolve() else {
             turn.unavailable(&request).await;
             return Handled::Unavailable;
@@ -1481,7 +1490,14 @@ impl Telegram {
         }
         let mut turns = Vec::new();
         for update in updates {
-            if matches!(update, Update::Message { .. }) {
+            // An owner command is taken at once: "stop everything" never waits for a turn.
+            let queued = match &update {
+                Update::Message { text, .. } => {
+                    !crate::supervisor::owner_commands::is_immediate(&self.pool, text).await
+                }
+                _ => false,
+            };
+            if queued {
                 turns.push(update);
             } else if let Err(error) = self.handle_update(update).await {
                 tracing::warn!(%error, "telegram update was not handled");

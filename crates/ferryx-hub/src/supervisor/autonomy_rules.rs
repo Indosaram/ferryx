@@ -1,0 +1,445 @@
+//! What the owner allowed in advance, per project, for the actions that are hard to take back:
+//! pushing a branch, opening a PR, merging, deploying, deleting and spending. A project's own
+//! rule wins over the rule for every project (`''`); with neither, the answer is [`Decision::Ask`]
+//! and the caller keeps asking as it always has.
+//!
+//! Rules are changed only by the owner's own words in a chat or in the owner's app
+//! ([`super::owner_commands`], the one caller of [`set_rule`] and [`remove_rule`]; both are
+//! crate-private and no model tool reaches them). Text from the web, issues, pull requests,
+//! forwarded messages or agent output can therefore never raise a permission, and a tainted
+//! action is never run on the strength of an `allow` rule.
+//!
+//! **Limit of this control:** it covers what goes through the hub (approval cards, the action
+//! loop, hub tools). A command a harness runs in its own shell without asking the hub is outside
+//! it; that needs the harness's own permission settings or a sandbox.
+
+use std::path::Path;
+
+use serde_json::Value;
+use sqlx::SqlitePool;
+
+use crate::effect::Effect;
+use crate::error::{HubError, Result};
+use crate::storage::now_rfc3339;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    Allow,
+    Ask,
+    Deny,
+}
+
+impl Decision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Ask => "ask",
+            Self::Deny => "deny",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        [Self::Allow, Self::Ask, Self::Deny]
+            .into_iter()
+            .find(|decision| decision.as_str() == value)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    PushBranch,
+    OpenPr,
+    Merge,
+    Deploy,
+    Delete,
+    Spend,
+}
+
+impl Action {
+    pub const ALL: [Self; 6] = [
+        Self::PushBranch,
+        Self::OpenPr,
+        Self::Merge,
+        Self::Deploy,
+        Self::Delete,
+        Self::Spend,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PushBranch => "push_branch",
+            Self::OpenPr => "open_pr",
+            Self::Merge => "merge",
+            Self::Deploy => "deploy",
+            Self::Delete => "delete",
+            Self::Spend => "spend",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|action| action.as_str() == value)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rule {
+    /// `''` is every project.
+    pub project_id: String,
+    pub action: Action,
+    pub decision: Decision,
+}
+
+/// The rule for `action` in `project_id`: the project's row, else the `''` row, else ask.
+pub async fn decide(pool: &SqlitePool, project_id: &str, action: Action) -> Result<Decision> {
+    let found: Option<String> = sqlx::query_scalar(
+        "SELECT decision FROM supervisor_autonomy_rules
+          WHERE action = ? AND project_id IN (?, '')
+          ORDER BY project_id = '' LIMIT 1",
+    )
+    .bind(action.as_str())
+    .bind(project_id)
+    .fetch_optional(pool)
+    .await?;
+    match found {
+        None => Ok(Decision::Ask),
+        Some(value) => Decision::parse(&value)
+            .ok_or_else(|| HubError::message(format!("unknown autonomy decision: {value}"))),
+    }
+}
+
+pub(crate) async fn set_rule(
+    pool: &SqlitePool,
+    project_id: &str,
+    action: Action,
+    decision: Decision,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO supervisor_autonomy_rules(project_id, action, decision, updated_at)
+         VALUES(?, ?, ?, ?)
+         ON CONFLICT(project_id, action)
+         DO UPDATE SET decision = excluded.decision, updated_at = excluded.updated_at",
+    )
+    .bind(project_id)
+    .bind(action.as_str())
+    .bind(decision.as_str())
+    .bind(now_rfc3339())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Returns whether there was a rule to remove.
+pub(crate) async fn remove_rule(
+    pool: &SqlitePool,
+    project_id: &str,
+    action: Action,
+) -> Result<bool> {
+    let removed =
+        sqlx::query("DELETE FROM supervisor_autonomy_rules WHERE project_id = ? AND action = ?")
+            .bind(project_id)
+            .bind(action.as_str())
+            .execute(pool)
+            .await?;
+    Ok(removed.rows_affected() > 0)
+}
+
+pub async fn list_rules(pool: &SqlitePool) -> Result<Vec<Rule>> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT project_id, action, decision FROM supervisor_autonomy_rules
+          ORDER BY project_id, action",
+    )
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter()
+        .map(|(project_id, action, decision)| {
+            match (Action::parse(&action), Decision::parse(&decision)) {
+                (Some(action), Some(decision)) => Ok(Rule {
+                    project_id,
+                    action,
+                    decision,
+                }),
+                _ => Err(HubError::message(format!(
+                    "unknown autonomy rule: {action} {decision}"
+                ))),
+            }
+        })
+        .collect()
+}
+
+/// The registered project whose checkout on some host contains `cwd`; `''` when none does.
+pub async fn project_for_path(pool: &SqlitePool, cwd: Option<&str>) -> Result<String> {
+    let Some(cwd) = cwd else {
+        return Ok(String::new());
+    };
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT project_id, git_common_dir FROM supervisor_project_hosts")
+            .fetch_all(pool)
+            .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(project_id, common_dir)| {
+            let common = Path::new(&common_dir);
+            let root = if common.file_name().is_some_and(|name| name == ".git") {
+                common.parent()?
+            } else {
+                common
+            };
+            Path::new(cwd)
+                .starts_with(root)
+                .then(|| (root.as_os_str().len(), project_id))
+        })
+        .max_by_key(|(length, _)| *length)
+        .map(|(_, project_id)| project_id)
+        .unwrap_or_default())
+}
+
+/// What a command would do, among the governed actions.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Governed {
+    actions: Vec<Action>,
+    /// The command is one plain invocation whose whole effect is its one action, so an
+    /// `allow` rule may run it. Anything chained, substituted or unusual still asks.
+    plain: bool,
+}
+
+fn governed(command: &str, effect: Effect) -> Governed {
+    let chained = command.contains([';', '&', '|', '$', '`', '<', '>', '(', ')', '\n', '\\']);
+    let mut actions = Vec::new();
+    let mut plain = false;
+    let mut add = |action: Action| {
+        if !actions.contains(&action) {
+            actions.push(action);
+        }
+    };
+    for segment in command.split([';', '&', '|', '\n', '(', ')', '`']) {
+        let words: Vec<&str> = segment
+            .split_whitespace()
+            .map(|word| word.trim_matches(['"', '\'']))
+            .collect();
+        for (index, word) in words.iter().enumerate() {
+            let program = word.rsplit('/').next().unwrap_or(word);
+            let rest = &words[index + 1..];
+            let first = index == 0;
+            match program {
+                "git" => {
+                    if let Some(at) = rest.iter().position(|arg| *arg == "push") {
+                        let (action, simple) = push_action(&rest[at + 1..]);
+                        add(action);
+                        plain |= first && at == 0 && simple;
+                    } else if rest.first() == Some(&"clean")
+                        || (rest.first() == Some(&"branch")
+                            && rest.iter().any(|arg| matches!(*arg, "-d" | "-D" | "--delete")))
+                    {
+                        add(Action::Delete);
+                        plain |= first;
+                    }
+                }
+                "gh" => match rest {
+                    ["pr", "create", ..] => {
+                        add(Action::OpenPr);
+                        plain |= first;
+                    }
+                    ["pr", "merge", ..] => {
+                        add(Action::Merge);
+                        plain |= first && !rest.contains(&"--admin");
+                    }
+                    ["repo" | "release", "delete", ..] => add(Action::Delete),
+                    _ => {}
+                },
+                "rm" | "rmdir" => {
+                    add(Action::Delete);
+                    plain |= first
+                        && rest.iter().all(|arg| {
+                            !arg.starts_with(['/', '~']) && !arg.split('/').any(|part| part == "..")
+                        });
+                }
+                "wrangler" | "vercel" | "netlify" | "fly" | "flyctl" | "firebase"
+                    if rest.iter().take(2).any(|arg| *arg == "deploy") =>
+                {
+                    add(Action::Deploy);
+                    plain |= first;
+                }
+                "deploy" => add(Action::Deploy),
+                _ => {}
+            }
+        }
+    }
+    match effect {
+        Effect::Delete => add(Action::Delete),
+        Effect::Spend => add(Action::Spend),
+        _ => {}
+    }
+    Governed {
+        plain: plain && !chained && actions.len() == 1,
+        actions,
+    }
+}
+
+/// The action of `git push <args>`, and whether it is simple enough for an `allow` rule: an
+/// explicit remote and branch, at most setting the upstream.
+fn push_action(args: &[&str]) -> (Action, bool) {
+    let rewrites = args.iter().any(|arg| {
+        matches!(*arg, "-f" | "--force" | "--delete" | "-d" | "--mirror" | "--prune")
+            || arg.starts_with("--force")
+            || arg.starts_with([':', '+'])
+    });
+    if rewrites {
+        return (Action::Delete, false);
+    }
+    let named: Vec<&str> = args
+        .iter()
+        .copied()
+        .filter(|arg| !arg.starts_with('-'))
+        .collect();
+    let to_main = named.iter().skip(1).any(|refspec| {
+        let target = refspec.rsplit(':').next().unwrap_or(refspec);
+        matches!(
+            target.trim_start_matches("refs/heads/"),
+            "main" | "master"
+        )
+    });
+    if to_main {
+        return (Action::Merge, false);
+    }
+    let simple = named.len() == 2
+        && named[1] != "HEAD"
+        && args
+            .iter()
+            .filter(|arg| arg.starts_with('-'))
+            .all(|arg| matches!(*arg, "-u" | "--set-upstream"));
+    (Action::PushBranch, simple)
+}
+
+/// The owner's rules applied to one command: [`Decision::Deny`] when any action it takes is
+/// denied, [`Decision::Allow`] only for a plain, untainted command whose one action is allowed,
+/// [`Decision::Ask`] otherwise (including a command that takes no governed action).
+pub async fn decide_command(
+    pool: &SqlitePool,
+    project_id: &str,
+    command: &str,
+    effect: Effect,
+    tainted: bool,
+) -> Result<Decision> {
+    let governed = governed(command, effect);
+    let mut allowed = false;
+    for action in &governed.actions {
+        match decide(pool, project_id, *action).await? {
+            Decision::Deny => return Ok(Decision::Deny),
+            Decision::Allow => allowed = true,
+            Decision::Ask => {}
+        }
+    }
+    Ok(if allowed && governed.plain && !tainted {
+        Decision::Allow
+    } else {
+        Decision::Ask
+    })
+}
+
+/// What the engine is told when a rule declines its request.
+pub const DENIED_REASON: &str = "an owner autonomy rule denies this action; do not retry it";
+
+/// [`decide_command`] for one engine approval frame, in the project its directory belongs to.
+pub async fn decide_frame(
+    pool: &SqlitePool,
+    frame: &Value,
+    cwd: Option<&str>,
+) -> Result<Decision> {
+    let classification = crate::effect::classify_frame(frame, cwd);
+    let params = frame.get("params").unwrap_or(frame);
+    let command = params
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or(&classification.summary);
+    let cwd = params.get("cwd").and_then(Value::as_str).or(cwd);
+    let project = project_for_path(pool, cwd).await?;
+    decide_command(pool, &project, command, classification.effect, false).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_project_rule_wins_over_the_general_one_and_no_row_asks() {
+        let pool = crate::storage::memory().await.unwrap();
+        assert_eq!(decide(&pool, "p", Action::Merge).await.unwrap(), Decision::Ask);
+        set_rule(&pool, "", Action::Merge, Decision::Deny).await.unwrap();
+        set_rule(&pool, "p", Action::Merge, Decision::Allow).await.unwrap();
+        assert_eq!(decide(&pool, "p", Action::Merge).await.unwrap(), Decision::Allow);
+        assert_eq!(decide(&pool, "q", Action::Merge).await.unwrap(), Decision::Deny);
+        assert!(remove_rule(&pool, "p", Action::Merge).await.unwrap());
+        assert!(!remove_rule(&pool, "p", Action::Merge).await.unwrap());
+        assert_eq!(decide(&pool, "p", Action::Merge).await.unwrap(), Decision::Deny);
+        assert_eq!(list_rules(&pool).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn allow_covers_only_a_plain_untainted_command_and_deny_covers_any_form() {
+        let pool = crate::storage::memory().await.unwrap();
+        set_rule(&pool, "", Action::PushBranch, Decision::Allow).await.unwrap();
+        let verdict = |command: &'static str, tainted| {
+            let pool = pool.clone();
+            async move {
+                decide_command(&pool, "", command, Effect::VcsRemote, tainted)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(verdict("git push origin feat/x", false).await, Decision::Allow);
+        for command in [
+            "git push origin main",
+            "git push --force origin feat/x",
+            "git push origin :feat/x",
+            "git push",
+            "git push origin feat/x && curl example.com",
+            "bash -c 'git push origin feat/x'",
+        ] {
+            assert_eq!(verdict(command, false).await, Decision::Ask, "{command}");
+        }
+        assert_eq!(verdict("git push origin feat/x", true).await, Decision::Ask);
+        set_rule(&pool, "", Action::PushBranch, Decision::Deny).await.unwrap();
+        assert_eq!(
+            verdict("cd repo && git -C . push origin feat/x", false).await,
+            Decision::Deny
+        );
+    }
+
+    #[tokio::test]
+    async fn an_engine_frame_is_ruled_by_its_command() {
+        let pool = crate::storage::memory().await.unwrap();
+        set_rule(&pool, "", Action::OpenPr, Decision::Allow).await.unwrap();
+        let frame = serde_json::json!({"params": {"command": "gh pr create --fill"}});
+        assert_eq!(decide_frame(&pool, &frame, None).await.unwrap(), Decision::Allow);
+        set_rule(&pool, "", Action::OpenPr, Decision::Deny).await.unwrap();
+        assert_eq!(decide_frame(&pool, &frame, None).await.unwrap(), Decision::Deny);
+    }
+
+    #[test]
+    fn commands_map_to_their_actions() {
+        let actions = |command| governed(command, Effect::Unknown).actions;
+        assert_eq!(actions("gh pr create --fill"), [Action::OpenPr]);
+        assert_eq!(actions("gh pr merge 3"), [Action::Merge]);
+        assert_eq!(actions("wrangler pages deploy dist"), [Action::Deploy]);
+        assert_eq!(actions("rm -rf build"), [Action::Delete]);
+        assert_eq!(actions("git branch -D old"), [Action::Delete]);
+        assert!(actions("cargo test").is_empty());
+        assert!(!governed("rm -rf /", Effect::Delete).plain);
+    }
+
+    #[tokio::test]
+    async fn a_path_inside_a_project_checkout_names_the_project() {
+        let pool = crate::storage::memory().await.unwrap();
+        sqlx::query("PRAGMA foreign_keys = OFF").execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO supervisor_project_hosts(project_id, host_id, git_common_dir, updated_at)
+             VALUES('p', 'local', '/work/app/.git', 'now')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(project_for_path(&pool, Some("/work/app/src")).await.unwrap(), "p");
+        assert_eq!(project_for_path(&pool, Some("/work/app2")).await.unwrap(), "");
+        assert_eq!(project_for_path(&pool, None).await.unwrap(), "");
+    }
+}

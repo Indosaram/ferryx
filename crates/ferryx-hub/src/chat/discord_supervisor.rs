@@ -287,6 +287,12 @@ pub async fn handle(
     // A message addressed to a lane pane does not run again.
     let resumable = !matches!(route, Route::Lane { .. });
     let request = open(&turn, inbound, message.facts, resumable).await;
+    if let Some(ended) = turn.command(&request).await {
+        return match ended {
+            Ended::Answered { posted } => Handled::Conversed { posted },
+            _ => Handled::Refused,
+        };
+    }
     match route {
         Route::Legacy => Handled::Legacy,
         Route::Lane { pane } => lane(pool, &message, &request, &pane).await,

@@ -735,6 +735,15 @@ impl Dispatcher {
         if !crate::lanes::reconcile::startup_ready() {
             return Vec::new();
         }
+        // "Stop everything" holds every ready intent; an unreadable stop state holds them too.
+        match super::owner_commands::is_stopped(&self.pool).await {
+            Ok(false) => {}
+            Ok(true) => return Vec::new(),
+            Err(error) => {
+                tracing::warn!(%error, "the owner's stop state was not read; nothing is dispatched");
+                return Vec::new();
+            }
+        }
         let ready = match ready_dispatches(&self.pool, DRAIN_LIMIT).await {
             Ok(ready) => ready,
             Err(error) => {

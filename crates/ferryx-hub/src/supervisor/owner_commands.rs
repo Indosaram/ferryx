@@ -1,0 +1,438 @@
+//! The owner's direct commands: stop everything, resume, status, autonomy rules and usage limits.
+//! They are matched and run by the hub itself before any model call, so they work from every
+//! channel and the app while the supervisor's core is down. Only a whole message that is exactly
+//! a command counts, and callers pass only the owner's own words (never forwarded, webhook or
+//! agent text).
+
+use std::sync::Arc;
+
+use chrono::Utc;
+use sqlx::SqlitePool;
+
+use super::autonomy_rules::{self, Action, Decision};
+use super::orchestration::AgentHost;
+use super::usage_limits::{self, Scope};
+use crate::agent_control::{AgentControl, AgentOp, LOCAL_HOST_ID};
+use crate::error::Result;
+use crate::running_bot::BotSlot;
+use crate::storage::now_rfc3339;
+
+static HOST: BotSlot<Arc<dyn AgentHost>> = BotSlot::new();
+static CONTROL: BotSlot<Arc<dyn AgentControl>> = BotSlot::new();
+
+/// Gives "stop everything" the host whose runs it must stop.
+pub fn install_agent_host(host: Arc<dyn AgentHost>) {
+    HOST.set(host);
+}
+
+/// Gives "stop everything" the control that stops workers running in terminal panes.
+pub fn install_agent_control(control: Arc<dyn AgentControl>) {
+    CONTROL.set(control);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Command {
+    Stop,
+    Resume,
+    Status,
+    Rules,
+    Rule {
+        action: Action,
+        /// `None` removes the rule.
+        decision: Option<Decision>,
+        project: Option<String>,
+    },
+    Limit {
+        scope: Scope,
+        max_tokens: Option<i64>,
+    },
+}
+
+fn parse(text: &str) -> Option<Command> {
+    let line = text
+        .trim()
+        .trim_end_matches(['.', '!', '?'])
+        .to_lowercase();
+    match line.as_str() {
+        "stop everything" | "stop all" | "모두 멈춰" | "전부 멈춰" | "다 멈춰" => {
+            return Some(Command::Stop)
+        }
+        "resume" | "resume everything" | "다시 시작" | "재개" => return Some(Command::Resume),
+        "status" | "상태" => return Some(Command::Status),
+        "rules" | "autonomy rules" | "규칙 목록" => return Some(Command::Rules),
+        _ => {}
+    }
+    let words: Vec<&str> = line.split_whitespace().collect();
+    match words.as_slice() {
+        ["limit", scope @ ("goal" | "day"), amount] => {
+            let scope = if *scope == "goal" {
+                Scope::Goal
+            } else {
+                Scope::Day
+            };
+            let max_tokens = match *amount {
+                "off" => None,
+                number => Some(number.parse::<i64>().ok().filter(|max| *max > 0)?),
+            };
+            Some(Command::Limit { scope, max_tokens })
+        }
+        [verb @ ("allow" | "ask" | "deny" | "forget"), action, rest @ ..] => {
+            let action = match *action {
+                "push" => Action::PushBranch,
+                "pr" => Action::OpenPr,
+                name => Action::parse(name)?,
+            };
+            let project = match rest {
+                [] => None,
+                ["for", name @ ..] if !name.is_empty() => Some(name.join(" ")),
+                _ => return None,
+            };
+            Some(Command::Rule {
+                action,
+                decision: Decision::parse(verb),
+                project,
+            })
+        }
+        _ => None,
+    }
+}
+
+pub async fn is_stopped(pool: &SqlitePool) -> Result<bool> {
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM supervisor_stop)")
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
+/// Work that is running now: hub runs and terminal workers with a dispatch in flight.
+pub async fn live_runs(pool: &SqlitePool) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM supervisor_goal_runs WHERE state = 'running')
+              + (SELECT COUNT(*) FROM supervisor_dispatches
+                  WHERE state IN ('claimed','accepted','started'))",
+    )
+    .fetch_one(pool)
+    .await?)
+}
+
+/// What a stop did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Stopped {
+    pub stopped: usize,
+    /// Runs or workers that could not be told to stop, each with why.
+    pub failed: Vec<String>,
+}
+
+/// Blocks every new start until [`resume`], then stops all live runs.
+pub async fn stop_all(pool: &SqlitePool) -> Result<Stopped> {
+    let now = now_rfc3339();
+    // The block is committed first, so nothing starts while the live runs are being stopped.
+    sqlx::query("INSERT OR IGNORE INTO supervisor_stop(id, stopped_at) VALUES(1, ?)")
+        .bind(&now)
+        .execute(pool)
+        .await?;
+    let runs: Vec<(String, Option<String>)> = sqlx::query_as(
+        "UPDATE supervisor_goal_runs SET state = 'stopped', ended_at = ?
+          WHERE state = 'running' RETURNING run_id, fap_thread",
+    )
+    .bind(&now)
+    .fetch_all(pool)
+    .await?;
+    let workers: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT DISTINCT b.goal_id, b.host_id, b.provider_session_id
+           FROM supervisor_execution_bindings b
+           JOIN supervisor_dispatches d
+             ON d.goal_id = b.goal_id AND d.generation = b.generation
+            AND d.provider_session_id = b.provider_session_id
+          WHERE d.state = 'started'",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut outcome = Stopped::default();
+    let host = HOST.get();
+    for (run_id, thread) in runs {
+        // A run without a thread never reached its harness; marking it stopped is all.
+        let result = match (thread, &host) {
+            (None, _) => Ok(()),
+            (Some(thread), Some(host)) => host.stop(&thread).await.map_err(|e| e.to_string()),
+            (Some(_), None) => Err("no agent host is running".to_owned()),
+        };
+        match result {
+            Ok(()) => outcome.stopped += 1,
+            Err(why) => outcome.failed.push(format!("run {run_id}: {why}")),
+        }
+    }
+    let control = CONTROL.get();
+    for (goal_id, host_id, session_id) in workers {
+        let Some(control) = &control else {
+            outcome
+                .failed
+                .push(format!("pane {session_id}: agent control is not available"));
+            continue;
+        };
+        let op = AgentOp::Stop {
+            session_id: session_id.clone(),
+            request_id: format!("{goal_id}-stop-all-{now}"),
+        };
+        let remote = (host_id != LOCAL_HOST_ID).then_some(host_id.as_str());
+        match control.execute(remote, op).await {
+            Ok(_) => outcome.stopped += 1,
+            Err(error) => outcome.failed.push(format!("pane {session_id}: {error}")),
+        }
+    }
+    Ok(outcome)
+}
+
+/// Returns whether a stop was in force.
+pub async fn resume(pool: &SqlitePool) -> Result<bool> {
+    Ok(sqlx::query("DELETE FROM supervisor_stop")
+        .execute(pool)
+        .await?
+        .rows_affected()
+        > 0)
+}
+
+async fn status(pool: &SqlitePool) -> Result<String> {
+    let stopped = is_stopped(pool).await?;
+    let core_up = crate::chat::owner_turn::engine().is_some();
+    let live = live_runs(pool).await?;
+    let queued: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_goal_runs WHERE state = 'queued'")
+            .fetch_one(pool)
+            .await?;
+    let open: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM supervisor_goals WHERE run_state NOT IN ('completed','cancelled')",
+    )
+    .fetch_one(pool)
+    .await?;
+    let used = usage_limits::used_today(pool, Utc::now()).await?;
+    let limit = usage_limits::limit(pool, Scope::Day)
+        .await?
+        .map_or_else(String::new, |max| format!(" / {max}"));
+    let pick = |yes: bool, a: [&'static str; 2], b: [&'static str; 2]| if yes { a } else { b };
+    let work = pick(stopped, ["모두 멈춤", "stopped"], ["동작 중", "active"]);
+    let core = pick(core_up, ["정상", "up"], ["멈춤", "down"]);
+    Ok(crate::locale::text(
+        &format!(
+            "상태: {}, 두뇌 {}. 실행 {live}, 대기 {queued}, 열린 작업 {open}. 오늘 사용량 {used}{limit} 토큰.",
+            work[0], core[0]
+        ),
+        &format!(
+            "Status: {}, core {}. Running {live}, queued {queued}, open tasks {open}. Used today: {used}{limit} tokens.",
+            work[1], core[1]
+        ),
+    ))
+}
+
+async fn project_id(pool: &SqlitePool, name: &str) -> Result<Option<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT project_id FROM supervisor_projects WHERE lower(name) = ?")
+            .bind(name)
+            .fetch_optional(pool)
+            .await?,
+    )
+}
+
+async fn rules(pool: &SqlitePool) -> Result<String> {
+    let rules = autonomy_rules::list_rules(pool).await?;
+    if rules.is_empty() {
+        return Ok(crate::locale::text(
+            "미리 허락한 규칙이 없습니다. 매번 물어봅니다.",
+            "No rules are set. Every such action asks first.",
+        ));
+    }
+    let names: Vec<(String, String)> =
+        sqlx::query_as("SELECT project_id, name FROM supervisor_projects")
+            .fetch_all(pool)
+            .await?;
+    Ok(rules
+        .iter()
+        .map(|rule| {
+            let project = names
+                .iter()
+                .find(|(id, _)| *id == rule.project_id)
+                .map_or("*", |(_, name)| name.as_str());
+            format!(
+                "{project}: {} = {}",
+                rule.action.as_str(),
+                rule.decision.as_str()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+async fn run(pool: &SqlitePool, command: Command) -> Result<Option<String>> {
+    Ok(Some(match command {
+        Command::Stop => {
+            let outcome = stop_all(pool).await?;
+            let stopped = outcome.stopped;
+            let mut reply = crate::locale::text(
+                &format!("모두 멈췄습니다. 실행 {stopped}건을 중지했고, '다시 시작'이라고 할 때까지 새 작업을 시작하지 않습니다."),
+                &format!("Everything is stopped. Stopped {stopped} run(s); nothing new starts until you say 'resume'."),
+            );
+            if !outcome.failed.is_empty() {
+                let failed = outcome.failed.join("; ");
+                reply.push('\n');
+                reply.push_str(&crate::locale::text(
+                    &format!("중지하지 못한 것: {failed}"),
+                    &format!("Could not stop: {failed}"),
+                ));
+            }
+            reply
+        }
+        // "resume" without a stop in force is ordinary conversation (or a thread's own command).
+        Command::Resume => {
+            if !resume(pool).await? {
+                return Ok(None);
+            }
+            crate::locale::text(
+                "다시 시작합니다. 새 작업을 시작할 수 있습니다.",
+                "Resumed. New work can start again.",
+            )
+        }
+        Command::Status => status(pool).await?,
+        Command::Rules => rules(pool).await?,
+        Command::Rule {
+            action,
+            decision,
+            project,
+        } => {
+            let project_id = match &project {
+                None => String::new(),
+                Some(name) => match project_id(pool, name).await? {
+                    Some(id) => id,
+                    None => {
+                        return Ok(Some(crate::locale::text(
+                            &format!("'{name}' 프로젝트가 없어 규칙을 바꾸지 않았습니다."),
+                            &format!("There is no project '{name}', so no rule was changed."),
+                        )))
+                    }
+                },
+            };
+            match decision {
+                Some(decision) => {
+                    autonomy_rules::set_rule(pool, &project_id, action, decision).await?
+                }
+                None => {
+                    autonomy_rules::remove_rule(pool, &project_id, action).await?;
+                }
+            }
+            let target = project.as_deref().unwrap_or("*");
+            let value = decision.map_or("ask (default)", Decision::as_str);
+            let action = action.as_str();
+            crate::locale::text(
+                &format!("규칙을 저장했습니다: {target}: {action} = {value}"),
+                &format!("Rule saved: {target}: {action} = {value}"),
+            )
+        }
+        Command::Limit { scope, max_tokens } => {
+            usage_limits::set_limit(pool, scope, max_tokens).await?;
+            let scope = scope.as_str();
+            let value = max_tokens.map_or_else(|| "off".to_owned(), |max| max.to_string());
+            crate::locale::text(
+                &format!("사용량 한도를 저장했습니다: {scope} = {value}"),
+                &format!("Usage limit saved: {scope} = {value}"),
+            )
+        }
+    }))
+}
+
+/// Whether `text` will be answered here, so a channel that takes messages one at a time must not
+/// queue it behind a running turn.
+pub async fn is_immediate(pool: &SqlitePool, text: &str) -> bool {
+    match parse(text) {
+        None => false,
+        // An unreadable stop state leaves "resume" to [`handle`], which reports the failure.
+        Some(Command::Resume) => is_stopped(pool).await.unwrap_or(true),
+        Some(_) => true,
+    }
+}
+
+/// Runs `text` when it is one of the owner's commands and returns the reply to post; `None` leaves
+/// the message to the normal turn. A command that fails says so instead of reaching a model.
+pub async fn handle(pool: &SqlitePool, text: &str) -> Option<String> {
+    let command = parse(text)?;
+    match run(pool, command).await {
+        Ok(reply) => reply,
+        Err(error) => {
+            tracing::warn!(%error, "an owner command failed");
+            Some(crate::locale::text(
+                &format!("명령을 처리하지 못했습니다: {error}"),
+                &format!("The command failed: {error}"),
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_whole_command_message_is_a_command() {
+        assert_eq!(parse(" Stop everything! "), Some(Command::Stop));
+        assert_eq!(parse("모두 멈춰"), Some(Command::Stop));
+        assert_eq!(parse("상태"), Some(Command::Status));
+        assert_eq!(parse("stop everything and push"), None);
+        assert_eq!(parse("> stop everything"), None);
+        assert_eq!(parse("[Forwarded]\nstop everything"), None);
+        assert_eq!(parse("allow the user to log in"), None);
+        assert_eq!(
+            parse("allow push for my app"),
+            Some(Command::Rule {
+                action: Action::PushBranch,
+                decision: Some(Decision::Allow),
+                project: Some("my app".to_owned()),
+            })
+        );
+        assert_eq!(
+            parse("forget merge"),
+            Some(Command::Rule {
+                action: Action::Merge,
+                decision: None,
+                project: None,
+            })
+        );
+        assert_eq!(
+            parse("limit day off"),
+            Some(Command::Limit {
+                scope: Scope::Day,
+                max_tokens: None
+            })
+        );
+        assert_eq!(parse("limit day -1"), None);
+    }
+
+    #[tokio::test]
+    async fn stop_blocks_starts_and_stops_running_runs_until_resume() {
+        let pool = crate::storage::memory().await.unwrap();
+        sqlx::query("PRAGMA foreign_keys = OFF").execute(&pool).await.unwrap();
+        for (run, state) in [("r1", "running"), ("r2", "queued")] {
+            sqlx::query(
+                "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, state, created_at)
+                 VALUES(?, ?, 1, 'h', ?, 'now')",
+            )
+            .bind(run)
+            .bind(run)
+            .bind(state)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        assert!(handle(&pool, "resume").await.is_none());
+        assert!(handle(&pool, "stop everything").await.is_some());
+        assert!(is_stopped(&pool).await.unwrap());
+        assert!(usage_limits::may_start(&pool, "r2").await.unwrap().is_some());
+        let states: Vec<String> =
+            sqlx::query_scalar("SELECT state FROM supervisor_goal_runs ORDER BY run_id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(states, ["stopped", "queued"]);
+        assert!(handle(&pool, "resume").await.is_some());
+        assert!(!is_stopped(&pool).await.unwrap());
+        assert_eq!(usage_limits::may_start(&pool, "r2").await.unwrap(), None);
+    }
+}
