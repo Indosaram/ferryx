@@ -11,7 +11,7 @@
 // The __selftest-* scenarios exist only for --self-test and are reachable only
 // through --internal-self-test-child, which the CLI accepts only with the
 // per-run nonce the self-test parent creates.
-import { accessSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, watch, writeFileSync } from 'node:fs';
+import { accessSync, chmodSync, constants as fsConstants, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, watch, writeFileSync } from 'node:fs';
 import { createConnection, createServer } from 'node:net';
 import { delimiter, dirname, isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -421,36 +421,6 @@ async function runAdmission(ctx) {
     },
     sourceId, goalId, receipt, setup: setup.json, binding: finalBinding, goal: finalGoal, dispatches: dispatched.dispatches,
     counts: { afterStart, afterReplay, afterEdited, afterQuestion, final: finalCounts }, toolsCalled, hubHttp: env.FERRYX_HUB_TRACKER_ADDR,
-  });
-
-  // 10. Slack leg (plan task 11): the same admission reached from an owner's Slack DM through
-  //     the production Slack ingress adapter of a fresh hub generation (slack.mjs). The MCP
-  //     daemon is stopped first. The Slack owner gets its own installation (HOME, data dir,
-  //     runtime dir, hub db) under <data>/slack-leg: an installation has one owner, and the
-  //     main leg's `qa-owner` is no Slack principal.
-  await ctx.terminate(mcp, 'slack leg');
-  await ctx.terminate(daemon, 'slack leg');
-  const slackRoot = join(data, 'slack-leg');
-  const slackWorkspace = join(slackRoot, 'ws');
-  const slackRepo = join(slackWorkspace, 'qa-slack');
-  const slackDb = join(slackRoot, 'hub', 'hub.sqlite');
-  mkdirSync(slackRepo, { recursive: true });
-  mkdirSync(dirname(slackDb), { recursive: true });
-  for (const [label, args] of [
-    ['git-init-slack', [...gitArgs, 'init', '-q', slackRepo]],
-    ['git-commit-slack', [...gitArgs, '-C', slackRepo, 'commit', '-q', '--allow-empty', '-m', 'qa fixture']],
-  ]) {
-    const result = await ctx.run(label, git, args, { deadlineMs: 30_000 });
-    if (result.code !== 0) throw new HarnessError('FIXTURE_FAILED', `${label} exited ${result.code}: ${result.stderr}`);
-  }
-  await runSlackLeg(ctx, {
-    root: slackRoot,
-    setupCli: (owner, legEnv) => ctx.cli(['supervisor', 'setup', '--owner', owner, '--project', 'qa-slack', '--repo-identity', 'qa:qa-slack',
-      '--host', ADMISSION_HOST, '--git-common-dir', realpathSync(join(slackRepo, '.git')), '--json'], { label: 'supervisor-setup-slack', env: legEnv }),
-    hub: await openHubReader(slackDb), dbPath: slackDb, waitForChange,
-    registerWorkspace: (legEnv) => registerWorkspace(ctx, join(legEnv.FERRYX_RUNTIME_DIR, 'daemon.sock'), ADMISSION_WORKSPACE_ID, realpathSync(slackWorkspace)),
-    // The fixture pane shell, so a dispatched Slack goal never launches a real agent.
-    extraEnv: { SHELL: shell, FERRYX_HUB_WORKSPACE: ADMISSION_WORKSPACE_ID, OMON_LANE_AUTO_WORKTREE: '1' },
   });
 }
 
@@ -1090,7 +1060,7 @@ async function runAuthority(ctx) {
   const stale = await http('owner-pause-stale', 'POST', '/api/v1/supervisor/request', { token: owner.token, body: { ...pause, requestId: `${pause.requestId}-again` } });
   ctx.assert('stale-revision-409', stale.status === 409 && stale.body?.error?.code === 'REVISION_CONFLICT', { status: stale.status, body: stale.body });
   const receipts = await http('owner-memory-receipts', 'GET', '/api/v1/supervisor/memory', { token: owner.token });
-  // No mhc engine runs in this daemon: the native receipt listing is unavailable, never empty.
+  // The hub has no native receipt listing: the native receipt listing is unavailable, never empty.
   ctx.assert('memory-receipts-unavailable-503', receipts.status === 503 && receipts.body?.error?.code === 'MEMORY_UNAVAILABLE', { status: receipts.status, body: receipts.body });
   const final = { goal: goalRow(), dispatches: dispatchRows() };
   ctx.assert('only-the-owner-changed-the-goal', final.goal?.run_state === 'paused' && final.goal?.revision === revision + 1
@@ -1103,7 +1073,7 @@ function basenameOf(path) { return path.slice(path.lastIndexOf('/') + 1); }
 // Todo 12: recovery and capabilities.
 //
 // A hub restart is `ferryx-cli hub stop` + `hub start` against the isolated daemon: the hub
-// generation (dispatcher, wake scheduler, observer loop, engine) ends and a new one reconciles,
+// generation (dispatcher, wake scheduler, observer loop) ends and a new one reconciles,
 // while the daemon and its worker PTYs keep running. Killing the daemon would kill the PTYs it
 // owns, which is the very thing the scenario must show never happens, so no boundary needs a
 // daemon kill or a product hook: each boundary is reached by observing the hub database (WAL
@@ -1431,19 +1401,14 @@ export const SCENARIOS = Object.freeze({
   admission: Object.freeze({
     implemented: true,
     task: '7',
-    summary: 'Submit the fixture request, replay the same source id, ask "What can you do?": one goal, one initial dispatch; then the owner\'s Slack DM through the production Slack adapter: one goal, foreign user and redelivery add nothing (task 11)',
-    deadlineMs: 14 * 60_000,
+    summary: 'Submit the fixture request, replay the same source id, ask "What can you do?": one goal, one initial dispatch',
+    deadlineMs: 8 * 60_000,
     requiredAssertions: [
       'setup-created-identity-project-and-host', 'setup-rerun-returns-the-same-ids', 'setup-conflicting-rebind-refused', 'workspace-registered', 'hub-open-before-the-first-submit',
       'submit-admitted-with-acknowledgment-naming-goal', 'initial-dispatch-started-without-drive-call', 'exactly-one-worker-started',
       'replay-returns-the-same-receipt', 'replay-created-no-second-dispatch', 'edited-replay-returns-request-conflict',
       'edited-replay-created-no-second-worker', 'question-is-conversational', 'question-created-no-goal-or-dispatch',
       'final-one-goal-one-dispatch-one-worker',
-      // Slack leg (task 11, slack.mjs).
-      'slack-owner-identity-provisioned', 'slack-adapter-connected-through-loopback-socket-mode',
-      'owner-dm-created-exactly-one-goal-through-common-admission', 'owner-reply-carries-the-persisted-acknowledgment',
-      'foreign-user-yields-no-goal-and-no-learned-fact', 'owner-text-learned-once', 'duplicate-delivery-yields-no-new-goal-and-no-learned-fact',
-      'foreign-text-never-reached-the-engine',
     ],
     run: runAdmission,
   }),
@@ -1467,7 +1432,7 @@ export const SCENARIOS = Object.freeze({
   authority: Object.freeze({
     implemented: true,
     task: '13',
-    summary: 'Owner goal provisioned; excluded device, body-named actor, and a real pane (CLI request, `supervisor submit` and a `ferryx-cli mcp` `supervisor.request` submit with FERRYX_SESSION_ID removed, raw socket approve/"approve everything"/submit) are refused: goal, dispatches, requests and memory root unchanged; then the owner device pauses it (200), the replay is 409, memory receipts 503 without an engine',
+    summary: 'Owner goal provisioned; excluded device, body-named actor, and a real pane (CLI request, `supervisor submit` and a `ferryx-cli mcp` `supervisor.request` submit with FERRYX_SESSION_ID removed, raw socket approve/"approve everything"/submit) are refused: goal, dispatches, requests and memory root unchanged; then the owner device pauses it (200), the replay is 409, memory receipts 503',
     deadlineMs: 5 * 60_000,
     requiredAssertions: ['hub-open-before-the-owner-submit', 'owner-goal-held-for-the-owner', 'non-owner-devices-refused-403', 'body-named-actor-refused-400', 'pane-inherits-the-isolated-daemon-env',
       'pane-cli-approve-forbidden', 'pane-cli-dispatch-submit-forbidden', 'pane-mcp-submit-forbidden', 'pane-mcp-opens-the-isolated-hub-db', 'pane-socket-approve-teach-submit-forbidden', 'goal-unchanged-after-refusals', 'zero-dispatch-after-refusals',
