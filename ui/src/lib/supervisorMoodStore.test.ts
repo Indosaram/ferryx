@@ -2,9 +2,7 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
-  clearSupervisorDone,
   getSupervisorMood,
-  hasActiveWorkingBots,
   observeSupervisorChatEvent,
   resetSupervisorMoodStoreForTest,
   setSupervisorDecisions,
@@ -20,7 +18,6 @@ describe("supervisorMoodStore", () => {
     const { result } = renderHook(() => useSupervisorMood("bot-a"));
 
     expect(result.current).toBe("idle");
-    expect(hasActiveWorkingBots()).toBe(false);
 
     act(() => {
       observeSupervisorChatEvent("bot-a", {
@@ -34,7 +31,6 @@ describe("supervisorMoodStore", () => {
     });
     expect(result.current).toBe("thinking");
     expect(getSupervisorMood("bot-b")).toBe("idle");
-    expect(hasActiveWorkingBots()).toBe(true);
 
     act(() => {
       observeSupervisorChatEvent("bot-a", {
@@ -49,14 +45,12 @@ describe("supervisorMoodStore", () => {
       });
     });
     expect(result.current).toBe("working");
-    expect(hasActiveWorkingBots()).toBe(true);
 
     // Pending decisions take highest precedence (`blocked`).
     act(() => {
       setSupervisorDecisions("bot-a", 1);
     });
     expect(result.current).toBe("blocked");
-    expect(hasActiveWorkingBots()).toBe(true);
 
     act(() => {
       setSupervisorDecisions("bot-a", 0);
@@ -70,13 +64,6 @@ describe("supervisorMoodStore", () => {
       });
     });
     expect(result.current).toBe("done");
-    expect(hasActiveWorkingBots()).toBe(false);
-
-    act(() => {
-      clearSupervisorDone("bot-a");
-    });
-    expect(result.current).toBe("idle");
-    expect(hasActiveWorkingBots()).toBe(false);
   });
 
   it("clears active state back to idle on turnCancelled and turnError", () => {
@@ -88,7 +75,6 @@ describe("supervisorMoodStore", () => {
       label: "git",
     });
     expect(getSupervisorMood("bot-a")).toBe("working");
-    expect(hasActiveWorkingBots()).toBe(true);
 
     observeSupervisorChatEvent("bot-a", {
       kind: "turnCancelled",
@@ -98,6 +84,5 @@ describe("supervisorMoodStore", () => {
       createdAt: "2026-12-25T00:00:00Z",
     });
     expect(getSupervisorMood("bot-a")).toBe("idle");
-    expect(hasActiveWorkingBots()).toBe(false);
   });
 });

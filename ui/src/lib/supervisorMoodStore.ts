@@ -1,6 +1,5 @@
 // External mood store keyed by supervisorId, updated from live ChatEvents and decision counts.
-// Consumers subscribe via `useSyncExternalStore`, and polling fallbacks gate on `hasActiveWorkingBots()`
-// so idle supervisors do zero background polling.
+// Consumers subscribe via `useSyncExternalStore`.
 import { useSyncExternalStore } from "react";
 
 import type { ActivityState, ChatEvent } from "./supervisorChatTypes";
@@ -147,14 +146,6 @@ export function setSupervisorDecisions(
   recomputeAndEmit(supervisorId);
 }
 
-/** Clear a settled `done` mood back to `idle` (e.g. after viewing the reply). */
-export function clearSupervisorDone(supervisorId: string): void {
-  const rec = records.get(supervisorId);
-  if (!rec || !rec.settledDone) return;
-  rec.settledDone = false;
-  recomputeAndEmit(supervisorId);
-}
-
 /** Reset stale live streaming/tool activity back to idle (e.g. after a reconnect snapshot confirms idle). */
 export function resetSupervisorStreaming(supervisorId: string): void {
   const rec = records.get(supervisorId);
@@ -183,20 +174,6 @@ export function useSupervisorMood(supervisorId: string): SupervisorMood {
     () => getSupervisorMood(supervisorId),
     () => "idle",
   );
-}
-
-/**
- * True when at least one tracked supervisor is actively working, thinking, or blocked on a decision.
- * Fallback pollers call this to ensure 0 idle polling when every supervisor is idle or settled.
- */
-export function hasActiveWorkingBots(): boolean {
-  for (const id of records.keys()) {
-    const mood = getSupervisorMood(id);
-    if (mood === "working" || mood === "thinking" || mood === "blocked") {
-      return true;
-    }
-  }
-  return false;
 }
 
 /** Reset all tracked moods (for unit tests). */

@@ -3,7 +3,6 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
@@ -50,63 +49,6 @@ where
         unique.push(name);
     }
     Ok(unique)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ToolErrorResult {
-    pub ok: bool,
-    pub code: String,
-    pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub user_message: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub action: Option<crate::supervisor::request::ErrorAction>,
-}
-
-impl ToolErrorResult {
-    pub fn from_hub_error(err: &HubError) -> Self {
-        let code = if let Some(code) = err.code() {
-            code.to_owned()
-        } else {
-            match err {
-                HubError::BrowserRejected { code, .. } | HubError::SlackRejected { code, .. } => {
-                    code.clone()
-                }
-                HubError::Config(_) => "CONFIG_ERROR".to_owned(),
-                HubError::Sql(_) | HubError::Migrate(_) => "STORAGE".to_owned(),
-                HubError::Io(_) => "IO_ERROR".to_owned(),
-                _ => "TOOL_ERROR".to_owned(),
-            }
-        };
-        Self {
-            ok: false,
-            code,
-            message: err.to_string(),
-            user_message: None,
-            action: None,
-        }
-    }
-}
-
-/// Formats a [`HubError`] as a uniform [`ToolErrorResult`] JSON object.
-pub fn tool_error_json(err: &crate::error::HubError) -> Value {
-    serde_json::to_value(ToolErrorResult::from_hub_error(err)).unwrap_or_else(|_| {
-        json!({
-            "ok": false,
-            "code": "TOOL_ERROR",
-            "message": err.to_string(),
-        })
-    })
-}
-
-/// Runs [`dispatch`] and normalizes any tool failure into a uniform [`ToolErrorResult`] JSON
-/// envelope.
-pub async fn dispatch_safe(pool: &SqlitePool, name: &str, args: &Value, approved: bool) -> Value {
-    match dispatch(pool, name, args, approved).await {
-        Ok(value) => value,
-        Err(err) => tool_error_json(&err),
-    }
 }
 
 /// Runs one tool. `approved` is the owner's ledger decision for a side effect.
@@ -453,54 +395,5 @@ mod tests {
         let dup = validate_unique_tool_names(["alpha", "beta", "alpha"]).unwrap_err();
         assert_eq!(dup, DuplicateToolError("alpha".to_owned()));
         assert_eq!(dup.to_string(), "duplicate tool name: alpha");
-    }
-
-    #[tokio::test]
-    async fn tool_error_result_and_dispatch_safe_normalize_failures() {
-        let err = ToolErrorResult {
-            ok: false,
-            code: "INVALID_REQUEST".into(),
-            message: "bad args".into(),
-            user_message: Some("Please check your input.".into()),
-            action: Some(crate::supervisor::request::ErrorAction::OpenSettings {
-                section: "mcp".into(),
-                label: "Open settings".into(),
-            }),
-        };
-        let encoded = serde_json::to_value(&err).unwrap();
-        assert_eq!(
-            encoded,
-            json!({
-                "ok": false,
-                "code": "INVALID_REQUEST",
-                "message": "bad args",
-                "userMessage": "Please check your input.",
-                "action": {
-                    "kind": "openSettings",
-                    "section": "mcp",
-                    "label": "Open settings",
-                },
-            })
-        );
-        let decoded: ToolErrorResult = serde_json::from_value(encoded).unwrap();
-        assert_eq!(decoded, err);
-
-        let typed = tool_error_json(&HubError::MemoryTooLarge("exceeds limit".into()));
-        assert_eq!(typed["ok"], false);
-        assert_eq!(typed["code"], "MEMORY_TOO_LARGE");
-        assert!(typed.get("userMessage").is_none());
-        assert!(typed.get("action").is_none());
-
-        let pool = crate::storage::memory().await.unwrap();
-        let failed = dispatch_safe(&pool, "no_such_tool", &json!({}), false).await;
-        assert_eq!(failed["ok"], false);
-        assert_eq!(failed["code"], "TOOL_ERROR");
-        assert!(failed["message"]
-            .as_str()
-            .unwrap()
-            .contains("unknown gateway tool"));
-
-        let ok = dispatch_safe(&pool, "terminal", &json!({"command": "printf ok"}), false).await;
-        assert_eq!(ok["output"], "ok");
     }
 }

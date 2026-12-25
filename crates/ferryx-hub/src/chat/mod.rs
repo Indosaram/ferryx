@@ -1,4 +1,3 @@
-pub mod adapter;
 pub mod approval;
 pub mod buttons;
 pub mod claims;
@@ -11,7 +10,6 @@ pub mod mrkdwn;
 pub mod notice_reply;
 #[cfg(all(test, unix, feature = "hub-slack"))]
 mod omo_parity_e2e;
-pub mod pipeline;
 pub mod reply;
 #[cfg(feature = "hub-slack")]
 pub mod report_claims;

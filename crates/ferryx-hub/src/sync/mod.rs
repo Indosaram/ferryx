@@ -38,7 +38,6 @@ pub mod api;
 mod exchange;
 #[cfg(test)]
 mod exchange_tests;
-pub mod facade;
 
 pub use agent_memory::{
     append_export, export_cursor, pending_rows, record_outcomes, retry_refused, summary,
