@@ -35,6 +35,8 @@ export type PhoneChatInputs = {
   readonly bus: Pick<SupervisorFrameBus, "subscribe">;
   /** The bot the requests of `fetchFor` name; null for the one the holder hosts. */
   readonly botId?: string | null;
+  /** What serves the bot (the panel's bot and computer, and whether it is linked), also while no chat is shown. */
+  readonly serving?: { readonly botId: string; readonly key: string };
 };
 
 /** A chat client already routed to the holder (the QA harness), named by the holder's label. */
@@ -116,6 +118,7 @@ function RoutedPhoneChat(props: PhoneChatPanelProps & { readonly chat: PhoneChat
 }
 
 function PhoneChatView({
+  chat,
   threadId,
   onThreadChange,
   variant,
@@ -362,6 +365,7 @@ function PhoneChatView({
           voicePort={voicePort}
           decisionItems={decisionItems}
           hostId={routing.holder?.machineId ?? "direct"}
+          serving={"direct" in chat ? undefined : chat.serving?.key}
           offline={!routing.holderReachable}
           active={active}
           hideEmptyThreadHeader={!wide && hideEmptyThreadHeader}

@@ -955,9 +955,9 @@ describe("SupervisorChatSurface", () => {
       await waitFor(() => expect(row("thr-latest")).toHaveAttribute("aria-current", "true"));
       fireEvent.click(row("thr-older"));
       const away = () => view.rerender(<div />);
-      const show = (threadId?: string) =>
-        view.rerender(<SupervisorChatSurface client={client} variant="desktop" hostId="mac-a" threadId={threadId} />);
-      return { fake, onThreadChange, away, show, redraw: () => view.rerender(<SupervisorChatSurface key="down" client={client} variant="desktop" hostId="mac-a" />), move: () => view.rerender(surface("mac-b")) };
+      const show = (threadId?: string, serving?: string) =>
+        view.rerender(<SupervisorChatSurface client={client} variant="desktop" hostId="mac-a" serving={serving} threadId={threadId} />);
+      return { fake, client, view, onThreadChange, away, show, move: () => view.rerender(surface("mac-b")) };
     }
 
     it("keeps the older thread open with what is being written in it", async () => {
@@ -970,10 +970,36 @@ describe("SupervisorChatSurface", () => {
       expect(onThreadChange.mock.calls).toEqual([["thr-older"]]);
     });
 
-    it("keeps the older thread when the link to the same computer drops", async () => {
-      const { redraw } = await openOlder();
-      redraw();
-      await waitFor(() => expect(row("thr-older")).toHaveAttribute("aria-current", "true"));
+    it("keeps the thread opened as the latest when the link drops, though a newer one arrived", async () => {
+      const { fake, away, show } = await openOlder();
+      away();
+      show();
+      await waitFor(() => expect(row("thr-latest")).toHaveAttribute("aria-current", "true"));
+      await seedThread(fake, "thr-newer", "Newer");
+      fake.state.threads = [...fake.state.threads].sort((a, b) => Number(b.threadId === "thr-newer") - Number(a.threadId === "thr-newer"));
+      away();
+      show(undefined, "mac-a down");
+      await waitFor(() => expect(row("thr-newer")).toBeInTheDocument());
+      expect(row("thr-latest")).toHaveAttribute("aria-current", "true");
+    });
+
+    it("stays on the list after Back when the list is read again", async () => {
+      const { fake, client, view, away } = await openOlder();
+      away();
+      const phone = (serving: string) => <SupervisorChatSurface key={serving} client={client} variant="mobile" hostId="mac-a" serving={serving} />;
+      view.rerender(phone("up"));
+      const back = () => screen.getByTestId("chat-back-to-threads");
+      await waitFor(() => expect(back()).toBeInTheDocument());
+      away();
+      view.rerender(phone("down"));
+      await waitFor(() => expect(back()).toBeInTheDocument());
+      fireEvent.click(back());
+      const lists = () => fake.calls.filter((op) => op.op === "listThreads").length;
+      const before = lists();
+      view.rerender(<SupervisorChatSurface key="down" client={{ ...client }} variant="mobile" hostId="mac-a" serving="down" />);
+      await waitFor(() => expect(lists()).toBeGreaterThan(before));
+      await waitFor(() => expect(row("thr-latest")).toBeInTheDocument());
+      expect(screen.queryByTestId("chat-back-to-threads")).toBeNull();
     });
 
     it("opens the latest thread after a tab switch, or the one still being written in", async () => {
@@ -989,13 +1015,30 @@ describe("SupervisorChatSurface", () => {
       expect(screen.getByTestId("chat-composer-input")).toHaveValue("unsent");
     });
 
+    it("returns to a thread that holds only an unconfirmed send", async () => {
+      const { away, show } = await openOlder();
+      away();
+      keepUnconfirmed(window.localStorage, { hostId: "mac-a", supervisorId: "default", threadId: "thr-older" }, {
+        requestId: "req-voice",
+        prompt: "said aloud",
+        modelOverride: null,
+        effortOverride: null,
+        permissionOverride: null,
+        hadImages: false,
+        sentAt: AT,
+      });
+      show();
+      await waitFor(() => expect(row("thr-older")).toHaveAttribute("aria-current", "true"));
+    });
+
     it("keeps the thread a link opened, not one remembered before it", async () => {
-      const { fake, away, show, redraw } = await openOlder();
+      const { fake, away, show } = await openOlder();
       await seedThread(fake, "thr-pushed", "Pushed");
       away();
       show("thr-pushed");
       await waitFor(() => expect(row("thr-pushed")).toHaveAttribute("aria-current", "true"));
-      redraw();
+      away();
+      show(undefined, "mac-a down");
       await waitFor(() => expect(row("thr-pushed")).toHaveAttribute("aria-current", "true"));
       expect(row("thr-older")).not.toHaveAttribute("aria-current");
     });

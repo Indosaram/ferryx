@@ -26,6 +26,7 @@ import { createSupervisorChatClient, desktopChatTransport, type SupervisorChatCl
 import type { PrLane } from '../../lib/supervisorPanel/contract';
 import { buildPrLaneView, prChecksByNumber, type WorktreeOnBranch } from '../../lib/supervisorPanel/prLane';
 import type { DecisionShelfItem } from '../../remote/chat/DockedDecisionShelf';
+import { chatView, useServing } from '../supervisorChat/composerKeep';
 import { SupervisorChatSurface, type ChatFeedEntry } from '../supervisorChat/SupervisorChatSurface';
 import { Button } from '../ui/button';
 import { LogLine } from './ActionLog';
@@ -90,8 +91,8 @@ export type SupervisorPanelHostProps = {
   visible?: boolean;
   /** The hub state of the bot shown; the default follows the bot this daemon hosts. */
   store?: SupervisorStore;
-  /** The bot shown, when it is named: `heldBy` is the other machine that holds it. */
-  bot?: { readonly name: string; readonly heldBy: string | null };
+  /** The bot shown, when it is named: `heldBy` is the other machine that holds it, `holderId` its id. */
+  bot?: { readonly name: string; readonly heldBy: string | null; readonly holderId?: string };
   /** The bot switcher, drawn beside the title. */
   switcher?: ReactNode;
   /** Desktop dedicated Supervisor rail tab uses the full 2-column workspace layout; sidebar stays compact. */
@@ -559,6 +560,8 @@ export function SupervisorPanelHost({
   const sidebarLanes = useLanePause(actions, sidebarControls.feedback);
   const sidebarSecretRequestFor = useDesktopSecretRequest(shownSnapshot, triagePort);
   const chatHostId = holderMachineId ?? bot?.heldBy ?? chat.client.computer ?? 'local';
+  const serving = bot?.holderId ?? bot?.heldBy ?? holderMachineId ?? 'local';
+  useServing(sidebarMoodId, chatView('desktop', layout !== 'workspace'), serving);
 
   if (layout === 'workspace') {
     const standby = standbyCard ? (
@@ -604,6 +607,7 @@ export function SupervisorPanelHost({
         chat={{
           ...chat,
           hostId: chatHostId,
+          serving,
           ...(awayBot && holderFailure ? { holderUnavailableReason: awayBotText(awayBot, holder, holderFailure) } : {}),
         }}
       />
@@ -789,6 +793,7 @@ export function SupervisorPanelHost({
           decisionItems={decisionItems}
           voicePort={awayBot || readOnlySidebar ? null : resolvedVoicePort}
           hostId={chatHostId}
+          serving={serving}
           offline={readOnlySidebar}
           active={isVisible}
           readOnly={false}

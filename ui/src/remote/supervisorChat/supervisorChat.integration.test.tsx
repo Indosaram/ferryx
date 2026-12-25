@@ -332,6 +332,67 @@ describe("supervisor chat on the phone surfaces (real surface, fake device route
     expect(composer()).toHaveValue("one more thing");
   });
 
+  // The panel has nothing to show until the computer now serving the bot answers.
+  describe.each(["wide", "phone"] as const)("with a loading panel in between (%s)", (surface) => {
+    async function readOlder() {
+      const holder = machine("mach-studio", "Mac Studio");
+      seedThread(holder.fake, "thr-latest", "Latest thread");
+      seedThread(holder.fake, "thr-older", "Older thread");
+      const base = { ...inputs([holder], holder.machineId), botId: "work" };
+      const panel = (serving: string, ready: boolean) => {
+        const props = {
+          state: ready ? ({ kind: "ready", snapshot: { ...panelSnapshotFixture, decisions: [], handling: [] } } as const) : ({ kind: "loading" } as const),
+          now: NOW,
+          actions: actionsMock(),
+          chat: { ...base, serving: { botId: "work", key: serving } },
+        };
+        return surface === "wide" ? <WidePanel key={serving} {...props} /> : <PhoneSupervisorHome key={serving} {...props} onRefresh={vi.fn()} />;
+      };
+      const title = () => within(screen.getByTestId("chat-main-panel")).getByRole("heading", { level: 2 });
+      const view = render(panel("studio up", true));
+      await waitFor(() => expect(title()).toHaveTextContent("Latest thread"));
+      if (surface === "wide") fireEvent.click(screen.getByTestId("chat-thread-picker"));
+      else fireEvent.click(screen.getByTestId("chat-back-to-threads"));
+      const rows = await screen.findAllByTestId("chat-thread-row");
+      fireEvent.click(rows.find((row) => row.dataset.threadId === "thr-older")!);
+      await waitFor(() => expect(title()).toHaveTextContent("Older thread"));
+      const load = (serving: string) => {
+        view.rerender(panel(serving, false));
+        expect(screen.queryByTestId("supervisor-chat-surface")).toBeNull();
+      };
+      return { title, load, show: (serving: string) => view.rerender(panel(serving, true)), away: () => view.rerender(<div />) };
+    }
+
+    it.each([
+      ["the holder changes", ["laptop up"]],
+      ["the link drops", ["studio down"]],
+      ["the link drops and returns", ["studio down", "studio up"]],
+    ])("keeps the thread being read when %s", async (_what, steps) => {
+      const { title, load, show } = await readOlder();
+      for (const serving of steps) {
+        load(serving);
+        show(serving);
+        await waitFor(() => expect(title()).toHaveTextContent("Older thread"));
+      }
+    });
+
+    it("keeps it when no chat was shown until the link returned", async () => {
+      const { title, load, show } = await readOlder();
+      load("studio down");
+      load("studio up");
+      show("studio up");
+      await waitFor(() => expect(title()).toHaveTextContent("Older thread"));
+    });
+
+    it("opens the latest thread after a tab switch", async () => {
+      const { title, load, show, away } = await readOlder();
+      away();
+      load("studio up");
+      show("studio up");
+      await waitFor(() => expect(title()).toHaveTextContent("Latest thread"));
+    });
+  });
+
   it("opens the thread a chat push cold-launched the page on, and strips the link", async () => {
     const holder = machine("mach-studio", "Mac Studio");
     seedThread(holder.fake, "thr-123", "Release notes");

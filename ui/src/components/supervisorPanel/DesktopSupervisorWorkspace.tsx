@@ -217,6 +217,8 @@ export interface DesktopSupervisorWorkspaceProps {
     readonly holderUnavailableReason?: string | null;
     /** Host scope for persisted drafts; defaults to the bot's computer or computerLabel. */
     readonly hostId?: string | null;
+    /** What serves the bot; defaults to `hostId`. */
+    readonly serving?: string;
   } | null;
 }
 
@@ -775,6 +777,7 @@ export function DesktopSupervisorWorkspace({
             decisionItems={decisionItems}
             voicePort={chatVoicePort}
             hostId={chatHostId}
+            serving={chat.serving}
             offline={readOnly}
             active={visible}
             readOnly={false}

@@ -69,7 +69,9 @@ import { SupervisorAvatar } from "../supervisorPanel/SupervisorAvatar";
 import { SupervisorMark } from "../supervisorPanel/StatusLine";
 import { Button } from "../ui/button";
 import {
+  chatView,
   forgetOpenConversation,
+  holdsUnsent,
   keepOpenConversation,
   moveStagedImages,
   onStagedImages,
@@ -78,7 +80,6 @@ import {
   safeCreateObjectUrl,
   safeRevokeObjectUrl,
   setStagedImages,
-  showView,
   stagedImages,
 } from "./composerKeep";
 import { FoldedChildrenSection } from "./FoldedChildrenSection";
@@ -120,6 +121,8 @@ export type SupervisorChatSurfaceProps = {
   readonly outboxCap?: number;
   /** Host scope for persisted drafts (defaults to "local"). */
   readonly hostId?: string;
+  /** What serves the bot: its computer and the state of the link to it (defaults to `hostId`). */
+  readonly serving?: string;
   /** True when the supervisor holder is currently unreachable / offline. */
   readonly offline?: boolean;
   /** Whether this chat surface is visible/active for window-level Find hotkey scoping (defaults to true). */
@@ -330,6 +333,7 @@ export function SupervisorChatSurface({
   decisionItems,
   outboxCap = DEFAULT_OUTBOX_CAP,
   hostId = "local",
+  serving = hostId,
   offline = false,
   active = true,
   compact = false,
@@ -346,10 +350,8 @@ export function SupervisorChatSurface({
   const chatPreferences = usePaneChatPreferences();
   const imageActions = useMemo(() => imageActionHandlers(), []);
   const supervisorKey = client.botId ?? DEFAULT_BOT_ID;
-  const viewKey = JSON.stringify([supervisorKey, variant, compact]);
-  const [kept] = useState(() => (threadId === undefined ? openConversation(supervisorKey, viewKey) : null));
-  const keptThread = kept?.threadId ?? null;
-  useEffect(() => showView(viewKey), [viewKey]);
+  const view = chatView(variant, compact);
+  const [keptThread] = useState(() => (threadId === undefined ? openConversation(supervisorKey, view, serving) : null));
   const initialSelected = threadId ?? (keptThread || null);
   const [selectedId, setSelectedId] = useState<string | null>(initialSelected);
   const selectedRef = useRef<string | null>(initialSelected);
@@ -480,21 +482,28 @@ export function SupervisorChatSurface({
     };
   }, [threadPickerOpen]);
 
-  const applySelection = useCallback((id: string | null, chosen = true) => {
+  const shownIn = useRef({ view, serving });
+  shownIn.current = { view, serving };
+  const remember = useCallback((threadId: string) => {
+    keepOpenConversation({ ...draftTargetRef.current, threadId }, shownIn.current.view, shownIn.current.serving);
+  }, []);
+  const applySelection = useCallback((id: string | null) => {
     selectedRef.current = id;
     setSelectedId(id);
-    const target = draftTargetRef.current;
-    if (id === null) forgetOpenConversation(target.supervisorId);
-    else keepOpenConversation({ ...target, threadId: id }, chosen);
-  }, []);
+    if (id === null) forgetOpenConversation(draftTargetRef.current.supervisorId, shownIn.current.view);
+    else remember(id);
+  }, [remember]);
 
-  // The thread a link opened this view on.
+  // What this view opened on, a link's thread included, is what it shows from here on.
   useEffect(() => {
-    if (lastThreadIdProp.current) keepOpenConversation({ ...draftTargetRef.current, threadId: lastThreadIdProp.current });
-  }, []);
+    const shown = selectedRef.current ?? NEW_THREAD_KEY;
+    if (shown || holdsUnsent({ ...draftTargetRef.current, threadId: shown })) remember(shown);
+    else forgetOpenConversation(supervisorKey, view);
+  }, [remember, serving, supervisorKey, view]);
 
   const selectThread = useCallback(
     (id: string | null) => {
+      autoOpened.current = true;
       applySelection(id);
       setThreadPickerOpen(false);
       setDeferredQueued((row) => (row && row.threadId === id ? row : null));
@@ -521,7 +530,6 @@ export function SupervisorChatSurface({
   // The first list lands in the latest conversation once; after that, going back stays back. A new
   // chat that was being written before the view was drawn anew stays open too.
   const autoOpened = useRef(keptThread === NEW_THREAD_KEY);
-  const keptLatest = useRef(kept?.chosen === false);
   useEffect(() => {
     if (keptThread) onThreadChangeRef.current?.(keptThread);
   }, [keptThread]);
@@ -536,19 +544,17 @@ export function SupervisorChatSurface({
       setThreadsError(null);
       // Lands in the latest conversation unless the host opens a thread itself.
       const latest = result.value.threads[0];
-      const shown = selectedRef.current;
-      // A thread that was itself opened as the latest gives way to a newer one, unless it is written in.
-      const free = shown === null ? threadIdProp.current === undefined : keptLatest.current && shown === keptThread && !stagedImages(supervisorKey, shown).length && !draftRef.current;
-      if (!autoOpened.current && free && latest) {
+      if (!autoOpened.current && latest) {
         autoOpened.current = true;
-        if (latest.threadId === shown) return;
-        applySelection(latest.threadId, false);
-        onThreadChangeRef.current?.(latest.threadId);
+        if (threadIdProp.current === undefined && selectedRef.current === null) {
+          applySelection(latest.threadId);
+          onThreadChangeRef.current?.(latest.threadId);
+        }
       }
     } else {
       setThreadsError(result.error.message);
     }
-  }, [applySelection, client, keptThread, projectBinding, supervisorKey]);
+  }, [applySelection, client, projectBinding]);
 
   // The supervisor moved to another computer, which has this thread too: the unconfirmed sends follow.
   const bringUnconfirmed = useCallback((id: string) => {
@@ -586,9 +592,10 @@ export function SupervisorChatSurface({
         id === keptThread &&
         result.error.code === "NOT_FOUND" &&
         !draftRef.current &&
-        stagedImages(supervisorKey, id).length === 0
+        !holdsUnsent({ ...draftTargetRef.current, threadId: id })
       ) {
         // This computer does not have it and nothing is being written there: open the latest instead.
+        autoOpened.current = false;
         applySelection(null);
         onThreadChangeRef.current?.(null);
         void reloadThreads();
@@ -596,7 +603,7 @@ export function SupervisorChatSurface({
         setDetailError(result.error.message);
       }
     },
-    [applySelection, bringUnconfirmed, client, keptThread, reloadThreads, supervisorKey],
+    [applySelection, bringUnconfirmed, client, keptThread, reloadThreads],
   );
 
   const clearOutboxFull = useCallback(() => {
@@ -776,16 +783,18 @@ export function SupervisorChatSurface({
     const target = storedTarget(threadId);
     saveDraft(window.localStorage, target, { text: withNewer(loadDraft(window.localStorage, target).text), attachments: [] });
     const shown = draftTargetRef.current;
-    if (shown.supervisorId === supervisorKey && shown.threadId === threadId) setDraft(withNewer);
+    if (shown.supervisorId !== supervisorKey || shown.threadId !== threadId) return;
+    setDraft(withNewer);
+    remember(threadId);
   };
   const handleDraftChange = useCallback(
     (next: string) => {
       setDraft(next);
-      keepOpenConversation(draftTargetRef.current);
+      remember(draftTargetRef.current.threadId);
       if (typeof window === "undefined") return;
       saveDraft(window.localStorage, draftTargetRef.current, { text: next, attachments: [] });
     },
-    [],
+    [remember],
   );
 
   // Live streaming TurnDelta + ActivityState + idempotent cancelTurn (T4).
@@ -1163,7 +1172,7 @@ export function SupervisorChatSurface({
             : null,
       );
       if (staged.length === 0) return;
-      keepOpenConversation(draftTargetRef.current);
+      remember(draftTargetRef.current.threadId);
       setStagedImages(draftTargetRef.current, [
         ...images,
         ...staged.map((file, index) => ({
@@ -1173,7 +1182,7 @@ export function SupervisorChatSurface({
         })),
       ]);
     },
-    [readOnly, handleDraftChange, images],
+    [readOnly, handleDraftChange, images, remember],
   );
 
   const removeImage = useCallback((id: string) => {

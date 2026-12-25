@@ -7,6 +7,7 @@ import { SidebarSupervisorVisibilityContext } from '../sidebar/SidebarView';
 
 import { desktopBotDirectory, desktopBotSources } from '../../lib/supervisorDesktopBot';
 import {
+  DEFAULT_BOT_ID,
   botPlace,
   heldElsewhere,
   holderLabel,
@@ -17,6 +18,7 @@ import {
   type BotsView,
   type SupervisorBot,
 } from '../../lib/supervisorBots';
+import { chatView, useServing } from '../supervisorChat/composerKeep';
 import { SupervisorPanelHost, type SupervisorPanelHostProps } from '../supervisorPanel/SupervisorPanelHost';
 import { BotSwitcher } from './BotSwitcher';
 
@@ -36,7 +38,10 @@ function servedElsewhere(view: BotsView, bot: SupervisorBot): string | null {
 export function SupervisorBotHost({ directory = desktopBotDirectory, sourcesFor = desktopBotSources, ...props }: SupervisorBotHostProps) {
   const { view, loading, reload } = useSupervisorBots(directory);
   const selected = useSelectedBot();
-  if (!view) {
+  const shown = view ? shownBot(view, selected) : null;
+  const idle = view !== null && shown !== null && (shown.deleted || (!shown.hostedHere && servedElsewhere(view, shown) === null));
+  useServing(shown?.id ?? DEFAULT_BOT_ID, chatView('desktop', props.layout !== 'workspace'), idle ? 'nobody' : null);
+  if (!view || !shown) {
     // A remembered choice waits for the list: the hosted bot is never shown in its place.
     return loading && selected !== null ? (
       <div data-testid="supervisor-bot-loading" role="status" className="flex-1 p-4 text-xs text-muted-foreground">
@@ -46,13 +51,13 @@ export function SupervisorBotHost({ directory = desktopBotDirectory, sourcesFor 
       <SupervisorPanelHost key="hosted" {...props} />
     );
   }
-  const bot = shownBot(view, selected);
+  const bot = shown;
   const heldBy = servedElsewhere(view, bot);
   const switcher = <BotSwitcher view={view} shownId={bot.id} directory={directory} onChanged={reload} here={HERE} />;
   // Hosted here or held by another machine: there is a supervisor to show.
-  if (!bot.deleted && (bot.hostedHere || heldBy !== null)) {
+  if (!idle) {
     return (
-      <BotPanel key={`${bot.id}:${heldBy === null ? '' : (bot.holder?.machineId ?? heldBy)}`} botId={bot.id} botName={bot.name} heldBy={heldBy} sourcesFor={sourcesFor} switcher={switcher} panel={props} />
+      <BotPanel key={`${bot.id}:${heldBy === null ? '' : (bot.holder?.machineId ?? heldBy)}`} botId={bot.id} botName={bot.name} heldBy={heldBy} holderId={heldBy === null ? undefined : bot.holder?.machineId} sourcesFor={sourcesFor} switcher={switcher} panel={props} />
     );
   }
   return (
@@ -75,6 +80,7 @@ function BotPanel({
   botId,
   botName,
   heldBy,
+  holderId,
   sourcesFor,
   switcher,
   panel,
@@ -82,6 +88,7 @@ function BotPanel({
   botId: string;
   botName: string;
   heldBy: string | null;
+  holderId: string | undefined;
   sourcesFor: typeof desktopBotSources;
   switcher: SupervisorPanelHostProps['switcher'];
   panel: SupervisorPanelHostProps;
@@ -90,5 +97,5 @@ function BotPanel({
   const visible = useRef(true);
   visible.current = useContext(SidebarSupervisorVisibilityContext);
   const sources = useMemo(() => sourcesFor(botId, botName, heldBy, () => visible.current), [sourcesFor, botId, botName, heldBy]);
-  return <SupervisorPanelHost {...panel} {...sources} bot={{ name: botName, heldBy }} switcher={switcher} />;
+  return <SupervisorPanelHost {...panel} {...sources} bot={{ name: botName, heldBy, holderId }} switcher={switcher} />;
 }

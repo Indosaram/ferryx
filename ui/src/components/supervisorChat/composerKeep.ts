@@ -1,6 +1,8 @@
 // What a conversation's composer holds that storage cannot: the staged images, and the sends this
 // window made with the images they carried. It outlives the chat view, which is drawn anew when
 // another computer takes over the bot or another bot is chosen, and is found by bot and thread.
+import { useEffect } from "react";
+
 import { loadDraft, loadUnconfirmed, onDraftsRevoked, otherHostTargets, type SupervisorDraftTarget, type UnconfirmedSend } from "../../remote/chat/composer/draftStorage";
 import type { TurnAttachment } from "../../lib/supervisorChatTypes";
 import type { StagedImage } from "./SupervisorModelPicker";
@@ -8,8 +10,8 @@ import type { StagedImage } from "./SupervisorModelPicker";
 const NO_IMAGES: readonly StagedImage[] = [];
 const staged = new Map<string, { readonly hostId: string; readonly images: readonly StagedImage[] }>();
 const listeners = new Set<() => void>();
-const openConversations = new Map<string, SupervisorDraftTarget & { readonly chosen: boolean }>();
-const shownViews = new Map<string, number>();
+/** `serving` is null once something else served the bot while its panel showed no chat. */
+const openConversations = new Map<string, SupervisorDraftTarget & { readonly serving: string | null }>();
 
 /** The sends whose outcome is not known, by request id. */
 export const ownSends = new Map<
@@ -66,18 +68,35 @@ export function moveStagedImages(from: SupervisorDraftTarget, to: SupervisorDraf
   setStagedImages(to, images);
 }
 
-/** The conversation a bot has open. `chosen`: a person or a link opened it, or it is being written in. */
-export function keepOpenConversation(target: SupervisorDraftTarget, chosen = true): void {
-  openConversations.set(target.supervisorId, { ...target, chosen });
+/** Which of the app's chat views a surface is: each one has its own open conversation. */
+export const chatView = (variant: "desktop" | "mobile", compact: boolean): string => `${variant}${compact ? ":compact" : ""}`;
+
+const openKey = (supervisorId: string, view: string) => JSON.stringify([supervisorId, view]);
+
+/** The conversation `view` shows for a bot, and what served the bot meanwhile. */
+export function keepOpenConversation(target: SupervisorDraftTarget, view: string, serving: string): void {
+  openConversations.set(openKey(target.supervisorId, view), { ...target, serving });
 }
 
-/** Counts a chat view as on screen until the returned function runs. */
-export function showView(view: string): () => void {
-  shownViews.set(view, (shownViews.get(view) ?? 0) + 1);
-  return () => void shownViews.set(view, (shownViews.get(view) ?? 1) - 1);
+export function forgetOpenConversation(supervisorId: string, view: string): void {
+  openConversations.delete(openKey(supervisorId, view));
 }
 
-function holdsUnsent(target: SupervisorDraftTarget): boolean {
+/**
+ * Tells what serves a bot while its panel is on screen, with or without a chat in it. A link that
+ * drops and returns ends at the same computer, so the change itself has to be kept.
+ */
+export function useServing(supervisorId: string, view: string, serving: string | null): void {
+  useEffect(() => {
+    if (serving === null) return;
+    const key = openKey(supervisorId, view);
+    const open = openConversations.get(key);
+    if (open && open.serving !== serving) openConversations.set(key, { ...open, serving: null });
+  }, [supervisorId, view, serving]);
+}
+
+/** Whether a conversation has text, images or a send that nothing confirmed. */
+export function holdsUnsent(target: SupervisorDraftTarget): boolean {
   if (stagedImages(target.supervisorId, target.threadId).length > 0) return true;
   for (const { target: sent } of ownSends.values()) {
     if (sent.supervisorId === target.supervisorId && sent.threadId === target.threadId) return true;
@@ -88,22 +107,22 @@ function holdsUnsent(target: SupervisorDraftTarget): boolean {
   );
 }
 
-export function forgetOpenConversation(supervisorId: string): void {
-  openConversations.delete(supervisorId);
-}
-
 /**
- * The conversation a new chat view opens instead of the latest. A view that replaces the same one in
- * a single step (its computer changed, or the link dropped) is drawn while the old one is still on
- * screen, and keeps what that showed. Any other view returns only to what is still unsent.
+ * The conversation a new chat view opens instead of the latest: the one it showed, when something
+ * else serves the bot now (another computer, a dropped link, a link that came back), or one that
+ * still holds something unsent.
  */
-export function openConversation(supervisorId: string, view: string): { readonly threadId: string; readonly chosen: boolean } | null {
-  const open = openConversations.get(supervisorId);
-  return open && ((shownViews.get(view) ?? 0) > 0 || holdsUnsent(open)) ? open : null;
+export function openConversation(supervisorId: string, view: string, serving: string): string | null {
+  const own = openConversations.get(openKey(supervisorId, view));
+  if (own && (own.serving !== serving || holdsUnsent(own))) return own.threadId;
+  for (const open of openConversations.values()) {
+    if (open.supervisorId === supervisorId && holdsUnsent(open)) return open.threadId;
+  }
+  return null;
 }
 
 onDraftsRevoked((revokes) => {
-  for (const [supervisorId, { hostId }] of openConversations) if (revokes(hostId)) openConversations.delete(supervisorId);
+  for (const [key, { hostId }] of openConversations) if (revokes(hostId)) openConversations.delete(key);
   for (const [key, { hostId, images }] of staged) {
     if (!revokes(hostId)) continue;
     staged.delete(key);
