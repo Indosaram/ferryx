@@ -1107,6 +1107,49 @@ async fn the_sweep_tells_a_node_about_a_stopped_owner_at_once() {
 }
 
 #[tokio::test]
+async fn a_suspension_reported_during_a_snapshot_is_still_compared() {
+    let control = Control::start(DeploymentMode::Commercial, QUIET).await;
+    let enrollment_id = control.admit(1).await.enrollment_id;
+    let api = NodeApi {
+        relay: control.relay.clone(),
+        gateway: control.gateway.clone(),
+        data_dir: control.dir().to_path_buf(),
+        timing: QUIET,
+    };
+    let node = NodeIdentity {
+        node_id: "node-1".into(),
+        token: control.token.clone(),
+    };
+    let request = SnapshotRequest {
+        machines: vec![HeldMachine {
+            machine_id: "m1".into(),
+            enrollment_id,
+            route_epoch: control.epoch,
+            channel_generation: Some(1),
+        }],
+        sessions: Vec::new(),
+        settled: None,
+    };
+    let body = Bytes::from(serde_json::to_vec(&request).unwrap());
+    let mut taken = Box::pin(snapshot(State(api.clone()), Extension(node.clone()), body));
+    // The snapshot now waits for the store.
+    assert!(futures_util::poll!(taken.as_mut()).is_pending());
+    let stopped = HashSet::from(["m1".to_string()]);
+    control.relay.nodes().announce_suspension(&stopped);
+    assert!(taken.await.is_ok());
+
+    let access = || {
+        let link = api.link(&node);
+        let view = link.view.lock();
+        view.machines["m1"].standing.access.clone()
+    };
+    assert!(matches!(access(), MachineAccess::Allowed { .. }));
+    control.start_grace(GRACE_SECS + 30);
+    assert!(api.refresh(&node).await.is_ok());
+    assert!(matches!(access(), MachineAccess::Suspended(_)));
+}
+
+#[tokio::test]
 async fn a_session_granted_between_snapshots_is_still_revoked() {
     let control = Control::start(DeploymentMode::SelfHost, PROMPT).await;
     let mut stream = control.stream().await;
