@@ -894,16 +894,10 @@ async fn detached_dial_survives_leader_timeout_and_delivers_mux_to_waiter() {
         let key = key.clone();
         let dials = Arc::clone(&dials);
         async move {
-            open_channel_detached_in(
-                RegistryRef::Local(registry),
-                key,
-                true,
-                None,
-                move || {
-                    dials.fetch_add(1, Ordering::SeqCst);
-                    async { unreachable!("waiter must coalesce onto the surviving detached dial") }
-                },
-            )
+            open_channel_detached_in(RegistryRef::Local(registry), key, true, None, move || {
+                dials.fetch_add(1, Ordering::SeqCst);
+                async { unreachable!("waiter must coalesce onto the surviving detached dial") }
+            })
             .await
         }
     });
