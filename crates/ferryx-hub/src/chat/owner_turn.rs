@@ -722,6 +722,7 @@ impl<'a> OwnerMessage<'a> {
 
     /// Tells the owner that no ready engine can take the message.
     pub(crate) async fn unavailable(&self, request: &OpenRequest) {
+        self.exchange.record_owner(self.exchange.text).await;
         let turn = Err(Failure::unavailable());
         self.exchange.settle(request, &turn).await;
     }

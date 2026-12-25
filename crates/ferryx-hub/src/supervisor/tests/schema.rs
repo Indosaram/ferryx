@@ -3759,6 +3759,41 @@ async fn schema_objects(pool: &SqlitePool) -> Vec<(String, String)> {
 }
 
 #[tokio::test]
+async fn open_harness_kinds_keep_the_saved_agents_and_take_a_new_one() {
+    let pool = bare_memory_pool().await;
+    Migrator::new(SchemaUpTo(948))
+        .await
+        .unwrap()
+        .run(&pool)
+        .await
+        .unwrap();
+    let insert = "INSERT INTO supervisor_harnesses
+        (id, name, kind, command, args_json, default_model, permission_mode, enabled, created_at, updated_at)
+        VALUES (?1, 'Mine', ?2, 'claude', '[\"-p\"]', 'm1', 'plan', 0, 't1', 't2')";
+    let saved = "SELECT id, name, kind, command, args_json, default_model, permission_mode, enabled,
+        created_at, updated_at FROM supervisor_harnesses WHERE id = 'mine'";
+    type Saved = (String, String, String, String, String, String, String, i64, String, String);
+    sqlx::query(insert)
+        .bind("mine")
+        .bind("claude_code")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before: Saved = sqlx::query_as(saved).fetch_one(&pool).await.unwrap();
+
+    crate::storage::migrate(&pool).await.unwrap();
+
+    let after: Saved = sqlx::query_as(saved).fetch_one(&pool).await.unwrap();
+    assert_eq!(after, before);
+    sqlx::query(insert)
+        .bind("new")
+        .bind("omp")
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn open_channel_providers_keep_every_row_and_need_no_list_for_a_new_messenger() {
     let fixture = filled_hub(947).await;
     let pool = &fixture.pool;

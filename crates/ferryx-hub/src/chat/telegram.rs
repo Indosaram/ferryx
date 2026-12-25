@@ -2721,8 +2721,8 @@ pub(crate) mod stub_tests {
         assert!(text.starts_with(ENGINE_UNAVAILABLE_NOTICE), "{text}");
     }
 
-    /// A message that came while no engine ran is stored by the turn that answers it, before
-    /// the answer, and a later turn of the same message does not store it again.
+    /// A message that came while no engine ran is stored before the notice that says so, and a
+    /// later turn of the same message does not store it again.
     #[tokio::test]
     async fn a_message_first_refused_without_an_engine_is_stored_once_before_its_answer() {
         let pool = owner_pool().await;
@@ -2754,7 +2754,7 @@ pub(crate) mod stub_tests {
             .fetch_all(&pool)
             .await
             .unwrap();
-        assert_eq!(roles, ["user", "assistant", "assistant"]);
+        assert_eq!(roles, ["user", "assistant", "assistant", "assistant"]);
     }
 
     /// Another bot numbers the same chat from the start again: its message is a new one.

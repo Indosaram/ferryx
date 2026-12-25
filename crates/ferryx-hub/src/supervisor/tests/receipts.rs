@@ -24,8 +24,7 @@ use crate::supervisor::dispatcher::{
     DispatchResult, Dispatcher, MHC_WORKER_UNAVAILABLE, START_NOT_RECORDED,
 };
 use crate::supervisor::receipts::{
-    record_pty_settle, IdleLedger, PtySettle, PtyWorker, SettleWatch,
-    PAIRED_SETTLE_UNOBSERVED,
+    record_pty_settle, IdleLedger, PtySettle, PtyWorker, SettleWatch, PAIRED_SETTLE_UNOBSERVED,
 };
 use crate::supervisor::{
     attach_session, bind_project_host, create_project, ensure_identity, execution_binding_of,

@@ -398,6 +398,7 @@ async fn refuse(pool: &SqlitePool, admitted: &Admitted, source_message_id: &str,
     let exchange = exchange(pool, admitted, source_message_id, &owner_text);
     let request = open_request(admitted, &exchange).await;
     persist_session(pool, &admitted.key).await;
+    exchange.record_owner(&owner_text).await;
     exchange.settle(&request, &Err(failure)).await;
     close_receipt(&admitted.channel, &admitted.message_ts, "x").await;
 }
