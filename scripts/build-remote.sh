@@ -115,7 +115,7 @@ if [ "${#batch_refs[@]}" -gt 0 ]; then
   # The exact base commit, which the pushed ref carries to the host; a host's origin/main may be old.
   batch_base_sha=${FX_BATCH_BASE_SHA:-$(git -C "$batch_repo" merge-base "$batch_base" "$FX_BATCH_MERGED_SHA" 2>/dev/null || echo "$batch_base")}
   if [ "${FX_BATCH_PUSHED:-0}" -eq 1 ] && [ -n "${FX_BATCH_CI_REF:-}" ]; then
-    export FERRYX_BUILD_REV="$FX_BATCH_CI_REF"
+    export FERRYX_BUILD_REV="$FX_BATCH_MERGED_SHA"
   fi
 fi
 

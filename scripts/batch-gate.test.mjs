@@ -466,6 +466,26 @@ fi
   expect(sent.match(new RegExp(`export FERRYX_PREFLIGHT_BASE=[^;]*${base}`, "g"))).toHaveLength(3);
   expect(rAttr.err.match(/merged 1 refs onto/g)).toHaveLength(2);
   expect(git(f.origin, ["for-each-ref", "--format=%(refname:short)", "refs/heads/ci/"])).toBe("");
+
+  // 3) A codespace that is not provisioned yet is provisioned at the merged commit.
+  git(f.root, ["init", "-q"]);
+  writeFileSync(join(scriptsDir, "lib", "linux-build-provision.sh"), "");
+  writeFileSync(roster, "stubhost codespace o/r\n");
+  writeFileSync(
+    join(sBin, "gh"),
+    `#!/usr/bin/env bash
+case "$*" in
+  "codespace create"*) echo cs-1 ;;
+  *fx-provision.sh*) cat >/dev/null; printf '%s\\n' "$*" >"$SSH_CALLS_LOG.provision"; echo __FERRYX_PROVISIONED__ ;;
+  *"sh -s") cat >/dev/null; echo __FERRYX_SCCACHE_READY__ ;;
+  *"bash -l") cat >/dev/null; echo __FERRYX_EXIT__0 ;;
+esac
+`,
+  );
+  chmodSync(join(sBin, "gh"), 0o755);
+  const rCodespace = await runBR(["--no-preflight", "--ref", "feat/a", "cs-slug", "--", "true"]);
+  expect([rCodespace.code, rCodespace.err]).toEqual([0, expect.any(String)]);
+  expect(readFileSync(`${sshLog}.provision`, "utf8")).toContain(`'${git(f.repo, ["rev-parse", "feat/a"])}'`);
 });
 
 test("build-remote batch mode checks out exact FX_BATCH_MERGED_SHA (never FETCH_HEAD) and fails closed if clone missing", async () => {
