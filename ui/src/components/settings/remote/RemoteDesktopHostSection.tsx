@@ -95,6 +95,22 @@ export function micDriverSteps(mic: RdHostMicState): { primary: MicDriverStep | 
   return { primary: outdated ? MIC_UPDATE : null, uninstall: true };
 }
 
+/** How long turning the microphone off waits for the host's other settings before it goes out without them. */
+const MIC_OFF_READ_WAIT_MS = 1_000;
+
+/** The host's state, or `null` when it cannot be read before the microphone has to go off. */
+async function readHostBeforeMicOff(): Promise<RdHostState | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), MIC_OFF_READ_WAIT_MS);
+  });
+  try {
+    return await Promise.race([rdHostState().catch(() => null), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export type RemoteDesktopHostSectionProps = {
   /** When embedded inside an existing panel card (e.g. Computers library), omit the redundant outer frame and heading. */
   embedded?: boolean;
@@ -174,15 +190,12 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
     if (!state) return;
     setBusy(true);
     try {
-      let current = state;
-      if (key === "allowMicrophone") {
-        micRevokedRef.current = !value;
-      } else {
-        // The change goes out with every other setting, and another copy of this card or another
-        // window may have changed those since this one read them.
-        current = await rdHostState();
-        showState(current);
-      }
+      // The change goes out with every other setting, and another copy of this card or another
+      // window may have changed those since this one read them.
+      const read = key === "allowMicrophone" && !value ? await readHostBeforeMicOff() : await rdHostState();
+      if (read) showState(read);
+      const current = read ?? state;
+      if (key === "allowMicrophone") micRevokedRef.current = !value;
       const next = await rdHostSet({
         enabled: current.enabled,
         allowInput: current.allowInput,

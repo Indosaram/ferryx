@@ -119,6 +119,54 @@ describe("RemoteDesktopHostSection", () => {
     await waitFor(() => expect(screen.getAllByRole("switch", { name: "Allow microphone" })[1]).not.toBeChecked());
   });
 
+  it.each([
+    ["off", true],
+    ["on", false],
+  ])("turning the microphone %s keeps input off when another copy of the card turned it off", async (_name, granted) => {
+    let state: RdHostState = {
+      ...baseState, enabled: true, running: true, allowInput: true, allowMicrophone: granted, mic: readyMic,
+    };
+    serveHost(state, {
+      cmd_rd_host_state: () => state,
+      cmd_rd_host_set: (args) => (state = { ...state, ...args }),
+    });
+    render(<><RemoteDesktopHostSection /><RemoteDesktopHostSection /></>);
+    await waitFor(() => expect(screen.getAllByRole("switch", { name: "Allow input" })).toHaveLength(2));
+    fireEvent.click(screen.getAllByRole("switch", { name: "Allow input" })[0]);
+    await waitFor(() => expect(state.allowInput).toBe(false));
+    // Nothing told the second card.
+    expect(screen.getAllByRole("switch", { name: "Allow input" })[1]).toBeChecked();
+    fireEvent.click(screen.getAllByRole("switch", { name: "Allow microphone" })[1]);
+    await waitFor(() => expect(state.allowMicrophone).toBe(!granted));
+    expect(state.allowInput).toBe(false);
+  });
+
+  it("turns the microphone off even when the host's state does not arrive", async () => {
+    const state: RdHostState = { ...baseState, enabled: true, running: true, allowMicrophone: true, mic: readyMic };
+    let answers = true;
+    serveHost(state, { cmd_rd_host_state: () => (answers ? state : new Promise(() => undefined)) });
+    render(<RemoteDesktopHostSection />);
+    const microphone = await screen.findByRole("switch", { name: "Allow microphone" });
+    answers = false;
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(microphone);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("cmd_rd_host_set", {
+        enabled: true,
+        allowInput: false,
+        allowClipboard: false,
+        allowMicrophone: false,
+      }),
+    );
+  });
+
   it("keeps a microphone granted elsewhere after it was turned off here", async () => {
     let state: RdHostState = { ...baseState, enabled: true, running: true, allowMicrophone: true, mic: readyMic };
     serveHost(state, {
