@@ -15,6 +15,25 @@ case "$*" in
 esac
 `;
 
+for (const code of [10, 11]) {
+  test(`farm-test exits ${code} when the run's preflight did`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "farm-preflight-"));
+    writeFileSync(join(dir, "gh"), `#!/usr/bin/env bash
+case "$*" in
+  *"--json status"*) echo completed ;;
+  *"--json conclusion"*) echo failure ;;
+  *--log*) printf 'Farm Test\\tRun farm-test\\t2026-12-25T00:00:00Z == farm-test preflight_exit=${code}\\n' ;;
+esac
+`);
+    chmodSync(join(dir, "gh"), 0o755);
+    const p = Bun.spawn(["bash", join(import.meta.dir, "farm-test.sh"), "--attach", "7", "--logdir", dir], {
+      env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, FERRYX_FARM_POLL_INTERVAL: "0" },
+      stdout: "ignore", stderr: "ignore", timeout: 30_000,
+    });
+    expect(await p.exited).toBe(code);
+  });
+}
+
 test("farm-test waits out a rate limit instead of failing", async () => {
   const dir = mkdtempSync(join(tmpdir(), "farm-retry-"));
   writeFileSync(join(dir, "gh"), GH);

@@ -145,7 +145,7 @@ dispatch_one() {
     return 0
   fi
   local pf_rc=""
-  pf_rc=$(grep -Eo '== farm-test preflight_exit=(10|11)' "$log" | tail -n 1 | cut -d= -f2 || true)
+  pf_rc=$(grep -Eo '== farm-test preflight_exit=(10|11)' "$log" | tail -n 1 | cut -d= -f4 || true)
   if [ "$pf_rc" = "10" ] || [ "$pf_rc" = "11" ]; then
     return "$pf_rc"
   fi
