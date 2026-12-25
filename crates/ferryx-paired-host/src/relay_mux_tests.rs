@@ -886,7 +886,7 @@ async fn probe_slot_liveness_targets_only_matching_live_slot() {
             let hello = secure.recv_frame().await.unwrap();
             assert_eq!(hello.as_slice(), RELAY_MUX_HELLO);
             secure
-                .send_frame(crate::remote::relay_mux::RELAY_MUX_HELLO_OK)
+                .send_frame(ferryx_remote_core::relay_mux::RELAY_MUX_HELLO_OK)
                 .await
                 .unwrap();
             std::future::pending::<()>().await;
