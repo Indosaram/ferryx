@@ -142,6 +142,13 @@ type PendingSend = {
   readonly imageIds: readonly string[];
 };
 
+type SendError = {
+  readonly threadId: string;
+  readonly message: string;
+  readonly code: string | null;
+  readonly action: ErrorAction | null;
+};
+
 type DeferredQueuedRow = {
   readonly requestId: string;
   readonly threadId: string;
@@ -359,9 +366,8 @@ export function SupervisorChatSurface({
   const [runningTurn, setRunningTurn] = useState<{ readonly threadId: string; readonly requestId: string } | null>(null);
   const [stopError, setStopError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
-  const [sendError, setSendError] = useState<string | null>(null);
-  const [sendErrorCode, setSendErrorCode] = useState<string | null>(null);
-  const [sendErrorAction, setSendErrorAction] = useState<ErrorAction | null>(null);
+  /** What happened to the last send, and the thread it was for: another thread does not show it. */
+  const [sendError, setSendError] = useState<SendError | null>(null);
   const [deferredQueued, setDeferredQueued] = useState<DeferredQueuedRow | null>(null);
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [composerMenu, setComposerMenu] = useState<"access" | "model" | null>(null);
@@ -463,9 +469,6 @@ export function SupervisorChatSurface({
     (id: string | null) => {
       applySelection(id);
       setThreadPickerOpen(false);
-      setSendError(null);
-      setSendErrorCode(null);
-      setSendErrorAction(null);
       setStopError(null);
       setDeferredQueued((row) => (row && row.threadId === id ? row : null));
       onThreadChange?.(id);
@@ -480,9 +483,6 @@ export function SupervisorChatSurface({
     if (next === lastThreadIdProp.current) return;
     lastThreadIdProp.current = next;
     applySelection(next);
-    setSendError(null);
-    setSendErrorCode(null);
-    setSendErrorAction(null);
   }, [applySelection, threadId]);
 
   // Read through refs so a thread switch does not re-create the loader and refetch everything.
@@ -853,8 +853,6 @@ export function SupervisorChatSurface({
     setRunningTurn({ threadId: send.threadId, requestId: send.requestId });
     setStopError(null);
     setSendError(null);
-    setSendErrorCode(null);
-    setSendErrorAction(null);
     const result = await client.sendTurn(send.threadId, {
       prompt: send.prompt,
       requestId: send.requestId,
@@ -886,18 +884,23 @@ export function SupervisorChatSurface({
         releaseComposer();
         if (selectedRef.current === send.threadId) void reloadDetail(send.threadId);
       }
-      setSendError(sendErrorCopy(result.error));
-      setSendErrorCode(result.error.code);
-      setSendErrorAction(result.error.action ?? null);
+      setSendError({
+        threadId: send.threadId,
+        message: sendErrorCopy(result.error),
+        code: result.error.code,
+        action: result.error.action ?? null,
+      });
       return "";
     }
     const answer = result.value;
     forget(send.threadId, [send.requestId]);
-    if (isDeferredTurn(answer) === false && answer.replayed) setSendError(ALREADY_RAN);
+    if (isDeferredTurn(answer) === false && answer.replayed) {
+      setSendError({ threadId: send.threadId, message: ALREADY_RAN, code: null, action: null });
+    }
     setDeferredQueued(null);
     const settled = !isDeferredTurn(answer);
     if (settled && answer.status === "error") {
-      setSendError(answer.error ?? "The supervisor turn failed.");
+      setSendError({ threadId: send.threadId, message: answer.error ?? "The supervisor turn failed.", code: null, action: null });
     }
     // A queued or running send is no longer pending: it lives in the outbox or the thread feed.
     // A settled send (completed, or a turn that errored) spent its key and is never retried.
@@ -935,9 +938,12 @@ export function SupervisorChatSurface({
     if (!prompt) return;
     const staged = images;
     if (offline && staged.length > 0) {
-      setSendErrorCode(CHAT_ATTACHMENTS_NOT_QUEUEABLE);
-      setSendErrorAction(null);
-      setSendError(`${CHAT_ATTACHMENTS_NOT_QUEUEABLE}: Attachments can't be queued while offline. Your draft and attachments are kept.`);
+      setSendError({
+        threadId: threadKey,
+        message: `${CHAT_ATTACHMENTS_NOT_QUEUEABLE}: Attachments can't be queued while offline. Your draft and attachments are kept.`,
+        code: CHAT_ATTACHMENTS_NOT_QUEUEABLE,
+        action: null,
+      });
       return;
     }
     if (staged.length > 0 && !composerModel?.images) return;
@@ -950,8 +956,7 @@ export function SupervisorChatSurface({
     try {
       attachments = await Promise.all(staged.map((image) => encodeTurnAttachment(image.file)));
     } catch {
-      setSendErrorAction(null);
-      setSendError("Couldn't read an attached image. Remove it and try again.");
+      setSendError({ threadId: sentFrom, message: "Couldn't read an attached image. Remove it and try again.", code: null, action: null });
       restoreDraft(sentFrom, prompt);
       return;
     }
@@ -1101,7 +1106,7 @@ export function SupervisorChatSurface({
       setOutbox(refreshed.value);
       setOutboxError(null);
       if (refreshed.value.entries.length < outboxCap) {
-        setSendErrorCode((code) => (code === CHAT_OUTBOX_FULL ? null : code));
+        setSendError((error) => (error?.code === CHAT_OUTBOX_FULL ? null : error));
       }
     } else {
       await reloadOutbox();
@@ -1110,7 +1115,7 @@ export function SupervisorChatSurface({
 
   const outboxEntries = outbox?.entries ?? [];
   const outboxCount = outboxEntries.length;
-  const outboxFull = sendErrorCode === CHAT_OUTBOX_FULL || outboxCount >= outboxCap;
+  const outboxFull = sendError?.code === CHAT_OUTBOX_FULL || outboxCount >= outboxCap;
   const discardTarget = useMemo(() => {
     if (outboxEntries.length === 0) return null;
     const byOldest = (a: (typeof outboxEntries)[number], b: (typeof outboxEntries)[number]) =>
@@ -1721,8 +1726,10 @@ export function SupervisorChatSurface({
     }
   };
 
+  const shownSendError = sendError?.threadId === threadKey ? sendError : null;
+  const sendErrorAction = shownSendError?.action ?? null;
   const composerToolbar =
-    outboxFullBanner || sendError || stopError || (harnessError && !threadsError && !holderUnavailable) ? (
+    outboxFullBanner || shownSendError || stopError || (harnessError && !threadsError && !holderUnavailable) ? (
       <div className={cn("mx-auto flex w-full flex-col gap-1.5 pb-1.5", dc.columnWidth, mobile && "px-4")}>
         {outboxFullBanner}
         {stopError ? (
@@ -1730,10 +1737,10 @@ export function SupervisorChatSurface({
             {stopError}
           </p>
         ) : null}
-        {sendError ? (
+        {shownSendError ? (
           <div className="flex flex-wrap items-center gap-2 px-1">
             <p role="alert" data-testid="chat-send-error" className={cn("min-w-0 flex-1 text-chat-danger", textSm)}>
-              {sendError}
+              {shownSendError.message}
             </p>
             {sendErrorAction ? (
               <Button

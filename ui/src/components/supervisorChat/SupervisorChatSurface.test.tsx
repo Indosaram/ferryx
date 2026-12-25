@@ -359,6 +359,33 @@ describe("SupervisorChatSurface", () => {
     expect(screen.queryByTestId("chat-send-error")).toBeNull();
   });
 
+  it("shows a send's error in the thread it was sent from only", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Release plan");
+    await seedThread(fake, "thr-b", "Docs");
+    let refuse: () => void = () => undefined;
+    const run = ((op: ChatOp) => {
+      if (op.op !== "sendTurn") return fake.run(op);
+      return new Promise<unknown>((resolve) => {
+        refuse = () => resolve({ ok: false, error: { code: "OFFLINE", message: "socket closed" } });
+      });
+    }) as FakeChatTransport["run"];
+    render(<SupervisorChatSurface client={createSupervisorChatClient({ ...fake, run })} variant="desktop" />);
+    const row = async (id: string) => {
+      const rows = await screen.findAllByTestId("chat-thread-row");
+      return rows.find((item) => item.dataset.threadId === id)!;
+    };
+    fireEvent.click(await row("thr-a"));
+    typeAndSend("ship it");
+    await screen.findByTestId("chat-stop");
+    fireEvent.click(await row("thr-b"));
+    await act(async () => refuse());
+
+    expect(screen.queryByTestId("chat-send-error")).toBeNull();
+    fireEvent.click(await row("thr-a"));
+    expect(await screen.findByTestId("chat-send-error")).toHaveTextContent("Couldn't reach the supervisor. Try again.");
+  });
+
   it("names the turn's harness, model, machine, BYOK status and duration in the stamp pill", async () => {
     const fake = createFakeChatTransport();
     await seedThread(fake, "thr-a", "Release plan");
