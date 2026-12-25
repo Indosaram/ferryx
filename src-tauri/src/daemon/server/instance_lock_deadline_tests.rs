@@ -312,8 +312,8 @@ async fn pty_size_follows_the_side_that_typed_last() {
     server.record_desktop_geometry(&session_id, 82, 61);
     let service = &server.session_service;
 
-    // A paired viewer that has not typed cannot resize a desktop-sized session.
-    assert!(!service.remote_drives_size(&session_id, "air", 1));
+    // A paired viewer that has not typed cannot resume its size on a desktop-sized session.
+    assert!(!service.remote_may_resume_size(&session_id, "air"));
 
     // Remote typing makes that socket the driver; its resize applies and a desktop resize is held.
     assert!(service.claim_remote_size(&session_id, "air", 1));
@@ -321,11 +321,8 @@ async fn pty_size_follows_the_side_that_typed_last() {
         !service.claim_remote_size(&session_id, "air", 1),
         "re-claiming is not a change"
     );
-    assert!(service.remote_drives_size(&session_id, "air", 1));
-    assert!(
-        !service.remote_drives_size(&session_id, "air", 2),
-        "an older or newer socket does not drive"
-    );
+    assert!(service.remote_may_resume_size(&session_id, "air"));
+    assert!(!service.remote_may_resume_size(&session_id, "phone"));
     service.resize(&session_id, 50, 67).await.unwrap();
     assert!(!service.desktop_drives_size(&session_id));
     assert_eq!(session.get_size(), (50, 67));
@@ -340,13 +337,23 @@ async fn pty_size_follows_the_side_that_typed_last() {
     service.take_desktop_size(&session_id, b"x").await;
     assert_eq!(session.get_size(), (82, 61));
     assert!(service.desktop_drives_size(&session_id));
-    assert!(!service.remote_drives_size(&session_id, "air", 1));
+    assert!(!service.remote_may_resume_size(&session_id, "air"));
 
     // A remote socket that no longer drives does not restore on close.
     assert!(!service.release_remote_size(&session_id, "air", 1));
     assert!(service.claim_remote_size(&session_id, "air", 1));
+    assert!(
+        !service.release_remote_size(&session_id, "air", 2),
+        "another socket of the device does not release"
+    );
     assert!(service.release_remote_size(&session_id, "air", 1));
+
+    // The desktop size applies again, and only the device that typed last may resume its own.
     assert!(service.desktop_drives_size(&session_id));
+    assert!(service.remote_may_resume_size(&session_id, "air"));
+    assert!(!service.remote_may_resume_size(&session_id, "phone"));
+    service.take_desktop_size(&session_id, b"x").await;
+    assert!(!service.remote_may_resume_size(&session_id, "air"));
 
     server.handle_close(&session_id).await.unwrap();
     assert!(service.size_drivers.lock().get(&session_id).is_none());

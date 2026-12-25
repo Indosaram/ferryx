@@ -1171,18 +1171,13 @@ pub(super) async fn handle_machine_terminal_socket(
                                         && rows <= REMOTE_GRID_MAX_ROWS)) =>
                             {
                                 *requested_size.lock() = Some((cols, rows));
-                                // A viewer that only reconnected leaves a terminal the desktop
-                                // sized alone; its size applies once it types or resizes.
+                                // A viewer that only reconnected gets its size back when it typed
+                                // last. Otherwise a terminal the desktop sized stays as it is
+                                // until the viewer types or resizes.
                                 if reattach
-                                    && services
+                                    && !services
                                         .sessions
-                                        .desktop_geometry(&target.session_id)
-                                        .is_some()
-                                    && !services.sessions.remote_drives_size(
-                                        &target.session_id,
-                                        &device.id,
-                                        generation,
-                                    )
+                                        .remote_may_resume_size(&target.session_id, &device.id)
                                 {
                                     return Ok(());
                                 }

@@ -1048,7 +1048,15 @@ pub(crate) struct MachineController {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SizeDriver {
     Desktop,
-    Remote { device: String, generation: u64 },
+    Remote {
+        device: String,
+        generation: u64,
+    },
+    /// This device drove until its socket closed. The desktop size applies, and the device gets
+    /// its size back if it reconnects before anyone else types.
+    Released {
+        device: String,
+    },
 }
 
 /// Replies a terminal emulator writes on its own (cursor position, device attributes, colour and
@@ -1946,22 +1954,19 @@ impl DaemonSessionService {
         true
     }
 
-    /// A remote resize applies when that socket drives, or when no one has claimed a session
-    /// that no desktop window sized (a headless or remote-only session).
-    pub fn remote_drives_size(&self, session_id: &str, device: &str, generation: u64) -> bool {
-        let driver = self.size_drivers.lock().get(session_id).cloned();
-        match driver {
-            Some(SizeDriver::Remote {
-                device: d,
-                generation: g,
-            }) => d == device && g == generation,
-            Some(SizeDriver::Desktop) => false,
-            None => self.desktop_geometry(session_id).is_none(),
-        }
+    /// Whether a reconnecting device gets the size it remembered: it typed last, or no desktop
+    /// window sized the session (a headless or remote-only session).
+    pub fn remote_may_resume_size(&self, session_id: &str, device: &str) -> bool {
+        let typed_last = matches!(
+            self.size_drivers.lock().get(session_id),
+            Some(SizeDriver::Remote { device: d, .. } | SizeDriver::Released { device: d })
+                if d == device
+        );
+        typed_last || self.desktop_geometry(session_id).is_none()
     }
 
-    /// A closing remote socket hands the size back to the desktop. True when it was the driver,
-    /// so the caller restores the desktop geometry.
+    /// A closing remote socket hands the size back to the desktop until its device returns.
+    /// True when it was the driver.
     pub fn release_remote_size(&self, session_id: &str, device: &str, generation: u64) -> bool {
         let mut drivers = self.size_drivers.lock();
         let held = matches!(
@@ -1969,7 +1974,12 @@ impl DaemonSessionService {
             Some(SizeDriver::Remote { device: d, generation: g }) if d == device && *g == generation
         );
         if held {
-            drivers.insert(session_id.to_string(), SizeDriver::Desktop);
+            drivers.insert(
+                session_id.to_string(),
+                SizeDriver::Released {
+                    device: device.to_string(),
+                },
+            );
         }
         held
     }

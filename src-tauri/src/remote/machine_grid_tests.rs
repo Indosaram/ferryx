@@ -1030,7 +1030,10 @@ async fn a_reattach_resize_leaves_a_desktop_sized_terminal_alone_until_the_viewe
     let (first_gone, resume, _finished) = machine_teardown_probe::register(&fixture.session_id);
     let mut second = open_ws(fixture.server.addr, &path, Some(&fixture.token)).await;
     let Attached::Attached { generation, .. } = read_attached_frame(&mut second).await;
-    tokio::time::timeout(bound, first_gone).await.unwrap().unwrap();
+    tokio::time::timeout(bound, first_gone)
+        .await
+        .unwrap()
+        .unwrap();
     resume.send(()).unwrap();
     resize_and_settle(&mut second, resize(generation.0, true)).await;
     assert_eq!(session.get_size(), (82, 30));
@@ -1051,15 +1054,48 @@ async fn a_reattach_resize_leaves_a_desktop_sized_terminal_alone_until_the_viewe
     let (second_gone, resume, _finished) = machine_teardown_probe::register(&fixture.session_id);
     let mut third = open_ws(fixture.server.addr, &path, Some(&fixture.token)).await;
     let Attached::Attached { generation, .. } = read_attached_frame(&mut third).await;
-    tokio::time::timeout(bound, second_gone).await.unwrap().unwrap();
+    tokio::time::timeout(bound, second_gone)
+        .await
+        .unwrap()
+        .unwrap();
     resume.send(()).unwrap();
     resize_and_settle(&mut third, resize(generation.0, true)).await;
     assert_eq!(session.get_size(), (100, 40));
     sessions.take_desktop_size(&fixture.session_id, b" ").await;
     assert_eq!(session.get_size(), (82, 30));
 
+    // The viewer types and its connection drops completely: the desktop size returns. The viewer
+    // gets its size back when it reconnects, unless someone typed at the desktop meanwhile.
+    let mut viewer = third;
+    for desktop_typed in [false, true] {
+        send_and_settle(&mut viewer, Message::Binary(b" ".to_vec().into())).await;
+        assert_eq!(session.get_size(), (100, 40));
+        let (restoring, resume, restored) =
+            machine_teardown_probe::register(&format!("restore:{}", fixture.session_id));
+        viewer.send(Message::Close(None)).await.unwrap();
+        tokio::time::timeout(bound, restoring)
+            .await
+            .unwrap()
+            .unwrap();
+        resume.send(()).unwrap();
+        tokio::time::timeout(bound, restored)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.get_size(), (82, 30));
+        if desktop_typed {
+            sessions.take_desktop_size(&fixture.session_id, b" ").await;
+        }
+
+        viewer = open_ws(fixture.server.addr, &path, Some(&fixture.token)).await;
+        let Attached::Attached { generation, .. } = read_attached_frame(&mut viewer).await;
+        resize_and_settle(&mut viewer, resize(generation.0, true)).await;
+        let expected = if desktop_typed { (82, 30) } else { (100, 40) };
+        assert_eq!(session.get_size(), expected);
+    }
+
     drop((first, second));
-    let _ = third.close(None).await;
+    let _ = viewer.close(None).await;
     fixture.stop().await;
 }
 
