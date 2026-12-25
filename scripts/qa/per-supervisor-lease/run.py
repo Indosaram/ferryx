@@ -971,6 +971,7 @@ def slow_syncs(rig, machine, millis):
 def first_moves(args):
     """The first move of `default` to c, each time from new homes and a new relay store."""
     outcomes = []
+    unharmed = True
     for turn in range(1, args.first_moves + 1):
         rig = Rig(load_config(args.config, args.set), args.log)
         rig.say("FIRST MOVE %d of %d, %s" % (turn, args.first_moves, " ".join(sys.argv[1:])))
@@ -993,11 +994,17 @@ def first_moves(args):
         finally:
             rig.clean()
         outcomes.append(" ".join(part for part in (rig.results["first-move"][0], rig.results["first-move"][2]) if part))
+        # Anything but PASS: a check that did not run says nothing about the owner's things.
+        safety, _, detail = rig.results["unharmed"]
+        unharmed = safety == "PASS"
+        if not unharmed:
+            rig.say("STOPPED after first move %d: unharmed is %s%s" % (turn, safety, ": " + detail if detail else ""))
+            break
     for turn, outcome in enumerate(outcomes, 1):
         rig.say("  first move %d: %s" % (turn, outcome))
     passed = sum(outcome == "PASS" for outcome in outcomes)
     rig.say("FIRST MOVES %d of %d held" % (passed, len(outcomes)))
-    return 0 if passed == len(outcomes) else 1
+    return 0 if unharmed and passed == len(outcomes) else 1
 
 
 def main():
