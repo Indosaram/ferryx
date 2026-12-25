@@ -198,7 +198,11 @@ export type SupervisorHubState = {
   machinesWithoutLease?: string[];
   /** The Telegram connector. Absent: no bot token is set, or an older daemon. */
   telegram?: TelegramConnectorState;
+  /** The messengers built into the hub's binary. Absent from an older hub. */
+  messengers?: HubMessenger[];
 };
+
+export type HubMessenger = { id: string; buttons: boolean; maxText: number | null };
 
 /** `hub.holderView` of a standby's snapshot. */
 export type HolderView = {
@@ -432,6 +436,18 @@ function telegramField(value: unknown): Pick<SupervisorHubState, "telegram"> {
   return telegram ? { telegram } : {};
 }
 
+function messengersField(value: unknown): Pick<SupervisorHubState, "messengers"> {
+  if (!Array.isArray(value)) return {};
+  return {
+    messengers: value.flatMap((item): HubMessenger[] => {
+      const raw = (item && typeof item === "object" ? item : {}) as Record<string, unknown>;
+      const id = optionalText(raw.id);
+      if (!id) return [];
+      return [{ id, buttons: raw.buttons === true, maxText: typeof raw.maxText === "number" ? raw.maxText : null }];
+    }),
+  };
+}
+
 function normalizeHub(value: unknown): SupervisorHubState {
   const raw = (value && typeof value === "object" ? value : {}) as Record<string, unknown>;
   const role = typeof raw.role === "string" && LEASE_ROLES.has(raw.role) ? (raw.role as SupervisorLeaseRole) : null;
@@ -459,6 +475,7 @@ function normalizeHub(value: unknown): SupervisorHubState {
     adoptable,
     ...leaseStatus(raw),
     ...telegramField(raw.telegram),
+    ...messengersField(raw.messengers),
   };
 }
 

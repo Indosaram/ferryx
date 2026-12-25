@@ -49,6 +49,7 @@ import { activeRuleCount, SupervisorRulesList } from "./SupervisorRulesList";
 import { SupervisorSidePanel, useSupervisorSidePanelOpen } from "./SupervisorSidePanel";
 import { TranscriptSection } from "./TranscriptSection";
 import { OrchestrationPanel } from "./OrchestrationPanel";
+import type { HubMessenger } from "../../lib/supervisorModel";
 import type { GlyphState } from "./types";
 
 const WORK_GLYPH: Record<SupervisorRunState, GlyphState> = {
@@ -176,6 +177,8 @@ export interface DesktopSupervisorWorkspaceProps {
   readonly worktrees?: readonly WorktreeOnBranch[];
   readonly projectMemory?: ProjectMemoryActions;
   /** The voice call; null draws no call button (there is none to make for this bot). */
+  /** The hub's built-in messengers; undefined shows no list. */
+  readonly messengers?: readonly HubMessenger[];
   readonly call?: {
     readonly view: UnifiedSupervisorView | null;
     readonly client: UnifiedSupervisorClient | null;
@@ -255,6 +258,7 @@ export function DesktopSupervisorWorkspace({
   worktrees,
   projectMemory,
   call,
+  messengers,
   transcript,
   voiceConversation,
   voicePort,
@@ -437,7 +441,7 @@ export function DesktopSupervisorWorkspace({
   const selectedHandling = selected && view ? view.handling.find((h) => h.sessionRef === selected.sessionRef) ?? null : null;
 
   const orchestration = call?.client ? (
-    <OrchestrationPanel client={call.client} changed={call.view} surface="desktop" />
+    <OrchestrationPanel client={call.client} changed={call.view} surface="desktop" messengers={messengers} />
   ) : null;
 
   // An older hub sends no work list: the section stays out.

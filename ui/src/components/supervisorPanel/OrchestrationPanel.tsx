@@ -15,6 +15,7 @@ import {
   type SupervisorSurface,
   type UnifiedSupervisorClient,
 } from "../../lib/unifiedSupervisor";
+import type { HubMessenger } from "../../lib/supervisorModel";
 
 export const ORCHESTRATION_COPY = {
   title: "Agents and parts",
@@ -37,6 +38,8 @@ export const ORCHESTRATION_COPY = {
   limits: "Run limits",
   rules: "Autonomy rules",
   usage: "Usage limits",
+  messengers: "Messengers",
+  noMessengers: "This hub has no messengers built in.",
   tryAgain: "Try again",
   offline: "The supervisor's computer cannot be reached right now.",
 } as const;
@@ -64,12 +67,15 @@ export function OrchestrationPanel({
   changed,
   surface,
   touch = false,
+  messengers,
 }: {
   readonly client: UnifiedSupervisorClient;
   /** A new value (the supervisor snapshot's view) refetches. */
   readonly changed: unknown;
   readonly surface: SupervisorSurface;
   readonly touch?: boolean;
+  /** The hub's own list; undefined (an older hub) shows none. */
+  readonly messengers?: readonly HubMessenger[];
 }) {
   const [view, setView] = useState<OrchestrationView | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -197,6 +203,22 @@ export function OrchestrationPanel({
               />
             ))}
           </Disclosure>
+          {messengers ? (
+            <Disclosure title={ORCHESTRATION_COPY.messengers} touch={touch}>
+              {messengers.length === 0 ? <p className="text-muted-foreground">{ORCHESTRATION_COPY.noMessengers}</p> : null}
+              <ul className="flex flex-col gap-1.5">
+                {messengers.map((messenger) => (
+                  <li key={messenger.id} data-testid="orchestration-messenger">
+                    <p className="font-semibold text-foreground">{messenger.id}</p>
+                    <p className="text-muted-foreground">
+                      {messenger.buttons ? "Answers with buttons" : "Answers by number"}
+                      {messenger.maxText === null ? "" : `; up to ${messenger.maxText.toLocaleString("en-US")} characters per message`}
+                    </p>
+                  </li>
+                ))}
+              </ul>
+            </Disclosure>
+          ) : null}
         </>
       )}
     </section>

@@ -52,6 +52,7 @@ import { buildPrLaneView } from "../../lib/supervisorPanel/prLane";
 import { clockTime } from "../../lib/supervisorPanel/timeFormat";
 import { useSessionTriage, useSnoozeWake, type SessionTriagePort } from "../../lib/supervisorPanel/usePanelAttention";
 import type { TranscriptSource } from "../../lib/supervisorPanel/useTranscript";
+import type { HubMessenger } from "../../lib/supervisorModel";
 import type { UnifiedSupervisorClient, UnifiedSupervisorView } from "../../lib/unifiedSupervisor";
 import { useVoiceConversation } from "../../lib/useVoiceConversation";
 import type { VoiceCallPort } from "../../lib/voiceCall";
@@ -106,7 +107,11 @@ export type PhoneSupervisorHomeProps = {
   /** A session snooze ended: ask the host for a resync. Defaults to `onRefresh`. */
   readonly onSnoozeWake?: () => void;
   /** The shown host's client for parts and limits; omitted while it cannot be reached. */
-  readonly orchestration?: { readonly client: UnifiedSupervisorClient; readonly changed: unknown } | null;
+  readonly orchestration?: {
+    readonly client: UnifiedSupervisorClient;
+    readonly changed: unknown;
+    readonly messengers?: readonly HubMessenger[];
+  } | null;
   /** The bot switcher, drawn beside the title. */
   readonly switcher?: ReactNode;
   /** The shown bot and its computer: the screen is remounted when it changes. */
@@ -1106,7 +1111,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
               <div data-testid="phone-supervisor-subview" className={cn("flex flex-col gap-3.5", SUBVIEW_ENTER)}>
                 <SubviewHeader title={ORCHESTRATION_COPY.title} onBack={back} />
                 {props.orchestration ? (
-                  <OrchestrationPanel touch surface="phone" client={props.orchestration.client} changed={props.orchestration.changed} />
+                  <OrchestrationPanel touch surface="phone" client={props.orchestration.client} changed={props.orchestration.changed} messengers={props.orchestration.messengers} />
                 ) : (
                   <p role="status" className="px-1 text-sm text-chat-foreground-secondary">{ORCHESTRATION_COPY.offline}</p>
                 )}

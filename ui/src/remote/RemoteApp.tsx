@@ -5066,7 +5066,13 @@ export const RemoteHostConnection: React.FC<{
           projectId: phoneCallHost.view.projects[0]?.projectId ?? null,
         }
       : null;
-  const phoneOrchestration = phoneCallHost?.client ? { client: phoneCallHost.client, changed: phoneCallHost.view } : null;
+  const phoneOrchestration = phoneCallHost?.client
+    ? {
+        client: phoneCallHost.client,
+        changed: phoneCallHost.view,
+        messengers: phoneSupervisor.machines.find((machine) => machine.machineId === phoneCallHost.machineId)?.snapshot?.hub.messengers,
+      }
+    : null;
   // The events socket above runs only for the active connection; every other reachable machine
   // gets its own, so supervisor and sidebar changes reach a home that opened no worktree.
   const openMachineEvents = useCallback(
