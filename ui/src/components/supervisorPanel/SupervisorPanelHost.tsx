@@ -586,6 +586,8 @@ export function SupervisorPanelHost({
         worktrees={worktrees}
         projectMemory={projectMemory}
         call={call}
+        // A standby's own list describes this binary, not the holder's that would connect.
+        messengers={hub.hub.role === 'standby' ? undefined : hub.hub.messengers}
         transcript={transcript}
         voicePort={awayBot ? null : resolvedVoicePort}
         connection={{

@@ -118,6 +118,16 @@ describe("OrchestrationPanel", () => {
     if (reason) expect(line.textContent).toContain(reason);
   });
 
+  it("lists only the messengers the hub reports, and none for an older hub", async () => {
+    const { client } = clientAnswering(() => ok(VIEW));
+    const messengers = [{ id: "m-one", buttons: true, maxText: 3900 }];
+    const panel = render(<OrchestrationPanel client={client} changed={0} surface="desktop" messengers={messengers} />);
+
+    expect((await screen.findAllByTestId("orchestration-messenger")).map((row) => row.querySelector("p")?.textContent)).toEqual(["m-one"]);
+    panel.rerender(<OrchestrationPanel client={client} changed={0} surface="desktop" />);
+    expect(screen.queryByText("Messengers")).toBeNull();
+  });
+
   it("stops everything and offers resume from the hub's answer", async () => {
     const { client, request } = clientAnswering((envelope) =>
       ok(envelope.payload.op === "stop" ? { ...VIEW, stoppedAt: "2026-01-01T00:00:00Z" } : VIEW),

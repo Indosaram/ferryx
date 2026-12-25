@@ -20,6 +20,7 @@ import { setSupervisorDecisions } from "../../lib/supervisorMoodStore";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import { buildPanelView } from "../../lib/supervisorPanel/model";
 import type { TranscriptSource } from "../../lib/supervisorPanel/useTranscript";
+import type { HubMessenger } from "../../lib/supervisorModel";
 import type { UnifiedSupervisorClient } from "../../lib/unifiedSupervisor";
 import type { DecisionShelfItem } from "../chat/DockedDecisionShelf";
 import { PhoneChatPanel, type PhoneChatInputs } from "../supervisorChat/PhoneChatPanel";
@@ -38,7 +39,11 @@ export type WidePanelProps = {
   /** Supervisor lease cards (standby computers, lease warnings), shown above the panel. */
   readonly lease?: ReactNode;
   /** The shown host's client for parts and limits; omitted while it cannot be reached. */
-  readonly orchestration?: { readonly client: UnifiedSupervisorClient; readonly changed: unknown } | null;
+  readonly orchestration?: {
+    readonly client: UnifiedSupervisorClient;
+    readonly changed: unknown;
+    readonly messengers?: readonly HubMessenger[];
+  } | null;
   /** Supervisor chat on the account's machines; omitted, no chat panel. */
   readonly chat?: PhoneChatInputs | null;
   /** A chat deep link's thread, opened in the chat panel. */
@@ -69,7 +74,7 @@ export function WidePanel({
     setSupervisorDecisions(moodBotId, view?.decisions.length ?? 0, view?.handling.length ?? 0);
   }, [moodBotId, view?.decisions.length, view?.handling.length]);
   const useChat = Boolean(state.kind === "ready" && chat && view && !state.snapshot.setupRequired);
-  const parts = orchestration ? <OrchestrationPanel surface="phone" client={orchestration.client} changed={orchestration.changed} /> : null;
+  const parts = orchestration ? <OrchestrationPanel surface="phone" client={orchestration.client} changed={orchestration.changed} messengers={orchestration.messengers} /> : null;
 
   let body: ReactNode;
   if (state.kind !== "ready") {
