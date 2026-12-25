@@ -66,12 +66,32 @@ async fn timeout_message(socket: &mut Socket) -> Option<Message> {
         .map(|result| result.expect("valid live WebSocket message"))
 }
 
-#[tokio::test]
-async fn continuous_pty_overflow_cancels_pending_upgraded_socket_and_reconnects() {
+#[test]
+fn continuous_pty_overflow_cancels_pending_upgraded_socket_and_reconnects() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let Some((root, result)) = runtime.block_on(overflow_case()) else {
+        return;
+    };
+    // Socket tasks can still hold the gateway, whose journal writer only stops when it drops.
+    // Ending the runtime ends them, so nothing writes under `root` while it is removed.
+    drop(runtime);
+    let root_close_res = root.close();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+    if let Err(e) = root_close_res {
+        panic!("failed removing test root directory: {e}");
+    }
+}
+
+async fn overflow_case() -> Option<(tempfile::TempDir, std::thread::Result<()>)> {
     if supervisor::run("continuous_pty_overflow_cancels_pending_upgraded_socket_and_reconnects")
         .await
     {
-        return;
+        return None;
     }
     // Given an actual authenticated gateway, owned PTYs and attached sockets.
     let (root, owner) = tokio::task::spawn_blocking(|| {
@@ -235,16 +255,10 @@ async fn continuous_pty_overflow_cancels_pending_upgraded_socket_and_reconnects(
     drop(backend);
     drop(owner);
     drop(state);
-    let root_close_res = tokio::task::spawn_blocking(move || root.close()).await;
     for (pid, closed, reaped, reader_finished) in cleanup {
         closed.unwrap();
         assert!(reaped && reader_finished);
-        eprintln!("A10_OUTPUT_SOCKET_CLEANUP pid={pid:?} reaped={reaped} reader_finished={reader_finished} listener_joined=true root_removed=true");
+        eprintln!("A10_OUTPUT_SOCKET_CLEANUP pid={pid:?} reaped={reaped} reader_finished={reader_finished} listener_joined=true");
     }
-    if let Err(panic) = result {
-        std::panic::resume_unwind(panic);
-    }
-    if let Ok(Err(e)) = root_close_res {
-        panic!("failed removing test root directory: {e}");
-    }
+    Some((root, result))
 }
