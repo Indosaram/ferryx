@@ -2493,7 +2493,6 @@ export const RemoteHostConnection: React.FC<{
     if (activeTunnelConnection && accountHostBaseUrl) {
       const unregister = registerRelayE2E(accountHostBaseUrl, {
         fetchLike: (pathAndQuery, init) => activeTunnelConnection.transport.fetchLike(pathAndQuery, init),
-        fetchHeld: (pathAndQuery, init) => activeTunnelConnection.fetchHeld(pathAndQuery, init),
         openWebSocket: (pathAndQuery) => activeTunnelConnection.openWebSocket(pathAndQuery),
       });
       setRelayE2EBase(accountHostBaseUrl);
