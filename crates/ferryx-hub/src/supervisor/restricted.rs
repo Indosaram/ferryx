@@ -508,10 +508,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_guest_over_the_limit_is_not_run_and_only_the_owner_learns_why() {
-        use crate::supervisor::usage_limits::{set_limit, Scope};
         let pool = crate::storage::memory().await.unwrap();
         let (core, host, _data) = core_on(&pool, "omo-compatible").await;
-        set_limit(&pool, Scope::Day, Some(0)).await.unwrap();
+        crate::supervisor::usage_limits::use_up_today(&pool).await;
         let plan = plan(&core, Unattendee::Guest, &[]).await.unwrap();
         let outcome = run(&core, &plan, turn("hello")).await.unwrap();
         assert!(host.runs().is_empty());
@@ -527,10 +526,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_job_over_the_limit_is_not_run_and_is_reported_once() {
-        use crate::supervisor::usage_limits::{set_limit, Scope};
         let pool = crate::storage::memory().await.unwrap();
         let (core, host, _data) = core_on(&pool, "omo-compatible").await;
-        set_limit(&pool, Scope::Day, Some(0)).await.unwrap();
+        crate::supervisor::usage_limits::use_up_today(&pool).await;
         let error = run_job(&core, "do it", None, &[])
             .await
             .unwrap_err()

@@ -139,7 +139,8 @@ ALTER TABLE supervisor_memory_sources_next RENAME TO supervisor_memory_sources;
 CREATE INDEX IF NOT EXISTS idx_supervisor_memory_sources_receipt
     ON supervisor_memory_sources(receipt_id) WHERE receipt_id IS NOT NULL;
 
--- supervisor_questions: nothing references it, so the 0073 order is safe.
+-- supervisor_questions: nothing references it, so the 0073 order is safe. `core` is a question
+-- the supervisor's core asked itself.
 CREATE TABLE supervisor_questions_next (
     question_id TEXT PRIMARY KEY CHECK(length(question_id) = 36),
     supervisor_id TEXT NOT NULL REFERENCES supervisor_identity(supervisor_id),
@@ -149,7 +150,7 @@ CREATE TABLE supervisor_questions_next (
     channel_id TEXT NOT NULL DEFAULT '' CHECK(length(channel_id) <= 256),
     thread_id TEXT NOT NULL DEFAULT '' CHECK(length(thread_id) <= 256),
     question_message_ts TEXT,
-    missing TEXT NOT NULL CHECK(missing IN ('project','host')),
+    missing TEXT NOT NULL CHECK(missing IN ('project','host','core')),
     options_json TEXT NOT NULL CHECK(json_valid(options_json) AND json_type(options_json) = 'array'),
     draft_json TEXT NOT NULL CHECK(json_valid(draft_json) AND json_type(draft_json) = 'object'),
     recommended_index INTEGER CHECK(recommended_index IS NULL OR recommended_index >= 1),

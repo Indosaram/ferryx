@@ -166,8 +166,8 @@ async fn until(
 
 /// What `correct_goal` leaves behind: a new revision with a ready intent.
 async fn correct(f: &Fixture, goal: &str) {
-    let mut tx = f.pool.begin_write().await.unwrap();
     let revision = goal_of(&f.pool, goal).await.unwrap().unwrap().revision;
+    let mut tx = f.pool.begin_write().await.unwrap();
     let revised = crate::supervisor::revise_goal_in(&mut tx, &f.queue.runtime, goal, revision)
         .await
         .unwrap();

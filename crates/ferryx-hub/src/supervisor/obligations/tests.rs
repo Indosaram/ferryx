@@ -254,6 +254,7 @@ async fn resumable(pool: &SqlitePool, source: &str) -> OpenRequest {
         text: "빌드 고쳐줘".into(),
         owner_authored: true,
         files: Vec::new(),
+        reply_to: None,
     });
     open_owner_request(
         pool,

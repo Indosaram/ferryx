@@ -255,7 +255,7 @@ async fn an_upgraded_hub_routes_the_owner_to_the_supervisor_not_the_legacy_path(
     let engine = Scripted::new(Ok("on it"));
     let (handled, _, _) = run(
         &pool,
-        &inbound(None, "903", "m6", "status?"),
+        &inbound(None, "903", "m6", "how is it going?"),
         MessageFacts::default(),
         &ProfileRouter::default(),
         Engine::Fixed(engine.clone()),

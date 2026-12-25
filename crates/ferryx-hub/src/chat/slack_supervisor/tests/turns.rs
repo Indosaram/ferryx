@@ -1230,7 +1230,7 @@ async fn without_an_engine_the_dashboard_chat_answers_with_the_notice() {
         None::<String>,
         "UOWNER",
     );
-    let shown = try_dashboard(&pool, &key, "status?").await;
+    let shown = try_dashboard(&pool, &key, "how is it going?").await;
     assert!(shown.starts_with(ENGINE_UNAVAILABLE_NOTICE), "{shown}");
     assert_eq!(unanswered(&pool).await, 1, "a notice is not an answer");
 }
@@ -1251,7 +1251,7 @@ async fn the_dashboard_chat_is_a_supervisor_turn() {
     );
     let reply = TEST_CONVERSATION
         .scope(conversation, async {
-            try_dashboard(&pool, &key, "status?").await
+            try_dashboard(&pool, &key, "how is it going?").await
         })
         .await;
     assert_eq!(reply, "Two goals are running.");

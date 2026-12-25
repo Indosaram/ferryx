@@ -247,7 +247,8 @@ impl Split {
     /// The parent's queued run settled and is about to be graded.
     async fn settle_parent(&self, run_id: &str) {
         sqlx::query(
-            "UPDATE supervisor_dispatches SET state = 'settled', run_id = ?
+            "UPDATE supervisor_dispatches SET state = 'settled', run_id = ?,
+                    provider_session_id = 'thread'
               WHERE goal_id = ? AND state = 'ready'",
         )
         .bind(run_id)

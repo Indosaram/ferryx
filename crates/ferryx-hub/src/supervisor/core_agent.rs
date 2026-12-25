@@ -1598,18 +1598,14 @@ mod tests {
     async fn agent_on(settings: CoreSettings, host: Echo) -> (AgentCore, Arc<Echo>, DataDir) {
         static HANDLER: std::sync::Once = std::sync::Once::new();
         HANDLER.call_once(|| core_tools::install(Arc::new(Accept)));
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
+        let data = DataDir(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+        std::fs::create_dir_all(&data.0).expect("data folder");
+        // A file: aborting a turn can close its connection, which would drop a memory database.
+        let pool = crate::storage::connect(&data.0.join("hub.db"))
             .await
             .expect("pool");
-        sqlx::migrate!("./migrations")
-            .run(&pool)
-            .await
-            .expect("migrate");
         save_settings(&pool, &settings).await.expect("settings");
         let host = Arc::new(host);
-        let data = DataDir(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
         let core = AgentCore::new(
             pool,
             host.clone(),
@@ -1711,9 +1707,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_turn_over_the_usage_limit_does_not_start_and_says_so() {
-        use crate::supervisor::usage_limits::{set_limit, Scope};
         let (core, host, _data) = agent(only("up")).await;
-        set_limit(&core.pool, Scope::Day, Some(0)).await.unwrap();
+        crate::supervisor::usage_limits::use_up_today(&core.pool).await;
         let refused = core
             .turn(&scope(), 1, TurnRequest::new("go"))
             .await

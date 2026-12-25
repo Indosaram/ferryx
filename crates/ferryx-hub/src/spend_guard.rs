@@ -1091,15 +1091,17 @@ mod tests {
             .await
             .unwrap();
         set_pinned_model(pool, "ledger", Some(model)).await.unwrap();
+        let goal = uuid::Uuid::new_v4().to_string();
         sqlx::query(
             "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key, owner_principal, run_state, created_at, updated_at)
-             SELECT 'g', i.supervisor_id, p.project_id, 'ledger', i.owner_principal, 'ready', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+             SELECT ?, i.supervisor_id, p.project_id, 'ledger', i.owner_principal, 'ready', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
              FROM supervisor_identity i JOIN supervisor_projects p ON p.supervisor_id = i.supervisor_id",
         )
+        .bind(&goal)
         .execute(pool)
         .await
         .unwrap();
-        "g".to_owned()
+        goal
     }
 
     #[tokio::test]

@@ -365,7 +365,7 @@ describe("supervisor chat on the phone surfaces (real surface, fake device route
         chatThreadId="thr-123"
         voice={{
           port: voicePort,
-          view: { identity: { supervisorId: "s", ownerPrincipal: "o" }, projects: [], goals: [], health: null, error: null },
+          view: { identity: { supervisorId: "s", ownerPrincipal: "o" }, projects: [], goals: [], error: null },
           client: {
             request: vi.fn(async () => ({ kind: "ok" as const, value: {} })),
             conversation: vi.fn(async () => ({ kind: "ok" as const, value: {} })),

@@ -768,6 +768,9 @@ pub struct OwnerText {
     /// The files that came with it.
     #[serde(default)]
     pub files: Vec<Attachment>,
+    /// The message it replies to: a notice's pane takes the reply instead of a turn.
+    #[serde(default)]
+    pub reply_to: Option<String>,
 }
 
 /// An owner message whose request is stored and whose turn has not run yet.
@@ -848,9 +851,11 @@ impl Telegram {
                     reply_to,
                     forwarded_from,
                 );
+                // No control: typing a notice reply into its pane can take long, so it waits in
+                // the queue with the turns ([`Self::run`]) and never holds up the poller.
                 let (prompt, owner_authored) = match intake(
                     &self.pool,
-                    Some(self.control.as_ref()),
+                    None,
                     &ADAPTER,
                     &self.owner_id,
                     &message,
@@ -874,6 +879,7 @@ impl Telegram {
                     text: prompt,
                     owner_authored,
                     files,
+                    reply_to: message.reply_to,
                 };
                 let id = message.message_id.to_string();
                 let turn = self.owner_message(&message, &id);
@@ -975,6 +981,15 @@ impl Telegram {
         let Queued { message, request } = queued;
         let id = message.message_id.to_string();
         let turn = self.owner_message(&message, &id);
+        if self.answered_notice(&message).await {
+            let nothing = Ok(owner_turn::Reply {
+                text: String::new(),
+                silent: true,
+            });
+            turn.exchange.settle(&request, &nothing).await;
+            super::intake::keep(&self.pool, PLATFORM, &message.chat, &id).await;
+            return Handled::NoticeReply;
+        }
         let Some(engine) = self.engine.resolve() else {
             turn.unavailable(&request).await;
             return Handled::Unavailable;
@@ -989,6 +1004,23 @@ impl Telegram {
             Ended::Silent | Ended::Nothing => Handled::Silent,
             Ended::NoOwner => Handled::Unavailable,
         }
+    }
+
+    /// Whether the message was the owner's reply to a notice and went to that notice's pane.
+    async fn answered_notice(&self, message: &OwnerText) -> bool {
+        // Someone else's words never reach a pane, even as a reply to a notice.
+        let Some(notice) = message.reply_to.as_deref().filter(|_| message.owner_authored) else {
+            return false;
+        };
+        super::notice_reply::deliver_watch_reply(
+            self.control.as_ref(),
+            &self.pool,
+            PLATFORM,
+            &message.chat,
+            notice,
+            &message.text,
+        )
+        .await
     }
 
     async fn answer_click(&self, callback_id: &str, data: &str) -> Result<Handled> {
@@ -2481,7 +2513,7 @@ pub(crate) mod stub_tests {
         let (base, calls) = serve_stub(vec![(
             "getUpdates",
             vec![
-                (200, json!({"ok": true, "result": [private(7, 999, 1, "not the owner"), private(8, OWNER_ID, 2, "status?")]})),
+                (200, json!({"ok": true, "result": [private(7, 999, 1, "not the owner"), private(8, OWNER_ID, 2, "how is it going?")]})),
                 (200, json!({"ok": true, "result": []})),
             ],
         )])
@@ -2512,7 +2544,11 @@ pub(crate) mod stub_tests {
         let seen = conversation.seen.lock().unwrap().clone();
         assert_eq!(
             seen,
-            [("telegram:4242".to_owned(), "status?".to_owned(), Some(9))]
+            [(
+                "telegram:4242".to_owned(),
+                "how is it going?".to_owned(),
+                Some(9)
+            )]
         );
         let sent = calls_of(&calls, "sendMessage");
         assert_eq!(sent.len(), 1, "{sent:?}");
@@ -2522,7 +2558,7 @@ pub(crate) mod stub_tests {
     #[tokio::test]
     async fn a_batch_delivered_again_after_a_crash_is_answered_once() {
         let pool = owner_pool().await;
-        let update = json!({"ok": true, "result": [private(8, OWNER_ID, 2, "status?")]});
+        let update = json!({"ok": true, "result": [private(8, OWNER_ID, 2, "how is it going?")]});
         let (base, calls) = serve_stub(vec![(
             "getUpdates",
             vec![(200, update.clone()), (200, update)],
@@ -2594,7 +2630,7 @@ pub(crate) mod stub_tests {
         let (base, calls) = serve_stub(Vec::new()).await;
         let (core, host, _data) = fake_core_host::core(&pool).await;
         let (telegram, _) = connector(&pool, Engine::Fixed(core));
-        let handled = with_test_api(base.clone(), TOKEN.into(), async {
+        let handled = with_test_api(base, TOKEN.into(), async {
             telegram
                 .handle_update(parse_update(&private(1, OWNER_ID, 77, "hello there")).unwrap())
                 .await
@@ -2631,37 +2667,6 @@ pub(crate) mod stub_tests {
         );
         let delivered: i64 = count(&pool, "SELECT COUNT(*) FROM chat_outbox WHERE platform = 'telegram' AND delivered_at IS NOT NULL").await;
         assert_eq!(delivered, 1);
-        // A submit in the same chat goes through the shared scope-to-actor path as the owner,
-        // with adapter telegram and the chat's binding, so its report comes back here.
-        let work = with_test_api(base, TOKEN.into(), async {
-            telegram
-                .handle_update(parse_update(&private(2, OWNER_ID, 78, "WORK please")).unwrap())
-                .await
-                .unwrap()
-        })
-        .await;
-        assert!(matches!(work, Handled::Conversed { .. }), "{work:?}");
-        let (adapter, source, binding, principal): (String, String, Option<String>, String) = sqlx::query_as(
-            "SELECT r.source_adapter, r.source_message_id, r.channel_binding_id, g.owner_principal
-               FROM supervisor_requests r JOIN supervisor_goals g ON g.goal_id = r.goal_id",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(
-            (adapter.as_str(), source.as_str(), principal.as_str()),
-            ("telegram", "telegram:4242:78", OWNER)
-        );
-        let bound_id: String =
-            sqlx::query_scalar("SELECT binding_id FROM supervisor_channel_bindings")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(binding.as_deref(), Some(bound_id.as_str()));
-        assert_eq!(
-            count(&pool, "SELECT COUNT(*) FROM supervisor_channel_bindings").await,
-            1
-        );
     }
 
     #[tokio::test]
@@ -2672,11 +2677,9 @@ pub(crate) mod stub_tests {
         let (absent, _) = connector(&pool, Engine::Installed);
         with_test_api(base, TOKEN.into(), async {
             let message = parse_update(&private(1, OWNER_ID, 5, "anything new?")).unwrap();
-            assert_eq!(
-                quiet.handle_update(message.clone()).await.unwrap(),
-                Handled::Silent
-            );
+            assert_eq!(quiet.handle_update(message).await.unwrap(), Handled::Silent);
             assert!(calls_of(&calls, "sendMessage").is_empty());
+            let message = parse_update(&private(2, OWNER_ID, 6, "anything new?")).unwrap();
             // No mhc engine is installed in this test process.
             assert_eq!(
                 absent.handle_update(message).await.unwrap(),
@@ -3242,6 +3245,24 @@ pub(crate) mod stub_tests {
             "{text}"
         );
         assert!(!text.contains("NO_REPLY"), "{text}");
+        // The submit went through the shared scope-to-actor path as the owner, with adapter
+        // telegram and the chat's one binding, so its report comes back here.
+        let admitted: (String, String, Option<String>, String) = sqlx::query_as(
+            "SELECT r.source_adapter, r.source_message_id, r.channel_binding_id, g.owner_principal
+               FROM supervisor_requests r JOIN supervisor_goals g ON g.goal_id = r.goal_id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let bound: String = sqlx::query_scalar("SELECT binding_id FROM supervisor_channel_bindings")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let expected = ("telegram", "telegram:4242:80", Some(bound), OWNER);
+        assert_eq!(
+            (admitted.0.as_str(), admitted.1.as_str(), admitted.2, admitted.3.as_str()),
+            expected
+        );
     }
 
     /// A conversation that calls the chat's work tools in its turn, as the engine would, and

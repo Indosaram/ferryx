@@ -35,7 +35,6 @@ const view: UnifiedSupervisorView = {
   identity: { supervisorId: "s-1", ownerPrincipal: "desktop:qa-owner" },
   projects: [{ projectId: "p-1", name: "qa-supervisor" }],
   goals: [goal],
-  health: null,
   error: null,
 };
 
