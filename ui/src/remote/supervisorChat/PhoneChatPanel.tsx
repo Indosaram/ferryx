@@ -4,13 +4,14 @@
 // folded children. The wide remote names where chat runs in a passive pill with the latest
 // runtime stamp; the phone screen is only the chat, so there that news is a supervisor message.
 // There is no control here that moves the supervisor; `ferryx hub move-here` stays the only way.
-import { Brain, Cpu, GitBranch, PanelRight } from "lucide-react";
+import { Brain, Cpu, Ellipsis, GitBranch, PanelRight } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { FoldedChildrenSection } from "../../components/supervisorChat/FoldedChildrenSection";
 import { RuntimeStampPill } from "../../components/supervisorChat/RuntimeStampPill";
 import { SupervisorChatSurface, type ChatFeedEntry } from "../../components/supervisorChat/SupervisorChatSurface";
 import { SyncedMemoryDrawer } from "../../components/supervisorChat/SyncedMemoryDrawer";
+import { OverflowMenu, type MenuItem } from "../../components/supervisorPanel/controls";
 import { SupervisorEvent } from "../../components/supervisorPanel/SupervisorEvent";
 import { SupervisorSidePanel, type SupervisorSidePanelTab } from "../../components/supervisorPanel/SupervisorSidePanel";
 import { cn } from "../../lib/cn";
@@ -64,8 +65,8 @@ export type PhoneChatPanelProps = {
   readonly fill?: boolean;
   /** Notices drawn above the conversation. */
   readonly banner?: ReactNode;
-  /** Extra controls at the end of the chat's header (wide). */
-  readonly headerMenu?: ReactNode;
+  /** More entries for the menu at the end of the chat's header (wide). */
+  readonly menuItems?: readonly MenuItem[];
   /** Optional Activity tab content rendered inside the unified SupervisorSidePanel. */
   readonly activityContent?: ReactNode;
   readonly nowMs?: number;
@@ -126,7 +127,7 @@ function PhoneChatView({
   hideEmptyThreadHeader = false,
   fill = false,
   banner,
-  headerMenu,
+  menuItems = [],
   activityContent,
   nowMs,
   routing,
@@ -329,9 +330,31 @@ function PhoneChatView({
           headerActions={fill ? (
             <>
               {inspectorButton}
-              {harnessButton}
-              {childrenButton}
-              {headerMenu}
+              {wide ? (
+                // The wide column has no room for more buttons: the menu must not leave the header.
+                <OverflowMenu
+                  label="More supervisor actions"
+                  trigger={<Ellipsis aria-hidden className="size-4" />}
+                  items={[
+                    { label: "Harnesses", icon: <Cpu aria-hidden className="size-3.5" />, onSelect: openHarnessesSheet },
+                    ...(activeThreadId && children.length > 0
+                      ? [
+                          {
+                            label: `Sub-threads (${children.length})`,
+                            icon: <GitBranch aria-hidden className="size-3.5" />,
+                            onSelect: () => setSheet("children"),
+                          },
+                        ]
+                      : []),
+                    ...menuItems,
+                  ]}
+                />
+              ) : (
+                <>
+                  {harnessButton}
+                  {childrenButton}
+                </>
+              )}
             </>
           ) : undefined}
           banner={banner}

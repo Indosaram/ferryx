@@ -2,14 +2,14 @@
 // renders the unified desktop-density PhoneChatPanel with pending decisions docked in
 // DockedDecisionShelf (no duplicate legacy Composer or TranscriptSection above it). When setup is
 // required or no chat source is wired, falls back cleanly to PanelSurface (which draws SetupCard).
-import { Ellipsis, Pause, Play } from "lucide-react";
+import { Pause, Play } from "lucide-react";
 import { useEffect, useMemo, type ReactNode } from "react";
 
 import type { ChatFeedEntry } from "../../components/supervisorChat/SupervisorChatSurface";
 import { ActionLog, LogLine } from "../../components/supervisorPanel/ActionLog";
 import { BlockerSummary } from "../../components/supervisorPanel/BlockerSummary";
 import { HandlingFeedCard, PausedNotice, SessionFeedCard, UnsupervisedNotice } from "../../components/supervisorPanel/ChatFeedCards";
-import { FeedbackLine, OverflowMenu, useSupervisorControls } from "../../components/supervisorPanel/controls";
+import { FeedbackLine, useSupervisorControls } from "../../components/supervisorPanel/controls";
 import { SUPERVISOR_COPY, undoneNotice } from "../../components/supervisorPanel/copy";
 import { LiveDecision } from "../../components/supervisorPanel/LiveDecision";
 import { logLine, PanelSurface } from "../../components/supervisorPanel/PanelSurface";
@@ -164,20 +164,14 @@ export function WidePanel({
             <BlockerSummary blockers={view.blockers.filter((line) => line.kind === "stalled")} onOpen={actions.openSession} />
           </>
         }
-        headerMenu={
-          <OverflowMenu
-            label="More supervisor actions"
-            trigger={<Ellipsis aria-hidden className="size-4" />}
-            items={[
-              {
-                label: view.paused ? SUPERVISOR_COPY.resume : SUPERVISOR_COPY.pause,
-                icon: view.paused ? <Play aria-hidden className="size-3.5" /> : <Pause aria-hidden className="size-3.5" />,
-                disabled: pausing,
-                onSelect: () => void togglePause(),
-              },
-            ]}
-          />
-        }
+        menuItems={[
+          {
+            label: view.paused ? SUPERVISOR_COPY.resume : SUPERVISOR_COPY.pause,
+            icon: view.paused ? <Play aria-hidden className="size-3.5" /> : <Pause aria-hidden className="size-3.5" />,
+            disabled: pausing,
+            onSelect: () => void togglePause(),
+          },
+        ]}
         activityContent={wideActivityContent}
         nowMs={now}
         fill
