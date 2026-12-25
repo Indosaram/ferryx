@@ -36,7 +36,7 @@ import {
   type SessionsKeptEntry,
 } from "./sessionsKeptOnRemove";
 import { getCachedSshHosts } from "./sshHosts";
-import { accountSidebarUnkeyedStorageKey } from "./storageKeys";
+import { accountSidebarSyncedKeysStorageKey, accountSidebarUnkeyedStorageKey } from "./storageKeys";
 import { DEFAULT_WORKSPACE_ID, type RegisteredProject } from "./tauri";
 
 /** The text a placeholder row shows through the sidebar's listing-failure slot. */
@@ -65,9 +65,10 @@ function subscribeAccount(listener: () => void): () => void {
 
 const currentAccountId = () => getStoredAccount()?.accountId ?? null;
 
-// Unkeyed projects are shared by every window of this desktop through `localStorage`; a write here
-// tells this window's own subscribers, which `storage` events never do.
+// Unkeyed projects and synced account keys are shared by every window of this desktop through
+// `localStorage`; a write here tells this window's own subscribers, which `storage` events never do.
 const unkeyedListeners = new Set<() => void>();
+const syncedKeysListeners = new Set<() => void>();
 
 function subscribeUnkeyed(listener: () => void): () => void {
   unkeyedListeners.add(listener);
@@ -78,7 +79,16 @@ function subscribeUnkeyed(listener: () => void): () => void {
   };
 }
 
-function parseUnkeyed(raw: string | null): string[] {
+function subscribeSyncedKeys(listener: () => void): () => void {
+  syncedKeysListeners.add(listener);
+  window.addEventListener("storage", listener);
+  return () => {
+    syncedKeysListeners.delete(listener);
+    window.removeEventListener("storage", listener);
+  };
+}
+
+function parseStringList(raw: string | null): string[] {
   try {
     const parsed: unknown = JSON.parse(raw ?? "[]");
     return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
@@ -98,6 +108,28 @@ function writeUnkeyed(accountId: string, workspaceIds: readonly string[]): void 
     return;
   }
   for (const listener of [...unkeyedListeners]) listener();
+}
+
+function recordSyncedKeys(accountId: string, keys: readonly string[]): void {
+  if (keys.length === 0) return;
+  const storageKey = accountSidebarSyncedKeysStorageKey(accountId);
+  const existing = parseStringList(localStorage.getItem(storageKey));
+  const merged = new Set(existing);
+  let added = false;
+  for (const key of keys) {
+    if (!merged.has(key)) {
+      merged.add(key);
+      added = true;
+    }
+  }
+  if (!added) return;
+  try {
+    localStorage.setItem(storageKey, JSON.stringify([...merged]));
+  } catch (error) {
+    console.warn("Failed to save the account's synced project keys", error);
+    return;
+  }
+  for (const listener of [...syncedKeysListeners]) listener();
 }
 
 /** The startup placeholder and rows with no registrable root never reach the account document. */
@@ -229,7 +261,12 @@ export function useAccountProjects(
     subscribeUnkeyed,
     () => (accountId ? localStorage.getItem(accountSidebarUnkeyedStorageKey(accountId)) : null),
   );
-  const unkeyed = useMemo(() => parseUnkeyed(unkeyedRaw), [unkeyedRaw]);
+  const unkeyed = useMemo(() => parseStringList(unkeyedRaw), [unkeyedRaw]);
+  const syncedKeysRaw = useSyncExternalStore(
+    subscribeSyncedKeys,
+    () => (accountId ? localStorage.getItem(accountSidebarSyncedKeysStorageKey(accountId)) : null),
+  );
+  const syncedKeys = useMemo(() => new Set(parseStringList(syncedKeysRaw)), [syncedKeysRaw]);
 
   /** undefined: the key cannot be decided yet (see `accountProjectKey`). */
   const localKeyOf = useCallback((project: RegisteredProject): string | null | undefined => {
@@ -252,8 +289,8 @@ export function useAccountProjects(
       if (key) projects.push(accountProjectEntry(project, key));
       else if (key === undefined) undecided.push(project.workspaceId);
     }
-    if (undecided.length > 0) writeUnkeyed(accountId, [...parseUnkeyed(localStorage.getItem(accountSidebarUnkeyedStorageKey(accountId))), ...undecided]);
-    sync.apply({ type: "importLocal", projects });
+    if (undecided.length > 0) writeUnkeyed(accountId, [...parseStringList(localStorage.getItem(accountSidebarUnkeyedStorageKey(accountId))), ...undecided]);
+    sync.apply?.({ type: "importLocal", projects });
   }, [accountId, document, importRefused, imported, localKeyOf, sync]);
 
   useEffect(() => {
@@ -265,12 +302,79 @@ export function useAccountProjects(
       if (!project) continue;
       const key = localKeyOf(project);
       if (key === undefined) waiting.push(workspaceId);
-      else if (key && !present.has(key)) sync.apply({ type: "addProject", project: accountProjectEntry(project, key) });
+      else if (key && !present.has(key) && sync.apply?.({ type: "addProject", project: accountProjectEntry(project, key) })) {
+        present.add(key);
+      }
     }
     if (waiting.length !== unkeyed.length) writeUnkeyed(accountId, waiting);
-    // identityVersion and remoteState decide keys that were undecided.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [accountId, document, identityVersion, imported, localKeyOf, localProjects, remoteState, sync, unkeyed]);
+    // identityVersion, remoteState and sshHosts decide keys that were undecided.
+  }, [accountId, document, identityVersion, imported, localKeyOf, localProjects, remoteState, sshHosts, sync, unkeyed]);
+
+  const readyForBackfill = document !== null && imported && !importRefused;
+  const [remoteSshProjects, setRemoteSshProjects] = useState<readonly RegisteredProject[]>([]);
+  useEffect(() => {
+    if (!accountId || !readyForBackfill) {
+      setRemoteSshProjects([]);
+      return;
+    }
+    let cancelled = false;
+    void (identity.remoteSshProjects?.() ?? Promise.resolve([])).then((rows) => {
+      if (!cancelled) setRemoteSshProjects(rows);
+    });
+    return () => { cancelled = true; };
+  }, [accountId, identity, readyForBackfill, sshHosts]);
+
+  // A local `ssh:*` or `pairedDaemon` project (or a persisted `remote_projects.json` SSH entry
+  // previously dropped from `ferryx.projects` by promotion) whose host was unpaired or forgotten
+  // when `importLocal` ran never entered the account document. Once that host pairs or recovers
+  // and lists the repo, `accountProjectKey` begins returning a real key; backfill it once so it
+  // promotes into the document instead of vanishing from the sidebar. Durable `syncedKeys` only
+  // records server-confirmed keys and explicit removals, never unconfirmed optimistic adds, so a
+  // server refusal never hides the local row permanently; `attemptedBackfillRef` prevents retry
+  // loops within the current session.
+  const attemptedBackfillRef = useRef<{ accountId: string; keys: Set<string> } | null>(null);
+  useEffect(() => {
+    if (!accountId || !document || !imported) return;
+    const confirmedKeys = (snapshot.confirmed?.projects ?? []).map((entry) => entry.key);
+    const known = new Set(parseStringList(localStorage.getItem(accountSidebarSyncedKeysStorageKey(accountId))));
+    const toRecord: string[] = [];
+    for (const key of confirmedKeys) {
+      if (!known.has(key)) {
+        known.add(key);
+        toRecord.push(key);
+      }
+    }
+    if (toRecord.length > 0) recordSyncedKeys(accountId, toRecord);
+    if (!sync || importRefused) return;
+    if (attemptedBackfillRef.current?.accountId !== accountId) {
+      attemptedBackfillRef.current = { accountId, keys: new Set() };
+    }
+    const attempted = attemptedBackfillRef.current.keys;
+    const present = new Set(document.projects.map((entry) => entry.key));
+    const waiting = new Set(unkeyed);
+    const seenWorkspaceIds = new Set<string>();
+    const candidates: RegisteredProject[] = [];
+    for (const project of localProjects) {
+      if (project.target?.kind !== "ssh" && project.target?.kind !== "pairedDaemon") continue;
+      if (waiting.has(project.workspaceId)) continue;
+      seenWorkspaceIds.add(project.workspaceId);
+      candidates.push(project);
+    }
+    for (const project of remoteSshProjects) {
+      if (project.target?.kind !== "ssh" || waiting.has(project.workspaceId) || seenWorkspaceIds.has(project.workspaceId)) continue;
+      seenWorkspaceIds.add(project.workspaceId);
+      candidates.push(project);
+    }
+    for (const project of candidates) {
+      const key = localKeyOf(project);
+      if (typeof key !== "string" || present.has(key) || known.has(key) || attempted.has(key)) continue;
+      if (sync.apply?.({ type: "addProject", project: accountProjectEntry(project, key) })) {
+        present.add(key);
+        attempted.add(key);
+      }
+    }
+    // identityVersion, remoteState and sshHosts determine when a remote project gains a paired key.
+  }, [accountId, document, identityVersion, importRefused, imported, localKeyOf, localProjects, remoteSshProjects, remoteState, snapshot.confirmed, sshHosts, sync, unkeyed]);
 
   // A project of this machine that left the document was removed on some machine of the account;
   // its sessions here end with it (the daemon catalog row stays). Only the server's revisions
@@ -359,7 +463,8 @@ export function useAccountProjects(
       if (!liveSshWorkspaceIds?.has(project.workspaceId) && duplicateOf(project) !== undefined) continue;
       const key = localKeyOf(project);
       const shown = key === null || waiting.has(project.workspaceId) ||
-        (key === undefined && project.target?.kind !== "pairedDaemon");
+        (key === undefined && project.target?.kind !== "pairedDaemon") ||
+        (typeof key === "string" && project.target?.kind === "ssh" && !syncedKeys.has(key));
       if (!shown) continue;
       projects.push(project);
       own.push(project);
@@ -372,7 +477,7 @@ export function useAccountProjects(
     };
     // identityVersion and remoteState change what localKeyOf answers for SSH and paired rows.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [accountId, document, identityVersion, imported, liveSshWorkspaceIds, localKeyOf, localProjects, remoteState, resolved, self, sshHosts, unkeyed]);
+  }, [accountId, document, identityVersion, imported, liveSshWorkspaceIds, localKeyOf, localProjects, remoteState, resolved, self, sshHosts, syncedKeys, unkeyed]);
 
   const failures = source?.failures ?? NO_FAILURES;
   useEffect(() => {
@@ -415,10 +520,18 @@ export function useAccountProjects(
     : parseSessionsKeptOnRemove(keptRaw).filter((entry) => entry.accountId === accountId && !documentKeys.has(entry.key)),
   [accountId, documentKeys, keptRaw, source]);
   const apply = useCallback((intent: AccountSidebarIntent) => {
-    if (!sync?.apply(intent)) return false;
+    if (!sync?.apply?.(intent)) return false;
     const readded = intent.type === "addProject" || intent.type === "renameProject" ? [intent.project.key]
       : intent.type === "importLocal" ? intent.projects.map((entry) => entry.key)
         : [];
+    if (accountId) {
+      // Only explicit removals and renamed-from keys are recorded before server confirmation:
+      // adds wait for `snapshot.confirmed` so a refused add never hides the local row permanently.
+      const removed = intent.type === "removeProject" ? [intent.key]
+        : intent.type === "renameProject" ? [intent.from]
+          : [];
+      if (removed.length > 0) recordSyncedKeys(accountId, removed);
+    }
     if (readded.length > 0) pruneSessionsKeptOnRemove((entry) => entry.accountId !== accountId || !readded.includes(entry.key));
     return true;
   }, [accountId, sync]);
@@ -426,7 +539,7 @@ export function useAccountProjects(
     if (!sync || !accountId) return false;
     const key = localKeyOf(project);
     if (key === undefined) {
-      writeUnkeyed(accountId, [...parseUnkeyed(localStorage.getItem(accountSidebarUnkeyedStorageKey(accountId))), project.workspaceId]);
+      writeUnkeyed(accountId, [...parseStringList(localStorage.getItem(accountSidebarUnkeyedStorageKey(accountId))), project.workspaceId]);
       return false;
     }
     if (!key) return false;

@@ -670,3 +670,136 @@ async fn deferred_history_waits_for_a_request_and_rebuilds_the_pane_after_live_o
     drop(service);
     root.close().unwrap();
 }
+
+#[tokio::test]
+async fn unrequested_live_output_past_limit_drops_deferred_backfill_without_downloading_history() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let backfill_requests = Arc::new(AtomicUsize::new(0));
+    let seen_requests = Arc::clone(&backfill_requests);
+    let root = tempfile::tempdir().unwrap();
+    let gateway = Router::new()
+        .route("/api/v1/capabilities", get(|| async { Json(json!({"apiVersion":1,"machineId":"a","daemonEpoch":"1","platform":"linux","accessScope":"machine","permission":"control","capabilities":["terminalCreateV1","terminalStreamV1"],"limits":{"directoryEntries":1000,"terminalSessions":64}})) }))
+        .route("/api/v1/sessions/s", get(|| async { Json(json!({"status":"running","session":{"target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"workspaceId":"w","worktree":null,"cwd":"/fixture","cols":80,"rows":24,"running":true,"providerSession":null,"startSequence":"1","endSequence":"10"}})) }))
+        .route("/api/v1/terminal/s", get(move |ws: WebSocketUpgrade| {
+            let seen_requests = Arc::clone(&seen_requests);
+            async move {
+                ws.on_upgrade(move |mut socket| async move {
+                    socket.send(Message::Text(json!({"type":"attached","target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"generation":"7","cols":80,"rows":24,"startSequence":"1","endSequence":"10","replayGap":{"requestedAfterSequence":"0","availableFromSequence":"10"},"deferredHistory":true}).to_string().into())).await.unwrap();
+                    let gap = crate::remote::terminal_wire::ReplayGap { requested_after_sequence: 0, available_from_sequence: 10 };
+                    socket.send(Message::Binary(encode_frame(Metadata::Replay { start: Some(1), end: Some(10), gap: Some(gap) }, b"TAIL", false).unwrap().into())).await.unwrap();
+                    // Stream > 4 MiB of live output (66 * 64 KiB) without any load_history call.
+                    let chunk = vec![b'x'; 64 * 1024];
+                    for seq in 11u64..77 {
+                        socket.send(Message::Binary(encode_frame(Metadata::Output { sequence: seq, gap: None }, &chunk, false).unwrap().into())).await.unwrap();
+                    }
+                    // Wait briefly for any unexpected client historyBackfill control frame.
+                    while let Ok(Some(Ok(message))) = tokio::time::timeout(Duration::from_millis(150), socket.recv()).await {
+                        if let Message::Text(text) = message {
+                            if text.contains("historyBackfill") {
+                                seen_requests.fetch_add(1, SeqCst);
+                            }
+                        }
+                    }
+                })
+            }
+        }));
+    let relay = super::test_e2e_relay::MockE2eRelay::spawn("a", gateway).await;
+    let service = super::service::PairedHostService::open_test_loopback(root.path().join("data"));
+    let host = relay.pair(&service).await;
+    let descriptor = Descriptor {
+        host_id: host.host_id,
+        generation: host.generation,
+        target: m::RemoteTerminalTarget {
+            machine_id: "a".into(),
+            daemon_epoch: Epoch(1),
+            session_id: "s".into(),
+        },
+        after_sequence: None,
+    };
+    let hub = Arc::new(TerminalOutputHub::new(4096));
+    let mut proxy = Proxy::new(descriptor, hub).unwrap();
+    proxy
+        .reattach(&MachineClient::new(), &service)
+        .await
+        .unwrap();
+    for _ in 0..67 {
+        tokio::time::timeout(Duration::from_secs(5), proxy.receive())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    // Calling load_history after the unrequested backfill was dropped is a no-op and sends nothing.
+    proxy.load_history().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        backfill_requests.load(SeqCst),
+        0,
+        "unrequested live output past 4 MiB must never auto-download deferred history"
+    );
+    drop(proxy);
+    relay.shutdown().await;
+    drop(service);
+    root.close().unwrap();
+}
+
+#[tokio::test]
+async fn rapid_consecutive_stream_drops_back_off_exponentially_until_stream_stabilizes() {
+    let root = tempfile::tempdir().unwrap();
+    let gateway = Router::new()
+        .route("/api/v1/capabilities", get(|| async { Json(json!({"apiVersion":1,"machineId":"a","daemonEpoch":"1","platform":"linux","accessScope":"machine","permission":"control","capabilities":["terminalCreateV1","terminalStreamV1"],"limits":{"directoryEntries":1000,"terminalSessions":64}})) }))
+        .route("/api/v1/sessions/s", get(|| async { Json(json!({"status":"running","session":{"target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"workspaceId":"w","worktree":null,"cwd":"/fixture","cols":80,"rows":24,"running":true,"providerSession":null,"startSequence":"1","endSequence":"1"}})) }))
+        .route("/api/v1/terminal/s", get(|ws: WebSocketUpgrade| async move {
+            ws.on_upgrade(|mut socket| async move {
+                socket.send(Message::Text(json!({"type":"attached","target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"generation":"7","cols":80,"rows":24,"startSequence":"1","endSequence":"1","replayGap":null,"deferredHistory":false}).to_string().into())).await.unwrap();
+                socket.send(Message::Text(json!({
+                    "type": "terminalOutcome",
+                    "target": {"sessionId": "s", "backendSessionId": "s", "daemonEpoch": "1"},
+                    "incarnation": "a:1",
+                    "generation": "7",
+                    "state": "blocked",
+                    "blockedReason": "SESSION_OWNERSHIP_CHANGED",
+                    "exitCode": null
+                }).to_string().into())).await.unwrap();
+                let _ = socket.send(Message::Close(None)).await;
+            })
+        }));
+    let relay = super::test_e2e_relay::MockE2eRelay::spawn("a", gateway).await;
+    let service = super::service::PairedHostService::open_test_loopback(root.path().join("data"));
+    let host = relay.pair(&service).await;
+    let descriptor = Descriptor {
+        host_id: host.host_id,
+        generation: host.generation,
+        target: m::RemoteTerminalTarget {
+            machine_id: "a".into(),
+            daemon_epoch: Epoch(1),
+            session_id: "s".into(),
+        },
+        after_sequence: None,
+    };
+    let hub = Arc::new(TerminalOutputHub::new(4096));
+    let mut proxy = Proxy::new(descriptor, hub).unwrap();
+    proxy.set_recovery(service.clone());
+
+    let mut observed_delays = Vec::new();
+    for _ in 0..4 {
+        proxy.recover().await.unwrap();
+        let failure = proxy.receive().await.unwrap_err();
+        assert_eq!(failure.code, "SESSION_OWNERSHIP_CHANGED");
+        proxy.recovery_failed(&failure);
+        observed_delays.push(proxy.recovery_delay());
+    }
+    assert_eq!(
+        observed_delays,
+        vec![
+            Duration::from_millis(500),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+        ],
+        "rapid consecutive drops must escalate backoff instead of looping at 500ms"
+    );
+    drop(proxy);
+    relay.shutdown().await;
+    drop(service);
+    root.close().unwrap();
+}
