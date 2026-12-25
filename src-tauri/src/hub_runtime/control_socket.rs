@@ -1,5 +1,40 @@
 use super::*;
 
+/// One parsed control.sock request with an optional `supervisorId` targeting a specific hosted
+/// bot (defaulting to the machine's primary hosted bot when omitted).
+#[cfg(any(unix, test))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ControlRequestEnvelope {
+    #[serde(default, alias = "supervisor_id", skip_serializing_if = "Option::is_none")]
+    pub supervisor_id: Option<ferryx_hub::supervisor_home::SupervisorId>,
+}
+
+/// Parses one JSON control line into `(ControlOp, Option<SupervisorId>)`, extracting optional
+/// `supervisorId` / `supervisor_id` before delegating strict op parsing to
+/// [`ferryx_hub::control::parse_control`].
+#[cfg(any(unix, test))]
+pub(crate) fn parse_control_request(
+    line: &str,
+) -> Result<
+    (
+        ferryx_hub::control::ControlOp,
+        Option<ferryx_hub::supervisor_home::SupervisorId>,
+    ),
+    ferryx_hub::error::HubError,
+> {
+    let mut raw: Value = serde_json::from_str(line.trim())
+        .map_err(|error| ferryx_hub::error::HubError::message(format!("hub control: {error}")))?;
+    let envelope: ControlRequestEnvelope = serde_json::from_value(raw.clone())
+        .map_err(|error| ferryx_hub::error::HubError::message(format!("hub control: {error}")))?;
+    if let Some(obj) = raw.as_object_mut() {
+        obj.remove("supervisorId");
+        obj.remove("supervisor_id");
+    }
+    let op = ferryx_hub::control::parse_control(&raw.to_string())?;
+    Ok((op, envelope.supervisor_id))
+}
+
 /// Whether this daemon's hub control listener was started; it runs once and outlives a parked hub.
 #[cfg(unix)]
 pub(super) static CONTROL_SERVED: std::sync::atomic::AtomicBool =
@@ -41,11 +76,29 @@ pub(super) fn serve_control() {
                     if reader.read_line(&mut line).await.is_err() {
                         return;
                     }
-                    let parsed = ferryx_hub::control::parse_control(&line);
-                    // Holder-only ops are refused on a standby before anything runs.
-                    let reply = match parsed.as_ref().ok().and_then(standby_control_refusal) {
-                        Some(refusal) => format!("{refusal}\n"),
-                        None => control_reply(parsed).await,
+                    let reply = match parse_control_request(&line) {
+                        Ok((op, supervisor_id)) => {
+                            let target_bot = match resolve_control_bot(supervisor_id.as_ref()) {
+                                Ok(bot) => bot,
+                                Err(err_reply) => {
+                                    let mut stream = reader.into_inner();
+                                    let _ = stream.write_all(err_reply.as_bytes()).await;
+                                    return;
+                                }
+                            };
+                            let work = async move {
+                                // Holder-only ops are refused on a standby before anything runs.
+                                match standby_control_refusal(&op) {
+                                    Some(refusal) => format!("{refusal}\n"),
+                                    None => control_reply(Ok(op)).await,
+                                }
+                            };
+                            match target_bot {
+                                Some(bot) => super::with_admitted(Some(bot), work).await.0,
+                                None => work.await,
+                            }
+                        }
+                        Err(err) => control_reply(Err(err)).await,
                     };
                     let mut stream = reader.into_inner();
                     let _ = stream.write_all(reply.as_bytes()).await;
@@ -53,6 +106,26 @@ pub(super) fn serve_control() {
             }
         });
         HUB_TASKS.track(&control);
+    }
+}
+
+#[cfg(unix)]
+fn resolve_control_bot(
+    requested: Option<&ferryx_hub::supervisor_home::SupervisorId>,
+) -> Result<Option<ferryx_hub::supervisor_home::SupervisorId>, String> {
+    let Some(bot) = requested else {
+        return Ok(hosted_bot());
+    };
+    if is_bot_hosted(bot) {
+        Ok(Some(bot.clone()))
+    } else {
+        let refusal = not_hosted_failure(bot, &hosted_state());
+        let reply = json!({
+            "status": "failed",
+            "code": refusal.code,
+            "error": refusal.message,
+        });
+        Err(format!("{reply}\n"))
     }
 }
 
@@ -209,4 +282,30 @@ pub(super) async fn parked_status() -> Value {
             .await;
     ferryx_hub::storage::close_fully(&pool).await;
     with_holder_pairing(report, holder_pairing_state(), holder_pairing_reason())
+}
+
+#[cfg(test)]
+mod control_request_tests {
+    use super::*;
+    use ferryx_hub::control::ControlOp;
+    use ferryx_hub::supervisor_home::SupervisorId;
+
+    #[test]
+    fn parse_control_request_handles_absent_and_explicit_supervisor_id() {
+        let (op, bot) = parse_control_request(r#"{"op":"status"}"#).unwrap();
+        assert_eq!(op, ControlOp::Status);
+        assert_eq!(bot, None);
+
+        let (op, bot) =
+            parse_control_request(r#"{"op":"start","supervisorId":"work"}"#).unwrap();
+        assert_eq!(op, ControlOp::Start);
+        assert_eq!(bot, Some(SupervisorId::parse("work").unwrap()));
+
+        let (op, bot) =
+            parse_control_request(r#"{"op":"stop","supervisor_id":"ops"}"#).unwrap();
+        assert_eq!(op, ControlOp::Stop);
+        assert_eq!(bot, Some(SupervisorId::parse("ops").unwrap()));
+
+        assert!(parse_control_request(r#"{"op":"status","supervisorId":"bad id"}"#).is_err());
+    }
 }

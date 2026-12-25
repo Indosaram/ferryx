@@ -35,7 +35,7 @@
 //! else [`SupervisorRuntime::fallback`], whose report notices the daemon forwards for its whole
 //! life, so a phone report written between generations is still pushed.
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, OnceLock};
 
 use tokio::sync::{watch, Notify};
 
@@ -155,11 +155,7 @@ impl SupervisorRuntime {
 
     /// The running generation's runtime, else [`Self::fallback`]. See the module documentation.
     pub fn current() -> Arc<Self> {
-        CURRENT
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-            .unwrap_or_else(Self::fallback)
+        CURRENT.get().unwrap_or_else(Self::fallback)
     }
 
     /// The runtime of no generation: one per process, so whoever forwards its notices hears
@@ -171,26 +167,21 @@ impl SupervisorRuntime {
 
     /// Publishes `runtime` as the running generation's ([`Self::current`]).
     pub fn install_current(runtime: &Arc<Self>) {
-        *CURRENT.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(runtime));
+        CURRENT.set(Arc::clone(runtime));
     }
 
     /// Withdraws the generation `id` from [`Self::current`], unless a later one replaced it.
     pub fn clear_current(id: u64) {
-        let mut current = CURRENT.write().unwrap_or_else(PoisonError::into_inner);
-        if current.as_ref().is_some_and(|runtime| runtime.id == id) {
-            *current = None;
-        }
+        CURRENT.clear_if(|runtime| runtime.id == id);
     }
 }
 
-/// The running generation's runtime ([`SupervisorRuntime::current`]). Process-wide on purpose:
-/// code outside any generation's context (cron recovery, a rerun, the native cron socket) must
-/// reach the generation that is running now. Lifecycle: `hub_runtime`'s `spawn_generation`
-/// installs its runtime before it starts any task; `Generation::end` withdraws it after its
-/// tasks finished, only while it is still this one, so an overlapping newer generation keeps
-/// its own. Empty between generations and in a process that runs none, where
-/// [`SupervisorRuntime::fallback`] (created on first use, never dropped) stands in.
-static CURRENT: RwLock<Option<Arc<SupervisorRuntime>>> = RwLock::new(None);
+/// The active bot's running generation runtime ([`SupervisorRuntime::current`]), scoped per
+/// [`crate::running_bot::BotScope`] opening. Empty between generations and in a process that
+/// runs none, where [`SupervisorRuntime::fallback`] (created on first use, never dropped) stands
+/// in.
+static CURRENT: crate::running_bot::BotSlot<Arc<SupervisorRuntime>> =
+    crate::running_bot::BotSlot::new();
 
 /// Serializes the tests that install or read [`CURRENT`], which every test thread shares.
 #[cfg(test)]

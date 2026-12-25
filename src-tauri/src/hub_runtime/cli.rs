@@ -32,6 +32,7 @@ pub fn run_hub_cli(args: &[String]) -> i32 {
         Some("env") => return hub_env_cli(&args[3.min(args.len())..]),
         Some("telegram") => return hub_telegram_cli(&args[3.min(args.len())..]),
         Some("setup") => return setup::hub_setup_cli(&args[3.min(args.len())..]),
+        Some("doctor") => return setup::hub_doctor_cli(&args[3.min(args.len())..]),
         Some("cron") => return hub_cron_cli(&args[3.min(args.len())..]),
         Some("lease") => return hub_lease_cli(&args[3.min(args.len())..]),
         Some("move-here") => return hub_move_here_cli(&args[3.min(args.len())..]),
@@ -42,10 +43,11 @@ pub fn run_hub_cli(args: &[String]) -> i32 {
             eprintln!("       ferryx hub stop | start | status [--check]");
             eprintln!("       {HUB_TELEGRAM_USAGE}");
             eprintln!("       {}", setup::HUB_SETUP_USAGE);
+            eprintln!("       {}", setup::HUB_DOCTOR_USAGE);
             eprintln!(
                 "       ferryx hub env import [--from-plist <omo plist>] | ferryx hub env keys"
             );
-            eprintln!("       ferryx hub cron list | ferryx hub cron model <job-id> <provider/model | --clear> | ferryx hub cron approve-rerun <problem-id> | ferryx hub cron run-now <job-id> [--json] [--started-by <caller>]");
+            eprintln!("       ferryx hub cron list | ferryx hub cron model <job-id> <provider/model | --clear> | ferryx hub cron approve-rerun <problem-id> | ferryx hub cron run-now <job-id> [--json] [--started-by <caller>] | ferryx hub cron deliver [--run-id <id>] --message <text> [--channel <ch>]... [--json]");
             eprintln!("       ferryx hub lease reset-capability");
             eprintln!("       ferryx hub move-here [--force [--confirm]] [--replace-local]");
             eprintln!("       ferryx hub adopt-archived [--goal <id> | --all]");
@@ -170,12 +172,21 @@ pub fn run_hub_cli(args: &[String]) -> i32 {
 /// one job now and waits for its receipt ([`hub_cron_run_now`]).
 pub(super) fn hub_cron_cli(args: &[String]) -> i32 {
     const USAGE: &str =
-        "usage: ferryx hub cron list | ferryx hub cron model <job-id> <provider/model | --clear> | ferryx hub cron approve-rerun <problem-id> | ferryx hub cron run-now <job-id> [--json] [--started-by <caller>]";
+        "usage: ferryx hub cron list | ferryx hub cron model <job-id> <provider/model | --clear> | ferryx hub cron approve-rerun <problem-id> | ferryx hub cron run-now <job-id> [--json] [--started-by <caller>] | ferryx hub cron deliver [--run-id <id>] --message <text> [--channel <ch>]... [--json]";
     if args.first().map(String::as_str) == Some("run-now") {
         return match RunNow::parse(&args[1..]) {
             Some(request) => hub_cron_run_now(&request),
             None => {
                 eprintln!("{USAGE}");
+                2
+            }
+        };
+    }
+    if args.first().map(String::as_str) == Some("deliver") {
+        return match CronDeliverArgs::parse(&args[1..]) {
+            Ok(request) => hub_cron_deliver(&request),
+            Err(message) => {
+                eprintln!("cron deliver: {message}\n{USAGE}");
                 2
             }
         };
@@ -1120,6 +1131,126 @@ pub(super) fn with_holder_pairing(mut report: Value, pairing: &str, reason: Opti
         }
     }
     report
+}
+
+/// One `ferryx hub cron deliver` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CronDeliverArgs {
+    pub run_id: Option<String>,
+    pub message: String,
+    pub channels: Vec<String>,
+    pub json: bool,
+}
+
+impl CronDeliverArgs {
+    pub(super) fn parse(args: &[String]) -> Result<Self, String> {
+        let mut run_id = None;
+        let mut message = None;
+        let mut channels = Vec::new();
+        let mut json = false;
+        let mut rest = args.iter();
+        while let Some(arg) = rest.next() {
+            match arg.as_str() {
+                "--run-id" => {
+                    let value = rest
+                        .next()
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| "--run-id requires a non-empty value".to_owned())?;
+                    run_id = Some(value.to_owned());
+                }
+                "--message" => {
+                    let value = rest
+                        .next()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| "--message requires a non-empty value".to_owned())?;
+                    message = Some(value.clone());
+                }
+                "--channel" => {
+                    let value = rest
+                        .next()
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| "--channel requires a non-empty value".to_owned())?;
+                    channels.push(value.to_owned());
+                }
+                "--json" => json = true,
+                other => return Err(format!("unknown argument {other}")),
+            }
+        }
+        let message = message.ok_or_else(|| "--message is required".to_owned())?;
+        Ok(Self {
+            run_id,
+            message,
+            channels,
+            json,
+        })
+    }
+}
+
+/// `ferryx hub cron deliver [--run-id <id>] --message <text> [--channel <ch>]... [--json]`:
+/// posts explicit once-only cron output to the running daemon's loopback delivery endpoint.
+fn hub_cron_deliver(request: &CronDeliverArgs) -> i32 {
+    let run_id = request.run_id.clone().or_else(|| {
+        std::env::var(ferryx_hub::cron_exec::CRON_RUN_ENV)
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    });
+    let Some(run_id) = run_id else {
+        eprintln!(
+            "cron deliver: --run-id is required when {} is unset",
+            ferryx_hub::cron_exec::CRON_RUN_ENV
+        );
+        return 2;
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("runtime: {error}");
+            return 1;
+        }
+    };
+    runtime.block_on(async move {
+        let hosted = read_hosted_bot().await;
+        let Some(bot) = hosted.bot().cloned() else {
+            let refusal = not_hosted_failure(
+                &ferryx_hub::supervisor_home::SupervisorId::default(),
+                &hosted,
+            );
+            eprintln!("cron deliver: {}", refusal.message);
+            return 1;
+        };
+        let config = load_hub_config_for(&bot).unwrap_or_default();
+        let tracker_addr = config
+            .tracker_addr
+            .clone()
+            .unwrap_or_else(|| "127.0.0.1:9119".into());
+        let channels = (!request.channels.is_empty()).then(|| request.channels.clone());
+        match super::mcp::deliver_cron_run_http(&tracker_addr, &run_id, &request.message, channels)
+            .await
+        {
+            Ok(value) => {
+                if request.json {
+                    println!("{value}");
+                } else {
+                    println!("delivered {run_id}");
+                }
+                0
+            }
+            Err(error) => {
+                if request.json {
+                    println!("{}", json!({ "ok": false, "error": error }));
+                } else {
+                    eprintln!("cron deliver: {error}");
+                }
+                1
+            }
+        }
+    })
 }
 
 /// `ferryx hub adopt-archived [--goal <id> | --all]`.

@@ -470,6 +470,18 @@ pub(super) async fn boot_hub(
     // Taken before the slot is published, so nobody sees the hub as not running meanwhile.
     let mut slot = running.lock().await;
     publish_hub(launch, &running);
+    let active_bot = hosted_bot_or_default();
+    let bot_scope = ferryx_hub::running_bot::BotScope::open(active_bot.clone(), None);
+    bot_runtime_registry().register(
+        active_bot,
+        BotRuntimeEntry {
+            scope: bot_scope,
+            generation: Arc::clone(&running),
+            http_router: None,
+            lease_handle: lease_handle(),
+            checkpoint: crate::supervisor_checkpoint::shared().local(),
+        },
+    );
     // The lease client sends the start with every grant, so the follower hears of this one.
     let imports = lease.is_some()
         && crate::supervisor_checkpoint::shared()
@@ -884,12 +896,16 @@ where
             .transpose()?;
         let before =
             ferryx_hub::supervisor_home::load_supervisors_in(&home_buf).map_err(file_failure)?;
-        let mut settings = before.clone();
-        settings.hosted_bot = saved_target.clone();
-        // D9: on a hosting machine memorySyncGroup cannot differ from hostedBot.
-        if saved_target.is_some() && settings.memory_sync_group != saved_target {
-            settings.memory_sync_group = None;
-        }
+        // D9: on a hosting machine memorySyncGroup cannot differ from the hosted bot(s).
+        let next_group = if saved_target.is_some() && before.memory_sync_group != saved_target {
+            None
+        } else {
+            before.memory_sync_group.clone()
+        };
+        let settings = ferryx_hub::supervisor_home::MachineSupervisors::single(
+            saved_target.clone(),
+            next_group,
+        );
         ferryx_hub::supervisor_home::save_supervisors_in(&home_buf, &settings)
             .map_err(file_failure)?;
         Ok((config, before))
@@ -966,10 +982,20 @@ pub(super) async fn set_memory_sync_group(
     settings_step(move || {
         let mut settings =
             ferryx_hub::supervisor_home::load_supervisors_in(&home).map_err(file_failure)?;
-        if let Some(hosted) = &settings.hosted_bot {
-            if group.as_ref() == Some(hosted) {
-                return Ok(());
+        if !settings.is_unhosted() {
+            if let Some(ref chosen) = group {
+                if settings.hosts(chosen) {
+                    if settings.memory_sync_group.as_ref() == Some(chosen) {
+                        return Ok(());
+                    }
+                    settings.memory_sync_group = group;
+                    return ferryx_hub::supervisor_home::save_supervisors_in(&home, &settings)
+                        .map_err(file_failure);
+                }
             }
+            let hosted = settings
+                .primary_hosted_bot()
+                .expect("non-empty hosted_bots has primary");
             return Err(RequestFailure::new(
                 super::bots::SUPERVISOR_GROUP_IS_HOSTED,
                 format!("this machine hosts '{hosted}', so its memory syncs with '{hosted}'; run `ferryx-cli supervisor bots unhost` first"),
@@ -1146,6 +1172,7 @@ async fn close_hosted_hub(server: &Arc<DaemonServer>) -> Option<String> {
     LEASE_CLIENT.abort_all();
     lease_followed().send_replace(false);
     crate::supervisor_checkpoint::shared().reset_for_bot();
+    bot_runtime_registry().clear();
     // Neither bot is served until the new one is set below.
     set_hosted_state(HostedBot::Unreadable("SUPERVISOR_SWITCHING"));
     holder_link::LINK.note_holder(None);
@@ -1266,10 +1293,18 @@ pub(super) async fn seed_local_checkpoint_for_boot_in(
     home: Option<std::path::PathBuf>,
     remote_dir: Option<std::path::PathBuf>,
 ) -> HostedBot {
-    // Resolve the hosted bot before reading the checkpoint store so a non-default bot is never
+    // Resolve the hosted bot(s) before reading the checkpoint store so a non-default bot is never
     // seeded with `default`'s checkpoint (and unhosted/unreadable settings clear any local seed).
-    let hosted = read_hosted_bot_for_home(home).await;
-    set_hosted_state(hosted.clone());
+    let read_home = home.clone();
+    let (hosted, bots) = crate::ipc::run_blocking(move || {
+        Ok(read_hosted_bots_and_primary_in(read_home.as_deref()))
+    })
+    .await
+    .unwrap_or((
+        HostedBot::Unreadable("SUPERVISORS_FILE_UNREADABLE"),
+        Vec::new(),
+    ));
+    set_hosted_bots_state(hosted.clone(), bots);
     seed_local_checkpoint(remote_dir.as_deref()).await;
     hosted
 }

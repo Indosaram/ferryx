@@ -56,6 +56,9 @@ pub enum SetupError {
     /// The supervisor runtime (mhc) was missing and could not be installed.
     #[error("the supervisor runtime (mhc) was not installed: {0}")]
     MhcInstall(String),
+    /// Deterministic test/resume hook (`FERRYX_SETUP_STOP_AFTER`) halted setup after a step.
+    #[error("setup stopped after step '{0}' as requested by FERRYX_SETUP_STOP_AFTER")]
+    StoppedAfterStep(&'static str),
 }
 
 /// The wire code of [`SetupError::SlackTeamUnresolved`]: retryable, nothing was provisioned.
@@ -71,6 +74,7 @@ impl SetupError {
             Self::Standby(_) => ferryx_hub::holder::SUPERVISOR_STANDBY,
             Self::Supervisor(error) => error.code(),
             Self::MhcInstall(_) => setup::MHC_INSTALL_FAILED,
+            Self::StoppedAfterStep(_) => "SETUP_STOPPED_AFTER_STEP",
         }
     }
 }
@@ -164,6 +168,19 @@ impl HubEnv {
     /// env file, which must not download anything).
     fn installs_runtime(&self) -> bool {
         matches!(self, Self::Live)
+    }
+
+    /// Directory holding this bot's resumable `<bot_home>/setup-state.json`, if known.
+    fn setup_state_home(&self) -> Option<PathBuf> {
+        match self {
+            Self::Live => {
+                let bot = super::hosted_bot_or_default();
+                ferryx_hub::hub_env::home_dir()
+                    .map(|home| ferryx_hub::supervisor_home::supervisor_home_in(&home, &bot))
+            }
+            #[cfg(test)]
+            Self::At { file, .. } => file.parent().map(Path::to_path_buf),
+        }
     }
 
     /// Merges ENABLE_KEY=1 into the env file. Blocking.
@@ -415,6 +432,42 @@ async fn map_projects(
     results
 }
 
+fn setup_step_specs(installs_runtime: bool) -> Vec<setup::SetupStepSpec> {
+    let mut specs = vec![
+        setup::SetupStepSpec::new("provision_owner").with_consumers(["map_projects"]),
+        setup::SetupStepSpec::new("enable_engine"),
+        setup::SetupStepSpec::new("setup_flags"),
+        setup::SetupStepSpec::new("map_projects"),
+    ];
+    if installs_runtime {
+        specs.push(setup::SetupStepSpec::new("ensure_runtime"));
+    }
+    specs.push(setup::SetupStepSpec::new("restart_generation"));
+    specs
+}
+
+fn load_setup_state_opt(state_home: Option<&Path>) -> setup::SetupState {
+    let Some(dir) = state_home else {
+        return setup::SetupState::default();
+    };
+    match setup::SetupState::load_in(dir) {
+        Ok(state) => state,
+        Err(error) => {
+            tracing::warn!(%error, path = %dir.display(), "setup-state.json could not be read; starting fresh");
+            setup::SetupState::default()
+        }
+    }
+}
+
+fn save_setup_state_opt(state_home: Option<&Path>, state: &setup::SetupState) {
+    let Some(dir) = state_home else {
+        return;
+    };
+    if let Err(error) = state.save_atomic_in(dir) {
+        tracing::warn!(%error, path = %dir.display(), "setup-state.json was not saved");
+    }
+}
+
 /// The setup run over an explicit pool and hub env. restart is false for a hub that is not
 /// this daemon's live one (tests, the desktop-independent CLI), whose generation cannot be
 /// restarted from here; a live hub the owner stopped is not restarted either. engine is the
@@ -435,35 +488,100 @@ pub(crate) async fn run_setup_on(
     restart: bool,
     engine: Option<SupervisorHealth>,
 ) -> Result<Value, SetupError> {
+    let state_home = env.setup_state_home();
+    let specs = setup_step_specs(env.installs_runtime());
+    let mut resume_state = {
+        let dir = state_home.clone();
+        off_runtime(move || load_setup_state_opt(dir.as_deref())).await?
+    };
+    let pending = setup::steps_to_run(&specs, &resume_state);
+    // When every step already finished in a prior run, a new invocation is a fresh idempotent
+    // reconfiguration (e.g. adding new projects or toggling memory import), not a partial resume.
+    let resuming_partial = !resume_state.completed_steps.is_empty() && !pending.is_empty();
+    let should_run = |step: &str| !resuming_partial || pending.iter().any(|s| s == step);
+
     let identity = ensure_owner(pool, slack, account).await?;
+    if should_run("provision_owner") {
+        resume_state.record_intent("provision_owner", &identity.supervisor_id);
+        resume_state.record_created("provision_owner", &identity.supervisor_id);
+        resume_state.mark_completed("provision_owner");
+        let (dir, snapshot) = (state_home.clone(), resume_state.clone());
+        off_runtime(move || save_setup_state_opt(dir.as_deref(), &snapshot)).await?;
+        if setup::stop_after_hook_matches("provision_owner") {
+            return Err(SetupError::StoppedAfterStep("provision_owner"));
+        }
+    }
     // The env file is the active bot's: a request that lost its bot must not enable another's.
     if !super::admitted_is_hosted() {
         return Err(SetupError::Unavailable);
     }
-    let writer = env.clone();
-    off_runtime(move || {
-        if MhcProfileConfig::enabled_in(&writer.read()) {
-            Ok(())
-        } else {
-            writer.enable()
+    if should_run("enable_engine") {
+        let writer = env.clone();
+        off_runtime(move || {
+            if MhcProfileConfig::enabled_in(&writer.read()) {
+                Ok(())
+            } else {
+                writer.enable()
+            }
+        })
+        .await??;
+        resume_state.mark_completed("enable_engine");
+        let (dir, snapshot) = (state_home.clone(), resume_state.clone());
+        off_runtime(move || save_setup_state_opt(dir.as_deref(), &snapshot)).await?;
+        if setup::stop_after_hook_matches("enable_engine") {
+            return Err(SetupError::StoppedAfterStep("enable_engine"));
         }
-    })
-    .await??;
-    setup::set_setup_flags(pool, Some(request.import_memory)).await?;
-    super::mark_committed();
-    let projects = map_projects(pool, &identity.supervisor_id, request.projects).await;
-    if env.installs_runtime() {
+    }
+    if should_run("setup_flags") {
+        setup::set_setup_flags(pool, Some(request.import_memory)).await?;
+        super::mark_committed();
+        resume_state.mark_completed("setup_flags");
+        let (dir, snapshot) = (state_home.clone(), resume_state.clone());
+        off_runtime(move || save_setup_state_opt(dir.as_deref(), &snapshot)).await?;
+        if setup::stop_after_hook_matches("setup_flags") {
+            return Err(SetupError::StoppedAfterStep("setup_flags"));
+        }
+    }
+    let projects = if should_run("map_projects") {
+        let mapped = map_projects(pool, &identity.supervisor_id, request.projects).await;
+        resume_state.mark_completed("map_projects");
+        let (dir, snapshot) = (state_home.clone(), resume_state.clone());
+        off_runtime(move || save_setup_state_opt(dir.as_deref(), &snapshot)).await?;
+        if setup::stop_after_hook_matches("map_projects") {
+            return Err(SetupError::StoppedAfterStep("map_projects"));
+        }
+        mapped
+    } else {
+        Vec::new()
+    };
+    if env.installs_runtime() && should_run("ensure_runtime") {
         ensure_runtime(pool).await?;
         record_mhc_models(pool).await;
+        resume_state.mark_completed("ensure_runtime");
+        let (dir, snapshot) = (state_home.clone(), resume_state.clone());
+        off_runtime(move || save_setup_state_opt(dir.as_deref(), &snapshot)).await?;
+        if setup::stop_after_hook_matches("ensure_runtime") {
+            return Err(SetupError::StoppedAfterStep("ensure_runtime"));
+        }
     }
     // An engine this process turns off never installs: a restart would change nothing.
     let may_restart = restart && engine.is_none() && engine_view(env).await?.enabled;
     let mut restarted = false;
     let mut seed_due = false;
-    match &engine {
-        None if may_restart => restarted = restart_generation().await?,
-        Some(health) if health.state == HealthState::Ready => seed_due = request.import_memory,
-        _ => {}
+    if should_run("restart_generation") {
+        match &engine {
+            None if may_restart => restarted = restart_generation().await?,
+            Some(health) if health.state == HealthState::Ready => {
+                seed_due = request.import_memory
+            }
+            _ => {}
+        }
+        resume_state.mark_completed("restart_generation");
+        let (dir, snapshot) = (state_home.clone(), resume_state.clone());
+        off_runtime(move || save_setup_state_opt(dir.as_deref(), &snapshot)).await?;
+        if setup::stop_after_hook_matches("restart_generation") {
+            return Err(SetupError::StoppedAfterStep("restart_generation"));
+        }
     }
     let status = setup::setup_status(pool, engine_view(env).await?).await?;
     let mut answer = serde_json::to_value(status).unwrap_or(Value::Null);
@@ -1251,6 +1369,166 @@ fn print_human(value: &Value) {
             ),
         }
     }
+}
+
+/// Renders a structured [`ferryx_hub::readiness::PreflightReport`] into human-readable
+/// `✔ / ⚠ / ✖ / Why / Fix / Then run / Log` diagnostics.
+pub(crate) fn format_preflight_report(
+    report: &ferryx_hub::readiness::PreflightReport,
+    log_path: Option<&Path>,
+) -> String {
+    use ferryx_hub::readiness::PreflightStatus;
+    let mut out = String::new();
+    for check in &report.checks {
+        let icon = match check.status {
+            PreflightStatus::Ok => "✔",
+            PreflightStatus::Warn => "⚠",
+            PreflightStatus::Fail => "✖",
+        };
+        out.push_str(&format!("{icon} [{}] {}\n", check.id, check.summary));
+        if let Some(why) = &check.why {
+            out.push_str(&format!("  Why: {why}\n"));
+        }
+        if let Some(fix) = &check.fix {
+            out.push_str(&format!("  Fix: {fix}\n"));
+        }
+        if let Some(then_run) = &check.then_run {
+            out.push_str(&format!("  Then run: {then_run}\n"));
+        }
+    }
+    if let Some(path) = log_path {
+        out.push_str(&format!("Log: {}\n", path.display()));
+    }
+    out
+}
+
+/// Writes a secret-redacted diagnostic log file at `<bot_home>/logs/<filename>` with `0600`
+/// permissions on Unix.
+pub(crate) fn write_redacted_diagnostic_log(
+    bot_home: &Path,
+    filename: &str,
+    content: &str,
+) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    let logs_dir = bot_home.join("logs");
+    std::fs::create_dir_all(&logs_dir)?;
+    let path = logs_dir.join(filename);
+    let redacted = ferryx_hub::outbound_redact::redact(content);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(0o600);
+        let mut file = options.open(&path)?;
+        file.write_all(redacted.as_bytes())?;
+        file.sync_all()?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let mut file = options.open(&path)?;
+        file.write_all(redacted.as_bytes())?;
+        file.sync_all()?;
+    }
+    Ok(path)
+}
+
+pub(super) const HUB_DOCTOR_USAGE: &str = "ferryx hub doctor [--json]";
+
+/// `ferryx hub doctor [--json]`: runs single-pass structured hub preflight checks and prints
+/// human-formatted `✖ / Why / Fix / Then run / Log` output (or JSON with `--json`).
+pub(super) fn hub_doctor_cli(args: &[String]) -> i32 {
+    let mut json_mode = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json_mode = true,
+            other => {
+                eprintln!("unknown argument {other}\nusage: {HUB_DOCTOR_USAGE}");
+                return 2;
+            }
+        }
+    }
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("runtime: {error}");
+            return 1;
+        }
+    };
+    runtime.block_on(async move {
+        let hosted = super::read_hosted_bot().await;
+        let Some(bot) = hosted.bot().cloned() else {
+            let refusal = super::not_hosted_failure(
+                &ferryx_hub::supervisor_home::SupervisorId::default(),
+                &hosted,
+            );
+            if json_mode {
+                println!(
+                    "{}",
+                    json!({ "ok": false, "code": refusal.code, "message": refusal.message })
+                );
+            } else {
+                eprintln!("✖ {}", refusal.message);
+                eprintln!("  Fix: run `ferryx-cli supervisor bots host <id>`");
+                eprintln!("  Then run: ferryx hub doctor");
+            }
+            return 1;
+        };
+        let config = super::load_hub_config_for(&bot).unwrap_or_default();
+        let db_path = config
+            .database_path
+            .clone()
+            .unwrap_or_else(|| ferryx_hub::hub::database_path_for(&bot));
+        let pool = if db_path.exists() {
+            match ferryx_hub::storage::connect_existing(&db_path).await {
+                Ok(pool) => pool,
+                Err(error) => {
+                    if json_mode {
+                        println!(
+                            "{}",
+                            json!({ "ok": false, "code": "STORAGE", "message": error.to_string() })
+                        );
+                    } else {
+                        eprintln!("✖ Could not open hub database at {}", db_path.display());
+                        eprintln!("  Why: {error}");
+                        eprintln!("  Fix: verify file permissions and ensure no incompatible process locks the SQLite file");
+                        eprintln!("  Then run: ferryx hub doctor");
+                    }
+                    return 1;
+                }
+            }
+        } else {
+            match ferryx_hub::storage::memory().await {
+                Ok(pool) => pool,
+                Err(error) => {
+                    eprintln!("doctor: {error}");
+                    return 1;
+                }
+            }
+        };
+        let report = ferryx_hub::readiness::preflight(&pool).await;
+        ferryx_hub::storage::close_fully(&pool).await;
+        let bot_home = ferryx_hub::hub_env::home_dir()
+            .map(|home| ferryx_hub::supervisor_home::supervisor_home_in(&home, &bot));
+        let rendered_body = format_preflight_report(&report, None);
+        let log_path = bot_home
+            .as_deref()
+            .and_then(|dir| write_redacted_diagnostic_log(dir, "doctor.log", &rendered_body).ok());
+        if json_mode {
+            let mut out = serde_json::to_value(&report).unwrap_or_else(|_| json!({ "ok": report.ok }));
+            if let Some(path) = &log_path {
+                out["log"] = json!(path.display().to_string());
+            }
+            println!("{out}");
+        } else {
+            print!("{}", format_preflight_report(&report, log_path.as_deref()));
+        }
+        i32::from(!report.ok)
+    })
 }
 
 /// `ferryx hub setup ...`: automatic supervisor setup from the command line, with or without a
@@ -2336,5 +2614,105 @@ mod tests {
                 .is_some(),
             "switched on again"
         );
+    }
+
+    #[test]
+    fn format_preflight_report_renders_why_fix_then_run_and_0600_redacted_log() {
+        use ferryx_hub::readiness::{PreflightCheck, PreflightReport, PreflightStatus};
+        let report = PreflightReport {
+            ok: false,
+            checks: vec![
+                PreflightCheck {
+                    id: "sqlite_integrity".into(),
+                    status: PreflightStatus::Ok,
+                    summary: "SQLite ok".into(),
+                    why: None,
+                    fix: None,
+                    then_run: None,
+                },
+                PreflightCheck {
+                    id: "channel_tokens".into(),
+                    status: PreflightStatus::Fail,
+                    summary: "Token missing".into(),
+                    why: Some("SLACK_BOT_TOKEN is unset".into()),
+                    fix: Some("Run ferryx hub setup".into()),
+                    then_run: Some("ferryx hub doctor".into()),
+                },
+            ],
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let fake_token = format!("{}-1234567890-1234567890-abcdefghijklmnopqrstuvwx", "xoxb");
+        let raw = format!(
+            "{}\nleaked {fake_token}",
+            format_preflight_report(&report, None)
+        );
+        let log_path = write_redacted_diagnostic_log(dir.path(), "doctor.log", &raw).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        assert!(!logged.contains(&fake_token), "{logged}");
+
+        let rendered = format_preflight_report(&report, Some(&log_path));
+        assert!(rendered.contains("✔ [sqlite_integrity] SQLite ok"), "{rendered}");
+        assert!(rendered.contains("✖ [channel_tokens] Token missing"), "{rendered}");
+        assert!(rendered.contains("Why: SLACK_BOT_TOKEN is unset"), "{rendered}");
+        assert!(rendered.contains("Fix: Run ferryx hub setup"), "{rendered}");
+        assert!(rendered.contains("Then run: ferryx hub doctor"), "{rendered}");
+        assert!(
+            rendered.contains(&format!("Log: {}", log_path.display())),
+            "{rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn setup_persists_resumable_state_without_secrets_and_honors_stop_after_hook() {
+        let temp = tempfile::tempdir().unwrap();
+        let bot_home = temp.path().join("bot");
+        let env_file = bot_home.join("env");
+        let pool = ferryx_hub::storage::memory().await.unwrap();
+
+        let fallback = BTreeMap::from([(
+            ferryx_hub::supervisor::setup::STOP_AFTER_ENV_KEY.to_owned(),
+            "provision_owner".to_owned(),
+        )]);
+        let stopped = ferryx_hub::hub_env::with_fallback(
+            fallback,
+            run_setup_on(
+                &pool,
+                &env_at(&env_file),
+                SetupRunRequest::default(),
+                &SlackOwner::default(),
+                "tester",
+                false,
+                None,
+            ),
+        )
+        .await
+        .expect_err("stop-after hook halts setup");
+        assert_eq!(stopped.code(), "SETUP_STOPPED_AFTER_STEP");
+
+        let persisted = setup::SetupState::load_in(&bot_home).unwrap();
+        assert!(persisted.is_completed("provision_owner"));
+        assert!(!persisted.is_completed("enable_engine"));
+
+        let resumed = run_setup_on(
+            &pool,
+            &env_at(&env_file),
+            SetupRunRequest::default(),
+            &SlackOwner::default(),
+            "tester",
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resumed["engineEnabled"], true);
+        let finished = setup::SetupState::load_in(&bot_home).unwrap();
+        assert!(finished.is_completed("enable_engine"));
+        assert!(finished.is_completed("restart_generation"));
     }
 }

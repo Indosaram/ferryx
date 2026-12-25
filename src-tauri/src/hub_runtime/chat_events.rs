@@ -43,6 +43,12 @@ impl LiveStreamTracker {
                 turn_id,
                 seq,
                 ..
+            }
+            | ChatEvent::ToolCallUpdated {
+                thread_id,
+                turn_id,
+                seq,
+                ..
             } => {
                 let key = (thread_id.clone(), turn_id.clone());
                 if let Some(&prev) = self.last_seq.get(&key) {
@@ -74,6 +80,7 @@ impl LiveStreamTracker {
                 }
                 if *state == ActivityState::Idle {
                     self.last_activity.remove(&key);
+                    self.activity_order.retain(|item| item != &key);
                 } else {
                     if !self.last_activity.contains_key(&key) {
                         while self.last_activity.len() >= MAX_TRACKED_TURNS {
@@ -94,17 +101,21 @@ impl LiveStreamTracker {
                 self.clear_turn(thread_id, turn_id);
                 true
             }
-            ChatEvent::TurnError {
+            ChatEvent::TurnError { thread_id, .. } => {
+                self.clear_thread(thread_id);
+                true
+            }
+            ChatEvent::TurnCancelled {
                 thread_id,
-                turn_id: Some(turn_id),
+                assistant_turn_id: Some(turn_id),
                 ..
             } => {
                 self.clear_turn(thread_id, turn_id);
                 true
             }
-            ChatEvent::TurnError {
+            ChatEvent::TurnCancelled {
                 thread_id,
-                turn_id: None,
+                assistant_turn_id: None,
                 ..
             } => {
                 self.clear_thread(thread_id);
@@ -118,6 +129,8 @@ impl LiveStreamTracker {
         let key = (thread_id.to_owned(), turn_id.to_owned());
         self.last_seq.remove(&key);
         self.last_activity.remove(&key);
+        self.seq_order.retain(|item| item != &key);
+        self.activity_order.retain(|item| item != &key);
     }
 
     pub(crate) fn clear_thread(&mut self, thread_id: &str) {
@@ -136,7 +149,7 @@ pub(crate) fn spawn(state: Arc<RemoteGatewayState>) -> tokio::task::JoinHandle<(
     let mut live = ferryx_hub::supervisor_chat::cancel::live_bus().subscribe();
     let mut tracker = LiveStreamTracker::default();
     super::chat_outbox::wake();
-    tokio::spawn(async move {
+    tokio::spawn(ferryx_hub::running_bot::carry(async move {
         let mut bus_open = true;
         let mut live_open = true;
         while bus_open || live_open {
@@ -166,7 +179,7 @@ pub(crate) fn spawn(state: Arc<RemoteGatewayState>) -> tokio::task::JoinHandle<(
                 },
             }
         }
-    })
+    }))
 }
 
 /// The chat change a hub stream event is, if any (a new thread is read by the next listing).
@@ -179,16 +192,16 @@ pub(crate) fn chat_event(event: &ChatStreamEvent) -> Option<ChatEvent> {
             thread_id,
             parent_thread_id,
             turn_id: event.turn_id.clone()?,
-            request_id: None,
+            request_id: event.request_id.clone(),
             content: event.content.clone(),
-            origin_machine_id: None,
+            origin_machine_id: event.origin_machine_id.clone(),
             created_at,
         }),
         "turn_assistant" => Some(ChatEvent::TurnAssistant {
             thread_id,
             parent_thread_id,
             turn_id: event.turn_id.clone()?,
-            request_id: None,
+            request_id: event.request_id.clone(),
             content: event.content.clone(),
             stamp_id: event.stamp_id.clone(),
             created_at,
@@ -197,8 +210,21 @@ pub(crate) fn chat_event(event: &ChatStreamEvent) -> Option<ChatEvent> {
             thread_id,
             parent_thread_id,
             turn_id: event.turn_id.clone(),
-            request_id: None,
-            error: event.content.clone().unwrap_or_default(),
+            request_id: event.request_id.clone(),
+            error: event
+                .error
+                .clone()
+                .or_else(|| event.content.clone())
+                .unwrap_or_default(),
+            created_at,
+        }),
+        "turn_cancelled" => Some(ChatEvent::TurnCancelled {
+            thread_id,
+            parent_thread_id,
+            turn_id: event.turn_id.clone(),
+            assistant_turn_id: event.assistant_turn_id.clone(),
+            request_id: event.request_id.clone(),
+            partial_content: event.content.clone(),
             created_at,
         }),
         _ => None,
@@ -320,6 +346,148 @@ mod tests {
         let assistant = chat_event(&stream("turn_assistant", Some("hello"))).expect("reply");
         assert!(tracker.accept(&assistant));
         assert!(tracker.accept(&delta("thr-1", "turn-1", 0, "restarted")));
+    }
+
+    #[test]
+    fn chat_event_forwards_error_request_origin_and_turn_cancelled() {
+        let mut user_stream = stream("turn_user", Some("hello"));
+        user_stream.request_id = Some("req-u1".into());
+        user_stream.origin_machine_id = Some("mach-a".into());
+        let user = chat_event(&user_stream).expect("user");
+        assert!(matches!(
+            user,
+            ChatEvent::TurnUser {
+                request_id: Some(ref req),
+                origin_machine_id: Some(ref origin),
+                ..
+            } if req == "req-u1" && origin == "mach-a"
+        ));
+
+        let mut assistant_stream = stream("turn_assistant", Some("reply"));
+        assistant_stream.request_id = Some("req-u1".into());
+        assistant_stream.origin_machine_id = Some("mach-a".into());
+        let assistant = chat_event(&assistant_stream).expect("assistant");
+        assert!(matches!(
+            assistant,
+            ChatEvent::TurnAssistant {
+                request_id: Some(ref req),
+                ..
+            } if req == "req-u1"
+        ));
+
+        let mut err_stream = stream("turn_error", None);
+        err_stream.error = Some("provider timeout".into());
+        err_stream.request_id = Some("req-e1".into());
+        let err = chat_event(&err_stream).expect("error");
+        assert!(matches!(
+            err,
+            ChatEvent::TurnError {
+                ref error,
+                request_id: Some(ref req),
+                ..
+            } if error == "provider timeout" && req == "req-e1"
+        ));
+
+        let mut cancel_stream = stream("turn_cancelled", Some("partial output"));
+        cancel_stream.assistant_turn_id = Some("asst-1".into());
+        cancel_stream.request_id = Some("req-c1".into());
+        let cancelled = chat_event(&cancel_stream).expect("cancelled");
+        assert!(matches!(
+            cancelled,
+            ChatEvent::TurnCancelled {
+                ref thread_id,
+                turn_id: Some(ref user_tid),
+                assistant_turn_id: Some(ref asst_tid),
+                request_id: Some(ref req),
+                partial_content: Some(ref partial),
+                ..
+            } if thread_id == "thr-1"
+                && user_tid == "turn-1"
+                && asst_tid == "asst-1"
+                && req == "req-c1"
+                && partial == "partial output"
+        ));
+    }
+
+    #[test]
+    fn live_tracker_prunes_deques_and_handles_turn_error_cancelled_and_tool_calls() {
+        let mut tracker = LiveStreamTracker::default();
+        assert!(tracker.accept(&delta("thr-1", "asst-1", 0, "a")));
+        assert!(tracker.accept(&activity(
+            "thr-1",
+            "asst-1",
+            ActivityState::Thinking,
+            None
+        )));
+        assert_eq!(tracker.seq_order.len(), 1);
+        assert_eq!(tracker.activity_order.len(), 1);
+
+        // ToolCallUpdated is accepted monotonically by seq and deduped on duplicate/older seq.
+        let tool = |seq: u64, status: &str| ChatEvent::ToolCallUpdated {
+            thread_id: "thr-1".into(),
+            turn_id: "asst-1".into(),
+            request_id: "req-1".into(),
+            call_id: "call-1".into(),
+            name: "bash".into(),
+            status: status.into(),
+            summary: Some("ls".into()),
+            ok: None,
+            seq,
+        };
+        assert!(!tracker.accept(&tool(0, "running")));
+        assert!(tracker.accept(&tool(1, "running")));
+        assert!(!tracker.accept(&tool(1, "running")));
+        assert!(tracker.accept(&tool(2, "completed")));
+
+        // TurnCancelled with assistant_turn_id clears that turn and prunes VecDeques cleanly.
+        assert!(tracker.accept(&ChatEvent::TurnCancelled {
+            thread_id: "thr-1".into(),
+            parent_thread_id: None,
+            turn_id: Some("user-1".into()),
+            assistant_turn_id: Some("asst-1".into()),
+            request_id: Some("req-1".into()),
+            partial_content: Some("a".into()),
+            created_at: "2026-12-25T00:00:00Z".into(),
+        }));
+        assert!(tracker.last_seq.is_empty());
+        assert!(tracker.last_activity.is_empty());
+        assert!(tracker.seq_order.is_empty());
+        assert!(tracker.activity_order.is_empty());
+
+        // TurnError carries user_turn.turn_id, so it clears the whole thread including assistant stream.
+        assert!(tracker.accept(&delta("thr-2", "asst-2", 0, "hi")));
+        assert!(tracker.accept(&activity(
+            "thr-2",
+            "asst-2",
+            ActivityState::RunningTool,
+            Some("grep")
+        )));
+        assert!(tracker.accept(&ChatEvent::TurnError {
+            thread_id: "thr-2".into(),
+            parent_thread_id: None,
+            turn_id: Some("user-2".into()),
+            request_id: Some("req-2".into()),
+            error: "boom".into(),
+            created_at: "2026-12-25T00:00:00Z".into(),
+        }));
+        assert!(tracker.last_seq.is_empty());
+        assert!(tracker.last_activity.is_empty());
+        assert!(tracker.seq_order.is_empty());
+        assert!(tracker.activity_order.is_empty());
+
+        // TurnCancelled without assistant_turn_id clears the entire thread.
+        assert!(tracker.accept(&delta("thr-3", "asst-3", 0, "x")));
+        assert!(tracker.accept(&ChatEvent::TurnCancelled {
+            thread_id: "thr-3".into(),
+            parent_thread_id: None,
+            turn_id: Some("user-3".into()),
+            assistant_turn_id: None,
+            request_id: Some("req-3".into()),
+            partial_content: None,
+            created_at: "2026-12-25T00:00:00Z".into(),
+        }));
+        assert!(tracker.last_seq.is_empty());
+        assert!(tracker.seq_order.is_empty());
     }
 
     #[tokio::test]

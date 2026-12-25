@@ -92,33 +92,26 @@ impl ModelTurn for InstalledModel {
     }
 }
 
-pub(super) static INSTALLED: RwLock<Option<MhcSupervisor>> = RwLock::new(None);
+pub(super) static INSTALLED: crate::running_bot::BotSlot<MhcSupervisor> =
+    crate::running_bot::BotSlot::new();
 
-/// The process-wide supervisor, created by `make` on first call. Later hub generations reuse it.
+/// The active bot's supervisor, created by `make` on first call. Later generations of the same
+/// bot opening reuse it.
 pub fn install_with(make: impl FnOnce() -> MhcSupervisor) -> MhcSupervisor {
     if let Some(existing) = installed() {
         return existing;
     }
-    let created = make();
-    let mut guard = INSTALLED.write().unwrap_or_else(PoisonError::into_inner);
-    if let Some(existing) = guard.as_ref() {
-        return existing.clone();
-    }
-    *guard = Some(created.clone());
-    created
+    INSTALLED.get_or_insert(make())
 }
 
-/// Drops the installed process-wide supervisor handle when switching hosted bots so the next
-/// bot's generation opens its own engine in the new bot's data directory.
+/// Drops the active bot's installed supervisor handle so a subsequent generation opens its own
+/// engine in the bot's data directory.
 pub fn clear_installed() {
-    *INSTALLED.write().unwrap_or_else(PoisonError::into_inner) = None;
+    INSTALLED.clear();
 }
 
 pub fn installed() -> Option<MhcSupervisor> {
-    INSTALLED
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()
+    INSTALLED.get()
 }
 
 /// Tells the installed supervisor's lead to look at its outstanding work again, after the hub

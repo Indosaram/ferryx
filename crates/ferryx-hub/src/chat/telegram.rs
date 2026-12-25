@@ -184,10 +184,20 @@ impl ConnectorState {
     /// Marks the connector running until the returned guard drops (the task ends or is
     /// aborted with its hub generation).
     pub fn enter(&'static self) -> RunningGuard {
+        self.mark_running();
+        RunningGuard(RunningGuardState::Static(self))
+    }
+
+    #[cfg(feature = "hub-telegram")]
+    fn enter_arc(self: &Arc<Self>) -> RunningGuard {
+        self.mark_running();
+        RunningGuard(RunningGuardState::Shared(Arc::clone(self)))
+    }
+
+    fn mark_running(&self) {
         self.running
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.update(|status| *status = ConnectorStatus::default());
-        RunningGuard(self)
     }
 }
 
@@ -197,23 +207,49 @@ impl Default for ConnectorState {
     }
 }
 
-/// Clears [`ConnectorState`]'s running flag on drop.
-pub struct RunningGuard(&'static ConnectorState);
+enum RunningGuardState {
+    Static(&'static ConnectorState),
+    #[cfg(feature = "hub-telegram")]
+    Shared(Arc<ConnectorState>),
+}
 
-impl Drop for RunningGuard {
-    fn drop(&mut self) {
-        self.0
-            .running
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        self.0.update(|status| status.polling = false);
+impl RunningGuardState {
+    fn state(&self) -> &ConnectorState {
+        match self {
+            Self::Static(state) => state,
+            #[cfg(feature = "hub-telegram")]
+            Self::Shared(state) => state,
+        }
     }
 }
 
-static CONNECTOR: ConnectorState = ConnectorState::new();
+/// Clears [`ConnectorState`]'s running flag on drop.
+pub struct RunningGuard(RunningGuardState);
 
-/// The connector's state in this process.
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        let state = self.0.state();
+        state
+            .running
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        state.update(|status| status.polling = false);
+    }
+}
+
+static CONNECTOR: crate::running_bot::BotSlot<Arc<ConnectorState>> =
+    crate::running_bot::BotSlot::new();
+
+#[cfg(feature = "hub-telegram")]
+fn connector_state() -> Arc<ConnectorState> {
+    CONNECTOR.with(|state| Arc::clone(state))
+}
+
+/// The active bot's connector state.
 pub fn connector_status() -> ConnectorStatus {
-    CONNECTOR.snapshot()
+    CONNECTOR
+        .get()
+        .map(|state| state.snapshot())
+        .unwrap_or_default()
 }
 
 /// Telegram outbox rows whose post may have reached Telegram but was never confirmed
@@ -1865,10 +1901,11 @@ impl Telegram {
         queue: tokio::sync::mpsc::UnboundedSender<Update>,
         backoff: fn(u32) -> std::time::Duration,
     ) {
+        let connector = connector_state();
         let mut failures = 0u32;
         loop {
             let Some(api) = Api::current() else {
-                CONNECTOR.failed("no bot token resolves");
+                connector.failed("no bot token resolves");
                 tracing::warn!("telegram has no bot token; polling waits for one");
                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                 continue;
@@ -1879,7 +1916,7 @@ impl Telegram {
                         // The receiver lives as long as this loop's caller.
                         let _ = queue.send(update);
                     }
-                    CONNECTOR.polled();
+                    connector.polled();
                     failures = 0;
                     continue;
                 }
@@ -1888,7 +1925,7 @@ impl Telegram {
                     description,
                     ..
                 })) => {
-                    CONNECTOR.conflicted();
+                    connector.conflicted();
                     tracing::warn!(
                         %description,
                         "another Telegram poller or a webhook holds this bot's updates; backing off. \
@@ -1901,12 +1938,12 @@ impl Telegram {
                     retry_after: Some(seconds),
                     ..
                 })) => {
-                    CONNECTOR.failed(&format!("telegram asked the poller to wait {seconds}s"));
+                    connector.failed(&format!("telegram asked the poller to wait {seconds}s"));
                     tracing::warn!(seconds, "telegram asked the poller to wait");
                     std::time::Duration::from_secs(seconds.min(300))
                 }
                 Err(error) => {
-                    CONNECTOR.failed(&error.to_string());
+                    connector.failed(&error.to_string());
                     tracing::warn!(%error, attempt = failures, "telegram poll failed; backing off");
                     backoff(failures)
                 }
@@ -1918,7 +1955,8 @@ impl Telegram {
 
     /// The connector for the life of the hub: the poller and the outbox drain.
     pub async fn serve(self) {
-        let _running = CONNECTOR.enter();
+        let connector = connector_state();
+        let _running = connector.enter_arc();
         let pool = self.pool.clone();
         tokio::join!(self.poll_forever(reconnect_backoff), drain_forever(pool));
     }

@@ -38,7 +38,7 @@ use crate::remote::protocol::{
     SupervisorHolderLookup, SupervisorLeaseAck, SupervisorLeaseAcquire, SupervisorLeaseOutcome,
     SupervisorLeaseQuery, SupervisorLeaseRelease, SupervisorLeaseRenew, SupervisorLeaseRequest,
     SupervisorTokenClaim, DAEMON_CAPABILITIES_HEADER, DAEMON_WS_BRIDGE_BATCHED_CAPABILITY,
-    SUPERVISOR_LEASE_CAPABILITY, SUPERVISOR_LEASE_V2_CAPABILITY,
+    SUPERVISOR_LEASE_CAPABILITY, SUPERVISOR_LEASE_V2_CAPABILITY, SUPERVISOR_LEASE_V3_CAPABILITY,
 };
 pub use crate::remote::state::DEFAULT_RELAY_URL;
 use axum::{
@@ -1265,16 +1265,19 @@ fn primary_lease_step(
 }
 
 /// The lease capabilities an account-enabled relay advertises for the store in `dir`:
-/// `supervisorLeaseV1` always, and `supervisorLeaseV2` only when the store has the bot
-/// registry. A read-only replica that predates schema v9 knows bot `default` only, and a client
-/// that believed it served bots would read every other bot as deleted.
+/// `supervisorLeaseV1` always, and `supervisorLeaseV2`/`supervisorLeaseV3` only when the store
+/// has the bot registry. A read-only replica that predates schema v9 knows bot `default` only,
+/// and a client that believed it served bots would read every other bot as deleted.
 fn supervisor_lease_capabilities(dir: &std::path::Path) -> Vec<String> {
     let mut capabilities = vec![SUPERVISOR_LEASE_CAPABILITY.to_string()];
     match lease::lease_read(dir, |conn| bots::registry_exists(conn)) {
-        Ok(true) => capabilities.push(SUPERVISOR_LEASE_V2_CAPABILITY.to_string()),
+        Ok(true) => {
+            capabilities.push(SUPERVISOR_LEASE_V2_CAPABILITY.to_string());
+            capabilities.push(SUPERVISOR_LEASE_V3_CAPABILITY.to_string());
+        }
         Ok(false) => {}
         Err(error) => {
-            tracing::warn!(%error, "supervisor bot registry check failed; not advertising v2")
+            tracing::warn!(%error, "supervisor bot registry check failed; not advertising v2/v3")
         }
     }
     capabilities
@@ -1381,7 +1384,7 @@ impl RelayState {
         // A read-only relay still lists; the machine reports what it hosts again next session.
         let read = match request {
             SupervisorBotRequest::SupervisorBotList(list) => {
-                list.hosting.is_none() || account.is_read_only()
+                (list.hosting.is_none() && list.hosting_bots.is_none()) || account.is_read_only()
             }
             SupervisorBotRequest::SupervisorHolderLookup(_) => true,
             _ => false,
@@ -1605,9 +1608,13 @@ fn supervisor_bot_step(
     contacts.note_machine(&user_id, machine_id, now);
     Ok(match request {
         SupervisorBotRequest::SupervisorBotList(list) => {
-            if let Some(hosting) = list.hosting.as_deref().filter(|_| !read) {
-                let bot = Some(hosting).filter(|bot| !bot.is_empty());
-                bots::record_hosting(conn, &user_id, machine_id, bot)?;
+            if !read {
+                if let Some(hosting_bots) = list.hosting_bots.as_deref() {
+                    bots::record_hosting_bots(conn, &user_id, machine_id, hosting_bots)?;
+                } else if let Some(hosting) = list.hosting.as_deref() {
+                    let bot = Some(hosting).filter(|bot| !bot.is_empty());
+                    bots::record_hosting(conn, &user_id, machine_id, bot)?;
+                }
             }
             SupervisorBotAck {
                 bots: Some(bots::list(conn, &user_id, now)?),
@@ -13986,6 +13993,7 @@ pub(crate) mod tests {
             &SupervisorBotRequest::SupervisorBotList(SupervisorBotList {
                 request_id: "list".into(),
                 hosting: None,
+                hosting_bots: None,
             }),
             LEASE_T0 + 2,
         );
@@ -14020,6 +14028,7 @@ pub(crate) mod tests {
             let request = SupervisorBotRequest::SupervisorBotList(SupervisorBotList {
                 request_id: "list".into(),
                 hosting: hosting.map(str::to_owned),
+                hosting_bots: None,
             });
             let ack = state.answer_supervisor_bot("owned-machine", &request, LEASE_T0);
             assert_eq!(ack.outcome, SupervisorBotOutcome::Ok, "{ack:?}");
@@ -14047,6 +14056,78 @@ pub(crate) mod tests {
         assert_eq!(list(Some("")), Some(Vec::new()));
         assert_eq!(delete().outcome, SupervisorBotOutcome::Ok);
         assert_eq!(list(None), None);
+    }
+
+    #[test]
+    fn a_machine_that_reports_multiple_hosted_bots_blocks_deleting_each() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, account) = lease_relay(tmp.path());
+        state.answer_supervisor_bot("owned-machine", &create_bot_req("work"), LEASE_T0);
+        let list_hosts = |hosting_bots: Option<Vec<String>>| {
+            let request = SupervisorBotRequest::SupervisorBotList(SupervisorBotList {
+                request_id: "list-v3".into(),
+                hosting: None,
+                hosting_bots,
+            });
+            let ack = state.answer_supervisor_bot("owned-machine", &request, LEASE_T0);
+            assert_eq!(ack.outcome, SupervisorBotOutcome::Ok, "{ack:?}");
+            ack.bots
+                .unwrap()
+                .into_iter()
+                .map(|bot| (bot.supervisor_id, bot.hosted_by))
+                .collect::<Vec<_>>()
+        };
+        let delete_work = || {
+            let request = SupervisorBotRequest::SupervisorBotDelete(SupervisorBotDelete {
+                request_id: "delete".into(),
+                supervisor_id: "work".into(),
+            });
+            state.answer_supervisor_bot("second-machine", &request, LEASE_T0)
+        };
+
+        // A read-only standby lists and records nothing even for hostingBots.
+        set_standby(&account, true);
+        assert_eq!(
+            list_hosts(Some(vec!["default".into(), "work".into()])),
+            vec![
+                ("default".into(), Vec::new()),
+                ("work".into(), Vec::new()),
+            ]
+        );
+        set_standby(&account, false);
+
+        assert_eq!(
+            list_hosts(Some(vec!["default".into(), "work".into()])),
+            vec![
+                ("default".into(), vec!["owned-machine".into()]),
+                ("work".into(), vec!["owned-machine".into()]),
+            ]
+        );
+        // Plain list keeps the multi-bot hosting records intact.
+        assert_eq!(
+            list_hosts(None),
+            vec![
+                ("default".into(), vec!["owned-machine".into()]),
+                ("work".into(), vec!["owned-machine".into()]),
+            ]
+        );
+        let refused = delete_work();
+        assert_eq!(refused.outcome, SupervisorBotOutcome::Refused);
+        assert_eq!(refused.reason_code.as_deref(), Some("SUPERVISOR_HOSTED"));
+
+        // Narrowing hosted bots releases `work` while keeping `default` hosted.
+        assert_eq!(
+            list_hosts(Some(vec!["default".into()])),
+            vec![
+                ("default".into(), vec!["owned-machine".into()]),
+                ("work".into(), Vec::new()),
+            ]
+        );
+        assert_eq!(delete_work().outcome, SupervisorBotOutcome::Ok);
+        assert_eq!(
+            list_hosts(Some(Vec::new())),
+            vec![("default".into(), Vec::new())]
+        );
     }
 
     /// `SupervisorHolderLookup` is read-only: it reports the holder but never makes the asker a
@@ -14245,7 +14326,8 @@ pub(crate) mod tests {
             supervisor_lease_capabilities(&account.data_dir),
             vec![
                 SUPERVISOR_LEASE_CAPABILITY.to_string(),
-                SUPERVISOR_LEASE_V2_CAPABILITY.to_string()
+                SUPERVISOR_LEASE_V2_CAPABILITY.to_string(),
+                SUPERVISOR_LEASE_V3_CAPABILITY.to_string(),
             ]
         );
         // Turn the store into a pre-v9 replica: drop the registry tables and stop migrations.
@@ -15018,7 +15100,8 @@ pub(crate) mod tests {
             challenge.capabilities,
             vec![
                 SUPERVISOR_LEASE_CAPABILITY.to_string(),
-                SUPERVISOR_LEASE_V2_CAPABILITY.to_string()
+                SUPERVISOR_LEASE_V2_CAPABILITY.to_string(),
+                SUPERVISOR_LEASE_V3_CAPABILITY.to_string(),
             ]
         );
         let auth = ControlAuth {

@@ -100,7 +100,7 @@ async fn handle_admitted(
 ) -> Result<Value, RequestFailure> {
     let bot = super::require_hosted_bot_async(Some(state), supervisor_id, absent).await?;
     let hosted = super::hosted_state();
-    if hosted.bot() != Some(&bot) {
+    if !super::is_bot_hosted(&bot) {
         return Err(super::not_hosted_failure(&bot, &hosted));
     }
     let Some(outbox) = chat_outbox::daemon_outbox_for(&bot) else {
@@ -118,7 +118,10 @@ fn device_harness_write(op: &ChatOp, caller: &ChatCaller) -> bool {
     matches!(caller, ChatCaller::Device(_))
         && matches!(
             op,
-            ChatOp::UpsertHarness { .. } | ChatOp::DeleteHarness { .. }
+            ChatOp::UpsertHarness { .. }
+                | ChatOp::DeleteHarness { .. }
+                | ChatOp::UpsertMcpServer { .. }
+                | ChatOp::DeleteMcpServer { .. }
         )
 }
 
@@ -161,7 +164,7 @@ pub(crate) async fn dispatch(
     if device_harness_write(&op, &caller) {
         return Err(RequestFailure::new(
             "FORBIDDEN",
-            "a paired device cannot register or remove a harness",
+            "a paired device cannot register or remove a harness or MCP server",
         ));
     }
     let Some(holder) = route.holder.holder() else {
@@ -221,24 +224,6 @@ impl ChatBackend for GenerationChatBackend {
                 super::SUPERVISOR_NOT_HOSTED,
                 "the hosted bot changed during this delivery",
             ));
-        }
-        if let ChatOp::CancelTurn {
-            thread_id,
-            request_id,
-        } = op
-        {
-            let result = ferryx_hub::supervisor_chat::cancel::cancel_turn(&thread_id, &request_id);
-            let transitioned = result.cancelled;
-            let value = serde_json::to_value(result).map_err(|error| {
-                RequestFailure::new(
-                    "INTERNAL_ERROR",
-                    format!("failed to encode cancelTurn result: {error}"),
-                )
-            })?;
-            if transitioned {
-                super::mark_changed(&value);
-            }
-            return Ok(value);
         }
         let mutates = op.mutates();
         let memory_write = op.is_memory() && mutates;

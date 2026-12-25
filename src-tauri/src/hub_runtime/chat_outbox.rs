@@ -478,9 +478,9 @@ pub(super) fn bound_bot() -> Option<ferryx_hub::supervisor_home::SupervisorId> {
     BOUND_BOT.try_with(Clone::clone).ok()
 }
 
-/// Whether the bound bot (if any) is still the hosted one.
+/// Whether the bound bot (if any) is still hosted on this machine.
 pub(super) fn bound_bot_is_hosted() -> bool {
-    bound_bot().is_none_or(|bot| super::hosted_state().bot() == Some(&bot))
+    bound_bot().is_none_or(|bot| super::is_bot_hosted(&bot))
 }
 
 /// [`drain`] of `bot`'s outbox, stopping as soon as `bot` is no longer hosted.
@@ -585,9 +585,15 @@ pub(crate) fn spawn_driver(gateway: Weak<RemoteGatewayState>) -> tokio::task::Jo
             let Some(state) = gateway.upgrade() else {
                 return;
             };
-            let bot = super::hosted_state().bot().cloned();
-            let active_outbox = bot.as_ref().and_then(daemon_outbox_for);
-            if let (Some(outbox), Some(bot)) = (active_outbox, bot) {
+            let bots = super::hosted_bots();
+            let mut active_outbox = None;
+            for bot in bots {
+                let Some(outbox) = daemon_outbox_for(&bot) else {
+                    continue;
+                };
+                if active_outbox.is_none() {
+                    active_outbox = Some(outbox);
+                }
                 let events = |event: ChatEvent| super::chat_events::publish(&state, &event);
                 let machine_id = super::lease_machine_id().await;
                 let route = super::chat_dispatch::ChatRoute::daemon(outbox, machine_id, &events);

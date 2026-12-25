@@ -89,10 +89,9 @@ pub(crate) enum MemoryGroup {
 fn memory_group_from(settings: Result<MachineSupervisors, SupervisorsFileError>) -> MemoryGroup {
     match settings {
         Ok(settings) => {
-            if let Some(bot) = settings.hosted_bot {
-                MemoryGroup::Bot { bot, hosted: true }
-            } else if let Some(bot) = settings.memory_sync_group {
-                MemoryGroup::Bot { bot, hosted: false }
+            if let Some(bot) = settings.effective_memory_sync_group().cloned() {
+                let hosted = settings.hosts(&bot);
+                MemoryGroup::Bot { bot, hosted }
             } else {
                 MemoryGroup::None
             }
