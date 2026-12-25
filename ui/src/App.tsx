@@ -4147,6 +4147,8 @@ function WorkspaceApp({
   // "try" step, which offers to create a first worktree there with the default agent.
   const [onboardingAddedProject, setOnboardingAddedProject] = useState<RegisteredProject | null>(null);
   const onboardingResumeRef = useRef<{ steps: OnboardingStepId[] } | null>(null);
+  // The wizard waiting behind Settings, when its Add Project step was left for SSH settings.
+  const settingsOnboardingResumeRef = useRef<{ steps: OnboardingStepId[] } | null>(null);
   const [onboardingPermissions, setOnboardingPermissions] = useState<SystemPermissionsStatus | null>(null);
   const [whatsNew, setWhatsNew] = useState<WhatsNewEntry | null>(null);
   const [settingsInitialSection, setSettingsInitialSection] = useState<SectionId | undefined>(undefined);
@@ -5793,6 +5795,7 @@ function WorkspaceApp({
   // and switch the shell there instead of opening a worktree tab that would unmount on switch.
   const handleOpenRemoteDesktop = useCallback((hostId: string, label: string) => {
     if (activeRemoteHostRef.current) return;
+    settingsOnboardingResumeRef.current = null;
     setIsSettingsOpen(false);
     setSettingsInitialSection(undefined);
     setSettingsRemoteContext(undefined);
@@ -5810,16 +5813,26 @@ function WorkspaceApp({
     setAddProjectTarget(target);
     setIsAddProjectOpen(true);
   }, []);
+  const resumeOnboardingAtProject = useCallback((resume: { steps: OnboardingStepId[] }) => {
+    setOnboardingInitialStepIndex(Math.max(0, resume.steps.indexOf("project")));
+    setOnboardingSteps(resume.steps);
+  }, []);
   const handleCloseAddProject = useCallback(() => {
     const resume = onboardingResumeRef.current;
     onboardingResumeRef.current = null;
     setIsAddProjectOpen(false);
     setAddProjectTarget(undefined);
-    if (resume) {
-      setOnboardingInitialStepIndex(Math.max(0, resume.steps.indexOf("project")));
-      setOnboardingSteps(resume.steps);
-    }
-  }, []);
+    if (resume) resumeOnboardingAtProject(resume);
+  }, [resumeOnboardingAtProject]);
+  // The wizard covers Settings, so it comes back only once Settings closes. When Settings handed a
+  // machine back to Add Project, that dialog resumes the wizard instead.
+  useEffect(() => {
+    const resume = settingsOnboardingResumeRef.current;
+    if (isSettingsOpen || !resume) return;
+    settingsOnboardingResumeRef.current = null;
+    if (isAddProjectOpen) onboardingResumeRef.current = resume;
+    else resumeOnboardingAtProject(resume);
+  }, [isAddProjectOpen, isSettingsOpen, resumeOnboardingAtProject]);
   const handleOpenCreateWorktree = useCallback((project?: RegisteredProject) => {
     if (activeRemoteHostRef.current) return;
     const target = project ?? activeProjectRef.current;
@@ -6112,7 +6125,11 @@ function WorkspaceApp({
     [handleOpenSettings, paletteAppearance.settings, paletteAppearance.updateSettings],
   );
   handleOpenSettingsRef.current = handleOpenSettings;
-  const handleOpenSshSettings = useCallback(() => handleOpenSettings("ssh"), [handleOpenSettings]);
+  const handleOpenSshSettings = useCallback(() => {
+    settingsOnboardingResumeRef.current = onboardingResumeRef.current;
+    onboardingResumeRef.current = null;
+    handleOpenSettings("ssh");
+  }, [handleOpenSettings]);
   const handleCloseSettings = useCallback(() => {
     setIsSettingsOpen(false);
     setSettingsInitialSection(undefined);
@@ -6163,6 +6180,7 @@ function WorkspaceApp({
     let cancelled = false;
     const handleOpenOnboarding = async (event: Event) => {
       const detail = event instanceof CustomEvent ? (event.detail as { startAtPending?: boolean } | null) : null;
+      settingsOnboardingResumeRef.current = null;
       handleCloseSettings();
       const [permissions, cli, enrollment, devices, setup] = await Promise.all([
         getSystemPermissionsStatus().catch(() => null),

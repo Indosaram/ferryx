@@ -88,13 +88,15 @@ vi.mock("./components/ui/sonner", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./components/ui/sonner")>();
   return { ...actual, toast: Object.assign(actual.toast, { warning: toastMocks.warning }) };
 });
-vi.mock("./components/SettingsDialog", () => ({ SettingsDialog: ({ initialSection, remoteContext, onOpenMachineProject }: {
+vi.mock("./components/SettingsDialog", () => ({ SettingsDialog: ({ initialSection, remoteContext, onClose, onOpenMachineProject }: {
   initialSection?: string;
+  onClose?: () => void;
   remoteContext?: import("./lib/machineNavigation").RemoteContext;
   onOpenMachineProject?: (target: import("./lib/machineNavigation").MachineProjectTarget, context: import("./lib/machineNavigation").RemoteContext) => void;
 }) => <div>
   <div data-testid="settings-section">{initialSection}</div>
   <output data-testid="settings-remote-context">{JSON.stringify(remoteContext)}</output>
+  <button onClick={onClose}>Close settings</button>
   <button onClick={() => onOpenMachineProject?.({ kind: "pairedDaemon", hostId: "h", generation: "1" }, { page: "machines", filter: "all" })}>Open paired project</button>
 </div> }));
 vi.mock("./components/TerminalSplitView", () => ({ TerminalSplitView: ({ onAddTab, onCloseTab, onSplitPane, layout, onReconnectSshSession, onRefreshSessionIdentity }: {
@@ -824,6 +826,41 @@ describe("App SSH project lifecycle", () => {
     expect(screen.getByTestId("settings-section")).toHaveTextContent("ssh");
     expect(screen.queryByRole("dialog", { name: "Add Project" })).not.toBeInTheDocument();
   });
+
+  async function openSshSettingsFromWizard() {
+    seed([]);
+    await mount();
+    act(() => { window.dispatchEvent(new Event("ferryx:open-onboarding")); });
+    await screen.findByRole("dialog", { name: "Welcome to Ferryx" }, { timeout: 8000 });
+    while (!screen.queryByTestId("onboarding-add-project")) {
+      fireEvent.click(screen.getByTestId("onboarding-next"));
+    }
+    fireEvent.click(screen.getByTestId("onboarding-add-project"));
+    fireEvent.click(screen.getByTestId("project-type-remote"));
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("configure-ssh-settings"));
+      await import("./components/SettingsDialog");
+    });
+    expect(screen.getByTestId("settings-section")).toHaveTextContent("ssh");
+    // The wizard is painted over Settings, so it must stay away until Settings closes.
+    expect(screen.queryByRole("dialog", { name: "Welcome to Ferryx" })).not.toBeInTheDocument();
+  }
+
+  it("brings the setup wizard back at its project step after SSH settings close", async () => {
+    await openSshSettingsFromWizard();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Close settings" })); });
+    expect(await screen.findByRole("dialog", { name: "Welcome to Ferryx" })).toBeInTheDocument();
+    expect(screen.getByTestId("onboarding-add-project")).toBeInTheDocument();
+  }, 15000);
+
+  it("resumes the setup wizard from the Add Project that Settings opened", async () => {
+    await openSshSettingsFromWizard();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Open paired project" })); });
+    expect(screen.getByRole("dialog", { name: "Add Paired Daemon Project" })).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Welcome to Ferryx" })).not.toBeInTheDocument();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Cancel" })); });
+    expect(await screen.findByRole("dialog", { name: "Welcome to Ferryx" })).toBeInTheDocument();
+  }, 15000);
 
   it("opens the paired project form for the machine Settings hands to Add Project", async () => {
     seed([]);
