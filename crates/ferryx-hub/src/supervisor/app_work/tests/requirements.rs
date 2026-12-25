@@ -118,7 +118,7 @@ async fn a_forwarded_telegram_message_can_not_correct_a_goal() {
         .unwrap();
     drop(first);
     let goal_id = submitted["receipt"]["goal_id"].as_str().unwrap().to_owned();
-    let telegram = crate::chat::telegram::TelegramWorkTools::new(
+    let telegram = crate::chat::telegram::ChatWorkTools::new(
         pool.clone(),
         crate::supervisor::SupervisorRuntime::of_test_thread(),
     );

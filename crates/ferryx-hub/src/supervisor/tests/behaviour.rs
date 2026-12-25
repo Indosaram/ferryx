@@ -703,7 +703,8 @@ mod slack {
     use super::*;
     use crate::chat::owner_turn::{Conversation, TEST_CONVERSATION};
     use crate::chat::slack::with_test_api;
-    use crate::chat::slack_supervisor::{route, SlackWorkTools};
+    use crate::chat::slack_supervisor::route;
+    use crate::chat::telegram::ChatWorkTools;
     use crate::chat::slack_turn::{admit, handle, known_thread, AllowBots, SlackTurnConfig};
     use crate::chat::slack_web::mock::{serve_scripted, Calls};
     use crate::meta::mhc_profile::ConversationScope;
@@ -783,7 +784,7 @@ mod slack {
     /// the owner's work, and when the thread's goal still runs (`SUPERVISOR_GOAL_LIVE`) it
     /// sends the message to that goal as `correct`.
     struct FollowsUp {
-        tools: SlackWorkTools,
+        tools: ChatWorkTools,
         turns: AtomicUsize,
         /// The one requirement of the work it submits.
         requirement: &'static str,
@@ -851,7 +852,7 @@ mod slack {
         let pool = slack_pool().await;
         let config = config();
         let engine = Arc::new(FollowsUp {
-            tools: SlackWorkTools::new(
+            tools: ChatWorkTools::new(
                 pool.clone(),
                 crate::supervisor::SupervisorRuntime::of_test_thread(),
             ),
@@ -937,7 +938,7 @@ mod slack {
         let pool = slack_pool().await;
         let config = config();
         let engine = Arc::new(FollowsUp {
-            tools: SlackWorkTools::new(
+            tools: ChatWorkTools::new(
                 pool.clone(),
                 crate::supervisor::SupervisorRuntime::of_test_thread(),
             ),
@@ -1317,14 +1318,14 @@ async fn s18_telegram_converses_with_the_owner_and_ignores_anyone_else() {
     use crate::chat::owner_turn::Engine;
     use crate::chat::telegram::stub_tests::{calls_of, private, serve_stub, OWNER_ID, TOKEN};
     use crate::chat::telegram::{
-        parse_update, with_test_api, Handled, Telegram, TelegramWorkTools,
+        parse_update, with_test_api, Handled, Telegram, ChatWorkTools,
     };
     let pool = owner_pool().await;
     let (base, calls) = serve_stub(Vec::new()).await;
     let harness = Harness::new("behaviour-telegram", all_capabilities());
     let supervisor = harness.supervisor();
     supervisor.set_work_handler(
-        Arc::new(TelegramWorkTools::new(
+        Arc::new(ChatWorkTools::new(
             pool.clone(),
             crate::supervisor::SupervisorRuntime::of_test_thread(),
         )),

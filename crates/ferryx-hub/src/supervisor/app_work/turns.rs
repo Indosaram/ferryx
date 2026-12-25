@@ -20,7 +20,99 @@ impl QuestionAnswer {
     }
 }
 
+/// What one owner turn did through the typed work tools. The reply is rendered from this
+/// record, never from the model's wording alone ([`crate::chat::owner_reply::render_reply`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnRecord {
+    /// Outcomes of the submits admission answered (persisted or not).
+    pub outcomes: Vec<SubmitOutcome>,
+    /// Codes of submit attempts admission refused or failed; nothing was persisted for them.
+    pub rejected: Vec<String>,
+    /// The turn read an existing goal of this owner through the Status tool.
+    pub status_used: bool,
+    /// Goals this turn's follow-up corrected, with the revision each correction made: the
+    /// owner's message reached work that already runs, so nothing new was registered and
+    /// nothing has to be.
+    pub corrected: Vec<(String, i64)>,
+    /// The reply names an existing goal of this owner.
+    pub cites_owned_goal: bool,
+    /// A goal the reply names or the thread is bound to is held `degraded`, so it is not
+    /// running ([`stalled_goal`]).
+    pub stalled: Option<StalledGoal>,
+    /// Choices this turn made for the owner from the model's recommendation, one line each, so
+    /// the reply names them and the owner can redirect the work.
+    pub picked: Vec<String>,
+}
+
+/// A goal of this owner held `degraded`, as the reply has to report it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StalledGoal {
+    /// The goal's `state_detail`, its failure code first.
+    pub detail: String,
+    pub retry: RetryStatus,
+}
+
+/// Whether a degraded goal comes back by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryStatus {
+    /// A configuration launch failure with automatic retries left.
+    Automatic,
+    /// A configuration launch failure that used all [`crate::supervisor::AUTO_RETRY_LIMIT`]
+    /// retries.
+    UsedUp,
+    /// Any other failure: only the owner brings it back.
+    OwnerOnly,
+}
+
+impl StalledGoal {
+    pub(crate) fn note(&self) -> String {
+        let retry = match self.retry {
+            RetryStatus::Automatic => "It will retry automatically",
+            RetryStatus::UsedUp => "Retries are used up; tell me to retry or correct it",
+            RetryStatus::OwnerOnly => "It will not retry by itself; tell me to retry or correct it",
+        };
+        format!("This work is not running: {}. {retry}.", self.detail)
+    }
+}
+
+impl TurnRecord {
+    pub(crate) fn submit_attempted(&self) -> bool {
+        !self.outcomes.is_empty() || !self.rejected.is_empty()
+    }
+}
+
+/// What a chat adapter authenticated about a turn's message beyond its channel: where in the
+/// chat it is (a thread), and what its binding chose. Empty for a chat with no such identity.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct TurnOrigin {
+    /// The adapter's authenticated owner, when it is not the installation's.
+    pub(crate) principal: Option<String>,
+    /// The admission source id, when it is not `<channel>:<request id>`.
+    pub(crate) source_message_id: Option<String>,
+    /// The owner's own words of the thread root a reply was enriched with.
+    pub(crate) original_body: Option<String>,
+    /// The project the conversation's binding names; also the project of its scope.
+    pub(crate) project_id: Option<String>,
+    /// The chat and thread of a threaded conversation: its goals name the project, its questions
+    /// are asked in it, and `conversation_id` finds them.
+    pub(crate) thread: Option<(String, String)>,
+    pub(crate) conversation_id: Option<String>,
+}
+
 impl TurnRegistry {
+    pub(super) fn origin(&self, turn: Option<u64>) -> TurnOrigin {
+        turn.and_then(|token| self.lock().live.get(&token).map(|live| live.origin.clone()))
+            .unwrap_or_default()
+    }
+
+    /// Changes the record of the live turn `turn`.
+    pub(super) fn update(&self, turn: Option<u64>, change: impl FnOnce(&mut TurnRecord)) {
+        let Some(token) = turn else { return };
+        if let Some(live) = self.lock().live.get_mut(&token) {
+            change(&mut live.record);
+        }
+    }
+
     pub(crate) fn new(runtime: u64) -> Self {
         Self {
             runtime,
@@ -50,16 +142,13 @@ impl TurnRegistry {
             self.lock()
                 .live
                 .get(&token)
-                .map(|live| admission::admitted_goals(&live.outcomes))
+                .map(|live| admission::admitted_goals(&live.record.outcomes))
         })
         .unwrap_or_default()
     }
 
     pub(super) fn push_outcome(&self, turn: Option<u64>, outcome: &SubmitOutcome) {
-        let Some(token) = turn else { return };
-        if let Some(live) = self.lock().live.get_mut(&token) {
-            live.outcomes.push(outcome.clone());
-        }
+        self.update(turn, |record| record.outcomes.push(outcome.clone()));
     }
 }
 
@@ -85,7 +174,8 @@ impl AppTurnGuard {
                 text: owner_text.to_owned(),
                 question: Some(QuestionAnswer::Named(question_id.to_owned())),
                 mentions: Vec::new(),
-                outcomes: Vec::new(),
+                record: TurnRecord::default(),
+                origin: TurnOrigin::default(),
             },
         )
     }
@@ -131,7 +221,8 @@ impl AppTurnGuard {
                 text: text.to_owned(),
                 question,
                 mentions: Vec::new(),
-                outcomes: Vec::new(),
+                record: TurnRecord::default(),
+                origin: TurnOrigin::default(),
             },
         )
     }
@@ -163,7 +254,8 @@ impl AppTurnGuard {
                 text: owner_text.to_owned(),
                 question: None,
                 mentions,
-                outcomes: Vec::new(),
+                record: TurnRecord::default(),
+                origin: TurnOrigin::default(),
             },
         )
     }
@@ -179,8 +271,43 @@ impl AppTurnGuard {
             .lock()
             .live
             .get(&self.token)
-            .map(|turn| turn.outcomes.clone())
+            .map(|turn| turn.record.outcomes.clone())
             .unwrap_or_default()
+    }
+
+    /// Everything the turn's work tools did.
+    pub(crate) fn record(&self) -> TurnRecord {
+        self.turns
+            .lock()
+            .live
+            .get(&self.token)
+            .map(|turn| turn.record.clone())
+            .unwrap_or_default()
+    }
+
+    /// [`Self::begin_bound_for_question`] for a conversation with an [`TurnOrigin`].
+    pub(crate) fn begin_from(
+        turns: &Arc<TurnRegistry>,
+        channel: OwnerChannel,
+        request_id: &str,
+        text: &str,
+        binding_id: Option<String>,
+        question: Option<QuestionAnswer>,
+        origin: TurnOrigin,
+    ) -> Self {
+        Self::register(
+            turns,
+            AppTurn {
+                channel,
+                binding_id,
+                request_id: request_id.to_owned(),
+                text: text.to_owned(),
+                question,
+                mentions: Vec::new(),
+                record: TurnRecord::default(),
+                origin,
+            },
+        )
     }
 }
 
@@ -267,8 +394,15 @@ pub(super) fn turn_actor(
         .live
         .get(&token)
         .filter(|live| live.channel == *channel)?;
+    let origin = &live.origin;
+    let owner = origin.principal.as_deref().unwrap_or(owner);
     let mut actor = channel.actor(owner, &live.request_id, &live.text);
     actor.channel_binding_id = live.binding_id.clone();
+    if let Some(source) = &origin.source_message_id {
+        actor.source_message_id = source.clone();
+    }
+    actor.original_body = origin.original_body.clone();
+    actor.choices.project_id = origin.project_id.clone();
     Some(actor)
 }
 
