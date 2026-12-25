@@ -1079,6 +1079,44 @@ mod tests {
         assert_eq!(kind, vec![QUOTA_NOTICE_EVENT.to_owned()]);
     }
 
+    /// A goal in a lane pinned to `model`.
+    async fn pinned_goal(pool: &SqlitePool, model: &str) -> String {
+        let identity = crate::supervisor::ensure_identity(pool, "owner")
+            .await
+            .unwrap();
+        crate::supervisor::create_project(pool, &identity.supervisor_id, "repo", "git:repo")
+            .await
+            .unwrap();
+        crate::lanes::state::insert_lane(pool, "ledger", "ledger", "lead", "/tmp", "done")
+            .await
+            .unwrap();
+        set_pinned_model(pool, "ledger", Some(model)).await.unwrap();
+        sqlx::query(
+            "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key, owner_principal, run_state, created_at, updated_at)
+             SELECT 'g', i.supervisor_id, p.project_id, 'ledger', i.owner_principal, 'ready', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+             FROM supervisor_identity i JOIN supervisor_projects p ON p.supervisor_id = i.supervisor_id",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        "g".to_owned()
+    }
+
+    #[tokio::test]
+    async fn a_pinned_lane_requests_its_model_or_does_not_run() {
+        let pool = crate::storage::memory().await.unwrap();
+        const PIN: &str = "provider/large";
+        assert_eq!(model_for(&pool, None, "h", &[]).await.unwrap(), Ok(None));
+        let goal = pinned_goal(&pool, PIN).await;
+        let model = |listed: Vec<String>| {
+            let (pool, goal) = (pool.clone(), goal.clone());
+            async move { model_for(&pool, Some(&goal), "h", &listed).await.unwrap() }
+        };
+        assert_eq!(model(vec![PIN.into()]).await, Ok(Some(PIN.to_owned())));
+        let refused = model(vec!["provider/small".into()]).await.unwrap_err();
+        assert!(refused.starts_with("MODEL_PIN_MISMATCH"), "{refused}");
+    }
+
     #[tokio::test]
     async fn a_lane_pin_is_persisted_and_read_back() {
         let pool = crate::storage::memory().await.unwrap();

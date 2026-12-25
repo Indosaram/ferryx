@@ -39,7 +39,6 @@ use tokio::sync::oneshot;
 use super::{record_receipt, Dispatch, Receipt, SupervisorError};
 use crate::agent_control::{
     pty_run_start, AgentControl, AgentOp, Delivery, StartReceipt, WorkerSend,
-    OPERATION_OUTCOME_UNKNOWN,
 };
 
 /// The binding names a native worker session, which no transport here serves; nothing was sent.

@@ -3,14 +3,10 @@
 use serde_json::{json, Value};
 
 use super::approval::slack_approval_op;
-use super::reply::PostedMessage;
 use super::router::Inbound;
-use super::session::SessionKey;
 use crate::agent_control::{AgentControl, AgentOp};
 use crate::config::secret_from_env;
 use crate::error::{HubError, Result};
-use crate::sessions::watch::ApprovalCard;
-use crate::supervisor::ChannelProvider;
 
 pub const PLATFORM: &str = "slack";
 

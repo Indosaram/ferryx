@@ -196,10 +196,6 @@ fn decode_attachments(
     Ok(images)
 }
 
-fn default_recall_memories() -> bool {
-    true
-}
-
 /// Response returned after executing one supervisor chat turn: `completed` with the reply and
 /// its stamp, or `error` with the stored error. `replayed` is true when a repeated `requestId`
 /// was answered from the stored turn without running the harness again.

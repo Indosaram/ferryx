@@ -34,7 +34,7 @@ use super::orchestration::PlanPart;
 use super::panel_contract::SessionRef;
 use super::plan_parts::{self, PlanError};
 use super::{
-    goal_of, handover, identity_of, ownership, questions, request, transcript, AdmitRequest,
+    goal_of, handover, identity_of, ownership, questions, request, AdmitRequest,
     BoundSession, ChannelProvider, ExecutionKind, ExecutionTarget, SupervisorRuntime,
 };
 use crate::goals::contract::RequirementSpec;
