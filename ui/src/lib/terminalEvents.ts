@@ -10,7 +10,7 @@ import {
 } from "./terminalOutput";
 import { metricsNow, terminalThroughputMetricsEnabled } from "./terminalThroughputMetrics";
 import { observeNativeOutput } from "./nativeQaReceipts";
-import { getDurableNativeBinding } from "./nativeTerminalLifecycle";
+import { getDurableNativeBinding, nativeTerminalBindingKey } from "./nativeTerminalLifecycle";
 import type { TerminalLifecyclePayload, TerminalSession } from "./types";
 
 const MAX_OSC_TITLE_CHARS = 8 * 1024;
@@ -384,7 +384,12 @@ export async function attachNativeTerminalRebind(
       daemonEpoch: result.daemonEpoch,
       frontendSessionId: localSession.id,
       paneIdentity: localSession.id,
-      bindingKey: `${result.sessionId}:${result.daemonEpoch}:${localSession.remoteGeneration ?? 0}:${localSession.remoteConnectionState ?? ""}${result.session.incarnation != null ? `:${result.session.incarnation}` : ""}`,
+      bindingKey: nativeTerminalBindingKey(result.sessionId, {
+        workspaceId: localSession.workspaceId,
+        daemonEpoch: result.daemonEpoch,
+        remoteGeneration: localSession.remoteGeneration,
+        incarnation: result.session.incarnation,
+      }),
       attemptGeneration: (localSession.attachTuple?.attemptGeneration ?? 0) + 1,
     },
   });
