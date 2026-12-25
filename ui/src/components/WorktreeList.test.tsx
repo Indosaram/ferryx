@@ -1097,7 +1097,7 @@ describe("WorktreeList session preview and optional hooks", () => {
     expect(screen.getByTestId("session-preview-line").getAttribute("title")).toBe("Release build fixed\nSummary \u00b7 5m ago");
   });
 
-  it("exposes optional scrub attributes and hover preload hooks", () => {
+  it("exposes optional hover preload hooks", () => {
     // jsdom does not implement PointerEvent on every supported version, so fireEvent would drop pointerType.
     class TestPointerEvent extends MouseEvent {
       readonly pointerType: string;
@@ -1107,16 +1107,12 @@ describe("WorktreeList session preview and optional hooks", () => {
     onTestFinished(() => { vi.unstubAllGlobals(); });
     const onHoverStart = vi.fn();
     const onHoverEnd = vi.fn();
-    const { container } = render(<WorktreeList
+    render(<WorktreeList
       worktrees={[worktree]} activePath="" agents={[]} statuses={{}}
-      scrubProps={(row) => ({ rowId: `row:${row.path}`, rail: true, dndHandle: true })}
       hoverPreloadProps={{ onHoverStart, onHoverEnd }}
       onSelect={vi.fn()} onDelete={vi.fn()}
     />);
-    const wrapper = container.querySelector('[data-sidebar-scrub-row="row:/repo/feature"]') as HTMLElement;
-    expect(wrapper).not.toBeNull();
-    expect(wrapper).toHaveAttribute("data-dnd-handle", "");
-    expect(wrapper.querySelector("[data-sidebar-scrub-rail]")).not.toBeNull();
+    const wrapper = screen.getByRole("listitem").firstElementChild as HTMLElement;
     fireEvent.pointerEnter(wrapper, { pointerType: "touch" });
     expect(onHoverStart).not.toHaveBeenCalled();
     fireEvent.pointerEnter(wrapper, { pointerType: "mouse" });
@@ -1126,12 +1122,10 @@ describe("WorktreeList session preview and optional hooks", () => {
   });
 
   it("adds no wrapper when no optional hook or preview is given", () => {
-    const { container } = render(<WorktreeList
+    render(<WorktreeList
       worktrees={[worktree]} activePath="" agents={[]} statuses={{}}
       onSelect={vi.fn()} onDelete={vi.fn()}
     />);
-    expect(container.querySelector("[data-sidebar-scrub-row]")).toBeNull();
-    expect(container.querySelector("[data-sidebar-scrub-rail]")).toBeNull();
     expect(screen.getByRole("listitem").firstElementChild).toHaveClass("group/worktree-row");
   });
 });

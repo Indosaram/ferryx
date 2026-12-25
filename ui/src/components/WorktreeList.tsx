@@ -31,16 +31,6 @@ import { SessionPreviewLine } from "./SessionPreviewLine";
 
 export { isSameWorktreePath, normalizeWorktreePath, supervisorTypingIn, worktreeSortableId };
 
-/** Hooks a row into sidebar scrub selection (`lib/sidebarScrub.ts`); the caller owns the controller. */
-export type WorktreeRowScrubProps = {
-  /** The id the scrub controller's `getRowIdAtPoint` resolves from `data-sidebar-scrub-row`. */
-  readonly rowId: string;
-  /** Renders a `data-sidebar-scrub-rail` strip: a press there starts scrubbing at once. */
-  readonly rail?: boolean;
-  /** Marks the row `data-dnd-handle`, so a press on it never starts a sweep. */
-  readonly dndHandle?: boolean;
-};
-
 /** Pointer/focus hover hooks a caller uses to preload a row's workspace before it is opened. */
 export type WorktreeRowHoverPreloadProps = {
   readonly onHoverStart?: (worktree: Worktree) => void;
@@ -60,7 +50,6 @@ type WorktreeListProps = {
   readonly previewByWorktreePath?: Record<string, SessionPreviewSource | undefined>;
   /** Lets a row fall back to the hub summary when it has no `lastAction`. */
   readonly summariesEnabled?: boolean;
-  readonly scrubProps?: (worktree: Worktree) => WorktreeRowScrubProps | undefined;
   readonly hoverPreloadProps?: WorktreeRowHoverPreloadProps;
   readonly onSelect: (worktree: Worktree) => void;
   readonly onCreateWorktree?: (worktree: Worktree) => void;
@@ -87,7 +76,6 @@ export type WorktreeRowProps = {
   /** The row's preview inputs; the line is hidden when it would repeat the row label. */
   readonly preview?: SessionPreviewSource;
   readonly summariesEnabled?: boolean;
-  readonly scrubProps?: WorktreeRowScrubProps;
   readonly hoverPreloadProps?: WorktreeRowHoverPreloadProps;
   readonly onSelect: (worktree: Worktree) => void;
   readonly onCreateWorktree?: (worktree: Worktree) => void;
@@ -195,7 +183,6 @@ export const WorktreeRow = memo(function WorktreeRow({
   activitySummary,
   preview,
   summariesEnabled,
-  scrubProps,
   hoverPreloadProps,
   onSelect,
   onCreateWorktree,
@@ -397,22 +384,17 @@ export const WorktreeRow = memo(function WorktreeRow({
       }
     />
   );
-  if (!hasPreview && !scrubProps && !hoverPreloadProps) return row;
+  if (!hasPreview && !hoverPreloadProps) return row;
   const hoverStart = hoverPreloadProps?.onHoverStart;
   const hoverEnd = hoverPreloadProps?.onHoverEnd;
   return (
     <div
       className="relative"
-      data-sidebar-scrub-row={scrubProps?.rowId}
-      data-dnd-handle={scrubProps?.dndHandle ? "" : undefined}
       onPointerEnter={hoverStart ? (event) => { if (event.pointerType !== "touch") hoverStart(worktree); } : undefined}
       onPointerLeave={hoverEnd ? () => hoverEnd(worktree) : undefined}
       onFocus={hoverStart ? () => hoverStart(worktree) : undefined}
       onBlur={hoverEnd ? () => hoverEnd(worktree) : undefined}
     >
-      {scrubProps?.rail ? (
-        <span data-sidebar-scrub-rail="" aria-hidden="true" className="absolute inset-y-0 left-0 z-10 w-1.5 cursor-ns-resize" />
-      ) : null}
       {row}
       {hasPreview ? (
         <SessionPreviewLine title={displayName} activity={preview} summariesEnabled={summariesEnabled} className="pb-0.5 pl-7 pr-2" />
@@ -463,7 +445,6 @@ export function WorktreeList({
   activityByWorktreePath,
   previewByWorktreePath,
   summariesEnabled,
-  scrubProps,
   hoverPreloadProps,
   onSelect,
   onCreateWorktree,
@@ -526,11 +507,7 @@ export function WorktreeList({
           onSelect, onCreateWorktree, onDelete, onResetAgentState, sortableWorkspaceId, agentsByPath,
         });
         const rowMeta = resolveRowMeta(worktree);
-        const rowScrub = scrubProps?.(worktree);
-        const rowExtras = {
-          ...(rowScrub ? { scrubProps: rowScrub } : {}),
-          ...(hoverPreloadProps ? { hoverPreloadProps } : {}),
-        };
+        const rowExtras = hoverPreloadProps ? { hoverPreloadProps } : {};
         const rowKey = worktree.workspaceId ? `${worktree.workspaceId}:${worktree.path}` : worktree.path;
 
         return sortableWorkspaceId ? (
