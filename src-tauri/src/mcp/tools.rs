@@ -116,14 +116,13 @@ pub fn tool_definitions() -> Vec<McpToolDefinition> {
         ),
         tool_def(
             "ferryx_worktree_create",
-            "Create a new Git worktree in a workspace.",
+            "Create a new Git worktree in a workspace. Ferryx chooses its directory and returns it.",
             json!({
                 "type": "object",
                 "properties": {
                     "workspaceId": { "type": "string" },
                     "branch": { "type": "string" },
-                    "baseRef": { "type": "string" },
-                    "path": { "type": "string" }
+                    "baseRef": { "type": "string" }
                 },
                 "required": ["workspaceId", "branch"]
             }),
@@ -171,7 +170,8 @@ pub fn tool_definitions() -> Vec<McpToolDefinition> {
                     "cols": { "type": "integer", "minimum": 1 },
                     "rows": { "type": "integer", "minimum": 1 },
                     "workspaceId": { "type": "string" }
-                }
+                },
+                "required": ["workspaceId"]
             }),
         ),
         tool_def(
@@ -366,7 +366,7 @@ pub fn dispatch_tool_call<'a>(
     let validation: Result<(), McpToolError> = match name {
         "ferryx_workspace_list" | "ferryx_terminal_list" | "ferryx_browser_list" => Ok(()),
         "ferryx_workspace_register" => require_non_empty_str(&args, "repoPath").map(|_| ()),
-        "ferryx_workspace_unregister" | "ferryx_worktree_list" => {
+        "ferryx_workspace_unregister" | "ferryx_worktree_list" | "ferryx_terminal_spawn" => {
             require_non_empty_str(&args, "workspaceId").map(|_| ())
         }
         "ferryx_worktree_create" => require_non_empty_str(&args, "workspaceId")
@@ -388,7 +388,6 @@ pub fn dispatch_tool_call<'a>(
                 }
                 Ok(())
             }),
-        "ferryx_terminal_spawn" => Ok(()),
         "ferryx_terminal_write" => require_non_empty_str(&args, "sessionId")
             .and_then(|_| {
                 args.get("data")
@@ -482,6 +481,29 @@ mod tests {
             .find(|tool| tool.name == name)
             .expect("tool")
             .input_schema
+    }
+
+    #[tokio::test]
+    async fn terminal_spawn_requires_the_workspace_its_schema_names() {
+        assert_eq!(
+            schema("ferryx_terminal_spawn")["required"],
+            json!(["workspaceId"])
+        );
+        for bad in [json!({ "cwd": "/tmp" }), json!({ "workspaceId": " " })] {
+            let code = error_code("ferryx_terminal_spawn", bad).await;
+            assert_eq!(code, "INVALID_PARAMS");
+        }
+        let args = json!({ "workspaceId": "ws-1" });
+        let code = error_code("ferryx_terminal_spawn", args).await;
+        assert_eq!(code, "BACKEND_UNAVAILABLE");
+    }
+
+    #[test]
+    fn worktree_create_offers_only_arguments_the_backend_reads() {
+        let schema = schema("ferryx_worktree_create");
+        let mut offered: Vec<&String> = schema["properties"].as_object().unwrap().keys().collect();
+        offered.sort();
+        assert_eq!(offered, ["baseRef", "branch", "workspaceId"]);
     }
 
     #[tokio::test]
