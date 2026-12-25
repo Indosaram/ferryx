@@ -2036,11 +2036,23 @@ async fn published_direct_route_carries_machine_requests() {
 async fn direct_transport_loss_falls_back_to_relay_once() {
     let (root, service, host, task) = fixture(Router::new()).await;
     publish_direct(&host, dead_origin().await);
+    let mut routes = GLOBAL_DIRECT_ROUTES.subscribe();
     let response = MachineClient::new()
         .execute(&service, request(&host, Operation::Capabilities))
         .await
         .unwrap();
     assert!(matches!(response.result, OperationResult::Capabilities(_)));
+    // The relay may answer before the dead dial has failed: wait for the route's own event.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = routes.recv().await.unwrap();
+            if event.host_id == host.host_id && event.state == RouteState::Disconnected {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the dead direct route is retired");
     assert_eq!(GLOBAL_DIRECT_ROUTES.direct_for(&host.host_id), None);
     GLOBAL_DIRECT_ROUTES.reset(&host.host_id);
     cleanup(root, task).await;

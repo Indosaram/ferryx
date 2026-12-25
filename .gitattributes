@@ -17,3 +17,5 @@ src-tauri/src/browser/**/*.js text eol=lf
 src-tauri/src/browser/**/*.css text eol=lf
 src-tauri/src/browser/**/*.html text eol=lf
 crates/browser-engine-protocol/src/*.js text eol=lf
+# Tests read Rust sources with include_str! and search them by line, so keep every checkout LF.
+*.rs text eol=lf

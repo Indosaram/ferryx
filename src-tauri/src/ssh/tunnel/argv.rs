@@ -294,16 +294,15 @@ fn words(line: &str) -> Result<Vec<String>, IpcError> {
     let mut result = Vec::new();
     let mut word = String::new();
     let mut quote = None;
-    let mut escaped = false;
     let mut separator = false;
-    for c in line.trim_start().chars() {
-        if escaped {
-            word.push(c);
-            escaped = false;
-            continue;
-        }
+    let mut chars = line.trim_start().chars().peekable();
+    while let Some(c) = chars.next() {
+        // As OpenSSH's argv_split: a backslash escapes only a quote, a backslash or an
+        // unquoted space. Anywhere else it is literal, as in every Windows path.
         if c == '\\' {
-            escaped = true;
+            let escaped = chars
+                .next_if(|n| matches!(n, '\'' | '"' | '\\') || (*n == ' ' && quote.is_none()));
+            word.push(escaped.unwrap_or(c));
             continue;
         }
         if let Some(q) = quote {
@@ -331,7 +330,7 @@ fn words(line: &str) -> Result<Vec<String>, IpcError> {
             word.push(c);
         }
     }
-    if quote.is_some() || escaped {
+    if quote.is_some() {
         return Err(unsupported("bad_option"));
     }
     if !word.is_empty() {
@@ -787,10 +786,19 @@ fn quote_agent(value: &str) -> Result<String, IpcError> {
     {
         return Err(unsupported("identity_agent"));
     }
-    Ok(format!(
-        "IdentityAgent=\"{}\"",
-        value.replace('\\', "\\\\").replace('"', "\\\"")
-    ))
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    // Quote only a value ssh's splitter would break up. Git for Windows' ssh (MSYS) rejects
+    // `\"` in an argument with no whitespace, which the Windows command line leaves unquoted.
+    Ok(
+        if value
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '#'))
+        {
+            format!("IdentityAgent=\"{escaped}\"")
+        } else {
+            format!("IdentityAgent={escaped}")
+        },
+    )
 }
 
 fn aliases(config: &Config, host: &SshHost) -> Result<Vec<String>, IpcError> {
@@ -1793,6 +1801,19 @@ mod tests {
         );
     }
     #[test]
+    fn backslashes_split_as_openssh_splits_them() {
+        for (line, expected) in [
+            (r"Include C:\Users\me\extra.conf", r"C:\Users\me\extra.conf"),
+            (r#"Include "C:\Program Files\x.conf""#, r"C:\Program Files\x.conf"),
+            (r"Include a\ b", "a b"),
+            (r"Include a\\b", r"a\b"),
+            (r#"Include a\"b"#, r#"a"b"#),
+            (r"Include trailing\", r"trailing\"),
+        ] {
+            assert_eq!(words(line).unwrap()[1], expected, "{line}");
+        }
+    }
+    #[test]
     fn refuse_match_host() {
         let f = Fixture::new();
         for text in [
@@ -2056,6 +2077,15 @@ mod tests {
             ),
             "bad_option"
         );
+    }
+    #[test]
+    fn identity_agent_without_spaces_is_not_quoted() {
+        for (value, expected) in [
+            ("/tmp/agent.sock", "IdentityAgent=/tmp/agent.sock"),
+            (r"\\.\pipe\agent", r"IdentityAgent=\\\\.\\pipe\\agent"),
+        ] {
+            assert_eq!(quote_agent(value).unwrap(), expected);
+        }
     }
     #[test]
     fn identity_agent_spaced_path_is_quoted() {
