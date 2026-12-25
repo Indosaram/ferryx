@@ -697,6 +697,7 @@ mod tests {
             offered_at: Some(now),
             echo,
             echo_routes: vec![EchoRoute::default(), EchoRoute::default()],
+            candidates: vec!["127.0.0.1:9".parse().unwrap(); 2],
             ..DirectPathHost::default()
         }
     }
