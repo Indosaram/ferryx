@@ -40,8 +40,17 @@ vi.mock("@tauri-apps/api/core", () => ({
   isTauri: () => tauriIsTauri(),
 }));
 
+const historyRebuiltHandlers = new Set<(event: { payload: { sessionId: string } }) => void>();
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: async (name: string, handler: (event: { payload: { sessionId: string } }) => void) => {
+    if (name === "native_terminal_history_rebuilt") historyRebuiltHandlers.add(handler);
+    return () => { historyRebuiltHandlers.delete(handler); };
+  },
+}));
+
 describe("TerminalSearchOverlay native session search", () => {
   beforeEach(() => {
+    historyRebuiltHandlers.clear();
     tauriCoreMocks.invoke.mockReset();
     tauriCoreMocks.isTauri.mockReset();
     tauriCoreMocks.isTauri.mockReturnValue(true);
@@ -261,6 +270,39 @@ describe("TerminalSearchOverlay native session search", () => {
     expect(tauriCoreMocks.invoke).toHaveBeenCalledWith("cmd_native_terminal_scroll", {
       sessionId: "backend-term-1",
       behavior: { type: "row", offset: 10 },
+    });
+  });
+
+  it("refreshes matches in place when older history lands above them", async () => {
+    let rows = [10, 25, 40];
+    tauriCoreMocks.invoke.mockImplementation(async (cmd: string) => cmd === "cmd_native_terminal_search"
+      ? { matches: rows.map((row) => ({ row, startCol: 0, endCol: 4 })), totalMatches: rows.length }
+      : undefined);
+    const callsOf = (cmd: string) => tauriCoreMocks.invoke.mock.calls.filter(([name]) => name === cmd);
+    render(<TerminalSearchOverlay sessionId="backend-term-1" onClose={vi.fn()} />);
+    const input = screen.getByTestId("terminal-search-input");
+    fireEvent.change(input, { target: { value: "test" } });
+    await waitFor(() => expect(screen.getByText("1/3")).toBeInTheDocument());
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.getByText("2/3")).toBeInTheDocument();
+    const scrolls = callsOf("cmd_native_terminal_scroll").length;
+
+    // 100 older rows with two more matches push the three known ones down.
+    rows = [5, 50, 110, 125, 140];
+    const rebuilt = async (sessionId: string) => act(async () => {
+      for (const handler of historyRebuiltHandlers) handler({ payload: { sessionId } });
+    });
+    await rebuilt("another-session");
+    expect(callsOf("cmd_native_terminal_search")).toHaveLength(1);
+    await rebuilt("backend-term-1");
+    expect(screen.getByText("4/5")).toBeInTheDocument();
+    expect(callsOf("cmd_native_terminal_scroll")).toHaveLength(scrolls);
+
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.getByText("5/5")).toBeInTheDocument();
+    expect(tauriCoreMocks.invoke).toHaveBeenLastCalledWith("cmd_native_terminal_scroll", {
+      sessionId: "backend-term-1",
+      behavior: { type: "row", offset: 140 },
     });
   });
 

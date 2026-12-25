@@ -1417,6 +1417,14 @@ export async function onNativeTerminalScrollbar(
   return listenToThisWindow<NativeTerminalScrollbarPayload>("native_terminal_scrollbar", (event) => handler(event.payload));
 }
 
+/** Older history landed above the rows a terminal held, so row offsets read before it are stale. */
+export async function onNativeTerminalHistoryRebuilt(
+  handler: (payload: { sessionId: string }) => void,
+): Promise<UnlistenFn> {
+  if (!isTauri()) return () => undefined;
+  return listenToThisWindow<{ sessionId: string }>("native_terminal_history_rebuilt", (event) => handler(event.payload));
+}
+
 export async function setNativeTerminalScrollbarOverlay(
   sessionId: string,
   visible: boolean,
