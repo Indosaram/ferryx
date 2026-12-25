@@ -1470,10 +1470,6 @@
 .maho-library-section__list { list-style: none; margin: 0; padding: 0; }
 .maho-library-rail__divider { display: block; width: 24px; height: 1px; margin: 6px auto; flex-shrink: 0; background: var(--border); }
 .maho-library-rail__item--manager svg { width: 18px; height: 18px; }
-.maho-library-context { position: fixed; z-index: 40; min-width: 140px; padding: 4px; border: 1px solid var(--border); border-radius: 10px; background: var(--popover, var(--background)); box-shadow: 0 8px 24px rgb(0 0 0 / 18%); }
-.maho-library-context [role="menu"] { display: flex; flex-direction: column; }
-.maho-library-context [role="menuitem"] { padding: 6px 10px; border-radius: 6px; text-align: start; font-size: 13px; }
-.maho-library-context [role="menuitem"]:hover, .maho-library-context [role="menuitem"]:focus-visible { background: var(--maho-space-surface-hover, var(--surface-hover)); }
 .maho-library-row__timestamp { display: block; margin-top: 1px; font-size: 11px; color: var(--maho-space-muted-foreground, var(--muted-foreground)); }
 .maho-library-row { display: flex; align-items: center; margin-bottom: 2px; border-radius: 10px; }
 .maho-library-row:hover, .maho-library-row:focus-within { background: var(--maho-space-surface-hover, var(--surface-hover)); }
