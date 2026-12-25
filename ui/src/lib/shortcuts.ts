@@ -101,7 +101,8 @@ export type ShortcutDefinition = {
   aliases?: readonly ShortcutBinding[];
   source: "original" | "ferryx";
   menu?: { section: MenuSection; order: number; label?: string; role?: string };
-  palette?: { include: boolean; group?: string };
+  /** `keepsFocus`: running it from the palette leaves focus where it was. */
+  palette?: { include: boolean; group?: string; keepsFocus?: boolean };
   webBinding?: ShortcutBinding;
   when?: ShortcutEnableKey;
   handledByNativeMenu?: boolean;
@@ -520,6 +521,7 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
     title: "Toggle sidebar",
     group: "Global",
     binding: { key: "b", mod: true },
+    palette: { include: true, keepsFocus: true },
     source: "original",
   },
   {
@@ -581,6 +583,7 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
     group: "View",
     binding: { key: "=", mod: true },
     aliases: [{ key: "+", mod: true, shift: true }],
+    palette: { include: true, keepsFocus: true },
     source: "original",
   },
   {
@@ -588,6 +591,7 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
     title: "Zoom out terminal",
     group: "View",
     binding: { key: "-", mod: true },
+    palette: { include: true, keepsFocus: true },
     source: "original",
   },
   {
@@ -595,6 +599,7 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
     title: "Reset terminal zoom",
     group: "View",
     binding: { key: "0", mod: true },
+    palette: { include: true, keepsFocus: true },
     source: "original",
   },
   // Activity Bar modes. The chords avoid every reserved neighbour on purpose: macOS Cmd+Shift+3/4/5
@@ -850,6 +855,7 @@ export function buildPaletteCommandsFromRegistry(resolved: readonly ShortcutDefi
     id: shortcut.id, title: shortcut.title, label: shortcut.title, group: shortcut.palette?.group ?? shortcut.group,
     shortcut: shortcut.binding.key ? formatBindingLabel(shortcut.binding, context.isMac) : "",
     enabled: isShortcutEnabled(shortcut, context) && Boolean(handlers[shortcut.id]),
+    keepsFocus: shortcut.palette?.keepsFocus,
     execute: () => {
       if (isShortcutEnabled(shortcut, context)) handlers[shortcut.id]?.();
     },

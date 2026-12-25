@@ -294,6 +294,7 @@ export function CommandPalette({
         id: "cmd:appearance.cycleTheme",
         commandId: "appearance.cycleTheme",
         title: "Cycle theme",
+        keepsFocus: true,
         run: () => cycleAppearanceTheme(appearance.settings, appearance.updateSettings),
         icon: Palette,
         shortcut: shortcutLabel("appearance.cycleTheme", isMac, shortcutOverrides, shortcutPreset),
@@ -311,6 +312,7 @@ export function CommandPalette({
           id: `cmd:appearance.theme.${theme.id}`,
           commandId: `appearance.theme.${theme.id}`,
           title: `Theme: ${theme.name}`,
+          keepsFocus: true,
           run: () => {
             clearThemeDraftPreview();
             appearance.updateSettings({ activeCustomThemeId: theme.id, themeHalves: undefined });
@@ -335,6 +337,7 @@ export function CommandPalette({
           id: `cmd:${command.id}`,
           commandId: command.id,
           title: command.title,
+          keepsFocus: command.keepsFocus,
           run: command.execute,
           icon: Keyboard,
           enabled: command.enabled,
@@ -526,7 +529,7 @@ export function CommandPalette({
         return;
       }
       if (item.mruKey) onRecordMru?.(item.mruKey);
-      executedActionRef.current = true;
+      if (!item.keepsFocus) executedActionRef.current = true;
       item.run?.();
       if (!item.keepOpen) onClose();
     },
@@ -545,7 +548,7 @@ export function CommandPalette({
         return;
       }
       if (actionTarget?.mruKey && !action.destructive) onRecordMru?.(actionTarget.mruKey);
-      executedActionRef.current = true;
+      if (!action.keepsFocus) executedActionRef.current = true;
       action.run?.();
       if (!action.keepOpen) onClose();
     },
@@ -560,7 +563,6 @@ export function CommandPalette({
         primaryLabel: "Apply",
         preview: item.onPreview,
         activate: () => {
-          executedActionRef.current = true;
           item.onSelect();
           onClose();
         },
@@ -665,7 +667,7 @@ export function CommandPalette({
     if (!promptSpec) return;
     const trimmed = promptValue.trim();
     if (!promptSpec.allowEmpty && trimmed.length === 0) return;
-    executedActionRef.current = true;
+    if (!promptSpec.keepsFocus) executedActionRef.current = true;
     promptSpec.onSubmit(trimmed);
     onClose();
   };

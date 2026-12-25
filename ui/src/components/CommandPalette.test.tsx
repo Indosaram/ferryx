@@ -694,6 +694,52 @@ describe("CommandPalette", () => {
     }
   });
 
+  it("returns focus to the opener after a command that moves none, and leaves it alone after one that does", () => {
+    const composer = document.createElement("textarea");
+    document.body.appendChild(composer);
+    const openPalette = (activeAction: "copy" | "open") => {
+      composer.focus();
+      const view = render(
+        <CommandPalette
+          open
+          worktrees={[]}
+          tabs={[]}
+          items={[{
+            id: "wt:1",
+            kind: "worktree",
+            section: "Worktrees",
+            title: "alpha",
+            icon: GitBranch,
+            subActions: [
+              { id: "copy", title: "Copy path", keepsFocus: true, run: vi.fn() },
+              { id: "open", title: "Open worktree", run: vi.fn() },
+            ],
+          }]}
+          onSelectWorktree={vi.fn()}
+          onSelectTab={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      );
+      fireEvent.keyDown(screen.getByRole("combobox", { name: "Search commands" }), { key: "ArrowRight" });
+      fireEvent.click(document.querySelector(`[data-action-id="${activeAction}"]`)!);
+      view.unmount();
+    };
+    try {
+      openPalette("copy");
+      expect(composer).toHaveFocus();
+      openPalette("open");
+      expect(composer).not.toHaveFocus();
+
+      composer.focus();
+      saveAppearanceSettings({ theme: "dark" });
+      render(<AppearancePalette />);
+      fireEvent.click(document.querySelector('[data-command-id="appearance.cycleTheme"]')!);
+      expect(composer).toHaveFocus();
+    } finally {
+      composer.remove();
+    }
+  });
+
   it("does not hijack Dvorak Mod+V (code Period) as Mod+. and ignores Escape during IME composition", () => {
     const onClose = vi.fn();
     const isMac = isMacShortcutPlatform();

@@ -438,6 +438,7 @@ export function DesktopCommandPalette({
           id: `att:ack:${item.key}`,
           title: "Acknowledge",
           icon: CheckCheck,
+          keepsFocus: true,
           run: () => onAcknowledgeInboxItem(item),
         });
       }
@@ -500,6 +501,7 @@ export function DesktopCommandPalette({
           id: `wt-reset:${key}`,
           title: "Reset agent state",
           icon: RefreshCw,
+          keepsFocus: true,
           run: () => onResetWorktreeAgentState(worktree),
         });
       }
@@ -508,6 +510,7 @@ export function DesktopCommandPalette({
           id: `wt-reveal:${key}`,
           title: revealLabel,
           icon: FolderOpen,
+          keepsFocus: true,
           run: () => revealPathWithToast(worktree.path),
         });
       }
@@ -515,6 +518,7 @@ export function DesktopCommandPalette({
         id: `wt-copy:${key}`,
         title: remote ? "Copy remote path" : "Copy worktree path",
         icon: Copy,
+        keepsFocus: true,
         run: () => copyPathWithToast(worktree.path, "Path"),
       });
       if (isActiveProject && onDeleteWorktree) {
@@ -601,6 +605,7 @@ export function DesktopCommandPalette({
             id: `proj-reveal:${project.workspaceId}`,
             title: revealLabel,
             icon: FolderOpen,
+            keepsFocus: true,
             run: () => revealPathWithToast(project.repoRoot),
           });
         }
@@ -608,6 +613,7 @@ export function DesktopCommandPalette({
           id: `proj-copy:${project.workspaceId}`,
           title: "Copy project path",
           icon: Copy,
+          keepsFocus: true,
           run: () => copyPathWithToast(project.repoRoot, "Project path"),
         });
         if (onRemoveProject) {
@@ -670,6 +676,7 @@ export function DesktopCommandPalette({
           id: `tab-pin:${tab.id}`,
           title: tab.pinned ? "Unpin tab" : "Pin tab",
           icon: tab.pinned ? PinOff : Pin,
+          keepsFocus: true,
           run: () => onToggleTabPin(tab.id, !tab.pinned),
         });
       }
@@ -683,6 +690,7 @@ export function DesktopCommandPalette({
             placeholder: "Enter tab name…",
             initialValue: label,
             submitLabel: "Rename",
+            keepsFocus: true,
             onSubmit: (nextName) => onRenameTab(tab.id, nextName),
           },
         });
@@ -703,6 +711,7 @@ export function DesktopCommandPalette({
           id: `tab-reset-agent:${tab.id}`,
           title: "Reset agent state",
           icon: RefreshCw,
+          keepsFocus: true,
           run: () => onResetTabAgentState(tab.id),
         });
       }
@@ -799,6 +808,7 @@ export function DesktopCommandPalette({
           id: `browser-copy-url:${browserId}`,
           title: "Copy URL",
           icon: Copy,
+          keepsFocus: true,
           run: () => copyPathWithToast(bTab.url, "URL"),
         });
       }
@@ -1005,6 +1015,7 @@ export function DesktopCommandPalette({
         title: `Acknowledge all attention items (${inboxItems.length})`,
         aliases: ["clear inbox", "mark all read", "dismiss notifications"],
         icon: CheckCheck,
+        keepsFocus: true,
         run: onAcknowledgeAllInbox,
       });
     }
@@ -1126,6 +1137,7 @@ export function DesktopCommandPalette({
       aliases: ["copy path", "pwd"],
       icon: Copy,
       hideWhenEmpty: true,
+      keepsFocus: true,
       run: () => copyPathWithToast(activeProject.repoRoot, "Project path"),
     });
 
@@ -1138,6 +1150,7 @@ export function DesktopCommandPalette({
         aliases: ["finder", "explorer", "folder", "reveal"],
         icon: FolderOpen,
         hideWhenEmpty: true,
+        keepsFocus: true,
         run: () => revealPathWithToast(activeProject.repoRoot),
       });
     }
@@ -1228,6 +1241,7 @@ export function DesktopCommandPalette({
         shortcut: shortcutLabel("appearance.cycleTheme", isMac, shortcutOverrides, shortcutPreset),
         icon: Palette,
         hideWhenEmpty: true,
+        keepsFocus: true,
         run: () => cycleAppearanceTheme(appearance.settings, appearance.updateSettings),
       });
       pushCommand({
@@ -1246,6 +1260,7 @@ export function DesktopCommandPalette({
           title: `Theme: ${theme.name}`,
           icon: Palette,
           hideWhenEmpty: true,
+          keepsFocus: true,
           run: () => {
             clearThemeDraftPreview();
             appearance.updateSettings({ activeCustomThemeId: theme.id, themeHalves: undefined });
@@ -1274,6 +1289,7 @@ export function DesktopCommandPalette({
           icon: Keyboard,
           enabled: command.enabled,
           shortcut: command.shortcut,
+          keepsFocus: command.keepsFocus,
           run: command.execute,
         });
       }

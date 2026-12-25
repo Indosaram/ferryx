@@ -30,6 +30,8 @@ export type PalettePromptSpec = {
   readonly initialValue: string;
   readonly submitLabel?: string;
   readonly allowEmpty?: boolean;
+  /** Submitting moves no focus, so closing the palette gives it back to where it was. */
+  readonly keepsFocus?: boolean;
   readonly onSubmit: (value: string) => void;
 };
 
@@ -43,6 +45,8 @@ export type PaletteSubAction = {
   readonly enabled?: boolean;
   readonly disabledReason?: string;
   readonly keepOpen?: boolean;
+  /** Running this moves no focus, so closing the palette gives it back to where it was. */
+  readonly keepsFocus?: boolean;
   /** Opens the built-in live theme preview picker mode inside CommandPalette. */
   readonly openThemesMode?: true;
   readonly prompt?: PalettePromptSpec;
@@ -73,6 +77,8 @@ export type PaletteItem = {
   readonly enabled?: boolean;
   readonly disabledReason?: string;
   readonly keepOpen?: boolean;
+  /** Running this moves no focus, so closing the palette gives it back to where it was. */
+  readonly keepsFocus?: boolean;
   /** Opens the built-in live theme preview picker mode inside CommandPalette. */
   readonly openThemesMode?: true;
   readonly prompt?: PalettePromptSpec;
