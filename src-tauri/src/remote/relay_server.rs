@@ -48,8 +48,8 @@ use crate::remote::protocol::{
     SupervisorBotList, SupervisorBotOutcome, SupervisorBotRename, SupervisorBotRequest,
     SupervisorHolderLookup, SupervisorLeaseAck, SupervisorLeaseAcquire, SupervisorLeaseOutcome,
     SupervisorLeaseQuery, SupervisorLeaseRelease, SupervisorLeaseRenew, SupervisorLeaseRequest,
-    SupervisorTokenClaim, DAEMON_CAPABILITIES_HEADER, DAEMON_WS_BRIDGE_BATCHED_CAPABILITY,
-    HOME_RELAY_CAPABILITY, ROUTE_EPOCH_HEADER, SUPERVISOR_LEASE_CAPABILITY,
+    SupervisorTokenClaim, DAEMON_CAPABILITIES_HEADER, HOME_RELAY_CAPABILITY, ROUTE_EPOCH_HEADER,
+    SUPERVISOR_LEASE_CAPABILITY,
 };
 use crate::remote::relay_node::control::{self as relay_node, NodeHub};
 use crate::remote::relay_node::node::SESSION_REVOKED;
@@ -142,11 +142,6 @@ fn test_session_limit() -> Option<Duration> {
 }
 
 const MAX_MESSAGE_SIZE: usize = 64 * 1024;
-/// Message limit on the daemon half of a ws-bridge session. The daemon forwards gateway
-/// messages whole, so this matches the gateway's largest message (browser screencast) and
-/// covers a terminal snapshot that carries the whole history ring as one message. Every other
-/// data half keeps [`MAX_MESSAGE_SIZE`].
-const WS_BRIDGE_DATA_MAX_MESSAGE: usize = 4 * 1024 * 1024;
 /// Most daemon capabilities read from one control upgrade, and the longest one kept.
 const MAX_DAEMON_CAPABILITIES: usize = 16;
 const MAX_DAEMON_CAPABILITY_LEN: usize = 64;
@@ -275,119 +270,6 @@ fn relay_timeout_response(stage: &'static str) -> Response {
     response
 }
 
-/// Is this forwarded request a non-idempotent reference-chat mutation (submit, stop, answer)?
-///
-/// The host runs such a transaction on its own task, so once the relay has forwarded the
-/// request, losing the answer does not mean the pane was left untouched.
-fn reference_chat_mutation(method: &Method, path: &str) -> bool {
-    let route = path.split('?').next().unwrap_or_default();
-    *method == Method::POST
-        && matches!(
-            route
-                .strip_prefix("/api/v1/")
-                .map(|route| route.split('/').collect::<Vec<_>>())
-                .as_deref(),
-            Some([
-                "reference-chat",
-                _,
-                "submit" | "stop" | "answer" | "control"
-            ])
-        )
-}
-
-/// Pane input and E2E writes have unknown outcomes when their replies are dropped.
-/// Wait and events are reads: a dropped reply stays a gateway timeout.
-fn agent_control_mutation(method: &Method, path: &str) -> bool {
-    let route = path.split('?').next().unwrap_or_default();
-    *method == Method::POST
-        && matches!(
-            route
-                .strip_prefix("/api/v1/")
-                .map(|route| route.split('/').collect::<Vec<_>>())
-                .as_deref(),
-            Some([
-                "agent-control",
-                "sessions",
-                _,
-                "send" | "answer" | "stop" | "scheduled-send"
-            ]) | Some(["agent-control", "inbox", _, "answer"])
-                | Some(["worktrees", "commit" | "push" | "land"])
-                | Some(["github", "pr", "create" | "merge"])
-                | Some(["sessions", _, "stop"])
-                | Some(["supervisor", "decisions", _, "answer"])
-        )
-}
-
-fn outcome_unknown_mutation(method: &Method, path: &str) -> bool {
-    reference_chat_mutation(method, path)
-        || agent_control_mutation(method, path)
-        || supervisor_chat_turn(method, path)
-}
-
-/// A supervisor chat send runs a harness turn on the holder: a dropped reply after forwarding is
-/// outcome-unknown (the client retries with the same `requestId`, which the holder runs once).
-fn supervisor_chat_turn(method: &Method, path: &str) -> bool {
-    let route = path.split('?').next().unwrap_or_default();
-    *method == Method::POST
-        && route
-            .strip_prefix("/api/v1/")
-            .map(|rest| rest.split('/').collect::<Vec<_>>())
-            .is_some_and(|parts| {
-                matches!(
-                    parts.as_slice(),
-                    ["supervisor", "chat", "threads", id, "turns"] if !id.is_empty()
-                )
-            })
-}
-
-/// Whether `path` (with or without its query) is the agent-control `wait` long-poll.
-fn agent_control_wait_route(path: &str) -> bool {
-    let route = path.split_once('?').map_or(path, |(route, _)| route);
-    route.strip_prefix("/api/v1/").is_some_and(|route| {
-        matches!(
-            route.split('/').collect::<Vec<_>>().as_slice(),
-            ["agent-control", "sessions", _, "wait"]
-        )
-    })
-}
-
-/// A `wait` may block for the clamped timeout. The relay budget covers that plus a margin,
-/// and never more than five minutes plus that margin.
-fn agent_control_wait_budget(path: &str) -> Option<Duration> {
-    let (route, query) = path.split_once('?')?;
-    if !agent_control_wait_route(route) {
-        return None;
-    }
-    let timeout_ms = query.split('&').find_map(|field| {
-        let (key, value) = field.split_once('=')?;
-        (key == "timeoutMs")
-            .then(|| value.parse::<u64>().ok())
-            .flatten()
-    })?;
-    let clamped = timeout_ms.min(ferryx_agent_control_proto::policy::AGENT_CONTROL_TIMEOUT_MAX_MS);
-    Some(Duration::from_millis(clamped) + Duration::from_secs(15))
-}
-
-/// The frozen ScopeResult failure a forwarded reference-chat mutation answers with when the
-/// relay lost the host's answer: the host may have typed it, so it is never retried as unsent.
-fn reference_chat_outcome_unknown(request_id: &str) -> Response {
-    (
-        StatusCode::CONFLICT,
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(serde_json::json!({
-            "ok": false,
-            "error": {
-                "code": crate::remote::reference_chat::types::REFERENCE_OUTCOME_UNKNOWN_CODE,
-                "message": "the relay lost the host's answer after forwarding the request; it may have been applied",
-                "retryable": false,
-                "details": serde_json::Value::Null,
-            },
-            "requestId": request_id,
-        })),
-    )
-        .into_response()
-}
-
 /// Notification pushed down the control channel when a client asks to open
 /// a new session against this daemon.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -395,8 +277,8 @@ pub struct IncomingSessionNotice {
     pub session_id: String,
     #[serde(default)]
     pub opaque: bool,
-    /// Set only for a daemon that advertised `wsBridgeV2`: the data half carries a raw
-    /// WebSocket frame bridge (`WsBridgeOpen`) instead of a byte stream.
+    /// The data half carries a raw WebSocket frame bridge (`WsBridgeOpen`) instead of a byte
+    /// stream. This relay never sets it; daemons still serve the relays that do.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ws_bridge: bool,
 }
@@ -436,9 +318,6 @@ struct WaitingHalf {
     suspension: SuspensionSignal,
     /// The hash of the account session that opened this one.
     account_session: Option<String>,
-    /// Largest message the data half may send: [`WS_BRIDGE_DATA_MAX_MESSAGE`] for a ws-bridge
-    /// session, [`MAX_MESSAGE_SIZE`] for every other session.
-    data_max_message: usize,
 }
 
 /// The account enrollment that a machine was admitted under, or that it got while connected.
@@ -1324,16 +1203,7 @@ impl RelayState {
             return Ok(DeviceTokenCheck::Refused);
         };
         headers.insert(header::AUTHORIZATION, value);
-        let response = proxy_http(
-            self,
-            machine_id,
-            None,
-            Method::GET,
-            "/api/v1/devices",
-            headers,
-            Vec::new(),
-        )
-        .await?;
+        let response = proxy_http(self, machine_id, None, "/api/v1/devices", headers).await?;
         if response.status().is_success() {
             self.register_device_token(machine_id, token);
             Ok(DeviceTokenCheck::Authorized)
@@ -2004,7 +1874,6 @@ impl RelayState {
                 active: false,
                 suspension: new_suspension_signal(),
                 account_session: None,
-                data_max_message: MAX_MESSAGE_SIZE,
             },
         );
         Ok(())
@@ -2065,16 +1934,6 @@ impl RelayState {
         let mut loads = self.inner.nodes.loads();
         loads.insert(CONTROL_NODE_ID.to_string(), own);
         loads
-    }
-
-    /// The largest message the data half of `session_id` may send; the default for an unknown
-    /// session.
-    fn session_data_max_message(&self, session_id: &str) -> usize {
-        self.inner
-            .pending_sessions
-            .lock()
-            .get(session_id)
-            .map_or(MAX_MESSAGE_SIZE, |waiting| waiting.data_max_message)
     }
 
     /// The lifetime a splice of `session_id` gets; the default for an unknown session.
@@ -2197,25 +2056,10 @@ impl RelayState {
         machine: &str,
         expected_generation: Option<u64>,
     ) -> Result<(WebSocket, SessionGuard, u64), StatusCode> {
-        self.open_session_channel_with(machine, expected_generation, false)
-            .await
-            .map(|(socket, guard, control_generation, _)| (socket, guard, control_generation))
-    }
-
-    /// Like [`Self::open_session_channel_at`]. With `ws_bridge` the session is offered as a
-    /// ws-bridge session, but only when the very control generation the notice goes to
-    /// advertised [`DAEMON_WS_BRIDGE_BATCHED_CAPABILITY`]; the returned flag says which kind the
-    /// daemon was told to serve.
-    async fn open_session_channel_with(
-        &self,
-        machine: &str,
-        expected_generation: Option<u64>,
-        requested_ws_bridge: bool,
-    ) -> Result<(WebSocket, SessionGuard, u64, bool), StatusCode> {
-        // The relay's own proxied channel is plaintext by construction: this is the legacy
-        // `/host/...` path, where the relay itself speaks HTTP to the machine. Encrypted
-        // sessions are only issued to clients through `attach_session_handler` (`?e2e=1`),
-        // because the relay holds no attach key and cannot run the Noise handshake itself.
+        // The relay's own channel is plaintext by construction: the relay itself speaks HTTP to
+        // the machine here. Encrypted sessions are only issued to clients through
+        // `attach_session_handler` (`?e2e=1`), because the relay holds no attach key and cannot
+        // run the Noise handshake itself.
         let session_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
         let generation = self.inner.next_generation.fetch_add(1, Ordering::Relaxed);
@@ -2226,7 +2070,6 @@ impl RelayState {
             generation,
         };
         let control_generation;
-        let ws_bridge;
         {
             let channels = self.inner.control_channels.lock();
             let channel = channels.get(machine).ok_or(StatusCode::NOT_FOUND)?;
@@ -2236,8 +2079,6 @@ impl RelayState {
                 return Err(StatusCode::GONE);
             }
             control_generation = channel.generation;
-            ws_bridge =
-                requested_ws_bridge && channel.supports(DAEMON_WS_BRIDGE_BATCHED_CAPABILITY);
             let mut sessions = self.inner.pending_sessions.lock();
             if pending_budget_exhausted(&sessions, machine) {
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -2256,11 +2097,6 @@ impl RelayState {
                     session_kind: SessionKind::Http,
                     suspension: new_suspension_signal(),
                     account_session: None,
-                    data_max_message: if ws_bridge {
-                        WS_BRIDGE_DATA_MAX_MESSAGE
-                    } else {
-                        MAX_MESSAGE_SIZE
-                    },
                 },
             );
             channel
@@ -2268,7 +2104,7 @@ impl RelayState {
                 .try_send(IncomingSessionNotice {
                     session_id,
                     opaque: false,
-                    ws_bridge,
+                    ws_bridge: false,
                 })
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         }
@@ -2278,7 +2114,7 @@ impl RelayState {
             // dropped sender is the same pairing timeout, reported with its stage.
             Err(_) | Ok(Err(_)) => return Err(StatusCode::GATEWAY_TIMEOUT),
         };
-        Ok((socket, guard, control_generation, ws_bridge))
+        Ok((socket, guard, control_generation))
     }
 }
 
@@ -2629,15 +2465,6 @@ const STREAM_MIN_BODY: usize = 64 * 1024;
 const STREAM_CHUNK_MAX: usize = 64 * 1024;
 const STREAM_QUEUE_CHUNKS: usize = 8;
 
-/// How large a forwarded response one reference-chat route may return.
-const REFERENCE_CHAT_RELAY_RESPONSE_MAX: usize =
-    (crate::scoped_contracts::ATTACHMENT_MAX_FILE_BYTES as usize).div_ceil(3) * 4 + 64 * 1024;
-
-/// Is this forwarded path one of the reference-chat routes?
-fn reference_chat_http_path(path: &str) -> bool {
-    path.starts_with("reference-chat/")
-}
-
 fn hop_header(name: &str, headers: &HeaderMap) -> bool {
     matches!(
         name,
@@ -2656,22 +2483,18 @@ fn hop_header(name: &str, headers: &HeaderMap) -> bool {
     })
 }
 
+/// Sends `GET path` to `machine` over a data channel and returns the response.
 async fn proxy_http(
     state: &RelayState,
     machine: &str,
     expected_generation: Option<u64>,
-    method: Method,
     path: &str,
     headers: HeaderMap,
-    body: Vec<u8>,
 ) -> Result<Response, StatusCode> {
     // HTTP/1.1 defaults to keep-alive, so a cleanly framed response leaves the
     // data channel reusable for the next request to the same machine.
-    let mut raw = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n",
-        body.len()
-    )
-    .into_bytes();
+    let mut raw =
+        format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n").into_bytes();
     for (name, value) in &headers {
         if name == "host" || name == "content-length" || hop_header(name.as_str(), &headers) {
             continue;
@@ -2682,121 +2505,50 @@ async fn proxy_http(
         raw.extend_from_slice(b"\r\n");
     }
     raw.extend_from_slice(b"\r\n");
-    let mutation = outcome_unknown_mutation(&method, path);
-    let request_id = if mutation {
-        serde_json::from_slice::<serde_json::Value>(&body)
-            .ok()
-            .and_then(|body| body.get("requestId")?.as_str().map(str::to_owned))
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-    // Set once the request is handed to a fresh channel: from then on the host may act on it.
-    let forwarded = std::sync::atomic::AtomicBool::new(false);
-    // Set once any attached data channel (pooled or fresh) carries the request, so a budget
-    // that runs out afterwards is an upstream timeout rather than a pairing timeout.
-    let attached = std::sync::atomic::AtomicBool::new(false);
-    raw.extend(body);
     // Shared by the pooled attempt and its fresh-channel replay; each WebSocket message is a
     // slice of it rather than a copy.
     let raw = Bytes::from(raw);
-    let head = method == Method::HEAD;
-    // An outcome-unknown mutation keeps its all-or-nothing answer, so it is never streamed.
-    let stream = !mutation && stream_http_enabled();
-    let max_response = if path
-        .strip_prefix("/api/v1/")
-        .is_some_and(reference_chat_http_path)
-    {
-        REFERENCE_CHAT_RELAY_RESPONSE_MAX
-    } else {
-        MAX_HTTP_SIZE
-    };
+    let stream = stream_http_enabled();
     let transfer = async {
-        // Only safe methods ride an idle channel: if it turns out to be dead
-        // before any response byte arrives, the request is replayed on a fresh
-        // channel, which must never repeat a mutation. A long-poll is excluded too: its
-        // first byte arrives only when the host has news, so the dead-channel probe would
-        // read every quiet poll as a dead channel and send it twice.
-        let long_poll = agent_control_wait_route(path);
-        if matches!(method, Method::GET | Method::HEAD) && !long_poll {
-            if let Some((socket, control_generation)) =
-                state.take_pooled_data(machine, expected_generation)
-            {
-                attached.store(true, Ordering::SeqCst);
-                // An idle channel can die silently (a NAT drops it): bound the wait for its
-                // first response byte, then replay this safe request on a fresh channel.
-                match http_round_trip(
-                    socket,
-                    &raw,
-                    head,
-                    max_response,
-                    Some(POOLED_FIRST_RESPONSE_TIMEOUT),
-                    stream,
-                )
-                .await
-                {
-                    Ok(RoundTrip::Complete(response, reusable)) => {
-                        if let Some(socket) = reusable {
-                            state.return_pooled_data(machine, control_generation, socket);
-                        }
-                        return Ok(response);
+        if let Some((socket, control_generation)) =
+            state.take_pooled_data(machine, expected_generation)
+        {
+            // An idle channel can die silently (a NAT drops it): bound the wait for its
+            // first response byte, then replay the request on a fresh channel.
+            match http_round_trip(socket, &raw, Some(POOLED_FIRST_RESPONSE_TIMEOUT), stream).await {
+                Ok(RoundTrip::Complete(response, reusable)) => {
+                    if let Some(socket) = reusable {
+                        state.return_pooled_data(machine, control_generation, socket);
                     }
-                    Ok(RoundTrip::Streaming(body)) => {
-                        return Ok(body.into_response(
-                            state,
-                            machine,
-                            control_generation,
-                            None,
-                            max_response,
-                        ));
-                    }
-                    Err(RoundTripError::Unanswered) => {}
-                    Err(RoundTripError::Failed(status)) => return Err(status),
+                    return Ok(response);
                 }
+                Ok(RoundTrip::Streaming(body)) => {
+                    return Ok(body.into_response(state, machine, control_generation, None));
+                }
+                Err(RoundTripError::Unanswered) => {}
+                Err(RoundTripError::Failed(status)) => return Err(status),
             }
         }
         let (socket, guard, control_generation) = state
             .open_session_channel_at(machine, expected_generation)
             .await?;
-        forwarded.store(true, Ordering::SeqCst);
-        attached.store(true, Ordering::SeqCst);
-        match http_round_trip(socket, &raw, head, max_response, None, stream).await {
+        match http_round_trip(socket, &raw, None, stream).await {
             Ok(RoundTrip::Complete(response, reusable)) => {
                 if let Some(socket) = reusable {
                     state.return_pooled_data(machine, control_generation, socket);
                 }
                 Ok(response)
             }
-            Ok(RoundTrip::Streaming(body)) => Ok(body.into_response(
-                state,
-                machine,
-                control_generation,
-                Some(guard),
-                max_response,
-            )),
-            Err(RoundTripError::Unanswered) if mutation => {
-                Ok(reference_chat_outcome_unknown(&request_id))
+            Ok(RoundTrip::Streaming(body)) => {
+                Ok(body.into_response(state, machine, control_generation, Some(guard)))
             }
             Err(RoundTripError::Unanswered) => Err(StatusCode::BAD_GATEWAY),
-            Err(RoundTripError::Failed(_)) if mutation => {
-                Ok(reference_chat_outcome_unknown(&request_id))
-            }
             Err(RoundTripError::Failed(status)) => Err(status),
         }
     };
-    // Machine Git mutations have a 30-second child deadline. Leave time for
-    // admission and the final response without relaxing socket write deadlines.
-    // A reference-chat mutation may wait behind earlier input for the host's own
-    // REFERENCE_SUBMIT_DEADLINE_MS before it types, so its budget covers that wait.
-    let budget = if mutation {
-        Duration::from_millis(crate::remote::reference_chat::input::REFERENCE_SUBMIT_DEADLINE_MS)
-            + Duration::from_secs(15)
-    } else if let Some(wait) = agent_control_wait_budget(path) {
-        wait
-    } else {
-        Duration::from_secs(40)
-    };
-    match timeout(budget, transfer).await {
+    // Longer than SESSION_PAIRING_TIMEOUT, so a machine that never attaches is reported as a
+    // pairing timeout and not as a slow upstream.
+    match timeout(Duration::from_secs(40), transfer).await {
         Ok(Ok(response)) => Ok(response),
         Ok(Err(StatusCode::GATEWAY_TIMEOUT)) => {
             Ok(relay_timeout_response(RELAY_STAGE_DATA_PAIRING_TIMEOUT))
@@ -2804,14 +2556,6 @@ async fn proxy_http(
         // The relay's own refusals keep their status but carry the typed machine envelope, so
         // a client can tell "machine offline" from a missing route.
         Ok(Err(status)) => relay_refusal(status).ok_or(status),
-        Err(_) if mutation && forwarded.load(Ordering::SeqCst) => {
-            Ok(reference_chat_outcome_unknown(&request_id))
-        }
-        // The budget ran out before a data channel ever carried the request: the machine
-        // never attached, which is a pairing timeout, not a slow upstream.
-        Err(_) if !attached.load(Ordering::SeqCst) => {
-            Ok(relay_timeout_response(RELAY_STAGE_DATA_PAIRING_TIMEOUT))
-        }
         Err(_) => Ok(relay_timeout_response(
             RELAY_STAGE_UPSTREAM_TRANSFER_TIMEOUT,
         )),
@@ -2869,8 +2613,6 @@ fn stream_http_enabled() -> bool {
 async fn http_round_trip(
     mut socket: WebSocket,
     raw: &Bytes,
-    head: bool,
-    max_response: usize,
     // When set, an empty response after this long is `Unanswered` (the channel is presumed
     // dead before the host saw the request).
     first_response_timeout: Option<Duration>,
@@ -2916,10 +2658,10 @@ async fn http_round_trip(
             Some(Ok(_)) => continue,
             Some(Err(_)) => return Err(lost(&response)),
         };
-        if response.len() > max_response {
+        if response.len() > MAX_HTTP_SIZE {
             return Err(RoundTripError::Failed(StatusCode::BAD_GATEWAY));
         }
-        if !eof && !progress.may_be_complete(&response, head) {
+        if !eof && !progress.may_be_complete(&response) {
             // The tracker located the final head and its body is still incomplete.
             if stream
                 && !progress.parse_always
@@ -2928,16 +2670,14 @@ async fn http_round_trip(
                     Some(BodyProgress::Until(_) | BodyProgress::Chunk(_) | BodyProgress::Eof)
                 )
             {
-                match parse_response_head(&response, head, max_response)
-                    .map_err(RoundTripError::Failed)?
-                {
+                match parse_response_head(&response).map_err(RoundTripError::Failed)? {
                     Some(parsed)
                         if !matches!(
                             parsed.framing,
                             BodyFraming::Length(length) if length <= STREAM_MIN_BODY
                         ) =>
                     {
-                        let reusable_len = reusable_response_length(&response, head);
+                        let reusable_len = reusable_response_length(&response);
                         return Ok(RoundTrip::Streaming(StreamingResponse {
                             socket,
                             head: parsed,
@@ -2952,10 +2692,8 @@ async fn http_round_trip(
             }
             continue;
         }
-        if let Some(parsed) = parse_http_response_within(&response, head, eof, max_response)
-            .map_err(RoundTripError::Failed)?
-        {
-            let reusable = !eof && response_is_reusable(&response, head);
+        if let Some(parsed) = parse_http_response(&response, eof).map_err(RoundTripError::Failed)? {
+            let reusable = !eof && response_is_reusable(&response);
             return Ok(RoundTrip::Complete(parsed, reusable.then_some(socket)));
         }
         if eof {
@@ -2987,7 +2725,6 @@ impl StreamingResponse {
         machine: &str,
         control_generation: u64,
         guard: Option<SessionGuard>,
-        max_response: usize,
     ) -> Response {
         let mut suspension = match &guard {
             Some(guard) => state.session_suspension_receiver(&guard.session_id),
@@ -3009,7 +2746,7 @@ impl StreamingResponse {
         let machine = machine.to_owned();
         ferryx_foundation::task::spawn(async move {
             let _guard = guard;
-            match pump_streamed_body(self, &tx, &mut suspension, max_response).await {
+            match pump_streamed_body(self, &tx, &mut suspension).await {
                 Ok(reusable) => {
                     if let Some(socket) = reusable {
                         state.return_pooled_data(&machine, control_generation, socket);
@@ -3060,7 +2797,6 @@ async fn pump_streamed_body(
     streaming: StreamingResponse,
     tx: &mpsc::Sender<Bytes>,
     suspension: &mut watch::Receiver<Option<String>>,
-    max_response: usize,
 ) -> Result<Option<WebSocket>, &'static str> {
     let StreamingResponse {
         mut socket,
@@ -3068,7 +2804,7 @@ async fn pump_streamed_body(
         received,
         reusable_len,
     } = streaming;
-    let mut decoder = BodyDecoder::new(head.framing, max_response);
+    let mut decoder = BodyDecoder::new(head.framing);
     let mut wire = received.len();
     let mut pending = Bytes::from(received).slice(head.body_start..);
     let deadline = tokio::time::Instant::now() + STREAMED_BODY_DEADLINE;
@@ -3108,7 +2844,7 @@ async fn pump_streamed_body(
             Some(Err(_)) => return Err("the host channel failed"),
         };
         wire += bytes.len();
-        if wire > max_response {
+        if wire > MAX_HTTP_SIZE {
             return Err("the response passed the relay cap");
         }
         pending = if pending.is_empty() {
@@ -3151,7 +2887,7 @@ async fn send_body_piece(
 /// in many WebSocket messages is scanned once instead of re-parsed from its first byte on
 /// every message (quadratic in the response size).
 ///
-/// It only decides when a full parse can succeed: `parse_http_response_within` stays the one
+/// It only decides when a full parse can succeed: `parse_http_response` stays the one
 /// parser, and anything this tracker does not understand is handed to it at once.
 #[derive(Default)]
 struct ResponseProgress {
@@ -3194,7 +2930,7 @@ fn find_from(raw: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
 
 /// How the response whose header block is `block` is delimited, or `None` when the parser
 /// should judge it (it rejects what this cannot classify).
-fn response_framing(block: &[u8], head: bool) -> Option<Framing> {
+fn response_framing(block: &[u8]) -> Option<Framing> {
     let text = std::str::from_utf8(block).ok()?;
     let mut lines = text.split("\r\n");
     let mut status_line = lines.next()?.split_whitespace();
@@ -3206,7 +2942,7 @@ fn response_framing(block: &[u8], head: bool) -> Option<Framing> {
     if (100..200).contains(&status) {
         return Some(Framing::Informational);
     }
-    if head || status == 204 || status == 304 {
+    if status == 204 || status == 304 {
         return Some(Framing::Empty);
     }
     let mut chunked = false;
@@ -3235,7 +2971,7 @@ fn response_framing(block: &[u8], head: bool) -> Option<Framing> {
 impl ResponseProgress {
     /// False only while `raw` is provably not yet one complete response; true means a full
     /// parse is worth running.
-    fn may_be_complete(&mut self, raw: &[u8], head: bool) -> bool {
+    fn may_be_complete(&mut self, raw: &[u8]) -> bool {
         if self.parse_always {
             return true;
         }
@@ -3247,7 +2983,7 @@ impl ResponseProgress {
                         return false;
                     };
                     let end = at + 4;
-                    match response_framing(&raw[self.block..at], head) {
+                    match response_framing(&raw[self.block..at]) {
                         Some(Framing::Informational) => {
                             self.informational += 1;
                             if self.informational > MAX_INFORMATIONAL_RESPONSES {
@@ -3305,13 +3041,13 @@ impl ResponseProgress {
 
 /// True only when `raw` is exactly one complete HTTP/1.1 keep-alive response
 /// whose length is fixed by its headers, so no stray bytes stay on the channel.
-fn response_is_reusable(raw: &[u8], head: bool) -> bool {
-    reusable_response_length(raw, head) == Some(raw.len())
+fn response_is_reusable(raw: &[u8]) -> bool {
+    reusable_response_length(raw) == Some(raw.len())
 }
 
 /// The wire length of the response that starts `raw` when it is an HTTP/1.1 keep-alive response
 /// whose length is fixed by its headers, or `None` when its channel must not carry another one.
-fn reusable_response_length(raw: &[u8], head: bool) -> Option<usize> {
+fn reusable_response_length(raw: &[u8]) -> Option<usize> {
     let end = raw.windows(4).position(|b| b == b"\r\n\r\n")?;
     let text = std::str::from_utf8(&raw[..end]).ok()?;
     let mut lines = text.split("\r\n");
@@ -3344,7 +3080,7 @@ fn reusable_response_length(raw: &[u8], head: bool) -> Option<usize> {
             }
         }
     }
-    let body = if head || status == 204 || status == 304 {
+    let body = if status == 204 || status == 304 {
         0
     } else {
         length?
@@ -3353,23 +3089,12 @@ fn reusable_response_length(raw: &[u8], head: bool) -> Option<usize> {
 }
 
 /// Decode HTTP framing independently of WebSocket message boundaries.
-#[cfg(test)]
-fn parse_http_response(raw: &[u8], head: bool, eof: bool) -> Result<Option<Response>, StatusCode> {
-    parse_http_response_within(raw, head, eof, MAX_HTTP_SIZE)
-}
-
-/// Decode HTTP framing with an explicit body bound (see REFERENCE_CHAT_RELAY_RESPONSE_MAX).
-fn parse_http_response_within(
-    raw: &[u8],
-    head: bool,
-    eof: bool,
-    max_body: usize,
-) -> Result<Option<Response>, StatusCode> {
-    let Some(parsed) = parse_response_head(raw, head, max_body)? else {
+fn parse_http_response(raw: &[u8], eof: bool) -> Result<Option<Response>, StatusCode> {
+    let Some(parsed) = parse_response_head(raw)? else {
         return Ok(None);
     };
     let data = &raw[parsed.body_start..];
-    let mut decoder = BodyDecoder::new(parsed.framing, max_body);
+    let mut decoder = BodyDecoder::new(parsed.framing);
     let mut body = Vec::new();
     decoder.decode(data, |range| body.extend_from_slice(&data[range]))?;
     if !decoder.finished(eof) {
@@ -3402,11 +3127,7 @@ enum BodyFraming {
 }
 
 /// Parses the final response head at the start of `raw`, or `None` while it is incomplete.
-fn parse_response_head(
-    raw: &[u8],
-    head: bool,
-    max_body: usize,
-) -> Result<Option<ResponseHead>, StatusCode> {
+fn parse_response_head(raw: &[u8]) -> Result<Option<ResponseHead>, StatusCode> {
     let bad = StatusCode::BAD_GATEWAY;
     // Informational (1xx) blocks precede the final response. Skip them iteratively, and
     // refuse a host that sends more than a handful: each one used to be a recursive call.
@@ -3444,8 +3165,7 @@ fn parse_response_head(
             value.trim().parse().map_err(|_| bad)?,
         );
     }
-    let framing = if head || status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED
-    {
+    let framing = if status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED {
         BodyFraming::Empty
     } else if let Some(encoding) = headers.get("transfer-encoding") {
         // Coding names are case-insensitive. Only plain chunked is accepted: the relay cannot
@@ -3463,7 +3183,7 @@ fn parse_response_head(
         BodyFraming::Chunked
     } else if let Some(length) = headers.get("content-length") {
         let length: usize = length.to_str().map_err(|_| bad)?.parse().map_err(|_| bad)?;
-        if length > max_body {
+        if length > MAX_HTTP_SIZE {
             return Err(bad);
         }
         BodyFraming::Length(length)
@@ -3483,8 +3203,6 @@ fn parse_response_head(
 /// consumed; an incomplete chunk-size line or trailer section stays unconsumed.
 struct BodyDecoder {
     state: BodyState,
-    /// Largest accepted chunk size.
-    max_chunk: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -3499,14 +3217,14 @@ enum BodyState {
 }
 
 impl BodyDecoder {
-    fn new(framing: BodyFraming, max_chunk: usize) -> Self {
+    fn new(framing: BodyFraming) -> Self {
         let state = match framing {
             BodyFraming::Empty | BodyFraming::Length(0) => BodyState::Done,
             BodyFraming::Length(length) => BodyState::Length(length),
             BodyFraming::Chunked => BodyState::ChunkSize,
             BodyFraming::UntilEof => BodyState::UntilEof,
         };
-        Self { state, max_chunk }
+        Self { state }
     }
 
     /// True once the body has ended; a body delimited by the channel closing ends at `eof`.
@@ -3572,7 +3290,7 @@ impl BodyDecoder {
                         .next()
                         .ok_or(bad)?;
                     let size = usize::from_str_radix(size, 16).map_err(|_| bad)?;
-                    if size > self.max_chunk {
+                    if size > MAX_HTTP_SIZE {
                         return Err(bad);
                     }
                     at = end + 2;
@@ -5108,15 +4826,9 @@ fn upgrade_half(
         generation,
     };
     let lifetime = guard.state.session_lifetime(&guard.session_id);
-    // Only a ws-bridge session's data half carries whole gateway messages above the default.
-    let max_message = if kind == HalfKind::Data {
-        guard.state.session_data_max_message(&guard.session_id)
-    } else {
-        MAX_MESSAGE_SIZE
-    };
     Ok(ws
-        .max_message_size(max_message)
-        .max_frame_size(max_message)
+        .max_message_size(MAX_MESSAGE_SIZE)
+        .max_frame_size(MAX_MESSAGE_SIZE)
         .read_buffer_size(SESSION_READ_BUFFER)
         .on_upgrade(move |socket| handle_half_socket(socket, guard, outcome, kind, lifetime)))
 }
@@ -5958,53 +5670,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_e2e_mutations_have_unknown_outcomes_on_dropped_replies() {
-        for path in [
-            "/api/v1/agent-control/inbox/inbox-123/answer",
-            "/api/v1/agent-control/sessions/sess-123/scheduled-send",
-            "/api/v1/worktrees/commit",
-            "/api/v1/worktrees/push",
-            "/api/v1/worktrees/land",
-            "/api/v1/github/pr/create",
-            "/api/v1/github/pr/merge",
-        ] {
-            assert!(outcome_unknown_mutation(&Method::POST, path), "{path}");
-            assert!(outcome_unknown_mutation(
-                &Method::POST,
-                &format!("{path}?requestId=r-1")
-            ));
-            assert!(!outcome_unknown_mutation(&Method::GET, path), "{path}");
-        }
-        assert!(!outcome_unknown_mutation(
-            &Method::POST,
-            "/api/v1/worktrees/status"
-        ));
-        assert!(!outcome_unknown_mutation(
-            &Method::POST,
-            "/api/v1/github/pr/list"
-        ));
-    }
-
-    #[test]
-    fn test_supervisor_chat_send_is_outcome_unknown_on_a_dropped_reply() {
-        let turns = "/api/v1/supervisor/chat/threads/thr-1/turns";
-        assert!(outcome_unknown_mutation(&Method::POST, turns));
-        assert!(outcome_unknown_mutation(
-            &Method::POST,
-            &format!("{turns}?requestId=r-1")
-        ));
-        assert!(!outcome_unknown_mutation(&Method::GET, turns));
-        assert!(!outcome_unknown_mutation(
-            &Method::POST,
-            "/api/v1/supervisor/chat/threads"
-        ));
-        assert!(!outcome_unknown_mutation(
-            &Method::POST,
-            "/api/v1/supervisor/memories"
-        ));
-    }
-
-    #[test]
     fn paste_upload_chunk_fits_the_forwarded_body_cap() {
         let request = crate::remote::machine_protocol::PasteUploadChunkRequest {
             request_id: "3941b9de-b16d-4d9a-ae0a-118f90fd91f4".into(),
@@ -6041,8 +5706,8 @@ pub(crate) mod tests {
             assert_socket_rejected(&base, "/tunnel/data/missing", StatusCode::TOO_MANY_REQUESTS).await;
             for window in 0..2 {
                 for request in 0..30 {
-                    let http = proxy_http(&state, "load", Some(generation), Method::GET,
-                        "/api/v1/fs/directories?path=%2Ftmp", HeaderMap::new(), Vec::new());
+                    let http = proxy_http(&state, "load", Some(generation),
+                        "/api/v1/fs/directories?path=%2Ftmp", HeaderMap::new());
                     let peer = async {
                         let notice = notices.recv().await.unwrap();
                         let (mut data, _) = tokio_tungstenite::connect_async(format!("{base}/tunnel/data/{}", notice.session_id)).await.unwrap();
@@ -6117,269 +5782,38 @@ pub(crate) mod tests {
             state,
             machine,
             Some(generation),
-            Method::GET,
             "/api/v1/capabilities",
             HeaderMap::new(),
-            Vec::new(),
         )
         .await
         .unwrap()
         .status()
     }
 
-    // rs-input-screen-r22-1
     #[tokio::test]
-    async fn a_forwarded_reference_chat_submit_whose_answer_is_lost_reports_outcome_unknown() {
+    async fn a_truncated_response_is_a_bad_gateway_and_is_not_replayed() {
         let state = test_state(vec![]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let (generation, mut notices, _grants) =
-            state.register_control_channel("submit-host".into());
-        let path = "/api/v1/reference-chat/sess-1/submit?hostId=h";
-        let http = proxy_http(
-            &state,
-            "submit-host",
-            Some(generation),
-            Method::POST,
-            path,
-            HeaderMap::new(),
-            br#"{"requestId":"req-1","text":"hi"}"#.to_vec(),
+        let (generation, mut notices, _grants) = state.register_control_channel("cut".into());
+        let (response, ()) = tokio::join!(
+            get_path(&state, "cut", generation, "/api/v1/devices"),
+            async {
+                let (mut data, _) =
+                    accept_proxied_request(&base, &mut notices, b"GET /api/v1/devices").await;
+                send_wire(
+                    &mut data,
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"text\":",
+                )
+                .await;
+                data.close(None).await.unwrap();
+            }
         );
-        let peer = async {
-            let notice = notices.recv().await.unwrap();
-            let (mut data, _) = tokio_tungstenite::connect_async(format!(
-                "{base}/tunnel/data/{}",
-                notice.session_id
-            ))
-            .await
-            .unwrap();
-            let request = data.next().await.unwrap().unwrap().into_data();
-            assert!(request.starts_with(b"POST /api/v1/reference-chat/sess-1/submit"));
-            // The host received the submit, then the channel drops before any answer.
-            data.close(None).await.unwrap();
-        };
-        let (response, ()) = timeout(Duration::from_secs(10), async { tokio::join!(http, peer) })
-            .await
-            .unwrap();
-        let response = response.expect("a lost answer to a forwarded submit is not a bare 502");
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        let body: serde_json::Value =
-            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
-        assert_eq!(body["ok"], false);
-        assert_eq!(body["error"]["code"], "OPERATION_OUTCOME_UNKNOWN");
-        assert_eq!(body["error"]["retryable"], false);
-        assert_eq!(body["requestId"], "req-1");
-        state.unregister_control_channel("submit-host", generation);
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn a_forwarded_agent_control_send_whose_answer_is_lost_reports_outcome_unknown() {
-        let state = test_state(vec![]);
-        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let (generation, mut notices, _grants) =
-            state.register_control_channel("agent-host".into());
-        let path = "/api/v1/agent-control/sessions/s-1/send";
-        let http = proxy_http(
-            &state,
-            "agent-host",
-            Some(generation),
-            Method::POST,
-            path,
-            HeaderMap::new(),
-            br#"{"text":"hi","requestId":"agent-req-1"}"#.to_vec(),
-        );
-        let peer = async {
-            let notice = notices.recv().await.unwrap();
-            let (mut data, _) = tokio_tungstenite::connect_async(format!(
-                "{base}/tunnel/data/{}",
-                notice.session_id
-            ))
-            .await
-            .unwrap();
-            let request = data.next().await.unwrap().unwrap().into_data();
-            assert!(request.starts_with(b"POST /api/v1/agent-control/sessions/s-1/send"));
-            data.close(None).await.unwrap();
-        };
-        let (response, ()) = timeout(Duration::from_secs(10), async { tokio::join!(http, peer) })
-            .await
-            .unwrap();
-        let response = response.expect("a lost agent-control send is not a bare 502");
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        let body: serde_json::Value =
-            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
-        assert_eq!(body["error"]["code"], "OPERATION_OUTCOME_UNKNOWN");
-        assert_eq!(body["error"]["retryable"], false);
-        assert_eq!(body["requestId"], "agent-req-1");
-        state.unregister_control_channel("agent-host", generation);
-        server.abort();
-    }
-
-    #[test]
-    fn agent_control_and_reference_chat_mutations_are_recognized() {
-        assert!(!agent_control_mutation(
-            &Method::GET,
-            "/api/v1/agent-control/events"
-        ));
-        assert!(!agent_control_mutation(
-            &Method::GET,
-            "/api/v1/agent-control/sessions/s-1/wait?timeoutMs=1000"
-        ));
-        assert!(agent_control_mutation(
-            &Method::POST,
-            "/api/v1/agent-control/sessions/s-1/answer"
-        ));
-        assert!(reference_chat_mutation(
-            &Method::POST,
-            "/api/v1/reference-chat/sess-1/submit"
-        ));
-    }
-
-    async fn reference_chat_partial_response_case(method: Method, suffix: &str, partial: &[u8]) {
-        let state = test_state(vec![]);
-        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let (generation, mut notices, _grants) =
-            state.register_control_channel("r23-partial-host".into());
-        let path = format!("/api/v1/reference-chat/sess-1/{suffix}?hostId=h");
-        let mutation = method == Method::POST;
-        let expected_prefix = format!("{method} {path} HTTP/1.1\r\n");
-        let http = proxy_http(
-            &state,
-            "r23-partial-host",
-            Some(generation),
-            method,
-            &path,
-            HeaderMap::new(),
-            br#"{"requestId":"req-r23-partial","params":{}}"#.to_vec(),
-        );
-        let peer = async {
-            let notice = notices.recv().await.unwrap();
-            let (mut data, _) = tokio_tungstenite::connect_async(format!(
-                "{base}/tunnel/data/{}",
-                notice.session_id,
-            ))
-            .await
-            .unwrap();
-            let request = data.next().await.unwrap().unwrap().into_data();
-            assert!(request.starts_with(expected_prefix.as_bytes()));
-            data.send(TMessage::Binary(partial.to_vec().into()))
-                .await
-                .unwrap();
-            data.close(None).await.unwrap();
-        };
-        let (response, ()) = timeout(Duration::from_secs(10), async { tokio::join!(http, peer) })
-            .await
-            .unwrap();
-        if mutation {
-            let response = response.expect("a truncated mutation response is typed uncertainty");
-            assert_eq!(response.status(), StatusCode::CONFLICT);
-            let body: serde_json::Value =
-                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
-                    .unwrap();
-            assert_eq!(body["ok"], false);
-            assert_eq!(body["error"]["code"], "OPERATION_OUTCOME_UNKNOWN");
-            assert_eq!(body["error"]["retryable"], false);
-            assert_eq!(body["requestId"], "req-r23-partial");
-        } else {
-            assert_eq!(response.err(), Some(StatusCode::BAD_GATEWAY));
-        }
+        assert_eq!(response.err(), Some(StatusCode::BAD_GATEWAY));
         assert!(
             notices.try_recv().is_err(),
             "a partially answered request is never replayed"
         );
         assert!(state.inner.pending_sessions.lock().is_empty());
-        state.unregister_control_channel("r23-partial-host", generation);
-        server.abort();
-        assert!(server.await.unwrap_err().is_cancelled());
-    }
-
-    #[tokio::test]
-    async fn r23_truncated_reference_chat_mutations_report_outcome_unknown() {
-        for suffix in ["submit", "stop", "answer", "control"] {
-            for partial in [
-                b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n".as_slice(),
-                b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"ok\":true".as_slice(),
-            ] {
-                reference_chat_partial_response_case(Method::POST, suffix, partial).await;
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn r23_truncated_reference_chat_read_remains_bad_gateway() {
-        reference_chat_partial_response_case(
-            Method::GET,
-            "screen",
-            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"text\":",
-        )
-        .await;
-    }
-
-    /// rs-files-routes-8: a staged-file preview is base64 of up to ATTACHMENT_MAX_FILE_BYTES,
-    /// so the relay must return a reference-chat response well past the generic 8 MiB bound.
-    #[tokio::test]
-    async fn a_reference_chat_file_preview_larger_than_the_generic_cap_is_relayed() {
-        let state = test_state(vec![]);
-        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let (generation, mut notices, _grants) =
-            state.register_control_channel("preview-host".into());
-        let body = vec![b'A'; 11 * 1024 * 1024];
-        let path = "/api/v1/reference-chat/sess-1/files/att-1?hostId=h";
-        // The body is read while the host sends it: a streamed body only flows while it is read.
-        let http = async {
-            let response = proxy_http(
-                &state,
-                "preview-host",
-                Some(generation),
-                Method::GET,
-                path,
-                HeaderMap::new(),
-                Vec::new(),
-            )
-            .await?;
-            let status = response.status();
-            let body = to_bytes(response.into_body(), usize::MAX)
-                .await
-                .map_err(|_| StatusCode::BAD_GATEWAY)?;
-            Ok::<_, StatusCode>((status, body.len()))
-        };
-        let peer = async {
-            let notice = notices.recv().await.unwrap();
-            let (mut data, _) = tokio_tungstenite::connect_async(format!(
-                "{base}/tunnel/data/{}",
-                notice.session_id
-            ))
-            .await
-            .unwrap();
-            let request = data.next().await.unwrap().unwrap().into_data();
-            assert!(request.starts_with(b"GET /api/v1/reference-chat/sess-1/files/att-1"));
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-                body.len()
-            );
-            // The relay may hang up mid-body when it refuses the response; that refusal is what
-            // the status assertion below reports, so a send error here only ends the upload.
-            let _ = data.send(TMessage::Binary(head.into_bytes().into())).await;
-            for chunk in body.chunks(MAX_MESSAGE_SIZE) {
-                if data
-                    .send(TMessage::Binary(chunk.to_vec().into()))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            data
-        };
-        let (response, _data) =
-            timeout(Duration::from_secs(30), async { tokio::join!(http, peer) })
-                .await
-                .unwrap();
-        assert_eq!(
-            response,
-            Ok((StatusCode::OK, body.len())),
-            "an 11 MB reference-chat preview must be relayed, not refused"
-        );
-        state.unregister_control_channel("preview-host", generation);
         server.abort();
     }
 
@@ -6427,16 +5861,7 @@ pub(crate) mod tests {
         generation: u64,
         path: &str,
     ) -> Result<Response, StatusCode> {
-        proxy_http(
-            state,
-            machine,
-            Some(generation),
-            Method::GET,
-            path,
-            HeaderMap::new(),
-            Vec::new(),
-        )
-        .await
+        proxy_http(state, machine, Some(generation), path, HeaderMap::new()).await
     }
 
     fn pattern_body(len: usize) -> Vec<u8> {
@@ -6541,7 +5966,7 @@ pub(crate) mod tests {
             ("match-identity", identity, true),
             ("match-chunked", chunked, false),
         ] {
-            let buffered = parse_http_response(&wire, false, true).unwrap().unwrap();
+            let buffered = parse_http_response(&wire, true).unwrap().unwrap();
             let buffered = to_bytes(buffered.into_body(), usize::MAX).await.unwrap();
             assert_eq!(buffered[..], body[..]);
             let (generation, mut notices, _grants) = state.register_control_channel(machine.into());
@@ -6766,50 +6191,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn reference_chat_mutation_stays_buffered_and_outcome_unknown() {
-        let _env = STREAM_HTTP_ENV_LOCK.read().await;
-        let state = test_state(vec![]);
-        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let (generation, mut notices, _grants) =
-            state.register_control_channel("mutation-buffered".into());
-        let path = "/api/v1/reference-chat/sess-1/submit?hostId=h";
-        let http = proxy_http(
-            &state,
-            "mutation-buffered",
-            Some(generation),
-            Method::POST,
-            path,
-            HeaderMap::new(),
-            br#"{"requestId":"req-buffered","text":"hi"}"#.to_vec(),
-        );
-        let peer = async {
-            let (mut data, _) = accept_proxied_request(
-                &base,
-                &mut notices,
-                b"POST /api/v1/reference-chat/sess-1/submit",
-            )
-            .await;
-            // A body that streaming would start forwarding at once, then the channel is lost.
-            send_wire(
-                &mut data,
-                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"ok",
-            )
-            .await;
-            data.close(None).await.unwrap();
-        };
-        let (response, ()) = timeout(Duration::from_secs(10), async { tokio::join!(http, peer) })
-            .await
-            .unwrap();
-        let response = response.expect("a lost mutation answer is typed uncertainty");
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        let body: serde_json::Value =
-            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
-        assert_eq!(body["error"]["code"], "OPERATION_OUTCOME_UNKNOWN");
-        assert_eq!(body["requestId"], "req-buffered");
-        server.abort();
-    }
-
-    #[tokio::test]
     async fn head_phase_timeout_keeps_relay_stage_header() {
         let _env = STREAM_HTTP_ENV_LOCK.read().await;
         let state = test_state(vec![]);
@@ -6862,7 +6243,7 @@ pub(crate) mod tests {
         );
         let mut wire = head.clone().into_bytes();
         wire.extend_from_slice(&body);
-        let buffered = parse_http_response(&wire, false, true).unwrap().unwrap();
+        let buffered = parse_http_response(&wire, true).unwrap().unwrap();
         let (response, _data) = tokio::join!(
             get_path(&state, "stream-headers", generation, "/api/v1/capabilities"),
             async {
@@ -7228,22 +6609,6 @@ pub(crate) mod tests {
             "a dead idle channel must be replaced transparently"
         );
         assert_eq!(state.inner.data_pool.lock()["pool"].len(), 1);
-        // A POST must never be sent on an idle channel it might have to replay.
-        let post = proxy_http(
-            &state,
-            "pool",
-            Some(generation),
-            Method::POST,
-            "/api/v1/sessions",
-            HeaderMap::new(),
-            b"{}".to_vec(),
-        );
-        let (response, _second) = tokio::join!(
-            post,
-            fresh(&base, &mut notices, b"POST /api/v1/sessions HTTP/1.1\r\n")
-        );
-        assert_eq!(response.unwrap().status(), StatusCode::OK);
-        assert_eq!(state.inner.data_pool.lock()["pool"].len(), 2);
         // A reconnected control generation must not inherit the old channels.
         let (_newer, _rx, _g) = state.register_control_channel("pool".into());
         assert!(state.take_pooled_data("pool", None).is_none());
@@ -7253,13 +6618,13 @@ pub(crate) mod tests {
     #[test]
     fn chunked_transfer_coding_is_matched_case_insensitively() {
         let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
-        let parsed = parse_http_response(raw, false, false).unwrap().unwrap();
+        let parsed = parse_http_response(raw, false).unwrap().unwrap();
         assert_eq!(parsed.status(), StatusCode::OK);
         let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding:  CHUNKED \r\n\r\n0\r\n\r\n";
-        assert!(parse_http_response(raw, false, false).unwrap().is_some());
+        assert!(parse_http_response(raw, false).unwrap().is_some());
         let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n";
         assert_eq!(
-            parse_http_response(raw, false, false).err(),
+            parse_http_response(raw, false).err(),
             Some(StatusCode::BAD_GATEWAY)
         );
     }
@@ -7269,12 +6634,12 @@ pub(crate) mod tests {
         let final_response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
         let mut one = b"HTTP/1.1 100 Continue\r\n\r\n".to_vec();
         one.extend_from_slice(final_response);
-        let parsed = parse_http_response(&one, false, false).unwrap().unwrap();
+        let parsed = parse_http_response(&one, false).unwrap().unwrap();
         assert_eq!(parsed.status(), StatusCode::OK);
         let mut many = b"HTTP/1.1 100 Continue\r\n\r\n".repeat(50);
         many.extend_from_slice(final_response);
         assert_eq!(
-            parse_http_response(&many, false, false).err(),
+            parse_http_response(&many, false).err(),
             Some(StatusCode::BAD_GATEWAY)
         );
     }
@@ -7332,59 +6697,40 @@ pub(crate) mod tests {
 
     #[test]
     fn only_exactly_framed_keep_alive_responses_are_reusable() {
-        assert!(response_is_reusable(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
-            false
-        ));
-        assert!(response_is_reusable(
-            b"HTTP/1.1 204 No Content\r\n\r\n",
-            false
-        ));
-        assert!(response_is_reusable(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n",
-            true
-        ));
+        assert!(response_is_reusable(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"));
+        assert!(response_is_reusable(b"HTTP/1.1 204 No Content\r\n\r\n"));
         assert!(!response_is_reusable(
-            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}",
-            false
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}"
         ));
+        assert!(!response_is_reusable(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n{}"));
         assert!(!response_is_reusable(
-            b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n{}",
-            false
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
         ));
-        assert!(!response_is_reusable(
-            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
-            false
-        ));
-        assert!(!response_is_reusable(b"HTTP/1.1 200 OK\r\n\r\nbody", false));
-        assert!(!response_is_reusable(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}extra",
-            false
-        ));
+        assert!(!response_is_reusable(b"HTTP/1.1 200 OK\r\n\r\nbody"));
+        assert!(!response_is_reusable(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}extra"));
     }
 
     /// Fed one byte at a time, the framing tracker must never hold back a response the parser
     /// already accepts, or a round trip would wait for bytes that never come.
     #[test]
     fn response_progress_never_withholds_a_complete_response() {
-        let cases: &[(&[u8], bool)] = &[
-            (b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", false),
-            (b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", false),
-            (b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n", true),
-            (b"HTTP/1.1 204 No Content\r\n\r\n", false),
-            (b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", false),
-            (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nwiki\r\n5;ext=1\r\npedia\r\n0\r\n\r\n", false),
-            (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\nContent-Length: 3\r\n\r\n3\r\nabc\r\n0\r\nX-Trailer: 1\r\n\r\n", false),
-            (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nzz", false),
-            (b"HTTP/1.1 101 Switching Protocols\r\n\r\n", false),
-            (b"HTTP/1.1 200 OK\r\nContent-Length: nope\r\n\r\n", false),
+        let cases: &[&[u8]] = &[
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+            b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n",
+            b"HTTP/1.1 204 No Content\r\n\r\n",
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nwiki\r\n5;ext=1\r\npedia\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\nContent-Length: 3\r\n\r\n3\r\nabc\r\n0\r\nX-Trailer: 1\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nzz",
+            b"HTTP/1.1 101 Switching Protocols\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: nope\r\n\r\n",
         ];
-        for &(response, head) in cases {
+        for &response in cases {
             let mut progress = ResponseProgress::default();
             for end in 1..=response.len() {
                 let prefix = &response[..end];
-                let parsed = parse_http_response_within(prefix, head, false, MAX_HTTP_SIZE);
-                let ready = progress.may_be_complete(prefix, head);
+                let parsed = parse_http_response(prefix, false);
+                let ready = progress.may_be_complete(prefix);
                 if !matches!(parsed, Ok(None)) {
                     assert!(
                         ready,
@@ -7396,7 +6742,7 @@ pub(crate) mod tests {
         }
         // A body delimited by the channel closing is never complete before the close.
         let mut progress = ResponseProgress::default();
-        assert!(!progress.may_be_complete(b"HTTP/1.1 200 OK\r\n\r\nbody", false));
+        assert!(!progress.may_be_complete(b"HTTP/1.1 200 OK\r\n\r\nbody"));
     }
 
     fn test_state(tokens: Vec<String>) -> RelayState {
@@ -7434,8 +6780,8 @@ pub(crate) mod tests {
     }
     use super::*;
     use crate::remote::protocol::{
-        DAEMON_WS_BRIDGE_CAPABILITIES, SUPERVISOR_LEASE_V2_CAPABILITY,
-        SUPERVISOR_LEASE_V3_CAPABILITY,
+        DAEMON_WS_BRIDGE_BATCHED_CAPABILITY, DAEMON_WS_BRIDGE_CAPABILITIES,
+        SUPERVISOR_LEASE_V2_CAPABILITY, SUPERVISOR_LEASE_V3_CAPABILITY,
     };
     use axum::body::to_bytes;
     use tokio::net::TcpListener;
@@ -7780,10 +7126,8 @@ pub(crate) mod tests {
             &state,
             "daemon_1",
             None,
-            Method::GET,
             "/api/v1/devices",
             HeaderMap::new(),
-            Vec::new(),
         );
         let daemon = async {
             let notice: IncomingSessionNotice = receive_json(&mut daemon_1).await;
@@ -9194,7 +8538,7 @@ pub(crate) mod tests {
         // Given a gateway response that attempts to mutate shared-origin state.
         let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nCache-Control: public\r\nPragma: cache\r\nClear-Site-Data: *\r\nSet-Cookie: sid=secret\r\nService-Worker-Allowed: /\r\n\r\n";
         // When filtering the gateway response.
-        let response = parse_http_response(raw, false, false).unwrap().unwrap();
+        let response = parse_http_response(raw, false).unwrap().unwrap();
         // Then caching and origin-mutating headers are blocked.
         assert_eq!(response.headers()["cache-control"], "no-store, private");
         assert_eq!(response.headers()["pragma"], "no-cache");
@@ -9206,10 +8550,10 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn test_http_response_framing() {
         let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: x-hop\r\nX-Hop: hidden\r\nX-End: kept\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
-        assert!(parse_http_response(&raw[..raw.len() - 1], false, false)
+        assert!(parse_http_response(&raw[..raw.len() - 1], false)
             .unwrap()
             .is_none());
-        let response = parse_http_response(raw, false, false).unwrap().unwrap();
+        let response = parse_http_response(raw, false).unwrap().unwrap();
         assert!(!response.headers().contains_key("x-hop"));
         assert!(!response.headers().contains_key("transfer-encoding"));
         assert_eq!(response.headers()["x-end"], "kept");
@@ -9888,16 +9232,12 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn non_bridge_data_half_keeps_64kib_limit() {
+    async fn the_data_half_keeps_the_64kib_message_limit() {
         let state = test_state(vec![]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
         let (_generation, mut notices, _grants) = state.register_control_channel("plain".into());
         assert!(state.issue_session("plain", "plain-session", None, true));
         assert!(!notices.try_recv().unwrap().ws_bridge);
-        assert_eq!(
-            state.session_data_max_message("plain-session"),
-            MAX_MESSAGE_SIZE
-        );
         let (mut client, _) =
             tokio_tungstenite::connect_async(format!("{base}/tunnel/opaque/plain-session"))
                 .await
@@ -9928,7 +9268,7 @@ pub(crate) mod tests {
             .unwrap();
         assert!(
             !matches!(after, Some(Ok(TMessage::Binary(_)))),
-            "a message over 64 KiB must not cross a non-bridge splice: {after:?}"
+            "a message over 64 KiB must not cross a splice: {after:?}"
         );
         server.abort();
     }
@@ -10457,10 +9797,8 @@ pub(crate) mod tests {
             &state,
             "machine_stage_1",
             Some(generation),
-            Method::GET,
             "/api/v1/capabilities",
             HeaderMap::new(),
-            Vec::new(),
         );
         tokio::pin!(http_fut);
 
@@ -10494,10 +9832,8 @@ pub(crate) mod tests {
             &state,
             "machine_stage_swept",
             Some(generation),
-            Method::GET,
             "/api/v1/capabilities",
             HeaderMap::new(),
-            Vec::new(),
         );
         tokio::pin!(http_fut);
         let notice = tokio::select! {
@@ -10528,10 +9864,8 @@ pub(crate) mod tests {
             &state,
             "nobody-home",
             None,
-            Method::GET,
             "/api/v1/capabilities",
             HeaderMap::new(),
-            Vec::new(),
         )
         .await
         .expect("a relay refusal is a typed response");
@@ -10554,44 +9888,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_budget_spent_before_any_channel_attached_reports_the_pairing_stage() {
-        tokio::time::pause();
-        let state = test_state(vec![]);
-        let (generation, mut notices, _grants) =
-            state.register_control_channel("machine_stage_budget".into());
-        // A short agent-control wait's budget runs out before the pairing timeout, while the
-        // machine never attaches a data channel.
-        let path = "/api/v1/agent-control/sessions/s1/wait?timeoutMs=1000";
-        let budget = agent_control_wait_budget(path).expect("wait path has its own budget");
-        assert!(
-            budget < SESSION_PAIRING_TIMEOUT,
-            "the budget must expire before pairing does"
-        );
-        let http_fut = proxy_http(
-            &state,
-            "machine_stage_budget",
-            Some(generation),
-            Method::GET,
-            path,
-            HeaderMap::new(),
-            Vec::new(),
-        );
-        tokio::pin!(http_fut);
-        tokio::select! {
-            res = &mut http_fut => panic!("completed prematurely: {:?}", res.map(|r| r.status())),
-            n = notices.recv() => { n.expect("session notice"); }
-        }
-        let res = http_fut.await.expect("stage timeout is a response");
-        assert_eq!(res.status(), StatusCode::GATEWAY_TIMEOUT);
-        assert_eq!(
-            res.headers()
-                .get(RELAY_STAGE_HEADER)
-                .and_then(|v| v.to_str().ok()),
-            Some(RELAY_STAGE_DATA_PAIRING_TIMEOUT)
-        );
-    }
-
-    #[tokio::test]
     async fn test_relay_504_stage_discriminator_upstream_transfer_timeout() {
         let state = test_state(vec![]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
@@ -10602,10 +9898,8 @@ pub(crate) mod tests {
             &state,
             "machine_stage_2",
             Some(generation),
-            Method::GET,
             "/api/v1/workspace/projects",
             HeaderMap::new(),
-            Vec::new(),
         );
         tokio::pin!(http_fut);
 
@@ -12722,20 +12016,6 @@ pub(crate) mod tests {
         assert_eq!(body["code"], "ACCOUNT_ENTITLEMENT_UNAVAILABLE");
 
         server.abort();
-    }
-
-    #[test]
-    fn an_agent_control_wait_is_a_long_poll_with_or_without_its_query() {
-        assert!(agent_control_wait_route(
-            "/api/v1/agent-control/sessions/s1/wait?timeoutMs=60000"
-        ));
-        assert!(agent_control_wait_route(
-            "/api/v1/agent-control/sessions/s1/wait"
-        ));
-        assert!(!agent_control_wait_route(
-            "/api/v1/agent-control/sessions/s1"
-        ));
-        assert!(!agent_control_wait_route("/api/v1/worktree/status"));
     }
 
     #[tokio::test]
