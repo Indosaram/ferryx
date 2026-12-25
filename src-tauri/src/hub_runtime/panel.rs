@@ -494,19 +494,11 @@ pub(super) async fn supervisor_role_in(
     role
 }
 
-/// The unified supervisor's part of the snapshot: identity, core status and every goal's
+/// The unified supervisor's part of the snapshot: identity and every goal's
 /// run state, wait reason, next trigger and revision. Additive to the legacy lane view.
 pub(super) async fn unified_snapshot(pool: &ferryx_hub::goals::SqlitePool) -> Value {
-    let mut unified = match ferryx_hub::supervisor::request::snapshot(pool).await {
+    match ferryx_hub::supervisor::request::snapshot(pool).await {
         Ok(value) => value,
         Err(error) => json!({ "identity": null, "goals": [], "error": error.to_json() }),
-    };
-    let core = ferryx_hub::supervisor::core_agent::status().await;
-    if let Some(fields) = unified.as_object_mut() {
-        fields.insert(
-            "core".into(),
-            serde_json::to_value(core).unwrap_or(Value::Null),
-        );
     }
-    unified
 }

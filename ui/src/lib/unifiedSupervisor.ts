@@ -1,9 +1,8 @@
 // The unified supervisor's pure model, shared by the desktop panel and the phone home: the
-// snapshot's `supervisor` part (identity, engine health, projects, goals), the wait/next-action
+// snapshot's `supervisor` part (identity, projects, goals), the wait/next-action
 // wording, request envelopes and typed results. No Tauri or transport imports.
 //
-// Wire shapes mirror the hub's request service (crates/ferryx-hub/src/supervisor/request.rs) and
-// engine health (meta/mhc_supervisor.rs `SupervisorHealth`, meta/mhc_fault.rs `SupervisorFault`).
+// Wire shapes mirror the hub's request service (crates/ferryx-hub/src/supervisor/request.rs).
 
 export type SupervisorRunState =
   | "ready"
@@ -46,28 +45,12 @@ export type UnifiedGoal = {
   grant: string[] | null;
 };
 
-/** `SupervisorFault`, tagged by `kind`. */
-export type EngineFault = { kind: string } & Record<string, unknown>;
-
-/** `SupervisorHealth`, or null when this daemon runs no engine. */
-export type EngineHealth = {
-  state: string;
-  generation: number;
-  pid: number | null;
-  capabilities: string[];
-  serverVersion: string | null;
-  fault: EngineFault | null;
-  detail: string | null;
-  queuedDecisions: number;
-};
-
 export type UnifiedProject = { projectId: string; name: string };
 
 export type UnifiedSupervisorView = {
   identity: { supervisorId: string; ownerPrincipal: string } | null;
   projects: UnifiedProject[];
   goals: UnifiedGoal[];
-  health: EngineHealth | null;
   /** The snapshot read failed: `{code, message}` from the hub. */
   error: { code: string; message: string } | null;
 };
@@ -124,23 +107,6 @@ export function normalizeGoal(value: unknown): UnifiedGoal | null {
   };
 }
 
-function normalizeHealth(value: unknown): EngineHealth | null {
-  const raw = record(value);
-  const state = text(raw?.state);
-  if (!raw || !state) return null;
-  const fault = record(raw.fault);
-  return {
-    state,
-    generation: integer(raw.generation) ?? 0,
-    pid: integer(raw.pid),
-    capabilities: Array.isArray(raw.capabilities) ? raw.capabilities.filter((item): item is string => typeof item === "string") : [],
-    serverVersion: text(raw.serverVersion),
-    fault: fault && typeof fault.kind === "string" ? (fault as EngineFault) : null,
-    detail: text(raw.detail),
-    queuedDecisions: integer(raw.queuedDecisions) ?? 0,
-  };
-}
-
 /** The snapshot's `supervisor` part; null for an older daemon or a closed hub. */
 export function normalizeUnified(value: unknown): UnifiedSupervisorView | null {
   const raw = record(value);
@@ -159,91 +125,8 @@ export function normalizeUnified(value: unknown): UnifiedSupervisorView | null {
         })
       : [],
     goals: Array.isArray(raw.goals) ? raw.goals.flatMap((goal) => normalizeGoal(goal) ?? []) : [],
-    health: normalizeHealth(raw.health),
     error: error && typeof error.code === "string" ? { code: error.code, message: text(error.message) ?? "" } : null,
   };
-}
-
-/** Stable wire code of each `SupervisorFault` kind (mirrors `SupervisorFault::code`). */
-export const ENGINE_FAULT_CODES: Record<string, string> = {
-  missing_executable: "MHC_MISSING_EXECUTABLE",
-  capability: "MHC_CAPABILITY_MISSING",
-  auth: "MHC_AUTH",
-  quota: "MHC_QUOTA",
-  provider: "MHC_PROVIDER",
-  protocol: "MHC_PROTOCOL",
-  launch: "MHC_LAUNCH_FAILED",
-  engine_exited: "MHC_ENGINE_EXITED",
-  session_closed: "MHC_SESSION_CLOSED",
-  session_mismatch: "MHC_SESSION_MISMATCH",
-  timeout: "MHC_TIMEOUT",
-  not_running: "MHC_NOT_RUNNING",
-  budget: "MHC_BUDGET",
-  profile_busy: "MHC_PROFILE_BUSY",
-  task_lost: "MHC_TASK_LOST",
-  cancelled: "MHC_CANCELLED",
-};
-
-const ENGINE_FAULT_LABELS: Record<string, string> = {
-  missing_executable: "the mhc executable was not found",
-  capability: "the engine lacks a required capability",
-  auth: "the model provider refused the credentials",
-  quota: "the provider quota or rate limit is reached",
-  provider: "the model provider failed",
-  protocol: "the engine broke the protocol",
-  launch: "the engine could not start",
-  engine_exited: "the engine exited",
-  session_closed: "the engine closed a session",
-  session_mismatch: "a resumed session had another identity",
-  timeout: "the engine timed out",
-  not_running: "the engine is not running",
-  budget: "the configured supervisor budget is spent",
-  profile_busy: "another supervisor holds the engine profile",
-  task_lost: "the call's task ended without an answer",
-  cancelled: "the decision was cancelled",
-};
-
-function faultDetail(fault: EngineFault): string | null {
-  if (fault.kind === "capability" && Array.isArray(fault.missing)) return `missing: ${fault.missing.join(", ")}`;
-  if (fault.kind === "missing_executable") return text(fault.program);
-  if (fault.kind === "session_closed") return text(fault.reason);
-  if (fault.kind === "session_mismatch") return text(fault.role) ? `role ${String(fault.role)}` : null;
-  if (fault.kind === "timeout") return text(fault.operation);
-  return text(fault.detail);
-}
-
-export type EngineStatus = {
-  /** `absent` when no engine runs in this daemon; otherwise the health state. */
-  readonly state: "absent" | "ready" | "waiting" | "stopped" | "degraded" | "exited" | string;
-  readonly degraded: boolean;
-  readonly label: string;
-  readonly code: string | null;
-  readonly detail: string | null;
-};
-
-/** What the engine banner says, with the named degraded cause. */
-export function engineStatus(health: EngineHealth | null): EngineStatus {
-  if (!health) {
-    return { state: "absent", degraded: true, label: "No supervisor engine runs in this daemon; nothing is decided automatically", code: null, detail: null };
-  }
-  const fault = health.fault;
-  const code = fault ? (ENGINE_FAULT_CODES[fault.kind] ?? fault.kind.toUpperCase()) : null;
-  const cause = fault ? (ENGINE_FAULT_LABELS[fault.kind] ?? fault.kind.replace(/_/g, " ")) : null;
-  const detail = (fault ? faultDetail(fault) : null) ?? health.detail;
-  switch (health.state) {
-    case "ready":
-      return { state: "ready", degraded: false, label: "Engine ready", code: null, detail: null };
-    case "waiting":
-      return { state: "waiting", degraded: true, label: "Engine waiting for another supervisor to release its profile", code, detail };
-    case "stopped":
-      return { state: "stopped", degraded: true, label: "Engine stopped", code, detail };
-    case "exited":
-      return { state: "exited", degraded: true, label: `Engine exited${cause ? `: ${cause}` : ""}; it relaunches on the next use`, code, detail };
-    case "degraded":
-      return { state: "degraded", degraded: true, label: `Engine degraded${cause ? `: ${cause}` : ""}. No automatic action runs`, code, detail };
-    default:
-      return { state: health.state, degraded: true, label: `Engine ${health.state.replace(/_/g, " ")}`, code, detail };
-  }
 }
 
 export const CLOSED_RUN_STATES: ReadonlySet<string> = new Set(["completed", "cancelled"]);

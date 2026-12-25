@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 
 import { normalizeSnapshot } from "./supervisorModel";
 import {
-  engineStatus,
   goalControls,
   goalEnvelope,
   goalWaitLine,
@@ -37,44 +36,24 @@ function goal(overrides: Partial<UnifiedGoal> = {}): UnifiedGoal {
 }
 
 describe("normalizeUnified", () => {
-  it("reads identity, projects, goals and engine health from the snapshot's supervisor part", () => {
+  it("reads identity, projects and goals from the snapshot's supervisor part", () => {
     const snapshot = normalizeSnapshot({
       hub: { available: true, running: true },
       supervisor: {
         identity: { supervisorId: "s-1", ownerPrincipal: "desktop:qa-owner" },
         projects: [{ projectId: "p-1", name: "qa-supervisor" }],
         goals: [wireGoal, { goalId: "broken" }],
-        health: { state: "degraded", generation: 2, pid: null, capabilities: [], serverVersion: null,
-          fault: { kind: "capability", missing: ["memory_forget"] }, detail: null, queuedDecisions: 0 },
       },
     });
     const unified = snapshot.supervisor!;
     expect(unified.identity).toEqual({ supervisorId: "s-1", ownerPrincipal: "desktop:qa-owner" });
     expect(unified.projects).toEqual([{ projectId: "p-1", name: "qa-supervisor" }]);
     expect(unified.goals.map((item) => [item.goalId, item.revision, item.grant])).toEqual([["g-1", 3, ["edit", "test"]]]);
-    expect(unified.health?.fault).toEqual({ kind: "capability", missing: ["memory_forget"] });
   });
 
   it("is null for an older daemon or a closed hub", () => {
     expect(normalizeSnapshot({ hub: { available: true, running: true } }).supervisor).toBeNull();
     expect(normalizeSnapshot({ hub: { available: false, running: false }, supervisor: null }).supervisor).toBeNull();
-  });
-});
-
-describe("engineStatus", () => {
-  it("names the degraded cause with its wire code", () => {
-    const status = engineStatus({ state: "degraded", generation: 1, pid: null, capabilities: [], serverVersion: null,
-      fault: { kind: "quota", detail: "rate limited" }, detail: null, queuedDecisions: 0 });
-    expect(status).toMatchObject({ degraded: true, code: "MHC_QUOTA", detail: "rate limited" });
-    expect(status.label).toContain("quota");
-    const capability = engineStatus({ state: "degraded", generation: 1, pid: null, capabilities: [], serverVersion: null,
-      fault: { kind: "capability", missing: ["memory_receipts", "memory_forget"] }, detail: null, queuedDecisions: 0 });
-    expect(capability).toMatchObject({ code: "MHC_CAPABILITY_MISSING", detail: "missing: memory_receipts, memory_forget" });
-  });
-
-  it("is healthy only when ready, and explicit when no engine runs", () => {
-    expect(engineStatus({ state: "ready", generation: 1, pid: 7, capabilities: [], serverVersion: null, fault: null, detail: null, queuedDecisions: 0 }).degraded).toBe(false);
-    expect(engineStatus(null)).toMatchObject({ state: "absent", degraded: true });
   });
 });
 
