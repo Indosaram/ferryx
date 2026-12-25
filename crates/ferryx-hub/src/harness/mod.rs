@@ -1045,6 +1045,26 @@ pub async fn execute_turn_with_control(
         req.effort_override.as_deref(),
         req.images.len(),
     )?;
+    let installed_mhc = crate::meta::mhc_supervisor::installed();
+    let mhc_fallback_reason = mhc_delegation_fallback_reason(
+        &profile,
+        req.model_override.is_some(),
+        req.workspace_path.is_some(),
+        effective_permission,
+        had_images,
+        installed_mhc.is_some(),
+    );
+    if req.tainted {
+        let enforced = effective_permission == PermissionMode::Supervised
+            && match profile.kind {
+                // The retained engine is told the turn is not the owner's; a one-shot mhc is not.
+                HarnessKind::Mhc => mhc_fallback_reason.is_none(),
+                kind => catalog::enforces_supervised(kind, &profile.args),
+            };
+        if !enforced {
+            return Err(HubError::PermissionUnenforced(profile.id));
+        }
+    }
     let stamp = RuntimeStamp {
         stamp_id: format!("stamp-{}", uuid::Uuid::new_v4()),
         thread_id: req.thread_id.clone(),
@@ -1094,20 +1114,11 @@ pub async fn execute_turn_with_control(
 
     let run: Result<CliExecutionOutcome> = match profile.kind {
         HarnessKind::Mhc => {
-            let installed_mhc = crate::meta::mhc_supervisor::installed();
-            let fallback_reason = mhc_delegation_fallback_reason(
-                &profile,
-                req.model_override.is_some(),
-                req.workspace_path.is_some(),
-                effective_permission,
-                had_images,
-                installed_mhc.is_some(),
-            );
             let combined_prompt = match req.system_context.as_deref() {
                 Some(ctx) if !ctx.trim().is_empty() => format!("{ctx}\n\n{}", req.prompt),
                 _ => req.prompt.clone(),
             };
-            if let (None, Some(mhc)) = (fallback_reason, installed_mhc) {
+            if let (None, Some(mhc)) = (mhc_fallback_reason, installed_mhc) {
                 let channel_key = format!("chat:{}", req.thread_id);
                 let scope = crate::meta::mhc_profile::ConversationScope {
                     project_id: None,
@@ -1193,7 +1204,7 @@ pub async fn execute_turn_with_control(
                     Err(fault) => Err(HubError::from(fault)),
                 }
             } else {
-                let reason = fallback_reason.unwrap_or("mhc_not_installed");
+                let reason = mhc_fallback_reason.unwrap_or("mhc_not_installed");
                 tracing::info!(
                     harness_id = %profile.id,
                     thread_id = %req.thread_id,
@@ -2742,6 +2753,81 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stamps.len(), 1);
+    }
+
+    /// A turn from an untrusted trigger runs only where supervised access is certain to hold.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_untrusted_turn_is_refused_where_supervised_access_is_not_enforced() {
+        let pool = crate::storage::memory().await.unwrap();
+        let run = |kind: HarnessKind, extra: &'static [&'static str], tainted: bool| {
+            let pool = pool.clone();
+            async move {
+                let mut args = vec!["-c".to_owned(), "echo ran".to_owned(), "sh".to_owned()];
+                args.extend(extra.iter().map(|arg| (*arg).to_owned()));
+                upsert_harness(
+                    &pool,
+                    HarnessUpsert {
+                        id: Some("target".into()),
+                        name: "Target".into(),
+                        kind,
+                        command: "/bin/sh".into(),
+                        args,
+                        default_model: None,
+                        byok_provider: None,
+                        byok_env_var: None,
+                        permission_mode: PermissionMode::Supervised,
+                        enabled: true,
+                    },
+                )
+                .await
+                .unwrap();
+                let request = HarnessTurnRequest {
+                    thread_id: "thread-hook".into(),
+                    turn_id: "turn-hook".into(),
+                    request_id: None,
+                    prompt: "from outside".into(),
+                    system_context: None,
+                    model_override: (kind == HarnessKind::Mhc).then(|| "m1".to_owned()),
+                    effort_override: None,
+                    permission_override: Some(PermissionMode::Supervised),
+                    workspace_path: None,
+                    host_id: "mac-studio".into(),
+                    timeout: Duration::from_secs(10),
+                    images: vec![],
+                    tainted,
+                };
+                execute_turn(&pool, "target", request).await
+            }
+        };
+        const SKIP: &[&str] = &["--dangerously-skip-permissions"];
+        let refused: [(HarnessKind, &'static [&'static str]); 9] = [
+            (HarnessKind::OpenCode, &[]),
+            (HarnessKind::Cursor, &[]),
+            (HarnessKind::Acp, &[]),
+            (HarnessKind::Custom, &[]),
+            // Its model override sends an mhc turn past the retained engine.
+            (HarnessKind::Mhc, &[]),
+            (HarnessKind::ClaudeCode, SKIP),
+            (HarnessKind::ClaudeCode, &["--allowedTools=Bash"]),
+            (HarnessKind::Codex, &["--full-auto"]),
+            (HarnessKind::Codex, &["-s", "danger-full-access"]),
+        ];
+        for (kind, extra) in refused {
+            let error = run(kind, extra, true).await.unwrap_err();
+            assert_eq!(
+                error.code(),
+                Some("PERMISSION_UNENFORCED"),
+                "{kind:?} {extra:?}: {error}"
+            );
+        }
+        let stamps = list_runtime_stamps(&pool, None, 10).await.unwrap();
+        assert!(stamps.is_empty(), "a refused turn leaves no stamp");
+        for kind in [HarnessKind::ClaudeCode, HarnessKind::Codex] {
+            assert_eq!(run(kind, &[], true).await.unwrap().reply, "ran");
+        }
+        let trusted = run(HarnessKind::Custom, &[], false).await.unwrap();
+        assert_eq!(trusted.reply, "ran");
     }
 
     #[cfg(unix)]

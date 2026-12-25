@@ -232,11 +232,31 @@ fn permission_flags(kind: HarnessKind) -> &'static [&'static str] {
             "-s",
             "--sandbox",
             "--dangerously-bypass-approvals-and-sandbox",
+            "--yolo",
             "--full-auto",
         ]
     } else {
         &["--permission-mode", "--dangerously-skip-permissions"]
     }
+}
+
+/// Whether [`kind_args`] is certain to hold a supervised turn to supervised access: a kind with an
+/// access-mode flag whose profile neither sets one nor pre-approves tools, also not inside a
+/// longer argument such as a `sh -c` script.
+pub(super) fn enforces_supervised(kind: HarnessKind, profile_args: &[String]) -> bool {
+    if !matches!(kind, HarnessKind::ClaudeCode | HarnessKind::Codex) {
+        return false;
+    }
+    let flags = permission_flags(kind);
+    let mut markers: Vec<&str> = flags
+        .iter()
+        .copied()
+        .filter(|flag| flag.starts_with("--"))
+        .collect();
+    if kind == HarnessKind::ClaudeCode {
+        markers.extend(["--allowedTools", "--allowed-tools"]);
+    }
+    !profile_sets(profile_args, &markers, flags)
 }
 
 /// The CLI flags that put a built-in kind in an access mode. Every mode is non-interactive: a

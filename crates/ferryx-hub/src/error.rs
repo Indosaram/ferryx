@@ -42,6 +42,10 @@ pub enum HubError {
     /// `HARNESS_IN_USE`.
     #[error("harness {0} is currently in use by a running turn")]
     HarnessInUse(String),
+    /// A turn from an untrusted trigger (an inbound webhook) refused because its harness cannot be
+    /// held to supervised access; wire code `PERMISSION_UNENFORCED`.
+    #[error("harness {0} cannot be held to supervised access, so it takes no webhook turns")]
+    PermissionUnenforced(String),
 }
 
 pub type Result<T> = std::result::Result<T, HubError>;
@@ -102,6 +106,7 @@ impl HubError {
             Self::LegacyLaneHistorical(_) => Some(crate::lanes::runner::LEGACY_LANE_HISTORICAL),
             Self::MemoryTooLarge(_) => Some(crate::sync::MEMORY_TOO_LARGE),
             Self::HarnessInUse(_) => Some("HARNESS_IN_USE"),
+            Self::PermissionUnenforced(_) => Some("PERMISSION_UNENFORCED"),
             _ => None,
         }
     }
