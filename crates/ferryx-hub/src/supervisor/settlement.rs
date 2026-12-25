@@ -251,6 +251,12 @@ pub async fn complete_claim(
             record.goal_id
         )));
     }
+    if let Some(reason) = super::parts_finish::completion_block(pool, &goal_id)
+        .await
+        .map_err(to_hub)?
+    {
+        return Ok(ClaimClose::Stale(reason));
+    }
     match complete_in_tx(pool, rt, lane, &record, close_at).await {
         Ok(None) => {}
         Ok(Some(reason)) => return Ok(ClaimClose::Stale(reason)),
