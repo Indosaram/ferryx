@@ -13,6 +13,9 @@ struct Entry {
     turn_id: Option<String>,
     cancel: watch::Sender<bool>,
     generation: u64,
+    /// Tests share this registry; [`stop_all`] of one test must not end another's turn.
+    #[cfg(test)]
+    thread: std::thread::ThreadId,
 }
 
 fn turns() -> &'static Mutex<(u64, HashMap<String, Entry>)> {
@@ -57,6 +60,8 @@ pub fn begin(key: &str, channel: &str) -> TurnGuard {
             turn_id: None,
             cancel,
             generation,
+            #[cfg(test)]
+            thread: std::thread::current().id(),
         },
     );
     TurnGuard {
@@ -109,6 +114,19 @@ pub fn stop(key: &str) -> bool {
         }
         None => false,
     }
+}
+
+/// Asks every running turn except `keep`, the one carrying the request, to stop.
+pub fn stop_all(keep: Option<&str>) -> usize {
+    let registry = turns().lock().expect("turn registry");
+    let others = registry.1.iter().filter(|(key, _)| Some(key.as_str()) != keep);
+    #[cfg(test)]
+    let others = others.filter(|(_, entry)| entry.thread == std::thread::current().id());
+    others
+        .map(|(_, entry)| {
+            entry.cancel.send_replace(true);
+        })
+        .count()
 }
 
 pub fn is_active(key: &str) -> bool {

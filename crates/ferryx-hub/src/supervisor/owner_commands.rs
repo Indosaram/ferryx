@@ -169,6 +169,12 @@ pub async fn stop_all(pool: &SqlitePool) -> Result<Stopped> {
     .fetch_all(pool)
     .await?;
     let mut outcome = Stopped::default();
+    // A bot turn already under way is work too.
+    outcome.stopped +=
+        crate::chat::turns::stop_all(crate::chat::turns::current_key().as_deref());
+    if let Some(core) = super::core_agent::installed() {
+        outcome.failed.extend(core.stop_running_turns().await);
+    }
     let host = HOST.get();
     for (run_id, thread) in runs {
         // A run without a thread never reached its harness; marking it stopped is all.
@@ -205,11 +211,14 @@ pub async fn stop_all(pool: &SqlitePool) -> Result<Stopped> {
 
 /// Returns whether a stop was in force.
 pub async fn resume(pool: &SqlitePool) -> Result<bool> {
-    Ok(sqlx::query("DELETE FROM supervisor_stop")
+    let stopped = sqlx::query("DELETE FROM supervisor_stop")
         .execute(pool)
         .await?
         .rows_affected()
-        > 0)
+        > 0;
+    // Cron jobs that fell due under the stop run now.
+    crate::schedule::poke_scheduler();
+    Ok(stopped)
 }
 
 async fn status(pool: &SqlitePool) -> Result<String> {
@@ -451,10 +460,24 @@ mod tests {
             .await
             .unwrap();
         }
+        sqlx::query(
+            "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at, delivery_json)
+             VALUES('job', 'every 10m', '{}', 1, '2020-01-01T00:00:00Z', '[]')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let _turn = crate::chat::turns::begin("turn-under-way", "C1");
+        let cancelled = crate::chat::turns::cancelled("turn-under-way").unwrap();
         assert!(handle(&pool, "resume").await.is_none());
         assert!(handle(&pool, "stop everything").await.is_some());
         assert!(is_stopped(&pool).await.unwrap());
         assert!(usage_limits::may_start(&pool, "r2").await.unwrap().is_some());
+        assert!(*cancelled.borrow());
+        assert!(crate::control::is_paused(&pool).await.unwrap());
+        let now = chrono::Utc::now();
+        assert!(crate::schedule::claim_due(&pool, now, 1).await.unwrap().is_empty());
+        assert!(!crate::schedule::next_wait(&pool, now).await.unwrap().is_zero());
         let states: Vec<String> =
             sqlx::query_scalar("SELECT state FROM supervisor_goal_runs ORDER BY run_id")
                 .fetch_all(&pool)
@@ -464,5 +487,10 @@ mod tests {
         assert!(handle(&pool, "resume").await.is_some());
         assert!(!is_stopped(&pool).await.unwrap());
         assert_eq!(usage_limits::may_start(&pool, "r2").await.unwrap(), None);
+        assert!(!crate::control::is_paused(&pool).await.unwrap());
+        assert_eq!(
+            crate::schedule::claim_due(&pool, chrono::Utc::now(), 1).await.unwrap().len(),
+            1
+        );
     }
 }

@@ -203,6 +203,18 @@ impl AgentCore {
         self.live.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Stops every turn under way, returning each one that could not be told to stop.
+    pub async fn stop_running_turns(&self) -> Vec<String> {
+        let threads: Vec<String> = self.live().values().cloned().collect();
+        let mut failed = Vec::new();
+        for thread in threads {
+            if let Err(error) = self.host.stop(&thread).await {
+                failed.push(format!("turn {thread}: {error}"));
+            }
+        }
+        failed
+    }
+
     fn live_thread(&self, scope: &ConversationScope) -> Result<String> {
         self.live()
             .get(&scope.key())

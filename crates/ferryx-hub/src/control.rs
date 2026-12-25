@@ -192,11 +192,13 @@ pub async fn set_paused(pool: &sqlx::SqlitePool, paused: bool) -> Result<()> {
 
 /// Whether the owner paused every supervisor action. A hub that never set it is not paused.
 pub async fn is_paused(pool: &sqlx::SqlitePool) -> Result<bool> {
-    let value: Option<String> =
-        sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = 'supervisor_paused'")
-            .fetch_optional(pool)
-            .await?;
-    Ok(value.as_deref() == Some("1"))
+    // The owner's "stop everything" pauses all supervisor automation until he says resume.
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM hub_meta WHERE key = 'supervisor_paused' AND value = '1')
+             OR EXISTS(SELECT 1 FROM supervisor_stop)",
+    )
+    .fetch_one(pool)
+    .await?)
 }
 
 pub async fn is_stopped(pool: &sqlx::SqlitePool) -> Result<bool> {
