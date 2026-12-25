@@ -905,6 +905,7 @@ async fn answer_sessions(
 /// first as a reply to `reply_to` when given. Returns the first message.
 #[cfg(feature = "hub-discord")]
 /// The typed error of a Discord call answered with `status` and `body`.
+#[cfg(any(test, feature = "hub-discord"))]
 fn refusal(what: &'static str, status: u16, body: &str) -> HubError {
     let code = serde_json::from_str::<Value>(body)
         .ok()
