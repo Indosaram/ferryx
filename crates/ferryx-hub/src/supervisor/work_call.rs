@@ -1,4 +1,11 @@
-use super::*;
+//! The typed work tools a supervisor conversation calls, and the parser of the wire request.
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::meta::mhc_fault::redact;
+use crate::meta::mhc_profile::ConversationScope;
+use crate::supervisor::panel_contract::SessionRef;
 
 /// Worker kind a conversation asked for; the hub decides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,7 +102,7 @@ pub struct WorkToolRequest {
     pub request_id: String,
     pub scope: ConversationScope,
     /// The caller's token of the conversation turn that emitted the request
-    /// ([`MhcSupervisor::converse_in_turn`]); a request from any other turn is never passed on.
+    /// ; a request from any other turn is never passed on.
     pub turn: Option<u64>,
     /// The engine advertised [`crate::meta::mhc_profile::WORK_CORRECT_CAPABILITY`]: it has a
     /// tool that sends `correct`, so a submit in a thread with running work is refused and
@@ -274,7 +281,87 @@ pub(crate) fn parse_work_call(data: &Value) -> Result<WorkToolCall, WorkToolReje
     }
 }
 
-pub(super) fn session_ref(raw: &str) -> Result<SessionRef, WorkToolRejection> {
+fn session_ref(raw: &str) -> Result<SessionRef, WorkToolRejection> {
     SessionRef::parse(raw)
         .map_err(|error| WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string()))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubmitPayload {
+    title: String,
+    requirements: Vec<String>,
+    #[serde(default)]
+    worker: Option<WorkerPreference>,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    /// Optional, so an engine that sends only `title`/`requirements`/`worker` still parses.
+    #[serde(default)]
+    checks: Vec<Value>,
+    /// The parts of a `submit_plan`.
+    #[serde(default)]
+    parts: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct StatusPayload {
+    #[serde(default)]
+    goal_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct CorrectPayload {
+    goal_id: String,
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ReadPayload {
+    session_ref: String,
+    #[serde(default)]
+    lines: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct AnswerPayload {
+    session_ref: String,
+    prompt_id: String,
+    #[serde(default)]
+    screen_revision: Option<String>,
+    option_index: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SendPayload {
+    session_ref: String,
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct StopPayload {
+    session_ref: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RecommendPayload {
+    question_id: String,
+    option_index: usize,
+    reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectivePayload {
+    text: String,
+    #[serde(default)]
+    effect: Option<Value>,
 }

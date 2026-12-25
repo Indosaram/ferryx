@@ -34,9 +34,10 @@
 //!   next generation supervises again. A process that never owned the engine (the MCP server)
 //!   reports [`SupervisorFault::NotRunning`] instead of using another model.
 mod compaction;
-mod work_tools;
 
-pub use work_tools::{WorkScopeKind, WorkToolRouter};
+pub use crate::supervisor::session_tools::{AnswerGate, FleetSource, RefuseUnlearned, SessionTools};
+pub use crate::supervisor::work_call::*;
+pub use crate::supervisor::work_router::{WorkScopeKind, WorkToolRouter};
 
 mod health;
 mod install;
@@ -46,14 +47,12 @@ mod lifecycle;
 mod session;
 mod sessions;
 mod turn;
-mod work_call;
 
 pub use health::*;
 pub use install::*;
 pub use launcher::*;
 pub use lead::*;
 pub use sessions::*;
-pub use work_call::*;
 
 use turn::*;
 
@@ -69,7 +68,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, watch, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
@@ -84,6 +83,7 @@ use super::mhc_stdio::{
 use super::supervisor;
 use crate::error::HubError;
 use crate::lanes::kibitzer::ModelTurn;
+#[cfg(test)]
 use crate::supervisor::panel_contract::{FleetSession, PendingPrompt, SessionControl, SessionRef};
 
 /// First relaunch delay after a failed launch or an early exit; doubled per failure up to
@@ -191,94 +191,6 @@ struct TurnLink<'a> {
 pub struct ProcessLauncher {
     search_path: Option<OsString>,
     pathext: Option<OsString>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SubmitPayload {
-    title: String,
-    requirements: Vec<String>,
-    #[serde(default)]
-    worker: Option<WorkerPreference>,
-    #[serde(default)]
-    project: Option<String>,
-    #[serde(default)]
-    cwd: Option<String>,
-    /// Optional, so an engine that sends only `title`/`requirements`/`worker` still parses.
-    #[serde(default)]
-    checks: Vec<Value>,
-    /// The parts of a `submit_plan`.
-    #[serde(default)]
-    parts: Vec<Value>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct StatusPayload {
-    #[serde(default)]
-    goal_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct CorrectPayload {
-    goal_id: String,
-    text: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct ReadPayload {
-    session_ref: String,
-    #[serde(default)]
-    lines: Option<usize>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct AnswerPayload {
-    session_ref: String,
-    prompt_id: String,
-    #[serde(default)]
-    screen_revision: Option<String>,
-    option_index: usize,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct SendPayload {
-    session_ref: String,
-    text: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct StopPayload {
-    session_ref: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct RecommendPayload {
-    question_id: String,
-    option_index: usize,
-    reason: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DirectivePayload {
-    text: String,
-    #[serde(default)]
-    effect: Option<Value>,
-}
-
-/// Executes the session work tools over agent control. Constructed with its dependencies like
-/// the other work-tool services; the answer gate defaults to [`RefuseUnlearned`].
-pub struct SessionTools {
-    control: Arc<dyn SessionControl>,
-    fleet: Arc<dyn FleetSource>,
-    gate: Arc<dyn AnswerGate>,
 }
 
 #[derive(Debug, Clone)]

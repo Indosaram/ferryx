@@ -6,7 +6,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::Value;
 
-use super::{ConversationScope, WorkToolHandler, WorkToolRejection, WorkToolRequest};
+use super::work_call::{WorkToolHandler, WorkToolRejection, WorkToolRequest};
+use crate::meta::mhc_profile::ConversationScope;
 
 /// The hub-resolved conversation kind that owns a work-tool call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -79,7 +80,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::meta::mhc_supervisor::WorkToolCall;
+    use crate::supervisor::work_call::WorkToolCall;
 
     #[derive(Default)]
     struct RecordingHandler(Mutex<Vec<WorkToolRequest>>);
