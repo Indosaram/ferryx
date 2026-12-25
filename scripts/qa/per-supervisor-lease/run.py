@@ -691,7 +691,8 @@ def steps(rig):
         looking = threading.Thread(target=look)
         try:
             looking.start()
-            rig.until("the browser has the chat open", opened, 200)
+            # The phone width runs first, so this covers both.
+            rig.until("the browser has the chat open", opened, 500)
         finally:
             machine.start()
             try:

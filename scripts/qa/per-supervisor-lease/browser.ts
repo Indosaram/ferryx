@@ -147,7 +147,8 @@ try {
   const storageState = await first.storageState();
   await first.close();
 
-  for (const { name, ...options } of widths) {
+  // Desktop keeps the chat open until the computer is back, so phone goes first while it is still off.
+  for (const { name, ...options } of input.chat ? [...widths].reverse() : widths) {
     const context = await browser.newContext({ ...options, storageState });
     const page = await context.newPage();
     const errors: string[] = [];
