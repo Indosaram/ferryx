@@ -3770,9 +3770,21 @@ async fn open_harness_kinds_keep_the_saved_agents_and_take_a_new_one() {
     let insert = "INSERT INTO supervisor_harnesses
         (id, name, kind, command, args_json, default_model, permission_mode, enabled, created_at, updated_at)
         VALUES (?1, 'Mine', ?2, 'claude', '[\"-p\"]', 'm1', 'plan', 0, 't1', 't2')";
-    let saved = "SELECT id, name, kind, command, args_json, default_model, permission_mode, enabled,
+    let saved =
+        "SELECT id, name, kind, command, args_json, default_model, permission_mode, enabled,
         created_at, updated_at FROM supervisor_harnesses WHERE id = 'mine'";
-    type Saved = (String, String, String, String, String, String, String, i64, String, String);
+    type Saved = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        i64,
+        String,
+        String,
+    );
     sqlx::query(insert)
         .bind("mine")
         .bind("claude_code")
