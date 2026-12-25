@@ -63,6 +63,14 @@ fn error_response_for_config(id: Value, code: i64, message: &str) -> JsonRpcResp
     )
 }
 
+fn accepts_requests(config: &McpConfig) -> bool {
+    config.enabled && !config.bearer_token.trim().is_empty()
+}
+
+fn mcp_endpoint(config: &McpConfig) -> String {
+    format!("http://127.0.0.1:{}/mcp", config.port)
+}
+
 fn send_bridge_request(
     runtime: &tokio::runtime::Runtime,
     client: &reqwest::Client,
@@ -140,7 +148,7 @@ fn run_stdio_bridge_with_io_and_path(
     };
 
     let mut current_config = config.clone();
-    let mut endpoint = format!("http://127.0.0.1:{}/mcp", current_config.port);
+    let mut endpoint = mcp_endpoint(&current_config);
     let mut raw_line = Vec::new();
     let mut saw_any_line = false;
 
@@ -201,7 +209,14 @@ fn run_stdio_bridge_with_io_and_path(
         let is_notification = parsed_req.as_ref().is_some_and(|r| r.id.is_none());
         let req_id = parsed_req.and_then(|r| r.id).unwrap_or(Value::Null);
 
-        if !current_config.enabled || current_config.bearer_token.trim().is_empty() {
+        if !accepts_requests(&current_config) {
+            // The server may have been enabled in Settings since the config was last read.
+            if let Some(Ok(reloaded)) = config_path.map(load_config) {
+                current_config = reloaded;
+                endpoint = mcp_endpoint(&current_config);
+            }
+        }
+        if !accepts_requests(&current_config) {
             if is_notification {
                 continue;
             }
@@ -244,8 +259,8 @@ fn run_stdio_bridge_with_io_and_path(
             if let Some(path) = config_path {
                 if let Ok(reloaded) = load_config(path) {
                     current_config = reloaded;
-                    endpoint = format!("http://127.0.0.1:{}/mcp", current_config.port);
-                    if current_config.enabled && !current_config.bearer_token.trim().is_empty() {
+                    endpoint = mcp_endpoint(&current_config);
+                    if accepts_requests(&current_config) {
                         response = send_bridge_request(
                             &runtime,
                             &client,
@@ -297,7 +312,7 @@ fn run_stdio_bridge_with_io_and_path(
         }
     }
 
-    if !saw_any_line && (!current_config.enabled || current_config.bearer_token.trim().is_empty()) {
+    if !saw_any_line && !accepts_requests(&current_config) {
         let _ = write_json_line(
             writer,
             &error_response_for_config(
@@ -354,4 +369,171 @@ pub fn run_mcp_stdio_cli(_args: &[String]) -> i32 {
         }
     };
     run_mcp_stdio_from_path(&config_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::config::save_config;
+    use std::io::BufReader;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex};
+
+    /// Hands the bridge one line per read and calls `before` with the line's index first, which
+    /// is after the bridge has answered the previous line.
+    struct LineByLine<F> {
+        lines: Vec<&'static str>,
+        next: usize,
+        before: F,
+    }
+
+    impl<F: FnMut(usize)> Read for LineByLine<F> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let Some(line) = self.lines.get(self.next) else {
+                return Ok(0);
+            };
+            (self.before)(self.next);
+            self.next += 1;
+            let line = format!("{line}\n");
+            buf[..line.len()].copy_from_slice(line.as_bytes());
+            Ok(line.len())
+        }
+    }
+
+    fn run_bridge(
+        config: &McpConfig,
+        config_path: &Path,
+        lines: Vec<&'static str>,
+        before: impl FnMut(usize),
+    ) -> Vec<Value> {
+        let mut reader = BufReader::new(LineByLine {
+            lines,
+            next: 0,
+            before,
+        });
+        let mut output = Vec::new();
+        let code =
+            run_stdio_bridge_with_io_and_path(config, Some(config_path), &mut reader, &mut output);
+        assert_eq!(code, 0);
+        String::from_utf8(output)
+            .expect("utf8 stdout")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("json-rpc response"))
+            .collect()
+    }
+
+    fn read_request(stream: &TcpStream) -> String {
+        let mut reader = BufReader::new(stream);
+        let mut content_length = 0;
+        loop {
+            let mut header = String::new();
+            reader.read_line(&mut header).expect("request header");
+            let header = header.trim().to_ascii_lowercase();
+            if header.is_empty() {
+                break;
+            }
+            if let Some(value) = header.strip_prefix("content-length:") {
+                content_length = value.trim().parse().expect("content length");
+            }
+        }
+        let mut body = vec![0; content_length];
+        reader.read_exact(&mut body).expect("request body");
+        String::from_utf8(body).expect("utf8 request body")
+    }
+
+    /// Serves one raw HTTP response per connection and records every request body it received.
+    fn scripted_server(replies: Vec<String>) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind scripted server");
+        let port = listener.local_addr().expect("local addr").port();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&received);
+        std::thread::spawn(move || {
+            let mut replies = replies.into_iter();
+            for stream in listener.incoming() {
+                let mut stream = stream.expect("accept");
+                let body = read_request(&stream);
+                log.lock().expect("request log").push(body);
+                let reply = replies.next().unwrap_or_default();
+                stream.write_all(reply.as_bytes()).expect("write reply");
+            }
+        });
+        (port, received)
+    }
+
+    fn http_reply(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn enabled_config(port: u16) -> McpConfig {
+        McpConfig {
+            enabled: true,
+            port,
+            bearer_token: "saved-token".into(),
+        }
+    }
+
+    #[test]
+    fn bridge_started_while_disabled_works_once_the_server_is_enabled() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("mcp_config.json");
+        let reply = http_reply("200 OK", r#"{"jsonrpc":"2.0","id":2,"result":{}}"#);
+        let (port, received) = scripted_server(vec![reply]);
+
+        let responses = run_bridge(
+            &McpConfig::default(),
+            &path,
+            vec![
+                r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+                r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+            ],
+            |line| {
+                if line == 1 {
+                    save_config(&path, &enabled_config(port)).expect("enable");
+                }
+            },
+        );
+
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[0]["error"]["code"], SERVER_DISABLED_ERROR);
+        assert_eq!(responses[1]["id"], 2);
+        assert_eq!(responses[1]["result"], json!({}));
+        assert_eq!(received.lock().expect("request log").len(), 1);
+    }
+
+    #[test]
+    fn bridge_recovers_after_the_server_is_turned_off_and_on() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("mcp_config.json");
+        let (port, received) = scripted_server(vec![
+            http_reply("401 Unauthorized", "{}"),
+            http_reply("200 OK", r#"{"jsonrpc":"2.0","id":3,"result":{}}"#),
+        ]);
+        save_config(&path, &McpConfig::default()).expect("disable");
+
+        let responses = run_bridge(
+            &enabled_config(port),
+            &path,
+            vec![
+                r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+                r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+                r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#,
+            ],
+            |line| {
+                if line == 2 {
+                    save_config(&path, &enabled_config(port)).expect("enable");
+                }
+            },
+        );
+
+        assert_eq!(responses.len(), 3);
+        assert_eq!(responses[0]["error"]["code"], SERVER_UNAVAILABLE_ERROR);
+        assert_eq!(responses[1]["error"]["code"], SERVER_DISABLED_ERROR);
+        assert_eq!(responses[2]["id"], 3);
+        assert_eq!(responses[2]["result"], json!({}));
+        assert_eq!(received.lock().expect("request log").len(), 2);
+    }
 }
