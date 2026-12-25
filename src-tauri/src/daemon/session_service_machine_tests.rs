@@ -290,8 +290,24 @@ async fn path_bearing_report_child() {
         }),
         ..report.clone()
     };
+    // After a daemon replacement the launch arguments may be all there is: the pane answers with
+    // that id and records nothing.
+    let hinted = service
+        .validate_machine_agent_report(target.clone(), report.clone(), true)
+        .await
+        .expect("a pane with no known conversation takes the one it was started with");
+    assert_eq!(
+        hinted.provider_session.map(|provider| provider.id),
+        Some(PATH_PROBE_ID.to_string())
+    );
+    let recorded = |id: &str| {
+        let metadata = service.session_metadata.read();
+        let session = metadata[id].machine_session.as_ref().unwrap();
+        session.provider_session.clone().map(|provider| provider.id)
+    };
+    assert_eq!(recorded(&id), None);
     let admitted = service
-        .validate_machine_agent_report(target.clone(), report)
+        .validate_machine_agent_report(target.clone(), report.clone(), false)
         .await
         .expect("an mhc-owned pane admits the report");
     assert_eq!(admitted.agent_type.as_deref(), Some("omo"));
@@ -316,13 +332,23 @@ async fn path_bearing_report_child() {
     )
     .unwrap();
     let admitted = service
-        .validate_machine_agent_report(target, discovered)
+        .validate_machine_agent_report(target.clone(), discovered, false)
         .await
         .expect("the pane's mhc owner opens the omo store to a discovered maho conversation");
     assert_eq!(
         admitted.provider_session.map(|provider| provider.id),
         Some(HOME_STORE_ID.to_string())
     );
+    // The agent moved on from the conversation it was started with; the arguments still name it.
+    let kept = service
+        .validate_machine_agent_report(target, report, true)
+        .await
+        .expect("the launch arguments never cause a refusal");
+    assert_eq!(
+        kept.provider_session.map(|provider| provider.id),
+        Some(HOME_STORE_ID.to_string())
+    );
+    assert_eq!(recorded(&id).as_deref(), Some(HOME_STORE_ID));
     for id in service.terminal_service.list_sessions() {
         service.terminal_service.close_session(&id).await.unwrap();
         service.wait_machine_lifecycle(&id).await.unwrap();
@@ -384,7 +410,7 @@ async fn path_bearing_report_on_a_non_mhc_owner_is_refused() {
     };
     assert_eq!(
         service
-            .validate_machine_agent_report(target, report)
+            .validate_machine_agent_report(target, report, false)
             .await
             .unwrap_err(),
         "AGENT_RESUME_INVALID",
@@ -742,6 +768,7 @@ async fn recover_keeper_session(
         pid: None,
         thread_title: None,
         foreground: None,
+        launch_provider_session: None,
     };
     service
         .workspace_service

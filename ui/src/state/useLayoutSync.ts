@@ -329,13 +329,14 @@ export function useLayoutSync({
           const backendSessionId = proxySessionId ?? (pick.rebound ? hostSessionId : null);
           const row = pick.row;
           const epoch = /^(0|[1-9][0-9]*)$/.test(row.target.daemonEpoch) ? row.target.daemonEpoch : null;
+          const providerSession = row.providerSession ?? session.providerSession ?? row.launchProviderSession;
           patched[pick.id] = {
             ...session,
             ...(backendSessionId ? { backendSessionId } : {}),
             cwd: row.cwd || session.cwd,
             worktree: row.worktree ?? session.worktree,
             ...(epoch ? { daemonEpoch: epoch } : {}),
-            ...(row.providerSession ? { providerSession: row.providerSession } : {}),
+            ...(providerSession ? { providerSession } : {}),
             ...(row.agentType ? { agentType: row.agentType } : {}),
             lifecycle: row.running ? "working" : "exited",
             processState: row.running ? "running" : "standby",

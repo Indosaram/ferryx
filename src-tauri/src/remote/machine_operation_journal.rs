@@ -1668,6 +1668,7 @@ mod agent_stamp_tests {
                 pid: None,
                 thread_title: None,
                 foreground: None,
+                launch_provider_session: None,
             },
             exit: None,
             agent_stamps: None,

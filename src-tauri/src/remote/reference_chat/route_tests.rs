@@ -1885,6 +1885,87 @@ async fn a_history_read_naming_a_rotated_provider_session_is_refused_target_expi
     fixture.server.stop().await;
 }
 
+/// After a daemon replacement the launch arguments may be all that names an idle agent's
+/// conversation: the pane still shows it, and a client that knows a newer one is not refused.
+#[tokio::test]
+async fn a_conversation_known_from_the_launch_arguments_is_shown_and_refuses_nothing() {
+    let fixture = fixture().await;
+    let home = fixture._root.path().join("launch-home");
+    let store = home.join(".claude/projects/-project");
+    std::fs::create_dir_all(&store).expect("claude store dir");
+    let started = "4f0a1c2e-9d3b-4a7c-8e11-2b6f7c0d9a10";
+    let switched = "5f0a1c2e-9d3b-4a7c-8e11-2b6f7c0d9a10";
+    for (id, text) in [(started, "started-turn"), (switched, "switched-turn")] {
+        let row = serde_json::json!({
+            "type": "user",
+            "uuid": format!("u-{text}"),
+            "message": { "role": "user", "content": text },
+        });
+        std::fs::write(store.join(format!("{id}.jsonl")), format!("{row}\n"))
+            .expect("write claude fixture");
+    }
+    *fixture.state.agent_history_home.write() = Some(home);
+    let services = fixture
+        .state
+        .machine_services
+        .as_ref()
+        .expect("machine services");
+    let provider = crate::daemon::protocol::AgentProviderSession {
+        launcher: None,
+        key: crate::daemon::protocol::AgentProviderSessionKey::SessionId,
+        id: started.into(),
+        transcript_path: None,
+    };
+    let published = services.sessions.agent_state_hub().publish_launch_argv(
+        crate::daemon::agent_state::AgentState {
+            session_id: fixture.session_id.clone(),
+            state: "idle".into(),
+            agent: Some("claude".into()),
+            provider_session: Some(provider),
+            detail: None,
+            origin: crate::daemon::protocol::AgentStateOrigin::ProcessDiscovered,
+            outcome: None,
+            kind: None,
+        },
+        None,
+    );
+    assert!(published);
+
+    let newer = vec![("providerSessionId", switched.to_string())];
+    for (extras, shown) in [(vec![], "started-turn"), (newer, "switched-turn")] {
+        let query = fixture.read_query(
+            "claude",
+            &fixture.daemon_epoch,
+            &reference_files::reference_host_id(),
+            &extras,
+        );
+        let path = format!("{}?{query}", fixture.route("history"));
+        let (status, body) = fixture
+            .server
+            .request("GET", &path, Some(&fixture.control), None)
+            .await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(shown), "{body}");
+    }
+
+    // The session row says what the id is, so a client can keep the one it learned.
+    let (status, body) = fixture
+        .server
+        .request("GET", "/api/v1/sessions", Some(&fixture.control), None)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let inventory: serde_json::Value = serde_json::from_str(&body).expect("sessions body");
+    let row = inventory["sessions"]
+        .as_array()
+        .expect("session rows")
+        .iter()
+        .find(|row| row["target"]["sessionId"] == fixture.session_id.as_str())
+        .expect("the pane's row");
+    assert_eq!(row["providerSession"], serde_json::Value::Null);
+    assert_eq!(row["launchProviderSession"]["id"], started);
+    fixture.server.stop().await;
+}
+
 /// The file lane stages on the owning host, previews what it staged, and deletes only explicitly.
 #[tokio::test]
 async fn staged_reference_files_round_trip_on_the_owning_host() {

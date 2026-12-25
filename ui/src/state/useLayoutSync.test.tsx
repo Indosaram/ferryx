@@ -528,6 +528,22 @@ describe("useLayoutSync conversation identity", () => {
     unmount();
   });
 
+  it("fills an empty conversation from the one the agent was started with, and never replaces a held one", async () => {
+    const startedWith = { key: "session_id" as const, id: "conv-started" };
+    const pane = async (tab: SharedTab) => {
+      const adapter = pairedAdapter(doc(2, [tab]), async () => ({
+        sessions: [{ ...hostSessionRow("backend-9").sessions[0], launchProviderSession: startedWith }],
+      }));
+      const { calls, unmount } = renderSync({ project: pairedProject(), adapter, state: stateWith([featureWorktree], featureWorktree.path) });
+      await waitFor(() => expect(enrichedRestores(calls)).toHaveLength(1));
+      const session = enrichedRestores(calls)[0].state.sessions["layout-sync:backend-9"];
+      unmount();
+      return session;
+    };
+    expect((await pane(terminalTab("remote", "backend-9"))).providerSession).toEqual(startedWith);
+    expect((await pane(agentTab("remote", "backend-9"))).providerSession).toEqual(conversation);
+  });
+
   it("does not rebind two panes to one live session", async () => {
     const twoLeaves: SharedTab = {
       id: "remote", kind: "terminal", label: "remote", pinned: false,

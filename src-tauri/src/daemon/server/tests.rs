@@ -2711,6 +2711,34 @@ fn launch_arguments_name_the_conversation_only_for_an_agent_this_daemon_saw_star
     assert!(!launched_under_daemon(Some(20), None));
 }
 
+/// `claude --resume A`, `/clear`, Ctrl+Z, `fg`: the observer drops the probe while the shell is in
+/// front, and the same process coming back is not a new launch.
+#[tokio::test]
+async fn an_agent_process_is_seen_for_the_first_time_only_once_per_pane() {
+    let server = Arc::new(DaemonServer::new());
+    let (done, _probe_done) = tokio::sync::mpsc::unbounded_channel();
+    let mut probes = HashMap::new();
+    let mut seen = HashMap::new();
+    let mut first_sight = |session: &str, pid: u32| {
+        probes.remove(session);
+        server.schedule_machine_identity_probe(
+            &mut probes,
+            &mut seen,
+            &done,
+            session,
+            pid,
+            "claude",
+        );
+        probes[session].first_sight
+    };
+    assert!(first_sight("first-sight-a", 41));
+    assert!(!first_sight("first-sight-a", 41));
+    // A second agent, or the same one relaunched, is a new process.
+    assert!(first_sight("first-sight-a", 42));
+    assert!(!first_sight("first-sight-a", 41));
+    assert!(first_sight("first-sight-b", 41));
+}
+
 #[test]
 fn a_report_line_says_whether_the_turn_failed() {
     let line = r#"{"type":"agentState","sessionId":"s","state":"idle","agent":"claude"}"#;

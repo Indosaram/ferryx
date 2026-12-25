@@ -852,7 +852,7 @@ impl DaemonServer {
                     return;
                 }
                 Ok(DaemonRequest::MachineSessionMetadata { target, report }) => {
-                    match Box::pin(self.session_service.validate_machine_agent_report(target, report)).await {
+                    match Box::pin(self.session_service.validate_machine_agent_report(target, report, false)).await {
                         Ok(session) => DaemonResponse::MachineSessionDetailOk { detail: crate::remote::machine_protocol::SessionDetail::Running { session } },
                         Err(message) => daemon_error(message),
                     }

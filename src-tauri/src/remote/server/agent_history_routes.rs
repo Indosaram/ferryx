@@ -293,7 +293,7 @@ pub(super) async fn get_agent_history(
     let provider_session = state
         .machine_services
         .as_ref()
-        .and_then(|ms| ms.sessions.session_provider_session(&target_session_id));
+        .and_then(|ms| ms.sessions.session_shown_provider_session(&target_session_id));
     let local: Result<(Vec<crate::agent_transcript::ConversationMessage>, usize), String> =
         crate::ipc::run_blocking(move || {
             #[cfg(test)]

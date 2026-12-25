@@ -132,11 +132,13 @@ fn session_labels_are_optional_and_roundtrip() {
     .expect("a row from an older host still decodes");
     assert_eq!(parsed.thread_title, None);
     assert_eq!(parsed.foreground, None);
+    assert_eq!(parsed.launch_provider_session, None);
     assert_eq!(serde_json::to_value(&parsed).unwrap(), legacy);
 
     let mut labelled = legacy.clone();
     labelled["threadTitle"] = json!("fix the login bug");
     labelled["foreground"] = json!({"name": "bun dev", "shell": false});
+    labelled["launchProviderSession"] = json!({"key": "session_id", "id": "started-with"});
     let parsed: Session = decode_json(
         &serde_json::to_vec(&labelled).unwrap(),
         MACHINE_JSON_MAX_BYTES,

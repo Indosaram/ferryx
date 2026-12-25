@@ -1480,6 +1480,27 @@ export function chatProviderSessionId(rows: readonly unknown[], sessionId: strin
 }
 
 /**
+ * The provider session to keep after reading `rows`, given the `held` one. A host whose daemon was
+ * replaced may know only the conversation the agent was started with (`launchProviderSession`): that
+ * says nothing against the one this client learned, and with none held the host picks for itself.
+ */
+export function nextChatProviderSession(rows: readonly unknown[], sessionId: string, held: string | null): string | null {
+  const published = chatProviderSessionId(rows, sessionId);
+  if (published !== null || held === null) return published;
+  let onlyLaunch = false;
+  for (const raw of rows) {
+    const row = chatRecord(raw);
+    if (row === null) continue;
+    const target = chatRecord(row.target);
+    const rowSessionId = chatText(row.sessionId) ?? (target === null ? null : chatText(target.sessionId));
+    if (rowSessionId !== sessionId) continue;
+    if (chatRecord(row.providerSession) !== null) return null;
+    if (chatRecord(row.launchProviderSession) !== null) onlyLaunch = true;
+  }
+  return onlyLaunch ? held : null;
+}
+
+/**
  * The daemon incarnation a session row published for THIS session, on the same no-guessing rule:
  * two rows that disagree are ambiguous and yield nothing.
  */
@@ -5846,7 +5867,7 @@ export const RemoteHostConnection: React.FC<{
             prev[effectiveSessionId] === epoch ? prev : { ...prev, [effectiveSessionId]: epoch },
           );
         }
-        setChatProviderSession(chatProviderSessionId(rows, effectiveSessionId));
+        setChatProviderSession((held) => nextChatProviderSession(rows, effectiveSessionId, held));
         setChatSessionRows(rows);
       })
       .catch(() => {

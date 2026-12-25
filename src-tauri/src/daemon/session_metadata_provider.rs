@@ -165,10 +165,15 @@ pub(crate) fn strip_path_for_legacy_peer(mut report: AgentStateReport) -> AgentS
 
 impl DaemonSessionService {
     /// Local authenticated IPC only: no HTTP metadata mutation surface exists.
+    ///
+    /// `launch_argv` says the report's provider session was read only from the agent's launch
+    /// arguments. The answer then names the conversation the session already has, or that id when
+    /// it has none, and nothing is recorded: the journal keeps learned conversations only.
     pub async fn validate_machine_agent_report(
         self: &Arc<Self>,
         target: RemoteTerminalTarget,
         report: AgentStateReport,
+        launch_argv: bool,
     ) -> Result<Session, String> {
         if report.session_id != target.session_id {
             return Err("SESSION_OWNERSHIP_CHANGED".into());
@@ -177,6 +182,10 @@ impl DaemonSessionService {
             .session_router
             .find_legacy_peer_for_session(&target.session_id)
         {
+            // The peer's request cannot carry the mark, so it would record the id as learned.
+            if launch_argv {
+                return Err("MACHINE_OWNER_UNSUPPORTED".into());
+            }
             let response = peer
                 .send_request(&DaemonRequest::MachineSessionMetadata {
                     target: target.clone(),
@@ -195,7 +204,7 @@ impl DaemonSessionService {
         let owner = self.clone();
         ferryx_foundation::blocking::run_blocking(move || {
             owner
-                .admit_agent_report(&target, &report)
+                .admit_agent_report(&target, &report, launch_argv)
                 .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
@@ -206,8 +215,9 @@ impl DaemonSessionService {
         &self,
         target: &RemoteTerminalTarget,
         report: &AgentStateReport,
+        launch_argv: bool,
     ) -> Result<Session, String> {
-        {
+        let current = {
             let metadata = self.session_metadata.read();
             let session = metadata
                 .get(&target.session_id)
@@ -216,10 +226,20 @@ impl DaemonSessionService {
             if session.target != *target {
                 return Err("STALE_EPOCH".into());
             }
-        }
+            session.clone()
+        };
         let agent = report.agent.as_deref().ok_or("AGENT_RESUME_UNSUPPORTED")?;
         if !crate::terminal::resume_cwd::machine_admits_agent(agent) {
             return Err("AGENT_RESUME_UNSUPPORTED".into());
+        }
+        if launch_argv
+            && current.provider_session.is_some()
+            && current
+                .agent_type
+                .as_deref()
+                .is_none_or(|known| crate::terminal::foreground::same_agent_family(known, agent))
+        {
+            return Ok(current);
         }
         let reported_provider = report
             .provider_session
@@ -291,6 +311,20 @@ impl DaemonSessionService {
         }
         let claim =
             ProviderSessionClaimKey::from_startup(Some(&startup)).ok_or("AGENT_RESUME_INVALID")?;
+        if launch_argv {
+            let claims = self.provider_session_claims.lock();
+            if claims
+                .get(&claim)
+                .is_some_and(|owner| owner != &target.session_id)
+            {
+                return Err("AGENT_SESSION_CONFLICT".into());
+            }
+            return Ok(Session {
+                agent_type: Some(agent.into()),
+                provider_session: Some(provider.clone()),
+                ..current
+            });
+        }
         // Revalidate after discovery; use the spawn/catalog lock order.
         let _workspace_gate = self.workspace_service.mutation_gate.lock();
         let previous = {

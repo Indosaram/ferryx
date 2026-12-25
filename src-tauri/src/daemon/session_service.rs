@@ -2268,9 +2268,29 @@ impl DaemonSessionService {
         self.agent_states.current(session_id)?.provider_session
     }
 
+    /// The conversation this session's agent was started with, when that is all this daemon knows
+    /// (`AgentStateHub::launch_argv_session`). It may pick what to show, never what to refuse.
+    pub(crate) fn session_launch_provider_session(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::daemon::protocol::AgentProviderSession> {
+        self.agent_states.launch_argv_session(session_id)
+    }
+
+    /// The conversation to show for this session: the agent's own, else the one it was started
+    /// with.
+    pub(crate) fn session_shown_provider_session(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::daemon::protocol::AgentProviderSession> {
+        self.session_provider_session(session_id)
+            .or_else(|| self.session_launch_provider_session(session_id))
+    }
+
     /// Fill the labels an inventory listing reads live and never journals: the screen's OSC
     /// title where the record has none, the agent or program in the pane's foreground, and an
-    /// agent conversation's first prompt. Every source that cannot answer leaves its field empty,
+    /// agent conversation's first prompt, plus the conversation it was started with where the
+    /// record names none. Every source that cannot answer leaves its field empty,
     /// so a client falls back exactly as it does for an older host. One process listing serves the
     /// pass.
     pub(crate) fn label_inventory_sessions(
@@ -2280,6 +2300,9 @@ impl DaemonSessionService {
         let mut listing: Option<Option<crate::terminal::foreground::ProcessSnapshot>> = None;
         for session in sessions.iter_mut().filter(|session| session.running) {
             let id = session.target.session_id.clone();
+            if session.provider_session.is_none() {
+                session.launch_provider_session = self.session_launch_provider_session(&id);
+            }
             if session.title.is_none() {
                 session.title = self
                     .terminal_service
@@ -2322,7 +2345,7 @@ impl DaemonSessionService {
     ) -> Option<String> {
         static TITLES: std::sync::OnceLock<Mutex<HashMap<(String, String), String>>> =
             std::sync::OnceLock::new();
-        let provider = self.session_provider_session(&session.target.session_id)?;
+        let provider = self.session_shown_provider_session(&session.target.session_id)?;
         let key = (agent.to_owned(), provider.id.clone());
         let titles = TITLES.get_or_init(Default::default);
         if let Some(title) = titles.lock().get(&key) {
@@ -2711,6 +2734,7 @@ impl DaemonSessionService {
                     .and_then(|live| live.remote_pid),
                 thread_title: None,
                 foreground: None,
+                launch_provider_session: None,
             });
         }
 
@@ -2742,6 +2766,7 @@ impl DaemonSessionService {
                 pid: details.pid,
                 thread_title: None,
                 foreground: None,
+                launch_provider_session: None,
             });
         }
 
@@ -2839,6 +2864,7 @@ impl DaemonSessionService {
                     pid: None,
                     thread_title: None,
                     foreground: None,
+                    launch_provider_session: None,
                 });
             }
         };
@@ -2863,6 +2889,7 @@ impl DaemonSessionService {
             pid: pty.pid().map(crate::ssh::bridge::RemotePid),
             thread_title: None,
             foreground: None,
+            launch_provider_session: None,
         })
     }
 
@@ -5539,6 +5566,7 @@ impl DaemonSessionService {
                             pid: None,
                             thread_title: None,
                             foreground: None,
+                            launch_provider_session: None,
                         },
                         exit: None,
                         agent_stamps: None,

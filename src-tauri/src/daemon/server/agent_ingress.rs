@@ -453,6 +453,9 @@ pub(super) struct MachineIdentityProbe {
     pub(super) agent: &'static str,
     /// Provider session retained when this agent process was first seen.
     pub(super) baseline: Option<AgentProviderSession>,
+    /// Whether this agent process never held the pane before. One that did (suspended, then
+    /// `fg`) may have switched conversations since it started.
+    pub(super) first_sight: bool,
     pub(super) attempts: u32,
     pub(super) next_at: tokio::time::Instant,
     pub(super) in_flight: bool,
@@ -824,8 +827,10 @@ impl DaemonServer {
             local.provider.clone(),
             previous.detail.clone(),
         );
+        let launch_argv = self.agent_states.launch_argv_session(session_id).is_some();
+        let sessions = &self.session_service;
         let Some((outcome, resolved)) = self
-            .resolve_agent_state_report(&self.session_service, report, previous.origin, None)
+            .resolve_agent_state_report(sessions, report, previous.origin, None, launch_argv)
             .await
         else {
             return Correction::Refused;
@@ -878,6 +883,7 @@ impl DaemonServer {
                 report,
                 crate::daemon::protocol::AgentStateOrigin::Agent,
                 line.as_ref().map(|line| &line.report),
+                false,
             )
             .await
         {
@@ -914,13 +920,15 @@ impl DaemonServer {
     /// `admit_agent_report`, and returns the outcome with the state the hub may publish. `None`
     /// means nothing may be published (the session exited, expired, or its owner is unreachable).
     /// `observed` is the agent's own report, whose files, last action and degraded-policy reason
-    /// go to the machine owner with the identity.
+    /// go to the machine owner with the identity. `launch_argv` marks a provider session read only
+    /// from the agent's launch arguments, which the machine owner does not record.
     pub(super) async fn resolve_agent_state_report(
         self: &Arc<Self>,
         sessions: &Arc<DaemonSessionService>,
         report: AgentStateIngressReport,
         origin: crate::daemon::protocol::AgentStateOrigin,
         observed: Option<&AgentStateReport>,
+        launch_argv: bool,
     ) -> Option<(IngressOutcome, AgentState)> {
         let (session_id, state, agent, reported, detail) = report;
         // Ownership is decided before the ingress runs: the ingress must know whether this pane is
@@ -977,7 +985,7 @@ impl DaemonServer {
                     observed,
                 );
                 match sessions
-                    .validate_machine_agent_report(session.target, hint)
+                    .validate_machine_agent_report(session.target, hint, launch_argv)
                     .await
                 {
                     // Publish the owner-admitted provider session rather than the pre-admission
@@ -1020,7 +1028,8 @@ impl DaemonServer {
     /// from, so both reads agree on which process they mean. The synthesized report goes through
     /// the same `resolve_agent_state_report` path as an agent's own report, so machine-owner
     /// validation and `admit_agent_report` (discovered id, resume plan, store cwd) still decide
-    /// it. `baseline` is the provider session retained when this agent process was first seen.
+    /// it. `baseline` is the provider session retained when this agent process was first seen, and
+    /// `first_sight` whether that was the first time it held the pane.
     ///
     /// Returns true when probing this agent process can stop: the id was admitted and published,
     /// or an identity is already present that discovery must not replace.
@@ -1031,15 +1040,17 @@ impl DaemonServer {
         agent_pid: u32,
         pty_pid: u32,
         baseline: Option<AgentProviderSession>,
+        first_sight: bool,
     ) -> bool {
         let discovered = crate::ipc::run_blocking(move || {
             use crate::daemon::owner_admission::process_start_time;
             let found = crate::ipc::agents::discover_agent_session(pty_pid, agent);
             Ok(found.map(|(id, source)| {
-                let launched_here = launched_under_daemon(
-                    process_start_time(agent_pid),
-                    process_start_time(std::process::id()),
-                );
+                let launched_here = first_sight
+                    && launched_under_daemon(
+                        process_start_time(agent_pid),
+                        process_start_time(std::process::id()),
+                    );
                 (id, source, launched_here)
             }))
         })
@@ -1076,6 +1087,7 @@ impl DaemonServer {
                 report,
                 crate::daemon::protocol::AgentStateOrigin::ProcessDiscovered,
                 None,
+                launch_argv,
             )
             .await;
         match resolved {
@@ -1084,7 +1096,12 @@ impl DaemonServer {
             Some((IngressOutcome::Admitted | IngressOutcome::Local, state))
                 if state.provider_session.is_some() =>
             {
-                if launch_argv {
+                // The machine owner answers with the conversation it already knows, if any.
+                let names_argv = state
+                    .provider_session
+                    .as_ref()
+                    .is_some_and(|provider| provider.id == id);
+                if launch_argv && names_argv {
                     self.agent_states
                         .publish_launch_argv(state, baseline.as_ref());
                 } else {
@@ -1110,10 +1127,13 @@ impl DaemonServer {
     /// `agent_pid`): starts a probe when one is due, rate-limited by
     /// `machine_identity_probe_delay` and bounded by `MACHINE_IDENTITY_PROBE_ATTEMPTS`. A new
     /// agent process in the pane re-arms the budget. The probe itself, including the
-    /// machine-ownership read, runs off the tick and reports back through `done`.
+    /// machine-ownership read, runs off the tick and reports back through `done`. `seen` keeps
+    /// the agent processes each pane has held: a pid used again in the same pane only leaves the
+    /// new agent's launch arguments a hint until it reports.
     pub(super) fn schedule_machine_identity_probe(
         self: &Arc<Self>,
         probes: &mut HashMap<String, MachineIdentityProbe>,
+        seen: &mut HashMap<String, std::collections::HashSet<u32>>,
         done: &tokio::sync::mpsc::UnboundedSender<(String, u32, bool)>,
         session_id: &str,
         agent_pid: u32,
@@ -1132,12 +1152,17 @@ impl DaemonServer {
                 .agent_states
                 .retained_state(session_id)
                 .and_then(|state| state.provider_session);
+            let first_sight = seen
+                .entry(session_id.to_string())
+                .or_default()
+                .insert(agent_pid);
             probes.insert(
                 session_id.to_string(),
                 MachineIdentityProbe {
                     agent_pid,
                     agent,
                     baseline,
+                    first_sight,
                     attempts: 0,
                     next_at: now,
                     in_flight: false,
@@ -1192,6 +1217,7 @@ impl DaemonServer {
         probe.next_at = now + delay;
         probe.in_flight = true;
         let baseline = probe.baseline.clone();
+        let first_sight = probe.first_sight;
         let server = Arc::clone(self);
         let done = done.clone();
         let session_id = session_id.to_string();
@@ -1208,6 +1234,7 @@ impl DaemonServer {
                         agent_pid,
                         pty_pid,
                         baseline,
+                        first_sight,
                     )
                     .await
             } else {

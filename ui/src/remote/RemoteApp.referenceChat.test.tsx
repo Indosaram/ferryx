@@ -18,6 +18,7 @@ import {
   SelectionFailure,
   chatDaemonEpochFromRows,
   chatProviderSessionId,
+  nextChatProviderSession,
   continuationCreateDisposition,
   parseChatGatewayIdentity,
   selectionErrorMessage,
@@ -1393,6 +1394,13 @@ describe("reference chat lane (task 12)", () => {
         "a",
       ),
     ).toBeNull();
+    // a host that knows only what the agent was started with does not take away the learned one
+    const started = [{ target: { sessionId: "a" }, providerSession: null, launchProviderSession: { id: "old" } }];
+    expect(chatProviderSessionId(started, "a")).toBeNull();
+    expect(nextChatProviderSession(started, "a", "one")).toBe("one");
+    expect(nextChatProviderSession(started, "a", null)).toBeNull();
+    expect(nextChatProviderSession(rows, "a", "zero")).toBe("one");
+    expect(nextChatProviderSession([{ sessionId: "a" }], "a", "one")).toBeNull();
     expect(chatDaemonEpochFromRows([{ sessionId: "a", daemonEpoch: "5" }], "a")).toBe("5");
     expect(
       chatDaemonEpochFromRows([{ sessionId: "a", daemonEpoch: "5" }, { sessionId: "a", daemonEpoch: "6" }], "a"),
