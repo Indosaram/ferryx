@@ -125,7 +125,7 @@ function PairedDetails(props: PairedDetailsProps) {
       </div>
       {!props.signedIn ? (
         <p id="machine-drawer-repair-reason" data-testid="machine-drawer-repair-reason" className="text-[12.5px] text-muted-foreground">
-          Sign in to re-pair.
+          Sign in to add this machine again.
         </p>
       ) : null}
       {props.repairRequested ? (

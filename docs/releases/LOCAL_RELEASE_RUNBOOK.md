@@ -1437,9 +1437,6 @@ Order matters. Ship the daemons and clients first, and deploy the relay last. Up
 the relay for an encrypted session (`?e2e=1`), so the relay has to be the final piece to change.
 
 - Deploying the production relay is an owner action. Do not do it from a release run.
-- The relay refuses plaintext by default. Old clients get 426 `E2E_REQUIRED` and must update or
-  re-enroll through the account (PIN-paired devices have no attach key). Set
-  `FERRYX_RELAY_REQUIRE_E2E=0` only as a temporary operator escape hatch.
-- While that escape hatch is on, watch the `ferryx::relay::e2e` deprecation warnings. The
-  `client_build` field shows which clients still use plaintext.
+- The relay refuses plaintext. Old clients get 426 `E2E_REQUIRED` and must update; machines saved
+  without an attach key must be added again with the account.
 - Rollback is redeploying the previous relay build.

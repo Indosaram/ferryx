@@ -28,11 +28,11 @@ async fn fixture() -> Fixture {
         ));
         let auth = &server.remote_state().auth_manager;
         let pin = auth
-            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
         let (token, _) = auth.exchange_pairing_code(&pin, "sidebar machine").unwrap();
         let pin = auth
-            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Mirror)
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Mirror)
             .unwrap();
         let (mirror_token, _) = auth.exchange_pairing_code(&pin, "sidebar mirror").unwrap();
         Ok(Fixture {

@@ -13,8 +13,6 @@ import { userFacingError } from "./userFacingError";
 interface AccountLoginPageProps {
   relayUrl: string;
   onLoginSuccess: (token: string, email: string) => void;
-  /** Opens the pairing-code entry for a phone paired straight to a computer. */
-  onPairWithCode?: () => void;
   /** Why the user is here again, e.g. after a sign-out the server forced. */
   notice?: string | null;
 }
@@ -51,7 +49,6 @@ function formatRemaining(ms: number): string {
 export const AccountLoginPage: React.FC<AccountLoginPageProps> = ({
   relayUrl,
   onLoginSuccess,
-  onPairWithCode,
   notice = null,
 }) => {
   const [email, setEmail] = useState("");
@@ -285,17 +282,6 @@ export const AccountLoginPage: React.FC<AccountLoginPageProps> = ({
               </button>
             </div>
           )}
-
-          {onPairWithCode ? (
-            <button
-              type="button"
-              data-testid="account-login-pair-with-code"
-              onClick={onPairWithCode}
-              className="flex h-11 w-full items-center justify-center rounded-lg text-sm font-medium text-muted-foreground transition-colors hover:text-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              Pair with a code instead
-            </button>
-          ) : null}
         </div>
       </main>
     </div>

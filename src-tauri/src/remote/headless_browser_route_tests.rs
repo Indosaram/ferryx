@@ -59,7 +59,7 @@ impl Gateway {
     }
 
     fn token(&self, permission: DevicePermission) -> String {
-        let pin = self.state.auth_manager.create_pairing_code(permission);
+        let pin = self.state.auth_manager.issue_mirror_test_grant(permission);
         self.state
             .auth_manager
             .exchange_pairing_code(&pin, "headless-test")
@@ -492,7 +492,7 @@ async fn a_machine_scope_events_socket_hears_the_engine_install() {
         );
         let auth = &owner.remote_state().auth_manager;
         let pin = auth
-            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
         let (token, _) = auth.exchange_pairing_code(&pin, "account-phone").unwrap();
         Ok((root, owner, token))

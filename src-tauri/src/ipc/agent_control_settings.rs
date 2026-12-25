@@ -147,7 +147,7 @@ mod tests {
         let pair = |permission, scope| {
             let pin = state
                 .auth_manager
-                .create_scoped_pairing_code(permission, scope)
+                .issue_test_grant(permission, scope)
                 .expect("pin");
             let token = state
                 .auth_manager

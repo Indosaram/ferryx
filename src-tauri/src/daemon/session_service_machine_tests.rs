@@ -1206,7 +1206,7 @@ async fn dropped_http_reply_replays_original_process_and_controller_fences_close
     let service = owner.session_service.clone();
     let pin = state
         .auth_manager
-        .create_scoped_pairing_code(
+        .issue_test_grant(
             crate::remote::DevicePermission::Control,
             crate::remote::DeviceAccessScope::Machine,
         )
@@ -1376,7 +1376,7 @@ async fn machine_mutation_slots_are_shared_and_bounded() {
     let state = owner.remote_state().clone();
     let pin = state
         .auth_manager
-        .create_scoped_pairing_code(
+        .issue_test_grant(
             crate::remote::DevicePermission::Control,
             crate::remote::DeviceAccessScope::Machine,
         )

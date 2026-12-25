@@ -195,7 +195,7 @@ async fn wires(root: &Path) {
             let token = |scope| {
                 let pin = state
                     .auth_manager
-                    .create_scoped_pairing_code(DevicePermission::Control, scope)
+                    .issue_test_grant(DevicePermission::Control, scope)
                     .unwrap();
                 state
                     .auth_manager

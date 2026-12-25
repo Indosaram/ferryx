@@ -620,7 +620,7 @@ function openTabErrorText(error: Error): string {
       case "BROWSER_UNAVAILABLE":
         return "This computer can't open browser tabs from your phone yet. Update Ferryx on it, then try again.";
       case "BROWSER_FORBIDDEN":
-        return "This phone is paired view-only, so it can't open tabs. Pair it with control access from your computer.";
+        return "This phone is view-only, so it can't open tabs. Sign in with your Ferryx account to get control.";
       case "BROWSER_URL_SCHEME_DENIED":
         return "Only web addresses (http or https) can be opened.";
       case "BROWSER_INVALID_REQUEST":

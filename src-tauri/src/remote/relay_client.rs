@@ -14,17 +14,16 @@
 //! client reconnects automatically with exponential backoff.
 
 use crate::remote::auth::{
-    canonical_auth_path, sign_control_challenge, AuthManager, DevicePermission, MachineIdentity,
+    canonical_auth_path, sign_control_challenge, AuthManager, MachineIdentity,
 };
 use crate::remote::protocol::{
     AccountGrantOfferDelivered, AccountGrantOfferDelivery, ControlAuth, ControlAuthResponse,
-    ControlChallenge, PairingPinClaimed, PairingState, RegisterPairingPin, RegisterPairingPinAck,
-    SupervisorBotAck, SupervisorBotRequest, SupervisorLeaseAck, SupervisorLeaseRequest,
-    WsBridgeOpen, WsBridgeReady, DAEMON_CAPABILITIES_HEADER, DAEMON_WS_BRIDGE_CAPABILITIES,
-    SUPERVISOR_LEASE_CAPABILITY, SUPERVISOR_LEASE_V2_CAPABILITY, WS_BRIDGE_VERSION,
+    ControlChallenge, SupervisorBotAck, SupervisorBotRequest, SupervisorLeaseAck,
+    SupervisorLeaseRequest, WsBridgeOpen, WsBridgeReady, DAEMON_CAPABILITIES_HEADER,
+    DAEMON_WS_BRIDGE_CAPABILITIES, SUPERVISOR_LEASE_CAPABILITY, SUPERVISOR_LEASE_V2_CAPABILITY,
+    WS_BRIDGE_VERSION,
 };
 use futures_util::{SinkExt, StreamExt};
-use parking_lot::RwLock;
 use rand::Rng;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -78,19 +77,6 @@ where
             CONTROL_WRITE_TIMEOUT.as_secs()
         )),
     }
-}
-
-pub struct RegisterPairingPinRequest {
-    pub registration: RegisterPairingPin,
-    pub ack: oneshot::Sender<Result<RegisterPairingPinAck, String>>,
-}
-
-#[derive(Debug, Clone)]
-pub struct PairingSessionInfo {
-    pub pin: String,
-    pub pairing_token: String,
-    pub machine_id: String,
-    pub expires_at: u64,
 }
 
 pub struct AttachSessionRequest {
@@ -200,334 +186,6 @@ fn parse_supervisor_bot_ack(text: &str) -> Option<SupervisorBotAck> {
     serde_json::from_value(value).ok()
 }
 
-#[derive(Clone)]
-pub struct PairingCoordinator {
-    state: Arc<RwLock<PairingState>>,
-    generation_id: Arc<RwLock<u64>>,
-    active_pin: Arc<RwLock<Option<String>>>,
-    active_token: Arc<RwLock<Option<String>>>,
-    register_tx: mpsc::Sender<RegisterPairingPinRequest>,
-    machine_id: String,
-    auth: AuthManager,
-    /// The owning relay client's connection state; `None` for a standalone coordinator.
-    relay_link: Option<RelayLink>,
-}
-
-/// What a coordinator needs to know about its relay client's control channel.
-#[derive(Clone)]
-struct RelayLink {
-    accepted: Arc<std::sync::atomic::AtomicBool>,
-    last_close_reason: Arc<parking_lot::Mutex<Option<String>>>,
-}
-
-impl RelayLink {
-    /// `Some` once a control attempt has ended and no session is accepted now. Before the
-    /// first attempt finishes, a registration still waits for it: callers that start the
-    /// client and pair at once use the registration ACK as their readiness barrier.
-    fn offline_reason(&self) -> Option<String> {
-        if self.accepted.load(std::sync::atomic::Ordering::Acquire) {
-            return None;
-        }
-        self.last_close_reason.lock().clone()
-    }
-}
-
-impl PairingCoordinator {
-    pub fn new(
-        machine_id: impl Into<String>,
-        register_tx: mpsc::Sender<RegisterPairingPinRequest>,
-    ) -> Self {
-        Self {
-            generation_id: Arc::new(RwLock::new(0)),
-            state: Arc::new(RwLock::new(PairingState::Created)),
-            active_pin: Arc::new(RwLock::new(None)),
-            active_token: Arc::new(RwLock::new(None)),
-            register_tx,
-            machine_id: machine_id.into(),
-            auth: AuthManager::with_persistence(canonical_auth_path()),
-            relay_link: None,
-        }
-    }
-
-    /// Builds a coordinator over an explicit [`AuthManager`].
-    ///
-    /// [`Self::new`] resolves the on-disk auth store, which a test must not touch;
-    /// this lets a caller supply an isolated one and then inspect what the pairing
-    /// capability actually issues.
-    pub fn new_with_auth(
-        machine_id: impl Into<String>,
-        register_tx: mpsc::Sender<RegisterPairingPinRequest>,
-        auth: AuthManager,
-    ) -> Self {
-        Self {
-            generation_id: Arc::new(RwLock::new(0)),
-            state: Arc::new(RwLock::new(PairingState::Created)),
-            active_pin: Arc::new(RwLock::new(None)),
-            active_token: Arc::new(RwLock::new(None)),
-            register_tx,
-            machine_id: machine_id.into(),
-            auth,
-            relay_link: None,
-        }
-    }
-
-    pub fn state(&self) -> PairingState {
-        *self.state.read()
-    }
-
-    /// Changes state and, for a terminal target, retires the active capabilities.
-    ///
-    /// For synchronous callers: the auth-store write runs inline, though never under a
-    /// coordinator lock. Async paths in this module use [`Self::transition_and_retire`],
-    /// which moves that write onto the blocking pool.
-    pub fn transition(&self, target: PairingState) -> Result<(), String> {
-        for token in self.transition_locked(target)? {
-            self.auth.cancel_pairing_capability(&token);
-        }
-        Ok(())
-    }
-
-    async fn transition_and_retire(&self, target: PairingState) -> Result<(), String> {
-        let retired = self.transition_locked(target)?;
-        self.retire_capabilities(retired).await;
-        Ok(())
-    }
-
-    /// Applies the state change under the state lock and hands back the capabilities a
-    /// terminal target retires. No I/O happens here: the caller cancels them after every
-    /// guard is released.
-    fn transition_locked(&self, target: PairingState) -> Result<Vec<String>, String> {
-        let mut state = self.state.write();
-        if !state.can_transition_to(&target) {
-            return Err(format!(
-                "Invalid pairing transition: {state:?} -> {target:?}"
-            ));
-        }
-        *state = target;
-        let mut retired = Vec::new();
-        if matches!(
-            target,
-            PairingState::Consumed | PairingState::Expired | PairingState::Cancelled
-        ) {
-            retired.extend(self.active_pin.write().take());
-            retired.extend(self.active_token.write().take());
-        }
-        Ok(retired)
-    }
-
-    /// Cancels retired capabilities in the auth store, which takes a file lock and writes
-    /// to disk, so it runs on the blocking pool.
-    async fn retire_capabilities(&self, tokens: Vec<String>) {
-        if tokens.is_empty() {
-            return;
-        }
-        let auth = self.auth.clone();
-        let cancelled = crate::ipc::run_blocking(move || {
-            for token in &tokens {
-                auth.cancel_pairing_capability(token);
-            }
-            Ok(())
-        })
-        .await;
-        if let Err(error) = cancelled {
-            tracing::warn!("Retiring pairing capabilities failed: {error}");
-        }
-    }
-
-    /// `timeout` is the PIN lifetime; registration itself has a five-second deadline.
-    pub async fn generate_pairing(&self, timeout: Duration) -> Result<PairingSessionInfo, String> {
-        self.generate_pairing_with_permission(timeout, DevicePermission::Control)
-            .await
-    }
-
-    /// Registers a pairing whose redeemed device receives exactly `permission`.
-    pub async fn generate_pairing_with_permission(
-        &self,
-        timeout: Duration,
-        permission: DevicePermission,
-    ) -> Result<PairingSessionInfo, String> {
-        self.generate_scoped_pairing(
-            timeout,
-            permission,
-            crate::remote::auth::DeviceAccessScope::Mirror,
-        )
-        .await
-    }
-
-    pub async fn generate_scoped_pairing(
-        &self,
-        timeout: Duration,
-        permission: DevicePermission,
-        scope: crate::remote::auth::DeviceAccessScope,
-    ) -> Result<PairingSessionInfo, String> {
-        if scope == crate::remote::auth::DeviceAccessScope::Machine
-            && permission != DevicePermission::Control
-        {
-            return Err("Machine access requires Control permission".into());
-        }
-        if let Some(reason) = self.relay_link.as_ref().and_then(RelayLink::offline_reason) {
-            return Err(format!("Relay not connected ({reason})"));
-        }
-        // Gateway (phone mirror) pairing codes are typed into the paired browser
-        // within seconds of being shown, so they stay at sixty seconds.
-        // Machine-scope pairing codes are redeemed from another machine's settings
-        // UI after an operator shells in and runs the CLI, which routinely takes
-        // longer than a minute; they get the full relay lease (ten minutes) and
-        // remain single-use and revoked on redemption.
-        let max_lifetime = if scope == crate::remote::auth::DeviceAccessScope::Machine {
-            Duration::from_secs(600)
-        } else {
-            Duration::from_secs(60)
-        };
-        let timeout = timeout.min(max_lifetime);
-        let expires_at = SystemTime::now()
-            .checked_add(timeout)
-            .ok_or("Invalid pairing lifetime")?
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| e.to_string())?
-            .as_secs();
-        let (generation, pin, pairing_token, retired) = {
-            let mut generation = self.generation_id.write();
-            // An owner request replaces the previous offer, including after a
-            // redemption that does not send a control-channel state transition.
-            // Retire both local capabilities before publishing the next generation.
-            let retired = match self.state() {
-                PairingState::Ready | PairingState::Claimed | PairingState::Cancelled => {
-                    self.transition_locked(PairingState::Expired)?
-                }
-                // A second request while one is registering is a user double-click, not
-                // an internal state error.
-                PairingState::Registering => {
-                    return Err("A pairing request is already in progress".into());
-                }
-                PairingState::Created | PairingState::Consumed | PairingState::Expired => {
-                    Vec::new()
-                }
-            };
-            self.transition_locked(PairingState::Registering)?;
-            *generation = generation
-                .checked_add(1)
-                .ok_or("Pairing generation exhausted")?;
-            let pin = format!("{:06}", rand::rngs::OsRng.gen_range(0..1_000_000u32));
-            let pairing_token = format!("{:032x}", rand::rngs::OsRng.gen::<u128>());
-            *self.active_pin.write() = Some(pin.clone());
-            *self.active_token.write() = Some(pairing_token.clone());
-            (*generation, pin, pairing_token, retired)
-        };
-        // The auth store takes a file lock and writes to disk: do it on the blocking pool,
-        // with no coordinator lock held, retiring the previous offer before the new one.
-        let auth = self.auth.clone();
-        let (new_pin, new_token) = (pin.clone(), pairing_token.clone());
-        let registered = crate::ipc::run_blocking(move || {
-            for token in &retired {
-                auth.cancel_pairing_capability(token);
-            }
-            Ok(auth
-                .register_scoped_pairing_capability(&new_token, permission, scope)
-                .and_then(|()| auth.register_scoped_pairing_capability(&new_pin, permission, scope))
-                .map_err(|error| error.to_string()))
-        })
-        .await
-        .map_err(|error| error.to_string())
-        .and_then(|registered| registered);
-        if let Err(error) = registered {
-            // Do not leave the coordinator wedged in Registering with half-issued codes.
-            if let Err(cancel) = self.transition_and_retire(PairingState::Cancelled).await {
-                tracing::debug!("Pairing cancel after a failed registration ignored: {cancel}");
-            }
-            return Err(error);
-        }
-        // The codes were written without holding the coordinator locks. If this offer was
-        // cancelled meanwhile, its retirement may have run first: retire them again so a
-        // cancelled offer never stays redeemable.
-        let superseded =
-            *self.generation_id.read() != generation || self.state() != PairingState::Registering;
-        if superseded {
-            self.retire_capabilities(vec![pin, pairing_token]).await;
-            return Err("Pairing registration superseded".into());
-        }
-        let registration = RegisterPairingPin {
-            generation: Some(generation),
-            pin: pin.clone(),
-            pairing_token: pairing_token.clone(),
-            machine_id: self.machine_id.clone(),
-            expires_at,
-        };
-        let (ack, rx) = oneshot::channel();
-        let result = tokio::time::timeout(REGISTER_ACK_TIMEOUT.min(timeout), async {
-            self.register_tx
-                .send(RegisterPairingPinRequest { registration, ack })
-                .await
-                .map_err(|_| "Relay registration channel closed".to_string())?;
-            let ack = rx
-                .await
-                .map_err(|_| "Relay disconnected before registration ACK".to_string())??;
-            if ack.generation != Some(generation)
-                || ack.pin != pin
-                || ack.machine_id != self.machine_id
-                || ack.status != "ready"
-            {
-                return Err(format!(
-                    "Relay rejected pairing registration: {}",
-                    ack.status
-                ));
-            }
-            Ok(())
-        })
-        .await;
-        let retired = {
-            let current_generation = self.generation_id.read();
-            if *current_generation != generation {
-                return Err("Pairing registration superseded".into());
-            }
-            self.transition_locked(match result {
-                Ok(Ok(())) => PairingState::Ready,
-                Ok(Err(_)) => PairingState::Cancelled,
-                Err(_) => PairingState::Expired,
-            })?
-        };
-        self.retire_capabilities(retired).await;
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => return Err(error),
-            Err(_) => return Err("Timed out waiting for relay registration ACK".into()),
-        }
-        let coordinator = self.clone();
-        tokio::spawn(async move {
-            let deadline = UNIX_EPOCH + Duration::from_secs(expires_at);
-            tokio::time::sleep(
-                deadline
-                    .duration_since(SystemTime::now())
-                    .unwrap_or_default(),
-            )
-            .await;
-            coordinator.expire_generation(generation).await;
-        });
-        Ok(PairingSessionInfo {
-            pin,
-            pairing_token,
-            machine_id: self.machine_id.clone(),
-            expires_at,
-        })
-    }
-
-    async fn expire_generation(&self, generation: u64) {
-        let retired = {
-            let current = self.generation_id.read();
-            if *current != generation {
-                return;
-            }
-            match self.transition_locked(PairingState::Expired) {
-                Ok(retired) => retired,
-                Err(error) => {
-                    tracing::debug!("Pairing expiry ignored: {error}");
-                    return;
-                }
-            }
-        };
-        self.retire_capabilities(retired).await;
-    }
-}
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -638,8 +296,10 @@ pub struct RelayClient {
     /// Local loopback gateway address that data channels are proxied to.
     gateway_addr: String,
     identity: Option<MachineIdentity>,
-    pairing: PairingCoordinator,
-    register_rx: Arc<Mutex<mpsc::Receiver<RegisterPairingPinRequest>>>,
+    /// The machine id announced to the relay when [`Self::identity`] is absent.
+    machine_id: String,
+    /// The daemon's credential authority: account grant offers land here.
+    auth: AuthManager,
     attach_tx: mpsc::Sender<AttachSessionRequest>,
     attach_rx: Arc<Mutex<mpsc::Receiver<AttachSessionRequest>>>,
     /// True only while a control session has passed authentication and has not dropped.
@@ -684,7 +344,7 @@ impl Drop for ControlChannelAdmission {
 }
 
 /// Both status bits follow the accepted control session. A saved relay URL or a published
-/// pairing coordinator is not a connection.
+/// relay client is not a connection.
 pub(crate) fn relay_connection_flags(client: Option<&RelayClient>) -> (Option<bool>, Option<bool>) {
     let accepted = client.is_some_and(RelayClient::control_channel_accepted);
     (Some(accepted), Some(accepted))
@@ -707,40 +367,38 @@ impl RelayClient {
         gateway_addr: impl Into<String>,
     ) -> Self {
         let machine_token = machine_token.into();
-        let (tx, rx) = mpsc::channel(1);
         let (attach_tx, attach_rx) = mpsc::channel(1);
         Self {
             relay_url: relay_url.into(),
             fallback_urls: Arc::new(Vec::new()),
             active_endpoint: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            pairing: PairingCoordinator::new(machine_token.clone(), tx),
+            machine_id: machine_token.clone(),
+            auth: AuthManager::with_persistence(canonical_auth_path()),
             machine_token,
             gateway_addr: gateway_addr.into(),
             identity: None,
             control_health: Arc::new(parking_lot::Mutex::new(RelayControlHealth::default())),
-            register_rx: Arc::new(Mutex::new(rx)),
             attach_tx,
             attach_rx: Arc::new(Mutex::new(attach_rx)),
             control_accepted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lease: LeaseCalls::new(),
             last_close_reason: Arc::new(parking_lot::Mutex::new(None)),
         }
-        .link_pairing()
     }
 
     pub fn with_machine_id(mut self, machine_id: impl Into<String>) -> Self {
-        self.pairing.machine_id = machine_id.into();
+        self.machine_id = machine_id.into();
         self
     }
 
     /// The machine id this client announces to the relay and binds into every attach
     /// handshake: its signing identity's, or the one set with [`Self::with_machine_id`] when it
     /// authenticates with a machine token instead.
-    fn machine_id(&self) -> &str {
+    pub(crate) fn machine_id(&self) -> &str {
         self.identity
             .as_ref()
             .map(|identity| identity.machine_id.as_str())
-            .unwrap_or(&self.pairing.machine_id)
+            .unwrap_or(&self.machine_id)
     }
 
     pub fn with_identity(
@@ -749,47 +407,9 @@ impl RelayClient {
         gateway_addr: impl Into<String>,
     ) -> Self {
         let mut client = Self::with_gateway(relay_url, "", gateway_addr);
-        client.pairing.machine_id = identity.machine_id.clone();
+        client.machine_id = identity.machine_id.clone();
         client.identity = Some(identity);
         client
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_identity_and_auth(
-        relay_url: impl Into<String>,
-        identity: MachineIdentity,
-        gateway_addr: impl Into<String>,
-        auth: AuthManager,
-    ) -> Self {
-        let (tx, rx) = mpsc::channel(1);
-        let (attach_tx, attach_rx) = mpsc::channel(1);
-        Self {
-            relay_url: relay_url.into(),
-            fallback_urls: Arc::new(Vec::new()),
-            active_endpoint: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            pairing: PairingCoordinator::new_with_auth(identity.machine_id.clone(), tx, auth),
-            machine_token: String::new(),
-            gateway_addr: gateway_addr.into(),
-            identity: Some(identity),
-            control_health: Arc::new(parking_lot::Mutex::new(RelayControlHealth::default())),
-            register_rx: Arc::new(Mutex::new(rx)),
-            attach_tx,
-            attach_rx: Arc::new(Mutex::new(attach_rx)),
-            control_accepted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            lease: LeaseCalls::new(),
-            last_close_reason: Arc::new(parking_lot::Mutex::new(None)),
-        }
-        .link_pairing()
-    }
-
-    /// Lets the pairing coordinator see this client's control channel, so pairing while
-    /// the relay is offline fails at once with the reason instead of a vague timeout.
-    fn link_pairing(mut self) -> Self {
-        self.pairing.relay_link = Some(RelayLink {
-            accepted: Arc::clone(&self.control_accepted),
-            last_close_reason: Arc::clone(&self.last_close_reason),
-        });
-        self
     }
 
     /// Supplies the private relay's enrollment credential for key-based authentication.
@@ -857,16 +477,12 @@ impl RelayClient {
 
     /// Shares the daemon's authority, including in-memory gateway configurations.
     pub fn with_auth_manager(mut self, auth: AuthManager) -> Self {
-        self.pairing.auth = auth;
+        self.auth = auth;
         self
     }
 
-    pub fn pairing_coordinator(&self) -> PairingCoordinator {
-        self.pairing.clone()
-    }
-
     /// The relay has accepted this daemon's control session and the socket is still up.
-    /// Pairing configuration alone is not acceptance: a rejected handshake stays false.
+    /// A rejected handshake stays false.
     pub fn control_channel_accepted(&self) -> bool {
         self.control_accepted
             .load(std::sync::atomic::Ordering::Acquire)
@@ -1338,13 +954,11 @@ impl RelayClient {
                 .any(|capability| capability == SUPERVISOR_LEASE_CAPABILITY),
         );
         self.record_close_reason(None);
-        let mut registrations = self.register_rx.lock().await;
         let mut attachments = self.attach_rx.lock().await;
         let mut lease_calls = self.lease.rx.lock().await;
         let mut bot_calls = self.lease.bot_rx.lock().await;
         // At most one bot registry request is in flight; dropping it on exit answers `Dropped`.
         let mut pending_bot: Option<SupervisorBotCall> = None;
-        let mut pending: Option<RegisterPairingPinRequest> = None;
         let mut pending_attach: Option<AttachSessionRequest> = None;
         // At most one lease request is in flight; dropping it on exit answers `Dropped`.
         let mut pending_lease: Option<SupervisorLeaseCall> = None;
@@ -1410,18 +1024,6 @@ impl RelayClient {
                     pending_bot = None;
                     continue;
                 }
-                registration = registrations.recv(), if pending.is_none() => {
-                    if let Some(registration) = registration {
-                        if registration.ack.is_closed() { continue; }
-                        send_control(&mut write, Message::Text(serde_json::to_string(&registration.registration)?.into())).await?;
-                        pending = Some(registration);
-                    }
-                    continue;
-                }
-                _ = async { pending.as_mut().unwrap().ack.closed().await }, if pending.is_some() => {
-                    pending = None;
-                    continue;
-                }
                 // A caller that gave up must not keep the slot: the next opaque notice
                 // would be handed to its dead receiver instead of opening a data channel.
                 _ = async { pending_attach.as_mut().unwrap().ack.closed().await }, if pending_attach.is_some() => {
@@ -1461,31 +1063,10 @@ impl RelayClient {
                         }
                         continue;
                     }
-                    if let Ok(ack) = serde_json::from_str::<RegisterPairingPinAck>(&text) {
-                        if pending.as_ref().is_some_and(|request| {
-                            request.registration.generation == ack.generation
-                                && request.registration.pin == ack.pin
-                                && request.registration.machine_id == ack.machine_id
-                        }) && pending.take().unwrap().ack.send(Ok(ack)).is_err()
-                        {
-                            tracing::debug!("Registration ACK arrived after caller disconnected");
-                        }
-                        continue;
-                    }
-                    if let Ok(claim) = serde_json::from_str::<PairingPinClaimed>(&text) {
-                        let matches = claim.machine_id == self.pairing.machine_id
-                            && self.pairing.active_pin.read().as_ref() == Some(&claim.pin);
-                        if matches {
-                            if let Err(error) = self.pairing.transition(PairingState::Claimed) {
-                                tracing::warn!("Invalid relay pairing claim: {error}");
-                            }
-                        }
-                        continue;
-                    }
                     if let Ok(delivery) = serde_json::from_str::<AccountGrantOfferDelivery>(&text) {
-                        if delivery.machine_id == self.pairing.machine_id {
+                        if delivery.machine_id == self.machine_id {
                             let now = crate::account::store::now_secs();
-                            let auth = self.pairing.auth.clone();
+                            let auth = self.auth.clone();
                             let envelope = delivery.envelope;
                             let signature = delivery.account_signature;
                             let applied = crate::ipc::run_blocking(move || {
@@ -1681,7 +1262,7 @@ impl RelayClient {
         // The browser binds the account machine id into the prologue; a token-authenticated
         // client has no identity here and must still bind the id it announced.
         let machine_id = self.machine_id().to_owned();
-        let auth = self.pairing.auth.clone();
+        let auth = self.auth.clone();
 
         let stream = crate::remote::attach_crypto::WebSocketByteStream::new(ws);
         // A peer that never completes the handshake must not pin this task, and the local
@@ -3239,37 +2820,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn pairing_while_the_relay_is_offline_fails_at_once_with_the_reason() {
-        let client = RelayClient::new("https://relay.example.com", "tok");
-        let mut coordinator = client.pairing_coordinator();
-        coordinator.auth = AuthManager::with_persistence(None);
-        client.record_close_reason(Some("relay control connection ended".into()));
-        // No deadline wrapper is needed: an offline relay must not reach the 5s ACK wait.
-        tokio::time::pause();
-        let started = tokio::time::Instant::now();
-        let error = coordinator
-            .generate_pairing(Duration::from_secs(60))
-            .await
-            .unwrap_err();
-        assert_eq!(started.elapsed(), Duration::ZERO);
-        assert_eq!(
-            error,
-            "Relay not connected (relay control connection ended)"
-        );
-        // Nothing was issued or changed for a request that never reached the relay.
-        assert_eq!(coordinator.state(), PairingState::Created);
-
-        // Once a session is accepted again, pairing proceeds to the relay.
-        let _connected = client.test_admit_control_channel();
-        assert!(coordinator
-            .relay_link
-            .as_ref()
-            .unwrap()
-            .offline_reason()
-            .is_none());
-    }
-
     #[test]
     fn admitting_the_control_channel_is_what_status_reads() {
         let client = RelayClient::new("https://relay.example", "token");
@@ -3284,324 +2834,6 @@ mod tests {
             relay_connection_flags(Some(&client)),
             (Some(false), Some(false))
         );
-    }
-
-    #[tokio::test]
-    async fn test_pairing_coordinator_lifecycle_and_ack() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = RelayClient::new(
-            format!("http://{}", listener.local_addr().unwrap()),
-            "machine",
-        );
-        let coordinator = client.pairing_coordinator();
-        let (registered_tx, registered_rx) = oneshot::channel();
-        let (release_tx, release_rx) = oneshot::channel();
-        let server = tokio::spawn(async move {
-            let (tcp, _) = listener.accept().await.unwrap();
-            let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
-            // The control loop's first ping tick fires at once and may beat the registration;
-            // keepalives are not part of the pairing exchange.
-            let frame = loop {
-                let frame = socket.next().await.unwrap().unwrap();
-                if frame.is_text() {
-                    break frame;
-                }
-            };
-            let registration: RegisterPairingPin =
-                serde_json::from_str(frame.to_text().unwrap()).unwrap();
-            registered_tx.send(registration.clone()).unwrap();
-            release_rx.await.unwrap();
-            let ack = RegisterPairingPinAck {
-                generation: registration.generation,
-                pin: registration.pin,
-                machine_id: registration.machine_id,
-                status: "ready".into(),
-            };
-            socket
-                .send(Message::Text(serde_json::to_string(&ack).unwrap().into()))
-                .await
-                .unwrap();
-            while let Some(message) = socket.next().await {
-                if message.is_err() {
-                    break;
-                }
-            }
-        });
-        let control = tokio::spawn(async move {
-            client
-                .run_control_session(&mut tokio::task::JoinSet::new())
-                .await
-        });
-        let generator = coordinator.clone();
-        let generation =
-            tokio::spawn(async move { generator.generate_pairing(Duration::from_secs(60)).await });
-        let registration = tokio::time::timeout(Duration::from_secs(5), registered_rx)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(coordinator.state(), PairingState::Registering);
-        assert!(!generation.is_finished());
-        assert_eq!(registration.pin.len(), 6);
-        assert!(registration.pin.bytes().all(|b| b.is_ascii_digit()));
-        assert_eq!(registration.pairing_token.len(), 32);
-        assert!(u128::from_str_radix(&registration.pairing_token, 16).is_ok());
-        assert!(coordinator.transition(PairingState::Consumed).is_err());
-        assert_eq!(
-            coordinator
-                .generate_pairing(Duration::from_secs(60))
-                .await
-                .unwrap_err(),
-            "A pairing request is already in progress"
-        );
-        assert_eq!(coordinator.state(), PairingState::Registering);
-        release_tx.send(()).unwrap();
-        let session = tokio::time::timeout(Duration::from_secs(5), generation)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(session.pin, registration.pin);
-        assert_eq!(session.pairing_token, registration.pairing_token);
-        assert_eq!(coordinator.state(), PairingState::Ready);
-        coordinator.transition(PairingState::Claimed).unwrap();
-        coordinator.transition(PairingState::Consumed).unwrap();
-        assert!(coordinator.transition(PairingState::Expired).is_err());
-        assert!(coordinator.active_pin.read().is_none());
-        assert!(coordinator.active_token.read().is_none());
-        control.abort();
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn test_pairing_coordinator_regenerates_and_ignores_old_expiry() {
-        let (tx, mut rx) = mpsc::channel::<RegisterPairingPinRequest>(1);
-        let mut coordinator = PairingCoordinator::new("machine", tx);
-        coordinator.auth = AuthManager::with_persistence(None);
-        let responder = tokio::spawn(async move {
-            for generation in 1..=4 {
-                let request = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(request.registration.generation, Some(generation));
-                request
-                    .ack
-                    .send(Ok(RegisterPairingPinAck {
-                        generation: Some(generation),
-                        pin: request.registration.pin,
-                        machine_id: request.registration.machine_id,
-                        status: "ready".into(),
-                    }))
-                    .unwrap();
-            }
-        });
-        let mut previous: Option<PairingSessionInfo> = None;
-        for generation in 1..=4 {
-            // Given an earlier offer, when the owner issues its replacement,
-            // then neither local credential from that offer remains redeemable.
-            let session = coordinator
-                .generate_pairing(Duration::from_secs(60))
-                .await
-                .unwrap();
-            if let Some(old) = previous {
-                assert!(coordinator
-                    .auth
-                    .exchange_pairing_code(&old.pin, "stale")
-                    .is_err());
-                assert!(coordinator
-                    .auth
-                    .exchange_pairing_code(&old.pairing_token, "stale")
-                    .is_err());
-            }
-            previous = Some(session);
-            assert_eq!(*coordinator.generation_id.read(), generation);
-            coordinator.expire_generation(generation - 1).await;
-            assert_eq!(coordinator.state(), PairingState::Ready);
-            if generation % 2 == 0 {
-                coordinator.transition(PairingState::Claimed).unwrap();
-                coordinator.transition(PairingState::Consumed).unwrap();
-            } else if generation == 3 {
-                coordinator.expire_generation(generation).await;
-                assert_eq!(coordinator.state(), PairingState::Expired);
-            }
-        }
-        responder.await.unwrap();
-    }
-
-    /// The auth store's transaction takes a cross-process file lock. While another process
-    /// holds it, pairing must wait on the blocking pool, not freeze the async runtime.
-    #[tokio::test]
-    async fn pairing_waits_for_the_auth_file_lock_off_the_async_runtime() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = dir.path().join("remote-auth.json");
-        let (tx, mut rx) = mpsc::channel::<RegisterPairingPinRequest>(1);
-        let coordinator = PairingCoordinator::new_with_auth(
-            "machine",
-            tx,
-            AuthManager::with_persistence(Some(store.clone())),
-        );
-
-        // Another process holds the auth transaction lock until told to release it. The
-        // receive deadline only bounds a broken run, where the runtime thread is blocked
-        // and the release signal can never be sent.
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(store.with_extension("tx.lock"))
-            .unwrap();
-        lock.lock().unwrap();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let holder = std::thread::spawn(move || {
-            let released_on_request = release_rx.recv_timeout(Duration::from_secs(10)).is_ok();
-            drop(lock);
-            released_on_request
-        });
-
-        let generator = coordinator.clone();
-        let generation =
-            tokio::spawn(async move { generator.generate_pairing(Duration::from_secs(60)).await });
-        // On this single-threaded runtime the loop only runs again if the pairing task
-        // parked instead of blocking the thread on the file lock.
-        while coordinator.state() != PairingState::Registering {
-            tokio::task::yield_now().await;
-        }
-        release_tx.send(()).ok();
-        let released_on_request = tokio::task::spawn_blocking(move || holder.join().unwrap())
-            .await
-            .unwrap();
-        assert!(
-            released_on_request,
-            "the pairing task blocked the async runtime on the auth file lock"
-        );
-
-        let request = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        request
-            .ack
-            .send(Ok(RegisterPairingPinAck {
-                generation: request.registration.generation,
-                pin: request.registration.pin,
-                machine_id: request.registration.machine_id,
-                status: "ready".into(),
-            }))
-            .unwrap();
-        let session = generation.await.unwrap().unwrap();
-        assert!(coordinator
-            .auth
-            .exchange_pairing_code(&session.pin, "phone")
-            .is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_pairing_coordinator_rejects_wrong_ack_generation() {
-        let (tx, mut rx) = mpsc::channel::<RegisterPairingPinRequest>(1);
-        let mut coordinator = PairingCoordinator::new("machine", tx);
-        coordinator.auth = AuthManager::with_persistence(None);
-        let responder = tokio::spawn(async move {
-            let request = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            request
-                .ack
-                .send(Ok(RegisterPairingPinAck {
-                    generation: Some(0),
-                    pin: request.registration.pin,
-                    machine_id: request.registration.machine_id,
-                    status: "ready".into(),
-                }))
-                .unwrap();
-        });
-        assert!(coordinator
-            .generate_pairing(Duration::from_secs(60))
-            .await
-            .is_err());
-        assert_eq!(coordinator.state(), PairingState::Cancelled);
-        responder.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn test_pairing_coordinator_timeout_or_rejection() {
-        let (tx, mut rx) = mpsc::channel::<RegisterPairingPinRequest>(1);
-        let coordinator = PairingCoordinator::new("machine", tx);
-        let reject = tokio::spawn(async move {
-            let request = rx.recv().await.unwrap();
-            request
-                .ack
-                .send(Ok(RegisterPairingPinAck {
-                    generation: request.registration.generation,
-                    pin: request.registration.pin,
-                    machine_id: "machine".into(),
-                    status: "rejected".into(),
-                }))
-                .unwrap();
-        });
-        assert!(coordinator
-            .generate_pairing(Duration::from_secs(60))
-            .await
-            .is_err());
-        assert_eq!(coordinator.state(), PairingState::Cancelled);
-        reject.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn test_pairing_coordinator_pin_can_be_redeemed_directly() {
-        let (tx, mut rx) = mpsc::channel::<RegisterPairingPinRequest>(1);
-        let mut coordinator = PairingCoordinator::new("machine", tx);
-        coordinator.auth = AuthManager::with_persistence(None);
-        let responder = tokio::spawn(async move {
-            let request = rx.recv().await.unwrap();
-            request
-                .ack
-                .send(Ok(RegisterPairingPinAck {
-                    generation: request.registration.generation,
-                    pin: request.registration.pin,
-                    machine_id: "machine".into(),
-                    status: "ready".into(),
-                }))
-                .unwrap();
-        });
-        let session = coordinator
-            .generate_pairing(Duration::from_secs(60))
-            .await
-            .unwrap();
-        // The PIN itself is registered with the local auth authority for direct LAN redemption
-        let exchanged = coordinator.auth.exchange_pairing_code_with_installation(
-            &session.pin,
-            "DirectPhone",
-            None,
-        );
-        assert!(exchanged.is_ok(), "Direct pairing with PIN must succeed");
-        coordinator.transition(PairingState::Claimed).unwrap();
-        coordinator.transition(PairingState::Consumed).unwrap();
-        // The paired token is also cleaned up
-        assert!(coordinator.active_pin.read().is_none());
-        assert!(coordinator.active_token.read().is_none());
-        responder.await.unwrap();
-
-        let (tx, mut rx) = mpsc::channel::<RegisterPairingPinRequest>(1);
-        let coordinator = PairingCoordinator::new("machine", tx);
-        // Time is the behavior under test: retain the ACK sender without responding.
-        let generator = coordinator.clone();
-        let generation =
-            tokio::spawn(
-                async move { generator.generate_pairing(Duration::from_millis(20)).await },
-            );
-        let request = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(tokio::time::timeout(Duration::from_secs(5), generation)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_err());
-        assert_eq!(coordinator.state(), PairingState::Expired);
-        drop(request);
     }
 
     #[test]

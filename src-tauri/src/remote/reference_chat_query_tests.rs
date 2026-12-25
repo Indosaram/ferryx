@@ -78,7 +78,7 @@ async fn fixture() -> (tempfile::TempDir, ReadQueryServer, String) {
     let state = daemon.remote_state().clone();
     let pin = state
         .auth_manager
-        .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+        .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
         .expect("pairing code");
     let (token, _) = state
         .auth_manager

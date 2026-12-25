@@ -58,7 +58,7 @@ async fn request(
 ) -> (u16, String) {
     let code = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (token, _) = state
         .auth_manager
         .exchange_pairing_code(&code, "SSH test")

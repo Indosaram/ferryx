@@ -88,7 +88,7 @@ export const DEFAULT_SSH_FORM: HostFormData = {
 
 const explanations: Record<string, string> = {
   NATIVE_CONTEXT_REQUIRED: "Native host inventory is unavailable. Use the desktop app with a compatible local daemon; browser mirror access cannot manage machines.",
-  PAIR_FAILED: "Could not pair. Check connectivity and daemon compatibility, then retry. A signed-in machine pairs itself, so no code is needed.",
+  PAIR_FAILED: "Could not pair. Check connectivity and daemon compatibility, then retry.",
   MACHINE_GRANT_REQUIRED: "Needs machine access. This credential carries no machine grant. Pair again from a signed-in account; revoked credentials cannot reconnect.",
   UNSUPPORTED_CAPABILITY: "This relay, remote daemon, or local daemon does not advertise the required machine capabilities. Upgrade compatible components.",
   STALE_HOST_GENERATION: "Credentials changed during this request. Refresh the inventory and check capabilities again.",
@@ -101,11 +101,6 @@ const explanations: Record<string, string> = {
 export function getModalErrorMessage(error: PairedHostError | string): string {
   const code = typeof error === "string" ? error : error.code;
   switch (code) {
-    case "PIN_EXPIRED":
-    case "EXPIRED_PIN":
-      return "Code expired. Retry from the machine that showed the code; a signed-in machine pairs itself.";
-    case "INVALID_PIN":
-      return "Invalid code. Check the code shown on the machine and retry.";
     case "WRONG_RELAY":
     case "INVALID_RELAY_ORIGIN":
       return `Relay mismatch. Verify both machines use the same relay origin (default: ${DEFAULT_RELAY_ORIGIN}).`;
@@ -694,11 +689,7 @@ function AddMachineWizard({
             <AlertCircle className="mt-0.5 size-4 shrink-0" />
             <div className="flex w-full flex-col gap-1">
               <span className="break-words">{error}</span>
-              {structuredError?.code === "PIN_EXPIRED" || structuredError?.code === "EXPIRED_PIN" ? (
-                <span className="text-[12px] font-medium text-destructive/90">
-                  Action: Retry from the machine that showed the code; a signed-in machine pairs itself.
-                </span>
-              ) : structuredError?.code === "WRONG_RELAY" || structuredError?.code === "INVALID_RELAY_ORIGIN" ? (
+              {structuredError?.code === "WRONG_RELAY" || structuredError?.code === "INVALID_RELAY_ORIGIN" ? (
                 <span className="text-[12px] font-medium text-destructive/90">
                   Action: Verify both machines use the same relay URL (default: {DEFAULT_RELAY_ORIGIN}).
                 </span>
