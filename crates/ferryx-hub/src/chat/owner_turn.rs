@@ -77,10 +77,10 @@ impl Conversation for AgentCore {
     async fn converse(
         &self,
         scope: &ConversationScope,
-        _turn: u64,
+        turn: u64,
         message: &str,
     ) -> std::result::Result<String, String> {
-        SupervisorCore::turn(self, scope, message, None)
+        SupervisorCore::turn(self, scope, turn, message, None)
             .await
             .map_err(|error| error.to_string())
     }
