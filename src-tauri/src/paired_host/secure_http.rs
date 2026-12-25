@@ -17,11 +17,11 @@ use super::{
     resume_link::{Redial, Routes},
 };
 use crate::remote::attach_crypto::{WebSocketByteStream, MAX_ATTACH_PLAINTEXT};
+use crate::remote::protocol::HomeRelay;
 use crate::remote::relay_mux::{
     mux_resume_enabled, MuxHandshakeError, RelayMuxClient, RelayMuxStream, ResumeDenial,
     ResumeReply,
 };
-use crate::remote::protocol::HomeRelay;
 use crate::remote::relay_server::SessionKind;
 use std::{
     collections::HashMap,
@@ -984,17 +984,16 @@ async fn establish_stream_with_path(
             }
             let dir = &dir;
             let leg = over_relay(host_id, &relay_origin, None, |dial| async move {
-                let session_id =
-                    allocate_for_dial(
-                        past_offline_pause,
-                        http,
-                        &dial,
-                        host_id,
-                        allocation_bearer,
-                        machine_id,
-                        kind,
-                    )
-                    .await?;
+                let session_id = allocate_for_dial(
+                    past_offline_pause,
+                    http,
+                    &dial,
+                    host_id,
+                    allocation_bearer,
+                    machine_id,
+                    kind,
+                )
+                .await?;
                 let attached = super::attach::attach_relay_session(
                     &dial.origin,
                     &session_id,
@@ -1697,9 +1696,7 @@ async fn dial_direct_promotion_mux(
     deadline: tokio::time::Instant,
 ) -> Option<(Arc<RelayMuxClient>, AttachPath, Option<u64>)> {
     match route.dial_mux(deadline).await {
-        Ok((mux, via)) if via.path == AttachPath::Direct => {
-            Some((mux, via.path, via.direct_epoch))
-        }
+        Ok((mux, via)) if via.path == AttachPath::Direct => Some((mux, via.path, via.direct_epoch)),
         Ok(_) => None,
         Err(error) => {
             tracing::debug!(
