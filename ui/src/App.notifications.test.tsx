@@ -228,7 +228,6 @@ vi.mock("./lib/tauri", async (importOriginal) => ({
   onSelectActivityModeMenu: native.onSelectActivityModeMenu,
   onSelectWorktreeMenu: native.onSelectWorktreeMenu,
   onTerminalLifecycle: native.onTerminalLifecycle,
-  onTerminalRemoteStatus: native.onTerminalRemoteStatus,
   onNativeTerminalTitle: async () => () => {},
   onNativeTerminalBell: async () => () => {},
   onNativeTerminalAgentState: async () => () => {},

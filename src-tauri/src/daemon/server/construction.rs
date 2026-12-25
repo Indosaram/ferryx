@@ -480,6 +480,8 @@ impl DaemonServer {
                                     .agent_events
                                     .attention_record(&observation.session_id);
                                 let triage = state.agent_events.triage(&observation.session_id);
+                                let bus_outcome =
+                                    state.agent_events.outcome(&observation.session_id);
                                 let prompt_action = state
                                     .agent_events
                                     .prompt_action(&observation.session_id)
@@ -498,9 +500,7 @@ impl DaemonServer {
                                     episode_id: record.episode_id,
                                     prompt_id: observation.prompt_id.clone(),
                                     kind: observation.kind.clone(),
-                                    outcome: observation
-                                        .outcome
-                                        .or_else(|| report.and_then(|r| r.outcome)),
+                                    outcome: bus_outcome.or_else(|| report.and_then(|r| r.outcome)),
                                     read: observation.read,
                                     completed_at_ms: observation.completed_at_ms,
                                     state_since_ms: observation.state_since_ms,

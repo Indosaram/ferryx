@@ -361,6 +361,8 @@ struct Log {
     prompt_actions: HashMap<String, (String, PromptAction)>,
     /// Last episode per session that already received a prompt-action response.
     settled_prompt_episodes: HashMap<String, String>,
+    /// Latest completion outcome per session (cleared when returning to Working).
+    outcomes: HashMap<String, crate::daemon::protocol::AgentOutcome>,
     capacity: usize,
 }
 
@@ -872,6 +874,7 @@ impl AgentEventBus {
                 triage: HashMap::new(),
                 prompt_actions: HashMap::new(),
                 settled_prompt_episodes: HashMap::new(),
+                outcomes: HashMap::new(),
                 capacity,
             }),
             stamp_sink: Mutex::new(None),
@@ -1170,6 +1173,7 @@ impl AgentEventBus {
         log.triage.remove(session_id);
         log.prompt_actions.remove(session_id);
         log.settled_prompt_episodes.remove(session_id);
+        log.outcomes.remove(session_id);
         log.retained.retain(|row| row.session_id != session_id);
         drop(log);
         self.lines.lock().newest.remove(session_id);
@@ -1208,6 +1212,11 @@ impl AgentEventBus {
             .reads
             .get(session_id)
             .is_some_and(mark_is_read)
+    }
+
+    /// Latest recorded outcome for `session_id`, if any.
+    pub fn outcome(&self, session_id: &str) -> Option<crate::daemon::protocol::AgentOutcome> {
+        self.log.lock().outcomes.get(session_id).copied()
     }
 
     /// The session's effective triage of its current episode. A mark left on an older episode
@@ -1650,6 +1659,11 @@ impl AgentEventBus {
             if let Some(read) = &read {
                 log.reads
                     .insert(observation.session_id.clone(), read.clone());
+            }
+            if draft.state == AgentControlState::Working {
+                log.outcomes.remove(&observation.session_id);
+            } else if let Some(outcome) = draft.outcome {
+                log.outcomes.insert(observation.session_id.clone(), outcome);
             }
             // A new episode wakes a settled or snoozed session: its mark named the old one.
             let episode = read.as_ref().and_then(|read| read.episode.clone());
