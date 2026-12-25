@@ -190,6 +190,29 @@ test("preflight stops before test on cargo check failure with exit 11 and forwar
   expect(calls.some(c => c.startsWith("test "))).toBe(false);
 });
 
+for (const [args, check] of [
+  // cargo refuses a repeated --profile, so the check may carry only the caller's.
+  ["test --profile release --lib", "--profile release --lib"],
+  ["test --profile=release --bins", "--profile=release --bins"],
+  ["test --release --lib", "--release --lib"],
+  // nextest's --profile names a nextest profile, which cargo check does not know.
+  ["nextest run --profile ci --lib", "--profile test --lib"],
+  ["nextest run --profile=ci --cargo-profile release --lib", "--profile release --lib"],
+  ["nextest run --cargo-profile=release --lib", "--profile=release --lib"],
+]) {
+  test(`the check for cargo ${args} names one cargo profile`, async () => {
+    const { repo, bin, log } = makeFixtureRepo("profile");
+    const command = args.replace(/^(test|nextest run)/, "$1 --manifest-path src-tauri/Cargo.toml");
+    const r = await runBash(`. '${PREFLIGHT_LIB}' && fx_preflight_install_shim && cargo ${command}`, repo, {
+      PATH: `${bin}:${process.env.PATH}`,
+      CARGO_CALL_LOG: log,
+    });
+    expect(r.code).toBe(0);
+    const calls = readFileSync(log, "utf8").trim().split("\n");
+    expect(calls.slice(1)).toEqual([`check --manifest-path src-tauri/Cargo.toml ${check}`, command]);
+  });
+}
+
 test("preflight runs fmt, check, and test when clean and propagates test exit code", async () => {
   const { repo, bin, log } = makeFixtureRepo("test-exit");
   const r = await runBash(

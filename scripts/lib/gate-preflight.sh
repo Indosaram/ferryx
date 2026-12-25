@@ -373,7 +373,7 @@ fx_preflight_cargo_wrapper() {
 
   local toolchain="" subcmd="" sub_subcmd="" workdir="$PWD"
   local manifest="" seen_sep=0 has_help=0 has_filter=0
-  local has_lib=0 has_tests=0 has_bins=0 has_all_targets=0 has_release=0
+  local has_lib=0 has_tests=0 has_bins=0 has_all_targets=0 has_profile=0
   local has_explicit_target=0 has_named_target=0
   local -a check_pkg_args=()
   local -a check_target_args=()
@@ -469,12 +469,19 @@ fx_preflight_cargo_wrapper() {
       --jobs=*)
         split_common_args+=("$tok")
         i=$((i + 1)) ;;
-      --profile)
-        check_pkg_args+=("$tok" "${args[$((i + 1))]:-}")
+      # nextest's own --profile is not a cargo profile; its --cargo-profile is.
+      --profile|--cargo-profile)
+        if [ "$subcmd" != "nextest" ] || [ "$tok" = "--cargo-profile" ]; then
+          has_profile=1
+          check_pkg_args+=(--profile "${args[$((i + 1))]:-}")
+        fi
         split_test_args+=("$tok" "${args[$((i + 1))]:-}")
         i=$((i + 2)) ;;
-      --profile=*)
-        check_pkg_args+=("$tok")
+      --profile=*|--cargo-profile=*)
+        if [ "$subcmd" != "nextest" ] || [ "${tok%%=*}" = "--cargo-profile" ]; then
+          has_profile=1
+          check_pkg_args+=("--profile=${tok#*=}")
+        fi
         split_test_args+=("$tok")
         i=$((i + 1)) ;;
       --message-format|--artifact-dir|--exclude|--color|--config|-Z)
@@ -503,7 +510,7 @@ fx_preflight_cargo_wrapper() {
         split_common_args+=("$tok")
         i=$((i + 1)) ;;
       --release)
-        has_release=1
+        has_profile=1
         check_pkg_args+=("$tok")
         split_test_args+=("$tok")
         i=$((i + 1)) ;;
@@ -609,9 +616,9 @@ fx_preflight_cargo_wrapper() {
     if [ "$has_explicit_target" -eq 0 ]; then
       final_check_args+=(--tests)
     else
-      if [ "$has_lib" -eq 1 ] && [ "$has_tests" -eq 0 ] && [ "$has_all_targets" -eq 0 ] && [ "$has_release" -eq 0 ]; then
+      if [ "$has_lib" -eq 1 ] && [ "$has_tests" -eq 0 ] && [ "$has_all_targets" -eq 0 ] && [ "$has_profile" -eq 0 ]; then
         final_check_args+=(--profile test)
-      elif [ "$has_bins" -eq 1 ] && [ "$has_tests" -eq 0 ] && [ "$has_all_targets" -eq 0 ] && [ "$has_release" -eq 0 ]; then
+      elif [ "$has_bins" -eq 1 ] && [ "$has_tests" -eq 0 ] && [ "$has_all_targets" -eq 0 ] && [ "$has_profile" -eq 0 ]; then
         final_check_args+=(--profile test)
       fi
       final_check_args+=(${check_target_args[@]+"${check_target_args[@]}"})
