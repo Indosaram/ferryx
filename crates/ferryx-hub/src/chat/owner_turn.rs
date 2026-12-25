@@ -307,8 +307,7 @@ impl Exchange<'_> {
     }
 
     async fn record(&self, role: &str, text: &str) {
-        if let Err(error) =
-            super::transcript::record(self.pool, &self.transcript, role, text).await
+        if let Err(error) = super::transcript::record(self.pool, &self.transcript, role, text).await
         {
             tracing::warn!(%error, role, "a message of an owner chat was not stored");
         }

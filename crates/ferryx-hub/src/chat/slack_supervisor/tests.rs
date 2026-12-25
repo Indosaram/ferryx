@@ -2,9 +2,7 @@ use super::*;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::chat::owner_turn::{
-    ENGINE_UNAVAILABLE_NOTICE, TEST_CONVERSATION, TEST_ENGINE_HEALTH,
-};
+use crate::chat::owner_turn::{ENGINE_UNAVAILABLE_NOTICE, TEST_CONVERSATION, TEST_ENGINE_HEALTH};
 use crate::chat::slack::with_test_api;
 use crate::chat::slack_turn::{admit, handle, AllowBots};
 use crate::chat::slack_web::mock::{serve_scripted, Calls};

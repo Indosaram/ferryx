@@ -946,7 +946,8 @@ impl Telegram {
         acknowledge_receipt(&message.chat, message.message_id).await;
         let request = turn
             .exchange
-            .open(Some(&Resume::Telegram(message.clone()))).await;
+            .open(Some(&Resume::Telegram(message.clone())))
+            .await;
         let Some(engine) = self.engine.resolve() else {
             turn.unavailable(&request).await;
             return Handled::Unavailable;

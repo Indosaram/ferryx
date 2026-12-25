@@ -206,14 +206,8 @@ async fn a_telegram_question_is_the_chats_and_is_answered_there() {
         .await
         .unwrap();
     assert_eq!(answered("4242", "2".to_owned()).await, bare);
-    assert_eq!(
-        answered("4242", format!("{question_id} 2")).await,
-        named
-    );
-    assert_eq!(
-        answered("4242", "fix the build".to_owned()).await,
-        None
-    );
+    assert_eq!(answered("4242", format!("{question_id} 2")).await, named);
+    assert_eq!(answered("4242", "fix the build".to_owned()).await, None);
     assert_eq!(
         answered("99", "2".to_owned()).await,
         None,
@@ -257,10 +251,7 @@ async fn a_telegram_question_is_the_chats_and_is_answered_there() {
         None,
         "a later reply asked nothing"
     );
-    assert_eq!(
-        answered("4242", format!("{question_id} 2")).await,
-        named
-    );
+    assert_eq!(answered("4242", format!("{question_id} 2")).await, named);
 
     let answer = AppTurnGuard::begin_bound_for_question(
         crate::supervisor::SupervisorRuntime::of_test_thread().turns(),

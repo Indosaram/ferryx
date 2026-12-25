@@ -7,7 +7,7 @@
 //!
 //! The session key is omo-gateway's, so a Slack thread omo already answered resumes the same
 //! engine thread (`metadata.omo_thread_id` in `sessions`). One turn per session runs at a time.
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{json, Value};
@@ -403,7 +403,6 @@ async fn first_delivery_persisted(pool: &SqlitePool, channel: &str, ts: &str) ->
         true
     })
 }
-
 
 async fn load_state(pool: &SqlitePool, key: &SessionKey) -> Option<SessionState> {
     let raw: Option<String> =

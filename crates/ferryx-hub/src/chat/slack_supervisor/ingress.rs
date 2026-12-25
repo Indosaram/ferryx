@@ -1,6 +1,6 @@
 use super::*;
-use crate::chat::slack_turn::{reply_session, say};
 use crate::chat::owner_turn::{Ended, Exchange, Failure, Reply};
+use crate::chat::slack_turn::{reply_session, say};
 use crate::supervisor::obligations::{self, OpenRequest, OwnerRequest, Resume, TurnEnd};
 
 /// Swaps the read receipt of the owner's message for how its turn ended.
@@ -391,12 +391,7 @@ async fn open_request(admitted: &Admitted, exchange: &Exchange<'_>) -> OpenReque
 }
 
 /// Answers the owner's message with `failure` instead of a turn, in its own thread.
-async fn refuse(
-    pool: &SqlitePool,
-    admitted: &Admitted,
-    source_message_id: &str,
-    failure: Failure,
-) {
+async fn refuse(pool: &SqlitePool, admitted: &Admitted, source_message_id: &str, failure: Failure) {
     let owner_text = owner_authored_text(&admitted.event, &admitted.bot_user);
     let exchange = exchange(pool, admitted, source_message_id, &owner_text);
     let request = open_request(admitted, &exchange).await;

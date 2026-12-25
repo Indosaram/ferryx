@@ -330,7 +330,13 @@ async fn open(
     facts: MessageFacts,
     resumable: bool,
 ) -> OpenRequest {
-    super::discord::react(&inbound.channel_id, turn.message_id, READ_RECEIPT_EMOJI, true).await;
+    super::discord::react(
+        &inbound.channel_id,
+        turn.message_id,
+        READ_RECEIPT_EMOJI,
+        true,
+    )
+    .await;
     let resume = resumable.then(|| Resume::Discord {
         inbound: Box::new(inbound.clone()),
         facts,

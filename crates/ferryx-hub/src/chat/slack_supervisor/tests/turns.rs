@@ -1,4 +1,5 @@
 use super::*;
+use crate::supervisor::cutover::takes_turns;
 
 #[tokio::test]
 async fn a_cron_briefing_rides_on_one_successful_supervisor_turn_and_is_marked() {
@@ -257,8 +258,7 @@ async fn an_owner_slash_turn_never_runs_omo_and_gets_a_typed_notice() {
             crate::storage::memory().await.unwrap()
         };
         let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
-        let fake: Arc<dyn Conversation> =
-            FakeConversation::new(&pool, false, "should not run");
+        let fake: Arc<dyn Conversation> = FakeConversation::new(&pool, false, "should not run");
         let turn = handle(&config, &pool, slash("UOWNER", channel, "8101.000001"));
         let handled = with_test_api(base, "xoxb-test".into(), async {
             if with_engine {
@@ -337,16 +337,16 @@ async fn a_local_owner_identity_takes_the_owner_dm_once_it_moved_to_the_slack_ow
 #[test]
 fn only_a_ready_engine_with_every_capability_takes_slack_turns() {
     use crate::meta::mhc_supervisor::HealthState;
-    assert!(engine_ready(Some(&engine_health(HealthState::Ready, None))));
-    assert!(!engine_ready(Some(&engine_health(
+    assert!(takes_turns(Some(&engine_health(HealthState::Ready, None))));
+    assert!(!takes_turns(Some(&engine_health(
         HealthState::Ready,
         Some("memory_forget")
     ))));
-    assert!(!engine_ready(Some(&engine_health(
+    assert!(!takes_turns(Some(&engine_health(
         HealthState::Waiting,
         None
     ))));
-    assert!(!engine_ready(None));
+    assert!(!takes_turns(None));
 }
 
 /// An engine that exited without a fault relaunches on its next use, so the owner's Slack
@@ -357,10 +357,10 @@ fn only_a_ready_engine_with_every_capability_takes_slack_turns() {
 fn an_exited_engine_without_a_fault_still_takes_slack_turns() {
     use crate::meta::mhc_supervisor::HealthState;
     let exited = engine_health(HealthState::Exited, None);
-    assert!(engine_ready(Some(&exited)));
+    assert!(takes_turns(Some(&exited)));
     let sleeping = engine_health(HealthState::Sleeping, None);
     assert!(
-        engine_ready(Some(&sleeping)),
+        takes_turns(Some(&sleeping)),
         "a slept lead wakes on this turn"
     );
     let early = crate::meta::mhc_supervisor::SupervisorHealth {
@@ -369,14 +369,14 @@ fn an_exited_engine_without_a_fault_still_takes_slack_turns() {
         )),
         ..exited.clone()
     };
-    assert!(!engine_ready(Some(&early)));
+    assert!(!takes_turns(Some(&early)));
     let faulted = crate::meta::mhc_supervisor::SupervisorHealth {
         fault: Some(crate::meta::mhc_fault::SupervisorFault::Protocol {
             detail: "bad reply".into(),
         }),
         ..exited
     };
-    assert!(!engine_ready(Some(&faulted)));
+    assert!(!takes_turns(Some(&faulted)));
 }
 
 #[tokio::test]

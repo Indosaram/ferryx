@@ -87,9 +87,9 @@ async fn a_foreign_user_yields_no_goal_and_no_learned_fact() {
     assert_eq!(fake.turns(), 0);
     assert!(
         crate::supervisor::memory::queued_owner_text(&pool)
-                .await
-                .unwrap()
-                .is_empty(),
+            .await
+            .unwrap()
+            .is_empty(),
         "nothing a stranger wrote is learned"
     );
     assert_eq!(goals(&pool).await, 0);

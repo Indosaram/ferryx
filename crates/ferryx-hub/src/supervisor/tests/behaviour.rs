@@ -1097,8 +1097,8 @@ async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
     {
         use std::sync::Arc;
 
-        use crate::chat::slack::with_test_api;
         use crate::chat::owner_turn::{Conversation, TEST_CONVERSATION};
+        use crate::chat::slack::with_test_api;
         use crate::chat::slack_turn::{admit, handle};
         use crate::chat::slack_web::mock::serve_scripted;
         let pool = slack::slack_pool().await;
@@ -1130,8 +1130,8 @@ async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
     {
         use std::sync::Arc;
 
-        use crate::chat::telegram::stub_tests::{calls_of, private, serve_stub, OWNER_ID, TOKEN};
         use crate::chat::owner_turn::Engine;
+        use crate::chat::telegram::stub_tests::{calls_of, private, serve_stub, OWNER_ID, TOKEN};
         use crate::chat::telegram::{parse_update, with_test_api, Handled, Telegram};
         let pool = owner_pool().await;
         let (base, calls) = serve_stub(Vec::new()).await;
@@ -1314,8 +1314,8 @@ async fn s17_a_system_submit_with_push_waits_for_the_owner() {
 async fn s18_telegram_converses_with_the_owner_and_ignores_anyone_else() {
     use std::sync::Arc;
 
-    use crate::chat::telegram::stub_tests::{calls_of, private, serve_stub, OWNER_ID, TOKEN};
     use crate::chat::owner_turn::Engine;
+    use crate::chat::telegram::stub_tests::{calls_of, private, serve_stub, OWNER_ID, TOKEN};
     use crate::chat::telegram::{
         parse_update, with_test_api, Handled, Telegram, TelegramWorkTools,
     };
