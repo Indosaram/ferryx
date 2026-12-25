@@ -235,8 +235,8 @@ pub struct LivenessIssue {
     pub detail: String,
 }
 
-/// Every liveness check: the database pipelines. Model choice and fallback are mhc's own
-/// configuration, so nothing here judges them. An empty list means nothing is stuck; any entry
+/// Every liveness check: the database pipelines. Model choice and fallback are the core's
+/// settings, which setup status reports, so nothing here judges them. An empty list means nothing is stuck; any entry
 /// makes hub status `degraded`.
 pub async fn liveness(
     pool: &sqlx::SqlitePool,
