@@ -4619,6 +4619,13 @@ export function NativeTerminalPane({
           return;
         }
         cmdClickDownRef.current = null;
+        if (event.button === 0 && event.ctrlKey && isMacShortcutPlatform()) {
+          // macOS Ctrl+click is a right click: the contextmenu event that follows handles it. A left
+          // press sent here would clear the selection that menu is about to copy.
+          rightClickForwardedRef.current = false;
+          inputRef.current?.focus();
+          return;
+        }
         const geoViewport = viewportRef.current;
         if (geoViewport) {
           const geoRect = geoViewport.getBoundingClientRect();
