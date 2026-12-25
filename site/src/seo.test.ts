@@ -645,7 +645,7 @@ describe("SEO — deployment portability", () => {
       const html = readFileSync(path.join(outDir, "index.html"), "utf8");
       expect(linksWithRel(html, "canonical").map((tag) => attr(tag, "href"))).toEqual(["https://ferryx.dev/"]);
       expect(metaContent(html, { property: "og:url" })).toBe("https://ferryx.dev/");
-      expect(metaContent(html, { property: "og:image" })).toBe("https://ferryx.dev/og-image.png");
+      expect(metaContent(html, { property: "og:image" })).toBe("https://ferryx.dev/og-image.png?v=2");
 
       const robots = readFileSync(path.join(outDir, "robots.txt"), "utf8");
       expect(robots).toContain("Sitemap: https://ferryx.dev/sitemap-index.xml");
