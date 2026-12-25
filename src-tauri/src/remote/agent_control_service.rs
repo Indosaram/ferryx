@@ -481,7 +481,9 @@ async fn observe_entry(
             .agent_events
             .finish_line_read(session_id, ticket, line);
         // Only a settled turn can have failed; a working one may still be retrying by itself.
-        if status.state == AgentControlState::Idle {
+        // Codex writes the failure in the record that ends the turn, and has no failure hook, so
+        // its transcript is read whatever state its hooks last reported.
+        if status.state == AgentControlState::Idle || agent == "codex" {
             if let Some(stream) = stream {
                 turn_fault = read_turn_fault(stream).await;
             }

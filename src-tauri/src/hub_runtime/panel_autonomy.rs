@@ -506,22 +506,19 @@ pub(super) async fn supervise_sessions(state: Arc<RemoteGatewayState>) {
     let mut local = state.agent_events.subscribe();
     let watcher = state.paired_fleet();
     let mut paired = watcher.as_ref().map(|watcher| watcher.subscribe());
-    supervise_fleet(&state).await;
+    let intake = Intake::default();
+    supervise_fleet(&state, &intake).await;
     loop {
         tokio::select! {
             observation = local.recv() => match observation {
-                Ok(observation) => supervise_local(&state, &observation),
-                Err(RecvError::Lagged(_)) => supervise_fleet(&state).await,
+                Ok(observation) => supervise_local(&state, &intake, &observation),
+                Err(RecvError::Lagged(_)) => supervise_fleet(&state, &intake).await,
                 Err(RecvError::Closed) => return,
             },
             change = next_change(&mut paired) => match change {
-                Ok(FleetChange::Upserted(session)) => supervise(session),
-                Ok(FleetChange::Removed(session_ref)) => {
-                    if let Some(autonomy) = installed() {
-                        autonomy.clear(&session_ref);
-                    }
-                }
-                Err(RecvError::Lagged(_)) => supervise_fleet(&state).await,
+                Ok(FleetChange::Upserted(session)) => supervise(&intake, session),
+                Ok(FleetChange::Removed(session_ref)) => intake.settled(&session_ref),
+                Err(RecvError::Lagged(_)) => supervise_fleet(&state, &intake).await,
                 Err(RecvError::Closed) => paired = None,
             },
         }
@@ -538,21 +535,76 @@ async fn next_change(
     }
 }
 
-async fn supervise_fleet(state: &Arc<RemoteGatewayState>) {
+/// The newest change taken in for each session. Sessions are judged in their own tasks, so a slow
+/// reading of a prompt could otherwise land after the change that says the prompt is gone.
+#[derive(Clone, Default)]
+struct Intake(Arc<std::sync::Mutex<std::collections::HashMap<SessionRef, Taken>>>);
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Taken {
+    turn: u64,
+    waiting: bool,
+}
+
+impl Intake {
+    fn take(&self, session_ref: &SessionRef, waiting: bool) -> Taken {
+        let mut newest = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let entry = newest.entry(session_ref.clone()).or_default();
+        *entry = Taken {
+            turn: entry.turn + 1,
+            waiting,
+        };
+        *entry
+    }
+
+    fn newest(&self, session_ref: &SessionRef) -> Taken {
+        let newest = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        newest.get(session_ref).copied().unwrap_or_default()
+    }
+
+    /// The session waits on nothing any more.
+    fn settled(&self, session_ref: &SessionRef) {
+        self.take(session_ref, false);
+        if let Some(autonomy) = installed() {
+            autonomy.clear(session_ref);
+        }
+    }
+
+    /// Judges the reading taken as `taken`, unless a newer change already replaced it.
+    async fn judge(&self, autonomy: &Autonomy, taken: Taken, session: &FleetSession) {
+        if self.newest(&session.session_ref) != taken {
+            return;
+        }
+        autonomy.observe(session).await;
+        let newest = self.newest(&session.session_ref);
+        if newest != taken && !newest.waiting {
+            autonomy.clear(&session.session_ref);
+        }
+    }
+}
+
+async fn supervise_fleet(state: &Arc<RemoteGatewayState>, intake: &Intake) {
     for session in raw_fleet_sessions(state).await {
-        supervise(session);
+        supervise(intake, session);
     }
 }
 
 /// Judges one session in its own task: a model may be asked, and the intake never waits on it.
-fn supervise(session: FleetSession) {
+fn supervise(intake: &Intake, session: FleetSession) {
     let Some(autonomy) = installed() else { return };
-    ferryx_hub::running_bot::spawn(async move { autonomy.observe(&session).await });
+    if session.pending_prompt.is_none() {
+        intake.settled(&session.session_ref);
+        return;
+    }
+    let taken = intake.take(&session.session_ref, true);
+    let intake = intake.clone();
+    ferryx_hub::running_bot::spawn(async move { intake.judge(&autonomy, taken, &session).await });
 }
 
 /// A reading of this computer's pane carries no prompt body, so a waiting pane is read first.
 fn supervise_local(
     state: &Arc<RemoteGatewayState>,
+    intake: &Intake,
     observation: &crate::agent_control::events::AgentObservation,
 ) {
     let Some(autonomy) = installed() else { return };
@@ -561,14 +613,17 @@ fn supervise_local(
     let waiting = observation.prompt_id.is_some()
         || observation.state == crate::agent_control::AgentControlState::Blocked;
     if !waiting {
-        autonomy.clear(&session_ref);
+        intake.settled(&session_ref);
         return;
     }
+    let taken = intake.take(&session_ref, true);
     let (state, session_id) = (Arc::clone(state), observation.session_id.clone());
+    let intake = intake.clone();
     ferryx_hub::running_bot::spawn(async move {
         match super::local_fleet_session(&state, &session_id).await {
-            Some(session) => autonomy.observe(&session).await,
-            None => autonomy.clear(&session_ref),
+            Some(session) => intake.judge(&autonomy, taken, &session).await,
+            None if intake.newest(&session_ref) == taken => autonomy.clear(&session_ref),
+            None => {}
         }
     });
 }

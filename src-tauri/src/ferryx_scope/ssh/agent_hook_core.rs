@@ -60,6 +60,7 @@ pub const HOOK_AGENTS: [(&str, &[&str]); 7] = [
             "PostToolUse",
             "PermissionRequest",
             "Stop",
+            "StopFailure",
             "SessionEnd",
         ],
     ),
@@ -154,9 +155,9 @@ impl HookState {
 /// outside it costs nothing.
 pub fn state_for(agent: &str, event: &str) -> Option<HookState> {
     match (agent, event) {
-        ("claude", "SessionStart" | "Stop" | "SessionEnd") | ("codex", "SessionStart" | "Stop") => {
-            Some(HookState::Idle)
-        }
+        // Claude runs `StopFailure` instead of `Stop` when an API error ends the turn.
+        ("claude", "SessionStart" | "Stop" | "StopFailure" | "SessionEnd")
+        | ("codex", "SessionStart" | "Stop") => Some(HookState::Idle),
         ("claude" | "codex", "UserPromptSubmit" | "PreToolUse" | "PostToolUse") => {
             Some(HookState::Working)
         }
@@ -1309,6 +1310,9 @@ pub mod fixtures {
                 include_str!("../../cli/fixtures/agent_hook/claude-Notification.json")
             }
             "claude-Stop" => include_str!("../../cli/fixtures/agent_hook/claude-Stop.json"),
+            "claude-StopFailure" => {
+                include_str!("../../cli/fixtures/agent_hook/claude-StopFailure.json")
+            }
             "claude-SessionEnd" => {
                 include_str!("../../cli/fixtures/agent_hook/claude-SessionEnd.json")
             }
@@ -1431,6 +1435,12 @@ pub mod fixtures {
         ),
         ("claude", "Notification", "claude-Notification", None),
         ("claude", "Stop", "claude-Stop", Some("idle")),
+        (
+            "claude",
+            "StopFailure",
+            "claude-StopFailure",
+            Some("idle"),
+        ),
         ("claude", "SessionEnd", "claude-SessionEnd", Some("idle")),
         ("claude", "SubagentStop", "claude-SubagentStop", None),
         ("codex", "SessionStart", "codex-SessionStart", Some("idle")),
