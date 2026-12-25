@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use ferryx_lib::paired_host::client::{MachineClient, Operation, OperationRequest};
 use ferryx_lib::paired_host::inventory::HostAttach;
-use ferryx_lib::paired_host::relay_mux;
 use ferryx_lib::paired_host::secure_http::{
     client_attach_dir, open_secure_websocket, SecureTarget,
 };
@@ -201,7 +200,8 @@ impl Desktop {
         let host = paired
             .map_err(|_| format!("no pairing within {DESKTOP_DIAL:?}"))?
             .map_err(|error| format!("{}: {}", error.code, error.message))?;
-        // The first request goes to the canonical relay, whose answer names the machine's home.
+        // The first request goes to the canonical relay, whose answer names the machine's home. A
+        // later one no longer uses that connection.
         let capabilities = OperationRequest {
             host_id: host.host_id.clone(),
             generation: host.generation,
@@ -212,8 +212,6 @@ impl Desktop {
             .await
             .map_err(|_| format!("no capabilities within {DESKTOP_DIAL:?}"))?
             .map_err(|error| format!("capabilities: {}", error.code))?;
-        // That connection stays at the canonical relay. The next one goes to the home.
-        relay_mux::evict_host(&host.host_id);
         // This test cannot read the token of that host, so it pairs the same key once more.
         let phone = Phone::pair(gateway, "desktop", key, machine).await?;
         Ok(Self {
