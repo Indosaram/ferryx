@@ -725,6 +725,9 @@ export function SupervisorChatSurface({
     selectedId === null ? defaultHarness : detail ? (harnesses.find((harness) => harness.id === detail.thread.harnessId) ?? null) : null;
   const threadAccess = selectedId === null ? defaultHarness?.permissionMode : detail?.thread.permissionMode;
   const accessMode: PermissionMode = accessByThread[threadKey] ?? threadAccess ?? "supervised";
+  // Only the choices the thread's harness takes, when the hub says which.
+  const takenModes = threadHarness?.permissionModes ?? [];
+  const accessModes = takenModes.length > 0 ? OFFERED_ACCESS_MODES.filter((mode) => takenModes.includes(mode)) : OFFERED_ACCESS_MODES;
   // The thread keeps its stored mode (no op changes it); a different choice rides on every send.
   const accessKnown = threadAccess !== undefined || accessByThread[threadKey] !== undefined;
   const permissionOverride = selectedId !== null && accessKnown && accessMode !== threadAccess ? accessMode : null;
@@ -1013,10 +1016,10 @@ export function SupervisorChatSurface({
 
   const cycleAccessMode = useCallback(() => {
     if (effectiveReadOnly) return;
-    const idx = OFFERED_ACCESS_MODES.indexOf(accessMode);
-    const next = OFFERED_ACCESS_MODES[(idx + 1) % OFFERED_ACCESS_MODES.length] ?? "supervised";
+    const idx = accessModes.indexOf(accessMode);
+    const next = accessModes[(idx + 1) % accessModes.length] ?? "supervised";
     setAccessByThread((current) => ({ ...current, [threadKey]: next }));
-  }, [accessMode, effectiveReadOnly, threadKey]);
+  }, [accessMode, accessModes, effectiveReadOnly, threadKey]);
 
   const stageFiles = useCallback(
     (files: readonly File[]) => {
@@ -1436,7 +1439,7 @@ export function SupervisorChatSurface({
                   ) : null}
                   {turn.stamp ? (
                     <div className="pt-0.5">
-                      <RuntimeStampPill stamp={turn.stamp} durationMs={turn.durationMs} compact={mobile} />
+                      <RuntimeStampPill stamp={turn.stamp} harnesses={harnesses} durationMs={turn.durationMs} compact={mobile} />
                     </div>
                   ) : null}
                 </div>
@@ -1875,7 +1878,7 @@ export function SupervisorChatSurface({
           : "w-64 rounded-xl border border-chat-border bg-chat-surface p-1 shadow-[0_12px_32px_rgba(0,0,0,0.35)]",
       )}
     >
-      {OFFERED_ACCESS_MODES.map((mode) => {
+      {accessModes.map((mode) => {
         const Icon = mode === "full_access" ? ShieldAlert : Shield;
         const checked = mode === accessMode;
         return (

@@ -112,6 +112,7 @@ function harnessView(id: string, name: string, defaultModel: string, models: Har
   return {
     id,
     name,
+    label: name,
     kind: id === "codex" ? "codex" : "claude_code",
     command: id,
     args: [],
@@ -381,6 +382,7 @@ describe("SupervisorChatSurface", () => {
   it("names the turn's harness, model, machine, BYOK status and duration in the stamp pill", async () => {
     const fake = createFakeChatTransport();
     await seedThread(fake, "thr-a", "Release plan");
+    fake.state.harnesses.push(harnessView("claude", "Claude Code", "claude-sonnet-5", []));
     fake.state.turns.push(
       turn({ turnId: "turn-a1", threadId: "thr-a", role: "user", content: "status?" }),
       turn({ turnId: "turn-a2", threadId: "thr-a", role: "assistant", content: "All green.", stamp: STAMP, stampId: "stamp-1", durationMs: 1500 }),
@@ -400,7 +402,8 @@ describe("SupervisorChatSurface", () => {
   });
 
   it("falls back to the CLI and drops the duration on a compact pill", () => {
-    render(<RuntimeStampPill stamp={{ ...STAMP, model: null, byok: { provider: null, envVar: null, configured: false } }} compact />);
+    render(<RuntimeStampPill stamp={{ ...STAMP, model: null, byok: { provider: null, envVar: null, configured: false } }} harnesses={[]} compact />);
+    expect(screen.getByTestId("runtime-stamp-pill")).toHaveTextContent("claude code");
     const pill = screen.getByTestId("runtime-stamp-pill");
     expect(pill.dataset.compact).toBe("true");
     expect(pill).toHaveTextContent("claude 2.1.0");
