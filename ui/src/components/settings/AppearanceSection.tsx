@@ -1,4 +1,4 @@
-import { useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { Copy, FileUp, Image as ImageIcon, Palette, Pencil, Plus, RotateCcw, Sparkles } from "lucide-react";
 
 import {
@@ -31,7 +31,8 @@ import {
 } from "../../lib/themePalettes";
 import {
   deleteThemeBackground,
-  hasCachedThemeBackground,
+  hasStoredThemeBackground,
+  loadStoredThemeBackgroundIds,
   loadThemeBackgroundRecord,
   useThemeBackgroundStoreVersion,
 } from "../../lib/themeBackgroundStore";
@@ -293,6 +294,7 @@ export function ThemeLibrary({
 }: ThemeLibraryProps) {
   const publishedThemes = usePublishedEnvironmentThemes();
   useThemeBackgroundStoreVersion();
+  useEffect(() => { void loadStoredThemeBackgroundIds(); }, []);
   const [errors, setErrors] = useState<ThemeValidationError[]>([]);
   const [status, setStatus] = useState("");
   const [renameId, setRenameId] = useState<string | null>(null);
@@ -687,7 +689,7 @@ export function ThemeLibrary({
                 <Copy className="size-3.5" aria-hidden="true" />
                 Copy JSON
               </button>
-              {hasCachedThemeBackground(theme.id) ? (
+              {hasStoredThemeBackground(theme.id) ? (
                 <button
                   type="button"
                   className={`${controlClass} inline-flex items-center gap-1.5`}

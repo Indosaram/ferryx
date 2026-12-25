@@ -95,6 +95,24 @@ describe("theme background store with IndexedDB", () => {
     expect(await second.loadThemeBackgroundRecord("dusk")).toBeNull();
   });
 
+  it("knows which backgrounds are stored after a restart without loading them", async () => {
+    const before = await openWindow();
+    await before.saveThemeBackground("dusk", image("one"));
+    await before.saveThemeBackground("dawn", image("two"));
+
+    const store = await openWindow();
+    const listed = nextChange(store);
+    await store.loadStoredThemeBackgroundIds();
+    await listed;
+    expect(store.hasStoredThemeBackground("dusk")).toBe(true);
+    expect(store.hasCachedThemeBackground("dusk")).toBe(false);
+    expect(store.hasStoredThemeBackground("noon")).toBe(false);
+
+    await store.deleteThemeBackground("dusk");
+    expect(store.hasStoredThemeBackground("dusk")).toBe(false);
+    expect(store.hasStoredThemeBackground("dawn")).toBe(true);
+  });
+
   it.each(["open", "write"] as const)("reports a failed %s but keeps the image for this run", async (step) => {
     const store = await openWindow();
     const onChange = vi.fn();

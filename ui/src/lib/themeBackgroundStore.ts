@@ -24,6 +24,8 @@ export type StoredThemeBackground = {
 const memoryStore = new Map<string, StoredThemeBackground>();
 const objectUrlCache = new Map<string, { blob: Blob; url: string }>();
 const listeners = new Set<() => void>();
+/** Ids with an image in IndexedDB; null until `loadStoredThemeBackgroundIds` has read them. */
+let storedIds: Set<string> | null = null;
 let storeVersion = 0;
 /** Open while this window has listeners; tells the app's other windows which background changed. */
 let changeChannel: BroadcastChannel | null = null;
@@ -32,9 +34,11 @@ function openChangeChannel(): BroadcastChannel | null {
   if (typeof BroadcastChannel === "undefined") return null;
   try {
     const channel = new BroadcastChannel(CHANGE_CHANNEL);
-    channel.onmessage = (event: MessageEvent<{ themeId: string }>) => {
-      memoryStore.delete(event.data.themeId);
-      revokeCachedUrl(event.data.themeId);
+    channel.onmessage = (event: MessageEvent<{ themeId: string; stored: boolean }>) => {
+      const { themeId, stored } = event.data;
+      memoryStore.delete(themeId);
+      revokeCachedUrl(themeId);
+      markStored(themeId, stored);
       notifyListeners();
     };
     return channel;
@@ -42,6 +46,11 @@ function openChangeChannel(): BroadcastChannel | null {
     // An opaque origin has no channel; this window still notifies itself.
     return null;
   }
+}
+
+function markStored(themeId: string, stored: boolean): void {
+  if (stored) storedIds?.add(themeId);
+  else storedIds?.delete(themeId);
 }
 
 function notifyListeners(): void {
@@ -123,7 +132,7 @@ function openDb(): Promise<IDBDatabase | null> {
 }
 
 /** Applies one change to the store. True when it is durable; without IndexedDB, memory is the store. */
-async function writeStore(themeId: string, change: (store: IDBObjectStore) => void): Promise<boolean> {
+async function writeStore(themeId: string, stored: boolean, change: (store: IDBObjectStore) => void): Promise<boolean> {
   if (typeof indexedDB === "undefined") return true;
   const db = await openDb();
   if (!db) return false;
@@ -138,7 +147,10 @@ async function writeStore(themeId: string, change: (store: IDBObjectStore) => vo
       resolve(false);
     }
   });
-  if (committed) changeChannel?.postMessage({ themeId });
+  if (committed) {
+    markStored(themeId, stored);
+    changeChannel?.postMessage({ themeId, stored });
+  }
   return committed;
 }
 
@@ -197,7 +209,7 @@ export async function saveThemeBackground(
   memoryStore.set(themeId, record);
   revokeCachedUrl(themeId);
 
-  const committed = await writeStore(themeId, (store) => store.put(record));
+  const committed = await writeStore(themeId, true, (store) => store.put(record));
   notifyListeners();
   if (!committed) {
     return { ok: false, message: "The background image could not be saved, so it will be missing after a restart." };
@@ -273,10 +285,32 @@ export function hasCachedThemeBackground(themeId: string): boolean {
   return memoryStore.has(themeId);
 }
 
+/** Reads which themes have an image on disk, without loading the images, and notifies once known. */
+export async function loadStoredThemeBackgroundIds(): Promise<void> {
+  if (storedIds) return;
+  const db = await openDb();
+  if (!db) return;
+  try {
+    const request = db.transaction(STORE_NAME, "readonly").objectStore(STORE_NAME).getAllKeys();
+    // A failed read leaves the ids unknown, so the next call tries again.
+    request.onsuccess = () => {
+      storedIds = new Set(request.result as string[]);
+      notifyListeners();
+    };
+  } catch (error) {
+    console.warn("Ferryx could not list stored theme backgrounds", error);
+  }
+}
+
+/** Whether the theme has an image, loaded or not. Needs `loadStoredThemeBackgroundIds`. */
+export function hasStoredThemeBackground(themeId: string): boolean {
+  return memoryStore.has(themeId) || storedIds?.has(themeId) === true;
+}
+
 export async function deleteThemeBackground(themeId: string): Promise<{ ok: true } | { ok: false; message: string }> {
   memoryStore.delete(themeId);
   revokeCachedUrl(themeId);
-  const committed = await writeStore(themeId, (store) => store.delete(themeId));
+  const committed = await writeStore(themeId, false, (store) => store.delete(themeId));
   notifyListeners();
   return committed ? { ok: true } : { ok: false, message: "The theme's background image could not be deleted from storage." };
 }
@@ -284,5 +318,6 @@ export async function deleteThemeBackground(themeId: string): Promise<{ ok: true
 export function _resetThemeBackgroundStoreForTest(): void {
   for (const themeId of [...objectUrlCache.keys()]) revokeCachedUrl(themeId);
   memoryStore.clear();
+  storedIds = null;
   notifyListeners();
 }
