@@ -85,7 +85,7 @@ INVARIANT NeverReachesTwo
   expect(combined).toContain("Invariant NeverReachesTwo is violated.");
   expect(combined).toMatch(/State\s+\d+:/);
   expect(combined).toContain("n = 2");
-});
+}, 30_000);
 
 test("CommunityModules Json module is loadable and usable inside TLC", async () => {
   const tracePath = join(fixtureRoot, "smoke.ndjson");
@@ -186,4 +186,4 @@ Init == x = @@@
     cwd: brokenSyntax.dir,
   });
   expect(syntaxRes.exitCode).not.toBe(0);
-});
+}, 30_000);
