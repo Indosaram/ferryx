@@ -777,10 +777,11 @@ pub(crate) fn search_workspace_files(root: &Path, query: &str, limit: usize) -> 
     let mut candidates = git_ls_workspace_files(root).unwrap_or_else(|| walk_workspace_files(root));
     candidates.sort();
     candidates.dedup();
+    // The git index still names a file that was deleted or renamed without being staged.
+    let exists = |path: &String| root.join(path).symlink_metadata().is_ok();
     let needle = query.trim().to_ascii_lowercase();
     if needle.is_empty() {
-        candidates.truncate(cap);
-        return candidates;
+        return candidates.into_iter().filter(exists).take(cap).collect();
     }
     let mut ranked: Vec<(u8, usize, String)> = candidates
         .into_iter()
@@ -806,8 +807,12 @@ pub(crate) fn search_workspace_files(root: &Path, query: &str, limit: usize) -> 
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
     });
-    ranked.truncate(cap);
-    ranked.into_iter().map(|(_, _, path)| path).collect()
+    ranked
+        .into_iter()
+        .map(|(_, _, path)| path)
+        .filter(exists)
+        .take(cap)
+        .collect()
 }
 
 /// GET /api/v1/reference-chat/{sessionId}/workspace-files?q=&limit=
