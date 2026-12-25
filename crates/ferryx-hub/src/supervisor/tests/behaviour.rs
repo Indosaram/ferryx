@@ -1051,6 +1051,37 @@ mod slack {
     }
 }
 
+/// An app request run again is answered under its own request id, and the stored reply is
+/// announced to the open views.
+#[tokio::test]
+async fn an_app_request_run_again_is_answered_and_announced() {
+    use crate::supervisor::changes::Change;
+    use crate::supervisor::core_agent;
+    use crate::supervisor::transcript::{by_request, resume, ConverseInput};
+    use crate::supervisor::ChannelProvider;
+    let pool = owner_pool().await;
+    let (core, host, _data) = fake_core_host::core(&pool).await;
+    let mut changes = core.runtime().changes().subscribe();
+    let bot = crate::running_bot::BotScope::open(Default::default(), None);
+    bot.scope_sync(|| core_agent::install(core));
+    let input = ConverseInput {
+        text: "how is it going?".into(),
+        mentions: Vec::new(),
+        request_id: "app-again-1".into(),
+        question_id: None,
+    };
+    bot.scope(resume(&pool, ChannelProvider::DESKTOP.as_str(), &input))
+        .await;
+    let reply = by_request(&pool, "reply:app-again-1")
+        .await
+        .unwrap()
+        .expect("the request was answered");
+    assert!(reply.text.starts_with("answer: "), "{}", reply.text);
+    assert_eq!(host.messages().len(), 1);
+    let last = std::iter::from_fn(|| changes.try_recv().ok()).last();
+    assert_eq!(last, Some(Change::Converse("app-again-1".into())));
+}
+
 #[tokio::test]
 async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
     use crate::supervisor::transcript::{

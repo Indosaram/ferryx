@@ -8,7 +8,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::agent_control::{
@@ -24,7 +24,7 @@ use crate::supervisor::dispatcher::{
     DispatchResult, Dispatcher, MHC_WORKER_UNAVAILABLE, START_NOT_RECORDED,
 };
 use crate::supervisor::receipts::{
-    record_pty_settle, IdleLedger, PtySettle, PtyWorker, SettleReport, SettleWatch,
+    record_pty_settle, IdleLedger, PtySettle, PtyWorker, SettleWatch,
     PAIRED_SETTLE_UNOBSERVED,
 };
 use crate::supervisor::{

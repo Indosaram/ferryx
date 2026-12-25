@@ -12,7 +12,7 @@ use sqlx::SqlitePool;
     feature = "hub-slack"
 ))]
 use super::adapter::Attachment;
-use super::adapter::{adapter_for, available, Abilities, ChannelAdapter, DeliveryError, ADAPTERS};
+use super::adapter::{adapter_for, available, Abilities, ChannelAdapter, ADAPTERS};
 use super::intake::{intake, Incoming, Intake};
 use super::memory_adapter::{owner_turn, Room, ROOM};
 use super::owner_turn::{Ended, Engine, TEST_CONVERSATION};

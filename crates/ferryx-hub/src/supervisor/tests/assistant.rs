@@ -22,7 +22,7 @@ use crate::supervisor::assistant::{
 };
 use crate::supervisor::core_agent::AgentCore;
 use crate::supervisor::fake_core_host::{self, DataDir, FakeCoreHost};
-use crate::supervisor::panel_contract::{FleetSession, SessionRef};
+use crate::supervisor::panel_contract::FleetSession;
 use crate::supervisor::pr_lane::{CheckState, PrLane, PrLaneKind, PullRequest};
 use crate::supervisor::project_record::{self, Kind, BLOCK_HEADER, PICTURE_HEADER};
 use crate::supervisor::session_tools::FleetSource;
