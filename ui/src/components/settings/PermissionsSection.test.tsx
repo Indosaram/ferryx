@@ -398,6 +398,32 @@ describe("PermissionsSection", () => {
     expect(mockTauri.requestScreenRecordingPermission).toHaveBeenCalledTimes(1);
   });
 
+  it("says the daemon could not be checked and retries, without offering a request", async () => {
+    const unchecked = { status: "unknown", granted: false, canRequest: false } as const;
+    await renderStatus({
+      ...mockStatusAllGranted,
+      allGranted: false,
+      daemonTccSource: "daemon_unavailable",
+      daemonBundleName: "Ferryx Daemon",
+      fullDiskAccess: { ...mockStatusAllGranted.fullDiskAccess, ...unchecked },
+      accessibility: { ...mockStatusAllGranted.accessibility, ...unchecked },
+      screenRecording: { ...mockStatusAllGranted.accessibility, ...unchecked },
+    });
+
+    expect(screen.getAllByText("Not checked")).toHaveLength(3);
+    expect(screen.queryByText("Managed by OS")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Request Access" })).toBeNull();
+
+    mockTauri.getSystemPermissionsStatus.mockResolvedValue(mockStatusAllGranted);
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("retry-daemon-permissions"));
+    });
+
+    expect(screen.queryByTestId("retry-daemon-permissions")).toBeNull();
+    expect(screen.queryByText("Not checked")).toBeNull();
+    expect(screen.getAllByText("Granted")).toHaveLength(3);
+  });
+
   it("keeps existing permission cards visible when a refresh fails", async () => {
     await renderStatus(mockStatusAllGranted);
     mockTauri.getSystemPermissionsStatus.mockRejectedValueOnce({
