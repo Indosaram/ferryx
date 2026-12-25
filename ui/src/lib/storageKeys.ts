@@ -253,7 +253,8 @@ export function getMigratedItem(
 /**
  * Keys of stores that no longer exist, with their legacy `rorca.` / `orca.` names. The desktop
  * Inbox kept a per-desktop notification history here (one key per window, `<key>@<window>` for
- * secondary windows) until the Supervisor panel replaced it.
+ * secondary windows) until the Supervisor panel replaced it. `agentAccount.lastUsed` preselected
+ * an account in the removed account launch dialog.
  */
 export const RETIRED_STORAGE_KEYS: readonly string[] = [
   "ferryx.notifications.history:v1",
