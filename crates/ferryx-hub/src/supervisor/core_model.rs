@@ -36,11 +36,15 @@ impl ModelTurn for CoreModel {
     async fn complete_typed(
         &self,
         prompt: &str,
-        _context: TurnContext,
+        context: TurnContext,
         deadline: Option<Duration>,
     ) -> std::result::Result<String, TurnFault> {
-        self.core
-            .decide(prompt, deadline.unwrap_or(self.deadline))
+        let role = match context {
+            TurnContext::Fresh => "convergence",
+            TurnContext::Retained => "decision",
+        };
+        let judgment = self.core.decide(prompt, deadline.unwrap_or(self.deadline));
+        crate::usage::with_role(role, judgment)
             .await
             .map_err(|error| match error {
                 HubError::Agent {

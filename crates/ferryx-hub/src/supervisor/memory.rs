@@ -208,8 +208,7 @@ impl OwnerMemory for HubMemory {
         let core = super::core_agent::installed().ok_or_else(|| {
             SupervisorFault::not_running("no supervisor core is running in this process")
         })?;
-        let reply = core
-            .decide(text, LEARN_DEADLINE)
+        let reply = crate::usage::with_role("owner_ingest", core.decide(text, LEARN_DEADLINE))
             .await
             .map_err(|error| SupervisorFault::provider(&error.to_string()))?;
         Ok(IngestOutcome::Learned { reply })

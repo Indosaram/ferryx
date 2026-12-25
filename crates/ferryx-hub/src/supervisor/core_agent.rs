@@ -30,6 +30,7 @@ use crate::checkpoint_import::write_private_file;
 use crate::error::{HubError, Result};
 use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::instructions::PLAN_INSTRUCTIONS;
+use crate::usage::ModelCall;
 use crate::running_bot::BotSlot;
 
 /// The `hub_meta` key of [`CoreSettings`].
@@ -285,6 +286,70 @@ struct Attempt<'a> {
     context: &'a str,
 }
 
+/// One core call, recorded once in `supervisor_model_calls` however it ends: a call dropped
+/// before it ended was cancelled.
+struct CallLog {
+    pool: SqlitePool,
+    runtime: Arc<SupervisorRuntime>,
+    call: Option<ModelCall>,
+    started: tokio::time::Instant,
+    /// The run was told to stop.
+    stopped: bool,
+}
+
+impl CallLog {
+    fn ran_on(&mut self, choice: &CoreChoice) {
+        if let Some(call) = self.call.as_mut() {
+            call.provider = Some(choice.harness.clone());
+            call.model.clone_from(&choice.model);
+        }
+    }
+
+    /// A harness reports a run's usage so far, so the largest report is its usage.
+    fn used(&mut self, tokens: u64) {
+        if let Some(call) = self.call.as_mut() {
+            call.usage.total = call.usage.total.max(Some(tokens));
+        }
+    }
+
+    fn outcome(&self, failed: Option<&Failure>) -> &'static str {
+        match failed {
+            None => "ok",
+            Some(_) if self.stopped => "cancelled",
+            Some(failed) if failed.code == TURN_TIMED_OUT => "timeout",
+            Some(_) => "failed",
+        }
+    }
+
+    fn taken(&mut self, outcome: &str) -> Option<ModelCall> {
+        let mut call = self.call.take()?;
+        call.outcome = outcome.to_owned();
+        call.ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Some(call)
+    }
+
+    async fn end(mut self, outcome: &str) {
+        if let Some(call) = self.taken(outcome) {
+            write_call(&self.pool, &self.runtime, &call).await;
+        }
+    }
+}
+
+impl Drop for CallLog {
+    fn drop(&mut self) {
+        if let Some(call) = self.taken("cancelled") {
+            let (pool, runtime) = (self.pool.clone(), self.runtime.clone());
+            crate::running_bot::spawn(async move { write_call(&pool, &runtime, &call).await });
+        }
+    }
+}
+
+async fn write_call(pool: &SqlitePool, runtime: &SupervisorRuntime, call: &ModelCall) {
+    if let Err(error) = crate::usage::record_call(pool, runtime.roles(), call).await {
+        tracing::warn!(%error, "a core call was not recorded");
+    }
+}
+
 /// Lets the conversation's tool credential act until the turn ends, however it ends.
 struct LiveTurn(u64);
 
@@ -404,6 +469,16 @@ impl AgentCore {
 
     pub fn runtime(&self) -> Arc<SupervisorRuntime> {
         self.runtime.clone()
+    }
+
+    fn call_log(&self, role: &str, prompt: &str) -> CallLog {
+        CallLog {
+            pool: self.pool.clone(),
+            runtime: self.runtime.clone(),
+            call: Some(ModelCall::start(role, prompt, crate::usage::current_cause())),
+            started: tokio::time::Instant::now(),
+            stopped: false,
+        }
     }
 
     async fn settings(&self) -> Result<CoreSettings> {
@@ -559,7 +634,9 @@ impl AgentCore {
         choice: &CoreChoice,
         turn: &Attempt<'_>,
         state: &mut ScopeState,
+        log: &mut CallLog,
     ) -> std::result::Result<Reply, Failure> {
+        log.ran_on(choice);
         self.runnable()?;
         let scope_key = turn.scope.key();
         let _live = LiveTurn::begin(turn.scope, turn.token);
@@ -616,7 +693,7 @@ impl AgentCore {
                                 cwd: turn.cwd.to_owned(),
                                 permission: turn.request.permission.clone(),
                             };
-                            return self.follow(turn, state, running, &run, receiver).await;
+                            return self.follow(turn, state, running, &run, receiver, log).await;
                         }
                         Err(error) => {
                             // The harness lost the thread: a new one is opened from the records.
@@ -646,6 +723,7 @@ impl AgentCore {
         let tools = core_tools::tools(&credential);
         let mut mcp = info.mcp && !tools.mcp.is_empty();
         let mut choice = self.chosen(choice).await;
+        log.ran_on(&choice);
         let (run, receiver) = loop {
             let prompt = self
                 .opening(state, &tools, mcp, &message)
@@ -699,6 +777,7 @@ impl AgentCore {
                         });
                     };
                     choice.model = Some(model);
+                    log.ran_on(&choice);
                 }
                 Err(error) => return Err(Failure::before(error)),
             }
@@ -722,7 +801,7 @@ impl AgentCore {
                     false
                 }
             };
-        let reply = self.follow(turn, state, running, &run, receiver).await;
+        let reply = self.follow(turn, state, running, &run, receiver, log).await;
         if let Some(old) = old {
             self.close(&old).await;
         }
@@ -747,11 +826,12 @@ impl AgentCore {
         running: Running,
         run_id: &str,
         receiver: mpsc::Receiver<RunEvent>,
+        log: &mut CallLog,
     ) -> std::result::Result<Reply, Failure> {
         let scope_key = turn.scope.key();
         state.running = Some(running);
         let events = turn.request.events.as_ref();
-        self.collect(&scope_key, run_id, receiver, turn.deadline, events, Some(state))
+        self.collect(&scope_key, run_id, receiver, turn.deadline, events, Some(state), log)
             .await
     }
 
@@ -773,6 +853,7 @@ impl AgentCore {
         deadline: tokio::time::Instant,
         events: Option<&mpsc::Sender<RunEvent>>,
         mut state: Option<&mut ScopeState>,
+        log: &mut CallLog,
     ) -> std::result::Result<Reply, Failure> {
         let mut thread = String::new();
         let mut acted = false;
@@ -818,9 +899,11 @@ impl AgentCore {
                 }
                 RunEvent::Ended(RunEnd::Stopped) => {
                     acted = true;
+                    log.stopped = true;
                     break Err(Failure::before("the turn was stopped"));
                 }
                 RunEvent::Usage { tokens } => {
+                    log.used(tokens);
                     if let Err(error) =
                         super::usage_limits::record_usage(&self.pool, run_id, tokens).await
                     {
@@ -962,7 +1045,11 @@ impl SupervisorCore for AgentCore {
         let mut failures: Vec<(CoreChoice, Failure)> = Vec::new();
         let mut answer = None;
         for choice in choices {
-            match self.attempt(&choice, &attempt, &mut state).await {
+            let mut log = self.call_log("conversation", &request.message);
+            let attempted = self.attempt(&choice, &attempt, &mut state, &mut log).await;
+            let outcome = log.outcome(attempted.as_ref().err());
+            log.end(outcome).await;
+            match attempted {
                 Ok(reply) => {
                     answer = Some((choice, reply));
                     break;
@@ -1033,9 +1120,13 @@ impl SupervisorCore for AgentCore {
         let mut code = CORE_STOPPED;
         for choice in std::iter::once(&settings.core).chain(settings.fallback.as_ref()) {
             let key = format!("decide:{}", uuid::Uuid::new_v4());
+            let role = crate::usage::current_role().unwrap_or("decision");
+            let mut log = self.call_log(role, prompt);
+            log.ran_on(choice);
             let outcome = match self.runnable() {
                 Ok(()) => {
                     let choice = self.chosen(choice).await;
+                    log.ran_on(&choice);
                     let request = self.request(
                         &choice,
                         &self.cwd,
@@ -1047,13 +1138,20 @@ impl SupervisorCore for AgentCore {
                     let id = request.run_id.clone();
                     match self.host.run_with_mcp(request, &[]).await {
                         Ok(receiver) => {
-                            self.collect(&key, &id, receiver, deadline, None, None).await
+                            self.collect(&key, &id, receiver, deadline, None, None, &mut log)
+                                .await
                         }
                         Err(error) => Err(Failure::before(error)),
                     }
                 }
                 Err(failed) => Err(failed),
             };
+            // A question in place of a judgment is a failed call.
+            let ended = match &outcome {
+                Ok(reply) if reply.question.is_some() => "failed",
+                outcome => log.outcome(outcome.as_ref().err()),
+            };
+            log.end(ended).await;
             match outcome {
                 Ok(reply) => {
                     self.close(&reply.thread).await;
@@ -1384,6 +1482,14 @@ mod tests {
         (core, host, data)
     }
 
+    /// (role, outcome) of every recorded core call, oldest first.
+    async fn recorded(core: &AgentCore) -> Vec<(String, String)> {
+        sqlx::query_as("SELECT role, outcome FROM supervisor_model_calls ORDER BY id")
+            .fetch_all(&core.pool)
+            .await
+            .expect("calls")
+    }
+
     fn choice(harness: &str) -> CoreChoice {
         CoreChoice {
             harness: harness.to_owned(),
@@ -1444,6 +1550,7 @@ mod tests {
         let error = core.turn(&scope(), 1, request).await.expect_err("timeout");
         assert_eq!(error.code(), Some(TURN_TIMED_OUT));
         assert_eq!(host.stopped.lock().expect("lock").len(), 1);
+        assert_eq!(recorded(&core).await, [("conversation".into(), "timeout".into())]);
     }
 
     #[tokio::test]
@@ -1465,6 +1572,13 @@ mod tests {
             .expect("answered");
         assert_eq!(models_run(&host), [Some("gone".to_owned()), None]);
         assert_eq!(host.requests.lock().expect("lock")[1].harness_id, "up");
+        assert_eq!(
+            recorded(&core).await,
+            [
+                ("conversation".into(), "failed".into()),
+                ("conversation".into(), "ok".into())
+            ]
+        );
     }
 
     #[tokio::test]

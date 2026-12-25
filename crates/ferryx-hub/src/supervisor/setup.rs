@@ -53,8 +53,6 @@ const EXITED_STREAK: usize = 3;
 
 /// `supervisor_model_calls.outcome` of a turn the engine answered.
 const CALL_OK: &str = "ok";
-/// The owner cancelled the turn (or its caller went away): not an engine failure.
-const CALL_CANCELLED: &str = "MHC_CANCELLED";
 const EXITED: &str = "MHC_ENGINE_EXITED";
 
 /// What the caller knows about the supervisor core of this process.
@@ -191,8 +189,7 @@ impl SetupIntake {
     }
 }
 
-/// The newest recorded engine calls inside the window, newest first. Outcomes are `ok` or the
-/// typed fault code the turn ended in ([`CALL_CANCELLED`] among them).
+/// The newest recorded core calls inside the window, newest first.
 async fn recorded_call_outcomes(pool: &SqlitePool) -> Result<Vec<String>, SupervisorError> {
     let since = (Utc::now() - Duration::minutes(CALL_WINDOW_MINUTES)).to_rfc3339();
     let outcomes: Vec<String> = sqlx::query_scalar(
@@ -207,10 +204,10 @@ async fn recorded_call_outcomes(pool: &SqlitePool) -> Result<Vec<String>, Superv
     Ok(outcomes)
 }
 
-/// Whether a recorded outcome is an engine failure: a refusal, a crash, a timeout. A turn the
-/// owner cancelled is not.
+/// Whether a recorded outcome is a core failure: a failed or timed-out call. A turn the owner
+/// cancelled is not.
 fn call_failed(outcome: &str) -> bool {
-    outcome != CALL_OK && outcome != CALL_CANCELLED
+    outcome != CALL_OK && !super::role_health::IGNORED_OUTCOMES.contains(&outcome)
 }
 
 /// The most frequent failure code, the most recent one on a tie (`failures` is newest first).
