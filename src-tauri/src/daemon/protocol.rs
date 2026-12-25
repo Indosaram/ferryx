@@ -2265,11 +2265,14 @@ pub enum DaemonRequest {
     PairedHostClientAttachKey,
     PairedHostReconcile,
     /// The desktop's account session, handed to the daemon so signing in *is* the connection.
-    /// `session_token: None` is sign-out: the credential is forgotten and nothing is paired.
+    /// `session_token: None` clears the session; `forget_account_hosts: true` (explicit sign-out
+    /// or origin switch) also drops account-sourced paired hosts for `account_origin`.
     #[serde(rename_all = "camelCase")]
     PairedHostAdoptAccountSession {
         account_origin: String,
         session_token: Option<String>,
+        #[serde(default)]
+        forget_account_hosts: bool,
     },
     #[serde(rename_all = "camelCase")]
     PairedHostForget {

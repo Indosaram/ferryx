@@ -70,8 +70,10 @@ impl GuardThresholds {
     }
 }
 
-/// Whether a lane's task text runs a build: it names `cargo` or `rustc`, or `bun build` /
-/// `bun run build`.
+/// Whether a lane's task text runs a heavy build or compile-bound suite:
+/// `cargo`, `rustc`, `xcodebuild`, `vitest`, `tsc`, `bun|pnpm|yarn [run] build`,
+/// `npm run build`, `swift build|test`, or `docker [compose] build`. Light test runners
+/// (`bun test`, `pytest`) take no slot.
 pub fn mentions_build(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     let words: Vec<&str> = lower
@@ -79,14 +81,68 @@ pub fn mentions_build(text: &str) -> bool {
         .filter(|word| !word.is_empty())
         .collect();
     words.iter().enumerate().any(|(at, word)| match *word {
-        "cargo" | "rustc" => true,
-        "bun" => match words.get(at + 1) {
+        "cargo" | "rustc" | "xcodebuild" | "vitest" | "tsc" => true,
+        "bun" | "pnpm" | "yarn" => match words.get(at + 1) {
             Some(&"build") => true,
             Some(&"run") => words.get(at + 2) == Some(&"build"),
             _ => false,
         },
+        "npm" => words.get(at + 1) == Some(&"run") && words.get(at + 2) == Some(&"build"),
+        "swift" => matches!(words.get(at + 1), Some(&"build" | &"test")),
+        "docker" => match words.get(at + 1) {
+            Some(&"build") => true,
+            Some(&"compose") => words.get(at + 2) == Some(&"build"),
+            _ => false,
+        },
         _ => false,
     })
+}
+
+/// Minimum free GiB required to allow more than one concurrent heavy build lane.
+pub const HEAVY_SLOT_SPARE_GB_FLOOR: u64 = 4;
+
+/// Effective concurrent build-lane cap adjusted for live memory pressure and free GiB.
+///
+/// - `configured == 0` disables the limit and always returns `0`.
+/// - `MemoryPressure::Critical` throttles to `0` (refuse new heavy build launches).
+/// - `MemoryPressure::Warning` or fewer than [`HEAVY_SLOT_SPARE_GB_FLOOR`] free GiB
+///   throttles to at most `1` concurrent build lane.
+pub fn effective_build_lanes_max(configured: u64, sample: Option<&ResourceSample>) -> u64 {
+    if configured == 0 {
+        return 0;
+    }
+    let Some(sample) = sample else {
+        return configured;
+    };
+    if sample.memory_pressure == Some(MemoryPressure::Critical) {
+        return 0;
+    }
+    if sample.memory_pressure == Some(MemoryPressure::Warning) {
+        return configured.min(1);
+    }
+    if let (Some(total), Some(used)) = (sample.memory_total_bytes, sample.memory_used_bytes) {
+        let free_gb = total.saturating_sub(used) / BYTES_PER_GIB;
+        if free_gb < HEAVY_SLOT_SPARE_GB_FLOOR {
+            return configured.min(1);
+        }
+    }
+    configured
+}
+
+/// [`effective_build_lanes_max`] for this machine now. The daemon's sampler blocks, so it runs off
+/// the async workers. Without a reading the configured limit stands.
+pub async fn build_lanes_cap(configured: u64) -> u64 {
+    let read = crate::running_bot::spawn_blocking(move || {
+        let sample = RESOURCE_SOURCE.get().and_then(|source| source());
+        effective_build_lanes_max(configured, sample.as_ref())
+    });
+    match read.await {
+        Ok(cap) => cap,
+        Err(error) => {
+            tracing::warn!(%error, "host memory sampling failed; the configured build lane limit stands");
+            configured
+        }
+    }
 }
 
 /// Whether the lane's title or brief file names a build. An unreadable brief names none.
@@ -163,8 +219,14 @@ pub async fn set_queued_reason(
     Ok(())
 }
 
-/// The hold detail of a build lane kept queued at the limit.
-pub fn build_lanes_full(key: &str, working: u64, cap: u64) -> String {
+/// The hold detail of a build lane kept queued at the limit. A `cap` below the `configured` limit
+/// came from memory pressure, so the detail names that and not the setting.
+pub fn build_lanes_full(key: &str, working: u64, cap: u64, configured: u64) -> String {
+    if cap < configured {
+        return format!(
+            "{BUILD_LANES_FULL}: lane {key} stays queued: this machine is low on memory, so {cap} of its {configured} build lanes may work until memory frees up; {working} work now"
+        );
+    }
     format!(
         "{BUILD_LANES_FULL}: lane {key} stays queued: {working} build lanes already work on this machine, the limit is {cap} ({MAX_BUILD_LANES_KEY})"
     )
@@ -304,6 +366,15 @@ mod tests {
             "bun build ./src/index.ts",
             "then BUN RUN BUILD",
             "빌드: cargo clippy",
+            "pnpm build",
+            "pnpm run build",
+            "npm run build",
+            "yarn build",
+            "npx vitest run",
+            "xcodebuild -scheme Ferryx",
+            "swift test",
+            "docker compose build",
+            "tsc --noEmit",
         ] {
             assert!(mentions_build(text), "{text}");
         }
@@ -312,10 +383,49 @@ mod tests {
             "bun test",
             "cargoship lane",
             "rebuild the index",
+            "pytest tests/",
+            "docker ps",
+            "go build the landing page",
+            "swift response",
             "",
         ] {
             assert!(!mentions_build(text), "{text}");
         }
+    }
+
+    #[test]
+    fn effective_build_lanes_max_throttles_on_memory_pressure_and_low_spare_ram() {
+        assert_eq!(effective_build_lanes_max(0, Some(&sample())), 0);
+        assert_eq!(effective_build_lanes_max(2, None), 2);
+        assert_eq!(effective_build_lanes_max(2, Some(&sample())), 2);
+
+        let warning = ResourceSample {
+            memory_pressure: Some(MemoryPressure::Warning),
+            ..sample()
+        };
+        assert_eq!(effective_build_lanes_max(3, Some(&warning)), 1);
+
+        let critical = ResourceSample {
+            memory_pressure: Some(MemoryPressure::Critical),
+            ..sample()
+        };
+        assert_eq!(effective_build_lanes_max(3, Some(&critical)), 0);
+
+        let low_spare = ResourceSample {
+            memory_total_bytes: Some(16 * BYTES_PER_GIB),
+            memory_used_bytes: Some(13 * BYTES_PER_GIB),
+            ..sample()
+        };
+        assert_eq!(effective_build_lanes_max(3, Some(&low_spare)), 1);
+    }
+
+    #[test]
+    fn only_a_limit_held_by_the_setting_names_the_setting() {
+        let configured = build_lanes_full("ledger", 2, 2, 2);
+        assert!(configured.contains(MAX_BUILD_LANES_KEY), "{configured}");
+        let low_memory = build_lanes_full("ledger", 0, 0, 2);
+        assert!(low_memory.starts_with(BUILD_LANES_FULL), "{low_memory}");
+        assert!(!low_memory.contains(MAX_BUILD_LANES_KEY), "{low_memory}");
     }
 
     #[test]

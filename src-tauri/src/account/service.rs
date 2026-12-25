@@ -54,6 +54,7 @@ const RATE_TABLE_MAX_ENTRIES: usize = 4096;
 pub const MACHINE_ONLINE_FRESHNESS_WINDOW_SECS: u64 = 300;
 
 pub type MachineLivenessProbe = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+pub type MachineRevokedHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub struct AccountState {
     pub data_dir: PathBuf,
@@ -73,6 +74,7 @@ pub struct AccountState {
     challenges: Mutex<HashMap<String, EnrollChallenge>>,
     signing_key: Mutex<Option<Arc<SigningKey>>>,
     liveness_probe: Mutex<Option<MachineLivenessProbe>>,
+    revoked_hook: Mutex<Option<MachineRevokedHook>>,
     sidebar_watches: Mutex<HashMap<String, tokio::sync::watch::Sender<i64>>>,
 }
 
@@ -174,6 +176,7 @@ impl AccountState {
             challenges: Mutex::new(HashMap::new()),
             signing_key: Mutex::new(None),
             liveness_probe: Mutex::new(None),
+            revoked_hook: Mutex::new(None),
             sidebar_watches: Mutex::new(HashMap::new()),
         }
     }
@@ -196,6 +199,17 @@ impl AccountState {
 
     pub fn set_liveness_probe(&self, probe: Option<MachineLivenessProbe>) {
         *self.liveness_probe.lock() = probe;
+    }
+
+    pub fn set_revoked_hook(&self, hook: Option<MachineRevokedHook>) {
+        *self.revoked_hook.lock() = hook;
+    }
+
+    pub fn notify_machine_revoked(&self, machine_id: &str) {
+        let hook = self.revoked_hook.lock().clone();
+        if let Some(hook) = hook {
+            hook(machine_id);
+        }
     }
 
     pub fn is_machine_online(&self, machine: &MachineRecord, now: u64) -> bool {
@@ -1863,7 +1877,7 @@ pub async fn revoke_machine(
     // The store mutation is a SQLite transaction plus a full load and save: synchronous disk IO
     // that must stay off the async runtime threads.
     run_account_blocking(move || {
-        state.mutate(|store| {
+        let revoked_machine_id = state.mutate(|store| {
             // Authenticate inside the mutation so a concurrently revoked caller cannot remove peers.
             let user = account_reader_in_store(store, &headers, "POST", &path)?;
             // A missing record and one this caller may not manage answer the same way, so the
@@ -1896,8 +1910,10 @@ pub async fn revoke_machine(
             // A supervisor lease held by the revoked machine would keep refusing its siblings
             // until the lease timed out; release it now so another machine can take over.
             release_supervisor_leases_of(store, &machine.machine_id, now_secs());
-            Ok(())
-        })
+            Ok(machine.machine_id)
+        })?;
+        state.notify_machine_revoked(&revoked_machine_id);
+        Ok(())
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)

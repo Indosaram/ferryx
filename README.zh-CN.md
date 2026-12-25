@@ -6,9 +6,10 @@
 
 # Ferryx
 
-<p><strong>为编码智能体打造的原生终端，支持 macOS、Windows 和 Linux。</strong></p>
+<p><strong>所有编码智能体，都在一个窗口里。支持 macOS、Windows 和 Linux。</strong></p>
 
-关闭应用后，Claude Code、Codex 及任意 CLI 智能体继续运行。无需 SSH 即可连接远程 Linux 机器，
+运行 Claude Code、Codex 及任意 CLI 智能体，旁边就是浏览器、远程桌面和邮件。
+关闭应用后智能体继续运行。无需 SSH 即可连接远程 Linux 机器，
 并在每个标签页直观看到谁在等你。原生 Rust 与 libghostty，不使用 Electron。
 
 [**下载**](https://github.com/Indosaram/ferryx/releases/latest) &nbsp;·&nbsp;
@@ -16,9 +17,9 @@
 [**文档**](https://ferryx.dev/docs/introduction/) &nbsp;·&nbsp;
 [**Discord**](https://discord.gg/Z2hBkQEHUG)
 
-<img src="site/public/demo.png" alt="Ferryx 在分屏终端旁的嵌入式浏览器标签中运行智能体" width="960" />
+<img src="site/public/demo.png" alt="Ferryx 中 Claude Code 请求运行测试，旁边是它修改的价格页面" width="960" />
 
-<sub>智能体在原生终端窗格中工作，旁边分屏显示嵌入式浏览器标签。</sub>
+<sub>聊天视图中的 Claude Code，旁边是它正在修改的页面。<a href="https://ferryx.dev/zh-cn/#preview">在浏览器中试用此界面</a>。</sub>
 
 </div>
 

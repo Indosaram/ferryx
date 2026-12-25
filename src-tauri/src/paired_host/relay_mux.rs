@@ -119,6 +119,7 @@ impl Registry {
     }
 }
 
+#[derive(Clone)]
 enum RegistryRef {
     Global,
     #[cfg(test)]
@@ -664,6 +665,38 @@ pub fn probe_live_muxes_now() {
     probe_live_muxes_now_in(&GLOBAL_RELAY_MUXES);
 }
 
+fn probe_slot_liveness_in(
+    registry: &Mutex<Registry>,
+    host_id: &str,
+    generation: u64,
+    slot_id: u64,
+) -> bool {
+    let key = MuxKey {
+        host_id: host_id.to_owned(),
+        generation,
+    };
+    let client = {
+        let reg = registry.lock().unwrap_or_else(|p| p.into_inner());
+        reg.live
+            .get(&key)
+            .filter(|slot| slot.id == slot_id && slot.entry.client.is_live())
+            .map(|slot| Arc::clone(&slot.entry.client))
+    };
+    if let Some(client) = client {
+        client.probe_liveness_now();
+        true
+    } else {
+        false
+    }
+}
+
+/// Immediately sends a Ping probe on `(host_id, generation)` only if its live registry slot is
+/// still `slot_id`, allowing callers whose stream was moved into a protocol upgrader (such as a
+/// WebSocket handshake) to trigger fast reprobe eviction without touching a newer slot.
+pub fn probe_slot_liveness(host_id: &str, generation: u64, slot_id: u64) -> bool {
+    probe_slot_liveness_in(&GLOBAL_RELAY_MUXES, host_id, generation, slot_id)
+}
+
 pub enum OpenChannelOutcome {
     Stream {
         stream: RelayMuxStream,
@@ -703,10 +736,145 @@ where
     open_channel_in_inner_epoch(&GLOBAL_RELAY_MUXES, key, mux_enabled(), None, dial).await
 }
 
+/// Like [`open_channel_with_epoch`], but executes the shared single-flight dial in a detached task
+/// so one caller timing out or cancelling its wait never aborts the in-flight dial for concurrent
+/// waiters or subsequent requests.
+pub async fn open_channel_detached_with_epoch<F, Fut>(
+    key: MuxKey,
+    dial: F,
+) -> Result<OpenChannelOutcome, ClientError>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<
+            Output = Result<
+                (Arc<RelayMuxClient>, AttachPath, Option<u64>),
+                Result<MuxHandshakeError, ClientError>,
+            >,
+        > + Send
+        + 'static,
+{
+    open_channel_detached_in_epoch(RegistryRef::Global, key, mux_enabled(), None, dial).await
+}
+
 enum OpenAction {
     Done(OpenChannelOutcome),
     Wait(watch::Receiver<Option<DialOutcome>>),
-    Dial(watch::Sender<Option<DialOutcome>>),
+    Dial(
+        watch::Sender<Option<DialOutcome>>,
+        watch::Receiver<Option<DialOutcome>>,
+    ),
+}
+
+fn prepare_open_action(reg: &mut Registry, key: &MuxKey, now: Instant) -> OpenAction {
+    reg.live.retain(|k, slot| {
+        k.host_id != key.host_id || (k.generation == key.generation && slot.entry.client.is_live())
+    });
+    if !reg.promote.is_empty() {
+        let live = &reg.live;
+        reg.promote.retain(|k, _| {
+            live.get(k).is_some_and(|slot| {
+                slot.entry.path != AttachPath::Direct && slot.entry.client.is_live()
+            })
+        });
+    }
+    if !reg.promoting.is_empty() {
+        let live = &reg.live;
+        reg.promoting.retain(|k, in_flight| {
+            live.get(k).is_some_and(|slot| {
+                slot.id == in_flight.base_slot_id
+                    && if in_flight.direct_only {
+                        slot.entry.path != AttachPath::Direct
+                    } else {
+                        slot.entry.path == AttachPath::Relay
+                    }
+            })
+        });
+    }
+    reg.legacy_no_mux.retain(|k, pin| {
+        (k.host_id != key.host_id || k.generation == key.generation) && pin.holds(now)
+    });
+
+    if reg.legacy_no_mux.contains_key(key) {
+        OpenAction::Done(OpenChannelOutcome::UseLegacy)
+    } else if let Some(stream) = reg.live.get(key).and_then(|slot| {
+        slot.entry
+            .client
+            .open_stream()
+            .ok()
+            .map(|stream| OpenChannelOutcome::Stream {
+                stream,
+                path: slot.entry.path,
+                slot_id: slot.id,
+                reused: true,
+            })
+    }) {
+        OpenAction::Done(stream)
+    } else {
+        reg.live.remove(key);
+        reg.promote.remove(key);
+        reg.promoting.remove(key);
+        if let Some(rx) = reg.dialing.get(key) {
+            OpenAction::Wait(rx.clone())
+        } else {
+            let (tx, rx) = watch::channel(None);
+            let wait_rx = rx.clone();
+            reg.dialing.insert(key.clone(), rx);
+            OpenAction::Dial(tx, wait_rx)
+        }
+    }
+}
+
+async fn open_channel_detached_in_epoch<F, Fut>(
+    registry: RegistryRef,
+    key: MuxKey,
+    enabled: bool,
+    now_override: Option<Instant>,
+    dial: F,
+) -> Result<OpenChannelOutcome, ClientError>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<
+            Output = Result<
+                (Arc<RelayMuxClient>, AttachPath, Option<u64>),
+                Result<MuxHandshakeError, ClientError>,
+            >,
+        > + Send
+        + 'static,
+{
+    if !enabled {
+        return Ok(OpenChannelOutcome::UseLegacy);
+    }
+
+    let action = {
+        let mut guard = registry.lock();
+        let now = now_override.unwrap_or_else(Instant::now);
+        prepare_open_action(&mut guard, &key, now)
+    };
+
+    match action {
+        OpenAction::Done(outcome) => Ok(outcome),
+        OpenAction::Dial(tx, mut wait_rx) => {
+            let dial_registry = registry.clone();
+            let dial_key = key.clone();
+            tokio::spawn(async move {
+                let _ = run_dial_owned(dial_registry, dial_key, tx, now_override, dial).await;
+            });
+            let _ = wait_rx.wait_for(|v| v.is_some()).await;
+            let outcome = wait_rx
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| DialOutcome::Failed(ClientError::local("HOST_UNAVAILABLE")));
+            finish_dial_outcome(outcome)
+        }
+        OpenAction::Wait(mut rx) => {
+            let _ = rx.wait_for(|v| v.is_some()).await;
+            let outcome = rx
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| DialOutcome::Failed(ClientError::local("HOST_UNAVAILABLE")));
+            finish_dial_outcome(outcome)
+        }
+    }
 }
 
 async fn open_channel_in<F, Fut>(
@@ -782,69 +950,13 @@ where
 
     let action = {
         let mut guard = registry.lock().unwrap_or_else(|p| p.into_inner());
-        let reg = &mut *guard;
-        reg.live.retain(|k, slot| {
-            k.host_id != key.host_id
-                || (k.generation == key.generation && slot.entry.client.is_live())
-        });
-        if !reg.promote.is_empty() {
-            let live = &reg.live;
-            reg.promote.retain(|k, _| {
-                live.get(k).is_some_and(|slot| {
-                    slot.entry.path != AttachPath::Direct && slot.entry.client.is_live()
-                })
-            });
-        }
-        if !reg.promoting.is_empty() {
-            let live = &reg.live;
-            reg.promoting.retain(|k, in_flight| {
-                live.get(k).is_some_and(|slot| {
-                    slot.id == in_flight.base_slot_id
-                        && if in_flight.direct_only {
-                            slot.entry.path != AttachPath::Direct
-                        } else {
-                            slot.entry.path == AttachPath::Relay
-                        }
-                })
-            });
-        }
         let now = now_override.unwrap_or_else(Instant::now);
-        reg.legacy_no_mux.retain(|k, pin| {
-            (k.host_id != key.host_id || k.generation == key.generation) && pin.holds(now)
-        });
-
-        if reg.legacy_no_mux.contains_key(&key) {
-            OpenAction::Done(OpenChannelOutcome::UseLegacy)
-        } else if let Some(stream) = reg.live.get(&key).and_then(|slot| {
-            slot.entry
-                .client
-                .open_stream()
-                .ok()
-                .map(|stream| OpenChannelOutcome::Stream {
-                    stream,
-                    path: slot.entry.path,
-                    slot_id: slot.id,
-                    reused: true,
-                })
-        }) {
-            OpenAction::Done(stream)
-        } else {
-            reg.live.remove(&key);
-            reg.promote.remove(&key);
-            reg.promoting.remove(&key);
-            if let Some(rx) = reg.dialing.get(&key) {
-                OpenAction::Wait(rx.clone())
-            } else {
-                let (tx, rx) = watch::channel(None);
-                reg.dialing.insert(key.clone(), rx);
-                OpenAction::Dial(tx)
-            }
-        }
+        prepare_open_action(&mut guard, &key, now)
     };
 
     match action {
         OpenAction::Done(outcome) => Ok(outcome),
-        OpenAction::Dial(tx) => {
+        OpenAction::Dial(tx, _wait_rx) => {
             let outcome = run_dial(registry, &key, tx, now_override, dial).await;
             finish_dial_outcome(outcome)
         }
@@ -880,36 +992,39 @@ impl Drop for DialCleanup<'_> {
     }
 }
 
-async fn run_dial<F, Fut>(
-    registry: &Mutex<Registry>,
+struct DialCleanupOwned {
+    registry: RegistryRef,
+    key: MuxKey,
+    tx: Option<watch::Sender<Option<DialOutcome>>>,
+}
+
+impl Drop for DialCleanupOwned {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            self.registry.lock().dialing.remove(&self.key);
+            let _ = tx.send(Some(DialOutcome::Failed(ClientError::local(
+                "HOST_UNAVAILABLE",
+            ))));
+        }
+    }
+}
+
+fn settle_dial_outcome(
+    reg: &mut Registry,
     key: &MuxKey,
-    tx: watch::Sender<Option<DialOutcome>>,
-    now_override: Option<Instant>,
-    dial: F,
-) -> DialOutcome
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<
-        Output = Result<
-            (Arc<RelayMuxClient>, AttachPath, Option<u64>),
-            Result<MuxHandshakeError, ClientError>,
-        >,
+    settled_at: Instant,
+    result: Result<
+        (Arc<RelayMuxClient>, AttachPath, Option<u64>),
+        Result<MuxHandshakeError, ClientError>,
     >,
-{
-    let mut cleanup = DialCleanup {
-        registry,
-        key: key.clone(),
-        tx: Some(tx),
-    };
-    let outcome = match dial().await {
+) -> DialOutcome {
+    match result {
         Ok((client, path, direct_epoch)) => {
             let entry = MuxEntry {
                 client,
                 path,
                 direct_epoch,
             };
-            let settled_at = now_override.unwrap_or_else(Instant::now);
-            let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
             let slot_id = reg.alloc_slot_id();
             reg.live.insert(
                 key.clone(),
@@ -934,7 +1049,6 @@ where
             DialOutcome::Ready(entry, slot_id)
         }
         Err(Ok(MuxHandshakeError::Unsupported)) => {
-            let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
             reg.legacy_no_mux
                 .insert(key.clone(), LegacyPin::Unsupported);
             reg.dialing.remove(key);
@@ -955,8 +1069,6 @@ where
                 error = %error,
                 "relay mux handshake failed; falling back to the legacy per-stream tunnel"
             );
-            let settled_at = now_override.unwrap_or_else(Instant::now);
-            let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
             reg.legacy_no_mux.insert(
                 key.clone(),
                 LegacyPin::Until(settled_at + TRANSIENT_LEGACY_PIN),
@@ -967,12 +1079,73 @@ where
             DialOutcome::Unsupported
         }
         Err(Err(client_err)) => {
-            let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
             reg.dialing.remove(key);
             reg.promote.remove(key);
             reg.promoting.remove(key);
             DialOutcome::Failed(client_err)
         }
+    }
+}
+
+async fn run_dial<F, Fut>(
+    registry: &Mutex<Registry>,
+    key: &MuxKey,
+    tx: watch::Sender<Option<DialOutcome>>,
+    now_override: Option<Instant>,
+    dial: F,
+) -> DialOutcome
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<
+        Output = Result<
+            (Arc<RelayMuxClient>, AttachPath, Option<u64>),
+            Result<MuxHandshakeError, ClientError>,
+        >,
+    >,
+{
+    let mut cleanup = DialCleanup {
+        registry,
+        key: key.clone(),
+        tx: Some(tx),
+    };
+    let result = dial().await;
+    let settled_at = now_override.unwrap_or_else(Instant::now);
+    let outcome = {
+        let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
+        settle_dial_outcome(&mut reg, key, settled_at, result)
+    };
+    if let Some(tx) = cleanup.tx.take() {
+        let _ = tx.send(Some(outcome.clone()));
+    }
+    outcome
+}
+
+async fn run_dial_owned<F, Fut>(
+    registry: RegistryRef,
+    key: MuxKey,
+    tx: watch::Sender<Option<DialOutcome>>,
+    now_override: Option<Instant>,
+    dial: F,
+) -> DialOutcome
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<
+        Output = Result<
+            (Arc<RelayMuxClient>, AttachPath, Option<u64>),
+            Result<MuxHandshakeError, ClientError>,
+        >,
+    >,
+{
+    let mut cleanup = DialCleanupOwned {
+        registry: registry.clone(),
+        key: key.clone(),
+        tx: Some(tx),
+    };
+    let result = dial().await;
+    let settled_at = now_override.unwrap_or_else(Instant::now);
+    let outcome = {
+        let mut reg = registry.lock();
+        settle_dial_outcome(&mut reg, &key, settled_at, result)
     };
     if let Some(tx) = cleanup.tx.take() {
         let _ = tx.send(Some(outcome.clone()));

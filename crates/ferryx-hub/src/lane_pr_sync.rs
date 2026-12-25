@@ -269,6 +269,8 @@ mod tests {
                     title: "Fix the parser".to_owned(),
                     head_branch: lane_branch(&target.lane_key),
                     observed_at: self.observed_at.to_owned(),
+                    head_sha: None,
+                    checks_state: None,
                 })),
                 Some(Answer::Fail) => Err(crate::error::HubError::message("gh is on fire")),
                 Some(Answer::None) | None => Ok(None),

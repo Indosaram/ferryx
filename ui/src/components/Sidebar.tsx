@@ -64,6 +64,7 @@ import { getWorkspaceSnapshot, setWorkspaceSnapshot } from "../state/workspaceSn
 import type { ActiveAgent, DirtyState, Worktree } from "../lib/types";
 import type { LaneLifecycleAction } from "../state/workspaceStore";
 import { SidebarDragRow } from "./sidebar-dnd/SidebarDragRow";
+import { sidebarCollisionDetection } from "./sidebar-dnd/sidebarCollision";
 import { pruneWorktreeOrder, readSidebarDragData, worktreeOrdersEqual, type SidebarDragData } from "./sidebar-dnd/sidebarDragData";
 import { projectSortableId, SortableProjectSection } from "./sidebar-dnd/SortableProjectSection";
 import { SupervisorBotHost } from "./supervisorBots/SupervisorBotHost";
@@ -83,10 +84,9 @@ import { SidebarWorktreeRow } from "./sidebar/SidebarWorktreeRow";
 import { SidebarHoverCardDndMonitor, SidebarHoverCardProvider } from "./sidebar/SidebarHoverCard";
 import type { SectionId } from "./settings/types";
 import { openProjectMenu } from "./sidebarProjectMenu";
-import { agentsByWorktreePath, isSameWorktreePath, ownedWorktreeRow, SortableWorktreeRow, WorktreeRow, worktreeListRowProps, worktreeSortableId, worktreeUnavailableReason, type WorktreeRowHoverPreloadProps, type WorktreeRowScrubProps } from "./WorktreeList";
+import { agentsByWorktreePath, isSameWorktreePath, ownedWorktreeRow, SortableWorktreeRow, WorktreeRow, worktreeListRowProps, worktreeSortableId, worktreeUnavailableReason, type WorktreeRowHoverPreloadProps } from "./WorktreeList";
 import { getSupervisorSnapshot, startSupervisorFeed, subscribeSupervisorSnapshot } from "../lib/supervisor";
 import { nextSupervisionExpiry } from "../lib/supervisorModel";
-import { createSidebarScrubController } from "../lib/sidebarScrub";
 import { preloadWorkspaceSnapshots } from "../state/workspaceRestore";
 import { useStartupSettled } from "../state/startupSettled";
 import { SIDEBAR_HOVER_PRELOAD_DELAY_MS } from "./sidebar/SidebarHoverCard";
@@ -639,15 +639,6 @@ export function Sidebar({
     }
     return byWorkspace;
   }, [activeProjectId, projects, startupSettled]);
-  const scrubPropsCache = useRef(new Map<string, WorktreeRowScrubProps>());
-  const scrubPropsFor = (rowId: string) => {
-    let props = scrubPropsCache.current.get(rowId);
-    if (!props) {
-      props = { rowId };
-      scrubPropsCache.current.set(rowId, props);
-    }
-    return props;
-  };
   const typingPathsKey = useMemo(() => [...new Set(model.projects.flatMap((project) =>
     project.worktrees.filter((row) => supervisorTypingIn(supervisorSnapshot, supervisorNow, row.path)).map((row) => row.path),
   ))].sort().join("\u0000"), [model, supervisorSnapshot, supervisorNow]);
@@ -782,7 +773,6 @@ export function Sidebar({
     return (
       <SortableWorktreeRow
         workspaceId={node.groupId}
-        scrubProps={scrubPropsFor(row.key)}
         {...(hoverPreloadProps ? { hoverPreloadProps } : {})}
         {...worktreeListRowProps(worktree, {
           repoRoot: project.repoRoot,
@@ -979,28 +969,6 @@ export function Sidebar({
             worktreeSortableId(activeDrag.workspaceId, activeDrag.worktreePath, activeDrag.rowWorkspaceId))
       : undefined;
 
-  // Press-and-drag across rows selects each one; any dnd-kit drag aborts the sweep.
-  const asideRef = useRef<HTMLElement | null>(null);
-  const activeDragRef = useRef(activeDrag);
-  activeDragRef.current = activeDrag;
-  const selectScrubRowRef = useRef<(rowId: string) => void>(() => undefined);
-  selectScrubRowRef.current = (rowId) => {
-    const worktree = selectableByKey.get(rowId);
-    if (worktree && !worktreeUnavailableReason(worktree)) onSelectWorktree(worktree);
-  };
-  useEffect(() => {
-    const container = asideRef.current;
-    if (!open || !container) return;
-    const controller = createSidebarScrubController({
-      container,
-      getRowIdAtPoint: (x, y) =>
-        document.elementFromPoint?.(x, y)?.closest<HTMLElement>("[data-sidebar-scrub-row]")?.dataset.sidebarScrubRow ?? null,
-      onSelectRow: (rowId) => selectScrubRowRef.current(rowId),
-      isDndDragging: () => activeDragRef.current !== null,
-    });
-    return () => controller.destroy();
-  }, [open]);
-
   if (!open) {
     return null;
   }
@@ -1009,10 +977,15 @@ export function Sidebar({
   const showRailControls = !hideRailControls;
   return (
     <SidebarHoverCardProvider>
-    <DndContext sensors={sensors} onDragStart={handleDragStart} onDragEnd={handleDragEnd} onDragCancel={() => setActiveDrag(null)}>
+    <DndContext
+      sensors={sensors}
+      collisionDetection={sidebarCollisionDetection}
+      onDragStart={handleDragStart}
+      onDragEnd={handleDragEnd}
+      onDragCancel={() => setActiveDrag(null)}
+    >
       <SidebarHoverCardDndMonitor />
       <aside
-        ref={asideRef}
         data-sidebar-boundary="true"
         data-slot="sidebar"
         data-app-sidebar=""
@@ -1103,6 +1076,17 @@ export function Sidebar({
             data-native-terminal-force-yield="true"
             data-testid="sidebar-resize-mask"
             className="fixed inset-0 z-50 cursor-col-resize"
+          />
+        ) : null}
+        {activeDrag ? (
+          // Forces native terminal and browser child views to yield during sidebar drags so
+          // drifting past the sidebar edge cannot lose pointermove or pointerup.
+          <div
+            role="dialog"
+            aria-hidden="true"
+            data-native-terminal-force-yield="true"
+            data-testid="sidebar-dnd-mask"
+            className="pointer-events-none fixed inset-0 z-40"
           />
         ) : null}
       </aside>

@@ -133,6 +133,7 @@ const SUSPENSION_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 /// The close reason every stream ended by the suspension sweeper carries. Clients branch on
 /// this exact string.
 pub const SUSPENSION_REASON: &str = "REMOTE_SUSPENDED";
+pub const MACHINE_REVOKED_REASON: &str = "MACHINE_REVOKED";
 
 /// Arming handle for one session's or one control registration's suspension signal.
 ///
@@ -408,6 +409,10 @@ struct ControlChannel {
     /// What the daemon advertised on this control upgrade. It belongs to this generation only:
     /// a reconnect registers a new channel with whatever that upgrade advertised.
     capabilities: Arc<[String]>,
+    /// True when this control tunnel was admitted solely via account enrollment (not an
+    /// operator static token). Used to refuse device-token sessions and drop the tunnel if the
+    /// enrollment is revoked.
+    account_enrolled: bool,
 }
 
 impl ControlChannel {
@@ -578,6 +583,9 @@ struct RelayInner {
     grant_channels: Mutex<HashMap<String, mpsc::Sender<GrantDeliveryRequest>>>,
     account_state: Mutex<Option<Arc<crate::account::service::AccountState>>>,
     machine_public_keys: Mutex<HashMap<String, String>>,
+    /// Machine ids admitted solely via account enrollment (not operator static tokens). Kept
+    /// in memory only so a revoked account machine cannot reconnect on a stale key-store entry.
+    account_only_keys: Mutex<HashSet<String>>,
     key_store_path: Option<std::path::PathBuf>,
     admission: Mutex<HashMap<IpAddr, AttemptTracker>>,
     /// Lockouts from device tokens the machine itself refused. Kept apart from `admission`, so
@@ -732,6 +740,7 @@ impl RelayState {
                 grant_channels: Mutex::new(HashMap::new()),
                 account_state: Mutex::new(None),
                 machine_public_keys: Mutex::new(keys),
+                account_only_keys: Mutex::new(HashSet::new()),
                 key_store_path: state.inner.key_store_path.clone(),
                 admission: Mutex::new(HashMap::new()),
                 device_token_admission: Mutex::new(HashMap::new()),
@@ -793,6 +802,7 @@ impl RelayState {
                 grant_channels: Mutex::new(HashMap::new()),
                 account_state: Mutex::new(None),
                 machine_public_keys: Mutex::new(keys),
+                account_only_keys: Mutex::new(HashSet::new()),
                 key_store_path,
                 admission: Mutex::new(HashMap::new()),
                 device_token_admission: Mutex::new(HashMap::new()),
@@ -1728,6 +1738,7 @@ impl RelayState {
         if let Some(prev) = previous {
             if !Arc::ptr_eq(&prev, &account) {
                 prev.set_liveness_probe(None);
+                prev.set_revoked_hook(None);
             }
         }
         let weak_inner = Arc::downgrade(&self.inner);
@@ -1742,13 +1753,29 @@ impl RelayState {
                 .is_some_and(|ch| !ch.tx.is_closed());
             online
         })));
+        let weak_inner = Arc::downgrade(&self.inner);
+        let weak_paired = Arc::downgrade(&self.paired_tokens);
+        account.set_revoked_hook(Some(Arc::new(move |machine_id: &str| {
+            let (Some(inner), Some(paired_tokens)) = (weak_inner.upgrade(), weak_paired.upgrade())
+            else {
+                return;
+            };
+            disconnect_revoked_machine_inner(&inner, &paired_tokens, machine_id);
+        })));
     }
 
     pub fn clear_account_state(&self) {
         let previous = self.inner.account_state.lock().take();
         if let Some(prev) = previous {
             prev.set_liveness_probe(None);
+            prev.set_revoked_hook(None);
         }
+    }
+
+    /// Immediately disconnects any live control channel and active/pending sessions of a revoked
+    /// account machine, purges cached device tokens, and removes any persisted key entry.
+    pub fn disconnect_revoked_machine(&self, machine_id: &str) {
+        disconnect_revoked_machine_inner(&self.inner, &self.paired_tokens, machine_id);
     }
 
     #[cfg(test)]
@@ -1890,7 +1917,7 @@ impl RelayState {
         }
     }
 
-    fn bind_machine_key(&self, auth: &ControlAuth) -> Result<(), String> {
+    fn bind_machine_key(&self, auth: &ControlAuth) -> Result<bool, String> {
         let account_record = if let Some(account) = self.account_state() {
             if account.deployment_mode.is_billing_enabled() {
                 crate::account::service::try_enrolled_machine_by_id(&account, &auth.machine_id)
@@ -1938,7 +1965,7 @@ impl RelayState {
             }
         }
 
-        self.record_machine_key(auth, account_enrolled)?;
+        let admitted_via_account = self.record_machine_key(auth, account_enrolled)?;
         // Admission is a sighting, including a reconnect of an already-bound key. It runs after
         // `machine_public_keys` is released: it is a disk write.
         if account_enrolled {
@@ -1957,33 +1984,68 @@ impl RelayState {
                 );
             }
         }
-        Ok(())
+        Ok(admitted_via_account)
     }
 
     /// Pins `auth.machine_id` to its public key, in memory and in the relay's key store.
-    fn record_machine_key(&self, auth: &ControlAuth, account_enrolled: bool) -> Result<(), String> {
+    /// Returns `Ok(true)` when the machine was admitted solely via its account enrollment
+    /// (without a static operator token).
+    fn record_machine_key(
+        &self,
+        auth: &ControlAuth,
+        account_enrolled: bool,
+    ) -> Result<bool, String> {
+        let has_operator_token = auth
+            .enrollment_token
+            .as_deref()
+            .is_some_and(|token| self.validate_machine_token(token));
         // Serialize ownership checks and durable enrollment under the same lock.
         let mut keys = self.inner.machine_public_keys.lock();
+        let mut account_only = self.inner.account_only_keys.lock();
         if let Some(key) = keys.get(&auth.machine_id) {
-            return if key == &auth.public_key {
-                Ok(())
+            if key != &auth.public_key {
+                return Err(MACHINE_ID_CLAIMED.into());
+            }
+            if account_only.contains(&auth.machine_id) {
+                if account_enrolled && !has_operator_token {
+                    return Ok(true);
+                }
+                if !self.inner.machine_tokens.is_empty() && !has_operator_token {
+                    keys.remove(&auth.machine_id);
+                    account_only.remove(&auth.machine_id);
+                    return Err(ENROLLMENT_TOKEN_REQUIRED.into());
+                }
+                if has_operator_token {
+                    account_only.remove(&auth.machine_id);
+                } else {
+                    return Ok(false);
+                }
             } else {
-                Err(MACHINE_ID_CLAIMED.into())
-            };
+                // A key loaded from a pre-upgrade `key_store_path` still identifies an
+                // account-enrolled channel when the machine authenticated via account enrollment
+                // without presenting an operator static token.
+                return Ok(account_enrolled && !has_operator_token);
+            }
         }
         // A private relay requires an operator-issued enrollment token. An account-enrolled
         // machine on an account-enabled relay satisfies that requirement with the key it
         // enrolled instead, because the account store already pins this machine id to it.
-        if !self.inner.machine_tokens.is_empty()
-            && !auth
-                .enrollment_token
-                .as_deref()
-                .is_some_and(|token| self.validate_machine_token(token))
-            && !account_enrolled
-        {
+        if !self.inner.machine_tokens.is_empty() && !has_operator_token && !account_enrolled {
             return Err(ENROLLMENT_TOKEN_REQUIRED.into());
         }
+        if account_enrolled && !has_operator_token {
+            // The account store already pins this machine id to its public key durably; keep the
+            // pin in memory only so revoking the machine from the account cannot leave a stale
+            // operator key-store entry that admits reconnects after a restart.
+            keys.insert(auth.machine_id.clone(), auth.public_key.clone());
+            account_only.insert(auth.machine_id.clone());
+            return Ok(true);
+        }
         let mut enrolled = keys.clone();
+        for machine in account_only.iter() {
+            enrolled.remove(machine);
+        }
+        drop(account_only);
         if let Some(path) = &self.inner.key_store_path {
             // Another relay process may have enrolled machines since this one loaded the
             // store. Writing our in-memory snapshot would silently drop their records, so
@@ -2049,8 +2111,10 @@ impl RelayState {
         } else {
             enrolled.insert(auth.machine_id.clone(), auth.public_key.clone());
         }
-        *keys = enrolled;
-        Ok(())
+        for (machine, key) in enrolled {
+            keys.insert(machine, key);
+        }
+        Ok(false)
     }
 
     /// Records that an account-enrolled machine is connected now (`last_seen_at`). Blocking.
@@ -2207,7 +2271,7 @@ impl RelayState {
         mpsc::Receiver<GrantDeliveryRequest>,
     ) {
         let (generation, rx, grant_rx, _, _) =
-            self.register_control_channel_handle(machine_id, Arc::default());
+            self.register_control_channel_handle(machine_id, Arc::default(), false);
         (generation, rx, grant_rx)
     }
 
@@ -2219,8 +2283,9 @@ impl RelayState {
         &self,
         machine_id: String,
         capabilities: Arc<[String]>,
+        account_enrolled: bool,
     ) -> ControlRegistration {
-        self.register_control_channel_if(machine_id, capabilities, |_| true)
+        self.register_control_channel_if(machine_id, capabilities, account_enrolled, |_| true)
             .expect("an unconditional control registration is always admitted")
     }
 
@@ -2230,6 +2295,7 @@ impl RelayState {
         &self,
         machine_id: String,
         capabilities: Arc<[String]>,
+        account_enrolled: bool,
         admit: impl FnOnce(&HashMap<String, ControlChannel>) -> bool,
     ) -> Option<ControlRegistration> {
         let (tx, rx) = mpsc::channel(MAX_PENDING_SESSIONS);
@@ -2245,6 +2311,7 @@ impl RelayState {
                 generation: self.inner.next_generation.fetch_add(1, Ordering::Relaxed),
                 tx,
                 capabilities,
+                account_enrolled,
             };
             channels.insert(machine_id.clone(), channel.clone());
             grants.insert(machine_id, grant_tx.clone());
@@ -2840,6 +2907,145 @@ async fn enrolled_owner_entitlement_gate(
     .and_then(|gate| gate)
 }
 
+/// Gate for a device-token `?e2e=1` attach targeting a control channel admitted solely via
+/// account enrollment: if the enrollment disappeared (revoked on another replica or while
+/// connected), refuse with 403 `MACHINE_REVOKED` instead of treating it as an operator-token
+/// machine outside billing.
+async fn enrolled_account_channel_gate(
+    account: Arc<crate::account::service::AccountState>,
+    machine_id: String,
+) -> Result<(), crate::account::service::ApiError> {
+    crate::ipc::run_blocking(move || {
+        Ok(
+            match crate::account::service::try_enrolled_machine_by_id(&account, &machine_id) {
+                Ok(Some(record)) => {
+                    if account.deployment_mode.is_billing_enabled() {
+                        remote_entitlement_gate(&account, &record.owner_user_id)
+                    } else {
+                        Ok(())
+                    }
+                }
+                Ok(None) => Err(crate::account::service::ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    MACHINE_REVOKED_REASON,
+                    "machine enrollment was revoked",
+                )),
+                Err(error) => Err(crate::account::service::ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "ACCOUNT_ENTITLEMENT_UNAVAILABLE",
+                    format!("{}: {}", error.code, error.message),
+                )),
+            },
+        )
+    })
+    .await
+    .map_err(|error| crate::account::service::ApiError::internal(error.to_string()))
+    .and_then(|gate| gate)
+}
+
+fn disconnect_revoked_machine_inner(
+    inner: &RelayInner,
+    paired_tokens: &Mutex<HashMap<(String, String), CachedDeviceToken>>,
+    machine_id: &str,
+) {
+    let (stopped_generations, stopped_keys): (HashSet<u64>, HashSet<String>) = {
+        let mut channels = inner.control_channels.lock();
+        let mut grants = inner.grant_channels.lock();
+        let mut pool = inner.data_pool.lock();
+        let generations: HashSet<u64> = channels
+            .iter()
+            .filter(|(key, _)| key.as_str() == machine_id)
+            .map(|(_, channel)| channel.generation)
+            .collect();
+        let mut keys: HashSet<String> = HashSet::from([machine_id.to_owned()]);
+        keys.extend(
+            channels
+                .iter()
+                .filter(|(key, channel)| {
+                    key.as_str() == machine_id || generations.contains(&channel.generation)
+                })
+                .map(|(key, _)| key.clone()),
+        );
+        for key in &keys {
+            channels.remove(key);
+            grants.remove(key);
+            pool.remove(key);
+        }
+        (generations, keys)
+    };
+
+    let revoked_sessions: Vec<(String, SuspensionSignal)> = inner
+        .pending_sessions
+        .lock()
+        .iter()
+        .filter(|(_, entry)| stopped_keys.contains(&entry.owner))
+        .map(|(session_id, entry)| (session_id.clone(), Arc::clone(&entry.suspension)))
+        .collect();
+    let revoked_controls: Vec<SuspensionSignal> = {
+        let signals = inner.control_suspensions.lock();
+        stopped_generations
+            .iter()
+            .filter_map(|generation| signals.get(generation).cloned())
+            .collect()
+    };
+
+    // Arm outside every lock: waking a splice or control task must never run under a relay lock.
+    for (session_id, signal) in &revoked_sessions {
+        tracing::warn!(
+            %session_id,
+            %machine_id,
+            reason = MACHINE_REVOKED_REASON,
+            "closing relay session of a revoked machine"
+        );
+        signal.send_replace(Some(MACHINE_REVOKED_REASON.to_string()));
+    }
+    for signal in &revoked_controls {
+        signal.send_replace(Some(MACHINE_REVOKED_REASON.to_string()));
+    }
+
+    paired_tokens
+        .lock()
+        .retain(|(machine, _), _| machine != machine_id);
+    inner
+        .rejected_device_tokens
+        .lock()
+        .retain(|(machine, _), _| machine != machine_id);
+
+    let mut keys = inner.machine_public_keys.lock();
+    let mut account_only = inner.account_only_keys.lock();
+    keys.remove(machine_id);
+    account_only.remove(machine_id);
+    drop(account_only);
+    if let Some(path) = &inner.key_store_path {
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        if let Ok(transaction) = options.open(path.with_extension("tx.lock")) {
+            if transaction.lock().is_ok() {
+                if let Ok(bytes) = std::fs::read(path) {
+                    if let Ok(mut on_disk) =
+                        serde_json::from_slice::<HashMap<String, String>>(&bytes)
+                    {
+                        if on_disk.remove(machine_id).is_some() {
+                            if let Err(error) = write_private_json(path, &on_disk) {
+                                tracing::warn!(
+                                    %machine_id,
+                                    %error,
+                                    "failed to remove revoked machine from relay key store"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 async fn attach_session_handler(
     State(state): State<RelayState>,
     peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
@@ -2997,15 +3203,35 @@ async fn attach_session(
             Ok(DeviceTokenCheck::RefusedCached) => return unauthorized(),
             Err(status) => return device_token_unconfirmed(status),
         }
-        if let Some(account) = account_state
-            .clone()
-            .filter(|account| account.deployment_mode.is_billing_enabled())
-        {
-            // The same owner entitlement gate host_http_handler applies to device tokens.
-            if let Err(error) =
-                enrolled_owner_entitlement_gate(account, request.machine_id.clone()).await
-            {
-                return error.into_response();
+        let channel_account_enrolled = state
+            .inner
+            .control_channels
+            .lock()
+            .get(&request.machine_id)
+            .is_some_and(|ch| ch.account_enrolled);
+        if let Some(account) = account_state.clone() {
+            if channel_account_enrolled {
+                if let Err(error) =
+                    enrolled_account_channel_gate(account, request.machine_id.clone()).await
+                {
+                    if error.code == MACHINE_REVOKED_REASON {
+                        let state_for_disconnect = state.clone();
+                        let revoked_id = request.machine_id.clone();
+                        let _ = crate::ipc::run_blocking(move || {
+                            state_for_disconnect.disconnect_revoked_machine(&revoked_id);
+                            Ok(())
+                        })
+                        .await;
+                    }
+                    return error.into_response();
+                }
+            } else if account.deployment_mode.is_billing_enabled() {
+                // The same owner entitlement gate host_http_handler applies to device tokens.
+                if let Err(error) =
+                    enrolled_owner_entitlement_gate(account, request.machine_id.clone()).await
+                {
+                    return error.into_response();
+                }
             }
         }
     }
@@ -4412,16 +4638,45 @@ impl RelayState {
         if candidates.is_empty() {
             return Ok(SuspensionSweep::default());
         }
+        let account_enrolled_channels: Vec<String> = self
+            .inner
+            .control_channels
+            .lock()
+            .iter()
+            .filter(|(_, ch)| ch.account_enrolled)
+            .map(|(key, _)| key.clone())
+            .collect();
         let account_for_evaluation = Arc::clone(&account);
-        let targets = crate::ipc::run_blocking(move || {
-            Ok(suspension_targets(
-                &account_for_evaluation,
-                &candidates,
-                now,
-            ))
+        let (targets, revoked_machines) = crate::ipc::run_blocking(move || {
+            Ok((|| -> Result<_, crate::account::service::ApiError> {
+                let targets = suspension_targets(&account_for_evaluation, &candidates, now)?;
+                let mut revoked = Vec::new();
+                for machine_id in &account_enrolled_channels {
+                    if matches!(
+                        crate::account::service::try_enrolled_machine_by_id(
+                            &account_for_evaluation,
+                            machine_id
+                        ),
+                        Ok(None)
+                    ) {
+                        revoked.push(machine_id.clone());
+                    }
+                }
+                Ok((targets, revoked))
+            })())
         })
         .await
         .map_err(|error| crate::account::service::ApiError::internal(error.to_string()))??;
+        if !revoked_machines.is_empty() {
+            let state_for_revoke = self.clone();
+            let _ = crate::ipc::run_blocking(move || {
+                for machine_id in &revoked_machines {
+                    state_for_revoke.disconnect_revoked_machine(machine_id);
+                }
+                Ok(())
+            })
+            .await;
+        }
         if targets.machines.is_empty() {
             return Ok(SuspensionSweep {
                 stopped_owners: targets.owners.len(),
@@ -4950,7 +5205,7 @@ async fn authenticate_control_socket(
 ) {
     if let Some(token) = token {
         state.record_auth(ip, true);
-        handle_control_socket(socket, state, token, machine_id, capabilities, false).await;
+        handle_control_socket(socket, state, token, machine_id, capabilities, false, false).await;
         return;
     }
     let challenge = ControlChallenge {
@@ -5019,13 +5274,17 @@ async fn authenticate_control_socket(
             crate::ipc::run_blocking(move || Ok(state_for_bind.bind_machine_key(&auth_for_bind)))
                 .await
                 .map_err(|error| error.to_string())?;
-        if let Err(error) = bound {
-            // Only a key or enrollment-token mismatch is the daemon's own credential problem;
-            // billing, suspension and persistence refusals are not.
-            credential_failure = error == MACHINE_ID_CLAIMED || error == ENROLLMENT_TOKEN_REQUIRED;
-            return Err(error);
-        }
-        Ok(auth.machine_id)
+        let admitted_via_account = match bound {
+            Ok(admitted_via_account) => admitted_via_account,
+            Err(error) => {
+                // Only a key or enrollment-token mismatch is the daemon's own credential problem;
+                // billing, suspension and persistence refusals are not.
+                credential_failure =
+                    error == MACHINE_ID_CLAIMED || error == ENROLLMENT_TOKEN_REQUIRED;
+                return Err(error);
+            }
+        };
+        Ok((auth.machine_id, admitted_via_account))
     };
     let result = match timeout(CONTROL_AUTH_TIMEOUT, authenticate).await {
         Ok(result) => result,
@@ -5057,8 +5316,17 @@ async fn authenticate_control_socket(
         return;
     }
     match result {
-        Ok(machine_id) => {
-            handle_control_socket(socket, state, machine_id, None, capabilities, true).await
+        Ok((machine_id, account_enrolled)) => {
+            handle_control_socket(
+                socket,
+                state,
+                machine_id,
+                None,
+                capabilities,
+                true,
+                account_enrolled,
+            )
+            .await
         }
         Err(ref err) => {
             if err == "REMOTE_SUSPENDED" {
@@ -5096,13 +5364,19 @@ async fn handle_control_socket(
     // True when `machine_token` is the Ed25519-authenticated machine id itself. Such a socket
     // speaks only for that id and may never bind an alias.
     key_authenticated: bool,
+    // True when admitted solely via account enrollment (not an operator static token).
+    account_enrolled: bool,
 ) {
     let registration = if key_authenticated {
-        Some(state.register_control_channel_handle(machine_token.clone(), capabilities))
+        Some(state.register_control_channel_handle(
+            machine_token.clone(),
+            capabilities,
+            account_enrolled,
+        ))
     } else {
         let announced = machine_id.clone();
         let token = machine_token.clone();
-        state.register_control_channel_if(machine_token.clone(), capabilities, |channels| {
+        state.register_control_channel_if(machine_token.clone(), capabilities, false, |channels| {
             !token_held_by_another_machine(channels, &token, announced.as_deref())
         })
     };
@@ -5846,6 +6120,223 @@ pub(crate) mod tests {
         state
             .bind_machine_key(&enrolled)
             .expect("an account-enrolled machine must bind without a static token");
+    }
+
+    /// Revoking an account machine disconnects its live control channel, blocks reconnect on
+    /// a private relay without an operator token, and refuses device-token `?e2e=1` attach
+    /// sessions, while an operator-token machine on the same relay stays unaffected.
+    #[tokio::test]
+    async fn revoking_account_machine_disconnects_and_blocks_reconnect_and_device_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key_store = tmp.path().join("keys.json");
+        let state =
+            RelayState::new_with_key_store(vec!["operator-token".into()], &key_store).unwrap();
+        let owned = identity(71, "revoked-account-machine");
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(
+            tmp.path().join("mail"),
+        ));
+        let account = Arc::new(crate::account::service::AccountState::new(
+            tmp.path(),
+            "https://relay.test",
+            mailer,
+        ));
+        let now = crate::account::store::now_secs();
+        account
+            .mutate(|store| {
+                store.users.insert(
+                    "user-1".into(),
+                    crate::account::store::UserRecord {
+                        user_id: "user-1".into(),
+                        email: "u@example.com".into(),
+                        created_at: now,
+                    },
+                );
+                store.sessions.insert(
+                    crate::account::store::token_hash("session-token"),
+                    crate::account::store::SessionRecord {
+                        user_id: "user-1".into(),
+                        expires_at: now + 3600,
+                    },
+                );
+                store.machines.insert(
+                    "rec-owned".into(),
+                    crate::account::store::MachineRecord {
+                        machine_record_id: "rec-owned".into(),
+                        owner_user_id: "user-1".into(),
+                        machine_id: owned.machine_id.clone(),
+                        display_name: "Owned".into(),
+                        platform: "linux".into(),
+                        public_key: owned.public_key.clone(),
+                        attach_public_key: "attachkey-owned".into(),
+                        relay_origin: "https://relay.test".into(),
+                        enrollment_epoch: 1,
+                        enrolled_at: now,
+                        last_seen_at: now,
+                        device_key: None,
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+
+        let (base, server) =
+            spawn_test_relay_with_account_state(state.clone(), Some(account.clone())).await;
+        let http_base = base.replacen("ws://", "http://", 1);
+
+        // Connect the account machine without an operator token.
+        let (mut socket, response) =
+            authenticate_with_token(&base, &owned, false, false, None).await;
+        assert!(response.success, "{:?}", response.error);
+        assert!(
+            state
+                .inner
+                .control_channels
+                .lock()
+                .get(&owned.machine_id)
+                .is_some_and(|ch| ch.account_enrolled),
+            "account-admitted channel must be marked account_enrolled"
+        );
+        state.register_device_token(&owned.machine_id, "paired-device-tok");
+
+        // Operator-token machine on the same relay stays admitted independently of account store,
+        // and only its key is persisted into the operator key store (account-only keys stay
+        // in-memory so revocation survives restart).
+        let op_machine = identity(72, "operator-machine");
+        let (_op_socket, op_resp) =
+            authenticate_with_token(&base, &op_machine, false, false, Some("operator-token")).await;
+        assert!(op_resp.success, "{:?}", op_resp.error);
+        let persisted_keys: HashMap<String, String> =
+            serde_json::from_slice(&std::fs::read(&key_store).unwrap()).unwrap();
+        assert!(persisted_keys.contains_key(&op_machine.machine_id));
+        assert!(!persisted_keys.contains_key(&owned.machine_id));
+
+        // Revoking through the account API drops the live control channel immediately.
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let revoke_resp = client
+            .post(format!(
+                "{http_base}/api/account/v1/machines/rec-owned/revoke"
+            ))
+            .bearer_auth("session-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoke_resp.status(), StatusCode::NO_CONTENT);
+
+        let closed = timeout(Duration::from_secs(3), async {
+            while let Some(frame) = socket.next().await {
+                if let Ok(TMessage::Close(Some(cf))) = frame {
+                    return Some(cf.reason.to_string());
+                }
+            }
+            None
+        })
+        .await
+        .expect("control socket must close promptly after revoke");
+        assert_eq!(closed.as_deref(), Some(MACHINE_REVOKED_REASON));
+
+        // Reconnect without an operator token must be refused even after restart.
+        let (_reconn_socket, reconn_resp) =
+            authenticate_with_token(&base, &owned, false, false, None).await;
+        assert!(!reconn_resp.success, "revoked machine must not reconnect");
+        assert_eq!(
+            reconn_resp.error.as_deref(),
+            Some(ENROLLMENT_TOKEN_REQUIRED)
+        );
+
+        // Even if a stale replica still held an account_enrolled control channel and cached
+        // device token after revocation, `?e2e=1` attach must refuse with 403 MACHINE_REVOKED.
+        let _stale =
+            state.register_control_channel_handle(owned.machine_id.clone(), Arc::default(), true);
+        state.register_device_token(&owned.machine_id, "paired-device-tok");
+        let attach_resp = client
+            .post(format!("{http_base}/api/v1/attach/session?e2e=1"))
+            .bearer_auth("paired-device-tok")
+            .json(&serde_json::json!({ "machineId": owned.machine_id }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(attach_resp.status(), StatusCode::FORBIDDEN);
+        let body: serde_json::Value = attach_resp.json().await.unwrap();
+        assert_eq!(body["code"], MACHINE_REVOKED_REASON);
+
+        // Operator-token machine remains online and unaffected.
+        assert!(state
+            .inner
+            .control_channels
+            .lock()
+            .contains_key(&op_machine.machine_id));
+
+        // Legacy upgrade path: even when an older relay already persisted an account machine's
+        // key into `keys.json`, reconnecting without an operator token still marks the channel
+        // `account_enrolled` and revoking strips the stale entry from `keys.json`.
+        let legacy = identity(73, "legacy-persisted-account-machine");
+        let legacy_store_path = tmp.path().join("legacy-keys.json");
+        std::fs::write(
+            &legacy_store_path,
+            serde_json::to_vec(&HashMap::from([(
+                legacy.machine_id.clone(),
+                legacy.public_key.clone(),
+            )]))
+            .unwrap(),
+        )
+        .unwrap();
+        account
+            .mutate(|store| {
+                store.machines.insert(
+                    "rec-legacy".into(),
+                    crate::account::store::MachineRecord {
+                        machine_record_id: "rec-legacy".into(),
+                        owner_user_id: "user-1".into(),
+                        machine_id: legacy.machine_id.clone(),
+                        display_name: "Legacy".into(),
+                        platform: "linux".into(),
+                        public_key: legacy.public_key.clone(),
+                        attach_public_key: "attachkey-legacy".into(),
+                        relay_origin: "https://relay.test".into(),
+                        enrollment_epoch: 1,
+                        enrolled_at: now,
+                        last_seen_at: now,
+                        device_key: None,
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+        let legacy_state =
+            RelayState::new_with_key_store(vec!["operator-token".into()], &legacy_store_path)
+                .unwrap();
+        let (legacy_base, legacy_server) =
+            spawn_test_relay_with_account_state(legacy_state.clone(), Some(account.clone())).await;
+        let legacy_http = legacy_base.replacen("ws://", "http://", 1);
+        let (_legacy_sock, legacy_resp) =
+            authenticate_with_token(&legacy_base, &legacy, false, false, None).await;
+        assert!(legacy_resp.success, "{:?}", legacy_resp.error);
+        assert!(
+            legacy_state
+                .inner
+                .control_channels
+                .lock()
+                .get(&legacy.machine_id)
+                .is_some_and(|ch| ch.account_enrolled),
+            "pre-upgrade persisted account machine must still be marked account_enrolled"
+        );
+        let legacy_revoke = client
+            .post(format!(
+                "{legacy_http}/api/account/v1/machines/rec-legacy/revoke"
+            ))
+            .bearer_auth("session-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(legacy_revoke.status(), StatusCode::NO_CONTENT);
+        let legacy_after: HashMap<String, String> =
+            serde_json::from_slice(&std::fs::read(&legacy_store_path).unwrap()).unwrap();
+        assert!(!legacy_after.contains_key(&legacy.machine_id));
+        let (_legacy_reconn, legacy_reconn_resp) =
+            authenticate_with_token(&legacy_base, &legacy, false, false, None).await;
+        assert!(!legacy_reconn_resp.success);
+        legacy_server.abort();
+        server.abort();
     }
 
     /// The account alternative must not admit a machine the account store does not hold,
@@ -7948,6 +8439,7 @@ pub(crate) mod tests {
                 generation: 5,
                 tx,
                 capabilities: Arc::default(),
+                account_enrolled: false,
             },
         );
 
@@ -7994,6 +8486,7 @@ pub(crate) mod tests {
                 generation: 1,
                 tx,
                 capabilities: Arc::default(),
+                account_enrolled: false,
             },
         );
         assert!(state.issue_session_of_kind(
@@ -8057,6 +8550,7 @@ pub(crate) mod tests {
                 generation: 7,
                 tx,
                 capabilities: Arc::default(),
+                account_enrolled: false,
             },
         );
 
@@ -8073,6 +8567,7 @@ pub(crate) mod tests {
                 generation: 8,
                 tx: new_tx,
                 capabilities: Arc::default(),
+                account_enrolled: false,
             },
         );
         assert_eq!(
@@ -8955,6 +9450,7 @@ pub(crate) mod tests {
                 generation: 1,
                 tx,
                 capabilities: Arc::default(),
+                account_enrolled: false,
             },
         );
 
@@ -11662,6 +12158,7 @@ pub(crate) mod tests {
                             generation: gen_1 + 1,
                             tx: tx2,
                             capabilities: Arc::default(),
+                            account_enrolled: false,
                         },
                     );
                     grant_hold.insert("reconnect-machine".into(), gtx2);
@@ -12783,6 +13280,7 @@ pub(crate) mod tests {
         let refused = state.register_control_channel_if(
             "shared-token".into(),
             Arc::default(),
+            false,
             admit("machine-b"),
         );
         assert!(refused.is_none());
@@ -12796,6 +13294,7 @@ pub(crate) mod tests {
         let reconnect = state.register_control_channel_if(
             "shared-token".into(),
             Arc::default(),
+            false,
             admit("machine-a"),
         );
         assert!(reconnect.is_some_and(|(generation, ..)| generation != first));

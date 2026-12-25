@@ -1305,7 +1305,7 @@ mod tests {
         // Execute 0937 inside a transaction with foreign_keys = ON, mirroring sqlx::migrate!.
         let mut tx = pool.begin().await.unwrap();
         sqlx::raw_sql(include_str!(
-            "../migrations/0937_inbound_webhooks_thread_target.sql"
+            "../migrations/0938_inbound_webhooks_thread_target.sql"
         ))
         .execute(&mut *tx)
         .await

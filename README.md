@@ -6,9 +6,10 @@
 
 # Ferryx
 
-<p><strong>A native terminal for coding agents on macOS, Windows, and Linux.</strong></p>
+<p><strong>One window for your coding agents on macOS, Windows, and Linux.</strong></p>
 
-Claude Code, Codex, and any CLI agent keep running after you close the app. Connect remote
+Run Claude Code, Codex, and any CLI agent next to a browser, remote desktop, and email.
+Agents keep running after you close the app. Connect remote
 Linux machines without SSH and see which tab needs you. Native Rust and libghostty; no Electron.
 
 [**Download**](https://github.com/Indosaram/ferryx/releases/latest) &nbsp;·&nbsp;
@@ -16,9 +17,9 @@ Linux machines without SSH and see which tab needs you. Native Rust and libghost
 [**Docs**](https://ferryx.dev/docs/introduction/) &nbsp;·&nbsp;
 [**Discord**](https://discord.gg/Z2hBkQEHUG)
 
-<img src="site/public/demo.png" alt="Ferryx running an agent in a split terminal next to an embedded browser tab" width="960" />
+<img src="site/public/demo.png" alt="Ferryx with Claude Code asking to run the tests, next to the pricing page it changed" width="960" />
 
-<sub>An agent working in a native terminal pane, split beside an embedded browser tab.</sub>
+<sub>Claude Code in chat view, beside the page it is changing. <a href="https://ferryx.dev/#preview">Try this screen in your browser</a>.</sub>
 
 </div>
 

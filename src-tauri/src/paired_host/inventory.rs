@@ -576,14 +576,16 @@ impl Inventory {
             })
             .collect()
     }
-    /// The host ids whose row carries an account attach binding. Only those may ever be
-    /// forgotten by the account reconcile: a machine that is enrolled nowhere has no
-    /// enrollment epoch, so its row came from an SSH login or an earlier pairing method and is kept.
+    /// The host ids whose row came from an account grant rather than an SSH link. Only those
+    /// may be forgotten by account reconcile or account sign-out: an SSH-linked host keeps its
+    /// SSH-granted pairing even when the target still carries an old enrollment epoch.
     pub fn account_sourced_host_ids(&self) -> Vec<String> {
         self.disk
             .hosts
             .iter()
-            .filter(|(_, row)| row.attach.as_ref().is_some_and(HostAttach::is_valid))
+            .filter(|(_, row)| {
+                row.ssh_host_id.is_none() && row.attach.as_ref().is_some_and(HostAttach::is_valid)
+            })
             .map(|(host_id, _)| host_id.clone())
             .collect()
     }
