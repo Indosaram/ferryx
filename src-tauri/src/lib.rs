@@ -2737,7 +2737,14 @@ pub fn create_app_with_options<R: tauri::Runtime>(
                     app.state::<WorkspaceRegistry>().inner().clone(),
                     Arc::clone(&browser_cli_manager),
                 ));
-                crate::mcp::McpManager::new(mcp_config_path, mcp_backend)
+                let manager = crate::mcp::McpManager::new(mcp_config_path, mcp_backend);
+                let startup = manager.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(error) = startup.start_if_enabled().await {
+                        tracing::warn!(%error, "Could not start the MCP server left on");
+                    }
+                });
+                manager
             };
             app.manage(mcp_manager);
             Ok(())
