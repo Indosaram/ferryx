@@ -710,12 +710,21 @@ async fn lose_the_home(silently: bool) -> Value {
         lost.elapsed()
     };
     let on_desktop = async {
-        ended(&mut on_desktop, RECOVERY, lost).await;
-        until("a desktop session", RECOVERY, async || {
-            let mut session = desktop.open(world.numbers.port).await?;
-            session.advance(50).await
-        })
-        .await;
+        if silently {
+            // The machine notices a silent node too late to keep the session: it is reset, and a
+            // new one opens.
+            ended(&mut on_desktop, RECOVERY, lost).await;
+            until("a desktop session", RECOVERY, async || {
+                let mut session = desktop.open(world.numbers.port).await?;
+                session.advance(50).await
+            })
+            .await;
+        } else {
+            // A killed node drops its sockets at once, and the open session resumes through another
+            // node. Its reader ends at any gap or repeat, so these numbers prove nothing was lost.
+            let resumed = async || on_desktop.advance(500).await;
+            until("the open desktop session to go on", RECOVERY, resumed).await;
+        }
         lost.elapsed()
     };
     let on_web = async {
