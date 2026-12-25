@@ -2414,7 +2414,7 @@ pub async fn finish_run(
             let err = error.unwrap_or("cron run failed").to_owned();
             let lower = err.to_lowercase();
             obj.insert("last_error".to_owned(), Value::String(err.clone()));
-            if lower.contains("deliver") || lower.contains("discord") {
+            if lower.contains("deliver") || ADAPTERS.iter().any(|adapter| lower.contains(adapter.id())) {
                 obj.insert("last_delivery_error".to_owned(), Value::String(err));
             } else {
                 obj.insert("last_delivery_error".to_owned(), Value::Null);

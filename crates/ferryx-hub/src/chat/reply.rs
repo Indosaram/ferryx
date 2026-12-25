@@ -141,7 +141,7 @@ async fn owner_address(
         .bind(OWNER_ADDRESS_KEY)
         .fetch_optional(pool)
         .await?;
-    let home = crate::import::imported_slack_home(pool).await?;
+    let home = super::adapter::imported_home(pool).await?;
     let same = |session: &SessionKey| {
         except.is_some_and(|except| {
             except.platform == session.platform && except.channel_id == session.channel_id
@@ -151,8 +151,8 @@ async fn owner_address(
         .as_deref()
         .and_then(chat_address)
         .into_iter()
-        .chain(home.map(|channel| {
-            SessionKey::new("slack", None::<String>, channel, None::<String>, "owner")
+        .chain(home.map(|(adapter, channel)| {
+            SessionKey::new(adapter.id(), None::<String>, channel, None::<String>, "owner")
         }))
         .find(|session| !same(session)))
 }

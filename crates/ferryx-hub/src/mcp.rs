@@ -416,7 +416,7 @@ pub(crate) fn tool_list() -> Vec<Value> {
             "chat.reply",
             "Submit a report through the owner reporting gate. Admission is not a delivery receipt. Use a stable topic and factual state for repeated reports.",
             schema(
-                json!({"platform": {"type": "string", "enum": ["slack", "discord"]}, "channelId": {"type": "string"},
+                json!({"platform": {"type": "string", "enum": crate::chat::adapter::ADAPTERS.iter().map(|adapter| adapter.id()).collect::<Vec<_>>()}, "channelId": {"type": "string"},
                 "userId": {"type": "string"}, "text": {"type": "string"},
                 "topic": {"type": "string"}, "state": {"type": "string"}}),
                 &["channelId", "text", "topic", "state"],
@@ -1024,7 +1024,7 @@ async fn call_standard_tool(
             let platform = args
                 .get("platform")
                 .and_then(Value::as_str)
-                .unwrap_or("slack");
+                .unwrap_or_else(|| crate::chat::adapter::default_home().id());
             let channel = required(args, "channelId")?;
             let user = args.get("userId").and_then(Value::as_str).unwrap_or("");
             let text = required(args, "text")?;

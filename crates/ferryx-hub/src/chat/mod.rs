@@ -11,6 +11,8 @@ pub mod discord_supervisor;
 pub mod fence;
 pub mod intake;
 #[cfg(test)]
+mod id_literal_tests;
+#[cfg(test)]
 mod memory_adapter;
 pub mod mrkdwn;
 pub mod notice_reply;
