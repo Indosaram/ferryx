@@ -18,6 +18,7 @@ use tokio::sync::{broadcast, watch};
 use crate::agent_control::events::{classify_screen, AgentEventBus, AgentObservation};
 use crate::agent_control::{AgentControlState, ProviderReport};
 use crate::daemon::agent_state::AgentStateHub;
+use crate::daemon::protocol::AgentStateOrigin;
 use crate::terminal::screen_mirror::VisibleScreen;
 use crate::terminal::TerminalService;
 
@@ -48,6 +49,28 @@ struct Slot {
 }
 
 type Slots = Arc<Mutex<HashMap<String, Slot>>>;
+
+/// When each observed session's agent last reported its own state (epoch ms). Kept apart from the
+/// bus, whose sequence also moves for repaints, lease renewals and read marks.
+struct ReportTimes {
+    /// Where the readings go, and the clock the times are read from.
+    bus: Arc<AgentEventBus>,
+    at: Mutex<HashMap<String, i64>>,
+}
+
+impl ReportTimes {
+    /// Keeps the time of an agent's own report. A process release or a manual reset ends the
+    /// agent the time belonged to.
+    fn note(&self, session_id: &str, origin: &AgentStateOrigin) {
+        if origin.is_provider_report() {
+            let now = self.bus.lease_deadline(0);
+            self.at.lock().insert(session_id.to_string(), now);
+        } else if origin.interrupts_turn() {
+            self.at.lock().remove(session_id);
+        }
+    }
+}
+
 type WorkspaceLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// Observes every daemon-owned PTY.
@@ -55,6 +78,7 @@ pub struct AgentObserverHub {
     terminals: Arc<TerminalService>,
     bus: Arc<AgentEventBus>,
     slots: Slots,
+    reports: Arc<ReportTimes>,
     timing: ObserverTiming,
     sources: Mutex<Option<Arc<AgentStateHub>>>,
     workspace_of: Mutex<Option<WorkspaceLookup>>,
@@ -73,6 +97,10 @@ impl AgentObserverHub {
     ) -> Self {
         Self {
             terminals,
+            reports: Arc::new(ReportTimes {
+                bus: Arc::clone(&bus),
+                at: Mutex::new(HashMap::new()),
+            }),
             bus,
             slots: Arc::new(Mutex::new(HashMap::new())),
             timing,
@@ -120,16 +148,16 @@ impl AgentObserverHub {
         // handle would keep that hub's sender (and with it the whole service and its runtimes)
         // alive for as long as the observer waits on it.
         let terminals = Arc::downgrade(&self.terminals);
-        let bus = Arc::clone(&self.bus);
         let sources = self.sources.lock().clone();
         let workspace_of = self.workspace_of.lock().clone();
         let timing = self.timing;
         let slots = Arc::clone(&self.slots);
+        let reports = Arc::clone(&self.reports);
         ferryx_foundation::task::spawn(async move {
             observe_session(
                 session_id.clone(),
                 terminals,
-                bus,
+                Arc::clone(&reports),
                 sources,
                 workspace_of,
                 timing,
@@ -142,6 +170,7 @@ impl AgentObserverHub {
                 .is_some_and(|slot| slot.generation == generation)
             {
                 slots.remove(&session_id);
+                reports.at.lock().remove(&session_id);
             }
         });
         true
@@ -150,7 +179,14 @@ impl AgentObserverHub {
     pub fn unwatch(&self, session_id: &str) {
         if let Some(slot) = self.slots.lock().remove(session_id) {
             let _ = slot.stop.send(true);
+            self.reports.at.lock().remove(session_id);
         }
+    }
+
+    /// When the agent running in `session_id` last reported its own state, or `None` while it
+    /// has reported nothing.
+    pub fn last_report(&self, session_id: &str) -> Option<i64> {
+        self.reports.at.lock().get(session_id).copied()
     }
 
     /// Observe every PTY the terminal service currently owns.
@@ -282,12 +318,13 @@ fn publish_if_changed(
 async fn observe_session(
     session_id: String,
     terminals: std::sync::Weak<TerminalService>,
-    bus: Arc<AgentEventBus>,
+    reports: Arc<ReportTimes>,
     sources: Option<Arc<AgentStateHub>>,
     workspace_of: Option<WorkspaceLookup>,
     timing: ObserverTiming,
     mut stop: watch::Receiver<bool>,
 ) {
+    let bus = Arc::clone(&reports.bus);
     let Some(service) = terminals.upgrade() else {
         return;
     };
@@ -300,6 +337,15 @@ async fn observe_session(
     let mut agent_rx = sources
         .as_ref()
         .map(|states| states.subscribe(&session_id).receiver);
+    let note_retained = || {
+        let retained = sources
+            .as_ref()
+            .and_then(|states| states.current(&session_id));
+        if let Some(state) = retained {
+            reports.note(&session_id, &state.origin);
+        }
+    };
+    note_retained();
 
     let mut dirty = true;
     let mut quiet_done = false;
@@ -390,6 +436,7 @@ async fn observe_session(
             update = agent_wait => {
                 match update {
                     Ok(update) if update.state.session_id == session_id => {
+                        reports.note(&session_id, &update.state.origin);
                         // Each report is an edge of its own, published now from the report
                         // itself. Sampling the retained state when the debounce fires instead
                         // would fold a turn whose Working and Idle both arrive within one
@@ -422,6 +469,7 @@ async fn observe_session(
                         if let Some(states) = sources.as_ref() {
                             agent_rx = Some(states.subscribe(&session_id).receiver);
                         }
+                        note_retained();
                         dirty = true;
                         debounce_at = tokio::time::Instant::now();
                     }
@@ -463,7 +511,6 @@ mod tests {
 
     use crate::agent_control::{AgentControlState, AgentStateSource};
     use crate::daemon::agent_state::AgentState;
-    use crate::daemon::protocol::AgentStateOrigin;
 
     fn timing() -> ObserverTiming {
         ObserverTiming {
@@ -736,6 +783,48 @@ mod tests {
         assert_eq!(bus.latest(session).unwrap().sequence, idle.sequence);
         assert_eq!(bus.verified_lease(session), None);
         observers.unwatch(session);
+    }
+
+    /// A heartbeat moves the bus sequence and leaves the report time; the agent's next report
+    /// moves both.
+    #[tokio::test(start_paused = true)]
+    async fn only_the_agents_own_reports_move_its_report_time() {
+        use std::sync::atomic::AtomicI64;
+        let now = Arc::new(AtomicI64::new(1_000));
+        let clock = Arc::clone(&now);
+        let bus = Arc::new(AgentEventBus::with_clock(
+            32,
+            Box::new(move || clock.load(Ordering::SeqCst)),
+        ));
+        let terminals = Arc::new(TerminalService::default());
+        let observers =
+            AgentObserverHub::with_timing(Arc::clone(&terminals), Arc::clone(&bus), timing());
+        let states = Arc::new(AgentStateHub::default());
+        let session = "observer-report-time";
+        terminals.output_hub().register_session(session);
+        observers.attach(
+            Arc::clone(&states),
+            Arc::new(crate::remote::machine_events::MachineEvents::new(8)),
+        );
+        let mut readings = bus.subscribe();
+        assert!(observers.watch(session));
+        next_reading(&mut readings, session, AgentControlState::Idle).await;
+        assert_eq!(observers.last_report(session), None);
+
+        states.publish_canonical(report(session, "working"));
+        let first = next_reading(&mut readings, session, AgentControlState::Working).await;
+        assert_eq!(observers.last_report(session), Some(1_000));
+        now.store(2_000, Ordering::SeqCst);
+        let renewed = next_reading(&mut readings, session, AgentControlState::Working).await;
+        assert!(renewed.sequence > first.sequence);
+        assert_eq!(observers.last_report(session), Some(1_000));
+
+        now.store(3_000, Ordering::SeqCst);
+        states.publish_canonical(report(session, "idle"));
+        next_reading(&mut readings, session, AgentControlState::Idle).await;
+        assert_eq!(observers.last_report(session), Some(3_000));
+        observers.unwatch(session);
+        assert_eq!(observers.last_report(session), None);
     }
 
     /// The observer's liveness follows every bus publish for its session, not only its own:

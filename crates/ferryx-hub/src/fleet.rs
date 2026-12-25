@@ -344,6 +344,7 @@ fn fleet_session(
         // Typed agent-event provenance. Absent from older peers: no supervisor decision may
         // treat such a session as typed.
         event_sequence: value.get("eventSequence").and_then(Value::as_u64),
+        agent_reported_at_ms: millis("agentReportedAtMs"),
         state_since_ms: millis("stateSince"),
         screen_changed_at_ms: millis("screenChangedAt"),
         pending_prompt: value

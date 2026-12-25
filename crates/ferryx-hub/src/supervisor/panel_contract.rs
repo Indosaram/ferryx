@@ -160,6 +160,11 @@ pub struct FleetSession {
     /// Observation ingress). `None` means the session has no typed provenance: observe-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_sequence: Option<u64>,
+    /// When the agent running in the session last reported its own state (epoch ms on the
+    /// session's host). A repaint, a lease renewal or a read mark never moves it. Absent while
+    /// the agent has reported nothing, and from older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_reported_at_ms: Option<i64>,
     pub state_since_ms: Option<i64>,
     pub screen_changed_at_ms: Option<i64>,
     pub pending_prompt: Option<PendingPrompt>,
@@ -236,6 +241,8 @@ pub enum Unsupervised {
     /// The agent has reported no event of its own: only its screen is known, which is never
     /// acted on.
     NoAgentEvents,
+    /// The agent reports its state, but the prompt it waits on is known only from its screen.
+    PromptNotReported,
 }
 
 /// What the session waits on the owner for.
@@ -716,6 +723,7 @@ mod tests {
             state_source: "provider".into(),
             screen_readable: true,
             event_sequence: None,
+            agent_reported_at_ms: None,
             state_since_ms: Some(1_000),
             screen_changed_at_ms: None,
             pending_prompt: Some(PendingPrompt {

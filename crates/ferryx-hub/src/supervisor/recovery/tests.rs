@@ -298,6 +298,7 @@ fn session(
         state_source: source.to_owned(),
         screen_readable: true,
         event_sequence: None,
+        agent_reported_at_ms: None,
         state_since_ms: Some(changed),
         screen_changed_at_ms: Some(changed),
         pending_prompt: None,

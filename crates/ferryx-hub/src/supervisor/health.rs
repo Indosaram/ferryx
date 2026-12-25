@@ -44,7 +44,12 @@ pub fn unsupervised(session: &FleetSession) -> Option<Unsupervised> {
     } else if !Backend::of_pane(&session.agent, true).typed_events() {
         Some(Unsupervised::UnknownAgent)
     } else if !typed_provenance(session) {
-        Some(Unsupervised::NoAgentEvents)
+        let reports = session.agent_reported_at_ms.is_some();
+        if reports && session.state_source == "screen" && session.pending_prompt.is_some() {
+            Some(Unsupervised::PromptNotReported)
+        } else {
+            Some(Unsupervised::NoAgentEvents)
+        }
     } else {
         None
     }
@@ -167,7 +172,7 @@ fn parse_reset(line: &str, now_ms: i64) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::panel_contract::{default_rules, SessionRef};
+    use super::super::panel_contract::{default_rules, PendingPrompt, PromptOrigin, SessionRef};
     use super::*;
 
     /// 2023-11-14 22:13:20 UTC.
@@ -185,6 +190,7 @@ mod tests {
             state_source: source.into(),
             screen_readable: true,
             event_sequence: typed.then_some(7),
+            agent_reported_at_ms: None,
             state_since_ms: None,
             screen_changed_at_ms: Some(NOW - 3_600_000),
             pending_prompt: None,
@@ -372,6 +378,22 @@ mod tests {
             assert_eq!(unsupervised(&known), None, "{agent}");
             known.state_source = "screen".to_owned();
             assert_eq!(unsupervised(&known), Some(Unsupervised::NoAgentEvents));
+            known.pending_prompt = Some(PendingPrompt {
+                prompt_id: "p1".into(),
+                kind: "approval".into(),
+                question: "Run it?".into(),
+                command: None,
+                options: vec!["Yes".into(), "No".into()],
+                screen_revision: Some("r1".into()),
+                origin: PromptOrigin::Screen,
+                replace_key: None,
+                blocking: false,
+                secret_meta: None,
+            });
+            assert_eq!(unsupervised(&known), Some(Unsupervised::NoAgentEvents));
+            // The agent does report; only this prompt was read off its screen.
+            known.agent_reported_at_ms = Some(NOW - 1_000);
+            assert_eq!(unsupervised(&known), Some(Unsupervised::PromptNotReported));
             known.stale = true;
             assert_eq!(unsupervised(&known), Some(Unsupervised::HostUnreachable));
         }

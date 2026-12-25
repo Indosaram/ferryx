@@ -593,10 +593,10 @@ describe("sessions the supervisor cannot act on", () => {
   it("adds why to the session's own reason", () => {
     const supervised = reasonOf({ reason: "Build failed" });
     expect(supervised).toBe("Build failed");
-    const reasons = (["hostUnreachable", "unknownAgent", "noAgentEvents"] as const).map((unsupervised) =>
-      reasonOf({ reason: "Build failed", unsupervised }),
+    const reasons = (["hostUnreachable", "unknownAgent", "noAgentEvents", "promptNotReported"] as const).map(
+      (unsupervised) => reasonOf({ reason: "Build failed", unsupervised }),
     );
-    expect(new Set([supervised, ...reasons]).size).toBe(4);
+    expect(new Set([supervised, ...reasons]).size).toBe(5);
     for (const reason of reasons) expect(reason).toContain("Build failed");
     expect(reasonOf({ reason: null })).toBeNull();
     expect(reasonOf({ reason: null, unsupervised: "unknownAgent" })).not.toBeNull();

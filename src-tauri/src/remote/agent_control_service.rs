@@ -554,6 +554,11 @@ async fn observe_entry(
     {
         entry["eventSequence"] = serde_json::json!(seen.sequence);
     }
+    // Sent whatever decided the state: a prompt read off the screen hides the agent's own state,
+    // not the fact that it reports one.
+    if let Some(reported_at) = state.agent_observers.last_report(session_id) {
+        entry["agentReportedAtMs"] = serde_json::json!(reported_at);
+    }
     let has_agent_signal = agent.is_some()
         || provider_outcome.is_some()
         || completion_reported
@@ -5545,6 +5550,7 @@ mod tests {
             state_source: "screen".into(),
             screen_readable: true,
             event_sequence: None,
+            agent_reported_at_ms: None,
             state_since_ms: None,
             screen_changed_at_ms: None,
             pending_prompt: Some(PendingPrompt {

@@ -105,7 +105,7 @@ export interface FleetSession {
   deliveryState?: string;
   draftHeld?: boolean;
   /** Why the supervisor cannot answer or recover this session. Absent when it can. */
-  unsupervised?: 'hostUnreachable' | 'unknownAgent' | 'noAgentEvents';
+  unsupervised?: 'hostUnreachable' | 'unknownAgent' | 'noAgentEvents' | 'promptNotReported';
 }
 
 export type ActionKind =
