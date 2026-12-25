@@ -3,7 +3,7 @@ import {
   decodeFrames,
   attachPrologue,
   createNoiseInitiator,
-  MAX_ATTACH_FRAME,
+  MAX_ATTACH_PLAINTEXT,
   type NoiseInitiatorConfig,
 } from "./attachFraming";
 import { createNoisePrimitives } from "./noisePrimitives";
@@ -1536,7 +1536,7 @@ export async function openAccountTunnel(
 
       let offset = 0;
       while (offset < plaintext.length) {
-        const chunkSize = Math.min(plaintext.length - offset, MAX_ATTACH_FRAME);
+        const chunkSize = Math.min(plaintext.length - offset, MAX_ATTACH_PLAINTEXT);
         const chunk = sliceBytes(plaintext, offset, offset + chunkSize);
         offset += chunkSize;
 

@@ -5,7 +5,7 @@
  * per socket.
  *
  * Every decrypted Noise message is exactly one mux frame: `u32 BE channel | u8 kind | payload`.
- * `TunnelByteStream.write` encrypts at most `MAX_ATTACH_FRAME` bytes as one message and `read`
+ * `TunnelByteStream.write` encrypts at most `MAX_ATTACH_PLAINTEXT` bytes as one message and `read`
  * yields one decrypted message, so a frame never spans two messages.
  */
 import { TunnelError, type TunnelByteStream } from "./attachTunnel";
