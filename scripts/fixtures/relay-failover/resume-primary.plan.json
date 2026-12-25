@@ -1,0 +1,132 @@
+{
+  "dryRun": true,
+  "command": "resume-primary",
+  "publicHostname": "relay.ferryx.dev",
+  "blockedOn": null,
+  "steps": [
+    {
+      "id": "probe-standby",
+      "host": "root@standby.example.net",
+      "kind": "probe",
+      "role": "standby",
+      "description": "does the standby run commands over ssh, or can ssh not even connect to it",
+      "command": "echo ferryx-primary-reachable"
+    },
+    {
+      "id": "verify-standby-not-promoted",
+      "host": "root@standby.example.net",
+      "kind": "run",
+      "description": "the standby still carries its marker, does not replicate and does not answer role=primary",
+      "command": "sudo true || { echo 'SUDO_FAILED: the ssh login cannot use sudo' >&2; exit 1; }; unit_active() { state=$(sudo systemctl show -p ActiveState --value \"$1\") || { echo 'SYSTEMD_FAILED: cannot read the unit state' >&2; exit 1; }; case \"$state\" in inactive|failed) return 1 ;; \"\") { echo 'SYSTEMD_FAILED: cannot read the unit state' >&2; exit 1; } ;; esac; }; sudo test -f '/var/lib/ferryx/account-data/standby.readonly' || { echo 'STANDBY_PROMOTED: the standby has been promoted; finish the promotion instead' >&2; exit 1; }; if unit_active litestream.service; then { echo 'STANDBY_PROMOTED: the standby has been promoted; finish the promotion instead' >&2; exit 1; }; fi; case \"$(curl -skf --max-time 5 --resolve 'relay.ferryx.dev:443:127.0.0.1' 'https://relay.ferryx.dev/healthz' 2>/dev/null)$(curl -skf --max-time 5 --resolve 'relay-2.ferryx.dev:443:127.0.0.1' 'https://relay-2.ferryx.dev/healthz' 2>/dev/null)\" in *'\"role\":\"primary\"'*) { echo 'STANDBY_PROMOTED: the standby has been promoted; finish the promotion instead' >&2; exit 1; } ;; esac",
+      "when": "standby-reachable"
+    },
+    {
+      "id": "verify-standby-silent",
+      "host": "root@primary.example.net",
+      "kind": "run",
+      "description": "nothing accepts connections on the unreachable standby's relay port, seen from the other host",
+      "command": "connected=$(curl -sk -o /dev/null -w '%{time_connect}' --max-time 5 --resolve 'relay.ferryx.dev:443:198.51.100.20' 'https://relay.ferryx.dev/healthz'); [ \"$connected\" = 0.000000 ] || { echo 'STANDBY_NOT_PROVEN_OFF: the standby still accepts connections on the relay port' >&2; exit 1; }",
+      "when": "standby-unreachable"
+    },
+    {
+      "id": "verify-dns-primary",
+      "host": "cloudflare",
+      "kind": "dns-check",
+      "description": "relay.ferryx.dev still points at the old primary (198.51.100.10), so no client was sent to the standby",
+      "address": "198.51.100.10",
+      "when": "standby-unreachable"
+    },
+    {
+      "id": "verify-primary-not-replaced",
+      "host": "root@primary.example.net",
+      "kind": "run",
+      "description": "the old primary was never demoted and still names the current replica generation",
+      "command": "sudo true || { echo 'SUDO_FAILED: the ssh login cannot use sudo' >&2; exit 1; }; if sudo test -e '/var/lib/ferryx/account-data/standby.readonly'; then { echo 'PRIMARY_IS_STANDBY: the configured primary is a standby; swap primary and standby in the config if their roles changed' >&2; exit 1; }; fi; sudo grep -qxF -- '  - path: /var/lib/ferryx/account-data/account-store.sqlite3' /etc/litestream.yml && sudo grep -qxF -- '        bucket: ferryx-relay-litestream' /etc/litestream.yml && sudo grep -qxF -- '        path: account-store' /etc/litestream.yml && sudo grep -qxF -- '        endpoint: https://s3.us-west-004.backblazeb2.com' /etc/litestream.yml && sudo grep -qxF -- '        region: us-west-004' /etc/litestream.yml || { echo 'STANDBY_PROMOTED: the replica generation moved on; finish the promotion instead' >&2; exit 1; }",
+      "when": "standby-reachable"
+    },
+    {
+      "id": "verify-primary-replica",
+      "host": "root@primary.example.net",
+      "kind": "run",
+      "description": "the old primary was never demoted and replicates to this config's replica, in no newer generation than the config knows",
+      "command": "sudo true || { echo 'SUDO_FAILED: the ssh login cannot use sudo' >&2; exit 1; }; if sudo test -e '/var/lib/ferryx/account-data/standby.readonly'; then { echo 'PRIMARY_IS_STANDBY: the configured primary is a standby; swap primary and standby in the config if their roles changed' >&2; exit 1; }; fi; sudo grep -qxF -- '  - path: /var/lib/ferryx/account-data/account-store.sqlite3' /etc/litestream.yml && sudo grep -qxF -- '        bucket: ferryx-relay-litestream' /etc/litestream.yml && sudo grep -qxF -- '        endpoint: https://s3.us-west-004.backblazeb2.com' /etc/litestream.yml && sudo grep -qxF -- '        region: us-west-004' /etc/litestream.yml || { echo 'REPLICA_MISMATCH: the primary'\\''s /etc/litestream.yml names another replica than this config' >&2; exit 1; }; found=$(sudo sed -nE 's#^        path: account-store(/gen-([0-9]+))?$#generation \\2#p' /etc/litestream.yml); [ -n \"$found\" ] || { echo 'REPLICA_MISMATCH: the primary'\\''s /etc/litestream.yml names another replica path than this config' >&2; exit 1; }; found=${found#generation }; [ \"${found:-1}\" -le 1 ] || { echo 'CONFIG_OUTDATED: the primary already uses a newer replica generation than this config names; use the current failover config' >&2; exit 1; }",
+      "when": "standby-unreachable"
+    },
+    {
+      "id": "raise-lease-epoch",
+      "host": "root@primary.example.net",
+      "kind": "run",
+      "description": "stop the relay and its replicator if they run, and raise the lease epoch twice: the standby may have raised its own copy once",
+      "command": "sudo systemctl stop ferryx-relay.service litestream.service && sudo -u 'ferryx' env FERRYX_ACCOUNT_DATA_DIR='/var/lib/ferryx/account-data' '/usr/local/bin/ferryx-relay' bump-lease-epoch && sudo -u 'ferryx' env FERRYX_ACCOUNT_DATA_DIR='/var/lib/ferryx/account-data' '/usr/local/bin/ferryx-relay' bump-lease-epoch",
+      "when": "standby-unreachable"
+    },
+    {
+      "id": "record-generation",
+      "host": "local",
+      "kind": "record",
+      "description": "record replica generation 3 in the failover config before anything replicates to it",
+      "generation": 3,
+      "when": "standby-unreachable"
+    },
+    {
+      "id": "resumed-litestream-config",
+      "host": "root@primary.example.net",
+      "kind": "file",
+      "description": "write /etc/litestream.yml",
+      "path": "/etc/litestream.yml",
+      "mode": "0644",
+      "content": "# Rendered by scripts/relay-failover.mjs. Credentials come from /etc/ferryx/litestream.env\n# (LITESTREAM_ACCESS_KEY_ID, LITESTREAM_SECRET_ACCESS_KEY), never from this file.\ndbs:\n  - path: /var/lib/ferryx/account-data/account-store.sqlite3\n    replicas:\n      - type: s3\n        bucket: ferryx-relay-litestream\n        path: account-store/gen-3\n        endpoint: https://s3.us-west-004.backblazeb2.com\n        region: us-west-004\n        force-path-style: true\n        sync-interval: 1s\n        retention: 168h\n        retention-check-interval: 1h\n",
+      "when": "standby-unreachable"
+    },
+    {
+      "id": "resume-primary",
+      "host": "root@primary.example.net",
+      "kind": "run",
+      "description": "enable and start the relay, its replicator and the sync timers again",
+      "command": "sudo systemctl enable --now litestream.service ferryx-relay.service ferryx-machine-keys-sync.timer ferryx-tls-stage-sync.timer"
+    },
+    {
+      "id": "resumed-health",
+      "host": "root@primary.example.net",
+      "kind": "run",
+      "description": "direct-TLS /healthz on relay.ferryx.dev answers role=primary",
+      "command": "end=$(( $(date +%s) + 60 )); while :; do if curl -sf --max-time 5 --resolve 'relay.ferryx.dev:443:127.0.0.1' 'https://relay.ferryx.dev/healthz' | grep -q '\"role\":\"primary\"'; then exit 0; fi; if [ \"$(date +%s)\" -ge \"$end\" ]; then echo 'health check timed out for relay.ferryx.dev (expected role=primary)' >&2; exit 1; fi; sleep 1; done"
+    },
+    {
+      "id": "standby-litestream-config",
+      "host": "root@standby.example.net",
+      "kind": "file",
+      "description": "write /etc/litestream.yml",
+      "path": "/etc/litestream.yml",
+      "mode": "0644",
+      "content": "# Rendered by scripts/relay-failover.mjs. Credentials come from /etc/ferryx/litestream.env\n# (LITESTREAM_ACCESS_KEY_ID, LITESTREAM_SECRET_ACCESS_KEY), never from this file.\ndbs:\n  - path: /var/lib/ferryx/account-data/account-store.sqlite3\n    replicas:\n      - type: s3\n        bucket: ferryx-relay-litestream\n        path: account-store\n        endpoint: https://s3.us-west-004.backblazeb2.com\n        region: us-west-004\n        force-path-style: true\n        sync-interval: 1s\n        retention: 168h\n        retention-check-interval: 1h\n",
+      "when": "standby-reachable"
+    },
+    {
+      "id": "standby-relay-dropin",
+      "host": "root@standby.example.net",
+      "kind": "file",
+      "description": "write /etc/systemd/system/ferryx-relay.service.d/standby.conf",
+      "path": "/etc/systemd/system/ferryx-relay.service.d/standby.conf",
+      "mode": "0644",
+      "content": "# Drop-in for ferryx-relay.service while the host is a warm standby.\n# Serves the standby's own direct hostname and TLS certificate until `promote-standby`\n# removes this drop-in and installs the staged canonical TLS cache.\n[Service]\nExecStart=\nExecStart=/usr/local/bin/ferryx-relay --port 443 --tls-domain relay-2.ferryx.dev\n",
+      "when": "standby-reachable"
+    },
+    {
+      "id": "resume-standby",
+      "host": "root@standby.example.net",
+      "kind": "run",
+      "description": "the standby serves its own hostname and follows the replica again",
+      "command": "sudo systemctl daemon-reload && sudo systemctl enable ferryx-relay.service ferryx-standby-restore.timer && sudo systemctl restart ferryx-relay.service ferryx-standby-restore.timer",
+      "when": "standby-reachable"
+    },
+    {
+      "id": "standby-health",
+      "host": "root@standby.example.net",
+      "kind": "run",
+      "description": "direct-TLS /healthz on relay-2.ferryx.dev answers role=standby",
+      "command": "end=$(( $(date +%s) + 60 )); while :; do if curl -sf --max-time 5 --resolve 'relay-2.ferryx.dev:443:127.0.0.1' 'https://relay-2.ferryx.dev/healthz' | grep -q '\"role\":\"standby\"'; then exit 0; fi; if [ \"$(date +%s)\" -ge \"$end\" ]; then echo 'health check timed out for relay-2.ferryx.dev (expected role=standby)' >&2; exit 1; fi; sleep 1; done",
+      "when": "standby-reachable"
+    }
+  ]
+}

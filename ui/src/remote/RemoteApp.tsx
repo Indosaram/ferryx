@@ -30,8 +30,10 @@ import {
   getRemoteAuthToken,
   setRemoteAuthToken,
 } from "../lib/remoteClient";
+import { accountHomeRelayRoute, dialRelay } from "../lib/homeRelay";
 import {
   getHostTransportPreference,
+  hostHomeRelayRoute,
   remoteHostStore,
   replaceHostPublishedOrigins,
   selectActiveHost,
@@ -2440,7 +2442,9 @@ export const RemoteHostConnection: React.FC<{
   const accountHostBaseUrl = activeTunnelConnection && !activeHost
     ? `${relayUrl}/host/${encodeURIComponent(activeTunnelConnection.machine.machineId)}`
     : null;
-  const transportBaseUrl = accountHostBaseUrl ?? hostTransportUrl(activeHost, transport.url);
+  // Only the authenticated route race moves `transport` off the relay (see raceNativeDirectRoute).
+  const verifiedDirectOrigin = transport.type === "relay" ? null : new URL(transport.url).origin;
+  const transportBaseUrl = accountHostBaseUrl ?? hostTransportUrl(activeHost, transport.url, verifiedDirectOrigin);
   // CarPlay reads the host it may answer from a file the phone writes. Only a direct-paired
   // host speaks plain HTTPS to /api/v1/supervisor/*; an account tunnel is Noise IK end to end,
   // so the car gets no credentials then and says "Sign in to Ferryx on your phone".
@@ -2475,7 +2479,7 @@ export const RemoteHostConnection: React.FC<{
   // Relay traffic is end-to-end encrypted whenever this client can: account mode rides the
   // active tunnel, and a relay-paired host with attach info gets its own encrypted transport.
   // remoteFetch/remoteOpenSocket route every request for the registered base through it.
-  const relayE2EMode = activeTunnelConnection ? "e2e" : relayE2EState(activeHost, transport.url);
+  const relayE2EMode = activeTunnelConnection ? "e2e" : relayE2EState(activeHost, transport.url, verifiedDirectOrigin);
   const e2eHost = !activeTunnelConnection && relayE2EMode === "e2e"
     ? activeHost
     : null;
@@ -2500,6 +2504,7 @@ export const RemoteHostConnection: React.FC<{
     if (!e2eRelayOrigin || !e2eMachineId || !e2eEnrollmentEpoch || !e2eMachineKey || !token) return;
     const connection = openRelayE2ETransport({
       relayOrigin: e2eRelayOrigin,
+      route: hostHomeRelayRoute(hostId),
       machineId: e2eMachineId,
       enrollmentEpoch: e2eEnrollmentEpoch,
       machineAttachPublicKey: e2eMachineKey,
@@ -2520,6 +2525,7 @@ export const RemoteHostConnection: React.FC<{
     e2eMachineId,
     e2eEnrollmentEpoch,
     e2eMachineKey,
+    hostId,
     token,
     transportBaseUrl,
   ]);
@@ -8285,16 +8291,30 @@ export const RemoteHostConnection: React.FC<{
       return;
     }
     let cancelled = false;
-    const session: Promise<string> = previewDirectUrl
-      ? Promise.resolve("direct")
+    // A session is only valid on the relay that issued it, so the bridge dials that one.
+    const open = (relayOrigin: string, sessionId: string) => ({ relayOrigin, sessionId });
+    const session: Promise<{ relayOrigin: string | null; sessionId: string }> = previewDirectUrl
+      ? Promise.resolve({ relayOrigin: previewRelayOrigin, sessionId: "direct" })
       : activeTunnelConnection
-        ? allocateSession(relayUrl, accountSessionToken ?? "", previewMachineId).then((allocated) => allocated.sessionId)
+        ? dialRelay({
+          relayOrigin: relayUrl,
+          machineId: previewMachineId,
+          route: accountHomeRelayRoute(relayUrl, previewMachineId),
+          allocate: (origin, signal) => allocateSession(origin, accountSessionToken ?? "", previewMachineId, signal),
+          open: (origin, sessionId) => open(origin === relayUrl ? previewRelayOrigin ?? relayUrl : origin, sessionId),
+        })
         : previewRelayOrigin
-          ? allocateE2ESession(previewRelayOrigin, token, previewMachineId)
+          ? dialRelay({
+            relayOrigin: previewRelayOrigin,
+            machineId: previewMachineId,
+            route: hostHomeRelayRoute(hostId),
+            allocate: (origin, signal) => allocateE2ESession(origin, token, previewMachineId, undefined, signal),
+            open,
+          })
           : Promise.reject(new Error("This computer has no relay or direct route for a preview."));
     session.then(
-      (sessionId) => {
-        if (!cancelled) setPreviewMachine({ ...pinned, sessionId, relayOrigin: previewRelayOrigin, directWsUrl: previewDirectUrl });
+      (opened) => {
+        if (!cancelled) setPreviewMachine({ ...pinned, ...opened, directWsUrl: previewDirectUrl });
       },
       (error: unknown) => {
         if (!cancelled) console.warn("Preview session allocation failed", error);
@@ -8306,6 +8326,7 @@ export const RemoteHostConnection: React.FC<{
   }, [
     accountSessionToken,
     activeTunnelConnection,
+    hostId,
     previewAttachKey,
     previewDirectUrl,
     previewEpoch,

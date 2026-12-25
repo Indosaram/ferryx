@@ -542,6 +542,7 @@ impl PairedHostService {
         generation: Epoch,
     ) -> Result<(HostView, inventory::CredentialLease)> {
         self.run(move |store| {
+            super::home_route::open(store.directory(), &host);
             Ok((
                 store.read_verified(&host, generation)?,
                 store.capture(&host, generation)?,
@@ -694,6 +695,27 @@ impl PairedHostService {
         })
         .await
     }
+    /// Records the home relay the canonical relay just published for hosts of this inventory.
+    /// Best effort: without one the canonical relay is dialed, which reaches every host.
+    pub(crate) async fn learn_homes(
+        &self,
+        homes: Vec<(String, Option<crate::remote::protocol::HomeRelay>)>,
+    ) {
+        let ids: Vec<String> = homes.iter().map(|(host_id, _)| host_id.clone()).collect();
+        let opened = self
+            .run(move |store| {
+                for host_id in &ids {
+                    super::home_route::open(store.directory(), host_id);
+                }
+                Ok(())
+            })
+            .await;
+        if opened.is_ok() {
+            for (host_id, home) in homes {
+                super::home_route::learn(&host_id, home).await;
+            }
+        }
+    }
     /// The private directory holding this inventory; daemon state about paired hosts lives
     /// beside it. `None` when the inventory lock is poisoned.
     pub(crate) async fn data_directory(&self) -> Option<PathBuf> {
@@ -805,6 +827,7 @@ impl PairedHostService {
         self.run(move |store| {
             let mut platform = platform.lock().map_err(|_| InventoryError::Unavailable)?;
             store.forget(&host_id, expected)?;
+            super::home_route::forget(store.directory(), &host_id);
             platform.remove(&host_id);
             Ok(())
         })

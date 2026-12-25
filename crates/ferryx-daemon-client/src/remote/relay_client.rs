@@ -1,4 +1,5 @@
-//! Desktop daemon reverse tunnel client.
+/use ferryx_remote_core::home_relay::HomeRelayState;
+/! Desktop daemon reverse tunnel client.
 //!
 //! Counterpart to [`crate::remote::relay_server`]: this is the piece that
 //! runs *on the desktop daemon*. It holds a long-lived outbound WebSocket
@@ -22,4 +23,12 @@ pub struct RelayControlHealth {
     pub relay_last_disconnect_at: Option<u64>,
     pub relay_last_error: Option<String>,
     pub relay_connected_since: Option<u64>,
+    /// The machine's home relay node and the epoch of that route; absent without a route.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_home_node: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_route_epoch: Option<u64>,
+    /// Whether the home serves this machine under that epoch; absent until that is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_home_state: Option<HomeRelayState>,
 }

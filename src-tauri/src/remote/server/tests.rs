@@ -5141,3 +5141,71 @@ async fn loopback_only_server_on_non_default_port_routes_attach_exchange_to_boun
 
     handle.stop();
 }
+
+#[tokio::test]
+async fn the_gateway_home_relay_client_starts_from_the_route_beside_its_identity() {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::Message;
+    let root = tempfile::tempdir().unwrap();
+    let server = crate::daemon::server::DaemonServer::new_with_paths(
+        Some(root.path().join("data/config")),
+        Some(root.path().join("data/auth")),
+    );
+    let state = server.remote_state().clone();
+    let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_url = format!("http://{}", relay.local_addr().unwrap());
+    let node = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let route = serde_json::json!({
+        "nodeId": "node-1",
+        "origin": format!("http://{}", node.local_addr().unwrap()),
+        "routeEpoch": 7,
+    });
+    let dir = super::capability_routes::gateway_identity_dir(&state).unwrap();
+    assert!(dir.starts_with(root.path()));
+    crate::remote::auth::write_private_json(
+        &dir.join("home-relay-route.v1.json"),
+        &serde_json::json!({ "relayOrigin": relay_url, "route": route }),
+    )
+    .unwrap();
+    let identity = crate::remote::auth::load_or_generate_machine_identity(&dir).unwrap();
+    let gateway = "127.0.0.1:8899".parse().unwrap();
+    let client = super::gateway_listener::machine_key_relay_client(&state, &relay_url, identity, gateway);
+    let mut running = tokio::task::JoinSet::new();
+    running.spawn(async move { client.run().await });
+
+    let offered = Arc::new(parking_lot::Mutex::new(String::new()));
+    let seen = Arc::clone(&offered);
+    let inspect = crate::remote::InspectHandshake(
+        move |request: &tokio_tungstenite::tungstenite::handshake::server::Request| {
+            let header =
+                &request.headers()[crate::remote::protocol::DAEMON_CAPABILITIES_HEADER];
+            *seen.lock() = header.to_str().unwrap().to_owned();
+        },
+    );
+    let wait = std::time::Duration::from_secs(20);
+    let served = async {
+        let (tcp, _) = relay.accept().await.unwrap();
+        let mut control = tokio_tungstenite::accept_hdr_async(tcp, inspect)
+            .await
+            .unwrap();
+        assert!(offered.lock().contains("homeRelayV1"));
+        let challenge = serde_json::json!({
+            "nonce": "n", "timestamp": 1, "audience": "relay.test", "capabilities": ["homeRelayV1"],
+        });
+        let challenge = Message::Text(challenge.to_string().into());
+        control.send(challenge).await.unwrap();
+        assert!(control.next().await.unwrap().unwrap().is_text());
+        let admitted = serde_json::json!({ "success": true, "error": null });
+        let admitted = Message::Text(admitted.to_string().into());
+        control.send(admitted).await.unwrap();
+        loop {
+            if let Message::Text(text) = control.next().await.unwrap().unwrap() {
+                return serde_json::from_str::<serde_json::Value>(&text).unwrap();
+            }
+        }
+    };
+    assert_eq!(
+        tokio::time::timeout(wait, served).await.unwrap(),
+        serde_json::json!({ "type": "homeRelayRouteV1", "route": route })
+    );
+}

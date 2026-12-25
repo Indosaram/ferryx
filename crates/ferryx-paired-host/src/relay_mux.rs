@@ -7,15 +7,56 @@
 
 use super::path_select::AttachPath;
 use crate::client_error::ClientError;
+use ferryx_remote_core::home_relay::HomeRelay;
 use ferryx_remote_core::relay_mux::{
     MuxHandshakeError, RelayMuxClient, RelayMuxStream, RELAY_MUX_PING_INTERVAL,
     RELAY_MUX_SILENCE_LIMIT,
 };
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
+
+/// Whether a relay session dialed to `home` (`None` is the canonical relay) may still take new
+/// requests to `host_id`.
+pub type HomeCurrency = fn(&str, Option<&HomeRelay>) -> bool;
+
+static HOME_CURRENCY: OnceLock<HomeCurrency> = OnceLock::new();
+
+/// Installed by the owner of the saved home routes before it first records one. Until then no
+/// home is known, so only a canonical session is current.
+pub fn set_home_currency(currency: HomeCurrency) {
+    let _ = HOME_CURRENCY.set(currency);
+}
+
+/// How a session was dialed: its path, the home node it used, and a direct path's epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DialedVia {
+    pub path: AttachPath,
+    pub home: Option<HomeRelay>,
+    pub direct_epoch: Option<u64>,
+}
+
+impl From<AttachPath> for DialedVia {
+    fn from(path: AttachPath) -> Self {
+        Self {
+            path,
+            home: None,
+            direct_epoch: None,
+        }
+    }
+}
+
+impl DialedVia {
+    /// Whether a new request may still use the session. A direct path outlives a relay move.
+    pub fn is_current(&self, host_id: &str) -> bool {
+        self.path != AttachPath::Relay
+            || HOME_CURRENCY.get().map_or(self.home.is_none(), |currency| {
+                currency(host_id, self.home.as_ref())
+            })
+    }
+}
 
 /// How long a transport failure during the mux handshake keeps a generation on the legacy
 /// tunnel before the mux is dialed again.
@@ -42,7 +83,21 @@ pub struct MuxKey {
 pub struct MuxEntry {
     pub client: Arc<RelayMuxClient>,
     pub path: AttachPath,
+    /// The home node a `Relay` tunnel was dialed on; `None` for the canonical relay.
+    pub home: Option<HomeRelay>,
     pub direct_epoch: Option<u64>,
+}
+
+impl MuxEntry {
+    /// Whether a relay tunnel still ends at the origin and epoch its host is dialed on now.
+    fn is_current(&self, host_id: &str) -> bool {
+        DialedVia {
+            path: self.path,
+            home: self.home.clone(),
+            direct_epoch: self.direct_epoch,
+        }
+        .is_current(host_id)
+    }
 }
 
 #[derive(Clone)]
@@ -214,6 +269,7 @@ impl PromotePermit {
                             entry: MuxEntry {
                                 client,
                                 path,
+                                home: None,
                                 direct_epoch,
                             },
                             id: new_id,
@@ -714,32 +770,16 @@ pub async fn open_channel_with<F, Fut>(
 where
     F: FnOnce() -> Fut,
     Fut: Future<
-        Output = Result<(Arc<RelayMuxClient>, AttachPath), Result<MuxHandshakeError, ClientError>>,
+        Output = Result<(Arc<RelayMuxClient>, DialedVia), Result<MuxHandshakeError, ClientError>>,
     >,
 {
     open_channel_in(&GLOBAL_RELAY_MUXES, key, mux_enabled(), dial).await
 }
 
-pub async fn open_channel_with_epoch<F, Fut>(
-    key: MuxKey,
-    dial: F,
-) -> Result<OpenChannelOutcome, ClientError>
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<
-        Output = Result<
-            (Arc<RelayMuxClient>, AttachPath, Option<u64>),
-            Result<MuxHandshakeError, ClientError>,
-        >,
-    >,
-{
-    open_channel_in_inner_epoch(&GLOBAL_RELAY_MUXES, key, mux_enabled(), None, dial).await
-}
-
-/// Like [`open_channel_with_epoch`], but executes the shared single-flight dial in a detached task
+/// Like [`open_channel_with`], but executes the shared single-flight dial in a detached task
 /// so one caller timing out or cancelling its wait never aborts the in-flight dial for concurrent
 /// waiters or subsequent requests.
-pub async fn open_channel_detached_with_epoch<F, Fut>(
+pub async fn open_channel_detached_with<F, Fut>(
     key: MuxKey,
     dial: F,
 ) -> Result<OpenChannelOutcome, ClientError>
@@ -747,13 +787,13 @@ where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<
             Output = Result<
-                (Arc<RelayMuxClient>, AttachPath, Option<u64>),
+                (Arc<RelayMuxClient>, DialedVia),
                 Result<MuxHandshakeError, ClientError>,
             >,
         > + Send
         + 'static,
 {
-    open_channel_detached_in_epoch(RegistryRef::Global, key, mux_enabled(), None, dial).await
+    open_channel_detached_in(RegistryRef::Global, key, mux_enabled(), None, dial).await
 }
 
 enum OpenAction {
@@ -767,7 +807,11 @@ enum OpenAction {
 
 fn prepare_open_action(reg: &mut Registry, key: &MuxKey, now: Instant) -> OpenAction {
     reg.live.retain(|k, slot| {
-        k.host_id != key.host_id || (k.generation == key.generation && slot.entry.client.is_live())
+        k.host_id != key.host_id
+            || (k.generation == key.generation
+                && slot.entry.client.is_live()
+                // Streams that are open on a tunnel to a former home keep it until they end.
+                && slot.entry.is_current(&k.host_id))
     });
     if !reg.promote.is_empty() {
         let live = &reg.live;
@@ -824,7 +868,7 @@ fn prepare_open_action(reg: &mut Registry, key: &MuxKey, now: Instant) -> OpenAc
     }
 }
 
-async fn open_channel_detached_in_epoch<F, Fut>(
+async fn open_channel_detached_in<F, Fut>(
     registry: RegistryRef,
     key: MuxKey,
     enabled: bool,
@@ -835,7 +879,7 @@ where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<
             Output = Result<
-                (Arc<RelayMuxClient>, AttachPath, Option<u64>),
+                (Arc<RelayMuxClient>, DialedVia),
                 Result<MuxHandshakeError, ClientError>,
             >,
         > + Send
@@ -886,7 +930,7 @@ async fn open_channel_in<F, Fut>(
 where
     F: FnOnce() -> Fut,
     Fut: Future<
-        Output = Result<(Arc<RelayMuxClient>, AttachPath), Result<MuxHandshakeError, ClientError>>,
+        Output = Result<(Arc<RelayMuxClient>, DialedVia), Result<MuxHandshakeError, ClientError>>,
     >,
 {
     open_channel_in_inner(registry, key, enabled, None, dial).await
@@ -903,7 +947,7 @@ async fn open_channel_in_at<F, Fut>(
 where
     F: FnOnce() -> Fut,
     Fut: Future<
-        Output = Result<(Arc<RelayMuxClient>, AttachPath), Result<MuxHandshakeError, ClientError>>,
+        Output = Result<(Arc<RelayMuxClient>, DialedVia), Result<MuxHandshakeError, ClientError>>,
     >,
 {
     open_channel_in_inner(registry, key, enabled, Some(now), dial).await
@@ -919,29 +963,7 @@ async fn open_channel_in_inner<F, Fut>(
 where
     F: FnOnce() -> Fut,
     Fut: Future<
-        Output = Result<(Arc<RelayMuxClient>, AttachPath), Result<MuxHandshakeError, ClientError>>,
-    >,
-{
-    open_channel_in_inner_epoch(registry, key, enabled, now_override, || async move {
-        dial().await.map(|(client, path)| (client, path, None))
-    })
-    .await
-}
-
-async fn open_channel_in_inner_epoch<F, Fut>(
-    registry: &Mutex<Registry>,
-    key: MuxKey,
-    enabled: bool,
-    now_override: Option<Instant>,
-    dial: F,
-) -> Result<OpenChannelOutcome, ClientError>
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<
-        Output = Result<
-            (Arc<RelayMuxClient>, AttachPath, Option<u64>),
-            Result<MuxHandshakeError, ClientError>,
-        >,
+        Output = Result<(Arc<RelayMuxClient>, DialedVia), Result<MuxHandshakeError, ClientError>>,
     >,
 {
     if !enabled {
@@ -1013,17 +1035,15 @@ fn settle_dial_outcome(
     reg: &mut Registry,
     key: &MuxKey,
     settled_at: Instant,
-    result: Result<
-        (Arc<RelayMuxClient>, AttachPath, Option<u64>),
-        Result<MuxHandshakeError, ClientError>,
-    >,
+    result: Result<(Arc<RelayMuxClient>, DialedVia), Result<MuxHandshakeError, ClientError>>,
 ) -> DialOutcome {
     match result {
-        Ok((client, path, direct_epoch)) => {
+        Ok((client, via)) => {
             let entry = MuxEntry {
                 client,
-                path,
-                direct_epoch,
+                path: via.path,
+                home: via.home,
+                direct_epoch: via.direct_epoch,
             };
             let slot_id = reg.alloc_slot_id();
             reg.live.insert(
@@ -1035,7 +1055,7 @@ fn settle_dial_outcome(
             );
             reg.dialing.remove(key);
             reg.promoting.remove(key);
-            if path == AttachPath::Relay {
+            if entry.path == AttachPath::Relay {
                 reg.promote.insert(
                     key.clone(),
                     PromoteState {
@@ -1097,10 +1117,7 @@ async fn run_dial<F, Fut>(
 where
     F: FnOnce() -> Fut,
     Fut: Future<
-        Output = Result<
-            (Arc<RelayMuxClient>, AttachPath, Option<u64>),
-            Result<MuxHandshakeError, ClientError>,
-        >,
+        Output = Result<(Arc<RelayMuxClient>, DialedVia), Result<MuxHandshakeError, ClientError>>,
     >,
 {
     let mut cleanup = DialCleanup {
@@ -1130,10 +1147,7 @@ async fn run_dial_owned<F, Fut>(
 where
     F: FnOnce() -> Fut,
     Fut: Future<
-        Output = Result<
-            (Arc<RelayMuxClient>, AttachPath, Option<u64>),
-            Result<MuxHandshakeError, ClientError>,
-        >,
+        Output = Result<(Arc<RelayMuxClient>, DialedVia), Result<MuxHandshakeError, ClientError>>,
     >,
 {
     let mut cleanup = DialCleanupOwned {

@@ -12,6 +12,7 @@ pub mod file_read;
 pub mod file_tree;
 pub mod file_write;
 pub mod fleet_watcher;
+pub mod home_route;
 pub mod inventory;
 pub mod platform_view;
 pub mod projects;

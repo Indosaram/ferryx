@@ -1,4 +1,5 @@
-// status.ferryx.dev: probes /healthz on every relay host once a minute and shows 90-day uptime.
+// status.ferryx.dev: probes /healthz on every configured relay host once a minute and shows 90-day
+// uptime.
 //
 // Results are aggregated per host per UTC day in D1 (one upsert per host per minute), because
 // per-minute writes exceed the Workers KV free write quota. The page states measured uptime
@@ -18,13 +19,24 @@ export const SCHEMA = `CREATE TABLE IF NOT EXISTS checks_daily (
   PRIMARY KEY (host, day)
 )`;
 
-/** `[{ name, url }]` from the HOSTS variable (JSON). */
+/**
+ * Every host to check, as `[{ name, url }]`: the control relay hosts from the HOSTS variable, then
+ * the data nodes from NODES, `[{ nodeId, origin }]` as `ferryx-relay node list` prints them. Both
+ * are JSON. No data node is a normal setup; no control host is a mistake.
+ */
 export function parseHosts(env) {
-  const hosts = JSON.parse(env.HOSTS ?? "[]");
-  if (!Array.isArray(hosts) || hosts.length === 0) throw new Error("HOSTS must list at least one host");
-  for (const host of hosts) {
-    if (typeof host?.name !== "string" || typeof host?.url !== "string") throw new Error("each host needs name and url");
-    if (host.url.includes("relay.checka.cc")) throw new Error("relay.checka.cc is retired");
+  const control = JSON.parse(env.HOSTS || "[]");
+  const nodes = JSON.parse(env.NODES || "[]");
+  if (!Array.isArray(control) || control.length === 0) throw new Error("HOSTS must list at least one host");
+  if (!Array.isArray(nodes)) throw new Error("NODES must be a list");
+  const hosts = [...control, ...nodes.map((node) => ({ name: node?.nodeId, url: node?.origin }))];
+  const names = new Set();
+  for (const { name, url } of hosts) {
+    if (typeof name !== "string" || typeof url !== "string") throw new Error("each host needs name and url, each node nodeId and origin");
+    if (url.includes("relay.checka.cc")) throw new Error("relay.checka.cc is retired");
+    // The checks are stored by name, so a second host of that name would mix into the first.
+    if (names.has(name)) throw new Error(`${name} is listed twice`);
+    names.add(name);
   }
   return hosts;
 }

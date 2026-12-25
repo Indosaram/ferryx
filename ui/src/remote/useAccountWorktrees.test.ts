@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { act, renderHook, waitFor } from "@testing-library/react";
+import { accountHomeRelayRoute } from "../lib/homeRelay";
 import * as accountAttachModule from "./accountAttach";
 import {
   connectionFailureGraceMs,
@@ -494,6 +495,38 @@ describe("useAccountWorktrees machine discovery and plan limits", () => {
       }),
     );
     expect(onPlanLimit).toHaveBeenCalledTimes(1);
+  });
+
+  it("links a machine through its home node, and through the canonical relay once that node is gone", async () => {
+    const machine = { ...sampleMachine, machineId: "mach-home" };
+    const route = accountHomeRelayRoute("https://relay.test", machine.machineId);
+    route.answered({ homeOrigin: "https://node-1.relay.test", routeEpoch: 2 });
+    vi.mocked(listMachines).mockResolvedValue([machine]);
+    vi.mocked(requestGrant).mockResolvedValue({
+      grantId: "g-1", machineId: machine.machineId, relayOrigin: "https://relay.test", pairingToken: "pair-1",
+      machineAttachPublicKey: "apk-1", grantScope: "machine", expiresAt: Date.now() + 60_000,
+    });
+    vi.mocked(allocateSession).mockImplementation(async (origin) => ({ sessionId: `from ${origin}` }));
+    const linked = createDeferred<void>();
+    vi.mocked(openTunnel).mockImplementation(async ({ relayOrigin }) => {
+      if (relayOrigin === "https://node-1.relay.test") throw new TunnelError("WEBSOCKET_ERROR", "node is gone");
+      linked.resolve();
+      return { transport: { fetchLike: vi.fn(), openWebSocket: vi.fn(), close: vi.fn() }, close: vi.fn() };
+    });
+    vi.mocked(redeemInTunnel).mockRejectedValue(new TunnelError("STREAM_CLOSED", "end of the test"));
+
+    const { unmount } = renderHook(() => useAccountWorktrees("https://relay.test", "token-xyz", true));
+    await act(async () => { await awaitBoundedSignal(linked, 1000, "canonical link"); });
+
+    expect(vi.mocked(openTunnel).mock.calls.slice(0, 2).map(([params]) => [params.relayOrigin, params.sessionId])).toEqual([
+      ["https://node-1.relay.test", "from https://node-1.relay.test"],
+      ["https://relay.test", "from https://relay.test"],
+    ]);
+    // Only the connection to the home is watched for silence.
+    expect(vi.mocked(openTunnel).mock.calls.slice(0, 2).map(([params]) => typeof params.onSilent)).toEqual(["function", "undefined"]);
+    // The canonical answer named no home.
+    expect(route.current()).toBeNull();
+    unmount();
   });
 });
 

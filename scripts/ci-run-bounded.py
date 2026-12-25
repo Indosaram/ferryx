@@ -142,6 +142,8 @@ def run(args):
                     elif now - started >= args.timeout:
                         final_code = 124
                         reason = "timeout"
+                        if args.phase:
+                            reason += " phase={} timeout_seconds={:g}".format(args.phase, args.timeout)
                     elif code is not None:
                         final_code = code if code >= 0 else 128 - code
                         reason = "leader_exit exit_code=" + str(final_code)
@@ -216,6 +218,7 @@ def main():
     parser.add_argument("--heartbeat", "--heartbeat-seconds", dest="heartbeat", type=positive, default=30)
     parser.add_argument("--grace", "--term-grace-seconds", dest="grace", type=positive, default=10)
     parser.add_argument("--log", required=True)
+    parser.add_argument("--phase", help="name of the bounded phase, printed when its time runs out")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if args.command and args.command[0] == "--":

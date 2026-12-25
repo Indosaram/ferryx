@@ -40,7 +40,16 @@ import {
   setRemoteAuthToken,
 } from "../lib/remoteClient";
 import { DEFAULT_RELAY_ORIGIN } from "../lib/pairedHostInventory";
+import {
+  accountHomeRelayRoute,
+  dialRelay,
+  homeRelayOf,
+  normalizeAccountOrigin,
+  type HomeRelayFields,
+} from "../lib/homeRelay";
 import type { AccountProjectEntry } from "../lib/accountProjectIdentity";
+
+export { homeRelayOf, normalizeAccountOrigin, type HomeRelayFields };
 
 export const ACCOUNT_TOKEN_HOST_ID = "account";
 
@@ -109,7 +118,7 @@ export interface LoginConsumeResponse {
   email: string;
 }
 
-export interface AccountMachineView {
+export interface AccountMachineView extends HomeRelayFields {
   machineRecordId: string;
   machineId: string;
   displayName: string;
@@ -131,7 +140,7 @@ export interface AccountGrantRequest {
   attachPublicKey: string;
 }
 
-export interface AccountGrantResponse {
+export interface AccountGrantResponse extends HomeRelayFields {
   grantId: string;
   machineId: string;
   relayOrigin: string;
@@ -141,11 +150,11 @@ export interface AccountGrantResponse {
   expiresAt: number;
 }
 
-export interface AllocateSessionResponse {
+export interface AllocateSessionResponse extends HomeRelayFields {
   sessionId: string;
 }
 
-export interface PairExchangeResponse {
+export interface PairExchangeResponse extends HomeRelayFields {
   token: string;
   device: {
     id: string;
@@ -166,28 +175,16 @@ export interface OpenTunnelParams {
   machineAttachPublicKey: string;
   localKeyPair: AttachKeyPair;
   sessionId: string;
+  /** Gives up the handshake; an open tunnel is not affected. */
+  signal?: AbortSignal;
+  /** Called when a WebSocket of the open tunnel is closed because nothing answers any more. */
+  onSilent?: () => void;
 }
 
-/**
- * Returns the canonical origin when it may receive account credentials: https, or http
- * only for loopback hosts, with no userinfo, path, query or hash. Otherwise null.
- * Mirrors normalizeRelayOrigin in ../lib/pairedHostInventory.
- */
-export function normalizeAccountOrigin(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim().replace(/\/+$/, "");
-  if (!trimmed) return null;
-  try {
-    const url = new URL(trimmed);
-    const isLoopback = url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "::1" || url.hostname === "[::1]";
-    const validProtocol = url.protocol === "https:" || (url.protocol === "http:" && isLoopback);
-    if (!validProtocol || url.username || url.password || (url.pathname !== "/" && url.pathname !== "") || url.search || url.hash) {
-      return null;
-    }
-    return url.origin;
-  } catch {
-    return null;
-  }
+/** Replaces the raw home fields of a canonical answer with the checked pair, or with neither. */
+function withHomeRelay<T extends object>(data: T, relayOrigin: string): T & HomeRelayFields {
+  const { homeOrigin: _homeOrigin, routeEpoch: _routeEpoch, ...rest } = data as T & HomeRelayFields;
+  return { ...rest, ...homeRelayOf(data, relayOrigin) } as T & HomeRelayFields;
 }
 
 /** An invalid origin falls back to the default account origin so it never receives a token. */
@@ -1024,7 +1021,11 @@ export async function listMachines(
     }
     requireStrings(item as Record<string, unknown>, ["machineId", "machineRecordId"], "Machine list", res.status);
   }
-  return data as AccountMachineView[];
+  return (data as AccountMachineView[]).map((machine) => {
+    const view = withHomeRelay(machine, machine.relayOrigin || cleanOrigin(origin));
+    accountHomeRelayRoute(cleanOrigin(origin), view.machineId).answered(homeRelayOf(view, view.relayOrigin));
+    return view;
+  });
 }
 
 export async function requestGrant(
@@ -1089,13 +1090,17 @@ export async function requestGrant(
     }
     data.relayOrigin = relayOrigin;
   }
-  return data as unknown as AccountGrantResponse;
+  const grant = data as unknown as AccountGrantResponse;
+  const answer = withHomeRelay(grant, grant.relayOrigin || cleanOrigin(origin));
+  accountHomeRelayRoute(cleanOrigin(origin), machine.machineId).answered(homeRelayOf(answer, answer.relayOrigin));
+  return answer;
 }
 
 export async function allocateSession(
   origin: string,
   sessionToken: string,
   machineId: string,
+  signal?: AbortSignal,
 ): Promise<AllocateSessionResponse> {
   const url = `${cleanOrigin(origin)}/api/v1/attach/session`;
   const res = await fetchWithTimeout(url, {
@@ -1105,6 +1110,7 @@ export async function allocateSession(
       Authorization: `Bearer ${sessionToken}`,
     },
     body: JSON.stringify({ machineId }),
+    signal,
   });
 
   if (!res.ok) {
@@ -1133,7 +1139,7 @@ export async function allocateSession(
 
   const data = await readJsonObject(res, "Attach session allocation");
   requireStrings(data, ["sessionId"], "Attach session allocation", res.status);
-  return data as unknown as AllocateSessionResponse;
+  return withHomeRelay(data as unknown as AllocateSessionResponse, cleanOrigin(origin));
 }
 
 const MACHINE_ATTACH_KEY_PIN_PREFIX = "ferryx.account.machine_attach_key_pin.";
@@ -1222,6 +1228,8 @@ export function openTunnel(
     machineAttachPublicKey: params.machineAttachPublicKey,
     localKeyPair: params.localKeyPair,
     sessionId: params.sessionId,
+    signal: params.signal,
+    onSilent: params.onSilent,
   });
 }
 
@@ -1566,6 +1574,49 @@ function connectionClosed(): AccountSessionError {
   return new AccountSessionError("CONNECTION_CLOSED", "Account connection has been closed");
 }
 
+type AccountTunnel = { transport: TunnelTransport; close: () => void };
+
+/**
+ * Opens an attach tunnel to an account machine, on its home node when it has one (see dialRelay).
+ * `onOpen` runs in the microtask after the tunnel opened, so its owner can close it from then on.
+ */
+function openMachineTunnel<T>(
+  params: Pick<OpenAccountWebSocketParams, "relayUrl" | "accountSessionToken" | "machine">,
+  attachKey: AttachKeyPair,
+  alive: () => boolean,
+  onOpen: (tunnel: AccountTunnel) => T,
+): Promise<T> {
+  const { relayUrl, accountSessionToken, machine } = params;
+  return dialRelay({
+    relayOrigin: relayUrl,
+    machineId: machine.machineId,
+    route: accountHomeRelayRoute(relayUrl, machine.machineId),
+    allocate: async (origin, signal) => {
+      if (!alive()) throw connectionClosed();
+      return allocateSession(origin, accountSessionToken, machine.machineId, signal);
+    },
+    open: async (origin, sessionId, signal, onSilent) => {
+      if (!alive()) throw connectionClosed();
+      const tunnel = await openTunnel({
+        relayOrigin: origin === relayUrl ? machine.relayOrigin || relayUrl : origin,
+        machineId: machine.machineId,
+        enrollmentEpoch: machine.enrollmentEpoch,
+        machineAttachPublicKey: machine.attachPublicKey,
+        localKeyPair: attachKey,
+        sessionId,
+        signal,
+        onSilent,
+      });
+      // The dial went on without this tunnel, so its owner must never hear of it.
+      if (signal?.aborted) {
+        tunnel.close();
+        throw connectionClosed();
+      }
+      return onOpen(tunnel);
+    },
+  });
+}
+
 export async function openAccountWebSocket(
   params: OpenAccountWebSocketParams,
 ): Promise<TunnelWebSocket> {
@@ -1574,33 +1625,17 @@ export async function openAccountWebSocket(
   if (!attachKey) {
     throw new AccountSessionError("ATTACH_KEY_UNSUPPORTED", "Failed to get or create attach key");
   }
-  if (!alive()) throw connectionClosed();
 
-  const session = await allocateSession(
-    params.relayUrl,
-    params.accountSessionToken,
-    params.machine.machineId,
-  );
-  if (!alive()) throw connectionClosed();
-
-  const opened = await openTunnel({
-    relayOrigin: params.machine.relayOrigin || params.relayUrl,
-    machineId: params.machine.machineId,
-    enrollmentEpoch: params.machine.enrollmentEpoch,
-    machineAttachPublicKey: params.machine.attachPublicKey,
-    localKeyPair: attachKey,
-    sessionId: session.sessionId,
-  });
   let tunnelClosed = false;
-  const tunnel = {
-    transport: opened.transport,
-    close: () => {
+  const tunnel = await openMachineTunnel(params, attachKey, alive, (opened) => {
+    const close = () => {
       if (tunnelClosed) return;
       tunnelClosed = true;
       opened.close();
-    },
-  };
-  params.onTunnel?.(tunnel.close);
+    };
+    params.onTunnel?.(close);
+    return { transport: opened.transport, close };
+  });
   if (!alive() || tunnelClosed) {
     tunnel.close();
     throw connectionClosed();
@@ -1827,17 +1862,7 @@ export function createAccountConnection(params: {
   const openHeldTunnel = async (): Promise<{ transport: TunnelTransport; close: () => void }> => {
     const attachKey = params.attachKey ?? (await getOrCreateAttachKey());
     if (!attachKey) throw new AccountSessionError("ATTACH_KEY_UNSUPPORTED", "Failed to get or create attach key");
-    if (isClosed) throw connectionClosed();
-    const session = await allocateSession(params.relayUrl, params.accountSessionToken, params.machine.machineId);
-    if (isClosed) throw connectionClosed();
-    const opened = await openTunnel({
-      relayOrigin: params.machine.relayOrigin || params.relayUrl,
-      machineId: params.machine.machineId,
-      enrollmentEpoch: params.machine.enrollmentEpoch,
-      machineAttachPublicKey: params.machine.attachPublicKey,
-      localKeyPair: attachKey,
-      sessionId: session.sessionId,
-    });
+    const opened = await openMachineTunnel(params, attachKey, () => !isClosed, (tunnel) => tunnel);
     if (isClosed) {
       opened.close();
       throw connectionClosed();
@@ -1868,15 +1893,7 @@ export function createAccountConnection(params: {
     relayOpening ??= (async () => {
       const attachKey = params.attachKey ?? (await getOrCreateAttachKey());
       if (!attachKey) throw new AccountSessionError("ATTACH_KEY_UNSUPPORTED", "Failed to get or create attach key");
-      const session = await allocateSession(params.relayUrl, params.accountSessionToken, params.machine.machineId);
-      const opened = await openTunnel({
-        relayOrigin: params.machine.relayOrigin || params.relayUrl,
-        machineId: params.machine.machineId,
-        enrollmentEpoch: params.machine.enrollmentEpoch,
-        machineAttachPublicKey: params.machine.attachPublicKey,
-        localKeyPair: attachKey,
-        sessionId: session.sessionId,
-      });
+      const opened = await openMachineTunnel(params, attachKey, () => !isClosed, (tunnel) => tunnel);
       if (isClosed) {
         opened.close();
         throw connectionClosed();

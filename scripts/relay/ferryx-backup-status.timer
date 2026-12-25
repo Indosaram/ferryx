@@ -1,0 +1,10 @@
+[Unit]
+Description=Check Ferryx Litestream backup freshness every minute
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

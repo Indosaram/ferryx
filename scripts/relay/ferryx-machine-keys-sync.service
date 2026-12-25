@@ -1,0 +1,10 @@
+[Unit]
+Description=Copy Ferryx relay machine_keys.json to warm standby atomically
+ConditionPathExists=!@DATA_DIR@/standby.readonly
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/local/bin/ferryx-machine-keys-sync.sh @RELAY_DATA_DIR@ @DATA_DIR@ @STANDBY_SSH@ @STANDBY_DATA_DIR@ @STANDBY_RELAY_DATA_DIR@ @STANDBY_USER@

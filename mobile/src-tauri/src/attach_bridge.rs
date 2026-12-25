@@ -881,6 +881,18 @@ mod tests {
             tunnel_target(&params),
             Ok((String::from("wss://relay.example.com/tunnel/opaque/opaque-1"), String::from("opaque-1")))
         );
+        // A home node is dialed on its own origin, with the session it issued.
+        let home = StreamParams {
+            relay_origin: Some("https://node-1.relay.example.com".into()),
+            ..params.clone()
+        };
+        assert_eq!(
+            tunnel_target(&home),
+            Ok((
+                String::from("wss://node-1.relay.example.com/tunnel/opaque/opaque-1"),
+                String::from("opaque-1")
+            ))
+        );
         let plain_relay = StreamParams { relay_origin: Some("http://relay.example.com".into()), ..params.clone() };
         assert_eq!(tunnel_target(&plain_relay), Err(BridgeError::InvalidRequest));
         let bad_session = StreamParams { session_id: "../x".into(), ..params.clone() };

@@ -132,6 +132,28 @@ impl axum::serve::Listener for GatewayListener {
     }
 }
 
+/// The relay client of a gateway without an operator machine token. Only this one learns from the
+/// relay's challenge whether it can be assigned a home relay, so only this one follows a route.
+pub(super) fn machine_key_relay_client(
+    state: &RemoteGatewayState,
+    relay_url: &str,
+    identity: crate::remote::auth::MachineIdentity,
+    gateway: SocketAddr,
+) -> crate::remote::relay_client::RelayClient {
+    let client = crate::remote::relay_client::RelayClient::with_identity(
+        relay_url,
+        identity,
+        gateway.to_string(),
+    );
+    match super::capability_routes::gateway_identity_dir(state) {
+        Ok(dir) => client.with_home_route_dir(&dir),
+        Err(error) => {
+            tracing::warn!("this machine cannot follow a home relay: {error}");
+            client
+        }
+    }
+}
+
 impl RemoteServerHandle {
     /// Everything a relay start needs from the configuration and this machine, checked without
     /// touching the running gateway: the relay origin and the machine identity.
@@ -170,11 +192,7 @@ impl RemoteServerHandle {
                 token,
                 address.to_string(),
             ),
-            None => crate::remote::relay_client::RelayClient::with_identity(
-                url,
-                identity.clone(),
-                address.to_string(),
-            ),
+            None => machine_key_relay_client(&state, &url, identity.clone(), address),
         };
         Ok(client
             .with_machine_id(&identity.machine_id)
@@ -635,13 +653,9 @@ pub(super) async fn start_remote_server_inner(
                     token,
                     primary_local_addr.to_string(),
                 ),
-                None => crate::remote::relay_client::RelayClient::with_identity(
-                    url,
-                    relay_identity
+                None => machine_key_relay_client(&state, &url, relay_identity
                         .clone()
-                        .expect("relay identity loaded before binding"),
-                    primary_local_addr.to_string(),
-                ),
+                        .expect("relay identity loaded before binding"), primary_local_addr),
             };
             if let Some(identity) = &relay_identity {
                 client = client.with_machine_id(&identity.machine_id);
