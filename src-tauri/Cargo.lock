@@ -3374,7 +3374,9 @@ dependencies = [
  "ferryx-daemon-protocol",
  "ferryx-foundation",
  "ferryx-hub",
+ "ferryx-hub-proto",
  "ferryx-mail",
+ "ferryx-mail-proto",
  "ferryx-native-terminal",
  "ferryx-native-vt",
  "ferryx-notify",
@@ -3487,7 +3489,7 @@ dependencies = [
 name = "ferryx-agent-control-proto"
 version = "0.1.0"
 dependencies = [
- "ferryx-hub",
+ "ferryx-hub-proto",
  "ferryx-remote-chat",
  "serde",
  "serde_json",
@@ -3657,8 +3659,8 @@ dependencies = [
  "ferryx-core",
  "ferryx-daemon-protocol",
  "ferryx-foundation",
- "ferryx-hub",
- "ferryx-mail",
+ "ferryx-hub-proto",
+ "ferryx-mail-proto",
  "ferryx-notify",
  "ferryx-paired-host",
  "ferryx-remote-core",
@@ -3683,7 +3685,7 @@ dependencies = [
  "bytes",
  "ferryx-agent-control-proto",
  "ferryx-foundation",
- "ferryx-hub",
+ "ferryx-hub-proto",
  "ferryx-remote-chat",
  "libc",
  "serde",
@@ -3729,6 +3731,7 @@ dependencies = [
  "chrono-tz",
  "cron",
  "ferryx-calendar",
+ "ferryx-hub-proto",
  "futures-util",
  "hmac 0.12.1",
  "libc",
@@ -3754,6 +3757,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferryx-hub-proto"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "url",
+]
+
+[[package]]
 name = "ferryx-mail"
 version = "0.1.0"
 dependencies = [
@@ -3761,6 +3774,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "ferryx-mail-core",
+ "ferryx-mail-proto",
  "futures",
  "log",
  "mail-parser",
@@ -3816,6 +3830,13 @@ dependencies = [
  "tokio",
  "urlencoding",
  "uuid",
+]
+
+[[package]]
+name = "ferryx-mail-proto"
+version = "0.1.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
