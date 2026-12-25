@@ -533,9 +533,8 @@ pub async fn supervisor_transcript(
     page
 }
 
-/// The owner's native memory receipts with their provenance, read from the installed mhc
-/// engine. A closed hub is SUPERVISOR_UNAVAILABLE; a daemon without the engine is
-/// MEMORY_UNAVAILABLE, never an empty success.
+/// The owner's memory receipts with their provenance, read from the hub's store without any
+/// engine. A closed hub is SUPERVISOR_UNAVAILABLE.
 pub async fn supervisor_memory(
     state: &RemoteGatewayState,
     caller: SupervisorCaller,

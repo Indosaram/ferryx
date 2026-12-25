@@ -757,7 +757,7 @@ async fn adopt_all_adopts_nothing_when_no_legacy_lane_is_adoptable() {
 }
 
 #[tokio::test]
-async fn memory_without_an_engine_and_a_closed_hub_are_503() {
+async fn memory_needs_the_hub_but_no_engine() {
     let gateway = Gateway::start().await;
     let token = gateway.token(DevicePermission::Control, DeviceAccessScope::Machine);
     let pause = r#"{"requestId":"qa-closed","goalId":"g","expectedRevision":1,"action":"pause","payload":{}}"#;
@@ -772,15 +772,18 @@ async fn memory_without_an_engine_and_a_closed_hub_are_503() {
 
     populate(&gateway).await;
     let (status, _, body) = gateway.get("/api/v1/supervisor/memory", &token).await;
-    assert_eq!(status, 503, "{body}");
-    assert_eq!(body["error"]["code"], "MEMORY_UNAVAILABLE");
+    assert_eq!(status, 200, "{body}");
     let teach =
         r#"{"requestId":"qa-teach","action":"teach","payload":{"text":"use the QA remote host"}}"#;
     let (status, _, body) = gateway
         .post_to("/api/v1/supervisor/memory", &token, teach)
         .await;
-    assert_eq!(status, 503, "{body}");
-    assert_eq!(body["error"]["code"], "MEMORY_UNAVAILABLE");
+    assert_eq!(status, 200, "{body}");
+    let (_, _, body) = gateway.get("/api/v1/supervisor/memory", &token).await;
+    assert!(
+        body.to_string().contains("use the QA remote host"),
+        "{body}"
+    );
     gateway.stop().await;
 }
 

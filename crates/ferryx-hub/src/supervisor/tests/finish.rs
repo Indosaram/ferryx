@@ -247,6 +247,18 @@ impl Split {
     /// The parent's queued run settled and is about to be graded.
     async fn settle_parent(&self, run_id: &str) {
         sqlx::query(
+            "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, fap_thread,
+                    state, created_at, ended_at)
+             SELECT ?1, ?2, COALESCE(MAX(attempt), 0) + 1, 'worker', 'thread', 'succeeded', ?3, ?3
+               FROM supervisor_goal_runs WHERE goal_id = ?2",
+        )
+        .bind(run_id)
+        .bind(&self.parent)
+        .bind(crate::storage::now_rfc3339())
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        sqlx::query(
             "UPDATE supervisor_dispatches SET state = 'settled', run_id = ?,
                     provider_session_id = 'thread', claimed_at = updated_at
               WHERE goal_id = ? AND state = 'ready'",
