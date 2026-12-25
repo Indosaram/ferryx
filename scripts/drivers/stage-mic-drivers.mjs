@@ -10,8 +10,9 @@
  * each with a ferryxmic-signed.json manifest (sha256 of every file, the git tree of the driver
  * source it was built from). This script empties the payload directory the platform's tauri
  * config bundles (tauri.windows.conf.json / tauri.macos.conf.json), then copies the package in
- * only when the manifest matches the files byte for byte, the source tree matches HEAD, and the
- * OS signature checks pass (on Windows: the .sys and .cat are Microsoft-signed, and the .inf and
+ * only when the manifest matches the files byte for byte, the source tree matches HEAD in
+ * everything the driver is built from (NOT_BUILD_INPUT lists the rest), and the OS signature
+ * checks pass (on Windows: the .sys and .cat are Microsoft-signed, and the .inf and
  * .sys are both members of that signed catalog):
  *   Windows: <resources>/drivers/windows/{FerryxMic.inf,ferryxmic.sys,FerryxMic.cat} for the
  *            target architecture (NSIS/MSI; the MSIX build never copies it)
@@ -45,6 +46,15 @@ const KEEP = ".gitkeep";
 export const DRIVER_SOURCE = {
   windows: "drivers/windows/FerryxMic",
   macos: "drivers/macos",
+};
+
+/**
+ * Paths under a driver's source tree that no signed file is built from: a change to only these
+ * keeps the signed package valid. Anything not matched here needs a new signing round.
+ */
+const NOT_BUILD_INPUT = {
+  windows: [],
+  macos: [/^FerryxMic\/(?:un)?install\.sh$/, /^FerryxMic\/tests\//],
 };
 
 /** Which driver a rust target triple bundles. */
@@ -96,6 +106,26 @@ function clearPayload(payloadDir) {
 
 export function gitSourceTree(repoRoot, path) {
   return execFileSync("git", ["-C", repoRoot, "rev-parse", `HEAD:${path}`], { encoding: "utf8" }).trim();
+}
+
+/**
+ * Throws unless `recorded`, the tree a signed package was built from, is `current` or differs from
+ * it only in paths the package is not built from.
+ */
+function checkSourceTree({ platform, repoRoot, recorded, current }) {
+  if (recorded === current) return;
+  const refuse = (why) => {
+    throw new Error(
+      `the signed ${platform} package was built from ${DRIVER_SOURCE[platform]} tree ${recorded}, ` +
+        `but HEAD has ${current} (${why}); sign the current driver again`,
+    );
+  };
+  if (!/^[0-9a-f]{40}$/.test(recorded)) refuse("the recorded tree is not a git tree id");
+  const diff = spawnSync("git", ["-C", repoRoot, "diff-tree", "-r", "--name-only", recorded, current], { encoding: "utf8" });
+  if (diff.error) throw diff.error;
+  if (diff.status !== 0) refuse(`cannot compare them, a shallow clone may lack the older one: ${diff.stderr.trim()}`);
+  const inputs = diff.stdout.split("\n").filter((path) => path && !NOT_BUILD_INPUT[platform].some((pattern) => pattern.test(path)));
+  if (inputs.length > 0) refuse(`changed: ${inputs.join(", ")}`);
 }
 
 /** Default signature checks; each throws with the reason the file is not acceptable. */
@@ -210,13 +240,12 @@ function stageSigned({ driver, repoRoot, signedDir, payloadDir, verifiers, sourc
   if (manifest.schema !== 1 || manifest.platform !== driver.platform) {
     throw new Error(`${manifestPath} is not a schema 1 ${driver.platform} manifest`);
   }
-  const expectedTree = sourceTree(DRIVER_SOURCE[driver.platform]);
-  if (manifest.sourceTree !== expectedTree) {
-    throw new Error(
-      `the signed ${driver.platform} package was built from ${DRIVER_SOURCE[driver.platform]} tree ${manifest.sourceTree}, ` +
-        `but HEAD has ${expectedTree}; sign the current driver again`,
-    );
-  }
+  checkSourceTree({
+    platform: driver.platform,
+    repoRoot,
+    recorded: manifest.sourceTree,
+    current: sourceTree(DRIVER_SOURCE[driver.platform]),
+  });
   const listed = Object.keys(manifest.files ?? {}).sort();
   const present = listFiles(signedDir).filter((name) => name !== SIGNED_MANIFEST && name !== KEEP);
   if (JSON.stringify(listed) !== JSON.stringify(present)) {
@@ -248,7 +277,7 @@ function stageSigned({ driver, repoRoot, signedDir, payloadDir, verifiers, sourc
     cpSync(bundle, staged, { recursive: true });
     verifiers.macos(staged);
   }
-  log(`staged the signed ${driver.platform}${driver.arch ? ` ${driver.arch}` : ""} driver (source tree ${expectedTree}) into ${payloadDir}`);
+  log(`staged the signed ${driver.platform}${driver.arch ? ` ${driver.arch}` : ""} driver (source tree ${manifest.sourceTree}) into ${payloadDir}`);
   return { staged: true, reason: "signed" };
 }
 

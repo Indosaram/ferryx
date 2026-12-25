@@ -1212,7 +1212,9 @@ build and `release-macos-prebuilt.sh`). It empties
 - `src-tauri/resources/drivers/<os>/signed/ferryxmic-signed.json` exists and lists exactly the
   files present, byte for byte (sha256);
 - its `sourceTree` equals `git rev-parse HEAD:drivers/windows/FerryxMic` (Windows) or
-  `HEAD:drivers/macos` (macOS), so a driver source change needs a new signing round;
+  `HEAD:drivers/macos` (macOS), so a driver source change needs a new signing round. On macOS the
+  two trees may differ in `FerryxMic/install.sh`, `FerryxMic/uninstall.sh` and `FerryxMic/tests/`,
+  which the driver is not built from; that comparison needs the signed tree in the clone's history;
 - the OS check passes: Windows `Get-AuthenticodeSignature` Valid with signer
   `CN=Microsoft Windows Hardware Compatibility Publisher` on the `.cat` and `.sys`, and the
   `.inf` and `.sys` are members of that signed catalog (`signtool verify /pa /c`); macOS

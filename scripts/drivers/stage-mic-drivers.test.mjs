@@ -35,6 +35,12 @@ function signedPackage(dir, platform, files, overrides = {}) {
   return manifest;
 }
 
+function gitIn(repo, ...args) {
+  const res = spawnSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args], { encoding: "utf8" });
+  assert.equal(res.status, 0, res.stderr);
+  return res.stdout.trim();
+}
+
 const windowsFiles = {
   "x64/FerryxMic.cat": "cat-x64",
   "x64/FerryxMic.inf": "inf-x64",
@@ -163,6 +169,59 @@ test("a package signed from older driver source is rejected", (t) => {
   const root = tempDir(t);
   signedPackage(join(root, "signed"), "windows", windowsFiles, { sourceTree: "2".repeat(40) });
   assert.throws(() => stage(root, "x86_64-pc-windows-msvc"), /sign the current driver again/);
+});
+
+/**
+ * Stages a package signed from the first commit of a driver repository whose second commit writes
+ * `changed` under `source`.
+ */
+function stageAfterChange(t, { platform, source, target, files, changed }) {
+  const root = tempDir(t);
+  const repo = join(root, "repo");
+  for (const path of ["FerryxMic/src/driver.cpp", "FerryxMic/install.sh", "FerryxMic/uninstall.sh", "FerryxMic/tests/checkpoint/run.sh", "install.sh"]) {
+    writeFile(join(repo, source, path), "signed");
+  }
+  gitIn(repo, "init", "--quiet");
+  gitIn(repo, "add", ".");
+  gitIn(repo, "commit", "--quiet", "-m", "driver");
+  signedPackage(join(root, "signed"), platform, files, { sourceTree: gitIn(repo, "rev-parse", `HEAD:${source}`) });
+  for (const path of changed) writeFile(join(repo, source, path), "changed after signing");
+  gitIn(repo, "add", ".");
+  gitIn(repo, "commit", "--quiet", "-m", "change");
+  return stage(root, target, { repoRoot: repo, sourceTree: undefined });
+}
+
+const macosDriver = {
+  platform: "macos",
+  source: "drivers/macos",
+  target: "aarch64-apple-darwin",
+  files: { "FerryxMic.driver/Contents/Info.plist": "<plist/>" },
+};
+
+test("a macOS driver stays valid when only its test scripts changed after signing", (t) => {
+  const changed = ["FerryxMic/install.sh", "FerryxMic/uninstall.sh", "FerryxMic/tests/checkpoint/run.sh", "FerryxMic/tests/new.sh"];
+  assert.equal(stageAfterChange(t, { ...macosDriver, changed }).staged, true);
+});
+
+test("a macOS driver is rejected when anything else changed after signing", (t) => {
+  for (const path of ["FerryxMic/src/driver.cpp", "FerryxMic/build.sh", "third_party/libASPL/src/Device.cpp", "FerryxMic/src/install.sh", "install.sh"]) {
+    assert.throws(
+      () => stageAfterChange(t, { ...macosDriver, changed: ["FerryxMic/install.sh", path] }),
+      (error) => error.message.includes(`(changed: ${path})`) && /sign the current driver again/.test(error.message),
+      path,
+    );
+  }
+});
+
+test("a macOS driver whose recorded source tree is not in the clone is rejected", (t) => {
+  const root = tempDir(t);
+  signedPackage(join(root, "signed"), "macos", macosDriver.files, { sourceTree: "2".repeat(40) });
+  assert.throws(() => stage(root, "aarch64-apple-darwin"), /cannot compare them.*sign the current driver again/s);
+});
+
+test("a Windows driver is rejected when any source file changed after signing", (t) => {
+  const windowsDriver = { platform: "windows", source: "drivers/windows/FerryxMic", target: "x86_64-pc-windows-msvc", files: windowsFiles };
+  assert.throws(() => stageAfterChange(t, { ...windowsDriver, changed: ["install.sh"] }), /sign the current driver again/);
 });
 
 test("a manifest for the other platform is rejected", (t) => {
@@ -341,11 +400,7 @@ test("the macOS signing script refuses a prebuilt bundle not built from HEAD's d
   const repo = join(root, "repo");
   const env = { ...process.env };
   for (const name of ["CI", "GITHUB_ACTIONS", "FERRYX_MAC_SIGNING_IDENTITY", "FERRYX_NOTARY_PROFILE"]) delete env[name];
-  const git = (...args) => {
-    const res = spawnSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args], { encoding: "utf8" });
-    assert.equal(res.status, 0, res.stderr);
-    return res.stdout.trim();
-  };
+  const git = (...args) => gitIn(repo, ...args);
   const script = join(repo, "scripts/drivers/build-macos-mic.sh");
   const run = (...args) => spawnSync("bash", [script, ...args], { encoding: "utf8", env });
   mkdirSync(dirname(script), { recursive: true });
