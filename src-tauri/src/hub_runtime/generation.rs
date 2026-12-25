@@ -1180,14 +1180,13 @@ pub(super) async fn spawn_generation(
             }),
         ));
     }
-    // Lane events run as model turns only in the supervisor engine with its work tools, whatever
-    // chat platform is configured. Without an engine (a hub without `FERRYX_HUB_MHC_SUPERVISOR`)
-    // they go to the owner through the report gate as received: no other model answers them,
-    // and none is stranded.
+    // Lane events run as model turns only on the supervisor core with its work tools, whatever
+    // chat platform is configured. Without a core they go to the owner through the report gate as
+    // received: no other model answers them, and none is stranded.
     {
         let pool = launch.hub.pool.clone();
         let (owner, fallback) = (lead_owner.clone(), lead_fallback.clone());
-        let engine = mhc_supervisor.clone();
+        let engine = core_conversation();
         let relay_supervisor = Arc::clone(&supervisor);
         tasks.push(ferryx_foundation::task::spawn(
             ferryx_hub::running_bot::carry(async move {
@@ -1211,8 +1210,8 @@ pub(super) async fn spawn_generation(
     // The project assistant wakes the engine only when a project changed: on every nudge (a lane
     // event, a lane PR write, a changed PR lane, applied goal state) and on its fallback tick.
     // Each tick reads the pause flag and the settings, so `ferryx-cli supervisor assistant`
-    // takes effect without a restart. Without an engine there is no assistant.
-    if let Some(engine) = mhc_supervisor.clone() {
+    // takes effect without a restart. Without a core there is no assistant.
+    if let Some(engine) = core_conversation() {
         let pool = launch.hub.pool.clone();
         let fleet: Arc<dyn ferryx_hub::meta::mhc_supervisor::FleetSource> =
             Arc::new(panel_autonomy::FullFleet {
@@ -1281,7 +1280,7 @@ pub(super) async fn spawn_generation(
                 runtime.model(),
             ))) as Arc<dyn ferryx_hub::secretary::brief::BriefPhraser>
         });
-        let brief_engine = mhc_supervisor.clone();
+        let brief_engine = core_conversation();
         tasks.push(ferryx_foundation::task::spawn(ferryx_hub::running_bot::carry(async move {
             // The Projects section of the briefs, written by the project assistant.
             let projects = match brief_engine {
@@ -1540,4 +1539,10 @@ pub(super) async fn post_telegram_delivery(chat_id: &str, text: &str) -> ferryx_
 
 pub(super) fn home_dir() -> std::path::PathBuf {
     ferryx_hub::hub_env::home().unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+/// The supervisor core as the hub's own conversations use it, when it started.
+fn core_conversation() -> Option<Arc<dyn ferryx_hub::chat::owner_turn::Conversation>> {
+    ferryx_hub::supervisor::core_agent::installed()
+        .map(|core| core as Arc<dyn ferryx_hub::chat::owner_turn::Conversation>)
 }

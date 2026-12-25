@@ -3987,7 +3987,8 @@ mod tests {
             )
             .await;
             let (harness, supervisor) = system::engine(tag, &pool);
-            let turns = SystemTurns::new(pool.clone(), supervisor, system::dm());
+            let turns =
+                SystemTurns::new(pool.clone(), std::sync::Arc::new(supervisor), system::dm());
             assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
             turns.settled().await;
             let engine = system::system_prompts(&harness);

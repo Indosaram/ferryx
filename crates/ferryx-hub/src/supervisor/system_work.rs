@@ -35,7 +35,7 @@ use super::app_work::{AppTurnGuard, AppWorkTools, OwnerChannel};
 use super::{ChannelProvider, SupervisorRuntime};
 use crate::chat::session::SessionKey;
 use crate::meta::mhc_profile::ConversationScope;
-use crate::meta::mhc_supervisor::MhcSupervisor;
+use crate::chat::owner_turn::Conversation;
 use crate::supervisor::session_tools::SessionTools;
 use crate::supervisor::work_call::{WorkToolHandler, WorkToolRejection, WorkToolRequest};
 use crate::report_gate::{self, Decision, Report, Salience};
@@ -233,14 +233,14 @@ pub(crate) fn comparable_path(path: &str) -> String {
 /// gate to the session the batch was addressed to.
 pub struct SystemTurns {
     pool: SqlitePool,
-    supervisor: MhcSupervisor,
+    supervisor: Arc<dyn Conversation>,
     /// The owner DM lead: a batch addressed to it is owner-urgent.
     lead: String,
     busy: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl SystemTurns {
-    pub fn new(pool: SqlitePool, supervisor: MhcSupervisor, lead: String) -> Self {
+    pub fn new(pool: SqlitePool, supervisor: Arc<dyn Conversation>, lead: String) -> Self {
         Self {
             pool,
             supervisor,
@@ -277,15 +277,16 @@ impl SystemTurns {
             let _busy = busy;
             let request_id = uuid::Uuid::new_v4().to_string();
             let turn =
-                AppTurnGuard::begin_on(&supervisor.turns(), SYSTEM_TURNS, &request_id, &text);
+                AppTurnGuard::begin_on(supervisor.runtime().turns(), SYSTEM_TURNS, &request_id, &text);
             let reply = crate::usage::with_cause(
                 crate::usage::CallCause::new(SYSTEM_TURN_SOURCE),
-                supervisor.converse_in_turn(&system_scope(), Some(turn.token()), &text),
+                supervisor.converse(&system_scope(), turn.token(), &text),
             )
             .await;
             drop(turn);
             match reply {
                 Ok(reply) => {
+                    let reply = crate::supervisor::project_record::strip_record_blocks(&reply);
                     if let Err(error) = report(&pool, &key, &text, &reply, urgent).await {
                         tracing::warn!(%error, "the system turn's reply was not queued");
                     }
@@ -431,7 +432,7 @@ pub async fn serve_without_engine(pool: SqlitePool, rt: Arc<SupervisorRuntime>, 
 }
 
 /// The engine's lane-event loop: every 5 s one [`SystemTurns::tick`].
-pub async fn serve(pool: SqlitePool, supervisor: MhcSupervisor, lead: String) {
+pub async fn serve(pool: SqlitePool, supervisor: Arc<dyn Conversation>, lead: String) {
     let turns = SystemTurns::new(pool, supervisor, lead);
     let mut ticks = tokio::time::interval(std::time::Duration::from_secs(5));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -448,6 +449,8 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use serde_json::json;
+
+    use crate::meta::mhc_supervisor::MhcSupervisor;
 
     use super::*;
     use crate::meta::mhc_supervisor::tests::{all_capabilities, Harness};
@@ -585,7 +588,7 @@ pub(crate) mod tests {
         let pool = owner_pool().await;
         queue_event(&pool, &dm(), "action_loop", "WORK on the failing build").await;
         let (harness, supervisor) = engine("system-cutover", &pool);
-        let turns = SystemTurns::new(pool.clone(), supervisor, dm());
+        let turns = SystemTurns::new(pool.clone(), Arc::new(supervisor), dm());
         assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
         turns.settled().await;
         let prompts = system_prompts(&harness);
@@ -621,7 +624,7 @@ pub(crate) mod tests {
             .unwrap();
         queue_event(&pool, &dm(), "action_loop", "item").await;
         let (harness, supervisor) = engine("system-upgraded", &pool);
-        let turns = SystemTurns::new(pool.clone(), supervisor, dm());
+        let turns = SystemTurns::new(pool.clone(), Arc::new(supervisor), dm());
         assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
         turns.settled().await;
         assert_eq!(system_prompts(&harness).len(), 1);
@@ -710,7 +713,7 @@ pub(crate) mod tests {
         queue_event(&pool, &home(), "action_loop", routine).await;
         let (harness, supervisor) = engine("system-failed", &pool);
         harness.fail_launches(true);
-        let turns = SystemTurns::new(pool.clone(), supervisor, dm());
+        let turns = SystemTurns::new(pool.clone(), Arc::new(supervisor), dm());
         // A failed launch ends its turn at once; the next batch still waits for the next tick.
         assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
         turns.settled().await;
@@ -832,7 +835,7 @@ pub(crate) mod tests {
         let pool = owner_pool().await;
         queue_event(&pool, &dm(), "inbox_urgent", "SAY_NOTHING").await;
         let (harness, supervisor) = engine("system-silent", &pool);
-        let turns = SystemTurns::new(pool.clone(), supervisor, dm());
+        let turns = SystemTurns::new(pool.clone(), Arc::new(supervisor), dm());
         assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
         turns.settled().await;
         assert_eq!(system_prompts(&harness).len(), 1);
@@ -850,7 +853,7 @@ pub(crate) mod tests {
         queue_event(&pool, &dm(), "inbox_urgent", body).await;
         queue_event(&pool, &home(), "action_loop", body).await;
         let (_harness, supervisor) = engine("system-salience", &pool);
-        let turns = SystemTurns::new(pool.clone(), supervisor, dm());
+        let turns = SystemTurns::new(pool.clone(), Arc::new(supervisor), dm());
         // One system turn at a time: the second batch waits for the next tick.
         assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
         turns.settled().await;

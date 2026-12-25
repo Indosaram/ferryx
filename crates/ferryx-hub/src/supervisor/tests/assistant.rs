@@ -181,13 +181,13 @@ async fn rig(tag: &str) -> Rig {
     let lane = Arc::clone(&prs);
     let assistant = AssistantLoop::new(
         pool.clone(),
-        supervisor.clone(),
+        Arc::new(supervisor.clone()),
         fleet.clone(),
         Arc::new(move || lane.lock().unwrap().clone()),
         Some(HOME.to_owned()),
         None,
     );
-    let brief = AssistantBrief::new(pool.clone(), supervisor.clone(), Some(HOME.to_owned()));
+    let brief = AssistantBrief::new(pool.clone(), Arc::new(supervisor.clone()), Some(HOME.to_owned()));
     let deps = Deps {
         probe: Arc::new(FakeProbe::default()),
         projects: Some(Arc::new(brief)),

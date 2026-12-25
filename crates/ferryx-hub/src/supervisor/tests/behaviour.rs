@@ -1210,7 +1210,7 @@ async fn s15_a_lane_event_runs_once_in_the_engine() {
     let pool = owner_pool().await;
     queue_event(&pool, &dm(), "action_loop", "nightly build failed twice").await;
     let (harness, supervisor) = engine("behaviour-engine", &pool);
-    let turns = SystemTurns::new(pool.clone(), supervisor, dm());
+    let turns = SystemTurns::new(pool.clone(), std::sync::Arc::new(supervisor), dm());
     assert_eq!(turns.tick(Utc::now()).await.unwrap(), 1);
     assert_eq!(
         turns.tick(Utc::now()).await.unwrap(),
@@ -1244,7 +1244,7 @@ async fn s16_on_an_upgraded_hub_lane_events_still_run_in_the_engine() {
         .unwrap();
     queue_event(&pool, &dm(), "action_loop", "nightly build failed twice").await;
     let (harness, supervisor) = engine("behaviour-upgraded", &pool);
-    let turns = SystemTurns::new(pool.clone(), supervisor, dm());
+    let turns = SystemTurns::new(pool.clone(), std::sync::Arc::new(supervisor), dm());
     assert_eq!(
         turns.tick(Utc::now()).await.unwrap(),
         1,

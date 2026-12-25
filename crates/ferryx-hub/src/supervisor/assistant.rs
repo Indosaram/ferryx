@@ -56,7 +56,7 @@ use super::{settings, ChannelProvider, SupervisorError, SupervisorRuntime};
 use crate::chat::reply::is_explicit_silence;
 use crate::lanes::kibitzer::NudgeClock;
 use crate::meta::mhc_profile::ConversationScope;
-use crate::meta::mhc_supervisor::MhcSupervisor;
+use crate::chat::owner_turn::Conversation;
 use crate::supervisor::session_tools::{FleetSource, SessionTools};
 use crate::supervisor::work_call::{WorkToolHandler, WorkToolRejection, WorkToolRequest};
 use crate::report_gate::state_hash;
@@ -738,7 +738,7 @@ pub type PrSource = Arc<dyn Fn() -> Option<PrLane> + Send + Sync>;
 /// [`Self::serve`] ticks on every [`nudge`] and every [`FALLBACK_TICK`].
 pub struct AssistantLoop {
     pool: SqlitePool,
-    supervisor: MhcSupervisor,
+    supervisor: Arc<dyn Conversation>,
     fleet: Arc<dyn FleetSource>,
     prs: PrSource,
     /// The owner home the supervisor's enablement is checked against
@@ -752,7 +752,7 @@ pub struct AssistantLoop {
 impl AssistantLoop {
     pub fn new(
         pool: SqlitePool,
-        supervisor: MhcSupervisor,
+        supervisor: Arc<dyn Conversation>,
         fleet: Arc<dyn FleetSource>,
         prs: PrSource,
         owner_home: Option<String>,
@@ -853,7 +853,7 @@ impl AssistantLoop {
         let wake_id =
             begin_wake(&self.pool, project, &digest.hash, &digest.text, cause, now).await?;
         let turn = AppTurnGuard::begin_on(
-            &self.supervisor.turns(),
+            self.supervisor.runtime().turns(),
             ASSISTANT_TURNS,
             &format!("wake-{wake_id}"),
             &message,
@@ -861,7 +861,7 @@ impl AssistantLoop {
         let reply = crate::usage::with_cause(
             crate::usage::CallCause::new(WAKE_CAUSE),
             self.supervisor
-                .converse_raw(&assistant_scope(), Some(turn.token()), &message),
+                .converse_raw(&assistant_scope(), turn.token(), &message),
         )
         .await;
         drop(turn);
@@ -938,14 +938,14 @@ impl AssistantLoop {
 /// window occurrence, at most three a day (the morning brief and two extra windows).
 pub struct AssistantBrief {
     pool: SqlitePool,
-    supervisor: MhcSupervisor,
+    supervisor: Arc<dyn Conversation>,
     /// The owner home the supervisor's enablement is checked against
     /// ([`settings::is_enabled`]).
     owner_home: Option<String>,
 }
 
 impl AssistantBrief {
-    pub fn new(pool: SqlitePool, supervisor: MhcSupervisor, owner_home: Option<String>) -> Self {
+    pub fn new(pool: SqlitePool, supervisor: Arc<dyn Conversation>, owner_home: Option<String>) -> Self {
         Self {
             pool,
             supervisor,
@@ -954,7 +954,7 @@ impl AssistantBrief {
     }
 
     /// The section, or `None` when nothing may or needs to be said. The reply comes through
-    /// [`MhcSupervisor::converse_in_turn`], so it never carries a record block; an explicit
+    /// [`Conversation::converse`] and is stripped of record blocks; an explicit
     /// silence or an empty reply is `None` and kept as delivered ([`ProjectBrief::delivered`]),
     /// a failed turn (logged) is `None` and kept as nothing.
     async fn section(
@@ -999,7 +999,7 @@ impl AssistantBrief {
             return Ok(None);
         }
         let turn = AppTurnGuard::begin_on(
-            &self.supervisor.turns(),
+            self.supervisor.runtime().turns(),
             ASSISTANT_TURNS,
             &format!("brief-{}", stamp(now)),
             &message,
@@ -1007,7 +1007,7 @@ impl AssistantBrief {
         let reply = crate::usage::with_cause(
             crate::usage::CallCause::new(BRIEF_CAUSE),
             self.supervisor
-                .converse_in_turn(&assistant_scope(), Some(turn.token()), &message),
+                .converse(&assistant_scope(), turn.token(), &message),
         )
         .await;
         drop(turn);
@@ -1018,6 +1018,7 @@ impl AssistantBrief {
                 return Ok(None);
             }
         };
+        let reply = project_record::strip_record_blocks(&reply);
         let text = reply.trim();
         let section = ProjectSection {
             text: text.to_owned(),
@@ -2197,7 +2198,7 @@ mod loop_tests {
         fleet.set(vec![session("working", "task", None)]);
         let assistant = AssistantLoop::new(
             pool.clone(),
-            supervisor,
+            Arc::new(supervisor),
             fleet.clone(),
             Arc::new(|| None::<PrLane>),
             Some(HOME.to_owned()),
@@ -2906,7 +2907,7 @@ mod brief_tests {
             Arc::new(AssistantWorkTools::new(pool.clone(), Arc::clone(&runtime))),
             runtime,
         );
-        let brief = AssistantBrief::new(pool.clone(), supervisor, Some(HOME.to_owned()));
+        let brief = AssistantBrief::new(pool.clone(), Arc::new(supervisor), Some(HOME.to_owned()));
         Deps {
             probe: Arc::new(FakeProbe::default()),
             projects: Some(Arc::new(brief)),

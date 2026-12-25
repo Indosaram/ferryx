@@ -40,6 +40,17 @@ pub trait Conversation: Send + Sync {
         message: &str,
     ) -> std::result::Result<String, String>;
 
+    /// [`Self::converse`] with the reply as the agent wrote it, record blocks included; only the
+    /// project assistant's wake reads them.
+    async fn converse_raw(
+        &self,
+        scope: &ConversationScope,
+        turn: u64,
+        message: &str,
+    ) -> std::result::Result<String, String> {
+        self.converse(scope, turn, message).await
+    }
+
     /// [`Self::converse`] for a whole turn request; the reply carries the question a core ended on.
     async fn converse_request(
         &self,
@@ -76,6 +87,17 @@ impl Conversation for crate::meta::mhc_supervisor::MhcSupervisor {
         message: &str,
     ) -> std::result::Result<String, String> {
         self.converse_in_turn(scope, Some(turn), message)
+            .await
+            .map_err(|fault| format!("{}: {fault}", fault.code()))
+    }
+
+    async fn converse_raw(
+        &self,
+        scope: &ConversationScope,
+        turn: u64,
+        message: &str,
+    ) -> std::result::Result<String, String> {
+        crate::meta::mhc_supervisor::MhcSupervisor::converse_raw(self, scope, Some(turn), message)
             .await
             .map_err(|fault| format!("{}: {fault}", fault.code()))
     }
