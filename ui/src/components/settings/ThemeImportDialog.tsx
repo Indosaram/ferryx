@@ -1,5 +1,6 @@
 import { useMemo, useRef, useState } from "react";
 import { FileUp, Image as ImageIcon, Upload, X } from "lucide-react";
+import { toast } from "sonner";
 
 import type { ThemeDocumentV1, ThemeValidationError } from "../../lib/themeDocument";
 import { RESERVED_THEME_IDS, resolveDocumentRoles } from "../../lib/themePalettes";
@@ -118,6 +119,9 @@ export function ThemeImportDialog({
       void saveThemeBackground(doc.id, backgroundFile.file, {
         fileName: backgroundFile.file.name,
         mimeType: backgroundFile.mimeType,
+      }).then((result) => {
+        // The dialog is closed by now.
+        if (!result.ok) toast.error(`Imported ${doc.name}, but there was a problem with its wallpaper: ${result.message}`);
       });
     }
     onImport(doc);

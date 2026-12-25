@@ -1,10 +1,11 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { setPublishedEnvironmentThemes } from "../../lib/appearanceSettings";
 import { getStandardThemeColors, themeDefinitionToDocument } from "../../lib/themePalettes";
 import { ThemeImportDialog } from "./ThemeImportDialog";
 
-afterEach(() => { cleanup(); setPublishedEnvironmentThemes([]); });
+afterEach(() => { cleanup(); setPublishedEnvironmentThemes([]); vi.unstubAllGlobals(); });
 
 function paste(raw: unknown, ids: string[] = []) {
   const onImport = vi.fn();
@@ -84,6 +85,20 @@ describe("ThemeImportDialog canonical import", () => {
     fireEvent.click(screen.getByRole("button", { name: "Import & activate" }));
     expect(onImport).toHaveBeenCalledOnce();
     expect(onImport.mock.calls[0][0].id).toBe("pasted");
+  });
+
+  it("reports a wallpaper that could not be saved after the dialog closed", async () => {
+    vi.stubGlobal("indexedDB", { open: () => { throw new Error("storage denied"); } });
+    const reported = new Promise<unknown>((resolve) => {
+      vi.spyOn(toast, "error").mockImplementation((message) => { resolve(message); return "wallpaper"; });
+    });
+    const onImport = paste({ name: "Papered", appearance: "dark", canvas: "#121212", accent: "#aaaaee" });
+    const wallpaper = new File(["png"], "papered.png", { type: "image/png" });
+    fireEvent.change(screen.getByLabelText("Choose theme JSON or VS Code theme file"), { target: { files: [wallpaper] } });
+    await screen.findByText("Wallpaper attached: papered.png");
+    fireEvent.click(screen.getByRole("button", { name: "Import & activate" }));
+    expect(onImport).toHaveBeenCalledOnce();
+    expect(await reported).toContain("Papered");
   });
 
   it("replaces a user-owned collision without changing its identity", () => {

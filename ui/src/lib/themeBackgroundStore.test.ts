@@ -94,4 +94,19 @@ describe("theme background store with IndexedDB", () => {
     await changed;
     expect(await second.loadThemeBackgroundRecord("dusk")).toBeNull();
   });
+
+  it.each(["open", "write"] as const)("reports a failed %s but keeps the image for this run", async (step) => {
+    const store = await openWindow();
+    const onChange = vi.fn();
+    cleanups.push(store.subscribeThemeBackgrounds(onChange));
+    idb.failures[step] = true;
+    expect(await store.saveThemeBackground("dusk", image("one"))).toMatchObject({ ok: false });
+    expect(onChange).toHaveBeenCalledOnce();
+    expect(store.hasCachedThemeBackground("dusk")).toBe(true);
+    expect(await store.deleteThemeBackground("dusk")).toMatchObject({ ok: false });
+
+    idb.failures[step] = false;
+    expect(await store.saveThemeBackground("dusk", image("one"))).toMatchObject({ ok: true });
+    expect(await store.deleteThemeBackground("dusk")).toEqual({ ok: true });
+  });
 });

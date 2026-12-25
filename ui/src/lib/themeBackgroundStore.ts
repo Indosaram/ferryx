@@ -197,8 +197,11 @@ export async function saveThemeBackground(
   memoryStore.set(themeId, record);
   revokeCachedUrl(themeId);
 
-  await writeStore(themeId, (store) => store.put(record));
+  const committed = await writeStore(themeId, (store) => store.put(record));
   notifyListeners();
+  if (!committed) {
+    return { ok: false, message: "The background image could not be saved, so it will be missing after a restart." };
+  }
   return { ok: true, record };
 }
 
@@ -270,11 +273,12 @@ export function hasCachedThemeBackground(themeId: string): boolean {
   return memoryStore.has(themeId);
 }
 
-export async function deleteThemeBackground(themeId: string): Promise<void> {
+export async function deleteThemeBackground(themeId: string): Promise<{ ok: true } | { ok: false; message: string }> {
   memoryStore.delete(themeId);
   revokeCachedUrl(themeId);
-  await writeStore(themeId, (store) => store.delete(themeId));
+  const committed = await writeStore(themeId, (store) => store.delete(themeId));
   notifyListeners();
+  return committed ? { ok: true } : { ok: false, message: "The theme's background image could not be deleted from storage." };
 }
 
 export function _resetThemeBackgroundStoreForTest(): void {

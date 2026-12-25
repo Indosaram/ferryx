@@ -732,7 +732,9 @@ export function ThemeLibrary({
                 aria-label={`Delete ${theme.name}`}
                 onClick={() => {
                   clearThemeDraftPreview();
-                  void deleteThemeBackground(theme.id);
+                  void deleteThemeBackground(theme.id).then((result) => {
+                    if (!result.ok) setErrors([{ path: "wallpaper", message: result.message }]);
+                  });
                   updateSettings({
                     themeHalves: {
                       ...(settings.themeHalves?.light && settings.themeHalves.light !== theme.id ? { light: settings.themeHalves.light } : {}),
