@@ -118,10 +118,13 @@ export async function ensureArtifact(
         );
       }
       renameSync(tempPath, targetPath);
+      if (failures.length > 0) {
+        console.warn(`[run-tlc] ${artifact.fileName} came from ${url} because an earlier source failed: ${failures.join("; ")}`);
+      }
       return { path: targetPath, sha256: downloadedSha, status: "downloaded", artifact };
     } catch (error) {
       if (tempPath) rmSync(tempPath, { force: true });
-      failures.push(error.message);
+      failures.push(error.message.includes(url) ? error.message : `${url}: ${error.message}`);
     }
   }
   throw new Error(failures.join("; "));

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -159,7 +159,16 @@ test("a source without the pinned bytes is passed over, and only those bytes are
   ).rejects.toThrow("SHA-256 mismatch");
   expect(readdirSync(cacheDir)).toEqual([]);
 
-  const fetched = await ensureArtifact(artifact, { cacheDir, fetchImpl });
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  let warnings;
+  let fetched;
+  try {
+    fetched = await ensureArtifact(artifact, { cacheDir, fetchImpl });
+    warnings = warn.mock.calls.flat().join("\n");
+  } finally {
+    warn.mockRestore();
+  }
+  for (const url of artifact.urls) expect(warnings).toContain(url);
   expect(fetched.status).toBe("downloaded");
   expect(readFileSync(fetched.path, "utf8")).toBe(pinned);
 });
