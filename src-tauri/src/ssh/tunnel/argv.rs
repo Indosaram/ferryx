@@ -663,7 +663,12 @@ fn normalize_identity(raw: &str) -> Result<String, IpcError> {
     if path.contains('%') {
         return Err(unsupported("identity_file_token"));
     }
-    let path = PathBuf::from(path);
+    // Windows reads both separators, and `-G` echoes whichever each source used.
+    let path = PathBuf::from(if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path
+    });
     Ok(if path.is_absolute() {
         path
     } else {
