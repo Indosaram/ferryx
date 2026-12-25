@@ -14627,7 +14627,7 @@ impl RemoteServerHandle {
                 token,
                 address.to_string(),
             ),
-            None => machine_key_relay_client(&state, url, identity.clone(), address),
+            None => machine_key_relay_client(&state, &url, identity.clone(), address),
         };
         Ok(client
             .with_machine_id(&identity.machine_id)

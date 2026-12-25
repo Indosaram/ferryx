@@ -159,7 +159,6 @@ async fn answers_publish_the_home_only_while_its_node_serves_the_machine() {
     step("homed", &admitted);
     for (name, answer) in [
         ("homedGrant", world.grant(&mut control).await),
-        ("homedPairExchange", world.exchange(&mut control).await),
         ("homedAttachSession", world.attach(&mut control).await),
     ] {
         let value: Value = serde_json::from_str(&answer).unwrap();

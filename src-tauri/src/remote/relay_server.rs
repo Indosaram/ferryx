@@ -15309,7 +15309,7 @@ pub(crate) mod tests {
         let state = test_state(vec![]);
         let machine_id = "stub-unavailable-machine";
         let device_token = "valid-device-token-must-not-bypass-unavailable";
-        let (_, mut notices, _grants) = state.register_control_channel(machine_id.into());
+        let (generation, mut notices, _grants) = state.register_control_channel(machine_id.into());
         state.register_device_token(machine_id, device_token);
 
         let (base, relay) =
