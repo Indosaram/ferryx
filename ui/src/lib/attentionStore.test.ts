@@ -1,9 +1,22 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const tauriMocks = vi.hoisted(() => ({
+  isTauri: false,
+  getAttentionSnapshot: vi.fn(async () => EMPTY_ATTENTION_SNAPSHOT),
+  onAttentionSnapshotUpdated: vi.fn(async () => () => undefined),
+}));
+
+vi.mock("./tauri", () => ({
+  isTauriRuntime: () => tauriMocks.isTauri,
+  getAttentionSnapshot: () => tauriMocks.getAttentionSnapshot(),
+  onAttentionSnapshotUpdated: () => tauriMocks.onAttentionSnapshotUpdated(),
+}));
 
 import { EMPTY_ATTENTION_SNAPSHOT, type AttentionSnapshot } from "./attentionTypes";
 import {
   getAttentionSnapshot,
   overlayAttentionOnPaneActivity,
+  overlayAttentionOnWorktreeSummaries,
   resetAttentionStoreForTests,
   setAttentionSnapshotForTests,
   subscribeAttentionSnapshot,
@@ -49,7 +62,13 @@ function makeSnapshot(revision: number, kind: "approval" | "completed" | "bell" 
 }
 
 describe("attentionStore", () => {
+  beforeEach(() => {
+    tauriMocks.isTauri = false;
+    vi.clearAllMocks();
+  });
+
   afterEach(() => {
+    vi.unstubAllEnvs();
     resetAttentionStoreForTests();
   });
 
@@ -105,5 +124,63 @@ describe("attentionStore", () => {
       },
     );
     expect(overlaid.s1?.state).toBe("working");
+  });
+
+  it("does not invoke desktop attention snapshot IPC in native mobile shell (isTauriRuntime=true, isMobileCompanion=true)", () => {
+    tauriMocks.isTauri = true;
+    vi.stubEnv("VITE_FERRYX_MOBILE", "1");
+
+    const stop = subscribeAttentionSnapshot(() => undefined);
+    expect(tauriMocks.getAttentionSnapshot).not.toHaveBeenCalled();
+    expect(tauriMocks.onAttentionSnapshotUpdated).not.toHaveBeenCalled();
+    stop();
+  });
+
+  it("normalizes Windows backslash, verbatim prefix, trailing slash, and drive-case paths in overlayAttentionOnWorktreeSummaries", () => {
+    const worktrees = [
+      { path: "C:\\Users\\Sook\\ferryx", head: "abc", branch: "main" },
+      { path: "D:/Projects/Repo/", head: "def", branch: "feat" },
+    ] as unknown as readonly import("./types").Worktree[];
+
+    const sessions = {
+      s1: {
+        id: "s1",
+        cwd: "\\\\?\\c:\\users\\sook\\ferryx\\",
+        worktreePath: "\\\\?\\c:\\users\\sook\\ferryx\\",
+        workspaceId: "ws-1",
+        backendSessionId: "b-1",
+      },
+      s2: {
+        id: "s2",
+        cwd: "d:\\projects\\repo",
+        workspaceId: "ws-1",
+        backendSessionId: "b-2",
+      },
+    } as unknown as Record<string, import("./types").TerminalSession>;
+
+    const baseSnap = makeSnapshot(5, "approval");
+    const item2 = {
+      ...baseSnap.items[0],
+      key: { type: "session" as const, hostId: "local", backendSessionId: "b-2" },
+      kind: "completed" as const,
+      shelf: "center" as const,
+    };
+    const snapshot: AttentionSnapshot = {
+      ...baseSnap,
+      items: [baseSnap.items[0], item2],
+      stage: [baseSnap.items[0]],
+      center: [item2],
+    };
+
+    const overlaid = overlayAttentionOnWorktreeSummaries(snapshot, worktrees, sessions, {});
+    expect(overlaid["C:\\Users\\Sook\\ferryx"]).toMatchObject({
+      hasWaiting: true,
+      waitingCount: 1,
+    });
+    expect(overlaid["D:/Projects/Repo/"]).toMatchObject({
+      hasDone: true,
+      doneCount: 1,
+      hasUnread: true,
+    });
   });
 });

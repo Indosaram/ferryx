@@ -477,5 +477,59 @@ describe("PhoneAlertsSettings", () => {
     expect(request).not.toHaveBeenCalled();
     expect(screen.getByText("Phone alerts could not be turned on. Try again.")).toBeInTheDocument();
   });
+
+  it("omits unset phoneLoudness keys locally while posting explicit null to reset a gateway override back to default", async () => {
+    const request = gateway();
+    await act(async () => { render(<PhoneAlertsSettings hostId="host-a" request={request} />); });
+    await act(async () => { fireEvent.click(screen.getByRole("switch", { name: "Phone alerts" })); });
+    request.mockClear();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("combobox", { name: "Decision loudness" }));
+    });
+    await act(async () => {
+      fireEvent.click(await screen.findByRole("option", { name: "Decision: Passive" }));
+    });
+    expect(loadNotificationSettings().phoneLoudness).toEqual({ decision: "passive" });
+    expect(request).toHaveBeenLastCalledWith(
+      "/api/v1/push/preferences",
+      expect.objectContaining({
+        body: JSON.stringify({
+          phoneNeedsInput: true,
+          phoneFinishedMode: "longTurns",
+          phoneErrorEnabled: true,
+          phoneLoudness: { decision: "passive" },
+        }),
+      }),
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("combobox", { name: "Error loudness" }));
+    });
+    await act(async () => {
+      fireEvent.click(await screen.findByRole("option", { name: "Error: Time Sensitive" }));
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("combobox", { name: "Decision loudness" }));
+    });
+    await act(async () => {
+      fireEvent.click(await screen.findByRole("option", { name: "Decision: Default" }));
+    });
+
+    expect(loadNotificationSettings().phoneLoudness).toEqual({ error: "timeSensitive" });
+    expect("decision" in loadNotificationSettings().phoneLoudness).toBe(false);
+    expect(request).toHaveBeenLastCalledWith(
+      "/api/v1/push/preferences",
+      expect.objectContaining({
+        body: JSON.stringify({
+          phoneNeedsInput: true,
+          phoneFinishedMode: "longTurns",
+          phoneErrorEnabled: true,
+          phoneLoudness: { decision: null, error: "timeSensitive" },
+        }),
+      }),
+    );
+  });
 });
 

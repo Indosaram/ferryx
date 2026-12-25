@@ -6810,20 +6810,34 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         &self,
         presence: DesktopPresenceUpdate,
     ) -> Result<(), IpcError> {
+        self.update_desktop_presence_native(presence)
+            .await
+            .map(|_| ())
+    }
+
+    /// Like [`Self::update_desktop_presence`], returning `Ok(true)` when the daemon accepted
+    /// `UpdateDesktopPresence` natively and `Ok(false)` when it fell back to legacy
+    /// `RemoteSetWindowFocused`.
+    pub async fn update_desktop_presence_native(
+        &self,
+        presence: DesktopPresenceUpdate,
+    ) -> Result<bool, IpcError> {
         let fallback_focused = presence.any_focused && presence.active_recently;
         let resp = self
             .send_request(DaemonRequest::UpdateDesktopPresence { presence })
             .await?;
         match resp {
-            DaemonResponse::UpdateDesktopPresenceOk => Ok(()),
+            DaemonResponse::UpdateDesktopPresenceOk => Ok(true),
             DaemonResponse::Error { code: None, .. } => {
-                self.remote_set_window_focused(fallback_focused).await
+                self.remote_set_window_focused(fallback_focused).await?;
+                Ok(false)
             }
             DaemonResponse::Error {
                 code: Some(ref code),
                 ..
             } if matches!(code.as_str(), "UNKNOWN_REQUEST" | "UNSUPPORTED") => {
-                self.remote_set_window_focused(fallback_focused).await
+                self.remote_set_window_focused(fallback_focused).await?;
+                Ok(false)
             }
             DaemonResponse::Error { message, .. } => {
                 Err(IpcError::new(IpcErrorCode::InternalError, message))
@@ -7049,6 +7063,7 @@ mod desktop_presence_tests {
                 active_recently: true,
                 observed_session: Some("local:s1".into()),
                 windows,
+                privacy_silence: false,
             });
             let (_, res) =
                 tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(peer, action) })

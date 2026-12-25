@@ -102,38 +102,61 @@ pub(crate) fn session_matches(candidate: &str, ack_target: &str) -> bool {
     false
 }
 
+enum OutboundApnsJob {
+    Send {
+        state: Arc<RemoteGatewayState>,
+        sender: crate::remote::apns::SharedApns,
+        sub: ApnsSubscription,
+        payload: crate::remote::apns::ApnsPayload,
+        log_context: &'static str,
+        done: Option<oneshot::Sender<()>>,
+    },
+    #[cfg(test)]
+    Barrier(oneshot::Sender<()>),
+}
+
+struct DispatchAck {
+    enqueued: usize,
+    completions: Vec<oneshot::Receiver<()>>,
+}
+
 enum PushCommand {
     DispatchDecision {
         state: Weak<RemoteGatewayState>,
         session_refs: Vec<String>,
         episode_id: String,
         now: Instant,
-        reply: oneshot::Sender<usize>,
+        track_completion: bool,
+        reply: oneshot::Sender<DispatchAck>,
     },
     DispatchAttention {
         state: Weak<RemoteGatewayState>,
         edge: AttentionEdge,
         now: Instant,
-        reply: oneshot::Sender<usize>,
+        track_completion: bool,
+        reply: oneshot::Sender<DispatchAck>,
     },
     FlushAlertBatch {
         state: Weak<RemoteGatewayState>,
         key: String,
         now: Instant,
-        reply: oneshot::Sender<usize>,
+        track_completion: bool,
+        reply: oneshot::Sender<DispatchAck>,
     },
     DispatchGoalReport {
         state: Weak<RemoteGatewayState>,
         notice: ReportNotice,
         report: ReportPush,
         now: Instant,
-        reply: oneshot::Sender<usize>,
+        track_completion: bool,
+        reply: oneshot::Sender<DispatchAck>,
     },
     DispatchChatReply {
         state: Weak<RemoteGatewayState>,
         push: ChatReplyPush,
         now: Instant,
-        reply: oneshot::Sender<usize>,
+        track_completion: bool,
+        reply: oneshot::Sender<DispatchAck>,
     },
     AcknowledgeSession {
         state: Weak<RemoteGatewayState>,
@@ -145,6 +168,10 @@ enum PushCommand {
         session_ref: String,
         muted: bool,
         reply: oneshot::Sender<()>,
+    },
+    #[cfg(test)]
+    FlushOutbound {
+        reply: oneshot::Sender<Vec<oneshot::Receiver<()>>>,
     },
     #[cfg(test)]
     LastDecision {
@@ -173,7 +200,9 @@ struct PushActorInner {
     structural_keys_by_session: HashMap<String, BTreeSet<String>>,
     alert_last_sent: HashMap<String, Instant>,
     alert_held: HashMap<String, Vec<HeldBatchAlert>>,
+    outbound_queues: HashMap<String, mpsc::UnboundedSender<OutboundApnsJob>>,
     chat_dispatch_seq: u64,
+    goal_dispatch_seq: u64,
 }
 
 impl PushActorInner {
@@ -191,8 +220,80 @@ impl PushActorInner {
             structural_keys_by_session: HashMap::new(),
             alert_last_sent: HashMap::new(),
             alert_held: HashMap::new(),
+            outbound_queues: HashMap::new(),
             chat_dispatch_seq: 0,
+            goal_dispatch_seq: 0,
         }
+    }
+
+    fn enqueue_outbound(
+        &mut self,
+        state: &Arc<RemoteGatewayState>,
+        device_id: &str,
+        job: OutboundApnsJob,
+    ) {
+        let job = if let Some(tx) = self.outbound_queues.get(device_id) {
+            match tx.send(job) {
+                Ok(()) => return,
+                Err(mpsc::error::SendError(returned)) => {
+                    self.outbound_queues.remove(device_id);
+                    returned
+                }
+            }
+        } else {
+            job
+        };
+        if self.outbound_queues.len() >= 64 {
+            self.outbound_queues
+                .retain(|id, tx| !tx.is_closed() && state.auth_manager.live_device(id).is_some());
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel::<OutboundApnsJob>();
+        let _ = tx.send(job);
+        self.outbound_queues.insert(device_id.to_string(), tx);
+        tokio::spawn(async move {
+            while let Some(job) = rx.recv().await {
+                match job {
+                    OutboundApnsJob::Send {
+                        state,
+                        sender,
+                        sub,
+                        payload,
+                        log_context,
+                        done,
+                    } => {
+                        let outcome = state
+                            .push
+                            .dispatch_apns_payload(&sender, &sub, &payload)
+                            .await;
+                        if let SendOutcome::Failed(error) = outcome {
+                            tracing::warn!("{log_context} failed: {error}");
+                        }
+                        if let Some(done) = done {
+                            let _ = done.send(());
+                        }
+                    }
+                    #[cfg(test)]
+                    OutboundApnsJob::Barrier(done) => {
+                        let _ = done.send(());
+                    }
+                }
+            }
+        });
+    }
+
+    #[cfg(test)]
+    fn enqueue_outbound_barriers(&mut self) -> Vec<oneshot::Receiver<()>> {
+        let mut barriers = Vec::with_capacity(self.outbound_queues.len());
+        self.outbound_queues.retain(|_, tx| {
+            let (done_tx, done_rx) = oneshot::channel();
+            if tx.send(OutboundApnsJob::Barrier(done_tx)).is_ok() {
+                barriers.push(done_rx);
+                true
+            } else {
+                false
+            }
+        });
+        barriers
     }
 
     fn is_muted(&self, session_ref: &str, store: &PushStore) -> bool {
@@ -485,6 +586,42 @@ impl PushActor {
         }
     }
 
+    async fn finish_dispatch(rx: oneshot::Receiver<DispatchAck>) -> usize {
+        let Ok(ack) = rx.await else {
+            return 0;
+        };
+        for done in ack.completions {
+            let _ = done.await;
+        }
+        ack.enqueued
+    }
+
+    pub(crate) async fn enqueue_decision(
+        &self,
+        state: &Arc<RemoteGatewayState>,
+        session_refs: &[String],
+        episode_id: String,
+        now: Instant,
+    ) -> usize {
+        self.ensure_started();
+        let (reply, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(PushCommand::DispatchDecision {
+                state: Arc::downgrade(state),
+                session_refs: session_refs.to_vec(),
+                episode_id,
+                now,
+                track_completion: false,
+                reply,
+            })
+            .is_err()
+        {
+            return 0;
+        }
+        Self::finish_dispatch(rx).await
+    }
+
     pub async fn dispatch_decision(
         &self,
         state: &Arc<RemoteGatewayState>,
@@ -501,13 +638,38 @@ impl PushActor {
                 session_refs: session_refs.to_vec(),
                 episode_id,
                 now,
+                track_completion: true,
                 reply,
             })
             .is_err()
         {
             return 0;
         }
-        rx.await.unwrap_or(0)
+        Self::finish_dispatch(rx).await
+    }
+
+    pub(crate) async fn enqueue_attention(
+        &self,
+        state: &Arc<RemoteGatewayState>,
+        edge: AttentionEdge,
+        now: Instant,
+    ) -> usize {
+        self.ensure_started();
+        let (reply, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(PushCommand::DispatchAttention {
+                state: Arc::downgrade(state),
+                edge,
+                now,
+                track_completion: false,
+                reply,
+            })
+            .is_err()
+        {
+            return 0;
+        }
+        Self::finish_dispatch(rx).await
     }
 
     pub async fn dispatch_attention(
@@ -524,13 +686,38 @@ impl PushActor {
                 state: Arc::downgrade(state),
                 edge,
                 now,
+                track_completion: true,
                 reply,
             })
             .is_err()
         {
             return 0;
         }
-        rx.await.unwrap_or(0)
+        Self::finish_dispatch(rx).await
+    }
+
+    pub(crate) async fn enqueue_flush_alert_batch(
+        &self,
+        state: &Arc<RemoteGatewayState>,
+        key: &str,
+        now: Instant,
+    ) -> usize {
+        self.ensure_started();
+        let (reply, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(PushCommand::FlushAlertBatch {
+                state: Arc::downgrade(state),
+                key: key.to_string(),
+                now,
+                track_completion: false,
+                reply,
+            })
+            .is_err()
+        {
+            return 0;
+        }
+        Self::finish_dispatch(rx).await
     }
 
     pub async fn flush_alert_batch(
@@ -547,13 +734,40 @@ impl PushActor {
                 state: Arc::downgrade(state),
                 key: key.to_string(),
                 now,
+                track_completion: true,
                 reply,
             })
             .is_err()
         {
             return 0;
         }
-        rx.await.unwrap_or(0)
+        Self::finish_dispatch(rx).await
+    }
+
+    pub(crate) async fn enqueue_goal_report(
+        &self,
+        state: &Arc<RemoteGatewayState>,
+        notice: &ReportNotice,
+        report: &ReportPush,
+        now: Instant,
+    ) -> usize {
+        self.ensure_started();
+        let (reply, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(PushCommand::DispatchGoalReport {
+                state: Arc::downgrade(state),
+                notice: notice.clone(),
+                report: report.clone(),
+                now,
+                track_completion: false,
+                reply,
+            })
+            .is_err()
+        {
+            return 0;
+        }
+        Self::finish_dispatch(rx).await
     }
 
     pub async fn dispatch_goal_report(
@@ -572,13 +786,14 @@ impl PushActor {
                 notice: notice.clone(),
                 report: report.clone(),
                 now,
+                track_completion: true,
                 reply,
             })
             .is_err()
         {
             return 0;
         }
-        rx.await.unwrap_or(0)
+        Self::finish_dispatch(rx).await
     }
 
     pub async fn dispatch_chat_reply(
@@ -595,13 +810,14 @@ impl PushActor {
                 state: Arc::downgrade(state),
                 push: push.clone(),
                 now,
+                track_completion: true,
                 reply,
             })
             .is_err()
         {
             return 0;
         }
-        rx.await.unwrap_or(0)
+        Self::finish_dispatch(rx).await
     }
 
     pub async fn acknowledge_session(
@@ -625,6 +841,20 @@ impl PushActor {
             return 0;
         }
         rx.await.unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn flush_outbound_for_test(&self) {
+        self.ensure_started();
+        let (reply, rx) = oneshot::channel();
+        if self.tx.send(PushCommand::FlushOutbound { reply }).is_err() {
+            return;
+        }
+        if let Ok(barriers) = rx.await {
+            for done in barriers {
+                let _ = done.await;
+            }
+        }
     }
 
     #[cfg(test)]
@@ -681,9 +911,10 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<PushCommand>, initial_muted: 
                 session_refs,
                 episode_id,
                 now,
+                track_completion,
                 reply,
             } => {
-                let sent = match state.upgrade() {
+                let ack = match state.upgrade() {
                     Some(state) => {
                         handle_dispatch_decision(
                             &mut inner,
@@ -691,63 +922,100 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<PushCommand>, initial_muted: 
                             &session_refs,
                             &episode_id,
                             now,
+                            track_completion,
                         )
                         .await
                     }
-                    None => 0,
+                    None => DispatchAck {
+                        enqueued: 0,
+                        completions: Vec::new(),
+                    },
                 };
-                let _ = reply.send(sent);
+                let _ = reply.send(ack);
             }
             PushCommand::DispatchAttention {
                 state,
                 edge,
                 now,
+                track_completion,
                 reply,
             } => {
-                let sent = match state.upgrade() {
-                    Some(state) => handle_dispatch_attention(&mut inner, &state, &edge, now).await,
-                    None => 0,
+                let ack = match state.upgrade() {
+                    Some(state) => {
+                        handle_dispatch_attention(&mut inner, &state, &edge, now, track_completion)
+                            .await
+                    }
+                    None => DispatchAck {
+                        enqueued: 0,
+                        completions: Vec::new(),
+                    },
                 };
-                let _ = reply.send(sent);
+                let _ = reply.send(ack);
             }
             PushCommand::FlushAlertBatch {
                 state,
                 key,
                 now,
+                track_completion,
                 reply,
             } => {
-                let sent = match state.upgrade() {
-                    Some(state) => handle_flush_alert_batch(&mut inner, &state, &key, now).await,
-                    None => 0,
+                let ack = match state.upgrade() {
+                    Some(state) => {
+                        handle_flush_alert_batch(&mut inner, &state, &key, now, track_completion)
+                            .await
+                    }
+                    None => DispatchAck {
+                        enqueued: 0,
+                        completions: Vec::new(),
+                    },
                 };
-                let _ = reply.send(sent);
+                let _ = reply.send(ack);
             }
             PushCommand::DispatchGoalReport {
                 state,
                 notice,
                 report,
                 now,
+                track_completion,
                 reply,
             } => {
-                let sent = match state.upgrade() {
+                let ack = match state.upgrade() {
                     Some(state) => {
-                        handle_dispatch_goal_report(&mut inner, &state, &notice, &report, now).await
+                        handle_dispatch_goal_report(
+                            &mut inner,
+                            &state,
+                            &notice,
+                            &report,
+                            now,
+                            track_completion,
+                        )
+                        .await
                     }
-                    None => 0,
+                    None => DispatchAck {
+                        enqueued: 0,
+                        completions: Vec::new(),
+                    },
                 };
-                let _ = reply.send(sent);
+                let _ = reply.send(ack);
             }
             PushCommand::DispatchChatReply {
                 state,
                 push,
                 now,
+                track_completion,
                 reply,
             } => {
-                let sent = match state.upgrade() {
-                    Some(state) => handle_dispatch_chat_reply(&mut inner, &state, &push, now).await,
-                    None => 0,
+                let ack = match state.upgrade() {
+                    Some(state) => {
+                        handle_dispatch_chat_reply(&mut inner, &state, &push, now, track_completion)
+                            .await
+                    }
+                    None => DispatchAck {
+                        enqueued: 0,
+                        completions: Vec::new(),
+                    },
                 };
-                let _ = reply.send(sent);
+                let _ = reply.send(ack);
             }
             PushCommand::AcknowledgeSession {
                 state,
@@ -768,6 +1036,10 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<PushCommand>, initial_muted: 
                     None => 0,
                 };
                 let _ = reply.send(sent);
+            }
+            #[cfg(test)]
+            PushCommand::FlushOutbound { reply } => {
+                let _ = reply.send(inner.enqueue_outbound_barriers());
             }
             #[cfg(test)]
             PushCommand::LastDecision {
@@ -795,9 +1067,13 @@ async fn handle_dispatch_decision(
     session_refs: &[String],
     episode_id: &str,
     now: Instant,
-) -> usize {
+    track_completion: bool,
+) -> DispatchAck {
     let Some(sender) = state.push.apns().await else {
-        return 0;
+        return DispatchAck {
+            enqueued: 0,
+            completions: Vec::new(),
+        };
     };
     let visible: Vec<(&String, bool)> = session_refs
         .iter()
@@ -842,7 +1118,8 @@ async fn handle_dispatch_decision(
         }
     }
 
-    let mut sent = 0;
+    let mut enqueued = 0;
+    let mut completions = Vec::new();
     for (sub, refs, loudness) in targets {
         let (agent, worktree) = match refs.as_slice() {
             [only] => {
@@ -859,17 +1136,44 @@ async fn handle_dispatch_decision(
             _ => crate::remote::push_seal::structural_key("decision", "", "decision"),
         };
         let session_keys: Vec<String> = refs.iter().flat_map(|r| session_lookup_keys(r)).collect();
-        inner.record_delivered(&session_keys, &skey, &sub.device_id);
-        let outcome = state
+        match state
             .push
-            .send_apns_with_options(&sender, &sub, &notification, loudness, &skey)
-            .await;
-        if let SendOutcome::Failed(error) = outcome {
-            tracing::warn!("phone push failed: {error}");
+            .prepare_apns_payload_with_options(&sub, &notification, loudness, &skey)
+            .await
+        {
+            Ok(payload) => {
+                inner.record_delivered(&session_keys, &skey, &sub.device_id);
+                let done = if track_completion {
+                    let (done_tx, done_rx) = oneshot::channel();
+                    completions.push(done_rx);
+                    Some(done_tx)
+                } else {
+                    None
+                };
+                let device_id = sub.device_id.clone();
+                inner.enqueue_outbound(
+                    state,
+                    &device_id,
+                    OutboundApnsJob::Send {
+                        state: Arc::clone(state),
+                        sender: Arc::clone(&sender),
+                        sub,
+                        payload,
+                        log_context: "phone push",
+                        done,
+                    },
+                );
+                enqueued += 1;
+            }
+            Err(error) => {
+                tracing::warn!("phone push failed: {error}");
+            }
         }
-        sent += 1;
     }
-    sent
+    DispatchAck {
+        enqueued,
+        completions,
+    }
 }
 
 async fn handle_dispatch_attention(
@@ -877,9 +1181,13 @@ async fn handle_dispatch_attention(
     state: &Arc<RemoteGatewayState>,
     edge: &AttentionEdge,
     now: Instant,
-) -> usize {
+    track_completion: bool,
+) -> DispatchAck {
     let Some(sender) = state.push.apns().await else {
-        return 0;
+        return DispatchAck {
+            enqueued: 0,
+            completions: Vec::new(),
+        };
     };
     let push_kind = PushKind::from_alert_kind(edge.kind);
     let notify_kind = match push_kind {
@@ -959,7 +1267,8 @@ async fn handle_dispatch_attention(
 
     let refs = [edge.session_ref.clone()];
     let session_keys = session_lookup_keys(&edge.session_ref);
-    let mut sent = 0;
+    let mut enqueued = 0;
+    let mut completions = Vec::new();
     for (sub, loudness) in apns_now {
         let (agent, worktree) = state.attention_labels(&refs).await;
         let notification = attention_notification(push_kind, &refs, &agent, worktree.as_deref());
@@ -968,17 +1277,44 @@ async fn handle_dispatch_attention(
             &edge.session_ref,
             push_kind.state(),
         );
-        inner.record_delivered(&session_keys, &skey, &sub.device_id);
-        let outcome = state
+        match state
             .push
-            .send_apns_with_options(&sender, &sub, &notification, loudness, &skey)
-            .await;
-        if let SendOutcome::Failed(error) = outcome {
-            tracing::warn!("attention push failed: {error}");
+            .prepare_apns_payload_with_options(&sub, &notification, loudness, &skey)
+            .await
+        {
+            Ok(payload) => {
+                inner.record_delivered(&session_keys, &skey, &sub.device_id);
+                let done = if track_completion {
+                    let (done_tx, done_rx) = oneshot::channel();
+                    completions.push(done_rx);
+                    Some(done_tx)
+                } else {
+                    None
+                };
+                let device_id = sub.device_id.clone();
+                inner.enqueue_outbound(
+                    state,
+                    &device_id,
+                    OutboundApnsJob::Send {
+                        state: Arc::clone(state),
+                        sender: Arc::clone(&sender),
+                        sub,
+                        payload,
+                        log_context: "attention push",
+                        done,
+                    },
+                );
+                enqueued += 1;
+            }
+            Err(error) => {
+                tracing::warn!("attention push failed: {error}");
+            }
         }
-        sent += 1;
     }
-    sent
+    DispatchAck {
+        enqueued,
+        completions,
+    }
 }
 
 async fn handle_flush_alert_batch(
@@ -986,10 +1322,15 @@ async fn handle_flush_alert_batch(
     state: &Arc<RemoteGatewayState>,
     key: &str,
     now: Instant,
-) -> usize {
+    track_completion: bool,
+) -> DispatchAck {
+    let empty = || DispatchAck {
+        enqueued: 0,
+        completions: Vec::new(),
+    };
     let held = inner.take_held_alerts(key, now);
     if held.is_empty() {
-        return 0;
+        return empty();
     }
     let Some(sub) = state
         .push
@@ -998,10 +1339,10 @@ async fn handle_flush_alert_batch(
         .into_iter()
         .find(|sub| apns_alert_key(&sub.token) == key)
     else {
-        return 0;
+        return empty();
     };
     if state.auth_manager.live_device(&sub.device_id).is_none() {
-        return 0;
+        return empty();
     }
     let flags = state.panel_presence.flags(&sub.device_id);
     let device = MobileDevicePresence {
@@ -1017,10 +1358,11 @@ async fn handle_flush_alert_batch(
     let prefs = to_notify_prefs(&sub);
 
     let Some(sender) = state.push.apns().await else {
-        return 0;
+        return empty();
     };
 
-    let mut sent = 0;
+    let mut enqueued = 0;
+    let mut completions = Vec::new();
     for kind in [PushKind::Error, PushKind::Finished] {
         let notify_kind = match kind {
             PushKind::Error => NotifyPushKind::Error,
@@ -1085,17 +1427,44 @@ async fn handle_flush_alert_batch(
             _ => crate::remote::push_seal::structural_key(kind.state(), "", kind.state()),
         };
         let session_keys: Vec<String> = refs.iter().flat_map(|r| session_lookup_keys(r)).collect();
-        inner.record_delivered(&session_keys, &skey, &sub.device_id);
-        let outcome = state
+        match state
             .push
-            .send_apns_with_options(&sender, &sub, &notification, loudness, &skey)
-            .await;
-        if let SendOutcome::Failed(error) = outcome {
-            tracing::warn!("attention push failed: {error}");
+            .prepare_apns_payload_with_options(&sub, &notification, loudness, &skey)
+            .await
+        {
+            Ok(payload) => {
+                inner.record_delivered(&session_keys, &skey, &sub.device_id);
+                let done = if track_completion {
+                    let (done_tx, done_rx) = oneshot::channel();
+                    completions.push(done_rx);
+                    Some(done_tx)
+                } else {
+                    None
+                };
+                let device_id = sub.device_id.clone();
+                inner.enqueue_outbound(
+                    state,
+                    &device_id,
+                    OutboundApnsJob::Send {
+                        state: Arc::clone(state),
+                        sender: Arc::clone(&sender),
+                        sub: sub.clone(),
+                        payload,
+                        log_context: "attention push",
+                        done,
+                    },
+                );
+                enqueued += 1;
+            }
+            Err(error) => {
+                tracing::warn!("attention push failed: {error}");
+            }
         }
-        sent += 1;
     }
-    sent
+    DispatchAck {
+        enqueued,
+        completions,
+    }
 }
 
 async fn handle_dispatch_goal_report(
@@ -1104,11 +1473,19 @@ async fn handle_dispatch_goal_report(
     notice: &ReportNotice,
     report: &ReportPush,
     now: Instant,
-) -> usize {
+    track_completion: bool,
+) -> DispatchAck {
     let Some(sender) = state.push.apns().await else {
-        return 0;
+        return DispatchAck {
+            enqueued: 0,
+            completions: Vec::new(),
+        };
     };
-    let episode_id = format!("goal:{}:{:?}", notice.goal_id, notice.state);
+    inner.goal_dispatch_seq = inner.goal_dispatch_seq.saturating_add(1);
+    let episode_id = format!(
+        "goal:{}:{:?}:{}",
+        notice.goal_id, notice.state, inner.goal_dispatch_seq
+    );
     let skey = crate::remote::push_seal::structural_key("decision", &notice.goal_id, "goal");
     let desktop_presence = state.desktop_presence_summary(now);
     let notification = AgentStateNotification {
@@ -1121,7 +1498,8 @@ async fn handle_dispatch_goal_report(
         url: Some(report.url.to_string()),
     };
 
-    let mut sent = 0;
+    let mut enqueued = 0;
+    let mut completions = Vec::new();
     for sub in state.push.store.list_apns() {
         if state.auth_manager.live_device(&sub.device_id).is_none() {
             continue;
@@ -1137,32 +1515,58 @@ async fn handle_dispatch_goal_report(
             now,
         ) {
             MobileDeliveryDecision::EmitMobilePush { loudness } => {
-                inner.record_delivered(
-                    std::slice::from_ref(&notice.goal_id),
-                    &skey,
-                    &sub.device_id,
-                );
-                let outcome = state
+                match state
                     .push
-                    .send_apns_with_options(
-                        &sender,
+                    .prepare_apns_payload_with_options(
                         &sub,
                         &notification,
                         from_notify_loudness(loudness),
                         &skey,
                     )
-                    .await;
-                if let SendOutcome::Failed(error) = outcome {
-                    tracing::warn!("goal report push failed: {error}");
+                    .await
+                {
+                    Ok(payload) => {
+                        inner.record_delivered(
+                            std::slice::from_ref(&notice.goal_id),
+                            &skey,
+                            &sub.device_id,
+                        );
+                        let done = if track_completion {
+                            let (done_tx, done_rx) = oneshot::channel();
+                            completions.push(done_rx);
+                            Some(done_tx)
+                        } else {
+                            None
+                        };
+                        let device_id = sub.device_id.clone();
+                        inner.enqueue_outbound(
+                            state,
+                            &device_id,
+                            OutboundApnsJob::Send {
+                                state: Arc::clone(state),
+                                sender: Arc::clone(&sender),
+                                sub,
+                                payload,
+                                log_context: "goal report push",
+                                done,
+                            },
+                        );
+                        enqueued += 1;
+                    }
+                    Err(error) => {
+                        tracing::warn!("goal report push failed: {error}");
+                    }
                 }
-                sent += 1;
             }
             MobileDeliveryDecision::Suppress { reason } => {
                 tracing::debug!(device_id = %sub.device_id, ?reason, "goal report push suppressed");
             }
         }
     }
-    sent
+    DispatchAck {
+        enqueued,
+        completions,
+    }
 }
 
 async fn handle_dispatch_chat_reply(
@@ -1170,9 +1574,13 @@ async fn handle_dispatch_chat_reply(
     state: &Arc<RemoteGatewayState>,
     push: &ChatReplyPush,
     now: Instant,
-) -> usize {
+    track_completion: bool,
+) -> DispatchAck {
     let Some(sender) = state.push.apns().await else {
-        return 0;
+        return DispatchAck {
+            enqueued: 0,
+            completions: Vec::new(),
+        };
     };
     inner.chat_dispatch_seq = inner.chat_dispatch_seq.saturating_add(1);
     let episode_id = format!("chat:{}:{}", push.thread_id, inner.chat_dispatch_seq);
@@ -1189,7 +1597,8 @@ async fn handle_dispatch_chat_reply(
         url: Some(push.url.clone()),
     };
 
-    let mut sent = 0;
+    let mut enqueued = 0;
+    let mut completions = Vec::new();
     for sub in state.push.store.list_apns() {
         if state.auth_manager.live_device(&sub.device_id).is_none() {
             continue;
@@ -1205,32 +1614,58 @@ async fn handle_dispatch_chat_reply(
             now,
         ) {
             MobileDeliveryDecision::EmitMobilePush { loudness } => {
-                inner.record_delivered(
-                    std::slice::from_ref(&push.thread_id),
-                    &skey,
-                    &sub.device_id,
-                );
-                let outcome = state
+                match state
                     .push
-                    .send_apns_with_options(
-                        &sender,
+                    .prepare_apns_payload_with_options(
                         &sub,
                         &notification,
                         from_notify_loudness(loudness),
                         &skey,
                     )
-                    .await;
-                if let SendOutcome::Failed(error) = outcome {
-                    tracing::warn!("supervisor chat push failed: {error}");
+                    .await
+                {
+                    Ok(payload) => {
+                        inner.record_delivered(
+                            std::slice::from_ref(&push.thread_id),
+                            &skey,
+                            &sub.device_id,
+                        );
+                        let done = if track_completion {
+                            let (done_tx, done_rx) = oneshot::channel();
+                            completions.push(done_rx);
+                            Some(done_tx)
+                        } else {
+                            None
+                        };
+                        let device_id = sub.device_id.clone();
+                        inner.enqueue_outbound(
+                            state,
+                            &device_id,
+                            OutboundApnsJob::Send {
+                                state: Arc::clone(state),
+                                sender: Arc::clone(&sender),
+                                sub,
+                                payload,
+                                log_context: "supervisor chat push",
+                                done,
+                            },
+                        );
+                        enqueued += 1;
+                    }
+                    Err(error) => {
+                        tracing::warn!("supervisor chat push failed: {error}");
+                    }
                 }
-                sent += 1;
             }
             MobileDeliveryDecision::Suppress { reason } => {
                 tracing::debug!(device_id = %sub.device_id, ?reason, "chat reply push suppressed");
             }
         }
     }
-    sent
+    DispatchAck {
+        enqueued,
+        completions,
+    }
 }
 
 async fn handle_acknowledge_session(
@@ -1250,7 +1685,7 @@ async fn handle_acknowledge_session(
     let Some(sender) = state.push.apns().await else {
         return 0;
     };
-    let mut sent = 0;
+    let mut enqueued = 0;
     for (skey, device_ids) in targets {
         for device_id in device_ids {
             if state.auth_manager.live_device(&device_id).is_none()
@@ -1259,13 +1694,29 @@ async fn handle_acknowledge_session(
                 continue;
             }
             for sub in state.push.store.apns_for_device(&device_id) {
-                let outcome = state.push.send_clear_apns(&sender, &sub, &skey).await;
-                if let SendOutcome::Failed(error) = outcome {
-                    tracing::warn!("clear push withdrawal failed: {error}");
+                match state.push.prepare_clear_apns_payload(&sub, &skey).await {
+                    Ok(Some(payload)) => {
+                        inner.enqueue_outbound(
+                            state,
+                            &device_id,
+                            OutboundApnsJob::Send {
+                                state: Arc::clone(state),
+                                sender: Arc::clone(&sender),
+                                sub,
+                                payload,
+                                log_context: "clear push withdrawal",
+                                done: None,
+                            },
+                        );
+                        enqueued += 1;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!("clear push withdrawal failed: {error}");
+                    }
                 }
-                sent += 1;
             }
         }
     }
-    sent
+    enqueued
 }

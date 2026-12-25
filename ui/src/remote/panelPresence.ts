@@ -86,9 +86,15 @@ export function usePanelPresence(
   const reportingRef = useRef(false);
   const reportFnRef = useRef<((visible: boolean, known?: boolean) => void) | null>(null);
   const prevPrivacyRef = useRef(privacySilence);
+  const syncedRequestRef = useRef<PushRequest | null>(null);
 
   useEffect(() => {
-    if (!request) return;
+    if (!request) {
+      syncedRequestRef.current = null;
+      return;
+    }
+    const isNewRequest = syncedRequestRef.current !== request;
+    syncedRequestRef.current = request;
     let reporting = false;
     let timer: ReturnType<typeof setInterval> | undefined;
     // Reports waiting on a capture read; a report with nothing to wait for and nothing ahead of it
@@ -138,6 +144,10 @@ export function usePanelPresence(
       report(true, captured === true);
     };
     sync();
+    if (!reporting && isNewRequest && privacySilenceRef.current === true) {
+      prevPrivacyRef.current = privacySilenceRef.current;
+      report(false);
+    }
     document.addEventListener("visibilitychange", sync);
     window.addEventListener("focus", onFocus);
     window.addEventListener(SCREEN_CAPTURE_EVENT, onCaptureChanged);
@@ -155,8 +165,7 @@ export function usePanelPresence(
   useEffect(() => {
     if (prevPrivacyRef.current === privacySilence) return;
     prevPrivacyRef.current = privacySilence;
-    if (reportingRef.current) {
-      reportFnRef.current?.(true);
-    }
-  }, [privacySilence]);
+    if (!request) return;
+    reportFnRef.current?.(reportingRef.current);
+  }, [privacySilence, request]);
 }

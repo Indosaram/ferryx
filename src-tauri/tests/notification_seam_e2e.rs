@@ -710,6 +710,7 @@ async fn scenario_05_window_focus_switch_late_blur_keeps_desktop_focused_and_sup
         DesktopPresenceSummary {
             any_focused: diag.presence.values().any(|p| p.focused),
             active_recently: state.desktop_window_focus_suppresses_push(),
+            privacy_silence: false,
         },
         &MobilePushPrefs {
             needs_input: true,

@@ -209,3 +209,53 @@ test("Rule 3 & Rule 4: catches multiline sync listeners, ferryx.attention.*, and
   expect(violations.filter((v) => v.startsWith("[Rule 3]")).length).toBe(3);
   expect(violations.filter((v) => v.startsWith("[Rule 4]")).length).toBe(2);
 });
+
+test("Rule 1 & Rule 2: checks crates/ferryx-notify/ production files instead of exempting the crate", () => {
+  writeFileSync(
+    join(sandbox, "crates", "ferryx-notify", "src", "leak.rs"),
+    [
+      "pub fn bad_os() { let _ = notify_rust::Notification::new(); }",
+      "pub fn bad_plugin() { let _ = tauri_plugin_notification::init(); }",
+    ].join("\n"),
+  );
+  const violations = checkNotificationBoundaries(sandbox);
+  expect(violations.filter((v) => v.startsWith("[Rule 1]")).length).toBe(1);
+  expect(violations.filter((v) => v.startsWith("[Rule 2]")).length).toBe(1);
+});
+
+test("Rule 1: single-line #[cfg(test)] items do not swallow next prod function and single-line #[cfg(test)] mod tests { does not false-positive", () => {
+  writeFileSync(
+    join(sandbox, "src-tauri", "src", "ipc", "single_line_cfg.rs"),
+    [
+      "#[cfg(test)] use crate::test_support::helper;",
+      "pub fn leak_after_single_line_use() {",
+      "    let _ = UNUserNotificationCenter::currentNotificationCenter();",
+      "}",
+      "#[cfg(test)] mod tests {",
+      "    fn ok() { let _ = notify_rust::Notification::new(); }",
+      "}",
+      "#[cfg(test)] mod inline_tests { fn ok() { let _ = apply_dock_badge_label(None); } }",
+      "pub fn leak_after_inline_mod() {",
+      "    let _ = NotificationAudioPlayer::play();",
+      "}",
+    ].join("\n"),
+  );
+  const violations = checkNotificationBoundaries(sandbox);
+  expect(violations.filter((v) => v.startsWith("[Rule 1]"))).toEqual([
+    "[Rule 1] src-tauri/src/ipc/single_line_cfg.rs:10: forbidden OS notification call `NotificationAudioPlayer::play` outside src-tauri/src/notification/: let _ = NotificationAudioPlayer::play();",
+    "[Rule 1] src-tauri/src/ipc/single_line_cfg.rs:3: forbidden OS notification call `UNUserNotificationCenter` outside src-tauri/src/notification/: let _ = UNUserNotificationCenter::currentNotificationCenter();",
+  ]);
+});
+
+test("Rule 3: catches window/globalThis/self-qualified BroadcastChannel attention sync", () => {
+  writeFileSync(
+    join(sandbox, "ui", "src", "components", "QualifiedBroadcast.tsx"),
+    [
+      'const a = new window.BroadcastChannel("ferryx-attention");',
+      'const b = new globalThis.BroadcastChannel("ferryx-badge");',
+      'const c = new self.BroadcastChannel("window-sessions");',
+    ].join("\n"),
+  );
+  const violations = checkNotificationBoundaries(sandbox);
+  expect(violations.filter((v) => v.startsWith("[Rule 3]")).length).toBe(3);
+});

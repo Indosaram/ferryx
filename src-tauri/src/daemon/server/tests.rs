@@ -1764,6 +1764,7 @@ async fn test_subscribe_remote_events_emits_terminal_alerts_attention_delta_and_
             active_recently: true,
             observed_session: Some("local:sess-alerts".into()),
             windows,
+            privacy_silence: true,
         },
     };
     let (req_client, req_server) = UnixStream::pair().expect("unix pair 2");
@@ -1788,6 +1789,7 @@ async fn test_subscribe_remote_events_emits_terminal_alerts_attention_delta_and_
         .summary(std::time::Duration::from_secs(30));
     assert!(summary.any_focused);
     assert!(summary.active_recently);
+    assert!(summary.privacy_silence);
     let remote_summary = server
         .remote_state
         .desktop_presence_summary(std::time::Instant::now());

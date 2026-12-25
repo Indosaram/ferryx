@@ -359,6 +359,7 @@ export function InboxPopover({
           {item.promptAction ? (
             <div className="px-2 pb-2">
               <PromptActionControls
+                key={item.episodeId ?? itemKey}
                 action={item.promptAction}
                 episodeId={item.episodeId ?? itemKey}
                 sessionId={sessionRef}

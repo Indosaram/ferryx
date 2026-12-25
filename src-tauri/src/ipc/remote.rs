@@ -706,6 +706,9 @@ pub async fn cmd_remote_set_window_focused<R: tauri::Runtime>(
     manager: State<'_, Arc<RemoteGatewayManager>>,
     focused: bool,
 ) -> Result<(), IpcError> {
+    if !crate::window_registry::is_app_window_label(window.label()) {
+        return Ok(());
+    }
     if let Some(actor) =
         tauri::Manager::try_state::<crate::notification::DesktopNotificationActor>(&window)
     {

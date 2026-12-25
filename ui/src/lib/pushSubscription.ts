@@ -16,12 +16,19 @@ export type LoudnessOverrides = {
   error?: AlertLoudness;
 };
 
+/** Wire payload for `phoneLoudness`: explicit `null` clears a stored override back to default. */
+export type LoudnessOverridesPatch = {
+  decision?: AlertLoudness | null;
+  finished?: AlertLoudness | null;
+  error?: AlertLoudness | null;
+};
+
 /** What the gateway pushes to this phone; sent with the device token and on every change. */
 export type PhoneAlertPreferences = {
   phoneNeedsInput: boolean;
   phoneFinishedMode: PhoneFinishedMode;
   phoneErrorEnabled?: boolean;
-  phoneLoudness?: LoudnessOverrides;
+  phoneLoudness?: LoudnessOverridesPatch;
 };
 
 /** One gateway request (path relative to the gateway, bearer already attached by the caller). */

@@ -146,6 +146,41 @@ describe("panel presence", () => {
       { visible: true, screenCaptured: false, privacySilence: true },
     ]);
   });
+
+  it("syncs privacySilence when toggled while off the Supervisor screen (shown=false)", () => {
+    const request = vi.fn(async () => new Response(null, { status: 204 }));
+    const { rerender } = renderHook(
+      ({ silence }) => usePanelPresence(request, false, () => null, silence),
+      { initialProps: { silence: false } },
+    );
+    expect(request).not.toHaveBeenCalled();
+
+    rerender({ silence: true });
+    expect(request).toHaveBeenCalledWith("/api/v1/push/panel-presence", expect.objectContaining({ method: "POST" }));
+    expect(sent(request)).toEqual([
+      { visible: false, screenCaptured: false, privacySilence: true },
+    ]);
+
+    rerender({ silence: false });
+    expect(sent(request)).toEqual([
+      { visible: false, screenCaptured: false, privacySilence: true },
+      { visible: false, screenCaptured: false, privacySilence: false },
+    ]);
+  });
+
+  it("syncs privacySilence=true on initial connect even when off the Supervisor screen (shown=false)", () => {
+    const request = vi.fn(async () => new Response(null, { status: 204 }));
+    const { rerender } = renderHook(
+      ({ req, silence }) => usePanelPresence(req, false, () => null, silence),
+      { initialProps: { req: null as PushRequest | null, silence: true } },
+    );
+    expect(request).not.toHaveBeenCalled();
+
+    rerender({ req: request, silence: true });
+    expect(sent(request)).toEqual([
+      { visible: false, screenCaptured: false, privacySilence: true },
+    ]);
+  });
 });
 
 describe("readScreenCaptured", () => {

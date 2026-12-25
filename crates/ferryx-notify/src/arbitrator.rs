@@ -104,7 +104,7 @@ impl MobilePushPrefs {
             PushKind::Decision => self.needs_input,
             PushKind::Finished => self.finished_mode.allows_ms(turn_duration_ms),
             PushKind::Error => self.error_enabled,
-            PushKind::GoalReport => true,
+            PushKind::GoalReport => self.needs_input,
             PushKind::ChatReply => match turn_duration_ms {
                 Some(_) => self.finished_mode.allows_ms(turn_duration_ms),
                 None => true,
@@ -119,6 +119,8 @@ impl MobilePushPrefs {
 pub struct DesktopPresenceSummary {
     pub any_focused: bool,
     pub active_recently: bool,
+    #[serde(default)]
+    pub privacy_silence: bool,
 }
 
 /// Why a mobile push delivery was suppressed.
@@ -240,7 +242,9 @@ pub fn arbitrate_mobile_delivery(
     }
     let effective_guard = CaptureGuard {
         screen_captured: capture_guard.screen_captured || device.capture_guard.screen_captured,
-        privacy_silence: capture_guard.privacy_silence || device.capture_guard.privacy_silence,
+        privacy_silence: capture_guard.privacy_silence
+            || device.capture_guard.privacy_silence
+            || desktop_presence.privacy_silence,
     };
     if effective_guard.screen_captured {
         return MobileDeliveryDecision::Suppress {
@@ -288,4 +292,107 @@ pub fn select_clear_withdrawals(
     devices.sort();
     devices.dedup();
     devices
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn idle_device() -> MobileDevicePresence {
+        MobileDevicePresence {
+            device_id: "phone-1".into(),
+            foreground: false,
+            capture_guard: CaptureGuard::default(),
+            last_report_ms: 1_000,
+        }
+    }
+
+    #[test]
+    fn desktop_privacy_silence_suppresses_all_mobile_push_kinds() {
+        let device = idle_device();
+        let prefs = MobilePushPrefs {
+            needs_input: true,
+            finished_mode: FinishedMode::EveryTurn,
+            error_enabled: true,
+            loudness: LoudnessOverrides::default(),
+        };
+        let desktop = DesktopPresenceSummary {
+            any_focused: false,
+            active_recently: false,
+            privacy_silence: true,
+        };
+        for kind in [
+            PushKind::Decision,
+            PushKind::Finished,
+            PushKind::Error,
+            PushKind::GoalReport,
+            PushKind::ChatReply,
+        ] {
+            let decision = arbitrate_mobile_delivery(
+                kind,
+                false,
+                false,
+                CaptureGuard::default(),
+                &device,
+                desktop,
+                &prefs,
+                Some(90_000),
+            );
+            assert_eq!(
+                decision,
+                MobileDeliveryDecision::Suppress {
+                    reason: SuppressReason::PrivacySilence
+                },
+                "expected desktop privacy_silence to suppress {kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn goal_report_respects_needs_input_preference() {
+        let device = idle_device();
+        let prefs_disabled = MobilePushPrefs {
+            needs_input: false,
+            finished_mode: FinishedMode::EveryTurn,
+            error_enabled: true,
+            loudness: LoudnessOverrides::default(),
+        };
+        assert!(!prefs_disabled.allows(PushKind::GoalReport, None));
+        assert_eq!(
+            arbitrate_mobile_delivery(
+                PushKind::GoalReport,
+                false,
+                false,
+                CaptureGuard::default(),
+                &device,
+                DesktopPresenceSummary::default(),
+                &prefs_disabled,
+                None,
+            ),
+            MobileDeliveryDecision::Suppress {
+                reason: SuppressReason::PreferenceDisabled
+            }
+        );
+
+        let prefs_enabled = MobilePushPrefs {
+            needs_input: true,
+            ..prefs_disabled
+        };
+        assert!(prefs_enabled.allows(PushKind::GoalReport, None));
+        assert_eq!(
+            arbitrate_mobile_delivery(
+                PushKind::GoalReport,
+                false,
+                false,
+                CaptureGuard::default(),
+                &device,
+                DesktopPresenceSummary::default(),
+                &prefs_enabled,
+                None,
+            ),
+            MobileDeliveryDecision::EmitMobilePush {
+                loudness: AlertLoudness::Active
+            }
+        );
+    }
 }

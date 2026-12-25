@@ -2156,6 +2156,7 @@ mod paired_host_compatibility_tests {
                     active_recently: true,
                     observed_session: Some("local:s1".into()),
                     windows,
+                    privacy_silence: false,
                 });
             let (_, res) =
                 tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(peer, action) })

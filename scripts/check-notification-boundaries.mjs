@@ -92,6 +92,92 @@ function rustProductionLinesWithNumbers(source) {
     }
   };
 
+  const stripLeadingAttributes = (text) => {
+    let s = text.trim();
+    while (s.startsWith("#")) {
+      const m = /^#\s*\[/.exec(s);
+      if (!m) break;
+      let depth = 0;
+      let inString = false;
+      let escaped = false;
+      let endIdx = -1;
+      for (let i = m[0].length - 1; i < s.length; i += 1) {
+        const ch = s[i];
+        if (escaped) {
+          escaped = false;
+          continue;
+        }
+        if (inString) {
+          if (ch === "\\") escaped = true;
+          else if (ch === '"') inString = false;
+          continue;
+        }
+        if (ch === '"') {
+          inString = true;
+          continue;
+        }
+        if (ch === "[") depth += 1;
+        else if (ch === "]") {
+          depth -= 1;
+          if (depth === 0) {
+            endIdx = i;
+            break;
+          }
+        }
+      }
+      if (endIdx < 0) return "";
+      s = s.slice(endIdx + 1).trim();
+    }
+    return s;
+  };
+
+  const stripTrailingLineComment = (text) => {
+    let inString = false;
+    let escaped = false;
+    for (let i = 0; i < text.length; i += 1) {
+      const ch = text[i];
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (inString) {
+        if (ch === "\\") escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+        continue;
+      }
+      if (ch === "/" && text[i + 1] === "/") {
+        return text.slice(0, i).trim();
+      }
+    }
+    return text.trim();
+  };
+
+  const consumeCfgTestItem = (rest) => {
+    const code = stripTrailingLineComment(rest);
+    if (!code) {
+      pendingCfgTest = true;
+      return;
+    }
+    if (code.includes("{")) {
+      braceDepth = 0;
+      updateDepth(code);
+      if (braceDepth > 0) {
+        skippingBlock = true;
+      }
+      pendingCfgTest = false;
+      return;
+    }
+    if (code.endsWith(";")) {
+      pendingCfgTest = false;
+      return;
+    }
+    pendingCfgTest = true;
+  };
+
   for (let idx = 0; idx < lines.length; idx += 1) {
     const line = lines[idx];
     const trimmed = line.trim();
@@ -106,26 +192,20 @@ function rustProductionLinesWithNumbers(source) {
     }
 
     if (pendingCfgTest) {
-      if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("#[")) {
+      if (!trimmed || trimmed.startsWith("//")) {
         continue;
       }
-      if (line.includes("{")) {
-        braceDepth = 0;
-        updateDepth(line);
-        if (braceDepth > 0) {
-          skippingBlock = true;
-        }
-        pendingCfgTest = false;
+      const rest = stripLeadingAttributes(trimmed);
+      if (!rest) {
         continue;
       }
-      if (trimmed.endsWith(";")) {
-        pendingCfgTest = false;
-      }
+      consumeCfgTestItem(rest);
       continue;
     }
 
     if (/^#\s*\[\s*cfg\s*\(\s*(?:test|all\s*\(\s*test\b)/.test(trimmed)) {
-      pendingCfgTest = true;
+      const rest = stripLeadingAttributes(trimmed);
+      consumeCfgTestItem(rest);
       continue;
     }
 
@@ -339,7 +419,6 @@ export function checkNotificationBoundaries(repoRoot = REPO_ROOT) {
 
   for (const file of walkFiles(cratesDir, (n) => n.endsWith(".rs"))) {
     const rel = relative(cratesDir, file).split("\\").join("/");
-    if (rel === "ferryx-notify" || rel.startsWith("ferryx-notify/")) continue;
     if (isRustTestPath(rel)) continue;
     scanRustFile(file, `crates/${rel}`, false);
   }
@@ -391,7 +470,10 @@ export function checkNotificationBoundaries(repoRoot = REPO_ROOT) {
       );
     }
 
-    for (const call of extractBalancedParenCalls(stripped, /\bnew\s+BroadcastChannel\s*\(/g)) {
+    for (const call of extractBalancedParenCalls(
+      stripped,
+      /\bnew\s+(?:(?:window|globalThis|self)\s*\.\s*)?BroadcastChannel\s*\(/g,
+    )) {
       if (uiBroadcastArgRe.test(call.argsText)) {
         violations.push(
           `[Rule 3] ui/src/${rel}:${call.lineNumber}: forbidden BroadcastChannel attention/badge sync: ${call.snippet}`,

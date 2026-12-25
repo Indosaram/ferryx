@@ -1209,6 +1209,7 @@ impl DesktopPresenceState {
             active_recently: focused,
             observed_session: None,
             windows: Default::default(),
+            privacy_silence: false,
         };
         *guard = Some((update, Instant::now()));
     }
@@ -1228,6 +1229,7 @@ impl DesktopPresenceState {
         ferryx_notify::DesktopPresenceSummary {
             any_focused: update.any_focused,
             active_recently: update.active_recently,
+            privacy_silence: update.privacy_silence,
         }
     }
 }

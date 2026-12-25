@@ -185,12 +185,11 @@ fn linux_waiter_sender(
 
 #[cfg(target_os = "windows")]
 struct WindowsClickWaiterJob {
+    toast: windows::UI::Notifications::ToastNotification,
     resp_rx: tokio::sync::oneshot::Receiver<ActivationAction>,
     key: (String, String),
     token: u64,
     cancel_rx: tokio::sync::oneshot::Receiver<()>,
-    toast_tag: String,
-    app_id: String,
     payload: RoutedPayload,
     activations: Arc<NotificationActivations>,
 }
@@ -227,30 +226,42 @@ fn windows_waiter_sender(
                     runtime.block_on(local.run_until(async move {
                         while let Some(job) = rx.recv().await {
                             tokio::task::spawn_local(async move {
+                                // Retain `toast` across the full waiter lifetime so Action
+                                // Center clicks after `ToastDismissalReason::TimedOut` still
+                                // deliver `Activated`.
+                                let WindowsClickWaiterJob {
+                                    toast,
+                                    resp_rx,
+                                    key,
+                                    token,
+                                    cancel_rx,
+                                    payload,
+                                    activations,
+                                } = job;
                                 let wait_fut = async move {
-                                    tokio::time::timeout(WINDOWS_WAITER_TTL, job.resp_rx)
+                                    tokio::time::timeout(WINDOWS_WAITER_TTL, resp_rx)
                                         .await
                                         .ok()
                                         .and_then(|res| res.ok())
                                 };
-                                let toast_tag = job.toast_tag.clone();
-                                let app_id = job.app_id.clone();
-                                let close_fut = move || async move {
-                                    remove_windows_toast_from_history(&toast_tag, Some(&app_id));
-                                };
+                                // No-op close: `withdraw_by_tag` already removes synchronously
+                                // in `banner_rx` order, and `notifier.Show` atomically replaces
+                                // any existing toast sharing `(tag, group)`.
+                                let close_fut = || async {};
                                 let outcome = waiter_registry::drive_cancellable_waiter(
                                     waiter_registry(),
-                                    job.key.clone(),
-                                    job.token,
+                                    key,
+                                    token,
                                     wait_fut,
                                     close_fut,
-                                    job.cancel_rx,
+                                    cancel_rx,
                                 )
                                 .await;
+                                drop(toast);
                                 if let waiter_registry::WaiterOutcome::Action(Some(action)) =
                                     outcome
                                 {
-                                    route_payload(action, &job.payload, job.activations.as_ref());
+                                    route_payload(action, &payload, activations.as_ref());
                                 }
                             });
                         }
@@ -470,6 +481,18 @@ fn current_windows_package_family_name() -> Option<String> {
     None
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn should_use_msix_default_notifier(
+    env_aumid: Option<&str>,
+    package_family_name: Option<&str>,
+) -> bool {
+    let has_env_aumid = env_aumid.map(str::trim).is_some_and(|s| !s.is_empty());
+    let has_pfn = package_family_name
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    !has_env_aumid && has_pfn
+}
+
 /// Detects the effective Windows AppUserModelID for the running process.
 pub fn detect_windows_app_id(bundle_id: &str) -> Option<String> {
     let env_aumid = std::env::var("FERRYX_AUMID").ok();
@@ -577,7 +600,15 @@ pub(super) fn submit_notification(
             ToastNotificationManager,
         };
 
-        let resolved_app_id = detect_windows_app_id(app_id);
+        let env_aumid = std::env::var("FERRYX_AUMID").ok();
+        let pfn = current_windows_package_family_name();
+        let resolved_app_id = resolve_windows_app_id_with(
+            app_id,
+            env_aumid.as_deref(),
+            pfn.as_deref(),
+            cfg!(debug_assertions),
+            has_windows_start_menu_shortcut(),
+        );
         let effective_app_id = resolved_app_id
             .as_deref()
             .unwrap_or(POWERSHELL_FALLBACK_APP_ID)
@@ -608,11 +639,6 @@ pub(super) fn submit_notification(
                 .SetGroup(&HSTRING::from(WINDOWS_TOAST_GROUP))
                 .map_err(|e| e.to_string())?;
         }
-
-        let registration = routed.as_ref().map(|(key, _)| {
-            let (token, cancel_rx) = waiter_registry().register(key.clone());
-            (key.clone(), token, cancel_rx)
-        });
 
         let resp_rx = if routed.is_some() {
             let (resp_tx, resp_rx) = tokio::sync::oneshot::channel::<ActivationAction>();
@@ -670,9 +696,24 @@ pub(super) fn submit_notification(
             None
         };
 
-        let notifier =
+        let notifier = if should_use_msix_default_notifier(env_aumid.as_deref(), pfn.as_deref()) {
+            ToastNotificationManager::CreateToastNotifier().or_else(|_| {
+                ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(
+                    &effective_app_id,
+                ))
+            })
+        } else {
             ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(&effective_app_id))
-                .map_err(|e| e.to_string())?;
+        }
+        .map_err(|e| e.to_string())?;
+
+        // Register in WaiterRegistry only after handlers and notifier creation succeed so
+        // early `?` error returns cannot leak a stale waiter entry.
+        let registration = routed.as_ref().map(|(key, _)| {
+            let (token, cancel_rx) = waiter_registry().register(key.clone());
+            (key.clone(), token, cancel_rx)
+        });
+
         if let Err(error) = notifier.Show(&toast) {
             if let Some((key, token, _)) = &registration {
                 waiter_registry().finish_token(key, *token);
@@ -705,12 +746,11 @@ pub(super) fn submit_notification(
         };
         if sender
             .try_send(WindowsClickWaiterJob {
+                toast,
                 resp_rx,
                 key: key.clone(),
                 token,
                 cancel_rx,
-                toast_tag,
-                app_id: effective_app_id,
                 payload,
                 activations,
             })
@@ -962,5 +1002,23 @@ mod tests {
         assert!(xml.contains("A &amp; B &lt;tag&gt;"));
         assert!(xml.contains(r#"&quot;here&quot; &amp; &apos;there&apos;"#));
         assert!(xml.contains(r#"<audio silent="true"/>"#));
+    }
+
+    #[test]
+    fn msix_default_notifier_selected_only_when_packaged_without_env_override() {
+        assert!(should_use_msix_default_notifier(
+            None,
+            Some("Indosaram.Ferryx_abc123")
+        ));
+        assert!(should_use_msix_default_notifier(
+            Some("   "),
+            Some("Indosaram.Ferryx_abc123")
+        ));
+        assert!(!should_use_msix_default_notifier(
+            Some("Custom.AUMID"),
+            Some("Indosaram.Ferryx_abc123")
+        ));
+        assert!(!should_use_msix_default_notifier(None, None));
+        assert!(!should_use_msix_default_notifier(None, Some("   ")));
     }
 }

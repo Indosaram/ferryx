@@ -179,7 +179,7 @@ jobs:
         run: bun scripts/check-notification-boundaries.mjs
 
       - name: Test notification boundary policy gate
-        run: bun test scripts/check-notification-boundaries.test.mjs
+        run: bun test scripts/check-notification-boundaries.test.mjs scripts/check-notification-boundaries.regression.test.mjs
 
       # ---- Unit and integration suites ----
       - name: Test CI process supervision

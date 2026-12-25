@@ -82,6 +82,9 @@ enum ActorCmd {
     HandleOsClick(NavigationTarget),
     IngestRemoteEvent(DaemonRemoteEvent),
     IngestPanelFallback(serde_json::Value),
+    ResyncPresence {
+        reply: Option<oneshot::Sender<bool>>,
+    },
     ProbeDelivery {
         send_test: bool,
         sound: NotificationSound,
@@ -353,6 +356,20 @@ impl DesktopNotificationActor {
         let _ = self.tx.send(ActorCmd::IngestPanelFallback(panel));
     }
 
+    /// Re-sends the latest `DesktopPresenceUpdate` to the daemon immediately (e.g. on reconnect).
+    /// Returns `true` when the daemon confirmed native `UpdateDesktopPresenceOk`.
+    pub async fn resync_presence(&self) -> bool {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(ActorCmd::ResyncPresence { reply: Some(reply) })
+            .is_err()
+        {
+            return false;
+        }
+        rx.await.unwrap_or(false)
+    }
+
     pub async fn probe_delivery(
         &self,
         send_test: bool,
@@ -411,6 +428,12 @@ fn unix_now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+fn monotonic_wall_now_ms(last_now_ms: &mut u64) -> u64 {
+    let now = unix_now_ms().max(*last_now_ms);
+    *last_now_ms = now;
+    now
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_actor_loop<R: Runtime>(
     mut rx: mpsc::UnboundedReceiver<ActorCmd>,
@@ -424,17 +447,15 @@ async fn run_actor_loop<R: Runtime>(
     bundle_or_aumid: Option<String>,
     app_id: String,
 ) {
-    let start_epoch_ms = unix_now_ms();
-    let start_instant = tokio::time::Instant::now();
-    let now_ms = || -> u64 {
-        start_epoch_ms
-            .saturating_add(u64::try_from(start_instant.elapsed().as_millis()).unwrap_or(u64::MAX))
-    };
+    let mut last_now_ms = unix_now_ms();
 
     let mut kernel = ferryx_notify::AttentionKernel::new(initial_settings);
     let mut session_meta: HashMap<String, CachedSessionMeta> = HashMap::new();
     let mut active_browser_approvals: HashSet<String> = HashSet::new();
     let mut next_deadline_ms: Option<u64> = None;
+
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let _shutdown_guard = shutdown.clone().drop_guard();
 
     // Sequential OS banner executor (preserves exact Show/Withdraw ordering).
     let (banner_tx, mut banner_rx) = mpsc::unbounded_channel::<BannerOp>();
@@ -489,13 +510,24 @@ async fn run_actor_loop<R: Runtime>(
         let app = app.clone();
         let wanted = Arc::clone(&badge_wanted);
         let notify = Arc::clone(&badge_notify);
+        let cancel = shutdown.clone();
         tauri::async_runtime::spawn(async move {
             loop {
-                notify.notified().await;
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = notify.notified() => {}
+                }
                 loop {
+                    if cancel.is_cancelled() {
+                        return;
+                    }
                     let next = wanted.lock().take();
                     let Some(count) = next else { break };
                     for attempt in 0..3 {
+                        if cancel.is_cancelled() {
+                            return;
+                        }
                         let tray_app = app.clone();
                         let tray_res = run_blocking(move || {
                             crate::tray::apply_attention_count(&tray_app, count)
@@ -507,7 +539,11 @@ async fn run_actor_loop<R: Runtime>(
                             break;
                         }
                         if attempt < 2 {
-                            tokio::time::sleep(Duration::from_millis(75)).await;
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => return,
+                                _ = tokio::time::sleep(Duration::from_millis(75)) => {}
+                            }
                         }
                     }
                 }
@@ -521,9 +557,14 @@ async fn run_actor_loop<R: Runtime>(
     if let Some(path) = diagnostics_path {
         let pending = Arc::clone(&diag_pending);
         let notify = Arc::clone(&diag_notify);
+        let cancel = shutdown.clone();
         tauri::async_runtime::spawn(async move {
             loop {
-                notify.notified().await;
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = notify.notified() => {}
+                }
                 loop {
                     let next = pending.lock().take();
                     let Some(diag) = next else { break };
@@ -535,25 +576,60 @@ async fn run_actor_loop<R: Runtime>(
                         Ok(())
                     })
                     .await;
+                    if cancel.is_cancelled() {
+                        return;
+                    }
                 }
             }
         });
     }
 
     // Coalescing presence syncer.
-    let presence_pending = Arc::new(Mutex::new(None::<DesktopPresenceUpdate>));
+    type PendingPresence = (DesktopPresenceUpdate, Vec<oneshot::Sender<bool>>);
+    let presence_pending = Arc::new(Mutex::new(None::<PendingPresence>));
     let presence_notify = Arc::new(Notify::new());
+    let enqueue_presence = |update: DesktopPresenceUpdate, reply: Option<oneshot::Sender<bool>>| {
+        if daemon_client.is_none() {
+            if let Some(tx) = reply {
+                let _ = tx.send(false);
+            }
+            return;
+        }
+        let mut guard = presence_pending.lock();
+        let mut waiters = guard.take().map(|(_, w)| w).unwrap_or_default();
+        if let Some(tx) = reply {
+            waiters.push(tx);
+        }
+        *guard = Some((update, waiters));
+        drop(guard);
+        presence_notify.notify_one();
+    };
     if let Some(client) = daemon_client.as_ref().map(Arc::clone) {
         let pending = Arc::clone(&presence_pending);
         let notify = Arc::clone(&presence_notify);
+        let cancel = shutdown.clone();
         tauri::async_runtime::spawn(async move {
             loop {
-                notify.notified().await;
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = notify.notified() => {}
+                }
                 loop {
+                    if cancel.is_cancelled() {
+                        return;
+                    }
                     let next = pending.lock().take();
-                    let Some(update) = next else { break };
-                    if let Err(err) = client.update_desktop_presence(update).await {
-                        tracing::debug!(%err, "desktop presence sync failed");
+                    let Some((update, waiters)) = next else { break };
+                    let modern = match client.update_desktop_presence_native(update).await {
+                        Ok(is_modern) => is_modern,
+                        Err(err) => {
+                            tracing::debug!(%err, "desktop presence sync failed");
+                            false
+                        }
+                    };
+                    for tx in waiters {
+                        let _ = tx.send(modern);
                     }
                 }
             }
@@ -576,11 +652,12 @@ async fn run_actor_loop<R: Runtime>(
     enqueue_diag(&kernel, &cached_perm_summary, &bundle_or_aumid);
 
     loop {
+        let loop_now = monotonic_wall_now_ms(&mut last_now_ms);
         let sleep_fut = async {
             if let Some(wake_ms) = next_deadline_ms {
-                let offset = wake_ms.saturating_sub(start_epoch_ms);
-                let deadline = start_instant + Duration::from_millis(offset);
-                tokio::time::sleep_until(deadline).await;
+                let wait = Duration::from_millis(wake_ms.saturating_sub(loop_now))
+                    .min(Duration::from_secs(30));
+                tokio::time::sleep(wait).await;
             } else {
                 std::future::pending::<()>().await;
             }
@@ -593,7 +670,7 @@ async fn run_actor_loop<R: Runtime>(
             biased;
             cmd = rx.recv() => {
                 let Some(cmd) = cmd else { break };
-                let t = now_ms();
+                let t = monotonic_wall_now_ms(&mut last_now_ms);
                 match cmd {
                     ActorCmd::GetSnapshot(reply) => {
                         let _ = reply.send(kernel.snapshot());
@@ -633,7 +710,14 @@ async fn run_actor_loop<R: Runtime>(
                         diag_notify.notify_one();
                         let _ = reply.send(diag);
                     }
-                    ActorCmd::ApplyInput { input, reply } => {
+                    ActorCmd::ApplyInput { mut input, reply } => {
+                        if let AttentionInput::Observe {
+                            interacted_at_ms: Some(ref mut ts),
+                            ..
+                        } = input
+                        {
+                            *ts = (*ts).min(t);
+                        }
                         if let AttentionInput::Action(AttentionAction::MuteSession { ref session_ref, muted }) = input {
                             if let Some(client) = &daemon_client {
                                 let client = Arc::clone(client);
@@ -761,6 +845,23 @@ async fn run_actor_loop<R: Runtime>(
                             t,
                         );
                     }
+                    ActorCmd::ResyncPresence { reply } => {
+                        let update = DesktopPresenceUpdate {
+                            any_focused: kernel.presence.any_focused(),
+                            active_recently: kernel.presence.is_desktop_active(t),
+                            observed_session: kernel.presence.observed_session(t),
+                            windows: kernel.presence.clone(),
+                            privacy_silence: kernel.settings.privacy_silence,
+                        };
+                        enqueue_presence(update, reply);
+                        if next_deadline_ms.is_none()
+                            && ((kernel.presence.any_focused()
+                                && kernel.presence.is_desktop_active(t))
+                                || kernel.settings.privacy_silence)
+                        {
+                            effects_to_run = kernel.apply(AttentionInput::Tick, t);
+                        }
+                    }
                     ActorCmd::ProbeDelivery { send_test, sound, reply } => {
                         let status = run_blocking(|| Ok(query_fresh_permission_status()))
                             .await
@@ -843,7 +944,10 @@ async fn run_actor_loop<R: Runtime>(
             }
             _ = sleep_fut => {
                 next_deadline_ms = None;
-                effects_to_run = kernel.apply(AttentionInput::Tick, now_ms());
+                effects_to_run = kernel.apply(
+                    AttentionInput::Tick,
+                    monotonic_wall_now_ms(&mut last_now_ms),
+                );
             }
         }
 
@@ -922,15 +1026,16 @@ async fn run_actor_loop<R: Runtime>(
                     any_focused,
                     active_recently,
                     observed_session,
+                    privacy_silence,
                 } => {
                     let update = DesktopPresenceUpdate {
                         any_focused,
                         active_recently,
                         observed_session,
                         windows: kernel.presence.clone(),
+                        privacy_silence,
                     };
-                    *presence_pending.lock() = Some(update);
-                    presence_notify.notify_one();
+                    enqueue_presence(update, None);
                 }
                 KernelEffect::ForwardAckToDaemon { key, episode_id } => {
                     if let AttentionKey::Session {
@@ -1385,6 +1490,14 @@ fn ingest_daemon_event(
                     AgentControlState::Idle => match delta.outcome {
                         Some(AgentOutcome::Error) => Some(AttentionKind::Failed),
                         Some(AgentOutcome::Done) => Some(AttentionKind::Completed),
+                        None if delta.completed_at_ms.is_some()
+                            && delta
+                                .episode_id
+                                .as_deref()
+                                .is_some_and(|id| id.starts_with("done:")) =>
+                        {
+                            Some(AttentionKind::Completed)
+                        }
                         _ => None,
                     },
                     AgentControlState::Unknown => match delta.outcome {
@@ -1469,7 +1582,15 @@ fn ingest_daemon_event(
             if kind.is_some() {
                 if let Some(until_ms) = active_snooze {
                     effects.extend(kernel.apply(
-                        AttentionInput::Action(AttentionAction::Snooze { key, until_ms }),
+                        AttentionInput::Action(AttentionAction::Snooze {
+                            key: key.clone(),
+                            until_ms,
+                        }),
+                        now_ms,
+                    ));
+                } else if delta.settled_at_ms.is_some() {
+                    effects.extend(kernel.apply(
+                        AttentionInput::Action(AttentionAction::Settle { key: key.clone() }),
                         now_ms,
                     ));
                 }
@@ -1590,9 +1711,13 @@ fn ingest_panel_snapshot(
     }
     let stale_keys: Vec<AttentionKey> = kernel
         .items
-        .keys()
-        .filter(|key| matches!(key, AttentionKey::Session { .. }) && !present_keys.contains(key))
-        .cloned()
+        .iter()
+        .filter(|(key, item)| {
+            matches!(key, AttentionKey::Session { .. })
+                && item.kind.is_agent()
+                && !present_keys.contains(*key)
+        })
+        .map(|(key, _)| key.clone())
         .collect();
     for key in stale_keys {
         if let AttentionKey::Session {
@@ -1731,6 +1856,14 @@ fn ingest_fleet_session(
         host_id: host_id.clone(),
         backend_session_id: backend_session_id.clone(),
     };
+    if kind.is_none()
+        && kernel
+            .items
+            .get(&key)
+            .is_some_and(|existing| !existing.kind.is_agent())
+    {
+        return Vec::new();
+    }
     if let Some(expected_kind) = kind {
         if let Some(existing) = kernel.items.get(&key) {
             if existing.kind == expected_kind && existing.episode_id == episode_id {
@@ -1769,7 +1902,15 @@ fn ingest_fleet_session(
     if kind.is_some() {
         if let Some(until_ms) = active_snooze {
             effects.extend(kernel.apply(
-                AttentionInput::Action(AttentionAction::Snooze { key, until_ms }),
+                AttentionInput::Action(AttentionAction::Snooze {
+                    key: key.clone(),
+                    until_ms,
+                }),
+                now_ms,
+            ));
+        } else if settled_at_ms.is_some() {
+            effects.extend(kernel.apply(
+                AttentionInput::Action(AttentionAction::Settle { key: key.clone() }),
                 now_ms,
             ));
         }
@@ -2027,5 +2168,403 @@ mod tests {
             )
             .await;
         assert_eq!(actor.get_snapshot().await.counts.mail_badge, 1);
+    }
+
+    #[test]
+    fn delta_hook_completion_without_outcome_triggers_completed_attention() {
+        let mut kernel = ferryx_notify::AttentionKernel::default();
+        let mut session_meta = HashMap::new();
+
+        // Hook completion: state=idle, outcome=None, completedAtMs=Some, episodeId="done:..."
+        let effects = ingest_daemon_event(
+            &mut kernel,
+            &mut session_meta,
+            DaemonRemoteEvent {
+                event: crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
+                payload: serde_json::json!({
+                    "sequence": 1,
+                    "sessionId": "bk-hook",
+                    "state": "idle",
+                    "stateSource": "provider",
+                    "agent": "Claude",
+                    "episodeId": "done:5000",
+                    "completedAtMs": 5000,
+                    "stateSinceMs": 1000,
+                    "read": false
+                }),
+            },
+            5_100,
+        );
+        let key = AttentionKey::Session {
+            host_id: "local".into(),
+            backend_session_id: "bk-hook".into(),
+        };
+        let item = kernel.items.get(&key).expect("hook completion registered");
+        assert_eq!(item.kind, AttentionKind::Completed);
+        assert_eq!(item.turn_duration_ms, Some(4_000));
+        assert!(matches!(item.status, AttentionStatus::PendingSettle { .. }));
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, KernelEffect::ScheduleTimer { .. })));
+
+        // Non-done episode or missing completedAtMs does NOT trigger Completed.
+        ingest_daemon_event(
+            &mut kernel,
+            &mut session_meta,
+            DaemonRemoteEvent {
+                event: crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
+                payload: serde_json::json!({
+                    "sequence": 2,
+                    "sessionId": "bk-plain-idle",
+                    "state": "idle",
+                    "stateSource": "provider",
+                    "agent": "Claude",
+                    "episodeId": "prompt:p1",
+                    "completedAtMs": 5000,
+                    "read": false
+                }),
+            },
+            5_200,
+        );
+        assert!(!kernel.items.contains_key(&AttentionKey::Session {
+            host_id: "local".into(),
+            backend_session_id: "bk-plain-idle".into(),
+        }));
+    }
+
+    #[test]
+    fn settled_sessions_transition_to_settled_and_withdraw_banner_in_delta_and_fleet() {
+        let mut kernel = ferryx_notify::AttentionKernel::default();
+        let mut session_meta = HashMap::new();
+        let key_delta = AttentionKey::Session {
+            host_id: "local".into(),
+            backend_session_id: "bk-settle-delta".into(),
+        };
+
+        // 1. Live active item settled via delta withdraws banner and clears dock badge.
+        ingest_daemon_event(
+            &mut kernel,
+            &mut session_meta,
+            DaemonRemoteEvent {
+                event: crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
+                payload: serde_json::json!({
+                    "sequence": 1,
+                    "sessionId": "bk-settle-delta",
+                    "state": "blocked",
+                    "stateSource": "provider",
+                    "agent": "Claude",
+                    "episodeId": "ep-s1",
+                    "kind": "approval",
+                    "read": false
+                }),
+            },
+            1_000,
+        );
+        assert_eq!(kernel.compute_counts().dock_badge, 1);
+        assert!(kernel.items.get(&key_delta).unwrap().banner_shown);
+
+        let settle_delta = ingest_daemon_event(
+            &mut kernel,
+            &mut session_meta,
+            DaemonRemoteEvent {
+                event: crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
+                payload: serde_json::json!({
+                    "sequence": 2,
+                    "sessionId": "bk-settle-delta",
+                    "state": "blocked",
+                    "stateSource": "provider",
+                    "agent": "Claude",
+                    "episodeId": "ep-s1",
+                    "kind": "approval",
+                    "settledAtMs": 1500,
+                    "read": false
+                }),
+            },
+            1_500,
+        );
+        assert!(settle_delta.iter().any(
+            |e| matches!(e, KernelEffect::WithdrawDesktopBanner { key } if key == &key_delta)
+        ));
+        assert_eq!(
+            kernel.items.get(&key_delta).unwrap().status,
+            AttentionStatus::Settled
+        );
+        assert!(!kernel.items.get(&key_delta).unwrap().banner_shown);
+        assert_eq!(kernel.compute_counts().dock_badge, 0);
+
+        // Repeated settled delta is strictly idempotent.
+        let repeat_delta = ingest_daemon_event(
+            &mut kernel,
+            &mut session_meta,
+            DaemonRemoteEvent {
+                event: crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
+                payload: serde_json::json!({
+                    "sequence": 3,
+                    "sessionId": "bk-settle-delta",
+                    "state": "blocked",
+                    "stateSource": "provider",
+                    "agent": "Claude",
+                    "episodeId": "ep-s1",
+                    "kind": "approval",
+                    "settledAtMs": 1500,
+                    "read": false
+                }),
+            },
+            1_600,
+        );
+        assert!(repeat_delta.is_empty());
+
+        // 2. Cold restore of settled session via fleet panel stays Settled with dock_badge 0.
+        let fleet_session = serde_json::json!({
+            "sessionRef": "mac-2:bk-settle-fleet",
+            "state": "blocked",
+            "agent": "Codex",
+            "episodeId": "ep-s2",
+            "settledAtMs": 2000,
+            "attention": {
+                "axes": {
+                    "demand": "question",
+                    "activity": "stopped",
+                    "completion": "none",
+                    "read": "unread",
+                    "ownership": "owner"
+                }
+            }
+        });
+        ingest_fleet_session(&mut kernel, &mut session_meta, &fleet_session, 2_100);
+        let key_fleet = AttentionKey::Session {
+            host_id: "mac-2".into(),
+            backend_session_id: "bk-settle-fleet".into(),
+        };
+        assert_eq!(
+            kernel.items.get(&key_fleet).unwrap().status,
+            AttentionStatus::Settled
+        );
+        assert!(!kernel.items.get(&key_fleet).unwrap().banner_shown);
+        assert_eq!(kernel.compute_counts().dock_badge, 0);
+        assert!(
+            ingest_fleet_session(&mut kernel, &mut session_meta, &fleet_session, 2_200).is_empty()
+        );
+    }
+
+    #[test]
+    fn panel_fallback_and_fleet_session_preserve_bell_and_osc_alerts() {
+        let mut settings = NotificationSettings::default();
+        settings.terminal_bell = true;
+        settings.osc_notifications = true;
+        let mut kernel = ferryx_notify::AttentionKernel::new(settings);
+        let mut session_meta = HashMap::new();
+
+        ingest_daemon_event(
+            &mut kernel,
+            &mut session_meta,
+            DaemonRemoteEvent {
+                event: crate::daemon::protocol::DAEMON_EVENT_TERMINAL_BELL.to_string(),
+                payload: serde_json::json!({ "sessionId": "bk-bell" }),
+            },
+            1_000,
+        );
+        ingest_daemon_event(
+            &mut kernel,
+            &mut session_meta,
+            DaemonRemoteEvent {
+                event: crate::daemon::protocol::DAEMON_EVENT_DESKTOP_NOTIFICATION.to_string(),
+                payload: serde_json::json!({
+                    "sessionId": "bk-osc",
+                    "title": "Build finished",
+                    "body": "OK"
+                }),
+            },
+            1_100,
+        );
+        ingest_daemon_event(
+            &mut kernel,
+            &mut session_meta,
+            DaemonRemoteEvent {
+                event: crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
+                payload: serde_json::json!({
+                    "sequence": 1,
+                    "sessionId": "bk-agent",
+                    "state": "blocked",
+                    "stateSource": "provider",
+                    "agent": "Claude",
+                    "episodeId": "ep-a",
+                    "kind": "approval",
+                    "read": false
+                }),
+            },
+            1_200,
+        );
+
+        let bell_key = AttentionKey::Session {
+            host_id: "local".into(),
+            backend_session_id: "bk-bell".into(),
+        };
+        let osc_key = AttentionKey::Session {
+            host_id: "local".into(),
+            backend_session_id: "bk-osc".into(),
+        };
+        let agent_key = AttentionKey::Session {
+            host_id: "local".into(),
+            backend_session_id: "bk-agent".into(),
+        };
+
+        // Empty panel snapshot prunes stale agent items but NEVER deletes Bell / OSC items.
+        ingest_panel_snapshot(
+            &mut kernel,
+            &mut session_meta,
+            &serde_json::json!({ "sessions": [] }),
+            1_300,
+        );
+        assert!(!kernel.items.contains_key(&agent_key));
+        assert!(kernel.items.contains_key(&bell_key));
+        assert!(kernel.items.contains_key(&osc_key));
+
+        // Idle fleet session rows (kind == None) must NOT wipe existing Bell / OSC items.
+        ingest_panel_snapshot(
+            &mut kernel,
+            &mut session_meta,
+            &serde_json::json!({
+                "sessions": [
+                    { "sessionRef": "local:bk-bell", "state": "idle" },
+                    { "sessionRef": "local:bk-osc", "state": "idle" }
+                ]
+            }),
+            1_400,
+        );
+        assert!(kernel.items.contains_key(&bell_key));
+        assert!(kernel.items.contains_key(&osc_key));
+    }
+
+    #[tokio::test]
+    async fn monotonic_wall_clock_and_observe_future_timestamp_clamped() {
+        let mut last = unix_now_ms().saturating_add(60_000);
+        let first = monotonic_wall_now_ms(&mut last);
+        assert!(first >= last);
+        let second = monotonic_wall_now_ms(&mut last);
+        assert!(second >= first);
+
+        let (_app, actor, _dir) = test_actor();
+        actor.observe_window_focus("main", true);
+        let before = unix_now_ms();
+        actor
+            .observe(
+                "main".into(),
+                "worktrees".into(),
+                Some("local:s-clamp".into()),
+                Some(u64::MAX),
+            )
+            .await;
+        let after = unix_now_ms();
+        let diag = actor.get_diagnostics().await;
+        let win = diag.presence.get("main").expect("main presence recorded");
+        assert!(
+            win.last_human_input_ms <= after.max(before) + 1_000,
+            "future interacted_at_ms must be clamped to actor now_ms, got {}",
+            win.last_human_input_ms
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resync_presence_propagates_privacy_silence_and_detects_modern_vs_legacy_daemon() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        for legacy in [false, true] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let socket = dir.path().join("daemon.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+
+            let settings_path = dir.path().join("notification-settings.json");
+            let mut initial = NotificationSettings::default();
+            initial.privacy_silence = true;
+            settings_store::save_settings_to_path(&settings_path, &initial).unwrap();
+
+            let seen_updates = Arc::new(Mutex::new(Vec::<DesktopPresenceUpdate>::new()));
+            let seen_updates_server = Arc::clone(&seen_updates);
+            let server_task = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let seen = Arc::clone(&seen_updates_server);
+                    tokio::spawn(async move {
+                        let (reader, mut writer) = stream.into_split();
+                        let mut lines = BufReader::new(reader).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            let Ok(req) = serde_json::from_str::<DaemonRequest>(&line) else {
+                                break;
+                            };
+                            let resp = match req {
+                                DaemonRequest::Handshake { .. } => {
+                                    serde_json::json!({
+                                        "type": "handshakeOk",
+                                        "version": crate::daemon::protocol::DAEMON_PROTOCOL_VERSION,
+                                        "pid": 1,
+                                        "epoch": 1,
+                                        "capabilities": [
+                                            crate::daemon::protocol::HANDSHAKE_FULL_CAPABILITIES_V1
+                                        ]
+                                    })
+                                    .to_string()
+                                }
+                                DaemonRequest::UpdateDesktopPresence { presence } => {
+                                    seen.lock().push(presence);
+                                    if legacy {
+                                        r#"{"type":"error","message":"Malformed request"}"#
+                                            .to_string()
+                                    } else {
+                                        serde_json::to_string(
+                                            &crate::daemon::protocol::DaemonResponse::UpdateDesktopPresenceOk,
+                                        )
+                                        .unwrap()
+                                    }
+                                }
+                                DaemonRequest::RemoteSetWindowFocused { .. } => {
+                                    serde_json::to_string(
+                                        &crate::daemon::protocol::DaemonResponse::RemoteSetWindowFocusedOk,
+                                    )
+                                    .unwrap()
+                                }
+                                _ => break,
+                            };
+                            if writer
+                                .write_all(format!("{resp}\n").as_bytes())
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let app = tauri::test::mock_builder()
+                .manage(crate::window_registry::WindowRegistry::default())
+                .manage(crate::window_registry::AttentionNavigationQueue::default())
+                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .unwrap();
+            let activations = Arc::new(NotificationActivations::new());
+            let client = Arc::new(DaemonClient::new_with_socket(socket));
+            let actor = DesktopNotificationActor::start_with_paths(
+                app.handle().clone(),
+                Some(client),
+                activations,
+                Some(settings_path),
+                Some(dir.path().join("notification-diagnostics.json")),
+            );
+
+            let is_modern = tokio::time::timeout(Duration::from_secs(5), actor.resync_presence())
+                .await
+                .expect("resync_presence must complete");
+            assert_eq!(is_modern, !legacy);
+            let updates = seen_updates.lock().clone();
+            assert!(!updates.is_empty());
+            assert!(updates.iter().all(|u| u.privacy_silence));
+
+            drop(actor);
+            server_task.abort();
+        }
     }
 }

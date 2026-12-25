@@ -1,6 +1,7 @@
 import { useCallback, useSyncExternalStore } from "react";
 
 import type { LoudnessOverrides, NotificationSettings, PhoneFinishedMode } from "./attentionTypes";
+import { isDesktopShell } from "./clientRuntime";
 import { getMigratedItem, NOTIFICATION_SETTINGS_STORAGE_KEY } from "./storageKeys";
 import {
   getNotificationSettings as fetchNotificationSettings,
@@ -98,7 +99,7 @@ function readLegacyLocalStorageSettings(): Partial<NotificationSettings> | null 
 }
 
 export function loadNotificationSettings(): NotificationSettings {
-  if (isTauriRuntime()) {
+  if (isDesktopShell(isTauriRuntime())) {
     return currentSettings;
   }
   const parsed = readLegacyLocalStorageSettings();
@@ -161,7 +162,7 @@ function start(): void {
   started = true;
   const epoch = ++generation;
 
-  if (!isTauriRuntime()) {
+  if (!isDesktopShell(isTauriRuntime())) {
     const loaded = loadNotificationSettings();
     if (!settingsEqual(currentSettings, loaded)) {
       currentSettings = loaded;
@@ -262,11 +263,11 @@ function getSnapshot(): NotificationSettings {
 
 export function saveNotificationSettings(partial: Partial<NotificationSettings>): NotificationSettings {
   const writeEpoch = ++mutationEpoch;
-  const base = isTauriRuntime() ? currentSettings : loadNotificationSettings();
+  const base = isDesktopShell(isTauriRuntime()) ? currentSettings : loadNotificationSettings();
   const next = normalizeNotificationSettings(partial, base);
   notifyListeners(next);
 
-  if (!isTauriRuntime()) {
+  if (!isDesktopShell(isTauriRuntime())) {
     if (typeof window !== "undefined" && window.localStorage) {
       try {
         window.localStorage.setItem(NOTIFICATION_SETTINGS_STORAGE_KEY, JSON.stringify(next));
@@ -298,7 +299,7 @@ export function resetNotificationSettings(): NotificationSettings {
   const next = { ...DEFAULT_NOTIFICATION_SETTINGS };
   notifyListeners(next);
 
-  if (!isTauriRuntime()) {
+  if (!isDesktopShell(isTauriRuntime())) {
     if (typeof window !== "undefined" && window.localStorage) {
       try {
         window.localStorage.removeItem(NOTIFICATION_SETTINGS_STORAGE_KEY);

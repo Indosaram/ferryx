@@ -11,6 +11,7 @@ import {
   type AttentionKey,
   type AttentionSnapshot,
 } from "./attentionTypes";
+import { isDesktopShell } from "./clientRuntime";
 import { getAttentionSnapshot as fetchAttentionSnapshot, isTauriRuntime, onAttentionSnapshotUpdated } from "./tauri";
 import type { LayoutState, TerminalSession, Worktree } from "./types";
 
@@ -36,7 +37,7 @@ function applySnapshot(next: AttentionSnapshot, force = false): void {
 }
 
 function start(): void {
-  if (started || testOverrideActive || !isTauriRuntime()) return;
+  if (started || testOverrideActive || !isDesktopShell(isTauriRuntime())) return;
   started = true;
   const epoch = ++generation;
 
@@ -338,6 +339,19 @@ export function overlayAttentionOnTabSummaries(
   return result;
 }
 
+/**
+ * Path normalization matching `workspaceStore.canonicalWorktreeKey`; kept local because
+ * `workspaceStore.ts` imports this module.
+ */
+function canonicalWorktreeKey(path: string): string {
+  if (!path) return "";
+  if (/^\\\\\?\\/.test(path) || /^[a-zA-Z]:[\\/]/.test(path)) {
+    const stripped = path.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "");
+    return stripped.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  }
+  return path.replace(/\/+$/, "");
+}
+
 export function overlayAttentionOnWorktreeSummaries(
   snapshot: AttentionSnapshot,
   worktrees: readonly Worktree[],
@@ -354,13 +368,14 @@ export function overlayAttentionOnWorktreeSummaries(
     if (!item) continue;
     const wtPath = session.worktreePath ?? session.cwd;
     if (!wtPath) continue;
-    const list = itemsByWorktreePath.get(wtPath) ?? [];
+    const key = canonicalWorktreeKey(wtPath);
+    const list = itemsByWorktreePath.get(key) ?? [];
     list.push(item);
-    itemsByWorktreePath.set(wtPath, list);
+    itemsByWorktreePath.set(key, list);
   }
 
   for (const wt of worktrees) {
-    const items = itemsByWorktreePath.get(wt.path) ?? [];
+    const items = itemsByWorktreePath.get(canonicalWorktreeKey(wt.path)) ?? [];
     const base = result[wt.path];
     if (items.length === 0) {
       if (base && snapshot.revision > 0 && (base.hasWaiting || base.hasDone || base.hasUnread || base.hasFailed)) {

@@ -2043,32 +2043,53 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
                 Ok(events) => {
                     let _ = app.emit("desktop_local_projects_resync", ());
                     let opened = std::time::Instant::now();
-                    let saw_attention_delta = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let daemon_confirmed_modern =
+                        Arc::new(std::sync::atomic::AtomicBool::new(false));
                     let (conn_stop_tx, mut conn_stop_rx) = tokio::sync::oneshot::channel::<()>();
 
-                    // Rolling-upgrade fallback: if connected to an older daemon that does not emit
-                    // `agent_attention_delta` on `SubscribeRemoteEvents`, poll `SupervisorReadAction::Panel`
-                    // cleanly without restarting the daemon.
+                    // Re-sync desktop presence on every remote-event stream connect/reconnect.
+                    // If the daemon handles `UpdateDesktopPresence` natively, it is confirmed
+                    // modern and we never run the rolling-upgrade 3s `Panel` fallback poller.
                     {
                         let poll_app = app.clone();
                         let poll_client = Arc::clone(&daemon_client);
-                        let poll_saw_delta = Arc::clone(&saw_attention_delta);
+                        let poll_modern = Arc::clone(&daemon_confirmed_modern);
                         tauri::async_runtime::spawn(async move {
+                            let actor_opt = poll_app
+                                .try_state::<DesktopNotificationActor>()
+                                .map(|state| state.inner().clone());
+                            if let Some(actor) = actor_opt {
+                                let modern = tokio::select! {
+                                    _ = &mut conn_stop_rx => return,
+                                    res = actor.resync_presence() => res,
+                                };
+                                if modern {
+                                    poll_modern.store(true, std::sync::atomic::Ordering::Release);
+                                    return;
+                                }
+                            }
                             tokio::select! {
                                 _ = &mut conn_stop_rx => return,
                                 _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
                             }
-                            while !poll_saw_delta.load(std::sync::atomic::Ordering::Acquire) {
-                                if let Ok(crate::daemon::protocol::DaemonResponse::SupervisorReadV1Ok {
-                                    value,
-                                }) = poll_client
-                                    .send_request(crate::daemon::protocol::DaemonRequest::SupervisorReadV1 {
-                                        request: crate::daemon::protocol::SupervisorReadAction::Panel,
-                                        supervisor_id: None,
-                                    })
+                            while !poll_modern.load(std::sync::atomic::Ordering::Acquire) {
+                                if let Ok(
+                                    crate::daemon::protocol::DaemonResponse::SupervisorReadV1Ok {
+                                        value,
+                                    },
+                                ) = poll_client
+                                    .send_request(
+                                        crate::daemon::protocol::DaemonRequest::SupervisorReadV1 {
+                                            request:
+                                                crate::daemon::protocol::SupervisorReadAction::Panel,
+                                            supervisor_id: None,
+                                        },
+                                    )
                                     .await
                                 {
-                                    if let Some(actor) = poll_app.try_state::<DesktopNotificationActor>() {
+                                    if let Some(actor) =
+                                        poll_app.try_state::<DesktopNotificationActor>()
+                                    {
                                         actor.ingest_panel_fallback(value);
                                     }
                                 }
@@ -2081,12 +2102,12 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
                     }
 
                     let relay_app = app.clone();
-                    let relay_saw_delta = Arc::clone(&saw_attention_delta);
+                    let relay_modern = Arc::clone(&daemon_confirmed_modern);
                     let relay = move |event: crate::daemon::protocol::DaemonRemoteEvent| {
                         if event.event
                             == crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
                         {
-                            relay_saw_delta.store(true, std::sync::atomic::Ordering::Release);
+                            relay_modern.store(true, std::sync::atomic::Ordering::Release);
                         }
                         if matches!(
                             event.event.as_str(),

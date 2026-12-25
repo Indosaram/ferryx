@@ -2641,6 +2641,8 @@ pub struct DesktopPresenceUpdate {
     pub observed_session: Option<String>,
     #[serde(default)]
     pub windows: ferryx_notify::DesktopPresenceMap,
+    #[serde(default)]
+    pub privacy_silence: bool,
 }
 
 /// Slim attention-change delta streamed on `SubscribeRemoteEvents` as

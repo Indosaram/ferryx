@@ -18,8 +18,10 @@ import {
 } from "../app/mojo_client";
 
 const submitLocalAttentionMock = vi.fn(async (_input: unknown) => undefined);
+const isTauriRuntimeMock = vi.fn(() => false);
 
 vi.mock("@/lib/tauri", () => ({
+  isTauriRuntime: () => isTauriRuntimeMock(),
   toIpcError: (e: unknown) => ({ code: "INTERNAL", message: String(e), details: {} }),
   submitLocalAttention: (input: unknown) => submitLocalAttentionMock(input),
 }));
@@ -97,6 +99,7 @@ function Harness({
 describe("useMailShellMonitor & Wave 1 event wiring", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    isTauriRuntimeMock.mockReturnValue(false);
     setMailUnreadCount(0);
     setMailTransport(null);
   });
@@ -179,6 +182,47 @@ describe("useMailShellMonitor & Wave 1 event wiring", () => {
         emailId: "em-99",
       }),
     );
+  });
+
+  it("skips submitLocalAttention for newMail and scheduler events in desktop Tauri shell while keeping unread count updates", async () => {
+    isTauriRuntimeMock.mockReturnValue(true);
+    const fake = createFakeTransport({ configured: true, opened: true });
+    setMailTransport(fake.transport);
+
+    render(<Harness />);
+    await waitFor(() => expect(screen.getByTestId("unread-count").textContent).toBe("5"));
+
+    await act(async () => {
+      fake.emit({
+        kind: "newMail",
+        accountId: "acc-1",
+        emailId: "em-100",
+        messageId: "<m100@example.com>",
+        sender: "Bob",
+        subject: "Desktop dedup",
+        cursor: 2,
+        epoch: 1,
+      });
+      fake.emit({
+        kind: "scheduler",
+        accountId: "acc-1",
+        emailId: "em-101",
+        itemId: "rem-1",
+        event: "reminderTriggered",
+      });
+      fake.emit({
+        kind: "scheduler",
+        accountId: "acc-1",
+        emailId: "em-102",
+        itemId: "snz-1",
+        event: "snoozeTriggered",
+      });
+      fake.emit({ kind: "unreadChanged", totalUnread: 9 });
+      await Promise.resolve();
+    });
+
+    expect(submitLocalAttentionMock).not.toHaveBeenCalled();
+    expect(screen.getByTestId("unread-count").textContent).toBe("9");
   });
 
   it("renders MailOtpBanner on otpDetected and supports copy and open-email", async () => {

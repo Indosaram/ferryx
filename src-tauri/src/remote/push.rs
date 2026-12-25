@@ -222,6 +222,65 @@ impl LoudnessOverrides {
         self.finished = update.finished.or(self.finished);
         self.error = update.error.or(self.error);
     }
+
+    /// Applies a JSON-patch loudness update: absent fields (`None`) preserve the stored override,
+    /// explicit `null` (`Some(None)`) clears it back to default, and `Some(Some(v))` sets it.
+    pub fn apply_patch(&mut self, patch: &LoudnessOverridesPatch) {
+        if let Some(decision) = patch.decision {
+            self.decision = decision;
+        }
+        if let Some(finished) = patch.finished {
+            self.finished = finished;
+        }
+        if let Some(error) = patch.error {
+            self.error = error;
+        }
+    }
+}
+
+fn deserialize_double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+/// Wire patch for per-kind phone loudness overrides:
+/// - absent key => `None` (preserve existing override)
+/// - explicit JSON `null` => `Some(None)` (clear override back to default)
+/// - explicit loudness => `Some(Some(value))` (set override)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoudnessOverridesPatch {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub decision: Option<Option<AlertLoudness>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub finished: Option<Option<AlertLoudness>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub error: Option<Option<AlertLoudness>>,
+}
+
+impl From<LoudnessOverrides> for LoudnessOverridesPatch {
+    fn from(overrides: LoudnessOverrides) -> Self {
+        Self {
+            decision: overrides.decision.map(Some),
+            finished: overrides.finished.map(Some),
+            error: overrides.error.map(Some),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -237,12 +296,13 @@ pub struct PushApnsSubscribeRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phone_error_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub phone_loudness: Option<LoudnessOverrides>,
+    pub phone_loudness: Option<LoudnessOverridesPatch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seal_key_b64: Option<String>,
 }
 
-/// Body of `POST /api/push/preferences`. Absent fields keep their stored value.
+/// Body of `POST /api/push/preferences`. Absent fields keep their stored value; explicit `null`
+/// on a `phoneLoudness` field clears that kind back to its default.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PushPreferences {
@@ -252,9 +312,9 @@ pub struct PushPreferences {
     pub phone_finished_mode: Option<FinishedMode>,
     #[serde(default)]
     pub phone_error_enabled: Option<bool>,
-    /// Per-kind loudness; kinds left unset keep their stored choice.
+    /// Per-kind loudness patch; absent kinds keep their stored choice, explicit `null` resets.
     #[serde(default)]
-    pub phone_loudness: Option<LoudnessOverrides>,
+    pub phone_loudness: Option<LoudnessOverridesPatch>,
 }
 
 /// Unknown fields are ignored on load, so a file that still carries the retired browser
@@ -339,27 +399,37 @@ impl PushStore {
         }
     }
 
-    fn persist(
+    fn persist_locked(
         &self,
         apns: &HashMap<String, crate::remote::apns::ApnsSubscription>,
         muted: &BTreeSet<String>,
+        seal_keys: &HashMap<String, String>,
+        seal_seqs: &HashMap<String, u64>,
     ) -> std::io::Result<()> {
         let Some(path) = self.path.as_deref() else {
             return Ok(());
         };
         let mut apns: Vec<_> = apns.values().cloned().collect();
         apns.sort_by(|a, b| a.token.cmp(&b.token));
-        let seal_keys = self.seal_keys.lock().clone();
-        let seal_seqs = self.seal_seqs.lock().clone();
         crate::remote::auth::write_private_json(
             path,
             &PersistedPushStore {
                 apns,
                 muted_sessions: muted.clone(),
-                seal_keys,
-                seal_seqs,
+                seal_keys: seal_keys.clone(),
+                seal_seqs: seal_seqs.clone(),
             },
         )
+    }
+
+    fn persist(
+        &self,
+        apns: &HashMap<String, crate::remote::apns::ApnsSubscription>,
+        muted: &BTreeSet<String>,
+    ) -> std::io::Result<()> {
+        let seal_keys = self.seal_keys.lock();
+        let seal_seqs = self.seal_seqs.lock();
+        self.persist_locked(apns, muted, &seal_keys, &seal_seqs)
     }
 
     /// Registers or rotates the E2EE push seal key for `device_id`. If the key changed, its
@@ -501,7 +571,7 @@ impl PushStore {
                     stored.error_enabled = error_enabled;
                 }
                 if let Some(loudness) = &prefs.phone_loudness {
-                    stored.loudness.merge(loudness);
+                    stored.loudness.apply_patch(loudness);
                 }
                 count += 1;
             }
@@ -509,13 +579,32 @@ impl PushStore {
         })
     }
 
-    /// Drops every APNs token the device owns, after the device itself was revoked. Apple has no
-    /// push endpoint to delete, so this row is the only record that the install is gone.
+    /// Drops every APNs token and E2EE seal state (`seal_keys`, `seal_seqs`) the device owns,
+    /// after the device itself was revoked. Apple has no push endpoint to delete, so this row is
+    /// the only record that the install is gone.
     pub fn revoke_apns_device(&self, device_id: &str) -> Result<(), PushStoreError> {
-        self.mutate_apns(|apns| {
-            apns.retain(|_, stored| stored.device_id != device_id);
-            Ok(())
-        })
+        let mut apns = self.apns.lock();
+        let muted = self.muted.lock();
+        let mut seal_keys = self.seal_keys.lock();
+        let mut seal_seqs = self.seal_seqs.lock();
+
+        let prev_apns = apns.clone();
+        let prev_keys = seal_keys.clone();
+        let prev_seqs = seal_seqs.clone();
+
+        apns.retain(|_, stored| stored.device_id != device_id);
+        seal_keys.remove(device_id);
+        seal_seqs.remove(device_id);
+
+        if *apns != prev_apns || *seal_keys != prev_keys || *seal_seqs != prev_seqs {
+            if let Err(error) = self.persist_locked(&apns, &muted, &seal_keys, &seal_seqs) {
+                *apns = prev_apns;
+                *seal_keys = prev_keys;
+                *seal_seqs = prev_seqs;
+                return Err(error.into());
+            }
+        }
+        Ok(())
     }
 
     /// Mutates the APNs map under its lock and persists; a failed write rolls the change back.
@@ -612,15 +701,34 @@ impl PushStore {
         })
     }
 
-    /// Drops every APNs token whose device `is_live` rejects.
+    /// Drops every APNs token and E2EE seal state (`seal_keys`, `seal_seqs`) whose device
+    /// `is_live` rejects.
     pub fn retain_apns_devices(
         &self,
         is_live: impl Fn(&str) -> bool,
     ) -> Result<(), PushStoreError> {
-        self.mutate_apns(|apns| {
-            apns.retain(|_, stored| is_live(&stored.device_id));
-            Ok(())
-        })
+        let mut apns = self.apns.lock();
+        let muted = self.muted.lock();
+        let mut seal_keys = self.seal_keys.lock();
+        let mut seal_seqs = self.seal_seqs.lock();
+
+        let prev_apns = apns.clone();
+        let prev_keys = seal_keys.clone();
+        let prev_seqs = seal_seqs.clone();
+
+        apns.retain(|_, stored| is_live(&stored.device_id));
+        seal_keys.retain(|device_id, _| is_live(device_id));
+        seal_seqs.retain(|device_id, _| is_live(device_id));
+
+        if *apns != prev_apns || *seal_keys != prev_keys || *seal_seqs != prev_seqs {
+            if let Err(error) = self.persist_locked(&apns, &muted, &seal_keys, &seal_seqs) {
+                *apns = prev_apns;
+                *seal_keys = prev_keys;
+                *seal_seqs = prev_seqs;
+                return Err(error.into());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -733,7 +841,7 @@ impl PushService {
         .map_err(|error| error.message)
     }
 
-    async fn dispatch_apns_payload(
+    pub(crate) async fn dispatch_apns_payload(
         self: &Arc<Self>,
         sender: &crate::remote::apns::SharedApns,
         sub: &crate::remote::apns::ApnsSubscription,
@@ -762,6 +870,65 @@ impl PushService {
         }
     }
 
+    /// Prepares the wire APNs payload for `sub`, allocating and persisting the next monotonic
+    /// `seal_seq` and sealing into an E2EE `SealedEnvelope` when `sub.device_id` has a key.
+    pub(crate) async fn prepare_apns_payload_with_options(
+        self: &Arc<Self>,
+        sub: &crate::remote::apns::ApnsSubscription,
+        notif: &AgentStateNotification,
+        loudness: AlertLoudness,
+        structural_key: &str,
+    ) -> Result<crate::remote::apns::ApnsPayload, String> {
+        let notif = notif.public();
+        if let Some(seal_key_b64) = self.store.device_seal_key(&sub.device_id) {
+            let seq = self.allocate_seal_seq(&sub.device_id).await?;
+            let envelope = seal_payload(
+                &sub.device_id,
+                &seal_key_b64,
+                seq,
+                &notif,
+                loudness,
+                structural_key,
+            )?;
+            Ok(crate::remote::apns::ApnsPayload::sealed(envelope, loudness))
+        } else {
+            Ok(crate::remote::apns::ApnsPayload::alert(
+                &notif.title,
+                &notif.body,
+                notif.url.clone(),
+                Some(notif.agent_id.clone()).filter(|id| !id.is_empty()),
+                loudness,
+            ))
+        }
+    }
+
+    /// Prepares a silent `kind: "clear"` sealed payload for `sub`, returning `Ok(None)` when the
+    /// device has no registered seal key.
+    pub(crate) async fn prepare_clear_apns_payload(
+        self: &Arc<Self>,
+        sub: &crate::remote::apns::ApnsSubscription,
+        structural_key: &str,
+    ) -> Result<Option<crate::remote::apns::ApnsPayload>, String> {
+        let Some(seal_key_b64) = self.store.device_seal_key(&sub.device_id) else {
+            return Ok(None);
+        };
+        let key = crate::remote::push_seal::decode_key_b64(&seal_key_b64)
+            .map_err(|error| format!("invalid push seal key: {error}"))?;
+        let seq = self.allocate_seal_seq(&sub.device_id).await?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let envelope = crate::remote::push_seal::seal_push_envelope(
+            &key,
+            &sub.device_id,
+            &id,
+            "clear",
+            seq,
+            structural_key,
+            br#"{"state":"clear"}"#,
+        )
+        .map_err(|error| format!("push clear sealing failed: {error}"))?;
+        Ok(Some(crate::remote::apns::ApnsPayload::clear(envelope)))
+    }
+
     /// Posts one APNs alert, sealing into an E2EE `SealedEnvelope` when `sub.device_id` has a
     /// registered seal key, and dropping the token when Apple says it is dead.
     pub async fn send_apns(
@@ -787,32 +954,12 @@ impl PushService {
         loudness: AlertLoudness,
         structural_key: &str,
     ) -> SendOutcome {
-        let notif = notif.public();
-        let payload = if let Some(seal_key_b64) = self.store.device_seal_key(&sub.device_id) {
-            let seq = match self.allocate_seal_seq(&sub.device_id).await {
-                Ok(seq) => seq,
-                Err(error) => return SendOutcome::Failed(error),
-            };
-            let envelope = match seal_payload(
-                &sub.device_id,
-                &seal_key_b64,
-                seq,
-                &notif,
-                loudness,
-                structural_key,
-            ) {
-                Ok(envelope) => envelope,
-                Err(error) => return SendOutcome::Failed(error),
-            };
-            crate::remote::apns::ApnsPayload::sealed(envelope, loudness)
-        } else {
-            crate::remote::apns::ApnsPayload::alert(
-                &notif.title,
-                &notif.body,
-                notif.url.clone(),
-                Some(notif.agent_id.clone()).filter(|id| !id.is_empty()),
-                loudness,
-            )
+        let payload = match self
+            .prepare_apns_payload_with_options(sub, notif, loudness, structural_key)
+            .await
+        {
+            Ok(payload) => payload,
+            Err(error) => return SendOutcome::Failed(error),
         };
         self.dispatch_apns_payload(sender, sub, &payload).await
     }
@@ -826,33 +973,11 @@ impl PushService {
         sub: &crate::remote::apns::ApnsSubscription,
         structural_key: &str,
     ) -> SendOutcome {
-        let Some(seal_key_b64) = self.store.device_seal_key(&sub.device_id) else {
-            return SendOutcome::Delivered;
-        };
-        let key = match crate::remote::push_seal::decode_key_b64(&seal_key_b64) {
-            Ok(key) => key,
-            Err(error) => return SendOutcome::Failed(format!("invalid push seal key: {error}")),
-        };
-        let seq = match self.allocate_seal_seq(&sub.device_id).await {
-            Ok(seq) => seq,
+        let payload = match self.prepare_clear_apns_payload(sub, structural_key).await {
+            Ok(Some(payload)) => payload,
+            Ok(None) => return SendOutcome::Delivered,
             Err(error) => return SendOutcome::Failed(error),
         };
-        let id = uuid::Uuid::new_v4().to_string();
-        let envelope = match crate::remote::push_seal::seal_push_envelope(
-            &key,
-            &sub.device_id,
-            &id,
-            "clear",
-            seq,
-            structural_key,
-            br#"{"state":"clear"}"#,
-        ) {
-            Ok(envelope) => envelope,
-            Err(error) => {
-                return SendOutcome::Failed(format!("push clear sealing failed: {error}"))
-            }
-        };
-        let payload = crate::remote::apns::ApnsPayload::clear(envelope);
         self.dispatch_apns_payload(sender, sub, &payload).await
     }
 }

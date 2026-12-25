@@ -764,6 +764,7 @@ pub struct RemoteGatewayState {
         parking_lot::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<i64>>>>,
     #[cfg(test)]
     pub(crate) machine_owned_override: MachineOwnedOverride,
+    decision_batch_seq: AtomicU64,
     #[cfg(test)]
     direct_decision_seq: std::sync::atomic::AtomicU64,
     pub workspace_registry: WorkspaceRegistry,
@@ -1206,6 +1207,7 @@ impl RemoteGatewayState {
             panel_frame_order: Default::default(),
             #[cfg(test)]
             machine_owned_override: RwLock::new(None),
+            decision_batch_seq: AtomicU64::new(0),
             #[cfg(test)]
             direct_decision_seq: std::sync::atomic::AtomicU64::new(0),
             active_selection: RwLock::new(None),
@@ -1777,7 +1779,7 @@ impl RemoteGatewayState {
             return 0;
         };
         self.push_actor
-            .dispatch_goal_report(self, notice, &report, now)
+            .enqueue_goal_report(self, notice, &report, now)
             .await
     }
 
@@ -1896,7 +1898,7 @@ impl RemoteGatewayState {
         now: std::time::Instant,
     ) -> usize {
         self.push_actor
-            .dispatch_attention(self, edge.clone(), now)
+            .enqueue_attention(self, edge.clone(), now)
             .await
     }
 
@@ -1906,7 +1908,9 @@ impl RemoteGatewayState {
         key: &str,
         now: std::time::Instant,
     ) -> usize {
-        self.push_actor.flush_alert_batch(self, key, now).await
+        self.push_actor
+            .enqueue_flush_alert_batch(self, key, now)
+            .await
     }
 
     pub(crate) async fn attention_labels(&self, refs: &[String]) -> (String, Option<String>) {
@@ -1955,7 +1959,7 @@ impl RemoteGatewayState {
             Admission::Send => {
                 let episode_id = format!("decision:{session_ref}:{prompt_id}");
                 self.push_actor
-                    .dispatch_decision(self, &[session_ref.to_string()], episode_id, now)
+                    .enqueue_decision(self, &[session_ref.to_string()], episode_id, now)
                     .await
             }
             Admission::Held { flush_in } => {
@@ -2006,9 +2010,12 @@ impl RemoteGatewayState {
                 tracked.remove(session_ref);
             }
         }
-        let episode_id = format!("decision:batch:{}", held.join(","));
+        let seq = self
+            .decision_batch_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let episode_id = format!("decision:batch:{seq}:{}", held.join(","));
         self.push_actor
-            .dispatch_decision(self, &held, episode_id, now)
+            .enqueue_decision(self, &held, episode_id, now)
             .await
     }
 
@@ -2452,6 +2459,7 @@ impl RemoteDesktopPresenceState {
             return ferryx_notify::DesktopPresenceSummary {
                 any_focused: update.any_focused,
                 active_recently: update.active_recently,
+                privacy_silence: update.privacy_silence,
             };
         }
         let any_focused = self.map.windows.iter().any(|(label, win)| {
@@ -2463,6 +2471,7 @@ impl RemoteDesktopPresenceState {
         ferryx_notify::DesktopPresenceSummary {
             any_focused,
             active_recently: any_focused,
+            privacy_silence: false,
         }
     }
 }

@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 
 import { Alert, AlertDescription } from "../ui/alert";
-import type { AlertLoudness, NotificationDiagnostics } from "../../lib/attentionTypes";
+import type { AlertLoudness, NotificationDiagnostics, NotificationSettings } from "../../lib/attentionTypes";
 import { useNotificationSettings } from "../../lib/notificationSettings";
 import {
   disablePhoneAlerts,
@@ -19,6 +19,7 @@ import {
   readPhoneAlertState,
   sendPhoneTestAlert,
   updatePhoneAlertPreferences,
+  type LoudnessOverridesPatch,
   type PhoneAlertPreferences,
   type PhoneAlertState,
   type PhoneFinishedMode,
@@ -159,19 +160,28 @@ export function PhoneAlertsSettings({
     }
   };
 
-  const changePreferences = (partial: Partial<PhoneAlertPreferences>) => {
+  const changePreferences = (
+    partial: Pick<
+      Partial<NotificationSettings>,
+      "phoneNeedsInput" | "phoneFinishedMode" | "phoneErrorEnabled" | "phoneLoudness"
+    >,
+    wirePatch?: Partial<PhoneAlertPreferences>,
+  ) => {
     updateSettings(partial);
-    if (enabled) void updatePhoneAlertPreferences(request, { ...preferences, ...partial });
+    if (enabled) void updatePhoneAlertPreferences(request, { ...preferences, ...partial, ...wirePatch });
   };
 
   const changeLoudness = (kind: "decision" | "finished" | "error", value: "default" | AlertLoudness) => {
     const nextLoudness = { ...settings.phoneLoudness };
+    const wireLoudness: LoudnessOverridesPatch = { ...settings.phoneLoudness };
     if (value === "default") {
       delete nextLoudness[kind];
+      wireLoudness[kind] = null;
     } else {
       nextLoudness[kind] = value;
+      wireLoudness[kind] = value;
     }
-    changePreferences({ phoneLoudness: nextLoudness });
+    changePreferences({ phoneLoudness: nextLoudness }, { phoneLoudness: wireLoudness });
   };
 
   const handleTest = async () => {

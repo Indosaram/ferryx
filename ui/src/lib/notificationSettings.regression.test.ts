@@ -30,7 +30,10 @@ vi.mock("./tauri", () => ({
 
 import {
   DEFAULT_NOTIFICATION_SETTINGS,
+  NOTIFICATION_SETTINGS_STORAGE_KEY,
+  loadNotificationSettings,
   resetNotificationSettings,
+  saveNotificationSettings,
   stopNotificationSettingsStore,
   useNotificationSettings,
 } from "./notificationSettings";
@@ -45,6 +48,8 @@ describe("notificationSettings async race regressions", () => {
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
+    localStorage.clear();
     stopNotificationSettingsStore();
   });
 
@@ -99,6 +104,39 @@ describe("notificationSettings async race regressions", () => {
     });
 
     expect(result.current.settings.privacySilence).toBe(true);
+    unmount();
+  });
+
+  it("persists to localStorage and skips desktop IPC in native mobile shell (isTauriRuntime=true, isMobileCompanion=true)", () => {
+    vi.stubEnv("VITE_FERRYX_MOBILE", "1");
+    localStorage.clear();
+    stopNotificationSettingsStore();
+    vi.clearAllMocks();
+    ipc.reset();
+
+    const { result, unmount } = renderHook(() => useNotificationSettings());
+
+    expect(ipc.getNotificationSettings).not.toHaveBeenCalled();
+    expect(ipc.onNotificationSettingsChanged).not.toHaveBeenCalled();
+
+    act(() => {
+      saveNotificationSettings({ privacySilence: true, phoneFinishedMode: "everyTurn" });
+    });
+
+    expect(ipc.setNotificationSettings).not.toHaveBeenCalled();
+    expect(result.current.settings.privacySilence).toBe(true);
+    expect(result.current.settings.phoneFinishedMode).toBe("everyTurn");
+
+    const storedRaw = window.localStorage.getItem(NOTIFICATION_SETTINGS_STORAGE_KEY);
+    expect(storedRaw).not.toBeNull();
+    expect(JSON.parse(storedRaw!)).toMatchObject({
+      privacySilence: true,
+      phoneFinishedMode: "everyTurn",
+    });
+    expect(loadNotificationSettings()).toMatchObject({
+      privacySilence: true,
+      phoneFinishedMode: "everyTurn",
+    });
     unmount();
   });
 });

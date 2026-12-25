@@ -406,7 +406,11 @@ impl NotificationAudioPlayer {
         match reply_rx.recv() {
             Ok(Ok(())) => PlaySoundResult::played(),
             Ok(Err(reason)) => PlaySoundResult::failed(reason),
-            Err(_) => PlaySoundResult::failed(PlaySoundReason::BackendError),
+            Err(_) => {
+                // Worker exited before replying; clear slot so the next play() respawns it.
+                *self.worker_tx.lock() = None;
+                PlaySoundResult::failed(PlaySoundReason::BackendError)
+            }
         }
     }
 
@@ -687,5 +691,35 @@ mod tests {
         let reopened = player.play(&path, 80.0, true);
         assert!(reopened.played);
         assert_eq!(opens.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn dropped_worker_reply_clears_slot_so_next_play_respawns_cleanly() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = write_file(&dir, "sound.wav", &tiny_wav_bytes());
+        let player = NotificationAudioPlayer::new();
+        player.set_test_hook(Arc::new(|| Ok(())), Duration::from_millis(50), None, None);
+
+        // Install a dummy worker channel that receives one command and drops it without replying.
+        let (fake_tx, fake_rx) = mpsc::channel::<AudioWorkerCmd>();
+        *player.worker_tx.lock() = Some(fake_tx);
+        let handle = std::thread::spawn(move || {
+            let _ = fake_rx.recv();
+        });
+
+        let failed = player.play(&path, 80.0, true);
+        handle.join().unwrap();
+        assert!(!failed.played);
+        assert_eq!(failed.reason, Some(PlaySoundReason::BackendError));
+        assert!(
+            player.worker_tx.lock().is_none(),
+            "dropped reply must immediately clear worker_tx"
+        );
+
+        let recovered = player.play(&path, 80.0, true);
+        assert!(
+            recovered.played,
+            "next play() must respawn worker cleanly: {recovered:?}"
+        );
     }
 }

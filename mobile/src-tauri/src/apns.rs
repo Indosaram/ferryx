@@ -37,24 +37,33 @@ fn state() -> &'static Mutex<Registration> {
 }
 
 pub fn set_registered(token: String) {
-    *state().lock().expect("the APNs state lock is never poisoned") = Registration::Registered(token);
+    *state()
+        .lock()
+        .expect("the APNs state lock is never poisoned") = Registration::Registered(token);
 }
 
 pub fn set_failed(reason: String) {
-    *state().lock().expect("the APNs state lock is never poisoned") = Registration::Failed(reason);
+    *state()
+        .lock()
+        .expect("the APNs state lock is never poisoned") = Registration::Failed(reason);
 }
 
 pub fn current() -> Registration {
-    state().lock().expect("the APNs state lock is never poisoned").clone()
+    state()
+        .lock()
+        .expect("the APNs state lock is never poisoned")
+        .clone()
 }
 
 /// APNs hands the shell 32 raw bytes; the gateway validates exactly 64 lowercase hex characters.
 pub fn hex_token(bytes: &[u8]) -> String {
     use std::fmt::Write;
-    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut hex, byte| {
-        let _ = write!(hex, "{byte:02x}");
-        hex
-    })
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
 }
 
 /// The environment is decided here, not by the caller, because a mismatch is fatal: a token
@@ -68,7 +77,10 @@ pub fn hex_token(bytes: &[u8]) -> String {
 /// produces, and `PUSH_SANDBOX` overrides it for the one case it does not: a release build signed
 /// with a development profile.
 fn apns_sandbox() -> bool {
-    resolve_sandbox(std::env::var("FERRYX_APNS_SANDBOX").ok().as_deref(), cfg!(debug_assertions))
+    resolve_sandbox(
+        std::env::var("FERRYX_APNS_SANDBOX").ok().as_deref(),
+        cfg!(debug_assertions),
+    )
 }
 
 /// Pure resolution, so the split can be tested without mutating process-global env in a suite
@@ -112,7 +124,9 @@ pub fn validate_tap_url(raw: &str) -> Option<String> {
     if raw == PANEL_ONLY_TAP_URL {
         return Some(raw.to_owned());
     }
-    let value = TAP_URL_PREFIXES.iter().find_map(|prefix| raw.strip_prefix(prefix))?;
+    let value = TAP_URL_PREFIXES
+        .iter()
+        .find_map(|prefix| raw.strip_prefix(prefix))?;
     link_value_is_safe(value).then(|| raw.to_owned())
 }
 
@@ -137,7 +151,9 @@ fn link_value_is_safe(value: &str) -> bool {
                 }
                 index += 3;
             }
-            byte if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'*' | b'+') => {
+            byte if byte.is_ascii_alphanumeric()
+                || matches!(byte, b'-' | b'_' | b'.' | b'*' | b'+') =>
+            {
                 index += 1;
             }
             _ => return false,
@@ -169,7 +185,10 @@ pub struct PendingTapUrl {
 
 impl PendingTapUrl {
     pub const fn new() -> Self {
-        Self { slot: Mutex::new(None), listening: AtomicBool::new(false) }
+        Self {
+            slot: Mutex::new(None),
+            listening: AtomicBool::new(false),
+        }
     }
 
     pub fn offer(&self, raw: &str) -> TapDelivery {
@@ -179,19 +198,28 @@ impl PendingTapUrl {
         if self.listening.load(Ordering::Acquire) {
             return TapDelivery::Dispatch(url);
         }
-        *self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(url.clone());
+        *self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(url.clone());
         TapDelivery::Queued(url)
     }
 
     /// Hands out the queued link at most once.
     pub fn take(&self) -> Option<String> {
         self.listening.store(true, Ordering::Release);
-        self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+        self.slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     /// Puts a link back when it could not be forwarded (no webview yet).
     fn requeue(&self, url: String) {
-        let mut slot = self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut slot = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if slot.is_none() {
             *slot = Some(url);
         }
@@ -289,6 +317,155 @@ const PRESENT_BANNER: usize = 1 << 4;
 /// `UNNotificationInterruptionLevel.passive`.
 const INTERRUPTION_PASSIVE: usize = 0;
 
+/// Shared App Group identifier matching `FerryxSharedConstants.appGroupIdentifier` and
+/// `mobile/scripts/ios-patches.mjs`.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+const APP_GROUP_ID: &str = "group.com.ferryx.mobile";
+/// Shared replay ledger path inside the App Group container (`FerryxSharedConstants.seqLedgerRelativePath`).
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+const SEQ_LEDGER_RELATIVE_PATH: &str = "push/seq-ledger.json";
+/// Sealed envelope kind carrying a silent notification withdrawal.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+const CLEAR_ENVELOPE_KIND: &str = "clear";
+
+/// `UIBackgroundFetchResult` (`NSUInteger`) values passed to
+/// `application:didReceiveRemoteNotification:fetchCompletionHandler:`.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+const BG_FETCH_NEW_DATA: usize = 0;
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+const BG_FETCH_NO_DATA: usize = 1;
+#[allow(dead_code)]
+const BG_FETCH_FAILED: usize = 2;
+
+/// Raw representation of APNs `userInfo["envelope"]` before parsing (JSON string or serialized
+/// `NSDictionary` bytes, matching `NotificationService.swift::extractEnvelope`).
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+enum RawEnvelopePayload<'a> {
+    JsonStr(&'a str),
+    JsonBytes(&'a [u8]),
+}
+
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+fn parse_raw_envelope(payload: RawEnvelopePayload<'_>) -> Option<crate::push_seal::SealedEnvelope> {
+    match payload {
+        RawEnvelopePayload::JsonStr(raw) => serde_json::from_str(raw).ok(),
+        RawEnvelopePayload::JsonBytes(bytes) => serde_json::from_slice(bytes).ok(),
+    }
+}
+
+/// Extracts a [`SealedEnvelope`](crate::push_seal::SealedEnvelope) from a JSON representation of
+/// APNs `userInfo`, accepting either a JSON string or a JSON object under `"envelope"`.
+#[cfg_attr(not(test), allow(dead_code))]
+fn extract_envelope_from_user_info_json(
+    user_info: &serde_json::Value,
+) -> Option<crate::push_seal::SealedEnvelope> {
+    match user_info.get("envelope")? {
+        serde_json::Value::String(raw) => parse_raw_envelope(RawEnvelopePayload::JsonStr(raw)),
+        serde_json::Value::Object(map) => {
+            let bytes = serde_json::to_vec(map).ok()?;
+            parse_raw_envelope(RawEnvelopePayload::JsonBytes(&bytes))
+        }
+        _ => None,
+    }
+}
+
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+fn is_clear_envelope(envelope: &crate::push_seal::SealedEnvelope) -> bool {
+    envelope.kind == CLEAR_ENVELOPE_KIND
+}
+
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+fn shared_ledger_path_in(container: &std::path::Path) -> std::path::PathBuf {
+    container.join(SEQ_LEDGER_RELATIVE_PATH)
+}
+
+/// Loads the seal key for `grant` (`seal-key:<grant>`), falling back to the legacy
+/// `master-key-v1` Keychain account (matching `NotificationService.swift::loadSealKeyFromKeychain`).
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+fn load_seal_key_with_fallback<F>(
+    grant: &str,
+    mut load_account: F,
+) -> Option<zeroize::Zeroizing<[u8; crate::push_seal::KEY_LEN]>>
+where
+    F: FnMut(&str) -> Option<zeroize::Zeroizing<[u8; crate::push_seal::KEY_LEN]>>,
+{
+    let primary = crate::push_seal::seal_key_account(grant);
+    if let Some(key) = load_account(&primary) {
+        return Some(key);
+    }
+    if primary != crate::push_seal::KEYCHAIN_MASTER_KEY_ACCOUNT {
+        return load_account(crate::push_seal::KEYCHAIN_MASTER_KEY_ACCOUNT);
+    }
+    None
+}
+
+/// Outcome of evaluating a silent background remote notification for `kind == "clear"` withdrawal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+enum BackgroundClearDecision {
+    /// Not a `kind == "clear"` envelope; leave untouched for any other handler.
+    NotClear,
+    /// A `kind == "clear"` envelope failed key lookup, AEAD verification, replay check, or
+    /// ledger persistence; do not withdraw notifications.
+    Rejected,
+    /// Authenticated `kind == "clear"` envelope; withdraw delivered notifications matching
+    /// `structural_key`.
+    Withdraw { structural_key: String },
+}
+
+/// Authenticates a silent `kind == "clear"` envelope against the shared
+/// [`crate::push_seal::SeqLedger`], persisting the updated replay floor before authorizing
+/// withdrawal of `envelope.structural_key`.
+///
+/// Non-`"clear"` envelopes return [`BackgroundClearDecision::NotClear`] without touching the key
+/// store or ledger.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+fn process_clear_envelope<F>(
+    envelope: &crate::push_seal::SealedEnvelope,
+    ledger_path: &std::path::Path,
+    mut load_key: F,
+) -> BackgroundClearDecision
+where
+    F: FnMut(&str) -> Option<zeroize::Zeroizing<[u8; crate::push_seal::KEY_LEN]>>,
+{
+    if !is_clear_envelope(envelope) {
+        return BackgroundClearDecision::NotClear;
+    }
+    if envelope.structural_key.trim().is_empty() {
+        return BackgroundClearDecision::Rejected;
+    }
+    let Some(master_key) = load_key(&envelope.grant) else {
+        return BackgroundClearDecision::Rejected;
+    };
+    let Ok(mut ledger) = crate::push_seal::SeqLedger::load_from_path(ledger_path) else {
+        return BackgroundClearDecision::Rejected;
+    };
+    if crate::push_seal::unseal_with_ledger(master_key.as_ref(), envelope, &mut ledger).is_err() {
+        return BackgroundClearDecision::Rejected;
+    }
+    if ledger.save_to_path(ledger_path).is_err() {
+        return BackgroundClearDecision::Rejected;
+    }
+    BackgroundClearDecision::Withdraw {
+        structural_key: envelope.structural_key.clone(),
+    }
+}
+
+/// Returns true when a delivered notification matches `structural_key` via either its
+/// `threadIdentifier` or `userInfo["structural_key"]`. Rejects empty/blank keys so an empty
+/// default `threadIdentifier` can never match unrelated notifications.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+fn delivered_notification_matches_clear(
+    structural_key: &str,
+    thread_id: Option<&str>,
+    user_info_structural_key: Option<&str>,
+) -> bool {
+    if structural_key.trim().is_empty() {
+        return false;
+    }
+    thread_id == Some(structural_key) || user_info_structural_key == Some(structural_key)
+}
+
 /// The banner decision for a notification arriving while the app runs. In front (the in-app
 /// alert chip already covers it) or while the screen is captured (nothing may leak into a
 /// recording) the OS shows nothing; otherwise a passive alert only lands in the list.
@@ -347,7 +524,9 @@ pub async fn request_push_permission(
         ios::install_delegate_methods(app.clone());
         ios::request(&app).await?;
         let sandbox = apns_sandbox();
-        ios::await_token().await.map(|token| Some(PushRegistration { token, sandbox }))
+        ios::await_token()
+            .await
+            .map(|token| Some(PushRegistration { token, sandbox }))
     }
     #[cfg(not(target_os = "ios"))]
     {
@@ -365,7 +544,11 @@ mod ios {
     static PENDING: Mutex<Option<Sender<()>>> = Mutex::new(None);
 
     fn notify_waiter() {
-        if let Some(sender) = PENDING.lock().expect("the APNs pending lock is never poisoned").take() {
+        if let Some(sender) = PENDING
+            .lock()
+            .expect("the APNs pending lock is never poisoned")
+            .take()
+        {
             let _ = sender.send(());
         }
     }
@@ -475,7 +658,11 @@ mod ios {
             let looked_up = AnyClass::get(c"AppDelegate");
             record_launch_note(&format!(
                 "AnyClass::get(AppDelegate): {}",
-                if looked_up.is_some() { "found" } else { "not found" }
+                if looked_up.is_some() {
+                    "found"
+                } else {
+                    "not found"
+                }
             ));
             let Some(class) = looked_up else {
                 fail_setup("the app delegate was not registered".into());
@@ -485,87 +672,122 @@ mod ios {
             // takes its address directly; reborrowing through `&*` is what clippy flags.
             let raw = class as *const AnyClass as *mut AnyClass;
 
-                extern "C-unwind" fn did_register(
-                    _this: &AnyObject,
-                    _cmd: Sel,
-                    _application: *mut AnyObject,
-                    device_token: *mut AnyObject,
-                ) {
-                    if device_token.is_null() {
-                        handle_failure("APNs returned an empty device token".into());
-                        return;
-                    }
-                    // SAFETY: the delegate passes a live NSData for the token as the second
-                    // Objective-C argument (`application:didRegisterForRemoteNotificationsWithDeviceToken:`).
-                    let data = unsafe { &*(device_token as *const objc2_foundation::NSData) };
-                    handle_token(&nsdata_bytes(data));
+            extern "C-unwind" fn did_register(
+                _this: &AnyObject,
+                _cmd: Sel,
+                _application: *mut AnyObject,
+                device_token: *mut AnyObject,
+            ) {
+                if device_token.is_null() {
+                    handle_failure("APNs returned an empty device token".into());
+                    return;
                 }
-                extern "C-unwind" fn did_fail(
-                    _this: &AnyObject,
-                    _cmd: Sel,
-                    _application: *mut AnyObject,
-                    error: *mut AnyObject,
-                ) {
-                    let reason = if error.is_null() {
-                        "APNs registration failed".to_string()
-                    } else {
-                        // SAFETY: the delegate passes a live NSError as the second Objective-C
-                        // argument (`application:didFailToRegisterForRemoteNotificationsWithError:`).
-                        let error = unsafe { &*(error as *const objc2_foundation::NSError) };
-                        format!("APNs registration failed: {}", error.localizedDescription())
-                    };
-                    handle_failure(reason);
-                }
-                const VOID_APP_OBJECT: &CStr = c"v@:@@";
-                let registered_sel =
-                    Sel::register(c"application:didRegisterForRemoteNotificationsWithDeviceToken:");
-                let failed_sel = Sel::register(c"application:didFailToRegisterForRemoteNotificationsWithError:");
-                // `class_addMethod` answers false when the selector already exists, and it then
-                // leaves the existing implementation in place. Swallowing that would surface only
-                // as a 30-second wait with no token, so report it as the setup failure it is.
-                let added_registered = objc2::ffi::class_addMethod(
-                    raw,
-                    registered_sel,
-                    std::mem::transmute::<
-                        extern "C-unwind" fn(&AnyObject, Sel, *mut AnyObject, *mut AnyObject),
-                        objc2::runtime::Imp,
-                    >(did_register),
-                    VOID_APP_OBJECT.as_ptr(),
+                // SAFETY: the delegate passes a live NSData for the token as the second
+                // Objective-C argument (`application:didRegisterForRemoteNotificationsWithDeviceToken:`).
+                let data = unsafe { &*(device_token as *const objc2_foundation::NSData) };
+                handle_token(&nsdata_bytes(data));
+            }
+            extern "C-unwind" fn did_fail(
+                _this: &AnyObject,
+                _cmd: Sel,
+                _application: *mut AnyObject,
+                error: *mut AnyObject,
+            ) {
+                let reason = if error.is_null() {
+                    "APNs registration failed".to_string()
+                } else {
+                    // SAFETY: the delegate passes a live NSError as the second Objective-C
+                    // argument (`application:didFailToRegisterForRemoteNotificationsWithError:`).
+                    let error = unsafe { &*(error as *const objc2_foundation::NSError) };
+                    format!("APNs registration failed: {}", error.localizedDescription())
+                };
+                handle_failure(reason);
+            }
+            const VOID_APP_OBJECT: &CStr = c"v@:@@";
+            let registered_sel =
+                Sel::register(c"application:didRegisterForRemoteNotificationsWithDeviceToken:");
+            let failed_sel =
+                Sel::register(c"application:didFailToRegisterForRemoteNotificationsWithError:");
+            // `class_addMethod` answers false when the selector already exists, and it then
+            // leaves the existing implementation in place. Swallowing that would surface only
+            // as a 30-second wait with no token, so report it as the setup failure it is.
+            let added_registered = objc2::ffi::class_addMethod(
+                raw,
+                registered_sel,
+                std::mem::transmute::<
+                    extern "C-unwind" fn(&AnyObject, Sel, *mut AnyObject, *mut AnyObject),
+                    objc2::runtime::Imp,
+                >(did_register),
+                VOID_APP_OBJECT.as_ptr(),
+            );
+            let added_failed = objc2::ffi::class_addMethod(
+                raw,
+                failed_sel,
+                std::mem::transmute::<
+                    extern "C-unwind" fn(&AnyObject, Sel, *mut AnyObject, *mut AnyObject),
+                    objc2::runtime::Imp,
+                >(did_fail),
+                VOID_APP_OBJECT.as_ptr(),
+            );
+            record_launch_note(&format!(
+                "class_addMethod didRegisterForRemoteNotificationsWithDeviceToken: {}",
+                added_registered.as_bool()
+            ));
+            record_launch_note(&format!(
+                "class_addMethod didFailToRegisterForRemoteNotificationsWithError: {}",
+                added_failed.as_bool()
+            ));
+            if !added_registered.as_bool() || !added_failed.as_bool() {
+                fail_setup(
+                    "another framework already handles the APNs delegate callbacks".to_string(),
                 );
-                let added_failed = objc2::ffi::class_addMethod(
-                    raw,
-                    failed_sel,
-                    std::mem::transmute::<
-                        extern "C-unwind" fn(&AnyObject, Sel, *mut AnyObject, *mut AnyObject),
-                        objc2::runtime::Imp,
-                    >(did_fail),
-                    VOID_APP_OBJECT.as_ptr(),
-                );
-                record_launch_note(&format!(
-                    "class_addMethod didRegisterForRemoteNotificationsWithDeviceToken: {}",
-                    added_registered.as_bool()
-                ));
-                record_launch_note(&format!(
-                    "class_addMethod didFailToRegisterForRemoteNotificationsWithError: {}",
-                    added_failed.as_bool()
-                ));
-                if !added_registered.as_bool() || !added_failed.as_bool() {
-                    fail_setup(
-                        "another framework already handles the APNs delegate callbacks"
-                            .to_string(),
-                    );
-                }
-                // UIKit reads the delegate's `respondsToSelector:` answers once, when the delegate
-                // is assigned, and caches them. `tao` assigned it before these methods existed, so
-                // without a re-assignment iOS never dispatches either callback (measured on device:
-                // methods added, no token and no failure). Setting it again makes UIKit re-read.
-                reassign_app_delegate();
-                observe_did_become_active();
-                install_notification_delegate();
-                observe_screen_capture();
+            }
+            let did_receive_remote = std::mem::transmute::<
+                extern "C-unwind" fn(
+                    &AnyObject,
+                    Sel,
+                    *mut AnyObject,
+                    *mut AnyObject,
+                    &block2::Block<dyn Fn(usize)>,
+                ),
+                objc2::runtime::Imp,
+            >(did_receive_remote_notification);
+            let previous_remote = add_or_wrap(
+                class,
+                Sel::register(c"application:didReceiveRemoteNotification:fetchCompletionHandler:"),
+                did_receive_remote,
+                c"v@:@@@?",
+            );
+            let wrapped_remote = previous_remote.is_some();
+            if let Some(previous) = previous_remote {
+                let _ = PREVIOUS_DID_RECEIVE_REMOTE.set(std::mem::transmute::<
+                    objc2::runtime::Imp,
+                    DidReceiveRemoteImp,
+                >(previous));
+            }
+            record_launch_note(if wrapped_remote {
+                "wrapped application:didReceiveRemoteNotification:fetchCompletionHandler:"
+            } else {
+                "installed application:didReceiveRemoteNotification:fetchCompletionHandler:"
+            });
+            // UIKit reads the delegate's `respondsToSelector:` answers once, when the delegate
+            // is assigned, and caches them. `tao` assigned it before these methods existed, so
+            // without a re-assignment iOS never dispatches either callback (measured on device:
+            // methods added, no token and no failure). Setting it again makes UIKit re-read.
+            reassign_app_delegate();
+            observe_did_become_active();
+            install_notification_delegate();
+            observe_screen_capture();
         });
     }
 
+    type DidReceiveRemoteImp = unsafe extern "C-unwind" fn(
+        &AnyObject,
+        Sel,
+        *mut AnyObject,
+        *mut AnyObject,
+        &block2::Block<dyn Fn(usize)>,
+    );
     type DidReceiveImp = unsafe extern "C-unwind" fn(
         &AnyObject,
         Sel,
@@ -584,8 +806,304 @@ mod ios {
 
     /// An implementation another framework (tao, a CarPlay scene, a push SDK) had already put on
     /// the delegate. Ours runs first and then hands the call, completion handler included, to it.
+    static PREVIOUS_DID_RECEIVE_REMOTE: std::sync::OnceLock<DidReceiveRemoteImp> =
+        std::sync::OnceLock::new();
     static PREVIOUS_DID_RECEIVE: std::sync::OnceLock<DidReceiveImp> = std::sync::OnceLock::new();
     static PREVIOUS_WILL_PRESENT: std::sync::OnceLock<WillPresentImp> = std::sync::OnceLock::new();
+
+    unsafe fn finish_unhandled_remote_notification(
+        this: &AnyObject,
+        cmd: Sel,
+        application: *mut AnyObject,
+        user_info: *mut AnyObject,
+        completion: &block2::Block<dyn Fn(usize)>,
+    ) {
+        match PREVIOUS_DID_RECEIVE_REMOTE.get() {
+            // SAFETY: the stored implementation has exactly this selector's signature.
+            Some(previous) => previous(this, cmd, application, user_info, completion),
+            None => completion.call((super::BG_FETCH_NO_DATA,)),
+        }
+    }
+
+    extern "C-unwind" fn did_receive_remote_notification(
+        this: &AnyObject,
+        cmd: Sel,
+        application: *mut AnyObject,
+        user_info: *mut AnyObject,
+        completion: &block2::Block<dyn Fn(usize)>,
+    ) {
+        // SAFETY: UIKit passes a live NSDictionary (or nil) for `userInfo`.
+        let envelope = unsafe { extract_envelope_from_user_info(user_info) };
+        let Some(envelope) = envelope else {
+            unsafe {
+                finish_unhandled_remote_notification(this, cmd, application, user_info, completion);
+            }
+            return;
+        };
+        if !super::is_clear_envelope(&envelope) {
+            unsafe {
+                finish_unhandled_remote_notification(this, cmd, application, user_info, completion);
+            }
+            return;
+        }
+        // SAFETY: queries Foundation's shared App Group container URL.
+        let Some(ledger_path) = (unsafe { shared_ledger_path() }) else {
+            record_launch_note("silent clear rejected: app group container unavailable");
+            unsafe {
+                finish_unhandled_remote_notification(this, cmd, application, user_info, completion);
+            }
+            return;
+        };
+        match super::process_clear_envelope(&envelope, &ledger_path, load_seal_key_from_keychain) {
+            super::BackgroundClearDecision::Withdraw { structural_key } => {
+                record_launch_note("silent clear verified; withdrawing delivered notifications");
+                let completion = completion.copy();
+                // SAFETY: queries UNUserNotificationCenter and invokes the heap-copied completion
+                // handler when matching delivered notifications have been removed.
+                unsafe { withdraw_delivered_notifications(structural_key, completion) };
+            }
+            super::BackgroundClearDecision::Rejected => {
+                record_launch_note("silent clear rejected: key, auth, replay, or ledger failed");
+                unsafe {
+                    finish_unhandled_remote_notification(
+                        this,
+                        cmd,
+                        application,
+                        user_info,
+                        completion,
+                    );
+                }
+            }
+            super::BackgroundClearDecision::NotClear => unsafe {
+                finish_unhandled_remote_notification(this, cmd, application, user_info, completion);
+            },
+        }
+    }
+
+    unsafe fn nsstring_object_to_rust(value: &AnyObject) -> Option<String> {
+        let string_class = AnyClass::get(c"NSString")?;
+        let is_string: objc2::runtime::Bool = objc2::msg_send![value, isKindOfClass: string_class];
+        if !is_string.as_bool() {
+            return None;
+        }
+        let utf8: *const std::ffi::c_char = objc2::msg_send![value, UTF8String];
+        if utf8.is_null() {
+            return None;
+        }
+        Some(
+            std::ffi::CStr::from_ptr(utf8)
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+
+    unsafe fn dict_string_value(dict: &AnyObject, key_name: &str) -> Option<String> {
+        let key = objc2_foundation::NSString::from_str(key_name);
+        let value: Option<objc2::rc::Retained<AnyObject>> =
+            objc2::msg_send![dict, objectForKey: &*key];
+        let value = value?;
+        nsstring_object_to_rust(&value)
+    }
+
+    /// Reads `userInfo["envelope"]`, accepting either a JSON `NSString` or a JSON-compatible
+    /// `NSDictionary` (matching `NotificationService.swift::extractEnvelope`).
+    unsafe fn extract_envelope_from_user_info(
+        user_info: *mut AnyObject,
+    ) -> Option<crate::push_seal::SealedEnvelope> {
+        let user_info = user_info.as_ref()?;
+        let key = objc2_foundation::NSString::from_str("envelope");
+        let value: Option<objc2::rc::Retained<AnyObject>> =
+            objc2::msg_send![user_info, objectForKey: &*key];
+        let value = value?;
+
+        if let Some(raw) = nsstring_object_to_rust(&value) {
+            return super::parse_raw_envelope(super::RawEnvelopePayload::JsonStr(&raw));
+        }
+
+        let dict_class = AnyClass::get(c"NSDictionary")?;
+        let is_dict: objc2::runtime::Bool = objc2::msg_send![&*value, isKindOfClass: dict_class];
+        if !is_dict.as_bool() {
+            return None;
+        }
+        let json_class = AnyClass::get(c"NSJSONSerialization")?;
+        let is_valid: objc2::runtime::Bool =
+            objc2::msg_send![json_class, isValidJSONObject: &*value];
+        if !is_valid.as_bool() {
+            return None;
+        }
+        let data: Result<
+            objc2::rc::Retained<objc2_foundation::NSData>,
+            objc2::rc::Retained<objc2_foundation::NSError>,
+        > = objc2::msg_send![
+            json_class,
+            dataWithJSONObject: &*value,
+            options: 0usize,
+            error: _
+        ];
+        let data = data.ok()?;
+        let bytes = nsdata_bytes(&data);
+        super::parse_raw_envelope(super::RawEnvelopePayload::JsonBytes(&bytes))
+    }
+
+    unsafe fn shared_ledger_path() -> Option<std::path::PathBuf> {
+        let fm_class = AnyClass::get(c"NSFileManager")?;
+        let fm: Option<objc2::rc::Retained<AnyObject>> = objc2::msg_send![fm_class, defaultManager];
+        let fm = fm?;
+        let group = objc2_foundation::NSString::from_str(super::APP_GROUP_ID);
+        let url: Option<objc2::rc::Retained<AnyObject>> = objc2::msg_send![
+            &*fm,
+            containerURLForSecurityApplicationGroupIdentifier: &*group
+        ];
+        let url = url?;
+        let path: Option<objc2::rc::Retained<objc2_foundation::NSString>> =
+            objc2::msg_send![&*url, path];
+        let path = path?;
+        Some(super::shared_ledger_path_in(std::path::Path::new(
+            &path.to_string(),
+        )))
+    }
+
+    fn load_keychain_seal_key_item(
+        account: &str,
+    ) -> Option<zeroize::Zeroizing<[u8; crate::push_seal::KEY_LEN]>> {
+        use core_foundation::base::{CFType, CFTypeRef, TCFType};
+        use core_foundation::boolean::CFBoolean;
+        use core_foundation::data::{CFData, CFDataRef};
+        use core_foundation::dictionary::CFDictionary;
+        use core_foundation::string::CFString;
+        use security_framework_sys::base::{errSecSuccess, CFStringRef};
+        use security_framework_sys::item::{
+            kSecAttrAccount, kSecAttrService, kSecClass, kSecClassGenericPassword, kSecMatchLimit,
+            kSecMatchLimitOne, kSecReturnData,
+        };
+        use security_framework_sys::keychain_item::SecItemCopyMatching;
+
+        fn cf_key(constant: CFStringRef) -> CFString {
+            // SAFETY: Security.framework key constants are immortal CFStrings.
+            unsafe { CFString::wrap_under_get_rule(constant) }
+        }
+
+        let pairs: Vec<(CFString, CFType)> = vec![
+            (
+                cf_key(unsafe { kSecClass }),
+                cf_key(unsafe { kSecClassGenericPassword }).as_CFType(),
+            ),
+            (
+                cf_key(unsafe { kSecAttrService }),
+                CFString::new(crate::push_seal::KEYCHAIN_SERVICE).as_CFType(),
+            ),
+            (
+                cf_key(unsafe { kSecAttrAccount }),
+                CFString::new(account).as_CFType(),
+            ),
+            (
+                cf_key(unsafe { kSecReturnData }),
+                CFBoolean::true_value().as_CFType(),
+            ),
+            (
+                cf_key(unsafe { kSecMatchLimit }),
+                cf_key(unsafe { kSecMatchLimitOne }).as_CFType(),
+            ),
+        ];
+        let query = CFDictionary::from_CFType_pairs(&pairs);
+        let mut result: CFTypeRef = std::ptr::null();
+        // SAFETY: valid CFDictionary query and out-pointer.
+        let status = unsafe { SecItemCopyMatching(query.as_concrete_TypeRef(), &mut result) };
+        if status != errSecSuccess || result.is_null() {
+            return None;
+        }
+        // SAFETY: with kSecReturnData, result is an owned CFDataRef.
+        let data = unsafe { CFData::wrap_under_create_rule(result as CFDataRef) };
+        let bytes = data.bytes();
+        if bytes.len() != crate::push_seal::KEY_LEN {
+            return None;
+        }
+        let mut key = zeroize::Zeroizing::new([0u8; crate::push_seal::KEY_LEN]);
+        key.copy_from_slice(bytes);
+        Some(key)
+    }
+
+    fn load_seal_key_from_keychain(
+        grant: &str,
+    ) -> Option<zeroize::Zeroizing<[u8; crate::push_seal::KEY_LEN]>> {
+        super::load_seal_key_with_fallback(grant, load_keychain_seal_key_item)
+    }
+
+    unsafe fn collect_matching_delivered_ids(
+        delivered: *mut AnyObject,
+        structural_key: &str,
+    ) -> Vec<objc2::rc::Retained<objc2_foundation::NSString>> {
+        use objc2::rc::Retained;
+        let Some(delivered) = delivered.as_ref() else {
+            return Vec::new();
+        };
+        let count: usize = objc2::msg_send![delivered, count];
+        let mut matching = Vec::new();
+        for index in 0..count {
+            let notification: Option<Retained<AnyObject>> =
+                objc2::msg_send![delivered, objectAtIndex: index];
+            let Some(notification) = notification else {
+                continue;
+            };
+            let request: Option<Retained<AnyObject>> = objc2::msg_send![&*notification, request];
+            let Some(request) = request else {
+                continue;
+            };
+            let identifier: Option<Retained<objc2_foundation::NSString>> =
+                objc2::msg_send![&*request, identifier];
+            let Some(identifier) = identifier else {
+                continue;
+            };
+            let content: Option<Retained<AnyObject>> = objc2::msg_send![&*request, content];
+            let Some(content) = content else {
+                continue;
+            };
+            let thread_id: Option<Retained<objc2_foundation::NSString>> =
+                objc2::msg_send![&*content, threadIdentifier];
+            let thread_id = thread_id.map(|s| s.to_string());
+            let user_info: Option<Retained<AnyObject>> = objc2::msg_send![&*content, userInfo];
+            let user_info_key = match user_info.as_deref() {
+                Some(dict) => dict_string_value(dict, "structural_key"),
+                None => None,
+            };
+            if super::delivered_notification_matches_clear(
+                structural_key,
+                thread_id.as_deref(),
+                user_info_key.as_deref(),
+            ) {
+                matching.push(identifier);
+            }
+        }
+        matching
+    }
+
+    unsafe fn withdraw_delivered_notifications(
+        structural_key: String,
+        completion: block2::RcBlock<dyn Fn(usize)>,
+    ) {
+        use objc2_user_notifications::UNUserNotificationCenter;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let center = UNUserNotificationCenter::currentNotificationCenter();
+        let finished = AtomicBool::new(false);
+        let handler = block2::RcBlock::new(move |delivered: *mut AnyObject| {
+            // SAFETY: UNUserNotificationCenter invokes this callback with a live
+            // NSArray<UNNotification *> (or nil).
+            let ids = unsafe { collect_matching_delivered_ids(delivered, &structural_key) };
+            if !ids.is_empty() {
+                let array = objc2_foundation::NSArray::from_retained_slice(&ids);
+                let center = UNUserNotificationCenter::currentNotificationCenter();
+                center.removeDeliveredNotificationsWithIdentifiers(&array);
+            }
+            if !finished.swap(true, Ordering::AcqRel) {
+                completion.call((super::BG_FETCH_NEW_DATA,));
+            }
+        });
+        let _: () = objc2::msg_send![
+            &*center,
+            getDeliveredNotificationsWithCompletionHandler: &*handler
+        ];
+    }
 
     extern "C-unwind" fn did_receive_response(
         this: &AnyObject,
@@ -675,7 +1193,11 @@ mod ios {
         if utf8.is_null() {
             return None;
         }
-        Some(std::ffi::CStr::from_ptr(utf8).to_string_lossy().into_owned())
+        Some(
+            std::ffi::CStr::from_ptr(utf8)
+                .to_string_lossy()
+                .into_owned(),
+        )
     }
 
     /// Puts our method on `class`, or, when the class already answers the selector, swaps ours in
@@ -690,7 +1212,8 @@ mod ios {
             Some(method) => Some(method.set_implementation(implementation)),
             None => {
                 let raw = class as *const AnyClass as *mut AnyClass;
-                let added = objc2::ffi::class_addMethod(raw, selector, implementation, types.as_ptr());
+                let added =
+                    objc2::ffi::class_addMethod(raw, selector, implementation, types.as_ptr());
                 if !added.as_bool() {
                     record_launch_note("notification delegate method could not be added");
                 }
@@ -728,20 +1251,37 @@ mod ios {
         let class = target.class();
         const DELEGATE_TYPES: &std::ffi::CStr = c"v@:@@@?";
         let did_receive = std::mem::transmute::<
-            extern "C-unwind" fn(&AnyObject, Sel, *mut AnyObject, *mut AnyObject, &block2::Block<dyn Fn()>),
+            extern "C-unwind" fn(
+                &AnyObject,
+                Sel,
+                *mut AnyObject,
+                *mut AnyObject,
+                &block2::Block<dyn Fn()>,
+            ),
             objc2::runtime::Imp,
         >(did_receive_response);
         let will_present = std::mem::transmute::<
-            extern "C-unwind" fn(&AnyObject, Sel, *mut AnyObject, *mut AnyObject, &block2::Block<dyn Fn(usize)>),
+            extern "C-unwind" fn(
+                &AnyObject,
+                Sel,
+                *mut AnyObject,
+                *mut AnyObject,
+                &block2::Block<dyn Fn(usize)>,
+            ),
             objc2::runtime::Imp,
         >(will_present_notification);
         if let Some(previous) = add_or_wrap(
             class,
-            Sel::register(c"userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:"),
+            Sel::register(
+                c"userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:",
+            ),
             did_receive,
             DELEGATE_TYPES,
         ) {
-            let _ = PREVIOUS_DID_RECEIVE.set(std::mem::transmute::<objc2::runtime::Imp, DidReceiveImp>(previous));
+            let _ = PREVIOUS_DID_RECEIVE
+                .set(std::mem::transmute::<objc2::runtime::Imp, DidReceiveImp>(
+                    previous,
+                ));
         }
         if let Some(previous) = add_or_wrap(
             class,
@@ -749,7 +1289,10 @@ mod ios {
             will_present,
             DELEGATE_TYPES,
         ) {
-            let _ = PREVIOUS_WILL_PRESENT.set(std::mem::transmute::<objc2::runtime::Imp, WillPresentImp>(previous));
+            let _ = PREVIOUS_WILL_PRESENT
+                .set(std::mem::transmute::<objc2::runtime::Imp, WillPresentImp>(
+                    previous,
+                ));
         }
         // Assigning (or re-assigning) the delegate makes UNUserNotificationCenter re-read which
         // optional methods it answers, the same cache refresh `reassign_app_delegate` needs.
@@ -781,9 +1324,10 @@ mod ios {
     unsafe fn observe_screen_capture() {
         use objc2::rc::Retained;
         super::set_screen_captured(screen_is_captured());
-        let (Some(center_class), Some(queue_class)) =
-            (AnyClass::get(c"NSNotificationCenter"), AnyClass::get(c"NSOperationQueue"))
-        else {
+        let (Some(center_class), Some(queue_class)) = (
+            AnyClass::get(c"NSNotificationCenter"),
+            AnyClass::get(c"NSOperationQueue"),
+        ) else {
             record_launch_note("capture observer skipped: Foundation classes not found");
             return;
         };
@@ -837,9 +1381,10 @@ mod ios {
     unsafe fn observe_did_become_active() {
         use objc2::rc::Retained;
         use objc2::runtime::{AnyClass, AnyObject};
-        let (Some(center_class), Some(queue_class)) =
-            (AnyClass::get(c"NSNotificationCenter"), AnyClass::get(c"NSOperationQueue"))
-        else {
+        let (Some(center_class), Some(queue_class)) = (
+            AnyClass::get(c"NSNotificationCenter"),
+            AnyClass::get(c"NSOperationQueue"),
+        ) else {
             record_launch_note("active observer skipped: Foundation classes not found");
             return;
         };
@@ -965,10 +1510,15 @@ mod ios {
         // Install the waiter before reading the state: APNs can answer between the permission
         // grant and this call, and checking first would then wait the full timeout for an
         // event that already happened.
-        *PENDING.lock().expect("the APNs pending lock is never poisoned") = Some(sender);
+        *PENDING
+            .lock()
+            .expect("the APNs pending lock is never poisoned") = Some(sender);
         if !matches!(super::current(), Registration::Idle) {
             // The callback already ran; drop the waiter it never saw.
-            let _ = PENDING.lock().expect("the APNs pending lock is never poisoned").take();
+            let _ = PENDING
+                .lock()
+                .expect("the APNs pending lock is never poisoned")
+                .take();
         } else {
             tauri::async_runtime::spawn_blocking(move || {
                 let _ = receiver.recv_timeout(std::time::Duration::from_secs(30));
@@ -1009,8 +1559,14 @@ mod tests {
     // and the gateway drops the token, so the split has to be right before anything is sent.
     #[test]
     fn the_sandbox_flag_follows_the_build_and_the_override() {
-        assert!(resolve_sandbox(None, true), "a debug build registers on the sandbox");
-        assert!(!resolve_sandbox(None, false), "a release build registers on production");
+        assert!(
+            resolve_sandbox(None, true),
+            "a debug build registers on the sandbox"
+        );
+        assert!(
+            !resolve_sandbox(None, false),
+            "a release build registers on production"
+        );
         assert!(resolve_sandbox(Some("1"), false));
         assert!(resolve_sandbox(Some("true"), false));
         assert!(!resolve_sandbox(Some("0"), true));
@@ -1070,13 +1626,21 @@ mod tests {
         assert_eq!(pending.offer(first), TapDelivery::Queued(first.into()));
         assert_eq!(pending.offer(newest), TapDelivery::Queued(newest.into()));
         assert_eq!(pending.offer("https://evil.test"), TapDelivery::Dropped);
-        assert_eq!(pending.take().as_deref(), Some(newest), "the newest tap wins");
+        assert_eq!(
+            pending.take().as_deref(),
+            Some(newest),
+            "the newest tap wins"
+        );
         assert_eq!(pending.take(), None, "a drained tap never replays");
         // Once drained the page is listening, so a later tap is forwarded instead of queued.
         assert_eq!(pending.offer(first), TapDelivery::Dispatch(first.into()));
         assert_eq!(pending.take(), None);
         pending.requeue(first.into());
-        assert_eq!(pending.take().as_deref(), Some(first), "an undeliverable tap is kept");
+        assert_eq!(
+            pending.take().as_deref(),
+            Some(first),
+            "an undeliverable tap is kept"
+        );
     }
 
     #[test]
@@ -1100,7 +1664,10 @@ mod tests {
     fn banners_are_suppressed_in_front_and_while_captured() {
         assert_eq!(presentation_options(true, false, 1), 0);
         assert_eq!(presentation_options(false, true, 2), 0);
-        assert_eq!(presentation_options(false, false, INTERRUPTION_PASSIVE), PRESENT_LIST);
+        assert_eq!(
+            presentation_options(false, false, INTERRUPTION_PASSIVE),
+            PRESENT_LIST
+        );
         assert_eq!(
             presentation_options(false, false, 2),
             PRESENT_BANNER | PRESENT_LIST | PRESENT_SOUND
@@ -1122,5 +1689,231 @@ mod tests {
         let root: serde_json::Value = serde_json::from_str(raw).unwrap();
         let url = root["sealedPush"]["alert"]["expectedUrl"].as_str().unwrap();
         assert_eq!(validate_tap_url(url).as_deref(), Some(url));
+    }
+
+    #[test]
+    fn background_fetch_result_constants_match_uikit_enum() {
+        assert_eq!(BG_FETCH_NEW_DATA, 0);
+        assert_eq!(BG_FETCH_NO_DATA, 1);
+        assert_eq!(BG_FETCH_FAILED, 2);
+        assert_eq!(
+            shared_ledger_path_in(std::path::Path::new("/var/mobile/AppGroup")),
+            std::path::PathBuf::from("/var/mobile/AppGroup/push/seq-ledger.json")
+        );
+    }
+
+    #[test]
+    fn extract_envelope_accepts_json_object_and_json_string() {
+        let raw = include_str!("../../../contracts/notification-wire-vectors.json");
+        let root: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let clear_apns = &root["sealedPush"]["clear"]["apns"];
+
+        let from_dict =
+            extract_envelope_from_user_info_json(clear_apns).expect("dictionary envelope parses");
+        assert!(is_clear_envelope(&from_dict));
+        assert_eq!(from_dict.grant, "dev-grant-01");
+        assert_eq!(from_dict.seq, 43);
+        assert_eq!(from_dict.structural_key, "decision:sess-abc:tool_approval");
+
+        let stringified = serde_json::json!({
+            "aps": clear_apns["aps"],
+            "envelope": serde_json::to_string(&clear_apns["envelope"]).unwrap(),
+        });
+        let from_string = extract_envelope_from_user_info_json(&stringified)
+            .expect("JSON string envelope parses");
+        assert_eq!(from_string, from_dict);
+
+        assert_eq!(
+            extract_envelope_from_user_info_json(&serde_json::json!({})),
+            None
+        );
+        assert_eq!(
+            extract_envelope_from_user_info_json(&serde_json::json!({"envelope": "not-json"})),
+            None
+        );
+        assert_eq!(
+            extract_envelope_from_user_info_json(&serde_json::json!({"envelope": 123})),
+            None
+        );
+    }
+
+    #[test]
+    fn clear_envelope_verifies_advances_ledger_and_rejects_replays_and_tampering() {
+        let raw = include_str!("../../../contracts/notification-wire-vectors.json");
+        let root: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let sealed = &root["sealedPush"];
+        let master =
+            crate::push_seal::decode_key_b64(sealed["masterKeyB64url"].as_str().unwrap()).unwrap();
+        let alert_env = extract_envelope_from_user_info_json(&sealed["alert"]["apns"]).unwrap();
+        let clear_env = extract_envelope_from_user_info_json(&sealed["clear"]["apns"]).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let ledger_path = shared_ledger_path_in(dir.path());
+
+        // Non-clear alert envelope is ignored without touching key lookup or ledger.
+        let mut key_called = false;
+        assert_eq!(
+            process_clear_envelope(&alert_env, &ledger_path, |_| {
+                key_called = true;
+                Some(master.clone())
+            }),
+            BackgroundClearDecision::NotClear
+        );
+        assert!(!key_called);
+        assert!(!ledger_path.exists());
+
+        // Missing key rejects clear without creating ledger.
+        assert_eq!(
+            process_clear_envelope(&clear_env, &ledger_path, |_| None),
+            BackgroundClearDecision::Rejected
+        );
+        assert!(!ledger_path.exists());
+
+        // Valid clear authenticates, persists ledger floor=43, and authorizes withdrawal.
+        assert_eq!(
+            process_clear_envelope(&clear_env, &ledger_path, |_| Some(master.clone())),
+            BackgroundClearDecision::Withdraw {
+                structural_key: "decision:sess-abc:tool_approval".to_string()
+            }
+        );
+        let saved = crate::push_seal::SeqLedger::load_from_path(&ledger_path).unwrap();
+        assert_eq!(saved.floor("dev-grant-01"), 43);
+
+        // Replaying the same clear envelope is rejected.
+        assert_eq!(
+            process_clear_envelope(&clear_env, &ledger_path, |_| Some(master.clone())),
+            BackgroundClearDecision::Rejected
+        );
+
+        // Tampered clear with higher seq fails AEAD and does not advance the persisted floor.
+        let mut tampered = clear_env.clone();
+        tampered.seq = 44;
+        tampered.id = "notif-0003".to_string();
+        assert_eq!(
+            process_clear_envelope(&tampered, &ledger_path, |_| Some(master.clone())),
+            BackgroundClearDecision::Rejected
+        );
+        let after_tamper = crate::push_seal::SeqLedger::load_from_path(&ledger_path).unwrap();
+        assert_eq!(after_tamper.floor("dev-grant-01"), 43);
+
+        // Wrong key rejects without advancing the floor.
+        let mut wrong_key = zeroize::Zeroizing::new([0u8; crate::push_seal::KEY_LEN]);
+        wrong_key.copy_from_slice(master.as_ref());
+        wrong_key[0] ^= 0xff;
+        let next_valid = crate::push_seal::seal_push_envelope(
+            master.as_ref(),
+            "dev-grant-01",
+            "notif-0004",
+            "clear",
+            44,
+            "decision:sess-abc:tool_approval",
+            br#"{"state":"clear"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            process_clear_envelope(&next_valid, &ledger_path, |_| Some(wrong_key.clone())),
+            BackgroundClearDecision::Rejected
+        );
+        assert_eq!(
+            crate::push_seal::SeqLedger::load_from_path(&ledger_path)
+                .unwrap()
+                .floor("dev-grant-01"),
+            43
+        );
+
+        // Next valid clear succeeds after earlier rejected attempts and advances the floor to 44.
+        assert_eq!(
+            process_clear_envelope(&next_valid, &ledger_path, |_| Some(master.clone())),
+            BackgroundClearDecision::Withdraw {
+                structural_key: "decision:sess-abc:tool_approval".to_string()
+            }
+        );
+        assert_eq!(
+            crate::push_seal::SeqLedger::load_from_path(&ledger_path)
+                .unwrap()
+                .floor("dev-grant-01"),
+            44
+        );
+
+        // Blank structural_key is rejected even if sealed with valid key.
+        let empty_skey = crate::push_seal::seal_push_envelope(
+            master.as_ref(),
+            "dev-grant-01",
+            "notif-0005",
+            "clear",
+            45,
+            "   ",
+            br#"{"state":"clear"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            process_clear_envelope(&empty_skey, &ledger_path, |_| Some(master.clone())),
+            BackgroundClearDecision::Rejected
+        );
+    }
+
+    #[test]
+    fn seal_key_lookup_prefers_per_grant_and_falls_back_to_master() {
+        let per_grant_key = zeroize::Zeroizing::new([0x11u8; crate::push_seal::KEY_LEN]);
+        let master_key = zeroize::Zeroizing::new([0x22u8; crate::push_seal::KEY_LEN]);
+
+        let mut queried = Vec::new();
+        let found = load_seal_key_with_fallback("dev-grant-01", |account| {
+            queried.push(account.to_string());
+            if account == "seal-key:dev-grant-01" {
+                Some(per_grant_key.clone())
+            } else if account == "master-key-v1" {
+                Some(master_key.clone())
+            } else {
+                None
+            }
+        });
+        assert_eq!(found.as_deref(), Some(&*per_grant_key));
+        assert_eq!(queried, vec!["seal-key:dev-grant-01"]);
+
+        queried.clear();
+        let fallback = load_seal_key_with_fallback("dev-grant-02", |account| {
+            queried.push(account.to_string());
+            (account == "master-key-v1").then(|| master_key.clone())
+        });
+        assert_eq!(fallback.as_deref(), Some(&*master_key));
+        assert_eq!(queried, vec!["seal-key:dev-grant-02", "master-key-v1"]);
+
+        // Blank grant queries master-key-v1 only once.
+        queried.clear();
+        let missing = load_seal_key_with_fallback("   ", |account| {
+            queried.push(account.to_string());
+            None
+        });
+        assert!(missing.is_none());
+        assert_eq!(queried, vec!["master-key-v1"]);
+    }
+
+    #[test]
+    fn delivered_notification_matching_checks_thread_id_and_user_info_structural_key() {
+        let skey = "decision:sess-abc:tool_approval";
+        assert!(delivered_notification_matches_clear(skey, Some(skey), None));
+        assert!(delivered_notification_matches_clear(
+            skey,
+            Some(""),
+            Some(skey)
+        ));
+        assert!(delivered_notification_matches_clear(
+            skey,
+            Some("other"),
+            Some(skey)
+        ));
+        assert!(!delivered_notification_matches_clear(
+            skey,
+            Some("other"),
+            Some("other")
+        ));
+        assert!(!delivered_notification_matches_clear(skey, None, None));
+        assert!(!delivered_notification_matches_clear("", Some(""), None));
+        assert!(!delivered_notification_matches_clear(
+            "   ",
+            Some("   "),
+            Some("   ")
+        ));
     }
 }

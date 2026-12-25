@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { submitLocalAttention } from "@/lib/tauri";
+import { isDesktopShell } from "@/lib/clientRuntime";
+import { isTauriRuntime, submitLocalAttention } from "@/lib/tauri";
 import {
   callMail,
   DEFAULT_MAIL_SHELL_PREFS,
@@ -168,6 +169,9 @@ export function useMailShellMonitor({
           }
           break;
         case "newMail": {
+          // On desktop Tauri, `src-tauri/src/ipc/mail.rs::route_mail_event_to_attention`
+          // is the single authority routing Mail events into `DesktopNotificationActor`.
+          if (isDesktopShell(isTauriRuntime())) break;
           const dedupKey = `new:${event.emailId || event.messageId}`;
           if (!rememberAlertKey(dedupKey)) break;
           void (async () => {
@@ -188,6 +192,7 @@ export function useMailShellMonitor({
           break;
         }
         case "scheduler": {
+          if (isDesktopShell(isTauriRuntime())) break;
           if (event.event !== "reminderTriggered" && event.event !== "snoozeTriggered") break;
           const emailId = event.emailId ?? event.itemId;
           const dedupKey = `sched:${event.event}:${event.itemId}:${emailId}`;

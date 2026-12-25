@@ -16,6 +16,9 @@ pub const DONE_SETTLE_MS: u64 = 2_000;
 pub const BELL_COALESCE_WINDOW_MS: u64 = 1_500;
 /// Minimum interval between consecutive accepted TerminalBell alerts for the same session.
 pub const BELL_THROTTLE_MS: u64 = 1_000;
+/// Keepalive interval for re-syncing active desktop presence / privacy_silence to the daemon
+/// (well inside the daemon's 120s `DESKTOP_FOCUS_STALE` TTL).
+pub const PRESENCE_KEEPALIVE_MS: u64 = 45_000;
 /// Capacity of the `(episode_id, device_id)` surface claim LRU.
 pub const SURFACE_CLAIM_CAPACITY: usize = 4_096;
 /// Capacity of the `(key_stable_id, episode_id)` alert counter LRU.
@@ -193,6 +196,8 @@ pub enum KernelEffect {
         active_recently: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         observed_session: Option<String>,
+        #[serde(default)]
+        privacy_silence: bool,
     },
     #[serde(rename_all = "camelCase")]
     ForwardAckToDaemon {
@@ -258,7 +263,8 @@ pub struct AttentionKernel {
     last_bell_ms: BTreeMap<AttentionKey, u64>,
     last_agent_completed_ms: BTreeMap<AttentionKey, u64>,
     last_chatty_prompt: Option<ChattyPrompt>,
-    last_synced_presence: Option<(bool, bool, Option<String>)>,
+    last_synced_presence: Option<(bool, bool, Option<String>, bool)>,
+    last_presence_sync_ms: Option<u64>,
     last_published_badge: Option<u32>,
     last_scheduled_wake: Option<u64>,
     delivered_mobile_push_keys: BTreeMap<String, Vec<String>>,
@@ -286,12 +292,27 @@ impl AttentionKernel {
             last_bell_ms: BTreeMap::new(),
             last_agent_completed_ms: BTreeMap::new(),
             last_chatty_prompt: None,
-            last_synced_presence: Some((false, false, None)),
+            last_synced_presence: Some((false, false, None, false)),
+            last_presence_sync_ms: None,
             last_published_badge: Some(0),
             last_scheduled_wake: None,
             delivered_mobile_push_keys: BTreeMap::new(),
             episode_alert_counts: BoundedLru::new(EPISODE_ALERT_CAPACITY),
         }
+    }
+
+    fn is_test_probe(key: &AttentionKey) -> bool {
+        matches!(
+            key,
+            AttentionKey::System {
+                kind: SystemNoticeKind::TestProbe,
+                ..
+            }
+        )
+    }
+
+    fn suppressed_by_privacy_silence(&self, key: &AttentionKey) -> bool {
+        self.settings.privacy_silence && !Self::is_test_probe(key)
     }
 
     pub fn record_mobile_push_delivered(&mut self, structural_key: &str, device_id: &str) {
@@ -526,7 +547,32 @@ impl AttentionKernel {
                 self.handle_action(action, now_ms, &mut effects);
             }
             AttentionInput::UpdateSettings(next) => {
+                let was_silenced = self.settings.privacy_silence;
                 self.settings = next.normalized();
+                if !was_silenced && self.settings.privacy_silence {
+                    let keys_to_withdraw: Vec<AttentionKey> = self
+                        .items
+                        .iter_mut()
+                        .filter_map(|(key, item)| {
+                            if item.banner_shown && !Self::is_test_probe(key) {
+                                item.banner_shown = false;
+                                Some(key.clone())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    for key in keys_to_withdraw {
+                        effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
+                        self.push_diag(
+                            now_ms,
+                            "privacy_silence",
+                            Some(key),
+                            "suppressed: privacy_silence",
+                            None,
+                        );
+                    }
+                }
                 self.push_diag(now_ms, "settings_updated", None, "applied", None);
             }
             AttentionInput::Tick => {
@@ -657,6 +703,12 @@ impl AttentionKernel {
             if prev_banner {
                 effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
             }
+            if matches!(key, AttentionKey::Session { .. }) {
+                effects.push(KernelEffect::ForwardAckToDaemon {
+                    key: key.clone(),
+                    episode_id: episode_id.clone(),
+                });
+            }
             let item = AttentionItem {
                 key: key.clone(),
                 kind,
@@ -704,7 +756,11 @@ impl AttentionKernel {
             if kind == AttentionKind::Completed {
                 self.last_agent_completed_ms.insert(key.clone(), now_ms);
             }
-            if !muted && self.settings.enabled && self.settings.agent_task_complete {
+            if !muted
+                && self.settings.enabled
+                && self.settings.agent_task_complete
+                && !self.settings.privacy_silence
+            {
                 if let Some(ref ep) = episode_id {
                     self.record_episode_alert(&key, ep);
                 }
@@ -723,14 +779,13 @@ impl AttentionKernel {
                 item.banner_shown = false;
                 effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
             }
+            let outcome = if self.settings.privacy_silence {
+                "suppressed: privacy_silence"
+            } else {
+                "upgraded_recent_bell_silently"
+            };
             self.items.insert(key.clone(), item);
-            self.push_diag(
-                now_ms,
-                "session_state",
-                Some(key),
-                "upgraded_recent_bell_silently",
-                episode_id,
-            );
+            self.push_diag(now_ms, "session_state", Some(key), outcome, episode_id);
             return;
         }
 
@@ -768,7 +823,11 @@ impl AttentionKernel {
         // NeedsYou (`Approval | Question | Failed`) fires immediately.
         let prev_banner = self.items.get(&key).is_some_and(|i| i.banner_shown);
         let mut banner_shown = false;
-        if !muted && self.settings.enabled && self.settings.agent_task_complete {
+        if !muted
+            && self.settings.enabled
+            && self.settings.agent_task_complete
+            && !self.settings.privacy_silence
+        {
             self.emit_banner_and_sound(
                 &key,
                 episode_id.as_deref(),
@@ -815,6 +874,8 @@ impl AttentionKernel {
             Some(key),
             if banner_shown {
                 "needs_you_banner_shown"
+            } else if self.settings.privacy_silence {
+                "suppressed: privacy_silence"
             } else {
                 "needs_you_active_silent"
             },
@@ -885,8 +946,9 @@ impl AttentionKernel {
         let muted = session_ref
             .as_deref()
             .is_some_and(|sr| self.mutes.is_muted(sr));
+        let prev_banner = self.items.get(&key).is_some_and(|i| i.banner_shown);
         let mut banner_shown = false;
-        if !muted {
+        if !muted && !self.settings.privacy_silence {
             self.emit_banner_and_sound(
                 &key,
                 None,
@@ -904,6 +966,8 @@ impl AttentionKernel {
                     self.last_chatty_prompt = Some(prompt);
                 }
             }
+        } else if prev_banner {
+            effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
         }
 
         let item = AttentionItem {
@@ -932,6 +996,8 @@ impl AttentionKernel {
             Some(key),
             if banner_shown {
                 "banner_shown"
+            } else if self.settings.privacy_silence {
+                "suppressed: privacy_silence"
             } else {
                 "muted_active"
             },
@@ -965,8 +1031,9 @@ impl AttentionKernel {
         let muted = session_ref
             .as_deref()
             .is_some_and(|sr| self.mutes.is_muted(sr));
+        let prev_banner = self.items.get(&key).is_some_and(|i| i.banner_shown);
         let mut banner_shown = false;
-        if !muted {
+        if !muted && !self.settings.privacy_silence {
             self.emit_banner_and_sound(
                 &key,
                 None,
@@ -984,6 +1051,8 @@ impl AttentionKernel {
                     self.last_chatty_prompt = Some(prompt);
                 }
             }
+        } else if prev_banner {
+            effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
         }
         self.osc_keys.insert(key.clone());
         let item = AttentionItem {
@@ -1006,7 +1075,19 @@ impl AttentionKernel {
             muted,
         };
         self.items.insert(key.clone(), item);
-        self.push_diag(now_ms, "osc_notification", Some(key), "banner_shown", None);
+        self.push_diag(
+            now_ms,
+            "osc_notification",
+            Some(key),
+            if banner_shown {
+                "banner_shown"
+            } else if self.settings.privacy_silence {
+                "suppressed: privacy_silence"
+            } else {
+                "muted_active"
+            },
+            None,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1033,13 +1114,7 @@ impl AttentionKernel {
             &key,
             AttentionKey::System { kind: sk, .. } if sk.always_present_in_foreground()
         );
-        let is_test_probe = matches!(
-            &key,
-            AttentionKey::System {
-                kind: SystemNoticeKind::TestProbe,
-                ..
-            }
-        );
+        let is_test_probe = Self::is_test_probe(&key);
         let observed = !force_foreground && self.presence.is_key_observed(&key, now_ms);
         let prev_banner = self.items.get(&key).is_some_and(|i| i.banner_shown);
 
@@ -1071,7 +1146,8 @@ impl AttentionKernel {
             return;
         }
 
-        let should_banner = is_test_probe || self.settings.enabled;
+        let should_banner =
+            is_test_probe || (self.settings.enabled && !self.settings.privacy_silence);
         let mut banner_shown = false;
         if should_banner {
             self.emit_banner_and_sound(
@@ -1115,6 +1191,8 @@ impl AttentionKernel {
             Some(key),
             if banner_shown {
                 "banner_shown"
+            } else if !is_test_probe && self.settings.privacy_silence {
+                "suppressed: privacy_silence"
             } else {
                 "active_silent"
             },
@@ -1163,9 +1241,7 @@ impl AttentionKernel {
         let matching_keys: Vec<AttentionKey> = self
             .items
             .iter()
-            .filter(|(key, item)| {
-                item.status.is_pending_or_active() && self.presence.is_key_observed(key, now_ms)
-            })
+            .filter(|(key, item)| item.status.is_pending_or_active() && window.matches_key(key))
             .map(|(key, _)| key.clone())
             .collect();
 
@@ -1326,6 +1402,10 @@ impl AttentionKernel {
     }
 
     fn handle_tick(&mut self, now_ms: u64, effects: &mut Vec<KernelEffect>) {
+        // An early tick (e.g. bounded sleep cap / wake from laptop sleep) must never leave
+        // pending timers disarmed because `maybe_emit_next_timer` saw the same `wake_at_ms`.
+        self.last_scheduled_wake = None;
+
         let due_settle: Vec<AttentionKey> = self
             .items
             .iter()
@@ -1348,6 +1428,12 @@ impl AttentionKernel {
                     item.banner_shown = false;
                     item.updated_at_ms = now_ms;
                 }
+                if matches!(key, AttentionKey::Session { .. }) {
+                    effects.push(KernelEffect::ForwardAckToDaemon {
+                        key: key.clone(),
+                        episode_id: existing.episode_id.clone(),
+                    });
+                }
                 self.push_diag(
                     now_ms,
                     "settle_fired",
@@ -1363,7 +1449,11 @@ impl AttentionKernel {
                     .as_deref()
                     .is_some_and(|sr| self.mutes.is_muted(sr));
             let mut banner_shown = false;
-            if !muted && self.settings.enabled && self.settings.agent_task_complete {
+            if !muted
+                && self.settings.enabled
+                && self.settings.agent_task_complete
+                && !self.settings.privacy_silence
+            {
                 self.emit_banner_and_sound(
                     &key,
                     existing.episode_id.as_deref(),
@@ -1394,6 +1484,8 @@ impl AttentionKernel {
                 Some(key),
                 if banner_shown {
                     "banner_shown"
+                } else if self.settings.privacy_silence {
+                    "suppressed: privacy_silence"
                 } else {
                     "active_silent"
                 },
@@ -1421,6 +1513,19 @@ impl AttentionKernel {
                     item.banner_shown = false;
                     item.updated_at_ms = now_ms;
                 }
+                if matches!(key, AttentionKey::Session { .. }) {
+                    effects.push(KernelEffect::ForwardAckToDaemon {
+                        key: key.clone(),
+                        episode_id: existing.episode_id.clone(),
+                    });
+                }
+                self.push_diag(
+                    now_ms,
+                    "snooze_expired",
+                    Some(key),
+                    "observed_acked",
+                    existing.episode_id,
+                );
                 continue;
             }
             let muted = existing.muted
@@ -1428,8 +1533,11 @@ impl AttentionKernel {
                     .session_ref()
                     .as_deref()
                     .is_some_and(|sr| self.mutes.is_muted(sr));
+            let is_test_probe = Self::is_test_probe(&key);
             let mut banner_shown = false;
-            if !muted && self.settings.enabled {
+            if !muted
+                && (is_test_probe || (self.settings.enabled && !self.settings.privacy_silence))
+            {
                 self.emit_banner_and_sound(
                     &key,
                     existing.episode_id.as_deref(),
@@ -1448,7 +1556,17 @@ impl AttentionKernel {
                 item.banner_shown = banner_shown;
                 item.updated_at_ms = now_ms;
             }
-            self.push_diag(now_ms, "snooze_expired", Some(key), "reactivated", None);
+            self.push_diag(
+                now_ms,
+                "snooze_expired",
+                Some(key),
+                if !banner_shown && !is_test_probe && self.settings.privacy_silence {
+                    "suppressed: privacy_silence"
+                } else {
+                    "reactivated"
+                },
+                None,
+            );
         }
     }
 
@@ -1465,6 +1583,9 @@ impl AttentionKernel {
         _now_ms: u64,
         effects: &mut Vec<KernelEffect>,
     ) {
+        if self.suppressed_by_privacy_silence(key) {
+            return;
+        }
         if let Some(ep) = episode_id {
             self.record_episode_alert(key, ep);
         }
@@ -1493,17 +1614,30 @@ impl AttentionKernel {
     }
 
     fn maybe_emit_presence_sync(&mut self, now_ms: u64, effects: &mut Vec<KernelEffect>) {
+        let any_focused = self.presence.any_focused();
+        let active_recently = self.presence.is_desktop_active(now_ms);
+        let observed_session = self.presence.observed_session(now_ms);
+        let privacy_silence = self.settings.privacy_silence;
         let state = (
-            self.presence.any_focused(),
-            self.presence.is_desktop_active(now_ms),
-            self.presence.observed_session(now_ms),
+            any_focused,
+            active_recently,
+            observed_session.clone(),
+            privacy_silence,
         );
-        if self.last_synced_presence.as_ref() != Some(&state) {
-            self.last_synced_presence = Some(state.clone());
+        let needs_keepalive = (any_focused && active_recently) || privacy_silence;
+        let keepalive_due = needs_keepalive
+            && self
+                .last_presence_sync_ms
+                .is_some_and(|last_sync| now_ms.saturating_sub(last_sync) >= PRESENCE_KEEPALIVE_MS);
+
+        if self.last_synced_presence.as_ref() != Some(&state) || keepalive_due {
+            self.last_synced_presence = Some(state);
+            self.last_presence_sync_ms = Some(now_ms);
             effects.push(KernelEffect::SyncDesktopPresenceToDaemon {
-                any_focused: state.0,
-                active_recently: state.1,
-                observed_session: state.2,
+                any_focused,
+                active_recently,
+                observed_session,
+                privacy_silence,
             });
         }
     }
@@ -1530,7 +1664,7 @@ impl AttentionKernel {
         }
     }
 
-    fn maybe_emit_next_timer(&mut self, now_ms: u64, effects: &mut Vec<KernelEffect>) {
+    pub fn next_wake_ms(&self, now_ms: u64) -> Option<u64> {
         let item_wake = self
             .items
             .values()
@@ -1541,13 +1675,23 @@ impl AttentionKernel {
             })
             .min();
         let away_wake = self.presence.next_away_deadline_ms(now_ms);
-        let next_wake = match (item_wake, away_wake) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
+        let keepalive_wake = if (self.presence.any_focused()
+            && self.presence.is_desktop_active(now_ms))
+            || self.settings.privacy_silence
+        {
+            self.last_presence_sync_ms
+                .map(|last_sync| last_sync.saturating_add(PRESENCE_KEEPALIVE_MS))
+        } else {
+            None
         };
-        if let Some(wake) = next_wake {
+        [item_wake, away_wake, keepalive_wake]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    fn maybe_emit_next_timer(&mut self, now_ms: u64, effects: &mut Vec<KernelEffect>) {
+        if let Some(wake) = self.next_wake_ms(now_ms) {
             if self.last_scheduled_wake != Some(wake) {
                 self.last_scheduled_wake = Some(wake);
                 effects.push(KernelEffect::ScheduleTimer { wake_at_ms: wake });
@@ -2869,5 +3013,575 @@ mod tests {
             "attention_lifecycle.negative.CaptureGuardSuppressesAllPushKinds.ndjson",
             &neg_guard,
         );
+    }
+
+    #[test]
+    fn privacy_silence_suppresses_non_test_probe_and_withdraws_live_banners_on_enable() {
+        let mut settings = NotificationSettings::default();
+        settings.terminal_bell = true;
+        settings.osc_notifications = true;
+        settings.custom_sound_id = "custom".into();
+        settings.custom_sound_path = Some("/tmp/alert.wav".into());
+        let mut kernel = AttentionKernel::new(settings);
+
+        let s1 = sess("s-live");
+        let mail = AttentionKey::Mail {
+            account_id: "acc-1".into(),
+            email_id: "m-live".into(),
+        };
+        let probe1 = AttentionKey::System {
+            kind: SystemNoticeKind::TestProbe,
+            id: "probe-1".into(),
+        };
+
+        // 1. Live banners before privacy_silence is enabled.
+        kernel.apply(
+            AttentionInput::SessionState {
+                key: s1.clone(),
+                episode_id: Some("ep-1".into()),
+                kind: Some(AttentionKind::Approval),
+                title: "Approve".into(),
+                body: "Run?".into(),
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target: None,
+                prompt_action: None,
+                turn_duration_ms: None,
+                suppressed: false,
+            },
+            1_000,
+        );
+        kernel.apply(
+            AttentionInput::LocalSubmit {
+                key: mail.clone(),
+                kind: AttentionKind::Mail,
+                title: "Mail".into(),
+                body: "Hi".into(),
+                episode_id: Some("m-1".into()),
+                target: None,
+            },
+            1_100,
+        );
+        kernel.apply(
+            AttentionInput::LocalSubmit {
+                key: probe1.clone(),
+                kind: AttentionKind::System,
+                title: "Probe".into(),
+                body: "Test".into(),
+                episode_id: None,
+                target: None,
+            },
+            1_200,
+        );
+        assert!(kernel.items.get(&s1).unwrap().banner_shown);
+        assert!(kernel.items.get(&mail).unwrap().banner_shown);
+        assert!(kernel.items.get(&probe1).unwrap().banner_shown);
+
+        // 2. Enabling privacy_silence withdraws every live non-TestProbe banner and syncs daemon.
+        let mut silenced = kernel.settings.clone();
+        silenced.privacy_silence = true;
+        let toggle = kernel.apply(AttentionInput::UpdateSettings(silenced), 1_500);
+        assert!(toggle
+            .iter()
+            .any(|e| matches!(e, KernelEffect::WithdrawDesktopBanner { key } if key == &s1)));
+        assert!(toggle
+            .iter()
+            .any(|e| matches!(e, KernelEffect::WithdrawDesktopBanner { key } if key == &mail)));
+        assert!(!toggle
+            .iter()
+            .any(|e| matches!(e, KernelEffect::WithdrawDesktopBanner { key } if key == &probe1)));
+        assert!(toggle.iter().any(|e| matches!(
+            e,
+            KernelEffect::SyncDesktopPresenceToDaemon {
+                privacy_silence: true,
+                ..
+            }
+        )));
+        assert!(!kernel.items.get(&s1).unwrap().banner_shown);
+        assert!(!kernel.items.get(&mail).unwrap().banner_shown);
+        assert!(kernel.items.get(&probe1).unwrap().banner_shown);
+
+        // 3. While privacy_silence is on, non-TestProbe alerts never emit banners or sounds.
+        let needs_you = kernel.apply(
+            AttentionInput::SessionState {
+                key: sess("s-needs"),
+                episode_id: Some("ep-needs".into()),
+                kind: Some(AttentionKind::Question),
+                title: "Question".into(),
+                body: "Pick?".into(),
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target: None,
+                prompt_action: None,
+                turn_duration_ms: None,
+                suppressed: false,
+            },
+            2_000,
+        );
+        assert!(!needs_you.iter().any(|e| matches!(
+            e,
+            KernelEffect::ShowDesktopBanner { .. } | KernelEffect::PlayCustomSound { .. }
+        )));
+        assert_eq!(
+            kernel.diagnostics.events.last().unwrap().outcome,
+            "suppressed: privacy_silence"
+        );
+
+        // Completed settle tick is also suppressed.
+        kernel.apply(
+            AttentionInput::SessionState {
+                key: sess("s-done"),
+                episode_id: Some("ep-done".into()),
+                kind: Some(AttentionKind::Completed),
+                title: "Done".into(),
+                body: "Finished".into(),
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target: None,
+                prompt_action: None,
+                turn_duration_ms: None,
+                suppressed: false,
+            },
+            2_100,
+        );
+        let settle_tick = kernel.apply(AttentionInput::Tick, 2_100 + DONE_SETTLE_MS);
+        assert!(!settle_tick.iter().any(|e| matches!(
+            e,
+            KernelEffect::ShowDesktopBanner { .. } | KernelEffect::PlayCustomSound { .. }
+        )));
+        assert!(!kernel.items.get(&sess("s-done")).unwrap().banner_shown);
+        assert_eq!(
+            kernel.diagnostics.events.last().unwrap().outcome,
+            "suppressed: privacy_silence"
+        );
+
+        // Bell, OSC, BrowserApproval, and Snooze expiry are all suppressed.
+        let bell = kernel.apply(
+            AttentionInput::TerminalBell {
+                key: sess("s-bell"),
+                title: "Bell".into(),
+                body: "Ring".into(),
+                workspace_label: None,
+                worktree_label: None,
+                target: None,
+            },
+            5_000,
+        );
+        assert!(!bell.iter().any(|e| matches!(
+            e,
+            KernelEffect::ShowDesktopBanner { .. } | KernelEffect::PlayCustomSound { .. }
+        )));
+        assert_eq!(
+            kernel.diagnostics.events.last().unwrap().outcome,
+            "suppressed: privacy_silence"
+        );
+
+        let osc = kernel.apply(
+            AttentionInput::OscNotification {
+                key: sess("s-osc"),
+                title: "OSC".into(),
+                body: "Ping".into(),
+                target: None,
+            },
+            5_100,
+        );
+        assert!(!osc.iter().any(|e| matches!(
+            e,
+            KernelEffect::ShowDesktopBanner { .. } | KernelEffect::PlayCustomSound { .. }
+        )));
+        assert_eq!(
+            kernel.diagnostics.events.last().unwrap().outcome,
+            "suppressed: privacy_silence"
+        );
+
+        let approval = kernel.apply(
+            AttentionInput::LocalSubmit {
+                key: AttentionKey::BrowserApproval {
+                    approval_id: "ba-silenced".into(),
+                },
+                kind: AttentionKind::Approval,
+                title: "Browser".into(),
+                body: "Allow".into(),
+                episode_id: None,
+                target: None,
+            },
+            5_200,
+        );
+        assert!(!approval.iter().any(|e| matches!(
+            e,
+            KernelEffect::ShowDesktopBanner { .. } | KernelEffect::PlayCustomSound { .. }
+        )));
+        assert_eq!(
+            kernel.diagnostics.events.last().unwrap().outcome,
+            "suppressed: privacy_silence"
+        );
+
+        kernel.apply(
+            AttentionInput::Action(AttentionAction::Snooze {
+                key: sess("s-needs"),
+                until_ms: 6_000,
+            }),
+            5_300,
+        );
+        let snooze_wake = kernel.apply(AttentionInput::Tick, 6_000);
+        assert!(!snooze_wake.iter().any(|e| matches!(
+            e,
+            KernelEffect::ShowDesktopBanner { .. } | KernelEffect::PlayCustomSound { .. }
+        )));
+        assert_eq!(
+            kernel.diagnostics.events.last().unwrap().outcome,
+            "suppressed: privacy_silence"
+        );
+
+        // 4. TestProbe STILL shows banner and plays custom sound while privacy_silence is on.
+        let probe2 = kernel.apply(
+            AttentionInput::LocalSubmit {
+                key: AttentionKey::System {
+                    kind: SystemNoticeKind::TestProbe,
+                    id: "probe-2".into(),
+                },
+                kind: AttentionKind::System,
+                title: "Test".into(),
+                body: "Probe".into(),
+                episode_id: None,
+                target: None,
+            },
+            6_100,
+        );
+        assert!(probe2
+            .iter()
+            .any(|e| matches!(e, KernelEffect::ShowDesktopBanner { .. })));
+        assert!(probe2
+            .iter()
+            .any(|e| matches!(e, KernelEffect::PlayCustomSound { .. })));
+    }
+
+    #[test]
+    fn presence_keepalive_schedules_and_resyncs_while_active_or_privacy_silenced() {
+        let mut kernel = AttentionKernel::default();
+        // Continuous active desktop use across >45s without state changes.
+        let focus = kernel.apply(
+            AttentionInput::WindowFocus {
+                window_label: "main".into(),
+                focused: true,
+            },
+            1_000,
+        );
+        assert!(focus.iter().any(|e| matches!(
+            e,
+            KernelEffect::SyncDesktopPresenceToDaemon {
+                any_focused: true,
+                active_recently: true,
+                privacy_silence: false,
+                ..
+            }
+        )));
+
+        // Human interaction at 20s pushes away deadline to 50_001, so keepalive at 46_000 wins.
+        let obs1 = kernel.apply(
+            AttentionInput::Observe {
+                window_label: "main".into(),
+                activity_mode: "worktrees".into(),
+                active_session_ref: Some("local:s1".into()),
+                interacted_at_ms: Some(20_000),
+            },
+            20_000,
+        );
+        // Observe changed observed_session from None -> Some("local:s1"), syncing at 20_000.
+        assert!(obs1
+            .iter()
+            .any(|e| matches!(e, KernelEffect::SyncDesktopPresenceToDaemon { .. })));
+
+        // Subsequent interaction on same session keeps away deadline fresh past keepalive (65_000).
+        let obs2 = kernel.apply(
+            AttentionInput::Observe {
+                window_label: "main".into(),
+                activity_mode: "worktrees".into(),
+                active_session_ref: Some("local:s1".into()),
+                interacted_at_ms: Some(45_000),
+            },
+            45_000,
+        );
+        assert!(!obs2
+            .iter()
+            .any(|e| matches!(e, KernelEffect::SyncDesktopPresenceToDaemon { .. })));
+        assert_eq!(
+            kernel.next_wake_ms(45_000),
+            Some(20_000 + PRESENCE_KEEPALIVE_MS)
+        );
+        assert!(obs2.iter().any(|e| matches!(
+            e,
+            KernelEffect::ScheduleTimer { wake_at_ms } if *wake_at_ms == 20_000 + PRESENCE_KEEPALIVE_MS
+        )));
+
+        // At 65_000 (45s after last sync at 20_000), Tick emits keepalive sync.
+        let keepalive = kernel.apply(AttentionInput::Tick, 20_000 + PRESENCE_KEEPALIVE_MS);
+        assert!(keepalive.iter().any(|e| matches!(
+            e,
+            KernelEffect::SyncDesktopPresenceToDaemon {
+                any_focused: true,
+                active_recently: true,
+                privacy_silence: false,
+                ..
+            }
+        )));
+
+        // Unfocused with privacy_silence = true also schedules and emits 45s keepalives.
+        kernel.apply(
+            AttentionInput::WindowFocus {
+                window_label: "main".into(),
+                focused: false,
+            },
+            70_000,
+        );
+        let mut silenced = kernel.settings.clone();
+        silenced.privacy_silence = true;
+        let enable = kernel.apply(AttentionInput::UpdateSettings(silenced), 71_000);
+        assert!(enable.iter().any(|e| matches!(
+            e,
+            KernelEffect::ScheduleTimer { wake_at_ms } if *wake_at_ms == 71_000 + PRESENCE_KEEPALIVE_MS
+        )));
+        let priv_keepalive = kernel.apply(AttentionInput::Tick, 71_000 + PRESENCE_KEEPALIVE_MS);
+        assert!(priv_keepalive.iter().any(|e| matches!(
+            e,
+            KernelEffect::SyncDesktopPresenceToDaemon {
+                any_focused: false,
+                active_recently: false,
+                privacy_silence: true,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn handle_observe_only_acks_interacted_window_and_observed_auto_ack_forwards_to_daemon() {
+        let mut kernel = AttentionKernel::default();
+        let s1 = sess("s1");
+        let s2 = sess("s2");
+
+        for (key, ep) in [(&s1, "ep-1"), (&s2, "ep-2")] {
+            kernel.apply(
+                AttentionInput::SessionState {
+                    key: key.clone(),
+                    episode_id: Some(ep.into()),
+                    kind: Some(AttentionKind::Approval),
+                    title: "Approve".into(),
+                    body: "Run?".into(),
+                    workspace_label: None,
+                    worktree_label: None,
+                    agent_label: None,
+                    target: None,
+                    prompt_action: None,
+                    turn_duration_ms: None,
+                    suppressed: false,
+                },
+                1_000,
+            );
+        }
+
+        // Both win-a (s1) and win-b (s2) are marked focused (e.g. before win-a blur arrives).
+        kernel.apply(
+            AttentionInput::WindowFocus {
+                window_label: "win-a".into(),
+                focused: true,
+            },
+            2_000,
+        );
+        kernel.apply(
+            AttentionInput::Observe {
+                window_label: "win-a".into(),
+                activity_mode: "worktrees".into(),
+                active_session_ref: Some("local:s1".into()),
+                interacted_at_ms: None,
+            },
+            2_000,
+        );
+        kernel.apply(
+            AttentionInput::WindowFocus {
+                window_label: "win-b".into(),
+                focused: true,
+            },
+            2_100,
+        );
+        // Human interaction in win-b must ONLY ack s2, leaving s1 Active.
+        let obs_b = kernel.apply(
+            AttentionInput::Observe {
+                window_label: "win-b".into(),
+                activity_mode: "worktrees".into(),
+                active_session_ref: Some("local:s2".into()),
+                interacted_at_ms: Some(2_200),
+            },
+            2_200,
+        );
+        assert_eq!(
+            kernel.items.get(&s2).unwrap().status,
+            AttentionStatus::Acknowledged
+        );
+        assert_eq!(
+            kernel.items.get(&s1).unwrap().status,
+            AttentionStatus::Active
+        );
+        assert!(obs_b.iter().any(|e| matches!(
+            e,
+            KernelEffect::ForwardAckToDaemon { key, episode_id }
+                if key == &s2 && episode_id.as_deref() == Some("ep-2")
+        )));
+
+        // Direct observed auto-ack in handle_session_state forwards ack to daemon.
+        let obs_state = kernel.apply(
+            AttentionInput::SessionState {
+                key: s2.clone(),
+                episode_id: Some("ep-2b".into()),
+                kind: Some(AttentionKind::Question),
+                title: "Question".into(),
+                body: "Answer?".into(),
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target: None,
+                prompt_action: None,
+                turn_duration_ms: None,
+                suppressed: false,
+            },
+            2_300,
+        );
+        assert_eq!(
+            kernel.items.get(&s2).unwrap().status,
+            AttentionStatus::Acknowledged
+        );
+        assert!(obs_state.iter().any(|e| matches!(
+            e,
+            KernelEffect::ForwardAckToDaemon { key, episode_id }
+                if key == &s2 && episode_id.as_deref() == Some("ep-2b")
+        )));
+
+        // Observed auto-ack in handle_tick (due_settle) forwards ack to daemon.
+        let s3 = sess("s3");
+        kernel.apply(
+            AttentionInput::SessionState {
+                key: s3.clone(),
+                episode_id: Some("ep-3".into()),
+                kind: Some(AttentionKind::Completed),
+                title: "Done".into(),
+                body: "Task done".into(),
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target: None,
+                prompt_action: None,
+                turn_duration_ms: None,
+                suppressed: false,
+            },
+            3_000,
+        );
+        kernel.apply(
+            AttentionInput::Observe {
+                window_label: "win-b".into(),
+                activity_mode: "worktrees".into(),
+                active_session_ref: Some("local:s3".into()),
+                interacted_at_ms: None,
+            },
+            4_000,
+        );
+        let settle_obs = kernel.apply(AttentionInput::Tick, 3_000 + DONE_SETTLE_MS);
+        assert_eq!(
+            kernel.items.get(&s3).unwrap().status,
+            AttentionStatus::Acknowledged
+        );
+        assert!(settle_obs.iter().any(|e| matches!(
+            e,
+            KernelEffect::ForwardAckToDaemon { key, episode_id }
+                if key == &s3 && episode_id.as_deref() == Some("ep-3")
+        )));
+
+        // Observed auto-ack in handle_tick (due_snooze) forwards ack to daemon.
+        let s4 = sess("s4");
+        kernel.apply(
+            AttentionInput::SessionState {
+                key: s4.clone(),
+                episode_id: Some("ep-4".into()),
+                kind: Some(AttentionKind::Approval),
+                title: "Approve".into(),
+                body: "Run?".into(),
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target: None,
+                prompt_action: None,
+                turn_duration_ms: None,
+                suppressed: false,
+            },
+            6_000,
+        );
+        kernel.apply(
+            AttentionInput::Action(AttentionAction::Snooze {
+                key: s4.clone(),
+                until_ms: 10_000,
+            }),
+            6_100,
+        );
+        kernel.apply(
+            AttentionInput::Observe {
+                window_label: "win-b".into(),
+                activity_mode: "worktrees".into(),
+                active_session_ref: Some("local:s4".into()),
+                interacted_at_ms: None,
+            },
+            9_000,
+        );
+        let snooze_obs = kernel.apply(AttentionInput::Tick, 10_000);
+        assert_eq!(
+            kernel.items.get(&s4).unwrap().status,
+            AttentionStatus::Acknowledged
+        );
+        assert!(snooze_obs.iter().any(|e| matches!(
+            e,
+            KernelEffect::ForwardAckToDaemon { key, episode_id }
+                if key == &s4 && episode_id.as_deref() == Some("ep-4")
+        )));
+    }
+
+    #[test]
+    fn early_tick_rearms_pending_timer_without_disarming() {
+        let mut kernel = AttentionKernel::default();
+        let s1 = sess("s-early");
+        let pending = kernel.apply(
+            AttentionInput::SessionState {
+                key: s1.clone(),
+                episode_id: Some("ep-early".into()),
+                kind: Some(AttentionKind::Completed),
+                title: "Done".into(),
+                body: "Complete".into(),
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target: None,
+                prompt_action: None,
+                turn_duration_ms: None,
+                suppressed: false,
+            },
+            1_000,
+        );
+        assert!(pending
+            .iter()
+            .any(|e| matches!(e, KernelEffect::ScheduleTimer { wake_at_ms: 3_000 })));
+
+        // Early tick before deadline must NOT fire settle and MUST re-emit ScheduleTimer.
+        let early = kernel.apply(AttentionInput::Tick, 2_000);
+        assert!(!early
+            .iter()
+            .any(|e| matches!(e, KernelEffect::ShowDesktopBanner { .. })));
+        assert!(early
+            .iter()
+            .any(|e| matches!(e, KernelEffect::ScheduleTimer { wake_at_ms: 3_000 })));
+
+        // Actual deadline fires settle cleanly.
+        let due = kernel.apply(AttentionInput::Tick, 3_000);
+        assert!(due
+            .iter()
+            .any(|e| matches!(e, KernelEffect::ShowDesktopBanner { key, .. } if key == &s1)));
     }
 }
