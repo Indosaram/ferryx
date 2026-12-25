@@ -5267,10 +5267,11 @@ async fn authenticate_control_socket(
         credential_failure = false;
         let auth_for_bind = auth.clone();
         let state_for_bind = state.clone();
-        let bound =
-            ferryx_foundation::blocking::run_blocking(move || Ok(state_for_bind.bind_machine_key(&auth_for_bind)))
-                .await
-                .map_err(|error| error.to_string())?;
+        let bound = ferryx_foundation::blocking::run_blocking(move || {
+            Ok(state_for_bind.bind_machine_key(&auth_for_bind))
+        })
+        .await
+        .map_err(|error| error.to_string())?;
         let admitted_via_account = match bound {
             Ok(admitted_via_account) => admitted_via_account,
             Err(error) => {
