@@ -914,7 +914,9 @@ describe("SupervisorChatSurface", () => {
     await waitFor(() => expect(screen.getAllByTestId("chat-queued-turn")).toHaveLength(2));
     fake.state.outbox = [outboxEntry("req-2", "queued")];
     typeAndSend("overflow message");
-    await waitFor(() => expect(screen.getByTestId("chat-composer-input")).toHaveValue("overflow message"));
+    // The outbox is also tried after the holder's answer was lost, so the send may have run.
+    expect(await screen.findByTestId("chat-unconfirmed-turn")).toHaveTextContent("overflow message");
+    expect(screen.getByTestId("chat-composer-input")).toHaveValue("");
     await waitFor(() => expect(screen.getAllByTestId("chat-queued-turn")).toHaveLength(1));
     expect(screen.queryByTestId("chat-outbox-full-banner")).toBeNull();
   });
