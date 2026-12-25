@@ -756,10 +756,16 @@ async fn run(
         }
     }
     // The stored text drives the turn, so a retry with different text cannot fork the request.
-    let (answer, evidence) = match change {
-        Some(change) => apply_rule_change(ctx, &owner, change).await?,
+    // The owner's direct commands need no engine: "resume" must work while the core is fenced.
+    let command = match change {
+        None if mentions.is_empty() => super::owner_commands::handle(pool, &owner.text).await,
+        _ => None,
+    };
+    let (answer, evidence) = match (change, command) {
+        (_, Some(reply)) => (reply, Vec::new()),
+        (Some(change), None) => apply_rule_change(ctx, &owner, change).await?,
         // An engine reply is unattested: no evidence, shown as Unverified.
-        None => {
+        (None, None) => {
             // The owner typed this in the app: it closes the record items it names.
             let message = super::project_record::owner_turn_message(
                 pool,

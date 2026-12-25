@@ -1082,6 +1082,39 @@ async fn an_app_request_run_again_is_answered_and_announced() {
     assert_eq!(last, Some(Change::Converse("app-again-1".into())));
 }
 
+/// The app conversation takes the owner's direct commands without the engine, so a stopped
+/// supervisor can be started again from the app.
+#[tokio::test]
+async fn a_direct_command_in_the_app_works_while_everything_is_stopped() {
+    use crate::supervisor::core_agent;
+    use crate::supervisor::owner_commands::is_stopped;
+    use crate::supervisor::transcript::{by_request, resume, ConverseInput};
+    use crate::supervisor::ChannelProvider;
+    let pool = owner_pool().await;
+    let (core, host, _data) = fake_core_host::core(&pool).await;
+    let bot = crate::running_bot::BotScope::open(Default::default(), None);
+    bot.scope_sync(|| core_agent::install(core));
+    for (id, text, stopped) in [
+        ("app-stop", "stop everything", true),
+        ("app-resume", "resume", false),
+    ] {
+        let input = ConverseInput {
+            text: text.into(),
+            mentions: Vec::new(),
+            request_id: id.into(),
+            question_id: None,
+        };
+        bot.scope(resume(&pool, ChannelProvider::DESKTOP.as_str(), &input))
+            .await;
+        assert_eq!(is_stopped(&pool).await.unwrap(), stopped, "{text}");
+        assert!(by_request(&pool, &format!("reply:{id}"))
+            .await
+            .unwrap()
+            .is_some());
+    }
+    assert!(host.messages().is_empty(), "no command reached the core");
+}
+
 #[tokio::test]
 async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
     use crate::supervisor::transcript::{
