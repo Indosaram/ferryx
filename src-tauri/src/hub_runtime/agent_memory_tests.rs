@@ -812,7 +812,7 @@ impl RealMachine {
                 &states,
                 id,
             )),
-            Arc::new(Unsupported(HarnessKind::Cursor)),
+            Arc::new(Unsupported("cursor")),
         ];
         Machine::new(id, "work", &data, ports).await
     }
