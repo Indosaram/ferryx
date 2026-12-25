@@ -903,6 +903,7 @@ jobs:
           bun specs/tests/agent-state-mutants.mjs
           bun specs/tests/attention-group-mutants.mjs
           bun specs/tests/badge-consistency-mutants.mjs
+          bun specs/tests/browser-mutants.mjs
           bun specs/tests/notification-delivery-mutants.mjs
 
       - name: Validate positive NDJSON traces against TLA+ trace specs
