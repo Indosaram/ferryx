@@ -71,14 +71,14 @@ Ferryx bypasses the webview rendering engine for desktop terminal panes. The pro
 
 We statically link `libghostty-vt` at pinned commit `83fb95624b0439ee660c2679b43b38c8b63769cd` built with Zig 0.17.0 (`src-tauri/native_terminal/build_ghostty.rs`). This library handles VT sequence interpretation, alternate screens, scrollback history, SGR styling, and Unicode combining marks in native code.
 
-Rust wraps the Ghostty FFI structures with typed guard destructors (`src-tauri/src/native_terminal/guards.rs`). To verify memory safety, we ran dynamic lifetime tests on macOS using `leaks` and GuardMalloc (`MallocScribble=1`):
+Rust wraps the Ghostty FFI structures with typed guard destructors (`crates/ferryx-native-vt/src/guards.rs`). To verify memory safety, we ran dynamic lifetime tests on macOS using `leaks` and GuardMalloc (`MallocScribble=1`):
 
 - Test scenario: 50 repeated create, feed, snapshot, resize, and drop lifecycle iterations.
 - Result: **0 leaks for 0 total leaked bytes** (`bench/terminal/evidence/native-terminal-phase1-safety-abi-audit.md:43-46`).
 
 ### Hardware-Accelerated WGPU Renderer
 
-Terminal cells from `libghostty-vt` pass to a custom WGPU renderer (`src-tauri/src/native_terminal/renderer/renderer.rs`). The renderer maintains a dynamic glyph atlas and checks row-level dirty state before issuing draw calls:
+Terminal cells from `libghostty-vt` pass to a custom WGPU renderer (`crates/ferryx-native-terminal/src/renderer/renderer.rs`). The renderer maintains a dynamic glyph atlas and checks row-level dirty state before issuing draw calls:
 
 - **Measured offscreen latency:** On an Apple M4 Max GPU (Metal backend, 800x480 resolution, 24 rows), a 50-frame headless benchmark recorded a **median (p50) frame time of 3.096 ms (~3.10 ms)** and a **p95 latency of 4.337 ms** (`bench/terminal/evidence/native-wgpu-phase2-summary.md:18`).
 - **Dirty row optimization:** 1 rebuilt row and 23 reused rows during incremental updates, caching unchanged glyph quads.
@@ -107,7 +107,7 @@ Desktop interfaces crash or hot-reload during development. If your terminal emul
 Ferryx solves this with a headless daemon architecture:
 
 1. **Independent Process Lifetime:** The daemon process runs separately from the Tauri GUI (`src-tauri/src/daemon/server.rs`). Active subshells and agents continue running even if the window closes.
-2. **Sequenced Stream Protocol:** Every terminal output chunk carries a monotonic sequence counter (`src-tauri/src/daemon/protocol.rs`, `TerminalOutput`).
+2. **Sequenced Stream Protocol:** Every terminal output chunk carries a monotonic sequence counter (`crates/ferryx-daemon-client/src/daemon/protocol.rs`, `TerminalOutput`).
 3. **Ring Buffer Replay:** An in-memory ring buffer keeps recent session history. When the GUI reconnects, `DaemonClient::attach` passes `after_sequence` (`src-tauri/src/daemon/client.rs`). The daemon responds with `AttachOk`, sending missed chunks before resuming the live stream.
 4. **Gap Recovery:** If the client was disconnected long enough for the ring buffer to wrap, the daemon emits an explicit `replayGap` payload so the frontend can request a full snapshot rather than displaying corrupted output.
 
@@ -129,7 +129,7 @@ Removing the external library means the remote client no longer performs VT pars
 
 The core Ferryx codebase targets macOS, Linux, and Windows. The following integrations are currently macOS-specific:
 
-- **CoreText Glyph Rasterization:** Native subpixel font rasterization and Apple Color Emoji rendering (`src-tauri/src/native_terminal/renderer/coretext_raster.rs`).
+- **CoreText Glyph Rasterization:** Native subpixel font rasterization and Apple Color Emoji rendering (`crates/ferryx-native-terminal/src/renderer/coretext_raster.rs`).
 - **Dock Badge Counters:** Live agent attention counters displayed on the macOS Dock icon (`src-tauri/src/notification/badge.rs`).
 - **launchd helper (not wired):** macOS-specific `.plist` generation code exists, but no production caller installs a LaunchAgent; the GUI starts the daemon on demand (`src-tauri/src/daemon/launchd.rs`).
 - **Window Vibrancy:** Native macOS visual effect material behind transparent toolbars and split gutters.

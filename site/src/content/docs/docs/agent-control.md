@@ -22,7 +22,7 @@ setup.
 
 ### Record rules
 
-Ferryx keeps the records per terminal (`src-tauri/src/terminal/program_status.rs`):
+Ferryx keeps the records per terminal (`crates/ferryx-terminal/src/program_status.rs`):
 
 - A report replaces the record with the same `id` completely. An empty `id` is the root record.
 - `state=clear` removes the record and every record below it (ids nest with `/`); a `clear` with

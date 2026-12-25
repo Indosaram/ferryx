@@ -89,8 +89,8 @@ The application manages worktree creation, naming, and removal using these conve
 | :--- | :--- | :--- |
 | PTY owner | Headless Rust daemon, not the GUI process | `src-tauri/src/daemon/` |
 | Transport | Unix domain socket on Unix; loopback TCP on Windows | `src-tauri/src/daemon/` |
-| Output buffer | 512 KiB ring buffer per session with monotonic sequence numbers | `src-tauri/src/terminal/output_hub.rs` |
-| Reconnect behaviour | Missed output is replayed; if the buffer wrapped, the client is told there is a gap instead of being shown a corrupted transcript | `src-tauri/src/terminal/output_hub.rs` |
+| Output buffer | 512 KiB ring buffer per session with monotonic sequence numbers | `crates/ferryx-terminal/src/output_hub.rs` |
+| Reconnect behaviour | Missed output is replayed; if the buffer wrapped, the client is told there is a gap instead of being shown a corrupted transcript | `crates/ferryx-terminal/src/output_hub.rs` |
 | After a daemon or host restart | Processes do not survive. The conversation of a supported agent can be resumed in a new pane: <!-- agents:resumable -->`claude`, `codex`, `antigravity`, `opencode`, `pi`, `prime-agent`, `mimo-code`, `droid`, `grok`, `devin`, `omp`, `omo`, `kimi`, `gjc`, `copilot`, `cursor`, `cursor-agent`, `cline`, `crush`, and `maho`<!-- /agents:resumable --> | `ui/src/lib/agentResume.ts` (`RESUMABLE_TUI_AGENTS`) |
 
 Closing or reloading the desktop window does not kill running agent processes while their daemon
@@ -121,7 +121,7 @@ it, and prefer a trusted network path.
 
 | Layer | Implementation | Source |
 | :--- | :--- | :--- |
-| Terminal parser | `libghostty-vt` via FFI | `src-tauri/src/native_terminal/sys/ffi.rs` |
+| Terminal parser | `libghostty-vt` via FFI | `crates/ferryx-native-vt/src/sys/ffi.rs` |
 | Desktop renderer | WGPU native child surfaces (Metal, Vulkan, DX12) | `src-tauri/src/native_terminal/renderer/` |
 | Application shell | Tauri v2 with the OS webview; no Electron or bundled Chromium | `src-tauri/tauri.conf.json` |
 | Embedded browser | Native WebView split-tabs beside terminal panes | `ui/src/components/browser/` |
