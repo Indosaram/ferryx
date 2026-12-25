@@ -294,11 +294,11 @@ export function AccountSignIn({
       className={`rounded-lg border border-border bg-card p-5 space-y-4 ${className}`}
     >
       <div className="space-y-1">
-        <h3 className="text-sm font-semibold text-foreground flex items-center gap-2">
+        <h3 className="text-[15px] font-semibold leading-5 tracking-[-0.01em] text-foreground flex items-center gap-2">
           <Mail className="size-4 text-primary" />
           Sign in to Ferryx
         </h3>
-        <p className="text-xs text-muted-foreground">
+        <p className="text-[13px] text-muted-foreground">
           Sign in with your email to view, enroll, and manage remote machines.
         </p>
       </div>
@@ -308,7 +308,7 @@ export function AccountSignIn({
           role="alert"
           data-testid="account-signin-error"
           data-code={errorCode ?? undefined}
-          className="flex items-center gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2.5 text-xs text-destructive"
+          className="flex items-center gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2.5 text-[13px] text-destructive"
         >
           <AlertCircle className="size-4 shrink-0" />
           <span>{error}</span>
@@ -319,7 +319,7 @@ export function AccountSignIn({
         <div
           role="status"
           data-testid="account-signin-info"
-          className="flex items-center gap-2 rounded-md border border-primary/30 bg-primary/10 p-2.5 text-xs text-foreground"
+          className="flex items-center gap-2 rounded-md border border-primary/30 bg-primary/10 p-2.5 text-[13px] text-foreground"
         >
           <CheckCircle2 className="size-4 shrink-0 text-primary" />
           <span>{infoMessage}</span>
@@ -329,7 +329,7 @@ export function AccountSignIn({
       {!codeRequested ? (
         <form onSubmit={handleRequestMagicLink} className="space-y-3">
           <div className="space-y-1.5">
-            <Label htmlFor="account-email" className="text-xs font-medium">
+            <Label htmlFor="account-email" className="text-[14px] font-medium">
               Email Address
             </Label>
             <Input
@@ -341,12 +341,13 @@ export function AccountSignIn({
               onChange={(e) => setEmail(e.target.value)}
               disabled={loading}
               required
-              className="h-8 text-xs max-w-sm"
+              className="h-8 text-[13px] max-w-sm"
             />
           </div>
           <Button
             type="submit"
             size="sm"
+            className="text-[13px]"
             disabled={loading || !email.trim()}
           >
             {loading ? "Sending link…" : "Send Magic Link"}
@@ -355,7 +356,7 @@ export function AccountSignIn({
       ) : (
         <form onSubmit={handleConsumeCode} className="space-y-3">
           <div className="space-y-1.5">
-            <Label htmlFor="account-code" className="text-xs font-medium">
+            <Label htmlFor="account-code" className="text-[14px] font-medium">
               Sign-in Link
             </Label>
             <Input
@@ -367,13 +368,14 @@ export function AccountSignIn({
               onChange={(e) => setCode(e.target.value)}
               disabled={loading}
               required
-              className="h-8 text-xs max-w-sm font-mono"
+              className="h-8 text-[13px] max-w-sm font-mono"
             />
           </div>
           <div className="flex items-center gap-2">
             <Button
               type="submit"
               size="sm"
+              className="text-[13px]"
               disabled={loading || !code.trim()}
             >
               {loading ? "Signing in…" : "Sign In"}
@@ -383,6 +385,7 @@ export function AccountSignIn({
                 type="button"
                 variant="secondary"
                 size="sm"
+                className="text-[13px]"
                 disabled={loading}
                 onClick={() => void requestLink(resendEmail)}
               >
@@ -393,6 +396,7 @@ export function AccountSignIn({
               type="button"
               variant="ghost"
               size="sm"
+              className="text-[13px]"
               disabled={loading}
               onClick={() => {
                 stopPolling();

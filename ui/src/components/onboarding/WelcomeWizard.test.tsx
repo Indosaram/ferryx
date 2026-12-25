@@ -33,7 +33,6 @@ vi.mock("./AccountStep", () => ({
 const remoteCalls = vi.hoisted(() => ({
   getRemoteStatus: vi.fn(),
   listRemoteDevices: vi.fn(),
-  createPairingCode: vi.fn(),
   enableRemoteGateway: vi.fn(),
   createWorktree: vi.fn(),
 }));
@@ -54,7 +53,7 @@ const gatewayOff = {
   localIp: null,
   relayUrl: null,
 };
-const gatewayOn = { ...gatewayOff, enabled: true, mode: "localNetwork" as const, localIp: "192.168.0.5" };
+const gatewayOn = { ...gatewayOff, enabled: true, mode: "relay" as const };
 const pairedPhone = {
   id: "phone-1",
   name: "Phone",
@@ -187,7 +186,7 @@ describe("WelcomeWizard", () => {
     expect(onRemindLater).toHaveBeenCalledTimes(2);
   });
 
-  it('project step Add Project button calls onStepCompleted("project") then onAddProject', () => {
+  it("project step Add Project button opens the dialog without prematurely marking project completed", () => {
     const onStepCompleted = vi.fn();
     const onAddProject = vi.fn();
     const props = createDefaultProps({
@@ -198,16 +197,11 @@ describe("WelcomeWizard", () => {
     });
     render(<WelcomeWizard {...props} />);
 
-    const callOrder: string[] = [];
-    onStepCompleted.mockImplementation(() => callOrder.push("stepCompleted"));
-    onAddProject.mockImplementation(() => callOrder.push("addProject"));
-
     const addProjectBtn = screen.getByTestId("onboarding-add-project");
     fireEvent.click(addProjectBtn);
 
-    expect(onStepCompleted).toHaveBeenCalledWith("project");
+    expect(onStepCompleted).not.toHaveBeenCalled();
     expect(onAddProject).toHaveBeenCalledTimes(1);
-    expect(callOrder).toEqual(["stepCompleted", "addProject"]);
   });
 
   it("project step has no machine registration entry point", () => {
@@ -450,34 +444,13 @@ describe("WelcomeWizard", () => {
       });
 
       expect(remoteCalls.enableRemoteGateway).not.toHaveBeenCalled();
-      expect(screen.queryByRole("button", { name: "Pair a device" })).toBeNull();
+      expect(screen.queryByTestId("onboarding-phone-sign-in")).toBeNull();
       await act(async () => {
         fireEvent.click(screen.getByTestId("onboarding-phone-enable"));
       });
       expect(remoteCalls.enableRemoteGateway).toHaveBeenCalledTimes(1);
       expect(screen.queryByTestId("onboarding-phone-enable")).toBeNull();
-      expect(screen.getByRole("button", { name: "Pair a device" })).toBeDefined();
-    });
-
-    it("shows the issued code with a countdown", async () => {
-      vi.useFakeTimers({ shouldAdvanceTime: false });
-      remoteCalls.getRemoteStatus.mockResolvedValue(gatewayOn);
-      remoteCalls.listRemoteDevices.mockResolvedValue([]);
-      remoteCalls.createPairingCode.mockResolvedValue({ code: "482913", expiresInSeconds: 600 });
-      await act(async () => {
-        render(<WelcomeWizard {...createDefaultProps({ steps: phoneSteps, initialStepIndex: 1 })} />);
-      });
-
-      await act(async () => {
-        fireEvent.click(screen.getByRole("button", { name: "Pair a device" }));
-      });
-      expect(remoteCalls.createPairingCode).toHaveBeenCalledWith("view");
-      expect(screen.getByTestId("pair-device-code").textContent).toBe("482913");
-      expect(screen.getByTestId("pair-device-countdown").textContent).toContain("10:00");
-      await act(async () => {
-        vi.advanceTimersByTime(1000);
-      });
-      expect(screen.getByTestId("pair-device-countdown").textContent).toContain("9:59");
+      expect(screen.getByTestId("onboarding-phone-sign-in")).toBeDefined();
     });
 
     it("completes once a new device appears in the polled device list", async () => {
@@ -565,7 +538,7 @@ describe("WelcomeWizard", () => {
       remoteCalls.createWorktree.mockReset();
     });
 
-    it("creates try-ferryx from HEAD, starts the default agent, then finishes", async () => {
+    it("creates try-ferryx from HEAD, starts the default agent, then advances to the next step", async () => {
       remoteCalls.createWorktree.mockResolvedValue(created);
       const props = renderTry();
 
@@ -583,6 +556,19 @@ describe("WelcomeWizard", () => {
         baseRef: "HEAD",
       });
       expect(props.onTryWorktreeCreated).toHaveBeenCalledWith(created, { agentId: "codex" });
+      expect(props.onStepCompleted).toHaveBeenCalledWith("try");
+      expect(props.onFinish).not.toHaveBeenCalled();
+      expect(screen.getByTestId("onboarding-rail-phone").getAttribute("aria-current")).toBe("step");
+    });
+
+    it("calls onFinish when try is the final step in the wizard", async () => {
+      remoteCalls.createWorktree.mockResolvedValue(created);
+      const props = renderTry({ steps: ["project", "try"], initialStepIndex: 1 });
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("onboarding-try-create"));
+      });
+
       expect(props.onStepCompleted).toHaveBeenCalledWith("try");
       expect(props.onFinish).toHaveBeenCalledTimes(1);
     });
@@ -657,7 +643,8 @@ describe("WelcomeWizard", () => {
         "try-ferryx-3",
       ]);
       expect(props.onTryWorktreeCreated).toHaveBeenCalledWith(created, { agentId: "codex" });
-      expect(props.onFinish).toHaveBeenCalledTimes(1);
+      expect(props.onStepCompleted).toHaveBeenCalledWith("try");
+      expect(screen.getByTestId("onboarding-rail-phone").getAttribute("aria-current")).toBe("step");
     });
 
     it("retries to try-ferryx-2 when only the try-ferryx branch is left behind", async () => {
@@ -679,7 +666,8 @@ describe("WelcomeWizard", () => {
         "try-ferryx",
         "try-ferryx-2",
       ]);
-      expect(props.onFinish).toHaveBeenCalledTimes(1);
+      expect(props.onStepCompleted).toHaveBeenCalledWith("try");
+      expect(screen.getByTestId("onboarding-rail-phone").getAttribute("aria-current")).toBe("step");
     });
 
     it("does not retry a non-collision error", async () => {
@@ -734,7 +722,8 @@ describe("WelcomeWizard", () => {
 
       expect(remoteCalls.createWorktree).toHaveBeenCalledTimes(1);
       expect(toastMock.error).toHaveBeenCalledWith(expect.stringContaining("spawn failed"));
-      expect(props.onFinish).toHaveBeenCalledTimes(1);
+      expect(props.onStepCompleted).toHaveBeenCalledWith("try");
+      expect(screen.getByTestId("onboarding-rail-phone").getAttribute("aria-current")).toBe("step");
     });
 
     it("starts the first launchable agent when no default is set, like the new-tab menu", () => {

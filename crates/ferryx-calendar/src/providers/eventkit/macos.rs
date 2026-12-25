@@ -29,7 +29,7 @@ const AVAILABILITY_FREE: isize = 1;
 /// `EKAuthorizationStatus`: not determined, restricted, denied, full access, write only.
 const STATUS_NOT_DETERMINED: isize = 0;
 const STATUS_FULL_ACCESS: isize = 3;
-const DENIED: &str = "Ferryx may not read your calendars: allow it in System Settings > Privacy & Security > Calendars (full access), then try again";
+const DENIED: &str = "Ferryx Daemon may not read your calendars: allow Ferryx Daemon in System Settings > Privacy & Security > Calendars (full access), then try again";
 
 fn class(name: &std::ffi::CStr) -> Result<&'static AnyClass> {
     AnyClass::get(name)

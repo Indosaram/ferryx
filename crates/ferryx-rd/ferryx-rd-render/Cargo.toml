@@ -7,12 +7,43 @@ rust-version.workspace = true
 
 [features]
 default = ["cpal-output"]
-cpal-output = ["dep:cpal"]
+cpal-output = [
+    "dep:cpal",
+    "dep:rtrb",
+    "dep:rubato",
+    "dep:block2",
+    "dep:objc2",
+    "dep:objc2-av-foundation",
+    "dep:core-foundation",
+]
+# Microphone echo cancellation, noise suppression and gain control (WebRTC AEC3), fed by the
+# playback tap. Builds libwebrtc-audio-processing from source: needs meson >= 0.63, ninja,
+# pkg-config, libclang, a C++ compiler and network access (meson downloads abseil-cpp); off MSVC
+# also the `llvm-tools` rustup component (rust-objcopy prefixes the library's symbols). On
+# Windows meson must find MSVC's cl.exe (vcvars64 environment) or it compiles with MinGW gcc, and
+# build.rs refuses a cargo target directory too long for cl.exe's MAX_PATH (CARGO_TARGET_DIR=C:\t).
+voice-processing = ["cpal-output", "dep:webrtc-audio-processing"]
 
 [dependencies]
 cpal = { workspace = true, optional = true }
+rtrb = { version = "0.4", optional = true }
+rubato = { version = "0.16", default-features = false, optional = true }
+# Fork 5060-Solutions/webrtc-audio-processing at the head of upstream PR
+# tonarino/webrtc-audio-processing#102: the crates.io 2.1.0 sources plus the fixes that let
+# `bundled` build for MSVC targets, which crates.io 2.1.0 cannot. Fetched from the Indosaram
+# mirror of that fork (tag ferryx-pin-79d84c8 keeps the rev alive if the fork branch moves).
+# Return to crates.io once a webrtc-audio-processing release includes PR #102.
+webrtc-audio-processing = { git = "https://github.com/Indosaram/webrtc-audio-processing", rev = "79d84c8028de1143a8b2e30506e0b6875bf2a8a9", features = ["bundled", "experimental-aec3-config"], optional = true }
 thiserror.workspace = true
 tracing.workspace = true
+
+# Microphone permission preflight (AVCaptureDevice authorization), and device names and lists
+# read from CoreAudio properties.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { version = "0.6", optional = true }
+core-foundation = { version = "0.10", optional = true }
+objc2 = { version = "0.6", optional = true }
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "AVCaptureDevice", "AVMediaFormat"], optional = true }
 
 [[example]]
 name = "audio_output_smoke"

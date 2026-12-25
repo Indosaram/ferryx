@@ -5337,14 +5337,7 @@ mod tests {
         let service = crate::paired_host::service::PairedHostService::open_test_loopback(
             root.path().join("data"),
         );
-        let host = service
-            .pair(crate::paired_host::service::PairRequest {
-                relay_origin: relay.origin.clone(),
-                pin: crate::paired_host::service::Secret("fixture".into()),
-                display_label: "fixture".into(),
-            })
-            .await
-            .unwrap();
+        let host = relay.pair(&service).await;
         (root, service, host, relay)
     }
 
@@ -7914,7 +7907,7 @@ mod tests {
             .expect("enable in memory");
         let pin = state
             .auth_manager
-            .create_scoped_pairing_code(
+            .issue_test_grant(
                 crate::remote::auth::DevicePermission::Control,
                 crate::remote::auth::DeviceAccessScope::Machine,
             )
@@ -8248,7 +8241,7 @@ mod tests {
         let (backend, state) = pane(session_id, "$ ");
         let pin = state
             .auth_manager
-            .create_scoped_pairing_code(
+            .issue_test_grant(
                 crate::remote::auth::DevicePermission::Control,
                 crate::remote::auth::DeviceAccessScope::Machine,
             )
@@ -8442,7 +8435,7 @@ mod tests {
             .expect("enable in memory");
         let pin = state
             .auth_manager
-            .create_scoped_pairing_code(
+            .issue_test_grant(
                 crate::remote::auth::DevicePermission::Control,
                 crate::remote::auth::DeviceAccessScope::Machine,
             )
@@ -8594,7 +8587,7 @@ mod tests {
             .expect("enable in memory");
         let pin = state
             .auth_manager
-            .create_scoped_pairing_code(
+            .issue_test_grant(
                 crate::remote::auth::DevicePermission::Control,
                 crate::remote::auth::DeviceAccessScope::Machine,
             )
@@ -10273,7 +10266,7 @@ mod tests {
             .expect("enable in memory");
         let pin = state
             .auth_manager
-            .create_scoped_pairing_code(
+            .issue_test_grant(
                 crate::remote::auth::DevicePermission::Control,
                 crate::remote::auth::DeviceAccessScope::Machine,
             )

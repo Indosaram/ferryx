@@ -1,4 +1,4 @@
-use super::super::service::{PairRequest, Secret};
+use super::super::service::Secret;
 use super::super::test_e2e_relay::MockE2eRelay;
 use super::*;
 use axum::{
@@ -54,14 +54,7 @@ async fn fixture_identity_capabilities(
         .merge(extra);
     let relay = MockE2eRelay::spawn("a", gateway).await;
     let service = PairedHostService::open_test_loopback(root.path().join("data"));
-    let host = service
-        .pair(PairRequest {
-            relay_origin: relay.origin.clone(),
-            pin: Secret("fixture".into()),
-            display_label: "fixture".into(),
-        })
-        .await
-        .unwrap();
+    let host = relay.pair(&service).await;
     (root, service, host, relay)
 }
 fn request(host: &HostView, operation: Operation) -> OperationRequest {
@@ -884,9 +877,9 @@ async fn real_machine_catalog_replay_checks_digest_and_preserves_metadata() {
     .unwrap();
     let state = server.remote_state().clone();
     let auth = state.auth_manager.clone();
-    let (token, device) = crate::ipc::run_blocking(move || {
+    let (token, _device) = crate::ipc::run_blocking(move || {
         let pin = auth
-            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
         Ok(auth.exchange_pairing_code(&pin, "native fixture").unwrap())
     })
@@ -903,22 +896,9 @@ async fn real_machine_catalog_replay_checks_digest_and_preserves_metadata() {
         )
         .with_state(state.clone())
         .route("/api/v1/capabilities", get(|| async { Json(caps("a")) }));
-    let relay = MockE2eRelay::spawn_with_token(
-        "a",
-        &token,
-        serde_json::to_value(&device).unwrap(),
-        gateway,
-    )
-    .await;
+    let relay = MockE2eRelay::spawn("a", gateway).await;
     let service = PairedHostService::open_test_loopback(root.path().join("native"));
-    let host = service
-        .pair(PairRequest {
-            relay_origin: relay.origin.clone(),
-            pin: Secret("fixture".into()),
-            display_label: "fixture".into(),
-        })
-        .await
-        .unwrap();
+    let host = relay.pair_with(&service, &token).await;
     let id = uuid::Uuid::new_v4().to_string();
     let client = MachineClient::new();
     let operation = Operation::RegisterProject {
@@ -1063,14 +1043,7 @@ async fn provenance_fixture(
         .merge(extra).fallback(|| async { (axum::http::StatusCode::NOT_FOUND, Json(json!({"error":{"code":"OPERATION_NOT_FOUND","message":"missing","retryable":false,"requestId":"3941b9de-b16d-4d9a-ae0a-118f90fd91f4","details":{}}}))) });
     let relay = MockE2eRelay::spawn("a", gateway).await;
     let service = PairedHostService::open_test_loopback(root.path().join("data"));
-    let host = service
-        .pair(PairRequest {
-            relay_origin: relay.origin.clone(),
-            pin: Secret("fixture".into()),
-            display_label: "fixture".into(),
-        })
-        .await
-        .unwrap();
+    let host = relay.pair(&service).await;
     (root, service, host, relay)
 }
 
@@ -1683,14 +1656,7 @@ async fn gatefix_p06_relay_allocation_failure_surfaces_typed_error_without_ws_re
             .unwrap();
         let relay = MockE2eRelay::spawn_with_allocation_hook("a", gateway, hook).await;
         let service = PairedHostService::open_test_loopback(root.path().join("data"));
-        let host = service
-            .pair(PairRequest {
-                relay_origin: relay.origin.clone(),
-                pin: Secret("fixture".into()),
-                display_label: "fixture".into(),
-            })
-            .await
-            .unwrap();
+        let host = relay.pair(&service).await;
         *evict_host_id.lock().unwrap() = Some(host.host_id.clone());
 
         let descriptor = crate::terminal::paired_daemon::Descriptor {
@@ -1802,120 +1768,21 @@ fn test_map_ticket_error_structured_and_plain() {
     assert_eq!(me4.details["status"], 503);
     assert!(me4.retryable);
 
+    // A 503 that names the remote desktop host keeps that reason: the machine answered.
+    let unavailable = map_operation_http_error(
+        reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        None,
+        None,
+        br#"{"code":"RD_HOST_UNAVAILABLE","message":"no display"}"#,
+    );
+    assert_eq!(unavailable.code, "RD_HOST_UNAVAILABLE");
+
     // 5. 404 NOT_FOUND
     let err5 = map_ticket_error(reqwest::StatusCode::NOT_FOUND, b"");
     assert_eq!(err5.code, "NOT_FOUND");
     let me5 = err5.machine_error.unwrap();
     assert_eq!(me5.details["status"], 404);
     assert!(!me5.retryable);
-}
-
-#[tokio::test]
-async fn test_p05_response_body_mapping_table() {
-    let cases = vec![
-        (
-            axum::http::StatusCode::NOT_FOUND,
-            json!({"error": "PIN not found"}),
-            "PIN_NOT_FOUND",
-        ),
-        (
-            axum::http::StatusCode::TOO_MANY_REQUESTS,
-            json!({"code": "RATE_LIMITED", "message": "Too many attempts"}),
-            "RATE_LIMITED",
-        ),
-        (
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            json!({"message": "Gateway temporarily down"}),
-            "SERVICE_UNAVAILABLE",
-        ),
-        (
-            axum::http::StatusCode::UNAUTHORIZED,
-            json!({"code": "PIN_EXPIRED", "message": "The PIN has expired"}),
-            "PIN_EXPIRED",
-        ),
-    ];
-
-    for (status, body, expected_code) in cases {
-        let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
-            .await
-            .unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let body_val = body.clone();
-        let router = Router::new().route(
-            "/api/v1/pair/exchange",
-            post(move || async move { (status, Json(body_val.clone())) }),
-        );
-        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let service = PairedHostService::open_test_loopback(root.path().join("data"));
-        let err = service
-            .pair(PairRequest {
-                relay_origin: origin,
-                pin: Secret("123456".into()),
-                display_label: "fixture".into(),
-            })
-            .await
-            .unwrap_err();
-        task.abort();
-        assert_eq!(
-            err.code, expected_code,
-            "status {status} body {body:?} should produce code {expected_code}, got {}",
-            err.code
-        );
-    }
-
-    // Malformed response (200 OK with non-JSON body)
-    {
-        let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
-            .await
-            .unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let router = Router::new().route(
-            "/api/v1/pair/exchange",
-            post(|| async { (axum::http::StatusCode::OK, "not-valid-json") }),
-        );
-        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let service = PairedHostService::open_test_loopback(root.path().join("data"));
-        let err = service
-            .pair(PairRequest {
-                relay_origin: origin,
-                pin: Secret("123456".into()),
-                display_label: "fixture".into(),
-            })
-            .await
-            .unwrap_err();
-        task.abort();
-        assert_eq!(
-            err.code, "MALFORMED_RESPONSE",
-            "malformed response body must map to MALFORMED_RESPONSE, got {}",
-            err.code
-        );
-    }
-
-    // Transport failure (connection refused)
-    {
-        let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
-            .await
-            .unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener); // Close listener immediately
-        let service = PairedHostService::open_test_loopback(root.path().join("data"));
-        let err = service
-            .pair(PairRequest {
-                relay_origin: format!("http://{addr}"),
-                pin: Secret("123456".into()),
-                display_label: "fixture".into(),
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(
-            err.code, "TRANSPORT",
-            "transport failure must map to TRANSPORT, got {}",
-            err.code
-        );
-    }
 }
 
 #[tokio::test]
@@ -1933,14 +1800,7 @@ async fn test_p14_inventory_mutation_emits_inventory_changed_event() {
     }));
 
     // 1. Pair mutation
-    let host = service
-        .pair(PairRequest {
-            relay_origin: relay.origin.clone(),
-            pin: Secret("fixture".into()),
-            display_label: "fixture".into(),
-        })
-        .await
-        .unwrap();
+    let host = relay.pair(&service).await;
 
     let pair_event = rx
         .try_recv()
@@ -2135,14 +1995,7 @@ async fn fixture_direct_race(
         MockE2eRelay::spawn_with_relay_delay("a", gateway, std::time::Duration::from_millis(25))
             .await;
     let service = PairedHostService::open_test_loopback(root.path().join("data"));
-    let host = service
-        .pair(PairRequest {
-            relay_origin: relay.origin.clone(),
-            pin: Secret("fixture".into()),
-            display_label: "fixture".into(),
-        })
-        .await
-        .unwrap();
+    let host = relay.pair(&service).await;
     (root, service, host, relay)
 }
 

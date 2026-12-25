@@ -861,8 +861,8 @@ pub async fn alert_missing_full_disk_access(
         "hub:full-disk-access",
         crate::report_gate::Salience::Action,
         crate::locale::text(
-            "⚠️ Ferryx 허브에 전체 디스크 접근(Full Disk Access) 권한이 없어 iMessage·메일·Safari 데이터를 읽지 못합니다. 시스템 설정 → 개인정보 보호 및 보안 → 전체 디스크 접근에서 Ferryx를 켠 뒤 다시 시작해 주세요.",
-            "⚠️ The Ferryx hub has no Full Disk Access, so it cannot read iMessage, Mail or Safari data. Turn Ferryx on in System Settings → Privacy & Security → Full Disk Access, then restart it.",
+            "⚠️ Ferryx Daemon에 전체 디스크 접근(Full Disk Access) 권한이 없어 iMessage·메일·Safari 데이터를 읽지 못합니다. 시스템 설정 → 개인정보 보호 및 보안 → 전체 디스크 접근에서 Ferryx Daemon을 켠 뒤 다시 시작해 주세요.",
+            "⚠️ Ferryx Daemon has no Full Disk Access, so it cannot read iMessage, Mail or Safari data. Turn Ferryx Daemon on in System Settings → Privacy & Security → Full Disk Access, then restart it.",
         ),
     )
     .with_state(&format!("denied:{identity}"));

@@ -49,7 +49,7 @@ async fn test_browser_websocket_full_lifecycle_and_reconnection() {
 
     let pin = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (control_token, _) = state
         .auth_manager
         .exchange_pairing_code(&pin, "control-device-1")
@@ -535,7 +535,7 @@ async fn test_view_only_device_driver_claim_rejected_with_typed_error() {
     // Create View-only device pairing
     let pin = state
         .auth_manager
-        .create_pairing_code(DevicePermission::View);
+        .issue_mirror_test_grant(DevicePermission::View);
     let (view_token, _) = state
         .auth_manager
         .exchange_pairing_code(&pin, "view-only-device")
@@ -656,7 +656,7 @@ async fn test_r3_cmd_browser_remote_reclaim_broadcasts_revoked_via_gateway_manag
 
     let pin = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (control_token, _) = state
         .auth_manager
         .exchange_pairing_code(&pin, "control-device-mgr")

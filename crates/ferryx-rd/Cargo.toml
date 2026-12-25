@@ -9,6 +9,7 @@ members = [
     "ferryx-rd-app",
     "ferryx-rd-host",
     "ferryx-rd-mobile",
+    "ferryx-rd-voice",
 ]
 
 [workspace.package]

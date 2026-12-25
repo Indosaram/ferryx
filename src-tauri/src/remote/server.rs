@@ -447,43 +447,11 @@ async fn health_check() -> Json<HealthResponse> {
     })
 }
 
-/// Header the relay sets on a forwarded pair exchange with the client's address.
-pub(crate) const PAIRING_PEER_HEADER: &str = "x-ferryx-pairing-peer";
-
-/// The source whose failure budget a pair exchange spends.
-///
-/// Relay traffic reaches the gateway through the daemon's loopback tunnel, so only
-/// a loopback peer may name the original client; a direct LAN peer is identified
-/// by its own socket address and cannot spoof another source.
-fn pairing_peer(peer: Option<SocketAddr>, headers: &HeaderMap) -> Option<std::net::IpAddr> {
-    let peer = peer?.ip();
-    if peer.to_canonical().is_loopback() {
-        if let Some(reported) = headers
-            .get(PAIRING_PEER_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.trim().parse().ok())
-        {
-            return Some(reported);
-        }
-    }
-    Some(peer)
-}
-
-/// A refused pair exchange that tells the client how many guesses its source has left.
-fn pairing_failure(
-    status: StatusCode,
-    code: &str,
-    message: &str,
-    remaining_attempts: u32,
-) -> Response {
+fn pairing_failure(status: StatusCode, code: &str, message: &str) -> Response {
     (
         status,
         [(header::CACHE_CONTROL, "no-store")],
-        Json(serde_json::json!({
-            "code": code,
-            "message": message,
-            "details": { "remainingAttempts": remaining_attempts },
-        })),
+        Json(serde_json::json!({ "code": code, "message": message })),
     )
         .into_response()
 }
@@ -491,11 +459,10 @@ fn pairing_failure(
 async fn pair_exchange(
     State(state): State<Arc<RemoteGatewayState>>,
     peer: Option<axum::Extension<axum::extract::ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
     Json(payload): Json<PairExchangeRequest>,
 ) -> Result<Response, Refusal> {
     let identity = load_gateway_identity(Arc::clone(&state)).await?;
-    let source = pairing_peer(peer.map(|axum::Extension(info)| info.0), &headers);
+    let source = peer.map(|axum::Extension(info)| info.0.ip());
     let (token, device) = state
         .auth_manager
         .exchange_pairing_code_from(
@@ -508,15 +475,13 @@ async fn pair_exchange(
         .map_err(|e| match e {
             AuthError::InvalidPairingCode => pairing_failure(
                 StatusCode::BAD_REQUEST,
-                "INVALID_PIN",
-                "Invalid pairing code",
-                state.auth_manager.pairing_attempts_remaining_from(source),
+                "INVALID_GRANT",
+                "Invalid pairing grant",
             ),
             AuthError::ExpiredPairingCode => pairing_failure(
                 StatusCode::UNAUTHORIZED,
-                "PIN_EXPIRED",
-                "Pairing code expired",
-                state.auth_manager.pairing_attempts_remaining_from(source),
+                "GRANT_EXPIRED",
+                "Pairing grant expired",
             ),
             AuthError::PairingRateLimited => (
                 StatusCode::TOO_MANY_REQUESTS,
@@ -540,14 +505,23 @@ async fn pair_exchange(
                 .into_response(),
         })?;
 
+    // Both `attach_router::serve_direct_attach` and `RelayClient::handle_session` authenticate
+    // incoming Noise IK handshakes with the canonical attach identity and enrollment record, so
+    // `pair_exchange` must advertise the exact same pair.
     let (machine_attach_public_key, enrollment_epoch) = crate::ipc::run_blocking(|| {
         let attach = crate::remote::attach_identity::load_or_generate_canonical_attach_identity()
             .ok()
             .map(|id| id.public_key);
-        let epoch = crate::account::enroll_client::load_enrollment_record()
-            .map(|record| record.enrollment_epoch)
-            .unwrap_or_default();
-        Ok((attach, Some(epoch)))
+        let epoch = if attach.is_some() {
+            Some(
+                crate::account::enroll_client::load_enrollment_record()
+                    .map(|record| record.enrollment_epoch)
+                    .unwrap_or_default(),
+            )
+        } else {
+            None
+        };
+        Ok((attach, epoch))
     })
     .await
     .unwrap_or((None, None));
@@ -8494,7 +8468,7 @@ mod paired_browser_command_tests {
         ));
         let pin = state
             .auth_manager
-            .create_pairing_code(DevicePermission::Control);
+            .issue_mirror_test_grant(DevicePermission::Control);
         let (token, _) = state
             .auth_manager
             .exchange_pairing_code(&pin, "peer")
@@ -14521,10 +14495,9 @@ pub struct RemoteServerHandle {
     // handles are not required for correctness, only to avoid detached-task
     // warnings and to make the fan-out explicit at the call site.
     _extra_shutdown_txs: Vec<tokio::sync::oneshot::Sender<()>>,
-    /// State this handle published a pairing coordinator into, if any, plus the
-    /// coordinator's identity. Retained so stopping clears its own coordinator and
-    /// leaves a newer owner's in place.
-    published_pairing: Option<(Arc<RemoteGatewayState>, u64)>,
+    /// State this handle published its relay client into, if any, plus that publication's
+    /// epoch. Retained so stopping clears its own client and leaves a newer owner's in place.
+    published_relay: Option<(Arc<RemoteGatewayState>, u64)>,
     /// Every socket this gateway listens on, closed by `stop` itself.
     listeners: Vec<GatewayListener>,
     pub gate_status: DirectGatewayGateStatus,
@@ -14592,12 +14565,12 @@ impl axum::serve::Listener for GatewayListener {
 }
 
 impl RemoteServerHandle {
-    /// Prepare a replacement without changing the active listener or relay publication.
-    pub(crate) async fn prepare_relay(
-        state: Arc<RemoteGatewayState>,
+    /// Everything a relay start needs from the configuration and this machine, checked without
+    /// touching the running gateway: the relay origin and the machine identity.
+    pub(crate) async fn check_relay(
+        state: &Arc<RemoteGatewayState>,
         relay_url: Option<&str>,
-        address: SocketAddr,
-    ) -> Result<crate::remote::relay_client::RelayClient, String> {
+    ) -> Result<(String, crate::remote::auth::MachineIdentity), String> {
         let url = relay_url
             .map(str::trim)
             .filter(|url| !url.is_empty())
@@ -14607,9 +14580,19 @@ impl RemoteServerHandle {
             crate::remote::relay_client::is_insecure_relay_allowed(),
         )
         .map_err(|error| format!("Invalid relay configuration: {error}"))?;
-        let identity = load_gateway_identity(Arc::clone(&state))
+        let identity = load_gateway_identity(Arc::clone(state))
             .await
             .map_err(|_| "Machine identity unavailable".to_string())?;
+        Ok((url.to_owned(), identity))
+    }
+
+    /// Prepare a replacement without changing the active listener or relay publication.
+    pub(crate) async fn prepare_relay(
+        state: Arc<RemoteGatewayState>,
+        relay_url: Option<&str>,
+        address: SocketAddr,
+    ) -> Result<crate::remote::relay_client::RelayClient, String> {
+        let (url, identity) = Self::check_relay(&state, relay_url).await?;
         let client = match std::env::var("FERRYX_MACHINE_TOKEN")
             .ok()
             .filter(|token| !token.trim().is_empty())
@@ -14641,14 +14624,11 @@ impl RemoteServerHandle {
         if let Some(ref task) = prev_task {
             task.abort();
         }
-        let epoch = crate::remote::state::RELAY_PAIRING_EPOCH
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        *state.relay_pairing.write() = Some(crate::remote::state::PublishedPairing {
-            coordinator: client.pairing_coordinator(),
-            epoch,
-        });
+        let epoch =
+            crate::remote::state::RELAY_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *state.relay_epoch.write() = Some(epoch);
         *state.relay_client.write() = Some(client.clone());
-        self.published_pairing = Some((state, epoch));
+        self.published_relay = Some((state, epoch));
         crate::hub_runtime::note_relay_published();
         self.relay_task = Some(tokio::spawn(async move { client.run().await }));
         prev_task
@@ -14667,12 +14647,11 @@ impl RemoteServerHandle {
         if let Some(ref t) = task {
             t.abort();
         }
-        // A stopped relay must not leave a dead coordinator selected for pairing:
-        // requests would fail with "Relay registration channel closed" instead of
-        // falling back to local pairing. Only clear our own publication.
-        if let Some((state, epoch)) = self.published_pairing.take() {
-            let mut slot = state.relay_pairing.write();
-            if slot.as_ref().is_some_and(|current| current.epoch == epoch) {
+        // A stopped relay must not stay published as the live one. Only clear our own
+        // publication.
+        if let Some((state, epoch)) = self.published_relay.take() {
+            let mut slot = state.relay_epoch.write();
+            if *slot == Some(epoch) {
                 *slot = None;
                 *state.relay_client.write() = None;
             }
@@ -14685,6 +14664,35 @@ impl RemoteServerHandle {
             let _ = tx.send(());
         }
         task
+    }
+
+    /// [`Self::stop`] that returns once the relay client ended and every address this gateway
+    /// listened on can be bound again. Answers those addresses.
+    pub(crate) async fn stop_and_release(self) -> Vec<SocketAddr> {
+        let addresses: Vec<_> = self.listeners.iter().map(|l| l.local_addr).collect();
+        if let Some(relay_task) = self.stop() {
+            // Aborted by `stop`: a cancellation is the expected outcome.
+            let _ = relay_task.await;
+        }
+        wait_until_released(&addresses).await;
+        addresses
+    }
+}
+
+/// Waits until no listener holds any of `addresses`. Our own sockets are closed by then, but a
+/// child process forked meanwhile keeps a copy until its exec. An address another program holds
+/// is given up after a few seconds; the bind that follows reports it.
+pub(crate) async fn wait_until_released(addresses: &[SocketAddr]) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    for address in addresses {
+        while tokio::time::Instant::now() < deadline {
+            match tokio::net::TcpListener::bind(address).await {
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                _ => break,
+            }
+        }
     }
 }
 
@@ -14720,7 +14728,10 @@ async fn bind_and_serve(
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
     let epoch = track_bound_address.then(|| {
-        *state.bound_address.write() = Some(local_addr.to_string());
+        // Held over the epoch change, so a previous listener that is just ending either clears
+        // its own address before this one is published or sees the new epoch and clears nothing.
+        let mut bound_address = state.bound_address.write();
+        *bound_address = Some(local_addr.to_string());
         state
             .primary_listener_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -14749,14 +14760,15 @@ async fn bind_and_serve(
         .await
         .ok();
 
-        if epoch.is_some_and(|epoch| {
-            state_clone
-                .primary_listener_epoch
-                .load(std::sync::atomic::Ordering::SeqCst)
-                == epoch
-        }) {
+        let Some(epoch) = epoch else { return };
+        let mut bound_address = state_clone.bound_address.write();
+        if state_clone
+            .primary_listener_epoch
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == epoch
+        {
+            *bound_address = None;
             *state_clone.is_running.write() = false;
-            *state_clone.bound_address.write() = None;
             // The gateway is no longer serving, so it must stop advertising itself: a stale
             // origin would send every later attach into a refused connect before the relay
             // fallback ran.
@@ -15043,7 +15055,7 @@ async fn start_remote_server_inner(
         lease_wiring,
     );
 
-    let mut published_pairing: Option<(Arc<RemoteGatewayState>, u64)> = None;
+    let mut published_relay: Option<(Arc<RemoteGatewayState>, u64)> = None;
     let relay_task = relay_url
         .filter(|_| config.mode == RemoteNetworkMode::Relay)
         .map(|url| {
@@ -15067,15 +15079,10 @@ async fn start_remote_server_inner(
             let client = client
                 .with_auth_manager((*state.auth_manager).clone())
                 .with_fallback_urls(crate::remote::relay_client::fallback_relay_urls_from_env());
-            // Publish the one relay pairing authority so daemon/GUI pairing registers
-            // its PIN with the relay instead of minting a local-only code.
-            let epoch = crate::remote::state::RELAY_PAIRING_EPOCH
+            let epoch = crate::remote::state::RELAY_EPOCH
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            *state.relay_pairing.write() = Some(crate::remote::state::PublishedPairing {
-                coordinator: client.pairing_coordinator(),
-                epoch,
-            });
-            published_pairing = Some((Arc::clone(&state), epoch));
+            *state.relay_epoch.write() = Some(epoch);
+            published_relay = Some((Arc::clone(&state), epoch));
             *state.relay_client.write() = Some(client.clone());
             // The hub's lease client binds to this relay (it may have started without one).
             crate::hub_runtime::note_relay_published();
@@ -15091,7 +15098,7 @@ async fn start_remote_server_inner(
         RemoteServerHandle {
             shutdown_tx,
             relay_task,
-            published_pairing,
+            published_relay,
             _extra_shutdown_txs: extra_shutdown_txs,
             listeners,
             gate_status,
@@ -15260,7 +15267,7 @@ mod tests {
         for scope in [DeviceAccessScope::Machine, DeviceAccessScope::Mirror] {
             let pin = state
                 .auth_manager
-                .create_scoped_pairing_code(DevicePermission::Control, scope)
+                .issue_test_grant(DevicePermission::Control, scope)
                 .unwrap();
             grants.push(
                 state
@@ -15410,7 +15417,7 @@ mod tests {
     #[test]
     fn a03_forged_exchange_fields_cannot_upgrade_mirror_authority() {
         let auth = crate::remote::auth::AuthManager::new();
-        let code = auth.create_pairing_code(DevicePermission::Control);
+        let code = auth.issue_mirror_test_grant(DevicePermission::Control);
         // The actual request decoder discards client authority claims. Only the
         // persisted owner-issued record supplies the exchange grant.
         let request: PairExchangeRequest = serde_json::from_value(serde_json::json!({
@@ -15494,7 +15501,7 @@ mod tests {
         let state = Arc::new(RemoteGatewayState::new(terminal_service, registry));
         let pin = state
             .auth_manager
-            .create_pairing_code(DevicePermission::Control);
+            .issue_mirror_test_grant(DevicePermission::Control);
         let (token, _device) = state
             .auth_manager
             .exchange_pairing_code(&pin, "s5-device")
@@ -15899,7 +15906,7 @@ mod tests {
             ..Default::default()
         });
         let pair = |permission, name: &str| {
-            let pin = state.auth_manager.create_pairing_code(permission);
+            let pin = state.auth_manager.issue_mirror_test_grant(permission);
             state
                 .auth_manager
                 .exchange_pairing_code(&pin, name)
@@ -16061,7 +16068,7 @@ mod tests {
         ));
         let pin = state
             .auth_manager
-            .create_pairing_code(DevicePermission::Control);
+            .issue_mirror_test_grant(DevicePermission::Control);
         let (token, _) = state
             .auth_manager
             .exchange_pairing_code(&pin, "scope-device")
@@ -16225,7 +16232,7 @@ mod tests {
         ));
         let pin = state
             .auth_manager
-            .create_pairing_code(DevicePermission::Control);
+            .issue_mirror_test_grant(DevicePermission::Control);
         let (token, device) = state
             .auth_manager
             .exchange_pairing_code(&pin, "revoke-device")
@@ -16311,7 +16318,7 @@ mod tests {
         ));
         let pin = state
             .auth_manager
-            .create_pairing_code(DevicePermission::Control);
+            .issue_mirror_test_grant(DevicePermission::Control);
         let (token, _) = state
             .auth_manager
             .exchange_pairing_code(&pin, "viewer-device")
@@ -16436,7 +16443,7 @@ mod tests {
         ));
         let pin = state
             .auth_manager
-            .create_pairing_code(DevicePermission::Control);
+            .issue_mirror_test_grant(DevicePermission::Control);
         let (token, device) = state
             .auth_manager
             .exchange_pairing_code(&pin, "fixture")
@@ -16507,7 +16514,7 @@ mod tests {
         ));
         let pin = state
             .auth_manager
-            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
         let (token, _) = state
             .auth_manager
@@ -17107,7 +17114,7 @@ mod tests {
         ));
         let code = state
             .auth_manager
-            .create_pairing_code(crate::remote::auth::DevicePermission::Control);
+            .issue_mirror_test_grant(crate::remote::auth::DevicePermission::Control);
         let (token, _) = state
             .auth_manager
             .exchange_pairing_code(&code, "PushRouteClient")
@@ -17171,7 +17178,7 @@ mod tests {
             Some(dir.path().join("remote-auth.json")),
         ));
         let pair = |permission| {
-            let code = state.auth_manager.create_pairing_code(permission);
+            let code = state.auth_manager.issue_mirror_test_grant(permission);
             state
                 .auth_manager
                 .exchange_pairing_code(&code, "Phone")
@@ -17275,7 +17282,7 @@ mod tests {
 
         let code = state
             .auth_manager
-            .create_pairing_code(crate::remote::auth::DevicePermission::Control);
+            .issue_mirror_test_grant(crate::remote::auth::DevicePermission::Control);
         let (token, _) = state
             .auth_manager
             .exchange_pairing_code(&code, "HeadlessClient")
@@ -17327,7 +17334,7 @@ mod tests {
         let state = server.remote_state().clone();
         let pin = state
             .auth_manager
-            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
         let (token, _) = state
             .auth_manager
@@ -17428,7 +17435,7 @@ mod tests {
         ));
         let code = state
             .auth_manager
-            .create_pairing_code(crate::remote::auth::DevicePermission::Control);
+            .issue_mirror_test_grant(crate::remote::auth::DevicePermission::Control);
         let (token, _) = state
             .auth_manager
             .exchange_pairing_code(&code, "ExitedPublication")
@@ -17648,7 +17655,7 @@ mod tests {
 
         let code = state
             .auth_manager
-            .create_pairing_code(crate::remote::auth::DevicePermission::Control);
+            .issue_mirror_test_grant(crate::remote::auth::DevicePermission::Control);
         let (token, _) = state
             .auth_manager
             .exchange_pairing_code(&code, "Client")
@@ -17766,7 +17773,7 @@ mod tests {
 
         let code = state
             .auth_manager
-            .create_pairing_code(crate::remote::auth::DevicePermission::Control);
+            .issue_mirror_test_grant(crate::remote::auth::DevicePermission::Control);
         let (token, _) = state
             .auth_manager
             .exchange_pairing_code(&code, "Client")
@@ -17852,7 +17859,7 @@ mod tests {
         ));
         let pin = state
             .auth_manager
-            .create_pairing_code(DevicePermission::Control);
+            .issue_mirror_test_grant(DevicePermission::Control);
         let (token, _) = state
             .auth_manager
             .exchange_pairing_code(&pin, "scope-watch-device")
@@ -17915,7 +17922,7 @@ mod tests {
         ));
         let pin = state
             .auth_manager
-            .create_pairing_code(DevicePermission::Control);
+            .issue_mirror_test_grant(DevicePermission::Control);
         let (token, _) = state
             .auth_manager
             .exchange_pairing_code(&pin, "barrier-device")
@@ -17995,7 +18002,7 @@ mod tests {
         ));
         let pin = state
             .auth_manager
-            .create_pairing_code(DevicePermission::Control);
+            .issue_mirror_test_grant(DevicePermission::Control);
         let (token, _) = state
             .auth_manager
             .exchange_pairing_code(&pin, "scope-interrupt-device")
@@ -18529,7 +18536,7 @@ mod tests {
         *state.agent_history_home.write() = Some(home.clone());
         let pin = state
             .auth_manager
-            .create_pairing_code(DevicePermission::Control);
+            .issue_mirror_test_grant(DevicePermission::Control);
         let (token, _device) = state
             .auth_manager
             .exchange_pairing_code(&pin, "agent-remote-miss-device")
@@ -18621,7 +18628,7 @@ mod tests {
         *state.agent_history_home.write() = Some(home.clone());
         let pin = state
             .auth_manager
-            .create_pairing_code(DevicePermission::Control);
+            .issue_mirror_test_grant(DevicePermission::Control);
         let (token, _device) = state
             .auth_manager
             .exchange_pairing_code(&pin, "agent-history-device")
@@ -18788,7 +18795,7 @@ mod tests {
         *state.agent_history_home.write() = Some(home.clone());
         let pin = state
             .auth_manager
-            .create_pairing_code(DevicePermission::Control);
+            .issue_mirror_test_grant(DevicePermission::Control);
         let (token, _device) = state
             .auth_manager
             .exchange_pairing_code(&pin, "agent-cwd-device")
@@ -18957,7 +18964,7 @@ mod tests {
         *state1.agent_history_home.write() = Some(home.clone());
         let pin1 = state1
             .auth_manager
-            .create_pairing_code(DevicePermission::Control);
+            .issue_mirror_test_grant(DevicePermission::Control);
         let (token1, _device1) = state1
             .auth_manager
             .exchange_pairing_code(&pin1, "agent-shared-cwd-device-1")
@@ -19014,7 +19021,7 @@ mod tests {
         *state2.agent_history_home.write() = Some(home.clone());
         let pin2 = state2
             .auth_manager
-            .create_pairing_code(DevicePermission::Control);
+            .issue_mirror_test_grant(DevicePermission::Control);
         let (token2, _device2) = state2
             .auth_manager
             .exchange_pairing_code(&pin2, "agent-shared-cwd-device-2")
@@ -19092,7 +19099,7 @@ mod tests {
         *state.agent_history_home.write() = Some(home.clone());
         let pin = state
             .auth_manager
-            .create_pairing_code(DevicePermission::Control);
+            .issue_mirror_test_grant(DevicePermission::Control);
         let (token, _device) = state
             .auth_manager
             .exchange_pairing_code(&pin, "agent-pager-device")
@@ -19254,7 +19261,7 @@ mod tests {
         *state.agent_history_home.write() = Some(home.clone());
         let pin = state
             .auth_manager
-            .create_pairing_code(DevicePermission::Control);
+            .issue_mirror_test_grant(DevicePermission::Control);
         let (token, _device) = state
             .auth_manager
             .exchange_pairing_code(&pin, "agent-long-pager-device")
@@ -19488,34 +19495,12 @@ mod tests {
                         }
                     }
                     if authed {
-                        // Await client post-auth message (RegisterPairingPin) to prove client consumed
+                        // The client's first post-auth frame (its control ping) proves it consumed
                         // auth success and entered steady-state control supervision.
-                        while let Some(Ok(msg)) = ws.next().await {
-                            if let tokio_tungstenite::tungstenite::Message::Text(txt) = msg {
-                                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
-                                    let pin =
-                                        val.get("pin").and_then(|v| v.as_str()).unwrap_or("123456");
-                                    let machine_id = val
-                                        .get("machineId")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("m-test");
-                                    let ack = serde_json::json!({
-                                        "generation": 1,
-                                        "pin": pin,
-                                        "machineId": machine_id,
-                                        "status": "registered",
-                                    });
-                                    let _ = ws
-                                        .send(tokio_tungstenite::tungstenite::Message::Text(
-                                            ack.to_string().into(),
-                                        ))
-                                        .await;
-                                    let _ = active_supervision_tx.send(());
-                                    // Service socket until closed
-                                    while let Some(Ok(_)) = ws.next().await {}
-                                    break;
-                                }
-                            }
+                        if let Some(Ok(_)) = ws.next().await {
+                            let _ = active_supervision_tx.send(());
+                            // Service socket until closed
+                            while let Some(Ok(_)) = ws.next().await {}
                         }
                     }
                 }
@@ -19529,53 +19514,28 @@ mod tests {
                 .await
                 .expect("prepare_relay must succeed with owned loopback URL");
 
-        assert_eq!(
-            client_1.pairing_coordinator().state(),
-            crate::remote::PairingState::Created
-        );
-
-        // 3. First registration via replace_relay publishes coordinator and spawns task.
+        // 3. The first replace_relay publishes the client and spawns its task.
         let (shutdown_tx, _) = tokio::sync::oneshot::channel();
         let mut handle = RemoteServerHandle {
             shutdown_tx,
             relay_task: None,
             _extra_shutdown_txs: Vec::new(),
             listeners: Vec::new(),
-            published_pairing: None,
+            published_relay: None,
             gate_status: DirectGatewayGateStatus::LoopbackOnly,
         };
 
         let prev = handle.replace_relay(Arc::clone(&state), client_1.clone());
         assert!(prev.is_none(), "first replace has no previous task");
 
-        let (c1, epoch_1) = {
-            let pairing = state.relay_pairing.read();
-            let p = pairing.as_ref().expect("pairing coordinator published");
-            (p.coordinator.clone(), p.epoch)
-        };
+        let epoch_1 = state.relay_epoch.read().expect("relay owner published");
         assert!(
             state.relay_client.read().is_some(),
             "relay_client published"
         );
         assert!(handle.relay_task.is_some(), "relay_task active");
 
-        // 4. Trigger pairing generation; prove client consumed auth success, received internal
-        // registration request, and transmitted post-auth message over the control channel.
-        let reg_client = client_1.clone();
-        let reg_task = tokio::spawn(async move {
-            reg_client
-                .pairing_coordinator()
-                .generate_scoped_pairing(
-                    std::time::Duration::from_secs(60),
-                    crate::remote::auth::DevicePermission::Control,
-                    crate::remote::auth::DeviceAccessScope::Machine,
-                )
-                .await
-        });
-        cleanup_guard.tasks.push(tokio::spawn(async move {
-            let _ = reg_task.await;
-        }));
-
+        // 4. The client consumes auth success and starts supervising the control channel.
         let supervision_res =
             tokio::time::timeout(std::time::Duration::from_secs(5), active_supervision_rx).await;
         assert!(
@@ -19599,17 +19559,13 @@ mod tests {
             .expect_err("previous task must be aborted");
         assert!(join_err.is_cancelled(), "previous task was cancelled");
 
-        let epoch_2 = {
-            let pairing = state.relay_pairing.read();
-            let p = pairing.as_ref().expect("pairing coordinator updated");
-            p.epoch
-        };
+        let epoch_2 = state.relay_epoch.read().expect("relay owner updated");
         assert!(
             epoch_2 > epoch_1,
             "epoch must monotonically advance on replacement"
         );
 
-        // 6. Teardown clears both pairing coordinator and relay_client under epoch ownership.
+        // 6. Teardown clears both the relay epoch and relay_client under epoch ownership.
         let last_task = handle.stop();
         if let Some(t) = last_task {
             let join_res = tokio::time::timeout(std::time::Duration::from_secs(5), t).await;
@@ -19619,8 +19575,8 @@ mod tests {
         }
 
         assert!(
-            state.relay_pairing.read().is_none(),
-            "relay_pairing cleared on stop"
+            state.relay_epoch.read().is_none(),
+            "relay_epoch cleared on stop"
         );
         assert!(
             state.relay_client.read().is_none(),
@@ -19634,15 +19590,12 @@ mod tests {
             relay_task: None,
             _extra_shutdown_txs: Vec::new(),
             listeners: Vec::new(),
-            published_pairing: Some((Arc::clone(&state), epoch_1)), // stale epoch!
+            published_relay: Some((Arc::clone(&state), epoch_1)), // stale epoch!
             gate_status: DirectGatewayGateStatus::LoopbackOnly,
         };
 
         let next_epoch = epoch_2 + 1;
-        *state.relay_pairing.write() = Some(crate::remote::state::PublishedPairing {
-            coordinator: c1.clone(),
-            epoch: next_epoch,
-        });
+        *state.relay_epoch.write() = Some(next_epoch);
         *state.relay_client.write() = Some(crate::remote::relay_client::RelayClient::with_gateway(
             &relay_url,
             "dummy",
@@ -19652,15 +19605,15 @@ mod tests {
         let _ = stale_handle.stop();
 
         assert!(
-            state.relay_pairing.read().is_some(),
-            "stale handle must not clear newer pairing"
+            state.relay_epoch.read().is_some(),
+            "stale handle must not clear a newer relay owner"
         );
         assert!(
             state.relay_client.read().is_some(),
             "stale handle must not clear newer client"
         );
 
-        *state.relay_pairing.write() = None;
+        *state.relay_epoch.write() = None;
         *state.relay_client.write() = None;
 
         // Bounded join of mock server task on success path
@@ -19771,20 +19724,10 @@ mod tests {
             config.mode = RemoteNetworkMode::Relay;
         }
 
-        // Setup an existing supervisor task and published pairing with dynamically derived initial epoch
-        let initial_epoch = crate::remote::state::RELAY_PAIRING_EPOCH
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let auth_mgr = (*state.auth_manager).clone();
-        let (pin_tx, _pin_rx) = tokio::sync::mpsc::channel(1);
-        let coordinator = crate::remote::relay_client::PairingCoordinator::new_with_auth(
-            "machine-initial",
-            pin_tx,
-            auth_mgr,
-        );
-        *state.relay_pairing.write() = Some(crate::remote::state::PublishedPairing {
-            coordinator: coordinator.clone(),
-            epoch: initial_epoch,
-        });
+        // Setup an existing supervisor task and relay publication with a dynamically derived epoch
+        let initial_epoch =
+            crate::remote::state::RELAY_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *state.relay_epoch.write() = Some(initial_epoch);
 
         let (abort_notify_tx, mut abort_notify_rx) = tokio::sync::oneshot::channel::<()>();
         struct DropAbortNotifier(Option<tokio::sync::oneshot::Sender<()>>);
@@ -19809,7 +19752,7 @@ mod tests {
             relay_task: Some(initial_task),
             _extra_shutdown_txs: Vec::new(),
             listeners: Vec::new(),
-            published_pairing: Some((Arc::clone(&state), initial_epoch)),
+            published_relay: Some((Arc::clone(&state), initial_epoch)),
             gate_status: DirectGatewayGateStatus::LoopbackOnly,
         };
 
@@ -19826,14 +19769,8 @@ mod tests {
             result.is_err(),
             "Invalid relay url should fail prepare_relay"
         );
-        // State must remain unmutated on error: existing coordinator and epoch preserved
-        let current_epoch = state
-            .relay_pairing
-            .read()
-            .as_ref()
-            .expect("pairing must still exist")
-            .epoch;
-        assert_eq!(current_epoch, initial_epoch);
+        // State must remain unmutated on error: the existing epoch is preserved
+        assert_eq!(*state.relay_epoch.read(), Some(initial_epoch));
         // Initial relay task must still be running (abort notifier not fired)
         assert!(
             abort_notify_rx.try_recv().is_err(),
@@ -19982,20 +19919,10 @@ mod tests {
             .expect("initial health request must succeed");
         assert_eq!(initial_health.status(), StatusCode::OK);
 
-        // 1. Establish an initial existing supervisor and coordinator
-        let initial_epoch = crate::remote::state::RELAY_PAIRING_EPOCH
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let auth_mgr = (*state.auth_manager).clone();
-        let (initial_pin_tx, _initial_pin_rx) = tokio::sync::mpsc::channel(1);
-        let initial_coordinator = crate::remote::relay_client::PairingCoordinator::new_with_auth(
-            "machine-old",
-            initial_pin_tx,
-            auth_mgr,
-        );
-        *state.relay_pairing.write() = Some(crate::remote::state::PublishedPairing {
-            coordinator: initial_coordinator.clone(),
-            epoch: initial_epoch,
-        });
+        // 1. Establish an initial existing supervisor and its publication
+        let initial_epoch =
+            crate::remote::state::RELAY_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *state.relay_epoch.write() = Some(initial_epoch);
 
         // A long-running task simulating the existing supervisor with a Drop cancellation trigger
         let (old_task_aborted_tx, old_task_aborted_rx) = tokio::sync::oneshot::channel::<()>();
@@ -20020,7 +19947,7 @@ mod tests {
             relay_task: Some(initial_task),
             _extra_shutdown_txs: Vec::new(),
             listeners: Vec::new(),
-            published_pairing: Some((Arc::clone(&state), initial_epoch)),
+            published_relay: Some((Arc::clone(&state), initial_epoch)),
             gate_status: DirectGatewayGateStatus::LoopbackOnly,
         };
 
@@ -20033,13 +19960,10 @@ mod tests {
         .await
         .expect("prepare_relay should succeed for local fake relay");
 
-        // Prior to replace, state pairing remains the initial one
-        assert_eq!(
-            state.relay_pairing.read().as_ref().unwrap().epoch,
-            initial_epoch
-        );
+        // Prior to replace, the published epoch remains the initial one
+        assert_eq!(*state.relay_epoch.read(), Some(initial_epoch));
 
-        // 3. Replace relay: this must abort old task and replace coordinator & epoch
+        // 3. Replace relay: this must abort old task and replace the client & epoch
         handle.replace_relay(Arc::clone(&state), new_client);
 
         // Prove old supervisor was aborted deterministically without sleeps
@@ -20049,19 +19973,14 @@ mod tests {
             .expect("old task abort signal received");
 
         // The epoch must strictly increase
-        let replaced_epoch = state
-            .relay_pairing
-            .read()
-            .as_ref()
-            .expect("new pairing present")
-            .epoch;
+        let replaced_epoch = state.relay_epoch.read().expect("new relay owner present");
         assert!(
             replaced_epoch > initial_epoch,
             "epoch must increment from {initial_epoch} to > {initial_epoch}, got {replaced_epoch}"
         );
 
-        // The pairing published into handle must match the new epoch
-        assert_eq!(handle.published_pairing.as_ref().unwrap().1, replaced_epoch);
+        // The publication recorded in the handle must match the new epoch
+        assert_eq!(handle.published_relay.as_ref().unwrap().1, replaced_epoch);
 
         // Listener continuity: real HTTP health check request still succeeds immediately after replacement
         let post_swap_health = http_client
@@ -20077,11 +19996,11 @@ mod tests {
             .expect("timeout waiting for new relay client to connect to local fake relay")
             .expect("handshake completed signal");
 
-        // 4. Stopping handle must clear pairing only when matching epoch, and stop listener
+        // 4. Stopping handle must clear the epoch only when matching, and stop listener
         handle.stop();
         assert!(
-            state.relay_pairing.read().is_none(),
-            "pairing must be cleared on stop"
+            state.relay_epoch.read().is_none(),
+            "the relay epoch must be cleared on stop"
         );
 
         // Server task must actually finish on the handle's shutdown signal: discarding the
@@ -20169,14 +20088,14 @@ mod tests {
         });
         let pin = state
             .auth_manager
-            .create_pairing_code(DevicePermission::Control);
+            .issue_mirror_test_grant(DevicePermission::Control);
         let (token, device) = state
             .auth_manager
             .exchange_pairing_code(&pin, "Phone")
             .unwrap();
         let pin = state
             .auth_manager
-            .create_pairing_code(DevicePermission::Control);
+            .issue_mirror_test_grant(DevicePermission::Control);
         let (_, other_device) = state
             .auth_manager
             .exchange_pairing_code(&pin, "Other")
@@ -20319,7 +20238,7 @@ mod tests {
 
         let pin = state
             .auth_manager
-            .create_pairing_code(DevicePermission::Control);
+            .issue_mirror_test_grant(DevicePermission::Control);
         let (token, device) = state
             .auth_manager
             .exchange_pairing_code(&pin, "Phone")

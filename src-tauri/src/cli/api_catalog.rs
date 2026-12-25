@@ -150,8 +150,6 @@ const REVISION_ID: Arg = arg!("id", "integer");
 const BROWSER_ID: Flag = required!("--browser-id");
 const GENERATION: Flag = required!("--generation");
 const REF: Flag = required!("--ref");
-const PIN: Arg = arg!("pin", "string");
-const ACCESS: Flag = value!("--access");
 const CLOUD_NAME: Arg = arg!("name", "cloud-machine");
 
 const DAEMON_JSON_EXIT_CODES: &[(&str, &str)] = &[
@@ -540,14 +538,10 @@ pub const CATALOG: &[Command] = &[
     },
     Command {
         name: "pair",
-        summary: "List paired devices or approve a PIN; PIN generation is retired and requires account enrollment",
+        summary: "List the devices paired with this machine",
         output: "text",
-        subcommands: &[
-            sub!("list", &[], &[]),
-            sub!("generate", &[], &[ACCESS]),
-            sub!("approve", &[PIN], &[]),
-        ],
-        exit_codes: &[("0", "ok"), ("1", "failure, including usage errors"), ("2", "account login required")],
+        subcommands: &[sub!("list", &[], &[])],
+        exit_codes: &[("0", "ok"), ("1", "failure, including usage errors")],
     },
     Command {
         name: "direct-trust",
@@ -613,13 +607,11 @@ pub const CATALOG: &[Command] = &[
     },
     Command {
         name: "remote",
-        summary: "Show remote access status or pair a device",
+        summary: "Show remote access status or list paired devices",
         output: "text or json (status --json)",
         subcommands: &[
             sub!("status", &[], &[JSON]),
             sub!("pair list", &[], &[]),
-            sub!("pair generate", &[], &[ACCESS]),
-            sub!("pair approve", &[PIN], &[]),
         ],
         exit_codes: OK_OR_FAILURE,
     },

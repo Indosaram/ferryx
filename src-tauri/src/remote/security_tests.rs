@@ -63,7 +63,7 @@ fn pair(
     state: &RemoteGatewayState,
     permission: DevicePermission,
 ) -> (String, crate::remote::auth::DeviceInfo) {
-    let code = state.auth_manager.create_pairing_code(permission);
+    let code = state.auth_manager.issue_mirror_test_grant(permission);
     state
         .auth_manager
         .exchange_pairing_code(&code, "Security fixture")
@@ -149,11 +149,11 @@ async fn revoke_self_and_control_management_keep_status_contract() {
 }
 
 #[tokio::test]
-async fn wrong_pin_response_reports_remaining_attempts() {
+async fn an_unknown_grant_is_refused_with_its_code() {
     let state = state();
     state
         .auth_manager
-        .create_pairing_code(DevicePermission::View);
+        .issue_mirror_test_grant(DevicePermission::View);
     let server = SecurityServer::start(Arc::clone(&state)).await;
     let (status, body) = server
         .request(
@@ -165,8 +165,7 @@ async fn wrong_pin_response_reports_remaining_attempts() {
         .await;
     assert_eq!(status, 400);
     let body = serde_json::from_str::<serde_json::Value>(&body).unwrap();
-    assert_eq!(body["code"], "INVALID_PIN");
-    assert_eq!(body["details"]["remainingAttempts"], 4);
+    assert_eq!(body["code"], "INVALID_GRANT");
     server.stop().await;
 }
 
@@ -175,7 +174,7 @@ async fn pairing_budget_is_global_atomic_and_rotation_cannot_reset_it() {
     let state = state();
     let code = state
         .auth_manager
-        .create_pairing_code(DevicePermission::View);
+        .issue_mirror_test_grant(DevicePermission::View);
     let server = SecurityServer::start(Arc::clone(&state)).await;
     // All requests run concurrently through the real unauthenticated route.
     let responses = futures_util::future::join_all((0..20).map(|_| {
@@ -197,7 +196,7 @@ async fn pairing_budget_is_global_atomic_and_rotation_cannot_reset_it() {
     }
     let rotated = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     for pin in [code, rotated] {
         let body = serde_json::json!({"code":pin,"deviceName":"after exhaustion"}).to_string();
         assert_eq!(

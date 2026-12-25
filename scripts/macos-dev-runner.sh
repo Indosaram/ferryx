@@ -66,7 +66,7 @@ install_atomic "$TARGET_DIR/ferryx" "$MACOS_DIR/ferryx"
 # plist once per target dir so a fresh checkout can always assemble the dev bundle. A plist written
 # before the ATS exception existed is written again, or plain-http pages keep failing in dev.
 DEV_PLIST="$TARGET_DIR/Contents/Info.plist"
-if [[ ! -f "$DEV_PLIST" ]] || ! grep -q '<key>NSAllowsArbitraryLoadsInWebContent</key>' "$DEV_PLIST"; then
+if [[ ! -f "$DEV_PLIST" ]] || ! grep -q '<key>NSCalendarsFullAccessUsageDescription</key>' "$DEV_PLIST"; then
     mkdir -p "$(dirname "$DEV_PLIST")"
     cat > "$DEV_PLIST" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -83,11 +83,24 @@ if [[ ! -f "$DEV_PLIST" ]] || ! grep -q '<key>NSAllowsArbitraryLoadsInWebContent
     <key>CFBundleShortVersionString</key><string>0.0.0-dev</string>
     <key>CFBundleVersion</key><string>0.0.0-dev</string>
     <key>CFBundleIconFile</key><string>icon</string>
-    <key>NSMicrophoneUsageDescription</key><string>The supervisor voice call uses the microphone to hear what you say.</string>
+    <key>NSCameraUsageDescription</key><string>Websites you open in Ferryx's built-in browser can use the camera after you allow them, for example for video calls.</string>
+    <key>NSMicrophoneUsageDescription</key><string>Ferryx's built-in browser, supervisor voice call, and Remote Desktop microphone use the microphone after you allow them.</string>
+    <key>NSCalendarsFullAccessUsageDescription</key><string>The supervisor reads your calendars to answer schedule questions and brief you, and adds an event only after you approve it.</string>
+    <key>NSCalendarsUsageDescription</key><string>The supervisor reads your calendars to answer schedule questions and brief you, and adds an event only after you approve it.</string>
+    <key>NSLocalNetworkUsageDescription</key><string>Ferryx discovers paired computers and connects to local remote-desktop and terminal gateways on your network.</string>
+    <key>NSBonjourServices</key><array><string>_maho-rd._tcp</string></array>
     <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
     <key>LSMinimumSystemVersion</key><string>10.15</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoadsInWebContent</key><true/></dict>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key><string>Web site URL</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>CFBundleURLSchemes</key><array><string>http</string><string>https</string></array>
+        </dict>
+    </array>
 </dict>
 </plist>
 PLIST
@@ -95,8 +108,17 @@ fi
 install_atomic "$TARGET_DIR/Contents/Info.plist" "$CONTENTS_DIR/Info.plist"
 install_atomic "$SRC_TAURI_DIR/icons/icon.icns" "$RESOURCES_DIR/icon.icns"
 
-# A stable Developer ID requirement preserves TCC grants across debug rebuilds.
-codesign --force --sign "Developer ID Application: Indo Yoon (5DUM8WPB4C)" "$APP_DIR"
+# Prefer a configured Developer ID identity (preserving TCC grants across debug rebuilds),
+# falling back to an installed Ferryx team identity or ad-hoc "-" for contributors.
+SIGN_ID="${APPLE_SIGNING_IDENTITY:-}"
+if [[ -z "$SIGN_ID" ]]; then
+    if security find-identity -v -p codesigning 2>/dev/null | grep -q 'Developer ID Application: Indo Yoon (5DUM8WPB4C)'; then
+        SIGN_ID="Developer ID Application: Indo Yoon (5DUM8WPB4C)"
+    else
+        SIGN_ID="-"
+    fi
+fi
+codesign --force --sign "$SIGN_ID" --entitlements "$SRC_TAURI_DIR/Entitlements.plist" "$APP_DIR"
 
 if (( ${#app_args[@]} )); then
     exec "$MACOS_DIR/ferryx" "${app_args[@]}"

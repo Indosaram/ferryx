@@ -394,6 +394,12 @@ try {
     }
     $newIdentity = $identityMatch.Value `
         -replace 'Version="[0-9.]*"', "Version=""$msixVersion"""
+    if ($PackageName) {
+        $newIdentity = $newIdentity -replace 'Name="[^"]*"', "Name=""$PackageName"""
+    }
+    if ($Publisher) {
+        $newIdentity = $newIdentity -replace 'Publisher="[^"]*"', "Publisher=""$Publisher"""
+    }
     $manifestContent = $manifestContent.Substring(0, $identityMatch.Index) + $newIdentity + $manifestContent.Substring($identityMatch.Index + $identityMatch.Length)
 
     $manifestPath = Join-Path $stagingDir "AppxManifest.xml"

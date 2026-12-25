@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { runGit } from './git-env.mjs';
+import { machineGrantRequest } from '../fixtures/machine-pairing.mjs';
 // F4 status-truth driver (docs/plans/SUPERVISOR_AUTONOMY_PANEL_PLAN_2026-11-02.md, final
 // verification F4): headless, against isolated live daemons built from this revision.
 //
@@ -200,8 +201,8 @@ async function bringUp(label, hub) {
     jsonl('http.jsonl', entry);
     return entry;
   };
-  const code = await daemon.call('pairing-code', { type: 'remoteCreateMachinePairingCode' });
-  const paired = await daemon.http('owner-pair', 'POST', '/api/v1/pair/exchange', { code: code?.code, deviceName: `f4-owner-${label}`, installationId: `f4-${label}-${randomUUID()}` });
+  const issued = await daemon.call('machine-grant', machineGrantRequest());
+  const paired = await daemon.http('owner-pair', 'POST', '/api/v1/pair/exchange', { code: issued?.grant?.pairingToken, deviceName: `f4-owner-${label}`, installationId: `f4-${label}-${randomUUID()}` });
   daemon.token = paired.body?.token ?? null;
   if (!daemon.token) throw fail('PAIRING_FAILED', `${label}: ${JSON.stringify(paired.body)}`);
   const ticket = await daemon.http('socket-ticket', 'POST', '/api/v1/socket-ticket', { target: '/api/v1/events' });

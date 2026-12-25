@@ -9,10 +9,10 @@
 //!   channel.
 //! - `GET /tunnel/data/:session_id`   - the desktop daemon opens one of these
 //!   per session, in response to a control-channel notification.
-//! - `GET /tunnel/client/:session_id` - the remote client opens one of these
-//!   to attach to the session. Once both the data and client sockets are
-//!   present the relay proxies frames between them, bidirectionally, until
-//!   either side disconnects.
+//! - `GET /tunnel/opaque/:session_id` - the remote client opens one of these
+//!   to splice an end-to-end encrypted Noise IK session with the desktop daemon.
+//!   Plaintext `/host/*` proxy routes and `/tunnel/client/*` are removed and
+//!   unconditionally answered with `426 UPGRADE_REQUIRED` (`E2E_REQUIRED`).
 //!
 //! Control channels authenticate by Ed25519 challenge-response, or by a
 //! configured legacy Machine Token. Data and client
@@ -33,17 +33,16 @@ use crate::account::supervisor_lease::{self as lease, LeaseError};
 use crate::remote::auth::{verify_control_challenge, write_private_json};
 use crate::remote::protocol::{
     AccountGrantOfferDelivered, AccountGrantOfferDelivery, ControlAuth, ControlAuthResponse,
-    ControlChallenge, PairingState, RegisterPairingPin, RegisterPairingPinAck, SupervisorBotAck,
-    SupervisorBotCreate, SupervisorBotDelete, SupervisorBotList, SupervisorBotOutcome,
-    SupervisorBotRename, SupervisorBotRequest, SupervisorHolderLookup, SupervisorLeaseAck,
-    SupervisorLeaseAcquire, SupervisorLeaseOutcome, SupervisorLeaseQuery, SupervisorLeaseRelease,
-    SupervisorLeaseRenew, SupervisorLeaseRequest, SupervisorTokenClaim, DAEMON_CAPABILITIES_HEADER,
-    DAEMON_WS_BRIDGE_BATCHED_CAPABILITY, SUPERVISOR_LEASE_CAPABILITY,
-    SUPERVISOR_LEASE_V2_CAPABILITY,
+    ControlChallenge, SupervisorBotAck, SupervisorBotCreate, SupervisorBotDelete,
+    SupervisorBotList, SupervisorBotOutcome, SupervisorBotRename, SupervisorBotRequest,
+    SupervisorHolderLookup, SupervisorLeaseAck, SupervisorLeaseAcquire, SupervisorLeaseOutcome,
+    SupervisorLeaseQuery, SupervisorLeaseRelease, SupervisorLeaseRenew, SupervisorLeaseRequest,
+    SupervisorTokenClaim, DAEMON_CAPABILITIES_HEADER, DAEMON_WS_BRIDGE_BATCHED_CAPABILITY,
+    SUPERVISOR_LEASE_CAPABILITY, SUPERVISOR_LEASE_V2_CAPABILITY,
 };
 pub use crate::remote::state::DEFAULT_RELAY_URL;
 use axum::{
-    body::{to_bytes, Body, Bytes},
+    body::{Body, Bytes},
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         ConnectInfo, Path as AxumPath, RawQuery, State,
@@ -98,7 +97,6 @@ impl SessionKind {
         }
     }
 }
-const PAIRING_CLAIM_LEASE_DURATION: Duration = Duration::from_secs(45);
 const MAX_MESSAGE_SIZE: usize = 64 * 1024;
 /// Message limit on the daemon half of a ws-bridge session. The daemon forwards gateway
 /// messages whole, so this matches the gateway's largest message (browser screencast) and
@@ -215,7 +213,7 @@ async fn legacy_plaintext_refused() -> Response {
     crate::remote::server::machine_error_with_details(
         StatusCode::UPGRADE_REQUIRED,
         "E2E_REQUIRED",
-        "This relay only carries end-to-end encrypted traffic. Update the client or re-pair this device through your Ferryx account.",
+        "This relay only carries end-to-end encrypted traffic. Update the client or add this machine again with your Ferryx account.",
         serde_json::Map::new(),
     )
 }
@@ -361,7 +359,7 @@ pub struct IncomingSessionNotice {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HalfKind {
     Data,
-    /// Relay-internal half for `/api/v1/pair/exchange` and `?e2e=1` device-token verification;
+    /// Relay-internal half for `?e2e=1` device-token verification;
     /// never exposed to external client routes.
     Internal,
     /// The client's half of a session whose traffic it encrypts end to end.
@@ -519,7 +517,6 @@ enum ControlRequest {
         #[serde(default)]
         opaque: bool,
     },
-    RegisterPairingPin(RegisterPairingPin),
     // Supervisor lease requests. The machine and its account come from the authenticated
     // control socket; a machine id inside the frame is ignored.
     SupervisorLeaseAcquire(SupervisorLeaseAcquire),
@@ -535,40 +532,6 @@ enum ControlRequest {
     SupervisorTokenClaim(SupervisorTokenClaim),
 }
 
-struct RegisteredPairing {
-    registration: RegisterPairingPin,
-    /// The relay's own authenticated control generation at registration time.
-    ///
-    /// `registration.generation` is the CLIENT's pairing-attempt counter
-    /// (relay_client.rs starts it at 0 per coordinator and bumps it per attempt).
-    /// The relay allocates control generations from a relay-wide counter that
-    /// session allocation also advances, so the two numbers are unrelated and must
-    /// never be compared. Only this relay-stamped value may gate a claim.
-    control_generation: u64,
-    state: PairingState,
-    /// Fence token for the active temporary claim lease. Monotonically increasing
-    /// so that stale downstream completions or rollbacks cannot touch subsequent claims.
-    claim_fence: u64,
-    /// Expiry instant of the active claim lease. If a claim lease expires without
-    /// being consumed or rolled back, it can be reclaimed if the registration lease is still valid.
-    claim_expires_at: Option<Instant>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PublicPairExchangeRequest {
-    pub pin: Option<String>,
-    pub code: Option<String>,
-    pub pairing_token: Option<String>,
-    pub device_name: String,
-    #[serde(default)]
-    pub installation_id: Option<String>,
-    /// The pairing client's attach public key, passed through to the machine's own exchange,
-    /// which decides whether to bind it (machine scope only, see `remote/auth.rs`).
-    #[serde(default)]
-    pub attach_public_key: Option<String>,
-}
-
 /// Also cleans up failed upgrades and cancelled connection tasks.
 struct SessionGuard {
     armed: bool,
@@ -582,79 +545,6 @@ impl Drop for SessionGuard {
         if self.armed {
             self.state.remove_pending(&self.session_id, self.generation);
         }
-    }
-}
-
-/// RAII guard for an in-flight pairing claim lease.
-///
-/// If downstream exchange fails, times out, or the request future is cancelled,
-/// dropping the guard atomically rolls the registration back from `Claimed` to
-/// `Ready` (or `Expired` if the pin lease expired). On downstream exchange success,
-/// `commit()` transitions the registration to `Consumed`.
-struct PairingClaimGuard {
-    armed: bool,
-    state: RelayState,
-    pub machine_id: String,
-    pub pin: String,
-    pub pairing_token: String,
-    pub control_generation: u64,
-    pub claim_fence: u64,
-}
-
-impl PairingClaimGuard {
-    pub fn commit(&mut self) {
-        if self.armed {
-            self.armed = false;
-            self.state.consume_pairing(
-                &self.pin,
-                &self.pairing_token,
-                self.control_generation,
-                self.claim_fence,
-            );
-        }
-    }
-
-    pub fn rollback(&mut self) {
-        if self.armed {
-            self.armed = false;
-            self.state.rollback_pairing(
-                &self.pin,
-                &self.pairing_token,
-                self.control_generation,
-                self.claim_fence,
-            );
-        }
-    }
-
-    #[cfg(test)]
-    pub fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for PairingClaimGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            self.state.rollback_pairing(
-                &self.pin,
-                &self.pairing_token,
-                self.control_generation,
-                self.claim_fence,
-            );
-        }
-    }
-}
-
-impl std::fmt::Debug for PairingClaimGuard {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PairingClaimGuard")
-            .field("armed", &self.armed)
-            .field("machine_id", &self.machine_id)
-            .field("pin", &self.pin)
-            .field("pairing_token", &self.pairing_token)
-            .field("control_generation", &self.control_generation)
-            .field("claim_fence", &self.claim_fence)
-            .finish()
     }
 }
 
@@ -690,11 +580,9 @@ struct RelayInner {
     machine_public_keys: Mutex<HashMap<String, String>>,
     key_store_path: Option<std::path::PathBuf>,
     admission: Mutex<HashMap<IpAddr, AttemptTracker>>,
-    pairing_admission: Mutex<HashMap<IpAddr, AttemptTracker>>,
     /// Lockouts from device tokens the machine itself refused. Kept apart from `admission`, so
     /// a stale phone never locks the daemon's control reconnects or attach out of the relay.
     device_token_admission: Mutex<HashMap<IpAddr, AttemptTracker>>,
-    pairings: Mutex<HashMap<String, RegisteredPairing>>,
     next_generation: AtomicU64,
     pending_sessions: Mutex<HashMap<String, WaitingHalf>>,
     /// Suspension signals keyed by control generation, so that every alias of one control
@@ -846,9 +734,7 @@ impl RelayState {
                 machine_public_keys: Mutex::new(keys),
                 key_store_path: state.inner.key_store_path.clone(),
                 admission: Mutex::new(HashMap::new()),
-                pairing_admission: Mutex::new(HashMap::new()),
                 device_token_admission: Mutex::new(HashMap::new()),
-                pairings: Mutex::new(HashMap::new()),
                 next_generation: AtomicU64::new(1),
                 pending_sessions: Mutex::new(HashMap::new()),
                 control_suspensions: Mutex::new(HashMap::new()),
@@ -909,9 +795,7 @@ impl RelayState {
                 machine_public_keys: Mutex::new(keys),
                 key_store_path,
                 admission: Mutex::new(HashMap::new()),
-                pairing_admission: Mutex::new(HashMap::new()),
                 device_token_admission: Mutex::new(HashMap::new()),
-                pairings: Mutex::new(HashMap::new()),
                 pending_sessions: Mutex::new(HashMap::new()),
                 control_suspensions: Mutex::new(HashMap::new()),
                 rejected_device_tokens: Mutex::new(HashMap::new()),
@@ -1933,6 +1817,7 @@ impl RelayState {
         fresh
     }
 
+    #[cfg(test)]
     async fn authorize_device_token(
         &self,
         machine_id: &str,
@@ -2603,6 +2488,7 @@ impl RelayState {
 
     /// True when the machine's live control generation advertised `capability`. A reconnect
     /// replaces the channel, so nothing advertised by an earlier generation survives it.
+    #[cfg(test)]
     fn machine_supports(&self, machine: &str, capability: &str) -> bool {
         self.inner
             .control_channels
@@ -2694,7 +2580,6 @@ impl RelayState {
     /// `rx.await` to resolve to an error so it can close its socket.
     fn sweep_expired_sessions(&self) {
         let now = Instant::now();
-        let now_secs = current_time_secs();
         self.paired_tokens
             .lock()
             .retain(|_, cached| now.duration_since(cached.validated_at) < DEVICE_TOKEN_CACHE_TTL);
@@ -2702,20 +2587,12 @@ impl RelayState {
             .rejected_device_tokens
             .lock()
             .retain(|_, at| now.duration_since(*at) < REJECTED_DEVICE_TOKEN_TTL);
-        self.inner
-            .pairings
-            .lock()
-            .retain(|_, p| p.registration.expires_at > now_secs);
         let live = |tracker: &AttemptTracker| {
             now.duration_since(tracker.started) < ADMISSION_WINDOW
                 || tracker.locked_until.is_some_and(|until| now < until)
         };
         self.inner
             .admission
-            .lock()
-            .retain(|_, tracker| live(tracker));
-        self.inner
-            .pairing_admission
             .lock()
             .retain(|_, tracker| live(tracker));
         self.inner
@@ -2736,221 +2613,6 @@ impl RelayState {
 }
 
 impl RelayState {
-    fn register_pairing(
-        &self,
-        machine: &str,
-        generation: u64,
-        mut registration: RegisterPairingPin,
-    ) -> Result<(), &'static str> {
-        let channels = self.inner.control_channels.lock();
-        let now = current_time_secs();
-        if channels
-            .get(machine)
-            .is_none_or(|c| c.generation != generation)
-            || registration.machine_id != machine
-            || registration.pin.len() != 6
-            || !registration.pin.bytes().all(|b| b.is_ascii_digit())
-            || !(16..=64).contains(&registration.pairing_token.len())
-            || !registration
-                .pairing_token
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            || registration.expires_at <= now
-            || registration.expires_at > now + MAX_PAIRING_LEASE + PAIRING_CLOCK_SKEW_TOLERANCE
-        {
-            return Err("Invalid pairing registration");
-        }
-        // The daemon computes the expiry on its own clock; the relay's clock is the one
-        // that enforces the lease.
-        registration.expires_at = registration.expires_at.min(now + MAX_PAIRING_LEASE);
-        let mut pairings = self.inner.pairings.lock();
-        pairings.retain(|_, p| p.registration.expires_at > current_time_secs());
-        // A daemon that retries after a lost ACK re-sends the identical registration.
-        // Treat that as already-satisfied instead of an error, without consuming another
-        // slot against MAX_ACTIVE_PAIRING_PINS_PER_MACHINE and without refreshing the
-        // lease (which would let a caller keep one short code alive indefinitely).
-        if let Some(existing) = pairings.get(&registration.pin) {
-            // Idempotency must not resurrect a record owned by a superseded control
-            // generation: the retry has to come from the same owner AND the same live
-            // control generation, not merely reuse the machine id and token.
-            let same_request = existing.registration.machine_id == registration.machine_id
-                && existing.registration.pairing_token == registration.pairing_token
-                && existing.control_generation == generation;
-            return if same_request {
-                Ok(())
-            } else {
-                Err("Pairing code already registered")
-            };
-        }
-        if pairings
-            .values()
-            .any(|p| p.registration.pairing_token == registration.pairing_token)
-        {
-            return Err("Pairing code already registered");
-        }
-        if pairings
-            .values()
-            .filter(|p| p.registration.machine_id == machine)
-            .count()
-            >= MAX_ACTIVE_PAIRING_PINS_PER_MACHINE
-        {
-            return Err("Maximum active pairing codes exceeded");
-        }
-        pairings.insert(
-            registration.pin.clone(),
-            RegisteredPairing {
-                registration,
-                control_generation: generation,
-                state: PairingState::Ready,
-                claim_fence: 0,
-                claim_expires_at: None,
-            },
-        );
-        Ok(())
-    }
-
-    fn consume_pairing(&self, pin: &str, token: &str, control_generation: u64, claim_fence: u64) {
-        let mut pairings = self.inner.pairings.lock();
-        if let Some(p) = pairings.get_mut(pin) {
-            if p.state == PairingState::Claimed
-                && p.registration.pairing_token == token
-                && p.control_generation == control_generation
-                && p.claim_fence == claim_fence
-            {
-                p.claim_expires_at = None;
-                p.state = PairingState::Consumed;
-            }
-        }
-    }
-
-    fn rollback_pairing(&self, pin: &str, token: &str, control_generation: u64, claim_fence: u64) {
-        let mut pairings = self.inner.pairings.lock();
-        if let Some(p) = pairings.get_mut(pin) {
-            if p.state == PairingState::Claimed
-                && p.registration.pairing_token == token
-                && p.control_generation == control_generation
-                && p.claim_fence == claim_fence
-            {
-                p.claim_expires_at = None;
-                if p.registration.expires_at > current_time_secs() {
-                    p.state = PairingState::Ready;
-                } else {
-                    p.state = PairingState::Expired;
-                }
-            }
-        }
-    }
-
-    fn claim_pairing(
-        &self,
-        ip: IpAddr,
-        payload: &PublicPairExchangeRequest,
-        machine: Option<&str>,
-    ) -> Result<PairingClaimGuard, StatusCode> {
-        let now = Instant::now();
-        // Expired trackers are pruned by the session sweeper; a stale one is reset here.
-        let mut admission = self.inner.pairing_admission.lock();
-        let tracker = admission.entry(ip).or_insert(AttemptTracker {
-            started: now,
-            attempts: 0,
-            failures: 0,
-            locked_until: None,
-        });
-        if tracker.locked_until.is_some_and(|until| now < until) {
-            return Err(StatusCode::TOO_MANY_REQUESTS);
-        }
-        if now.duration_since(tracker.started) >= ADMISSION_WINDOW {
-            *tracker = AttemptTracker {
-                started: now,
-                attempts: 0,
-                failures: 0,
-                locked_until: None,
-            };
-        }
-        // Snapshot live control generations first. register_pairing takes
-        // control_channels before pairings, so acquiring them in that same order here
-        // keeps the two paths deadlock-free.
-        let live_generations: HashMap<String, u64> = self
-            .inner
-            .control_channels
-            .lock()
-            .iter()
-            .map(|(machine, channel)| (machine.clone(), channel.generation))
-            .collect();
-        let mut pairings = self.inner.pairings.lock();
-        let pairing = pairings.values_mut().find(|p| {
-            if let Some(token) = &payload.pairing_token {
-                &p.registration.pairing_token == token
-            } else {
-                payload.pin.as_ref().map_or_else(
-                    || {
-                        payload.code.as_ref().is_some_and(|code| {
-                            code == &p.registration.pin || code == &p.registration.pairing_token
-                        })
-                    },
-                    |pin| pin == &p.registration.pin,
-                )
-            }
-        });
-        if let Some(p) = pairing {
-            // The credentials handed back are attributed to the registering machine, so
-            // that machine must still be the live control identity for the generation it
-            // registered under. Otherwise a code registered by an earlier (or departed)
-            // control channel could still mint credentials for that identity.
-            // Compare the relay's own stamped generation - never the client-supplied
-            // attempt counter, and with no optional-field bypass.
-            let control_identity_is_live = live_generations
-                .get(&p.registration.machine_id)
-                .is_some_and(|current| *current == p.control_generation);
-            let is_claim_available = match p.state {
-                PairingState::Ready => true,
-                PairingState::Claimed => p
-                    .claim_expires_at
-                    .is_some_and(|expires_at| now >= expires_at),
-                _ => false,
-            };
-            if is_claim_available
-                && p.registration.expires_at > current_time_secs()
-                && machine.is_none_or(|m| m == p.registration.machine_id)
-                && control_identity_is_live
-            {
-                let claim_fence = self.inner.next_generation.fetch_add(1, Ordering::Relaxed);
-                p.state = PairingState::Claimed;
-                p.claim_fence = claim_fence;
-                p.claim_expires_at = Some(now + PAIRING_CLAIM_LEASE_DURATION);
-                // A caller can register its own known PINs. A match must not
-                // replenish its guessing budget before daemon authentication.
-                // The validated control generation travels with the claim so dispatch
-                // can refuse a channel that was replaced after this check.
-                return Ok(PairingClaimGuard {
-                    armed: true,
-                    state: self.clone(),
-                    machine_id: p.registration.machine_id.clone(),
-                    pin: p.registration.pin.clone(),
-                    pairing_token: p.registration.pairing_token.clone(),
-                    control_generation: p.control_generation,
-                    claim_fence,
-                });
-            }
-        }
-        tracker.failures += 1;
-        if tracker.failures >= 5 {
-            tracker.locked_until = Some(now + ADMISSION_WINDOW);
-        }
-        Err(StatusCode::NOT_FOUND)
-    }
-
-    /// How long `ip` stays locked out of pairing claims.
-    fn pairing_retry_after(&self, ip: IpAddr) -> Duration {
-        let now = Instant::now();
-        self.inner
-            .pairing_admission
-            .lock()
-            .get(&ip)
-            .and_then(|tracker| tracker.locked_until)
-            .map_or(Duration::ZERO, |until| until.saturating_duration_since(now))
-    }
-
     /// Reserve the relay's HTTP half before notifying the daemon, so even an
     /// immediate data connection hands its socket directly to this request. Also returns
     /// the control generation the channel was issued under so it can be pooled against that
@@ -2993,7 +2655,7 @@ impl RelayState {
         {
             let channels = self.inner.control_channels.lock();
             let channel = channels.get(machine).ok_or(StatusCode::NOT_FOUND)?;
-            // A claim authorized against one control generation must not be dispatched
+            // A request authorized against one control generation must not be dispatched
             // to a replacement channel that never held that authorization.
             if expected_generation.is_some_and(|expected| expected != channel.generation) {
                 return Err(StatusCode::GONE);
@@ -3044,15 +2706,6 @@ impl RelayState {
     }
 }
 
-const MAX_ACTIVE_PAIRING_PINS_PER_MACHINE: usize = 5;
-/// Upper bound on how long a registering daemon may keep a 6-digit pairing code live.
-/// A short numeric code is only safe as a brief lease, so the relay caps the lifetime
-/// rather than trusting the client-supplied `expires_at`.
-const MAX_PAIRING_LEASE: u64 = 600;
-/// How far a registering daemon's clock may run ahead of the relay's. A full-lease
-/// request from a slightly fast daemon is clamped to the cap instead of refused.
-const PAIRING_CLOCK_SKEW_TOLERANCE: u64 = 30;
-
 /// The bearer a device presents, trimmed. Every device-token route parses it the same way,
 /// so a token that works over HTTP also works for a socket ticket.
 fn device_bearer(headers: &HeaderMap) -> Option<&str> {
@@ -3079,14 +2732,6 @@ pub(crate) fn valid_socket_target(target: &str) -> bool {
                 })
         })
         || target == crate::remote::dag_api::DAG_SOCKET_TARGET
-}
-
-async fn pair_exchange_handler(
-    State(state): State<RelayState>,
-    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
-    request: Request<Body>,
-) -> Result<Response, StatusCode> {
-    exchange_http(state, peer_ip(peer), None, request).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -3162,8 +2807,8 @@ fn remote_entitlement_gate(
     })))
 }
 
-/// [`remote_entitlement_gate`] for a caller that is not an account session (a device token or
-/// a pairing code): the gate applies to the machine's enrolled owner, and a machine that never
+/// [`remote_entitlement_gate`] for a caller that is not an account session (a device token):
+/// the gate applies to the machine's enrolled owner, and a machine that never
 /// enrolled with this account is outside billing. A store read error refuses with 503 instead
 /// of passing as "not enrolled". Runs the blocking store reads off the async runtime.
 async fn enrolled_owner_entitlement_gate(
@@ -3317,6 +2962,14 @@ async fn attach_session(
 
     if !authorized_by_account {
         // Reached only with `?e2e=1`: the bearer must be a device token this machine accepts.
+        if state.device_token_locked_out(ip) {
+            return crate::account::service::ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "RATE_LIMITED",
+                "too many refused device tokens from this source",
+            )
+            .into_response();
+        }
         let unauthorized = || {
             crate::account::service::ApiError::new(
                 StatusCode::UNAUTHORIZED,
@@ -3328,12 +2981,13 @@ async fn attach_session(
         let Some(token) = device_bearer(&headers).map(str::to_owned) else {
             return unauthorized();
         };
-        match state
-            .authorize_device_token(&request.machine_id, &token)
-            .await
-        {
-            Ok(true) => {}
-            Ok(false) => return unauthorized(),
+        match state.check_device_token(&request.machine_id, &token).await {
+            Ok(DeviceTokenCheck::Authorized) => {}
+            Ok(DeviceTokenCheck::Refused) => {
+                state.record_device_token_refusal(ip);
+                return unauthorized();
+            }
+            Ok(DeviceTokenCheck::RefusedCached) => return unauthorized(),
             Err(status) => return device_token_unconfirmed(status),
         }
         if let Some(account) = account_state
@@ -3448,101 +3102,6 @@ const REFERENCE_CHAT_RELAY_RESPONSE_MAX: usize =
 /// Is this forwarded path one of the reference-chat routes?
 fn reference_chat_http_path(path: &str) -> bool {
     path.starts_with("reference-chat/")
-}
-
-async fn exchange_http(
-    state: RelayState,
-    ip: IpAddr,
-    machine: Option<&str>,
-    request: Request<Body>,
-) -> Result<Response, StatusCode> {
-    let body = to_bytes(request.into_body(), MAX_MESSAGE_SIZE)
-        .await
-        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
-    let payload: PublicPairExchangeRequest =
-        serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let mut claim = match state.claim_pairing(ip, &payload, machine) {
-        Ok(claim) => claim,
-        // A locked-out source is told it is rate limited and when to retry, not that its
-        // code was wrong.
-        Err(StatusCode::TOO_MANY_REQUESTS) => {
-            let retry_after = state.pairing_retry_after(ip).as_secs().max(1);
-            let mut response = crate::account::service::ApiError::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "pairing_rate_limited",
-                "too many pairing attempts; wait before trying again",
-            )
-            .into_response();
-            response.headers_mut().insert(
-                header::RETRY_AFTER,
-                HeaderValue::from_str(&retry_after.to_string())
-                    .unwrap_or_else(|_| HeaderValue::from_static("60")),
-            );
-            return Ok(response);
-        }
-        Err(status) => return Err(status),
-    };
-    // The loopback gateway calls its pairing secret `code`.
-    let body = serde_json::to_vec(&serde_json::json!({
-        "code": claim.pairing_token,
-        "pairingToken": claim.pairing_token,
-        "deviceName": payload.device_name,
-        "installationId": payload.installation_id,
-        "attachPublicKey": payload.attach_public_key,
-    }))
-    .unwrap();
-    let mut headers = HeaderMap::new();
-    headers.insert("content-type", "application/json".parse().unwrap());
-    // The gateway keys its per-source PIN failure budget on this address.
-    headers.insert(
-        crate::remote::server::PAIRING_PEER_HEADER,
-        HeaderValue::from_str(&ip.to_string()).unwrap(),
-    );
-    // The owner's entitlement is checked before the host mints anything: a suspended owner
-    // must never end up with a paired device on the machine.
-    if let Some(account) = state
-        .account_state()
-        .filter(|account| account.deployment_mode.is_billing_enabled())
-    {
-        if let Err(error) = enrolled_owner_entitlement_gate(account, claim.machine_id.clone()).await
-        {
-            claim.rollback();
-            return Ok(error.into_response());
-        }
-    }
-    let response = proxy_http(
-        &state,
-        &claim.machine_id,
-        Some(claim.control_generation),
-        Method::POST,
-        "/api/v1/pair/exchange",
-        headers,
-        body,
-    )
-    .await?;
-    if response.status().is_success() {
-        #[derive(Deserialize)]
-        struct IssuedDeviceToken {
-            token: String,
-        }
-        // The host accepted the code and consumed it on its side, so the claim is spent
-        // whatever happens to the answer: rolling it back would offer a code the host already
-        // refuses.
-        claim.commit();
-        let (parts, body) = response.into_parts();
-        let body = to_bytes(body, MAX_HTTP_SIZE)
-            .await
-            .map_err(|_| StatusCode::BAD_GATEWAY)?;
-        let issued: IssuedDeviceToken =
-            serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_GATEWAY)?;
-        if issued.token.is_empty() {
-            return Err(StatusCode::BAD_GATEWAY);
-        }
-        state.register_device_token(&claim.machine_id, &issued.token);
-        return Ok(Response::from_parts(parts, Body::from(body)));
-    }
-    claim.rollback();
-    Ok(response)
 }
 
 fn hop_header(name: &str, headers: &HeaderMap) -> bool {
@@ -4601,15 +4160,12 @@ pub fn relay_router_with_account(
     };
     let mut router = Router::new()
         .route("/healthz", get(healthz_handler))
-        .route("/api/v1/pair/exchange", post(pair_exchange_handler))
         .route("/api/v1/attach/session", post(attach_session_handler))
-        // Legacy plaintext relay proxy routes are removed: every `/host/{machine}/api/v1/*`
-        // request unconditionally answers 426 `E2E_REQUIRED` instead of falling through to the
-        // `404` fallback.
-        .route(
-            "/host/{machine_id}/api/v1/{*path}",
-            any(legacy_plaintext_refused),
-        )
+        // Legacy plaintext relay proxy routes are removed: every `/host/{machine}` or
+        // `/host/{machine}/*` request unconditionally answers 426 `E2E_REQUIRED` instead of
+        // falling through to the `404` fallback.
+        .route("/host/{machine_id}", any(legacy_plaintext_refused))
+        .route("/host/{machine_id}/{*path}", any(legacy_plaintext_refused))
         .route("/tunnel/control", get(control_handler))
         .route("/tunnel/data/{session_id}", get(data_handler))
         .route("/tunnel/opaque/{session_id}", get(opaque_handler))
@@ -5686,9 +5242,7 @@ async fn handle_control_socket(
                                 continue;
                             }
                         }
-                        match serde_json::from_str::<ControlRequest>(&text).or_else(|_| {
-                            serde_json::from_str::<RegisterPairingPin>(&text).map(ControlRequest::RegisterPairingPin)
-                        }) {
+                        match serde_json::from_str::<ControlRequest>(&text) {
                             Ok(ControlRequest::AllocateSession { opaque }) => {
                                 let id = uuid::Uuid::new_v4().to_string();
                                 match state.try_issue_session_of_kind(&machine_token, &id, Some(generation), opaque, SessionKind::Http) {
@@ -5707,44 +5261,6 @@ async fn handle_control_socket(
                                         tracing::warn!(?rejection, "relay session allocation rejected");
                                         break;
                                     }
-                                }
-                            }
-                            Ok(ControlRequest::RegisterPairingPin(registration)) => {
-                                let foreign = !registration.machine_id.is_empty()
-                                    && registration.machine_id != machine_token;
-                                // An Ed25519 socket speaks only for its authenticated id; a token
-                                // socket may alias an id no other live machine holds.
-                                let alias_refused = foreign
-                                    && (key_authenticated
-                                        || !state.bind_control_alias_for(
-                                            &own_channel,
-                                            &own_grant,
-                                            registration.machine_id.clone(),
-                                        ));
-                                let target_machine = if !registration.machine_id.is_empty() {
-                                    registration.machine_id.clone()
-                                } else {
-                                    machine_token.clone()
-                                };
-                                let ack_generation = registration.generation;
-                                let ack_pin = registration.pin.clone();
-                                let status = if alias_refused {
-                                    "Machine ID does not match this control identity"
-                                } else {
-                                    match state.register_pairing(&target_machine, generation, registration) {
-                                        Ok(()) => "ready",
-                                        Err(error) => error,
-                                    }
-                                };
-                                let ack = RegisterPairingPinAck {
-                                    generation: ack_generation,
-                                    pin: ack_pin,
-                                    machine_id: target_machine,
-                                    status: status.into(),
-                                };
-                                if !matches!(timeout(TRANSFER_TIMEOUT, socket.send(Message::Text(serde_json::to_string(&ack).unwrap().into()))).await, Ok(Ok(()))) {
-                                    tracing::warn!("relay pairing acknowledgment failed");
-                                    break;
                                 }
                             }
                             Ok(ControlRequest::SupervisorLeaseAcquire(request)) => {
@@ -7979,6 +7495,7 @@ pub(crate) mod tests {
         server.abort();
     }
     use super::*;
+    use axum::body::to_bytes;
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::Message as TMessage;
 
@@ -8012,54 +7529,6 @@ pub(crate) mod tests {
         (format!("ws://{addr}"), handle)
     }
 
-    async fn register_security_pin(socket: &mut TestSocket, machine: &str) {
-        let registration = security_registration(machine);
-        socket
-            .send(TMessage::Text(
-                serde_json::to_string(&registration).unwrap().into(),
-            ))
-            .await
-            .unwrap();
-        let ack: RegisterPairingPinAck = receive_json(socket).await;
-        assert_eq!(ack.machine_id, machine);
-        assert_eq!(ack.pin, registration.pin);
-        assert_eq!(ack.status, "ready");
-    }
-
-    fn security_registration(machine: &str) -> RegisterPairingPin {
-        RegisterPairingPin {
-            generation: None,
-            machine_id: machine.into(),
-            pin: "123456".into(),
-            pairing_token: "security-pairing-secret".into(),
-            expires_at: current_time_secs() + 300,
-        }
-    }
-
-    async fn security_claim(state: &RelayState, pin: &str) -> StatusCode {
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri("/api/v1/pair/exchange")
-            .body(Body::from(
-                serde_json::json!({"pin": pin, "deviceName": "security-client"}).to_string(),
-            ))
-            .unwrap();
-        // Supply the accepted peer address, not an untrusted forwarding header.
-        let peer = Some(axum::Extension(ConnectInfo(
-            "192.0.2.1:12345".parse().unwrap(),
-        )));
-        match timeout(
-            Duration::from_secs(5),
-            pair_exchange_handler(State(state.clone()), peer, request),
-        )
-        .await
-        .unwrap()
-        {
-            Ok(response) => response.status(),
-            Err(status) => status,
-        }
-    }
-
     async fn assert_socket_rejected(base: &str, path: &str, status: StatusCode) {
         let error = timeout(
             Duration::from_secs(5),
@@ -8080,7 +7549,7 @@ pub(crate) mod tests {
         let owner = identity(31, "machine_alpha");
         let (mut original, auth) = authenticate(&base, &owner, false, false).await;
         assert!(auth.success);
-        register_security_pin(&mut original, "machine_alpha").await;
+        control_barrier(&mut original).await;
         let generation = state.inner.control_channels.lock()["machine_alpha"].generation;
         let (mut attacker, rejection) =
             authenticate(&base, &identity(32, "machine_alpha"), false, false).await;
@@ -8103,10 +7572,6 @@ pub(crate) mod tests {
         assert_eq!(
             state.inner.control_channels.lock()["machine_alpha"].generation,
             generation
-        );
-        assert_eq!(
-            state.inner.pairings.lock()["123456"].state,
-            PairingState::Ready
         );
         let notice = allocate(&mut original).await;
         assert!(state
@@ -8158,59 +7623,15 @@ pub(crate) mod tests {
         let mut first = token_control(&base, "machine-a").await;
         control_barrier(&mut first).await;
         let first_generation = state.inner.control_channels.lock()["machine-a"].generation;
-        // A second daemon sharing the operator token announces the same machine id, then
-        // registers a PIN under it.
+        // A second daemon sharing the operator token announces the same machine id.
         let mut second = token_control(&base, "machine-a").await;
         control_barrier(&mut second).await;
-        let mut registration = security_registration("machine-a");
-        registration.pin = "654321".into();
-        second
-            .send(TMessage::Text(
-                serde_json::to_string(&registration).unwrap().into(),
-            ))
-            .await
-            .unwrap();
-        let ack: RegisterPairingPinAck = receive_json(&mut second).await;
-        assert_ne!(ack.status, "ready");
         assert_eq!(
             state.inner.control_channels.lock()["machine-a"].generation,
             first_generation,
             "the alias must stay routed to the daemon that holds it"
         );
-        assert!(!state.inner.pairings.lock().contains_key("654321"));
         drop(first);
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn an_ed25519_daemon_cannot_register_a_pin_for_another_machine() {
-        let state = test_state(vec![]);
-        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let (_victim, auth) =
-            authenticate(&base, &identity(34, "machine_victim"), false, false).await;
-        assert!(auth.success);
-        let victim_generation = state.inner.control_channels.lock()["machine_victim"].generation;
-        let (mut attacker, auth) =
-            authenticate(&base, &identity(35, "machine_attacker"), false, false).await;
-        assert!(auth.success);
-        attacker
-            .send(TMessage::Text(
-                serde_json::to_string(&security_registration("machine_victim"))
-                    .unwrap()
-                    .into(),
-            ))
-            .await
-            .unwrap();
-        let ack: RegisterPairingPinAck = receive_json(&mut attacker).await;
-        assert_eq!(
-            ack.status,
-            "Machine ID does not match this control identity"
-        );
-        assert_eq!(
-            state.inner.control_channels.lock()["machine_victim"].generation,
-            victim_generation
-        );
-        assert!(state.inner.pairings.lock().is_empty());
         server.abort();
     }
 
@@ -8340,93 +7761,13 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn test_security_fleet_pin_brute_force_lockout() {
-        let state = test_state(vec![]);
-        let (generation, mut notices, _grants) =
-            state.register_control_channel("machine_alpha".into());
-        assert!(state
-            .register_pairing(
-                "machine_alpha",
-                generation,
-                security_registration("machine_alpha")
-            )
-            .is_ok());
-        for pin in ["000001", "000002", "000003", "000004", "000005"] {
-            assert_eq!(security_claim(&state, pin).await, StatusCode::NOT_FOUND);
-        }
-        // A locked-out source is told it is rate limited, not that its code was wrong.
-        assert_eq!(
-            security_claim(&state, "123456").await,
-            StatusCode::TOO_MANY_REQUESTS
-        );
-        let admission = state.inner.pairing_admission.lock();
-        let tracker = &admission[&"192.0.2.1".parse::<IpAddr>().unwrap()];
-        assert_eq!(tracker.failures, 5);
-        assert!(tracker.locked_until.is_some());
-        assert_eq!(
-            state.inner.pairings.lock()["123456"].state,
-            PairingState::Ready
-        );
-        assert!(state.inner.pending_sessions.lock().is_empty());
-        assert!(matches!(
-            notices.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_security_expired_pin_claim_rejected() {
-        let state = test_state(vec![]);
-        let (generation, mut notices, _grants) =
-            state.register_control_channel("machine_alpha".into());
-        let mut expired = security_registration("machine_alpha");
-        expired.expires_at = current_time_secs() - 10;
-        assert!(state
-            .register_pairing("machine_alpha", generation, expired)
-            .is_err());
-        assert_eq!(
-            security_claim(&state, "123456").await,
-            StatusCode::NOT_FOUND
-        );
-        assert!(state
-            .register_pairing(
-                "machine_alpha",
-                generation,
-                security_registration("machine_alpha")
-            )
-            .is_ok());
-        // Exercise claim-time expiration as well as registration-time rejection, without waiting.
-        state
-            .inner
-            .pairings
-            .lock()
-            .get_mut("123456")
-            .unwrap()
-            .registration
-            .expires_at = current_time_secs() - 10;
-        assert_eq!(
-            security_claim(&state, "123456").await,
-            StatusCode::NOT_FOUND
-        );
-        assert_eq!(
-            state.inner.pairings.lock()["123456"].state,
-            PairingState::Ready
-        );
-        assert!(state.inner.pending_sessions.lock().is_empty());
-        assert!(matches!(
-            notices.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-    }
-
-    #[tokio::test]
     async fn test_security_role_swap_prevention() {
         let state = test_state(vec![]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
         let (mut daemon, auth) =
             authenticate(&base, &identity(33, "machine_alpha"), false, false).await;
         assert!(auth.success);
-        register_security_pin(&mut daemon, "machine_alpha").await;
+        control_barrier(&mut daemon).await;
         for path in [
             "/host/machine_alpha/api/v1/events",
             "/host/machine_alpha/api/v1/terminal/t1",
@@ -8480,7 +7821,7 @@ pub(crate) mod tests {
             authenticate(&base, &second, false, false),
         );
         assert!(a.success && b.success);
-        register_security_pin(&mut daemon_1, "daemon_1").await;
+        control_barrier(&mut daemon_1).await;
         allocate(&mut daemon_2).await; // Registration barrier on the second real socket.
                                        // Observe dispatch at the actual mpsc boundary. Retain the original sender so
                                        // daemon_2 remains connected; no elapsed-time absence assertion is needed.
@@ -8489,17 +7830,15 @@ pub(crate) mod tests {
             let mut channels = state.inner.control_channels.lock();
             std::mem::replace(&mut channels.get_mut("daemon_2").unwrap().tx, capture)
         };
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-        let request = client
-            .post(format!(
-                "{}/api/v1/pair/exchange",
-                base.replace("ws://", "http://")
-            ))
-            .body(r#"{"pin":"123456","deviceName":"isolated-client"}"#)
-            .send();
+        let request = proxy_http(
+            &state,
+            "daemon_1",
+            None,
+            Method::GET,
+            "/api/v1/devices",
+            HeaderMap::new(),
+            Vec::new(),
+        );
         let daemon = async {
             let notice: IncomingSessionNotice = receive_json(&mut daemon_1).await;
             let (mut data, _) = tokio_tungstenite::connect_async(format!(
@@ -8513,14 +7852,11 @@ pub(crate) mod tests {
                 .unwrap()
                 .unwrap()
                 .unwrap();
-            let raw = String::from_utf8(frame.into_data().to_vec()).unwrap();
-            assert!(raw.starts_with("POST /api/v1/pair/exchange HTTP/1.1\r\n"));
-            let body: serde_json::Value =
-                serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
-            assert_eq!(body["code"], "security-pairing-secret");
-            assert_eq!(body["deviceName"], "isolated-client");
+            assert!(frame
+                .into_data()
+                .starts_with(b"GET /api/v1/devices HTTP/1.1\r\n"));
             data.send(TMessage::Binary(
-                b"HTTP/1.1 200 OK\r\nContent-Length: 29\r\n\r\n{\"token\":\"test-device-token\"}"
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]"
                     .to_vec()
                     .into(),
             ))
@@ -8536,12 +7872,11 @@ pub(crate) mod tests {
         let response = response.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
-            response.text().await.unwrap(),
-            r#"{"token":"test-device-token"}"#
-        );
-        assert_eq!(
-            state.inner.pairings.lock()["123456"].state,
-            PairingState::Consumed
+            to_bytes(response.into_body(), MAX_MESSAGE_SIZE)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"[]"
         );
         // Plaintext `/host/*` routes on both daemons are refused with 426 E2E_REQUIRED and
         // never dispatch to daemon_2.
@@ -8593,10 +7928,8 @@ pub(crate) mod tests {
         assert_eq!(device_bearer(&headers), None);
     }
 
-    /// `claim_pairing` validates against a control generation and then releases the
-    /// lock; dispatch happens afterwards and picks the then-current channel. If the
-    /// owner reconnects inside that window, the replacement must not be handed a claim
-    /// it never authorized, so dispatch re-checks the generation the claim carried.
+    /// A caller that authorized against one control generation must not be dispatched to a
+    /// replacement channel, so dispatch re-checks the generation the caller carries.
     #[tokio::test]
     async fn test_relay_dispatch_rejects_a_replaced_control_channel() {
         let state = test_state(vec![]);
@@ -8611,7 +7944,7 @@ pub(crate) mod tests {
             },
         );
 
-        // A claim carrying a superseded generation must be refused outright.
+        // A superseded generation must be refused outright.
         assert_eq!(
             state.open_session_channel_at(machine, Some(4)).await.err(),
             Some(StatusCode::GONE),
@@ -8637,187 +7970,6 @@ pub(crate) mod tests {
         // Dropping the owning future (not a Pin reference) runs SessionGuard.
         drop(dispatch);
         assert!(state.inner.pending_sessions.lock().is_empty());
-    }
-
-    #[test]
-    fn test_relay_pairing_claim_uses_relay_generation_not_client_attempt_counter() {
-        // relay_client.rs starts each coordinator's pairing-attempt counter at 0 and
-        // bumps it per attempt, so every machine's FIRST pairing sends attempt 1. The
-        // relay allocates control generations from a relay-wide counter that session
-        // allocation also advances. Comparing those two numbers made an ordinary second
-        // machine's first pairing fail, so the claim must use the relay-stamped value.
-        let state = test_state(vec![]);
-
-        // A first machine occupies the relay, advancing the relay-wide counter.
-        let (first_tx, _first_rx) = mpsc::channel(1);
-        let first_generation = 1;
-        state.inner.control_channels.lock().insert(
-            "machine-one".to_owned(),
-            ControlChannel {
-                generation: first_generation,
-                tx: first_tx,
-                capabilities: Arc::default(),
-            },
-        );
-
-        // A second machine connects later, so its control generation is NOT 1.
-        let second_generation = 9;
-        let (second_tx, _second_rx) = mpsc::channel(1);
-        state.inner.control_channels.lock().insert(
-            "machine-two".to_owned(),
-            ControlChannel {
-                generation: second_generation,
-                tx: second_tx,
-                capabilities: Arc::default(),
-            },
-        );
-
-        // Its very first pairing attempt is client attempt 1.
-        state
-            .register_pairing(
-                "machine-two",
-                second_generation,
-                RegisterPairingPin {
-                    generation: Some(1),
-                    machine_id: "machine-two".into(),
-                    pin: "778899".into(),
-                    pairing_token: "machine-two-first-pairing".into(),
-                    expires_at: current_time_secs() + 120,
-                },
-            )
-            .unwrap();
-
-        let request = PublicPairExchangeRequest {
-            pin: Some("778899".into()),
-            code: None,
-            pairing_token: None,
-            device_name: "second-device".into(),
-            installation_id: None,
-            attach_public_key: None,
-        };
-        let claim = state
-            .claim_pairing("127.0.0.1".parse().unwrap(), &request, None)
-            .expect("an ordinary first pairing from a second machine must succeed");
-        assert_eq!(claim.machine_id, "machine-two");
-
-        // An omitted client attempt number must not become a bypass either: the claim
-        // is gated on the relay's own generation, so replacing the owner still revokes.
-        state
-            .register_pairing(
-                "machine-one",
-                first_generation,
-                RegisterPairingPin {
-                    generation: None,
-                    machine_id: "machine-one".into(),
-                    pin: "112233".into(),
-                    pairing_token: "machine-one-null-generation".into(),
-                    expires_at: current_time_secs() + 120,
-                },
-            )
-            .unwrap();
-        let (replacement_tx, _replacement_rx) = mpsc::channel(1);
-        state.inner.control_channels.lock().insert(
-            "machine-one".to_owned(),
-            ControlChannel {
-                generation: first_generation + 100,
-                tx: replacement_tx,
-                capabilities: Arc::default(),
-            },
-        );
-        let stale_request = PublicPairExchangeRequest {
-            pin: Some("112233".into()),
-            code: None,
-            pairing_token: None,
-            device_name: "stale-device".into(),
-            installation_id: None,
-            attach_public_key: None,
-        };
-        assert_eq!(
-            state
-                .claim_pairing("127.0.0.4".parse().unwrap(), &stale_request, None)
-                .err(),
-            Some(StatusCode::NOT_FOUND),
-            "an omitted client generation must not bypass the relay generation check"
-        );
-    }
-
-    #[test]
-    fn test_relay_pairing_claim_requires_the_live_control_identity() {
-        // The exchange hands back credentials attributed to the registering machine.
-        // That attribution is only sound while the registering machine is still the
-        // live control identity for the generation it registered under.
-        let state = test_state(vec![]);
-        let machine = "exchange-machine";
-        let (tx, _rx) = mpsc::channel(1);
-        state.inner.control_channels.lock().insert(
-            machine.to_owned(),
-            ControlChannel {
-                generation: 3,
-                tx,
-                capabilities: Arc::default(),
-            },
-        );
-
-        let registration = RegisterPairingPin {
-            generation: Some(3),
-            machine_id: machine.into(),
-            pin: "525354".into(),
-            pairing_token: "exchange-pairing-token".into(),
-            expires_at: current_time_secs() + 120,
-        };
-        state.register_pairing(machine, 3, registration).unwrap();
-
-        let request = PublicPairExchangeRequest {
-            pin: Some("525354".into()),
-            code: None,
-            pairing_token: None,
-            device_name: "test-device".into(),
-            installation_id: None,
-            attach_public_key: None,
-        };
-        let ip: IpAddr = "127.0.0.1".parse().unwrap();
-
-        // The registering control channel is replaced before the code is exchanged.
-        let (new_tx, _new_rx) = mpsc::channel(1);
-        state.inner.control_channels.lock().insert(
-            machine.to_owned(),
-            ControlChannel {
-                generation: 4,
-                tx: new_tx,
-                capabilities: Arc::default(),
-            },
-        );
-        assert_eq!(
-            state.claim_pairing(ip, &request, None).err(),
-            Some(StatusCode::NOT_FOUND),
-            "a pairing registered by a superseded control identity must not be claimable"
-        );
-
-        // And with no control channel at all, the identity cannot be vouched for.
-        state.inner.control_channels.lock().remove(machine);
-        assert_eq!(
-            state
-                .claim_pairing("127.0.0.2".parse().unwrap(), &request, None)
-                .err(),
-            Some(StatusCode::NOT_FOUND),
-            "a pairing for a departed control identity must not be claimable"
-        );
-
-        // Restoring the exact registering generation makes it claimable again, so the
-        // guard is about identity liveness rather than blanket refusal.
-        let (restored_tx, _restored_rx) = mpsc::channel(1);
-        state.inner.control_channels.lock().insert(
-            machine.to_owned(),
-            ControlChannel {
-                generation: 3,
-                tx: restored_tx,
-                capabilities: Arc::default(),
-            },
-        );
-        let claim = state
-            .claim_pairing("127.0.0.3".parse().unwrap(), &request, None)
-            .expect("live control identity must be able to complete the exchange");
-        assert_eq!(claim.machine_id, machine);
     }
 
     #[test]
@@ -8978,154 +8130,6 @@ pub(crate) mod tests {
             RelayState::new_with_key_store(vec![], &corrupt).is_err(),
             "an invalid persisted public key must be rejected on load"
         );
-    }
-
-    #[test]
-    fn test_relay_register_pairing_is_idempotent_for_identical_retries() {
-        // A lost ACK makes the daemon re-send the SAME registration. That retry must
-        // report success instead of "already registered", must not duplicate the entry,
-        // and must not let another machine claim the same code.
-        let state = test_state(vec![]);
-        let machine = "retry-machine";
-        let (tx, _rx) = mpsc::channel(1);
-        state.inner.control_channels.lock().insert(
-            machine.to_owned(),
-            ControlChannel {
-                generation: 1,
-                tx,
-                capabilities: Arc::default(),
-            },
-        );
-
-        let registration = RegisterPairingPin {
-            generation: Some(1),
-            machine_id: machine.into(),
-            pin: "246813".into(),
-            pairing_token: "retry-pairing-secret".into(),
-            expires_at: current_time_secs() + 120,
-        };
-
-        assert!(state
-            .register_pairing(machine, 1, registration.clone())
-            .is_ok());
-        // The identical retry is satisfied, not rejected.
-        assert!(
-            state
-                .register_pairing(machine, 1, registration.clone())
-                .is_ok(),
-            "an identical re-registration must be idempotent"
-        );
-        // Exactly one entry exists for that PIN.
-        assert_eq!(
-            state
-                .inner
-                .pairings
-                .lock()
-                .values()
-                .filter(|p| p.registration.pin == "246813")
-                .count(),
-            1
-        );
-
-        // A DIFFERENT machine presenting the same PIN is still refused.
-        let (other_tx, _other_rx) = mpsc::channel(1);
-        state.inner.control_channels.lock().insert(
-            "other-machine".to_owned(),
-            ControlChannel {
-                generation: 1,
-                tx: other_tx,
-                capabilities: Arc::default(),
-            },
-        );
-        let mut hijack = registration.clone();
-        hijack.machine_id = "other-machine".into();
-        hijack.pairing_token = "other-pairing-secret".into();
-        assert!(
-            state.register_pairing("other-machine", 1, hijack).is_err(),
-            "a different machine must not claim an active pairing code"
-        );
-    }
-
-    #[test]
-    fn test_relay_register_pairing_caps_lease_lifetime() {
-        // A 6-digit numeric code is only safe as a short lease, so a client-supplied
-        // far-future expiry must be refused rather than trusted.
-        let state = test_state(vec![]);
-        let machine = "lease-machine";
-        // Hold the receiver so the channel stays open for the duration of the test.
-        let (tx, _rx) = mpsc::channel(1);
-        state.inner.control_channels.lock().insert(
-            machine.to_owned(),
-            ControlChannel {
-                generation: 1,
-                tx,
-                capabilities: Arc::default(),
-            },
-        );
-
-        let registration = |expires_at: u64| RegisterPairingPin {
-            generation: Some(1),
-            machine_id: machine.into(),
-            pin: "654321".into(),
-            pairing_token: "lease-pairing-secret".into(),
-            expires_at,
-        };
-
-        // A day-long lease is rejected outright.
-        assert!(state
-            .register_pairing(machine, 1, registration(current_time_secs() + 86_400))
-            .is_err());
-        // Exceeding the cap by more than the clock-skew allowance is still rejected.
-        assert!(state
-            .register_pairing(
-                machine,
-                1,
-                registration(
-                    current_time_secs() + MAX_PAIRING_LEASE + PAIRING_CLOCK_SKEW_TOLERANCE + 1
-                )
-            )
-            .is_err());
-        // A lease inside the cap is accepted, so the guard is not simply refusing everything.
-        assert!(state
-            .register_pairing(
-                machine,
-                1,
-                registration(current_time_secs() + MAX_PAIRING_LEASE - 5)
-            )
-            .is_ok());
-    }
-
-    #[test]
-    fn a_full_lease_from_a_daemon_whose_clock_runs_ahead_is_accepted_and_capped() {
-        // A daemon asks for the full lease on its own clock. When that clock is a couple
-        // of seconds ahead of the relay, the expiry lands just past the relay's cap; the
-        // relay must still register the code, holding it to the cap on its own clock.
-        let state = test_state(vec![]);
-        let machine = "skewed-machine";
-        let (tx, _rx) = mpsc::channel(1);
-        state.inner.control_channels.lock().insert(
-            machine.to_owned(),
-            ControlChannel {
-                generation: 1,
-                tx,
-                capabilities: Arc::default(),
-            },
-        );
-        let daemon_clock_lead = 2;
-        let registration = RegisterPairingPin {
-            generation: Some(1),
-            machine_id: machine.into(),
-            pin: "246810".into(),
-            pairing_token: "skewed-pairing-token".into(),
-            expires_at: current_time_secs() + daemon_clock_lead + MAX_PAIRING_LEASE,
-        };
-        state
-            .register_pairing(machine, 1, registration)
-            .expect("a full lease from a slightly fast daemon clock must register");
-        let stored = state.inner.pairings.lock()["246810"]
-            .registration
-            .expires_at;
-        assert!(stored <= current_time_secs() + MAX_PAIRING_LEASE);
     }
 
     #[tokio::test]
@@ -9957,7 +8961,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn coordinator_pairs_through_relay_to_real_gateway() {
+    fn a_granted_device_reaches_a_real_gateway_through_the_relay() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -9998,14 +9002,24 @@ pub(crate) mod tests {
         )
         .with_enrollment_token("test-machine-token")
         .with_auth_manager((*state.auth_manager).clone());
-        let coordinator = client.pairing_coordinator();
-        let control = tokio::spawn(async move { client.run().await });
+        let control_client = client.clone();
+        let control = tokio::spawn(async move { control_client.run().await });
         let workspace = tempfile::tempdir().unwrap();
         let outcome = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(async {
-            let session = coordinator
-                .generate_pairing(Duration::from_secs(60))
+            // Given a machine that serves its relay control channel.
+            timeout(
+                Duration::from_secs(10),
+                client
+                    .subscribe_lease_capability()
+                    .wait_for(Option::is_some),
+            )
+            .await
+            .expect("the control session was accepted in time")
+            .unwrap();
+            client
+                .allocate_opaque_session()
                 .await
-                .unwrap();
+                .expect("the relay serves this machine's control channel");
             let http = reqwest::Client::builder()
                 .timeout(Duration::from_secs(5))
                 .build()
@@ -10016,13 +9030,23 @@ pub(crate) mod tests {
             })
             .await
             .unwrap();
-            let url = format!("{}/api/v1/pair/exchange", base.replace("ws://", "http://"));
+            let grant = "account-grant";
+            state
+                .auth_manager
+                .register_scoped_pairing_capability_with_attach(
+                    grant,
+                    crate::remote::auth::DevicePermission::Control,
+                    crate::remote::auth::DeviceAccessScope::Mirror,
+                    Some(client_pubkey.clone()),
+                )
+                .unwrap();
+            let url = format!("http://{gateway_addr}/api/v1/pair/exchange");
             let response = http
                 .post(&url)
                 .header("content-type", "application/json")
                 .body(
                     serde_json::json!({
-                        "code": session.pairing_token,
+                        "code": grant,
                         "deviceName": "real browser",
                         "attachPublicKey": client_pubkey,
                     })
@@ -10070,7 +9094,7 @@ pub(crate) mod tests {
             }
             assert!(state
                 .auth_manager
-                .exchange_pairing_code(&session.pairing_token, "replay")
+                .exchange_pairing_code(grant, "replay")
                 .is_err());
 
             let device_token = body["token"].as_str().unwrap().to_owned();
@@ -10193,191 +9217,6 @@ pub(crate) mod tests {
         println!("R4 PTY cleanup: owned sessions explicitly closed; listeners/reverse joined; private workspace removed");
         if let Err(panic) = outcome {
             std::panic::resume_unwind(panic);
-        }
-    }
-
-    #[tokio::test]
-    async fn test_relay_pair_exchange_success() {
-        let (base, server) = spawn_test_relay().await;
-        let (mut control, auth) =
-            authenticate(&base, &identity(9, "pair-machine"), false, false).await;
-        assert!(auth.success);
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-        for (pin, token, route, credential) in [
-            (
-                "123456",
-                "pairing-secret-one",
-                "/api/v1/pair/exchange",
-                serde_json::json!({"pin":"123456"}),
-            ),
-            (
-                "345678",
-                "pairing-secret-three",
-                "/api/v1/pair/exchange",
-                serde_json::json!({"code":"345678"}),
-            ),
-            (
-                "456789",
-                "pairing-secret-four",
-                "/api/v1/pair/exchange",
-                serde_json::json!({"code":"pairing-secret-four"}),
-            ),
-        ] {
-            let registration = RegisterPairingPin {
-                generation: None,
-                pin: pin.into(),
-                pairing_token: token.into(),
-                machine_id: "pair-machine".into(),
-                expires_at: current_time_secs() + 60,
-            };
-            control
-                .send(TMessage::Text(
-                    serde_json::to_string(&registration).unwrap().into(),
-                ))
-                .await
-                .unwrap();
-            let ack: RegisterPairingPinAck = receive_json(&mut control).await;
-            assert_eq!(ack.status, "ready");
-            let mut payload = credential;
-            payload["deviceName"] = "test-device".into();
-            payload["installationId"] = "test-inst-uuid-1234".into();
-            payload["attachPublicKey"] = "test-attach-key".into();
-            let url = format!("{}{route}", base.replace("ws://", "http://"));
-            let request = client
-                .post(&url)
-                .header("content-type", "application/json")
-                .body(payload.to_string())
-                .send();
-            let daemon = async {
-                let notice: IncomingSessionNotice = receive_json(&mut control).await;
-                let (mut data, _) = tokio_tungstenite::connect_async(format!(
-                    "{base}/tunnel/data/{}",
-                    notice.session_id
-                ))
-                .await
-                .unwrap();
-                let frame = timeout(Duration::from_secs(5), data.next())
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .unwrap();
-                let raw = String::from_utf8(frame.into_data().to_vec()).unwrap();
-                assert!(raw.starts_with("POST /api/v1/pair/exchange HTTP/1.1\r\n"));
-                let body: serde_json::Value =
-                    serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
-                assert_eq!(body["code"], token);
-                assert_eq!(body["deviceName"], "test-device");
-                assert_eq!(body["installationId"], "test-inst-uuid-1234");
-                // The client's attach key reaches the machine, which decides whether to bind it.
-                assert_eq!(body["attachPublicKey"], "test-attach-key");
-                let body = br#"{"token":"device-token"}"#;
-                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Daemon: yes\r\nContent-Length: {}\r\n\r\n", body.len());
-                data.send(TMessage::Binary(response.into_bytes().into()))
-                    .await
-                    .unwrap();
-                data.send(TMessage::Binary(body.to_vec().into()))
-                    .await
-                    .unwrap();
-                // The relay keeps the keep-alive channel for reuse; hang up cleanly.
-                data.close(None).await.unwrap();
-            };
-            let (response, ()) = tokio::join!(request, daemon);
-            let response = response.unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            assert_eq!(response.headers()["x-daemon"], "yes");
-            let body: serde_json::Value =
-                serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
-            assert_eq!(body["token"], "device-token");
-            let replay = client
-                .post(url)
-                .body(payload.to_string())
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(replay.status(), StatusCode::NOT_FOUND);
-        }
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn test_relay_pair_exchange_unknown_pin_returns_404() {
-        let (base, server) = spawn_test_relay().await;
-        let response = reqwest::Client::new()
-            .post(format!(
-                "{}/api/v1/pair/exchange",
-                base.replace("ws://", "http://")
-            ))
-            .timeout(Duration::from_secs(5))
-            .body(r#"{"pin":"000000","deviceName":"test"}"#)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn test_relay_pair_exchange_lockout_after_failures() {
-        let (base, server) = spawn_test_relay().await;
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-        for attempt in 0..6 {
-            let response = client
-                .post(format!(
-                    "{}/api/v1/pair/exchange",
-                    base.replace("ws://", "http://")
-                ))
-                .header("x-forwarded-for", format!("192.0.2.{attempt}"))
-                .body(r#"{"pin":"000000","deviceName":"test"}"#)
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(
-                response.status(),
-                if attempt < 5 {
-                    StatusCode::NOT_FOUND
-                } else {
-                    StatusCode::TOO_MANY_REQUESTS
-                }
-            );
-            if attempt == 5 {
-                let retry_after: u64 = response
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(|value| value.parse().ok())
-                    .expect("a lockout names when to retry");
-                assert!((1..=ADMISSION_WINDOW.as_secs()).contains(&retry_after));
-                let body: serde_json::Value = response.json().await.unwrap();
-                assert_eq!(body["code"], "pairing_rate_limited");
-            }
-        }
-        server.abort();
-    }
-
-    #[test]
-    fn rejects_registration_when_capability_format_is_invalid() {
-        // Given an authenticated machine and malformed capabilities.
-        for token in [
-            "short",
-            "abcdefghijklmnop_",
-            "abcdefghijklmnop/",
-            "éabcdefghijklmnop",
-            &"a".repeat(65),
-        ] {
-            let state = test_state(vec![]);
-            let (generation, _notices, _grants) = state.register_control_channel("machine".into());
-            let mut registration = security_registration("machine");
-            registration.pairing_token = token.into();
-            // When registering the pairing capability.
-            let result = state.register_pairing("machine", generation, registration);
-            // Then the registration is rejected.
-            assert!(result.is_err(), "accepted {token}");
         }
     }
 
@@ -10911,29 +9750,26 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_sweeper_prunes_expired_pairing_admission_trackers() {
+    fn the_sweeper_prunes_expired_admission_trackers() {
         let state = test_state(vec![]);
         let ip: IpAddr = "192.0.2.9".parse().unwrap();
         let expired = Instant::now()
             .checked_sub(ADMISSION_WINDOW + Duration::from_secs(1))
             .unwrap();
-        for map in [&state.inner.admission, &state.inner.pairing_admission] {
-            map.lock().insert(
-                ip,
-                AttemptTracker {
-                    started: expired,
-                    attempts: 3,
-                    failures: 3,
-                    locked_until: None,
-                },
-            );
-        }
+        state.inner.admission.lock().insert(
+            ip,
+            AttemptTracker {
+                started: expired,
+                attempts: 3,
+                failures: 3,
+                locked_until: None,
+            },
+        );
         // Admitting another address no longer scans the map; the sweeper owns pruning.
         assert!(state.admit("192.0.2.10".parse().unwrap(), Instant::now()));
         assert!(state.inner.admission.lock().contains_key(&ip));
         state.sweep_expired_sessions();
         assert!(!state.inner.admission.lock().contains_key(&ip));
-        assert!(!state.inner.pairing_admission.lock().contains_key(&ip));
     }
 
     #[tokio::test]
@@ -11464,8 +10300,8 @@ pub(crate) mod tests {
             .unwrap();
 
         for (endpoint, send_origin) in [
-            ("/api/v1/pair/exchange", false),
-            ("/api/v1/pair/exchange", true),
+            ("/api/v1/attach/session", false),
+            ("/api/v1/attach/session", true),
             ("/host/m1/api/v1/workspace/state", false),
             ("/host/m1/api/v1/workspace/state", true),
         ] {
@@ -11513,7 +10349,7 @@ pub(crate) mod tests {
 
         // Verify actual requests also carry the CORS headers
         let res = client
-            .post(format!("{http_base}/api/v1/pair/exchange"))
+            .post(format!("{http_base}/api/v1/attach/session"))
             .body("{}")
             .send()
             .await
@@ -11633,609 +10469,6 @@ pub(crate) mod tests {
         );
 
         server.abort();
-    }
-
-    #[tokio::test]
-    async fn test_p01_regression_pair_exchange_5xx_failure_allows_retry() {
-        let state = test_state(vec![]);
-        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let owner = identity(41, "p01_daemon_5xx");
-        let (mut daemon_control, auth) = authenticate(&base, &owner, false, false).await;
-        assert!(auth.success);
-        register_security_pin(&mut daemon_control, "p01_daemon_5xx").await;
-
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-
-        // 1. First attempt: client claims PIN, downstream daemon responds with 500
-        let request1 = client
-            .post(format!(
-                "{}/api/v1/pair/exchange",
-                base.replace("ws://", "http://")
-            ))
-            .body(r#"{"pin":"123456","deviceName":"retry-client"}"#)
-            .send();
-
-        let daemon_handle_500 = async {
-            let notice: IncomingSessionNotice = receive_json(&mut daemon_control).await;
-            let (mut data, _) = tokio_tungstenite::connect_async(format!(
-                "{base}/tunnel/data/{}",
-                notice.session_id
-            ))
-            .await
-            .unwrap();
-            let _frame = timeout(Duration::from_secs(5), data.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            data.send(TMessage::Binary(
-                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    .to_vec()
-                    .into(),
-            ))
-            .await
-            .unwrap();
-            let _ = timeout(Duration::from_secs(5), data.next()).await;
-        };
-
-        let (res1, ()) = timeout(Duration::from_secs(5), async {
-            tokio::join!(request1, daemon_handle_500)
-        })
-        .await
-        .unwrap();
-        let res1 = res1.unwrap();
-        assert_eq!(res1.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
-
-        // Pre-fix code leaves the registration in Claimed; post-fix rolls back to Ready.
-        assert_eq!(
-            state.inner.pairings.lock()["123456"].state,
-            PairingState::Ready,
-            "registration must roll back to Ready after downstream 5xx failure"
-        );
-
-        // 2. Retry with the SAME PIN: downstream daemon succeeds with 200 OK
-        let request2 = client
-            .post(format!(
-                "{}/api/v1/pair/exchange",
-                base.replace("ws://", "http://")
-            ))
-            .body(r#"{"pin":"123456","deviceName":"retry-client"}"#)
-            .send();
-
-        let base_clone = base.clone();
-        let daemon_task = tokio::spawn(async move {
-            let notice: IncomingSessionNotice = receive_json(&mut daemon_control).await;
-            let (mut data, _) = tokio_tungstenite::connect_async(format!(
-                "{base_clone}/tunnel/data/{}",
-                notice.session_id
-            ))
-            .await
-            .unwrap();
-            let frame = timeout(Duration::from_secs(5), data.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            let raw = String::from_utf8(frame.into_data().to_vec()).unwrap();
-            assert!(raw.starts_with("POST /api/v1/pair/exchange HTTP/1.1\r\n"));
-            data.send(TMessage::Binary(
-                b"HTTP/1.1 200 OK\r\nContent-Length: 29\r\nConnection: close\r\n\r\n{\"token\":\"test-device-token\"}"
-                    .to_vec()
-                    .into(),
-            ))
-            .await
-            .unwrap();
-            let _ = timeout(Duration::from_secs(5), data.next()).await;
-        });
-
-        let res2 = request2.await.unwrap();
-        assert_eq!(res2.status(), reqwest::StatusCode::OK);
-        assert_eq!(
-            res2.text().await.unwrap(),
-            r#"{"token":"test-device-token"}"#
-        );
-        daemon_task.await.unwrap();
-        assert_eq!(
-            state.inner.pairings.lock()["123456"].state,
-            PairingState::Consumed
-        );
-
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn a_host_accepted_exchange_with_an_unreadable_answer_still_spends_the_code() {
-        let state = test_state(vec![]);
-        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let owner = identity(43, "p01_daemon_garbled");
-        let (mut daemon_control, auth) = authenticate(&base, &owner, false, false).await;
-        assert!(auth.success);
-        register_security_pin(&mut daemon_control, "p01_daemon_garbled").await;
-        let claim = security_claim(&state, "123456");
-        let host = async {
-            let notice: IncomingSessionNotice = receive_json(&mut daemon_control).await;
-            let (mut data, _) = tokio_tungstenite::connect_async(format!(
-                "{base}/tunnel/data/{}",
-                notice.session_id
-            ))
-            .await
-            .unwrap();
-            let _request = timeout(Duration::from_secs(5), data.next()).await.unwrap();
-            // The host consumed the code and answered 2xx, but the body is not a token.
-            data.send(TMessage::Binary(
-                b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nnot json"
-                    .to_vec()
-                    .into(),
-            ))
-            .await
-            .unwrap();
-            let _ = timeout(Duration::from_secs(5), data.next()).await;
-        };
-        let (status, ()) = tokio::join!(claim, host);
-        assert_eq!(status, StatusCode::BAD_GATEWAY);
-        assert_eq!(
-            state.inner.pairings.lock()["123456"].state,
-            PairingState::Consumed,
-            "a code the host already consumed must not be offered again"
-        );
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn test_p01_regression_pair_exchange_transport_error_allows_retry() {
-        let state = test_state(vec![]);
-        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let owner = identity(42, "p01_daemon_transport");
-        let (mut daemon_control, auth) = authenticate(&base, &owner, false, false).await;
-        assert!(auth.success);
-        register_security_pin(&mut daemon_control, "p01_daemon_transport").await;
-
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-
-        // 1. First attempt: downstream daemon closes data connection without sending HTTP response
-        let request1 = client
-            .post(format!(
-                "{}/api/v1/pair/exchange",
-                base.replace("ws://", "http://")
-            ))
-            .body(r#"{"pin":"123456","deviceName":"retry-client"}"#)
-            .send();
-
-        let daemon_handle_disconnect = async {
-            let notice: IncomingSessionNotice = receive_json(&mut daemon_control).await;
-            let (data, _) = tokio_tungstenite::connect_async(format!(
-                "{base}/tunnel/data/{}",
-                notice.session_id
-            ))
-            .await
-            .unwrap();
-            drop(data);
-        };
-
-        let (res1, ()) = timeout(Duration::from_secs(5), async {
-            tokio::join!(request1, daemon_handle_disconnect)
-        })
-        .await
-        .unwrap();
-        let res1 = res1.unwrap();
-        assert_eq!(res1.status(), reqwest::StatusCode::BAD_GATEWAY);
-
-        // Pre-fix code leaves the registration in Claimed; post-fix rolls back to Ready.
-        assert_eq!(
-            state.inner.pairings.lock()["123456"].state,
-            PairingState::Ready,
-            "registration must roll back to Ready after transport error"
-        );
-
-        // 2. Retry with the SAME PIN: downstream daemon succeeds with 200 OK
-        let request2 = client
-            .post(format!(
-                "{}/api/v1/pair/exchange",
-                base.replace("ws://", "http://")
-            ))
-            .body(r#"{"pin":"123456","deviceName":"retry-client"}"#)
-            .send();
-
-        let base_clone = base.clone();
-        let daemon_task = tokio::spawn(async move {
-            let notice: IncomingSessionNotice = receive_json(&mut daemon_control).await;
-            let (mut data, _) = tokio_tungstenite::connect_async(format!(
-                "{base_clone}/tunnel/data/{}",
-                notice.session_id
-            ))
-            .await
-            .unwrap();
-            let frame = timeout(Duration::from_secs(5), data.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            let raw = String::from_utf8(frame.into_data().to_vec()).unwrap();
-            assert!(raw.starts_with("POST /api/v1/pair/exchange HTTP/1.1\r\n"));
-            data.send(TMessage::Binary(
-                b"HTTP/1.1 200 OK\r\nContent-Length: 29\r\n\r\n{\"token\":\"test-device-token\"}"
-                    .to_vec()
-                    .into(),
-            ))
-            .await
-            .unwrap();
-            let _ = timeout(Duration::from_secs(5), data.next()).await;
-        });
-
-        let res2 = request2.await.unwrap();
-        assert_eq!(res2.status(), reqwest::StatusCode::OK);
-        assert_eq!(
-            res2.text().await.unwrap(),
-            r#"{"token":"test-device-token"}"#
-        );
-        daemon_task.await.unwrap();
-        assert_eq!(
-            state.inner.pairings.lock()["123456"].state,
-            PairingState::Consumed
-        );
-
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn test_p01_edge_concurrent_double_claim_exactly_one_wins() {
-        let state = test_state(vec![]);
-        let (generation, _notices, _grants) =
-            state.register_control_channel("machine_alpha".into());
-        assert!(state
-            .register_pairing(
-                "machine_alpha",
-                generation,
-                security_registration("machine_alpha"),
-            )
-            .is_ok());
-
-        let req1 = PublicPairExchangeRequest {
-            pin: Some("123456".into()),
-            code: None,
-            pairing_token: None,
-            device_name: "client-one".into(),
-            installation_id: None,
-            attach_public_key: None,
-        };
-        let req2 = PublicPairExchangeRequest {
-            pin: Some("123456".into()),
-            code: None,
-            pairing_token: None,
-            device_name: "client-two".into(),
-            installation_id: None,
-            attach_public_key: None,
-        };
-
-        let ip1: IpAddr = "192.0.2.10".parse().unwrap();
-        let ip2: IpAddr = "192.0.2.20".parse().unwrap();
-
-        let state1 = state.clone();
-        let state2 = state.clone();
-
-        let (claim1, claim2) = tokio::join!(
-            tokio::spawn(async move { state1.claim_pairing(ip1, &req1, None) }),
-            tokio::spawn(async move { state2.claim_pairing(ip2, &req2, None) })
-        );
-
-        let res1 = claim1.unwrap();
-        let res2 = claim2.unwrap();
-
-        let one_won = (res1.is_ok() && res2.is_err()) || (res1.is_err() && res2.is_ok());
-        assert!(
-            one_won,
-            "exactly one claim must win when two requests claim the same PIN concurrently"
-        );
-
-        let err = match (&res1, &res2) {
-            (Err(e), Ok(_)) | (Ok(_), Err(e)) => *e,
-            _ => panic!("exactly one claim must win"),
-        };
-        assert_eq!(err, StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn test_p01_edge_rollback_must_not_resurrect_consumed() {
-        let state = test_state(vec![]);
-        let (generation, _notices, _grants) =
-            state.register_control_channel("machine_alpha".into());
-        let reg = security_registration("machine_alpha");
-        assert!(state
-            .register_pairing("machine_alpha", generation, reg.clone())
-            .is_ok());
-
-        let req = PublicPairExchangeRequest {
-            pin: Some("123456".into()),
-            code: None,
-            pairing_token: None,
-            device_name: "client-consumed".into(),
-            installation_id: None,
-            attach_public_key: None,
-        };
-        let ip: IpAddr = "192.0.2.30".parse().unwrap();
-
-        let mut claim = state
-            .claim_pairing(ip, &req, None)
-            .expect("claim should succeed");
-        assert_eq!(
-            state.inner.pairings.lock()["123456"].state,
-            PairingState::Claimed
-        );
-
-        let claim_fence = claim.claim_fence;
-        // Downstream succeeds: commit marks registration as Consumed
-        claim.commit();
-        assert_eq!(
-            state.inner.pairings.lock()["123456"].state,
-            PairingState::Consumed
-        );
-
-        // Attempt rollback (e.g. from an errant stale guard or duplicate error path)
-        state.rollback_pairing("123456", &reg.pairing_token, generation, claim_fence);
-        assert_eq!(
-            state.inner.pairings.lock()["123456"].state,
-            PairingState::Consumed,
-            "rollback must never resurrect a Consumed registration back to Ready"
-        );
-
-        // A consumed registration cannot be claimed again
-        assert_eq!(
-            state.claim_pairing(ip, &req, None).err(),
-            Some(StatusCode::NOT_FOUND)
-        );
-        assert_eq!(
-            state.inner.pairings.lock()["123456"].state,
-            PairingState::Consumed
-        );
-    }
-
-    #[tokio::test]
-    async fn test_p01_edge_lease_expiry_enforced_after_rollback() {
-        let state = test_state(vec![]);
-        let (generation, _notices, _grants) =
-            state.register_control_channel("machine_alpha".into());
-        let reg = security_registration("machine_alpha");
-        assert!(state
-            .register_pairing("machine_alpha", generation, reg.clone())
-            .is_ok());
-
-        let req = PublicPairExchangeRequest {
-            pin: Some("123456".into()),
-            code: None,
-            pairing_token: None,
-            device_name: "client-expiry".into(),
-            installation_id: None,
-            attach_public_key: None,
-        };
-        let ip: IpAddr = "192.0.2.40".parse().unwrap();
-
-        // 1. Initial claim succeeds, downstream fails, rollback to Ready
-        let mut claim = state
-            .claim_pairing(ip, &req, None)
-            .expect("first claim should succeed");
-        assert_eq!(
-            state.inner.pairings.lock()["123456"].state,
-            PairingState::Claimed
-        );
-        claim.rollback();
-        assert_eq!(
-            state.inner.pairings.lock()["123456"].state,
-            PairingState::Ready
-        );
-
-        // 2. Lease expires: inject clock advance by setting expires_at into the past (no sleep)
-        state
-            .inner
-            .pairings
-            .lock()
-            .get_mut("123456")
-            .unwrap()
-            .registration
-            .expires_at = current_time_secs() - 10;
-
-        // 3. Retry after rollback MUST be rejected because lease expired
-        let ip2: IpAddr = "192.0.2.41".parse().unwrap();
-        assert_eq!(
-            state.claim_pairing(ip2, &req, None).err(),
-            Some(StatusCode::NOT_FOUND),
-            "claim must be rejected when lease expiry is reached after rollback"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_p01_edge_claim_rollback_when_already_expired_marks_expired() {
-        let state = test_state(vec![]);
-        let (generation, _notices, _grants) =
-            state.register_control_channel("machine_alpha".into());
-        let reg = security_registration("machine_alpha");
-        assert!(state
-            .register_pairing("machine_alpha", generation, reg.clone())
-            .is_ok());
-
-        let req = PublicPairExchangeRequest {
-            pin: Some("123456".into()),
-            code: None,
-            pairing_token: None,
-            device_name: "client-in-flight-expiry".into(),
-            installation_id: None,
-            attach_public_key: None,
-        };
-        let ip: IpAddr = "192.0.2.50".parse().unwrap();
-
-        let mut claim = state
-            .claim_pairing(ip, &req, None)
-            .expect("claim should succeed");
-        assert_eq!(
-            state.inner.pairings.lock()["123456"].state,
-            PairingState::Claimed
-        );
-
-        // Registration lease expires while downstream exchange was in flight
-        state
-            .inner
-            .pairings
-            .lock()
-            .get_mut("123456")
-            .unwrap()
-            .registration
-            .expires_at = current_time_secs() - 10;
-
-        // Downstream fails, triggering rollback
-        claim.rollback();
-
-        // Expired registration must not become Ready
-        assert_ne!(
-            state.inner.pairings.lock()["123456"].state,
-            PairingState::Ready,
-            "expired registration must not be rolled back to Ready"
-        );
-
-        // Attempting to claim again is rejected
-        assert_eq!(
-            state.claim_pairing(ip, &req, None).err(),
-            Some(StatusCode::NOT_FOUND)
-        );
-    }
-
-    #[tokio::test]
-    async fn test_p01_edge_claim_lease_timeout_allows_reclaim() {
-        let state = test_state(vec![]);
-        let (generation, _notices, _grants) =
-            state.register_control_channel("machine_alpha".into());
-        let reg = security_registration("machine_alpha");
-        assert!(state
-            .register_pairing("machine_alpha", generation, reg.clone())
-            .is_ok());
-
-        let req = PublicPairExchangeRequest {
-            pin: Some("123456".into()),
-            code: None,
-            pairing_token: None,
-            device_name: "client-abandoned".into(),
-            installation_id: None,
-            attach_public_key: None,
-        };
-        let ip1: IpAddr = "192.0.2.60".parse().unwrap();
-        let mut claim1 = state
-            .claim_pairing(ip1, &req, None)
-            .expect("first claim should succeed");
-        assert_eq!(
-            state.inner.pairings.lock()["123456"].state,
-            PairingState::Claimed
-        );
-
-        // Disarm guard so dropping claim1 doesn't invoke rollback,
-        // simulating an abandoned in-flight claim lease (e.g. hung worker).
-        claim1.disarm();
-        drop(claim1);
-
-        assert_eq!(
-            state.inner.pairings.lock()["123456"].state,
-            PairingState::Claimed
-        );
-
-        // While claim lease is still active, another claim is refused
-        let ip2: IpAddr = "192.0.2.61".parse().unwrap();
-        assert_eq!(
-            state.claim_pairing(ip2, &req, None).err(),
-            Some(StatusCode::NOT_FOUND),
-            "concurrent claim must be refused while temporary lease is active"
-        );
-
-        // Inject clock / lease expiration: expire the claim lease
-        state
-            .inner
-            .pairings
-            .lock()
-            .get_mut("123456")
-            .unwrap()
-            .claim_expires_at = Some(Instant::now() - Duration::from_secs(1));
-
-        // Now that the temporary claim lease has expired, a subsequent claim succeeds
-        let claim2 = state
-            .claim_pairing(ip2, &req, None)
-            .expect("claim should succeed after claim lease expiry");
-        assert_eq!(
-            state.inner.pairings.lock()["123456"].state,
-            PairingState::Claimed
-        );
-        assert_ne!(claim2.claim_fence, 0);
-    }
-
-    #[tokio::test]
-    async fn test_p01_edge_stale_claim_fence_cannot_rollback_or_consume_newer_claim() {
-        let state = test_state(vec![]);
-        let (generation, _notices, _grants) =
-            state.register_control_channel("machine_alpha".into());
-        let reg = security_registration("machine_alpha");
-        assert!(state
-            .register_pairing("machine_alpha", generation, reg.clone())
-            .is_ok());
-
-        let req = PublicPairExchangeRequest {
-            pin: Some("123456".into()),
-            code: None,
-            pairing_token: None,
-            device_name: "client-fencing".into(),
-            installation_id: None,
-            attach_public_key: None,
-        };
-        let ip1: IpAddr = "192.0.2.70".parse().unwrap();
-        let mut claim1 = state
-            .claim_pairing(ip1, &req, None)
-            .expect("first claim succeeds");
-        claim1.disarm();
-        let stale_fence = claim1.claim_fence;
-        drop(claim1);
-
-        // Expire first claim lease and re-claim
-        state
-            .inner
-            .pairings
-            .lock()
-            .get_mut("123456")
-            .unwrap()
-            .claim_expires_at = Some(Instant::now() - Duration::from_secs(1));
-
-        let ip2: IpAddr = "192.0.2.71".parse().unwrap();
-        let mut claim2 = state
-            .claim_pairing(ip2, &req, None)
-            .expect("second claim succeeds");
-        let active_fence = claim2.claim_fence;
-        assert_ne!(stale_fence, active_fence);
-
-        // Stale claim tries to roll back:
-        state.rollback_pairing("123456", &reg.pairing_token, generation, stale_fence);
-        // State must still be Claimed under the active fence!
-        assert_eq!(
-            state.inner.pairings.lock()["123456"].state,
-            PairingState::Claimed
-        );
-        assert_eq!(
-            state.inner.pairings.lock()["123456"].claim_fence,
-            active_fence
-        );
-
-        // Stale claim tries to consume:
-        state.consume_pairing("123456", &reg.pairing_token, generation, stale_fence);
-        // State must still be Claimed under active fence, NOT consumed!
-        assert_eq!(
-            state.inner.pairings.lock()["123456"].state,
-            PairingState::Claimed
-        );
-
-        // Active claim commits:
-        claim2.commit();
-        assert_eq!(
-            state.inner.pairings.lock()["123456"].state,
-            PairingState::Consumed
-        );
     }
 
     #[tokio::test]
@@ -14895,52 +13128,6 @@ pub(crate) mod tests {
         (control, client, data, notice)
     }
 
-    #[tokio::test]
-    async fn a_suspended_owner_is_refused_before_the_host_mints_a_device() {
-        let tmp = tempfile::tempdir().unwrap();
-        let state = test_state(vec![]);
-        let machine_id = "suspended-pair-machine";
-        let now = crate::account::store::now_secs();
-        let account = test_suspension_account(tmp.path());
-        seed_suspension_owner(
-            &account,
-            "user-suspended-pair",
-            "user-suspended-pair-token",
-            machine_id,
-            &identity(202, machine_id).public_key,
-            Some(now.saturating_sub(crate::account::billing::entitlement::GRACE_SECS + 1000)),
-            crate::account::billing::entitlement::FREE_HOSTS as usize + 1,
-        );
-        let entitlement = crate::account::billing::routes::entitlement_for_user(
-            &account,
-            "user-suspended-pair",
-            crate::account::billing::routes::billing_now(),
-        )
-        .unwrap();
-        assert!(
-            !entitlement.remote_allowed,
-            "the fixture owner must be stopped"
-        );
-        state.set_account_state(account);
-        let (generation, mut notices, _grants) = state.register_control_channel(machine_id.into());
-        state
-            .register_pairing(machine_id, generation, security_registration(machine_id))
-            .unwrap();
-        assert_eq!(
-            security_claim(&state, "123456").await,
-            StatusCode::PAYMENT_REQUIRED
-        );
-        // The exchange never reached the host: no data channel was requested.
-        assert!(matches!(
-            notices.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-        assert_eq!(
-            state.inner.pairings.lock()["123456"].state,
-            PairingState::Ready
-        );
-    }
-
     #[test]
     fn one_unreadable_machine_or_owner_does_not_abort_the_suspension_sweep() {
         let candidates: Vec<String> = ["broken-machine", "stopped-machine", "broken-owner-machine"]
@@ -17354,5 +15541,104 @@ pub(crate) mod tests {
         );
         close_control(&state, control).await;
         relay.abort();
+    }
+
+    #[tokio::test]
+    async fn legacy_host_routes_including_bare_and_no_trailing_slash_return_426() {
+        let (base, server) = spawn_test_relay().await;
+        let http_base = base.replace("ws://", "http://");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+
+        for path in [
+            "/host/m1",
+            "/host/m1/api/v1",
+            "/host/m1/api/v1/resources",
+            "/host/m1/other",
+        ] {
+            let response = client
+                .get(format!("{http_base}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UPGRADE_REQUIRED,
+                "legacy host path {path} must return 426 E2E_REQUIRED"
+            );
+            let body: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(body["error"]["code"], "E2E_REQUIRED", "path={path}");
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn attach_session_locks_out_ip_after_repeated_device_token_refusals() {
+        let state = test_state(vec![]);
+        let (_generation, mut notices, _grants) =
+            state.register_control_channel("owned-machine".into());
+        let tmp = tempfile::tempdir().unwrap();
+        let account = test_account_state(
+            tmp.path(),
+            "user-1",
+            "user-session-token",
+            "owned-machine",
+            "other-machine",
+        );
+        let (base, server) =
+            spawn_test_relay_with_account_state(state.clone(), Some(account)).await;
+        let http_base = base.replace("ws://", "http://");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+
+        for attempt in 0..5 {
+            let request = tokio::spawn({
+                let client = client.clone();
+                let url = format!("{http_base}/api/v1/attach/session?e2e=1");
+                async move {
+                    client
+                        .post(url)
+                        .bearer_auth(format!("bad-token-{attempt}"))
+                        .json(&serde_json::json!({ "machineId": "owned-machine" }))
+                        .send()
+                        .await
+                }
+            });
+            let (line, mut data) = next_machine_request(&base, &mut notices).await;
+            assert_eq!(line, DEVICE_PROBE_REQUEST_LINE);
+            reply_http(&mut data, StatusCode::UNAUTHORIZED, b"").await;
+
+            let response = timeout(Duration::from_secs(5), request)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        // The 6th attempt from the same IP must be rejected with 429 without probing the machine.
+        let locked = client
+            .post(format!("{http_base}/api/v1/attach/session?e2e=1"))
+            .bearer_auth("bad-token-6")
+            .json(&serde_json::json!({ "machineId": "owned-machine" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(locked.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body: serde_json::Value = locked.json().await.unwrap();
+        assert_eq!(body["code"], "RATE_LIMITED");
+        assert!(matches!(
+            notices.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        server.abort();
     }
 }

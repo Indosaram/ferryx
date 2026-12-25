@@ -29,14 +29,9 @@ let generation = 0;
 let pendingMutations = 0;
 let refreshing: { readonly epoch: number; readonly promise: Promise<void> } | null = null;
 const subscribers = new Set<() => void>();
-const pairingStops = new Set<() => void>();
 
 function publish(patch: Partial<RemoteAccessState>) {
-  const previousCount = snapshot.devices.length;
   snapshot = { ...snapshot, ...patch };
-  if (snapshot.devices.length !== previousCount) {
-    for (const stop of pairingStops) stop();
-  }
   for (const listener of subscribers) listener();
 }
 
@@ -82,7 +77,6 @@ function subscribe(listener: () => void) {
     subscribers.delete(listener);
     if (subscribers.size === 0) {
       window.removeEventListener("focus", onFocus);
-      for (const stop of pairingStops) stop();
     }
   };
 }
@@ -151,36 +145,9 @@ export async function setAutoTrustDisabled(disabled: boolean) {
     publish({ autoTrustBusy: false });
   }
 }
-export function notifyPairingMinted() {
-  mutationEpoch += 1;
-  void refreshStatus();
-}
-
-/** Only a displayed, live code owns this bounded polling lease. */
-export function startPairingRefresh(expiresAt: number): () => void {
-  if (expiresAt <= Date.now()) return () => undefined;
-  // Declared before `stop` and `tick`, so both can read the handles without a TDZ window in
-  // which a synchronous callback (or the expiry timer itself) fires before assignment.
-  let timer: number | undefined;
-  let expiry: number | undefined;
-  const stop = () => {
-    if (timer !== undefined) window.clearInterval(timer);
-    if (expiry !== undefined) window.clearTimeout(expiry);
-    pairingStops.delete(stop);
-  };
-  timer = window.setInterval(() => {
-    if (Date.now() >= expiresAt) stop();
-    else void refreshStatus();
-  }, 3000);
-  expiry = window.setTimeout(stop, expiresAt - Date.now());
-  pairingStops.add(stop);
-  return stop;
-}
-
 /** Test isolation also invalidates work still awaiting an IPC response. */
 export function resetRemoteAccessStateForTests() {
   window.removeEventListener("focus", onFocus);
-  for (const stop of pairingStops) stop();
   subscribers.clear();
   generation += 1;
   mutationEpoch += 1;

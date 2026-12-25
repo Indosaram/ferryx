@@ -22,7 +22,7 @@
  * clean worktree, version newer than the installed app (an equal version never triggers
  * the daemon handover), the updater key is in
  * .env (its value is never printed), the signing identity is in the keychain, and the
- * build tools are on PATH. `--check` runs only the preflight.
+ * build tools are on PATH, including what the WebRTC echo cancellation build needs. `--check` runs only the preflight.
  *
  *   bun scripts/build-notarized-local.mjs <detached-worktree-dir> [--check] [--offline-mhc]
  *
@@ -47,6 +47,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { evaluateVersionProgression, VERSION_REUSE_OVERRIDE_ENV } from "./install-macos-app.mjs";
 import { assertDsymGate, isFile, produceDsymFromSlices, strippedForShipping } from "./lib/release-dsym.mjs";
+import { voiceBuildProbePosix, voiceBuildReport } from "./lib/release-platforms.mjs";
 import { buildDsymArchiveManifest, writeDsymArchiveManifest } from "./lib/release-symbolication.mjs";
 
 export const DEFAULT_SIGNING_IDENTITY = "Developer ID Application: Indo Yoon (5DUM8WPB4C)";
@@ -95,6 +96,7 @@ export function preflight({
   for (const [tool, args] of [["bun", ["--version"]], ["cargo", ["--version"]], ["cargo", ["tauri", "--version"]]]) {
     if (exec(tool, args, { cwd: worktree }).exit !== 0) failures.push(`${tool} ${args[0]} is not available`);
   }
+  failures.push(...voiceBuildReport(exec("bash", ["-c", voiceBuildProbePosix()], { cwd: worktree }).out, "this Mac").failures);
 
   const status = exec("git", ["status", "--porcelain", "--ignore-submodules=all", "--untracked-files=no"], { cwd: worktree });
   if (status.exit !== 0) failures.push("git status failed in the worktree");
@@ -216,9 +218,20 @@ export async function finalizeLocally({
   // 3. Daemon helper bundle, before finalize so it is inside the notarized, stapled app.
   const assemble = assembleDaemonHelper ?? (await load("scripts/macos-daemon-helper.mjs", "assembleDaemonHelper"));
   const entitlements = path.join(runDir, "outer-entitlements.plist");
+  const appEntitlementsSource = path.join(repoDir, "src-tauri/Entitlements.plist");
+  const daemonEntitlementsSource = path.join(repoDir, "src-tauri/DaemonEntitlements.plist");
+  const sourceEntitlements = existsSync(appEntitlementsSource) ? appEntitlementsSource : null;
+  const daemonEntitlements = existsSync(daemonEntitlementsSource) ? daemonEntitlementsSource : null;
   let helper;
   try {
-    helper = assemble({ appPath, identity: signingIdentity, entitlements, exec });
+    helper = assemble({
+      appPath,
+      identity: signingIdentity,
+      entitlements,
+      ...(sourceEntitlements ? { sourceEntitlements } : {}),
+      ...(daemonEntitlements ? { daemonEntitlements } : {}),
+      exec,
+    });
   } catch (error) {
     throw new Error(`assembleDaemonHelper failed: ${error.message}`);
   }
@@ -278,6 +291,25 @@ export async function finalizeLocally({
       notaryProfile,
       approveNotarization: true,
       entitlements,
+      ...(daemonEntitlements ? { daemonEntitlements } : {}),
+      ...(sourceEntitlements
+        ? {
+            requiredAppEntitlements: [
+              "com.apple.security.device.camera",
+              "com.apple.security.device.audio-input",
+              "com.apple.security.personal-information.calendars",
+            ],
+          }
+        : {}),
+      ...(daemonEntitlements
+        ? {
+            requiredDaemonEntitlements: [
+              "com.apple.security.personal-information.calendars",
+              "com.apple.security.device.audio-input",
+              "com.apple.security.automation.apple-events",
+            ],
+          }
+        : {}),
       exec,
     });
   } catch (error) {

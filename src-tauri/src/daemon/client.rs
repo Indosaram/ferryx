@@ -391,7 +391,7 @@ mod paired_host_compatibility_tests {
     async fn legacy_partial_handshake_capabilities_fall_back_to_get_capabilities() {
         use futures_util::FutureExt;
         let partial_handshake = vec![
-            "machinePairingV1".to_string(),
+            "sshPasswordV1".to_string(),
             LOCAL_SPLIT_LIFECYCLE_CAPABILITY.to_string(),
             "controlV1".to_string(),
         ];
@@ -952,11 +952,18 @@ mod paired_host_compatibility_tests {
             );
         };
         let client = DaemonClient::new_with_socket(socket);
-        let action = client.paired_host_pair(crate::paired_host::service::PairRequest {
-            relay_origin: "https://relay.example".into(),
-            pin: crate::paired_host::service::Secret("private-pin".into()),
-            display_label: "host".into(),
-        });
+        let action =
+            client.paired_host_redeem_grant(crate::paired_host::service::RedeemGrantRequest {
+                relay_origin: "https://relay.example".into(),
+                machine_id: "machine".into(),
+                display_label: "host".into(),
+                pairing_token: crate::paired_host::service::Secret("private-grant".into()),
+                machine_attach_public_key: "key".into(),
+                enrollment_epoch: String::new(),
+                account_session_token: crate::paired_host::service::Secret(
+                    "private-session".into(),
+                ),
+            });
         let (_, result) =
             tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(peer, action) })
                 .await
@@ -1947,6 +1954,7 @@ fn request_is_retry_safe(req: &DaemonRequest) -> bool {
             | DaemonRequest::SpawnOperationStatus { .. }
             | DaemonRequest::ResourceUsage
             | DaemonRequest::ResourceProcesses { .. }
+            | DaemonRequest::PermissionsStatus
             | DaemonRequest::TurnSources { .. }
             | DaemonRequest::AgentPromptGet { .. }
             | DaemonRequest::DescribeSession { .. }
@@ -2120,6 +2128,8 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::ResourceUsage => "resourceUsage",
         DaemonRequest::ResourceProcesses { .. } => "resourceProcesses",
         DaemonRequest::KillProcess { .. } => "killProcess",
+        DaemonRequest::PermissionsStatus => "permissionsStatus",
+        DaemonRequest::RequestPermission { .. } => "requestPermission",
         DaemonRequest::TurnSources { .. } => "turnSources",
         DaemonRequest::AgentPromptGet { .. } => "agentPromptGet",
         DaemonRequest::AgentPromptAnswer { .. } => "agentPromptAnswer",
@@ -2178,7 +2188,6 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::PairedHostRead { .. } => "pairedHostRead",
         DaemonRequest::PairedHostSshRoute { .. } => "pairedHostSshRoute",
         DaemonRequest::SshInstallProgress { .. } => "sshInstallProgress",
-        DaemonRequest::PairedHostPair { .. } => "pairedHostPair",
         DaemonRequest::PairedHostMigrateLegacy { .. } => "pairedHostMigrateLegacy",
         DaemonRequest::PairedHostRedeemGrant { .. } => "pairedHostRedeemGrant",
         DaemonRequest::PairedHostClientAttachKey => "pairedHostClientAttachKey",
@@ -2186,10 +2195,8 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::PairedHostAdoptAccountSession { .. } => "pairedHostAdoptAccountSession",
         DaemonRequest::PairedHostForget { .. } => "pairedHostForget",
         DaemonRequest::PairedHostRevoke { .. } => "pairedHostRevoke",
-        DaemonRequest::RemoteCreateMachinePairingCode => "remoteCreateMachinePairingCode",
         DaemonRequest::RemoteIssueSshGrant { .. } => "remoteIssueSshGrant",
         DaemonRequest::RemoteConfigure { .. } => "remoteConfigure",
-        DaemonRequest::RemoteCreatePairingCode { .. } => "remoteCreatePairingCode",
         DaemonRequest::RemoteListDevices => "remoteListDevices",
         DaemonRequest::RemoteRevokeDevice { .. } => "remoteRevokeDevice",
         DaemonRequest::RemoteSetDevicePermission { .. } => "remoteSetDevicePermission",
@@ -2242,6 +2249,7 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::SupervisorSetup { .. } => "supervisorSetup",
         DaemonRequest::RemoteDesktopHostGet => "remoteDesktopHostGet",
         DaemonRequest::RemoteDesktopHostSet { .. } => "remoteDesktopHostSet",
+        DaemonRequest::RemoteDesktopHostMicRefresh => "remoteDesktopHostMicRefresh",
         DaemonRequest::RemoteDesktopHostRespond { .. } => "remoteDesktopHostRespond",
         DaemonRequest::RemoteDesktopLocalPair { .. } => "remoteDesktopLocalPair",
         DaemonRequest::ReferenceChatIdentity => "referenceChatIdentity",
@@ -5164,18 +5172,6 @@ impl DaemonClient {
             _ => Err(IpcError::internal(
                 "Daemon does not report SSH install progress",
             )),
-        }
-    }
-    pub async fn paired_host_pair(
-        &self,
-        request: crate::paired_host::service::PairRequest,
-    ) -> crate::paired_host::service::Result<crate::paired_host::inventory::HostView> {
-        match self
-            .paired_host_request(DaemonRequest::PairedHostPair { request })
-            .await?
-        {
-            DaemonResponse::PairedHostPairOk { host } => Ok(host),
-            _ => Err(crate::paired_host::service::ServiceError::unavailable()),
         }
     }
     pub async fn paired_host_migrate_legacy(
@@ -8168,6 +8164,12 @@ impl DaemonClient {
             .unwrap_or(false)
     }
 
+    /// Whether the daemon advertises `capability`. An older daemon, or one that cannot answer,
+    /// is treated as not supporting it.
+    pub async fn supports_capability_or_false(&self, capability: &str) -> bool {
+        self.supports_capability(capability).await.unwrap_or(false)
+    }
+
     /// Whether the daemon spawns `TerminalStartup::AgentLaunch`. An older daemon answers that
     /// startup with an untyped malformed-request error, so callers gate on this instead.
     pub async fn supports_agent_launch(&self) -> bool {
@@ -8693,6 +8695,86 @@ impl DaemonClient {
         }
     }
 
+    pub async fn permissions_status(
+        &self,
+    ) -> Result<Option<crate::permissions::DaemonPermissionsSnapshot>, IpcError> {
+        let mut slot = self.connection.lock().await;
+        let cached = slot.take();
+        let from_cache = cached.is_some();
+        let mut conn = match cached {
+            Some(conn) => conn,
+            None => self.connect_and_handshake().await?,
+        };
+        if !conn.has_capability(crate::daemon::protocol::DAEMON_PERMISSIONS_CAPABILITY) {
+            *slot = Some(conn);
+            return Ok(None);
+        }
+        let request = DaemonRequest::PermissionsStatus;
+        let response = match conn.request(&request).await {
+            Ok(response) => response,
+            Err(_) if from_cache => {
+                drop(conn);
+                conn = self.connect_and_handshake().await?;
+                if !conn.has_capability(crate::daemon::protocol::DAEMON_PERMISSIONS_CAPABILITY) {
+                    *slot = Some(conn);
+                    return Ok(None);
+                }
+                conn.request(&request)
+                    .await
+                    .map_err(|error| error.into_ipc_error(&request, false))?
+            }
+            Err(error) => return Err(error.into_ipc_error(&request, false)),
+        };
+        *slot = Some(conn);
+        match response {
+            DaemonResponse::PermissionsStatusOk { snapshot } => Ok(Some(snapshot)),
+            DaemonResponse::Error { message, .. } => {
+                Err(IpcError::new(IpcErrorCode::InternalError, message))
+            }
+            _ => Err(IpcError::internal("Unexpected daemon response")),
+        }
+    }
+
+    pub async fn request_permission(&self, target: &str) -> Result<Option<bool>, IpcError> {
+        let mut slot = self.connection.lock().await;
+        let cached = slot.take();
+        let from_cache = cached.is_some();
+        let mut conn = match cached {
+            Some(conn) => conn,
+            None => self.connect_and_handshake().await?,
+        };
+        if !conn.has_capability(crate::daemon::protocol::DAEMON_PERMISSIONS_CAPABILITY) {
+            *slot = Some(conn);
+            return Ok(None);
+        }
+        let request = DaemonRequest::RequestPermission {
+            target: target.to_string(),
+        };
+        let response = match conn.request(&request).await {
+            Ok(response) => response,
+            Err(_) if from_cache => {
+                drop(conn);
+                conn = self.connect_and_handshake().await?;
+                if !conn.has_capability(crate::daemon::protocol::DAEMON_PERMISSIONS_CAPABILITY) {
+                    *slot = Some(conn);
+                    return Ok(None);
+                }
+                conn.request(&request)
+                    .await
+                    .map_err(|error| error.into_ipc_error(&request, false))?
+            }
+            Err(error) => return Err(error.into_ipc_error(&request, false)),
+        };
+        *slot = Some(conn);
+        match response {
+            DaemonResponse::RequestPermissionOk { granted } => Ok(Some(granted)),
+            DaemonResponse::Error { message, .. } => {
+                Err(IpcError::new(IpcErrorCode::InternalError, message))
+            }
+            _ => Err(IpcError::internal("Unexpected daemon response")),
+        }
+    }
+
     pub async fn resource_processes(
         &self,
         session_id: Option<String>,
@@ -8756,6 +8838,7 @@ impl DaemonClient {
     pub async fn kill_process(&self, pid: u32, started_at: Option<u64>) -> Result<(), IpcError> {
         let mut slot = self.connection.lock().await;
         let cached = slot.take();
+        let from_cache = cached.is_some();
         let mut conn = match cached {
             Some(conn) => conn,
             None => self.connect_and_handshake().await?,
@@ -8770,7 +8853,23 @@ impl DaemonClient {
         let request = DaemonRequest::KillProcess { pid, started_at };
         let response = match conn.request(&request).await {
             Ok(response) => response,
-            Err(error) => return Err(error.into_ipc_error(&request, false)),
+            Err(error) if from_cache && !error.may_have_been_delivered => {
+                // Connection broke before writing the request (e.g. idle socket closed after
+                // daemon restart); safe to reconnect and send once.
+                drop(conn);
+                conn = self.connect_and_handshake().await?;
+                if !conn.has_capability(crate::daemon::protocol::RESOURCE_PROCESSES_CAPABILITY) {
+                    *slot = Some(conn);
+                    return Err(IpcError::new(
+                        IpcErrorCode::DaemonUpgradeRequired,
+                        "Running background service does not support process termination; restart Ferryx to upgrade.",
+                    ));
+                }
+                conn.request(&request)
+                    .await
+                    .map_err(|error| error.into_ipc_error(&request, true))?
+            }
+            Err(error) => return Err(error.into_ipc_error(&request, true)),
         };
         *slot = Some(conn);
         match response {
@@ -8923,49 +9022,6 @@ impl DaemonClient {
             .await?;
         match resp {
             DaemonResponse::RemoteConfigureOk => Ok(()),
-            DaemonResponse::Error { message, .. } => {
-                Err(IpcError::new(IpcErrorCode::InternalError, message))
-            }
-            _ => Err(IpcError::new(
-                IpcErrorCode::InternalError,
-                "Unexpected daemon response",
-            )),
-        }
-    }
-
-    pub async fn remote_create_pairing_code(
-        &self,
-        permission: Option<DevicePermission>,
-    ) -> Result<String, IpcError> {
-        let resp = self
-            .send_request(DaemonRequest::RemoteCreatePairingCode { permission })
-            .await?;
-        match resp {
-            DaemonResponse::RemotePairingCodeOk { code, .. } => Ok(code),
-            DaemonResponse::Error { message, .. } => {
-                Err(IpcError::new(IpcErrorCode::InternalError, message))
-            }
-            _ => Err(IpcError::new(
-                IpcErrorCode::InternalError,
-                "Unexpected daemon response",
-            )),
-        }
-    }
-
-    pub async fn remote_create_pairing_code_detailed(
-        &self,
-        permission: Option<DevicePermission>,
-    ) -> Result<(String, Option<String>, Option<String>, Option<String>), IpcError> {
-        let resp = self
-            .send_request(DaemonRequest::RemoteCreatePairingCode { permission })
-            .await?;
-        match resp {
-            DaemonResponse::RemotePairingCodeOk {
-                code,
-                pairing_token,
-                machine_id,
-                relay_url,
-            } => Ok((code, pairing_token, machine_id, relay_url)),
             DaemonResponse::Error { message, .. } => {
                 Err(IpcError::new(IpcErrorCode::InternalError, message))
             }
@@ -9999,7 +10055,7 @@ mod tests {
                     .any(|c| c == crate::daemon::protocol::SSH_TUNNEL_CAPABILITY),
                 expected
             );
-            for prior in ["machinePairingV1", "sshPasswordV1", "dagStreamingV1"] {
+            for prior in ["sshPasswordV1", "dagStreamingV1"] {
                 assert!(capabilities.iter().any(|c| c == prior), "missing {prior}");
             }
         }
@@ -11761,7 +11817,7 @@ mod tests {
 
         let listener = UnixListener::bind(&socket_path).unwrap();
         let server = Arc::new(DaemonServer::new());
-        // Pair locally without auto-configuring the workstation's relay connection.
+        // Stay off the workstation's relay connection.
         server.remote_state().config.write().mode = RemoteNetworkMode::LocalNetwork;
         let server_clone = Arc::clone(&server);
 
@@ -11787,12 +11843,6 @@ mod tests {
         let status = client.remote_get_status().await.expect("remote get status");
         assert_eq!(status.mode, RemoteNetworkMode::LocalNetwork);
         assert!(!status.is_running);
-
-        let pair_code = client
-            .remote_create_pairing_code(Some(DevicePermission::Control))
-            .await
-            .expect("create pairing code");
-        assert_eq!(pair_code.len(), 6);
 
         let devices = client.remote_list_devices().await.expect("list devices");
         assert!(devices.is_empty());
@@ -14022,7 +14072,7 @@ mod local_split_transport_tests {
                 )
                 .await;
                 let mut line = String::new();
-                while conn.reader.read_line(&mut line).await.unwrap() > 0 {
+                if conn.reader.read_line(&mut line).await.unwrap() > 0 {
                     let req: DaemonRequest = serde_json::from_str(&line).unwrap();
                     if matches!(req, DaemonRequest::GetCapabilities) {
                         peer_calls.fetch_add(1, Ordering::SeqCst);

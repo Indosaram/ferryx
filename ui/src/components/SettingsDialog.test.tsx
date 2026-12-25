@@ -33,7 +33,6 @@ const native = vi.hoisted(() => ({
   getRemoteStatus: vi.fn(),
   enableRemoteGateway: vi.fn(),
   disableRemoteGateway: vi.fn(),
-  createPairingCode: vi.fn(),
   getCliLauncherStatus: vi.fn(),
   installCliLauncher: vi.fn(),
 }));
@@ -75,7 +74,6 @@ vi.mock(import("../lib/tauri"), async (importOriginal) => {
     getRemoteStatus: native.getRemoteStatus,
     enableRemoteGateway: native.enableRemoteGateway,
     disableRemoteGateway: native.disableRemoteGateway,
-    createPairingCode: native.createPairingCode,
     getCliLauncherStatus: native.getCliLauncherStatus,
     installCliLauncher: native.installCliLauncher,
   };
@@ -183,11 +181,6 @@ beforeEach(() => {
   });
   native.disableRemoteGateway.mockReset();
   native.disableRemoteGateway.mockResolvedValue(disabledRemoteStatus);
-  native.createPairingCode.mockReset();
-  native.createPairingCode.mockResolvedValue({
-    code: "482916",
-    expiresInSeconds: 300,
-  });
   native.detectAgents.mockReset();
   native.detectAgents.mockResolvedValue([
     { name: "claude", available: true },
@@ -405,7 +398,8 @@ describe("SettingsDialog", () => {
     expect(screen.getByLabelText(/Enable Notifications/i)).toBeInTheDocument();
     expect(screen.getByRole("slider")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Send Test Notification/i })).toBeInTheDocument();
-    expect(screen.getByText(/authorized/i)).toBeInTheDocument();
+    expect(screen.getByTestId("notification-permission-status")).toHaveAttribute("data-permission-state", "authorized");
+    expect(screen.getByText("Granted")).toBeInTheDocument();
   });
 
   it("toggles Enable Notifications and updates state and localStorage", async () => {

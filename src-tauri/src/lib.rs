@@ -2026,15 +2026,44 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
         const INITIAL_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
         const MAX_RETRY: std::time::Duration = std::time::Duration::from_secs(3);
         let mut retry = INITIAL_RETRY;
+        // Guests talking into the host's virtual microphone, as the daemon last reported them.
+        #[cfg(feature = "remote-desktop")]
+        let guests_tx = {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut talking: Vec<String> = Vec::new();
+                while let Some(current) = rx.recv().await {
+                    crate::ipc::remote_desktop_host::follow_mic_guests(&app, &mut talking, current)
+                        .await;
+                }
+            });
+            tx
+        };
         loop {
             match daemon_client.subscribe_remote_events().await {
                 Ok(mut events) => {
                     let _ = app.emit("desktop_local_projects_resync", ());
                     let opened = std::time::Instant::now();
-                    while let Some(event) = events.recv().await {
+                    let relay = |event: crate::daemon::protocol::DaemonRemoteEvent| {
                         crate::ipc::debug::record_webview_emit(&event.event, &event.payload);
                         if let Err(error) = app.emit(event.event.as_str(), event.payload) {
                             tracing::debug!("Failed to relay remote event: {error}");
+                        }
+                    };
+                    #[cfg(feature = "remote-desktop")]
+                    crate::ipc::remote_desktop_host::follow_mic_stream(
+                        crate::ipc::remote_desktop_host::current_mic_guests(&daemon_client),
+                        events,
+                        &guests_tx,
+                        relay,
+                    )
+                    .await;
+                    #[cfg(not(feature = "remote-desktop"))]
+                    {
+                        let mut relay = relay;
+                        while let Some(event) = events.recv().await {
+                            relay(event);
                         }
                     }
                     // Only a subscription that stayed up resets the backoff: the daemon sends an
@@ -2350,7 +2379,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
                 if let Some(rd_state) =
                     window.try_state::<crate::ipc::remote_desktop::RemoteDesktopState>()
                 {
-                    rd_state.clear_window(window.label());
+                    rd_state.end_page(window.label());
                 }
                 handle_window_destroyed(window)
             }
@@ -2781,7 +2810,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
     let builder = builder.manage(native_terminal_surface_host);
 
     #[cfg(feature = "remote-desktop")]
-    let builder = builder.manage(crate::ipc::remote_desktop::RemoteDesktopState::default());
+    let builder = builder.plugin(crate::webview_recovery::remote_desktop_pages());
 
     #[tauri::command]
     fn cmd_app_is_demo_mode(state: tauri::State<'_, DemoModeState>) -> bool {
@@ -2841,7 +2870,6 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         crate::ipc::paired_host::cmd_paired_desktop_workspace_id,
         crate::ipc::paired_host::paired_host_capabilities,
         crate::ipc::paired_host::paired_host_read,
-        crate::ipc::paired_host::paired_host_pair,
         crate::ipc::paired_host::paired_host_migrate_legacy,
         crate::ipc::paired_host::paired_host_redeem_grant,
         crate::ipc::paired_host::paired_host_reconcile,
@@ -2941,7 +2969,6 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         cmd_remote_status,
         cmd_remote_enable,
         cmd_remote_disable,
-        cmd_remote_pairing_create,
         cmd_remote_devices,
         cmd_remote_device_revoke,
         cmd_remote_device_set_permission,
@@ -3041,9 +3068,11 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         cmd_notification_page_generation,
         cmd_notification_set_badge_count,
         cmd_notification_take_activations,
+        crate::ipc::permissions::cmd_permissions_get_platform,
         cmd_permissions_get_status,
         cmd_permissions_open_settings,
         cmd_permissions_request_accessibility,
+        crate::ipc::permissions::cmd_permissions_request_screen_recording,
         cmd_session_save,
         cmd_session_load,
         cmd_session_clear,
@@ -3293,6 +3322,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
                 | "cmd_rd_disconnect"
                 | "cmd_rd_host_state"
                 | "cmd_rd_host_set"
+                | "cmd_rd_host_mic_driver"
                 | "cmd_rd_host_respond"
                 | "cmd_rd_stats"
                 | "cmd_rd_display_refresh"
@@ -3300,6 +3330,9 @@ pub fn create_app_with_options<R: tauri::Runtime>(
                 | "cmd_rd_set_audio"
                 | "cmd_rd_list_audio_devices"
                 | "cmd_rd_set_audio_device"
+                | "cmd_rd_set_mic"
+                | "cmd_rd_list_mic_devices"
+                | "cmd_rd_set_mic_device"
                 | "cmd_rd_wake_on_lan"
                 | "cmd_rd_clipboard_send"
                 | "cmd_rd_surface_attach"
@@ -3329,6 +3362,9 @@ pub fn create_app_with_options<R: tauri::Runtime>(
                 crate::ipc::remote_desktop::commands::cmd_rd_set_audio,
                 crate::ipc::remote_desktop::commands::cmd_rd_list_audio_devices,
                 crate::ipc::remote_desktop::commands::cmd_rd_set_audio_device,
+                crate::ipc::remote_desktop::commands::cmd_rd_set_mic,
+                crate::ipc::remote_desktop::commands::cmd_rd_list_mic_devices,
+                crate::ipc::remote_desktop::commands::cmd_rd_set_mic_device,
                 crate::ipc::remote_desktop::commands::cmd_rd_wake_on_lan,
                 crate::ipc::remote_desktop::commands::cmd_rd_clipboard_send,
                 crate::ipc::remote_desktop::commands::cmd_rd_surface_attach,
@@ -3339,6 +3375,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
                 crate::ipc::remote_desktop::commands::cmd_rd_write_local_clipboard,
                 crate::ipc::remote_desktop_host::cmd_rd_host_state,
                 crate::ipc::remote_desktop_host::cmd_rd_host_set,
+                crate::ipc::remote_desktop_host::cmd_rd_host_mic_driver,
                 crate::ipc::remote_desktop_host::cmd_rd_host_respond,
             ]);
             return handler(invoke);
@@ -4190,8 +4227,8 @@ mod tests {
         let config_path = dir.path().join("remote-config.json");
         let auth_path = dir.path().join("remote-auth.json");
 
-        // Pairing from Off now auto-configures Relay. Use the real relay protocol
-        // locally so persistence coverage never depends on the production service.
+        // Use the real relay protocol locally so persistence coverage never depends on the
+        // production service.
         let relay_state = remote::relay_server::RelayState::new_with_key_store(
             vec![],
             dir.path().join("relay-keys.json"),
@@ -4217,12 +4254,19 @@ mod tests {
             Some(config_path.clone()),
             Some(auth_path.clone()),
         ));
-        {
-            let mut config = server.remote_state().config.write();
-            assert_eq!(config.mode, remote::RemoteNetworkMode::Off);
-            config.port = 0;
-            config.relay_url = Some(relay_url.clone());
-        }
+        assert_eq!(
+            server.remote_state().config.read().mode,
+            remote::RemoteNetworkMode::Off
+        );
+        server
+            .configure_gateway(remote::RemoteGatewayConfig {
+                mode: remote::RemoteNetworkMode::Relay,
+                port: 0,
+                relay_url: Some(relay_url.clone()),
+                ..Default::default()
+            })
+            .await
+            .expect("configure relay");
         let server_clone = Arc::clone(&server);
         let server_task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -4234,14 +4278,10 @@ mod tests {
         });
 
         let client = Arc::new(DaemonClient::new_with_socket(socket_path));
-        let (code, pairing_token, machine_id, effective_relay_url) = client
-            .remote_create_pairing_code_detailed(Some(DevicePermission::Control))
-            .await
-            .expect("create code");
-        assert_eq!(code.len(), 6);
-        assert!(pairing_token.is_some());
-        assert!(machine_id.is_some());
-        assert_eq!(effective_relay_url, Some(relay_url.clone()));
+        let code = server
+            .remote_state()
+            .auth_manager
+            .issue_mirror_test_grant(DevicePermission::Control);
         let status = client.remote_get_status().await.expect("configured status");
         assert_eq!(status.mode, remote::RemoteNetworkMode::Relay);
         assert!(status.is_running);

@@ -516,6 +516,7 @@ impl LinuxCompositorTarget {
             return;
         };
         let Some(bounds) = bounds.as_ref() else {
+            self.hide(child);
             return;
         };
         match child {
@@ -563,6 +564,28 @@ impl LinuxCompositorTarget {
                 );
             }
         }
+    }
+
+    fn hide(&self, child: &LinuxChild) {
+        let Ok(mut visibility) = self.visibility.lock() else {
+            return;
+        };
+        if !visibility.is_visible() {
+            return;
+        }
+        match child {
+            LinuxChild::X11(child) => {
+                // SAFETY: the child window and display belong to this target and stay valid
+                // until drop.
+                unsafe {
+                    XUnmapWindow(child.display, child.window);
+                    XFlush(child.display);
+                }
+            }
+            LinuxChild::Wayland(child) => child.hide(),
+        }
+        // Back to the created state, so the next presented frame maps the child again.
+        *visibility = ChildSurfaceVisibility::default();
     }
 
     pub fn reveal(&self) {
@@ -655,6 +678,104 @@ fn x11_window_is_root_child(display: *mut c_void, window: c_ulong) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[repr(C)]
+    struct XWindowAttributes {
+        _geometry: [c_int; 6],
+        _visual: *mut c_void,
+        _root: c_ulong,
+        _class_and_gravity: [c_int; 4],
+        _backing: [c_ulong; 2],
+        _save_under: c_int,
+        _colormap: c_ulong,
+        _map_installed: c_int,
+        map_state: c_int,
+        _event_masks: [c_ulong; 3],
+        _override_redirect: c_int,
+        _screen: *mut c_void,
+    }
+
+    unsafe extern "C" {
+        fn XOpenDisplay(name: *const std::ffi::c_char) -> *mut c_void;
+        fn XCloseDisplay(display: *mut c_void) -> c_int;
+        fn XDefaultRootWindow(display: *mut c_void) -> c_ulong;
+        fn XGetWindowAttributes(
+            display: *mut c_void,
+            window: c_ulong,
+            attributes: *mut XWindowAttributes,
+        ) -> c_int;
+    }
+
+    const IS_VIEWABLE: c_int = 2;
+
+    #[test]
+    #[ignore = "needs an X server; run under xvfb-run with --ignored"]
+    fn an_x11_child_without_bounds_is_off_screen_until_the_next_frame() {
+        // SAFETY: a private connection, closed at the end after everything made on it.
+        let display = unsafe { XOpenDisplay(std::ptr::null()) };
+        assert!(!display.is_null(), "no X server");
+        let parent = X11Child::create(display, unsafe { XDefaultRootWindow(display) }).unwrap();
+        // SAFETY: the parent was just created on this connection.
+        unsafe { XMapWindow(display, parent.window) };
+        let child = X11Child::create(display, parent.window).unwrap();
+        let window = child.window;
+        let target = LinuxCompositorTarget {
+            handle: Arc::new(NativeChildViewHandle {
+                window_inner: LinuxWindowHandleInner::Xlib {
+                    window,
+                    visual_id: 0,
+                },
+                display_inner: LinuxDisplayHandleInner::Xlib {
+                    display: NonNull::new(display),
+                    screen: 0,
+                },
+            }),
+            child: Some(LinuxChild::X11(child)),
+            child_absence: None,
+            client_area_origin: ClientAreaOrigin::default(),
+            visibility: Mutex::new(ChildSurfaceVisibility::default()),
+            geometry_latch: GeometryLatch::default(),
+            wayland_geometry_latch: GeometryLatch::default(),
+        };
+        // XGetWindowAttributes waits for the server, so earlier requests are done by then.
+        let on_screen = || {
+            let mut attributes = std::mem::MaybeUninit::<XWindowAttributes>::zeroed();
+            // SAFETY: the struct has Xlib's layout and the window outlives the closure.
+            unsafe {
+                assert_ne!(
+                    XGetWindowAttributes(display, window, attributes.as_mut_ptr()),
+                    0
+                );
+                attributes.assume_init().map_state == IS_VIEWABLE
+            }
+        };
+        let bounds = Some(LogicalBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+            scale_factor: 1.0,
+        });
+
+        target.update_viewport(bounds);
+        assert!(!on_screen(), "nothing was presented yet");
+        target.reveal();
+        assert!(on_screen());
+        target.update_viewport(None);
+        assert!(
+            !on_screen(),
+            "a window without bounds must not cover a menu"
+        );
+        target.update_viewport(bounds);
+        assert!(!on_screen(), "bounds alone must not show an old picture");
+        target.reveal();
+        assert!(on_screen());
+
+        drop(target);
+        drop(parent);
+        // SAFETY: nothing uses the connection any more.
+        unsafe { XCloseDisplay(display) };
+    }
 
     #[test]
     fn frame_band_becomes_the_client_area_origin_in_logical_pixels() {

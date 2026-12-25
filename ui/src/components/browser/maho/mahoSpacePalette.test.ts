@@ -3,7 +3,8 @@ import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { contrastRatio } from "../../../lib/themePalettes";
+import { BUILT_IN_THEMES, contrastRatio } from "../../../lib/themePalettes";
+import { DEFAULT_APPEARANCE_SETTINGS, type AppearanceSettingsState } from "../../../lib/appearanceSettings";
 import { MAHO_LAYOUT_TOKENS, mahoLayoutCssVars } from "./mahoTokens";
 import {
   DEFAULT_SPACE_PRESET_ID,
@@ -16,6 +17,7 @@ import {
   type MahoScheme,
   type MahoSpacePalette,
 } from "./mahoSpacePalette";
+import { resolveMahoThemeBase } from "./mahoThemeBase";
 
 const SCHEMES: readonly MahoScheme[] = ["light", "dark"];
 
@@ -178,8 +180,8 @@ describe("deriveSpacePalette", () => {
     ];
     for (const scheme of SCHEMES) {
       const neutral = deriveSpacePalette("", scheme);
-      // No tint survives the fallback: every surface is Maho's base surface.
-      expect(neutral.surface).toBe(scheme === "dark" ? "#272336" : "#e4e5ee");
+      // No tint survives the fallback: every surface is Ferryx's default sidebar base.
+      expect(neutral.surface).toBe(scheme === "dark" ? "#23262d" : "#f6f7f9");
       expect(neutral.gradientFrom).toBe(neutral.surface);
       expect(neutral.gradientTo).toBe(neutral.surface);
       // The neutral palette itself is still readable.
@@ -191,6 +193,47 @@ describe("deriveSpacePalette", () => {
         expect(deriveSpacePalette(value, scheme), `fallback for ${JSON.stringify(value)}`).toEqual(neutral);
       }
     }
+  });
+
+  it("layers Space tint onto every active t3code theme while preserving WCAG contrast", () => {
+    const surfacesForSkyDark = new Set<string>();
+    const configs: Array<{ label: string; settings: AppearanceSettingsState; schemes: readonly MahoScheme[] }> = [
+      { label: "charcoal", settings: { ...DEFAULT_APPEARANCE_SETTINGS, theme: "charcoal" }, schemes: ["dark"] },
+      { label: "dark", settings: { ...DEFAULT_APPEARANCE_SETTINGS, theme: "dark" }, schemes: ["dark"] },
+      { label: "light", settings: { ...DEFAULT_APPEARANCE_SETTINGS, theme: "light" }, schemes: ["light"] },
+      ...BUILT_IN_THEMES.map((theme) => ({
+        label: theme.id,
+        settings: { ...DEFAULT_APPEARANCE_SETTINGS, activeCustomThemeId: theme.id },
+        schemes: SCHEMES,
+      })),
+    ];
+
+    for (const { label, settings, schemes } of configs) {
+      for (const scheme of schemes) {
+        const base = resolveMahoThemeBase(settings, scheme);
+        const neutral = deriveSpacePalette("", scheme, base);
+        expect(neutral.surface, `${label} ${scheme} neutral`).toBe(base.surface);
+        if (scheme === "dark") {
+          surfacesForSkyDark.add(deriveSpacePalette("#2e8de6", "dark", base).surface);
+        }
+        for (const hex of SPACE_PRESET_COLORS) {
+          const palette = deriveSpacePalette(hex, scheme, base);
+          for (const surface of surfacesOf(palette)) {
+            expect(contrastRatio(rgb(palette.foreground), rgb(surface)), `${label} ${scheme} ${hex} fg/${surface}`)
+              .toBeGreaterThanOrEqual(READABLE_TEXT);
+            expect(contrastRatio(rgb(palette.mutedForeground), rgb(surface)), `${label} ${scheme} ${hex} muted/${surface}`)
+              .toBeGreaterThanOrEqual(READABLE_TEXT);
+          }
+          for (const surface of [palette.surface, palette.surfaceHover]) {
+            expect(contrastRatio(rgb(palette.accent), rgb(surface)), `${label} ${scheme} ${hex} accent/${surface}`)
+              .toBeGreaterThanOrEqual(VISIBLE_GLYPH);
+          }
+        }
+      }
+    }
+
+    // Charcoal, Dark, T3 Chat, Grove, Ocean, Ember, and Iris all yield distinct dark surfaces.
+    expect(surfacesForSkyDark.size).toBe(7);
   });
 
   it("does not carry state between calls", () => {

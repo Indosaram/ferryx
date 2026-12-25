@@ -34,8 +34,8 @@ const CODE_COPY: Record<string, CodeCopy> = {
   MACHINE_KEY_CHANGED: { message: "That computer's identity changed.", hint: "Re-link it from the desktop app." },
   HOST_UNKNOWN: { message: "This computer is no longer connected to your account." },
   REPAIR_REQUIRED: {
-    message: "Your relay requires encryption, and this phone can't connect until it's secured.",
-    hint: "Sign in to your Ferryx account to secure it.",
+    message: "This computer was added in a way Ferryx no longer supports.",
+    hint: "Sign in to your Ferryx account to add it again.",
   },
   E2E_REQUIRED: {
     message: "Your relay requires encryption, and this phone can't connect until it's secured.",

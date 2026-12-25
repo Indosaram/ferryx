@@ -4,13 +4,13 @@ import {
   type OnboardingStepId,
 } from "./onboarding";
 
-/** Ordered goals, each judged by the wizard's own predicate; "features" and "try" are informational and excluded. */
+/** Ordered goals, judged by the wizard's predicates; "features" and "try" are informational and excluded. */
 export const SETUP_PROGRESS_STEPS: readonly OnboardingStepId[] = [
   "project",
   "agents",
   "cli",
-  "phone",
   "supervisor",
+  "phone",
   "account",
 ];
 
@@ -25,7 +25,7 @@ const COPY: Record<string, { title: string; hint: string }> = {
   project: { title: "First project", hint: "Add a project folder to open a terminal workspace." },
   agents: { title: "Agents", hint: "Pick the agent Ferryx should launch by default." },
   cli: { title: "Command line", hint: "Install the ferryx command to drive workspaces from a shell." },
-  phone: { title: "Phone", hint: "Pair a device to keep working away from this computer." },
+  phone: { title: "Phone", hint: "Sign in on your phone to keep working away from this computer." },
   supervisor: { title: "Supervisor", hint: "Let the supervisor run agents on your work." },
   account: { title: "Sign in", hint: "Sign in to sync machines and reach this computer remotely." },
 };
@@ -41,7 +41,11 @@ export function buildSetupProgress(
   completedSteps: readonly OnboardingStepId[] = []
 ): SetupProgressItem[] {
   const completed = new Set<OnboardingStepId>(completedSteps);
-  return SETUP_PROGRESS_STEPS.map((id) => {
+  return SETUP_PROGRESS_STEPS.filter((id) => {
+    if (id === "cli" && ctx.cli !== null && !ctx.cli.isSupported) return false;
+    if (id === "supervisor" && ctx.advancedFeatures === false) return false;
+    return true;
+  }).map((id) => {
     const copy = COPY[id];
     return {
       id,

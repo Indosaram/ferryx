@@ -23,7 +23,6 @@ use crate::daemon::protocol::{
     DaemonRemoteStatus, DaemonRequest, DaemonResponse, DaemonStreamMessage, HistorySegmentWire,
     CLOSE_WORKSPACE_SESSIONS_FAILED, DAEMON_PROTOCOL_VERSION,
 };
-use crate::remote::auth::DevicePermission;
 use crate::remote::server::{
     start_loopback_only_remote_server, start_remote_server, RemoteServerHandle,
 };
@@ -84,7 +83,6 @@ impl Target {
 /// Other capabilities retain their existing feature/target gates at their sites.
 pub(crate) fn capability_vector(is_local_transport: bool, target: Target) -> Vec<&'static str> {
     let mut capabilities = vec![
-        "machinePairingV1",
         "sshPasswordV1",
         "dagStreamingV1",
         super::protocol::BINARY_STREAM_CAPABILITY,
@@ -3444,7 +3442,7 @@ mod paired_host_native_tests {
     use super::*;
     use crate::paired_host::{
         inventory::{AuthStatus, MigrationReceipt},
-        service::{PairRequest, Secret},
+        service::Secret,
     };
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3469,7 +3467,7 @@ mod paired_host_native_tests {
         }
     }
     async fn exercise(root: &Path) -> anyhow::Result<()> {
-        use anyhow::{ensure, Context};
+        use anyhow::ensure;
         let data = root.join("data");
         fs::create_dir_all(&data)?;
         let mut daemon =
@@ -3514,22 +3512,11 @@ mod paired_host_native_tests {
                 relay_url: Some(origin.clone()), ..Default::default() }).await.map_err(anyhow::Error::msg)?;
             let client = crate::daemon::client::DaemonClient::new_with_socket(socket.clone());
             ensure!(client.paired_host_list().await.map_err(|e| anyhow::anyhow!(e.code))?.is_empty(), "new inventory not empty");
-            let coordinator = daemon.remote_state.relay_pairing.read().as_ref()
-                .map(|p| p.coordinator.clone()).context("published relay coordinator")?;
-            let issue = |scope| {
-                let coordinator = coordinator.clone();
-                async move {
-                    // The existing issuer does not receive relay-consumed notifications.
-                    // Explicitly expire its completed PIN before the next issuance.
-                    if coordinator.state() == crate::remote::protocol::PairingState::Ready {
-                        coordinator.transition(crate::remote::protocol::PairingState::Expired)?;
-                    }
-                    coordinator.generate_scoped_pairing(Duration::from_secs(60), DevicePermission::Control, scope).await
-                }
+            use crate::remote::auth::DeviceAccessScope;
+            let pair = async |gateway: &DaemonServer, scope| {
+                crate::paired_host::test_e2e_relay::pair_gateway_at(&daemon.paired_hosts, &gateway.remote_state, &origin, scope).await
             };
-            let first = issue(crate::remote::auth::DeviceAccessScope::Machine).await.map_err(anyhow::Error::msg)?;
-            let host = client.paired_host_pair(PairRequest { relay_origin: origin.clone(), pin: Secret(first.pin), display_label: "Fixture host".into() })
-                .await.map_err(|e| anyhow::anyhow!(e.code))?;
+            let host = pair(&daemon, DeviceAccessScope::Machine).await?;
             ensure!(host.generation.0 == 1 && host.auth_status == AuthStatus::Paired, "first adoption mismatch");
             // An independent gateway on the same relay establishes real credential isolation.
             let other_data = root.join("other");
@@ -3538,11 +3525,7 @@ mod paired_host_native_tests {
             let _other_guard = GatewayGuard(Arc::clone(&other));
             other.configure_gateway(RemoteGatewayConfig { mode: RemoteNetworkMode::Relay, port: 0,
                 relay_url: Some(origin.clone()), ..Default::default() }).await.map_err(anyhow::Error::msg)?;
-            let other_coordinator = other.remote_state.relay_pairing.read().as_ref().map(|p| p.coordinator.clone()).context("other coordinator")?;
-            let other_pin = other_coordinator.generate_scoped_pairing(Duration::from_secs(60), DevicePermission::Control,
-                crate::remote::auth::DeviceAccessScope::Machine).await.map_err(anyhow::Error::msg)?;
-            let other_host = client.paired_host_pair(PairRequest { relay_origin: origin.clone(), pin: Secret(other_pin.pin), display_label: "Other host".into() })
-                .await.map_err(|e| anyhow::anyhow!(e.code))?;
+            let other_host = pair(&other, DeviceAccessScope::Machine).await?;
             ensure!(other_host.host_id != host.host_id, "gateway identities aliased");
             let other_lease = daemon.paired_hosts.test_capture(other_host.host_id.clone(), other_host.generation).await.map_err(|e| anyhow::anyhow!(e.code))?;
             client.paired_host_forget(other_host.host_id.clone(), other_host.generation).await.map_err(|e| anyhow::anyhow!(e.code))?;
@@ -3562,9 +3545,7 @@ mod paired_host_native_tests {
             use std::os::unix::fs::PermissionsExt;
             ensure!(fs::metadata(data.join("paired-hosts.v1.json"))?.permissions().mode() & 0o777 == 0o600, "credential file not private");
             ensure!(fs::metadata(&data)?.permissions().mode() & 0o777 == 0o700, "credential directory not private");
-            let second = issue(crate::remote::auth::DeviceAccessScope::Machine).await.map_err(anyhow::Error::msg)?;
-            let repaired = client.paired_host_pair(PairRequest { relay_origin: origin.clone(), pin: Secret(second.pin), display_label: "Fixture host".into() })
-                .await.map_err(|e| anyhow::anyhow!(e.code))?;
+            let repaired = pair(&daemon, DeviceAccessScope::Machine).await?;
             ensure!(repaired.generation.0 == 2 && repaired.host_id == host.host_id, "re-pair identity/generation mismatch");
             cancelled.changed().await?;
             ensure!(*cancelled.borrow() && lease.token().is_err(), "lease not cancelled");
@@ -3579,9 +3560,7 @@ mod paired_host_native_tests {
             let migration = crate::paired_host::service::MigrationRequest { relay_origin: origin.clone(), machine_id: repaired.machine_id.clone(), display_label: repaired.display_label.clone(), device_token: Secret(token.clone()) };
             ensure!(client.paired_host_migrate_legacy(migration).await.unwrap_err().code == "REPAIR_REQUIRED", "old credential replaced re-pair");
             ensure!(client.paired_host_list().await.map_err(|e| anyhow::anyhow!(e.code))? == vec![repaired.clone()], "failed migration damaged inventory");
-            let mirror = issue(crate::remote::auth::DeviceAccessScope::Mirror).await.map_err(anyhow::Error::msg)?;
-            let mirrored = client.paired_host_pair(PairRequest { relay_origin: origin.clone(), pin: Secret(mirror.pin), display_label: "Fixture host".into() })
-                .await.map_err(|e| anyhow::anyhow!(e.code))?;
+            let mirrored = pair(&daemon, DeviceAccessScope::Mirror).await?;
             ensure!(mirrored.generation.0 == 3 && mirrored.auth_status == AuthStatus::NeedsMachineGrant, "mirror elevated");
             client.paired_host_forget(mirrored.host_id, mirrored.generation).await.map_err(|e| anyhow::anyhow!(e.code))?;
             ensure!(client.paired_host_list().await.map_err(|e| anyhow::anyhow!(e.code))?.is_empty(), "forget retained local host");
@@ -3600,8 +3579,8 @@ mod paired_host_native_tests {
 }
 
 #[cfg(all(test, unix))]
-#[path = "a03_owner_cli_fixture.rs"]
-mod a03_owner_cli_fixture;
+#[path = "a03_gateway_fixture.rs"]
+mod a03_gateway_fixture;
 
 /// Todo 11: live identity of a paired session across a client disconnect/reconnect (the
 /// daemon-side equivalent of GUI quit/relaunch), and the uncertain-write fixture proving an
@@ -3621,17 +3600,13 @@ mod live_inventory_paired_tests {
     /// A paired host on loopback. Every binary frame (terminal input) it receives is appended
     /// to `received`, so the test reads the host's exact received-byte count.
     struct MockHost {
-        origin: String,
+        relay: crate::paired_host::test_e2e_relay::MockE2eRelay,
         received: tokio::sync::watch::Receiver<Vec<u8>>,
         /// The query string of every terminal attach, in order.
         attaches: Arc<parking_lot::Mutex<Vec<String>>>,
-        shutdown: Option<tokio::sync::oneshot::Sender<()>>,
-        server: tokio::task::JoinHandle<()>,
     }
 
     async fn mock_host() -> MockHost {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
         let (received_tx, received) = tokio::sync::watch::channel(Vec::<u8>::new());
         let received_tx = Arc::new(received_tx);
         let attaches = Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -3645,21 +3620,17 @@ mod live_inventory_paired_tests {
             })
         };
         let router = Router::new()
-            .route("/api/v1/pair/exchange", post(|| async {
-                Json(json!({"token": "fixture-secret", "machineId": "a", "device": {"id": "d", "name": "d",
-                    "permission": "control", "accessScope": "machine", "createdAt": 1, "lastSeenAt": 1}}))
-            }))
-            .route("/host/a/api/v1/capabilities", get(|| async {
+            .route("/api/v1/capabilities", get(|| async {
                 Json(json!({"apiVersion": 1, "machineId": "a", "daemonEpoch": "1", "platform": "linux",
                     "accessScope": "machine", "permission": "control",
                     "capabilities": ["terminalCreateV1", "terminalStreamV1"],
                     "limits": {"directoryEntries": 1000, "terminalSessions": 64}}))
             }))
-            .route("/host/a/api/v1/sessions/s", get(move || async move {
+            .route("/api/v1/sessions/s", get(move || async move {
                 Json(json!({"status": "running", "session": session()}))
             }))
-            .route("/host/a/api/v1/socket-ticket", post(|| async { Json(json!({"ticket": "fixture-ticket"})) }))
-            .route("/host/a/api/v1/terminal/s", get(move |axum::extract::RawQuery(query): axum::extract::RawQuery, ws: WebSocketUpgrade| {
+            .route("/api/v1/socket-ticket", post(|| async { Json(json!({"ticket": "fixture-ticket"})) }))
+            .route("/api/v1/terminal/s", get(move |axum::extract::RawQuery(query): axum::extract::RawQuery, ws: WebSocketUpgrade| {
                 recorded.lock().push(query.unwrap_or_default());
                 let received_tx = Arc::clone(&received_tx);
                 async move {
@@ -3683,21 +3654,10 @@ mod live_inventory_paired_tests {
                     })
                 }
             }));
-        let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
-        let server = tokio::spawn(async move {
-            axum::serve(listener, router)
-                .with_graceful_shutdown(async {
-                    let _ = stopped.await;
-                })
-                .await
-                .unwrap();
-        });
         MockHost {
-            origin: format!("http://{address}"),
+            relay: crate::paired_host::test_e2e_relay::MockE2eRelay::spawn("a", router).await,
             received,
             attaches,
-            shutdown: Some(shutdown),
-            server,
         }
     }
 
@@ -3725,15 +3685,7 @@ mod live_inventory_paired_tests {
             DaemonServer::new_with_paths(Some(data.join("config")), Some(data.join("auth")));
         daemon.paired_hosts =
             crate::paired_host::service::PairedHostService::open_test_loopback(data.join("paired"));
-        let view = daemon
-            .paired_hosts
-            .pair(crate::paired_host::service::PairRequest {
-                relay_origin: host.origin.clone(),
-                pin: crate::paired_host::service::Secret("fixture".into()),
-                display_label: "fixture".into(),
-            })
-            .await
-            .unwrap();
+        let view = host.relay.pair(&daemon.paired_hosts).await;
         let descriptor = crate::terminal::paired_daemon::Descriptor {
             host_id: view.host_id,
             generation: view.generation,
@@ -3800,7 +3752,7 @@ mod live_inventory_paired_tests {
     }
 
     async fn teardown(
-        mut host: MockHost,
+        host: MockHost,
         accept: tokio::task::JoinHandle<()>,
         daemon: Arc<DaemonServer>,
         id: &str,
@@ -3808,10 +3760,7 @@ mod live_inventory_paired_tests {
         let _ = daemon.terminal_service.paired().detach(id).await;
         accept.abort();
         let _ = accept.await;
-        if let Some(shutdown) = host.shutdown.take() {
-            let _ = shutdown.send(());
-        }
-        let _ = host.server.await;
+        host.relay.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5981,7 +5930,7 @@ impl DaemonServer {
             });
         }));
         // Remote desktop consent prompts and session changes reach the GUI the same way; the
-        // GUI re-emits `rd-host-consent` and `rd-host-state-changed` as Tauri events.
+        // GUI re-emits `rd-host-consent`, `rd-host-state-changed` and `rd-host-mic` as Tauri events.
         #[cfg(feature = "remote-desktop")]
         {
             let rd_tx = remote_event_tx.clone();
@@ -6344,7 +6293,7 @@ impl DaemonServer {
         &self.session_service
     }
 
-    /// Serves `RemoteDesktopHost{Get,Set,Respond}`. The host may block (disk, capture probe,
+    /// Serves `RemoteDesktopHost{Get,Set,MicRefresh,Respond}`. The host may block (disk, capture probe,
     /// thread join), so every call runs on a blocking worker.
     #[cfg(feature = "remote-desktop")]
     async fn handle_remote_desktop(&self, request: DaemonRequest) -> DaemonResponse {
@@ -6376,7 +6325,8 @@ impl DaemonServer {
                 enabled,
                 allow_input,
                 allow_clipboard,
-            } => host.set(enabled, allow_input, allow_clipboard),
+                allow_microphone,
+            } => host.set(enabled, allow_input, allow_clipboard, allow_microphone),
             DaemonRequest::RemoteDesktopHostRespond {
                 request_id,
                 approve,
@@ -6502,6 +6452,8 @@ impl DaemonServer {
         }
         #[cfg(feature = "remote-desktop")]
         capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY.into());
+        #[cfg(feature = "remote-desktop")]
+        capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_MIC_CAPABILITY.into());
         // Advertised only while this generation holds the broker's writer lock, so a
         // client that sees it can act on the vault instead of retrying.
         if self.vault.is_ready() {
@@ -6509,6 +6461,7 @@ impl DaemonServer {
         }
         capabilities.push(super::protocol::LIST_SESSION_SUMMARIES_CAPABILITY.into());
         capabilities.push(super::protocol::RESOURCE_PROCESSES_CAPABILITY.into());
+        capabilities.push(super::protocol::DAEMON_PERMISSIONS_CAPABILITY.into());
         capabilities.push(super::protocol::HANDSHAKE_FULL_CAPABILITIES_V1.into());
         capabilities.push(super::protocol::LOCAL_SPLIT_LIFECYCLE_CAPABILITY.into());
         capabilities.push(super::protocol::CLOSE_WORKSPACE_SESSIONS_CAPABILITY.into());
@@ -9293,7 +9246,8 @@ impl DaemonServer {
                 }
                 #[cfg(not(unix))]
                 let _ = &terminal_service;
-                tokio::spawn(crate::vault::mcp_register::auto_register_on_ready());
+                // Vault MCP server registration is explicitly user-triggered from Settings
+                // (`mcp.install_detected` / `mcp.set`), never mutated silently on cold boot.
             }));
             // Install the GUI-forwarding browser fill handler before the broker publishes
             // readiness/capabilities. The handler is a metadata-only local-socket proxy; if the GUI
@@ -9993,6 +9947,7 @@ impl DaemonServer {
                                         | super::protocol::SupervisorSetupAction::ProjectMemory
                                 )
                         )
+                        || matches!(req.as_ref(), Ok(DaemonRequest::KillProcess { .. }))
                         || matches!(req.as_ref(), Ok(request) if request.is_owner_supervisor_control());
                     // Mail that sends as the owner, exports or uses a secret key, or changes
                     // accounts, settings or rules is refused to a process inside a Ferryx pane,
@@ -10200,6 +10155,67 @@ impl DaemonServer {
                 Ok(DaemonRequest::DirectPathStatus) => DaemonResponse::DirectPathStatusOk {
                     status: crate::paired_host::direct_metrics::GLOBAL_DIRECT_METRICS.snapshot(),
                 },
+                Ok(DaemonRequest::PermissionsStatus) => {
+                    if !is_local {
+                        DaemonResponse::Error {
+                            code: Some("PERMISSION_DENIED".into()),
+                            message: "Permissions inspection over daemon socket is local-only".into(),
+                            details: None,
+                        }
+                    } else {
+                        match crate::ipc::run_blocking(|| {
+                            Ok(crate::permissions::daemon_permissions_snapshot())
+                        })
+                        .await
+                        {
+                            Ok(snapshot) => DaemonResponse::PermissionsStatusOk { snapshot },
+                            Err(error) => {
+                                daemon_error(format!("Permissions sampling failed: {error}"))
+                            }
+                        }
+                    }
+                }
+                Ok(DaemonRequest::RequestPermission { target }) => {
+                    if !is_local {
+                        DaemonResponse::Error {
+                            code: Some("PERMISSION_DENIED".into()),
+                            message: "Permission requests over daemon socket are local-only".into(),
+                            details: None,
+                        }
+                    } else {
+                        match target.as_str() {
+                            "accessibility" => {
+                                match crate::ipc::run_blocking(|| {
+                                    Ok(crate::permissions::request_accessibility())
+                                })
+                                .await
+                                {
+                                    Ok(granted) => DaemonResponse::RequestPermissionOk { granted },
+                                    Err(error) => daemon_error(format!(
+                                        "Accessibility request failed: {error}"
+                                    )),
+                                }
+                            }
+                            "screen_recording" | "screenRecording" => {
+                                match crate::ipc::run_blocking(|| {
+                                    Ok(crate::permissions::request_screen_recording())
+                                })
+                                .await
+                                {
+                                    Ok(granted) => DaemonResponse::RequestPermissionOk { granted },
+                                    Err(error) => daemon_error(format!(
+                                        "Screen recording request failed: {error}"
+                                    )),
+                                }
+                            }
+                            _ => DaemonResponse::Error {
+                                code: Some("INVALID_ARGUMENT".into()),
+                                message: format!("Unknown permission request target: {target}"),
+                                details: None,
+                            },
+                        }
+                    }
+                }
                 Ok(DaemonRequest::ResourceUsage) => {
                     let probes = self.resource_probes();
                     let sampler = Arc::clone(&self.resource_sampler);
@@ -10210,46 +10226,70 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::ResourceProcesses { session_id }) => {
-                    let probes = self.resource_probes();
-                    let sampler = Arc::clone(&self.resource_sampler);
-                    let extra_protected = match origin {
-                        super::supervisor_peer::PeerOrigin::Process(peer) => vec![peer.pid],
-                        _ => Vec::new(),
-                    };
-                    match crate::ipc::run_blocking(move || {
-                        Ok(sampler.sample_processes(
-                            &probes,
-                            session_id.as_deref(),
-                            &extra_protected,
-                        ))
-                    })
-                    .await
-                    {
-                        Ok(snapshot) => DaemonResponse::ResourceProcessesOk { snapshot },
-                        Err(error) => daemon_error(format!("Process sampling failed: {error}")),
+                    if !is_local {
+                        DaemonResponse::Error {
+                            code: Some("PERMISSION_DENIED".into()),
+                            message: "Process inspection over daemon socket is local-only".into(),
+                            details: None,
+                        }
+                    } else if session_id.as_deref().is_some_and(|sid| {
+                        sid.is_empty() || sid.len() > 128 || sid.chars().any(char::is_control)
+                    }) {
+                        DaemonResponse::Error {
+                            code: Some("INVALID_ARGUMENT".into()),
+                            message: "Invalid session_id filter".into(),
+                            details: None,
+                        }
+                    } else {
+                        let probes = self.resource_probes();
+                        let sampler = Arc::clone(&self.resource_sampler);
+                        let extra_protected = match origin {
+                            super::supervisor_peer::PeerOrigin::Process(peer) => vec![peer.pid],
+                            _ => Vec::new(),
+                        };
+                        match crate::ipc::run_blocking(move || {
+                            Ok(sampler.sample_processes(
+                                &probes,
+                                session_id.as_deref(),
+                                &extra_protected,
+                            ))
+                        })
+                        .await
+                        {
+                            Ok(snapshot) => DaemonResponse::ResourceProcessesOk { snapshot },
+                            Err(error) => daemon_error(format!("Process sampling failed: {error}")),
+                        }
                     }
                 }
                 Ok(DaemonRequest::KillProcess { pid, started_at }) => {
-                    let extra_protected = match origin {
-                        super::supervisor_peer::PeerOrigin::Process(peer) => vec![peer.pid],
-                        _ => Vec::new(),
-                    };
-                    match crate::ipc::run_blocking(move || {
-                        crate::daemon::resource_usage::kill_process(
-                            pid,
-                            started_at,
-                            &extra_protected,
-                        )
-                        .map_err(crate::ipc::IpcError::from)
-                    })
-                    .await
-                    {
-                        Ok(()) => DaemonResponse::KillProcessOk,
-                        Err(error) => DaemonResponse::Error {
-                            code: Some(error.code.to_string()),
-                            message: error.message,
-                            details: error.details,
-                        },
+                    if !is_local {
+                        DaemonResponse::Error {
+                            code: Some("PERMISSION_DENIED".into()),
+                            message: "Process termination over daemon socket is local-only".into(),
+                            details: None,
+                        }
+                    } else {
+                        let extra_protected = match origin {
+                            super::supervisor_peer::PeerOrigin::Process(peer) => vec![peer.pid],
+                            _ => Vec::new(),
+                        };
+                        match crate::ipc::run_blocking(move || {
+                            crate::daemon::resource_usage::kill_process(
+                                pid,
+                                started_at,
+                                &extra_protected,
+                            )
+                            .map_err(crate::ipc::IpcError::from)
+                        })
+                        .await
+                        {
+                            Ok(()) => DaemonResponse::KillProcessOk,
+                            Err(error) => DaemonResponse::Error {
+                                code: Some(error.code.to_string()),
+                                message: error.message,
+                                details: error.details,
+                            },
+                        }
                     }
                 }
                 // Compat for GUIs before mobile-standalone-diff-removal; remove at the next
@@ -11479,10 +11519,6 @@ impl DaemonServer {
                             .await
                             .unwrap_or_default(),
                             token_configured: crate::remote::server::machine_token_configured(),
-                            pairing_window: Some(
-                                self.remote_state.auth_manager.pairing_window_status(),
-                            ),
-                            published_origins: self.remote_state.published_origins.read().clone(),
                         },
                     }
                 }
@@ -11885,10 +11921,6 @@ impl DaemonServer {
                     },
                     Err(error) => DaemonResponse::PairedHostError { error },
                 },
-                Ok(DaemonRequest::PairedHostPair { request }) => match self.paired_hosts.pair(request).await {
-                    Ok(host) => DaemonResponse::PairedHostPairOk { host },
-                    Err(error) => DaemonResponse::PairedHostError { error },
-                },
                 Ok(DaemonRequest::PairedHostMigrateLegacy { request }) => match self.paired_hosts.migrate_legacy(request).await {
                     Ok(receipt) => DaemonResponse::PairedHostMigrateLegacyOk { receipt },
                     Err(error) => DaemonResponse::PairedHostError { error },
@@ -11940,6 +11972,7 @@ impl DaemonServer {
                 },
                 Ok(request @ (DaemonRequest::RemoteDesktopHostGet
                     | DaemonRequest::RemoteDesktopHostSet { .. }
+                    | DaemonRequest::RemoteDesktopHostMicRefresh
                     | DaemonRequest::RemoteDesktopHostRespond { .. }
                     | DaemonRequest::RemoteDesktopLocalPair { .. })) => {
                     self.handle_remote_desktop(request).await
@@ -12309,121 +12342,6 @@ impl DaemonServer {
                 },
                 Ok(DaemonRequest::RemoteIssueSshGrant { attach_public_key }) => {
                     Box::pin(self.issue_ssh_login_grant(attach_public_key)).await
-                }
-                Ok(request @ (DaemonRequest::RemoteCreatePairingCode { .. }
-                    | DaemonRequest::RemoteCreateMachinePairingCode)) => {
-                    let (permission, scope) = match request {
-                        DaemonRequest::RemoteCreatePairingCode { permission } =>
-                            (permission, crate::remote::auth::DeviceAccessScope::Mirror),
-                        DaemonRequest::RemoteCreateMachinePairingCode =>
-                            (Some(DevicePermission::Control), crate::remote::auth::DeviceAccessScope::Machine),
-                        _ => unreachable!("pairing request pattern"),
-                    };
-                    let perm = permission.unwrap_or(DevicePermission::Control);
-                    let mut auto_configured = false;
-                    let mut config_error = None;
-                    if self.remote_state.relay_pairing.read().is_none() {
-                        let mode = self.remote_state.config.read().mode;
-                        if mode == RemoteNetworkMode::Off {
-                            let relay_url = std::env::var("FERRYX_RELAY_URL")
-                                .ok()
-                                .filter(|s| !s.trim().is_empty())
-                                .or_else(|| self.remote_state.config.read().relay_url.clone())
-                                .or_else(|| Some(crate::remote::relay_server::DEFAULT_RELAY_URL.to_string()));
-                            if let Some(relay_url) = relay_url {
-                                let mut config = self.remote_state.config.read().clone();
-                                config.mode = RemoteNetworkMode::Relay;
-                                config.relay_url = Some(relay_url);
-                                if let Err(e) = self.handle_remote_configure(config).await {
-                                    config_error = Some(e);
-                                } else {
-                                    auto_configured = true;
-                                }
-                            }
-                        }
-                    }
-
-                    if let Some(e) = config_error {
-                        daemon_error(format!("Relay is unreachable or registration failed: {e}"),)
-                    } else {
-                        let is_relay_mode = auto_configured
-                            || self.remote_state.config.read().mode == RemoteNetworkMode::Relay;
-
-                        // In relay mode a code is only redeemable remotely if its PIN was
-                        // registered with the relay, so go through the gateway's single
-                        // pairing coordinator rather than minting a local-only code.
-                        let coordinator = self
-                            .remote_state
-                            .relay_pairing
-                            .read()
-                            .as_ref()
-                            .map(|published| published.coordinator.clone());
-                        match coordinator {
-                            Some(coordinator) => {
-                                match coordinator
-                                    .generate_scoped_pairing(
-                                        std::time::Duration::from_secs(if scope == crate::remote::auth::DeviceAccessScope::Machine { 600 } else { 60 }),
-                                        perm,
-                                        scope,
-                                    )
-                                    .await
-                                {
-                                    Ok(info) => {
-                                        let effective_relay_url = self
-                                            .remote_state
-                                            .config
-                                            .read()
-                                            .relay_url
-                                            .clone()
-                                            .or_else(|| {
-                                                std::env::var("FERRYX_RELAY_URL")
-                                                    .ok()
-                                                    .filter(|s| !s.trim().is_empty())
-                                            })
-                                            .or_else(|| {
-                                                Some(crate::remote::relay_server::DEFAULT_RELAY_URL.to_string())
-                                            });
-                                        DaemonResponse::RemotePairingCodeOk {
-                                            code: info.pin,
-                                            pairing_token: Some(info.pairing_token),
-                                            machine_id: Some(info.machine_id),
-                                            relay_url: effective_relay_url,
-                                        }
-                                    }
-                                    Err(message) => {
-                                        let message = if message.starts_with("Relay is unreachable or registration failed:") {
-                                            message
-                                        } else {
-                                            format!("Relay is unreachable or registration failed: {message}")
-                                        };
-                                        daemon_error(message)
-                                    }
-                                }
-                            }
-                            None if is_relay_mode => daemon_error("Relay is unreachable or registration failed: relay client is not connected".to_string(),),
-                            None => {
-                                match self.remote_state.auth_manager.create_scoped_pairing_code(perm, scope) {
-                                    Ok(code) => {
-                                        let machine_id = if scope == crate::remote::auth::DeviceAccessScope::Machine {
-                                            crate::remote::auth::canonical_identity_dir()
-                                                .ok()
-                                                .and_then(|dir| crate::remote::auth::load_or_generate_machine_identity(&dir).ok())
-                                                .map(|id| id.machine_id)
-                                        } else {
-                                            None
-                                        };
-                                        DaemonResponse::RemotePairingCodeOk {
-                                            code,
-                                            pairing_token: None,
-                                            machine_id,
-                                            relay_url: None,
-                                        }
-                                    }
-                                    Err(error) => daemon_error(error.to_string()),
-                                }
-                            }
-                        }
-                    }
                 }
                 Ok(DaemonRequest::RemoteListDevices) => {
                     let devices = self.remote_state.auth_manager.list_devices();
@@ -14618,7 +14536,12 @@ impl DaemonServer {
                 Arc::clone(&self.remote_state),
             )
             .await;
-            self.configure_gateway_locked(config).await.err()?
+            // Not a configure: the saved mode is started as it is, so nothing is saved, and a
+            // data directory that cannot be written never costs this host its gateway.
+            let saved = self.remote_state.config.read().clone();
+            let error = self.start_gateway(config).await.err()?;
+            *self.remote_state.config.write() = saved;
+            error
         };
         drop(configure);
         if gateway_port_held(port).await {
@@ -14826,53 +14749,62 @@ impl DaemonServer {
             .await
             .map_err(|error| error.to_string());
         }
+        if config.mode == RemoteNetworkMode::Relay {
+            RemoteServerHandle::check_relay(&self.remote_state, config.relay_url.as_deref())
+                .await?;
+        }
+        // Every mode binds the same loopback port (so does the loopback-only grant listener of an
+        // `Off` gateway): the running gateway has to release it before the next one starts.
+        let released = self.release_gateway().await;
         if config.mode == RemoteNetworkMode::Off {
-            let prev_handle = self.remote_server_handle.lock().take();
-            if let Some(handle) = prev_handle {
-                handle.stop();
-            }
             *self.remote_state.config.write() = config;
-            *self.remote_state.is_running.write() = false;
-            *self.remote_state.bound_address.write() = None;
             self.remote_state
                 .persist_config()
                 .map_err(|error| format!("Failed to persist remote gateway config: {error}"))?;
             return Ok(());
         }
 
-        // An `Off` gateway that is running is the loopback-only grant listener, which holds the
-        // loopback port the new mode binds: release it first.
-        if prev_config.mode == RemoteNetworkMode::Off {
-            let grant_handle = self.remote_server_handle.lock().take();
-            if let Some(handle) = grant_handle {
-                handle.stop();
-                *self.remote_state.is_running.write() = false;
-                *self.remote_state.bound_address.write() = None;
-            }
+        let started = self.start_gateway(config).await.and_then(|()| {
+            self.remote_state
+                .persist_config()
+                .map_err(|error| format!("Failed to persist remote gateway config: {error}"))
+        });
+        let Err(error) = started else {
+            return Ok(());
+        };
+        self.release_gateway().await;
+        let Some(addresses) = released.filter(|_| prev_config.mode != RemoteNetworkMode::Off)
+        else {
+            *self.remote_state.config.write() = prev_config;
+            return Err(error);
+        };
+        crate::remote::server::wait_until_released(&addresses).await;
+        match self.start_gateway(prev_config).await {
+            Ok(()) => Err(format!(
+                "{error}. The previous remote access mode is running again"
+            )),
+            Err(restore) => Err(format!(
+                "{error}. The previous remote access mode could not be restarted: {restore}"
+            )),
         }
-        let prev_running = *self.remote_state.is_running.read();
-        let prev_address = self.remote_state.bound_address.read().clone();
-        *self.remote_state.config.write() = config.clone();
+    }
 
-        match start_remote_server(Arc::clone(&self.remote_state)).await {
-            Ok((handle, _addr)) => {
-                let prev_handle = self.remote_server_handle.lock().take();
-                if let Some(h) = prev_handle {
-                    h.stop();
-                }
-                *self.remote_server_handle.lock() = Some(handle);
-                self.remote_state
-                    .persist_config()
-                    .map_err(|error| format!("Failed to persist remote gateway config: {error}"))?;
-                Ok(())
-            }
-            Err(err) => {
-                *self.remote_state.config.write() = prev_config;
-                *self.remote_state.is_running.write() = prev_running;
-                *self.remote_state.bound_address.write() = prev_address;
-                Err(err)
-            }
-        }
+    /// Stops the running gateway and waits until its addresses are free. `None`: none was running.
+    async fn release_gateway(&self) -> Option<Vec<std::net::SocketAddr>> {
+        let handle = self.remote_server_handle.lock().take()?;
+        let addresses = handle.stop_and_release().await;
+        *self.remote_state.is_running.write() = false;
+        *self.remote_state.bound_address.write() = None;
+        self.remote_state.published_origins.write().clear();
+        Some(addresses)
+    }
+
+    /// Starts the gateway `config` asks for, without saving it. The previous one is released.
+    async fn start_gateway(&self, config: RemoteGatewayConfig) -> Result<(), String> {
+        *self.remote_state.config.write() = config;
+        let (handle, _address) = start_remote_server(Arc::clone(&self.remote_state)).await?;
+        *self.remote_server_handle.lock() = Some(handle);
+        Ok(())
     }
 
     pub async fn pump_sequenced_stream<W>(
@@ -16694,8 +16626,13 @@ mod idle_cost_tests {
 }
 
 #[cfg(test)]
+#[path = "gateway_switch_tests.rs"]
+mod gateway_switch_tests;
+
+#[cfg(test)]
 mod live_relay_apply_tests {
     use super::*;
+    use crate::remote::auth::DevicePermission;
 
     struct Gateway(DaemonServer, [tokio::net::TcpListener; 2]);
 
@@ -16741,7 +16678,7 @@ mod live_relay_apply_tests {
             .0
             .remote_state
             .auth_manager
-            .create_pairing_code(DevicePermission::Control);
+            .issue_mirror_test_grant(DevicePermission::Control);
         let (token, _) = server
             .0
             .remote_state
@@ -16782,14 +16719,8 @@ mod live_relay_apply_tests {
     async fn same_port_relay_apply_preserves_listener_and_auth() {
         let root = tempfile::tempdir().unwrap();
         let (server, address, token) = fixture(root.path()).await;
-        let previous_epoch = server
-            .0
-            .remote_state
-            .relay_pairing
-            .read()
-            .as_ref()
-            .unwrap()
-            .epoch;
+        let previous_epoch = *server.0.remote_state.relay_epoch.read();
+        assert!(previous_epoch.is_some());
         assert_listener(address, &token).await;
         let mut config = server.0.remote_state.config.read().clone();
         config.port = address.port();
@@ -16803,17 +16734,7 @@ mod live_relay_apply_tests {
             server.0.remote_state.bound_address.read().as_deref(),
             Some(address.to_string().as_str())
         );
-        assert_ne!(
-            server
-                .0
-                .remote_state
-                .relay_pairing
-                .read()
-                .as_ref()
-                .unwrap()
-                .epoch,
-            previous_epoch
-        );
+        assert_ne!(*server.0.remote_state.relay_epoch.read(), previous_epoch);
         let persisted: serde_json::Value =
             serde_json::from_slice(&fs::read(root.path().join("config.json")).unwrap()).unwrap();
         assert_eq!(persisted["relayUrl"], next_url);
@@ -16825,14 +16746,8 @@ mod live_relay_apply_tests {
     async fn invalid_relay_apply_preserves_config_publication_and_listener() {
         let root = tempfile::tempdir().unwrap();
         let (server, address, token) = fixture(root.path()).await;
-        let previous_epoch = server
-            .0
-            .remote_state
-            .relay_pairing
-            .read()
-            .as_ref()
-            .unwrap()
-            .epoch;
+        let previous_epoch = *server.0.remote_state.relay_epoch.read();
+        assert!(previous_epoch.is_some());
         let previous_file = fs::read(root.path().join("config.json")).unwrap();
         let previous_config = serde_json::to_value(&*server.0.remote_state.config.read()).unwrap();
 
@@ -16849,17 +16764,7 @@ mod live_relay_apply_tests {
                 fs::read(root.path().join("config.json")).unwrap(),
                 previous_file
             );
-            assert_eq!(
-                server
-                    .0
-                    .remote_state
-                    .relay_pairing
-                    .read()
-                    .as_ref()
-                    .unwrap()
-                    .epoch,
-                previous_epoch
-            );
+            assert_eq!(*server.0.remote_state.relay_epoch.read(), previous_epoch);
             assert!(*server.0.remote_state.is_running.read());
             assert_eq!(
                 server.0.remote_state.bound_address.read().as_deref(),
@@ -16908,7 +16813,7 @@ mod live_relay_apply_tests {
         );
         assert!(server.0.remote_server_handle.lock().is_none());
         assert!(server.0.remote_state.relay_client.read().is_none());
-        assert!(server.0.remote_state.relay_pairing.read().is_none());
+        assert!(server.0.remote_state.relay_epoch.read().is_none());
         assert!(!*server.0.remote_state.is_running.read());
     }
 
@@ -18777,7 +18682,7 @@ mod tests {
         let code = server
             .remote_state
             .auth_manager
-            .create_pairing_code(DevicePermission::Control);
+            .issue_mirror_test_grant(DevicePermission::Control);
         let token = server
             .remote_state
             .auth_manager
@@ -18882,7 +18787,7 @@ mod tests {
             other => panic!("Expected RemoteStatusOk, got {other:?}"),
         }
 
-        // 2. Configure to LocalNetwork and create pairing code
+        // 2. Configure to LocalNetwork
         line.clear();
         let conf_req = DaemonRequest::RemoteConfigure {
             config: crate::remote::state::RemoteGatewayConfig {
@@ -18899,23 +18804,6 @@ mod tests {
         reader.read_line(&mut line).await.unwrap();
         let resp: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
         assert!(matches!(resp, DaemonResponse::RemoteConfigureOk));
-
-        line.clear();
-        let pair_req = DaemonRequest::RemoteCreatePairingCode {
-            permission: Some(DevicePermission::Control),
-        };
-        let mut json = serde_json::to_string(&pair_req).unwrap();
-        json.push('\n');
-        write_half.write_all(json.as_bytes()).await.unwrap();
-
-        reader.read_line(&mut line).await.unwrap();
-        let resp: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
-        match resp {
-            DaemonResponse::RemotePairingCodeOk { code, .. } => {
-                assert_eq!(code.len(), 6);
-            }
-            other => panic!("Expected RemotePairingCodeOk, got {other:?}"),
-        }
 
         // 3. Active selection set & get
         line.clear();
@@ -18957,275 +18845,6 @@ mod tests {
 
         drop(write_half);
         let _ = server_task.await;
-    }
-
-    #[tokio::test]
-    async fn test_remote_create_pairing_code_relay_unreachable_returns_error() {
-        let server = Arc::new(DaemonServer::new());
-
-        // Set mode to Relay with an unreachable relay URL
-        *server.remote_state.config.write() = RemoteGatewayConfig {
-            mode: RemoteNetworkMode::Relay,
-            port: 0,
-            relay_url: Some("http://127.0.0.1:1".to_string()),
-            ..Default::default()
-        };
-
-        let (client_stream, server_stream) = UnixStream::pair().expect("unix pair");
-        let server_clone = Arc::clone(&server);
-        let server_task = tokio::spawn(async move {
-            server_clone.handle_client(server_stream).await;
-        });
-
-        let (read_half, mut write_half) = client_stream.into_split();
-        let mut reader = BufReader::new(read_half);
-        let mut line = String::new();
-
-        let pair_req = DaemonRequest::RemoteCreatePairingCode {
-            permission: Some(DevicePermission::Control),
-        };
-        let mut json = serde_json::to_string(&pair_req).unwrap();
-        json.push('\n');
-        write_half.write_all(json.as_bytes()).await.unwrap();
-
-        reader.read_line(&mut line).await.unwrap();
-        let resp: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
-        match resp {
-            DaemonResponse::Error { message, .. } => {
-                assert!(
-                    message.contains("Relay is unreachable")
-                        || message.contains("registration failed"),
-                    "unexpected error message: {message}"
-                );
-            }
-            other => panic!("Expected Error, got {other:?}"),
-        }
-
-        drop(write_half);
-        let _ = server_task.await;
-    }
-
-    #[tokio::test]
-    async fn test_remote_create_pairing_code_fresh_off_auto_configures_relay() {
-        use crate::remote::auth::DeviceAccessScope;
-
-        let temp_dir = tempfile::tempdir().unwrap();
-        let relay_state = crate::remote::relay_server::RelayState::new_with_key_store(
-            vec![],
-            temp_dir.path().join("keys.json"),
-        )
-        .unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let relay_url = format!("http://{}", listener.local_addr().unwrap());
-        let relay_task = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                crate::remote::relay_server::relay_router(relay_state)
-                    .into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .await
-            .expect("serve relay");
-        });
-
-        for (pair_req, scope) in [
-            (
-                DaemonRequest::RemoteCreatePairingCode {
-                    permission: Some(DevicePermission::Control),
-                },
-                DeviceAccessScope::Mirror,
-            ),
-            (
-                DaemonRequest::RemoteCreateMachinePairingCode,
-                DeviceAccessScope::Machine,
-            ),
-        ] {
-            let server = Arc::new(DaemonServer::new());
-            assert_eq!(
-                server.remote_state.config.read().mode,
-                RemoteNetworkMode::Off
-            );
-            // Only substitute the relay endpoint; pairing must start the gateway.
-            server.remote_state.config.write().relay_url = Some(relay_url.clone());
-            server.remote_state.config.write().port = 0;
-
-            let (client_stream, server_stream) = UnixStream::pair().expect("unix pair");
-            let server_clone = Arc::clone(&server);
-            let server_task = tokio::spawn(async move {
-                server_clone.handle_client(server_stream).await;
-            });
-
-            let (read_half, mut write_half) = client_stream.into_split();
-            let mut reader = BufReader::new(read_half);
-            let mut line = String::new();
-
-            let mut json = serde_json::to_string(&pair_req).unwrap();
-            json.push('\n');
-            write_half.write_all(json.as_bytes()).await.unwrap();
-
-            reader.read_line(&mut line).await.unwrap();
-            let resp: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
-
-            assert_eq!(
-                server.remote_state.config.read().mode,
-                RemoteNetworkMode::Relay
-            );
-            assert_eq!(
-                server.remote_state.config.read().relay_url,
-                Some(relay_url.clone())
-            );
-
-            match resp {
-                DaemonResponse::RemotePairingCodeOk {
-                    code,
-                    pairing_token,
-                    machine_id,
-                    relay_url: effective_url,
-                } => {
-                    assert!(pairing_token.is_some(), "must not be a local-only PIN");
-                    assert!(machine_id.is_some());
-                    assert_eq!(effective_url, Some(relay_url.clone()));
-                    let (_, device) = server
-                        .remote_state
-                        .auth_manager
-                        .exchange_pairing_code(&code, "Paired device")
-                        .expect("pair");
-                    assert_eq!(device.access_scope, scope);
-                }
-                other => panic!("Expected RemotePairingCodeOk, got {other:?}"),
-            }
-
-            drop(write_half);
-            server_task.await.expect("client task");
-        }
-        relay_task.abort();
-    }
-
-    #[tokio::test]
-    async fn test_remote_create_pairing_code_local_mode_creates_local_pin() {
-        for mode in [
-            RemoteNetworkMode::LocalNetwork,
-            RemoteNetworkMode::Tailscale,
-        ] {
-            let server = Arc::new(DaemonServer::new());
-            *server.remote_state.config.write() = RemoteGatewayConfig {
-                mode,
-                port: 0,
-                ..Default::default()
-            };
-
-            let (client_stream, server_stream) = UnixStream::pair().expect("unix pair");
-            let server_clone = Arc::clone(&server);
-            let server_task = tokio::spawn(async move {
-                server_clone.handle_client(server_stream).await;
-            });
-
-            let (read_half, mut write_half) = client_stream.into_split();
-            let mut reader = BufReader::new(read_half);
-            let mut line = String::new();
-
-            let pair_req = DaemonRequest::RemoteCreatePairingCode {
-                permission: Some(DevicePermission::Control),
-            };
-            let mut json = serde_json::to_string(&pair_req).unwrap();
-            json.push('\n');
-            write_half.write_all(json.as_bytes()).await.unwrap();
-
-            reader.read_line(&mut line).await.unwrap();
-            let resp: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
-            match resp {
-                DaemonResponse::RemotePairingCodeOk {
-                    code,
-                    pairing_token,
-                    machine_id,
-                    relay_url,
-                } => {
-                    assert_eq!(code.len(), 6);
-                    assert_eq!(pairing_token, None);
-                    assert_eq!(machine_id, None);
-                    assert_eq!(relay_url, None);
-                }
-                other => panic!("Expected RemotePairingCodeOk for mode {mode:?}, got {other:?}"),
-            }
-            assert_eq!(server.remote_state.config.read().mode, mode);
-            assert_eq!(server.remote_state.config.read().relay_url, None);
-
-            drop(write_half);
-            let _ = server_task.await;
-        }
-    }
-
-    #[tokio::test]
-    async fn test_remote_create_pairing_code_with_relay_returns_effective_relay_url() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let relay_state = crate::remote::relay_server::RelayState::new_with_key_store(
-            vec![],
-            temp_dir.path().join("keys.json"),
-        )
-        .unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mock_relay_url = format!("http://{}", listener.local_addr().unwrap());
-        let relay_task = tokio::spawn(async move {
-            let _ = axum::serve(
-                listener,
-                crate::remote::relay_server::relay_router(relay_state)
-                    .into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .await;
-        });
-
-        let server = Arc::new(DaemonServer::new());
-        // Configure Relay with the mock relay URL
-        let config = RemoteGatewayConfig {
-            mode: RemoteNetworkMode::Relay,
-            port: 0,
-            relay_url: Some(mock_relay_url.clone()),
-            ..Default::default()
-        };
-        server
-            .handle_remote_configure(config)
-            .await
-            .expect("configure gateway");
-
-        let (client_stream, server_stream) = UnixStream::pair().expect("unix pair");
-        let server_clone = Arc::clone(&server);
-        let server_task = tokio::spawn(async move {
-            server_clone.handle_client(server_stream).await;
-        });
-
-        let (read_half, mut write_half) = client_stream.into_split();
-        let mut reader = BufReader::new(read_half);
-        let mut line = String::new();
-
-        let pair_req = DaemonRequest::RemoteCreatePairingCode {
-            permission: Some(DevicePermission::Control),
-        };
-        let mut json = serde_json::to_string(&pair_req).unwrap();
-        json.push('\n');
-        write_half.write_all(json.as_bytes()).await.unwrap();
-
-        reader.read_line(&mut line).await.unwrap();
-        let resp: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
-        match resp {
-            DaemonResponse::RemotePairingCodeOk {
-                code,
-                pairing_token,
-                machine_id,
-                relay_url,
-            } => {
-                assert_eq!(code.len(), 6);
-                assert!(pairing_token.is_some());
-                assert!(machine_id.is_some());
-                assert_eq!(relay_url, Some(mock_relay_url));
-            }
-            DaemonResponse::Error { message, .. } => {
-                panic!("Expected RemotePairingCodeOk, got Error: {message}");
-            }
-            other => panic!("Expected RemotePairingCodeOk, got {other:?}"),
-        }
-
-        drop(write_half);
-        let _ = server_task.await;
-        relay_task.abort();
     }
 
     #[tokio::test]
@@ -20672,17 +20291,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_get_status_follows_the_accepted_control_channel_not_pairing() {
+    async fn remote_get_status_follows_the_accepted_control_channel() {
         use super::*;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         let server = Arc::new(DaemonServer::new());
         let client =
             crate::remote::relay_client::RelayClient::new("https://relay.example", "token");
-        *server.remote_state.relay_pairing.write() = Some(crate::remote::state::PublishedPairing {
-            coordinator: client.pairing_coordinator(),
-            epoch: 1,
-        });
         *server.remote_state.relay_client.write() = Some(client.clone());
 
         let (client_stream, server_stream) = UnixStream::pair().expect("unix pair");
@@ -23497,6 +23112,7 @@ mod identity_admission_tests {
 #[cfg(test)]
 mod ssh_grant_gateway_tests {
     use super::*;
+    use crate::remote::auth::DevicePermission;
     use crate::remote::server::{DirectGatewayGateStatus, DIRECT_GATE_TEST_MUTEX};
     use crate::remote::state::InterfaceResolver;
 
@@ -23711,7 +23327,7 @@ mod ssh_grant_gateway_tests {
             let server = off_server(dir.path());
             let auth = &server.remote_state.auth_manager;
             let code = auth
-                .create_scoped_pairing_code(
+                .issue_test_grant(
                     DevicePermission::Control,
                     crate::remote::auth::DeviceAccessScope::Machine,
                 )

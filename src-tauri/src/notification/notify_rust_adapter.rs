@@ -179,6 +179,28 @@ fn sound_policy(sound: NotificationSound, platform: NotificationPlatform) -> Sou
     }
 }
 
+/// Matches `<Application Id="Ferryx" ...>` in `src-tauri/windows/msix/AppxManifest.xml`.
+pub const MSIX_APPLICATION_ID: &str = "Ferryx";
+
+/// Resolves the Windows AppUserModelID for toast delivery:
+/// - MSIX Store installs: `<PackageFamilyName>!Ferryx`
+/// - Packaged NSIS/MSI installs: `bundle_id` (`com.ferryx.app`, registered on Start-Menu `.lnk` by NSIS)
+/// - Dev builds (`target/debug` or `target/release`): `None` (no registered shortcut)
+pub fn resolve_windows_app_id(
+    bundle_id: &str,
+    package_family_name: Option<&str>,
+    is_dev: bool,
+) -> Option<String> {
+    if let Some(pfn) = package_family_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(format!("{pfn}!{MSIX_APPLICATION_ID}"));
+    }
+    if is_dev {
+        return None;
+    }
+    let trimmed = bundle_id.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 /// Does `dir` look like a cargo dev output directory (`target/debug` or
 /// `target/release`)?
 ///
@@ -218,15 +240,9 @@ pub fn submit_with_click_routing(
     {
         let exe = std::env::current_exe().map_err(|error| error.to_string())?;
         let dev_output = exe.parent().is_some_and(is_dev_output_dir);
-        if !dev_output {
-            // Nothing in this repo registers the identifier, and Windows only
-            // delivers a toast whose AppUserModelID matches the installed
-            // Start-Menu shortcut.
-            tracing::warn!(
-                app_id = %_app_id,
-                "Windows toast delivery requires a registered AppUserModelID matching this identifier; an unpackaged or shortcut-less install may silently drop the toast"
-            );
-            builder.app_id(_app_id);
+        let pfn = crate::ipc::updater::current_package_family_name();
+        if let Some(app_id) = resolve_windows_app_id(_app_id, pfn.as_deref(), dev_output) {
+            builder.app_id(&app_id);
         }
     }
     #[cfg(target_os = "linux")]
@@ -499,6 +515,32 @@ mod tests {
         assert!(!is_dev_output_dir(std::path::Path::new(
             r"C:\Users\dev\AppData\Local\Ferryx"
         )));
+    }
+
+    #[test]
+    fn windows_app_id_prefers_msix_package_family_name_over_nsis_and_dev() {
+        assert_eq!(
+            resolve_windows_app_id(
+                "com.ferryx.app",
+                Some("Indosaram.Ferryx_abc1234567890"),
+                false
+            ),
+            Some("Indosaram.Ferryx_abc1234567890!Ferryx".to_string())
+        );
+        assert_eq!(
+            resolve_windows_app_id(
+                "com.ferryx.app",
+                Some("Indosaram.Ferryx_abc1234567890"),
+                true
+            ),
+            Some("Indosaram.Ferryx_abc1234567890!Ferryx".to_string())
+        );
+        assert_eq!(
+            resolve_windows_app_id("com.ferryx.app", None, false),
+            Some("com.ferryx.app".to_string())
+        );
+        assert_eq!(resolve_windows_app_id("com.ferryx.app", None, true), None);
+        assert_eq!(resolve_windows_app_id("   ", None, false), None);
     }
 
     #[cfg(target_os = "linux")]

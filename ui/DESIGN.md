@@ -116,16 +116,17 @@ Reusable, already shipped. Compose these; don't hand-roll equivalents.
 - `switch` (`switch.tsx`): Accessible Radix toggle (`button[role="switch"]`).
 
 ### Settings Layout Primitives (`ui/src/components/settings/primitives.tsx`)
-- `SettingsHeading`: Section header with icon, title, and description.
-- `SettingRow`: Standard configuration row with label, secondary description, and right-aligned control slot.
-- Compact controls, the only sanctioned way to size settings controls: `FieldSelectTrigger` (`h-8 w-[180px] text-[11px]`), `MicroButton` (`h-7 px-2 text-[11px]`), `FieldLabel` (`text-[12px] font-medium`), `AlertText` (`role="alert"`, `text-[11px] text-destructive`), `SubsectionHeading` (`h4`, `text-[12px] font-semibold`). Do not hand-roll these sizes in a section.
+- `SettingsHeading`: Section header with icon, `20px` semibold title (`leading-7 tracking-[-0.015em]`), and `14px` muted intro description (`leading-[21px]`).
+- `SettingsGroup`: Grouped card header with `15px` semibold title (`leading-5 tracking-[-0.01em]`) and optional `13px` muted description.
+- `SettingRow`: Standard configuration row (`min-h-[56px]`) with `14px` medium label, `13px` muted description (`leading-[19px]`), and right-aligned control slot.
+- Compact controls, the only sanctioned way to size settings controls: `FieldSelectTrigger` (`h-8 w-[200px] text-[13px]`), `MicroButton` (`h-7 px-2.5 text-[13px]`), `FieldLabel` (`text-[14px] font-medium`), `AlertText` (`role="alert"`, `text-[13px] text-destructive`), `SubsectionHeading` (`h4`, `text-[14px] font-semibold`). Do not hand-roll these sizes in a section.
 
 ### Appearance scope
 Appearance offers t3code ThemeFile v1 compatibility only: the scheme (Theme mode: Charcoal default, Dark, Light, System), the theme library, the t3code theme store, ThemeFile import and the theme editor. Ferryx's own accent colour, interface density, pasted theme JSON, free-form custom CSS and the OpenVSX theme search were removed (owner decision 2026-12-03); a ThemeFile's own `css` field still applies, app-wide, through the fail-closed sanitizer in `lib/themeCss.ts`. Render math in chat lives in Chat settings. Old stored `accentColor`, `density` and `customCss` keys are dropped on load; the original value is kept once under `ferryx.settings.appearance.legacyBackup`.
 - Note: Legacy paths `ui/src/components/ui/SettingsPrimitives.tsx` and `ui/src/components/BrowserSettingsPanel.tsx` have been deleted.
 
 ### Keycap styling recipe
-Keycap pills in `ShortcutsSection` retain muted background tones (`rounded border border-border bg-muted/70 px-1.5 py-0.5 font-mono text-[10px]`, `border-border/60 bg-muted/40`).
+Keycap pills in `ShortcutsSection` retain muted background tones (`rounded border border-border bg-muted/70 px-1.5 py-0.5 font-mono text-[12px]`, `border-border/60 bg-muted/40`).
 
 ### Agent tab identity
 - A terminal tab with an agent type in `SUPPORTED_AGENT_LOGOS` displays that local brand SVG at `size-4`.
@@ -175,7 +176,7 @@ Zero CSS token changes were needed during shadcn adoption. The existing `:root` 
 - **Toggles**: Boolean settings use shadcn `<Switch>` (`button[role="switch"]`). Native checkboxes are no longer the settings standard.
 - **Selects**: Radix `<Select>` controls replace native `<select>` dropdowns across all panels.
 - **Sliders**: Radix `<Slider>` handles numeric ranges (such as volume levels and scale settings).
-- **Density Overrides**: Desktop settings rows require compact controls. Actions inside `SettingRow` use `size="sm"` or explicit `h-7` button height overrides with `text-[11px]` typography.
+- **Density Overrides**: Desktop settings rows use compact controls (`h-7` buttons, `h-8` selects/inputs) with `text-[13px]` typography inside `SettingRow`.
 
 ### Historical Design Rules & Superseded Patterns
 The settings redesign originated from the audit documented in `ui/docs/settings-panel-redesign.md` (rules S1 through S8). The shadcn implementation supersedes older manual recipes where they conflict:
@@ -205,7 +206,6 @@ Projects 4                               <- SectionHeader, count = project group
 +- > maho-ws                    [] daas  <- collapsed project row with status slot
 +- > piratetalk                      o   <- unread
 \- > site
-2 running · 1 needs input                <- footer
 ```
 
 Rules:
@@ -241,8 +241,8 @@ Rules:
    project menu (Past conversations, Remove Project); no DOM dropdown in the sidebar.
 10. **Anatomy, top to bottom**: `SegmentedControl` Supervisor / Worktrees (the Supervisor panel
     opens by default; there is no Inbox view), a filter `Input` ("Filter worktrees", Escape clears, not persisted), `SectionHeader`
-    "Projects N", the tree, and a footer reading `<n> running · <m> needs input` in
-    `text-[10px] text-muted-foreground`. Each footer part is omitted at zero; both zero = empty footer.
+    "Projects N", the tree, and an optional footer that renders only while not synced (`Not synced: ...` in
+    `text-[10px] text-muted-foreground`) or when standalone rail controls are offered (hidden at rest).
     A non-empty filter forces projects with a matching worktree expanded.
 
 ## 5. Motion
@@ -365,7 +365,7 @@ Added for the first-run Welcome onboarding modal (`ui/src/components/onboarding/
 - **Rail done rule**: a rail row shows the `Check` when its step is before the current one or already satisfied (`doneSteps`); the current step always shows its number and `aria-current="step"`, never the check.
 - **Command-line step (`CliStep`)**: an optional step of its own after Agents, dropped from the wizard when the launcher is unsupported on the platform. A `text-[13px]` sentence on what `ferryx` does, then example commands as `font-mono text-[11px]` code lines on `bg-muted` with a `text-[12px]` muted caption each (only subcommands the launcher routes), then one `WizardRow` for the launcher: `WizardStatus` Installed / Not installed, the launcher path in the description, and a compact secondary `Install CLI` action. An install failure is a `role="alert"` `text-status-warning` line; an unsupported or unknown status is one neutral `text-muted-foreground` line, never an error. Continue works whether or not it is installed.
 
-- **Settings (`PermissionsSection`)**: the onboarding shortcut is a `SettingRow` (label + description + `h-7 text-[11px]` secondary control), not a floating ghost button.
+- **Settings (`PermissionsSection`)**: the onboarding shortcut is a `SettingRow` (label + description + `h-7 text-[13px]` secondary control), not a floating ghost button.
 
 ## 10. Remote Account Login Surface
 
@@ -465,9 +465,9 @@ sidebar slot also uses. The label is always text; color never carries status alo
 
 ### Row rules
 - A machine row is name, status label, and **exactly one primary action** (`Button size="sm" h-7
-  text-[11px]`); every other action lives in the row's overflow menu.
+  text-[13px]`); every other action lives in the row's overflow menu.
 - **A disabled primary action shows its reason as visible text** in the row
-  (`text-[11px] text-muted-foreground`), never in `title` alone.
+  (`text-[13px] text-muted-foreground`), never in `title` alone.
 - **Details and edit open in a right-side Sheet** (`bg-popover`, `border-l border-border`) with a
   focus trap and Escape to close. Opening it never reflows the list; no inline expand.
 - Rows follow S6/S7: `border-y border-border` groups with `border-border/40` dividers, no

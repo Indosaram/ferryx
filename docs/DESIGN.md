@@ -44,11 +44,14 @@ Keep self-hosted Geist variable, `font-sans` system fallbacks, and `font-mono` f
 identifiers/code. Geist is a recorded brand decision for the phone too (V-03): the
 phone differs by size and weight, not by family.
 
-Desktop retains the existing compact scale: 10px navigation overlines, 11px settings
-descriptions, 12px explanatory text, 13px row labels, 15px semibold settings
-headings (`settings/primitives.tsx`, `SettingsDialog.tsx`). Use nearby component
-recipes; no display typography. Read-only history and paths use `selectable`
-because the application body otherwise disables text selection.
+Desktop shell chrome (sidebar, tabs, toolbars) retains the compact 10–12px scale.
+The full-window Settings surface (`settings/primitives.tsx`, `SettingsDialog.tsx`)
+uses a 5-step integer scale: 11px uppercase nav category overlines, 12px meta/badges/
+keycaps/nav subtitles, 13px descriptions and compact controls, 14px row labels, page
+intros and nav items, 15px semibold group headings, and 20px semibold page headings.
+No half-pixel sizes (`12.5px`) or sub-12px body text appear in settings sections.
+Read-only history and paths use `selectable` because the application body otherwise
+disables text selection.
 
 The compact scale is desktop-only. The remote phone client (below 768px) follows
 `ui/DESIGN.md` §6 "Phone touch density": 14px body minimum, nothing below 12px,

@@ -675,7 +675,7 @@ mod tests {
         let mirror_pin = fixture
             .state
             .auth_manager
-            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Mirror)
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Mirror)
             .unwrap();
         let (mirror_token, _) = fixture
             .state

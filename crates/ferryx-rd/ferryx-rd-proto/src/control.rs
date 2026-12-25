@@ -1,5 +1,5 @@
 use crate::{
-    codec::{checked_bytes, push_i32, push_u16, push_u32, usize_to_u16, Decoder},
+    codec::{checked_bytes, push_i32, push_u16, push_u32, push_u64, usize_to_u16, Decoder},
     Capabilities, ClipboardImageChunk, ClipboardTextChunk, CodecError, GuestPermissions,
     HostStatus, PairingTrustGrant, PairingTrustRequest, RttProbe, SecureAttentionRequest,
     SecureAttentionResponse, SessionEnded, UnicodeText, WireCodec,
@@ -54,10 +54,14 @@ pub enum ControlMessageType {
     DirectPathSwitch = 37,
     ClipboardTextChunk = 38,
     UnicodeText = 39,
+    MicState = 40,
+    MicStatus = 41,
+    MicStats = 42,
+    InputUnavailable = 43,
 }
 
 impl ControlMessageType {
-    pub const ALL: [Self; 40] = [
+    pub const ALL: [Self; 44] = [
         Self::RequestKeyFrame,
         Self::StartStream,
         Self::StopStream,
@@ -98,6 +102,10 @@ impl ControlMessageType {
         Self::DirectPathSwitch,
         Self::ClipboardTextChunk,
         Self::UnicodeText,
+        Self::MicState,
+        Self::MicStatus,
+        Self::MicStats,
+        Self::InputUnavailable,
     ];
 
     /// Additional capability required on both peers for parity extensions.
@@ -125,6 +133,8 @@ impl ControlMessageType {
             }
             Self::ClipboardTextChunk => Some(Capabilities::CLIPBOARD_TEXT_CHUNK),
             Self::UnicodeText => Some(Capabilities::UNICODE_TEXT),
+            Self::MicState | Self::MicStatus | Self::MicStats => Some(Capabilities::MIC_UPLINK),
+            Self::InputUnavailable => Some(Capabilities::INPUT_STATUS),
             _ => None,
         }
     }
@@ -183,6 +193,10 @@ impl TryFrom<u8> for ControlMessageType {
             37 => Ok(Self::DirectPathSwitch),
             38 => Ok(Self::ClipboardTextChunk),
             39 => Ok(Self::UnicodeText),
+            40 => Ok(Self::MicState),
+            41 => Ok(Self::MicStatus),
+            42 => Ok(Self::MicStats),
+            43 => Ok(Self::InputUnavailable),
             unknown => Err(CodecError::UnknownControlMessageType(unknown)),
         }
     }
@@ -1083,6 +1097,153 @@ impl WireCodec for HostPolicy {
     }
 }
 
+/// Viewer-to-host request to start or stop sending `MicFrame`s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MicState {
+    pub enabled: bool,
+}
+
+impl MicState {
+    pub const SIZE: usize = 1;
+}
+
+impl WireCodec for MicState {
+    fn encode(&self) -> Result<Vec<u8>, CodecError> {
+        Ok(vec![self.enabled as u8])
+    }
+
+    fn decode(input: &[u8]) -> Result<Self, CodecError> {
+        let mut decoder = Decoder::new(input);
+        let enabled = decode_bool(&mut decoder, "mic state enabled")?;
+        decoder.finish("mic state")?;
+        Ok(Self { enabled })
+    }
+}
+
+/// Host virtual microphone readiness reported in `MicStatus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MicSinkState {
+    Ready = 0,
+    NotInstalled = 1,
+    Unsupported = 2,
+    Failed = 3,
+    NeedsUpdate = 4,
+}
+
+impl TryFrom<u8> for MicSinkState {
+    type Error = CodecError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Ready),
+            1 => Ok(Self::NotInstalled),
+            2 => Ok(Self::Unsupported),
+            3 => Ok(Self::Failed),
+            4 => Ok(Self::NeedsUpdate),
+            value => Err(CodecError::InvalidValue {
+                field: "mic sink state",
+                value: u64::from(value),
+            }),
+        }
+    }
+}
+
+/// Host-to-viewer microphone grant and sink state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MicStatus {
+    pub granted: bool,
+    pub sink: MicSinkState,
+    pub active_guests: u8,
+}
+
+impl MicStatus {
+    pub const SIZE: usize = 3;
+}
+
+impl WireCodec for MicStatus {
+    fn encode(&self) -> Result<Vec<u8>, CodecError> {
+        Ok(vec![
+            self.granted as u8,
+            self.sink as u8,
+            self.active_guests,
+        ])
+    }
+
+    fn decode(input: &[u8]) -> Result<Self, CodecError> {
+        let mut decoder = Decoder::new(input);
+        let granted = decode_bool(&mut decoder, "mic status granted")?;
+        let sink = MicSinkState::try_from(decoder.u8("mic sink state")?)?;
+        let active_guests = decoder.u8("mic active guests")?;
+        decoder.finish("mic status")?;
+        Ok(Self {
+            granted,
+            sink,
+            active_guests,
+        })
+    }
+}
+
+/// Host-to-viewer microphone playout statistics, sent once per second while
+/// the microphone is active. `host_playout_us` is on the host clock that
+/// answers `ClockPong`; `last_capture_us` echoes the client clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MicStats {
+    pub last_frame_seq: u32,
+    pub last_capture_us: u64,
+    pub host_playout_us: u64,
+    pub loss_permille: u16,
+    pub fec_frames: u32,
+    pub plc_frames: u32,
+    pub buffered_ms: u16,
+}
+
+impl MicStats {
+    pub const SIZE: usize = 32;
+    pub const MAX_LOSS_PERMILLE: u16 = 1000;
+
+    fn validate(&self) -> Result<(), CodecError> {
+        if self.loss_permille > Self::MAX_LOSS_PERMILLE {
+            return Err(CodecError::InvalidValue {
+                field: "mic loss permille",
+                value: u64::from(self.loss_permille),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl WireCodec for MicStats {
+    fn encode(&self) -> Result<Vec<u8>, CodecError> {
+        self.validate()?;
+        let mut output = Vec::with_capacity(Self::SIZE);
+        push_u32(&mut output, self.last_frame_seq);
+        push_u64(&mut output, self.last_capture_us);
+        push_u64(&mut output, self.host_playout_us);
+        push_u16(&mut output, self.loss_permille);
+        push_u32(&mut output, self.fec_frames);
+        push_u32(&mut output, self.plc_frames);
+        push_u16(&mut output, self.buffered_ms);
+        Ok(output)
+    }
+
+    fn decode(input: &[u8]) -> Result<Self, CodecError> {
+        let mut decoder = Decoder::new(input);
+        let value = Self {
+            last_frame_seq: decoder.u32("mic stats frame sequence")?,
+            last_capture_us: decoder.u64("mic stats capture time")?,
+            host_playout_us: decoder.u64("mic stats playout time")?,
+            loss_permille: decoder.u16("mic loss permille")?,
+            fec_frames: decoder.u32("mic stats fec frames")?,
+            plc_frames: decoder.u32("mic stats plc frames")?,
+            buffered_ms: decoder.u16("mic stats buffered ms")?,
+        };
+        decoder.finish("mic stats")?;
+        value.validate()?;
+        Ok(value)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlMessage {
     RequestKeyFrame,
@@ -1125,6 +1286,10 @@ pub enum ControlMessage {
     DirectPathSwitch(crate::DirectPathSwitch),
     ClipboardTextChunk(ClipboardTextChunk),
     UnicodeText(UnicodeText),
+    MicState(MicState),
+    MicStatus(MicStatus),
+    MicStats(MicStats),
+    InputUnavailable,
 }
 
 impl ControlMessage {
@@ -1170,6 +1335,10 @@ impl ControlMessage {
             Self::DirectPathSwitch(_) => ControlMessageType::DirectPathSwitch,
             Self::ClipboardTextChunk(_) => ControlMessageType::ClipboardTextChunk,
             Self::UnicodeText(_) => ControlMessageType::UnicodeText,
+            Self::MicState(_) => ControlMessageType::MicState,
+            Self::MicStatus(_) => ControlMessageType::MicStatus,
+            Self::MicStats(_) => ControlMessageType::MicStats,
+            Self::InputUnavailable => ControlMessageType::InputUnavailable,
         }
     }
 }
@@ -1183,7 +1352,8 @@ impl WireCodec for ControlMessage {
             | Self::StopStream
             | Self::Disconnect
             | Self::Ping
-            | Self::Pong => return Ok(output),
+            | Self::Pong
+            | Self::InputUnavailable => return Ok(output),
             Self::BitrateAdjust(value) => value.encode()?,
             Self::StreamConfigRequest(value) => value.encode()?,
             Self::StreamConfigResponse(value) => value.encode()?,
@@ -1215,6 +1385,9 @@ impl WireCodec for ControlMessage {
             Self::DirectPathSwitch(value) => value.encode()?,
             Self::ClipboardTextChunk(value) => value.encode()?,
             Self::UnicodeText(value) => value.encode()?,
+            Self::MicState(value) => value.encode()?,
+            Self::MicStatus(value) => value.encode()?,
+            Self::MicStats(value) => value.encode()?,
         };
         output.extend_from_slice(&body);
         Ok(output)
@@ -1248,6 +1421,10 @@ impl WireCodec for ControlMessage {
             ControlMessageType::Pong => {
                 Decoder::new(body).finish("control message")?;
                 Ok(Self::Pong)
+            }
+            ControlMessageType::InputUnavailable => {
+                Decoder::new(body).finish("control message")?;
+                Ok(Self::InputUnavailable)
             }
             ControlMessageType::BitrateAdjust => {
                 Ok(Self::BitrateAdjust(BitrateAdjust::decode(body)?))
@@ -1333,6 +1510,9 @@ impl WireCodec for ControlMessage {
                 Ok(Self::ClipboardTextChunk(ClipboardTextChunk::decode(body)?))
             }
             ControlMessageType::UnicodeText => Ok(Self::UnicodeText(UnicodeText::decode(body)?)),
+            ControlMessageType::MicState => Ok(Self::MicState(MicState::decode(body)?)),
+            ControlMessageType::MicStatus => Ok(Self::MicStatus(MicStatus::decode(body)?)),
+            ControlMessageType::MicStats => Ok(Self::MicStats(MicStats::decode(body)?)),
         }
     }
 }

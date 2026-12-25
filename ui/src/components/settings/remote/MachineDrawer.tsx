@@ -27,8 +27,8 @@ export interface SshTestState {
 function Field({ label, value, mono }: { label: string; value: string; mono?: boolean }) {
   return (
     <div className="min-w-0">
-      <dt className="text-[12px] font-semibold text-foreground/80">{label}</dt>
-      <dd className={`break-all text-[12.5px] text-muted-foreground ${mono ? "font-mono" : ""}`}>{value}</dd>
+      <dt className="text-[13px] font-semibold text-foreground/80">{label}</dt>
+      <dd className={`break-all text-[13px] text-muted-foreground ${mono ? "font-mono" : ""}`}>{value}</dd>
     </div>
   );
 }
@@ -38,7 +38,7 @@ function ConfirmGroup({ label, message, confirmLabel, confirmAria, cancelAria, b
 }) {
   return (
     <div role="group" aria-label={label} className="space-y-2 rounded border border-border/80 bg-accent/20 p-3">
-      <p className="text-[12.5px] text-status-warning">{message}</p>
+      <p className="text-[13px] text-status-warning">{message}</p>
       <div className="flex gap-2">
         <Button type="button" variant="destructive" size="sm" disabled={busy} aria-label={confirmAria} onClick={onConfirm}>{confirmLabel}</Button>
         <Button type="button" variant="outline" size="sm" disabled={busy} aria-label={cancelAria} onClick={onCancel}>Cancel</Button>
@@ -88,7 +88,7 @@ function PairedDetails(props: PairedDetailsProps) {
     <div className="space-y-4">
       <MachineStatusLabel status={status} testId="machine-drawer-status" />
       {status.code !== "READY" && MACHINE_STATUS_EXPLANATIONS[status.code] ? (
-        <p className="text-[12.5px] text-muted-foreground">{MACHINE_STATUS_EXPLANATIONS[status.code]}</p>
+        <p className="text-[13px] text-muted-foreground">{MACHINE_STATUS_EXPLANATIONS[status.code]}</p>
       ) : null}
       <dl className="grid grid-cols-1 gap-2 sm:grid-cols-2">
         <Field label="Machine ID" value={host.machineId ?? ""} mono />
@@ -124,26 +124,26 @@ function PairedDetails(props: PairedDetailsProps) {
         ) : null}
       </div>
       {!props.signedIn ? (
-        <p id="machine-drawer-repair-reason" data-testid="machine-drawer-repair-reason" className="text-[12.5px] text-muted-foreground">
-          Sign in to re-pair.
+        <p id="machine-drawer-repair-reason" data-testid="machine-drawer-repair-reason" className="text-[13px] text-muted-foreground">
+          Sign in to add this machine again.
         </p>
       ) : null}
       {props.repairRequested ? (
-        <p role="status" data-code="REPAIR_REQUIRES_ENROLLMENT" className="text-[12.5px] text-muted-foreground">
+        <p role="status" data-code="REPAIR_REQUIRES_ENROLLMENT" className="text-[13px] text-muted-foreground">
           {props.signedIn
             ? "This machine is not enrolled in your Ferryx account yet, so there is nothing to re-pair from here. Enroll it from that computer's Settings › Remote; it then pairs itself automatically. No credentials have been replaced."
             : "Sign in above and this machine pairs itself again. No credentials have been replaced."}
         </p>
       ) : null}
       {props.repairBusy ? (
-        <p role="status" data-code="REPAIR_IN_PROGRESS" className="text-[12.5px] text-muted-foreground">
+        <p role="status" data-code="REPAIR_IN_PROGRESS" className="text-[13px] text-muted-foreground">
           Re-pairing this machine…
         </p>
       ) : props.repairFeedback ? (
         <p
           role={props.repairFeedback.tone === "error" ? "alert" : "status"}
           data-code={props.repairFeedback.code}
-          className={`text-[12.5px] ${props.repairFeedback.tone === "error" ? "text-destructive" : "text-muted-foreground"}`}
+          className={`text-[13px] ${props.repairFeedback.tone === "error" ? "text-destructive" : "text-muted-foreground"}`}
         >
           {props.repairFeedback.message}
         </p>
@@ -197,8 +197,8 @@ function SshEditForm({ edit, busy }: { edit: SshEditState; busy: boolean }) {
   };
   const input = (label: string, key: keyof HostFormData, placeholder?: string, required?: boolean) => (
     <div className="space-y-1">
-      <Label className="text-[12.5px]">{label}</Label>
-      <Input aria-label={label} value={form[key]} placeholder={placeholder} required={required} className="h-7 text-[12.5px]"
+      <Label className="text-[13px]">{label}</Label>
+      <Input aria-label={label} value={form[key]} placeholder={placeholder} required={required} className="h-7 text-[13px]"
         autoComplete="off" spellCheck={false}
         onPaste={key === "hostname" ? hostnamePasteHandler(fill) : undefined}
         onChange={e => { const value = e.target.value; edit.onChange(f => ({ ...f, [key]: value })); }} />
@@ -215,7 +215,7 @@ function SshEditForm({ edit, busy }: { edit: SshEditState; busy: boolean }) {
         {input("Username", "username")}
         {input("Port", "port")}
       </div>
-      <button type="button" className="flex items-center gap-1 text-[12.5px] font-medium text-muted-foreground hover:text-foreground" onClick={edit.onToggleAdvanced}>
+      <button type="button" className="flex items-center gap-1 text-[13px] font-medium text-muted-foreground hover:text-foreground" onClick={edit.onToggleAdvanced}>
         {edit.showAdvanced ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
         {edit.showAdvanced ? "Hide Advanced Options" : "Show Advanced Options (Key, Agent, Jump Host)"}
       </button>
@@ -223,7 +223,7 @@ function SshEditForm({ edit, busy }: { edit: SshEditState; busy: boolean }) {
         <div className="space-y-2 border-t border-border/50 pt-1">
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <div className="space-y-1">
-              <Label className="text-[12.5px]">Auth Method</Label>
+              <Label className="text-[13px]">Auth Method</Label>
               <Select value={form.authMethod} onValueChange={(val: SshAuthMethod) => edit.onChange(f => ({ ...f, authMethod: val }))}>
                 <FieldSelectTrigger className="w-full" aria-label="Auth Method">
                   <SelectValue />
@@ -236,7 +236,7 @@ function SshEditForm({ edit, busy }: { edit: SshEditState; busy: boolean }) {
               </Select>
               {form.authMethod === "password" ? (
                 <div className="space-y-1 pt-2">
-                  <Label htmlFor="edit-ssh-password" className="text-[12.5px]">SSH password</Label>
+                  <Label htmlFor="edit-ssh-password" className="text-[13px]">SSH password</Label>
                   <Input id="edit-ssh-password" type="password" autoComplete="off" value={edit.password}
                     onChange={e => edit.onPasswordChange(e.target.value)} placeholder="Enter password to authenticate again" />
                 </div>
@@ -303,13 +303,13 @@ function SshDetails(props: SshDetailsProps) {
         {host.jumpHost ? <Field label="Jump host" value={host.jumpHost} /> : null}
         {host.shell ? <Field label="Shell" value={host.shell} mono /> : null}
       </dl>
-      {test?.error ? <p className="break-words text-[12.5px] text-destructive">{test.error}</p> : null}
+      {test?.error ? <p className="break-words text-[13px] text-destructive">{test.error}</p> : null}
       {test?.environment ? (
         <div
           data-testid={`ssh-runtime-${host.id}`}
           data-platform={test.environment.platform}
           data-git={String(test.environment.git)}
-          className="space-y-0.5 break-all rounded border border-border/60 bg-muted/20 p-2 text-[12px]"
+          className="space-y-0.5 break-all rounded border border-border/60 bg-muted/20 p-2 text-[13px]"
         >
           <div><span className="font-semibold">Platform:</span> {test.environment.platform} ({test.environment.executor})</div>
           <div><span className="font-semibold">Git:</span> {test.environment.git ? "Installed" : "Not installed"}</div>
@@ -328,7 +328,7 @@ function SshDetails(props: SshDetailsProps) {
         <Button type="button" variant="outline" size="sm" aria-label={`Remove agent integration on ${host.label}`} disabled={busy || Boolean(host.disabled)} onClick={props.onRemoveIntegration}>
           Remove integration
         </Button>
-        {props.removalResult ? <span className="self-center text-[12px] text-muted-foreground">{props.removalResult}</span> : null}
+        {props.removalResult ? <span className="self-center text-[13px] text-muted-foreground">{props.removalResult}</span> : null}
         <Button type="button" variant="outline" size="sm" aria-label={`Edit ${host.label}`} disabled={busy} onClick={props.onEdit}>Edit</Button>
         {host.authMethod === "password" ? (
           <Button type="button" variant="outline" size="sm" aria-label={`Clear saved password for ${host.label}`} disabled={busy} onClick={props.onClearPassword}>
@@ -345,7 +345,7 @@ function SshDetails(props: SshDetailsProps) {
           role={props.passwordFeedback.tone === "error" ? "alert" : "status"}
           data-testid={`ssh-password-feedback-${host.id}`}
           data-tone={props.passwordFeedback.tone}
-          className={`text-[12.5px] ${props.passwordFeedback.tone === "error" ? "text-destructive" : "text-muted-foreground"}`}
+          className={`text-[13px] ${props.passwordFeedback.tone === "error" ? "text-destructive" : "text-muted-foreground"}`}
         >
           {props.passwordFeedback.message}
         </p>
@@ -406,7 +406,7 @@ export function MachineDrawer({ content, error, errorKind = null, onClose, retur
           <SheetDescription>{content?.kind === "paired" ? "Paired machine" : "SSH machine"}</SheetDescription>
         </div>
         {error ? (
-          <div role="alert" data-testid="machine-drawer-error" data-error-kind={errorKind ?? undefined} className="flex items-center gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2.5 text-[12.5px] text-destructive">
+          <div role="alert" data-testid="machine-drawer-error" data-error-kind={errorKind ?? undefined} className="flex items-center gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2.5 text-[13px] text-destructive">
             <AlertCircle className="size-4 shrink-0" />
             <span>{error}</span>
           </div>
@@ -440,11 +440,11 @@ export function RemoveSshIntegrationDialog({ hostLabel, onCancel, onConfirm }: {
         className="w-full max-w-md animate-enter overflow-hidden rounded-xl border border-border bg-popover shadow-elevation-4"
         onMouseDown={event => event.stopPropagation()}
       >
-        <header className="flex items-center gap-2 border-b border-border px-4 py-3 text-sm font-semibold text-foreground">
+        <header className="flex items-center gap-2 border-b border-border px-4 py-3 text-[15px] font-semibold text-foreground">
           <Trash2 className="size-4 text-destructive" />
           {title}
         </header>
-        <div className="space-y-4 p-4 text-[12.5px]">
+        <div className="space-y-4 p-4 text-[13px]">
           <p className="text-muted-foreground">
             Ferryx will remove the agent state hooks it installed on this host. Files you
             modified after installation are kept.

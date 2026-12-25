@@ -1,8 +1,13 @@
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
+use std::{
+    collections::VecDeque,
+    net::SocketAddr,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use ferryx_rd_proto::{
-    decode_relay_frame, encode_relay_frame, relay_token, RelayControl, RELAY_CHANNEL_TCP,
-    RELAY_CHANNEL_UDP,
+    decode_relay_frame, encode_relay_frame, relay_token, PacketHeader, PacketType, RelayControl,
+    WireCodec, RELAY_CHANNEL_TCP, RELAY_CHANNEL_UDP,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
@@ -83,6 +88,7 @@ pub async fn start_client_bridge(
     wait_connected(&mut socket).await?;
     let (tcp_uplink, mut tcp_uplink_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (udp_uplink, mut udp_uplink_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let mut mic_uplink = MicUplinkQueue::default();
     let mut udp_peer: Option<SocketAddr> = None;
     tokio::spawn(async move {
         let accepted = tokio::time::timeout(Duration::from_secs(10), tcp_listener.accept()).await;
@@ -133,6 +139,13 @@ pub async fn start_client_bridge(
                         break;
                     }
                 }
+                _ = std::future::ready(()), if !mic_uplink.is_empty() => {
+                    let Some(payload) = mic_uplink.pop_fresh(Instant::now()) else { continue };
+                    let Ok(frame) = encode_relay_frame(&nil, RELAY_CHANNEL_UDP, &payload) else { break };
+                    if socket.send(Message::Binary(frame.into())).await.is_err() {
+                        break;
+                    }
+                }
                 read = read_half.read(&mut tcp_buf) => {
                     match read {
                         Ok(0) | Err(_) => break,
@@ -148,7 +161,10 @@ pub async fn start_client_bridge(
                         Err(_) => break,
                         Ok((size, peer)) => {
                             udp_peer = Some(peer);
-                            if udp_uplink.send(udp_buf[..size].to_vec()).is_err() {
+                            let datagram = udp_buf[..size].to_vec();
+                            if is_mic_frame(&datagram) {
+                                mic_uplink.push(Instant::now(), datagram);
+                            } else if udp_uplink.send(datagram).is_err() {
                                 break;
                             }
                         }
@@ -161,6 +177,49 @@ pub async fn start_client_bridge(
         local_tcp,
         local_udp,
     })
+}
+
+/// Longest a microphone frame may wait for the relay socket. Older audio would
+/// only push every later frame further behind, so it is dropped instead.
+const MIC_MAX_AGE: Duration = Duration::from_millis(100);
+/// 100 ms of 10 ms microphone frames; a full queue drops its oldest frame.
+const MIC_QUEUE_FRAMES: usize = 10;
+
+fn is_mic_frame(datagram: &[u8]) -> bool {
+    datagram
+        .get(..PacketHeader::SIZE)
+        .and_then(|header| PacketHeader::decode(header).ok())
+        .is_some_and(|header| header.packet_type == PacketType::MicFrame)
+}
+
+/// Client-to-host `MicFrame` datagrams waiting for the relay socket, bounded
+/// by count and by age instead of queueing behind a slow relay.
+#[derive(Default)]
+struct MicUplinkQueue {
+    frames: VecDeque<(Instant, Vec<u8>)>,
+}
+
+impl MicUplinkQueue {
+    fn push(&mut self, now: Instant, datagram: Vec<u8>) {
+        if self.frames.len() == MIC_QUEUE_FRAMES {
+            self.frames.pop_front();
+        }
+        self.frames.push_back((now, datagram));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    /// The oldest frame younger than [`MIC_MAX_AGE`]; staler frames are dropped.
+    fn pop_fresh(&mut self, now: Instant) -> Option<Vec<u8>> {
+        while let Some((queued_at, datagram)) = self.frames.pop_front() {
+            if now.saturating_duration_since(queued_at) <= MIC_MAX_AGE {
+                return Some(datagram);
+            }
+        }
+        None
+    }
 }
 
 async fn wait_connected(
@@ -211,6 +270,62 @@ mod tests {
         assert_eq!(
             connect_url("ws://127.0.0.1:9/register", "host-1"),
             "ws://127.0.0.1:9/connect/host-1"
+        );
+    }
+
+    fn datagram(packet_type: PacketType, tag: u8) -> Vec<u8> {
+        let mut bytes = PacketHeader::new(packet_type, u32::from(tag), 0, 0)
+            .encode()
+            .unwrap();
+        bytes.extend_from_slice(&[tag; 28]);
+        bytes
+    }
+
+    #[test]
+    fn mic_frames_are_told_apart_by_their_clear_header() {
+        assert!(is_mic_frame(&datagram(PacketType::MicFrame, 1)));
+        assert!(!is_mic_frame(&datagram(PacketType::InputBatch, 1)));
+        assert!(!is_mic_frame(&[0x4d, 0x52]));
+    }
+
+    #[test]
+    fn mic_uplink_drops_stale_frames_instead_of_queueing_them() {
+        let start = Instant::now();
+        let mut queue = MicUplinkQueue::default();
+        for tag in 0..3 {
+            queue.push(
+                start + Duration::from_millis(u64::from(tag) * 10),
+                datagram(PacketType::MicFrame, tag),
+            );
+        }
+        // At 105 ms frame 0 (queued at 0 ms) is 105 ms old; frames 1 and 2 are fresh.
+        let now = start + Duration::from_millis(105);
+        assert_eq!(
+            queue.pop_fresh(now),
+            Some(datagram(PacketType::MicFrame, 1))
+        );
+        assert_eq!(
+            queue.pop_fresh(now),
+            Some(datagram(PacketType::MicFrame, 2))
+        );
+        assert_eq!(queue.pop_fresh(now), None);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn mic_uplink_is_bounded_to_the_newest_frames() {
+        let now = Instant::now();
+        let mut queue = MicUplinkQueue::default();
+        for tag in 0..(MIC_QUEUE_FRAMES as u8 + 5) {
+            queue.push(now, datagram(PacketType::MicFrame, tag));
+        }
+        let mut delivered = Vec::new();
+        while let Some(frame) = queue.pop_fresh(now) {
+            delivered.push(frame[PacketHeader::SIZE]);
+        }
+        assert_eq!(
+            delivered,
+            (5..MIC_QUEUE_FRAMES as u8 + 5).collect::<Vec<_>>()
         );
     }
 }

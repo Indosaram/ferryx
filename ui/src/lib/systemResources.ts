@@ -99,13 +99,15 @@ export type PairedProcessListResult =
   | { status: "sampled"; snapshot: ProcessListSnapshot }
   | { status: "unreachable" }
   | { status: "update-required" }
-  | { status: "repair-required" };
+  | { status: "repair-required" }
+  | { status: "unsupported" };
 
 /** A paired machine's sample. A host that cannot answer is unknown, never idle. */
 export type PairedResourceResult =
   | { status: "sampled"; snapshot: HostResourceSnapshot }
   | { status: "unreachable" }
-  | { status: "update-required" };
+  | { status: "update-required" }
+  | { status: "repair-required" };
 
 export type PairedInvoke = (command: "paired_host_operation", args: { request: unknown }) => Promise<unknown>;
 
@@ -153,7 +155,11 @@ function isProcessListSnapshot(value: unknown): value is ProcessListSnapshot {
     && typeof row.totalCount === "number"
     && typeof row.truncated === "boolean"
     && Array.isArray(row.processes)
-    && Array.isArray(row.unavailable);
+    && (row.unavailable === undefined || Array.isArray(row.unavailable));
+}
+
+function normalizeProcessListSnapshot(raw: ProcessListSnapshot): ProcessListSnapshot {
+  return Array.isArray(raw.unavailable) ? raw : { ...raw, unavailable: [] };
 }
 
 export async function fetchSystemProcesses(
@@ -165,7 +171,7 @@ export async function fetchSystemProcesses(
   if (!isProcessListSnapshot(raw)) {
     throw { code: "INTERNAL_ERROR", message: "Invalid process list response from daemon." };
   }
-  return raw;
+  return normalizeProcessListSnapshot(raw);
 }
 
 export async function killSystemProcess(
@@ -196,11 +202,12 @@ export async function fetchPairedProcesses(
     if (envelope.hostId !== host.hostId || result.kind !== "resourceProcesses" || !isProcessListSnapshot(result.data)) {
       return { status: "unreachable" };
     }
-    return { status: "sampled", snapshot: result.data };
+    return { status: "sampled", snapshot: normalizeProcessListSnapshot(result.data) };
   } catch (error) {
     const code = errorCode(error);
     if (code === "PAIRED_HOST_CAPABILITY_UNAVAILABLE") return { status: "update-required" };
     if (code === "REPAIR_REQUIRED") return { status: "repair-required" };
+    if (code === "UNSUPPORTED") return { status: "unsupported" };
     return { status: "unreachable" };
   }
 }
@@ -233,8 +240,11 @@ export async function fetchSshProcesses(
 ): Promise<PairedProcessListResult> {
   try {
     const raw = await call("cmd_ssh_host_processes", { hostId: host.id });
-    return isProcessListSnapshot(raw) ? { status: "sampled", snapshot: raw } : { status: "unreachable" };
-  } catch {
+    return isProcessListSnapshot(raw)
+      ? { status: "sampled", snapshot: normalizeProcessListSnapshot(raw) }
+      : { status: "unreachable" };
+  } catch (error) {
+    if (errorCode(error) === "UNSUPPORTED") return { status: "unsupported" };
     return { status: "unreachable" };
   }
 }
@@ -270,9 +280,10 @@ export async function fetchPairedResources(
     }
     return { status: "sampled", snapshot: result.data };
   } catch (error) {
-    return errorCode(error) === "PAIRED_HOST_CAPABILITY_UNAVAILABLE"
-      ? { status: "update-required" }
-      : { status: "unreachable" };
+    const code = errorCode(error);
+    if (code === "PAIRED_HOST_CAPABILITY_UNAVAILABLE") return { status: "update-required" };
+    if (code === "REPAIR_REQUIRED") return { status: "repair-required" };
+    return { status: "unreachable" };
   }
 }
 
@@ -422,8 +433,8 @@ export function sessionsByCost(sessions: readonly SessionResourceUsage[]): Sessi
   });
 }
 
-export function unavailableLabel(names: readonly string[]): string | null {
-  if (names.length === 0) return null;
+export function unavailableLabel(names: readonly string[] | null | undefined): string | null {
+  if (!names || names.length === 0) return null;
   return `This host could not report: ${names.join(", ")}`;
 }
 
@@ -641,9 +652,36 @@ export function filterAndSortProcesses(
   return filtered;
 }
 
+function isAmbiguousKillError(error: unknown, code: string | null): boolean {
+  if (code === "OPERATION_OUTCOME_UNKNOWN") return true;
+  if (!error || typeof error !== "object") return false;
+  const record = error as { ambiguous?: unknown; details?: unknown };
+  if (record.ambiguous === true) return true;
+  if (record.details && typeof record.details === "object") {
+    const details = record.details as {
+      type?: unknown;
+      delivery?: unknown;
+      ambiguous?: unknown;
+      ambiguousDelivery?: unknown;
+    };
+    if (
+      details.type === "ambiguousDelivery"
+      || details.delivery === "ambiguous"
+      || details.ambiguous === true
+      || details.ambiguousDelivery === true
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Maps a structured backend or paired-host error code to a clear user-facing explanation. */
 export function formatProcessKillError(error: unknown): string {
   const code = errorCode(error);
+  if (isAmbiguousKillError(error, code)) {
+    return "The connection dropped after sending the terminate request, so the process may or may not have stopped. Refresh and check before retrying.";
+  }
   switch (code) {
     case "PROCESS_PROTECTED":
       return "This process is protected and cannot be terminated.";
@@ -653,12 +691,21 @@ export function formatProcessKillError(error: unknown): string {
       return "This PID was reused by a different process since it was sampled. Refresh and try again.";
     case "PERMISSION_DENIED":
       return "Permission denied. Ferryx does not have privileges to terminate this process.";
+    case "FORBIDDEN":
+      return "Permission denied. This request is not authorized to terminate processes.";
+    case "UNAUTHORIZED":
+    case "TOKEN_EXPIRED":
+      return "Session authorization expired. Re-authenticate or re-pair this host and try again.";
+    case "STALE_GENERATION":
+      return "Connection to this host changed. Refresh and try again.";
+    case "UNSUPPORTED":
+      return "Process termination is not supported on this host.";
     case "DAEMON_UPGRADE_REQUIRED":
       return "Restart or update the local Ferryx background service to terminate processes.";
     case "PAIRED_HOST_CAPABILITY_UNAVAILABLE":
       return "Update Ferryx on this host to terminate processes.";
     case "REPAIR_REQUIRED":
-      return "Re-pair this host over end-to-end encryption to manage its processes.";
+      return "This machine was added with a method Ferryx no longer supports. Add it again with your Ferryx account.";
     case "INVALID_REQUEST":
     case "INVALID_ARGUMENT":
       return "Invalid process identifier.";

@@ -25,6 +25,8 @@ const FORBIDDEN_SECRETS = [
   "APPLE_API_KEY_CONTENT",
   "KEYCHAIN_PASSWORD",
   "APPLE_SIGNING_IDENTITY",
+  "FERRYX_EV_CERT_THUMBPRINT",
+  "FERRYX_PC_CLIENT_SECRET",
 ];
 
 const FORBIDDEN_BUILD_PATTERNS = [
@@ -37,6 +39,10 @@ const FORBIDDEN_BUILD_PATTERNS = [
   { pattern: /\bstapler\b/, name: "stapler", reason: "Apple notarization stapler" },
   { pattern: /\bassert-updater-archive-layout\.mjs\b/, name: "assert-updater-archive-layout.mjs", reason: "Release updater archive layout validation" },
   { pattern: /\brelease-local\.mjs\b/, name: "release-local.mjs", reason: "Local release coordinator is forbidden in hosted workflows" },
+  { pattern: /\bsign-windows-mic\.ps1\b/, name: "sign-windows-mic.ps1", reason: "FerryxMic attestation signing and Partner Center submission" },
+  { pattern: /\bbuild-macos-mic\.sh\b/, name: "build-macos-mic.sh", reason: "FerryxMic Developer ID signing and notarization" },
+  { pattern: /\bsigntool(?:\.exe)?\s+sign\b/i, name: "signtool sign", reason: "Authenticode/EV code signing" },
+  { pattern: /\bmanage\.devcenter\.microsoft\.com\b/, name: "Partner Center hardware API", reason: "Driver submission to Microsoft for signing" },
 ];
 
 const FORBIDDEN_ACTIONS = [

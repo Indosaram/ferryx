@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 
 import { cn } from "../lib/cn";
-import { rdStats, type RdLatencyStats, type RdSessionStats } from "../lib/remoteDesktop";
+import { rdStats, useRdMicState, type RdLatencyStats, type RdMicState, type RdSessionStats } from "../lib/remoteDesktop";
 
 /**
  * Delay between one settled `cmd_rd_stats` and the next ask. Deliberately a chained timeout and
@@ -40,9 +40,18 @@ function formatMillis(micros: number): string {
   return (micros / 1000).toFixed(1);
 }
 
-function formatLatency(latency: RdLatencyStats | null): string {
-  if (latency === null) return "—";
-  return `${formatMillis(latency.p50Us)} / ${formatMillis(latency.p95Us)} / ${formatMillis(latency.p99Us)} ms`;
+function LatencyValue({ latency }: { latency: RdLatencyStats | null }) {
+  if (latency === null) return <span className="text-foreground/75">—</span>;
+  return (
+    <span className="inline-flex items-baseline justify-end whitespace-nowrap tabular-nums">
+      <span className="inline-block min-w-[4ch] text-right">{formatMillis(latency.p50Us)}</span>
+      <span className="whitespace-pre text-foreground/75">{" / "}</span>
+      <span className="inline-block min-w-[4ch] text-right">{formatMillis(latency.p95Us)}</span>
+      <span className="whitespace-pre text-foreground/75">{" / "}</span>
+      <span className="inline-block min-w-[4ch] text-right">{formatMillis(latency.p99Us)}</span>
+      <span className="whitespace-pre text-foreground/75">{" ms"}</span>
+    </span>
+  );
 }
 
 function formatBitrate(stats: RdSessionStats): string {
@@ -61,17 +70,52 @@ function formatScale(permille: number): string {
   return `${Number.isInteger(percent) ? percent.toFixed(0) : percent.toFixed(1)}%`;
 }
 
-/** Success while the stream keeps up with the panel's refresh target, warning when it lags. */
-function fpsTone(stats: RdSessionStats): string {
-  if (stats.targetFps <= 0) return "text-foreground";
-  return stats.presentFps >= stats.targetFps * 0.9 ? "text-status-success" : "text-status-warning";
+const DEGRADED_VALUE_CLASS = "rounded bg-status-warning-container px-1 font-semibold text-status-warning-on";
+
+/** Opaque semantic status pill so FPS ink clears WCAG AA over live video in light and dark. */
+function fpsBadgeTone(stats: RdSessionStats): string {
+  if (stats.targetFps <= 0) {
+    return "border-border/70 bg-panel/80 text-foreground";
+  }
+  return stats.presentFps >= stats.targetFps * 0.9
+    ? "border-status-success-border/35 bg-status-success-container text-status-success-on"
+    : "border-status-warning-border/35 bg-status-warning-container text-status-warning-on";
 }
 
-function Metric({ label, children }: { label: string; children: ReactNode }) {
+function fpsDotTone(stats: RdSessionStats): string {
+  if (stats.targetFps <= 0) return "bg-status-idle";
+  return stats.presentFps >= stats.targetFps * 0.9 ? "bg-status-success" : "bg-status-warning";
+}
+
+function Metric({
+  label,
+  valueClassName,
+  children,
+}: {
+  label: string;
+  valueClassName?: string;
+  children: ReactNode;
+}) {
   return (
     <div className="flex items-baseline justify-between gap-3">
-      <span className="shrink-0 text-muted-foreground">{label}</span>
-      <span className="whitespace-nowrap text-right tabular-nums text-foreground">{children}</span>
+      <span className="shrink-0 text-foreground/75">{label}</span>
+      <span className={cn("whitespace-nowrap text-right tabular-nums", valueClassName ?? "text-foreground")}>
+        {children}
+      </span>
+    </div>
+  );
+}
+
+/** The uplink's own readings, shown only while the viewer's microphone is on. */
+function MicSection({ mic }: { mic: RdMicState }) {
+  const { latencyMs, stats } = mic;
+  return (
+    <div data-testid="remote-desktop-stats-mic" className="mt-2 flex flex-col gap-0.5 border-t border-border/60 pt-2">
+      {/* Capture to the host's microphone buffer: the wait in the host's audio graph is not in it. */}
+      <Metric label="Mic latency to host buffer">{latencyMs === null ? "—" : `${latencyMs.toFixed(1)} ms`}</Metric>
+      <Metric label="Mic loss">{stats ? `${(stats.lossPermille / 10).toFixed(1)}%` : "—"}</Metric>
+      <Metric label="Mic FEC / PLC">{stats ? `${stats.fecFrames} / ${stats.plcFrames}` : "—"}</Metric>
+      <Metric label="Mic buffered">{stats ? `${stats.bufferedMs} ms` : "—"}</Metric>
     </div>
   );
 }
@@ -86,7 +130,7 @@ export type RemoteDesktopStatsOverlayProps = {
 };
 
 /**
- * Compact telemetry HUD for one viewer session. It renders top-right inside a `relative` pane and
+ * Compact telemetry HUD for one viewer session. It renders bottom-right inside a `relative` pane and
  * never takes pointer input, so it cannot steal a click or a wheel tick from the streamed desktop.
  * `cmd_rd_stats` is re-read on a chained 500 ms timer that only exists while
  * `open && visible && rdSessionId` hold: hiding the tab, closing the HUD, switching sessions, or
@@ -95,6 +139,7 @@ export type RemoteDesktopStatsOverlayProps = {
 export function RemoteDesktopStatsOverlay({ rdSessionId, open, visible, className }: RemoteDesktopStatsOverlayProps) {
   const [reading, setReading] = useState<OverlayReading | null>(null);
   const active = open && visible && Boolean(rdSessionId);
+  const mic = useRdMicState(active ? rdSessionId : null);
 
   useEffect(() => {
     if (!open || !visible || !rdSessionId) return;
@@ -135,61 +180,116 @@ export function RemoteDesktopStatsOverlay({ rdSessionId, open, visible, classNam
 
   const current = reading && reading.rdSessionId === rdSessionId ? reading : null;
   const stats = current && current.phase === "live" ? current.stats : null;
+  const ended = current?.phase === "ended";
+  const lossDegraded = stats !== null && stats.packetLossRatio !== null && stats.packetLossRatio > 0.01;
 
   return (
     <div
       data-testid="remote-desktop-stats-overlay"
       data-native-terminal-yield="off"
       className={cn(
-        "pointer-events-none absolute bottom-3 right-3 z-20 min-w-[232px] select-none rounded-lg border border-border bg-background/85 px-3 py-2.5 font-mono text-[10px] leading-snug text-foreground shadow-elevation-3 backdrop-blur-sm",
+        "pointer-events-none absolute bottom-3 right-3 z-20 min-w-[244px] select-none rounded-lg border border-border bg-background/85 px-3 py-2.5 font-mono text-[12px] leading-snug text-foreground shadow-elevation-3 backdrop-blur-md md:text-[10px]",
         className,
       )}
     >
       {stats ? (
         <>
           <div className="flex items-center justify-between gap-3">
-            <span className={cn("text-[12px] font-semibold tabular-nums", fpsTone(stats))}>
-              {`${stats.presentFps.toFixed(1)} / ${stats.targetFps} Hz`}
-            </span>
-            <span className="rounded bg-muted/60 px-1.5 py-0.5 text-[9.5px] text-muted-foreground">
+            <div className={cn("inline-flex items-center gap-1.5 rounded-md border px-1.5 py-0.5", fpsBadgeTone(stats))}>
+              <span
+                aria-hidden="true"
+                className={cn("size-1.5 shrink-0 rounded-full", fpsDotTone(stats))}
+              />
+              <span className="text-[12px] font-semibold leading-none tracking-tight tabular-nums">
+                {`${stats.presentFps.toFixed(1)} / ${stats.targetFps} Hz`}
+              </span>
+            </div>
+            <span className="shrink-0 rounded border border-border/70 bg-panel/80 px-1.5 py-0.5 text-[12px] font-medium leading-none text-foreground/85 md:text-[10px]">
               {formatTransportMode(stats.transportMode)}
             </span>
           </div>
-          <div className="mt-1 text-[10px] text-muted-foreground">
+          <div className="mt-1 text-[12px] text-foreground/75 md:text-[10px]">
             {`${stats.presentBackend} · ${stats.hwAccel} · ${stats.codec}`}
           </div>
 
-          <div className="mt-2 flex flex-col gap-1 border-t border-border/60 pt-2">
-            <Metric label="Transport">{formatTransportMode(stats.transportMode)}</Metric>
+          <div className="mt-2 flex flex-col gap-1 border-t border-border/70 pt-2">
             <Metric label="Resolution">
               {`${stats.frameWidth}×${stats.frameHeight} (${formatScale(stats.scalePermille)})`}
             </Metric>
-            <Metric label="Bitrate">{`${formatBitrate(stats)} · ${formatLoss(stats.packetLossRatio)}`}</Metric>
-          </div>
-
-          <div className="mt-2 border-t border-border/60 pt-2">
-            <div className="mb-1 text-[9.5px] uppercase tracking-wider text-muted-foreground">
-              p50 / p95 / p99 ms
-            </div>
-            <div className="flex flex-col gap-0.5">
-              <Metric label="Decode">{formatLatency(stats.decodeUs)}</Metric>
-              <Metric label="Present">{formatLatency(stats.presentUs)}</Metric>
-              <Metric label="Network">{formatLatency(stats.networkUs)}</Metric>
-              <Metric label="Capture→Present">{formatLatency(stats.captureToPresentUs)}</Metric>
-            </div>
-          </div>
-
-          <div className="mt-2 flex flex-col gap-0.5 border-t border-border/60 pt-2">
-            <Metric label="Dropped frames">{stats.droppedFrames}</Metric>
-            <Metric label="Audio">
-              {`${stats.audioActive ? "On" : "Off"} · ${stats.audioUnderruns} underruns · ${stats.audioDrops} drops`}
+            <Metric label="Bitrate">
+              <span>{formatBitrate(stats)}</span>
+              <span className="text-foreground/75">{" · "}</span>
+              <span className={lossDegraded ? DEGRADED_VALUE_CLASS : undefined}>
+                {formatLoss(stats.packetLossRatio)}
+              </span>
             </Metric>
           </div>
+
+          <div className="mt-2 border-t border-border/70 pt-2">
+            <div className="mb-1 flex items-baseline justify-between gap-3 text-[12px] font-medium text-foreground/75 md:text-[10px]">
+              <span className="text-[12px] uppercase tracking-wider md:text-[9.5px]">Latency</span>
+              <span className="inline-flex items-baseline justify-end whitespace-nowrap tabular-nums">
+                <span className="inline-block min-w-[4ch] text-right">p50</span>
+                <span className="whitespace-pre text-foreground/75">{" / "}</span>
+                <span className="inline-block min-w-[4ch] text-right">p95</span>
+                <span className="whitespace-pre text-foreground/75">{" / "}</span>
+                <span className="inline-block min-w-[4ch] text-right">p99</span>
+                <span className="whitespace-pre">{" ms"}</span>
+              </span>
+            </div>
+            <div className="flex flex-col gap-0.5">
+              <Metric label="Decode">
+                <LatencyValue latency={stats.decodeUs} />
+              </Metric>
+              <Metric label="Present">
+                <LatencyValue latency={stats.presentUs} />
+              </Metric>
+              <Metric label="Network">
+                <LatencyValue latency={stats.networkUs} />
+              </Metric>
+              <Metric label="Capture→Present">
+                <LatencyValue latency={stats.captureToPresentUs} />
+              </Metric>
+            </div>
+          </div>
+
+          <div className="mt-2 flex flex-col gap-1 border-t border-border/70 pt-2">
+            <Metric
+              label="Dropped frames"
+              valueClassName={stats.droppedFrames > 0 ? DEGRADED_VALUE_CLASS : undefined}
+            >
+              {stats.droppedFrames}
+            </Metric>
+            <Metric label="Audio">
+              <span className={stats.audioActive ? undefined : "text-foreground/75"}>
+                {stats.audioActive ? "On" : "Off"}
+              </span>
+              <span className="text-foreground/75">{" · "}</span>
+              <span className={stats.audioUnderruns > 0 ? DEGRADED_VALUE_CLASS : undefined}>
+                {`${stats.audioUnderruns} underruns`}
+              </span>
+              <span className="text-foreground/75">{" · "}</span>
+              <span className={stats.audioDrops > 0 ? DEGRADED_VALUE_CLASS : undefined}>
+                {`${stats.audioDrops} drops`}
+              </span>
+            </Metric>
+          </div>
+
+          {mic?.enabled ? <MicSection mic={mic} /> : null}
         </>
       ) : (
-        <span className="text-muted-foreground">
-          {current && current.phase === "ended" ? "Session ended" : "Waiting for telemetry…"}
-        </span>
+        <div className="flex items-center gap-2 py-0.5">
+          <span
+            aria-hidden="true"
+            className={cn(
+              "size-1.5 shrink-0 rounded-full",
+              ended ? "bg-status-idle" : "animate-pulse bg-status-working motion-reduce:animate-none",
+            )}
+          />
+          <span className="font-medium text-foreground/85">
+            {ended ? "Session ended" : "Waiting for telemetry…"}
+          </span>
+        </div>
       )}
     </div>
   );

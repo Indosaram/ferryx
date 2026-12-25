@@ -1,0 +1,112 @@
+{
+  "off": {
+    "rdSessionId": "rd-qa-1",
+    "available": true,
+    "reason": null,
+    "enabled": false,
+    "reachingHost": false,
+    "levelDb": null,
+    "latencyMs": null,
+    "stats": null
+  },
+  "on": {
+    "rdSessionId": "rd-qa-1",
+    "available": true,
+    "reason": null,
+    "enabled": true,
+    "reachingHost": true,
+    "levelDb": -18.0,
+    "latencyMs": 35.0,
+    "stats": null
+  },
+  "peer_unsupported": {
+    "rdSessionId": "rd-qa-1",
+    "available": false,
+    "reason": "peer_unsupported",
+    "enabled": false,
+    "reachingHost": false,
+    "levelDb": null,
+    "latencyMs": null,
+    "stats": null
+  },
+  "not_granted": {
+    "rdSessionId": "rd-qa-1",
+    "available": false,
+    "reason": "not_granted",
+    "enabled": false,
+    "reachingHost": false,
+    "levelDb": null,
+    "latencyMs": null,
+    "stats": null
+  },
+  "not_installed": {
+    "rdSessionId": "rd-qa-1",
+    "available": false,
+    "reason": "not_installed",
+    "enabled": false,
+    "reachingHost": false,
+    "levelDb": null,
+    "latencyMs": null,
+    "stats": null
+  },
+  "needs_update": {
+    "rdSessionId": "rd-qa-1",
+    "available": false,
+    "reason": "needs_update",
+    "enabled": false,
+    "reachingHost": false,
+    "levelDb": null,
+    "latencyMs": null,
+    "stats": null
+  },
+  "host_unsupported": {
+    "rdSessionId": "rd-qa-1",
+    "available": false,
+    "reason": "host_unsupported",
+    "enabled": false,
+    "reachingHost": false,
+    "levelDb": null,
+    "latencyMs": null,
+    "stats": null
+  },
+  "permission_denied": {
+    "rdSessionId": "rd-qa-1",
+    "available": false,
+    "reason": "permission_denied",
+    "enabled": false,
+    "reachingHost": false,
+    "levelDb": null,
+    "latencyMs": null,
+    "stats": null
+  },
+  "device_error": {
+    "rdSessionId": "rd-qa-1",
+    "available": false,
+    "reason": "device_error",
+    "enabled": true,
+    "reachingHost": false,
+    "levelDb": null,
+    "latencyMs": null,
+    "stats": null
+  },
+  "other_pane_active": {
+    "rdSessionId": "rd-qa-1",
+    "available": true,
+    "reason": "other_pane_active",
+    "enabled": false,
+    "reachingHost": false,
+    "levelDb": null,
+    "latencyMs": null,
+    "stats": null
+  },
+  "opening": {
+    "rdSessionId": "rd-qa-1",
+    "available": true,
+    "reason": null,
+    "enabled": true,
+    "reachingHost": false,
+    "levelDb": null,
+    "latencyMs": null,
+    "stats": null
+  }
+}

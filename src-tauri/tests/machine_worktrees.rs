@@ -285,8 +285,9 @@ async fn machine_worktree_http_contract() {
         eprintln!("A08 STALE_REVISION status=409 target_preserved=true refusal_replayed=true");
         let auth = server.remote_state().auth_manager.clone();
         let mirror = tokio::task::spawn_blocking(move || {
-            let pin = auth.create_pairing_code(ferryx_lib::remote::auth::DevicePermission::Control);
-            auth.exchange_pairing_code(&pin, "mirror").unwrap().0
+            use ferryx_lib::remote::auth::{DeviceAccessScope, DevicePermission};
+            auth.register_account_machine_capability("mirror-grant", DevicePermission::Control, DeviceAccessScope::Mirror, None, None).unwrap();
+            auth.exchange_pairing_code("mirror-grant", "mirror").unwrap().0
         }).await.unwrap();
         let denied = client.get(&endpoint).bearer_auth(&mirror).query(&[("workspaceId",ws)]).send().await.unwrap();
         assert_eq!(denied.status().as_u16(), 403);

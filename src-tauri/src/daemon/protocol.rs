@@ -20,6 +20,8 @@ pub const PAIRED_BROWSER_CAPABILITY: &str = "pairedBrowserV1";
 pub const LIST_SESSION_SUMMARIES_CAPABILITY: &str = "listSessionSummariesV1";
 /// On-demand process listing and force-termination in the Resource Viewer.
 pub const RESOURCE_PROCESSES_CAPABILITY: &str = "resourceProcessesV1";
+/// Daemon-side macOS TCC status/prompt RPCs (`PermissionsStatus`, `RequestPermission`).
+pub const DAEMON_PERMISSIONS_CAPABILITY: &str = "daemonPermissionsV1";
 /// Advertised in `HandshakeOk.capabilities` (and `GetCapabilities`) by a daemon whose
 /// handshake already carries its full capability list, so clients skip a follow-up
 /// `GetCapabilities` round trip when a capability is absent.
@@ -114,6 +116,11 @@ pub const BINARY_STREAM_CAPABILITY: &str = "binaryStreamV1";
 /// serves `RemoteDesktopHost{Get,Set,Respond}`. Consent prompts reach the GUI as the remote event
 /// `rd-host-consent` `{requestId, clientName}`.
 pub const REMOTE_DESKTOP_CAPABILITY: &str = "remoteDesktopV1";
+/// Advertised beside [`REMOTE_DESKTOP_CAPABILITY`] by a daemon whose host takes the guest
+/// microphone grant (`allowMicrophone` on `RemoteDesktopHostSet`), reports `mic` in
+/// [`RdHostState`] and serves `RemoteDesktopHostMicRefresh`. Without it the GUI asks the owner to
+/// update the background service instead of sending a grant the daemon would drop.
+pub const REMOTE_DESKTOP_MIC_CAPABILITY: &str = "remoteDesktopMicV1";
 
 // Team-machine capabilities. Each is advertised in `GetCapabilities` only by a daemon that serves
 // the matching requests, so a client negotiates the name on the connection that would carry them
@@ -752,13 +759,6 @@ pub struct DaemonRemoteStatus {
     /// A static relay machine token (`FERRYX_MACHINE_TOKEN`) is set in the daemon process.
     #[serde(default)]
     pub token_configured: bool,
-    /// Live pairing code state; absent from a daemon that predates it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pairing_window: Option<crate::remote::auth::PairingWindowStatus>,
-    /// Origins the gateway's listeners publish for a paired device to dial without the relay;
-    /// empty for a loopback-only or stopped gateway and from a daemon that predates the field.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub published_origins: Vec<crate::paired_host::inventory::PublishedOrigin>,
 }
 
 /// One action on a lane's goal contract, as the desktop (`cmd_supervisor_goal`), the CLI
@@ -2052,6 +2052,13 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         started_at: Option<u64>,
     },
+    /// Sample daemon-owned OS TCC permissions (`Ferryx Daemon.app`). Gated by `daemonPermissionsV1`.
+    PermissionsStatus,
+    /// Trigger an OS TCC prompt inside the daemon process (`accessibility` or `screen_recording`). Gated by `daemonPermissionsV1`.
+    #[serde(rename_all = "camelCase")]
+    RequestPermission {
+        target: String,
+    },
     /// Compat for GUIs before mobile-standalone-diff-removal: terminal turns are no longer
     /// snapshotted, so the daemon always answers an empty `TurnSourcesOk`. Remove at the next
     /// DAEMON_PROTOCOL_VERSION bump.
@@ -2245,9 +2252,6 @@ pub enum DaemonRequest {
     SshInstallProgress {
         host_id: String,
     },
-    PairedHostPair {
-        request: crate::paired_host::service::PairRequest,
-    },
     PairedHostMigrateLegacy {
         request: crate::paired_host::service::MigrationRequest,
     },
@@ -2273,9 +2277,6 @@ pub enum DaemonRequest {
         host_id: String,
         generation: crate::scoped_contracts::Epoch,
     },
-    /// Separate variant: an old daemon rejects machine issuance instead of
-    /// ignoring an unknown scope field and accidentally issuing a mirror PIN.
-    RemoteCreateMachinePairingCode,
     /// Owner socket only: a machine grant for the SSH login that ran `ferryx-cli remote
     /// ssh-grant`, bound to that client's attach key (`AuthManager::issue_ssh_login_grant`).
     #[serde(rename_all = "camelCase")]
@@ -2286,10 +2287,6 @@ pub enum DaemonRequest {
     #[serde(rename_all = "camelCase")]
     RemoteConfigure {
         config: RemoteGatewayConfig,
-    },
-    #[serde(rename_all = "camelCase")]
-    RemoteCreatePairingCode {
-        permission: Option<DevicePermission>,
     },
     RemoteListDevices,
     #[serde(rename_all = "camelCase")]
@@ -2549,13 +2546,19 @@ pub enum DaemonRequest {
     },
     /// The remote desktop host's settings and live state. Gated by `remoteDesktopV1`.
     RemoteDesktopHostGet,
-    /// Turns the remote desktop host on or off and sets its input/clipboard policy.
+    /// Turns the remote desktop host on or off and sets its input/clipboard/microphone policy.
     #[serde(rename_all = "camelCase")]
     RemoteDesktopHostSet {
         enabled: bool,
         allow_input: bool,
         allow_clipboard: bool,
+        /// Sent only to a daemon with `remoteDesktopMicV1`; absent means not granted.
+        #[serde(default)]
+        allow_microphone: bool,
     },
+    /// Probes the host's virtual microphone again, after the GUI installed, updated or removed
+    /// it. Gated by `remoteDesktopMicV1`; answered `RemoteDesktopHostState`.
+    RemoteDesktopHostMicRefresh,
     /// Answers a pending remote desktop consent prompt.
     #[serde(rename_all = "camelCase")]
     RemoteDesktopHostRespond {
@@ -2759,6 +2762,50 @@ pub struct RdHostState {
     pub sessions: Vec<RdHostSession>,
     pub pending: Vec<RdHostPending>,
     pub error: Option<String>,
+    /// Whether guests may talk into this host's virtual microphone. Off unless the owner turns
+    /// it on; a daemon without `remoteDesktopMicV1` omits it.
+    #[serde(default)]
+    pub allow_microphone: bool,
+    /// The host's virtual microphone; absent from a daemon without `remoteDesktopMicV1`.
+    #[serde(default)]
+    pub mic: Option<RdHostMicState>,
+}
+
+/// Readiness of the host's virtual microphone (the wire `MicSinkState`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RdHostMicSink {
+    Ready,
+    NotInstalled,
+    Unsupported,
+    Failed,
+    NeedsUpdate,
+}
+
+/// The host's virtual microphone as host settings show it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RdHostMicState {
+    pub sink: RdHostMicSink,
+    /// Device names of the guests talking into it now.
+    #[serde(default)]
+    pub active_guests: Vec<String>,
+    /// Contract version of the installed driver, where the microphone is a driver.
+    #[serde(default)]
+    pub installed_version: Option<u32>,
+    /// Contract version this build needs, where the microphone is a driver.
+    #[serde(default)]
+    pub bundled_version: Option<u32>,
+    /// Whether host settings can install, update or remove the driver from this build. Filled
+    /// by the GUI, which owns the bundle and the administrator prompt.
+    #[serde(default)]
+    pub installable: bool,
+    /// Why the driver cannot be managed here, when it cannot.
+    #[serde(default)]
+    pub notice: Option<String>,
+    /// The background service predates microphones and must be updated first.
+    #[serde(default)]
+    pub daemon_outdated: bool,
 }
 
 /// What a prompt asks for: pick one of its options, approve or reject an action, or type text.
@@ -3097,6 +3144,14 @@ pub enum DaemonResponse {
         snapshot: crate::daemon::resource_usage::ProcessListSnapshot,
     },
     KillProcessOk,
+    #[serde(rename_all = "camelCase")]
+    PermissionsStatusOk {
+        snapshot: crate::permissions::DaemonPermissionsSnapshot,
+    },
+    #[serde(rename_all = "camelCase")]
+    RequestPermissionOk {
+        granted: bool,
+    },
     #[serde(rename_all = "camelCase")]
     /// Always empty; see `DaemonRequest::TurnSources`.
     TurnSourcesOk {
@@ -3450,16 +3505,6 @@ pub enum DaemonResponse {
     #[serde(rename_all = "camelCase")]
     CapabilitiesOk {
         capabilities: Vec<String>,
-    },
-    #[serde(rename_all = "camelCase")]
-    RemotePairingCodeOk {
-        code: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pairing_token: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        machine_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        relay_url: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     RemoteListDevicesOk {
@@ -6554,22 +6599,11 @@ mod tests {
                 gate_reason: None,
                 insecure_modes: Vec::new(),
                 token_configured: false,
-                pairing_window: None,
-                published_origins: Vec::new(),
             },
         };
         let status_json = serde_json::to_string(&remote_status_resp).expect("serialize status");
         assert!(status_json.contains(r#""isRunning":true"#));
         assert!(status_json.contains(r#""boundAddress":"0.0.0.0:43821""#));
-
-        let pair_resp = DaemonResponse::RemotePairingCodeOk {
-            code: "123456".to_string(),
-            pairing_token: None,
-            machine_id: None,
-            relay_url: None,
-        };
-        let pair_json = serde_json::to_string(&pair_resp).expect("serialize pair code");
-        assert!(pair_json.contains(r#""code":"123456""#));
     }
 
     #[test]
@@ -7311,9 +7345,37 @@ mod tests {
             DaemonRequest::RemoteDesktopHostSet {
                 enabled: true,
                 allow_input: false,
-                allow_clipboard: true
+                allow_clipboard: true,
+                // An older GUI never sends it: the microphone stays ungranted.
+                allow_microphone: false,
             }
         ));
+        let set_mic: DaemonRequest = serde_json::from_str(
+            r#"{"type":"remoteDesktopHostSet","enabled":true,"allowInput":true,"allowClipboard":true,"allowMicrophone":true}"#,
+        )
+        .expect("parse RemoteDesktopHostSet with allowMicrophone");
+        assert!(matches!(
+            set_mic,
+            DaemonRequest::RemoteDesktopHostSet {
+                allow_microphone: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            serde_json::to_string(&DaemonRequest::RemoteDesktopHostMicRefresh).expect("serialize"),
+            r#"{"type":"remoteDesktopHostMicRefresh"}"#
+        );
+        // A state from a daemon without `remoteDesktopMicV1` has no microphone fields.
+        let old_state: RdHostState = serde_json::from_str(
+            r#"{"enabled":true,"running":true,"allowInput":true,"allowClipboard":true,"sessions":[],"pending":[],"error":null}"#,
+        )
+        .expect("parse an older RdHostState");
+        assert!(!old_state.allow_microphone);
+        assert_eq!(old_state.mic, None);
+        let mic_state: RdHostMicState =
+            serde_json::from_str(r#"{"sink":"notInstalled"}"#).expect("parse a sparse mic state");
+        assert_eq!(mic_state.sink, RdHostMicSink::NotInstalled);
+        assert!(mic_state.active_guests.is_empty() && !mic_state.installable);
         let respond: DaemonRequest = serde_json::from_str(
             r#"{"type":"remoteDesktopHostRespond","requestId":"r-1","approve":false}"#,
         )
@@ -7338,12 +7400,26 @@ mod tests {
                     client_name: "Laptop".into(),
                 }],
                 error: Some("capture denied".into()),
+                allow_microphone: false,
+                mic: Some(RdHostMicState {
+                    sink: RdHostMicSink::Ready,
+                    active_guests: vec!["Laptop".into()],
+                    installed_version: Some(1),
+                    bundled_version: Some(1),
+                    installable: true,
+                    notice: None,
+                    daemon_outdated: false,
+                }),
             },
         };
         let rd_json: serde_json::Value =
             serde_json::to_value(&rd_state).expect("serialize RD state");
         assert_eq!(rd_json["type"], "remoteDesktopHostState");
         assert_eq!(rd_json["state"]["allowClipboard"], false);
+        assert_eq!(rd_json["state"]["allowMicrophone"], false);
+        assert_eq!(rd_json["state"]["mic"]["sink"], "ready");
+        assert_eq!(rd_json["state"]["mic"]["activeGuests"][0], "Laptop");
+        assert_eq!(rd_json["state"]["mic"]["installedVersion"], 1);
         assert_eq!(rd_json["state"]["pending"][0]["clientName"], "Laptop");
 
         let snapshot = crate::dag::journal::DagRunSnapshot {
@@ -7498,5 +7574,40 @@ mod tests {
                 "DaemonRequest::AgentControl must refuse supervisorId {bad}"
             );
         }
+    }
+
+    #[test]
+    fn daemon_permissions_rpc_round_trips() {
+        let status_req = serde_json::to_string(&DaemonRequest::PermissionsStatus).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<DaemonRequest>(&status_req).unwrap(),
+            DaemonRequest::PermissionsStatus
+        ));
+
+        let prompt_req = serde_json::to_string(&DaemonRequest::RequestPermission {
+            target: "screen_recording".into(),
+        })
+        .unwrap();
+        assert!(matches!(
+            serde_json::from_str::<DaemonRequest>(&prompt_req).unwrap(),
+            DaemonRequest::RequestPermission { target } if target == "screen_recording"
+        ));
+
+        let ok = DaemonResponse::PermissionsStatusOk {
+            snapshot: crate::permissions::DaemonPermissionsSnapshot {
+                full_disk_access: crate::permissions::PermissionStatus::Granted,
+                accessibility: crate::permissions::PermissionStatus::Denied,
+                screen_recording: crate::permissions::PermissionStatus::Denied,
+                bundle_id: Some("com.ferryx.app.daemon".into()),
+                bundle_name: Some("Ferryx Daemon".into()),
+            },
+        };
+        let encoded = serde_json::to_string(&ok).unwrap();
+        let decoded: DaemonResponse = serde_json::from_str(&encoded).unwrap();
+        assert!(matches!(
+            decoded,
+            DaemonResponse::PermissionsStatusOk { snapshot }
+                if snapshot.bundle_id.as_deref() == Some("com.ferryx.app.daemon")
+        ));
     }
 }

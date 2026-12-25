@@ -480,14 +480,6 @@ pub fn validate_machine_grant(
     Ok(())
 }
 
-/// Live pairing state as the desktop's Access facts show it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PairingWindowStatus {
-    pub open: bool,
-    pub seconds_left: u32,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

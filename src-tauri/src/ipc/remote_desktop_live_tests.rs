@@ -151,7 +151,7 @@ fn remote_desktop_session_streams_frames_end_to_end() {
     host.set_event_sink(Arc::new(move |name: &str, _payload: serde_json::Value| {
         let _ = event_tx.send(name.to_owned());
     }));
-    let started = host.set(true, true, true).expect("enable the host");
+    let started = host.set(true, true, true, false).expect("enable the host");
     assert!(
         started.enabled && started.running,
         "host did not start: {:?}",
@@ -168,7 +168,7 @@ fn remote_desktop_session_streams_frames_end_to_end() {
     let server = rt.spawn(async move { axum::serve(listener, router).await });
     let code = state
         .auth_manager
-        .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+        .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
         .expect("machine pairing code");
     let (token, _device) = state
         .auth_manager
@@ -388,7 +388,9 @@ fn remote_desktop_session_streams_frames_end_to_end() {
         "gateway kept serving for the whole session"
     );
     server.abort();
-    let stopped = host.set(false, true, true).expect("disable the host");
+    let stopped = host
+        .set(false, true, true, false)
+        .expect("disable the host");
     assert!(!stopped.running && stopped.sessions.is_empty());
 
     println!(

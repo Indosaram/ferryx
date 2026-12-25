@@ -208,7 +208,7 @@ notarization, stapling, DMG and updater archive all run on this Mac, and the ide
 profile and updater key never reach the build host. The remote workspace is removed afterwards;
 the shared cargo target and FFmpeg cache stay for the next release. Preflight checks the build host
 over SSH (arm64 Darwin, free space under `buildRoot` against `minFreeBytes`, bun, zig, rustc and
-cargo on `path`) and on this Mac only bun and the signing setup. `FERRYX_MACOS_PREBUILT`, when
+cargo on `path`, and the WebRTC build's tools and downloads, see "Preflight all three hosts") and on this Mac only bun and the signing setup. `FERRYX_MACOS_PREBUILT`, when
 set, still wins. Without `buildSsh` the macbook stage compiles locally as before.
 
 With `FERRYX_MACOS_BUILD_RELAY=<paired host>` (the `displayLabel` or `machineId` of a build host
@@ -249,6 +249,18 @@ compiles anyway with a warning. The release scripts never set or clear `RUSTC_WR
 sccache wrapper stays in effect. A release removes only its run's workspace, never the per-host
 `cargo-target`; `release-macos-prebuilt.sh` prunes `deps/` and `build/` entries older than two
 days from it when less than 25 GiB is free.
+
+On Windows the per-host cargo target is not under the root. The `voice-processing` feature
+compiles bundled WebRTC and abseil sources about 220 characters below the target directory, and
+MSVC's `cl.exe` cannot open a path past `MAX_PATH`, so the Windows build uses
+`%SystemDrive%\fxt\<hash>`, where `<hash>` is the first 8 hex digits of the SHA-256 of the host's
+`root`. It is kept across releases like the other hosts' `cargo-target`. A Windows build without
+a `root` uses a per-workspace `%SystemDrive%\fxt\<hash>` and removes it when it ends, after the
+signing secret and signing variables are cleared. Windows preflight checks the free space of the
+system drive, as well as the root's drive, against `minFreeBytes`. Releases no longer read the
+`<root>\cargo-target` that earlier releases filled (tens of GB): remove it once by hand on each
+Windows build host, while no release runs there, with
+`Remove-Item -LiteralPath <root>\cargo-target -Recurse -Force`.
 
 Preserve continuity with the updater public key already committed at
 `src-tauri/tauri.conf.json` and with the established macOS Developer ID identity. Moving releases
@@ -473,7 +485,13 @@ bun scripts/release-local.mjs preflight \
 
 Require overall `ok: true`. Review host/architecture, SSH reachability, configured free-space
 budget, toolchain probes, Linux WebKitGTK/GTK/ALSA packages, Windows MSVC linker/MakeAppx, and
-macOS signing identity/notary profile. A green preflight proves only these probes; it does not
+macOS signing identity/notary profile. It also checks what the bundled WebRTC echo cancellation
+build needs on every compile host: meson >= 0.63, ninja, `cp` (on Windows a directory holding
+`cp.exe`, such as Git's `usr/bin`, in the host's `path`), `llvm-tools` for the toolchain
+`rust-toolchain.toml` pins (not on Windows), and that the host can download the sources listed in
+"Voice-processing build dependencies and provenance". Each gap is a failure naming the host and
+the missing item; `bun scripts/build-notarized-local.mjs <worktree> --check` checks the same for
+a build on this Mac. A green preflight proves only these probes; it does not
 certify that a package can be built, signed, notarized, installed, or run.
 
 ### 3. Build and collect receipts
@@ -1176,6 +1194,174 @@ Download) and open a browser tab. If a published engine is bad, publish a fixed 
 `ENGINE_VERSION`; users can switch back with "Use <previous>" meanwhile. Never replace assets of
 a published engine release.
 
+## Virtual microphone drivers (FerryxMic)
+
+The Remote Desktop host exposes a "Ferryx Microphone" input device. Windows and macOS need a
+driver Ferryx builds and signs; Linux needs none (the host publishes a PipeWire `Audio/Source`
+node at run time, so nothing is packaged).
+
+The bundle never carries an unsigned driver. `scripts/drivers/stage-mic-drivers.mjs` runs in the
+tauri `beforeBuildCommand` and in every release driver (Windows NSIS overlay, the local macOS
+build and `release-macos-prebuilt.sh`). It empties
+`src-tauri/resources/drivers/<os>/payload/` (the directory `tauri.windows.conf.json` /
+`tauri.macos.conf.json` bundle as `drivers/<os>/`) and copies the signed package in only when:
+
+- `src-tauri/resources/drivers/<os>/signed/ferryxmic-signed.json` exists and lists exactly the
+  files present, byte for byte (sha256);
+- its `sourceTree` equals `git rev-parse HEAD:drivers/windows/FerryxMic` (Windows) or
+  `HEAD:drivers/macos` (macOS), so a driver source change needs a new signing round;
+- the OS check passes: Windows `Get-AuthenticodeSignature` Valid with signer
+  `CN=Microsoft Windows Hardware Compatibility Publisher` on the `.cat` and `.sys`, and the
+  `.inf` and `.sys` are members of that signed catalog (`signtool verify /pa /c`); macOS
+  `codesign --verify --strict --deep`, a Developer ID Application authority, the hardened runtime,
+  `xcrun stapler validate` and the installer's own requirement
+  (`src-tauri/src/ipc/remote_desktop_host_mic.sh verify`, which pins the signing team).
+
+No signed package: the build logs that it omits the driver and the host shows the virtual
+microphone as unavailable (`host_unsupported`). The exception is a Developer ID macOS release:
+its finalize step refuses an app without the driver (local, debug and ad-hoc builds, Windows and
+Linux are unaffected). A package that is present but fails any check stops the build. The signed packages are committed (they are Microsoft- or Apple-signed binaries,
+not secrets); certificates, thumbprints and API secrets never are. The MSIX (Microsoft Store)
+build never includes the driver: the Store edition is a viewer only and its manifest declares
+`<DeviceCapability Name="microphone" />` for the viewer's microphone.
+
+### Windows: attestation signing
+
+Status 2026-12-21: BLOCKED. The owner has a Partner Center account but no EV code-signing
+certificate, and Partner Center accepts only EV-signed attestation CABs. Until one exists every
+Windows build omits the driver. Test-signing is not a substitute: never enable test-signing on
+maho-win or any production host.
+
+One-time prerequisites:
+
+1. **EV code-signing certificate**, issued to the registered business that owns the Partner
+   Center account (DigiCert, Sectigo, GlobalSign, SSL.com, Certum, ...). Since 2023 the private
+   key must live on a FIPS 140-2 Level 2 hardware token or a cloud HSM; the CA verifies the
+   business (registration documents, phone callback, D-U-N-S or equivalent), which takes days.
+   With a token, the certificate shows up in `Cert:\CurrentUser\My` once the vendor's
+   middleware (SafeNet Authentication Client, ...) is installed. With a cloud HSM, sign the CABs
+   with the vendor's tool (see `-CabOnly` below).
+2. **Windows Hardware Developer Program**: in Partner Center, register for the hardware program
+   and associate the EV certificate (Partner Center asks you to sign a file with it).
+3. **Hardware API access**: Partner Center -> Account settings -> User management -> Microsoft
+   Entra applications: add an app registration with the **Manager** role and create a client
+   secret (they expire; at most 24 months). Note the tenant id, client id and secret.
+4. The signing machine needs the Windows SDK (signtool), the WDK (driver build) and PowerShell.
+
+Per driver change (on the owner's Windows machine, never on CI or a shared build host):
+
+```powershell
+# 1. Build the unsigned x64 + ARM64 driver from a clean, committed checkout.
+powershell -File drivers\windows\FerryxMic\build.ps1
+
+# 2. Build both attestation CABs, EV-sign them, submit them through the hardware API, wait for
+#    Microsoft's signature and replace src-tauri\resources\drivers\windows\signed\.
+$env:FERRYX_EV_CERT_THUMBPRINT = '<40-hex thumbprint>'   # or pass -CertThumbprint
+$env:FERRYX_PC_TENANT_ID = '<tenant id>'
+$env:FERRYX_PC_CLIENT_ID = '<client id>'
+$env:FERRYX_PC_CLIENT_SECRET = '<secret>'                 # session only; never stored
+powershell -File scripts\drivers\sign-windows-mic.ps1
+```
+
+The script refuses to start (exit 1, with the reason) when the build output is missing or for
+the wrong architecture, `drivers/windows/FerryxMic` has uncommitted changes, no EV certificate is
+selected or it is not an EV code-signing certificate with a private key, the API credentials are
+missing, or it runs on CI. Microsoft typically signs within minutes; when it takes longer than
+`-TimeoutMinutes` (default 180) the script prints a `-Resume <arch>:<product>:<submission>,...`
+argument to continue polling. A failed submission prints Partner Center's messages.
+
+Cloud HSM or a manual upload: `sign-windows-mic.ps1 -CabOnly -CertThumbprint ...` stops after
+building the CABs (`drivers\windows\FerryxMic\out\attestation\FerryxMic-{x64,arm64}.cab`); sign
+them with the HSM tool, then `sign-windows-mic.ps1 -SignedCabDir <dir>` checks the EV signature
+and submits them. In the hardware dashboard instead: Submit new hardware, leave both test-signing
+boxes unchecked, request the Windows 10 2004+ and Windows 11 signatures for the CAB's
+architecture, download the signed zip when done, then place it as described above with the same
+manifest (the script is the supported path).
+
+Verify, then commit the signed package:
+
+```powershell
+$pkg = 'src-tauri\resources\drivers\windows\signed'
+signtool verify /pv /kp /v "$pkg\x64\FerryxMic.cat"     # Microsoft Windows Hardware Compatibility Publisher
+signtool verify /pv /kp /v "$pkg\arm64\FerryxMic.cat"
+bun scripts\drivers\stage-mic-drivers.mjs --target x86_64-pc-windows-msvc
+git add $pkg; git commit -m "build(rd): FerryxMic attestation-signed driver <DriverVer>"
+```
+
+Load check (todo 14): on a Windows 11 host with Memory Integrity on, install from host settings
+(or `ferryx rd-host --install-mic-driver <resources>\drivers\windows\FerryxMic.inf`) and confirm
+`Get-PnpDevice -Class AudioEndpoint` lists "Ferryx Microphone".
+
+### macOS: Developer ID and notarization
+
+Uses the same Developer ID identity and `FerryxNotary` notarytool profile as the app (see
+"One-time host configuration"); run it on this Mac, which has both. The build needs cmake and the
+Xcode command line tools.
+
+```bash
+scripts/drivers/build-macos-mic.sh \
+  --identity "Developer ID Application: Indo Yoon (5DUM8WPB4C)" \
+  --notary-profile FerryxNotary
+# or sign a bundle built on the Darwin build host (bash drivers/macos/FerryxMic/build.sh there):
+scripts/drivers/build-macos-mic.sh --bundle <copied FerryxMic.driver> \
+  --identity "Developer ID Application: Indo Yoon (5DUM8WPB4C)" --notary-profile FerryxNotary
+
+spctl -a -vv -t install src-tauri/resources/drivers/macos/signed/FerryxMic.driver   # Notarized Developer ID
+git add src-tauri/resources/drivers/macos/signed
+git commit -m "build(rd): FerryxMic notarized driver <version>"
+```
+
+The script re-signs the bundle with `--options runtime --timestamp`, checks it is arm64 only,
+notarizes it, staples the ticket, requires Gatekeeper's "Notarized Developer ID" assessment and
+only then replaces `signed/`. It refuses to run on CI. In the app the driver sits at
+`Contents/Resources/drivers/macos/FerryxMic.driver`; `finalizeMacosBundle` leaves its seal
+untouched (it is not re-signed) and verifies it. Host settings install it from there with the
+script compiled into the app (`src-tauri/src/ipc/remote_desktop_host_mic.sh`), which moves its own
+root-owned copy to `/Library/Audio/Plug-Ins/HAL/` only after `codesign --verify --strict --deep`
+accepts it as Ferryx's Developer ID driver. Check a finished app without installing anything:
+
+```bash
+DRIVER="$APP/Contents/Resources/drivers/macos/FerryxMic.driver"
+codesign --verify --deep --strict --verbose=2 "$APP"
+bash src-tauri/src/ipc/remote_desktop_host_mic.sh verify "$DRIVER"   # the installer's own check
+xcrun stapler validate "$DRIVER"
+spctl -a -vv -t install "$DRIVER"                                    # Notarized Developer ID
+```
+
+### Linux
+
+No driver and no packaging step: the host creates a PipeWire source on demand. Packages need
+only PipeWire on the host (already a runtime dependency of the Remote Desktop host).
+
+### Voice-processing build dependencies and provenance
+
+- The WebRTC AudioProcessing Rust bindings come from the Indosaram mirror
+  (https://github.com/Indosaram/webrtc-audio-processing, tag `ferryx-pin-79d84c8` keeps the pinned
+  rev reachable). Return to crates.io once a release contains tonarino/webrtc-audio-processing#102
+  (the condition is recorded in `crates/ferryx-rd/ferryx-rd-render/Cargo.toml`).
+- Notices for webrtc-audio-processing (BSD-3-Clause plus WebRTC's PATENTS grant), abseil-cpp
+  (Apache-2.0) and the driver sources (MS-PL, libASPL MIT) are in `THIRD_PARTY_NOTICES.md`.
+- The host needs meson >= 0.63, ninja, `cp` and, except on Windows, the `llvm-tools` rustup
+  component of the pinned toolchain. Install them with
+  `scripts/provision-linux-build-host.sh` on Linux, `brew install meson ninja` on macOS and
+  `python -m pip install meson ninja` on Windows, plus
+  `rustup component add --toolchain <rust-toolchain.toml channel> llvm-tools`.
+- cargo fetches the mirror from github.com and its `webrtc-audio-processing` submodule from
+  gitlab.freedesktop.org, unless the pinned revision is already checked out under
+  `$CARGO_HOME/git/checkouts`.
+- abseil-cpp 20240722.0 is fetched at build time by meson's wrap from github.com and
+  wrapdb.mesonbuild.com (sha256-pinned). Release hosts building with `voice-processing` need
+  access to both, or a pre-seeded meson package cache: set `MESON_PACKAGE_CACHE_DIR`, in the
+  environment non-interactive SSH commands get, to a directory holding
+  `abseil-cpp-20240722.0.tar.gz` and `abseil-cpp_20240722.0-3_patch.zip` (the names in the
+  bundled `subprojects/abseil-cpp.wrap`).
+- The release preflight checks all of the above. Its abseil URLs live in
+  `scripts/lib/release-platforms.mjs` (`VOICE_ABSEIL`): change them with the wrap when the pinned
+  revision moves.
+- Windows builds of `voice-processing` need the MSVC environment and a short
+  `CARGO_TARGET_DIR` (for example `C:\t`); `ferryx-rd-render/build.rs` fails early when the bundled
+  abseil path would exceed MAX_PATH.
+
 ## Checks, cleanup, and recovery
 
 ### Completion checklist
@@ -1251,9 +1437,6 @@ Order matters. Ship the daemons and clients first, and deploy the relay last. Up
 the relay for an encrypted session (`?e2e=1`), so the relay has to be the final piece to change.
 
 - Deploying the production relay is an owner action. Do not do it from a release run.
-- The relay refuses plaintext by default. Old clients get 426 `E2E_REQUIRED` and must update or
-  re-enroll through the account (PIN-paired devices have no attach key). Set
-  `FERRYX_RELAY_REQUIRE_E2E=0` only as a temporary operator escape hatch.
-- While that escape hatch is on, watch the `ferryx::relay::e2e` deprecation warnings. The
-  `client_build` field shows which clients still use plaintext.
+- The relay refuses plaintext. Old clients get 426 `E2E_REQUIRED` and must update; machines saved
+  without an attach key must be added again with the account.
 - Rollback is redeploying the previous relay build.

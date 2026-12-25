@@ -25,6 +25,7 @@ import { remoteDesktopStore, useRemoteDesktopSession, type RemoteDesktopStatus }
 import { remoteHostStore, selectHostList, type HostEndpoint } from "../../state/remoteHostStore";
 import { Button } from "../ui/button";
 import { IconButton } from "../ui/IconButton";
+import { RdMicIndicator } from "./RdMicControls";
 
 const RANGE = SIDEBAR_RANGE_BY_MODE.remoteDesktop;
 const KEYBOARD_STEP = 16;
@@ -279,8 +280,8 @@ export function RemoteDesktopActivitySidebar({
         data-tauri-drag-region
         className="flex h-titlebar shrink-0 items-center justify-between gap-2 border-b border-border px-3"
       >
-        <h2 className="truncate text-[13px] font-semibold text-foreground">Remote Desktop</h2>
-        <span className="shrink-0 rounded-full bg-muted/70 px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-muted-foreground">
+        <h2 className="truncate text-[13px] font-semibold tracking-[-0.01em] text-foreground">Remote Desktop</h2>
+        <span className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full border border-border/60 bg-background/60 px-1.5 text-[12px] font-medium tabular-nums text-muted-foreground md:text-[11px]">
           {hosts.length}
         </span>
       </header>
@@ -290,16 +291,17 @@ export function RemoteDesktopActivitySidebar({
           type="button"
           onClick={() => onSelectHost(null)}
           className={cn(
-            "flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-[12px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+            "flex h-9 w-full items-center gap-2 rounded-lg border px-2.5 text-[12px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:h-8",
             activeHostId === null
-              ? "bg-worktree-sidebar-accent text-foreground"
-              : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+              ? "border-border/60 bg-worktree-sidebar-accent text-foreground shadow-elevation-1"
+              : "border-transparent text-muted-foreground hover:bg-surface-hover/80 hover:text-foreground",
           )}
         >
           <LayoutGrid aria-hidden="true" className="size-3.5 shrink-0" />
           <span className="truncate">Computers</span>
           {liveCount > 0 ? (
-            <span className="ml-auto rounded-full bg-status-success-container px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-status-success-on">
+            <span className="ml-auto inline-flex h-5 shrink-0 items-center gap-1 rounded-full border border-status-success-border/35 bg-status-success-container px-1.5 text-[12px] font-medium leading-none tabular-nums text-status-success-on md:text-[11px]">
+              <span aria-hidden="true" className="size-1.5 rounded-full bg-status-success" />
               {liveCount} live
             </span>
           ) : null}
@@ -308,21 +310,28 @@ export function RemoteDesktopActivitySidebar({
 
       <div
         data-testid="remote-desktop-sidebar-scroll"
-        className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-2 py-2"
+        className="scrollbar-sleek flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-2 py-2.5"
       >
         {hosts.length === 0 ? (
-          <div data-testid="rd-no-machines" className="space-y-1 rounded-lg border border-dashed border-border px-3 py-5 text-center">
-            <Monitor aria-hidden="true" className="mx-auto size-4 text-muted-foreground" />
-            <p className="text-[11px] leading-relaxed text-muted-foreground">
+          <div data-testid="rd-no-machines" className="space-y-2 rounded-lg border border-dashed border-border bg-panel/40 px-3 py-5 text-center">
+            <span className="mx-auto flex size-8 items-center justify-center rounded-lg border border-border/60 bg-background/70 text-muted-foreground">
+              <Monitor aria-hidden="true" className="size-4" />
+            </span>
+            <p className="text-[12px] leading-relaxed text-muted-foreground md:text-[11.5px]">
               Pair a machine from Settings &gt; Remote to control it here.
             </p>
           </div>
         ) : (
-          <div className="space-y-1">
-            <p className="px-2 py-0.5 text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground">
-              Machines
-            </p>
-            <ul aria-label="Paired machines" className="space-y-0.5">
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between px-2 py-0.5">
+              <p className="text-[12px] font-semibold uppercase tracking-[0.06em] text-muted-foreground md:text-[11px]">
+                Machines
+              </p>
+              <span className="text-[12px] font-medium tabular-nums text-muted-foreground md:text-[11px]">
+                {onlineHosts.length}
+              </span>
+            </div>
+            <ul aria-label="Paired machines" className="space-y-1">
               {onlineHosts.map((host) => (
                 <PairedMachineRow
                   key={host.hostId}
@@ -336,13 +345,13 @@ export function RemoteDesktopActivitySidebar({
               ))}
             </ul>
             {offlineHosts.length > 0 ? (
-              <div className="pt-1">
+              <div className="mt-2 border-t border-border/50 pt-2">
                 <button
                   type="button"
                   aria-expanded={offlineOpen}
                   data-testid="rd-offline-toggle"
                   onClick={() => setOfflineOpen((open) => !open)}
-                  className="flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  className="flex h-7 w-full items-center gap-1.5 rounded-md px-2 text-left text-[12px] font-semibold uppercase tracking-[0.06em] text-muted-foreground transition-colors hover:bg-surface-hover/80 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:text-[11px]"
                 >
                   <ChevronRight
                     aria-hidden="true"
@@ -351,7 +360,7 @@ export function RemoteDesktopActivitySidebar({
                   <span className="truncate">Offline ({offlineHosts.length})</span>
                 </button>
                 {offlineOpen ? (
-                  <ul aria-label="Offline machines" data-testid="rd-offline-section" className="mt-0.5 space-y-0.5">
+                  <ul aria-label="Offline machines" data-testid="rd-offline-section" className="mt-1 space-y-1">
                     {offlineHosts.map((host) => (
                       <PairedMachineRow
                         key={host.hostId}
@@ -370,14 +379,14 @@ export function RemoteDesktopActivitySidebar({
         )}
       </div>
 
-      <section className="shrink-0 border-t border-border bg-card/30 px-2 py-2" data-testid="rd-host-sharing">
+      <section className="shrink-0 border-t border-border bg-panel/60 p-2" data-testid="rd-host-sharing">
         <button
           type="button"
           aria-expanded={sharingOpen}
           aria-controls="rd-host-sharing-panel"
           data-testid="rd-host-sharing-toggle"
           onClick={() => setSharingOpen((open) => !open)}
-          className="flex h-8 w-full items-center gap-1.5 rounded-md px-2 text-left text-[12px] font-medium text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className="flex h-9 w-full items-center gap-2 rounded-md px-2 text-left text-[12px] font-medium text-foreground transition-colors hover:bg-surface-hover/80 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:h-8"
         >
           <ChevronRight
             aria-hidden="true"
@@ -397,11 +406,17 @@ export function RemoteDesktopActivitySidebar({
           ) : null}
         </button>
         {sharingOpen ? (
-          <div id="rd-host-sharing-panel" data-testid="rd-host-sharing-panel" className="mt-1.5 space-y-2 rounded-lg bg-background/60 p-2.5">
-            <p className="text-[11px] leading-relaxed text-muted-foreground">
+          <div id="rd-host-sharing-panel" data-testid="rd-host-sharing-panel" className="mt-1.5 space-y-2.5 rounded-lg border border-border/70 bg-background/80 p-2.5 shadow-elevation-1">
+            <p className="text-[12px] leading-relaxed text-muted-foreground md:text-[11.5px]">
               Manage screen sharing, input access and connected viewers from Computers.
             </p>
-            <Button type="button" size="sm" variant="outline" className="h-7 w-full text-[11px]" onClick={() => onSelectHost(null)}>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-8 w-full border-border/80 bg-panel text-[12px] font-medium text-foreground shadow-none hover:bg-surface-hover md:h-7 md:text-[11px]"
+              onClick={() => onSelectHost(null)}
+            >
               View hosting controls
             </Button>
           </div>
@@ -498,6 +513,9 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
 
   // Compact Ferryx-native sidebar row
   if (!library) {
+    const hasVisibleMeta = !live || !granted || (Boolean(transportLabel) && !isSsh) || (host.online && host.latencyMs != null);
+    const metaLeadPresent = !live || !granted || (Boolean(transportLabel) && !isSsh);
+
     return (
       <li
         role="listitem"
@@ -513,13 +531,14 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
           openHostMenu(host, { x: event.clientX, y: event.clientY }, block !== null);
         }}
         className={cn(
-          "flex min-w-0 flex-col gap-1 rounded-lg px-2 py-1.5 transition-colors",
+          "group flex min-w-0 flex-col gap-1 rounded-lg border px-2 py-1.5 transition-colors",
           active
-            ? "bg-worktree-sidebar-accent text-foreground"
-            : "hover:bg-surface-hover/80",
+            ? "border-border/60 bg-worktree-sidebar-accent text-foreground shadow-elevation-1"
+            : "border-transparent hover:bg-surface-hover/70",
         )}
       >
-        <div className="flex min-w-0 items-center gap-2">
+        {/* Row 1: Status dot + full machine name + primary action */}
+        <div className="flex min-w-0 items-center gap-1.5">
           <button
             type="button"
             onClick={() => (live ? onSelect(host.hostId) : onConnect(host))}
@@ -527,57 +546,123 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
             aria-pressed={active}
             aria-label={`Show ${name}`}
             data-testid={`rd-host-select-${id}`}
-            className="flex min-w-0 flex-1 items-center gap-2 rounded text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default"
+            className="flex min-w-0 flex-1 items-center gap-2 rounded py-0.5 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default"
           >
             <span aria-hidden="true" className={cn("size-2 shrink-0 rounded-full", dotClass)} />
-            <span className="min-w-0 flex-1">
-              <span className="flex items-center gap-1.5">
-                <span className="truncate text-[12.5px] font-medium text-foreground">{name}</span>
-                {live ? (
-                  <span
-                    data-testid={`rd-host-badge-${id}`}
-                    className={cn(
-                      "shrink-0 rounded-full px-1.5 py-px text-[11px] font-medium",
-                      status === "connected"
-                        ? "bg-status-success-container text-status-success-on"
-                        : "bg-status-warning-container text-status-warning-on",
-                    )}
-                  >
-                    {SESSION_LABEL[status]}
-                  </span>
-                ) : isSsh ? (
-                  <span className="shrink-0 rounded bg-muted px-1 py-px text-[11px] font-medium text-muted-foreground">
-                    SSH
-                  </span>
-                ) : null}
-              </span>
-              <span
-                className={cn(
-                  "mt-0.5 flex flex-wrap items-center gap-x-1 text-[11px]",
-                  active ? "text-foreground/85" : "text-muted-foreground",
-                )}
-              >
-                <span data-testid={`rd-host-status-${id}`} data-online={host.online ? "true" : "false"}>
-                  {host.online ? "Online" : "Offline"}
-                </span>
-                <span
-                  data-testid={`rd-host-grant-${id}`}
-                  data-granted={granted ? "true" : "false"}
-                  className={granted ? undefined : "text-status-warning"}
-                >
-                  {granted ? (transportLabel ? `· ${transportLabel}` : "") : "· No access"}
-                </span>
-                {host.online && host.latencyMs != null ? (
-                  <span className="tabular-nums">· {Math.round(host.latencyMs)} ms</span>
-                ) : null}
-              </span>
+            <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium leading-tight text-foreground">
+              {name}
             </span>
           </button>
 
-          <div className="flex shrink-0 items-center gap-1">
+          {live ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className={cn(
+                "h-6 shrink-0 px-2 text-[12px] font-medium hover:bg-destructive/10 hover:text-destructive md:text-[11px]",
+                active ? "text-foreground/85" : "text-muted-foreground",
+              )}
+              aria-label={`${status === "connecting" ? "Cancel connection to" : "Disconnect"} ${name}`}
+              data-testid={`rd-disconnect-${id}`}
+              onClick={() => void remoteDesktopStore.disconnect(host.hostId)}
+            >
+              {status === "connecting" ? "Cancel" : "End"}
+            </Button>
+          ) : (
+            <Button
+              type="button"
+              size="sm"
+              variant={block ? "ghost" : "outline"}
+              className={cn(
+                "h-6 shrink-0 px-2 text-[12px] font-medium md:text-[11px]",
+                block
+                  ? "text-muted-foreground disabled:opacity-55"
+                  : "border-border/80 bg-background/70 text-foreground shadow-none hover:bg-surface-hover",
+              )}
+              aria-label={`${status === "error" ? "Reconnect" : "Connect"} ${name}`}
+              data-testid={`rd-connect-${id}`}
+              disabled={block !== null}
+              aria-describedby={block ? reasonId : undefined}
+              onClick={() => onConnect(host)}
+            >
+              {status === "error" ? "Reconnect" : "Connect"}
+            </Button>
+          )}
+        </div>
+
+        {/* Row 2: Single-line status/metadata + secondary view actions */}
+        <div className="flex min-w-0 items-center justify-between gap-1.5 pl-4">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+            {live ? (
+              <span
+                data-testid={`rd-host-badge-${id}`}
+                className={cn(
+                  "inline-flex h-[18px] shrink-0 items-center rounded-full border px-1.5 text-[12px] font-medium leading-none md:text-[11px]",
+                  status === "connected"
+                    ? "border-status-success-border/35 bg-status-success-container text-status-success-on"
+                    : "border-status-warning-border/35 bg-status-warning-container text-status-warning-on",
+                )}
+              >
+                {SESSION_LABEL[status]}
+              </span>
+            ) : null}
+            <RdMicIndicator
+              rdSessionId={session?.rdSessionId ?? null}
+              connected={status === "connected"}
+              testId={`rd-host-mic-${id}`}
+            />
+            <span
+              className={cn(
+                "min-w-0 truncate text-[12px] leading-tight md:text-[11px]",
+                active ? "text-foreground/85" : "text-muted-foreground",
+                !hasVisibleMeta && "sr-only",
+              )}
+            >
+              <span
+                data-testid={`rd-host-status-${id}`}
+                data-online={host.online ? "true" : "false"}
+                className={live ? "sr-only" : undefined}
+              >
+                {host.online ? "Online" : "Offline"}
+              </span>
+              <span
+                data-testid={`rd-host-grant-${id}`}
+                data-granted={granted ? "true" : "false"}
+                className={granted ? undefined : "font-medium text-status-warning-on"}
+              >
+                {granted
+                  ? (transportLabel && !isSsh ? (live ? transportLabel : ` · ${transportLabel}`) : "")
+                  : (live ? "No access" : " · No access")}
+              </span>
+              {host.online && host.latencyMs != null ? (
+                <span className="tabular-nums">
+                  {metaLeadPresent ? ` · ${Math.round(host.latencyMs)} ms` : `${Math.round(host.latencyMs)} ms`}
+                </span>
+              ) : null}
+            </span>
+            {isSsh ? (
+              <span
+                className={cn(
+                  "inline-flex h-[18px] shrink-0 items-center rounded border px-1 text-[12px] font-medium leading-none md:text-[11px]",
+                  active
+                    ? "border-border/80 bg-background/50 text-foreground/85"
+                    : "border-border/60 bg-background/60 text-muted-foreground",
+                )}
+              >
+                SSH
+              </span>
+            ) : null}
+          </div>
+
+          <div className="flex shrink-0 items-center gap-0.5 opacity-75 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 motion-reduce:transition-none">
             {onOpenBesideTerminal ? (
               <IconButton
                 size="sm"
+                className={cn(
+                  "hover:bg-surface-hover",
+                  active ? "text-foreground/85 hover:text-foreground" : "text-muted-foreground hover:text-foreground",
+                )}
                 label={`Open ${name} beside terminal`}
                 data-testid={`rd-open-beside-${id}`}
                 disabled={block !== null}
@@ -588,6 +673,10 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
             ) : null}
             <IconButton
               size="sm"
+              className={cn(
+                "hover:bg-surface-hover",
+                active ? "text-foreground/85 hover:text-foreground" : "text-muted-foreground hover:text-foreground",
+              )}
               label={`Open ${name} in fullscreen`}
               data-testid={`rd-open-fullscreen-${id}`}
               disabled={!live && block !== null}
@@ -595,36 +684,6 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
             >
               <Maximize2 aria-hidden="true" className="size-3.5" />
             </IconButton>
-            {live ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                className={cn(
-                  "h-6 px-2 text-[11px] hover:bg-destructive/10 hover:text-destructive",
-                  active ? "text-foreground/85" : "text-muted-foreground",
-                )}
-                aria-label={`${status === "connecting" ? "Cancel connection to" : "Disconnect"} ${name}`}
-                data-testid={`rd-disconnect-${id}`}
-                onClick={() => void remoteDesktopStore.disconnect(host.hostId)}
-              >
-                {status === "connecting" ? "Cancel" : "End"}
-              </Button>
-            ) : (
-              <Button
-                type="button"
-                size="sm"
-                variant={block ? "ghost" : "outline"}
-                className="h-6 px-2 text-[11px]"
-                aria-label={`${status === "error" ? "Reconnect" : "Connect"} ${name}`}
-                data-testid={`rd-connect-${id}`}
-                disabled={block !== null}
-                aria-describedby={block ? reasonId : undefined}
-                onClick={() => onConnect(host)}
-              >
-                {status === "error" ? "Reconnect" : "Connect"}
-              </Button>
-            )}
           </div>
         </div>
 
@@ -634,8 +693,8 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
             data-testid={`rd-session-error-${id}`}
             data-error-code={session.error.code}
             className={cn(
-              "break-words text-[12px] leading-snug text-destructive",
-              active ? "mt-1 rounded-md bg-background/85 px-2 py-1" : "pl-4",
+              "mt-0.5 break-words rounded-md border border-destructive/25 px-2 py-1 text-[12px] leading-snug text-destructive",
+              active ? "bg-background/90" : "ml-4 bg-destructive/10",
             )}
           >
             {rdErrorMessage(session.error)}
@@ -647,14 +706,17 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
             id={reasonId}
             data-testid={`rd-connect-reason-${id}`}
             data-reason-code={block.code}
-            className="pl-4 text-[12px] leading-snug text-muted-foreground"
+            className={cn(
+              "pl-4 text-[12px] leading-snug",
+              active ? "text-foreground/85" : "text-muted-foreground",
+            )}
           >
             {block.reason}
           </p>
         ) : null}
 
         {nestedAliases.length > 0 ? (
-          <ul aria-label={`SSH logins for ${name}`} className="ml-4 space-y-0.5 border-l border-border/60 pl-2">
+          <ul aria-label={`SSH logins for ${name}`} className="ml-2.5 mt-0.5 space-y-0.5 border-l border-border/70 pl-2.5">
             {nestedAliases.map((alias) => {
               const aliasId = safeId(alias.hostId);
               const aliasName = alias.displayName ?? alias.name;
@@ -670,17 +732,26 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
                     event.stopPropagation();
                     openHostMenu(alias, { x: event.clientX, y: event.clientY }, false);
                   }}
-                  className="flex min-w-0 items-center gap-2 rounded-md px-1.5 py-1 transition-colors hover:bg-surface-hover/60"
+                  className="flex min-w-0 items-center gap-1.5 rounded-md px-1.5 py-1 transition-colors hover:bg-surface-hover/70"
                 >
-                  <Terminal aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
-                  <span className="min-w-0 flex-1 truncate text-[11.5px] text-muted-foreground" title={alias.address}>
+                  <Terminal
+                    aria-hidden="true"
+                    className={cn("size-3 shrink-0", active ? "text-foreground/80" : "text-muted-foreground")}
+                  />
+                  <span
+                    className={cn(
+                      "min-w-0 flex-1 truncate text-[12px] font-medium md:text-[11.5px]",
+                      active ? "text-foreground/85" : "text-muted-foreground",
+                    )}
+                    title={alias.address}
+                  >
                     {aliasName}
                   </span>
                   <Button
                     type="button"
                     size="sm"
                     variant="outline"
-                    className="h-5 px-2 text-[10.5px]"
+                    className="h-6 shrink-0 border-border/80 bg-background/70 px-2 text-[12px] font-medium text-foreground shadow-none hover:bg-surface-hover md:text-[11px]"
                     aria-label={`Connect ${aliasName}`}
                     data-testid={`rd-connect-${aliasId}`}
                     onClick={() => onConnect(alias)}
@@ -712,12 +783,16 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
         openHostMenu(host, { x: event.clientX, y: event.clientY }, block !== null);
       }}
       className={cn(
-        "flex min-w-0 flex-col justify-between gap-3 rounded-xl border border-border bg-panel p-4 shadow-elevation-1 transition-colors",
-        active ? "border-foreground/30" : "hover:border-border/80",
+        "flex min-w-0 flex-col justify-between gap-3.5 rounded-xl border bg-panel p-4 shadow-elevation-1 transition-colors",
+        live && status === "connected"
+          ? "border-status-success-border/35"
+          : active
+            ? "border-foreground/30"
+            : "border-border hover:border-foreground/20",
       )}
     >
       <div className="flex min-w-0 items-start gap-3">
-        <span className="relative flex size-8 shrink-0 items-center justify-center rounded-lg border border-border/60 bg-background/70 text-foreground">
+        <span className="relative flex size-9 shrink-0 items-center justify-center rounded-lg border border-border/70 bg-background/75 text-foreground">
           {isSsh ? (
             <Terminal aria-hidden="true" className="size-4 text-muted-foreground" />
           ) : host.online ? (
@@ -743,37 +818,41 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
               aria-pressed={active}
               aria-label={`Show ${name}`}
               data-testid={`rd-host-select-${id}`}
-              className="inline-flex min-h-6 min-w-0 flex-1 items-center truncate rounded py-0.5 text-left text-[14px] font-semibold leading-tight text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default"
+              className="inline-flex min-h-9 min-w-0 flex-1 items-center rounded text-left text-[14px] font-semibold leading-tight text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default md:min-h-6"
             >
-              {name}
+              <span className="truncate">{name}</span>
             </button>
             {live ? (
               <span
                 data-testid={`rd-host-badge-${id}`}
                 className={cn(
-                  "shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium",
+                  "inline-flex h-5 shrink-0 items-center gap-1 rounded-full border px-2 text-[12px] font-medium leading-none md:text-[11px]",
                   status === "connected"
-                    ? "border-status-success-border/40 bg-status-success-container text-status-success-on"
-                    : "border-status-warning-border/40 bg-status-warning-container text-status-warning-on",
+                    ? "border-status-success-border/35 bg-status-success-container text-status-success-on"
+                    : "border-status-warning-border/35 bg-status-warning-container text-status-warning-on",
                 )}
               >
+                <span
+                  aria-hidden="true"
+                  className={cn("size-1.5 rounded-full", status === "connected" ? "bg-status-success" : "bg-status-warning")}
+                />
                 {SESSION_LABEL[status]}
               </span>
             ) : null}
           </div>
-          <p className="mt-1 truncate select-text font-mono text-[12px] text-muted-foreground" title={host.address}>
+          <p className="mt-0.5 truncate select-text font-mono text-[12px] leading-snug text-muted-foreground" title={host.address}>
             {host.address}
           </p>
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+      <div className="flex flex-wrap items-center gap-1.5 text-[12px] text-muted-foreground md:text-[11px]">
         <span
           data-testid={`rd-host-status-${id}`}
           data-online={host.online ? "true" : "false"}
           className={cn(
-            "inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium",
-            host.online ? "bg-background/70 text-foreground" : "bg-background/50 text-muted-foreground",
+            "inline-flex h-5 items-center gap-1 rounded-md border border-border/50 bg-background/70 px-1.5 font-medium leading-none",
+            host.online ? "text-foreground" : "text-muted-foreground",
           )}
         >
           {host.online ? (
@@ -785,13 +864,13 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
         </span>
 
         {transportLabel ? (
-          <span className="rounded-md bg-background/60 px-1.5 py-0.5 text-muted-foreground">
+          <span className="inline-flex h-5 items-center rounded-md border border-border/50 bg-background/70 px-1.5 leading-none text-muted-foreground">
             {transportLabel}
           </span>
         ) : null}
 
         {host.online && host.latencyMs != null ? (
-          <span className="rounded-md bg-background/60 px-1.5 py-0.5 font-mono tabular-nums text-muted-foreground">
+          <span className="inline-flex h-5 items-center rounded-md border border-border/50 bg-background/70 px-1.5 font-mono leading-none tabular-nums text-muted-foreground">
             {`${Math.round(host.latencyMs)} ms`}
           </span>
         ) : null}
@@ -800,8 +879,9 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
           data-testid={`rd-host-grant-${id}`}
           data-granted={granted ? "true" : "false"}
           className={cn(
-            "rounded-md px-1.5 py-0.5",
-            granted ? "sr-only" : "bg-status-warning-container text-status-warning-on font-medium",
+            granted
+              ? "sr-only"
+              : "inline-flex h-5 items-center rounded-md border border-status-warning-border/35 bg-status-warning-container px-1.5 font-medium leading-none text-status-warning-on",
           )}
         >
           {granted ? "Access granted" : "No RD access"}
@@ -813,7 +893,7 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
           role="alert"
           data-testid={`rd-session-error-${id}`}
           data-error-code={session.error.code}
-          className="break-words rounded-md bg-destructive/10 px-2.5 py-1.5 text-[12px] text-destructive"
+          className="break-words rounded-md border border-destructive/25 bg-destructive/10 px-2.5 py-1.5 text-[12px] leading-snug text-destructive"
         >
           {rdErrorMessage(session.error)}
         </p>
@@ -830,89 +910,106 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
         </p>
       ) : null}
 
-      <div className="mt-auto flex items-center justify-between gap-2 border-t border-border/50 pt-2.5">
-        <span className="truncate text-[11px] text-muted-foreground">
+      <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-3">
+        <span className="min-w-0 truncate text-[12px] text-muted-foreground md:text-[11px]">
           {host.online
             ? (live ? "Session active" : "Ready")
             : `Last seen: ${formatLastSeen(host.lastSeenAt)}`}
         </span>
-        <div className="flex shrink-0 items-center gap-1.5">
-          {onOpenBesideTerminal ? (
+        <div className="flex shrink-0 items-center gap-2">
+          <div className="inline-flex items-center gap-1">
+            {onOpenBesideTerminal ? (
+              <IconButton
+                size="sm"
+                className={cn(
+                  "size-9 rounded-md border border-border/60 bg-background/60 text-muted-foreground hover:border-border hover:bg-surface-hover hover:text-foreground md:size-7",
+                  block !== null && !live && "disabled:opacity-30",
+                )}
+                label={`Open ${name} beside terminal`}
+                data-testid={`rd-open-beside-${id}`}
+                disabled={block !== null}
+                onClick={() => onOpenBesideTerminal(host.hostId)}
+              >
+                <PanelRight aria-hidden="true" className="size-4 md:size-3.5" />
+              </IconButton>
+            ) : null}
             <IconButton
               size="sm"
-              className="size-7"
-              label={`Open ${name} beside terminal`}
-              data-testid={`rd-open-beside-${id}`}
-              disabled={block !== null}
-              onClick={() => onOpenBesideTerminal(host.hostId)}
+              className={cn(
+                "size-9 rounded-md border border-border/60 bg-background/60 text-muted-foreground hover:border-border hover:bg-surface-hover hover:text-foreground md:size-7",
+                block !== null && !live && "disabled:opacity-30",
+              )}
+              label={`Open ${name} in fullscreen`}
+              data-testid={`rd-open-fullscreen-${id}`}
+              disabled={!live && block !== null}
+              onClick={openFullscreen}
             >
-              <PanelRight aria-hidden="true" className="size-3.5" />
+              <Maximize2 aria-hidden="true" className="size-4 md:size-3.5" />
             </IconButton>
-          ) : null}
-          <IconButton
-            size="sm"
-            className="size-7"
-            label={`Open ${name} in fullscreen`}
-            data-testid={`rd-open-fullscreen-${id}`}
-            disabled={!live && block !== null}
-            onClick={openFullscreen}
-          >
-            <Maximize2 aria-hidden="true" className="size-3.5" />
-          </IconButton>
-          {live ? (
-            <>
-              <Button
-                type="button"
-                size="sm"
-                variant="secondary"
-                className="h-7 px-2.5 text-[11px]"
-                onClick={() => onSelect(host.hostId)}
-              >
-                Open
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                className="h-7 px-2 text-[11px] text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-                aria-label={`${status === "connecting" ? "Cancel connection to" : "Disconnect"} ${name}`}
-                data-testid={`rd-disconnect-${id}`}
-                onClick={() => void remoteDesktopStore.disconnect(host.hostId)}
-              >
-                {status === "connecting" ? "Cancel" : "Disconnect"}
-              </Button>
-            </>
-          ) : (
-            <>
-              {!host.online && onWake ? (
+          </div>
+          <div className="inline-flex items-center gap-1.5">
+            {live ? (
+              <>
                 <Button
                   type="button"
                   size="sm"
-                  variant="outline"
-                  className="h-7 gap-1 px-2.5 text-[11px]"
-                  aria-label={`Wake ${name}`}
-                  data-testid={`rd-wake-${id}`}
-                  onClick={() => onWake(host)}
+                  variant="secondary"
+                  className="h-9 px-3 text-[12px] font-medium md:h-7 md:px-2.5 md:text-[11px]"
+                  onClick={() => onSelect(host.hostId)}
                 >
-                  <Moon aria-hidden="true" className="size-3" />
-                  Wake
+                  Open
                 </Button>
-              ) : null}
-              <Button
-                type="button"
-                size="sm"
-                variant={block ? "outline" : "default"}
-                className="h-7 px-3 text-[11px]"
-                aria-label={`${status === "error" ? "Reconnect" : "Connect"} ${name}`}
-                data-testid={`rd-connect-${id}`}
-                disabled={block !== null}
-                aria-describedby={block ? reasonId : undefined}
-                onClick={() => onConnect(host)}
-              >
-                {status === "error" ? "Reconnect" : "Connect"}
-              </Button>
-            </>
-          )}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="h-9 px-2.5 text-[12px] font-medium text-muted-foreground hover:bg-destructive/10 hover:text-destructive md:h-7 md:px-2 md:text-[11px]"
+                  aria-label={`${status === "connecting" ? "Cancel connection to" : "Disconnect"} ${name}`}
+                  data-testid={`rd-disconnect-${id}`}
+                  onClick={() => void remoteDesktopStore.disconnect(host.hostId)}
+                >
+                  {status === "connecting" ? "Cancel" : "Disconnect"}
+                </Button>
+              </>
+            ) : (
+              <>
+                {!host.online && onWake ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-9 gap-1.5 border-border bg-background/80 px-3 text-[12px] font-medium text-foreground shadow-none hover:bg-surface-hover [&_svg]:size-3.5 md:h-7 md:gap-1 md:px-2.5 md:text-[11px] md:[&_svg]:size-3"
+                    aria-label={`Wake ${name}`}
+                    data-testid={`rd-wake-${id}`}
+                    onClick={() => onWake(host)}
+                  >
+                    <Moon aria-hidden="true" className="size-3.5 md:size-3" />
+                    Wake
+                  </Button>
+                ) : null}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={block ? "ghost" : "default"}
+                  className={cn(
+                    "h-9 px-3 text-[12px] font-medium md:h-7 md:px-3 md:text-[11px]",
+                    block
+                      ? !host.online && onWake
+                        ? "text-muted-foreground disabled:opacity-60"
+                        : "border border-border/60 bg-background/40 text-muted-foreground disabled:opacity-65"
+                      : undefined,
+                  )}
+                  aria-label={`${status === "error" ? "Reconnect" : "Connect"} ${name}`}
+                  data-testid={`rd-connect-${id}`}
+                  disabled={block !== null}
+                  aria-describedby={block ? reasonId : undefined}
+                  onClick={() => onConnect(host)}
+                >
+                  {status === "error" ? "Reconnect" : "Connect"}
+                </Button>
+              </>
+            )}
+          </div>
         </div>
       </div>
     </li>

@@ -18,7 +18,6 @@
 //! a pass, and never fabricated.
 
 use crate::ipc::qa_barrier::{self, QaBarrierChannel, ReleaseOutcome};
-use crate::remote::DevicePermission;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -1291,7 +1290,8 @@ async fn hold_unrelated_remote_rpc(
     let state = Arc::clone(server.remote_state());
     let pin = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_ssh_login_grant("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+        .map_err(|_| "machine grant refused".to_string())?;
     let (token, _) = state
         .auth_manager
         .exchange_pairing_code(&pin, "pane-liveness held-rpc QA")

@@ -2,7 +2,7 @@
 use super::*;
 use crate::paired_host::{
     direct_route::{DirectGuard, RouteState, GLOBAL_DIRECT_ROUTES},
-    service::{PairRequest, PairedHostService, Secret},
+    service::PairedHostService,
 };
 use crate::remote::{
     machine_protocol::RemoteTerminalTarget,
@@ -138,19 +138,16 @@ async fn fixture(mode: DirectMode) -> Fixture {
     let (relay_output, relay_output_rx) = mpsc::channel::<u64>(32);
     let relay_output_rx = Arc::new(tokio::sync::Mutex::new(Some(relay_output_rx)));
     let (relay_input_tx, relay_inputs) = mpsc::channel(32);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
     let (attaches, created) = (relay_attaches.clone(), creates.clone());
     let router = Router::new()
-        .route("/api/v1/pair/exchange", post(|| async { Json(json!({"token":"fixture-secret","machineId":"a","device":{"id":"d","name":"d","permission":"control","accessScope":"machine","createdAt":1,"lastSeenAt":1}})) }))
-        .route("/host/a/api/v1/capabilities", get(caps))
-        .route("/host/a/api/v1/sessions", post(move || {
+        .route("/api/v1/capabilities", get(caps))
+        .route("/api/v1/sessions", post(move || {
             let created = created.clone();
             async move { created.fetch_add(1, SeqCst); axum::http::StatusCode::INTERNAL_SERVER_ERROR }
         }))
-        .route("/host/a/api/v1/sessions/s", get(session))
-        .route("/host/a/api/v1/socket-ticket", post(|| async { Json(json!({"ticket":"fixture-ticket"})) }))
-        .route("/host/a/api/v1/terminal/s", get(move |ws: WebSocketUpgrade| {
+        .route("/api/v1/sessions/s", get(session))
+        .route("/api/v1/socket-ticket", post(|| async { Json(json!({"ticket":"fixture-ticket"})) }))
+        .route("/api/v1/terminal/s", get(move |ws: WebSocketUpgrade| {
             let (attaches, relay_output_rx, relay_input_tx) = (attaches.clone(), relay_output_rx.clone(), relay_input_tx.clone());
             async move {
                 attaches.fetch_add(1, SeqCst);
@@ -173,18 +170,15 @@ async fn fixture(mode: DirectMode) -> Fixture {
                 })
             }
         }));
-    let relay = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let relay = crate::paired_host::test_e2e_relay::MockE2eRelay::spawn("a", router).await;
 
     let root = tempfile::tempdir().unwrap();
     let service = PairedHostService::open_test_loopback(root.path().join("data"));
-    let host = service
-        .pair(PairRequest {
-            relay_origin: format!("http://{address}"),
-            pin: Secret("fixture".into()),
-            display_label: "fixture".into(),
-        })
-        .await
-        .unwrap();
+    let host = relay.pair(&service).await;
+    let relay = tokio::spawn(async move {
+        let _relay = relay;
+        std::future::pending::<()>().await
+    });
     GLOBAL_DIRECT_ROUTES.reset(&host.host_id);
     let descriptor = Descriptor {
         host_id: host.host_id.clone(),

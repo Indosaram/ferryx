@@ -155,7 +155,7 @@ export function ThemeImportDialog({
           }`}
         >
           <Upload className="size-4 text-muted-foreground" aria-hidden="true" />
-          <p className="text-[12.5px] text-muted-foreground">
+          <p className="text-[13px] text-muted-foreground">
             {fileName ? `Loaded ${fileName}` : "Drop a .json or .jsonc theme file here"}
           </p>
           <Button
@@ -163,7 +163,7 @@ export function ThemeImportDialog({
             variant="outline"
             size="sm"
             onClick={() => fileInputRef.current?.click()}
-            className="h-7 gap-1.5 px-2.5 text-[12px]"
+            className="h-7 gap-1.5 px-2.5 text-[13px]"
           >
             <FileUp className="size-3" aria-hidden="true" />
             Choose file
@@ -184,7 +184,7 @@ export function ThemeImportDialog({
         </div>
 
         {backgroundFile ? (
-          <div className="flex items-center justify-between gap-2 rounded-md border border-border bg-background/60 px-3 py-1.5 text-[12px] text-foreground">
+          <div className="flex items-center justify-between gap-2 rounded-md border border-border bg-background/60 px-3 py-1.5 text-[13px] text-foreground">
             <span className="flex items-center gap-1.5 truncate">
               <ImageIcon className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
               Wallpaper attached: {backgroundFile.file.name}
@@ -203,7 +203,7 @@ export function ThemeImportDialog({
         ) : null}
 
         <div className="space-y-1">
-          <label htmlFor="theme-import-paste" className="block text-[12px] font-medium text-muted-foreground">
+          <label htmlFor="theme-import-paste" className="block text-[13px] font-medium text-muted-foreground">
             Or paste JSON / JSONC
           </label>
           <textarea
@@ -216,12 +216,12 @@ export function ThemeImportDialog({
             }}
             placeholder={'{\n  "name": "Nightfall",\n  "appearance": "dark",\n  "canvas": "rgb(26 27 38)",\n  "accent": "rgb(122 162 247)"\n}'}
             spellCheck={false}
-            className="h-36 w-full rounded-md border border-input bg-background p-2.5 font-mono text-[12px] text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className="h-36 w-full rounded-md border border-input bg-background p-2.5 font-mono text-[13px] text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           />
         </div>
 
         {fileError ? (
-          <p role="alert" className="rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-[12px] text-destructive">
+          <p role="alert" className="rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-[13px] text-destructive">
             {fileError}
           </p>
         ) : null}
@@ -243,28 +243,28 @@ export function ThemeImportDialog({
                 }
               />
               <div>
-                <p className="text-[12.5px] font-semibold text-foreground">{parsed.doc.name}</p>
-                <p className="text-[12px] text-muted-foreground">
+                <p className="text-[13px] font-semibold text-foreground">{parsed.doc.name}</p>
+                <p className="text-[13px] text-muted-foreground">
                   Format: {parsed.format.toUpperCase()} · Base: {parsed.doc.appearance}
                   {parsed.doc.variants ? " · Light & Dark" : ""}
                   {parsed.doc.css ? " · Includes CSS" : ""}
                   {backgroundFile ? " · Wallpaper" : ""}
                 </p>
-                {parsed.format === "ferryx" ? <p role="status" className="text-[12px] text-muted-foreground">Legacy Ferryx compatibility import. Exports use T3Code ThemeFile v1.</p> : null}
+                {parsed.format === "ferryx" ? <p role="status" className="text-[13px] text-muted-foreground">Legacy Ferryx compatibility import. Exports use T3Code ThemeFile v1.</p> : null}
               </div>
             </div>
             <div className="flex items-center gap-1.5">
               {conflict ? (
                 <>
-                  <Button type="button" size="sm" variant="outline" onClick={() => handleConfirm("keep-both")} className="h-7 px-2.5 text-[12px]">
+                  <Button type="button" size="sm" variant="outline" onClick={() => handleConfirm("keep-both")} className="h-7 px-2.5 text-[13px]">
                     Keep both
                   </Button>
-                  <Button type="button" size="sm" disabled={protectedIds.has(parsed.doc.id)} onClick={() => handleConfirm("replace")} className="h-7 px-2.5 text-[12px]">
+                  <Button type="button" size="sm" disabled={protectedIds.has(parsed.doc.id)} onClick={() => handleConfirm("replace")} className="h-7 px-2.5 text-[13px]">
                     Replace existing
                   </Button>
                 </>
               ) : (
-                <Button type="button" size="sm" disabled={protectedIds.has(parsed.doc.id)} onClick={() => handleConfirm("replace")} className="h-7 px-2.5 text-[12px]">
+                <Button type="button" size="sm" disabled={protectedIds.has(parsed.doc.id)} onClick={() => handleConfirm("replace")} className="h-7 px-2.5 text-[13px]">
                   Import & activate
                 </Button>
               )}
@@ -273,7 +273,7 @@ export function ThemeImportDialog({
         ) : null}
 
         {parsed && !parsed.ok ? (
-          <ul role="alert" className="space-y-1 rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-[12px] text-destructive">
+          <ul role="alert" className="space-y-1 rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-[13px] text-destructive">
             {parsed.errors.map((err: ThemeValidationError, idx: number) => (
               <li key={`${err.path}-${idx}`}>
                 {err.path}: {err.message}

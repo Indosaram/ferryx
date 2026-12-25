@@ -86,7 +86,8 @@ fn fixture_with_capabilities(capabilities: Capabilities) -> Fixture {
     let peer = peer_rx.recv_timeout(WATCHDOG).unwrap();
     host.join().unwrap();
     rustix::net::sockopt::set_socket_send_buffer_size(
-        session
+        // The raw socket under the TLS transport wrapper.
+        &**session
             .tcp
             .lock()
             .unwrap()

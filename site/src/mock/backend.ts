@@ -150,7 +150,6 @@ export async function invoke(command: string, rawArgs?: unknown): Promise<unknow
     case 'cmd_browser_permission_decide': case 'cmd_browser_site_permission_revoke': return false;
     case 'cmd_remote_status': return { enabled: false, mode: 'off', port: 43821, boundAddress: null, localIp: null, tailscale: { installed: false, running: false, tailnetName: null, selfDns: null, serveActive: false } };
     case 'cmd_remote_enable': case 'cmd_remote_disable': return invoke('cmd_remote_status');
-    case 'cmd_remote_pairing_create': return { code: '482 913', expiresInSeconds: 300 };
     case 'cmd_remote_devices': return []; case 'cmd_remote_device_revoke': return false;
     case 'cmd_tailscale_status': return { installed: false, running: false, tailnetName: null, selfDns: null, serveActive: false };
     case 'cmd_mail_call': return mailCall(a.method, a.args ?? []);

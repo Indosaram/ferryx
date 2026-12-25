@@ -77,7 +77,7 @@ export function TryWorktreeStep(props: TryWorktreeStepProps): JSX.Element {
   if (!project) {
     return (
       <p data-testid="onboarding-try-no-project" className="text-[12px] leading-relaxed text-muted-foreground">
-        Add a local Git project in the previous step to try a worktree here, or skip this step. You can create
+        Add a local Git project in the First project step to try a worktree here, or skip this step. You can create
         worktrees any time from the sidebar.
       </p>
     );

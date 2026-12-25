@@ -158,4 +158,32 @@ describe("CliStep", () => {
 
     expect(installCli).toHaveBeenCalledTimes(1);
   });
+
+  it("renders structured IPC error messages and keeps PATH export hint visible after install", async () => {
+    const installCli = vi.fn(() =>
+      Promise.reject({ code: "EACCES", message: "permission denied creating launcher" })
+    );
+    renderStep({ installCli });
+
+    fireEvent.click(await screen.findByTestId("onboarding-install-cli"));
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "permission denied creating launcher"
+    );
+
+    cleanup();
+    const userBinStatus: CliLauncherStatus = {
+      ...installedStatus,
+      launcherPath: "/Users/alice/.local/bin/ferryx",
+    };
+    renderStep({ loadCliStatus: () => Promise.resolve(userBinStatus) });
+    expect(await screen.findByTestId("onboarding-cli-installed")).toBeDefined();
+    expect(screen.getByText(/export PATH=/)).toBeDefined();
+  });
+
+  it("omits ferryx browser list when advancedFeatures is false", async () => {
+    renderStep({ advancedFeatures: false });
+    await screen.findByTestId("onboarding-install-cli");
+    expect(screen.queryByText("ferryx browser list")).toBeNull();
+    expect(screen.getByText("ferryx open src/main.rs:42")).toBeDefined();
+  });
 });

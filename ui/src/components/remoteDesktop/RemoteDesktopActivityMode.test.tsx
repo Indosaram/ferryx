@@ -5,8 +5,9 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { useState, useSyncExternalStore } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { invoke, channels } = vi.hoisted(() => ({
+const { invoke, channels, events } = vi.hoisted(() => ({
   invoke: vi.fn(),
+  events: new Map<string, (event: { payload: unknown }) => void>(),
   channels: [] as Array<{ onmessage: (payload: unknown) => void }>,
 }));
 vi.mock("@tauri-apps/api/core", () => ({
@@ -20,10 +21,16 @@ vi.mock("@tauri-apps/api/core", () => ({
     }
   },
 }));
-vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => undefined) }));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async (name: string, handler: (event: { payload: unknown }) => void) => {
+    events.set(name, handler);
+    return () => undefined;
+  }),
+}));
 
+import micFixtures from "../../devtools/fixtures/rd-mic-states.json";
 import { DesktopActivityBar } from "../activity/DesktopActivityBar";
-import { __resetRdSupportedForTests } from "../../lib/remoteDesktop";
+import { __resetRdMicForTests, __resetRdSupportedForTests, RD_MIC_STATE_EVENT } from "../../lib/remoteDesktop";
 import { loadSidebarWidthForMode, type ActivityMode } from "../../lib/sidebarPersistence";
 import { sidebarWidthStorageKey } from "../../lib/storageKeys";
 import { remoteDesktopStore } from "../../state/remoteDesktopStore";
@@ -120,12 +127,7 @@ beforeEach(() => {
       return { enabled: false, running: false, allowInput: false, allowClipboard: false, sessions: [], pending: [], error: null };
     }
     if (command === "cmd_remote_devices") return [];
-    if (command === "cmd_remote_pairing_create") return { code: "654321", expiresInSeconds: 60 };
     if (command === "cmd_remote_device_revoke") return true;
-    if (command === "paired_host_pair") {
-      const req = (args?.request ?? {}) as { displayLabel?: string };
-      return { hostId: "paired-new", displayLabel: req.displayLabel || "Computer" };
-    }
     if (command === "cmd_rd_wake_on_lan") return undefined;
     return undefined;
   });
@@ -140,6 +142,8 @@ afterEach(() => {
   remoteDesktopStore.reset();
   invoke.mockReset();
   channels.length = 0;
+  events.clear();
+  __resetRdMicForTests();
   __resetRdSupportedForTests();
   localStorage.clear();
 });
@@ -204,6 +208,41 @@ describe("Remote Desktop Activity mode", () => {
     // The other host keeps running.
     expect(remoteDesktopStore.getSession("host-2")).toMatchObject({ status: "connected", rdSessionId: "rd-host-2" });
     expect(screen.getByTestId("activity-mode-remoteDesktop-badge")).toHaveTextContent("1");
+  });
+
+  it("shows a hidden pane's live microphone in its tab and sidebar row", async () => {
+    render(<Harness />);
+    fireEvent.click(await screen.findByTestId("rd-connect-host-1"));
+    fireEvent.click(screen.getByTestId("rd-connect-host-2"));
+    await waitFor(() => expect(remoteDesktopStore.getSession("host-2")?.rdSessionId).toBe("rd-host-2"));
+    await waitFor(() => expect(remoteDesktopStore.getSession("host-1")?.rdSessionId).toBe("rd-host-1"));
+    act(() => channels[0].onmessage(statusFrame("connected")));
+    act(() => channels[1].onmessage(statusFrame("connected")));
+    expect(screen.getByTestId("rd-view-host-1")).toHaveAttribute("hidden");
+    const emitMic = (state: Record<string, unknown>) =>
+      act(() => events.get(RD_MIC_STATE_EVENT)?.({ payload: { ...state, rdSessionId: "rd-host-1" } }));
+
+    emitMic(micFixtures.off);
+    expect(screen.queryByTestId("rd-tab-mic-host-1")).toBeNull();
+    emitMic(micFixtures.on);
+
+    const row = within(screen.getByTestId("rd-host-host-1"));
+    expect(screen.getByRole("tab", { name: "Studio Microphone is live" })).toBe(screen.getByTestId("rd-tab-host-1"));
+    expect(row.getByText("Microphone is live")).toBeInTheDocument();
+    // The row's own button has an aria-label, which would hide the text from screen readers.
+    expect(screen.getByTestId("rd-host-select-host-1")).not.toContainElement(screen.getByTestId("rd-host-mic-host-1"));
+    expect(screen.queryByTestId("rd-tab-mic-host-2")).toBeNull();
+    expect(screen.queryByTestId("rd-host-mic-host-2")).toBeNull();
+
+    emitMic({ ...micFixtures.on, reason: "device_error" });
+    expect(screen.getByRole("tab", { name: "Studio Microphone is on but not working" })).toBeInTheDocument();
+    expect(row.getByText("Microphone is on but not working")).toBeInTheDocument();
+
+    // An ended session reports no further state, so its last one must not linger.
+    emitMic(micFixtures.on);
+    act(() => channels[0].onmessage(statusFrame("connecting")));
+    expect(screen.queryByTestId("rd-tab-mic-host-1")).toBeNull();
+    expect(screen.queryByTestId("rd-host-mic-host-1")).toBeNull();
   });
 
   it("disables Connect for an offline or ungranted machine and says why", async () => {
@@ -338,18 +377,6 @@ describe("Remote Desktop Activity mode", () => {
       .toBe("RD_HOST_OFFLINE");
   });
 
-  it("pairs via Direct Connect and opens the session", async () => {
-    render(<Harness />);
-    fireEvent.click(screen.getByTestId("rd-direct-connect-open"));
-    fireEvent.change(screen.getByLabelText("Pairing PIN"), { target: { value: "123456" } });
-    fireEvent.change(screen.getByLabelText("Display name"), { target: { value: "Lab Mac" } });
-    fireEvent.click(screen.getByRole("button", { name: "Pair & connect" }));
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith("paired_host_pair", {
-      request: { relayOrigin: "https://relay.ferryx.dev", pin: "123456", displayLabel: "Lab Mac" },
-    }));
-    await waitFor(() => expect(remoteDesktopStore.getSession("paired-new")?.rdSessionId).toBe("rd-paired-new"));
-  });
-
   it("sends Wake-on-LAN for an offline machine after prompting for its MAC address", async () => {
     seedHosts([host({ hostId: "host-off", name: "Sleeping PC", online: false })]);
     render(<Harness />);
@@ -363,7 +390,7 @@ describe("Remote Desktop Activity mode", () => {
     expect(await screen.findByTestId("rd-wake-status")).toHaveTextContent("Sent Wake-on-LAN packet");
   });
 
-  it("generates a host PIN, approves pending guest requests, and revokes trusted devices", async () => {
+  it("approves pending guest requests, and revokes trusted devices", async () => {
     invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
       if (command === "cmd_rd_supported") return true;
       if (command === "cmd_rd_host_state") {
@@ -380,15 +407,12 @@ describe("Remote Desktop Activity mode", () => {
       if (command === "cmd_remote_devices") {
         return [{ id: "dev-1", name: "Phone", permission: "control", createdAtMs: 1, lastSeenMs: 2 }];
       }
-      if (command === "cmd_remote_pairing_create") return { code: "654321", expiresInSeconds: 60 };
-      if (command === "cmd_rd_host_respond") return undefined;
+        if (command === "cmd_rd_host_respond") return undefined;
       if (command === "cmd_remote_device_revoke") return true;
       if (command === "cmd_rd_connect") return { rdSessionId: `rd-${String(args?.hostId)}` };
       return undefined;
     });
     render(<Harness />);
-    fireEvent.click(await screen.findByRole("button", { name: "Generate PIN" }));
-    expect(await screen.findByTestId("rd-host-pin-code")).toHaveTextContent("654321");
     expect(await screen.findByText("Guest iPad")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Allow" }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_host_respond", { requestId: "req-1", approve: true }));

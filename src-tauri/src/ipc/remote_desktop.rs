@@ -123,6 +123,10 @@ pub mod wire {
         pub rtt_ms: Option<f64>,
         pub packet_loss_ratio: Option<f64>,
         pub clipboard_allowed: bool,
+        /// False while the host refuses this viewer's keyboard or mouse.
+        pub input_allowed: bool,
+        /// The host cannot inject input at all, so allowing it there would change nothing.
+        pub input_unavailable: bool,
         pub audio_available: bool,
         pub audio_muted: bool,
         pub display_modes: Vec<RdDisplayModes>,
@@ -1208,6 +1212,8 @@ pub mod wire {
                 rtt_ms: Some(4.5),
                 packet_loss_ratio: Some(0.0),
                 clipboard_allowed: true,
+                input_allowed: true,
+                input_unavailable: false,
                 audio_available: true,
                 audio_muted: false,
                 display_modes: vec![RdDisplayModes {
@@ -1617,9 +1623,11 @@ pub mod viewer {
     use serde::{Deserialize, Serialize};
     use tauri::ipc::{Channel, Response};
 
+    use super::mic::{MicPane, MicReporter, MicSessionGuard, SWITCHBOARD};
     use super::wire::{self, RdDisplayInfo, RdDisplayModes, RdSessionMeta};
     use crate::ipc::remote_desktop_codec::{CodecAction, RdCodecPolicy};
     use crate::ipc::remote_desktop_media::{RdAudioPlayer, RdClipboardBridge, RdCursorEncoder};
+    use crate::ipc::remote_desktop_mic::{CpalMicSource, MicTransport, RdMicState, RdMicUplink};
     use crate::ipc::remote_desktop_stats::RdTelemetry;
     use crate::ipc::remote_desktop_surface::RdNativeSurface;
 
@@ -1661,6 +1669,7 @@ pub mod viewer {
         host_name: Mutex<String>,
         frames: Channel<Response>,
         shared: ViewerShared,
+        mic_reporter: Arc<Mutex<MicReporter>>,
     }
 
     impl ViewerRuntime {
@@ -1674,6 +1683,18 @@ pub mod viewer {
                 host_name: Mutex::new(String::new()),
                 frames,
                 shared,
+                mic_reporter: Arc::default(),
+            }
+        }
+
+        /// Where this session's microphone state goes.
+        pub fn on_mic_state(&self, listener: impl Fn(RdMicState) + Send + 'static) {
+            self.mic_reporter.lock().listen(listener);
+        }
+
+        fn report_mic(&self) {
+            if let Some(state) = SWITCHBOARD.state(&self.shared.mic) {
+                self.mic_reporter.lock().report(state, Instant::now());
             }
         }
 
@@ -1767,6 +1788,10 @@ pub mod viewer {
                 rtt_ms,
                 packet_loss_ratio,
                 clipboard_allowed: session.clipboard_allowed().unwrap_or(false),
+                input_allowed: !session.input_refused().unwrap_or(false),
+                input_unavailable: session
+                    .session_info()
+                    .is_ok_and(|info| info.input_unavailable),
                 audio_available: self.shared.audio_available.load(Ordering::Relaxed),
                 audio_muted,
                 display_modes,
@@ -2026,6 +2051,8 @@ pub mod viewer {
         /// Requested scale, viewport, codec and the request-id / reject-fallback state.
         pub stream: Arc<Mutex<StreamController>>,
         pub audio: Arc<Mutex<RdAudioPlayer>>,
+        /// The viewer microphone, filled while a session is connected.
+        pub mic: Arc<MicPane>,
         pub surface_slot: Arc<Mutex<SurfaceSlot>>,
         pub frame_queue: Arc<FrameQueueSlot>,
         /// Set while connected, so commands can query stats or send control messages.
@@ -2051,6 +2078,10 @@ pub mod viewer {
         pub retry_renderer: Arc<AtomicBool>,
         /// Last decoded frame size, which outruns the control channel's stream state.
         pub last_frame_size: Arc<Mutex<(u32, u32)>>,
+        /// Frame id and picture last given to the native surface. The video window hides while
+        /// the page covers it, and a host with a still screen may send no further frame.
+        #[cfg(not(target_os = "macos"))]
+        pub last_picture: Arc<Mutex<Option<(u32, DecodedVideoFrame)>>>,
     }
 
     impl ViewerShared {
@@ -2066,6 +2097,7 @@ pub mod viewer {
                     StreamCodecPreference::Auto,
                 ))),
                 audio: Arc::new(Mutex::new(RdAudioPlayer::default())),
+                mic: SWITCHBOARD.pane(),
                 surface_slot: Arc::new(Mutex::new(SurfaceSlot::default())),
                 frame_queue: Arc::new(FrameQueueSlot::new(FrameQueueConfig::for_fps(
                     target_fps, playout,
@@ -2082,6 +2114,34 @@ pub mod viewer {
                 stretch_presentation: Arc::new(AtomicBool::new(false)),
                 retry_renderer: Arc::new(AtomicBool::new(false)),
                 last_frame_size: Arc::new(Mutex::new((0, 0))),
+                #[cfg(not(target_os = "macos"))]
+                last_picture: Arc::new(Mutex::new(None)),
+            }
+        }
+
+        /// Sends the last natively shown picture to the canvas. The lock is held through the
+        /// send, so a newer frame on its way to the canvas cannot be overtaken by it.
+        #[cfg(not(target_os = "macos"))]
+        pub fn send_last_picture(&self, frames: &Channel<Response>) {
+            let mut last = self.last_picture.lock();
+            let Some((frame_id, picture)) = last.take() else {
+                return;
+            };
+            match ferryx_rd_app::nv12_frame_to_jpeg(
+                &picture.frame,
+                self.jpeg_quality.load(Ordering::Relaxed).clamp(30, 95) as u8,
+            ) {
+                Ok(jpeg) => {
+                    let _ = frames.send(Response::new(wire::encode_video_message(
+                        picture.frame.width,
+                        picture.frame.height,
+                        u64::from(frame_id),
+                        &jpeg,
+                    )));
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "remote desktop jpeg encode failed");
+                }
             }
         }
 
@@ -2830,6 +2890,8 @@ pub mod viewer {
         remote_clipboard_writer: &RemoteClipboardWriter,
     ) -> Option<String> {
         let frames = &runtime.frames;
+        // Dropped after everything below, also by an unwind.
+        let _mic = MicSessionGuard::new(Arc::clone(&shared.mic), Arc::clone(&runtime.mic_reporter));
         status(frames, "connecting", None);
         let ready = match session.connect_with_pairing_via(
             pairing,
@@ -2856,6 +2918,16 @@ pub mod viewer {
             tracing::debug!(%error, "remote desktop ABR bounds rejected");
         }
         *shared.session_handle.lock() = Some(Arc::clone(session));
+        let playback = shared.audio.lock().playback_queue();
+        match RdMicUplink::new(
+            Arc::clone(session) as Arc<dyn MicTransport>,
+            Arc::new(CpalMicSource),
+            playback,
+            session.supports_mic_uplink(),
+        ) {
+            Ok(mic) => shared.mic.install(mic),
+            Err(error) => tracing::warn!(%error, "remote desktop microphone unavailable"),
+        }
         let initial_codec = codec_policy.lock().initial_preference();
         if initial_codec != StreamCodecPreference::Auto {
             shared.stream.lock().set_codec(initial_codec);
@@ -2885,8 +2957,8 @@ pub mod viewer {
             let mut meta_dirty = false;
             while let Ok(event) = tcp_runtime.events().try_recv() {
                 match event {
-                    Ok(SessionEvent::StreamConfig(ControlMessage::SessionEnded(end))) => {
-                        ended = Some(format!("The host ended the session ({:?})", end.reason));
+                    Ok(SessionEvent::StreamConfig(ControlMessage::SessionEnded(_))) => {
+                        ended = Some("The host ended the session".to_owned());
                     }
                     Ok(SessionEvent::StreamConfig(ControlMessage::StreamOptionsActive(active))) => {
                         if should_reset_decoder(last_active.as_ref(), &active) {
@@ -2932,7 +3004,8 @@ pub mod viewer {
                     Ok(SessionEvent::StreamConfig(
                         ControlMessage::HostDisplayList(_)
                         | ControlMessage::GuestPermissions(_)
-                        | ControlMessage::HostPolicy(_),
+                        | ControlMessage::HostPolicy(_)
+                        | ControlMessage::InputUnavailable,
                     )) => {
                         // Host size is known now, so a Fit scale can be computed.
                         send_stream_options(session, shared, false);
@@ -2942,6 +3015,12 @@ pub mod viewer {
                         response,
                     ))) => {
                         shared.resolve_sas(response);
+                    }
+                    Ok(SessionEvent::MicStatus(status)) => {
+                        shared.mic.with(|mic| mic.on_status(status));
+                    }
+                    Ok(SessionEvent::MicStats { stats, latency_us }) => {
+                        shared.mic.with(|mic| mic.on_stats(&stats, latency_us));
                     }
                     Ok(SessionEvent::Clipboard(text)) => {
                         remote_clipboard_writer.push(RemoteClipboardWrite::Text(text.clone()));
@@ -2960,6 +3039,9 @@ pub mod viewer {
                 last_housekeeping.is_none_or(|at| at.elapsed() >= HOUSEKEEPING_INTERVAL);
             if housekeeping_due {
                 last_housekeeping = Some(Instant::now());
+                shared.audio.lock().poll(Instant::now());
+                shared.mic.with(|mic| mic.poll(Instant::now()));
+                runtime.report_mic();
             }
             let clipboard_image = if housekeeping_due {
                 session.take_clipboard_image()
@@ -2988,6 +3070,10 @@ pub mod viewer {
             if now_reconnecting != reconnecting {
                 reconnecting = now_reconnecting;
                 signals.reconnecting.store(reconnecting, Ordering::SeqCst);
+                // A new host session starts without this viewer's grant or switch.
+                shared
+                    .mic
+                    .with(|mic| mic.reset_link(!reconnecting && session.supports_mic_uplink()));
                 if reconnecting {
                     shared.clear_sas();
                     // A recovered reconnect never reaches the end record, so a loop of them
@@ -3041,11 +3127,12 @@ pub mod viewer {
                     }
                 }
                 Ok(SessionEvent::Audio(pcm)) => {
-                    let (active, underruns, drops, muted) = {
+                    let (active, underruns, drops, webview_plays) = {
                         let mut audio = shared.audio.lock();
                         audio.push_pcm(&pcm);
                         let (active, underruns, drops) = audio.stats();
-                        (active, underruns, drops, audio.is_muted())
+                        let webview_plays = !audio.owns_playback() && !audio.is_muted();
+                        (active, underruns, drops, webview_plays)
                     };
                     shared
                         .telemetry
@@ -3054,9 +3141,10 @@ pub mod viewer {
                     if !shared.audio_available.swap(true, Ordering::Relaxed) {
                         runtime.emit_meta(session);
                     }
-                    // The local sink owns playback once the device opened; a headless host
-                    // has no sink, so the same PCM rides the frame channel to the WebView.
-                    if !active && !muted && !pcm.is_empty() {
+                    // The local sink owns playback, also while it reopens a lost device; a
+                    // headless host has no sink, so the same PCM rides the frame channel to the
+                    // WebView.
+                    if webview_plays && !pcm.is_empty() {
                         let message = wire::encode_audio_message(
                             wire::AUDIO_SAMPLE_RATE,
                             wire::AUDIO_CHANNELS,
@@ -3269,6 +3357,11 @@ pub mod viewer {
                     }
                 }
             }
+            #[cfg(not(target_os = "macos"))]
+            if presented.is_none() {
+                // This frame goes to the canvas, so the older picture must not follow it.
+                shared.last_picture.lock().take();
+            }
             let presented = presented.unwrap_or_else(|| {
                 // JPEG pacing follows the window's live refresh rate.
                 let jpeg_interval = Duration::from_secs(1) / shared.present_fps();
@@ -3315,6 +3408,14 @@ pub mod viewer {
                 Presented::ChannelClosed => {
                     signals.viewer_closed.store(true, Ordering::SeqCst);
                     break;
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            if native_backend {
+                *shared.last_picture.lock() = Some((frame.header.frame_id, picture));
+                // The canvas took over during this frame and found only the one before.
+                if shared.canvas_presentation.load(Ordering::SeqCst) {
+                    shared.send_last_picture(&frames);
                 }
             }
         }
@@ -3458,6 +3559,42 @@ pub mod viewer {
             assert!(slot.presented.observe(1280, 720));
             assert_eq!(slot.presented.last(), Some((1280, 720)));
             assert!(slot.surface.is_none());
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        #[test]
+        fn the_last_native_picture_reaches_the_canvas_once() {
+            let (sent, received) = mpsc::channel();
+            let frames = Channel::<Response>::new(move |body| {
+                if let tauri::ipc::InvokeResponseBody::Raw(bytes) = body {
+                    sent.send(bytes).unwrap();
+                }
+                Ok(())
+            });
+            let shared = ViewerShared::new("s", 60, PlayoutMode::Immediate);
+            *shared.last_picture.lock() = Some((
+                7,
+                DecodedVideoFrame {
+                    frame: ferryx_rd_decode::Nv12Frame {
+                        width: 16,
+                        height: 16,
+                        y_stride: 16,
+                        uv_stride: 16,
+                        y_plane: vec![128; 256],
+                        uv_plane: vec![128; 128],
+                        timestamp_ms: 0,
+                    },
+                    color: Default::default(),
+                },
+            ));
+            shared.send_last_picture(&frames);
+            let message = received
+                .try_recv()
+                .expect("the canvas gets the shown picture");
+            let header = wire::encode_video_message(16, 16, 7, &[]);
+            assert!(message.starts_with(&header) && message.len() > header.len());
+            shared.send_last_picture(&frames);
+            assert!(received.try_recv().is_err(), "a picture is sent only once");
         }
 
         #[test]
@@ -3759,12 +3896,38 @@ pub struct RdCaptureTarget {
     pub remap_cmd_to_ctrl: bool,
 }
 
+/// One page of an app window. A reload or a crash replaces the page while the window and its label
+/// stay, so a session belongs to the page that opened it, not to the label.
+#[cfg(feature = "remote-desktop")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RdPage {
+    pub window_label: String,
+    pub generation: u64,
+}
+
+#[cfg(feature = "remote-desktop")]
+impl RdPage {
+    fn is_replaced_by(&self, page: &Self) -> bool {
+        self.window_label == page.window_label && self.generation < page.generation
+    }
+}
+
 /// Tauri-managed state coordinating native OS shortcut capture and clipboard flushing
 /// with active remote desktop sessions.
 #[cfg(feature = "remote-desktop")]
 #[derive(Clone, Default)]
 pub struct RemoteDesktopState {
     active_capture: std::sync::Arc<parking_lot::RwLock<Option<RdCaptureTarget>>>,
+    /// The generation of each window's page. Labels stay after their window closes, so a window
+    /// that reuses one never repeats a generation.
+    pages: std::sync::Arc<parking_lot::Mutex<std::collections::HashMap<String, u64>>>,
+}
+
+/// Stops the microphones, then ends the sessions, of the pages that `page` replaced.
+#[cfg(feature = "remote-desktop")]
+fn end_pages_before(page: &RdPage) {
+    mic::SWITCHBOARD.close_pages_before(page);
+    commands::end_sessions_before(page);
 }
 
 #[cfg(feature = "remote-desktop")]
@@ -3807,7 +3970,26 @@ impl RemoteDesktopState {
         }
     }
 
-    pub fn clear_window(&self, window_label: &str) {
+    /// The page a window shows now.
+    pub fn page(&self, window_label: &str) -> RdPage {
+        RdPage {
+            window_label: window_label.to_owned(),
+            generation: self.pages.lock().get(window_label).copied().unwrap_or(0),
+        }
+    }
+
+    /// The window's page is gone: it was replaced, its process died, or the window closed. Its
+    /// microphones stop and its sessions end; those of the window's next page are never touched,
+    /// however late that happens.
+    pub fn end_page(&self, window_label: &str) {
+        *self
+            .pages
+            .lock()
+            .entry(window_label.to_owned())
+            .or_default() += 1;
+        let next = self.page(window_label);
+        // Closing can wait for a capture frame in progress, so it leaves the window event thread.
+        std::thread::spawn(move || end_pages_before(&next));
         let mut guard = self.active_capture.write();
         if guard
             .as_ref()
@@ -3860,6 +4042,9 @@ impl RemoteDesktopState {
         )
     }
 }
+
+#[cfg(feature = "remote-desktop")]
+pub mod mic;
 
 /// Registered in `lib.rs` by full path so tauri's per-command macros resolve.
 #[cfg(feature = "remote-desktop")]
@@ -4012,6 +4197,8 @@ pub mod commands {
 
     struct RdSession {
         session_id: String,
+        /// The page that opened this session and the only one that can show it.
+        page: super::RdPage,
         session: ClientSession,
         target: RdTransferTarget,
         mapper: Mutex<InputMapper>,
@@ -4117,6 +4304,45 @@ pub mod commands {
             .lock()
             .as_mut()
             .and_then(|sessions| sessions.remove(id))
+    }
+
+    /// Makes a new session reachable. Refused when its page went away while it was connecting:
+    /// that page's cleanup may have run already.
+    fn register_session(
+        state: &super::RemoteDesktopState,
+        entry: &Arc<RdSession>,
+    ) -> Result<(), IpcError> {
+        SESSIONS
+            .lock()
+            .get_or_insert_with(HashMap::new)
+            .insert(entry.session_id.clone(), Arc::clone(entry));
+        let page = state.page(&entry.page.window_label);
+        if entry.page.is_replaced_by(&page) {
+            super::end_pages_before(&page);
+            return Err(rd_error(
+                RD_CONNECT_FAILED,
+                "The page that opened this remote desktop session is gone",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Ends the sessions of the pages that `page` replaced, each on a thread of its own because
+    /// winding one down can wait for its link.
+    pub(super) fn end_sessions_before(page: &super::RdPage) {
+        let mut ended = Vec::new();
+        if let Some(sessions) = SESSIONS.lock().as_mut() {
+            sessions.retain(|_, entry| {
+                let replaced = entry.page.is_replaced_by(page);
+                if replaced {
+                    ended.push(Arc::clone(entry));
+                }
+                !replaced
+            });
+        }
+        for entry in ended {
+            std::thread::spawn(move || entry.shutdown());
+        }
     }
 
     fn find_session(id: &str) -> Option<Arc<RdSession>> {
@@ -4281,9 +4507,15 @@ pub mod commands {
         frames: Channel<Response>,
     ) -> Result<RdConnectResponse, IpcError> {
         let options = options.unwrap_or_default();
+        let rd_state = window.state::<super::RemoteDesktopState>().inner().clone();
+        let page = rd_state.page(window.label());
+        let own_page = page.clone();
         // The AppKit/GTK query may wait on the main thread; keep it off the reactor.
         let refresh_window = window.clone();
         let refresh = crate::ipc::run_blocking(move || {
+            // The page before this one may still be winding down; its microphone must be off
+            // before this one opens a session.
+            super::mic::SWITCHBOARD.close_pages_before(&own_page);
             Ok(display_refresh::query_window_refresh_rate(&refresh_window))
         })
         .await?;
@@ -4452,6 +4684,19 @@ pub mod commands {
             bridge_stop.subscribe(),
         );
         let runtime = Arc::new(ViewerRuntime::new(initial_route, frames, shared.clone()));
+        shared.mic.set_owner(page.clone());
+        let mic_window = window.clone();
+        let mic_session_id = rd_session_id.clone();
+        runtime.on_mic_state(move |state| {
+            use tauri::Emitter as _;
+            let event = super::mic::RdMicStateEvent {
+                rd_session_id: mic_session_id.clone(),
+                state,
+            };
+            if let Err(error) = mic_window.emit(super::mic::MIC_STATE_EVENT, event) {
+                tracing::debug!(%error, "microphone state not delivered");
+            }
+        });
         let transfer_target = match &bridge_kind {
             transport::BridgeKind::Paired {
                 host_id,
@@ -4486,6 +4731,7 @@ pub mod commands {
             })?;
         let entry = Arc::new(RdSession {
             session_id: rd_session_id.clone(),
+            page,
             session: session.clone(),
             target: transfer_target,
             mapper: Mutex::new(InputMapper::default()),
@@ -4498,10 +4744,7 @@ pub mod commands {
             input_thread: Mutex::new(Some(input_thread)),
             capture_state: Mutex::new(None),
         });
-        SESSIONS
-            .lock()
-            .get_or_insert_with(HashMap::new)
-            .insert(rd_session_id.clone(), Arc::clone(&entry));
+        register_session(&rd_state, &entry)?;
 
         let route_runtime = Arc::clone(&runtime);
         let route_session = session.clone();
@@ -4699,7 +4942,7 @@ pub mod commands {
                     remap_cmd_to_ctrl,
                 );
             } else {
-                state.clear_window(&label);
+                state.clear_session(sid);
             }
         } else {
             state.set_capture(label, None, false, remap_cmd_to_ctrl);
@@ -4764,6 +5007,17 @@ pub mod commands {
         }
         if let Some(canvas) = options.canvas_presentation {
             shared.canvas_presentation.store(canvas, Ordering::SeqCst);
+            #[cfg(not(target_os = "macos"))]
+            if canvas {
+                let entry = Arc::clone(&entry);
+                crate::ipc::run_blocking(move || {
+                    entry
+                        .shared
+                        .send_last_picture(entry.runtime.frames_channel());
+                    Ok(())
+                })
+                .await?;
+            }
         }
         if let Some(stretch) = options.stretch_presentation {
             shared
@@ -4840,10 +5094,58 @@ pub mod commands {
     ) -> Result<(), IpcError> {
         let entry = session_or_not_found(&rd_session_id)?;
         crate::ipc::run_blocking(move || {
-            let mut audio = entry.shared.audio.lock();
-            audio
-                .set_output_device(device_name)
-                .map_err(|error| rd_error(RD_INVALID_OPTIONS, error.to_string()))
+            crate::ipc::remote_desktop_media::RdAudioPlayer::set_output_device(
+                &entry.shared.audio,
+                device_name,
+            )
+            .map_err(|error| rd_error(RD_INVALID_OPTIONS, error.to_string()))
+        })
+        .await
+    }
+
+    fn mic_not_ready() -> IpcError {
+        rd_error(
+            RD_CONNECT_FAILED,
+            "The microphone is not ready for this session yet",
+        )
+    }
+
+    /// The viewer's microphone switch; `rd-mic-state` carries the result.
+    #[tauri::command]
+    pub async fn cmd_rd_set_mic(rd_session_id: String, enabled: bool) -> Result<(), IpcError> {
+        let entry = session_or_not_found(&rd_session_id)?;
+        // Waits for a capture frame in progress, so it stays off the reactor.
+        crate::ipc::run_blocking(move || {
+            super::mic::SWITCHBOARD
+                .set_enabled(&entry.shared.mic, enabled)
+                .ok_or_else(mic_not_ready)
+        })
+        .await
+    }
+
+    #[tauri::command]
+    pub async fn cmd_rd_list_mic_devices(
+    ) -> Result<Vec<crate::ipc::remote_desktop_media::RdAudioDeviceInfo>, IpcError> {
+        crate::ipc::run_blocking(|| {
+            crate::ipc::remote_desktop_media::list_audio_input_devices()
+                .map_err(|error| rd_error(RD_CONNECT_FAILED, error.to_string()))
+        })
+        .await
+    }
+
+    /// Selects the input device by name; `None` follows the system default. Never turns it on.
+    #[tauri::command]
+    pub async fn cmd_rd_set_mic_device(
+        rd_session_id: String,
+        device_name: Option<String>,
+    ) -> Result<(), IpcError> {
+        let entry = session_or_not_found(&rd_session_id)?;
+        crate::ipc::run_blocking(move || {
+            entry
+                .shared
+                .mic
+                .with(|mic| mic.set_device(device_name))
+                .ok_or_else(mic_not_ready)
         })
         .await
     }
@@ -5243,7 +5545,7 @@ pub mod commands {
         bounds: RdLogicalBounds,
     ) -> Result<RdSurfaceAttachResponse, IpcError> {
         let entry = session_or_not_found(&rd_session_id)?;
-        // Surface creation dispatches synchronously to the UI thread on macOS.
+        // Surface creation dispatches synchronously to the UI thread on macOS and Windows.
         let target = window;
         let created = crate::ipc::run_blocking(move || {
             Ok(RdNativeSurface::new(&target).map(|mut surface| {
@@ -5614,6 +5916,146 @@ pub mod commands {
         }
 
         const MISSING: &str = "missing-rd-session";
+        const BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+        /// A session of `page` with a microphone its host allows, and the signal its shutdown
+        /// sends. No link is opened.
+        fn session_of(
+            page: &super::super::RdPage,
+        ) -> (
+            Arc<RdSession>,
+            tokio::sync::watch::Receiver<bool>,
+            crate::ipc::remote_desktop_mic::tests::FakeMic,
+        ) {
+            use crate::ipc::remote_desktop_mic::tests::{granted, uplink};
+
+            let session_id = uuid::Uuid::new_v4().to_string();
+            let mut config = SessionConfig::direct("127.0.0.1", "test");
+            config.pairing_store_path = Some(PathBuf::from("unused-pairings.json"));
+            let shared = viewer::ViewerShared::new(&session_id, 60, PlayoutMode::Immediate);
+            let (mut mic, _host, device) = uplink(true);
+            mic.on_status(granted(ferryx_rd_proto::MicSinkState::Ready));
+            shared.mic.set_owner(page.clone());
+            shared.mic.install(mic);
+            let (bridge_stop, stopped) = tokio::sync::watch::channel(false);
+            let entry = Arc::new(RdSession {
+                session_id,
+                page: page.clone(),
+                session: ClientSession::new(config).unwrap(),
+                target: RdTransferTarget::Paired {
+                    host_id: "host".into(),
+                    generation: Epoch(1),
+                },
+                mapper: Mutex::new(InputMapper::default()),
+                runtime: Arc::new(ViewerRuntime::new(
+                    "direct",
+                    Channel::new(|_| Ok(())),
+                    shared.clone(),
+                )),
+                stop: Arc::new(AtomicBool::new(false)),
+                bridge_stop,
+                shared,
+                recv_thread: Mutex::new(None),
+                input_tx: Mutex::new(None),
+                input_thread: Mutex::new(None),
+                capture_state: Mutex::new(None),
+            });
+            (entry, stopped, device)
+        }
+
+        fn is_microphone_there(entry: &RdSession) -> bool {
+            super::super::mic::SWITCHBOARD
+                .state(&entry.shared.mic)
+                .is_some()
+        }
+
+        #[tokio::test]
+        async fn a_new_page_ends_the_old_pages_sessions_and_a_late_cleanup_spares_its_own() {
+            use super::super::mic::SWITCHBOARD;
+
+            let state = super::super::RemoteDesktopState::default();
+            let (old, mut old_stopped, device) = session_of(&state.page("ws-reloaded"));
+            let (elsewhere, ..) = session_of(&state.page("ws-elsewhere"));
+            register_session(&state, &old).unwrap();
+            register_session(&state, &elsewhere).unwrap();
+            SWITCHBOARD.set_enabled(&old.shared.mic, true).unwrap();
+            old.shared
+                .mic
+                .with(|mic| mic.settle(std::time::Instant::now()));
+            assert!(device.is_open());
+            let device_closed = device.watch_close();
+
+            state.end_page("ws-reloaded");
+
+            device_closed
+                .recv_timeout(BOUND)
+                .expect("the old page's microphone closes");
+            tokio::time::timeout(BOUND, old_stopped.wait_for(|stopped| *stopped))
+                .await
+                .expect("the old page's session ends")
+                .unwrap();
+            assert!(!has_live_session(&old.session_id));
+
+            // The new page connects, and only then does a cleanup of the old one run.
+            let new_page = state.page("ws-reloaded");
+            let (new, new_stopped, _) = session_of(&new_page);
+            register_session(&state, &new).unwrap();
+            super::super::end_pages_before(&new_page);
+
+            for kept in [&new, &elsewhere] {
+                assert!(has_live_session(&kept.session_id));
+                assert!(is_microphone_there(kept));
+                remove_session(&kept.session_id);
+            }
+            assert!(!*new_stopped.borrow());
+        }
+
+        #[tokio::test]
+        async fn a_session_whose_page_went_away_while_it_connected_is_refused_and_ended() {
+            let state = super::super::RemoteDesktopState::default();
+            let (late, mut stopped, _) = session_of(&state.page("ws-late"));
+            state.end_page("ws-late");
+
+            assert!(register_session(&state, &late).is_err());
+
+            assert!(!has_live_session(&late.session_id));
+            assert!(!is_microphone_there(&late));
+            tokio::time::timeout(BOUND, stopped.wait_for(|stopped| *stopped))
+                .await
+                .expect("the session ends")
+                .unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_capture_call_for_an_ended_session_leaves_the_windows_other_panes_alone() {
+            let app = tauri::test::mock_app();
+            app.manage(super::super::RemoteDesktopState::default());
+            let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+                .build()
+                .unwrap();
+            let state = app.state::<super::super::RemoteDesktopState>();
+            let page = state.page("main");
+            let (other, ..) = session_of(&page);
+            register_session(&state, &other).unwrap();
+            let capture = |session_id: &str| {
+                cmd_rd_set_input_capture(
+                    window.as_ref().window(),
+                    app.state(),
+                    Some(session_id.to_owned()),
+                    true,
+                    true,
+                )
+            };
+            capture(&other.session_id).await.unwrap();
+
+            capture(MISSING).await.unwrap();
+
+            assert!(state.is_window_capturing("main"));
+            // Only a page change retires microphones.
+            assert_eq!(state.page("main"), page);
+            assert!(is_microphone_there(&other));
+            remove_session(&other.session_id);
+        }
 
         #[test]
         fn client_clipboard_toggle_is_optional_and_codec_is_validated() {
@@ -5671,6 +6113,12 @@ pub mod commands {
             );
             assert_not_found(
                 cmd_rd_set_audio_device(MISSING.into(), Some("Built-in".into()))
+                    .await
+                    .unwrap_err(),
+            );
+            assert_not_found(cmd_rd_set_mic(MISSING.into(), true).await.unwrap_err());
+            assert_not_found(
+                cmd_rd_set_mic_device(MISSING.into(), None)
                     .await
                     .unwrap_err(),
             );
@@ -5786,6 +6234,7 @@ mod transport {
     use crate::paired_host::direct_route::GLOBAL_DIRECT_ROUTES;
     use crate::paired_host::secure_http::PairedSocket;
     use crate::paired_host::service::PairedHostService;
+    use crate::remote::remote_desktop::LAST_MESSAGES_WAIT;
     use crate::scoped_contracts::Epoch;
 
     /// `RdSessionStats::transport_mode` vocabulary.
@@ -5797,8 +6246,11 @@ mod transport {
     pub const RD_HOST_OFFLINE: &str = "RD_HOST_OFFLINE";
     pub const RD_HOST_DISABLED: &str = "RD_HOST_DISABLED";
     pub const RD_PERMISSION_REQUIRED: &str = "RD_PERMISSION_REQUIRED";
+    /// The stored pairing predates end-to-end keys, so the machine has to be added again.
+    pub const RD_REPAIR_REQUIRED: &str = "RD_REPAIR_REQUIRED";
     pub const RD_NOT_FOUND: &str = "RD_NOT_FOUND";
     pub const RD_CONNECT_FAILED: &str = "RD_CONNECT_FAILED";
+    pub const RD_HOST_START_FAILED: &str = "RD_HOST_START_FAILED";
 
     pub fn rd_error(code: &str, message: impl Into<String>) -> IpcError {
         IpcError::new(IpcErrorCode::Custom(code.to_owned()), message)
@@ -5816,6 +6268,10 @@ mod transport {
             | ("TIMEOUT", _)
             | ("MACHINE_SERVICE_UNAVAILABLE", _)
             | ("RATE_LIMITED", _) => (RD_HOST_OFFLINE, "The paired host is not reachable"),
+            ("RD_HOST_UNAVAILABLE", _) => (
+                RD_HOST_START_FAILED,
+                "That machine's remote desktop host could not start",
+            ),
             (_, Some(409)) => (
                 RD_HOST_DISABLED,
                 "Remote desktop hosting is off on that machine",
@@ -5824,10 +6280,13 @@ mod transport {
                 RD_UNSUPPORTED,
                 "That machine's Ferryx does not offer remote desktop",
             ),
+            ("REPAIR_REQUIRED", _) => (
+                RD_REPAIR_REQUIRED,
+                crate::paired_host::service::ADD_AGAIN_MESSAGE,
+            ),
             ("MACHINE_ACCESS_REQUIRED", _)
             | ("PERMISSION_DENIED", _)
             | ("UNAUTHORIZED", _)
-            | ("REPAIR_REQUIRED", _)
             | ("PAIRED_HOST_STALE_GENERATION", _) => (
                 RD_PERMISSION_REQUIRED,
                 "Remote desktop needs a current Machine pairing with control access",
@@ -5890,14 +6349,93 @@ mod transport {
         pub on_route: Option<Arc<dyn Fn(RemoteDesktopRoute) + Send + Sync>>,
     }
 
-    /// One event out of the `pump` select. Handling happens after the select's futures are
-    /// dropped, so the datagram receiver can be replaced when its QUIC connection ends.
-    enum PumpEvent {
+    /// Most viewer datagrams that wait for the host stream while it takes no more. The oldest
+    /// goes first: the newest microphone and pointer datagrams are the ones worth sending.
+    const WAITING_DATAGRAMS: usize = 64;
+    /// A datagram that waited this long is dropped, so a link that recovers does not get a burst
+    /// of old audio.
+    const DATAGRAM_MAX_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+
+    /// Viewer datagrams on their way to a reliable host stream: bounded in number and in age.
+    #[derive(Default)]
+    struct FreshDatagrams {
+        waiting: Mutex<std::collections::VecDeque<(tokio::time::Instant, Bytes)>>,
+        added: tokio::sync::Notify,
+    }
+
+    impl FreshDatagrams {
+        fn push(&self, payload: Bytes) {
+            let mut waiting = self.waiting.lock();
+            if waiting.len() == WAITING_DATAGRAMS {
+                waiting.pop_front();
+            }
+            waiting.push_back((tokio::time::Instant::now(), payload));
+            self.added.notify_one();
+        }
+
+        /// The oldest datagram that is still fresh. Cancel safe.
+        async fn next(&self) -> Bytes {
+            loop {
+                {
+                    let mut waiting = self.waiting.lock();
+                    while let Some((since, payload)) = waiting.pop_front() {
+                        if since.elapsed() < DATAGRAM_MAX_WAIT {
+                            return payload;
+                        }
+                    }
+                }
+                self.added.notified().await;
+            }
+        }
+    }
+
+    /// Takes the viewer's datagrams off the loopback socket as they come, so none of them ages
+    /// unseen in the socket's own buffer. `send_now` answers whether it sent one; the others
+    /// wait in `waiting`. Never returns.
+    async fn collect_datagrams(
+        udp: &UdpSocket,
+        udp_peer: &Mutex<Option<SocketAddr>>,
+        waiting: &FreshDatagrams,
+        send_now: impl Fn(&[u8]) -> bool,
+    ) -> std::convert::Infallible {
+        let mut buf = vec![0_u8; 64 * 1024];
+        loop {
+            match udp.recv_from(&mut buf).await {
+                Ok((n, from)) => {
+                    *udp_peer.lock() = Some(from);
+                    if !send_now(&buf[..n]) {
+                        waiting.push(Bytes::copy_from_slice(&buf[..n]));
+                    }
+                }
+                // Windows reports an earlier send to a closed port here; the session goes on.
+                Err(error) => {
+                    tracing::debug!(%error, "remote desktop bridge: loopback UDP receive")
+                }
+            }
+        }
+    }
+
+    /// Hands one host datagram to the viewer's UDP socket, if it is known yet.
+    async fn deliver_datagram(
+        udp: &UdpSocket,
+        udp_peer: &Mutex<Option<SocketAddr>>,
+        payload: &[u8],
+    ) {
+        let peer = *udp_peer.lock();
+        if let Some(peer) = peer {
+            let _ = udp.send_to(payload, peer).await;
+        }
+    }
+
+    /// How long the end of a `pump` waits for the host stream to take the close frame.
+    const CLOSE_FRAME_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// Why one `pump` ended.
+    enum PumpEnd {
         Stop,
-        Ws(Option<Result<Message, tokio_tungstenite::tungstenite::Error>>),
-        Tcp(std::io::Result<usize>),
-        Udp(std::io::Result<(usize, SocketAddr)>),
-        Datagram(Option<Bytes>),
+        /// The viewer closed its loopback TCP; the host stream still takes a close frame.
+        Viewer,
+        HostStream,
     }
 
     async fn recv_datagram(rx: &mut Option<mpsc::Receiver<Bytes>>) -> Option<Bytes> {
@@ -5944,7 +6482,7 @@ mod transport {
         }
 
         fn is_open(&self) -> bool {
-            self.rx.is_some()
+            self.connection.is_some()
         }
 
         /// Sends one loopback UDP payload as a QUIC datagram. `false` means the caller must
@@ -6269,49 +6807,48 @@ mod transport {
                 }
             }
         });
-        let mut tcp_buf = vec![0_u8; wire::MAX_TCP_CHUNK];
-        let mut udp_buf = vec![0_u8; 64 * 1024];
-        let mut ended_by_stop = false;
-        loop {
-            tokio::select! {
-                biased;
-                _ = stopped(stop) => {
-                    ended_by_stop = true;
-                    break;
+        let viewer_udp = Mutex::new(*udp_peer);
+        let waiting = FreshDatagrams::default();
+        let to_host = async {
+            let mut tcp_buf = vec![0_u8; wire::MAX_TCP_CHUNK];
+            loop {
+                let sent = tokio::select! {
+                    read = tcp_read.read(&mut tcp_buf) => match read {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            write_stdio_frame(&mut output, StreamChannel::Tcp, &tcp_buf[..n]).await
+                        }
+                    },
+                    payload = waiting.next() => {
+                        write_stdio_frame(&mut output, StreamChannel::Udp, &payload).await
+                    }
+                };
+                if sent.is_err() {
+                    tokio::time::sleep(LAST_MESSAGES_WAIT).await;
+                    return;
                 }
-                incoming = in_rx.recv() => match incoming {
-                    Some(Ok((StreamChannel::Tcp, payload))) => {
-                        if tcp_write.write_all(&payload).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok((StreamChannel::Udp, payload))) => {
-                        if let Some(peer) = *udp_peer {
-                            let _ = udp.send_to(&payload, peer).await;
-                        }
-                    }
-                    Some(Err(_)) | None => break,
-                },
-                read = tcp_read.read(&mut tcp_buf) => match read {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if write_stdio_frame(&mut output, StreamChannel::Tcp, &tcp_buf[..n]).await.is_err() {
-                            break;
-                        }
-                    }
-                },
-                received = udp.recv_from(&mut udp_buf) => match received {
-                    Ok((n, from)) => {
-                        *udp_peer = Some(from);
-                        if write_stdio_frame(&mut output, StreamChannel::Udp, &udp_buf[..n]).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => continue,
-                    Err(_) => break,
-                },
             }
-        }
+        };
+        let to_viewer = async {
+            while let Some(Ok((channel, payload))) = in_rx.recv().await {
+                match channel {
+                    StreamChannel::Tcp => {
+                        if tcp_write.write_all(&payload).await.is_err() {
+                            return;
+                        }
+                    }
+                    StreamChannel::Udp => deliver_datagram(udp, &viewer_udp, &payload).await,
+                }
+            }
+        };
+        // Not `biased`: whichever direction is polled first may use up the task's turn.
+        let ended_by_stop = tokio::select! {
+            _ = stopped(stop) => true,
+            _ = to_host => false,
+            _ = to_viewer => false,
+            never = collect_datagrams(udp, &viewer_udp, &waiting, |_| false) => match never {},
+        };
+        *udp_peer = viewer_udp.into_inner();
         reader_task.abort();
         ended_by_stop
     }
@@ -6518,6 +7055,10 @@ mod transport {
     /// Datagram registration is per invocation: `run_bridge_with` opens a fresh host stream
     /// on every reconnect, so this `pump` registers the channel id of *its* stream and the
     /// guard deregisters it when this `pump` returns.
+    ///
+    /// Each direction is a future of its own: video that never pauses, or a side that takes no
+    /// more bytes, must not hold up the other direction. The microphone, input and the keepalive
+    /// share the way to the host.
     async fn pump(
         tcp: TcpStream,
         connection: RdStreamConnection,
@@ -6531,8 +7072,6 @@ mod transport {
         let RdStreamConnection { socket, transport } = connection;
         let (mut tcp_read, mut tcp_write) = tcp.into_split();
         let (mut ws_tx, mut ws_rx) = socket.split();
-        let mut tcp_buf = vec![0_u8; wire::MAX_TCP_CHUNK];
-        let mut udp_buf = vec![0_u8; 64 * 1024];
 
         let mut arm = DatagramArm::open(host_id, transport);
         let mode = match (transport, arm.is_open()) {
@@ -6544,34 +7083,68 @@ mod transport {
             telemetry.lock().set_transport_mode(mode);
         }
 
-        loop {
-            let datagram_open = arm.is_open();
-            let event = tokio::select! {
-                biased;
-                _ = stopped(stop) => PumpEvent::Stop,
-                datagram = recv_datagram(&mut arm.rx), if datagram_open => {
-                    PumpEvent::Datagram(datagram)
-                },
-                message = ws_rx.next() => PumpEvent::Ws(message),
-                read = tcp_read.read(&mut tcp_buf) => PumpEvent::Tcp(read),
-                received = udp.recv_from(&mut udp_buf) => PumpEvent::Udp(received),
-            };
-            match event {
-                PumpEvent::Stop => {
-                    let _ = ws_tx.send(Message::Close(None)).await;
-                    return true;
-                }
-                PumpEvent::Datagram(Some(payload)) => {
-                    if let Some(peer) = *udp_peer {
-                        let _ = udp.send_to(&payload[..], peer).await;
+        let mut datagrams = arm.rx.take();
+        let viewer_udp = Mutex::new(*udp_peer);
+        let waiting = FreshDatagrams::default();
+        let to_host = async {
+            let mut tcp_buf = vec![0_u8; wire::MAX_TCP_CHUNK];
+            loop {
+                let (channel, frame) = tokio::select! {
+                    read = tcp_read.read(&mut tcp_buf) => match read {
+                        Ok(0) => {
+                            tracing::info!(
+                                host_id,
+                                mode,
+                                "remote desktop bridge: viewer closed loopback TCP"
+                            );
+                            return PumpEnd::Viewer;
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                host_id,
+                                mode,
+                                %error,
+                                "remote desktop bridge: loopback TCP read failed"
+                            );
+                            return PumpEnd::Viewer;
+                        }
+                        Ok(n) => (
+                            "TCP",
+                            wire::encode_bridge_frame(wire::BRIDGE_TCP, &tcp_buf[..n]),
+                        ),
+                    },
+                    payload = waiting.next() => {
+                        ("UDP", wire::encode_bridge_frame(wire::BRIDGE_UDP, &payload))
                     }
+                };
+                if let Err(error) = ws_tx.send(Message::Binary(frame.into())).await {
+                    tracing::warn!(
+                        host_id,
+                        mode,
+                        channel,
+                        %error,
+                        "remote desktop bridge: host stream send failed"
+                    );
+                    tokio::time::sleep(LAST_MESSAGES_WAIT).await;
+                    return PumpEnd::HostStream;
                 }
-                PumpEvent::Datagram(None) => {
-                    // The QUIC connection ended: keep the session on the WebSocket path
-                    // instead of tearing down a stream that still carries TCP.
-                    arm.rx = None;
-                }
-                PumpEvent::Ws(message) => match message {
+            }
+        };
+        let to_viewer = async {
+            loop {
+                let message = tokio::select! {
+                    datagram = recv_datagram(&mut datagrams) => {
+                        match datagram {
+                            Some(payload) => deliver_datagram(udp, &viewer_udp, &payload).await,
+                            // The QUIC connection ended: keep the session on the WebSocket path
+                            // instead of tearing down a stream that still carries TCP.
+                            None => datagrams = None,
+                        }
+                        continue;
+                    }
+                    message = ws_rx.next() => message,
+                };
+                match message {
                     Some(Ok(Message::Binary(data))) => match wire::decode_bridge_frame(&data) {
                         Some((wire::BRIDGE_TCP, payload)) => {
                             if let Err(error) = tcp_write.write_all(payload).await {
@@ -6581,14 +7154,10 @@ mod transport {
                                     %error,
                                     "remote desktop bridge: loopback TCP write failed"
                                 );
-                                return false;
+                                return PumpEnd::HostStream;
                             }
                         }
-                        Some((_, payload)) => {
-                            if let Some(peer) = *udp_peer {
-                                let _ = udp.send_to(payload, peer).await;
-                            }
-                        }
+                        Some((_, payload)) => deliver_datagram(udp, &viewer_udp, payload).await,
                         None => {
                             tracing::warn!(
                                 host_id,
@@ -6597,7 +7166,7 @@ mod transport {
                                 channel = data.first().copied(),
                                 "remote desktop bridge: undecodable host stream frame"
                             );
-                            return false;
+                            return PumpEnd::HostStream;
                         }
                     },
                     Some(Ok(Message::Close(frame))) => {
@@ -6607,7 +7176,7 @@ mod transport {
                             ?frame,
                             "remote desktop bridge: host stream closed"
                         );
-                        return false;
+                        return PumpEnd::HostStream;
                     }
                     Some(Err(error)) => {
                         tracing::warn!(
@@ -6616,7 +7185,7 @@ mod transport {
                             %error,
                             "remote desktop bridge: host stream failed"
                         );
-                        return false;
+                        return PumpEnd::HostStream;
                     }
                     None => {
                         tracing::warn!(
@@ -6624,69 +7193,34 @@ mod transport {
                             mode,
                             "remote desktop bridge: host stream ended without a close"
                         );
-                        return false;
+                        return PumpEnd::HostStream;
                     }
                     Some(Ok(_)) => {}
-                },
-                PumpEvent::Tcp(Ok(0)) => {
-                    tracing::info!(
-                        host_id,
-                        mode,
-                        "remote desktop bridge: viewer closed loopback TCP"
-                    );
-                    let _ = ws_tx.send(Message::Close(None)).await;
-                    return false;
-                }
-                PumpEvent::Tcp(Err(error)) => {
-                    tracing::warn!(
-                        host_id,
-                        mode,
-                        %error,
-                        "remote desktop bridge: loopback TCP read failed"
-                    );
-                    let _ = ws_tx.send(Message::Close(None)).await;
-                    return false;
-                }
-                PumpEvent::Tcp(Ok(n)) => {
-                    let frame = wire::encode_bridge_frame(wire::BRIDGE_TCP, &tcp_buf[..n]);
-                    if let Err(error) = ws_tx.send(Message::Binary(frame.into())).await {
-                        tracing::warn!(
-                            host_id,
-                            mode,
-                            %error,
-                            "remote desktop bridge: host stream TCP send failed"
-                        );
-                        return false;
-                    }
-                }
-                PumpEvent::Udp(received) => {
-                    if let Ok((n, from)) = received {
-                        *udp_peer = Some(from);
-                        let payload = &udp_buf[..n];
-                        // Per packet: only a datagram that was not sent takes the WS path.
-                        if !arm.send(payload) {
-                            let frame = wire::encode_bridge_frame(wire::BRIDGE_UDP, payload);
-                            if let Err(error) = ws_tx.send(Message::Binary(frame.into())).await {
-                                tracing::warn!(
-                                    host_id,
-                                    mode,
-                                    %error,
-                                    "remote desktop bridge: host stream UDP send failed"
-                                );
-                                return false;
-                            }
-                        }
-                    }
                 }
             }
+        };
+        // Per packet: only a datagram the direct path did not take uses the WebSocket.
+        let collect = collect_datagrams(udp, &viewer_udp, &waiting, |payload| arm.send(payload));
+        // Not `biased`: whichever direction is polled first may use up the task's turn.
+        let end = tokio::select! {
+            _ = stopped(stop) => PumpEnd::Stop,
+            end = to_host => end,
+            end = to_viewer => end,
+            never = collect => match never {},
+        };
+        *udp_peer = viewer_udp.into_inner();
+        if !matches!(end, PumpEnd::HostStream) {
+            // A link that takes no more bytes takes no close frame either.
+            let _ = tokio::time::timeout(CLOSE_FRAME_WAIT, ws_tx.send(Message::Close(None))).await;
         }
+        matches!(end, PumpEnd::Stop)
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
         use crate::paired_host::direct::datagram::{
-            decode_datagram_frame, spawn_datagram_reader, DatagramMux,
+            decode_datagram_frame, spawn_datagram_reader, DatagramMux, DATAGRAM_CHANNEL_CAPACITY,
         };
         use crate::paired_host::direct::{create_quic_endpoint, generate_ephemeral_cert};
         use crate::paired_host::direct_route::DirectGuard;
@@ -6931,6 +7465,437 @@ mod transport {
             .expect("test bounded");
         }
 
+        /// Incoming frames the host still has ready while the viewer's own traffic waits.
+        const INCOMING_FRAMES: usize = 50_000;
+        /// Incoming frames sent before the viewer speaks: more than every buffer in between holds,
+        /// so the pump already has a backlog.
+        const INCOMING_BACKLOG: usize = 2_000;
+        const INCOMING_PAYLOAD: usize = 1000;
+
+        /// Runs the pump and the host that feeds it on one thread, looking at the sockets every
+        /// turn. Which direction is served is then up to the pump, not to the machine's speed.
+        fn run_on_one_thread(test: impl std::future::Future<Output = ()>) {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .event_interval(1)
+                .build()
+                .expect("test runtime")
+                .block_on(async { tokio::time::timeout(BOUND, test).await })
+                .expect("the pump did not serve the viewer in time");
+        }
+
+        /// The incoming side of a test: how much the host has sent, and when that is a backlog.
+        #[derive(Default)]
+        struct Incoming {
+            sent: std::sync::atomic::AtomicUsize,
+            backlog: tokio::sync::Notify,
+        }
+
+        impl Incoming {
+            fn count(&self) {
+                let sent = self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if sent == INCOMING_BACKLOG {
+                    self.backlog.notify_one();
+                }
+            }
+
+            fn assert_unfinished(&self) {
+                let sent = self.sent.load(std::sync::atomic::Ordering::SeqCst);
+                assert!(
+                    sent < INCOMING_FRAMES,
+                    "the viewer's traffic waited until all {sent} incoming frames were through"
+                );
+            }
+        }
+
+        fn spawn_pump(
+            tcp: TcpStream,
+            connection: RdStreamConnection,
+            udp: &Arc<UdpSocket>,
+            mut stop: watch::Receiver<bool>,
+            host_id: &str,
+        ) -> tokio::task::JoinHandle<bool> {
+            let udp = Arc::clone(udp);
+            let host_id = host_id.to_owned();
+            tokio::spawn(async move {
+                let mut udp_peer = None;
+                pump(
+                    tcp,
+                    connection,
+                    &udp,
+                    &mut udp_peer,
+                    &mut stop,
+                    &host_id,
+                    None,
+                )
+                .await
+            })
+        }
+
+        /// Runs the SSH pump; returns what the host writes to and reads from.
+        fn spawn_ssh_pump(
+            tcp: TcpStream,
+            udp: &Arc<UdpSocket>,
+            mut stop: watch::Receiver<bool>,
+        ) -> (
+            tokio::io::DuplexStream,
+            tokio::io::DuplexStream,
+            tokio::task::JoinHandle<bool>,
+        ) {
+            let udp = Arc::clone(udp);
+            let (host_out, input) = tokio::io::duplex(256 * 1024);
+            let (output, host_in) = tokio::io::duplex(256 * 1024);
+            let pump = tokio::spawn(async move {
+                let mut udp_peer = None;
+                pump_ssh_stdio(tcp, &udp, &mut udp_peer, input, output, &mut stop).await
+            });
+            (host_out, host_in, pump)
+        }
+
+        /// The next frames on both channels carry the viewer's `mic` datagram and `ping` bytes.
+        async fn expect_mic_and_ping(host_ws: &mut (impl StreamExt<Item = WsItem> + Unpin)) {
+            let mut seen = [false; 2];
+            while seen != [true; 2] {
+                let data = host_ws
+                    .next()
+                    .await
+                    .expect("open")
+                    .expect("frame")
+                    .into_data();
+                match wire::decode_bridge_frame(&data).expect("bridge frame") {
+                    (wire::BRIDGE_UDP, payload) => {
+                        assert_eq!(payload, b"mic");
+                        seen[0] = true;
+                    }
+                    (_, payload) => {
+                        assert_eq!(payload, b"ping");
+                        seen[1] = true;
+                    }
+                }
+            }
+        }
+
+        type WsItem = Result<Message, tokio_tungstenite::tungstenite::Error>;
+
+        /// Microphone datagrams and the keepalive and input bytes of the control channel leave
+        /// while the relay stream always has another video frame ready.
+        #[test]
+        fn viewer_traffic_leaves_while_relayed_video_never_pauses() {
+            run_on_one_thread(async {
+                let (socket, host_ws) = ws_pair().await;
+                let (mut viewer, pump_tcp, udp, viewer_udp, _stop_tx, stop_rx) = parts().await;
+                let connection = RdStreamConnection {
+                    socket,
+                    transport: RdBridgeTransport::Relay,
+                };
+                let _pump = spawn_pump(pump_tcp, connection, &udp, stop_rx, "rd-saturated");
+                let pump_udp = udp.local_addr().expect("udp addr");
+                let (mut host_tx, mut host_rx) = host_ws.split();
+                viewer_udp.send_to(b"hello", pump_udp).await.expect("hello");
+                host_rx.next().await.expect("open").expect("hello frame");
+
+                let incoming = Arc::new(Incoming::default());
+                let _host = tokio::spawn({
+                    let incoming = Arc::clone(&incoming);
+                    async move {
+                        let frame: Bytes =
+                            wire::encode_bridge_frame(wire::BRIDGE_UDP, &[0_u8; INCOMING_PAYLOAD])
+                                .into();
+                        for _ in 0..INCOMING_FRAMES {
+                            host_tx
+                                .feed(Message::Binary(frame.clone()))
+                                .await
+                                .expect("host video");
+                            incoming.count();
+                        }
+                        host_tx.flush().await.expect("host flush");
+                        host_tx
+                    }
+                });
+                incoming.backlog.notified().await;
+                viewer_udp.send_to(b"mic", pump_udp).await.expect("mic");
+                viewer.write_all(b"ping").await.expect("ping");
+                expect_mic_and_ping(&mut host_rx).await;
+                incoming.assert_unfinished();
+            });
+        }
+
+        /// The same with the video on the direct QUIC datagram path.
+        #[test]
+        fn viewer_traffic_leaves_while_direct_video_never_pauses() {
+            run_on_one_thread(async {
+                let host_id = unique_host_id("saturated");
+                let quic = quic_pair().await;
+                let mux = DatagramMux::new();
+                let (epoch, reader) = publish_direct(&host_id, &quic, &mux);
+                let channel_id = 0x79_u64;
+                let (socket, mut host_ws) = ws_pair().await;
+                let (mut viewer, pump_tcp, udp, viewer_udp, _stop_tx, stop_rx) = parts().await;
+                let connection = RdStreamConnection {
+                    socket,
+                    transport: RdBridgeTransport::Direct {
+                        epoch,
+                        dgram_channel_id: Some(channel_id),
+                    },
+                };
+                let _pump = spawn_pump(pump_tcp, connection, &udp, stop_rx, &host_id);
+                let pump_udp = udp.local_addr().expect("udp addr");
+                viewer_udp.send_to(b"hello", pump_udp).await.expect("hello");
+                quic.host.read_datagram().await.expect("hello datagram");
+
+                let incoming = Arc::new(Incoming::default());
+                let _host = tokio::spawn({
+                    let (incoming, mux) = (Arc::clone(&incoming), Arc::clone(&mux));
+                    async move {
+                        for sent in 0..INCOMING_FRAMES {
+                            mux.dispatch(channel_id, Bytes::from_static(&[0_u8; INCOMING_PAYLOAD]));
+                            incoming.count();
+                            // Refills the whole channel each turn, so it is never empty when the
+                            // pump looks.
+                            if sent % DATAGRAM_CHANNEL_CAPACITY == 0 {
+                                tokio::task::yield_now().await;
+                            }
+                        }
+                    }
+                });
+                incoming.backlog.notified().await;
+                viewer_udp.send_to(b"mic", pump_udp).await.expect("mic");
+                viewer.write_all(b"ping").await.expect("ping");
+                let mic = quic.host.read_datagram().await.expect("mic datagram");
+                let (_, mic) = decode_datagram_frame(mic).expect("datagram frame");
+                assert_eq!(&mic[..], b"mic");
+                let ping = host_ws.next().await.expect("open").expect("frame");
+                assert_eq!(
+                    wire::decode_bridge_frame(&ping.into_data()),
+                    Some((wire::BRIDGE_TCP, &b"ping"[..]))
+                );
+                incoming.assert_unfinished();
+                GLOBAL_DIRECT_ROUTES.reset(&host_id);
+                reader.abort();
+            });
+        }
+
+        /// The same over an SSH stdio bridge.
+        #[test]
+        fn viewer_traffic_leaves_while_ssh_video_never_pauses() {
+            use crate::remote::remote_desktop::{
+                read_stdio_frame, write_stdio_frame, StreamChannel,
+            };
+            run_on_one_thread(async {
+                let (mut viewer, pump_tcp, udp, viewer_udp, _stop_tx, stop_rx) = parts().await;
+                let pump_udp = udp.local_addr().expect("udp addr");
+                let (mut ssh_out, mut ssh_in, _pump) = spawn_ssh_pump(pump_tcp, &udp, stop_rx);
+                viewer_udp.send_to(b"hello", pump_udp).await.expect("hello");
+                read_stdio_frame(&mut ssh_in).await.expect("hello frame");
+
+                let incoming = Arc::new(Incoming::default());
+                let _host = tokio::spawn({
+                    let incoming = Arc::clone(&incoming);
+                    async move {
+                        for _ in 0..INCOMING_FRAMES {
+                            write_stdio_frame(
+                                &mut ssh_out,
+                                StreamChannel::Udp,
+                                &[0_u8; INCOMING_PAYLOAD],
+                            )
+                            .await
+                            .expect("host video");
+                            incoming.count();
+                        }
+                        ssh_out
+                    }
+                });
+                incoming.backlog.notified().await;
+                viewer_udp.send_to(b"mic", pump_udp).await.expect("mic");
+                viewer.write_all(b"ping").await.expect("ping");
+                let mut seen = Vec::new();
+                while seen.len() < 2 {
+                    seen.extend(read_stdio_frame(&mut ssh_in).await.expect("viewer frame"));
+                }
+                seen.sort_by_key(|(channel, _)| *channel == StreamChannel::Tcp);
+                assert_eq!(
+                    seen,
+                    [
+                        (StreamChannel::Udp, b"mic".to_vec()),
+                        (StreamChannel::Tcp, b"ping".to_vec())
+                    ]
+                );
+                incoming.assert_unfinished();
+            });
+        }
+
+        /// The host's last control bytes, more than the pump moves in one turn.
+        const LAST_WORDS: usize = 2_000;
+
+        async fn expect_last_words(mut viewer: TcpStream) {
+            let mut received = Vec::new();
+            viewer.read_to_end(&mut received).await.expect("viewer tcp");
+            assert_eq!(received.len(), LAST_WORDS * 5 + 5);
+            assert!(received.ends_with(b"ended"));
+        }
+
+        /// The host said why it ends the session and went away; the viewer still had something to
+        /// send, which fails, and hears the reason all the same.
+        #[test]
+        fn the_last_words_of_the_host_outlive_a_failed_send() {
+            run_on_one_thread(async {
+                let (socket, mut host_ws) = ws_pair().await;
+                let (mut viewer, pump_tcp, udp, viewer_udp, _stop_tx, stop_rx) = parts().await;
+                let control = |bytes: &[u8]| {
+                    Message::Binary(wire::encode_bridge_frame(wire::BRIDGE_TCP, bytes).into())
+                };
+                for _ in 0..LAST_WORDS {
+                    host_ws.feed(control(b"video")).await.expect("host control");
+                }
+                host_ws.send(control(b"ended")).await.expect("host control");
+                drop(host_ws);
+                viewer.write_all(b"ping").await.expect("ping");
+                let pump_udp = udp.local_addr().expect("udp addr");
+                viewer_udp.send_to(b"mic", pump_udp).await.expect("mic");
+                let connection = RdStreamConnection {
+                    socket,
+                    transport: RdBridgeTransport::Relay,
+                };
+                let _pump = spawn_pump(pump_tcp, connection, &udp, stop_rx, "rd-last-words");
+                expect_last_words(viewer).await;
+            });
+        }
+
+        /// The same over an SSH stdio bridge.
+        #[test]
+        fn the_last_words_of_the_host_outlive_a_failed_ssh_send() {
+            use crate::remote::remote_desktop::{write_stdio_frame, StreamChannel};
+            run_on_one_thread(async {
+                let (mut viewer, pump_tcp, udp, _viewer_udp, _stop_tx, mut stop) = parts().await;
+                viewer.write_all(b"ping").await.expect("ping");
+                let (mut host_out, input) = tokio::io::duplex(256 * 1024);
+                let (output, host_in) = tokio::io::duplex(256 * 1024);
+                for _ in 0..LAST_WORDS {
+                    write_stdio_frame(&mut host_out, StreamChannel::Tcp, b"video")
+                        .await
+                        .expect("host control");
+                }
+                write_stdio_frame(&mut host_out, StreamChannel::Tcp, b"ended")
+                    .await
+                    .expect("host control");
+                drop((host_out, host_in));
+                let mut udp_peer = None;
+                tokio::join!(
+                    pump_ssh_stdio(pump_tcp, &udp, &mut udp_peer, input, output, &mut stop),
+                    expect_last_words(viewer),
+                );
+            });
+        }
+
+        /// Sends one microphone datagram after another, each only once the last one is out, until
+        /// the host has long stopped getting control bytes in: the viewer reads none of them.
+        async fn mic_until_the_host_is_stuck<F>(
+            sent: &std::sync::atomic::AtomicUsize,
+            mic: &UdpSocket,
+            pump_udp: SocketAddr,
+            mut host_receives: impl FnMut() -> F,
+        ) where
+            F: std::future::Future<Output = Vec<u8>>,
+        {
+            let (mut last, mut unchanged, mut seq) = (0, 0, 0_u32);
+            while last == 0 || unchanged < 200 {
+                seq += 1;
+                mic.send_to(&seq.to_be_bytes(), pump_udp)
+                    .await
+                    .expect("mic");
+                assert_eq!(host_receives().await, seq.to_be_bytes());
+                let now = sent.load(std::sync::atomic::Ordering::SeqCst);
+                unchanged = if now == last { unchanged + 1 } else { 0 };
+                last = now;
+            }
+        }
+
+        /// The microphone keeps going out while the viewer is too busy to read its control
+        /// channel, so a blocked write in one direction does not stop the other.
+        #[test]
+        fn mic_leaves_while_the_viewer_reads_no_control_bytes() {
+            run_on_one_thread(async {
+                let (socket, host_ws) = ws_pair().await;
+                let (_viewer, pump_tcp, udp, viewer_udp, _stop_tx, stop_rx) = parts().await;
+                let connection = RdStreamConnection {
+                    socket,
+                    transport: RdBridgeTransport::Relay,
+                };
+                let _pump = spawn_pump(pump_tcp, connection, &udp, stop_rx, "rd-unread");
+                let (mut host_tx, host_rx) = host_ws.split();
+                let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let _host = tokio::spawn({
+                    let sent = Arc::clone(&sent);
+                    async move {
+                        let frame: Bytes =
+                            wire::encode_bridge_frame(wire::BRIDGE_TCP, &[0; 16 * 1024]).into();
+                        while host_tx.send(Message::Binary(frame.clone())).await.is_ok() {
+                            sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                });
+                let host_rx = tokio::sync::Mutex::new(host_rx);
+                let pump_udp = udp.local_addr().expect("udp addr");
+                mic_until_the_host_is_stuck(&sent, &viewer_udp, pump_udp, || async {
+                    let frame = host_rx.lock().await.next().await;
+                    let data = frame.expect("open").expect("frame").into_data();
+                    data[1..].to_vec()
+                })
+                .await;
+            });
+        }
+
+        /// The same over an SSH stdio bridge.
+        #[test]
+        fn mic_leaves_over_ssh_while_the_viewer_reads_no_control_bytes() {
+            use crate::remote::remote_desktop::{
+                read_stdio_frame, write_stdio_frame, StreamChannel,
+            };
+            run_on_one_thread(async {
+                let (_viewer, pump_tcp, udp, viewer_udp, _stop_tx, stop_rx) = parts().await;
+                let (mut ssh_out, ssh_in, _pump) = spawn_ssh_pump(pump_tcp, &udp, stop_rx);
+                let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let _host = tokio::spawn({
+                    let sent = Arc::clone(&sent);
+                    async move {
+                        let chunk = [0_u8; 16 * 1024];
+                        while write_stdio_frame(&mut ssh_out, StreamChannel::Tcp, &chunk)
+                            .await
+                            .is_ok()
+                        {
+                            sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                });
+                let ssh_in = tokio::sync::Mutex::new(ssh_in);
+                let pump_udp = udp.local_addr().expect("udp addr");
+                mic_until_the_host_is_stuck(&sent, &viewer_udp, pump_udp, || async {
+                    let frame = read_stdio_frame(&mut *ssh_in.lock().await).await;
+                    frame.expect("frame").expect("open").1
+                })
+                .await;
+            });
+        }
+
+        /// What waited too long is dropped, and so is the oldest of more than fit, so a link that
+        /// recovers gets recent audio only.
+        #[tokio::test(start_paused = true)]
+        async fn waiting_datagrams_are_bounded_in_age_and_number() {
+            let waiting = FreshDatagrams::default();
+            waiting.push(Bytes::from_static(b"old"));
+            tokio::time::advance(DATAGRAM_MAX_WAIT).await;
+            waiting.push(Bytes::from_static(b"new"));
+            assert_eq!(waiting.next().await, &b"new"[..]);
+            for number in 0..=WAITING_DATAGRAMS {
+                waiting.push(Bytes::copy_from_slice(&number.to_be_bytes()));
+            }
+            for number in 1..=WAITING_DATAGRAMS {
+                assert_eq!(waiting.next().await, number.to_be_bytes()[..]);
+            }
+            let nothing_left = tokio::time::timeout(DATAGRAM_MAX_WAIT, waiting.next()).await;
+            assert!(nothing_left.is_err());
+        }
+
         /// Each `pump` invocation owns its registration: channel 1 is deregistered when the
         /// first pump ends, and the next pump streams cleanly on a fresh channel 2.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7161,6 +8126,13 @@ mod transport {
             let other = map_client_error(&ClientError::local("PAYLOAD_TOO_LARGE"));
             assert_eq!(code_of(&other), RD_CONNECT_FAILED);
             assert_eq!(other.details.unwrap()["cause"], "PAYLOAD_TOO_LARGE");
+            // Its own code: the UI words errors by code alone.
+            assert_eq!(
+                code_of(&map_client_error(&ClientError::local(
+                    "RD_HOST_UNAVAILABLE"
+                ))),
+                RD_HOST_START_FAILED
+            );
         }
 
         #[test]
@@ -7205,7 +8177,7 @@ mod transport {
             // Explicitly turn remote desktop off so we verify the opt-out refusal path.
             state
                 .remote_desktop
-                .set(false, true, true)
+                .set(false, true, true, false)
                 .expect("disable host");
             assert!(!state.remote_desktop.state().enabled);
 
@@ -7218,7 +8190,7 @@ mod transport {
 
             let code = state
                 .auth_manager
-                .create_scoped_pairing_code(
+                .issue_test_grant(
                     DevicePermission::Control,
                     crate::remote::auth::DeviceAccessScope::Machine,
                 )
