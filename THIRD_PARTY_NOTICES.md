@@ -36,6 +36,16 @@ unmodified **shared libraries**. Releases built without the feature do not conta
 
 FFmpeg is a trademark of Fabrice Bellard, originator of the FFmpeg project.
 
+## Bun and fap-drivers (agent runtime, macOS and Linux apps)
+
+The macOS and Linux apps carry, under their `fap` resource directory, the Bun runtime
+(https://github.com/oven-sh/bun, MIT; it statically links JavaScriptCore under LGPL-2 and other
+libraries listed in its licence) and fap-drivers
+(https://github.com/sisyphuslabs/fap-drivers, MIT). The exact versions are pinned in
+`src-tauri/resources/fap/pin.json`. Bun's licence ships as `licenses/bun-LICENSE.md`;
+fap-drivers' `LICENSE` and `THIRD_PARTY_NOTICES.md` ship inside its directory. Windows packages
+carry neither for this feature.
+
 ## OpenH264
 
 No Ferryx release contains OpenH264 on any platform. Release payloads build FFmpeg without
