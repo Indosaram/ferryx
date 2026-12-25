@@ -3603,15 +3603,14 @@ fn ample() -> crate::supervisor::lane_admission::HostReadings {
         disk_free_bytes: Some(500_000_000_000),
         memory_total_bytes: Some(64_000_000_000),
         memory_available_bytes: Some(32_000_000_000),
-        live_agent_panes: Some(2),
     }
 }
 
-/// The resource bar is checked before anything exists: a host short of disk or memory, at its
-/// agent limit, or one whose readings are unknown launches no pane and sends nothing.
+/// The resource bar is checked before anything is claimed: a host short of disk or memory, or
+/// whose readings are unknown, keeps the goal queued with the reason and starts it by itself
+/// once that clears.
 #[tokio::test]
-async fn a_host_short_of_resources_launches_no_lane() {
-    use crate::supervisor::dispatcher::LAUNCH_FAILED_CONFIG;
+async fn a_host_short_of_resources_keeps_the_goal_queued() {
     use crate::supervisor::lane_admission::{
         AdmissionLimits, FixedReadings, HostReadings, LANE_RESOURCES_LOW, LANE_RESOURCES_UNKNOWN,
     };
@@ -3632,14 +3631,7 @@ async fn a_host_short_of_resources_launches_no_lane() {
         ),
         (
             HostReadings {
-                live_agent_panes: Some(20),
-                ..ample()
-            },
-            LANE_RESOURCES_LOW,
-        ),
-        (
-            HostReadings {
-                live_agent_panes: None,
+                memory_total_bytes: None,
                 ..ample()
             },
             LANE_RESOURCES_UNKNOWN,
@@ -3663,55 +3655,32 @@ async fn a_host_short_of_resources_launches_no_lane() {
             .with_admission_limits(AdmissionLimits::default())
             .drain()
             .await;
-        let prefix = format!("{LAUNCH_FAILED_CONFIG}: {code}");
         assert!(
-            matches!(
-                &results[..],
-                [DispatchResult::Held { state: RunState::Degraded, detail, .. }]
-                    if detail.starts_with(&prefix)
-            ),
+            matches!(&results[..], [DispatchResult::Skipped { code: held, .. }] if held == code),
             "{readings:?}: {results:?}"
         );
         assert!(launcher.agents.lock().unwrap().is_empty(), "no pane opened");
         assert!(sends(&control).is_empty());
         assert_eq!(
             dispatch_state(&pool, &goal.receipt.dispatch_request_id).await,
-            "released"
+            "ready"
         );
-        let detail = goal_of(&pool, &goal.receipt.goal_id)
+        let stored = goal_of(&pool, &goal.receipt.goal_id)
             .await
             .unwrap()
-            .unwrap()
-            .state_detail
-            .unwrap_or_default();
-        assert!(
-            crate::supervisor::is_config_launch_failure(&detail),
-            "retried by the configuration sweep once the host recovers: {detail}"
-        );
-    }
+            .unwrap();
+        assert_eq!(stored.run_state, RunState::Ready);
+        assert!(stored.state_detail.unwrap_or_default().starts_with(code));
 
-    // Enough of everything launches as before.
-    let pool = owner_pool().await;
-    admitted(
-        submit_work(
-            &pool,
-            &crate::supervisor::SupervisorRuntime::of_test_thread(),
-            &actor("m-1", BODY),
-            &work(),
-        )
-        .await
-        .unwrap(),
-    );
-    let control = Arc::new(RecordingControl::observing());
-    let launcher = Arc::new(FixedLauncher::new(PANE));
-    let results = dispatcher(&pool, control.clone(), launcher.clone())
-        .with_resource_probe(Arc::new(FixedReadings(ample())))
-        .with_admission_limits(AdmissionLimits::default())
-        .drain()
-        .await;
-    assert!(
-        matches!(&results[..], [DispatchResult::Transmitted { .. }]),
-        "{results:?}"
-    );
-    assert_eq!(launcher.agents.lock().unwrap().len(), 1);
+        let results = dispatcher(&pool, control.clone(), launcher.clone())
+            .with_resource_probe(Arc::new(FixedReadings(ample())))
+            .with_admission_limits(AdmissionLimits::default())
+            .drain()
+            .await;
+        assert!(
+            matches!(&results[..], [DispatchResult::Transmitted { .. }]),
+            "{results:?}"
+        );
+        assert_eq!(launcher.agents.lock().unwrap().len(), 1);
+    }
 }

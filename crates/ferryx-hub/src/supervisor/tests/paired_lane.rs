@@ -14,9 +14,9 @@ use crate::supervisor::admission::{
     submit_work, ActorContext, OperationClass, OwnerChoices, SubmitOutcome, SubmitWork,
 };
 use crate::supervisor::dispatcher::{
-    DispatchResult, Dispatcher, LAUNCH_FAILED_CONFIG, REMOTE_LAUNCH_UNAVAILABLE,
+    DispatchResult, Dispatcher, REMOTE_LAUNCH_UNAVAILABLE,
 };
-use crate::supervisor::lane_admission::{AdmissionLimits, HostReadings};
+use crate::supervisor::lane_admission::{AdmissionLimits, HostReadings, LANE_RESOURCES_LOW};
 use crate::supervisor::*;
 
 const OWNER: &str = "qa-owner";
@@ -95,7 +95,6 @@ fn roomy() -> HostReadings {
         disk_free_bytes: Some(500_000_000_000),
         memory_total_bytes: Some(64_000_000_000),
         memory_available_bytes: Some(32_000_000_000),
-        live_agent_panes: Some(1),
     }
 }
 
@@ -216,21 +215,20 @@ async fn a_paired_host_lane_is_launched_on_that_host_from_its_own_facts() {
 
 #[tokio::test]
 async fn a_paired_host_that_cannot_launch_holds_the_goal_with_its_reason() {
-    // Short of disk on the host: held as a setup failure naming the host, nothing created.
+    // Short of disk on the host: the goal stays queued naming the host, nothing created.
     let pool = owner_pool().await;
     let (goal_id, _, _) = admit(&pool, "m-1").await;
     let control = Arc::new(RecordingControl::observing());
     let host = host();
     host.readings.lock().unwrap().disk_free_bytes = Some(1);
     let drained = scoped(host.clone(), dispatcher(&pool, control.clone()).drain()).await;
-    match drained.as_slice() {
-        [DispatchResult::Held {
-            state: RunState::Degraded,
-            detail,
-            ..
-        }] if detail.starts_with(LAUNCH_FAILED_CONFIG) && detail.contains(PAIRED) => {}
-        other => panic!("held for the host's resources: {other:?}"),
-    }
+    assert!(
+        matches!(drained.as_slice(), [DispatchResult::Skipped { code, .. }] if code == LANE_RESOURCES_LOW),
+        "queued for the host's resources: {drained:?}"
+    );
+    let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
+    assert_eq!(goal.run_state, RunState::Ready);
+    assert!(goal.state_detail.unwrap_or_default().contains(PAIRED));
     assert_eq!(
         host.calls().len(),
         1,
