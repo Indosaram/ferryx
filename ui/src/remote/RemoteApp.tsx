@@ -146,6 +146,7 @@ import {
 } from "../lib/paneChatPreferences";
 import type { AnnounceLevel } from "./chat/messages/announcer";
 import type { ChipItem, ChipSources } from "./chat/composer/chipTypes";
+import { revokeDrafts } from "./chat/composer/draftStorage";
 import type { HostSttOption } from "./chat/useMultiDictation";
 import { useReferenceImageCache, useStagedAttachmentPreviews } from "./chat/useReferenceImageCache";
 import {
@@ -2612,6 +2613,7 @@ export const RemoteHostConnection: React.FC<{
       phonePublisher.invalidate();
       accountSelectionGenerationRef.current += 1;
       accountSessionTokenRef.current = current;
+      if (current === null) revokeDrafts(window.localStorage);
       disconnect();
       setAccountSessionToken(current);
     };
@@ -2631,6 +2633,7 @@ export const RemoteHostConnection: React.FC<{
     clearAccountPreferredSessions();
     clearAccountLastSelectedTarget();
     clearStoredAccountEntitlementSnapshot(relayUrl);
+    revokeDrafts(window.localStorage);
     setAccountSessionToken(null);
     storeAccountEmail(null);
     setAccountEmail(null);
@@ -3362,6 +3365,9 @@ export const RemoteHostConnection: React.FC<{
       if (!response.ok) {
         if (response.status === 401 || response.status === 403) {
           setSignedOutNotice("This phone was signed out of your computer. Sign in to continue.");
+          // Without an account the supervisor chat runs on this very computer and stores under "direct".
+          const machineId = remoteHostStore.getState().hosts[hostId]?.machineId ?? hostId;
+          revokeDrafts(window.localStorage, accountSessionTokenRef.current === null ? [machineId, "direct"] : [machineId]);
           disconnect();
         }
         return null;
@@ -3370,7 +3376,7 @@ export const RemoteHostConnection: React.FC<{
     } catch {
       return null;
     }
-  }, [activeTunnelConnection, disconnect, relayUrl, token, transportBaseUrl]);
+  }, [activeTunnelConnection, disconnect, hostId, relayUrl, token, transportBaseUrl]);
 
   const refreshWorkspace = useCallback(async (): Promise<RemoteWorkspaceModel | null> => {
     const refreshVersion = workspaceRefreshVersionRef.current;

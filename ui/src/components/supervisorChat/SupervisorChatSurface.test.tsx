@@ -8,6 +8,7 @@ import type { ChatOp, HarnessView, MemorySync, MemorySyncHarness, MemorySyncIden
 import type { VoiceCallPort } from "../../lib/voiceCall";
 import { SUPERVISOR_HARNESS_STORAGE_KEY } from "../../lib/storageKeys";
 import { assertChatThemeHooks } from "../../remote/chat/chatThemeHookAudit";
+import { revokeDrafts } from "../../remote/chat/composer/draftStorage";
 import { createApprovalShelfItem, createGoalContractShelfItem } from "../../remote/chat/DockedDecisionShelf";
 import { RuntimeStampPill } from "./RuntimeStampPill";
 import { SupervisorChatSurface } from "./SupervisorChatSurface";
@@ -1155,6 +1156,13 @@ describe("a sent message and the stored draft", () => {
     await act(async () => answer(true));
     render(<SupervisorChatSurface client={client} variant="desktop" threadId="thr-a" />);
     expect(screen.getByTestId("chat-composer-input")).toHaveValue("deploy it");
+  });
+
+  it("is not stored again when the send is refused after the drafts were wiped", async () => {
+    const { answer } = await sendAndLeave("thr-a");
+    revokeDrafts(window.localStorage);
+    await act(async () => answer(true));
+    expect(stored()).not.toContain("deploy it");
   });
 
   it.each([

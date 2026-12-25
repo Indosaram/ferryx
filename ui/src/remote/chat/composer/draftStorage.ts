@@ -120,10 +120,29 @@ export function loadDraft(storage: Storage, target: ChatDraftTarget): StoredChat
   return { text: EMPTY_DRAFT.text, attachments: [] };
 }
 
-export function revokeDrafts(storage: Storage): void {
+let revocations = 0;
+
+/** Changes with every `revokeDrafts`: a send that began before one must not store its text after it. */
+export function draftRevocation(): number {
+  return revocations;
+}
+
+/** The host a stored key belongs to; the unconfirmed sends' suffix follows the encoded target. */
+function hostOfKey(key: string): unknown {
+  try {
+    const target: unknown = JSON.parse(decodeURIComponent(key.slice(DRAFT_KEY_PREFIX.length).replace(/\.sent$/, "")));
+    return Array.isArray(target) ? target[0] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Removes every stored draft and unconfirmed send, or only those of `hostIds`. */
+export function revokeDrafts(storage: Storage, hostIds?: readonly string[]): void {
+  revocations += 1;
   const keys = Array.from({ length: storage.length }, (_, i) => storage.key(i));
   for (const key of keys) {
-    if (key?.startsWith(DRAFT_KEY_PREFIX)) {
+    if (key?.startsWith(DRAFT_KEY_PREFIX) && (!hostIds || hostIds.some((hostId) => hostId === hostOfKey(key)))) {
       try {
         storage.removeItem(key);
       } catch {

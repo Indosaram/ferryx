@@ -21,7 +21,7 @@ import { type DecisionShelfItem } from "../../remote/chat/DockedDecisionShelf";
 import { type ChatAttachment, type ChatWorkItem, type ToolStatus } from "../../remote/chat/MobileChatComponents";
 import { MobileSheet } from "../../remote/chat/MobileSheet";
 import { imageActionHandlers } from "../../remote/chat/messages/imageActions";
-import { dropUnconfirmed, keepUnconfirmed, loadDraft, loadUnconfirmed, revokeDrafts, saveDraft, type UnconfirmedSend } from "../../remote/chat/composer/draftStorage";
+import { draftRevocation, dropUnconfirmed, keepUnconfirmed, loadDraft, loadUnconfirmed, revokeDrafts, saveDraft, type UnconfirmedSend } from "../../remote/chat/composer/draftStorage";
 import { formatDurationCompact } from "../../remote/chat/useLiveStopwatch";
 import { useStreamingTurn } from "../../remote/chat/useStreamingTurn";
 import { encodeTurnAttachment, newRequestId, type SupervisorChatClient } from "../../lib/supervisorChat";
@@ -740,12 +740,16 @@ export function SupervisorChatSurface({
   const clearStoredDraft = (threadId: string) => {
     if (typeof window !== "undefined") saveDraft(window.localStorage, storedTarget(threadId), { text: "", attachments: [] });
   };
+  // Read at the render a send starts from: once the drafts were wiped (sign-out), its text is not stored again.
+  const revocation = draftRevocation();
   /** Puts a refused message back under the bot and thread it was sent from, above anything typed since. */
   const restoreDraft = (threadId: string, text: string) => {
     if (revoked || typeof window === "undefined") return;
     const withNewer = (newer: string) => (newer ? `${text}\n${newer}` : text);
     const target = storedTarget(threadId);
-    saveDraft(window.localStorage, target, { text: withNewer(loadDraft(window.localStorage, target).text), attachments: [] });
+    if (revocation === draftRevocation()) {
+      saveDraft(window.localStorage, target, { text: withNewer(loadDraft(window.localStorage, target).text), attachments: [] });
+    }
     const shown = draftTargetRef.current;
     if (shown.supervisorId === supervisorKey && shown.threadId === threadId) setDraft(withNewer);
   };
@@ -916,7 +920,7 @@ export function SupervisorChatSurface({
         sentAt: earlier?.sentAt ?? new Date().toISOString(),
       };
       ownSends.current.set(send.requestId, { target: storedTarget(send.threadId), send: kept, images: send });
-      keepUnconfirmed(window.localStorage, storedTarget(send.threadId), kept);
+      if (revocation === draftRevocation()) keepUnconfirmed(window.localStorage, storedTarget(send.threadId), kept);
     }
     setSendingId(send.requestId);
     setSending(true);

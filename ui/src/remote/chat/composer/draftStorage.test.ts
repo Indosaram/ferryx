@@ -6,6 +6,8 @@ import {
   loadDraft,
   revokeDrafts,
   saveDraft,
+  keepUnconfirmed,
+  loadUnconfirmed,
   type ChatDraftTarget,
   type DraftAttachment,
 } from "./draftStorage";
@@ -64,6 +66,30 @@ describe("draftStorage", () => {
     expect(loadDraft(localStorage, legacyA).text).toBe("");
     expect(loadDraft(localStorage, legacyB).text).toBe("");
     expect(localStorage.getItem("ferryx.other")).toBe("keep");
+  });
+
+  it("revokes one computer's drafts and unconfirmed sends and keeps the others'", () => {
+    const other: ChatDraftTarget = { hostId: "host-2", supervisorId: "sup-1", threadId: "thread-a" };
+    const send = {
+      requestId: "req-1",
+      prompt: "private",
+      modelOverride: null,
+      effortOverride: null,
+      permissionOverride: null,
+      hadImages: false,
+      sentAt: "2026-12-25T00:00:00.000Z",
+    };
+    for (const target of [scopedSupervisor, other]) {
+      saveDraft(localStorage, target, { text: "private", attachments: [] });
+      keepUnconfirmed(localStorage, target, send);
+    }
+
+    revokeDrafts(localStorage, ["host-1"]);
+
+    expect(loadDraft(localStorage, scopedSupervisor).text).toBe("");
+    expect(loadUnconfirmed(localStorage, scopedSupervisor)).toEqual([]);
+    expect(loadDraft(localStorage, other).text).toBe("private");
+    expect(loadUnconfirmed(localStorage, other)).toEqual([send]);
   });
 
   it("isolates (hostId, supervisorId | sessionId, threadId) targets without collision", () => {

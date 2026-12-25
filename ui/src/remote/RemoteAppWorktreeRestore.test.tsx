@@ -24,6 +24,7 @@ import type {
   UseAccountWorktreesResult,
 } from "./useAccountWorktrees";
 import { remoteHostStore } from "../state/remoteHostStore";
+import { loadDraft, saveDraft, type ChatDraftTarget } from "./chat/composer/draftStorage";
 
 class MockTestWebSocket {
   static readonly CONNECTING = 0;
@@ -126,6 +127,8 @@ describe("RemoteApp Account Worktree Follow-ups: Sign-out and Worktree Reload Re
 
   it("Item A: explicit Sign out calls logoutAccountSession and clears storage even if network fetch rejects", async () => {
     storeAccountSessionToken("test-account-session-token-xyz", window.location.origin);
+    const draftTarget: ChatDraftTarget = { hostId: "mach-phone-1", supervisorId: "bot", threadId: "thr" };
+    saveDraft(localStorage, draftTarget, { text: "private", attachments: [] });
 
     const logoutSpy = vi.spyOn(accountSessionModule, "logoutAccountSession");
 
@@ -160,6 +163,7 @@ describe("RemoteApp Account Worktree Follow-ups: Sign-out and Worktree Reload Re
       expect(logoutSpy).toHaveBeenCalledWith(window.location.origin, "test-account-session-token-xyz");
       expect(getStoredAccountSessionToken(window.location.origin)).toBeNull();
     });
+    expect(loadDraft(localStorage, draftTarget).text).toBe("");
 
     unmount();
   });
