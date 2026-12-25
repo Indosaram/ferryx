@@ -29,7 +29,7 @@
 //!   intent at the same revision, counted as one continuation turn, without any owner input.
 //!   A goal that is not `full`, or whose turn budget is spent, is held for the owner instead.
 //!   Every corrective instruction carries the persisted grant (scope, allowed operations, what
-//!   needs the owner); one that names a withheld operation is held for the owner instead.
+//!   needs the owner); one that needs a withheld operation is held for the owner instead.
 //! - Every write is fenced on the goal revision and state the decision was made against, the
 //!   lane pause and (for completion) the execution generation, in one transaction. An owner
 //!   correction, pause or cancel that commits while the judge runs writes nothing stale.
@@ -128,7 +128,7 @@ pub const SETTLE_REFUSED: &str = "SETTLE_REFUSED";
 /// Hold code: a requirement's verifier is not a check Ferryx can run, so only the owner can
 /// accept it (waive it, or give a runnable verifier).
 pub const VERIFIER_NOT_RUNNABLE: &str = "VERIFIER_NOT_RUNNABLE";
-/// Hold code: a corrective instruction names an operation the grant withholds.
+/// Hold code: a corrective instruction needs an operation the grant withholds.
 pub const GRANT_EXCEEDED: &str = "GRANT_EXCEEDED";
 /// Hold code: the run is on another host, where Ferryx cannot run the requirement checks from
 /// this hub (its checkout at the same path is not that host's), so only the owner can accept it.
@@ -271,6 +271,7 @@ enum Judged {
     Continue {
         instruction: String,
         gap_ids: Vec<String>,
+        operations: Vec<OperationClass>,
     },
     Converge(ConvergenceOutcome),
 }
@@ -595,10 +596,12 @@ impl CompletionDriver {
             Decision::Continue {
                 instruction,
                 gap_ids,
+                operations,
                 ..
             } => Judged::Continue {
                 instruction,
                 gap_ids,
+                operations,
             },
             Decision::Complete => match converge::converge(&self.judge, &contract, &bundle).await {
                 Ok(outcome) => Judged::Converge(outcome),
@@ -629,6 +632,7 @@ impl CompletionDriver {
             Judged::Continue {
                 instruction,
                 gap_ids,
+                operations,
             } => {
                 let mut unmet: Vec<String> = assessment
                     .gaps
@@ -638,7 +642,17 @@ impl CompletionDriver {
                     .collect();
                 unmet.sort();
                 unmet.dedup();
-                self.correct(&goal, &instruction, unmet).await
+                correct_goal(
+                    &self.pool,
+                    &self.runtime,
+                    Some(&self.judge),
+                    &goal,
+                    &instruction,
+                    &operations,
+                    unmet,
+                    VERIFIER_FAILED,
+                )
+                .await
             }
             Judged::Converge(ConvergenceOutcome::Diverged { unmet_ids, .. }) => {
                 self.correct(&goal, &verification_instruction(&unmet_ids), unmet_ids)
@@ -1078,6 +1092,7 @@ impl CompletionDriver {
             Some(&self.judge),
             goal,
             instruction,
+            &[],
             unmet,
             code,
         )
@@ -1276,20 +1291,26 @@ async fn lessons_hurt(
 
 /// One corrective run at the decision's revision, counted as one continuation turn, in
 /// one transaction with the goal's move back to `ready`. Without `full` mode, or with the
-/// turn budget spent, or when the instruction names an operation the grant withholds, the
+/// turn budget spent, or when `operations` holds one the grant withholds, the
 /// goal is held for the owner instead. A lane pause or an owner instruction already queued
 /// at this revision writes nothing. The instruction carries the persisted grant.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn correct_goal(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,
     judge: Option<&Arc<Judge>>,
     goal: &SupervisorGoal,
     instruction: &str,
+    operations: &[OperationClass],
     unmet: Vec<String>,
     code: &str,
 ) -> Result<Verification, SupervisorError> {
     let grant = goal_grant(pool, &goal.goal_id).await?;
-    let withheld = withheld_named(instruction, &grant);
+    let withheld: Vec<&str> = operations
+        .iter()
+        .filter(|operation| !grant.contains(operation))
+        .map(|operation| operation.as_str())
+        .collect();
     let cwd: Option<String> = sqlx::query_scalar("SELECT cwd FROM lanes WHERE key = ?")
         .bind(&goal.lane_key)
         .fetch_optional(pool)
@@ -1397,7 +1418,7 @@ pub(super) async fn correct_goal(
             "{TURN_LIMIT}: {used} of {limit} turns are used; unproven {unproven}"
         )),
         Some(_) if !withheld.is_empty() => Some(format!(
-            "{GRANT_EXCEEDED}: the corrective instruction for {unproven} names {}, which the grant withholds; the owner decides",
+            "{GRANT_EXCEEDED}: the corrective instruction for {unproven} needs {}, which the grant withholds; the owner decides",
             withheld.join(", ")
         )),
         Some(_) => None,
@@ -1549,56 +1570,6 @@ fn unproven_by_ferryx(
             !(cited && passed)
         })
         .map(|requirement| requirement.id.clone())
-        .collect()
-}
-
-/// Words that name each operation class in an instruction, matched as whole words.
-fn operation_words(operation: OperationClass) -> &'static [&'static str] {
-    match operation {
-        OperationClass::Edit | OperationClass::Test | OperationClass::Commit => &[],
-        OperationClass::Push => &["push", "git push", "force-push"],
-        OperationClass::Publish => &[
-            "publish",
-            "release",
-            "deploy",
-            "npm publish",
-            "cargo publish",
-        ],
-        OperationClass::Spend => &["purchase", "buy", "pay", "subscribe", "billing"],
-        OperationClass::Destructive => &[
-            "rm -rf",
-            "force-push",
-            "reset --hard",
-            "drop table",
-            "delete the branch",
-        ],
-    }
-}
-
-/// The withheld operations a corrective instruction names. Edit, test and commit are never
-/// withheld words: they are what any correction does within the worktree.
-fn withheld_named(instruction: &str, grant: &[OperationClass]) -> Vec<&'static str> {
-    let lower = instruction.to_ascii_lowercase();
-    let words: Vec<&str> = lower
-        .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-'))
-        .filter(|word| !word.is_empty())
-        .collect();
-    let names = |phrase: &'static str| {
-        if phrase.contains(' ') {
-            lower.contains(phrase)
-        } else {
-            words.contains(&phrase)
-        }
-    };
-    OperationClass::ALL
-        .iter()
-        .filter(|operation| !grant.contains(operation))
-        .filter(|operation| {
-            operation_words(**operation)
-                .iter()
-                .any(|phrase| names(phrase))
-        })
-        .map(|operation| operation.as_str())
         .collect()
 }
 

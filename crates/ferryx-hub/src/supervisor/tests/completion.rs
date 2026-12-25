@@ -61,7 +61,9 @@ const DEADLINE: Duration = Duration::from_secs(10);
 pub(super) const ASSESS_COMPLETE: &str = r#"{"gaps":[],"decision":{"decision":"complete"}}"#;
 const ASSESS_CONTINUE: &str = r#"{"gaps":[{"id":"g1","kind":"work","requirement_ids":["r1"],"summary":"verify.sh failed"}],"decision":{"decision":"continue","instruction":"fix result.txt and rerun verify.sh","gap_ids":["g1"],"expected_change":"verify.sh exits 0","verification":"git:clean"}}"#;
 /// A continue whose instruction asks for an operation the baseline grant withholds.
-const ASSESS_PUSH: &str = r#"{"gaps":[{"id":"g1","kind":"work","requirement_ids":["r1"],"summary":"not on origin"}],"decision":{"decision":"continue","instruction":"push the fix to origin main","gap_ids":["g1"],"expected_change":"pushed","verification":"git:clean"}}"#;
+const ASSESS_PUSH: &str = r#"{"gaps":[{"id":"g1","kind":"work","requirement_ids":["r1"],"summary":"not on origin"}],"decision":{"decision":"continue","instruction":"push the fix to origin main","gap_ids":["g1"],"expected_change":"pushed","verification":"git:clean","operations":["push"]}}"#;
+/// Forbids the push instead of needing it.
+const ASSESS_NO_PUSH: &str = r#"{"gaps":[{"id":"g1","kind":"work","requirement_ids":["r1"],"summary":"not committed"}],"decision":{"decision":"continue","instruction":"commit the fix, do not push it","gap_ids":["g1"],"expected_change":"committed","verification":"git:clean"}}"#;
 /// Cites the check Ferryx ran from r1's verifier.
 pub(super) const CONVERGED: &str =
     r#"{"requirements":[{"req_id":"r1","met":true,"evidence_refs":["git:clean","sig:req:r1"]}]}"#;
@@ -1050,9 +1052,27 @@ async fn a_verifier_failure_runs_a_correction_without_the_owner_and_stops_at_the
     assert!(reflections >= 1, "the unconverged goal is reflected on");
 }
 
-/// A corrective instruction that names a withheld operation is held for the owner.
+/// A corrective instruction that only mentions a withheld operation goes to the worker.
 #[tokio::test]
-async fn a_correction_naming_a_withheld_operation_waits_for_the_owner() {
+async fn a_correction_forbidding_a_push_is_not_held() {
+    let pool = owner_pool().await;
+    let (goal, lane) = admit(&pool, "m-1", None).await;
+    let control = idle_control();
+    let dispatch = dispatcher(&pool, control.clone(), PANE);
+    dispatch.drain().await;
+    let _repo = use_clean_repo(&pool, &lane, "NOT READY").await;
+    settle(&pool, PANE, 1_000).await;
+    completion_scheduler(&pool, ScriptedModel::new(&[ASSESS_NO_PUSH]), control)
+        .tick(epoch())
+        .await
+        .unwrap();
+    let (state, detail) = goal_state(&pool, &goal).await;
+    assert_eq!(state, RunState::Ready, "{detail}");
+}
+
+/// A corrective instruction that needs a withheld operation is held for the owner.
+#[tokio::test]
+async fn a_correction_needing_a_withheld_operation_waits_for_the_owner() {
     let pool = owner_pool().await;
     let (goal, lane) = admit(&pool, "m-1", None).await;
     let control = idle_control();

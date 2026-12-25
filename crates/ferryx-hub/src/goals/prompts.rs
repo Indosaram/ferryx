@@ -20,14 +20,14 @@ pub const GAP_ASSESS_RULES: &str = "Rules:
 2. Use only attested evidence refs to judge a requirement met. An unattested ref (an agent claim or a screen excerpt) never shows a requirement met on its own.
 3. A claim of missing access without an observed attempt is a work gap, not external_input.
 4. Choices within the lane's scope are work gaps. Use external_input only for input only the owner can give.
-5. Return exactly one decision. A continue carries ONE instruction of at most 4000 characters plus the gap_ids it closes; every gap id must be a gap you listed, and every gap's requirement_ids must be contract requirement ids.
+5. Return exactly one decision. A continue carries ONE instruction of at most 4000 characters plus the gap_ids it closes; every gap id must be a gap you listed, and every gap's requirement_ids must be contract requirement ids. operations lists each of push, publish, spend and destructive the instruction tells the worker to do; one it only mentions or forbids is not listed. The owner's corrections change the contract: never ask for what they dropped.
 6. A stop reason may only be no_further_progress or high_stakes_user_required. Turn limits, delivery and evidence checks are decided by Ferryx, never by you.
 7. Output only strict JSON matching the schema below: no prose, no code fence.";
 
 /// The output schema the gap assessment must match.
 pub const GAP_ASSESS_SCHEMA: &str = r#"{"gaps":[{"id":"g1","kind":"work"|"verification"|"goal_refinement"|"external_input","requirement_ids":["r1"],"summary":"..."}],
  "decision": one of
-   {"decision":"continue","instruction":"<one next step>","gap_ids":["g1"],"expected_change":"...","verification":"<attested ref or check>"}
+   {"decision":"continue","instruction":"<one next step>","gap_ids":["g1"],"expected_change":"...","verification":"<attested ref or check>","operations":[]}
    {"decision":"stop","reason":"no_further_progress"|"high_stakes_user_required"}
    {"decision":"complete"}}"#;
 

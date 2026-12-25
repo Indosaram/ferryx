@@ -418,7 +418,7 @@ pub async fn reject_claim(
     let instruction = format!(
         "Your done claim was refused when Ferryx re-checked the work: {detail}. Fix each reason (commit any unsent work), run every done check again, and report."
     );
-    correct_goal(pool, rt, None, &goal, &instruction, unmet, SETTLE_REFUSED)
+    correct_goal(pool, rt, None, &goal, &instruction, &[], unmet, SETTLE_REFUSED)
         .await
         .map(Some)
 }

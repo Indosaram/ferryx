@@ -4,6 +4,8 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use ferryx_hub_proto::supervisor::OperationClass;
+
 use crate::error::HubError;
 
 /// Longest instruction one `continue` decision may carry.
@@ -202,6 +204,9 @@ pub enum Decision {
         gap_ids: Vec<String>,
         expected_change: String,
         verification: String,
+        /// The operations the instruction needs beyond editing, testing and committing.
+        #[serde(default)]
+        operations: Vec<OperationClass>,
     },
     Stop {
         reason: StopReason,
@@ -307,6 +312,7 @@ mod tests {
                 gap_ids: vec!["g1".into()],
                 expected_change: "tests pass".into(),
                 verification: "sig:0".into(),
+                operations: vec![OperationClass::Push],
             },
             Decision::Stop {
                 reason: StopReason::HighStakesUserRequired,
