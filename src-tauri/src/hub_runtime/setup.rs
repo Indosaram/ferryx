@@ -493,6 +493,9 @@ pub(crate) async fn run_setup_on(
     if !resuming_partial && !resume_state.completed_steps.is_empty() {
         resume_state.completed_steps.clear();
     }
+    // Only for steps that do not depend on the request: a resumed run may carry other projects or
+    // another memory choice than the one that stopped, so `setup_flags` and `map_projects`, both
+    // safe to repeat, run every time.
     let should_run = |step: &str| !resuming_partial || pending.iter().any(|s| s == step);
 
     let identity = ensure_owner(pool, slack, account).await?;
@@ -527,28 +530,21 @@ pub(crate) async fn run_setup_on(
             return Err(SetupError::StoppedAfterStep("enable_engine"));
         }
     }
-    if should_run("setup_flags") {
-        setup::set_setup_flags(pool, Some(request.import_memory)).await?;
-        super::mark_committed();
-        resume_state.mark_completed("setup_flags");
-        let (dir, snapshot) = (state_home.clone(), resume_state.clone());
-        off_runtime(move || save_setup_state_opt(dir.as_deref(), &snapshot)).await?;
-        if setup::stop_after_hook_matches("setup_flags") {
-            return Err(SetupError::StoppedAfterStep("setup_flags"));
-        }
+    setup::set_setup_flags(pool, Some(request.import_memory)).await?;
+    super::mark_committed();
+    resume_state.mark_completed("setup_flags");
+    let (dir, snapshot) = (state_home.clone(), resume_state.clone());
+    off_runtime(move || save_setup_state_opt(dir.as_deref(), &snapshot)).await?;
+    if setup::stop_after_hook_matches("setup_flags") {
+        return Err(SetupError::StoppedAfterStep("setup_flags"));
     }
-    let projects = if should_run("map_projects") {
-        let mapped = map_projects(pool, &identity.supervisor_id, request.projects).await;
-        resume_state.mark_completed("map_projects");
-        let (dir, snapshot) = (state_home.clone(), resume_state.clone());
-        off_runtime(move || save_setup_state_opt(dir.as_deref(), &snapshot)).await?;
-        if setup::stop_after_hook_matches("map_projects") {
-            return Err(SetupError::StoppedAfterStep("map_projects"));
-        }
-        mapped
-    } else {
-        Vec::new()
-    };
+    let projects = map_projects(pool, &identity.supervisor_id, request.projects).await;
+    resume_state.mark_completed("map_projects");
+    let (dir, snapshot) = (state_home.clone(), resume_state.clone());
+    off_runtime(move || save_setup_state_opt(dir.as_deref(), &snapshot)).await?;
+    if setup::stop_after_hook_matches("map_projects") {
+        return Err(SetupError::StoppedAfterStep("map_projects"));
+    }
     if env.installs_runtime() && should_run("ensure_runtime") {
         ensure_runtime(pool).await?;
         record_mhc_models(pool).await;
@@ -2721,5 +2717,60 @@ mod tests {
         let finished = setup::SetupState::load_in(&bot_home).unwrap();
         assert!(finished.is_completed("enable_engine"));
         assert!(finished.is_completed("restart_generation"));
+    }
+
+    /// A run that stopped after its projects were mapped is resumed with another project and
+    /// another memory choice: both take effect.
+    #[tokio::test]
+    async fn a_resumed_setup_applies_the_projects_and_memory_choice_of_its_own_request() {
+        let temp = tempfile::tempdir().unwrap();
+        let bot_home = temp.path().join("bot");
+        let env_file = bot_home.join("env");
+        let repo = git_repo(temp.path());
+        let pool = ferryx_hub::storage::memory().await.unwrap();
+
+        let fallback = BTreeMap::from([(
+            ferryx_hub::supervisor::setup::STOP_AFTER_ENV_KEY.to_owned(),
+            "map_projects".to_owned(),
+        )]);
+        ferryx_hub::hub_env::with_fallback(
+            fallback,
+            run_setup_on(
+                &pool,
+                &env_at(&env_file),
+                SetupRunRequest::default(),
+                &SlackOwner::default(),
+                "tester",
+                false,
+                None,
+            ),
+        )
+        .await
+        .expect_err("stop-after hook halts setup");
+        let stopped = setup::SetupState::load_in(&bot_home).unwrap();
+        assert!(stopped.is_completed("map_projects"));
+        assert!(!stopped.is_completed("restart_generation"));
+
+        let import_memory = !SetupRunRequest::default().import_memory;
+        let resumed = run_setup_on(
+            &pool,
+            &env_at(&env_file),
+            SetupRunRequest {
+                import_memory,
+                projects: vec![SetupProject {
+                    name: "qa".into(),
+                    path: repo.to_string_lossy().into_owned(),
+                }],
+            },
+            &SlackOwner::default(),
+            "tester",
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resumed["projectResults"][0]["ok"], true, "{resumed}");
+        assert_eq!(resumed["projects"], 1);
+        assert_eq!(resumed["memoryImport"]["enabled"], import_memory);
     }
 }
