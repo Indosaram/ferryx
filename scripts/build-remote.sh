@@ -9,7 +9,7 @@ scc_build_env=$(cat "$HERE/sccache/build-env.sh") || { echo "build-remote: sccac
 scc_build_env="fx_scc_sum=$(cksum <"$HERE/sccache/sccache-wrap" | tr ' ' -)
 $scc_build_env"
 # The revision the local daemon's handshake must name: DAEMON_PROTOCOL_VERSION in
-# src-tauri/src/daemon/protocol.rs. Change both together.
+# crates/ferryx-daemon-client/src/daemon/protocol.rs. Change both together.
 FX_DAEMON_PROTOCOL_VERSION=6
 # The relay transport's markers: the first line an exec'd command prints, and the line a
 # terminal-session run prints when it failed before the command could have been typed.

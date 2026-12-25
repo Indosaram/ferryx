@@ -26,7 +26,7 @@ set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib/build-host-claims.sh" || { echo "picker: claim library missing: $HERE/lib/build-host-claims.sh" >&2; exit 2; }
 # The revision the local daemon's handshake must name: DAEMON_PROTOCOL_VERSION in
-# src-tauri/src/daemon/protocol.rs. Change both together.
+# crates/ferryx-daemon-client/src/daemon/protocol.rs. Change both together.
 FX_DAEMON_PROTOCOL_VERSION=6
 MIN_FREE_GB=${MIN_FREE_GB:-8}
 MIN_DISK_GB=${MIN_DISK_GB:-15}

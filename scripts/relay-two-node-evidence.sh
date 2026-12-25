@@ -16,8 +16,6 @@
 # Exit codes: 0 every run passed, 1 a build or a run failed, 2 usage error.
 set -euo pipefail
 
-BASE_REVISION=b0ef0fb3aab55ca621ca56196a0b3c40141e5061
-
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 [ $# -le 1 ] || { echo "usage: $0 [EVIDENCE_DIR]" >&2; exit 2; }
@@ -55,17 +53,11 @@ suite() {
 
 # Builds the base revision's programs in a worktree of their own and sets FERRYX_BASE_BIN_DIR.
 build_base() {
-  git cat-file -e "$BASE_REVISION^{commit}" 2>/dev/null \
-    || git fetch --depth 1 origin "$BASE_REVISION" || return 1
-  git worktree add --detach "$base" "$BASE_REVISION" || return 1
-  git -C "$base" submodule update --init --recursive --depth 1 || return 1
-  (
-    cd "$base" || exit 1
-    export CARGO_TARGET_DIR=$base/target
-    logged base-build.log cargo build --manifest-path src-tauri/Cargo.toml --no-default-features \
-      --features server --bin ferryx-relay --bin ferryx-cli
-  ) || return 1
-  export FERRYX_BASE_BIN_DIR=$base/target/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}debug
+  logged base-build.log bash "$root/scripts/relay-base-programs.sh" "$base" || return 1
+  # The programs' directory is the last line of the build, before the log's own exit line.
+  FERRYX_BASE_BIN_DIR=$(grep -E '^/.*/debug$' "$out/base-build.log" | tail -1)
+  export FERRYX_BASE_BIN_DIR
+  [ -n "$FERRYX_BASE_BIN_DIR" ]
 }
 
 clone=$(dirname "$(cd "$(git rev-parse --git-common-dir)" && pwd)")
