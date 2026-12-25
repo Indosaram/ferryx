@@ -5,7 +5,8 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdir
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { MACOS_DRIVER_INSTALLER, REPO_ROOT, SIGNED_MANIFEST, defaultVerifiers, driverTarget, stageMicDrivers } from "./stage-mic-drivers.mjs";
+import { pathToFileURL } from "node:url";
+import { MACOS_DRIVER_INSTALLER, REPO_ROOT, SIGNED_MANIFEST, defaultVerifiers, driverTarget, macosBuildInputs, stageMicDrivers } from "./stage-mic-drivers.mjs";
 
 const STAGE_BIN = join(REPO_ROOT, "scripts/drivers/stage-mic-drivers.mjs");
 const TREE = "1111111111111111111111111111111111111111";
@@ -173,7 +174,7 @@ test("a package signed from older driver source is rejected", (t) => {
 
 /**
  * Stages a package signed from the first commit of a driver repository whose second commit writes
- * `changed` under `source`.
+ * `changed` under `source`. It stages in a shallow clone, which has no object of the signed source.
  */
 function stageAfterChange(t, { platform, source, target, files, changed }) {
   const root = tempDir(t);
@@ -184,11 +185,15 @@ function stageAfterChange(t, { platform, source, target, files, changed }) {
   gitIn(repo, "init", "--quiet");
   gitIn(repo, "add", ".");
   gitIn(repo, "commit", "--quiet", "-m", "driver");
-  signedPackage(join(root, "signed"), platform, files, { sourceTree: gitIn(repo, "rev-parse", `HEAD:${source}`) });
+  const sourceTree = gitIn(repo, "rev-parse", `HEAD:${source}`);
+  const buildInputs = platform === "macos" ? macosBuildInputs(repo, sourceTree) : undefined;
+  signedPackage(join(root, "signed"), platform, files, { sourceTree, buildInputs });
   for (const path of changed) writeFile(join(repo, source, path), "changed after signing");
   gitIn(repo, "add", ".");
   gitIn(repo, "commit", "--quiet", "-m", "change");
-  return stage(root, target, { repoRoot: repo, sourceTree: undefined });
+  const clone = join(root, "clone");
+  gitIn(repo, "clone", "--quiet", "--depth", "1", pathToFileURL(repo).href, clone);
+  return stage(root, target, { repoRoot: clone, sourceTree: undefined });
 }
 
 const macosDriver = {
@@ -207,16 +212,23 @@ test("a macOS driver is rejected when anything else changed after signing", (t) 
   for (const path of ["FerryxMic/src/driver.cpp", "FerryxMic/build.sh", "third_party/libASPL/src/Device.cpp", "FerryxMic/src/install.sh", "install.sh"]) {
     assert.throws(
       () => stageAfterChange(t, { ...macosDriver, changed: ["FerryxMic/install.sh", path] }),
-      (error) => error.message.includes(`(changed: ${path})`) && /sign the current driver again/.test(error.message),
+      /sign the current driver again/,
       path,
     );
   }
 });
 
-test("a macOS driver whose recorded source tree is not in the clone is rejected", (t) => {
+test("a macOS driver without a build input id is valid only for the very tree it was signed from", (t) => {
   const root = tempDir(t);
   signedPackage(join(root, "signed"), "macos", macosDriver.files, { sourceTree: "2".repeat(40) });
-  assert.throws(() => stage(root, "aarch64-apple-darwin"), /cannot compare them.*sign the current driver again/s);
+  assert.throws(() => stage(root, "aarch64-apple-darwin"), /sign the current driver again/);
+});
+
+test("CLI: prints the build input id the macOS signing script records", () => {
+  const tree = gitIn(REPO_ROOT, "rev-parse", "HEAD:drivers/macos");
+  const res = spawnSync("bun", [STAGE_BIN, "--macos-build-inputs", tree], { encoding: "utf8" });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.stdout.trim(), macosBuildInputs(REPO_ROOT, tree));
 });
 
 test("a Windows driver is rejected when any source file changed after signing", (t) => {

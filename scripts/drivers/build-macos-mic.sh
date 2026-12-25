@@ -84,9 +84,11 @@ case "$identity" in
   *) die "identity '$identity' is not a Developer ID Application identity" ;;
 esac
 [ -n "$profile" ] || die "no notarytool keychain profile: pass --notary-profile or set FERRYX_NOTARY_PROFILE"
-for tool in codesign ditto lipo plutil spctl xcrun shasum git; do
+for tool in codesign ditto lipo plutil spctl xcrun shasum git bun; do
   command -v "$tool" >/dev/null 2>&1 || die "$tool not found"
 done
+# What a later checkout must still have for the signed driver to stay valid.
+build_inputs=$(bun "$repo/scripts/drivers/stage-mic-drivers.mjs" --macos-build-inputs "$source_tree")
 identities=$(security find-identity -v -p codesigning)
 grep -Fq "\"$identity\"" <<<"$identities" \
   || die "identity '$identity' is not in the keychain (or its private key is missing)"
@@ -143,6 +145,7 @@ cat >"$work/stage/ferryxmic-signed.json" <<EOF
   "signing": "developer-id-notarized",
   "driverVersion": "$version",
   "sourceTree": "$source_tree",
+  "buildInputs": "$build_inputs",
   "notarySubmission": "$submission",
   "signedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "files": {$files_json

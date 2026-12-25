@@ -4,6 +4,7 @@
   "signing": "developer-id-notarized",
   "driverVersion": "1.0.0",
   "sourceTree": "40a53170a83f5c9e1df8e6842e863394da7dadba",
+  "buildInputs": "46a91c394f88d9f70181eab3c6b213c979d894397afd0436ef37a1cfdf17338b",
   "notarySubmission": "602cfc41-ab13-4174-aa49-5a3f707959bd",
   "signedAt": "2026-12-21T20:47:53Z",
   "files": {
