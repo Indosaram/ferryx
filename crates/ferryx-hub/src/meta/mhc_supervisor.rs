@@ -136,6 +136,15 @@ pub enum MhcStreamEvent {
     },
 }
 
+/// What an owner's turn carries besides its text.
+#[derive(Clone, Default)]
+pub struct TurnExtras {
+    pub images: Vec<crate::harness::TurnImage>,
+    /// The model the owner chose for this turn, as `(provider, model id)`. The session returns to
+    /// the default model on its next turn.
+    pub model: Option<(String, String)>,
+}
+
 /// Outcome of [`MhcSupervisor::converse_stream`]: either a completed reply or a graceful
 /// cancellation carrying any partial text streamed before abort.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1058,6 +1067,7 @@ impl MhcSupervisor {
         scope: &ConversationScope,
         turn: Option<u64>,
         message: &str,
+        extras: TurnExtras,
         skip_owner_memory: bool,
         on_event: Arc<dyn Fn(MhcStreamEvent) + Send + Sync>,
         cancel: crate::supervisor_chat::cancel::TurnCancelHandle,
@@ -1125,6 +1135,7 @@ impl MhcSupervisor {
             self.inner.clone().run_stream(
                 SessionRole::Conversation(scope.clone()),
                 message,
+                extras,
                 Lease::Exclusive { _guard: guard },
                 hub_cancel,
                 epoch,
@@ -1554,6 +1565,7 @@ mod stream_tests {
                 &scope,
                 None,
                 "RECORD_BLOCK",
+                TurnExtras::default(),
                 true,
                 Arc::new(move |ev| sink.lock().unwrap().push(ev)),
                 cancel,
@@ -1568,6 +1580,46 @@ mod stream_tests {
                 .iter()
                 .any(|ev| matches!(ev, MhcStreamEvent::TextDelta(text) if text.contains("seen"))),
             "{collected:?}"
+        );
+    }
+
+    /// An owner's picture and chosen model go to the supervisor's own session, not to another
+    /// model call.
+    #[tokio::test]
+    async fn converse_stream_sends_the_owners_images_and_model_to_the_engine() {
+        let harness = tests::Harness::new("stream-extras", tests::all_capabilities());
+        let supervisor = harness.supervisor();
+        let scope = ConversationScope {
+            project_id: None,
+            channel_key: "chat:thr-extras".to_owned(),
+        };
+        let cancel = TurnCancellationRegistry::new().register("thr-extras", "req-1");
+        let (_gen_tx, gen_rx) = watch::channel(false);
+        supervisor
+            .converse_stream(
+                &scope,
+                None,
+                "what is this?",
+                TurnExtras {
+                    images: vec![crate::harness::TurnImage {
+                        mime: "image/png".to_owned(),
+                        bytes: b"png".to_vec(),
+                    }],
+                    model: Some(("gateway".to_owned(), "vision".to_owned())),
+                },
+                true,
+                Arc::new(|_| {}),
+                cancel,
+                gen_rx,
+            )
+            .await
+            .unwrap();
+        let moved = harness.peer.of_type("set_model");
+        assert_eq!(moved[0]["provider"], "gateway");
+        assert_eq!(moved[0]["modelId"], "vision");
+        assert_eq!(
+            harness.peer.of_type("prompt")[0]["images"],
+            serde_json::json!([{"type": "image", "data": "cG5n", "mimeType": "image/png"}])
         );
     }
 
@@ -1590,6 +1642,7 @@ mod stream_tests {
                     &scope_task,
                     None,
                     "HANG stream",
+                    TurnExtras::default(),
                     true,
                     Arc::new(|_| {}),
                     cancel,
@@ -1638,6 +1691,7 @@ mod stream_tests {
                     &scope_task,
                     None,
                     "HANG gen",
+                    TurnExtras::default(),
                     true,
                     Arc::new(|_| {}),
                     cancel,

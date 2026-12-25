@@ -7,6 +7,7 @@ impl Inner {
         &self,
         engine: &Engine,
         spec: &RoleSpec,
+        chosen: Option<&(String, String)>,
     ) -> Result<OpenSession, SupervisorFault> {
         // The lead opens with the recovery summary the hub built, refreshed after compaction.
         let mut scoped = spec.clone();
@@ -27,7 +28,7 @@ impl Inner {
         }
         if spec.durable {
             if let Some(open) = engine.live_handle(&spec.key) {
-                return Ok(self.on_default_model(engine, spec, open).await);
+                return self.on_model(engine, spec, open, chosen).await;
             }
         }
         let persisted = if spec.durable {
@@ -99,27 +100,33 @@ impl Inner {
             }
             engine.handles().insert(spec.key.clone(), open.clone());
         }
-        Ok(self.on_default_model(engine, spec, open).await)
+        self.on_model(engine, spec, open, chosen).await
     }
 
-    /// Moves a role's session onto the default model mhc's settings name now. A resumed
+    /// Moves a role's session onto the model `chosen` for this turn, or else onto the default
+    /// model mhc's settings name now. A resumed
     /// session keeps the model it last ran on (mhc ignores the default, and any model named in
     /// `open_session`, for a session with history), so without this a role that once fell back,
     /// or was opened under an earlier default, stays on that model for good. A refused switch is
     /// logged and tried again on the next turn; the session answers on its own model meanwhile.
-    async fn on_default_model(
+    /// A refused `chosen` model fails the turn: the owner asked for that model, not another one.
+    async fn on_model(
         &self,
         engine: &Engine,
         spec: &RoleSpec,
         mut open: OpenSession,
-    ) -> OpenSession {
-        let Some(default) = self.profile.default_model().await else {
-            return open;
+        chosen: Option<&(String, String)>,
+    ) -> Result<OpenSession, SupervisorFault> {
+        let wanted = match chosen {
+            Some(chosen) => Some(chosen.clone()),
+            None => self.profile.default_model().await,
         };
-        let (provider, model) = &default;
+        let Some((provider, model)) = &wanted else {
+            return Ok(open);
+        };
         let name = format!("{provider}/{model}");
         if open.model.as_deref() == Some(name.as_str()) {
-            return open;
+            return Ok(open);
         }
         let command = json!({"type": "set_model", "sessionId": open.handle, "provider": provider, "modelId": model});
         match engine
@@ -128,7 +135,7 @@ impl Inner {
             .await
         {
             Ok(_) => {
-                tracing::info!(role = %spec.key, from = ?open.model, to = %name, "a supervisor session moved to the default model");
+                tracing::info!(role = %spec.key, from = ?open.model, to = %name, "a supervisor session changed model");
                 open.model = Some(name);
                 if spec.durable {
                     engine.handles().insert(spec.key.clone(), open.clone());
@@ -136,10 +143,13 @@ impl Inner {
             }
             Err(error) => {
                 let fault = request_fault("set_model", error);
+                if chosen.is_some() {
+                    return Err(fault);
+                }
                 tracing::warn!(%fault, role = %spec.key, current = ?open.model, default = %name, "a supervisor session stays off the default model");
             }
         }
-        open
+        Ok(open)
     }
 
     /// Runs one turn in its own task, which owns the lease until any abort drain is done.
@@ -157,7 +167,16 @@ impl Inner {
     ) -> TurnResult {
         match self
             .run_stream(
-                role, message, lease, cancel, epoch, deadline, None, None, None,
+                role,
+                message,
+                TurnExtras::default(),
+                lease,
+                cancel,
+                epoch,
+                deadline,
+                None,
+                None,
+                None,
             )
             .await
         {
@@ -172,6 +191,7 @@ impl Inner {
         self: Arc<Self>,
         role: SessionRole,
         message: String,
+        extras: TurnExtras,
         lease: Lease,
         cancel: watch::Receiver<u64>,
         epoch: u64,
@@ -215,6 +235,7 @@ impl Inner {
                     .execute(
                         &spec,
                         &message,
+                        &extras,
                         TurnLink {
                             cancel: &mut cancel,
                             epoch,
@@ -300,6 +321,7 @@ impl Inner {
         self: &Arc<Self>,
         spec: &RoleSpec,
         message: &str,
+        extras: &TurnExtras,
         mut link: TurnLink<'_>,
         call: &mut crate::usage::ModelCall,
         written: Option<&Arc<std::sync::atomic::AtomicBool>>,
@@ -379,7 +401,7 @@ impl Inner {
             }
             Err(fault) => return (Err(fault), None),
         };
-        let session = match self.session(&engine, spec).await {
+        let session = match self.session(&engine, spec, extras.model.as_ref()).await {
             Ok(session) => session,
             Err(fault) => return (Err(fault), None),
         };
@@ -396,8 +418,13 @@ impl Inner {
             live.since = Some(engine.client.position());
         }
         let client = engine.client.clone();
+        let mut command =
+            json!({"type": "prompt", "sessionId": handle, "message": escape_command(message)});
+        if !extras.images.is_empty() {
+            command["images"] = extras.images.iter().map(image_content).collect();
+        }
         let prompt = client.request_at_tracked(
-            json!({"type": "prompt", "sessionId": handle, "message": escape_command(message)}),
+            command,
             self.profile.config.timeouts.request,
             written.cloned(),
         );
@@ -770,4 +797,14 @@ impl Inner {
             tracing::warn!(fault = %request_fault("extension_request", error), "a supervisor work reply was not delivered");
         }
     }
+}
+
+/// The engine's image content block for one attached image.
+fn image_content(image: &crate::harness::TurnImage) -> Value {
+    use base64::Engine as _;
+    json!({
+        "type": "image",
+        "data": base64::engine::general_purpose::STANDARD.encode(&image.bytes),
+        "mimeType": image.mime,
+    })
 }

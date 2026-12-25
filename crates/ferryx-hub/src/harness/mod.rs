@@ -444,7 +444,8 @@ fn check_turn_options(
     image_count: usize,
 ) -> Result<()> {
     let entry = model.and_then(|m| find_model(kind, m));
-    if image_count > 0 && !entry.as_ref().is_some_and(|e| e.images) {
+    // The supervisor engine knows its own models and answers for what they take.
+    if kind != HarnessKind::Mhc && image_count > 0 && !entry.as_ref().is_some_and(|e| e.images) {
         return Err(HubError::message(format!(
             "model '{}' on a {} harness does not accept images",
             model.unwrap_or("default"),
@@ -848,61 +849,19 @@ fn stamp_from_row(row: StampRow) -> Result<RuntimeStamp> {
     })
 }
 
-/// Returns whether a turn for `profile` with the given overrides will delegate to the retained
-/// `MhcSupervisor` engine (rather than a stateless CLI subprocess or `RpcModel` fallback).
-pub(crate) fn will_use_retained_mhc(
-    profile: &HarnessProfile,
-    model_override: Option<&str>,
-    workspace_path: Option<&str>,
-    effective_permission: PermissionMode,
-    has_images: bool,
-) -> bool {
-    profile.kind == HarnessKind::Mhc
-        && mhc_delegation_fallback_reason(
-            profile,
-            model_override.is_some(),
-            workspace_path.is_some(),
-            effective_permission,
-            has_images,
-            crate::meta::mhc_supervisor::installed().is_some(),
-        )
-        .is_none()
-}
-
-fn mhc_delegation_fallback_reason(
-    profile: &HarnessProfile,
-    has_model_override: bool,
-    has_workspace_path: bool,
-    effective_permission: PermissionMode,
-    has_images: bool,
-    has_installed_mhc: bool,
-) -> Option<&'static str> {
-    if crate::hub_env::var("FERRYX_HUB_MHC_RETAINED_HARNESS")
-        .ok()
-        .as_deref()
-        == Some("0")
-    {
-        return Some("disabled_by_env");
+/// The model an owner chose for a supervisor turn, written `provider/model`.
+fn chosen_model(chosen: Option<&str>) -> Result<Option<(String, String)>> {
+    let Some(chosen) = chosen.map(str::trim).filter(|chosen| !chosen.is_empty()) else {
+        return Ok(None);
+    };
+    match chosen.split_once('/') {
+        Some((provider, model)) if !provider.is_empty() && !model.is_empty() => {
+            Ok(Some((provider.to_owned(), model.to_owned())))
+        }
+        _ => Err(HubError::message(format!(
+            "'{chosen}' does not name a supervisor model; choose one as provider/model"
+        ))),
     }
-    if !has_installed_mhc {
-        return Some("mhc_not_installed");
-    }
-    if has_model_override {
-        return Some("model_override");
-    }
-    if profile.byok_env_var.is_some() {
-        return Some("byok_env_var");
-    }
-    if has_workspace_path {
-        return Some("workspace_path");
-    }
-    if effective_permission != PermissionMode::Supervised {
-        return Some("non_supervised_permission");
-    }
-    if has_images {
-        return Some("images_attached");
-    }
-    None
 }
 
 async fn wait_generation_cancel(rx: &mut watch::Receiver<bool>) {
@@ -1038,7 +997,6 @@ pub async fn execute_turn_with_control(
         .clone()
         .or_else(|| profile.default_model.clone());
     let effective_permission = req.permission_override.unwrap_or(profile.permission_mode);
-    let had_images = !req.images.is_empty();
     check_turn_options(
         profile.kind,
         effective_model.as_deref(),
@@ -1061,7 +1019,12 @@ pub async fn execute_turn_with_control(
         created_at: now_rfc3339(),
     };
     record_runtime_stamp(pool, &stamp).await?;
-    let images = TurnImageDir::write(std::mem::take(&mut req.images)).await?;
+    // The supervisor engine takes images in the turn itself; a CLI reads them from files.
+    let images = if profile.kind == HarnessKind::Mhc {
+        None
+    } else {
+        TurnImageDir::write(std::mem::take(&mut req.images)).await?
+    };
 
     let started = Instant::now();
     #[cfg(test)]
@@ -1094,153 +1057,115 @@ pub async fn execute_turn_with_control(
 
     let run: Result<CliExecutionOutcome> = match profile.kind {
         HarnessKind::Mhc => {
-            let installed_mhc = crate::meta::mhc_supervisor::installed();
-            let fallback_reason = mhc_delegation_fallback_reason(
-                &profile,
-                req.model_override.is_some(),
-                req.workspace_path.is_some(),
-                effective_permission,
-                had_images,
-                installed_mhc.is_some(),
-            );
-            let combined_prompt = match req.system_context.as_deref() {
-                Some(ctx) if !ctx.trim().is_empty() => format!("{ctx}\n\n{}", req.prompt),
-                _ => req.prompt.clone(),
-            };
-            if let (None, Some(mhc)) = (fallback_reason, installed_mhc) {
-                let channel_key = format!("chat:{}", req.thread_id);
-                let scope = crate::meta::mhc_profile::ConversationScope {
-                    project_id: None,
-                    channel_key: channel_key.clone(),
-                };
-                let guard = crate::supervisor::app_work::AppTurnGuard::begin_on(
-                    &mhc.turns(),
-                    crate::supervisor::app_work::OwnerChannel {
-                        channel_key: std::borrow::Cow::Owned(channel_key),
-                        adapter: crate::supervisor::ChannelProvider::Desktop,
-                        owner_authored: !req.tainted,
-                    },
-                    req.request_id.as_deref().unwrap_or(&req.turn_id),
-                    &req.prompt,
-                );
-                let recorded_tools: Arc<Mutex<Vec<SupervisorToolCall>>> =
-                    Arc::new(Mutex::new(Vec::new()));
-                let mhc_on_event: Arc<
-                    dyn Fn(crate::meta::mhc_supervisor::MhcStreamEvent) + Send + Sync,
-                > = {
-                    let on_event = Arc::clone(&on_event);
-                    let recorded_tools = Arc::clone(&recorded_tools);
-                    Arc::new(move |ev| {
-                        let mapped = match ev {
-                            crate::meta::mhc_supervisor::MhcStreamEvent::TextDelta(delta) => {
-                                HarnessStreamEvent::TextDelta(delta)
-                            }
-                            crate::meta::mhc_supervisor::MhcStreamEvent::ToolStart {
-                                call_id,
-                                name,
-                                summary,
-                            } => HarnessStreamEvent::ToolStart {
-                                call_id,
-                                name,
-                                summary,
-                            },
-                            crate::meta::mhc_supervisor::MhcStreamEvent::ToolEnd {
-                                call_id,
-                                name,
-                                ok,
-                                summary,
-                            } => HarnessStreamEvent::ToolEnd {
-                                call_id,
-                                name,
-                                ok,
-                                summary,
-                            },
-                        };
-                        record_tool_call_event(&recorded_tools, &mapped);
-                        on_event(mapped);
-                    })
-                };
-                let mhc_result = mhc
-                    .converse_stream(
-                        &scope,
-                        Some(guard.token()),
-                        &combined_prompt,
-                        true,
-                        mhc_on_event,
-                        cancel,
-                        generation_cancel,
-                    )
-                    .await;
-                drop(guard);
-                let tool_calls = recorded_tools
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                match mhc_result {
-                    Ok(crate::meta::mhc_supervisor::MhcStreamOutcome::Completed(reply)) => {
-                        Ok(CliExecutionOutcome::Completed {
-                            reply,
-                            exit_code: 0,
-                            tool_calls,
-                        })
-                    }
-                    Ok(crate::meta::mhc_supervisor::MhcStreamOutcome::Cancelled {
-                        partial_reply,
-                    }) => Ok(CliExecutionOutcome::Cancelled {
-                        partial_reply,
-                        tool_calls,
-                    }),
-                    Err(fault) => Err(HubError::from(fault)),
-                }
-            } else {
-                let reason = fallback_reason.unwrap_or("mhc_not_installed");
-                tracing::info!(
-                    harness_id = %profile.id,
-                    thread_id = %req.thread_id,
-                    delegation_fallback_reason = reason,
-                    "mhc harness bypassing retained supervisor delegation"
-                );
-                #[cfg(feature = "hub-slack")]
-                {
-                    let model_client = crate::meta::backend::RpcModel::new(&profile.command);
-                    let call = model_client.complete_with(
-                        &combined_prompt,
-                        effective_model.as_deref(),
-                        &[],
+            let mhc = crate::meta::mhc_supervisor::installed().ok_or_else(|| {
+                HubError::from(crate::meta::mhc_fault::SupervisorFault::NotRunning {
+                    detail: "the supervisor engine has not started on this computer".to_owned(),
+                })
+            });
+            // The engine works in its own folder, so the conversation's folder is told in the turn.
+            let work_folder = req
+                .workspace_path
+                .as_deref()
+                .map(|path| format!("The owner's work folder for this conversation: {path}"));
+            let combined_prompt = [req.system_context.as_deref(), work_folder.as_deref()]
+                .into_iter()
+                .flatten()
+                .filter(|part| !part.trim().is_empty())
+                .chain([req.prompt.as_str()])
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            match (mhc, chosen_model(req.model_override.as_deref())) {
+                (Err(error), _) | (_, Err(error)) => Err(error),
+                (Ok(mhc), Ok(model)) => {
+                    let extras = crate::meta::mhc_supervisor::TurnExtras {
+                        images: std::mem::take(&mut req.images),
+                        model,
+                    };
+                    let channel_key = format!("chat:{}", req.thread_id);
+                    let scope = crate::meta::mhc_profile::ConversationScope {
+                        project_id: None,
+                        channel_key: channel_key.clone(),
+                    };
+                    let guard = crate::supervisor::app_work::AppTurnGuard::begin_on(
+                        &mhc.turns(),
+                        crate::supervisor::app_work::OwnerChannel {
+                            channel_key: std::borrow::Cow::Owned(channel_key),
+                            adapter: crate::supervisor::ChannelProvider::Desktop,
+                            owner_authored: !req.tainted,
+                        },
+                        req.request_id.as_deref().unwrap_or(&req.turn_id),
+                        &req.prompt,
                     );
-                    tokio::select! {
-                        biased;
-                        () = cancel.cancelled() => Ok(CliExecutionOutcome::Cancelled {
-                            partial_reply: String::new(),
-                            tool_calls: Vec::new(),
-                        }),
-                        () = wait_generation_cancel(&mut generation_cancel) => Ok(CliExecutionOutcome::Cancelled {
-                            partial_reply: String::new(),
-                            tool_calls: Vec::new(),
-                        }),
-                        () = tokio::time::sleep(req.timeout) => Err(HubError::message(format!(
-                            "harness '{}' timed out after {}s",
-                            profile.id,
-                            req.timeout.as_secs()
-                        ))),
-                        res = call => res.map(|reply| {
-                            if !reply.is_empty() {
-                                on_event(HarnessStreamEvent::TextDelta(reply.clone()));
-                            }
-                            CliExecutionOutcome::Completed {
+                    let recorded_tools: Arc<Mutex<Vec<SupervisorToolCall>>> =
+                        Arc::new(Mutex::new(Vec::new()));
+                    let mhc_on_event: Arc<
+                        dyn Fn(crate::meta::mhc_supervisor::MhcStreamEvent) + Send + Sync,
+                    > = {
+                        let on_event = Arc::clone(&on_event);
+                        let recorded_tools = Arc::clone(&recorded_tools);
+                        Arc::new(move |ev| {
+                            let mapped = match ev {
+                                crate::meta::mhc_supervisor::MhcStreamEvent::TextDelta(delta) => {
+                                    HarnessStreamEvent::TextDelta(delta)
+                                }
+                                crate::meta::mhc_supervisor::MhcStreamEvent::ToolStart {
+                                    call_id,
+                                    name,
+                                    summary,
+                                } => HarnessStreamEvent::ToolStart {
+                                    call_id,
+                                    name,
+                                    summary,
+                                },
+                                crate::meta::mhc_supervisor::MhcStreamEvent::ToolEnd {
+                                    call_id,
+                                    name,
+                                    ok,
+                                    summary,
+                                } => HarnessStreamEvent::ToolEnd {
+                                    call_id,
+                                    name,
+                                    ok,
+                                    summary,
+                                },
+                            };
+                            record_tool_call_event(&recorded_tools, &mapped);
+                            on_event(mapped);
+                        })
+                    };
+                    let mhc_result = mhc
+                        .converse_stream(
+                            &scope,
+                            Some(guard.token()),
+                            &combined_prompt,
+                            extras,
+                            true,
+                            mhc_on_event,
+                            cancel,
+                            generation_cancel,
+                        )
+                        .await;
+                    drop(guard);
+                    let tool_calls = recorded_tools
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    match mhc_result {
+                        Ok(crate::meta::mhc_supervisor::MhcStreamOutcome::Completed(reply)) => {
+                            Ok(CliExecutionOutcome::Completed {
                                 reply,
                                 exit_code: 0,
-                                tool_calls: Vec::new(),
-                            }
+                                tool_calls,
+                            })
+                        }
+                        Ok(crate::meta::mhc_supervisor::MhcStreamOutcome::Cancelled {
+                            partial_reply,
+                        }) => Ok(CliExecutionOutcome::Cancelled {
+                            partial_reply,
+                            tool_calls,
                         }),
+                        Err(fault) => Err(HubError::from(fault)),
                     }
-                }
-                #[cfg(not(feature = "hub-slack"))]
-                {
-                    let _ = (&combined_prompt, &cancel, &mut generation_cancel, &on_event);
-                    Err(HubError::message(format!(
-                        "CAPABILITY_UNAVAILABLE: retained mhc supervisor unavailable ({reason}) and RpcModel requires hub-slack"
-                    )))
                 }
             }
         }
@@ -2646,9 +2571,10 @@ mod tests {
         let effort = check_turn_options(codex, luna, Some("ultra"), 0);
         let effort = effort.unwrap_err().to_string();
         assert!(effort.contains("takes effort low/medium/high/xhigh/max"));
-        let mhc = check_turn_options(HarnessKind::Mhc, Some("any"), None, 1);
-        let mhc = mhc.unwrap_err().to_string();
-        assert!(mhc.contains("does not accept images"));
+        let open_code = check_turn_options(HarnessKind::OpenCode, Some("any"), None, 1);
+        let open_code = open_code.unwrap_err().to_string();
+        assert!(open_code.contains("does not accept images"));
+        assert!(check_turn_options(HarnessKind::Mhc, None, None, 1).is_ok());
         let no_model = check_turn_options(HarnessKind::ClaudeCode, None, None, 1);
         assert!(no_model.is_err());
         // A model the kind does not list passes its effort only to an `{effort}` template.
@@ -2658,6 +2584,16 @@ mod tests {
         assert_eq!(image("image/svg+xml", b"").extension(), "svg");
         assert_eq!(image("image/jpeg", b"").extension(), "jpg");
         assert_eq!(image("image/", b"").extension(), "img");
+    }
+
+    #[test]
+    fn a_supervisor_model_is_chosen_as_provider_and_id() {
+        assert_eq!(chosen_model(None).unwrap(), None);
+        assert_eq!(
+            chosen_model(Some("gateway/openai/gpt-6")).unwrap(),
+            Some(("gateway".to_owned(), "openai/gpt-6".to_owned()))
+        );
+        assert!(chosen_model(Some("gpt-6")).is_err());
     }
 
     /// A Codex-kind turn with an effort and two images runs the CLI with `-m`, the effort config,

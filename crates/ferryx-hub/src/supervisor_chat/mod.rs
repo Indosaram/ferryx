@@ -1444,15 +1444,10 @@ async fn run_claimed_turn(
         let profile = harness::get_harness(pool, &effective_harness_id)
             .await
             .map_err(hub_failure)?;
-        let retained_mhc = profile.as_ref().is_some_and(|p| {
-            harness::will_use_retained_mhc(
-                p,
-                effective_model.as_deref(),
-                thread.workspace_path.as_deref(),
-                effective_permission,
-                !images.is_empty(),
-            )
-        });
+        // The supervisor's own session already holds the conversation.
+        let retained_mhc = profile
+            .as_ref()
+            .is_some_and(|p| p.kind == harness::HarnessKind::Mhc);
         let harness_switched = prior_rows
             .iter()
             .rev()
