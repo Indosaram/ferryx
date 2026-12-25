@@ -3,8 +3,6 @@
 //! runs the turn.
 use std::time::Duration;
 
-use tokio::sync::mpsc::UnboundedSender;
-
 use crate::error::{HubError, Result};
 
 /// mhc's prompt rejection while a compaction owns admission; the prompt was not taken.
@@ -53,15 +51,12 @@ pub const ACK_TIMEOUT_DEDUP_TAG: &str = "ack_timeout";
 
 #[derive(Debug, Clone, Default)]
 pub struct TurnRequest {
-    /// Opaque mhc sessionFile path, stored in legacy omo_thread_id metadata.
+    /// The harness thread to continue.
     pub thread_id: Option<String>,
     pub system_prompt: Option<String>,
     pub model: Option<String>,
     pub toolsets: Option<Vec<String>>,
     pub text: String,
-    /// Where replies of runs the engine starts after this turn (background completion wakes)
-    /// go. With a sink the engine stays up while the session waits on background work.
-    pub followups: Option<UnboundedSender<String>>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnOutcome {

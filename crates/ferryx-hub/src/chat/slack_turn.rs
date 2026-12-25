@@ -1,12 +1,13 @@
-//! Slack message → mhc RPC turn → threaded Slack reply.
+//! Slack message → agent turn → threaded Slack reply. The owner's messages are the supervisor's;
+//! everyone else's run here as restricted turns ([`crate::supervisor::restricted`]).
 //!
 //! Admission mirrors omo-gateway's `map_event`: only allowed users (`SLACK_ALLOWED_USERS` and
 //! the configured hub owner; with neither, nobody); DMs always; in channels, an `app_mention`, any message in a
 //! free-response channel (`SLACK_HOME_CHANNEL`, `SLACK_FREE_RESPONSE_CHANNELS`), or a reply in a
 //! thread the bot already talks in. A top-level channel message roots its own thread.
 //!
-//! The session key is omo-gateway's, so a Slack thread omo already answered resumes the same
-//! engine thread (`metadata.omo_thread_id` in `sessions`). One turn per session runs at a time.
+//! The session key is omo-gateway's. A session keeps the harness thread of its restricted turns
+//! (`metadata.guest_thread` in `sessions`). One turn per session runs at a time.
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{json, Value};
@@ -17,11 +18,12 @@ use crate::supervisor::ChannelProvider;
 use super::session::{SessionKey, SessionState};
 use crate::error::Result;
 use super::turn_outcome::{self, TurnRequest};
-use crate::meta::omo_client::{self, OmoClientConfig};
+use crate::harness::profiles::Unattendee;
+use crate::supervisor::core_agent::{self, AgentCore};
+use crate::supervisor::obligations::OwnerLanguage;
+use crate::supervisor::restricted::{self, RestrictedTurn};
 use crate::running_bot::BotSlot;
 
-#[path = "slack_turn_legacy.rs"]
-mod legacy;
 #[path = "slack_turn_thread_context.rs"]
 pub(crate) mod thread_context;
 
@@ -29,7 +31,6 @@ pub(crate) const PLATFORM: &str = "slack";
 
 #[derive(Debug, Clone)]
 pub struct SlackTurnConfig {
-    pub omo: OmoClientConfig,
     pub allowed_users: Vec<String>,
     pub free_channels: Vec<String>,
     /// omo's channel scoping: a non-empty allowlist restricts channels (not DMs); ignored
@@ -84,7 +85,7 @@ fn split_list(raw: Option<String>) -> Vec<String> {
 impl SlackTurnConfig {
     /// Reads hub config (which can load the hub env file) and creates the Slack workspace
     /// root: blocking file IO, so async callers run it on the blocking pool.
-    pub fn from_env(binary: &str, owner: Option<&str>) -> Self {
+    pub fn from_env(_binary: &str, owner: Option<&str>) -> Self {
         let var = |name: &str| crate::hub_env::var(name).ok();
         let mut allowed_users = split_list(var("SLACK_ALLOWED_USERS"));
         if let Some(owner) = owner.map(str::trim).filter(|owner| !owner.is_empty()) {
@@ -98,10 +99,7 @@ impl SlackTurnConfig {
                 free_channels.push(channel);
             }
         }
-        let mut omo = OmoClientConfig::new(binary).with_env_timeouts();
-        omo.workspace = omo_client::slack_workspace();
         Self {
-            omo,
             allowed_users,
             free_channels,
             allowed_channels: split_list(var("SLACK_ALLOWED_CHANNELS")),
@@ -116,7 +114,7 @@ impl SlackTurnConfig {
 
 static INSTALLED: BotSlot<Arc<SlackTurnConfig>> = BotSlot::new();
 
-/// Turns Slack messages into omo turns until the hub generation that installs `config` ends
+/// Turns Slack messages into agent turns until the hub generation that installs `config` ends
 /// ([`clear_if`]) or a later one replaces it. A turn keeps the config it began with.
 pub fn install(config: SlackTurnConfig) -> Arc<SlackTurnConfig> {
     let config = Arc::new(config);
@@ -1050,42 +1048,55 @@ impl TurnStatus {
     }
 }
 
-/// The sink for replies of runs the engine starts after a turn (a background task's completion
-/// wake): each goes where the turn's reply went, after the turn itself replied. The task ends
-/// when the engine is closed.
-fn follow_ups(pool: &SqlitePool, turn: &SessionTurn) -> tokio::sync::mpsc::UnboundedSender<String> {
-    let (sender, mut replies) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let pool = pool.clone();
-    let turn = turn.clone();
-    super::slack::spawn_carrying_test_api(async move {
-        while let Some(text) = replies.recv().await {
-            let (text, _claims) = super::report_claims::strip_reply(&text);
-            if text.trim().is_empty() {
-                continue;
-            }
-            // The session lock orders it after the reply of the turn that started the work.
-            let lock = super::owner_turn::session_lock(&turn.key.storage_key());
-            let _turn = lock.lock().await;
-            // Same delivery path as a turn's own reply: the report gate decides whether the
-            // owner sees it, and a background run opens no commitment of its own.
-            emit_result(&pool, &turn, &text, Commitments::default(), true).await;
-            if turn.reply_channel.is_some() {
-                if let Err(error) =
-                    super::transcript::record(&pool, &turn.key.storage_key(), "assistant", &text)
-                        .await
-                {
-                    tracing::warn!(%error, "background reply was not stored");
-                }
-            }
-        }
-    });
-    sender
+/// How long one restricted chat turn may run.
+const GUEST_TURN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// What a restricted chat turn is told about its rights.
+const GUEST_RULES: &str = "You are answering somebody who is not the owner. You can only read. When a tool call is refused, name the action you did not do and say that the owner has to ask for it himself, in the language of the message.";
+
+/// Where a guest's turn works: the route's folder, else a folder under the hub-owned workspace
+/// root (whose sessions the owner-memory seed skips). Blocking file IO.
+fn guest_cwd(route: Option<String>, core_folder: String) -> std::io::Result<String> {
+    if let Some(folder) = route {
+        return Ok(folder);
+    }
+    let folder = crate::hub_env::workspace_root()
+        .unwrap_or_else(|| std::path::PathBuf::from(core_folder))
+        .join("guests");
+    std::fs::create_dir_all(&folder)?;
+    Ok(folder.to_string_lossy().into_owned())
 }
 
-/// Runs one message through the session's omo thread, as omo-gateway's multiplexer did: the
-/// user message and the final reply land in the session transcript, the reply goes to the
-/// session's Slack thread (or the dashboard), and the engine thread id is kept for resume.
-/// Returns the final reply.
+/// The core a restricted turn runs on.
+fn turn_core() -> Option<Arc<AgentCore>> {
+    #[cfg(test)]
+    if let Ok(core) = TEST_CORE.try_with(Arc::clone) {
+        return Some(core);
+    }
+    core_agent::installed()
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Test hook: the core restricted turns in this scope use.
+    pub(crate) static TEST_CORE: Arc<AgentCore>;
+}
+
+/// Answers the guest's `turn` with why it cannot run.
+async fn refuse_turn(pool: &SqlitePool, turn: &SessionTurn, reason: &str) -> String {
+    let notice = match OwnerLanguage::detect(&turn.text) {
+        OwnerLanguage::Korean => format!("처리할 수 없어요: {reason}"),
+        OwnerLanguage::English => format!("I can't take this: {reason}"),
+    };
+    emit_result(pool, turn, &notice, Commitments::default(), true).await;
+    status(turn, "eyes", false).await;
+    status(turn, "x", true).await;
+    notice
+}
+
+/// Runs one message that is not the owner's as a restricted turn: the user message and the final
+/// reply land in the session transcript, the reply goes to the session's Slack thread (or the
+/// dashboard), and the harness thread is kept for the next turn. Returns the final reply.
 pub async fn run_session_turn(
     config: &SlackTurnConfig,
     pool: &SqlitePool,
@@ -1105,38 +1116,46 @@ pub async fn run_session_turn(
     if state.system_prompt.is_none() {
         state.system_prompt = inherited_system_prompt(pool, &turn.key).await;
     }
-    let recap = match legacy::recover(pool, &turn.key, &mut state).await {
-        Ok(recap) => recap,
-        Err(error) => {
-            tracing::error!(session = %storage_key, %error, "legacy session recovery failed");
-            status(&turn, "eyes", false).await;
-            status(&turn, "x", true).await;
-            return None;
-        }
+    let toolsets = state.enabled_toolsets.clone().unwrap_or_default();
+    let Some(core) = turn_core() else {
+        return Some(refuse_turn(pool, &turn, "the supervisor core is not running").await);
     };
-    let omo = config.omo.clone();
+    let plan = match restricted::plan(&core, Unattendee::Guest, &toolsets).await {
+        Ok(plan) => plan,
+        Err(error) => return Some(refuse_turn(pool, &turn, &error.to_string()).await),
+    };
+    let route = state
+        .metadata
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let core_folder = core.cwd().to_owned();
+    let cwd = match crate::running_bot::spawn_blocking(move || guest_cwd(route, core_folder)).await {
+        Ok(Ok(cwd)) => cwd,
+        Ok(Err(error)) => return Some(refuse_turn(pool, &turn, &error.to_string()).await),
+        Err(error) => return Some(refuse_turn(pool, &turn, &error.to_string()).await),
+    };
+    let plan_key = plan.key();
+    // Only a thread made under the same plan is continued: it keeps what it was created with.
+    let kept = state
+        .metadata
+        .get("guest_thread")
+        .filter(|kept| kept["plan"] == plan_key.as_str())
+        .and_then(|kept| kept["thread"].as_str())
+        .map(str::to_owned);
     let mut request = TurnRequest {
-        thread_id: state
-            .metadata
-            .get("omo_thread_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        // Each turn launches its own engine, so its instructions carry the owner's clock at
-        // this turn's start: relative dates ("today", "tomorrow 09:30") are the owner's.
+        thread_id: kept,
+        // A new thread is told its instructions with the owner's clock at this turn's start:
+        // relative dates ("today", "tomorrow 09:30") are the owner's.
         system_prompt: Some(format!(
-            "{}\n{}",
+            "{}\n{GUEST_RULES}\n{}",
             with_turn_rules(state.system_prompt.as_deref()),
             owner_clock_line(chrono::Utc::now())
         )),
-        // Only a channel route's explicit model pins one; otherwise mhc's default model and
-        // its configured retry fallback apply.
+        // Only a channel route's explicit model pins one; otherwise the core's.
         model: state.active_model.clone(),
         toolsets: state.enabled_toolsets.clone(),
-        text: match recap {
-            Some(recap) => format!("{recap}\n{}", turn.text),
-            None => turn.text.clone(),
-        },
-        followups: Some(follow_ups(pool, &turn)),
+        text: turn.text.clone(),
     };
     // A thread turn sees the thread root and the bot's own latest posts there, so a reply
     // to a card or an earlier answer is read against it.
@@ -1176,12 +1195,6 @@ pub async fn run_session_turn(
     // lead turn never asks again what the owner already decided elsewhere.
     if let Some(context) = thread_replies_context(pool, &turn.key, chrono::Utc::now()).await {
         request.text = format!("{context}\n{}", request.text);
-    }
-    // A thread started before the rules existed never saw them in its developer instructions.
-    let rules_known =
-        state.metadata.get("turn_rules").and_then(Value::as_str) == Some(TURN_RULES_MARKER);
-    if request.thread_id.is_some() && !rules_known {
-        request.text = format!("{}\n\n{}", turn_rules(), request.text);
     }
     let (progress, mut interim) = tokio::sync::mpsc::unbounded_channel::<String>();
     let relay_pool = pool.clone();
@@ -1241,19 +1254,31 @@ pub async fn run_session_turn(
             }
         }
     });
-    tracing::info!(session = %storage_key, resume = request.thread_id.is_some(), "session turn started on mhc RPC");
+    tracing::info!(session = %storage_key, resume = request.thread_id.is_some(), "restricted session turn started");
     let started = std::time::Instant::now();
     let channel = turn.reply_channel.clone().unwrap_or_default();
     let registration = super::turns::begin(&storage_key, &channel);
-    // Boxed: the RPC turn plus the approval wrapper is a large future, and an unboxed
-    // copy on each await level overflowed a 2 MiB worker stack in debug builds.
+    let language = OwnerLanguage::detect(&turn.text);
+    let restricted_turn = |request: &TurnRequest, progress| RestrictedTurn {
+        instructions: request.system_prompt.clone(),
+        prompt: request.text.clone(),
+        cwd: cwd.clone(),
+        thread: request.thread_id.clone(),
+        model: request.model.clone(),
+        deadline: GUEST_TURN_TIMEOUT,
+        language,
+        progress: Some(progress),
+        session: Some(storage_key.clone()),
+    };
+    // Boxed: an unboxed copy of this future on each await level overflowed a 2 MiB worker
+    // stack in debug builds.
     let run = Box::pin(async {
         // Owned here so the relay ends when the turn's last sender drops.
         let progress = progress;
-        let result = omo_client::run_turn_recovering(&omo, &request, Some(progress.clone())).await;
-        // mhc already retried the provider and walked its own configured model fallback. A
-        // failed attempt is retried once more by the hub itself, so the owner never has to
-        // resend; a failure after side effects resumes the session the failed run worked in.
+        let result =
+            restricted::run(&core, &plan, restricted_turn(&request, progress.clone())).await;
+        // A failed attempt is retried once by the hub itself, so nobody has to resend; a
+        // failure after side effects continues the thread the failed run worked in.
         let Some(error) =
             turn_outcome::attempt_failure(&result).filter(|_| turn_outcome::retry_eligible(&result))
         else {
@@ -1261,30 +1286,14 @@ pub async fn run_session_turn(
         };
         let mut retry = turn_outcome::retry_request(&request, &result);
         if result.is_err() && !turn_outcome::replays_unchanged(&result) {
-            if let Some((thread, _)) = super::turns::ids(&storage_key) {
+            if let Some(thread) = super::turns::thread(&storage_key) {
                 retry.thread_id = Some(thread);
             }
         }
         tracing::warn!(session = %storage_key, model = ?retry.model, %error, "retrying the failed turn once");
-        omo_client::run_turn(&omo, &retry, Some(progress)).await
+        restricted::run(&core, &plan, restricted_turn(&retry, progress)).await
     });
-    let result = match &turn.reply_channel {
-        // omo's approval cards: a request full access would not allow is asked in the thread.
-        Some(channel) => {
-            let approver = std::sync::Arc::new(super::turn_approval::SlackApprover::new(
-                pool.clone(),
-                storage_key.clone(),
-                channel.clone(),
-                turn.reply_thread.clone(),
-            ));
-            super::turns::scope(
-                storage_key.clone(),
-                omo_client::with_approver(approver, run),
-            )
-            .await
-        }
-        None => super::turns::scope(storage_key.clone(), run).await,
-    };
+    let result = super::turns::scope(storage_key.clone(), run).await;
     drop(registration);
     let _ = relay.await;
     let held = held
@@ -1309,17 +1318,6 @@ pub async fn run_session_turn(
         return None;
     }
     if let Some(failure) = failure {
-        if matches!(turn_outcome::classify_attempt(&result), turn_outcome::AttemptOutcome::Ambiguous(ref error)
-            if error.contains(turn_outcome::TURN_START_ACK_TIMEOUT))
-        {
-            state.metadata.remove("omo_thread_id");
-            state
-                .metadata
-                .insert("legacy_recap_pending".into(), json!(true));
-            if let Err(error) = save_state(pool, &turn.key, &state).await {
-                tracing::error!(session = %storage_key, %error, "ambiguous session pointer was not cleared");
-            }
-        }
         tracing::warn!(session = %storage_key, error = %failure, "session turn failed after its retry");
         // One identity for this owner turn, shared by the resume event and the notice claim.
         let owner_turn =
@@ -1338,16 +1336,17 @@ pub async fn run_session_turn(
             tracing::warn!(%error, "cron briefings were not marked injected");
         }
     }
-    state.metadata.remove("legacy_recap_pending");
     if let Some(thread) = &thread {
         thread.delivered();
     }
-    state
-        .metadata
-        .insert("omo_thread_id".into(), json!(outcome.thread_id));
-    state
-        .metadata
-        .insert("turn_rules".into(), json!(TURN_RULES_MARKER));
+    if outcome.thread_id.is_empty() {
+        state.metadata.remove("guest_thread");
+    } else {
+        state.metadata.insert(
+            "guest_thread".into(),
+            json!({"plan": plan_key, "thread": outcome.thread_id}),
+        );
+    }
     if let Err(error) = save_state(pool, &turn.key, &state).await {
         tracing::warn!(%error, "session state was not saved");
     }
@@ -1540,6 +1539,58 @@ const USAGE_RESET_CAP_HOURS: i64 = 24;
 /// rung of its owner turn's resume ladder.
 pub const RESUME_MARKER: &str = "[hub resume]";
 
+/// A resume of a restricted turn. It is receipted on insert so the lane dispatcher never gives
+/// it to the supervisor, which holds rights the guest does not have; [`release_guest_resumes`]
+/// runs it.
+const GUEST_RESUME_INSERT: &str = "INSERT INTO lane_events(lane_key, lead_session_key, kind, body, created_at, release_at, source_event_id, delivered_at, delivery_reason) VALUES(NULL,?,'owner_reply_failed',?,?,?,?,?,'guest_resume_pending')";
+
+/// Starts every guest resume due at `now`, each claimed once.
+async fn release_guest_resumes(
+    config: &Arc<SlackTurnConfig>,
+    pool: &SqlitePool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<tokio::task::JoinHandle<()>>> {
+    if crate::supervisor::owner_commands::is_stopped(pool).await? {
+        return Ok(Vec::new());
+    }
+    let due: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT id, lead_session_key, body FROM lane_events
+         WHERE kind = 'owner_reply_failed' AND delivery_reason = 'guest_resume_pending'
+           AND release_at <= ? ORDER BY id",
+    )
+    .bind(now.to_rfc3339())
+    .fetch_all(pool)
+    .await?;
+    let mut started = Vec::new();
+    for (id, session, text) in due {
+        let claimed = sqlx::query(
+            "UPDATE lane_events SET delivery_reason = 'guest_resume'
+             WHERE id = ? AND delivery_reason = 'guest_resume_pending'",
+        )
+        .bind(id)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        if claimed == 0 {
+            continue;
+        }
+        let key = SessionKey::from_storage_key(&session)
+            .map_err(|error| crate::HubError::message(error.to_string()))?;
+        let turn = SessionTurn {
+            reply_channel: Some(key.channel_id.clone()),
+            reply_thread: key.thread_id.clone(),
+            status_ts: None,
+            text,
+            key,
+        };
+        let (config, pool) = (Arc::clone(config), pool.clone());
+        started.push(super::slack::spawn_carrying_test_api(async move {
+            run_session_turn(&config, &pool, turn).await;
+        }));
+    }
+    Ok(started)
+}
+
 /// Lane event body that resumes a failed turn in its own conversation.
 fn resume_body(turn: &SessionTurn, failure: &str, owner_turn: &str) -> String {
     let error: String = failure.chars().take(120).collect();
@@ -1720,13 +1771,14 @@ async fn queue_next_resume(
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "INSERT INTO lane_events(lane_key, lead_session_key, kind, body, created_at, release_at, source_event_id) VALUES(NULL,?,'owner_reply_failed',?,?,?,?)",
+        GUEST_RESUME_INSERT,
     )
     .bind(&session_key)
     .bind(resume_body(turn, failure, owner_turn))
     .bind(now.to_rfc3339())
     .bind(release.to_rfc3339())
     .bind(format!("owner-turn:{owner_turn}"))
+    .bind(now.to_rfc3339())
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -1821,13 +1873,14 @@ pub(crate) async fn retry_ambiguous_turn(
         return Ok(false);
     }
     sqlx::query(
-        "INSERT INTO lane_events(lane_key, lead_session_key, kind, body, created_at, release_at, source_event_id) VALUES(NULL,?,'owner_reply_failed',?,?,?,?)",
+        GUEST_RESUME_INSERT,
     )
     .bind(session_key)
     .bind(body)
     .bind(now.to_rfc3339())
     .bind(now.to_rfc3339())
     .bind(format!("owner-turn:{owner_turn}"))
+    .bind(now.to_rfc3339())
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -2384,6 +2437,11 @@ pub async fn serve_slack_delivery(pool: SqlitePool) {
     loop {
         ticks.tick().await;
         delivery_tick(&pool, &mut last_sweep).await;
+        if let Some(config) = installed() {
+            if let Err(error) = release_guest_resumes(&config, &pool, chrono::Utc::now()).await {
+                tracing::warn!(%error, "guest resumes were not released");
+            }
+        }
     }
 }
 
@@ -2465,10 +2523,6 @@ pub async fn intercept(config: &Arc<SlackTurnConfig>, pool: &SqlitePool, frame: 
     });
     true
 }
-
-#[cfg(all(test, unix))]
-#[path = "slack_turn_legacy_tests.rs"]
-mod legacy_tests;
 
 #[cfg(test)]
 mod tests {

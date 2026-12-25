@@ -53,6 +53,8 @@ pub async fn plan(core: &AgentCore, who: Unattendee, toolsets: &[String]) -> Res
 /// One restricted turn.
 #[derive(Debug)]
 pub struct RestrictedTurn {
+    /// Put in front of the prompt of a new thread; a continued thread already has them.
+    pub instructions: Option<String>,
     pub prompt: String,
     pub cwd: String,
     /// A thread an earlier turn of the same [`Plan::key`] left behind.
@@ -115,6 +117,9 @@ pub async fn run(core: &AgentCore, plan: &Plan, turn: RestrictedTurn) -> Result<
         Some(receiver) => receiver,
         None => {
             request.thread = None;
+            if let Some(instructions) = &turn.instructions {
+                request.prompt = format!("{instructions}\n\n{}", turn.prompt);
+            }
             request.permission = Some(plan.preset.to_owned());
             match host.run_with_args(request.clone(), &plan.args).await {
                 Ok(receiver) => receiver,
@@ -159,7 +164,7 @@ pub async fn run(core: &AgentCore, plan: &Plan, turn: RestrictedTurn) -> Result<
         match event {
             RunEvent::Started { thread: id } => {
                 if let Some(session) = &turn.session {
-                    crate::chat::turns::started(session, &id, "");
+                    crate::chat::turns::started(session, &id);
                 }
                 thread = id;
             }
@@ -336,6 +341,7 @@ pub async fn run_job(
         core,
         &plan,
         RestrictedTurn {
+            instructions: None,
             prompt: prompt.to_owned(),
             cwd,
             thread: None,

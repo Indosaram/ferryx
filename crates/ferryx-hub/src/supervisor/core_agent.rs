@@ -292,6 +292,8 @@ pub(super) struct CallLog {
     pool: SqlitePool,
     runtime: Arc<SupervisorRuntime>,
     call: Option<ModelCall>,
+    /// The harness the call runs on.
+    harness: String,
     started: tokio::time::Instant,
     /// The run was told to stop.
     stopped: bool,
@@ -877,7 +879,7 @@ impl AgentCore {
                     self.live().insert(scope_key.to_owned(), id.clone());
                     // A chat turn registers itself, so `/omo-steer` reaches this thread.
                     if let Some(session) = crate::chat::turns::current_key() {
-                        crate::chat::turns::started(&session, &id, "");
+                        crate::chat::turns::started(&session, &id);
                     }
                     thread = id;
                     if let Some(state) = state.as_deref_mut() {
