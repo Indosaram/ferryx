@@ -34,7 +34,8 @@ requirement, as `<requirement> | check: <check>`, or as one `checks` entry per r
 - `owner_confirms <question>`: only when nothing can be run.
 
 Never use mere file existence, a done marker, anything in a temporary folder, `echo`, `true` or
-`sh -c` as a check.
+`sh -c` as a check. A script the work itself writes or changes needs `stdout_pattern` with the output
+it must print; one checked only by exit 0 must already exist, and the hub runs its original version.
 
 ### Follow-ups and control
 

@@ -696,6 +696,37 @@ async fn a_verifier_missing_from_the_admitted_revision_waits_for_the_owner() {
     );
     assert!(model.prompts().is_empty(), "nothing graded");
 
+    // A program whose output was fixed at admission is the work itself: it runs as it is now.
+    let product = r#"{"kind":"command","argv":["sh","check.sh"],"stdout_regex":"^READY$"}"#;
+    let mut requirement = contract_of(&pool, &lane)
+        .await
+        .unwrap()
+        .unwrap()
+        .requirements[0]
+        .clone();
+    requirement.verifier = product.into();
+    let requirements = [requirement];
+    let unpinned =
+        crate::goals::evidence::unpinned_verifiers(&pool, &lane, None, &requirements)
+            .await
+            .unwrap();
+    assert!(unpinned.is_empty(), "{unpinned:?}");
+    for (output, passed) in [("echo WRONG", false), ("echo READY", true)] {
+        std::fs::write(repo.0.join("check.sh"), output).unwrap();
+        let bundle = crate::goals::evidence::collect_for_run(
+            &pool,
+            idle_control().as_ref(),
+            &lane,
+            None,
+            None,
+            &requirements,
+        )
+        .await
+        .unwrap();
+        let reference = format!("sig:req:{}", requirements[0].id);
+        assert_eq!(bundle.get(&reference).unwrap().passed, Some(passed));
+    }
+
     // No admitted revision at all: the original verify.sh is not run as the worker left it.
     let unpinned = crate::goals::evidence::unpinned_verifiers(
         &pool,

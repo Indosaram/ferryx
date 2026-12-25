@@ -1466,13 +1466,56 @@ pub(in crate::supervisor) fn worker_instruction(
     text
 }
 
+/// How a worker in a terminal pane files its report: nothing reads its screen.
+macro_rules! report_by_tool {
+    () => {
+        "File that report as the text of the hub tool lane_report with your lane key and kind finished; a report only written in your reply is not seen."
+    };
+}
+
+/// How a worker in a terminal pane asks the owner.
+macro_rules! ask_by_tool {
+    () => {
+        "call the hub tool lane_ask with your lane key and the question, then stop; a question only written in your reply is not seen."
+    };
+}
+
+/// How the final message of a hub run starts when it is a question for the owner.
+pub(in crate::supervisor) const OWNER_QUESTION: &str = "Owner question:";
+
+/// `instruction` for a hub run. The hub reads the run's final message and a harness need not have
+/// hub tools, so the report and a question are that message instead of a tool call.
+pub(in crate::supervisor) fn for_hub_run(instruction: &str) -> String {
+    instruction
+        .replace(
+            report_by_tool!(),
+            "Make that report your final message; the hub reads it there, so call no hub tool for it.",
+        )
+        .replace(
+            ask_by_tool!(),
+            &format!(
+                "end with a final message that starts with `{OWNER_QUESTION}` and the question instead of the report."
+            ),
+        )
+}
+
+/// The question a hub run's final message asks the owner, if it is one ([`for_hub_run`]).
+pub(in crate::supervisor) fn owner_question(response: &str) -> Option<&str> {
+    let start = response.trim_start_matches(|c: char| c.is_whitespace() || "*#>`_".contains(c));
+    let question = start
+        .strip_prefix(OWNER_QUESTION)?
+        .trim_start_matches(['*', '`', '_'])
+        .trim();
+    (!question.is_empty()).then_some(question)
+}
+
 /// The final report every worker run ends with, filed as its typed `lane_report` of kind
 /// `finished`; its five labels are [`super::completion::REPORT_LABELS`], and a run whose
 /// instruction carried it is graded only once that report has all five
 /// ([`super::completion::report_gaps`]). A corrective instruction carries it too.
 macro_rules! report_contract {
     () => {
-        "When you finish, end with a final report of five lines labelled Result, Changes, Checks run, Checks not run and Handoff, each label at the start of its own line and followed by a colon: what the work achieved, what you changed, the exact checks you ran with their results, the checks you did not run and why, and what the next person needs to know. File that report as the text of the hub tool lane_report with your lane key and kind finished; a report only written in your reply is not seen. Leave no uncommitted work behind: Ferryx re-runs every done check and checks the worktree before it accepts the work."
+        concat!("When you finish, end with a final report of five lines labelled Result, Changes, Checks run, Checks not run and Handoff, each label at the start of its own line and followed by a colon: what the work achieved, what you changed, the exact checks you ran with their results, the checks you did not run and why, and what the next person needs to know. ", report_by_tool!(), " Leave no uncommitted work behind: Ferryx re-runs every done check and checks the worktree before it accepts the work.")
     };
 }
 
@@ -1486,5 +1529,7 @@ pub const REPORT_CONTRACT: &str = report_contract!();
 /// question written on the screen is never read.
 pub const WORKER_CONTRACT: &str = concat!(
     report_contract!(),
-    " If you need the owner, call the hub tool lane_ask with your lane key and the question, then stop; a question only written in your reply is not seen. After you finish, stay idle: do not poll or start other work."
+    " If you need the owner, ",
+    ask_by_tool!(),
+    " After you finish, stay idle: do not poll or start other work."
 );

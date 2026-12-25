@@ -1209,7 +1209,7 @@ fn without(contract: &Contract, confirms: &[(String, String)]) -> Contract {
 /// The corrective instruction of a final report with `gaps`.
 fn report_instruction(gaps: &[&str]) -> String {
     format!(
-        "Your final report is missing {}. Check the work again and file all five lines (Result, Changes, Checks run, Checks not run and Handoff), each label at the start of its own line followed by a colon, as the text of a lane_report call with kind finished.",
+        "Your final report is missing {}. Check the work again and file all five lines (Result, Changes, Checks run, Checks not run and Handoff), each label at the start of its own line followed by a colon.",
         gaps.join(", ")
     )
 }

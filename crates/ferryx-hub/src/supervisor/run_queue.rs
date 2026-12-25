@@ -593,7 +593,7 @@ impl RunQueue {
                     SupervisorError::Storage(format!("the worktree was not created: {error}"))
                 })?
         };
-        let mut prompt = run.dispatch.instruction.clone();
+        let mut prompt = super::admission::for_hub_run(&run.dispatch.instruction);
         if let Some(cause) = &run.cause {
             prompt.push_str(&format!(
                 "\n\nThe previous attempt at this work failed: {cause}\nDeal with that cause; keep what is already done."
@@ -814,7 +814,8 @@ impl RunQueue {
         };
         let now = now_rfc3339();
         if run.harness.steer {
-            match self.host.steer(thread, &instruction).await {
+            let text = super::admission::for_hub_run(&instruction);
+            match self.host.steer(thread, &text).await {
                 Ok(()) => {
                     let mut tx = self.pool.begin_write().await?;
                     sqlx::query(
@@ -900,6 +901,10 @@ impl RunQueue {
                 .bind(run_id)
                 .fetch_one(&self.pool)
                 .await?;
+        // Before the run ends: only a live run may ask for its lane.
+        if let Some(question) = super::admission::owner_question(response) {
+            self.ask_owner(run_id, goal_id, question).await?;
+        }
         let mut tx = self.pool.begin_write().await?;
         end_run(&mut tx, run_id, "succeeded", None).await?;
         sqlx::query(
@@ -924,6 +929,41 @@ impl RunQueue {
             &settled,
         )
         .await?;
+        Ok(())
+    }
+
+    /// Records the question the run ended with, as the `lane_ask` tool would, so the settled run
+    /// is held for the owner instead of graded.
+    async fn ask_owner(
+        &self,
+        run_id: &str,
+        goal_id: &str,
+        question: &str,
+    ) -> Result<(), SupervisorError> {
+        use crate::lanes::{ask, evidence};
+        let lane: String =
+            sqlx::query_scalar("SELECT lane_key FROM supervisor_goals WHERE goal_id = ?")
+                .bind(goal_id)
+                .fetch_one(&self.pool)
+                .await?;
+        let reporter = evidence::Reporter {
+            host_id: crate::agent_control::LOCAL_HOST_ID.to_owned(),
+            session_id: run_id.to_owned(),
+        };
+        let question: String = question.chars().take(ask::MAX_QUESTION_CHARS).collect();
+        let now = chrono::Utc::now().timestamp_millis();
+        if let Err(error) = ask::ask(
+            &self.pool,
+            &reporter,
+            &evidence::GitRemote,
+            &lane,
+            &question,
+            now,
+        )
+        .await
+        {
+            tracing::warn!(%error, goal_id, "a run's question for the owner was not recorded");
+        }
         Ok(())
     }
 

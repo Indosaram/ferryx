@@ -330,6 +330,33 @@ async fn a_failed_goal_is_retried_twice_then_held_for_the_owner() {
 }
 
 #[tokio::test]
+async fn a_run_needs_no_hub_tool_to_report_or_to_ask_the_owner() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    f.dispatcher.drain().await;
+    let (request, events) = next(&mut f.runs).await;
+    assert!(!request.prompt.contains("lane_"), "{}", request.prompt);
+    let asked = RunEnd::Succeeded {
+        response: "**Owner question:** Which port?".into(),
+    };
+    end(&events, "thread-1", asked).await;
+    next(&mut f.ended).await;
+    let lane: String =
+        sqlx::query_scalar("SELECT lane_key FROM supervisor_goals WHERE goal_id = ?")
+            .bind(&goal)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        crate::lanes::ask::open_question(&f.pool, &lane, 0)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("Which port?")
+    );
+}
+
+#[tokio::test]
 async fn a_harness_nobody_signed_in_to_is_skipped_without_using_up_the_retries() {
     let mut f = fixture().await;
     let goal = admit(&f.pool, "m-1").await;
