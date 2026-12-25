@@ -117,6 +117,17 @@ export class ReferenceFollowUpStore {
     return message;
   }
 
+  /** Replace a queued row's text; its id, place and idle requirement stay. */
+  edit(target: ReferenceTargetRef, id: string, text: string): boolean {
+    const current = this.read(target);
+    if (!current.some((row) => row.id === id && row.phase === "queued")) return false;
+    this.write(
+      referenceDraftKey(target),
+      current.map((row) => (row.id === id ? { ...row, text } : row)),
+    );
+    return true;
+  }
+
   /** Cancel only before delivery. A delivering or unknown row stays. */
   cancel(target: ReferenceTargetRef, id: string): boolean {
     const key = referenceDraftKey(target);

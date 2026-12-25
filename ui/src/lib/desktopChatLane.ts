@@ -987,14 +987,7 @@ export function useDesktopChat({
     const t = targetRef.current;
     const trimmed = text.trim();
     if (t === null || !trimmed) return;
-    const existing = referenceFollowUps.read(t).find((row) => row.id === id);
-    if (!existing) return;
-    if (!referenceFollowUps.cancel(t, id)) return;
-    referenceFollowUps.admit(
-      t,
-      trimmed,
-      existing.requireExplicitIdle ? { requireExplicitIdle: true } : undefined,
-    );
+    referenceFollowUps.edit(t, id, trimmed);
   }, []);
 
   const sendQueuedNow = useCallback((id: string) => {

@@ -259,15 +259,16 @@ describe("desktopChatLane follow-up queue, controls, and workspace files", () =>
     });
     expect(result.current.queuedMessages.map((row) => row.text)).toEqual(["first follow-up", "second follow-up"]);
 
-    const secondId = result.current.queuedMessages[1]!.id;
-    act(() => {
-      result.current.cancelQueued(secondId);
-    });
-    expect(result.current.queuedMessages.map((row) => row.text)).toEqual(["first follow-up"]);
-
     const firstId = result.current.queuedMessages[0]!.id;
     act(() => {
       result.current.editQueued(firstId, "edited follow-up");
+    });
+    // An edited message keeps its place ahead of the ones queued after it.
+    expect(result.current.queuedMessages.map((row) => row.text)).toEqual(["edited follow-up", "second follow-up"]);
+
+    const secondId = result.current.queuedMessages[1]!.id;
+    act(() => {
+      result.current.cancelQueued(secondId);
     });
     expect(result.current.queuedMessages.map((row) => row.text)).toEqual(["edited follow-up"]);
 
