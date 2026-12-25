@@ -685,10 +685,12 @@ pub(super) async fn run_pass_with_window(
         let original_occurrence = claimed_occurrence_time(job.occurrence.as_deref(), claimed_wall);
         started.push(cron_runs().start(|ended| {
             ferryx_hub::running_bot::carry(async move {
+                let ended = ended.wait();
+                tokio::pin!(ended);
                 let deadline = claimed_at + busy_window;
                 let permit = tokio::select! {
                     biased;
-                    () = ended.wait() => return,
+                    () = &mut ended => return,
                     acquired = lane.acquire_owned() => match acquired {
                         Ok(permit) => permit,
                         Err(_) => {
@@ -762,7 +764,7 @@ pub(super) async fn run_pass_with_window(
                 };
                 tokio::select! {
                     () = exec => {}
-                    () = ended.wait() => {}
+                    () = &mut ended => {}
                 }
             })
         }));
