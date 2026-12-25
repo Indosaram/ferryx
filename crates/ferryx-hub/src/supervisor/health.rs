@@ -28,7 +28,7 @@ use super::panel_contract::{
 /// How many trailing lines of a supervisor error text [`reset_at_from_text`] inspects.
 const TAIL_LINES: usize = 40;
 /// `stallRestart` threshold when no rule sets one (D2 default, seconds).
-pub const DEFAULT_STALL_SECS: i64 = 300;
+pub use ferryx_hub_proto::supervisor::DEFAULT_STALL_SECS;
 const DAY_MS: i64 = 86_400_000;
 
 /// Whether `session` carries typed agent-event provenance a supervisor decision may act on.

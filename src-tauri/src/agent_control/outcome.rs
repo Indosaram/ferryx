@@ -7,7 +7,7 @@
 //! the pane - is always [`CanonicalDeliveryState::Unknown`] with `held: true`, never `Failed`: the
 //! caller holds the record and never replays it automatically.
 
-use ferryx_hub::agent_control::{Delivery, OPERATION_OUTCOME_UNKNOWN, SEND_FAILED};
+use ferryx_hub_proto::agent_control::{Delivery, OPERATION_OUTCOME_UNKNOWN, SEND_FAILED};
 use serde::{Deserialize, Serialize};
 
 use super::delivery::DeliveryReport;
@@ -165,7 +165,7 @@ mod tests {
     use crate::scoped_contracts::{
         DeliveryReceipt, DeliveryStage, Epoch, ScopeError, ScopeErrorCode, TargetRef,
     };
-    use ferryx_hub::agent_control::{
+    use ferryx_hub_proto::agent_control::{
         StartReceipt, PAIRED_HOST_CAPABILITY_UNAVAILABLE, PANE_NOT_READY,
     };
 

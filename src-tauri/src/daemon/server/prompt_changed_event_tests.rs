@@ -100,7 +100,7 @@ async fn a_published_prompt_change_reaches_the_desktop_event_stream() {
 /// returns, and the desktop receiver is subscribed before the frame is published.
 #[tokio::test]
 async fn a_published_panel_session_reaches_the_desktop_event_stream() {
-    use ferryx_hub::supervisor::panel_contract::{FleetSession, SessionRef};
+    use ferryx_hub_proto::supervisor::panel_contract::{FleetSession, SessionRef};
     let server = DaemonServer::new();
     let mut desktop = server.remote_event_tx.subscribe();
     // The panel channel is process-wide; a unique ref tells this frame from other tests'.

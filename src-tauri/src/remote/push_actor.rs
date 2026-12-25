@@ -12,10 +12,13 @@ use crate::remote::push::{
     FinishedMode, PushKind, PushStore, SendOutcome,
 };
 use crate::remote::state::RemoteGatewayState;
+#[cfg(feature = "hub")]
 use ferryx_hub::supervisor::goal_report::ReportNotice;
-use ferryx_hub::supervisor::panel_contract::SessionRef;
-use ferryx_hub::supervisor::push_policy::{
-    AttentionEdge, ChatReplyPush, HeldAlert, ReportPush, WindowVerdict, DECISION_BATCH_WINDOW,
+use ferryx_hub_proto::supervisor::panel_contract::SessionRef;
+#[cfg(feature = "hub")]
+use ferryx_hub_proto::supervisor::push_policy::ReportPush;
+use ferryx_hub_proto::supervisor::push_policy::{
+    AttentionEdge, ChatReplyPush, HeldAlert, WindowVerdict, DECISION_BATCH_WINDOW,
 };
 use ferryx_notify::arbitrator::{
     arbitrate_mobile_delivery, select_clear_withdrawals, BoundedLru, CaptureGuard,
@@ -143,6 +146,7 @@ enum PushCommand {
         track_completion: bool,
         reply: oneshot::Sender<DispatchAck>,
     },
+    #[cfg(feature = "hub")]
     DispatchGoalReport {
         state: Weak<RemoteGatewayState>,
         notice: ReportNotice,
@@ -202,6 +206,7 @@ struct PushActorInner {
     alert_held: HashMap<String, Vec<HeldBatchAlert>>,
     outbound_queues: HashMap<String, mpsc::UnboundedSender<OutboundApnsJob>>,
     chat_dispatch_seq: u64,
+    #[cfg(feature = "hub")]
     goal_dispatch_seq: u64,
 }
 
@@ -222,6 +227,7 @@ impl PushActorInner {
             alert_held: HashMap::new(),
             outbound_queues: HashMap::new(),
             chat_dispatch_seq: 0,
+            #[cfg(feature = "hub")]
             goal_dispatch_seq: 0,
         }
     }
@@ -744,6 +750,7 @@ impl PushActor {
         Self::finish_dispatch(rx).await
     }
 
+    #[cfg(feature = "hub")]
     pub(crate) async fn enqueue_goal_report(
         &self,
         state: &Arc<RemoteGatewayState>,
@@ -770,6 +777,7 @@ impl PushActor {
         Self::finish_dispatch(rx).await
     }
 
+    #[cfg(feature = "hub")]
     pub async fn dispatch_goal_report(
         &self,
         state: &Arc<RemoteGatewayState>,
@@ -971,6 +979,7 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<PushCommand>, initial_muted: 
                 };
                 let _ = reply.send(ack);
             }
+            #[cfg(feature = "hub")]
             PushCommand::DispatchGoalReport {
                 state,
                 notice,
@@ -1467,6 +1476,7 @@ async fn handle_flush_alert_batch(
     }
 }
 
+#[cfg(feature = "hub")]
 async fn handle_dispatch_goal_report(
     inner: &mut PushActorInner,
     state: &Arc<RemoteGatewayState>,

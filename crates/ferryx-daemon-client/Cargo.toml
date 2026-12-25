@@ -22,8 +22,8 @@ ferryx-core = { path = "../ferryx-core" }
 ferryx-daemon-protocol = { path = "../ferryx-daemon-protocol" }
 ferryx-foundation = { path = "../ferryx-foundation" }
 ferryx-notify = { path = "../ferryx-notify" }
-ferryx-hub = { path = "../ferryx-hub" }
-ferryx-mail = { path = "../ferryx-mail" }
+ferryx-hub-proto = { path = "../ferryx-hub-proto" }
+ferryx-mail-proto = { path = "../ferryx-mail-proto" }
 ferryx-paired-host = { path = "../ferryx-paired-host" }
 ferryx-remote-core = { path = "../ferryx-remote-core" }
 ferryx-terminal = { path = "../ferryx-terminal" }
@@ -37,7 +37,7 @@ serde_json = { version = "1.0", features = ["preserve_order"] }
 sha2 = "0.10"
 thiserror = "2.0"
 tokio = { version = "1.53", features = ["full"] }
-uuid = { version = "1.26", features = ["v4"] }
+uuid = { version = "1.26", features = ["v4", "serde"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

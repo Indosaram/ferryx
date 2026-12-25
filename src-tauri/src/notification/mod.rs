@@ -19,7 +19,7 @@ mod macos_dock;
 #[cfg(target_os = "macos")]
 mod macos_submission;
 pub mod model;
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "linux")))]
 mod notify_rust_adapter;
 pub mod permission;
 #[cfg(feature = "desktop")]

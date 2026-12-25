@@ -434,12 +434,12 @@ where
 /// The panel channel is process-wide, so the tests that publish on it run one at a time.
 static PANEL_CHANNEL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn escalation() -> ferryx_hub::supervisor::panel_contract::Escalation {
-    use ferryx_hub::supervisor::panel_contract::{Escalation, PendingPrompt, SessionRef};
+fn escalation() -> ferryx_hub_proto::supervisor::panel_contract::Escalation {
+    use ferryx_hub_proto::supervisor::panel_contract::{Escalation, PendingPrompt, SessionRef};
     Escalation {
         session_ref: SessionRef::new("mac", "s1"),
         prompt: PendingPrompt {
-            origin: ferryx_hub::supervisor::panel_contract::PromptOrigin::Screen,
+            origin: ferryx_hub_proto::supervisor::panel_contract::PromptOrigin::Screen,
             replace_key: None,
             blocking: false,
             secret_meta: None,
@@ -458,7 +458,7 @@ fn escalation() -> ferryx_hub::supervisor::panel_contract::Escalation {
 
 #[tokio::test]
 async fn an_owner_socket_gets_decision_action_and_rules_frames_within_two_seconds() {
-    use ferryx_hub::supervisor::panel_contract::{ActionEntry, ActionKind, SessionRef};
+    use ferryx_hub_proto::supervisor::panel_contract::{ActionEntry, ActionKind, SessionRef};
     let _channel = PANEL_CHANNEL.lock().await;
     let (fixture, token) = fixture(DeviceAccessScope::Machine).await;
     let state = fixture.owner.remote_state().clone();
@@ -503,7 +503,7 @@ async fn an_owner_socket_gets_decision_action_and_rules_frames_within_two_second
     assert_eq!(frame["action"]["incidentKey"], "proxy-502");
 
     crate::hub_runtime::publish_panel_rules(
-        &ferryx_hub::supervisor::panel_contract::default_rules(),
+        &ferryx_hub_proto::supervisor::panel_contract::default_rules(),
     );
     let frame = next_frame_of(&mut socket, "panel.rules").await;
     assert_eq!(frame["rules"].as_array().unwrap().len(), 4);

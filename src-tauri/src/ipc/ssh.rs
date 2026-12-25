@@ -1648,7 +1648,7 @@ async fn resolve_install_version(origin: &str, releases_api: &str) -> Result<Str
 pub(crate) fn daemon_install_origin() -> Result<String, IpcError> {
     match std::env::var("FERRYX_ORIGIN") {
         Ok(origin) if !origin.trim().is_empty() => validate_install_origin(&origin),
-        _ => Ok(crate::cloud_host::enroll::RELAY_ORIGIN.to_string()),
+        _ => Ok(crate::remote::state::DEFAULT_RELAY_URL.to_string()),
     }
 }
 

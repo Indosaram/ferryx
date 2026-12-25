@@ -74,11 +74,7 @@ pub const ADOPT_MESSAGE_PREFIX: &str = "adopt:";
 /// session is adopted once, whichever adapter asks (migration 0025 enforces it in the schema).
 pub const ADOPT_SESSION_PREFIX: &str = "adopt-session:";
 
-/// Code of [`SupervisorError::SetupConflict`].
-pub const SETUP_CONFLICT: &str = "SETUP_CONFLICT";
-
-/// Code of [`SupervisorError::SessionAlreadyBound`]: a 409-class refusal.
-pub const SESSION_ALREADY_BOUND: &str = "SESSION_ALREADY_BOUND";
+pub use ferryx_hub_proto::supervisor::{ExecutionKind, SESSION_ALREADY_BOUND, SETUP_CONFLICT};
 
 /// Longest source message id, event id, run id or event key.
 const MAX_ID_CHARS: usize = 512;
@@ -242,6 +238,17 @@ impl SupervisorError {
             | SupervisorError::Unknown { .. }
             | SupervisorError::Goal(_) => "INVALID_REQUEST",
             SupervisorError::Sql(_) | SupervisorError::Storage(_) => "STORAGE",
+        }
+    }
+}
+
+impl From<ferryx_hub_proto::ProtoError> for SupervisorError {
+    fn from(error: ferryx_hub_proto::ProtoError) -> Self {
+        match error {
+            ferryx_hub_proto::ProtoError::Unknown { kind, value } => {
+                SupervisorError::Unknown { kind, value }
+            }
+            ferryx_hub_proto::ProtoError::Message(msg) => SupervisorError::Invalid(msg),
         }
     }
 }
@@ -415,13 +422,7 @@ supervisor_enum!(
     }
 );
 
-supervisor_enum!(
-    /// What executes a goal: a terminal agent pane or a native mhc session.
-    ExecutionKind, "execution kind", {
-        Pty => "pty",
-        Mhc => "mhc",
-    }
-);
+// `ExecutionKind` is defined in `ferryx_hub_proto::supervisor` and re-exported above.
 
 supervisor_enum!(
     /// Life of one dispatch intent. Each receipt is a separate fact. `released` is a claim

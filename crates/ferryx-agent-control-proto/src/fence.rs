@@ -2,15 +2,15 @@ use serde::{Deserialize, Serialize};
 
 /// Wire code of a refused supervisor request: its fence is below the account's stored maximum.
 /// Nothing was executed or typed.
-pub const STALE_SUPERVISOR_FENCE: &str = ferryx_hub::agent_control::STALE_SUPERVISOR_FENCE;
+pub const STALE_SUPERVISOR_FENCE: &str = ferryx_hub_proto::agent_control::STALE_SUPERVISOR_FENCE;
 
 /// Wire code of a supervisor input the sending machine did not send: it is not the lease
 /// holder at this instant. Never a stale fence; nothing stands down.
-pub const SUPERVISOR_NOT_HOLDER: &str = ferryx_hub::agent_control::SUPERVISOR_NOT_HOLDER;
+pub const SUPERVISOR_NOT_HOLDER: &str = ferryx_hub_proto::agent_control::SUPERVISOR_NOT_HOLDER;
 
 /// Wire code of a fenced request whose higher fence could not be stored; nothing ran.
 pub const SUPERVISOR_FENCE_UNAVAILABLE: &str =
-    ferryx_hub::agent_control::SUPERVISOR_FENCE_UNAVAILABLE;
+    ferryx_hub_proto::agent_control::SUPERVISOR_FENCE_UNAVAILABLE;
 
 /// Advertised by a daemon that serves `POST supervisor/fence` and ratchets fenced requests.
 pub const SUPERVISOR_FENCE_CAPABILITY: &str = "supervisorFenceV1";
@@ -24,7 +24,7 @@ pub const SUPERVISOR_BOTS_CAPABILITY: &str = "supervisorBotsV1";
 pub const SUPERVISOR_PEER_TOO_OLD: &str = "SUPERVISOR_PEER_TOO_OLD";
 
 pub fn default_supervisor_id() -> String {
-    ferryx_hub::supervisor_home::DEFAULT_SUPERVISOR_ID.to_owned()
+    ferryx_hub_proto::supervisor_home::DEFAULT_SUPERVISOR_ID.to_owned()
 }
 
 /// Shared serde deserializer for required wire `supervisorId` fields: refuses `null`,
@@ -33,7 +33,7 @@ pub fn deserialize_supervisor_id<'de, D>(deserializer: D) -> Result<String, D::E
 where
     D: serde::Deserializer<'de>,
 {
-    use ferryx_hub::supervisor_home::SupervisorId;
+    use ferryx_hub_proto::supervisor_home::SupervisorId;
     let raw = String::deserialize(deserializer)?;
     let parsed = SupervisorId::parse(&raw).map_err(serde::de::Error::custom)?;
     Ok(parsed.as_str().to_owned())
@@ -96,7 +96,7 @@ impl SupervisorFence {
 
     /// Whether this is the `default` bot's fence, the only one an older peer may receive.
     pub fn is_default_bot(&self) -> bool {
-        self.supervisor_id == ferryx_hub::supervisor_home::DEFAULT_SUPERVISOR_ID
+        self.supervisor_id == ferryx_hub_proto::supervisor_home::DEFAULT_SUPERVISOR_ID
     }
 
     /// The `supervisorId` a peer body carries: `None` for `default`, which every peer reads
@@ -126,7 +126,7 @@ impl SupervisorFence {
         let supervisor_id = match supervisor_id {
             None => None,
             Some(raw) => Some(
-                ferryx_hub::supervisor_home::SupervisorId::parse(&raw)
+                ferryx_hub_proto::supervisor_home::SupervisorId::parse(&raw)
                     .map_err(|_| FenceRefusal::Invalid("supervisorId is not a supervisor bot id"))?
                     .as_str()
                     .to_owned(),

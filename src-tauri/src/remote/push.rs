@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-pub use ferryx_hub::supervisor::push_policy::{
+pub use ferryx_hub_proto::supervisor::push_policy::{
     AlertLoudness, AlertSurface, RecipientPresence, SuppressReason,
 };
 /// Stored next to the auth store.
@@ -1103,8 +1103,8 @@ impl PushKind {
     }
 
     /// The hub policy's name for this kind.
-    pub fn alert_kind(self) -> ferryx_hub::supervisor::push_policy::AlertKind {
-        use ferryx_hub::supervisor::push_policy::AlertKind;
+    pub fn alert_kind(self) -> ferryx_hub_proto::supervisor::push_policy::AlertKind {
+        use ferryx_hub_proto::supervisor::push_policy::AlertKind;
         match self {
             PushKind::Decision => AlertKind::Decision,
             PushKind::Finished => AlertKind::Finished,
@@ -1112,8 +1112,8 @@ impl PushKind {
         }
     }
 
-    pub fn from_alert_kind(kind: ferryx_hub::supervisor::push_policy::AlertKind) -> Self {
-        use ferryx_hub::supervisor::push_policy::AlertKind;
+    pub fn from_alert_kind(kind: ferryx_hub_proto::supervisor::push_policy::AlertKind) -> Self {
+        use ferryx_hub_proto::supervisor::push_policy::AlertKind;
         match kind {
             AlertKind::Decision => PushKind::Decision,
             AlertKind::Finished => PushKind::Finished,
@@ -1143,7 +1143,7 @@ pub fn arbitrate_alert_surface(
     kind: PushKind,
     already_dispatched: bool,
 ) -> AlertSurface {
-    ferryx_hub::supervisor::push_policy::arbitrate_alert_surface(
+    ferryx_hub_proto::supervisor::push_policy::arbitrate_alert_surface(
         presence,
         desktop_focused,
         kind.alert_kind(),
@@ -1176,7 +1176,7 @@ pub fn attention_notification(
                 Some(worktree) => format!("{agent} in {worktree}"),
                 None => agent.to_string(),
             },
-            ferryx_hub::supervisor::push_policy::session_deep_link(only),
+            ferryx_hub_proto::supervisor::push_policy::session_deep_link(only),
         ),
         _ => (
             String::new(),
@@ -1193,7 +1193,7 @@ pub fn attention_notification(
             } else {
                 format!("{} sessions finished", refs.len())
             },
-            ferryx_hub::supervisor::push_policy::SESSION_PANEL_DEEP_LINK.to_string(),
+            ferryx_hub_proto::supervisor::push_policy::SESSION_PANEL_DEEP_LINK.to_string(),
         ),
     };
     AgentStateNotification {
@@ -1224,7 +1224,7 @@ pub fn decision_notification(
                 Some(worktree) => format!("{agent} in {worktree}"),
                 None => agent.to_string(),
             },
-            ferryx_hub::supervisor::push_policy::decision_deep_link(only),
+            ferryx_hub_proto::supervisor::push_policy::decision_deep_link(only),
         ),
         _ => (
             String::new(),
@@ -1232,7 +1232,7 @@ pub fn decision_notification(
             None,
             "Decisions needed".to_string(),
             format!("{} sessions need a decision", refs.len()),
-            ferryx_hub::supervisor::push_policy::PANEL_DEEP_LINK.to_string(),
+            ferryx_hub_proto::supervisor::push_policy::PANEL_DEEP_LINK.to_string(),
         ),
     };
     AgentStateNotification {
@@ -1248,7 +1248,7 @@ pub fn decision_notification(
 
 /// How long a desktop "focused" report stays believed. A GUI that stops reporting (crashed,
 /// detached, asleep) must not silence the phone forever.
-pub const DESKTOP_FOCUS_STALE: Duration = ferryx_hub::supervisor::push_policy::DESKTOP_FOCUS_STALE;
+pub const DESKTOP_FOCUS_STALE: Duration = ferryx_hub_proto::supervisor::push_policy::DESKTOP_FOCUS_STALE;
 
 /// Whether the last desktop window-focus report still suppresses phone pushes at `now`.
 pub fn desktop_focus_suppresses(

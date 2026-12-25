@@ -147,6 +147,7 @@ pub(super) fn gateway_capability_names(
         capabilities.push(crate::remote::machine_protocol::MACHINE_EVENTS_HEARTBEAT_CAPABILITY);
         // One browser command per request, on the same backend the remote UI already drives.
         capabilities.push(BROWSER_REMOTE_CAPABILITY);
+        #[cfg(feature = "hub")]
         if supervisor {
             capabilities.push(supervisor_api::SUPERVISOR_CAPABILITY);
             capabilities.push(supervisor_api::SUPERVISOR_OBSERVE_CAPABILITY);
@@ -156,6 +157,8 @@ pub(super) fn gateway_capability_names(
             capabilities.push(supervisor_api::SUPERVISOR_MEMORY_SYNC_CAPABILITY);
             capabilities.push(supervisor_api::SUPERVISOR_AGENT_MEMORY_SYNC_CAPABILITY);
         }
+        #[cfg(not(feature = "hub"))]
+        let _ = supervisor;
     } else if control && terminal_ready {
         capabilities.extend(reference_chat_control_capabilities());
     } else if terminal_ready {
@@ -250,6 +253,7 @@ pub(super) async fn get_capabilities(
     {
         capability_names.extend(crate::daemon::protocol::TEAM_MACHINE_CAPABILITIES);
     }
+    #[cfg(feature = "mail")]
     if crate::remote::mail_api::is_mail_owner(&device) {
         capability_names.push(crate::daemon::mail_service::MAIL_CAPABILITY);
     }

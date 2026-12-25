@@ -754,9 +754,9 @@ pub struct RemoteGatewayState {
     /// B-focus across multiple desktop windows never races, and stale reports expire.
     desktop_presence: RwLock<RemoteDesktopPresenceState>,
     /// New-card dedupe and the 30 s batch window for decision pushes (hub policy).
-    pub(crate) decision_gate: ferryx_hub::supervisor::push_policy::DecisionGate,
+    pub(crate) decision_gate: ferryx_hub_proto::supervisor::push_policy::DecisionGate,
     /// Which phone or browser clients show the panel right now; any one holds pushes back.
-    pub(crate) panel_presence: ferryx_hub::supervisor::push_policy::PanelPresence,
+    pub(crate) panel_presence: ferryx_hub_proto::supervisor::push_policy::PanelPresence,
     panel_push_started: std::sync::atomic::AtomicBool,
     /// Per session ref, the stamp of the newest `panel.session` frame fed to phone push. Its
     /// lock keeps one session's frames from overtaking each other.
@@ -856,17 +856,18 @@ pub struct RemoteGatewayState {
     snapshot_post_build_hook: SnapshotPostBuildHook,
     /// Test-only populated supervisor hub: `(pool, owner principal)`. Production reads the
     /// daemon's opened hub instead.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "hub"))]
     pub(crate) supervisor_test_hub: RwLock<Option<(ferryx_hub::goals::SqlitePool, String)>>,
     /// Test-only app conversation standing in for the installed mhc engine.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "hub"))]
     pub(crate) supervisor_test_engine:
         RwLock<Option<Arc<dyn ferryx_hub::supervisor::transcript::AppConversation>>>,
     /// Test-only standing-rule store standing in for the installed one.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "hub"))]
     pub(crate) supervisor_test_rules:
         RwLock<Option<Arc<dyn ferryx_hub::supervisor::panel_contract::RuleStore>>>,
     /// The app-transcript requests running now, one flight per request id.
+    #[cfg(feature = "hub")]
     pub(crate) supervisor_flights: ferryx_hub::supervisor::transcript::Flights,
     /// Keeps the host out of system sleep while a remote client is active.
     pub activity_lease: crate::remote::activity_lease::ActivityLease,
@@ -875,7 +876,7 @@ pub struct RemoteGatewayState {
     agent_stamp_writer: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Test-only hub directory whose archive `POST /api/v1/supervisor/adopt-archived` adopts
     /// from; production reads the daemon's hub directory.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "hub"))]
     pub(crate) supervisor_test_hub_dir: RwLock<Option<std::path::PathBuf>>,
 }
 
@@ -1166,16 +1167,17 @@ impl RemoteGatewayState {
             agent_history_home: RwLock::new(None),
             #[cfg(test)]
             cloud_socket_target: RwLock::new(None),
-            #[cfg(test)]
+            #[cfg(all(test, feature = "hub"))]
             supervisor_test_hub: RwLock::new(None),
-            #[cfg(test)]
+            #[cfg(all(test, feature = "hub"))]
             supervisor_test_engine: RwLock::new(None),
-            #[cfg(test)]
+            #[cfg(all(test, feature = "hub"))]
             supervisor_test_rules: RwLock::new(None),
+            #[cfg(feature = "hub")]
             supervisor_flights: Default::default(),
             activity_lease: crate::remote::activity_lease::ActivityLease::new(),
             agent_stamp_writer: parking_lot::Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(all(test, feature = "hub"))]
             supervisor_test_hub_dir: RwLock::new(None),
             auth_manager,
             terminal_service,
@@ -1201,8 +1203,8 @@ impl RemoteGatewayState {
             held_decision_refs: parking_lot::Mutex::new(std::collections::BTreeSet::new()),
             pending_decision_acks: parking_lot::Mutex::new(std::collections::VecDeque::new()),
             desktop_presence: RwLock::new(RemoteDesktopPresenceState::default()),
-            decision_gate: ferryx_hub::supervisor::push_policy::DecisionGate::default(),
-            panel_presence: ferryx_hub::supervisor::push_policy::PanelPresence::default(),
+            decision_gate: ferryx_hub_proto::supervisor::push_policy::DecisionGate::default(),
+            panel_presence: ferryx_hub_proto::supervisor::push_policy::PanelPresence::default(),
             panel_push_started: std::sync::atomic::AtomicBool::new(false),
             panel_frame_order: Default::default(),
             #[cfg(test)]
@@ -1664,7 +1666,7 @@ impl RemoteGatewayState {
     /// session out of `needsYou` withdraws its held push. A `panel.session` frame older than one
     /// already accepted for its session is ignored. Returns how many sends were made now.
     pub async fn handle_panel_frame(self: &Arc<Self>, frame: &serde_json::Value) -> usize {
-        use ferryx_hub::supervisor::push_policy::{
+        use ferryx_hub_proto::supervisor::push_policy::{
             classify_attention_edge, classify_frame, PanelFrame,
         };
         let kind = frame.get("type").and_then(serde_json::Value::as_str);
@@ -1743,6 +1745,7 @@ impl RemoteGatewayState {
     /// (`push_policy::report_push`), for the report notices of `supervisor`, that generation's
     /// runtime: the generation tracks the task and ends it with its own. The report itself is
     /// already in the app transcript.
+    #[cfg(feature = "hub")]
     pub(crate) fn spawn_goal_report_push(
         self: &Arc<Self>,
         supervisor: &ferryx_hub::supervisor::SupervisorRuntime,
@@ -1768,6 +1771,7 @@ impl RemoteGatewayState {
     }
 
     /// One push for a goal report routed through [`PushActor`]. Returns the sends made.
+    #[cfg(feature = "hub")]
     pub(crate) async fn push_goal_report(
         self: &Arc<Self>,
         notice: &ferryx_hub::supervisor::goal_report::ReportNotice,
@@ -1894,7 +1898,7 @@ impl RemoteGatewayState {
     /// window. Returns the background sends made now.
     pub(crate) async fn push_attention(
         self: &Arc<Self>,
-        edge: &ferryx_hub::supervisor::push_policy::AttentionEdge,
+        edge: &ferryx_hub_proto::supervisor::push_policy::AttentionEdge,
         now: std::time::Instant,
     ) -> usize {
         self.push_actor
@@ -1914,7 +1918,7 @@ impl RemoteGatewayState {
     }
 
     pub(crate) async fn attention_labels(&self, refs: &[String]) -> (String, Option<String>) {
-        use ferryx_hub::supervisor::panel_contract::SessionRef;
+        use ferryx_hub_proto::supervisor::panel_contract::SessionRef;
         match refs {
             [only] => {
                 let backend = SessionRef::parse(only)
@@ -1929,7 +1933,7 @@ impl RemoteGatewayState {
     /// Whether a session ref (or a bare session id) is machine-owned, as the push visibility
     /// rule needs it.
     pub(crate) fn ref_is_machine_owned(&self, session_ref: &str) -> bool {
-        use ferryx_hub::supervisor::panel_contract::SessionRef;
+        use ferryx_hub_proto::supervisor::panel_contract::SessionRef;
         match SessionRef::parse(session_ref) {
             Ok(parsed) => self.session_ref_is_machine_owned(&parsed),
             Err(_) => self.session_is_machine_owned(session_ref),
@@ -1945,7 +1949,7 @@ impl RemoteGatewayState {
         prompt_id: &str,
         now: std::time::Instant,
     ) -> usize {
-        use ferryx_hub::supervisor::push_policy::Admission;
+        use ferryx_hub_proto::supervisor::push_policy::Admission;
         {
             let mut pending = self.pending_decision_acks.lock();
             pending.retain(|ack| !crate::remote::push_actor::session_matches(session_ref, ack));
@@ -2025,7 +2029,7 @@ impl RemoteGatewayState {
         session_ref: &str,
         muted: bool,
     ) -> Result<(), ferryx_foundation::ipc_error::IpcError> {
-        ferryx_hub::supervisor::panel_contract::SessionRef::parse(session_ref).map_err(
+        ferryx_hub_proto::supervisor::panel_contract::SessionRef::parse(session_ref).map_err(
             |error| {
                 ferryx_foundation::ipc_error::IpcError::new(
                     ferryx_foundation::ipc_error::IpcErrorCode::InvalidRequest,
@@ -2088,7 +2092,7 @@ impl RemoteGatewayState {
     /// belong to a remote paired machine and are always machine-scoped (never desktop-mirrored).
     fn session_ref_is_machine_owned(
         &self,
-        session_ref: &ferryx_hub::supervisor::panel_contract::SessionRef,
+        session_ref: &ferryx_hub_proto::supervisor::panel_contract::SessionRef,
     ) -> bool {
         let host = session_ref.host_id();
         if host.contains("://") {

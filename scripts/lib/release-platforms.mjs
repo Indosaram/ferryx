@@ -1249,7 +1249,7 @@ if [ ! -s "$cli_runtime_prefix/build-receipt.txt" ]; then
 fi
 export RUSTFLAGS="\${RUSTFLAGS:+$RUSTFLAGS }-L native=$cli_runtime_prefix/lib"
 export PKG_CONFIG_ALLOW_CROSS=1
-cargo zigbuild --target x86_64-unknown-linux-gnu.2.28 --manifest-path "$source_dir/src-tauri/Cargo.toml" --release --no-default-features --features remote-desktop --bin ferryx-cli
+cargo zigbuild --target x86_64-unknown-linux-gnu.2.28 --manifest-path "$source_dir/src-tauri/Cargo.toml" --release --no-default-features --features cli-full,remote-desktop --bin ferryx-cli
 cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/ferryx-cli" "$out_dir/ferryx-cli-linux-amd64"
 )
 test -s "$out_dir/ferryx-cli-linux-amd64"
@@ -1307,20 +1307,41 @@ printf 'GLIBC_FLOOR=%s\\n' "$cli_glibc_floor" > "$cli_bundle_dir/build-receipt.t
 # END CLI GLIBC GATE
 tar -C "$cli_bundle_dir" -czf "$out_dir/ferryx-cli-linux-amd64.tar.gz" ferryx-cli ffmpeg ffmpeg-legal build-receipt.txt
 test -s "$out_dir/ferryx-cli-linux-amd64.tar.gz"
-# ferryx-cli for aarch64 Linux SSH targets, against the same glibc 2.28 floor. It leaves out
-# remote-desktop: pin.json has no aarch64 Linux FFmpeg SDK, and build-ffmpeg-lgpl.sh and
-# build-cli-runtime-glibc-floor.sh cross-compile FFmpeg and PipeWire for x86_64 only, so there is
-# nothing to link it against. Without them it is one self-contained binary and ships with no bundle.
-cargo zigbuild --target aarch64-unknown-linux-gnu.2.28 --manifest-path "$source_dir/src-tauri/Cargo.toml" --release --no-default-features --bin ferryx-cli
-cp "$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release/ferryx-cli" "$out_dir/ferryx-cli-linux-arm64"
+# BEGIN CLI STATIC GATE: require zero NEEDED entries and no PT_INTERP; fail closed on inspection errors.
+check_cli_static() {
+  local elf="$1" dynamic phdrs needed interp
+  dynamic="$(objdump -p "$elf")" || return 1
+  phdrs="$(readelf -l "$elf")" || return 1
+  needed="$(printf '%s\\n' "$dynamic" | awk '$1 == "NEEDED" { print $2 }')"
+  if [ -n "$needed" ]; then
+    echo "$elf must be statically linked (0 NEEDED); found: $needed" >&2
+    return 1
+  fi
+  interp="$(printf '%s\\n' "$phdrs" | awk '$1 == "INTERP" { print }')"
+  if [ -n "$interp" ]; then
+    echo "$elf must have no PT_INTERP (static ELF); found: $interp" >&2
+    return 1
+  fi
+}
+# END CLI STATIC GATE
+# Thin static musl headless daemon/CLI for Linux x86_64 servers and containers (no desktop, hub,
+# mail, calendar, cloud-host, or remote-desktop; zero shared library dependencies).
+(
+export RUSTFLAGS="\${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+crt-static"
+cargo zigbuild --target x86_64-unknown-linux-musl --manifest-path "$source_dir/src-tauri/Cargo.toml" --profile release-headless --no-default-features --bin ferryx-cli
+)
+cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release-headless/ferryx-cli" "$out_dir/ferryx-cli-linux-amd64-headless"
+test -s "$out_dir/ferryx-cli-linux-amd64-headless"
+check_cli_static "$out_dir/ferryx-cli-linux-amd64-headless"
+# Static musl thin headless daemon/CLI for aarch64 Linux targets: leaves out remote-desktop and
+# optional hub/mail/calendar/cloud-host features, shipping as one self-contained static ELF.
+(
+export RUSTFLAGS="\${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+crt-static"
+cargo zigbuild --target aarch64-unknown-linux-musl --manifest-path "$source_dir/src-tauri/Cargo.toml" --profile release-headless --no-default-features --bin ferryx-cli
+)
+cp "$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release-headless/ferryx-cli" "$out_dir/ferryx-cli-linux-arm64"
 test -s "$out_dir/ferryx-cli-linux-arm64"
-arm64_cli_dynamic="$(objdump -p "$out_dir/ferryx-cli-linux-arm64")"
-arm64_cli_extra_needed="$(printf '%s\\n' "$arm64_cli_dynamic" | awk '$1 == "NEEDED" { print $2 }' | grep -Ev '^(libc|libm|libgcc_s|libpthread|libdl|librt|libutil|ld-linux-aarch64)\\.so(\\.[0-9]+)*$' || true)"
-if [ -n "$arm64_cli_extra_needed" ]; then
-  echo "ferryx-cli-linux-arm64 must link only the C runtime; it also needs: $arm64_cli_extra_needed" >&2
-  exit 1
-fi
-check_cli_glibc "$out_dir/ferryx-cli-linux-arm64"
+check_cli_static "$out_dir/ferryx-cli-linux-arm64"
 # The remote-desktop client is a separate headless binary (crates/ferryx-rd/ferryx-rd-app,
 # required-features "cli"). Without it every remote host answered "no RD client on PATH" and the
 # daemon-lifetime Q00/Q11 lanes could not drive the GUI at all, so ship it next to ferryx-cli.
@@ -1463,7 +1484,7 @@ Copy-Item -LiteralPath $nsis[0].FullName -Destination (Join-Path $outDir 'Ferryx
   // remote-desktop even though FFmpeg is built above: with it the CLI loads the FFmpeg DLLs at
   // start, and a bare .exe exits 0xC0000135 (STATUS_DLL_NOT_FOUND) on a host without them, as the
   // RD client did. Built last, so no default-feature tauri build can replace it before the copy.
-  const headlessCli = `cargo build --manifest-path (Join-Path $sourceDir 'src-tauri/Cargo.toml') --release --no-default-features --bin ferryx-cli; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  const headlessCli = `cargo build --manifest-path (Join-Path $sourceDir 'src-tauri/Cargo.toml') --release --no-default-features --features cli-full --bin ferryx-cli; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $cliExe = Join-Path $cargoTarget 'release\\ferryx-cli.exe'
 if (-not (Test-Path -LiteralPath $cliExe)) { throw "ferryx-cli.exe was not built at $cliExe" }
 $cliOut = Join-Path $outDir 'ferryx-cli-windows-amd64.exe'
@@ -2664,7 +2685,7 @@ export async function buildHost({
             "cargo",
             [
               "build", "--manifest-path", join(isolatedSource, "src-tauri", "Cargo.toml"), "--release",
-              "--no-default-features", "--features", "remote-desktop", "--target", triple,
+              "--no-default-features", "--features", "cli-full,remote-desktop", "--target", triple,
               "--bin", "ferryx-cli",
             ],
             { cwd: isolatedSource, env: buildEnv, stdio: "pipe", timeout: buildTimeoutMs },
@@ -2697,7 +2718,7 @@ export async function buildHost({
           "cargo",
           [
             "build", "--manifest-path", join(isolatedSource, "src-tauri", "Cargo.toml"), "--release",
-            "--no-default-features", "--target", "x86_64-apple-darwin", "--bin", "ferryx-cli",
+            "--no-default-features", "--features", "cli-full", "--target", "x86_64-apple-darwin", "--bin", "ferryx-cli",
           ],
           { cwd: isolatedSource, env: buildEnv, stdio: "pipe", timeout: buildTimeoutMs },
         );
@@ -3014,7 +3035,7 @@ export async function buildHost({
           { timeoutMs: buildTimeoutMs, logFile: buildLogPath },
         );
         toolchains = parseBuildResult(result.stdout);
-        for (const name of ["Ferryx_amd64.AppImage", "Ferryx_amd64.deb", "ferryx-cli-linux-amd64", "ferryx-cli-linux-amd64.tar.gz", "ferryx-cli-linux-arm64", "ferryx-rd-client-linux-amd64"]) {
+        for (const name of ["Ferryx_amd64.AppImage", "Ferryx_amd64.deb", "ferryx-cli-linux-amd64", "ferryx-cli-linux-amd64.tar.gz", "ferryx-cli-linux-amd64-headless", "ferryx-cli-linux-arm64", "ferryx-rd-client-linux-amd64"]) {
           if (relay) {
             await downloadRelayFile(hostConfig, `${workspaceDir}/out/${name}`, join(artifactsOutDir, name), {
               timeoutMs: transferTimeoutMs,

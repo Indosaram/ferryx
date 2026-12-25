@@ -40,8 +40,11 @@ Ferryx maintains compatibility with earlier runtime and branch conventions. The 
 
 ### Host Environment
 
-* **Architecture:** Linux `x86_64` and `aarch64` have prebuilt `ferryx-cli` binaries. The `aarch64` build (`ferryx-cli-linux-arm64`) has no remote desktop host: no aarch64 Linux FFmpeg is built for it.
-* **glibc floor:** the prebuilt `ferryx-cli` bundle requires glibc 2.28 or newer (symbols above `GLIBC_2.28` are rejected at release time by the build's `check_cli_glibc` gate in `scripts/lib/release-platforms.mjs`). That covers RHEL/Alma/Rocky 8 and newer, Debian 10 and newer, Ubuntu 20.04 and newer, and SLES 15 SP3 and newer (glibc 2.31). Older distributions must build from source (Option C). Check a host with `ldd --version | head -1`.
+* **Architecture:** Linux `x86_64` and `aarch64` have prebuilt `ferryx-cli` binaries.
+  * `ferryx-cli-linux-amd64.tar.gz` (default on glibc `x86_64`): full CLI + remote-desktop host + LGPL FFmpeg/PipeWire runtime bundle (glibc 2.28 floor).
+  * `ferryx-cli-linux-amd64-headless` (opt-in via `install.sh --headless` / `FERRYX_HEADLESS=1`, or selected automatically on musl-only `x86_64` hosts such as Alpine): thin statically linked `x86_64-unknown-linux-musl` binary (~44 MiB, zero shared library dependencies, no `PT_INTERP`). Leaves out desktop GUI, `hub`, `mail`, `calendar`, `cloud-host`, and `remote-desktop` while keeping PTY/`libghostty-vt`, relay/direct/WebRTC pairing, `ssh`/`exec`/`file cp`/`tunnel`, `worktree`, `agent_detect`/`agent_control`, `vault`, and `browser`.
+  * `ferryx-cli-linux-arm64`: thin statically linked `aarch64-unknown-linux-musl` binary (~39 MiB, zero shared library dependencies, no remote desktop).
+* **libc floor:** the default `x86_64` remote-desktop bundle requires glibc 2.28 or newer (checked at release time by `check_cli_glibc` in `scripts/lib/release-platforms.mjs`: RHEL/Alma/Rocky 8+, Debian 10+, Ubuntu 20.04+, SLES 15 SP3+). The static musl builds (`ferryx-cli-linux-amd64-headless` and `ferryx-cli-linux-arm64`) have zero libc or shared-library dependencies (checked at release time by `check_cli_static`) and run on Alpine, scratch/distroless containers, and older glibc Linux hosts alike.
 * **Init System:** `systemd` is recommended as an external process manager, not a runtime daemon prerequisite.
 * **Operating Account:** A standard, non-root user account is recommended. The daemon verifies that the runtime directory is owned by the process real UID (`src-tauri/src/daemon/server.rs:434-439`), without explicitly blocking `root`. Running as `root` carries operational risks, including root-owned cache and worktree files conflicting with unprivileged workflows.
 * **Core Utilities:** `hostname` is resolved via `PATH` lookup with fallback to `"Ferryx machine"` (`src-tauri/src/remote/auth.rs:86-94`). Git is used for worktree operations (`src-tauri/src/worktree/manager.rs:1-5`). Shell tools like `curl`, `ss`, `lsof`, and `ip` are suggested diagnostic aids.
@@ -115,14 +118,20 @@ Instead, install runtime shared libraries (`libgtk-3-0`, `libwebkit2gtk-4.1-0`) 
 ### Option B2: One-Line Installer (Recommended for `ferryx-cli`)
 
 ```bash
+# Default on glibc Linux x86_64 (full CLI + remote-desktop bundle):
 curl -fsSL https://relay.ferryx.dev/install.sh | bash
+
+# Thin static musl headless daemon (~44 MiB, zero shared libraries; auto-selected on Alpine/musl):
+curl -fsSL https://relay.ferryx.dev/install.sh | sh -s -- --headless
 ```
 
 The installer detects the OS/architecture, downloads the matching standalone `ferryx-cli`
 binary from the relay (falling back to the GitHub release), verifies the Linux ELF header and
 the SHA256 checksum listed in the release's `SHA256SUMS`, and installs to `~/.local/bin` (or
-`/usr/local/bin` when run as root). On Linux `aarch64` it installs `ferryx-cli-linux-arm64`, a
-single binary without remote desktop; other architectures exit with code 2 (use Option C). Pass `--no-up` to install without running `ferryx-cli up`. Override the target
+`/usr/local/bin` when run as root). On Linux `x86_64`, pass `--headless` (or `FERRYX_HEADLESS=1`)
+to install `ferryx-cli-linux-amd64-headless` (also chosen automatically when `/lib/ld-musl-x86_64.so.1`
+exists without `/lib64/ld-linux-x86-64.so.2`). On Linux `aarch64` it installs `ferryx-cli-linux-arm64`,
+a single static musl binary without remote desktop; other architectures exit with code 2 (use Option C). Pass `--no-up` to install without running `ferryx-cli up`. Override the target
 directory with `FERRYX_INSTALL_DIR`, or the download origin with `FERRYX_ORIGIN`.
 The same script is served from `https://ferryx.dev/install.sh`.
 

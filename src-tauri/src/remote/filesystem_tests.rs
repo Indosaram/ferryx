@@ -704,7 +704,9 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             expected_capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY);
         }
         expected_capabilities.extend(crate::daemon::protocol::TEAM_MACHINE_CAPABILITIES);
-        // This device is the host owner (Machine+Control, no account machine id), so mail is offered.
+        // This device is the host owner (Machine+Control, no account machine id), so mail is offered
+        // whenever the `mail` feature is compiled in.
+        #[cfg(feature = "mail")]
         expected_capabilities.push(crate::daemon::mail_service::MAIL_CAPABILITY);
         assert_eq!(
             capabilities["capabilities"],

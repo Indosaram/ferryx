@@ -141,24 +141,35 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_ACK_CAPABILITY);
     capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_EPISODE_ACK_CAPABILITY);
     capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_SPAWN_CAPABILITY);
-    capabilities.push(crate::hub_runtime::SUPERVISOR_DISPATCH_CAPABILITY);
-    capabilities.push(crate::hub_runtime::SUPERVISOR_GOAL_CAPABILITY);
-    capabilities.push(crate::hub_runtime::SUPERVISOR_REQUEST_CAPABILITY);
-    capabilities.push(crate::hub_runtime::SUPERVISOR_READ_CAPABILITY);
+    #[cfg(feature = "hub")]
+    {
+        capabilities.push(crate::hub_runtime::SUPERVISOR_DISPATCH_CAPABILITY);
+        capabilities.push(crate::hub_runtime::SUPERVISOR_GOAL_CAPABILITY);
+        capabilities.push(crate::hub_runtime::SUPERVISOR_REQUEST_CAPABILITY);
+        capabilities.push(crate::hub_runtime::SUPERVISOR_READ_CAPABILITY);
+    }
+    #[cfg(feature = "mail")]
     capabilities.push(crate::daemon::mail_service::MAIL_CAPABILITY);
     capabilities.push(crate::daemon::protocol::GRID_FRAMES_CAPABILITY);
-    capabilities.push(crate::daemon::protocol::LANE_LIFECYCLE_CAPABILITY);
-    capabilities.push(crate::hub_runtime::SUPERVISOR_CONVERSE_CAPABILITY);
-    capabilities.push(crate::daemon::protocol::SUPERVISOR_CHAT_CAPABILITY);
-    capabilities.push(crate::hub_runtime::SUPERVISOR_SETUP_CAPABILITY);
+    #[cfg(feature = "hub")]
+    {
+        capabilities.push(crate::daemon::protocol::LANE_LIFECYCLE_CAPABILITY);
+        capabilities.push(crate::hub_runtime::SUPERVISOR_CONVERSE_CAPABILITY);
+        capabilities.push(crate::daemon::protocol::SUPERVISOR_CHAT_CAPABILITY);
+        capabilities.push(crate::hub_runtime::SUPERVISOR_SETUP_CAPABILITY);
+    }
     capabilities.push(ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY);
     capabilities.push(crate::daemon::protocol::PASTE_CANCEL_CAPABILITY);
-    capabilities.push(crate::hub_runtime::SUPERVISOR_ENGINE_CAPABILITY);
-    capabilities.push(crate::hub_runtime::SUPERVISOR_CONTROL_CAPABILITY);
+    #[cfg(feature = "hub")]
+    {
+        capabilities.push(crate::hub_runtime::SUPERVISOR_ENGINE_CAPABILITY);
+        capabilities.push(crate::hub_runtime::SUPERVISOR_CONTROL_CAPABILITY);
+    }
     capabilities.push(crate::daemon::protocol::AGENT_PROMPT_CAPABILITY);
     capabilities.push(crate::daemon::protocol::AGENT_PROMPT_RESOLVE_AMBIGUOUS_CAPABILITY);
     capabilities.push(crate::daemon::protocol::AGENT_LAUNCH_CAPABILITY);
     capabilities.push(crate::daemon::protocol::SETUP_COMMAND_CAPABILITY);
+    #[cfg(feature = "hub")]
     capabilities.push(crate::daemon::protocol::AGENT_MEMORY_BLOCK_CAPABILITY);
     capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY);
     capabilities.push(crate::daemon::protocol::CONTROL_STREAM_CAPABILITY);
@@ -333,6 +344,7 @@ async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
             capabilities.push(crate::remote::machine_protocol::MACHINE_EVENTS_HEARTBEAT_CAPABILITY);
             // One browser command per request, on the same backend the remote UI drives.
             capabilities.push(crate::remote::server::BROWSER_REMOTE_CAPABILITY);
+            #[cfg(feature = "hub")]
             if crate::hub_runtime::supervisor_available() {
                 capabilities.push(crate::remote::server::supervisor_api::SUPERVISOR_CAPABILITY);
                 capabilities.push(crate::remote::server::supervisor_api::SUPERVISOR_OBSERVE_CAPABILITY);
@@ -350,6 +362,7 @@ async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
             }
             capabilities.extend(crate::daemon::protocol::TEAM_MACHINE_CAPABILITIES);
             // The grant pairs the host owner (Machine+Control, no account machine id), so mail is offered.
+            #[cfg(feature = "mail")]
             capabilities.push(crate::daemon::mail_service::MAIL_CAPABILITY);
             serde_json::json!(capabilities)
         } else if machine_terminal_ready {

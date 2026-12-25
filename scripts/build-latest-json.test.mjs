@@ -229,6 +229,8 @@ function createSyntheticReleaseFixture({
   writeFileSync(join(linuxDir, "ferryx-cli-linux-amd64"), linuxCliBuf);
   const linuxCliBundleBuf = Buffer.from("linux-cli-bundle-tar-gz-content");
   writeFileSync(join(linuxDir, "ferryx-cli-linux-amd64.tar.gz"), linuxCliBundleBuf);
+  const linuxCliHeadlessBuf = Buffer.from("linux-cli-amd64-headless-static-musl");
+  writeFileSync(join(linuxDir, "ferryx-cli-linux-amd64-headless"), linuxCliHeadlessBuf);
 
   const linuxReceipt = {
     schemaVersion: 1,
@@ -270,6 +272,15 @@ function createSyntheticReleaseFixture({
         relPath: "linux/ferryx-cli-linux-amd64.tar.gz",
         bytes: linuxCliBundleBuf.length,
         sha256: sha256(linuxCliBundleBuf),
+        signatureRelPath: null,
+        targets: [],
+      },
+      {
+        kind: "cli-linux-amd64-headless",
+        name: "ferryx-cli-linux-amd64-headless",
+        relPath: "linux/ferryx-cli-linux-amd64-headless",
+        bytes: linuxCliHeadlessBuf.length,
+        sha256: sha256(linuxCliHeadlessBuf),
         signatureRelPath: null,
         targets: [],
       },
@@ -422,6 +433,7 @@ test("assembleRelease creates complete release inventory, latest.json first, sta
     assert.equal(existsSync(join(outDir, "Ferryx_x64.msix")), true);
     assert.equal(existsSync(join(outDir, "ferryx-cli-linux-amd64")), true);
     assert.equal(existsSync(join(outDir, "ferryx-cli-linux-amd64.tar.gz")), true);
+    assert.equal(existsSync(join(outDir, "ferryx-cli-linux-amd64-headless")), true);
     assert.equal(existsSync(join(outDir, "ferryx-cli-darwin-arm64")), true);
     assert.equal(existsSync(join(outDir, "ferryx-cli-darwin-arm64.tar.gz")), true);
     for (const name of ["ferryx-rd-client-linux-amd64", "ferryx-rd-client-darwin-arm64", "ferryx-rd-client-windows-amd64.zip"]) {

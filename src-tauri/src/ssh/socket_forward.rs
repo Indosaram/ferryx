@@ -764,7 +764,7 @@ fn open_terminal() -> Result<(OwnedFd, CString), IpcError> {
 #[cfg(target_os = "macos")]
 const TIOCSCTTY_REQUEST: libc::c_ulong = 0x2000_7461;
 #[cfg(not(target_os = "macos"))]
-const TIOCSCTTY_REQUEST: libc::c_ulong = libc::TIOCSCTTY as libc::c_ulong;
+const TIOCSCTTY_REQUEST: libc::Ioctl = libc::TIOCSCTTY as libc::Ioctl;
 
 /// Makes the child a session leader whose controlling terminal is the pty slave, with the default
 /// `SIGHUP` disposition that turns the terminal's hangup into ssh's exit.
