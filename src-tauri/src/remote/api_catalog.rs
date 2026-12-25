@@ -168,9 +168,7 @@ const ROUTES: &[RouteEntry] = &[
     route("POST", "/api/v1/supervisor/peer/control", Device, "A same-account standby desktop sends one panel control to the holder (attach channel only)."),
     route("POST", "/api/v1/supervisor/peer/chat", Device, "A same-account standby runs one supervisor chat op on the holder (attach channel only)."),
     route("POST", "/api/v1/supervisor/peer/memory-sync", Device, "One synced-memory exchange round between machines of the account (attach channel only)."),
-    route("POST", "/api/v1/supervisor/peer/chat-attachment", Device, "Transfer a staged chat attachment between same-account machines (attach channel only)."),
     // Supervisor chat (device routes)
-    route("POST", "/api/v1/supervisor/chat/attachments", Device, "Stage a supervisor chat attachment."),
     route("GET", "/api/v1/supervisor/chat/threads", Device, "List supervisor chat threads."),
     route("POST", "/api/v1/supervisor/chat/threads", Device, "Create a supervisor chat thread."),
     route("GET", "/api/v1/supervisor/chat/threads/{id}", Device, "One chat thread with its turns and folded child threads."),

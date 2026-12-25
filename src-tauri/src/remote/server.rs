@@ -558,22 +558,6 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             ),
         )
         .route(
-            "/api/v1/supervisor/peer/chat-attachment",
-            post(supervisor_chat_peer_api::http_peer_chat_attachment).layer(
-                axum::extract::DefaultBodyLimit::max(
-                    crate::hub_runtime::chat_attachments::STAGE_ATTACHMENT_BODY_MAX,
-                ),
-            ),
-        )
-        .route(
-            "/api/v1/supervisor/chat/attachments",
-            post(supervisor_chat_api::http_stage_attachment).layer(
-                axum::extract::DefaultBodyLimit::max(
-                    crate::hub_runtime::chat_attachments::STAGE_ATTACHMENT_BODY_MAX,
-                ),
-            ),
-        )
-        .route(
             "/api/v1/supervisor/chat/threads",
             get(supervisor_chat_api::http_list_threads)
                 .post(supervisor_chat_api::http_create_thread),

@@ -50,7 +50,6 @@ import {
   EMPTY_VISIT,
   type ThreadVisitState,
 } from "./workspace/timelineWatermark";
-import type { AttachmentRef } from "../../lib/supervisorChatTypes";
 import type { HostSttOption } from "./useMultiDictation";
 import { deriveTimelineMinimapItems, resolveTimelineMinimapCurrentIndex } from "./workspace/timelineMinimapItems";
 import {
@@ -81,7 +80,7 @@ export { FOLLOW_THRESHOLD_PX } from "./workspace/timelineScrollAnchoring";
 export interface MobileChatWorkspaceProps {
   readonly messages: readonly MobileChatMessageProps[];
   /** `false` means the owner kept the draft (held, refused); the box must not clear it. */
-  readonly onSendMessage: (text: string, stagedAttachments?: readonly AttachmentRef[]) => boolean | void;
+  readonly onSendMessage: (text: string) => boolean | void;
   readonly voiceConversation?: VoiceConversationProps;
   readonly onStopExecution?: () => void;
   /** Interrupt the running turn (t3code composer.md:269 — shown when running with an empty draft). */

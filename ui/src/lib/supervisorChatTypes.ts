@@ -276,15 +276,6 @@ export type TurnAttachment = {
   readonly data: string;
 };
 
-/** Metadata reference to a staged chat attachment (hub `AttachmentRef`). */
-export type AttachmentRef = {
-  readonly attachmentId: string;
-  readonly mediaType: string;
-  readonly name: string;
-  readonly sizeBytes: number;
-  readonly sha256: string;
-};
-
 /** Result of cancelling an in-flight supervisor chat turn (hub `CancelTurnResult`). */
 export type CancelTurnResult = {
   readonly cancelled: boolean;
