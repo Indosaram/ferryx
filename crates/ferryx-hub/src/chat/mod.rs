@@ -22,6 +22,7 @@ pub mod report_claims;
 pub mod router;
 pub mod session;
 pub mod slack;
+pub(crate) mod slack_lead;
 #[cfg(feature = "hub-slack")]
 pub mod slack_backfill;
 #[cfg(feature = "hub-slack")]

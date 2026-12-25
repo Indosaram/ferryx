@@ -558,49 +558,17 @@ async fn append_transcript(
     Ok(created)
 }
 
-/// The messages of the Slack thread rooted at `thread`, as `(ts, text)`.
-#[cfg(feature = "hub-slack")]
-async fn thread_messages(
-    channel: &str,
-    thread: &str,
-) -> crate::error::Result<Vec<(String, String)>> {
-    let value = crate::chat::slack_web::post_form(
-        "conversations.replies",
-        &[("channel", channel), ("ts", thread), ("limit", "200")],
-    )
-    .await?;
-    Ok(value
-        .get("messages")
-        .and_then(serde_json::Value::as_array)
-        .map(|messages| {
-            messages
-                .iter()
-                .filter_map(|message| {
-                    let ts = message.get("ts")?.as_str()?.to_owned();
-                    let text = message.get("text")?.as_str()?.to_owned();
-                    Some((ts, text))
-                })
-                .collect()
-        })
-        .unwrap_or_default())
-}
-
-#[cfg(not(feature = "hub-slack"))]
-async fn thread_messages(_: &str, _: &str) -> crate::error::Result<Vec<(String, String)>> {
-    Ok(Vec::new())
-}
-
-/// Settles the Slack reports whose post may have reached Slack without a recorded receipt (the
+/// Settles the reports whose post may have reached the messenger without a recorded receipt (the
 /// outbox row is uncertain, or its sender died mid-post) by reading the thread: when the report's
 /// headline is in it, the receipt is recorded and the row is delivered. A report not found is
 /// left uncertain; it is never posted again. Returns how many reports were found.
 pub async fn reconcile_uncertain(pool: &SqlitePool) -> Result<usize, SupervisorError> {
-    type Row = (String, i64, String, String, String, i64, String);
+    type Row = (String, i64, String, String, String, String, i64, String);
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT r.goal_id, r.revision, r.state, r.channel_id, r.thread_id, o.id, o.text
+        "SELECT r.goal_id, r.revision, r.state, r.provider, r.channel_id, r.thread_id, o.id, o.text
            FROM supervisor_goal_reports r
            JOIN chat_outbox o ON o.id = r.outbox_id
-          WHERE r.reconciled_at IS NULL AND r.provider = 'slack' AND r.thread_id != ''
+          WHERE r.reconciled_at IS NULL AND r.thread_id != ''
             AND o.delivered_at IS NULL AND o.cancelled_at IS NULL
             AND (o.send_uncertain_at IS NOT NULL
                  OR (o.send_inflight IS NOT NULL
@@ -611,9 +579,12 @@ pub async fn reconcile_uncertain(pool: &SqlitePool) -> Result<usize, SupervisorE
     .fetch_all(pool)
     .await?;
     let mut found = 0;
-    for (goal_id, revision, state, channel, thread, outbox_id, text) in rows {
+    for (goal_id, revision, state, provider, channel, thread, outbox_id, text) in rows {
+        let Some(adapter) = crate::chat::adapter::adapter_for(&provider) else {
+            continue;
+        };
         let headline = text.lines().next().unwrap_or_default().trim().to_owned();
-        let messages = match thread_messages(&channel, &thread).await {
+        let messages = match adapter.thread_messages(&channel, &thread).await {
             Ok(messages) => messages,
             Err(error) => {
                 tracing::warn!(goal_id, %error, "the thread of an uncertain goal report was not read");

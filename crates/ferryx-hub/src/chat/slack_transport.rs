@@ -131,6 +131,37 @@ impl ChannelAdapter for SlackChannel {
         slack_health(_probe.running, configured, socket)
     }
 
+    async fn owner_lead(&self, pool: &SqlitePool, owner: &str) -> Option<String> {
+        crate::chat::slack_lead::resolve_owner_dm(pool, owner).await
+    }
+
+    async fn report_target(&self, pool: &SqlitePool, lead: &SessionKey) -> Option<SessionKey> {
+        crate::chat::slack_lead::report_target(pool, lead).await
+    }
+
+    #[cfg(feature = "hub-slack")]
+    async fn thread_messages(&self, chat: &str, thread: &str) -> Result<Vec<(String, String)>> {
+        let value = crate::chat::slack_web::post_form(
+            "conversations.replies",
+            &[("channel", chat), ("ts", thread), ("limit", "200")],
+        )
+        .await?;
+        Ok(value
+            .get("messages")
+            .and_then(serde_json::Value::as_array)
+            .map(|messages| {
+                messages
+                    .iter()
+                    .filter_map(|message| {
+                        let ts = message.get("ts")?.as_str()?.to_owned();
+                        let text = message.get("text")?.as_str()?.to_owned();
+                        Some((ts, text))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
     fn configured_owner<'a>(&self, config: &'a HubConfig) -> Option<&'a str> {
         config.setting(OWNER_KEY)
     }

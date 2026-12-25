@@ -427,7 +427,11 @@ where
         let target = if owner_dm_worthy(&event.kind, &event.body) {
             event.lead.clone()
         } else {
-            match super::lead::report_target(pool, &lead_key).await {
+            let report = match crate::chat::adapter::adapter_for(&lead_key.platform) {
+                Some(adapter) => adapter.report_target(pool, &lead_key).await,
+                None => None,
+            };
+            match report {
                 Some(report) => report.storage_key(),
                 None => event.lead.clone(),
             }

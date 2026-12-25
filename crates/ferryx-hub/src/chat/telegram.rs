@@ -1686,6 +1686,10 @@ impl ChannelAdapter for TelegramAdapter {
         telegram_health(probe.running, token, owner, status, held)
     }
 
+    fn leads_with_owner_chat(&self) -> bool {
+        true
+    }
+
     fn configured_owner<'a>(&self, config: &'a HubConfig) -> Option<&'a str> {
         config.setting(CONFIG_OWNER_KEY)
     }

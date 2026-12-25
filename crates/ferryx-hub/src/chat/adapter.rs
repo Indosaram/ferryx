@@ -355,6 +355,31 @@ pub trait ChannelAdapter: Send + Sync {
         SessionKey::new(self.id(), None::<String>, channel, thread, owner_id)
     }
 
+    /// Whether the owner's private chat here is the lead itself, with nothing to look up.
+    fn leads_with_owner_chat(&self) -> bool {
+        false
+    }
+
+    /// The owner's DM session as the lead, opened when needed; `None` keeps the configured one.
+    async fn owner_lead(&self, pool: &SqlitePool, owner: &str) -> Option<String> {
+        let _ = (pool, owner);
+        None
+    }
+
+    /// The home channel session a report about `lead`, a session of this messenger, is also
+    /// sent to.
+    async fn report_target(&self, pool: &SqlitePool, lead: &SessionKey) -> Option<SessionKey> {
+        let _ = (pool, lead);
+        None
+    }
+
+    /// The messages of the thread rooted at `thread`, as `(id, text)`; empty when the
+    /// messenger cannot read one back.
+    async fn thread_messages(&self, chat: &str, thread: &str) -> Result<Vec<(String, String)>> {
+        let _ = (chat, thread);
+        Ok(Vec::new())
+    }
+
     /// Whether owner text arriving here may teach memory.
     fn owner_words_teach(&self) -> bool {
         true

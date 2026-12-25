@@ -759,9 +759,11 @@ pub(super) async fn spawn_generation(
         .filter(|owner| !owner.trim().is_empty())
         .unwrap_or_default()
         .to_owned();
-    // A Telegram hub has no Slack DM to find: its lead is the owner's private chat, so lane
-    // events and system-turn reports are queued as Telegram rows the connector posts.
-    let lead_fallback = if home_platform == "telegram" && !lead_owner.is_empty() {
+    // Where the owner's private chat is the lead there is no DM to look up: lane events and
+    // system-turn reports are queued there for the connector to post.
+    let owner_chat_leads = ferryx_hub::chat::adapter::adapter_for(home_platform)
+        .is_some_and(|adapter| adapter.leads_with_owner_chat());
+    let lead_fallback = if owner_chat_leads && !lead_owner.is_empty() {
         launch.hub.owner_session().storage_key()
     } else {
         lead_fallback
