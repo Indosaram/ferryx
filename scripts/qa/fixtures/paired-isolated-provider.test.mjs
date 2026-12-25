@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -38,6 +38,48 @@ test('launchPairedIsolatedHarness requires the ferryx-relay and ferryx-cli besid
     await missing('ferryx-relay', 'RELAY_BINARY_REQUIRED');
     writeFileSync(join(dir, `ferryx-relay${exe}`), '');
     await missing('ferryx-cli', 'CLI_BINARY_REQUIRED');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// The stand-ins are shell scripts and the fake daemon serves a Unix socket.
+test('launchPairedIsolatedHarness signs in with ferryx-cli, not the app binary', { skip: process.platform === 'win32', timeout: 60_000 }, async () => {
+  // Not tmpdir(): macOS's is too long for a socket path.
+  const dir = mkdtempSync('/tmp/paired-login-');
+  const script = (name, body) => writeFileSync(join(dir, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  const profile = (name) => {
+    const root = join(dir, name);
+    const paths = { data: join(root, 'data'), runtime: join(root, 'runtime') };
+    for (const path of Object.values(paths)) mkdirSync(path, { recursive: true });
+    return { root, paths, env: { ...process.env, FERRYX_RUNTIME_DIR: paths.runtime }, cleanup() {} };
+  };
+  // The relay is spawned first; both daemons run the app binary.
+  const pids = [];
+  const probe = async (pid) => {
+    if (!pids.includes(pid)) pids.push(pid);
+    return { pid, exited: false, executable: join(dir, pids[0] === pid ? 'ferryx-relay' : 'ferryx'), processStart: String(pid) };
+  };
+  try {
+    writeFileSync(join(dir, 'daemon.mjs'), `import { createServer } from 'node:net';
+import { createInterface } from 'node:readline';
+createServer((socket) => {
+  socket.on('error', () => {});
+  createInterface({ input: socket }).on('line', () => socket.write('{"type":"handshakeOk","epoch":1}\\n'));
+}).listen(process.env.FERRYX_RUNTIME_DIR + '/daemon.sock', () => console.log('FERRYX_DAEMON_READY'));
+`);
+    script('ferryx', `[ "$1" = --daemon ] || exit 2\nexec '${process.execPath}' '${join(dir, 'daemon.mjs')}'`);
+    // The timer only keeps it alive until the harness ends it.
+    script('ferryx-relay', `echo 'ferryx-relay listening'\nexec '${process.execPath}' -e 'setInterval(() => {}, 1e6)'`);
+    script('ferryx-cli', '[ "$1 $2" = "account login" ] && exit 7\nexit 3');
+    await assert.rejects(
+      launchPairedIsolatedHarness({ binary: join(dir, 'ferryx'), hostProfile: profile('h'), clientProfile: profile('c'), probe, timeoutMs: 20_000 }),
+      (err) => {
+        assert.match(err.message, /account login exited 7 /);
+        assert.equal(err.cleanupErrors, undefined);
+        return true;
+      },
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
