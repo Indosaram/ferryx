@@ -24,7 +24,6 @@ use tokio::sync::watch;
 
 use crate::error::{HubError, Result};
 #[cfg(feature = "hub-slack")]
-use crate::lanes::kibitzer::ModelTurn;
 use crate::storage::{now_rfc3339, WriteTx};
 use crate::supervisor::memory_import::looks_like_secret;
 use crate::supervisor_chat::cancel::{TurnCancelHandle, TurnCancellationRegistry};
@@ -988,7 +987,7 @@ pub async fn execute_turn_with_control(
     harness_id: &str,
     mut req: HarnessTurnRequest,
     cancel: TurnCancelHandle,
-    mut generation_cancel: watch::Receiver<bool>,
+    generation_cancel: watch::Receiver<bool>,
     on_event: Arc<dyn Fn(HarnessStreamEvent) + Send + Sync>,
 ) -> Result<TurnExecutionOutcome> {
     let _harness_read_guard = harness_lock(harness_id).read_owned().await;

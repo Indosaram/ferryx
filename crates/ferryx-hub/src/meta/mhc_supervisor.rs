@@ -1342,7 +1342,7 @@ impl MhcSupervisor {
         let engine = inner.engine().await.map_err(MemoryRequestError::Fault)?;
         let spec = inner.profile.role_spec(&SessionRole::OwnerIngest);
         let open = inner
-            .session(&engine, &spec)
+            .session(&engine, &spec, None)
             .await
             .map_err(MemoryRequestError::Fault)?;
         let command = json!({
