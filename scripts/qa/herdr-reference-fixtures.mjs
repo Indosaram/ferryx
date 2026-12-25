@@ -1,4 +1,5 @@
 import { runGit } from "./unified-supervisor/git-env.mjs";
+import { machineGrantRequest } from "./fixtures/machine-pairing.mjs";
 /**
  * Frozen fixtures, schemas and shared helpers for the Herdr reference-chat acceptance
  * harness (plan task 14). Contract: docs/chat/herdr-port-contract.md (rev 2).
@@ -1259,7 +1260,7 @@ export async function registerWorkspaceOnDaemon(client, registration, meta) {
  *      (RemoteGetStatus) and is the ONLY authority for
  *      the URL this harness dials                  daemon/protocol.rs
  *   7. the bearer token comes from the real pairing flow over the daemon's own control
- *      socket - RemoteCreatePairingCode (control) -> PIN, then
+ *      socket - RemoteIssueSshGrant -> machine grant, then
  *      POST /api/v1/pair/exchange -> device token. The auth store is this profile's;
  *      nothing is hand-written into it and no production credential is read.
  *
@@ -2131,9 +2132,9 @@ export async function launchIsolatedGateway(options) {
 
     // The real pairing flow, over the daemon's own control endpoint and the gateway's own
     // exchange route: nothing is hand-written into the auth store.
-    const pinResponse = await control.call({ type: "remoteCreatePairingCode", permission: "control" });
-    if (!pinResponse || pinResponse.type !== "remotePairingCodeOk" || !/^\d{6}$/.test(String(pinResponse.code || ""))) {
-      throw gatewayBlocked("pairing-code-unavailable", JSON.stringify(pinResponse));
+    const issued = await control.call(machineGrantRequest());
+    if (!issued || issued.type !== "remoteSshGrantOk") {
+      throw gatewayBlocked("machine-grant-unavailable", "remoteIssueSshGrant answered " + String(issued && issued.type));
     }
     const exchanged = await gatewayJson(
       url + GATEWAY_PAIR_EXCHANGE_PATH,
@@ -2141,7 +2142,7 @@ export async function launchIsolatedGateway(options) {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          code: String(pinResponse.code),
+          code: issued.grant.pairingToken,
           deviceName: "herdr-reference-qa",
           installationId: "herdr-reference-" + basename(profile.root),
         }),

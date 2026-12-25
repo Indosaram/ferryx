@@ -230,7 +230,7 @@ DataChannel for its direct path. The same code runs in the mobile companion's we
   ICE is non-trickle, and both sides gather for at most 1.5 s. The relay sees only ciphertext.
   The route is not on the relay's plaintext `/host/` allowlist, and the gateway admits it only
   from a connection that an authenticated attach session opened (`403 DIRECT_ATTACH_REQUIRED`
-  otherwise). PIN-paired plaintext clients therefore always stay on the relay.
+  otherwise).
 - **Host sockets.** The host binds UDP only when an offer arrives, never at start, so an OS
   firewall prompt appears only on first direct use. It binds one socket per usable interface
   address (at most 4 per address family) and takes its server-reflexive candidates from those

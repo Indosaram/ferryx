@@ -1,7 +1,6 @@
 //! Todo 3 acceptance: daemon probe, operation-path reachability feed, probe loop and the
 //! capability-gated list, plus rolling-handover wire compatibility.
 use super::super::reachability::{HostReachability, ReachabilityState};
-use super::super::service::{PairRequest, Secret};
 use super::*;
 use axum::{response::IntoResponse, routing::get, Json, Router};
 use serde_json::json;
@@ -88,14 +87,7 @@ async fn fixture() -> Fixture {
     );
     let relay = super::super::test_e2e_relay::MockE2eRelay::spawn("a", gateway).await;
     let mut service = PairedHostService::open_test_loopback(root.path().join("data"));
-    let host = service
-        .pair(PairRequest {
-            relay_origin: relay.origin.clone(),
-            pin: Secret("fixture".into()),
-            display_label: "fixture".into(),
-        })
-        .await
-        .unwrap();
+    let host = relay.pair(&service).await;
     // Subscribed after pair: every event below comes from the code under test.
     let (tx, events) = tokio::sync::mpsc::unbounded_channel();
     service.set_reachability_sink(Arc::new(move |entry| {

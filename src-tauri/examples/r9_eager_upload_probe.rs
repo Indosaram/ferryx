@@ -431,46 +431,32 @@ async fn requests(log: &Log, addr: SocketAddr, grants: &[String]) -> Result<()> 
 }
 
 async fn scenario(root: &Path, log: &Log) -> Result<()> {
-    use ferryx_lib::daemon::protocol::{DaemonRequest, DaemonResponse};
-    use tokio::io::{AsyncBufReadExt, BufReader};
     let owner = Arc::new(DaemonServer::new_with_paths(
         Some(root.join("data/config.json")),
         Some(root.join("data/auth.json")),
     ));
     let state = owner.remote_state().clone();
-    // Do not call RemoteConfigure/start: setting the private fixture mode avoids
-    // the owner pairing action's Off -> public relay auto-start branch.
     state.config.write().mode = ferryx_lib::remote::state::RemoteNetworkMode::LocalNetwork;
     let mut grants = Vec::new();
     for scope in [DeviceAccessScope::Machine, DeviceAccessScope::Mirror] {
-        let (client, service) = tokio::io::duplex(8192);
-        let task = tokio::spawn(owner.clone().handle_client(service));
-        let mut client = BufReader::new(client);
-        let request = if scope == DeviceAccessScope::Machine {
-            DaemonRequest::RemoteCreateMachinePairingCode
-        } else {
-            DaemonRequest::RemoteCreatePairingCode {
-                permission: Some(DevicePermission::Control),
-            }
-        };
-        client
-            .write_all(format!("{}\n", serde_json::to_string(&request)?).as_bytes())
-            .await?;
-        let mut line = String::new();
-        tokio::time::timeout(IO_LIMIT, client.read_line(&mut line)).await??;
-        let response: DaemonResponse = serde_json::from_str(&line)?;
-        drop(client);
-        tokio::time::timeout(IO_LIMIT, task).await??;
-        let DaemonResponse::RemotePairingCodeOk { code: pin, .. } = response else {
-            return Err(anyhow!("owner pairing action failed"));
-        };
+        let grant = format!("r9-{scope:?}");
+        state
+            .auth_manager
+            .register_account_machine_capability(
+                &grant,
+                DevicePermission::Control,
+                scope,
+                None,
+                None,
+            )
+            .map_err(|e| anyhow!("{e:?}"))?;
         let (token, device) = state
             .auth_manager
-            .exchange_pairing_code(&pin, "r9-private")
+            .exchange_pairing_code(&grant, "r9-private")
             .map_err(|e| anyhow!("{e:?}"))?;
         anyhow::ensure!(
             device.access_scope == scope && device.permission == DevicePermission::Control,
-            "owner issued wrong grant"
+            "the exchange issued the wrong grant"
         );
         event(
             log,

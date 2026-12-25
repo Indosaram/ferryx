@@ -477,8 +477,7 @@ to the default relay (`https://relay.ferryx.dev`) only, so it cannot reach a sel
 
 A client allocates a session with `POST /api/v1/attach/session`, which answers `opaque: true`,
 and attaches to `GET /tunnel/opaque/:session_id` with the negotiated session credentials.
-`GET /tunnel/client/:session_id` is only the plaintext (`opaque: false`) allocation path, which a
-relay refuses with 426 `E2E_REQUIRED` unless it runs with `FERRYX_RELAY_REQUIRE_E2E=0`.
+The relay refuses plaintext routes with 426 `E2E_REQUIRED`.
 
 ---
 
@@ -515,14 +514,9 @@ own capability document:
 ```bash
 ferryx-cli <host> capabilities
 ```
-A bare HTTP probe is refused by default: `curl -i https://relay.example.com/host/<machineId>/api/v1/capabilities`
+A bare HTTP probe is refused: `curl -i https://relay.example.com/host/<machineId>/api/v1/capabilities`
 answers **426 Upgrade Required** with code `E2E_REQUIRED`, because the relay's end-to-end gate runs
-before it forwards anything to the host. Only a relay started with `FERRYX_RELAY_REQUIRE_E2E=0`
-serves that plaintext route (and logs a deprecation warning for every request it proxies); on such
-a relay the status codes are:
-- **401 Unauthorized**: The machine is connected and registered on the relay control channel, but requires valid authentication.
-- **404 Not Found**: The machine is currently disconnected or has not established an active tunnel.
-- **504 Gateway Timeout**: The relay attempted to contact the daemon, but the daemon's control channel timed out before responding.
+before it forwards anything to the host.
 
 ---
 

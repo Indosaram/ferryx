@@ -90,7 +90,7 @@ describe("published desktop activity drives the remote sidebar", () => {
 
     const desktop = desktopLive(activity);
     expect(desktop.rows["site:/site"]?.slot).toBe("waiting");
-    expect(desktop.footer).toBe("1 running · 1 needs input");
+    expect(desktop.projects.site).toMatchObject({ kind: "attention", state: "waiting" });
     expect(remoteLive(activity, inventory)).toEqual(desktop);
   });
 
@@ -128,6 +128,7 @@ describe("published desktop activity drives the remote sidebar", () => {
     const live = sidebarLiveState(legacy, remoteSidebarSignals(legacy, inventory, null), "");
 
     expect(live.rows["site:/site"]?.slot).toBe("waiting");
-    expect(live.footer).toBe("2 needs input");
+    expect(live.projects.ferryx).toMatchObject({ kind: "attention", state: "waiting" });
+    expect(live.projects.site).toMatchObject({ kind: "attention", state: "waiting" });
   });
 });

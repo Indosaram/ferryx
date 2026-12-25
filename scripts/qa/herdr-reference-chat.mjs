@@ -718,10 +718,8 @@ async function openChatPage(ctx, host, session, options) {
   const coarse = settings.coarse !== false;
   const apiBase = settings.apiBase || host.url;
   const entryUrl = settings.entryUrl || apiBase;
-  // The provisioned phone token is Mirror scope. workspace/sidebar and the
-  // machine session list refuse that (workspace_api.rs authorize,
-  // MACHINE_ACCESS_REQUIRED). A caller that already holds a Machine Control
-  // bearer passes it as deviceToken; other pages keep the mirror credential.
+  // A caller that paired its own device passes that bearer as deviceToken; other pages use the
+  // host's provisioned credential.
   const token = settings.deviceToken || readCredentialToken(host);
   if (!ctx.args.allowHost) throw blocked("browser-authorization", "driving the served UI requires --allow-host true");
   const require = createRequire(join(repoRoot, "ui", "package.json"));

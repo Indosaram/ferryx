@@ -2481,12 +2481,14 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                   {meta.route === "direct" ? "Direct" : "Relay"}
                 </span>
               ) : null}
-              {isConnected && telemetry ? (
+              {!canRetry ? (
+                // As wide as "3840×2160 · 120 fps · 999 ms" from the start, so no button moves
+                // under the pointer when numbers arrive or change.
                 <span
                   data-testid="rd-telemetry"
-                  className="hidden truncate font-mono text-[11px] tabular-nums text-muted-foreground sm:inline"
+                  className="hidden w-[28ch] truncate font-mono text-[11px] tabular-nums text-muted-foreground sm:inline-block"
                 >
-                  {telemetry}
+                  {isConnected ? telemetry : null}
                 </span>
               ) : null}
               {notice ? (

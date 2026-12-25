@@ -33,7 +33,6 @@ const native = vi.hoisted(() => ({
   getRemoteStatus: vi.fn(),
   enableRemoteGateway: vi.fn(),
   disableRemoteGateway: vi.fn(),
-  createPairingCode: vi.fn(),
   getCliLauncherStatus: vi.fn(),
   installCliLauncher: vi.fn(),
 }));
@@ -75,7 +74,6 @@ vi.mock(import("../lib/tauri"), async (importOriginal) => {
     getRemoteStatus: native.getRemoteStatus,
     enableRemoteGateway: native.enableRemoteGateway,
     disableRemoteGateway: native.disableRemoteGateway,
-    createPairingCode: native.createPairingCode,
     getCliLauncherStatus: native.getCliLauncherStatus,
     installCliLauncher: native.installCliLauncher,
   };
@@ -183,11 +181,6 @@ beforeEach(() => {
   });
   native.disableRemoteGateway.mockReset();
   native.disableRemoteGateway.mockResolvedValue(disabledRemoteStatus);
-  native.createPairingCode.mockReset();
-  native.createPairingCode.mockResolvedValue({
-    code: "482916",
-    expiresInSeconds: 300,
-  });
   native.detectAgents.mockReset();
   native.detectAgents.mockResolvedValue([
     { name: "claude", available: true },

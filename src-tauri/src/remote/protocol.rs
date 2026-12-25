@@ -76,27 +76,6 @@ pub struct ControlAuthResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RegisterPairingPin {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub generation: Option<u64>,
-    pub pin: String,
-    pub pairing_token: String,
-    pub machine_id: String,
-    pub expires_at: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RegisterPairingPinAck {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub generation: Option<u64>,
-    pub pin: String,
-    pub machine_id: String,
-    pub status: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct AccountGrantOfferDelivery {
     pub machine_id: String,
     pub envelope: crate::remote::account_protocol::AccountGrantOfferEnvelope,
@@ -569,51 +548,6 @@ impl SupervisorLeaseReleased {
             return Some(true);
         }
         self.final_checkpoint
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClaimPairingPin {
-    pub pin: Option<String>,
-    pub pairing_token: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PairingPinClaimed {
-    pub pin: String,
-    pub machine_id: String,
-    pub claimed_at: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum PairingState {
-    Created,
-    Registering,
-    Ready,
-    Claimed,
-    Consumed,
-    Expired,
-    Cancelled,
-}
-
-impl PairingState {
-    /// Checks a transition without mutating state. Callers must atomically apply it.
-    pub fn can_transition_to(&self, target: &PairingState) -> bool {
-        match target {
-            Self::Expired | Self::Cancelled => *self != Self::Consumed,
-            _ => matches!(
-                (self, target),
-                (Self::Created, Self::Registering)
-                    | (Self::Expired, Self::Registering)
-                    | (Self::Consumed, Self::Registering)
-                    | (Self::Registering, Self::Ready)
-                    | (Self::Ready, Self::Claimed)
-                    | (Self::Claimed, Self::Consumed)
-            ),
-        }
     }
 }
 
@@ -1366,50 +1300,6 @@ mod tests {
     }
 
     #[test]
-    fn pairing_wire_roundtrips() {
-        use serde_json::json;
-        assert_wire(
-            RegisterPairingPin {
-                generation: None,
-                pin: "001234".into(),
-                pairing_token: "token".into(),
-                machine_id: "machine".into(),
-                expires_at: 100,
-            },
-            json!({"pin": "001234", "pairingToken": "token", "machineId": "machine", "expiresAt": 100}),
-        );
-        assert_wire(
-            RegisterPairingPinAck {
-                generation: None,
-                pin: "001234".into(),
-                machine_id: "machine".into(),
-                status: "ready".into(),
-            },
-            json!({"pin": "001234", "machineId": "machine", "status": "ready"}),
-        );
-        for pin in [None, Some("001234".to_owned())] {
-            for pairing_token in [None, Some("token".to_owned())] {
-                let expected = json!({"pin": pin, "pairingToken": pairing_token});
-                assert_wire(
-                    ClaimPairingPin {
-                        pin: pin.clone(),
-                        pairing_token,
-                    },
-                    expected,
-                );
-            }
-        }
-        assert_wire(
-            PairingPinClaimed {
-                pin: "001234".into(),
-                machine_id: "machine".into(),
-                claimed_at: 99,
-            },
-            json!({"pin": "001234", "machineId": "machine", "claimedAt": 99}),
-        );
-    }
-
-    #[test]
     fn proxy_wire_roundtrips() {
         use serde_json::json;
         for body in [None, Some(vec![]), Some(vec![0, 127, 128, 255])] {
@@ -1463,14 +1353,6 @@ mod tests {
                 .error,
             None
         );
-        let claim: ClaimPairingPin = serde_json::from_value(json!({})).unwrap();
-        assert_eq!(
-            claim,
-            ClaimPairingPin {
-                pin: None,
-                pairing_token: None
-            }
-        );
         assert_eq!(
             serde_json::from_value::<HttpRequestFrame>(
                 json!({"streamId": "s", "method": "GET", "path": "/", "headers": {}})
@@ -1487,55 +1369,6 @@ mod tests {
             .body,
             None
         );
-    }
-
-    #[test]
-    fn pairing_state_wire_roundtrips() {
-        for (state, wire) in [
-            (PairingState::Created, "created"),
-            (PairingState::Registering, "registering"),
-            (PairingState::Ready, "ready"),
-            (PairingState::Claimed, "claimed"),
-            (PairingState::Consumed, "consumed"),
-            (PairingState::Expired, "expired"),
-            (PairingState::Cancelled, "cancelled"),
-        ] {
-            assert_wire(state, serde_json::json!(wire));
-        }
-    }
-
-    #[test]
-    fn pairing_state_transition_matrix() {
-        use PairingState::*;
-        let states = [
-            Created,
-            Registering,
-            Ready,
-            Claimed,
-            Consumed,
-            Expired,
-            Cancelled,
-        ];
-        // Columns use the same order as `states`; cancellation is allowed from
-        // every non-Consumed state, as specified by the wire protocol.
-        let allowed = [
-            [false, true, false, false, false, true, true],
-            [false, false, true, false, false, true, true],
-            [false, false, false, true, false, true, true],
-            [false, false, false, false, true, true, true],
-            [false, true, false, false, false, false, false],
-            [false, true, false, false, false, true, true],
-            [false, false, false, false, false, true, true],
-        ];
-        for (row, source) in states.iter().enumerate() {
-            for (column, target) in states.iter().enumerate() {
-                assert_eq!(
-                    source.can_transition_to(target),
-                    allowed[row][column],
-                    "{source:?} -> {target:?}"
-                );
-            }
-        }
     }
 
     #[test]
@@ -1557,7 +1390,6 @@ mod tests {
             json!({"streamId": "s", "method": "POST", "path": "/", "headers": {}, "body": [256]})
         )
         .is_err());
-        assert!(serde_json::from_value::<PairingState>(json!("unknown")).is_err());
     }
 
     #[test]

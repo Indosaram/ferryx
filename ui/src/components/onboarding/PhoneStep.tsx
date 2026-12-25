@@ -6,7 +6,7 @@ import {
   listRemoteDevices,
   type RemoteGatewayStatus,
 } from "../../lib/tauri";
-import { PairDeviceCard } from "../settings/RemoteAccessSection";
+import { PhoneRelayNotice, phoneRelay } from "../PhoneRelayNotice";
 import { Button } from "../ui/button";
 import { WizardStatus } from "./WizardPrimitives";
 
@@ -67,14 +67,14 @@ export function PhoneStep({ paired, onPaired }: PhoneStepProps): JSX.Element {
     };
   }, [paired]);
 
-  const turnOn = async () => {
+  const turnOnRelay = async () => {
     setEnabling(true);
     setEnableError(null);
     try {
-      const relayUrl = status?.relayUrl?.trim();
+      // The phone finds this computer through the account's relay; the local network alone never reaches it.
       setStatus(await enableRemoteGateway({
-        mode: relayUrl ? "relay" : "localNetwork",
-        relayUrl: relayUrl || undefined,
+        mode: "relay",
+        relayUrl: phoneRelay(status?.relayUrl).url,
       }));
     } catch (error: unknown) {
       setEnableError(errorMessage(error, "Failed to turn on remote access"));
@@ -102,21 +102,28 @@ export function PhoneStep({ paired, onPaired }: PhoneStepProps): JSX.Element {
       {status && !status.enabled ? (
         <div className="space-y-2">
           <p className="text-[12px] text-muted-foreground">
-            Remote access is off. Turn it on so your phone can reach this computer.
+            Remote access is off. Turn it on so your phone can reach this computer. The connection goes through {phoneRelay(status.relayUrl).name}.
           </p>
           <Button
             type="button"
             size="sm"
             data-testid="onboarding-phone-enable"
             disabled={enabling}
-            onClick={() => void turnOn()}
+            onClick={() => void turnOnRelay()}
           >
             Turn on remote access
           </Button>
-          {enableError ? <p role="alert" className="text-[12px] text-destructive">{enableError}</p> : null}
         </div>
       ) : null}
-      {status?.enabled ? <PairDeviceCard disabled={false} className="space-y-3" /> : null}
+      {status?.enabled && status.mode !== "relay" ? (
+        <PhoneRelayNotice relayUrl={status.relayUrl} disabled={enabling} onSwitch={() => void turnOnRelay()} />
+      ) : null}
+      {enableError ? <p role="alert" className="text-[12px] text-destructive">{enableError}</p> : null}
+      {status?.enabled && status.mode === "relay" ? (
+        <p data-testid="onboarding-phone-sign-in" className="text-[12px] text-foreground">
+          Open the Ferryx app on your phone and sign in with the same email as on this computer. No code is needed.
+        </p>
+      ) : null}
       <p data-testid="onboarding-phone-waiting" className="text-[11px] text-muted-foreground">
         This step finishes when the phone appears in your device list.
       </p>

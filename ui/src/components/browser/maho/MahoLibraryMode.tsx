@@ -15,7 +15,7 @@
 // surface underneath and releases it again when this node unmounts. Inside the
 // sidebar drawer the pane is in flow, so it must not claim a dialog role.
 
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import {
   AlertTriangle,
   Archive,
@@ -61,8 +61,10 @@ import {
   type NativeMenuEntry,
   type NativeMenuPoint,
 } from "../../../lib/contextMenu";
-import { browserStore, selectSpaceList, useBrowserStore, type BrowserStore } from "../../../state/browserStore";
+import { browserStore, isSpaceIdentityIcon, selectSpaceList, useBrowserStore, type BrowserStore } from "../../../state/browserStore";
+import { MahoSpaceIdentity } from "./MahoSpaceIdentity";
 import { MAHO_LAYOUT_TOKENS } from "./mahoTokens";
+import "./surfaces/library.css";
 
 const LIBRARY = MAHO_LAYOUT_TOKENS.library;
 const HISTORY_LIMIT = 100;
@@ -133,7 +135,10 @@ export function MahoLibraryMode({
 }: MahoLibraryModeProps) {
   const [internalCategory, setInternalCategory] = useState<MahoLibraryCategory>(defaultCategory);
   const active = category ?? internalCategory;
-  const activeLabel = MAHO_LIBRARY_CATEGORIES.find((candidate) => candidate.id === active)?.label ?? "Archive";
+  const activeLabel =
+    MAHO_LIBRARY_CATEGORIES.find((candidate) => candidate.id === active)?.label ??
+    MAHO_LIBRARY_MANAGER_CATEGORIES.find((candidate) => candidate.id === active)?.label ??
+    "Archive";
 
   useEffect(() => {
     if (!overlay || !onClose) return;
@@ -209,18 +214,22 @@ export function MahoLibraryMode({
           aria-label={activeLabel}
           className="maho-library-content flex min-h-0 min-w-0 flex-1 flex-col"
         >
-          {onClose ? (
-            <div className="maho-library-close">
-              <button
-                type="button"
-                aria-label="Close library"
-                onClick={onClose}
-                className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
-              >
-                <X className="size-3.5" aria-hidden="true" />
-              </button>
-            </div>
-          ) : null}
+          <header className="maho-library-header">
+            <h2 className="maho-library-header__title">{activeLabel}</h2>
+            {onClose ? (
+              <div className="maho-library-close">
+                <button
+                  type="button"
+                  aria-label="Close library"
+                  title="Close library"
+                  onClick={onClose}
+                  className="maho-library-close__button"
+                >
+                  <X aria-hidden="true" />
+                </button>
+              </div>
+            ) : null}
+          </header>
           {active === "archive" ? (
             <ArchivePanel store={store} onOpenTab={onOpenTab} />
           ) : active === "downloads" ? (
@@ -269,12 +278,78 @@ function LibraryFrame({ overlay, children }: { overlay: boolean; children: React
 
 function LibrarySpaces({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (id: string) => void }) {
   const state = useBrowserStore((snapshot) => snapshot, store);
-  return <div className="maho-library-spaces">{selectSpaceList(state).map((space) => (
-    <section key={space.id}>
-      <button type="button" className="maho-library-space-title" onClick={() => store.setActiveSpace(space.id)}><Home aria-hidden="true" style={{ color: space.color }} />{space.name}</button>
-      {Object.values(state.tabs).filter((tab) => tab.spaceId === space.id && tab.browserId !== state.miniBrowserId).map((tab) => <button type="button" key={tab.browserId} className="maho-library-row__open" onClick={() => onOpenTab?.(tab.browserId)}>{tab.title || compactLocation(tab.url)}</button>)}
-    </section>
-  ))}</div>;
+  const spaces = selectSpaceList(state);
+  const allTabs = Object.values(state.tabs);
+
+  return (
+    <div className="maho-library-spaces" data-testid="maho-library-spaces">
+      {spaces.map((space) => {
+        const isActive = space.id === state.activeSpaceId;
+        const spaceTabs = allTabs.filter(
+          (tab) => tab.spaceId === space.id && tab.browserId !== state.miniBrowserId,
+        );
+        return (
+          <section
+            key={space.id}
+            className="maho-library-space-card"
+            data-active={isActive ? "true" : undefined}
+          >
+            <button
+              type="button"
+              className="maho-library-space-title"
+              aria-current={isActive ? "true" : undefined}
+              onClick={() => store.setActiveSpace(space.id)}
+            >
+              <span
+                className="maho-library-space-badge"
+                aria-hidden="true"
+                style={{ "--maho-space-card-tint": space.color } as CSSProperties}
+              >
+                {isSpaceIdentityIcon(space.icon) ? (
+                  <MahoSpaceIdentity icon={space.icon} />
+                ) : (
+                  <Home aria-hidden="true" />
+                )}
+              </span>
+              <span className="maho-library-space-name">{space.name}</span>
+              {isActive ? <span className="maho-library-space-active">Active</span> : null}
+              <span className="maho-library-date__count">{spaceTabs.length}</span>
+            </button>
+            {spaceTabs.length > 0 ? (
+              <ul aria-label={`${space.name} tabs`} className="maho-library-space-tabs">
+                {spaceTabs.map((tab) => {
+                  const label = tab.title.trim() || compactLocation(tab.url);
+                  return (
+                    <li key={tab.browserId} className="maho-library-row">
+                      <button
+                        type="button"
+                        className="maho-library-row__open"
+                        onClick={() => onOpenTab?.(tab.browserId)}
+                      >
+                        <span className="maho-library-tile" aria-hidden="true">
+                          {tab.faviconUrl ? (
+                            <img src={tab.faviconUrl} alt="" />
+                          ) : (
+                            label.charAt(0).toUpperCase()
+                          )}
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="maho-library-row__title">{label}</span>
+                          <span className="maho-library-row__subtitle">{compactLocation(tab.url)}</span>
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            ) : (
+              <p className="maho-library-space-empty">No open tabs in this Space.</p>
+            )}
+          </section>
+        );
+      })}
+    </div>
+  );
 }
 
 function isSafeLocalImageSrc(src: string | undefined): src is string {
@@ -315,7 +390,12 @@ function LibraryMedia({
       {media.map((tab) => {
         const thumbnail = !tab.private ? thumbnails?.[tab.browserId] : undefined;
         return (
-          <button type="button" key={tab.browserId} onClick={() => onOpenTab?.(tab.browserId)}>
+          <button
+            type="button"
+            key={tab.browserId}
+            className="maho-library-media__card"
+            onClick={() => onOpenTab?.(tab.browserId)}
+          >
             {isSafeLocalImageSrc(thumbnail) ? <img src={thumbnail} alt="" /> : <Images aria-hidden="true" />}
             <span>{tab.title || compactLocation(tab.url)}</span>
           </button>
@@ -708,12 +788,16 @@ function DownloadsPanel() {
               const name = extractDownloadName(record.filePath, record.url);
               const FileIcon = downloadFileIcon(name);
               const timestamp = downloadTimestampText(record.createdAtMs);
+              const isInProgress = IN_PROGRESS_STATUSES.has(record.status);
+              const isCompleted = record.status === "completed" && !missingFileIds.has(record.id);
+              const isFailed = record.status === "failed";
               return (
                 <div role="listitem" key={record.id}>
                   <div
                     className="maho-library-download-row"
                     data-testid={`download-row-${record.id}`}
                     data-file-kind={downloadFileKind(name)}
+                    data-status={record.status}
                     onKeyDown={(event) => {
                       handleContextMenuKeyDown(event, (position) => openDownloadMenu(record, position));
                     }}
@@ -725,25 +809,77 @@ function DownloadsPanel() {
                   >
                     <span className="maho-library-tile" aria-hidden="true"><FileIcon /></span>
                     <div className="min-w-0 flex-1">
-                      <span className="maho-library-row__title">{name}</span>
-                      <span className="maho-library-row__subtitle">
-                        {record.status === "failed" ? downloadFailureLabel(record.failure, record.error) : missingFileIds.has(record.id) ? "Deleted on disk" : record.status === "cancelled" ? "Cancelled" : `${record.status === "paused" ? "Paused - " : ""}${formatBytes(record.receivedBytes)}${record.totalBytes && record.status !== "completed" ? ` of ${formatBytes(record.totalBytes)}` : ""} from ${compactLocation(record.url).split(" / ")[0]}`}
+                      <div className="maho-library-download-head">
+                        <span className="maho-library-row__title">{name}</span>
+                        {timestamp ? (
+                          <span className="maho-library-row__timestamp" data-testid={`download-time-${record.id}`}>
+                            {timestamp}
+                          </span>
+                        ) : null}
+                      </div>
+                      <span
+                        className={`maho-library-row__subtitle${isFailed ? " maho-library-row__subtitle--error" : ""}`}
+                      >
+                        {isFailed
+                          ? downloadFailureLabel(record.failure, record.error)
+                          : missingFileIds.has(record.id)
+                            ? "Deleted on disk"
+                            : record.status === "cancelled"
+                              ? "Cancelled"
+                              : `${record.status === "paused" ? "Paused - " : ""}${formatBytes(record.receivedBytes)}${record.totalBytes && record.status !== "completed" ? ` of ${formatBytes(record.totalBytes)}` : ""} from ${compactLocation(record.url).split(" / ")[0]}`}
                       </span>
-                      {timestamp ? <span className="maho-library-row__timestamp" data-testid={`download-time-${record.id}`}>{timestamp}</span> : null}
-                      {actionErrors[record.id] ? <span role="alert" className="text-destructive text-xs">{browserErrorText(actionErrors[record.id])}</span> : null}
-                    </div>
-                    <div className="maho-library-download-actions">
-                      {IN_PROGRESS_STATUSES.has(record.status) ? (
-                        <>
-                          <progress aria-label="Download progress" max={record.totalBytes || undefined} value={record.totalBytes ? record.receivedBytes : undefined} />
-                          {record.canPause ? <button type="button" aria-label={record.status === "paused" ? "Resume download" : "Pause download"} onClick={() => void handlePause(record.id, record.status !== "paused")}>{record.status === "paused" ? "Resume" : "Pause"}</button> : null}
-                          {record.canCancel !== false ? <button type="button" aria-label="Cancel download" onClick={() => void handleCancel(record.id)}>Cancel</button> : null}
-                        </>
-                      ) : record.status === "completed" && !missingFileIds.has(record.id) ? (
-                        <>
-                          <button type="button" aria-label="Open download" onClick={() => void handleOpen(record)}>Open</button>
-                          <button type="button" aria-label="Reveal in folder" onClick={() => void handleReveal(record)}>Show in folder</button>
-                        </>
+                      {actionErrors[record.id] ? (
+                        <span role="alert" className="mt-1 block text-xs text-destructive">
+                          {browserErrorText(actionErrors[record.id])}
+                        </span>
+                      ) : null}
+                      {isInProgress || isCompleted ? (
+                        <div className="maho-library-download-actions">
+                          {isInProgress ? (
+                            <>
+                              <progress
+                                aria-label="Download progress"
+                                max={record.totalBytes || undefined}
+                                value={record.totalBytes ? record.receivedBytes : undefined}
+                              />
+                              {record.canPause ? (
+                                <button
+                                  type="button"
+                                  aria-label={record.status === "paused" ? "Resume download" : "Pause download"}
+                                  onClick={() => void handlePause(record.id, record.status !== "paused")}
+                                >
+                                  {record.status === "paused" ? "Resume" : "Pause"}
+                                </button>
+                              ) : null}
+                              {record.canCancel !== false ? (
+                                <button
+                                  type="button"
+                                  aria-label="Cancel download"
+                                  onClick={() => void handleCancel(record.id)}
+                                >
+                                  Cancel
+                                </button>
+                              ) : null}
+                            </>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                aria-label="Open download"
+                                onClick={() => void handleOpen(record)}
+                              >
+                                Open
+                              </button>
+                              <button
+                                type="button"
+                                aria-label="Reveal in folder"
+                                onClick={() => void handleReveal(record)}
+                              >
+                                Show in folder
+                              </button>
+                            </>
+                          )}
+                        </div>
                       ) : null}
                     </div>
                   </div>
@@ -905,9 +1041,9 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="maho-library-bookmarks">
-      <SearchField label="Search bookmarks" placeholder="Search bookmarks" value={query} onChange={setQuery} />
+      <SearchField label="Search bookmarks" placeholder="Search bookmarks..." value={query} onChange={setQuery} />
       <form
-        className="flex items-center gap-1 border-b border-border px-2 py-1.5"
+        className="maho-library-bookmark-form"
         onSubmit={(event) => {
           event.preventDefault();
           submitBookmark();
@@ -918,36 +1054,37 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
           placeholder="Title"
           value={title}
           onChange={(event) => setTitle(event.target.value)}
-          className="h-7 min-w-0 flex-1 rounded border border-border bg-background px-2 text-xs outline-none focus:border-ring"
+          className="maho-library-input"
         />
         <input
           aria-label="New bookmark URL"
           placeholder="https://"
           value={url}
           onChange={(event) => setUrl(event.target.value)}
-          className="h-7 min-w-0 flex-1 rounded border border-border bg-background px-2 font-mono text-xs outline-none focus:border-ring"
+          className="maho-library-input"
         />
         <button
           type="submit"
           aria-label="Add bookmark"
           disabled={savingBookmark || !title.trim() || !url.trim()}
-          className="shrink-0 rounded border border-border px-1.5 py-1 text-[10px] hover:bg-accent disabled:opacity-40"
+          className="maho-library-btn"
         >
           Add
         </button>
         <button
           type="button"
           aria-label="New folder"
+          title="New folder"
           aria-expanded={creatingFolder}
           onClick={() => setCreatingFolder((current) => !current)}
-          className="shrink-0 rounded border border-border p-1 hover:bg-accent"
+          className="maho-library-btn-icon"
         >
-          <FolderPlus className="size-3" aria-hidden="true" />
+          <FolderPlus aria-hidden="true" />
         </button>
       </form>
       {creatingFolder ? (
         <form
-          className="flex items-center gap-1 border-b border-border px-2 py-1.5"
+          className="maho-library-bookmark-form"
           onSubmit={(event) => {
             event.preventDefault();
             submitFolder();
@@ -958,12 +1095,12 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
             placeholder="Folder name"
             value={folderName}
             onChange={(event) => setFolderName(event.target.value)}
-            className="h-7 min-w-0 flex-1 rounded border border-border bg-background px-2 text-xs outline-none focus:border-ring"
+            className="maho-library-input"
           />
           <button
             type="submit"
             disabled={savingFolder || !folderName.trim()}
-            className="rounded border border-border px-1.5 py-1 text-[10px] hover:bg-accent disabled:opacity-40"
+            className="maho-library-btn"
           >
             Create folder
           </button>
@@ -974,7 +1111,7 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
               setCreatingFolder(false);
               setFolderName("");
             }}
-            className="rounded px-1.5 py-1 text-[10px] hover:bg-accent disabled:opacity-40"
+            className="maho-library-btn maho-library-btn--ghost"
           >
             Cancel
           </button>
@@ -984,58 +1121,68 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
         <div
           role="status"
           data-testid="maho-library-bookmark-recovery"
-          className="flex items-start gap-1.5 border-b border-status-warning-border bg-status-warning-container px-2 py-1.5 text-[11px] text-status-warning-on"
+          className="maho-library-notice flex items-start gap-1.5 border border-status-warning-border bg-status-warning-container px-2.5 py-1.5 text-[11px] text-status-warning-on"
         >
           <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
           <span className="min-w-0 flex-1">{RECOVERY_NOTICE[recovery]}</span>
         </div>
       ) : null}
       {loadError ? (
-        <div role="alert" className="px-2 py-1 text-[11px] text-destructive">
+        <div role="alert" className="px-4 py-1 text-[11px] text-destructive">
           Bookmarks: {browserErrorText(loadError)}
         </div>
       ) : null}
       {error ? (
-        <div role="alert" className="px-2 py-1 text-[11px] text-destructive">
+        <div role="alert" className="px-4 py-1 text-[11px] text-destructive">
           {error}
         </div>
       ) : null}
       <ul aria-label="Bookmarks" className="maho-library-manager-list min-h-0 flex-1 overflow-y-auto">
         {rows.length === 0 ? (
-          <li className="px-2 py-6 text-center text-[11px] text-muted-foreground">No bookmarks here.</li>
+          <li className="maho-library-empty">
+            <Bookmark aria-hidden="true" />
+            <strong>{tree.bookmarks.length === 0 ? "No bookmarks here." : "No matching bookmarks"}</strong>
+            <span>
+              {tree.bookmarks.length === 0
+                ? "Add a bookmark above to save pages in your library."
+                : "Clear the search to see all saved bookmarks."}
+            </span>
+          </li>
         ) : null}
         {rows.map((mark) => {
           if (editing?.id === mark.id) {
             return (
-              <li key={mark.id} className="flex items-center gap-1 rounded px-1.5 py-1">
-                <input
-                  aria-label="Bookmark name"
-                  value={editing.title}
-                  onChange={(event) => setEditing({ ...editing, title: event.target.value })}
-                  className="h-7 min-w-0 flex-1 rounded border border-border bg-background px-2 text-xs"
-                />
-                <input
-                  aria-label="Bookmark URL"
-                  value={editing.url}
-                  onChange={(event) => setEditing({ ...editing, url: event.target.value })}
-                  className="h-7 min-w-0 flex-1 rounded border border-border bg-background px-2 font-mono text-xs"
-                />
-                <button
-                  type="button"
-                  disabled={savingEdit || !editing.title.trim() || !editing.url.trim()}
-                  onClick={submitEdit}
-                  className="rounded border border-border px-1.5 py-1 text-[10px] hover:bg-accent disabled:opacity-40"
-                >
-                  Save
-                </button>
-                <button
-                  type="button"
-                  disabled={savingEdit}
-                  onClick={() => setEditing(null)}
-                  className="rounded px-1.5 py-1 text-[10px] hover:bg-accent disabled:opacity-40"
-                >
-                  Cancel
-                </button>
+              <li key={mark.id}>
+                <div className="maho-library-bookmark-edit">
+                  <input
+                    aria-label="Bookmark name"
+                    value={editing.title}
+                    onChange={(event) => setEditing({ ...editing, title: event.target.value })}
+                    className="maho-library-input"
+                  />
+                  <input
+                    aria-label="Bookmark URL"
+                    value={editing.url}
+                    onChange={(event) => setEditing({ ...editing, url: event.target.value })}
+                    className="maho-library-input"
+                  />
+                  <button
+                    type="button"
+                    disabled={savingEdit || !editing.title.trim() || !editing.url.trim()}
+                    onClick={submitEdit}
+                    className="maho-library-btn"
+                  >
+                    Save
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingEdit}
+                    onClick={() => setEditing(null)}
+                    className="maho-library-btn maho-library-btn--ghost"
+                  >
+                    Cancel
+                  </button>
+                </div>
               </li>
             );
           }
@@ -1063,10 +1210,10 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
               { signal: controller.signal, ariaLabel: "Bookmark actions" },
             ).catch(() => undefined);
           };
+          const monogram = historyTileMonogram(mark.title, mark.url);
           return (
             <li
               key={mark.id}
-              className="group flex items-center gap-1.5 rounded px-1.5 py-1 hover:bg-accent/60"
               onKeyDown={(event) => {
                 handleContextMenuKeyDown(event, openBookmarkMenu);
               }}
@@ -1076,37 +1223,63 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
                 openBookmarkMenu({ x: event.clientX, y: event.clientY });
               }}
             >
-              <Globe className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
-              <button
-                type="button"
-                onClick={() => onOpenUrl?.(mark.url)}
-                className="min-w-0 flex-1 truncate text-left text-[11px]"
-              >
-                {mark.title}
-                <span className="ml-1.5 font-mono text-[10px] text-muted-foreground">{mark.url}</span>
-              </button>
-              <button
-                type="button"
-                aria-label={`Edit ${mark.title}`}
-                onClick={() => setEditing({ id: mark.id, title: mark.title, url: mark.url })}
-                className="rounded p-1 hover:bg-accent"
-              >
-                <Pencil className="size-3" aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                aria-label={`Delete ${mark.title}`}
-                onClick={() => run(() => deleteBookmark(mark.id), "Delete bookmark")}
-                className="rounded p-1 hover:bg-accent"
-              >
-                <Trash2 className="size-3" aria-hidden="true" />
-              </button>
+              <div className="maho-library-row">
+                <button
+                  type="button"
+                  onClick={() => onOpenUrl?.(mark.url)}
+                  className="maho-library-row__open"
+                >
+                  <span className="maho-library-tile" aria-hidden="true">
+                    {monogram ?? <Globe aria-hidden="true" />}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="maho-library-row__title">{mark.title}</span>
+                    <span className="maho-library-row__subtitle">{compactLocation(mark.url)}</span>
+                  </span>
+                </button>
+                <div className="maho-library-row__actions">
+                  <button
+                    type="button"
+                    aria-label={`Edit ${mark.title}`}
+                    title={`Edit ${mark.title}`}
+                    onClick={() => setEditing({ id: mark.id, title: mark.title, url: mark.url })}
+                    className="maho-library-row__action"
+                  >
+                    <Pencil aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Delete ${mark.title}`}
+                    title={`Delete ${mark.title}`}
+                    onClick={() => run(() => deleteBookmark(mark.id), "Delete bookmark")}
+                    className="maho-library-row__action maho-library-row__action--danger"
+                  >
+                    <Trash2 aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
             </li>
           );
         })}
       </ul>
     </div>
   );
+}
+
+function formatHistoryTime(timestamp: number, now = Date.now()): string {
+  if (!Number.isFinite(timestamp) || timestamp <= 0) return "";
+  const date = new Date(timestamp);
+  const todayStart = new Date(now).setHours(0, 0, 0, 0);
+  if (timestamp >= todayStart) {
+    return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+  }
+  return date.toLocaleDateString([], { month: "short", day: "numeric" });
+}
+
+function historyTileMonogram(title: string | undefined, url: string): string | null {
+  const source = title?.trim() || compactLocation(url);
+  const match = /[A-Za-z0-9]/.exec(source);
+  return match ? match[0].toUpperCase() : null;
 }
 
 function HistoryPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
@@ -1147,15 +1320,23 @@ function HistoryPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="maho-library-history">
-      <SearchField label="Search history" placeholder="Search history" value={query} onChange={setQuery} />
+      <SearchField label="Search history" placeholder="Search history..." value={query} onChange={setQuery} />
       {error ? (
-        <div role="alert" className="px-2 py-1 text-[11px] text-destructive">
+        <div role="alert" className="px-4 py-1 text-[11px] text-destructive">
           {error}
         </div>
       ) : null}
       <ul aria-label="History" className="maho-library-manager-list min-h-0 flex-1 overflow-y-auto">
         {loaded && rows.length === 0 ? (
-          <li className="px-2 py-6 text-center text-[11px] text-muted-foreground">No browsing history.</li>
+          <li className="maho-library-empty">
+            <History aria-hidden="true" />
+            <strong>{query.trim() ? "No matching history" : "No browsing history."}</strong>
+            <span>
+              {query.trim()
+                ? "Clear the search to see recent visits."
+                : "Pages you visit will appear here."}
+            </span>
+          </li>
         ) : null}
         {rows.map((entry) => {
           const label = entry.title || entry.url;
@@ -1178,10 +1359,11 @@ function HistoryPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
               { signal: controller.signal, ariaLabel: "History entry actions" },
             ).catch(() => undefined);
           };
+          const monogram = historyTileMonogram(entry.title ?? undefined, entry.url);
+          const visitedAt = formatHistoryTime(entry.lastVisitedAt);
           return (
             <li
               key={entry.url}
-              className="flex items-center gap-2 rounded px-1.5 py-1 hover:bg-accent/60"
               onKeyDown={(event) => {
                 handleContextMenuKeyDown(event, openHistoryMenu);
               }}
@@ -1191,18 +1373,25 @@ function HistoryPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
                 openHistoryMenu({ x: event.clientX, y: event.clientY });
               }}
             >
-              <span className="w-[64px] shrink-0 font-mono text-[10px] text-muted-foreground">
-                {new Date(entry.lastVisitedAt).toLocaleTimeString()}
-              </span>
-              <button
-                type="button"
-                aria-label={`History: ${label}`}
-                onClick={() => onOpenUrl?.(entry.url)}
-                className="min-w-0 flex-1 truncate text-left text-[11px]"
-              >
-                {label}
-                <span className="ml-1.5 font-mono text-[10px] text-muted-foreground">{entry.url}</span>
-              </button>
+              <div className="maho-library-row">
+                <button
+                  type="button"
+                  aria-label={`History: ${label}`}
+                  onClick={() => onOpenUrl?.(entry.url)}
+                  className="maho-library-row__open"
+                >
+                  <span className="maho-library-tile" aria-hidden="true">
+                    {monogram ?? <Globe aria-hidden="true" />}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="maho-library-row__title">{label}</span>
+                    <span className="maho-library-row__subtitle">{compactLocation(entry.url)}</span>
+                  </span>
+                  {visitedAt ? (
+                    <span className="maho-library-history-time">{visitedAt}</span>
+                  ) : null}
+                </button>
+              </div>
             </li>
           );
         })}

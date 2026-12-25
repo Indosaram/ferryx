@@ -65,7 +65,7 @@ fn fixture(trust_client: bool) -> Fixture {
 fn bearer(state: &RemoteGatewayState, scope: DeviceAccessScope) -> HeaderMap {
     let code = state
         .auth_manager
-        .create_scoped_pairing_code(DevicePermission::Control, scope)
+        .issue_test_grant(DevicePermission::Control, scope)
         .unwrap();
     let (token, _) = state
         .auth_manager

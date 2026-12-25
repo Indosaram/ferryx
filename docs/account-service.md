@@ -226,7 +226,7 @@ Each daemon's periodic reconcile therefore prunes its own: after a successful, a
 machine list (an HTTP 200 whose body is a JSON array — anything else skips the prune), every
 paired-host inventory row that came from the account (carries an attach binding), belongs to the
 same relay origin, and whose machine id is not in the list and is not the local installation is
-forgotten, and the UI is notified. Rows paired manually by PIN and rows of another origin are
+forgotten, and the UI is notified. Rows without an attach binding and rows of another origin are
 never forgotten, a machine with a reconcile already in flight is skipped, and nothing is pruned
 when the list fails or is not authoritative. One accepted side effect: signing into a different
 account on the same relay forgets the previous account's rows; they return when you sign back in.
@@ -258,12 +258,11 @@ catches duplicates that share a non-empty device key or a matching machine id or
 never marks live (`online: true`) device-key records as duplicates (when a device-key group has live
 records, every live record is kept and only offline siblings are flagged).
 
-## What replaced the PIN
+## No PIN registration
 
-`ferryx pair generate` and the Remote Access pairing-code button no longer issue credentials. They
-answer `ACCOUNT_LOGIN_REQUIRED` (the CLI exits 2) and point at account enrollment. The pairing
-exchange itself still exists and still works: it is what redeems an account-issued capability into a
-device token on the target machine.
+A machine is added with the account or over SSH; there is no PIN for it in the app, the CLI, the
+daemon or the relay. `POST /api/v1/pair/exchange` on a machine's own gateway redeems an account or
+SSH grant into a device token. The relay does not serve the exchange.
 
 ## Relay traffic
 
@@ -279,12 +278,11 @@ plaintext client cannot attach.
 That handshake now carries relay-proxied web and paired-host traffic. Updated web and desktop
 clients that hold an attach key reach the `/host/...` APIs and WebSockets only through
 `POST /api/v1/attach/session?e2e=1` followed by `/tunnel/opaque/{id}`, and the relay splices
-ciphertext it cannot read. Devices paired by PIN have no attach key; they get a `REPAIR_REQUIRED`
-prompt to re-enroll through the account.
+ciphertext it cannot read. A machine saved by an old PIN pairing has no attach key;
+the client answers `REPAIR_REQUIRED` without contacting the relay and asks for the machine to be
+added again with the account.
 
-The relay refuses every plaintext route with `E2E_REQUIRED` (HTTP 426) by default. An operator
-can set `FERRYX_RELAY_REQUIRE_E2E=0` to serve plaintext temporarily; each such request logs a
-deprecation warning.
+The relay refuses every plaintext route with `E2E_REQUIRED` (HTTP 426).
 
 Tests: `an_e2e_host_proxy_request_never_reaches_the_relay_in_plaintext`,
 `a_legacy_client_without_e2e_still_works_and_logs_deprecation`,

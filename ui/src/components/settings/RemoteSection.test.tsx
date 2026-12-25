@@ -114,21 +114,6 @@ function createTestInventory(initialHosts: HostView[] = [mockPairedHostView]) {
   const commands: PairedHostCommands = {
     list: vi.fn().mockResolvedValue(initialHosts),
     capabilities: vi.fn().mockResolvedValue({ pairedHostInventoryV1: true, pairedDaemonProxyV1: true }),
-    pair: vi.fn().mockImplementation(async (req: { pin: string }) => {
-      if (req.pin === "bad-pin") {
-        throw new Error("PAIR_FAILED");
-      }
-      return {
-        hostId: remoteHostKey(DEFAULT_RELAY_ORIGIN, "new-paired-box"),
-        machineId: "new-paired-box",
-        relayOrigin: DEFAULT_RELAY_ORIGIN,
-        displayLabel: "New Paired Machine",
-        grantScope: "machine",
-        generation: "1",
-        authStatus: "paired",
-        online: true,
-      };
-    }),
     forget: vi.fn().mockResolvedValue(undefined),
     migrate: vi.fn(),
     read: vi.fn(),
@@ -505,7 +490,7 @@ describe("RemoteSection UX Unification & Review Blockers", () => {
     expect(addButtons).toHaveLength(1);
   });
 
-  it("renders NO permanent add or PIN forms on the page body", async () => {
+  it("renders no permanent pairing form on the page body", async () => {
     const { store, inventory } = createTestInventory();
     await inventory.refresh();
 
@@ -513,7 +498,6 @@ describe("RemoteSection UX Unification & Review Blockers", () => {
       render(<RemoteSection store={store} inventory={inventory} />);
     });
 
-    expect(screen.queryByLabelText("Machine PIN")).toBeNull();
     expect(screen.queryByRole("button", { name: "Pair machine" })).toBeNull();
   });
 
@@ -560,35 +544,6 @@ describe("RemoteSection UX Unification & Review Blockers", () => {
     expect(emailInput).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Send Magic Link/i })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /generate qr|regenerate/i })).toBeNull();
-    expect(screen.queryByText(/PIN:/i)).toBeNull();
-  });
-
-  it("asserts PIN issuance is no longer offered on this surface", async () => {
-    const { store, inventory } = createTestInventory();
-    await inventory.refresh();
-
-    await act(async () => {
-      render(<RemoteSection store={store} inventory={inventory} />);
-    });
-
-    expect(screen.queryByLabelText(/Machine PIN/i)).toBeNull();
-    expect(screen.queryByRole("button", { name: /Pair Machine/i })).toBeNull();
-    expect(screen.queryByRole("button", { name: /Generate PIN/i })).toBeNull();
-    expect(screen.queryByRole("button", { name: /generate qr|regenerate/i })).toBeNull();
-    expect(screen.queryByText(/PIN:/i)).toBeNull();
-
-    fireEvent.click(screen.getByRole("button", { name: "Add Machine" }));
-    const dialog = screen.getByRole("dialog", { name: "Add Machine" });
-    expect(dialog).toBeInTheDocument();
-
-    expect(screen.queryByLabelText(/Machine PIN/i)).toBeNull();
-    expect(screen.queryByRole("tab", { name: /Pair with PIN/i })).toBeNull();
-    expect(screen.queryByRole("radio", { name: /Pair with PIN/i })).toBeNull();
-    expect(screen.queryByRole("button", { name: /Pair Machine/i })).toBeNull();
-    expect(screen.queryByRole("button", { name: /generate qr|regenerate/i })).toBeNull();
-    expect(screen.queryByRole("radio", { name: /Enrollment code/i })).toBeNull();
-    expect(screen.getByRole("radio", { name: "Connect with SSH" })).toBeInTheDocument();
-    expect(screen.getByRole("radio", { name: "Import SSH Config" })).toBeInTheDocument();
   });
 
   it("asserts Generate QR is absent and the SSH method is offered in Add Machine", async () => {
@@ -601,7 +556,6 @@ describe("RemoteSection UX Unification & Review Blockers", () => {
 
     // Remote Access UI must not render a Generate QR button
     expect(screen.queryByRole("button", { name: /generate qr|regenerate/i })).toBeNull();
-    expect(screen.queryByText(/PIN:/i)).toBeNull();
 
     // SSH methods are offered in the Add Machine wizard's method step
     fireEvent.click(screen.getByRole("button", { name: "Add Machine" }));
@@ -1253,7 +1207,7 @@ describe("RemoteSection UX Unification & Review Blockers", () => {
     }
   });
 
-  it("re-pair explains the account enrollment path instead of a retired PIN", async () => {
+  it("re-pair explains the account enrollment path ", async () => {
     const unassociatedHostView: HostView = {
       hostId: remoteHostKey(DEFAULT_RELAY_ORIGIN, "legacy-unassociated-box"),
       machineId: "legacy-unassociated-box",
@@ -1290,9 +1244,8 @@ describe("RemoteSection UX Unification & Review Blockers", () => {
     expect(statusEl).toBeDefined();
     if (!statusEl) return;
     // Re-pairing is signing in again. There is no code to read out or run by hand, so the drawer
-    // offers no enrollment-code or PIN field: enrollment happens on that computer, not here.
+    // offers no enrollment-code field: enrollment happens on that computer, not here.
     expect(screen.queryByLabelText(/enrollment code/i)).toBeNull();
-    expect(screen.queryByRole("textbox", { name: /pin/i })).toBeNull();
   });
 
   it("re-pair on an enrolled account machine hands the account session to the daemon instead of asking for a grant", async () => {

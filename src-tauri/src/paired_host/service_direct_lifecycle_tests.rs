@@ -8,7 +8,6 @@ use serde_json::json;
 struct Fixture {
     root: tempfile::TempDir,
     service: PairedHostService,
-    origin: String,
     relay: crate::paired_host::test_e2e_relay::MockE2eRelay,
 }
 
@@ -21,38 +20,17 @@ impl Fixture {
                 Json(json!({"apiVersion":1,"machineId":"a","daemonEpoch":"1","platform":"macos","accessScope":"machine","permission":"control","capabilities":[],"limits":{"directoryEntries":10,"terminalSessions":10}}))
             }),
         );
-        let exchange: crate::paired_host::test_e2e_relay::ExchangeHook = std::sync::Arc::new(
-            |input| {
-                (
-                    input["pin"].as_str().unwrap().to_owned(),
-                    "a".to_owned(),
-                    json!({"id":"fixture", "name":"fixture", "permission":"control", "accessScope":"machine", "createdAt":1, "lastSeenAt":1}),
-                )
-            },
-        );
-        let relay = crate::paired_host::test_e2e_relay::MockE2eRelay::spawn_with_exchange(
-            "a", exchange, gateway,
-        )
-        .await;
-        let origin = relay.origin.clone();
+        let relay = crate::paired_host::test_e2e_relay::MockE2eRelay::spawn("a", gateway).await;
         let service = PairedHostService::open_test_loopback(root.path().join("data"));
         Self {
             root,
             service,
-            origin,
             relay,
         }
     }
 
-    async fn pair(&self, pin: &str) -> HostView {
-        self.service
-            .pair(PairRequest {
-                relay_origin: self.origin.clone(),
-                pin: Secret(pin.into()),
-                display_label: "fixture".into(),
-            })
-            .await
-            .unwrap()
+    async fn pair(&self, token: &str) -> HostView {
+        self.relay.pair_with(&self.service, token).await
     }
 
     async fn finish(self) {
@@ -152,27 +130,6 @@ async fn stale_generation_failure_keeps_fresh_direct_route() {
         assert!(has_route(&host));
         stop_direct(&GLOBAL_DIRECT_ROUTES, &host, fresh.generation.0);
         assert!(!has_route(&host));
-        fixture.finish().await;
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn pair_exposes_authenticated_exchange_device_id_on_host_view() {
-    bounded(async {
-        let fixture = Fixture::start().await;
-        let host = fixture.pair("pair-device-id").await;
-        assert_eq!(
-            host.device_id.as_deref(),
-            Some("fixture"),
-            "authenticated exchange device id is preserved on HostView"
-        );
-        let list = fixture.service.list().await.unwrap();
-        assert_eq!(
-            list[0].device_id.as_deref(),
-            Some("fixture"),
-            "device identity is retained in persistent inventory"
-        );
         fixture.finish().await;
     })
     .await;

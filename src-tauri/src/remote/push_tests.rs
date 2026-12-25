@@ -138,7 +138,7 @@ fn test_key_pem() -> String {
 fn paired_device(state: &RemoteGatewayState) -> String {
     let code = state
         .auth_manager
-        .create_pairing_code(crate::remote::auth::DevicePermission::Control);
+        .issue_mirror_test_grant(crate::remote::auth::DevicePermission::Control);
     let (_, device) = state
         .auth_manager
         .exchange_pairing_code(&code, "Phone")
@@ -631,7 +631,7 @@ async fn fan_out_follows_session_visibility_per_access_scope() {
     let mirror = paired_device(&state);
     let pin = state
         .auth_manager
-        .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+        .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
         .unwrap();
     let (_, machine) = state
         .auth_manager
@@ -991,7 +991,7 @@ async fn push_test_sends_through_apns_for_an_apns_only_device() {
     mock.install(&state);
     let code = state
         .auth_manager
-        .create_pairing_code(crate::remote::auth::DevicePermission::Control);
+        .issue_mirror_test_grant(crate::remote::auth::DevicePermission::Control);
     let (token, device) = state
         .auth_manager
         .exchange_pairing_code(&code, "iPhone")
@@ -1039,7 +1039,7 @@ async fn push_test_still_answers_404_without_any_subscription() {
     let state = gateway(dir.path());
     let code = state
         .auth_manager
-        .create_pairing_code(crate::remote::auth::DevicePermission::Control);
+        .issue_mirror_test_grant(crate::remote::auth::DevicePermission::Control);
     let (token, _) = state
         .auth_manager
         .exchange_pairing_code(&code, "iPhone")
@@ -1071,7 +1071,7 @@ async fn push_test_reports_a_missing_apple_key_instead_of_success() {
     let state = gateway(dir.path());
     let code = state
         .auth_manager
-        .create_pairing_code(crate::remote::auth::DevicePermission::Control);
+        .issue_mirror_test_grant(crate::remote::auth::DevicePermission::Control);
     let (token, device) = state
         .auth_manager
         .exchange_pairing_code(&code, "iPhone")

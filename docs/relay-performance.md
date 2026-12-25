@@ -228,7 +228,6 @@ it.
 | 1 WebRTC | any | new host, `FERRYX_DIRECT_WEBRTC=0` | new | Capability absent, the offer refused with `404` |
 | 1 WebRTC | any | new | new | Direct DataChannel with relay fallback |
 | 1 WebRTC | any | new | new, `ferryx.remote.directPath` = `0` | Relay only |
-| 1 any | any | any | PIN-paired plaintext client | Relay only by design |
 
 ## Kill switches and settings
 

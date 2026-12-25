@@ -36,7 +36,7 @@ async fn spawn_contention(expire: bool) {
             .unwrap();
         let pin = state
             .auth_manager
-            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
         let (token, device) = state
             .auth_manager
@@ -265,7 +265,7 @@ async fn local_pty_create_4_journal_commit_failure_tears_down_the_spawned_sessio
             .unwrap();
         let pin = state
             .auth_manager
-            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
         let (token, _device) = state
             .auth_manager

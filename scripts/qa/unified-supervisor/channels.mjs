@@ -35,6 +35,7 @@ import { lookup } from 'node:dns/promises';
 import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { familyOf, HarnessError, isInside, listProcesses, PLATFORM, POSIX } from './harness.mjs';
+import { machineGrantRequest } from '../fixtures/machine-pairing.mjs';
 import { cmdlineOf, commOf, isLoopback, socketInodes, tcpTable } from './real-autonomy.mjs';
 
 export const CHANNELS_REQUIRED_ASSERTIONS = Object.freeze([
@@ -378,8 +379,8 @@ export async function runChannels(ctx, deps) {
       ctx.evidence.appendJsonl('http.jsonl', { at: new Date().toISOString(), label, method, path, request: payload ?? null, status: response.status, body: json ?? text });
       return { status: response.status, body: json ?? text };
     };
-    const code = await exchange('phone-pairing-code', { type: 'remoteCreateMachinePairingCode' });
-    const paired = await http('phone-pair', 'POST', '/api/v1/pair/exchange', { body: { code: code?.code, deviceName: 'qa-phone', installationId: `qa-phone-${ctx.runId}` } });
+    const issued = await exchange('phone-machine-grant', machineGrantRequest());
+    const paired = await http('phone-pair', 'POST', '/api/v1/pair/exchange', { body: { code: issued?.grant?.pairingToken, deviceName: 'qa-phone', installationId: `qa-phone-${ctx.runId}` } });
     if (paired.status !== 200 || !paired.body?.token) throw new HarnessError('PAIRING_FAILED', `phone pairing failed: HTTP ${paired.status}`);
     const phoneToken = paired.body.token;
     const phoneGoal = async (label) => (await http(label, 'GET', '/api/v1/supervisor', { token: phoneToken })).body?.supervisor?.goals?.find?.((goal) => goal.goalId === goalId) ?? null;

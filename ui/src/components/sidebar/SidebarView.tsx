@@ -322,7 +322,6 @@ export function SidebarView({
 
       <SidebarFooter
         density={density}
-        summary={live.footer}
         {...(model.syncStatus ? { syncStatus: model.syncStatus } : {})}
         onOpenResources={actions.openResources}
         onOpenSettings={actions.openSettings}

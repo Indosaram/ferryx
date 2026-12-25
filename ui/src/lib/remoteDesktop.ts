@@ -1070,6 +1070,8 @@ export type RdMicState = {
   available: boolean;
   reason: RdMicReason | null;
   enabled: boolean;
+  /** The host confirms that it receives the audio. */
+  reachingHost: boolean;
   /** Input level in dBFS while capturing. */
   levelDb: number | null;
   latencyMs: number | null;
@@ -1161,6 +1163,7 @@ const RD_ERROR_MESSAGES: Record<string, string> = {
   RD_HOST_OFFLINE: "The machine is offline or unreachable.",
   RD_HOST_DISABLED: "Remote desktop hosting is turned off on that machine.",
   RD_PERMISSION_REQUIRED: "The machine has not granted remote desktop access to this device.",
+  RD_REPAIR_REQUIRED: "This machine was added with a method Ferryx no longer supports. Add it again with your Ferryx account.",
   RD_NOT_FOUND: "The remote desktop session no longer exists.",
   RD_CONNECT_FAILED: "Could not connect to the remote desktop.",
   RD_HOST_START_FAILED: "That machine's remote desktop host could not start.",

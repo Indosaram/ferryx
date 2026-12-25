@@ -363,7 +363,7 @@ describe("systemResources", () => {
     expect(formatProcessKillError({ code: "UNSUPPORTED" })).toContain("not supported");
     expect(formatProcessKillError({ code: "DAEMON_UPGRADE_REQUIRED" })).toContain("background service");
     expect(formatProcessKillError({ code: "PAIRED_HOST_CAPABILITY_UNAVAILABLE" })).toContain("Update Ferryx");
-    expect(formatProcessKillError({ code: "REPAIR_REQUIRED" })).toContain("Re-pair");
+    expect(formatProcessKillError({ code: "REPAIR_REQUIRED" })).toContain("Add it again");
     expect(formatProcessKillError({ code: "HOST_UNAVAILABLE" })).toContain("Could not reach");
     expect(formatProcessKillError({ code: "HOST_UNAVAILABLE", ambiguous: true })).toContain("may or may not have stopped");
     expect(formatProcessKillError({ code: "OPERATION_OUTCOME_UNKNOWN" })).toContain("may or may not have stopped");
