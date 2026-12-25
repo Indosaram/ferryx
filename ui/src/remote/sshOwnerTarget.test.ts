@@ -109,6 +109,27 @@ describe("sshOwnerTarget (D8)", () => {
     expect(picked.sessionId).not.toContain("daemon-session:");
   });
 
+  it("sidebarSessionOption opens an owner session that moved in from another project by its own scope", () => {
+    const moved: RemoteSessionInventoryEntry = {
+      machineId: "m-pro", workspaceId: "ws-other", worktreeSlug: null, worktreeLabel: null,
+      cwd: "/Users/indo/ferryx/ui", sessionId: "owner-moved", daemonEpoch: "900", title: "claude", running: true,
+      agentType: "claude", providerSessionId: "prov-moved", activityState: null,
+    };
+    const proxy = { ...moved, machineId: "m-air", workspaceId: "ssh:pro-ferryx", sessionId: "daemon-session:moved" };
+    const picked = sidebarSessionOption(
+      { options: [], context: {} } as unknown as RemoteWorkspaceModel,
+      [section("m-air", "ok", airModel, [proxy]), section("m-pro", "ok", proModel, [moved])],
+      {
+        machineId: "m-air",
+        project: airModel.projects[0] as unknown as SidebarModel["projects"][number],
+        node: airModel.projects[0].worktrees[0] as unknown as SidebarModel["projects"][number]["worktrees"][number],
+        session: proxy,
+      },
+    );
+    expect(picked).toMatchObject({ machineId: "m-pro", workspaceId: "ws-other", worktreeSlug: null, sessionId: "owner-moved" });
+    expect(picked.worktreePath).toBeUndefined();
+  });
+
   it("sidebarSessionOption omits foreign proxy sessionId/daemonEpoch when no owner session matches", () => {
     const proxySession: RemoteSessionInventoryEntry = {
       machineId: "m-air",

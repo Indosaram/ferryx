@@ -8,7 +8,7 @@ import type { DictationSubmit, HostSttOption } from "./chat/useMultiDictation";
 import { IconButton } from "../components/ui/IconButton";
 import { buildRemoteInventory, declaresOwnProperty, type RemoteInventoryModel } from "./remoteInventoryView";
 import { isPathWithinWorktree, normalizeRemotePath } from "./remoteSessionInventory";
-import { RemoteSidebar, type RemoteSidebarSessionTarget, type RemoteSidebarTarget } from "./RemoteSidebar";
+import { RemoteSidebar, type RemoteSidebarPending, type RemoteSidebarSessionTarget, type RemoteSidebarTarget } from "./RemoteSidebar";
 import { RemoteTerminalTabStrip, stripTabs, type RemoteStripTab } from "./RemoteTerminalTabStrip";
 import type { RemoteSidebarSection } from "./useRemoteSidebarModel";
 import { useOverlayHistory } from "./home/usePhoneNavigation";
@@ -823,6 +823,25 @@ export function sidebarRowOption(model: RemoteWorkspaceModel, target: RemoteSide
  * owner is the sidebar's `ownerMachineId` on the SSH member (never a hostname guess), and it is
  * used only while the owner's own section is loaded and online; the row is matched by its path.
  */
+/**
+ * The sidebar lists a session under the folder it moved to, but its machine still files it under
+ * the workspace and worktree it started in, and opening it looks it up there.
+ */
+function sessionScopeOption(
+  row: RemoteContextOption,
+  session: RemoteSidebarSessionTarget["session"],
+  machineId: string,
+): RemoteContextOption {
+  const worktreeSlug = session.worktreeSlug ?? null;
+  if (row.workspaceId === session.workspaceId && (row.worktreeSlug ?? null) === worktreeSlug) return row;
+  return {
+    workspaceId: session.workspaceId,
+    worktreeSlug,
+    worktreeLabel: session.worktreeLabel ?? worktreeSlug,
+    ...(row.machineId !== undefined ? { machineId } : {}),
+  };
+}
+
 /** The option that opens one session a sidebar row lists; a plain shell opens in the terminal. */
 export function sidebarSessionOption(
   model: RemoteWorkspaceModel,
@@ -873,7 +892,7 @@ export function sidebarSessionOption(
     const { sessionId: _dropSid, daemonEpoch: _dropEpoch, ...cleanBase } = baseOption;
     if (matched) {
       return {
-        ...cleanBase,
+        ...sessionScopeOption(cleanBase, matched, owned.machineId),
         sessionId: matched.sessionId,
         ...(matched.daemonEpoch ? { daemonEpoch: matched.daemonEpoch } : {}),
         ...(matched.agentType?.trim() ? { agentType: matched.agentType } : { preferTerminal: true }),
@@ -884,20 +903,8 @@ export function sidebarSessionOption(
       ...(session.agentType?.trim() ? { agentType: session.agentType } : { preferTerminal: true }),
     };
   }
-  // The sidebar lists a session under the folder it moved to, but its machine still files it under
-  // the workspace and worktree it started in, and opening it looks it up there.
-  const sessionSlug = session.worktreeSlug ?? null;
-  const context: RemoteContextOption =
-    baseOption.workspaceId === session.workspaceId && (baseOption.worktreeSlug ?? null) === sessionSlug
-      ? baseOption
-      : {
-          workspaceId: session.workspaceId,
-          worktreeSlug: sessionSlug,
-          worktreeLabel: session.worktreeLabel ?? sessionSlug,
-          ...(baseOption.machineId !== undefined ? { machineId: target.machineId } : {}),
-        };
   return {
-    ...context,
+    ...sessionScopeOption(baseOption, session, target.machineId),
     sessionId: session.sessionId,
     ...(session.daemonEpoch ? { daemonEpoch: session.daemonEpoch } : {}),
     ...(session.agentType?.trim() ? { agentType: session.agentType } : { preferTerminal: true }),
@@ -978,6 +985,14 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
     [activeMachineId, inventory, model.context],
   );
 
+  // A session that moved folders opens in its own worktree, so its option does not name the row
+  // that was tapped; "Opening…" belongs on that row.
+  const [tappedSession, setTappedSession] = useState<{ sessionId: string; row: RemoteSidebarPending } | null>(null);
+  const sidebarPending: RemoteSidebarPending | null = !pending
+    ? null
+    : pending.sessionId && pending.sessionId === tappedSession?.sessionId
+      ? tappedSession.row
+      : { machineId: pending.machineId ?? null, workspaceId: pending.workspaceId, worktreeSlug: pending.worktreeSlug };
   const selectOption = (option: RemoteContextOption) => {
     onSelect(option);
     focusTerminalInput();
@@ -1121,7 +1136,7 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
           sections={sidebarSections}
           density={desktopSidebar ? "compact" : "touch"}
           groupedTouch={inline && !desktopSidebar}
-          pending={pending ? { machineId: pending.machineId ?? null, workspaceId: pending.workspaceId, worktreeSlug: pending.worktreeSlug } : null}
+          pending={sidebarPending}
           onSelect={(target) => {
             onSelectorOpenChange(false);
             const owned = sidebarSections
@@ -1131,7 +1146,12 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
           }}
           onSelectSession={(target) => {
             onSelectorOpenChange(false);
-            selectOption(sidebarSessionOption(model, sidebarSections ?? [], target));
+            const option = sidebarSessionOption(model, sidebarSections ?? [], target);
+            const { machineId, node } = target;
+            setTappedSession(option.sessionId
+              ? { sessionId: option.sessionId, row: { machineId, workspaceId: node.workspaceId, worktreeSlug: node.worktreeSlug, worktreePath: node.path } }
+              : null);
+            selectOption(option);
           }}
           {...(onNewChatInWorktree ? {
             onNewChat: (target) => {
