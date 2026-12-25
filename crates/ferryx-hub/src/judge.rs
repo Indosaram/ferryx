@@ -827,32 +827,31 @@ impl Judge {
         } else {
             crate::meta::mhc_fault::TurnContext::Retained
         };
-        // The mhc supervisor bounds its own turns and reports a typed timeout; the 30s omo
-        // deadline would cut a longer decision short and hide why.
-        let turn =
-            crate::usage::with_purpose(purpose.as_str(), model.complete_typed(prompt, context));
-        let answer = if model.owns_deadline() {
-            Ok(turn.await)
-        } else {
-            tokio::time::timeout(FALLBACK_TIMEOUT, turn).await
-        };
+        // A decision on the mhc supervisor may take the engine's whole turn limit; the 30s omo
+        // deadline would cut it short.
+        let deadline = (!engine).then_some(FALLBACK_TIMEOUT);
+        let answer = crate::usage::with_purpose(
+            purpose.as_str(),
+            model.complete_typed(prompt, context, deadline),
+        )
+        .await;
         let (outcome, result) = match answer {
-            Ok(Ok(text)) => (std::borrow::Cow::Borrowed("ok"), Ok(text)),
-            Ok(Err(crate::meta::mhc_fault::TurnFault::Supervisor(fault))) => {
+            Ok(text) => (std::borrow::Cow::Borrowed("ok"), Ok(text)),
+            Err(crate::meta::mhc_fault::TurnFault::Supervisor(fault)) => {
                 tracing::warn!(%fault, purpose = purpose.as_str(), "structured judge turn hit a supervisor engine fault");
                 (
                     std::borrow::Cow::Owned(format!("fault:{}", fault.code())),
                     Err(GoalError::SupervisorFault(fault)),
                 )
             }
-            Ok(Err(crate::meta::mhc_fault::TurnFault::Other(error))) => {
+            Err(crate::meta::mhc_fault::TurnFault::Other(error)) => {
                 tracing::warn!(%error, purpose = purpose.as_str(), "structured judge turn failed");
                 (
                     std::borrow::Cow::Borrowed("failed"),
                     Err(GoalError::JudgeUnavailable),
                 )
             }
-            Err(_) => {
+            Err(crate::meta::mhc_fault::TurnFault::TimedOut) => {
                 tracing::warn!(
                     purpose = purpose.as_str(),
                     "structured judge turn timed out"
@@ -1159,38 +1158,32 @@ impl Judge {
             // messages) never enters the retained decision history that judges goals. The fixed
             // classifier instruction is the stable prefix; the question is the delta.
             let prompt = crate::usage::with_delta(CHOICE_PREFIX, &format!("{question}"));
-            tokio::time::timeout(
-                FALLBACK_TIMEOUT,
-                crate::usage::with_purpose(
-                    purpose.as_str(),
-                    model.complete_typed(&prompt, crate::meta::mhc_fault::TurnContext::Fresh),
+            crate::usage::with_purpose(
+                purpose.as_str(),
+                model.complete_typed(
+                    &prompt,
+                    crate::meta::mhc_fault::TurnContext::Fresh,
+                    Some(FALLBACK_TIMEOUT),
                 ),
             )
             .await
-            .map(|result| {
-                result.map_err(|fault| match fault {
-                    crate::meta::mhc_fault::TurnFault::Supervisor(fault) => HubError::from(fault),
-                    crate::meta::mhc_fault::TurnFault::Other(error) => error,
-                })
-            })
         } else {
             // The fallback turn names no model: mhc's default model runs it.
-            tokio::time::timeout(FALLBACK_TIMEOUT, model.complete_with(&prompt, None, &[])).await
+            tokio::time::timeout(FALLBACK_TIMEOUT, model.complete_with(&prompt, None, &[]))
+                .await
+                .map_err(|_| crate::meta::mhc_fault::TurnFault::TimedOut)
+                .and_then(|answer| answer.map_err(crate::meta::mhc_fault::TurnFault::Other))
         };
         let selected = match answer {
-            Ok(Ok(text)) => parse_json_loose(&text).and_then(|value| {
+            Ok(text) => parse_json_loose(&text).and_then(|value| {
                 value
                     .get("selected")
                     .and_then(serde_json::Value::as_str)
                     .filter(|selected| options.contains(selected))
                     .map(str::to_owned)
             }),
-            Ok(Err(error)) => {
-                tracing::warn!(%error, "judge fallback turn failed");
-                None
-            }
-            Err(_) => {
-                tracing::warn!("judge fallback turn timed out");
+            Err(fault) => {
+                tracing::warn!(%fault, purpose = purpose.as_str(), "judge fallback turn failed");
                 None
             }
         };
@@ -2020,13 +2013,10 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
             &self,
             _prompt: &str,
             context: crate::meta::mhc_fault::TurnContext,
+            _deadline: Option<Duration>,
         ) -> std::result::Result<String, crate::meta::mhc_fault::TurnFault> {
             self.1.lock().unwrap().push(context);
             Ok(self.0.to_owned())
-        }
-
-        fn owns_deadline(&self) -> bool {
-            true
         }
 
         fn is_supervisor_engine(&self) -> bool {

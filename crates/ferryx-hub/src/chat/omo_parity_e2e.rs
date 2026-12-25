@@ -366,7 +366,7 @@ async fn e2e_dashboard_chat_without_an_engine_answers_with_the_notice_for_web_an
         run_dashboard_turn(&pool, web.clone(), "summarise the repo".into()).await
     })
     .await;
-    assert_eq!(reply, ENGINE_UNAVAILABLE_NOTICE);
+    assert!(reply.starts_with(ENGINE_UNAVAILABLE_NOTICE), "{reply}");
     assert!(calls_of(&calls, "chat.postMessage").is_empty());
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT role, content FROM messages WHERE session_key = ? ORDER BY sequence",
@@ -379,7 +379,7 @@ async fn e2e_dashboard_chat_without_an_engine_answers_with_the_notice_for_web_an
         rows,
         vec![
             ("user".to_owned(), "summarise the repo".to_owned()),
-            ("assistant".to_owned(), ENGINE_UNAVAILABLE_NOTICE.to_owned()),
+            ("assistant".to_owned(), reply),
         ]
     );
 
@@ -390,13 +390,14 @@ async fn e2e_dashboard_chat_without_an_engine_answers_with_the_notice_for_web_an
         run_dashboard_turn(&pool, slack, "follow up".into()).await
     })
     .await;
-    assert_eq!(reply, ENGINE_UNAVAILABLE_NOTICE);
+    assert!(reply.starts_with(ENGINE_UNAVAILABLE_NOTICE), "{reply}");
     let posts = calls_of(&calls, "chat.postMessage");
     assert_eq!(posts.len(), 1, "{posts:?}");
     assert!(posts
         .iter()
         .all(|p| p["channel"] == "CHOME" && p["thread_ts"] == "200.1"));
-    assert_eq!(posts[0]["text"], ENGINE_UNAVAILABLE_NOTICE);
+    let posted = posts[0]["text"].as_str().unwrap();
+    assert!(posted.starts_with(&reply), "{posted}");
 }
 
 #[tokio::test]
@@ -1008,7 +1009,9 @@ async fn an_ack_timeout_the_hub_can_resume_queues_no_owner_notice() {
         )]
     );
     assert_eq!(ack_notice_states(&pool).await, Vec::<String>::new());
-    assert_eq!(outbox_texts(&pool).await, Vec::<String>::new());
+    let queued = outbox_texts(&pool).await;
+    assert_eq!(queued.len(), 1, "only the resume notice: {queued:?}");
+    assert!(queued[0].contains("5분 뒤"), "{queued:?}");
 }
 
 /// Every resume times out again: each failure queues the next rung of the ladder silently, and
@@ -1057,7 +1060,9 @@ async fn a_resume_that_times_out_again_notices_the_owner_exactly_once() {
     ];
     assert_eq!(owner_turn_lanes(&pool).await, resumed);
     assert_eq!(ack_notice_states(&pool).await, Vec::<String>::new());
-    assert_eq!(outbox_texts(&pool).await, Vec::<String>::new());
+    let queued = outbox_texts(&pool).await;
+    assert_eq!(queued.len(), 1, "{queued:?}");
+    assert!(queued[0].contains(&format!("{rungs}번")), "{queued:?}");
     let notices: Vec<String> = calls_of(&calls, "chat.postMessage")
         .iter()
         .filter_map(|body| body["text"].as_str().map(str::to_owned))

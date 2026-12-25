@@ -137,7 +137,7 @@ pub enum SlackRoute {
 }
 
 /// The reply an owner message gets when its channel or thread could not be bound.
-pub const BIND_FAILED_NOTICE: &str = "SUPERVISOR_BIND_FAILED: this thread could not be connected to your supervisor, so nothing was started. Ask again in a DM, or try again in a minute.";
+pub const BIND_FAILED_NOTICE: &str = "SUPERVISOR_BIND_FAILED: this thread could not be connected to your supervisor, so nothing was started.";
 
 /// Routes every authenticated owner message, binding a new channel or thread on first contact.
 /// Non-owner traffic keeps the omo turn.

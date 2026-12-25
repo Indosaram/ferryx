@@ -1100,6 +1100,9 @@ pub async fn repair_misrouted(
 /// supervisor role entering failure ([`crate::supervisor::role_health::alert_wake`]) is told
 /// to the owner at once, between two ticks.
 pub async fn serve_delivery(pool: SqlitePool, owner_session: String) {
+    if let Err(error) = crate::chat::reply::note_owner_address(&pool, &owner_session).await {
+        tracing::warn!(%error, "the owner's own chat was not recorded");
+    }
     match repair_misrouted(&pool, &owner_session, Utc::now()).await {
         Ok(0) => {}
         Ok(count) => tracing::info!(count, "owner alerts re-addressed to the owner session"),

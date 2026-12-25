@@ -33,8 +33,7 @@ use sqlx::SqlitePool;
 
 use super::slack_turn::{Admitted, SlackTurnConfig};
 use super::{
-    discord_supervisor, fence, reply, report_claims, router, slack_turn, slack_web, transcript,
-    turns,
+    discord_supervisor, fence, reply, report_claims, router, slack_turn, transcript, turns,
 };
 use crate::meta::mhc_profile::ConversationScope;
 use crate::meta::mhc_supervisor::{
@@ -45,14 +44,12 @@ use crate::supervisor::app_work::submit_from_call;
 use crate::supervisor::{goal_of, ChannelProvider, RunState, SupervisorGoal};
 
 mod ingress;
-mod obligation;
 mod reply_text;
 mod routing;
 mod tools;
 mod turn_records;
 
 pub use ingress::*;
-pub use obligation::*;
 pub use reply_text::*;
 pub use routing::*;
 pub use turn_records::*;
@@ -197,7 +194,7 @@ pub(crate) struct LaneMessage {
     channel: String,
     ts: String,
     thread: String,
-    source_message_id: String,
+    request: crate::supervisor::obligations::OpenRequest,
     pane: String,
     language: crate::supervisor::obligations::OwnerLanguage,
 }

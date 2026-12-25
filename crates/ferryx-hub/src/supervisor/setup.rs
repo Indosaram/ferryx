@@ -512,18 +512,18 @@ pub async fn setup_status(
             engine_fault.get_or_insert(fault);
         }
     }
-    let uncertain_owner_deliveries = super::obligations::uncertain_deliveries(pool)
+    let undelivered_answers = super::obligations::undelivered_answers(pool)
         .await
         .map_err(|error| SupervisorError::Storage(error.to_string()))?;
     let launch_fault = goal_launch_fault(pool).await?;
     let supervisor_healthy =
-        engine_state != DEGRADED && uncertain_owner_deliveries.is_empty() && launch_fault.is_none();
-    if !uncertain_owner_deliveries.is_empty() {
+        engine_state != DEGRADED && undelivered_answers.is_empty() && launch_fault.is_none();
+    if !undelivered_answers.is_empty() {
         engine_fault.get_or_insert(EngineFault {
             code: "OWNER_ANSWER_UNCERTAIN".to_owned(),
             message: format!(
-                "{} owner answer delivery obligation(s) are uncertain",
-                uncertain_owner_deliveries.len()
+                "{} answer(s) to the owner may not have reached him",
+                undelivered_answers.len()
             ),
         });
     }

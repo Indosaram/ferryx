@@ -33,18 +33,12 @@ impl ModelTurn for MhcModel {
         &self,
         prompt: &str,
         context: TurnContext,
+        deadline: Option<Duration>,
     ) -> Result<String, TurnFault> {
-        let result = match context {
-            TurnContext::Retained => self.supervisor.decide(prompt).await,
-            TurnContext::Fresh => self.supervisor.converge(prompt).await,
-        };
-        result.map_err(TurnFault::Supervisor)
-    }
-
-    /// Every supervisor turn is bounded by [`MhcTimeouts::turn`](crate::meta::mhc_profile::MhcTimeouts)
-    /// and reports a typed timeout itself.
-    fn owns_deadline(&self) -> bool {
-        true
+        self.supervisor
+            .decision_turn(prompt, context == TurnContext::Fresh, deadline)
+            .await
+            .map_err(TurnFault::Supervisor)
     }
 
     fn is_supervisor_engine(&self) -> bool {
@@ -78,13 +72,13 @@ impl ModelTurn for InstalledModel {
         &self,
         prompt: &str,
         context: TurnContext,
+        deadline: Option<Duration>,
     ) -> Result<String, TurnFault> {
         let supervisor = Self::supervisor().map_err(TurnFault::Supervisor)?;
-        supervisor.model().complete_typed(prompt, context).await
-    }
-
-    fn owns_deadline(&self) -> bool {
-        true
+        supervisor
+            .model()
+            .complete_typed(prompt, context, deadline)
+            .await
     }
 
     fn is_supervisor_engine(&self) -> bool {
