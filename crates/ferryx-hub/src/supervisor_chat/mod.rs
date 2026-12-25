@@ -1039,7 +1039,7 @@ pub(super) async fn send_turn_for_caller(
                 Some(ops::ChatEvent::TurnError {
                     thread_id: thread.thread_id.clone(),
                     parent_thread_id: thread.parent_thread_id.clone(),
-                    turn_id: user_turn_id.clone(),
+                    turn_id: Some(user_turn_id.clone()),
                     request_id: Some(request_id.clone()),
                     error: failure.message.clone(),
                     created_at: now_rfc3339(),
@@ -1094,7 +1094,7 @@ async fn settle_turn_task(
                 Some(ops::ChatEvent::TurnError {
                     thread_id,
                     parent_thread_id,
-                    turn_id,
+                    turn_id: Some(turn_id),
                     request_id: Some(request_id),
                     error: message.clone(),
                     created_at: now_rfc3339(),

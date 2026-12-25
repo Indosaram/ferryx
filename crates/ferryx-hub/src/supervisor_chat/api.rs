@@ -213,18 +213,20 @@ fn live_event_turn_id(event: &ChatEvent) -> Option<&str> {
         ChatEvent::TurnDelta { turn_id, .. }
         | ChatEvent::ToolCallUpdated { turn_id, .. }
         | ChatEvent::ActivityChanged { turn_id, .. }
-        | ChatEvent::TurnAssistant { turn_id, .. }
-        | ChatEvent::TurnCancelled { turn_id, .. }
-        | ChatEvent::TurnError { turn_id, .. } => Some(turn_id.as_str()),
+        | ChatEvent::TurnAssistant { turn_id, .. } => Some(turn_id.as_str()),
+        ChatEvent::TurnCancelled { turn_id, .. } | ChatEvent::TurnError { turn_id, .. } => {
+            turn_id.as_deref()
+        }
         _ => None,
     }
 }
 
 fn terminal_event_turn_id(event: &ChatEvent) -> Option<&str> {
     match event {
-        ChatEvent::TurnAssistant { turn_id, .. }
-        | ChatEvent::TurnCancelled { turn_id, .. }
-        | ChatEvent::TurnError { turn_id, .. } => Some(turn_id.as_str()),
+        ChatEvent::TurnAssistant { turn_id, .. } => Some(turn_id.as_str()),
+        ChatEvent::TurnCancelled { turn_id, .. } | ChatEvent::TurnError { turn_id, .. } => {
+            turn_id.as_deref()
+        }
         _ => None,
     }
 }
