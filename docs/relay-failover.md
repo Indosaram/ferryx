@@ -567,8 +567,8 @@ before `bump-lease-epoch` succeeded.
 - The admin token of `ferryx-relay node` and `route` is `<dataDir>/relay-admin-token` and is not
   replicated. A promoted host creates its own at its first start. To rotate it, replace the file and
   restart the relay; relay-scaling.md, "Rotate the admin token", has the commands.
-- The account database has schema version 11 since the relay knows data nodes, and migrations only go
-  forward. An older relay binary refuses such a database and does not start, on the primary
+- Starting a newer relay may upgrade the account database, and migrations only go forward. A relay
+  binary older than the one that last opened the database may refuse it and not start, on the primary
   as well as on a standby that already received the replica. Upgrade the standby first. A rollback
   needs the old binary **and** a database from before the upgrade; relay-scaling.md, "Roll back the
   relay binary", has the commands.
