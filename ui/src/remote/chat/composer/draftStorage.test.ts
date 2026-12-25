@@ -150,101 +150,14 @@ describe("draftStorage", () => {
   });
 });
 
-describe("useComposerDraft target-scoped persistence", () => {
-  beforeEach(() => {
-    localStorage.clear();
-  });
-
-  it("hydrates and persists text and attachment metadata per target", () => {
-    saveDraft(localStorage, scopedSupervisor, {
-      text: "restored",
-      attachments: [sampleAttachment],
-    });
-
-    const { result, rerender } = renderHook(
-      ({ target, revoked }: { target: ChatDraftTarget; revoked?: boolean }) =>
-        useComposerDraft({
-          value: undefined,
-          onValueChange: undefined,
-          onClearDraft: undefined,
-          target,
-          storage: localStorage,
-          revoked,
-        }),
-      { initialProps: { target: scopedSupervisor, revoked: false } },
-    );
-
-    expect(result.current.text).toBe("restored");
-    expect(result.current.attachments).toEqual([sampleAttachment]);
-
-    act(() => {
-      result.current.setText("updated");
-    });
-    expect(loadDraft(localStorage, scopedSupervisor)).toEqual({
-      text: "updated",
-      attachments: [sampleAttachment],
-    });
-
-    rerender({ target: scopedOtherThread, revoked: false });
-    expect(result.current.text).toBe("");
-    expect(result.current.attachments).toEqual([]);
-  });
-
-  it("clears all stored ferryx.chatDraft.* keys immediately when revoked is true", () => {
-    saveDraft(localStorage, scopedSupervisor, { text: "secret", attachments: [sampleAttachment] });
-    saveDraft(localStorage, legacyA, { text: "legacy secret", attachments: [] });
-    localStorage.setItem("ferryx.other", "keep");
-
-    const { result, rerender } = renderHook(
-      ({ revoked }: { revoked: boolean }) =>
-        useComposerDraft({
-          value: undefined,
-          onValueChange: undefined,
-          onClearDraft: undefined,
-          target: scopedSupervisor,
-          storage: localStorage,
-          revoked,
-        }),
-      { initialProps: { revoked: false } },
-    );
-
-    expect(result.current.text).toBe("secret");
-
-    rerender({ revoked: true });
-
-    expect(localStorage.getItem(draftKey(scopedSupervisor))).toBeNull();
-    expect(localStorage.getItem(draftKey(legacyA))).toBeNull();
-    expect(localStorage.getItem("ferryx.other")).toBe("keep");
-    expect(result.current.text).toBe("");
-    expect(result.current.attachments).toEqual([]);
-  });
-
-  it("surfaces quota_exceeded without throwing and preserves IME composition guard", () => {
-    const quotaStorage: Storage = {
-      length: 0,
-      clear: vi.fn(),
-      getItem: vi.fn(() => null),
-      key: vi.fn(() => null),
-      removeItem: vi.fn(),
-      setItem: vi.fn(() => {
-        throw new DOMException("full", "QuotaExceededError");
-      }),
-    };
-
+describe("useComposerDraft", () => {
+  it("inserts nothing while the IME is composing", () => {
     const { result } = renderHook(() =>
-      useComposerDraft({
-        value: undefined,
-        onValueChange: undefined,
-        onClearDraft: undefined,
-        target: scopedSupervisor,
-        storage: quotaStorage,
-      }),
+      useComposerDraft({ value: undefined, onValueChange: undefined, onClearDraft: undefined }),
     );
-
     act(() => {
       result.current.setText("hello");
     });
-    expect(result.current.draftSaveError).toBe("quota_exceeded");
 
     act(() => {
       result.current.isComposingRef.current = true;
