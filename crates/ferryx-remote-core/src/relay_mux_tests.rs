@@ -195,6 +195,8 @@ async fn transport_loss_closes_open_streams_with_eof() {
     let mut tail = Vec::new();
     tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut tail))
         .await
+        .expect("stream wakes on transport loss")
+        .unwrap();
     assert!(!mux.is_live());
 }
 
