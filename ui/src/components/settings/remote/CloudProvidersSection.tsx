@@ -114,16 +114,16 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated }
     <section aria-labelledby="remote-cloud-providers" className="space-y-3">
       <header className="flex flex-col gap-1 border-b border-border pb-2 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <h2 id="remote-cloud-providers" className="flex items-center gap-1.5 text-[13px] font-semibold text-foreground">
+          <h2 id="remote-cloud-providers" className="flex items-center gap-1.5 text-[15px] font-semibold leading-5 tracking-[-0.01em] text-foreground">
             <Cloud className="size-3.5 text-muted-foreground" />
             Cloud providers
           </h2>
-          <p className="text-[12.5px] text-muted-foreground">
+          <p className="text-[13px] text-muted-foreground">
             Configure once. Cloud tasks pick a ready provider automatically and remove disposable boxes when done.
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <p className="text-[12px] text-muted-foreground">
+          <p className="text-[13px] text-muted-foreground">
             {readyCount} of {providers.length} ready
           </p>
           <Button
@@ -139,7 +139,7 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated }
       </header>
 
       {error ? (
-        <div role="alert" className="flex items-center gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2.5 text-[12.5px] text-destructive">
+        <div role="alert" className="flex items-center gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2.5 text-[13px] text-destructive">
           <AlertCircle className="size-4 shrink-0" />
           <span>{error}</span>
         </div>
@@ -161,10 +161,10 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated }
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="min-w-0 space-y-0.5">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-[13px] font-medium text-foreground">{provider.label}</span>
+                    <span className="text-[14px] font-medium text-foreground">{provider.label}</span>
                     <Badge
                       variant={provider.configured ? "default" : "outline"}
-                      className="h-4 px-1.5 py-0 text-[10px]"
+                      className="h-4 px-1.5 py-0 text-[12px]"
                     >
                       {provider.configured ? (
                         <span className="inline-flex items-center gap-0.5">
@@ -175,12 +175,12 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated }
                         "Not configured"
                       )}
                     </Badge>
-                    <span className="rounded border border-border/70 bg-muted/40 px-1.5 text-[10px] text-muted-foreground">
+                    <span className="rounded border border-border/70 bg-muted/40 px-1.5 text-[12px] text-muted-foreground">
                       {provider.transport}
                     </span>
-                    <span className="text-[12px] text-muted-foreground">{provider.freeQuota}</span>
+                    <span className="text-[13px] text-muted-foreground">{provider.freeQuota}</span>
                   </div>
-                  <p className="text-[12px] text-muted-foreground">{provider.note}</p>
+                  <p className="text-[13px] text-muted-foreground">{provider.note}</p>
                 </div>
 
                 {hasKeys ? (
@@ -203,7 +203,7 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated }
               {isEditing ? (
                 <div className="space-y-2 border-t border-border/60 pt-2">
                   {provider.secretKeys.map((keyName) => (
-                    <label key={keyName} className="block space-y-1 text-[12px] text-muted-foreground">
+                    <label key={keyName} className="block space-y-1 text-[13px] text-muted-foreground">
                       <span className="font-mono">{keyName}</span>
                       <Input
                         type={PLAIN_TEXT_KEYS.has(keyName) ? "text" : "password"}
@@ -217,7 +217,7 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated }
                         onChange={(e) =>
                           setDrafts((prev) => ({ ...prev, [keyName]: e.target.value }))
                         }
-                        className="h-8 text-[12.5px]"
+                        className="h-8 text-[13px]"
                         autoComplete="off"
                       />
                     </label>

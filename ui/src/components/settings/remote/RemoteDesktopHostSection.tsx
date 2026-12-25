@@ -238,11 +238,11 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
           ) : null}
           <div className="min-w-0">
             {!embedded ? (
-              <h2 id="remote-desktop-host" className="text-[13.5px] font-semibold tracking-[-0.01em] text-foreground">
+              <h2 id="remote-desktop-host" className="text-[15px] font-semibold leading-5 tracking-[-0.01em] text-foreground">
                 Remote desktop host
               </h2>
             ) : null}
-            <p className={cn("text-[12.5px] text-muted-foreground", !embedded && "mt-0.5")}>
+            <p className={cn("text-[13px] text-muted-foreground", !embedded && "mt-0.5")}>
               {state ? (isRunning ? "Hosting is running." : "Hosting is stopped.") : "Loading…"}
             </p>
           </div>
@@ -269,7 +269,7 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
         <div className={cn(embedded ? "py-3" : "px-4 py-3")}>
           <p
             role="alert"
-            className="break-words rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12.5px] leading-snug text-destructive"
+            className="break-words rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2 text-[13px] leading-snug text-destructive"
           >
             {hostError}
           </p>
@@ -292,14 +292,14 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
                 <label
                   htmlFor={id}
                   className={cn(
-                    "block text-[13px] font-medium leading-[18px] text-foreground",
+                    "block text-[14px] font-medium leading-5 text-foreground",
                     !disabled && "cursor-pointer",
                   )}
                 >
                   {label}
                 </label>
                 {key === "allowMicrophone" && buildHasNoMic(state?.mic) ? null : (
-                  <p className="mt-0.5 text-pretty text-[12.5px] leading-snug text-muted-foreground">{description}</p>
+                  <p className="mt-0.5 text-pretty text-[13px] leading-snug text-muted-foreground">{description}</p>
                 )}
               </div>
               <Switch
@@ -330,11 +330,11 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
       {state && state.pending.length > 0 ? (
         <div className={cn("space-y-2.5 py-3.5", !embedded && "px-4")} data-testid="rd-host-pending-requests">
           <div className="flex items-center justify-between gap-2">
-            <h3 className="flex items-center gap-1.5 text-[12.5px] font-medium text-status-warning">
+            <h3 className="flex items-center gap-1.5 text-[14px] font-semibold text-status-warning">
               <ShieldCheck aria-hidden="true" className="size-3.5 shrink-0" />
               <span>Pending guest requests</span>
             </h3>
-            <span className="inline-flex min-w-[20px] items-center justify-center rounded-full border border-status-warning-border/30 bg-status-warning-container px-1.5 py-0.5 tabular-nums text-[12px] font-medium leading-none text-status-warning-on md:text-[11px]">
+            <span className="inline-flex min-w-[20px] items-center justify-center rounded-full border border-status-warning-border/30 bg-status-warning-container px-1.5 py-0.5 tabular-nums text-[12px] font-medium leading-none text-status-warning-on">
               {state.pending.length}
             </span>
           </div>
@@ -342,13 +342,13 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
             {state.pending.map((req) => (
               <li
                 key={req.requestId}
-                className="flex items-center justify-between gap-2.5 rounded-lg border border-status-warning-border/30 bg-status-warning-container/40 px-3 py-2 text-[12.5px] text-foreground"
+                className="flex items-center justify-between gap-2.5 rounded-lg border border-status-warning-border/30 bg-status-warning-container/40 px-3 py-2 text-[13px] text-foreground"
               >
                 <div className="min-w-0 flex-1">
                   <span className="block truncate font-medium text-foreground">
                     {req.clientName || "Guest device"}
                   </span>
-                  <span className="block text-[12px] text-muted-foreground md:text-[11px]">
+                  <span className="block text-[13px] text-muted-foreground">
                     Requesting screen access
                   </span>
                 </div>
@@ -356,7 +356,7 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
                   <MicroButton
                     type="button"
                     variant="default"
-                    className="h-9 px-3 text-[12px] md:h-7 md:px-2.5"
+                    className="h-9 px-3 text-[13px] md:h-7 md:px-2.5"
                     disabled={busy}
                     onClick={() => handleRespondPending(req.requestId, true)}
                   >
@@ -365,7 +365,7 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
                   <MicroButton
                     type="button"
                     variant="outline"
-                    className="h-9 border-border/80 bg-panel px-3 text-[12px] text-foreground/85 shadow-none transition-colors hover:border-destructive/30 hover:bg-destructive/10 hover:text-destructive md:h-7 md:px-2.5"
+                    className="h-9 border-border/80 bg-panel px-3 text-[13px] text-foreground/85 shadow-none transition-colors hover:border-destructive/30 hover:bg-destructive/10 hover:text-destructive md:h-7 md:px-2.5"
                     disabled={busy}
                     onClick={() => handleRespondPending(req.requestId, false)}
                   >
@@ -380,12 +380,12 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
 
       <div className={cn("space-y-2.5 py-3.5", !embedded && "px-4")}>
         <div className="flex items-center justify-between gap-2">
-          <h3 className="flex items-center gap-1.5 text-[12.5px] font-medium text-foreground">
+          <h3 className="flex items-center gap-1.5 text-[14px] font-semibold text-foreground">
             <Users aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
             <span>Active sessions</span>
           </h3>
           {state && state.sessions.length > 0 ? (
-            <span className="inline-flex min-w-[20px] items-center justify-center rounded-full border border-status-success-border/35 bg-status-success-container px-1.5 py-0.5 tabular-nums text-[12px] font-medium leading-none text-status-success-on md:text-[11px]">
+            <span className="inline-flex min-w-[20px] items-center justify-center rounded-full border border-status-success-border/35 bg-status-success-container px-1.5 py-0.5 tabular-nums text-[12px] font-medium leading-none text-status-success-on">
               {state.sessions.length}
             </span>
           ) : null}
@@ -395,31 +395,31 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
             {state.sessions.map((session) => (
               <li
                 key={session.sessionId}
-                className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/60 px-3 py-2 text-[12.5px] text-foreground"
+                className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/60 px-3 py-2 text-[13px] text-foreground"
               >
                 <span className="flex min-w-0 items-center gap-2">
                   <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-status-success" />
                   <span className="truncate font-medium">{session.clientName || "Unknown device"}</span>
                 </span>
-                <span className="shrink-0 text-[12px] font-medium text-status-success md:text-[11px]">
+                <span className="shrink-0 text-[13px] font-medium text-status-success">
                   Viewing
                 </span>
               </li>
             ))}
           </ul>
         ) : (
-          <p className="text-[12.5px] text-muted-foreground">No one is viewing this machine.</p>
+          <p className="text-[13px] text-muted-foreground">No one is viewing this machine.</p>
         )}
       </div>
 
       <div className={cn("space-y-2.5", embedded ? "pt-3.5" : "px-4 py-3.5")} data-testid="rd-host-trusted-devices">
         <div className="flex items-center justify-between gap-2">
-          <h3 className="flex items-center gap-1.5 text-[12.5px] font-medium text-foreground">
+          <h3 className="flex items-center gap-1.5 text-[14px] font-semibold text-foreground">
             <Laptop aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
             <span>Trusted devices</span>
           </h3>
           {devices.length > 0 ? (
-            <span className="inline-flex min-w-[20px] items-center justify-center rounded-full border border-border/70 bg-background/70 px-1.5 py-0.5 tabular-nums text-[12px] font-medium leading-none text-muted-foreground md:text-[11px]">
+            <span className="inline-flex min-w-[20px] items-center justify-center rounded-full border border-border/70 bg-background/70 px-1.5 py-0.5 tabular-nums text-[12px] font-medium leading-none text-muted-foreground">
               {devices.length}
             </span>
           ) : null}
@@ -429,13 +429,13 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
             {devices.map((device) => (
               <li
                 key={device.id}
-                className="flex items-center justify-between gap-2.5 rounded-lg border border-border/60 bg-background/60 px-3 py-2 text-[12.5px] text-foreground transition-colors hover:border-border/80 hover:bg-background/80"
+                className="flex items-center justify-between gap-2.5 rounded-lg border border-border/60 bg-background/60 px-3 py-2 text-[13px] text-foreground transition-colors hover:border-border/80 hover:bg-background/80"
               >
                 <span className="truncate font-medium">{device.name}</span>
                 <MicroButton
                   type="button"
                   variant="outline"
-                  className="h-9 shrink-0 border-border/70 bg-panel px-2.5 text-[12px] text-foreground/85 shadow-none transition-colors hover:border-destructive/30 hover:bg-destructive/10 hover:text-destructive md:h-7"
+                  className="h-9 shrink-0 border-border/70 bg-panel px-2.5 text-[13px] text-foreground/85 shadow-none transition-colors hover:border-destructive/30 hover:bg-destructive/10 hover:text-destructive md:h-7"
                   disabled={busy}
                   aria-label={`Revoke ${device.name}`}
                   onClick={() => handleRevokeDevice(device.id)}
@@ -446,7 +446,7 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
             ))}
           </ul>
         ) : (
-          <p className="text-[12.5px] text-muted-foreground">No trusted devices yet.</p>
+          <p className="text-[13px] text-muted-foreground">No trusted devices yet.</p>
         )}
       </div>
     </section>
@@ -504,7 +504,7 @@ function RemoteDesktopHostMicrophone({
   return (
     <div className={cn("space-y-2.5 py-3.5", !embedded && "px-4")} data-testid="rd-host-microphone">
       <div className="flex items-center justify-between gap-2">
-        <h3 className="flex min-w-0 items-center gap-1.5 text-[12.5px] font-medium text-foreground">
+        <h3 className="flex min-w-0 items-center gap-1.5 text-[14px] font-semibold text-foreground">
           <Mic aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
           <span>Virtual microphone</span>
         </h3>
@@ -514,7 +514,7 @@ function RemoteDesktopHostMicrophone({
               <Button
                 type="button"
                 size="sm"
-                className="h-9 min-w-[5.5rem] px-3 text-[12px] md:h-7 md:px-2.5"
+                className="h-9 min-w-[5.5rem] px-3 text-[13px] md:h-7 md:px-2.5"
                 disabled={busy}
                 onClick={() => start(primary)}
               >
@@ -525,7 +525,7 @@ function RemoteDesktopHostMicrophone({
               <MicroButton
                 type="button"
                 variant="outline"
-                className="h-9 min-w-[5.5rem] shrink-0 border-border/70 bg-panel px-2.5 text-[12px] text-foreground/85 shadow-none transition-colors hover:border-destructive/30 hover:bg-destructive/10 hover:text-destructive md:h-7"
+                className="h-9 min-w-[5.5rem] shrink-0 border-border/70 bg-panel px-2.5 text-[13px] text-foreground/85 shadow-none transition-colors hover:border-destructive/30 hover:bg-destructive/10 hover:text-destructive md:h-7"
                 disabled={busy}
                 onClick={() => start(MIC_UNINSTALL)}
               >
@@ -537,26 +537,26 @@ function RemoteDesktopHostMicrophone({
       </div>
       {/* A notice says why there is no virtual microphone, so it stands alone. */}
       {mic.sink === "unsupported" && mic.notice ? null : (
-        <p className="text-[12.5px] text-muted-foreground" data-testid="rd-host-mic-sink" data-sink={mic.sink}>
+        <p className="text-[13px] text-muted-foreground" data-testid="rd-host-mic-sink" data-sink={mic.sink}>
           {MIC_SINK_TEXT[mic.sink]}
         </p>
       )}
       {talking ? (
         <p
           role="status"
-          className="flex items-center gap-2 rounded-lg border border-status-warning-border/30 bg-status-warning-container px-3 py-2 text-[12.5px] font-medium text-status-warning-on"
+          className="flex items-center gap-2 rounded-lg border border-status-warning-border/30 bg-status-warning-container px-3 py-2 text-[13px] font-medium text-status-warning-on"
           data-testid="rd-host-mic-in-use"
         >
           <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-status-warning" />
           <span className="truncate">Microphone in use by {mic.activeGuests.join(", ")}</span>
         </p>
       ) : granted || mic.sink === "unsupported" ? null : (
-        <p className="text-pretty text-[12.5px] leading-snug text-muted-foreground" data-testid="rd-host-mic-grant-hint">
+        <p className="text-pretty text-[13px] leading-snug text-muted-foreground" data-testid="rd-host-mic-grant-hint">
           Viewers cannot talk into this machine until you allow the microphone.
         </p>
       )}
       {mic.notice ? (
-        <p className="text-pretty text-[12.5px] leading-snug text-muted-foreground" data-testid="rd-host-mic-notice">
+        <p className="text-pretty text-[13px] leading-snug text-muted-foreground" data-testid="rd-host-mic-notice">
           {buildHasNoMic(mic) ? NO_MIC_DRIVER_NOTICE : mic.notice}
         </p>
       ) : null}
@@ -565,7 +565,7 @@ function RemoteDesktopHostMicrophone({
           role="alert"
           data-testid="rd-host-mic-error"
           data-code={driverError.code}
-          className="break-words rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12.5px] leading-snug text-destructive"
+          className="break-words rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2 text-[13px] leading-snug text-destructive"
         >
           {driverError.message}
         </p>
@@ -583,15 +583,15 @@ function RemoteDesktopHostMicrophone({
               <ShieldCheck className="size-4" />
             </span>
             <div className="min-w-0 space-y-0.5">
-              <DialogTitle className="text-[14px] font-semibold leading-snug text-foreground">
+              <DialogTitle className="text-[16px] font-semibold leading-snug text-foreground">
                 {confirming?.title}
               </DialogTitle>
-              <p className="text-[12px] text-muted-foreground">
+              <p className="text-[13px] text-muted-foreground">
                 Virtual microphone driver change
               </p>
             </div>
           </div>
-          <DialogDescription className="rounded-lg border border-border/70 bg-background/75 px-3 py-2 text-pretty text-[12.5px] font-medium leading-relaxed text-foreground">
+          <DialogDescription className="rounded-lg border border-border/70 bg-background/75 px-3 py-2 text-pretty text-[13px] font-medium leading-relaxed text-foreground">
             {confirming?.confirm}
           </DialogDescription>
           <div className="flex items-center justify-end gap-2">
@@ -599,7 +599,7 @@ function RemoteDesktopHostMicrophone({
               type="button"
               variant="outline"
               size="sm"
-              className="h-9 px-3.5 text-[12.5px] md:h-8"
+              className="h-9 px-3.5 text-[13px] md:h-8"
               autoFocus
               onClick={() => setConfirming(null)}
             >
@@ -608,7 +608,7 @@ function RemoteDesktopHostMicrophone({
             <Button
               type="button"
               size="sm"
-              className="h-9 px-4 text-[12.5px] md:h-8"
+              className="h-9 px-4 text-[13px] md:h-8"
               onClick={() => confirming && run(confirming)}
             >
               {confirming?.label}
@@ -691,21 +691,21 @@ export function RemoteDesktopConsentDialog() {
             <ShieldCheck className="size-4" />
           </span>
           <div className="min-w-0 space-y-0.5">
-            <DialogTitle className="text-[14px] font-semibold leading-snug text-foreground">
+            <DialogTitle className="text-[16px] font-semibold leading-snug text-foreground">
               Allow remote desktop?
             </DialogTitle>
-            <p className="text-[12px] text-muted-foreground">
+            <p className="text-[13px] text-muted-foreground">
               Incoming screen-sharing request
             </p>
           </div>
         </div>
-        <DialogDescription className="rounded-lg border border-border/70 bg-background/75 px-3 py-2 text-pretty text-[12.5px] font-medium leading-relaxed text-foreground">
+        <DialogDescription className="rounded-lg border border-border/70 bg-background/75 px-3 py-2 text-pretty text-[13px] font-medium leading-relaxed text-foreground">
           {clientName} wants to view this machine&apos;s screen with Ferryx.
         </DialogDescription>
         {error ? (
           <p
             role="alert"
-            className="break-words rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12.5px] leading-snug text-destructive"
+            className="break-words rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2 text-[13px] leading-snug text-destructive"
           >
             {error}
           </p>
@@ -715,7 +715,7 @@ export function RemoteDesktopConsentDialog() {
             type="button"
             variant="outline"
             size="sm"
-            className="h-9 px-3.5 text-[12.5px] md:h-8"
+            className="h-9 px-3.5 text-[13px] md:h-8"
             disabled={busy}
             onClick={() => respond(true)}
           >
@@ -724,7 +724,7 @@ export function RemoteDesktopConsentDialog() {
           <Button
             type="button"
             size="sm"
-            className="h-9 px-4 text-[12.5px] md:h-8"
+            className="h-9 px-4 text-[13px] md:h-8"
             autoFocus
             disabled={busy}
             onClick={() => respond(false)}

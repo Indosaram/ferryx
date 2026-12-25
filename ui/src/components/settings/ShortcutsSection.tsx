@@ -178,12 +178,12 @@ export function ShortcutsSection({
               setNotice(null);
               onChangePreset(next);
             }}
-            className="h-8 w-full rounded-md border border-input bg-background px-3 text-[12px] focus:outline-none focus:ring-1 focus:ring-ring"
+            className="h-8 w-full rounded-md border border-input bg-background px-3 text-[13px] focus:outline-none focus:ring-1 focus:ring-ring"
           >
             <option value="default">Default</option>
             <option value="terminal-first">Terminal first</option>
           </select>
-          <p className="mt-1 text-[12px] text-muted-foreground">
+          <p className="mt-1 text-[13px] text-muted-foreground">
             {PRESET_DESCRIPTIONS[preset]} Your custom bindings apply on top of either preset.
           </p>
         </div>
@@ -199,7 +199,7 @@ export function ShortcutsSection({
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search shortcuts (e.g. tab, split, zoom, workspace)..."
               aria-label="Search keyboard shortcuts"
-              className="h-8 bg-background pl-8 pr-3 text-[12px]"
+              className="h-8 bg-background pl-8 pr-3 text-[13px]"
             />
           </div>
           <Button
@@ -212,7 +212,7 @@ export function ShortcutsSection({
               setNotice(null);
               onResetAll();
             }}
-            className="h-8 px-2 text-[12px]"
+            className="h-8 px-2 text-[13px]"
           >
             Reset all
           </Button>
@@ -256,10 +256,10 @@ export function ShortcutsSection({
               >
                 <div className="flex min-h-10 items-center justify-between gap-4">
                   <div className="min-w-0 py-2">
-                    <div className="truncate text-[13px] font-medium text-foreground">{shortcut.title}</div>
-                    <div className="text-[12px] text-muted-foreground">{shortcut.group}</div>
+                    <div className="truncate text-[14px] font-medium text-foreground">{shortcut.title}</div>
+                    <div className="text-[13px] text-muted-foreground">{shortcut.group}</div>
                     {shortcut.id === "global.summonFerryx" && globalHotkeyStatus ? (
-                      <div role="status" className="text-[12px] text-muted-foreground">{globalHotkeyStatus}</div>
+                      <div role="status" className="text-[13px] text-muted-foreground">{globalHotkeyStatus}</div>
                     ) : null}
                   </div>
                   <div className="flex shrink-0 items-center gap-1.5">
@@ -273,7 +273,7 @@ export function ShortcutsSection({
                         placeholder="Press a chord, Esc to cancel"
                         onKeyDown={(event) => handleRecorderKeyDown(shortcut.id, event)}
                         onBlur={() => setRecordingId(null)}
-                        className="h-7 w-44 bg-background px-2 text-[12px]"
+                        className="h-7 w-44 bg-background px-2 text-[13px]"
                       />
                     ) : label ? (
                       <>
@@ -290,7 +290,7 @@ export function ShortcutsSection({
                         ))}
                       </>
                     ) : (
-                      <span className="text-[12px] italic text-muted-foreground">Unbound</span>
+                      <span className="text-[13px] italic text-muted-foreground">Unbound</span>
                     )}
                     <MicroButton
                       type="button"
@@ -332,7 +332,7 @@ export function ShortcutsSection({
                   rowNotice.kind === "conflict" ? (
                     <AlertText className="pb-2">{rowNotice.message}</AlertText>
                   ) : (
-                    <div role="status" className="pb-2 text-[12px] text-muted-foreground">
+                    <div role="status" className="pb-2 text-[13px] text-muted-foreground">
                       {rowNotice.message}
                     </div>
                   )
@@ -341,7 +341,7 @@ export function ShortcutsSection({
             );
           })
         ) : (
-          <div className="py-8 text-center text-[12.5px] text-muted-foreground">
+          <div className="py-8 text-center text-[13px] text-muted-foreground">
             No keyboard shortcuts matching &quot;{searchQuery}&quot;.
           </div>
         )}

@@ -82,7 +82,7 @@ export function SiteSettingsGroup() {
         </AlertText>
       ) : null}
       {entries !== null && sites.length === 0 ? (
-        <div className="px-3 py-2 text-[12px] text-muted-foreground" data-testid="site-settings-empty">
+        <div className="px-3 py-2 text-[13px] text-muted-foreground" data-testid="site-settings-empty">
           No remembered site permissions.
         </div>
       ) : null}
@@ -100,7 +100,7 @@ export function SiteSettingsGroup() {
                     onClick={() => revoke(permission)}
                     title="Forget this decision"
                     aria-label={`Forget ${SITE_PERMISSION_LABELS[permission.kind]} for ${site.origin}`}
-                    className="rounded border border-border px-1.5 py-0.5 text-[10px] hover:bg-accent"
+                    className="rounded border border-border px-1.5 py-0.5 text-[12px] hover:bg-accent"
                   >
                     {SITE_PERMISSION_LABELS[permission.kind]}: {permission.decision === "allow" ? "Allowed" : "Blocked"} ×
                   </button>

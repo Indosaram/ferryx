@@ -156,7 +156,7 @@ export function PhoneAlertsSettings({ request, hostId }: { request: PushRequest;
       </SettingRow>
       {notice ? (
         <Alert role="alert" variant={state === "error" ? "destructive" : "default"} className="my-2" data-testid="phone-alerts-notice">
-          <AlertDescription className="text-[12px] leading-normal">{notice}</AlertDescription>
+          <AlertDescription className="text-[13px] leading-normal">{notice}</AlertDescription>
         </Alert>
       ) : null}
       <SettingRow label="Needs input" description="Alert when an agent is waiting for an answer.">
@@ -171,7 +171,7 @@ export function PhoneAlertsSettings({ request, hostId }: { request: PushRequest;
           aria-label="Phone alert when an agent finishes"
           value={settings.phoneFinishedMode}
           onChange={(event) => changePreferences({ phoneFinishedMode: event.target.value as PhoneFinishedMode })}
-          className="h-8 rounded-md border border-input bg-background px-2 text-[12.5px] text-foreground"
+          className="h-8 rounded-md border border-input bg-background px-2 text-[13px] text-foreground"
         >
           {(Object.keys(FINISHED_MODE_LABEL) as PhoneFinishedMode[]).map((mode) => (
             <option key={mode} value={mode}>{FINISHED_MODE_LABEL[mode]}</option>
@@ -185,14 +185,14 @@ export function PhoneAlertsSettings({ request, hostId }: { request: PushRequest;
           data-testid="phone-alerts-test"
           onClick={() => { void handleTest(); }}
           disabled={!enabled || busy}
-          className="h-7 shrink-0 px-2.5 text-[12px] font-medium"
+          className="h-7 shrink-0 px-2.5 text-[13px] font-medium"
         >
           Send test to this phone
         </Button>
       </SettingRow>
       {testResult ? (
         <Alert role="status" variant={testResult.tone === "error" ? "destructive" : "default"} className="mt-2">
-          <AlertDescription className="text-[12px] leading-normal">{testResult.message}</AlertDescription>
+          <AlertDescription className="text-[13px] leading-normal">{testResult.message}</AlertDescription>
         </Alert>
       ) : null}
     </SettingsGroup>
@@ -372,14 +372,14 @@ function extractErrorMessage(err: unknown, fallback: string): string {
       <Card className="mb-6 rounded-lg border border-border bg-card p-4">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <span className="text-[12.5px] font-medium text-muted-foreground">
+            <span className="text-[13px] font-medium text-muted-foreground">
               OS Permission Status:
             </span>
             <Badge
               data-testid="notification-permission-status"
               data-permission-state={auth}
               variant="outline"
-              className={`gap-1 px-2 py-0.5 text-[12px] font-medium ${permissionBadgeClass}`}
+              className={`gap-1 px-2 py-0.5 text-[13px] font-medium ${permissionBadgeClass}`}
             >
               {isAuthorized ? <CheckCircle2 className="size-3" /> : null}
               {isDenied ? <AlertTriangle className="size-3" /> : null}
@@ -392,7 +392,7 @@ function extractErrorMessage(err: unknown, fallback: string): string {
               variant="link"
               size="sm"
               onClick={handleRequestPermission}
-              className="h-auto p-0 text-[12px] text-primary hover:underline"
+              className="h-auto p-0 text-[13px] text-primary hover:underline"
             >
               Request Permission
             </Button>
@@ -403,7 +403,7 @@ function extractErrorMessage(err: unknown, fallback: string): string {
               variant="link"
               size="sm"
               onClick={handleOpenSettings}
-              className="flex h-auto items-center gap-1 p-0 text-[12px] text-muted-foreground hover:text-foreground hover:underline"
+              className="flex h-auto items-center gap-1 p-0 text-[13px] text-muted-foreground hover:text-foreground hover:underline"
             >
               Open System Settings
               <ExternalLink className="size-3" />
@@ -416,7 +416,7 @@ function extractErrorMessage(err: unknown, fallback: string): string {
         permissionStatus.platform === "macos" &&
         permissionStatus.badgesEnabled !== undefined &&
         permissionStatus.badgesEnabled !== null ? (
-          <div className="mt-2.5 flex flex-wrap items-center gap-2 border-t border-border/50 pt-2 text-[12px]">
+          <div className="mt-2.5 flex flex-wrap items-center gap-2 border-t border-border/50 pt-2 text-[13px]">
             <Badge
               variant="outline"
               className={`px-2 py-0.5 text-[12px] font-medium ${
@@ -437,7 +437,7 @@ function extractErrorMessage(err: unknown, fallback: string): string {
 
         {requestNotice ? (
           <Alert role="alert" className="mt-3">
-            <AlertDescription className="text-[12px] leading-normal">
+            <AlertDescription className="text-[13px] leading-normal">
               {requestNotice}
             </AlertDescription>
           </Alert>
@@ -452,7 +452,7 @@ function extractErrorMessage(err: unknown, fallback: string): string {
             variant="outline"
             size="sm"
             onClick={resetSettings}
-            className="no-drag h-7 shrink-0 gap-1.5 px-2 text-[12px] text-muted-foreground hover:bg-accent hover:text-foreground"
+            className="no-drag h-7 shrink-0 gap-1.5 px-2 text-[13px] text-muted-foreground hover:bg-accent hover:text-foreground"
             title="Reset to defaults"
           >
             <RotateCcw className="size-3" />
@@ -531,7 +531,7 @@ function extractErrorMessage(err: unknown, fallback: string): string {
             >
               <SelectTrigger
                 aria-label="Notification Sound"
-                className="h-8 w-[180px] text-[12px]"
+                className="h-8 w-[180px] text-[13px]"
               >
                 <SelectValue placeholder="Notification sound" />
               </SelectTrigger>
@@ -543,7 +543,7 @@ function extractErrorMessage(err: unknown, fallback: string): string {
             </Select>
             {settings.customSoundId === "custom" ? (
               <div className="flex items-center gap-2">
-                <span className="max-w-[200px] truncate text-[12px] text-muted-foreground">
+                <span className="max-w-[200px] truncate text-[13px] text-muted-foreground">
                   {settings.customSoundPath
                     ? settings.customSoundPath.split(/[/\\]/).pop()
                     : "No file chosen"}
@@ -555,7 +555,7 @@ function extractErrorMessage(err: unknown, fallback: string): string {
                   aria-label="Browse custom audio file"
                   onClick={handlePickAudio}
                   disabled={!settings.enabled}
-                  className="no-drag h-7 shrink-0 gap-1.5 px-2 text-[12px] text-muted-foreground hover:bg-accent hover:text-foreground"
+                  className="no-drag h-7 shrink-0 gap-1.5 px-2 text-[13px] text-muted-foreground hover:bg-accent hover:text-foreground"
                 >
                   Browse...
                 </Button>
@@ -565,14 +565,14 @@ function extractErrorMessage(err: unknown, fallback: string): string {
                   size="sm"
                   onClick={handlePreviewSound}
                   disabled={!settings.enabled || !settings.customSoundPath}
-                  className="no-drag h-7 shrink-0 gap-1.5 px-2 text-[12px] text-muted-foreground hover:bg-accent hover:text-foreground"
+                  className="no-drag h-7 shrink-0 gap-1.5 px-2 text-[13px] text-muted-foreground hover:bg-accent hover:text-foreground"
                 >
                   Preview
                 </Button>
               </div>
             ) : null}
             {settings.customSoundId === "custom" && !settings.customSoundPath ? (
-              <span role="alert" className="text-[12px] text-status-warning">
+              <span role="alert" className="text-[13px] text-status-warning">
                 Choose an audio file to enable the custom sound.
               </span>
             ) : null}
@@ -598,7 +598,7 @@ function extractErrorMessage(err: unknown, fallback: string): string {
               }}
               className="w-32"
             />
-            <span className="w-8 text-[12px] text-muted-foreground">
+            <span className="w-8 text-[13px] text-muted-foreground">
               {Math.round(settings.customSoundVolume * 100)}%
             </span>
           </div>
@@ -613,7 +613,7 @@ function extractErrorMessage(err: unknown, fallback: string): string {
             onClick={handleTestNotification}
             disabled={!settings.enabled || isTesting}
             size="sm"
-            className="no-drag h-7 shrink-0 gap-1.5 px-2.5 text-[12px] font-medium shadow-sm transition-colors"
+            className="no-drag h-7 shrink-0 gap-1.5 px-2.5 text-[13px] font-medium shadow-sm transition-colors"
           >
             {isTesting ? "Sending..." : "Send Test Notification"}
           </Button>
@@ -625,7 +625,7 @@ function extractErrorMessage(err: unknown, fallback: string): string {
             variant={testResult.tone === "error" ? "destructive" : "default"}
             className="mt-2"
           >
-            <AlertDescription className="text-[12px] leading-normal">
+            <AlertDescription className="text-[13px] leading-normal">
               {testResult.message}
             </AlertDescription>
           </Alert>

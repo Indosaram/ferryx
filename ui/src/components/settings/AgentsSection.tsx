@@ -100,7 +100,7 @@ function LaunchModeSelect<T extends string>({
           ))}
         </SelectContent>
       </Select>
-      <p className="mt-1 text-[12px] text-muted-foreground">
+      <p className="mt-1 text-[13px] text-muted-foreground">
         Adds <span className="font-mono">{flag}</span> to new launches unless Arguments already
         set it.
       </p>
@@ -194,17 +194,17 @@ function RemoveAgentIntegrationDialog({
         className="w-full max-w-md animate-enter overflow-hidden rounded-xl border border-border bg-popover shadow-elevation-4"
         onMouseDown={(event) => event.stopPropagation()}
       >
-        <header className="flex items-center gap-2 border-b border-border px-4 py-3 text-sm font-semibold text-foreground">
+        <header className="flex items-center gap-2 border-b border-border px-4 py-3 text-[15px] font-semibold text-foreground">
           <Trash2 className="size-4 text-destructive" />
           Remove agent integration
         </header>
-        <div className="space-y-4 p-4 text-[12.5px]">
+        <div className="space-y-4 p-4 text-[13px]">
           <p className="text-muted-foreground">
             Ferryx will remove the agent state hooks it installed on this computer. Files you
             modified after installation are kept.
           </p>
           {error ? (
-            <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-[12px] text-destructive">
+            <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-[13px] text-destructive">
               {error}
             </div>
           ) : null}
@@ -500,7 +500,7 @@ export function AgentsSection() {
       <div className="mt-8">
         <div className="mb-3 flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <h3 className="text-[13px] font-semibold text-foreground">Installed</h3>
+            <h3 className="text-[15px] font-semibold leading-5 tracking-[-0.01em] text-foreground">Installed</h3>
             <Badge
               variant="secondary"
               className="rounded-full bg-accent px-2 py-0.5 text-[12px] font-medium text-muted-foreground"
@@ -523,10 +523,10 @@ export function AgentsSection() {
         {detectionError ? (
           <Alert
             variant="destructive"
-            className="mb-3 flex items-start gap-2 rounded-md border border-destructive/20 bg-destructive/10 p-2.5 text-[12px] text-destructive [&>svg]:static [&>svg~*]:pl-0"
+            className="mb-3 flex items-start gap-2 rounded-md border border-destructive/20 bg-destructive/10 p-2.5 text-[13px] text-destructive [&>svg]:static [&>svg~*]:pl-0"
           >
             <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-            <AlertDescription className="text-[12px] leading-normal">{detectionError}</AlertDescription>
+            <AlertDescription className="text-[13px] leading-normal">{detectionError}</AlertDescription>
           </Alert>
         ) : null}
 
@@ -551,7 +551,7 @@ export function AgentsSection() {
                           }))
                         }
                         aria-label={`Toggle ${displayName} configuration`}
-                        className="no-drag flex items-center gap-1.5 text-left text-[13px] font-medium text-foreground hover:text-primary transition-colors"
+                        className="no-drag flex items-center gap-1.5 text-left text-[14px] font-medium text-foreground hover:text-primary transition-colors"
                       >
                         <ChevronDown
                           className={`size-3.5 text-muted-foreground transition-transform ${
@@ -585,7 +585,7 @@ export function AgentsSection() {
                         </Badge>
                       )}
                     </div>
-                    <div className="mt-0.5 pl-[2.375rem] font-mono text-[12px] text-muted-foreground truncate">
+                    <div className="mt-0.5 pl-[2.375rem] font-mono text-[13px] text-muted-foreground truncate">
                       {commandDisplay}
                     </div>
                   </div>
@@ -629,7 +629,7 @@ export function AgentsSection() {
                         }
                       />
                       <span
-                        className={`text-[12px] ${
+                        className={`text-[13px] ${
                           agent.available ? "text-foreground" : "text-muted-foreground opacity-60"
                         }`}
                       >
@@ -657,7 +657,7 @@ export function AgentsSection() {
                         onBlur={(e) =>
                           updateOverride(agent.name, { command: e.target.value })
                         }
-                        className="h-8 w-full font-mono text-[12px]"
+                        className="h-8 w-full font-mono text-[13px]"
                       />
                     </div>
                     <div>
@@ -676,7 +676,7 @@ export function AgentsSection() {
                         onBlur={(e) =>
                           updateOverride(agent.name, { args: e.target.value })
                         }
-                        className="h-8 w-full font-mono text-[12px]"
+                        className="h-8 w-full font-mono text-[13px]"
                       />
                     </div>
                     {agent.name === "claude" && !agent.custom ? (
@@ -712,7 +712,7 @@ export function AgentsSection() {
       <div className="mt-8">
         <div className="mb-3 flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <h3 className="text-[13px] font-semibold text-foreground">Custom Agents</h3>
+            <h3 className="text-[15px] font-semibold leading-5 tracking-[-0.01em] text-foreground">Custom Agents</h3>
             <Badge
               variant="secondary"
               className="rounded-full bg-accent px-2 py-0.5 text-[12px] font-medium text-muted-foreground"
@@ -732,7 +732,7 @@ export function AgentsSection() {
           </MicroButton>
         </div>
 
-        <p className="mb-3 text-[12px] leading-normal text-muted-foreground">
+        <p className="mb-3 text-[13px] leading-normal text-muted-foreground">
           Register any CLI coding agent on your PATH. Registered agents are detected, appear in the
           New Tab agent list, and can be picked as the default agent.
         </p>
@@ -760,7 +760,7 @@ export function AgentsSection() {
                 value={draft.name}
                 placeholder="e.g. my-agent"
                 onChange={(event) => setDraft({ ...draft, name: event.target.value })}
-                className="h-8 w-full text-[12px]"
+                className="h-8 w-full text-[13px]"
               />
             </div>
             <div>
@@ -777,7 +777,7 @@ export function AgentsSection() {
                 value={draft.command}
                 placeholder="e.g. my-agent-cli"
                 onChange={(event) => setDraft({ ...draft, command: event.target.value })}
-                className="h-8 w-full font-mono text-[12px]"
+                className="h-8 w-full font-mono text-[13px]"
               />
             </div>
             <div>
@@ -794,24 +794,24 @@ export function AgentsSection() {
                 value={draft.args}
                 placeholder="e.g. --resume"
                 onChange={(event) => setDraft({ ...draft, args: event.target.value })}
-                className="h-8 w-full font-mono text-[12px]"
+                className="h-8 w-full font-mono text-[13px]"
               />
             </div>
 
             {draftError ? (
               <Alert
                 variant="destructive"
-                className="flex items-start gap-2 rounded-md border border-destructive/20 bg-destructive/10 p-2.5 text-[12px] text-destructive [&>svg]:static [&>svg~*]:pl-0"
+                className="flex items-start gap-2 rounded-md border border-destructive/20 bg-destructive/10 p-2.5 text-[13px] text-destructive [&>svg]:static [&>svg~*]:pl-0"
               >
                 <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-                <AlertDescription className="text-[12px] leading-normal">
+                <AlertDescription className="text-[13px] leading-normal">
                   {draftError}
                 </AlertDescription>
               </Alert>
             ) : null}
 
             <div className="flex items-center justify-between gap-2">
-              <span className="font-mono text-[12px] text-muted-foreground">
+              <span className="font-mono text-[13px] text-muted-foreground">
                 {normalizeCustomAgentName(draft.name) || "—"}
               </span>
               <div className="flex items-center gap-2">
@@ -835,7 +835,7 @@ export function AgentsSection() {
         ) : null}
 
         {!draft && customAgents.length === 0 ? (
-          <p className="rounded-md border border-dashed border-border p-3 text-[12px] text-muted-foreground">
+          <p className="rounded-md border border-dashed border-border p-3 text-[13px] text-muted-foreground">
             No custom agents registered yet.
           </p>
         ) : null}

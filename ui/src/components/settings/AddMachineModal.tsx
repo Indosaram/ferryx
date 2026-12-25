@@ -674,10 +674,10 @@ function AddMachineWizard({
   return (
     <>
       <div className="space-y-1 pr-8">
-        <p className="text-[12px] font-medium text-muted-foreground">
+        <p className="text-[13px] font-medium text-muted-foreground">
           {step === "choose" ? "Step 1 of 2" : `Step 2 of 2 · ${methodTitle}`}
         </p>
-        <DialogTitle className="text-[14px]">Add Machine</DialogTitle>
+        <DialogTitle className="text-[16px]">Add Machine</DialogTitle>
         <DialogDescription>
           {step === "choose" ? "Choose a method. How do you want to connect?" : METHOD_STEP_DESCRIPTION[method]}
         </DialogDescription>
@@ -685,21 +685,21 @@ function AddMachineWizard({
 
       <div ref={bodyRef} className="space-y-4">
         {error ? (
-          <div role="alert" className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-3 text-[12.5px] text-destructive">
+          <div role="alert" className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-3 text-[13px] text-destructive">
             <AlertCircle className="mt-0.5 size-4 shrink-0" />
             <div className="flex w-full flex-col gap-1">
               <span className="break-words">{error}</span>
               {structuredError?.code === "WRONG_RELAY" || structuredError?.code === "INVALID_RELAY_ORIGIN" ? (
-                <span className="text-[12px] font-medium text-destructive/90">
+                <span className="text-[13px] font-medium text-destructive/90">
                   Action: Verify both machines use the same relay URL (default: {DEFAULT_RELAY_ORIGIN}).
                 </span>
               ) : structuredError?.code === "DAEMON_UNAVAILABLE" || structuredError?.code === "HOST_UNAVAILABLE" ? (
-                <span className="text-[12px] font-medium text-destructive/90">
+                <span className="text-[13px] font-medium text-destructive/90">
                   Action: Ensure &lsquo;ferryx-cli --daemon&rsquo; is running on the remote machine.
                 </span>
               ) : structuredError?.code === "STALE_HOST_GENERATION" || structuredError?.code === "PAIRED_HOST_STALE_GENERATION" ? (
                 <div className="mt-1 flex items-center gap-2">
-                  <span className="text-[12px] font-medium text-destructive/90">
+                  <span className="text-[13px] font-medium text-destructive/90">
                     Action: Inventory changed.
                   </span>
                   <MicroButton
@@ -724,10 +724,10 @@ function AddMachineWizard({
             <div className="flex justify-center">
               <CheckCircle2 className="size-10 text-status-success" />
             </div>
-            <p className="text-[13px] font-medium text-foreground">
+            <p className="text-[14px] font-medium text-foreground">
               Machine &ldquo;{successTarget.name}&rdquo; connected and verified successfully!
             </p>
-            <p className="text-[12.5px] text-muted-foreground">
+            <p className="text-[13px] text-muted-foreground">
               The machine has been added to your inventory and capabilities have been verified.
             </p>
             {onIssueInstallKey && successTarget.target.kind === "ssh" ? (
@@ -763,10 +763,10 @@ function AddMachineWizard({
             <div className="flex justify-center">
               <FileCode className="size-10 text-primary" />
             </div>
-            <p className="text-[13px] font-medium text-foreground">
+            <p className="text-[14px] font-medium text-foreground">
               Imported {importResult.count} machine{importResult.count === 1 ? "" : "s"} into inventory
             </p>
-            <p className="mx-auto max-w-sm text-[12.5px] text-muted-foreground">
+            <p className="mx-auto max-w-sm text-[13px] text-muted-foreground">
               Imported machines are recorded as unchecked. Test the connection from machine details before adding remote projects.
             </p>
             <div className="flex justify-center gap-3 pt-2">
@@ -810,8 +810,8 @@ function AddMachineWizard({
                       <Icon className="size-3.5" aria-hidden="true" />
                     </span>
                     <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                      <span id={titleId} className="text-[12.5px] font-medium text-foreground">{title}</span>
-                      <span id={descriptionId} className="text-[12px] text-muted-foreground">{description}</span>
+                      <span id={titleId} className="text-[14px] font-medium text-foreground">{title}</span>
+                      <span id={descriptionId} className="text-[13px] text-muted-foreground">{description}</span>
                     </span>
                     <span
                       aria-hidden="true"
@@ -825,13 +825,13 @@ function AddMachineWizard({
               })}
             </div>
             <div className="flex justify-end gap-2 border-t border-border pt-3">
-              <Button type="button" variant="ghost" size="sm" className="text-[12.5px]" onClick={onClose}>
+              <Button type="button" variant="ghost" size="sm" className="text-[13px]" onClick={onClose}>
                 Cancel
               </Button>
               <Button
                 type="button"
                 size="sm"
-                className="text-[12.5px]"
+                className="text-[13px]"
                 onClick={() => {
                   clearError();
                   setStep("details");
@@ -867,7 +867,7 @@ function AddMachineWizard({
             <SshCommandField disabled={busy} onParsed={fillSshForm} />
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-1">
-                <Label htmlFor="ssh-label" className="text-[12px] font-medium">Label</Label>
+                <Label htmlFor="ssh-label" className="text-[13px] font-medium">Label</Label>
                 <Input
                   id="ssh-label"
                   aria-label="Label"
@@ -878,7 +878,7 @@ function AddMachineWizard({
                 />
               </div>
               <div className="space-y-1">
-                <Label htmlFor="ssh-hostname" className="text-[12px] font-medium">Hostname</Label>
+                <Label htmlFor="ssh-hostname" className="text-[13px] font-medium">Hostname</Label>
                 <Input
                   id="ssh-hostname"
                   aria-label="Hostname"
@@ -896,7 +896,7 @@ function AddMachineWizard({
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-1">
-                <Label htmlFor="ssh-username" className="text-[12px] font-medium">Username</Label>
+                <Label htmlFor="ssh-username" className="text-[13px] font-medium">Username</Label>
                 <Input
                   id="ssh-username"
                   aria-label="Username"
@@ -907,7 +907,7 @@ function AddMachineWizard({
                 />
               </div>
               <div className="space-y-1">
-                <Label htmlFor="ssh-port" className="text-[12px] font-medium">Port</Label>
+                <Label htmlFor="ssh-port" className="text-[13px] font-medium">Port</Label>
                 <Input
                   id="ssh-port"
                   aria-label="Port"
@@ -920,19 +920,19 @@ function AddMachineWizard({
             </div>
 
             <div className="space-y-1">
-              <Label htmlFor="ssh-auth-method" className="text-[12px] font-medium">Authentication method</Label>
+              <Label htmlFor="ssh-auth-method" className="text-[13px] font-medium">Authentication method</Label>
               <Select
                 value={sshForm.authMethod}
                 disabled={busy}
                 onValueChange={value => { setSshForm(f => ({ ...f, authMethod: value as SshAuthMethod })); setSshPasswordInput(""); }}
               >
-                <SelectTrigger id="ssh-auth-method" aria-label="Authentication method" className="text-[12.5px]">
+                <SelectTrigger id="ssh-auth-method" aria-label="Authentication method" className="text-[13px]">
                   {/* Explicit text: a bare SelectValue stays blank until the menu has opened once. */}
                   <SelectValue>{SSH_AUTH_OPTIONS.find(option => option.value === sshForm.authMethod)?.label}</SelectValue>
                 </SelectTrigger>
                 <SelectContent container={dialogContainer}>
                   {SSH_AUTH_OPTIONS.map(option => (
-                    <SelectItem key={option.value} value={option.value} className="text-[12.5px]">
+                    <SelectItem key={option.value} value={option.value} className="text-[13px]">
                       {option.label}
                     </SelectItem>
                   ))}
@@ -941,7 +941,7 @@ function AddMachineWizard({
             </div>
             {sshForm.authMethod === "key" ? (
               <div className="space-y-1">
-                <Label htmlFor="ssh-identity" className="text-[12px] font-medium">Identity File</Label>
+                <Label htmlFor="ssh-identity" className="text-[13px] font-medium">Identity File</Label>
                 <Input
                   id="ssh-identity"
                   aria-label="Identity file"
@@ -953,10 +953,10 @@ function AddMachineWizard({
               </div>
             ) : null}
             {sshForm.authMethod === "password" ? <div className="space-y-1">
-              <Label htmlFor="ssh-password" className="text-[12px] font-medium">SSH password</Label>
+              <Label htmlFor="ssh-password" className="text-[13px] font-medium">SSH password</Label>
               <Input id="ssh-password" type="password" autoComplete="off" required disabled={busy}
                 value={sshPassword} onChange={e => setSshPasswordInput(e.target.value)} />
-              <p className="text-[12px] text-muted-foreground">Kept in memory for connections, not saved in machine settings.</p>
+              <p className="text-[13px] text-muted-foreground">Kept in memory for connections, not saved in machine settings.</p>
             </div> : null}
 
             {/* Advanced SSH fields collapsed per approved proposal */}
@@ -964,7 +964,7 @@ function AddMachineWizard({
               <button
                 type="button"
                 disabled={busy}
-                className="flex items-center gap-1 text-[12px] font-medium text-muted-foreground hover:text-foreground"
+                className="flex items-center gap-1 text-[13px] font-medium text-muted-foreground hover:text-foreground"
                 onClick={() => setShowAdvancedSsh(v => !v)}
               >
                 {showAdvancedSsh ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
@@ -977,7 +977,7 @@ function AddMachineWizard({
                 {sshForm.authMethod !== "key" ? (
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <div className="space-y-1">
-                      <Label htmlFor="ssh-identity" className="text-[12px] font-medium">Identity File</Label>
+                      <Label htmlFor="ssh-identity" className="text-[13px] font-medium">Identity File</Label>
                       <Input
                         id="ssh-identity"
                         aria-label="Identity file"
@@ -991,7 +991,7 @@ function AddMachineWizard({
                 ) : null}
 
                 <div className="space-y-1">
-                  <Label htmlFor="ssh-jump-host" className="text-[12px] font-medium">Jump Host</Label>
+                  <Label htmlFor="ssh-jump-host" className="text-[13px] font-medium">Jump Host</Label>
                   <Input
                     id="ssh-jump-host"
                     aria-label="Jump host"
@@ -1003,7 +1003,7 @@ function AddMachineWizard({
                 </div>
 
                 <div className="space-y-1">
-                  <Label htmlFor="ssh-shell" className="text-[12px] font-medium">Shell</Label>
+                  <Label htmlFor="ssh-shell" className="text-[13px] font-medium">Shell</Label>
                   <Input
                     id="ssh-shell"
                     aria-label="Remote shell"
@@ -1017,14 +1017,14 @@ function AddMachineWizard({
             ) : null}
 
             <div className="flex items-center gap-2 border-t border-border pt-3">
-              <Button type="button" variant="ghost" size="sm" className="text-[12.5px]" disabled={busy} onClick={goBack}>
+              <Button type="button" variant="ghost" size="sm" className="text-[13px]" disabled={busy} onClick={goBack}>
                 Back
               </Button>
               <span className="flex-1" />
-              <Button type="button" variant="outline" size="sm" className="text-[12.5px]" disabled={busy} onClick={onClose}>
+              <Button type="button" variant="outline" size="sm" className="text-[13px]" disabled={busy} onClick={onClose}>
                 Cancel
               </Button>
-              <Button type="submit" size="sm" className="text-[12.5px]" disabled={busy}>
+              <Button type="submit" size="sm" className="text-[13px]" disabled={busy}>
                 {busy ? "Testing & Connecting…" : "Connect SSH Machine"}
               </Button>
             </div>
@@ -1043,7 +1043,7 @@ function AddMachineWizard({
                 type="button"
                 variant={importSubMode === "system" ? "default" : "outline"}
                 size="sm"
-                className="text-[12.5px]"
+                className="text-[13px]"
                 disabled={busy}
                 onClick={() => setImportSubMode("system")}
               >
@@ -1053,7 +1053,7 @@ function AddMachineWizard({
                 type="button"
                 variant={importSubMode === "paste" ? "default" : "outline"}
                 size="sm"
-                className="text-[12.5px]"
+                className="text-[13px]"
                 disabled={busy}
                 onClick={() => setImportSubMode("paste")}
               >
@@ -1064,20 +1064,20 @@ function AddMachineWizard({
             {importSubMode === "system" ? (
               <>
                 <Card className="space-y-3 border-border bg-muted/20 p-3.5">
-                  <div className="space-y-1 text-[12.5px]">
+                  <div className="space-y-1 text-[13px]">
                     <div className="flex items-center justify-between">
                       <span className="font-medium text-foreground">
                         {configPathOverride ? "Custom SSH Config" : "System SSH Config"}
                       </span>
-                      <span className="font-mono text-[12px] text-muted-foreground">
+                      <span className="font-mono text-[13px] text-muted-foreground">
                         {systemConfig?.hosts.length ?? 0} hosts found
                       </span>
                     </div>
-                    <p className="break-all text-[12px] text-muted-foreground">
+                    <p className="break-all text-[13px] text-muted-foreground">
                       {systemConfig?.path || "~/.ssh/config"}
                     </p>
                     {systemConfig && !systemConfig.exists ? (
-                      <p className="text-[12px] text-muted-foreground">
+                      <p className="text-[13px] text-muted-foreground">
                         No SSH config at that path. Choose another file, or paste a configuration.
                       </p>
                     ) : null}
@@ -1089,7 +1089,7 @@ function AddMachineWizard({
                         type="button"
                         variant="outline"
                         size="sm"
-                        className="text-[12.5px]"
+                        className="text-[13px]"
                         disabled={busy}
                         aria-label="Choose custom SSH config file"
                         onClick={handleChooseConfigFile}
@@ -1102,7 +1102,7 @@ function AddMachineWizard({
                         type="button"
                         variant="ghost"
                         size="sm"
-                        className="text-[12.5px]"
+                        className="text-[13px]"
                         disabled={busy}
                         onClick={() => {
                           setConfigPathOverrideState(null);
@@ -1119,7 +1119,7 @@ function AddMachineWizard({
                   <fieldset className="space-y-2" disabled={busy}>
                     <legend className="sr-only">Hosts to import</legend>
                     <div className="flex items-center justify-between">
-                      <span className="text-[12px] font-medium text-muted-foreground">Hosts to import</span>
+                      <span className="text-[13px] font-medium text-muted-foreground">Hosts to import</span>
                       <MicroButton
                         type="button"
                         variant="ghost"
@@ -1138,7 +1138,7 @@ function AddMachineWizard({
                     <ul className="max-h-48 space-y-1 overflow-y-auto">
                       {systemConfig.hosts.map(host => (
                         <li key={host.id}>
-                          <label className="flex items-center gap-2 rounded-md border border-border px-2 py-1.5 text-[12.5px]">
+                          <label className="flex items-center gap-2 rounded-md border border-border px-2 py-1.5 text-[13px]">
                             <input
                               type="checkbox"
                               aria-label={`Import ${host.label}`}
@@ -1148,7 +1148,7 @@ function AddMachineWizard({
                             />
                             <span className="min-w-0">
                               <span className="block font-medium text-foreground">{host.label}</span>
-                              <span className="block break-all font-mono text-[12px] text-muted-foreground">
+                              <span className="block break-all font-mono text-[13px] text-muted-foreground">
                                 {formatSshTarget(host)}:{host.port ?? 22}
                               </span>
                             </span>
@@ -1160,17 +1160,17 @@ function AddMachineWizard({
                 ) : null}
 
                 <div className="flex items-center gap-2 border-t border-border pt-3">
-                  <Button type="button" variant="ghost" size="sm" className="text-[12.5px]" disabled={busy} onClick={goBack}>
+                  <Button type="button" variant="ghost" size="sm" className="text-[13px]" disabled={busy} onClick={goBack}>
                     Back
                   </Button>
                   <span className="flex-1" />
-                  <Button type="button" variant="outline" size="sm" className="text-[12.5px]" disabled={busy} onClick={onClose}>
+                  <Button type="button" variant="outline" size="sm" className="text-[13px]" disabled={busy} onClick={onClose}>
                     Cancel
                   </Button>
                   <Button
                     type="button"
                     size="sm"
-                    className="text-[12.5px]"
+                    className="text-[13px]"
                     disabled={busy || chosenConfigHosts.length === 0}
                     aria-label="Import selected system hosts"
                     onClick={handleImportSystemSelected}
@@ -1182,7 +1182,7 @@ function AddMachineWizard({
             ) : (
               <form className="space-y-3" onSubmit={handleImportTextSubmit}>
                 <div className="space-y-1">
-                  <Label htmlFor="ssh-config-text" className="text-[12px] font-medium">
+                  <Label htmlFor="ssh-config-text" className="text-[13px] font-medium">
                     SSH Configuration
                   </Label>
                   <textarea
@@ -1190,7 +1190,7 @@ function AddMachineWizard({
                     aria-label="SSH Configuration"
                     disabled={busy}
                     rows={6}
-                    className="w-full rounded-md border border-input bg-transparent p-2 font-mono text-[12px] shadow-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                    className="w-full rounded-md border border-input bg-transparent p-2 font-mono text-[13px] shadow-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
                     placeholder={"Host dev-box\n  HostName 10.0.0.1\n  User ubuntu\n  Port 22\n\nor a single command: ssh -J bastion ubuntu@10.0.0.1"}
                     value={configText}
                     onChange={e => setConfigText(e.target.value)}
@@ -1198,14 +1198,14 @@ function AddMachineWizard({
                 </div>
 
                 <div className="flex items-center gap-2 border-t border-border pt-3">
-                  <Button type="button" variant="ghost" size="sm" className="text-[12.5px]" disabled={busy} onClick={goBack}>
+                  <Button type="button" variant="ghost" size="sm" className="text-[13px]" disabled={busy} onClick={goBack}>
                     Back
                   </Button>
                   <span className="flex-1" />
-                  <Button type="button" variant="outline" size="sm" className="text-[12.5px]" disabled={busy} onClick={onClose}>
+                  <Button type="button" variant="outline" size="sm" className="text-[13px]" disabled={busy} onClick={onClose}>
                     Cancel
                   </Button>
-                  <Button type="submit" size="sm" className="text-[12.5px]" disabled={busy || !configText.trim()}>
+                  <Button type="submit" size="sm" className="text-[13px]" disabled={busy || !configText.trim()}>
                     {busy ? "Importing…" : "Import Configuration"}
                   </Button>
                 </div>
@@ -1241,11 +1241,11 @@ function CommandBlock({ label, command, testId }: { label: string; command: stri
   };
   return (
     <div className="space-y-1">
-      <p className="text-[12px] font-medium text-muted-foreground">{label}</p>
+      <p className="text-[13px] font-medium text-muted-foreground">{label}</p>
       <div className="flex items-start gap-2 rounded-md border border-border bg-muted/60 py-1.5 pl-2.5 pr-1.5">
         <code
           data-testid={testId}
-          className="min-w-0 flex-1 select-all break-all pt-1 font-mono text-[12px] leading-relaxed text-foreground"
+          className="min-w-0 flex-1 select-all break-all pt-1 font-mono text-[13px] leading-relaxed text-foreground"
         >
           {command}
         </code>
@@ -1253,7 +1253,7 @@ function CommandBlock({ label, command, testId }: { label: string; command: stri
           type="button"
           variant="ghost"
           size="sm"
-          className="h-7 shrink-0 px-2 text-[12.5px]"
+          className="h-7 shrink-0 px-2 text-[13px]"
           aria-label={`Copy ${label}`}
           onClick={handleCopy}
         >
@@ -1351,13 +1351,13 @@ function InstallStep({ onIssueInstallKey, accountMachines, onBack, onDone }: Ins
   if (!onIssueInstallKey) {
     return (
       <div className="space-y-4">
-        <p role="status" className="rounded-md border border-border bg-muted/40 p-3 text-[12.5px] text-muted-foreground">
+        <p role="status" className="rounded-md border border-border bg-muted/40 p-3 text-[13px] text-muted-foreground">
           Sign in to get an install command. Sign in from the account panel in Remote settings, then add the machine again.
         </p>
         <div className="flex items-center gap-2 border-t border-border pt-3">
-          <Button type="button" variant="ghost" size="sm" className="text-[12.5px]" onClick={onBack}>Back</Button>
+          <Button type="button" variant="ghost" size="sm" className="text-[13px]" onClick={onBack}>Back</Button>
           <span className="flex-1" />
-          <Button type="button" size="sm" className="text-[12.5px]" onClick={onDone}>Done</Button>
+          <Button type="button" size="sm" className="text-[13px]" onClick={onDone}>Done</Button>
         </div>
       </div>
     );
@@ -1367,14 +1367,14 @@ function InstallStep({ onIssueInstallKey, accountMachines, onBack, onDone }: Ins
   return (
     <div className="space-y-4">
       {error ? (
-        <div role="alert" className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-3 text-[12.5px] text-destructive">
+        <div role="alert" className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-3 text-[13px] text-destructive">
           <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
           <span className="break-words">{error}</span>
         </div>
       ) : null}
 
       {issuing && !issued ? (
-        <p role="status" className="flex items-center gap-2 text-[12.5px] text-muted-foreground">
+        <p role="status" className="flex items-center gap-2 text-[13px] text-muted-foreground">
           <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
           Creating an install key…
         </p>
@@ -1388,17 +1388,17 @@ function InstallStep({ onIssueInstallKey, accountMachines, onBack, onDone }: Ins
             data-testid="install-key-expiry"
             data-expired={expired ? "true" : "false"}
             data-remaining-ms={expiresAtMs === null ? undefined : Math.max(0, expiresAtMs - now)}
-            className="text-[12px] text-muted-foreground"
+            className="text-[13px] text-muted-foreground"
           >
             {expired ? "Single use. The key has expired; create a new one." : `Single use. The key expires ${formatExpiry(issued.expiresAt, now)}; it is shown only here.`}
           </p>
           {joined.length > 0 ? (
-            <p role="status" data-testid="install-machine-joined" className="flex items-center gap-2 text-[12.5px] text-foreground">
+            <p role="status" data-testid="install-machine-joined" className="flex items-center gap-2 text-[13px] text-foreground">
               <CheckCircle2 className="size-4 text-status-success" aria-hidden="true" />
               {joined.map((m) => m.displayName || m.machineId).join(", ")} joined your account.
             </p>
           ) : (
-            <p role="status" data-testid="install-waiting" className="flex items-center gap-2 text-[12.5px] text-muted-foreground">
+            <p role="status" data-testid="install-waiting" className="flex items-center gap-2 text-[13px] text-muted-foreground">
               <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
               Waiting for the machine to join…
             </p>
@@ -1407,12 +1407,12 @@ function InstallStep({ onIssueInstallKey, accountMachines, onBack, onDone }: Ins
       ) : null}
 
       <div className="flex items-center gap-2 border-t border-border pt-3">
-        <Button type="button" variant="ghost" size="sm" className="text-[12.5px]" onClick={onBack}>Back</Button>
+        <Button type="button" variant="ghost" size="sm" className="text-[13px]" onClick={onBack}>Back</Button>
         <span className="flex-1" />
-        <Button type="button" variant="outline" size="sm" className="text-[12.5px]" disabled={issuing} onClick={() => { setNow(Date.now()); void issue(); }}>
+        <Button type="button" variant="outline" size="sm" className="text-[13px]" disabled={issuing} onClick={() => { setNow(Date.now()); void issue(); }}>
           {issuing ? "Creating…" : "New key"}
         </Button>
-        <Button type="button" size="sm" className="text-[12.5px]" onClick={onDone}>Done</Button>
+        <Button type="button" size="sm" className="text-[13px]" onClick={onDone}>Done</Button>
       </div>
     </div>
   );
@@ -1462,13 +1462,13 @@ function ApproveStep({ onLookupMachineRequest, onApproveMachineRequest, onDenyMa
   if (!signedIn) {
     return (
       <div className="space-y-4">
-        <p role="status" className="rounded-md border border-border bg-muted/40 p-3 text-[12.5px] text-muted-foreground">
+        <p role="status" className="rounded-md border border-border bg-muted/40 p-3 text-[13px] text-muted-foreground">
           Sign in to approve a machine. Sign in from the account panel in Remote settings, then add the machine again.
         </p>
         <div className="flex items-center gap-2 border-t border-border pt-3">
-          <Button type="button" variant="ghost" size="sm" className="text-[12.5px]" onClick={onBack}>Back</Button>
+          <Button type="button" variant="ghost" size="sm" className="text-[13px]" onClick={onBack}>Back</Button>
           <span className="flex-1" />
-          <Button type="button" size="sm" className="text-[12.5px]" onClick={onDone}>Done</Button>
+          <Button type="button" size="sm" className="text-[13px]" onClick={onDone}>Done</Button>
         </div>
       </div>
     );
@@ -1485,7 +1485,7 @@ function ApproveStep({ onLookupMachineRequest, onApproveMachineRequest, onDenyMa
       ) : (
         <form className="space-y-3" onSubmit={handleLookup}>
           <div className="space-y-1">
-            <Label htmlFor="approve-user-code" className="text-[12px] font-medium">Approval code</Label>
+            <Label htmlFor="approve-user-code" className="text-[13px] font-medium">Approval code</Label>
             <Input
               id="approve-user-code"
               aria-label="Approval code"
@@ -1498,27 +1498,27 @@ function ApproveStep({ onLookupMachineRequest, onApproveMachineRequest, onDenyMa
               className="font-mono uppercase tracking-wider"
               onChange={(e) => setCode(e.target.value)}
             />
-            <p className="text-[12px] text-muted-foreground">
+            <p className="text-[13px] text-muted-foreground">
               Run <code className="font-mono">ferryx-cli up</code> on the machine; it prints this code.
             </p>
           </div>
           {error ? (
-            <div role="alert" className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-3 text-[12.5px] text-destructive">
+            <div role="alert" className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-3 text-[13px] text-destructive">
               <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
               <span className="break-words">{error}</span>
             </div>
           ) : null}
           <div className="flex justify-end">
-            <Button type="submit" size="sm" className="text-[12.5px]" disabled={looking || !code.trim()}>
+            <Button type="submit" size="sm" className="text-[13px]" disabled={looking || !code.trim()}>
               {looking ? "Looking up…" : "Find machine"}
             </Button>
           </div>
         </form>
       )}
       <div className="flex items-center gap-2 border-t border-border pt-3">
-        <Button type="button" variant="ghost" size="sm" className="text-[12.5px]" onClick={onBack}>Back</Button>
+        <Button type="button" variant="ghost" size="sm" className="text-[13px]" onClick={onBack}>Back</Button>
         <span className="flex-1" />
-        <Button type="button" size="sm" className="text-[12.5px]" onClick={onDone}>Done</Button>
+        <Button type="button" size="sm" className="text-[13px]" onClick={onDone}>Done</Button>
       </div>
     </div>
   );
@@ -1639,8 +1639,8 @@ function SshInstallOffer({ hostId, accountOrigin, onIssueInstallKey, accountMach
   if (stage === "idle") {
     return (
       <div className="mx-auto max-w-sm space-y-2 rounded-md border border-border bg-muted/20 p-3 text-left">
-        <p className="text-[12.5px] text-foreground">Also run Ferryx on this machine so you can reach it from any device on your account.</p>
-        <Button type="button" size="sm" className="text-[12.5px]" onClick={() => void run()}>
+        <p className="text-[13px] text-foreground">Also run Ferryx on this machine so you can reach it from any device on your account.</p>
+        <Button type="button" size="sm" className="text-[13px]" onClick={() => void run()}>
           Install Ferryx and add to account
         </Button>
       </div>
@@ -1653,7 +1653,7 @@ function SshInstallOffer({ hostId, accountOrigin, onIssueInstallKey, accountMach
         {SSH_INSTALL_STAGES.map(({ stage: s, label }) => {
           const state = stageState(s);
           return (
-            <li key={s} data-testid={`ssh-install-stage-${s}`} data-state={state} className="flex items-center gap-2 text-[12.5px]">
+            <li key={s} data-testid={`ssh-install-stage-${s}`} data-state={state} className="flex items-center gap-2 text-[13px]">
               {state === "done" ? (
                 <CheckCircle2 className="size-3.5 text-status-success" aria-hidden="true" />
               ) : state === "active" ? (
@@ -1669,7 +1669,7 @@ function SshInstallOffer({ hostId, accountOrigin, onIssueInstallKey, accountMach
         })}
       </ol>
       {stage === "online" ? (
-        <p role="status" className="text-[12.5px] text-foreground">
+        <p role="status" className="text-[13px] text-foreground">
           {report?.enrolled
             ? `Ferryx ${report.version} is running and the machine joined your account.`
             : `Ferryx ${report?.version ?? ''} is installed.`}
@@ -1679,22 +1679,22 @@ function SshInstallOffer({ hostId, accountOrigin, onIssueInstallKey, accountMach
         </p>
       ) : null}
       {stage === "timeout" ? (
-        <p role="alert" className="text-[12.5px] text-destructive">
+        <p role="alert" className="text-[13px] text-destructive">
           Ferryx was installed, but the machine did not come online within 60 seconds. Check the daemon on the machine, then Refresh.
         </p>
       ) : null}
       {stage === "failed" && failure ? (
-        <div role="alert" className="space-y-1 text-[12.5px] text-destructive">
+        <div role="alert" className="space-y-1 text-[13px] text-destructive">
           <p>{failure.message}</p>
           {failure.stderrTail ? (
-            <pre data-testid="ssh-install-stderr" className="max-h-28 overflow-auto whitespace-pre-wrap break-all rounded bg-destructive/10 p-2 font-mono text-[10px]">
+            <pre data-testid="ssh-install-stderr" className="max-h-28 overflow-auto whitespace-pre-wrap break-all rounded bg-destructive/10 p-2 font-mono text-[12px]">
               {failure.stderrTail}
             </pre>
           ) : null}
         </div>
       ) : null}
       {stage === "failed" || stage === "timeout" ? (
-        <Button type="button" variant="outline" size="sm" className="text-[12.5px]" onClick={() => void run()}>
+        <Button type="button" variant="outline" size="sm" className="text-[13px]" onClick={() => void run()}>
           Try again
         </Button>
       ) : null}

@@ -80,7 +80,7 @@ export function CodecPinnedSitesGroup() {
           onChange={(event) => setDraft(event.target.value)}
           placeholder="example.com"
           aria-label="Site to add"
-          className="h-7 flex-1 text-[11px]"
+          className="h-8 flex-1 text-[13px]"
         />
         <MicroButton type="submit" variant="outline" disabled={!draft.trim()}>
           Add as system engine
@@ -90,7 +90,7 @@ export function CodecPinnedSitesGroup() {
         </MicroButton>
       </form>
       {pins !== null && pins.length === 0 ? (
-        <div className="px-3 py-2 text-[11px] text-muted-foreground" data-testid="codec-pins-empty">
+        <div className="px-3 py-2 text-[13px] text-muted-foreground" data-testid="codec-pins-empty">
           No sites with a chosen engine.
         </div>
       ) : null}

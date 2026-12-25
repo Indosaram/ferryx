@@ -156,28 +156,28 @@ export function MachineApprovalCard({
       <div className="flex items-start gap-2.5 px-4 pt-4 pb-3">
         <Monitor className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
         <div className="min-w-0 flex-1">
-          <p className="truncate text-sm font-semibold leading-tight text-foreground">{name}</p>
-          <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+          <p className="truncate text-[14px] font-semibold leading-5 text-foreground">{name}</p>
+          <p className="mt-0.5 text-[13px] leading-relaxed text-muted-foreground">
             wants to join your Ferryx account
           </p>
         </div>
       </div>
 
-      <dl className="grid grid-cols-2 gap-x-4 gap-y-2.5 border-y border-border/60 bg-muted/20 px-4 py-3 text-xs">
+      <dl className="grid grid-cols-2 gap-x-4 gap-y-2.5 border-y border-border/60 bg-muted/20 px-4 py-3 text-[13px]">
         <div className="min-w-0">
-          <dt className="text-[12px] font-medium text-muted-foreground">OS</dt>
+          <dt className="text-[13px] font-medium text-muted-foreground">OS</dt>
           <dd data-testid="approval-platform" className="mt-0.5 break-words text-foreground">{request.platform || "unknown"}</dd>
         </div>
         <div className="min-w-0">
-          <dt className="text-[12px] font-medium text-muted-foreground">App version</dt>
+          <dt className="text-[13px] font-medium text-muted-foreground">App version</dt>
           <dd data-testid="approval-version" className="mt-0.5 break-words text-foreground tabular-nums">{request.appVersion || "unknown"}</dd>
         </div>
         <div className="min-w-0">
-          <dt className="text-[12px] font-medium text-muted-foreground">IP address</dt>
+          <dt className="text-[13px] font-medium text-muted-foreground">IP address</dt>
           <dd data-testid="approval-ip" className="mt-0.5 break-all font-mono text-foreground">{request.requesterIp || "unknown"}</dd>
         </div>
         <div className="min-w-0">
-          <dt className="text-[12px] font-medium text-muted-foreground">Expires</dt>
+          <dt className="text-[13px] font-medium text-muted-foreground">Expires</dt>
           <dd
             data-testid="approval-expiry"
             data-expired={expired ? "true" : "false"}
@@ -190,7 +190,7 @@ export function MachineApprovalCard({
       </dl>
 
       <div className="space-y-3 px-4 py-3">
-        <p className="flex items-start gap-2 text-xs leading-relaxed text-muted-foreground">
+        <p className="flex items-start gap-2 text-[13px] leading-relaxed text-muted-foreground">
           <ShieldAlert className="mt-0.5 size-3.5 shrink-0 text-status-warning" aria-hidden="true" />
           Approve only if you just started this machine yourself and the details match.
         </p>
@@ -199,7 +199,7 @@ export function MachineApprovalCard({
           <div
             role="alert"
             data-code={error.code ?? undefined}
-            className="flex items-start gap-2 rounded-lg bg-destructive/10 p-2.5 text-xs leading-relaxed text-destructive"
+            className="flex items-start gap-2 rounded-lg bg-destructive/10 p-2.5 text-[13px] leading-relaxed text-destructive"
           >
             <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
             <span className="break-words">{error.message}</span>
@@ -207,7 +207,7 @@ export function MachineApprovalCard({
         ) : null}
 
         {outcome ? (
-          <p role="status" className="flex items-start gap-2 text-xs leading-relaxed text-foreground">
+          <p role="status" className="flex items-start gap-2 text-[13px] leading-relaxed text-foreground">
             {outcome === "approved" ? (
               <>
                 <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-status-success" aria-hidden="true" />
@@ -229,7 +229,7 @@ export function MachineApprovalCard({
             ref={denyRef}
             type="button"
             size="sm"
-            className="h-11 min-w-[5.25rem] text-xs sm:h-8"
+            className="h-11 min-w-[5.25rem] text-[13px] sm:h-8"
             disabled={locked}
             onClick={() => void decide("denied")}
           >
@@ -242,7 +242,7 @@ export function MachineApprovalCard({
             type="button"
             variant="outline"
             size="sm"
-            className="h-11 min-w-[5.75rem] text-xs sm:h-8"
+            className="h-11 min-w-[5.75rem] text-[13px] sm:h-8"
             disabled={locked || expired}
             onClick={() => void decide("approved")}
           >
