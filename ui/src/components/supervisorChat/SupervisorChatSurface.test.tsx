@@ -967,6 +967,32 @@ describe("SupervisorChatSurface", () => {
     expect(screen.getByTestId("chat-access-mode")).toHaveAttribute("data-mode", "supervised");
   });
 
+  it.each([
+    ["chat-model-chip", "chat-model-picker", 320, { left: 8, width: 304 }],
+    ["chat-model-chip", "chat-model-picker", 900, { left: 440, width: 360 }],
+    ["chat-access-mode", "chat-access-menu", 211, { left: 8, width: 195 }],
+  ])("keeps the menu of %s inside the panel", async (triggerId, menuId, panelWidth, expected) => {
+    const fake = createFakeChatTransport();
+    fake.state.harnesses = [harnessView("claude", "Claude Code", "claude-opus-5", [{ id: "claude-opus-5", name: "Opus 5" }])];
+    await fake.run({ op: "createThread", input: { threadId: "thr-a", title: "Release plan", harnessId: "claude" } });
+    const rects = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.dataset.testid === "chat-main-panel") return new DOMRect(100, 0, panelWidth, 600);
+      // The trigger's right edge is 100 px short of the panel's.
+      if (this.dataset.testid === triggerId) return new DOMRect(100 + panelWidth - 180, 560, 80, 28);
+      return new DOMRect(0, 0, 0, 0);
+    });
+    try {
+      render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" threadId="thr-a" />);
+      await waitFor(() => expect(screen.getByTestId("chat-model-label")).toHaveTextContent("Opus 5"));
+      fireEvent.click(screen.getByTestId(triggerId));
+      const popup = (await screen.findByTestId(menuId)).closest<HTMLElement>('[data-slot="popover-popup"]')!;
+      expect({ left: parseFloat(popup.style.left), width: parseFloat(popup.style.width) }).toEqual(expected);
+      expect(popup.style.right).toBe("");
+    } finally {
+      rects.mockRestore();
+    }
+  });
+
   it("recalls previously sent prompts with ArrowUp/ArrowDown and scopes Cmd+F Find via active prop", async () => {
     const fake = createFakeChatTransport();
     await seedThread(fake, "thr-a", "Release plan");

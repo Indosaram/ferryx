@@ -149,6 +149,14 @@ type SendError = {
   readonly action: ErrorAction | null;
 };
 
+/** Where a desktop composer menu is drawn inside the chat panel, in px. */
+type PopoverPosition = { readonly bottom: number; readonly width: number; readonly left?: number; readonly right?: number };
+const POPOVER_FALLBACK: Record<"access" | "model", PopoverPosition> = {
+  access: { bottom: 64, left: 16, width: 256 },
+  model: { bottom: 64, right: 16, width: 360 },
+};
+const POPOVER_MARGIN = 8;
+
 /** The holder, bot and thread a draft or an unconfirmed send is stored under. */
 type DraftTarget = { readonly hostId: string; readonly supervisorId: string; readonly threadId: string };
 
@@ -381,7 +389,7 @@ export function SupervisorChatSurface({
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [composerMenu, setComposerMenu] = useState<"access" | "model" | null>(null);
   const [sheetHost, setSheetHost] = useState<Element | null>(null);
-  const [popoverStyle, setPopoverStyle] = useState<{ readonly bottom: number; readonly left?: number; readonly right?: number } | null>(null);
+  const [popoverStyle, setPopoverStyle] = useState<PopoverPosition | null>(null);
   const [threadPickerOpen, setThreadPickerOpen] = useState(false);
   const [attachNote, setAttachNote] = useState<string | null>(null);
   const [favorites, setFavorites] = useState<readonly string[]>(readModelFavorites);
@@ -413,15 +421,15 @@ export function SupervisorChatSurface({
       const containerRect = container.getBoundingClientRect();
       const triggerRect = trigger.getBoundingClientRect();
       if (containerRect.width === 0 && containerRect.height === 0) {
-        setPopoverStyle(composerMenu === "access" ? { bottom: 64, left: 16 } : { bottom: 64, right: 16 });
+        setPopoverStyle(POPOVER_FALLBACK[composerMenu]);
         return;
       }
       const bottom = Math.max(12, Math.round(containerRect.bottom - triggerRect.top + 8));
-      if (composerMenu === "access") {
-        setPopoverStyle({ bottom, left: Math.max(8, Math.round(triggerRect.left - containerRect.left)) });
-      } else {
-        setPopoverStyle({ bottom, right: Math.max(8, Math.round(containerRect.right - triggerRect.right)) });
-      }
+      // The panel can be narrower than the menu: it shrinks to fit and stays between both edges.
+      const width = Math.min(POPOVER_FALLBACK[composerMenu].width, containerRect.width - 2 * POPOVER_MARGIN);
+      const wanted = composerMenu === "access" ? triggerRect.left : triggerRect.right - width;
+      const left = Math.min(wanted - containerRect.left, containerRect.width - width - POPOVER_MARGIN);
+      setPopoverStyle({ bottom, width, left: Math.max(POPOVER_MARGIN, Math.round(left)) });
     };
     updatePosition();
     window.addEventListener("resize", updatePosition);
@@ -1956,7 +1964,7 @@ export function SupervisorChatSurface({
         "flex flex-col gap-0.5",
         mobile
           ? "w-full p-1"
-          : "w-64 rounded-xl border border-chat-border bg-chat-surface p-1 shadow-[0_12px_32px_rgba(0,0,0,0.35)]",
+          : "w-full rounded-xl border border-chat-border bg-chat-surface p-1 shadow-[0_12px_32px_rgba(0,0,0,0.35)]",
       )}
     >
       {OFFERED_ACCESS_MODES.map((mode) => {
@@ -2206,7 +2214,7 @@ export function SupervisorChatSurface({
           ref={popoverRef}
           data-slot="popover-popup"
           data-native-terminal-yield="off"
-          style={popoverStyle ?? { bottom: 64, left: 16 }}
+          style={popoverStyle ?? POPOVER_FALLBACK.access}
           className="absolute z-40"
         >
           {accessMenuOptions}
@@ -2217,7 +2225,7 @@ export function SupervisorChatSurface({
           ref={popoverRef}
           data-slot="popover-popup"
           data-native-terminal-yield="off"
-          style={popoverStyle ?? { bottom: 64, right: 16 }}
+          style={popoverStyle ?? POPOVER_FALLBACK.model}
           className="absolute z-40"
         >
           {modelPickerElement}
