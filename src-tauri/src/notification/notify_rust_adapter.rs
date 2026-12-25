@@ -437,13 +437,43 @@ fn has_windows_start_menu_shortcut() -> bool {
     false
 }
 
+#[cfg(target_os = "windows")]
+fn current_windows_package_family_name() -> Option<String> {
+    const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+    const ERROR_SUCCESS: i32 = 0;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentPackageFamilyName(
+            package_family_name_length: *mut u32,
+            package_family_name: *mut u16,
+        ) -> i32;
+    }
+    let mut len: u32 = 0;
+    // SAFETY: Null buffer with length 0 queries the required UTF-16 buffer length.
+    let rc = unsafe { GetCurrentPackageFamilyName(&mut len, std::ptr::null_mut()) };
+    if rc != ERROR_INSUFFICIENT_BUFFER || len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; len as usize];
+    // SAFETY: `buf` is allocated with `len` UTF-16 code units as returned above.
+    let rc = unsafe { GetCurrentPackageFamilyName(&mut len, buf.as_mut_ptr()) };
+    if rc != ERROR_SUCCESS || len == 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let name = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn current_windows_package_family_name() -> Option<String> {
+    None
+}
+
 /// Detects the effective Windows AppUserModelID for the running process.
 pub fn detect_windows_app_id(bundle_id: &str) -> Option<String> {
     let env_aumid = std::env::var("FERRYX_AUMID").ok();
-    #[cfg(feature = "desktop")]
-    let pfn = crate::ipc::updater::current_package_family_name();
-    #[cfg(not(feature = "desktop"))]
-    let pfn: Option<String> = None;
+    let pfn = current_windows_package_family_name();
     resolve_windows_app_id_with(
         bundle_id,
         env_aumid.as_deref(),
