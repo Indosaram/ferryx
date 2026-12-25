@@ -6,6 +6,12 @@ const tauriMocks = vi.hoisted(() => ({
   onAttentionSnapshotUpdated: vi.fn(async () => () => undefined),
 }));
 
+const invoke = vi.hoisted(() => vi.fn());
+vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@tauri-apps/api/core")>(),
+  invoke,
+}));
+
 vi.mock("./tauri", () => ({
   isTauriRuntime: () => tauriMocks.isTauri,
   getAttentionSnapshot: () => tauriMocks.getAttentionSnapshot(),
@@ -21,6 +27,7 @@ import {
   setAttentionSnapshotForTests,
   subscribeAttentionSnapshot,
 } from "./attentionStore";
+import { resetPairedSessionOwnersForTest, resolvePairedSessionOwners, subscribePairedSessionOwners } from "./pairedSessionOwners";
 
 function makeSnapshot(revision: number, kind: "approval" | "completed" | "bell" | "failed" = "completed"): AttentionSnapshot {
   const item = {
@@ -70,6 +77,23 @@ describe("attentionStore", () => {
   afterEach(() => {
     vi.unstubAllEnvs();
     resetAttentionStoreForTests();
+    resetPairedSessionOwnersForTest();
+  });
+
+  it("lays the owner's attention over a paired pane once its proxy id is resolved", async () => {
+    const sessions = {
+      s1: { id: "s1", cwd: "/wt", workspaceId: "ws-1", backendSessionId: "daemon-session:p1" },
+    } as unknown as Record<string, import("./types").TerminalSession>;
+    const snapshot = makeSnapshot(5, "failed");
+    expect(overlayAttentionOnPaneActivity(snapshot, sessions, {}).s1).toBeUndefined();
+
+    invoke.mockResolvedValue("b-1");
+    const resolved = new Promise<void>((resolve) => {
+      const unsubscribe = subscribePairedSessionOwners(() => { unsubscribe(); resolve(); });
+    });
+    resolvePairedSessionOwners(["daemon-session:p1"]);
+    await resolved;
+    expect(overlayAttentionOnPaneActivity(snapshot, sessions, {}).s1).toMatchObject({ failed: true, seen: false });
   });
 
   it("notifies external subscribers on snapshot updates and resets cleanly", () => {

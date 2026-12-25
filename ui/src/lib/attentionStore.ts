@@ -12,6 +12,7 @@ import {
   type AttentionSnapshot,
 } from "./attentionTypes";
 import { isDesktopShell } from "./clientRuntime";
+import { owningBackendSessionId } from "./pairedSessionOwners";
 import { getAttentionSnapshot as fetchAttentionSnapshot, isTauriRuntime, onAttentionSnapshotUpdated } from "./tauri";
 import type { LayoutState, TerminalSession, Worktree } from "./types";
 
@@ -159,6 +160,15 @@ export function selectAttentionByBackendSessionId(
   return byBackendId;
 }
 
+/** A paired pane holds a proxy id, while its item carries the session id its own machine uses. */
+function itemOfPane(
+  byBackendId: ReadonlyMap<string, AttentionItem>,
+  session: TerminalSession | undefined,
+): AttentionItem | undefined {
+  if (!session?.backendSessionId) return undefined;
+  return byBackendId.get(owningBackendSessionId(session.id, session.backendSessionId));
+}
+
 export function selectAttentionItemForSession(
   snapshot: AttentionSnapshot,
   backendSessionId: string | null | undefined,
@@ -225,7 +235,7 @@ export function overlayAttentionOnPaneActivity(
   const result: Record<string, TerminalActivity> = {};
   for (const [sessionId, session] of Object.entries(sessions)) {
     const local = localActivityBySessionId[sessionId];
-    const activeItem = session.backendSessionId ? byBackendId.get(session.backendSessionId) : undefined;
+    const activeItem = itemOfPane(byBackendId, session);
     if (!activeItem) {
       if (local) {
         // Local working state stays visible; any stale local done/waiting without an active
@@ -288,8 +298,7 @@ export function overlayAttentionOnTabSummaries(
     let failedCount = 0;
     let hasUnread = false;
     for (const sid of sids) {
-      const bid = sessions[sid]?.backendSessionId;
-      const item = bid ? byBackendId.get(bid) : undefined;
+      const item = itemOfPane(byBackendId, sessions[sid]);
       if (!item) continue;
       if (item.kind === "failed") {
         failedCount += 1;
@@ -364,7 +373,7 @@ export function overlayAttentionOnWorktreeSummaries(
 
   const itemsByWorktreePath = new Map<string, AttentionItem[]>();
   for (const session of Object.values(sessions)) {
-    const item = session.backendSessionId ? byBackendId.get(session.backendSessionId) : undefined;
+    const item = itemOfPane(byBackendId, session);
     if (!item) continue;
     const wtPath = session.worktreePath ?? session.cwd;
     if (!wtPath) continue;

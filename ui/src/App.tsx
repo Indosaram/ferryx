@@ -287,6 +287,7 @@ import {
   pairedHostMachineId,
   startPairedRemoteWatcher,
 } from "./lib/pairedRemoteWatcher";
+import { owningBackendSessionId, pairedSessionOwnersVersion, resolvePairedSessionOwners, subscribePairedSessionOwners } from "./lib/pairedSessionOwners";
 import { reconnectLocalSession, replaceExitedShellSession, restartPaneSession } from "./lib/shellReplacement";
 import { initialGridFields, measureInitialGeometry } from "./lib/initialPtyGeometry";
 import { enqueueStrictPersistence } from "./lib/persistenceQueue";
@@ -1496,6 +1497,18 @@ const worktreeSetupIo: WorktreeSetupIo = {
   getWorktreeSettings: (workspaceId) => tauriApi.getWorktreeSettings(workspaceId),
   writeTerminal: (request) => tauriApi.writeTerminal(request),
 };
+
+/** Every paired proxy with its connection, so an id the daemon could not resolve is asked again on reconnect. */
+function pairedProxyKeyOf(views: WorkspaceActivityViews): string {
+  const keys = new Set<string>();
+  for (const { sessions } of [views.state, ...views.parkedSnapshots.map(([, snapshot]) => snapshot)]) {
+    for (const session of Object.values(sessions)) {
+      const backendId = publishableBackendSessionId(session.backendSessionId);
+      if (backendId && isPairedProxySessionId(backendId)) keys.add(`${backendId}\t${session.remoteConnectionState ?? ""}`);
+    }
+  }
+  return [...keys].sort().join("\n");
+}
 
 /** Live backend id, or the retained real id of an exited agent pane. Never a standby id. */
 function publishedPaneSessionId(session: TerminalSession | undefined, exited: boolean): string | undefined {
@@ -3704,6 +3717,12 @@ function WorkspaceApp({
   const [historyProject, setHistoryProject] = useState<RegisteredProject | null>(null);
   const attention = useAttentionStore();
 
+  const pairedProxyKey = useWorkspaceActivity(activity, pairedProxyKeyOf);
+  useEffect(() => {
+    if (pairedProxyKey) resolvePairedSessionOwners(pairedProxyKey.split("\n").map((key) => key.split("\t")[0]));
+  }, [pairedProxyKey]);
+  const pairedOwnersVersion = useSyncExternalStore(subscribePairedSessionOwners, pairedSessionOwnersVersion);
+
   const activeWindowSessionRef = useMemo(() => {
     if (activityMode !== "worktrees" || activeRemoteHost) return null;
     const focusedGroup = state.layout.focusedGroupId
@@ -3717,8 +3736,8 @@ function WorkspaceApp({
     const sessionId = (leafId && layout?.sessionIdsByLeafId?.[leafId]) || tab.sessionId;
     const backendSessionId = sessionId ? state.sessions[sessionId]?.backendSessionId : null;
     if (!backendSessionId) return null;
-    return `${hostIdForProject(activeProject)}:${backendSessionId}`;
-  }, [activeProject, activeRemoteHost, activityMode, state.layout, state.sessions]);
+    return `${hostIdForProject(activeProject)}:${owningBackendSessionId(sessionId, backendSessionId)}`;
+  }, [activeProject, activeRemoteHost, activityMode, pairedOwnersVersion, state.layout, state.sessions]);
 
   const activeWindowSessionRefLatest = useRef<string | null>(activeWindowSessionRef);
   activeWindowSessionRefLatest.current = activeWindowSessionRef;
