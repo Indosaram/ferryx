@@ -184,17 +184,6 @@ pub struct SendTurnInput {
     pub attachments: Vec<TurnAttachment>,
 }
 
-/// Metadata reference to a staged chat attachment (contract frozen in Wave 0; disk staging in Wave 1).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AttachmentRef {
-    pub attachment_id: String,
-    pub media_type: String,
-    pub name: String,
-    pub size_bytes: u64,
-    pub sha256: String,
-}
-
 /// One image sent with a turn.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

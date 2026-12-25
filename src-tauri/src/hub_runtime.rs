@@ -20,7 +20,6 @@ mod agent_memory_codex;
 mod agent_memory_files;
 mod agent_memory_mhc;
 mod agent_memory_project;
-pub mod chat_attachments;
 pub(crate) mod chat_dispatch;
 pub(crate) mod chat_events;
 pub(crate) mod chat_outbox;
