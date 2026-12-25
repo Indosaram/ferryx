@@ -250,8 +250,12 @@ impl Inner {
             };
             if written.is_some() && reached(&written) {
                 if let Err(SupervisorFault::EngineExited { detail }) = &outcome {
+                    let prefix = crate::locale::current().pick(
+                        crate::meta::omo_client::ENGINE_RESTARTED_PREFIX_KO,
+                        crate::meta::omo_client::ENGINE_RESTARTED_PREFIX_EN,
+                    );
                     outcome = Err(SupervisorFault::engine_exited(&format!(
-                        "엔진이 재시작되어 작업이 중단됐습니다: {detail}"
+                        "{prefix}: {detail}"
                     )));
                 }
             }

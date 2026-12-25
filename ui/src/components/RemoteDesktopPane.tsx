@@ -2788,7 +2788,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                           type="text"
                           data-testid="rd-ime-input"
                           aria-label="Type Unicode or IME text"
-                          placeholder="한글 / Unicode…"
+                          placeholder="Unicode / IME…"
                           value={imeDraft}
                           onChange={(event) => setImeDraft(event.target.value)}
                           onKeyDown={(event) => {

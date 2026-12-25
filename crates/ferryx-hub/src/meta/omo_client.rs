@@ -367,11 +367,16 @@ pub fn retry_request(request: &TurnRequest, first: &Result<TurnOutcome>) -> Turn
     }
 }
 
+pub(crate) const ENGINE_RESTARTED_PREFIX_KO: &str = "엔진이 재시작되어 작업이 중단됐습니다";
+pub(crate) const ENGINE_RESTARTED_PREFIX_EN: &str = "The engine restarted and interrupted the work";
+
 /// The owner-facing line for a turn that failed with no automatic resume left (the raw error
 /// stays in the logs). It never asks the owner to resend.
 pub fn owner_failure_text(error: &str) -> String {
-    if let Some(pos) = error.find("엔진이 재시작되어 작업이 중단됐습니다") {
-        return error[pos..].to_string();
+    for prefix in [ENGINE_RESTARTED_PREFIX_KO, ENGINE_RESTARTED_PREFIX_EN] {
+        if let Some(pos) = error.find(prefix) {
+            return error[pos..].to_string();
+        }
     }
     let reason = owner_failure_reason(error);
     if crate::locale::current().is_korean() {
@@ -418,11 +423,20 @@ pub fn owner_failure_reason(error: &str) -> &'static str {
             "the bot's memory reflection run was active and the engine did not confirm the message",
         )
     } else if lower.contains(COMPACTION_IN_PROGRESS) {
-        "대화 기록을 압축하는 중이라 메시지를 넣지 못했어요"
+        locale.pick(
+            "대화 기록을 압축하는 중이라 메시지를 넣지 못했어요",
+            "conversation history is being compacted, so the message could not be queued",
+        )
     } else if lower.contains("prompt acknowledgement") {
-        "엔진이 메시지를 받았는지 확인하지 못했어요"
+        locale.pick(
+            "엔진이 메시지를 받았는지 확인하지 못했어요",
+            "the engine did not confirm receipt of the message",
+        )
     } else if lower.contains("operation was aborted") {
-        "엔진이 응답 생성을 중단했어요"
+        locale.pick(
+            "엔진이 응답 생성을 중단했어요",
+            "the engine aborted generating a response",
+        )
     } else if [
         "no output within",
         "turn interrupted",
@@ -1374,7 +1388,19 @@ enum HoldEnd {
 }
 pub const BACKGROUND_EXPIRED: &str =
     "⚠️ 백그라운드 작업이 최대 대기 시간을 넘겨 중단됐어요. 필요하면 다시 시켜 주세요.";
+pub const BACKGROUND_EXPIRED_EN: &str =
+    "⚠️ Background work exceeded the maximum wait time and was stopped. Ask again if you still need it.";
 pub const BACKGROUND_LOST: &str = "⚠️ 백그라운드 작업을 실행하던 엔진이 끝나 버려 결과를 받지 못했어요. 필요하면 다시 시켜 주세요.";
+pub const BACKGROUND_LOST_EN: &str =
+    "⚠️ The engine running the background work exited before returning a result. Ask again if you still need it.";
+
+pub fn background_expired() -> &'static str {
+    crate::locale::current().pick(BACKGROUND_EXPIRED, BACKGROUND_EXPIRED_EN)
+}
+
+pub fn background_lost() -> &'static str {
+    crate::locale::current().pick(BACKGROUND_LOST, BACKGROUND_LOST_EN)
+}
 
 /// A registered holder: the session's next turn asks it for the engine.
 struct HeldSlot {
@@ -1529,17 +1555,17 @@ async fn hold(
     match end {
         HoldEnd::Expired => {
             tracing::warn!(session = %thread, limit_secs = config.background_max.as_secs(), "background work outlived its limit; stopping its engine");
-            let _ = followups.send(BACKGROUND_EXPIRED.to_owned());
+            let _ = followups.send(background_expired().to_owned());
         }
         HoldEnd::Evicted => {
             tracing::warn!(session = %thread, max_held = MAX_HELD_ENGINES, "held mhc engine evicted by concurrency cap; closing it");
             if announced {
-                let _ = followups.send(BACKGROUND_LOST.to_owned());
+                let _ = followups.send(background_lost().to_owned());
             }
         }
         HoldEnd::Exited => {
             tracing::warn!(session = %thread, "held mhc engine exited before its background work settled");
-            let _ = followups.send(BACKGROUND_LOST.to_owned());
+            let _ = followups.send(background_lost().to_owned());
         }
         HoldEnd::Settled if announced => {
             tracing::info!(session = %thread, "background work settled; closing its mhc engine")
@@ -3156,7 +3182,26 @@ mod lifecycle_tests {
                 english,
                 "⚠️ I couldn't produce an answer (the model usage limit was reached). The hub will resume this request by itself in 5 minutes; no need to resend it."
             );
-            assert!(!crate::locale::current().is_foreign_prose(&owner_failure_text("boom")));
+            assert_eq!(
+                owner_failure_text(&format!(
+                    "MHC_ENGINE_EXITED: {ENGINE_RESTARTED_PREFIX_EN}: engine exited"
+                )),
+                format!("{ENGINE_RESTARTED_PREFIX_EN}: engine exited")
+            );
+            for err in [
+                COMPACTION_IN_PROGRESS,
+                "prompt acknowledgement timed out",
+                "operation was aborted",
+                "boom",
+            ] {
+                let text = owner_failure_text(err);
+                assert!(
+                    !crate::locale::current().is_foreign_prose(&text),
+                    "expected English failure text for {err:?}, got: {text}"
+                );
+            }
+            assert_eq!(background_expired(), BACKGROUND_EXPIRED_EN);
+            assert_eq!(background_lost(), BACKGROUND_LOST_EN);
             let silent = final_reply(&outcome("", 2, 0)).unwrap().unwrap();
             assert!(silent.contains("2 tool calls"), "{silent}");
         });
