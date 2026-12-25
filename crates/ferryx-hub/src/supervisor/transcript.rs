@@ -124,19 +124,6 @@ pub trait AppConversation: Send + Sync {
     ) -> Result<String, SupervisorFault>;
 }
 
-/// The scripted engine the transcript tests drive; production turns run on the core.
-#[cfg(test)]
-#[async_trait]
-impl AppConversation for crate::meta::mhc_supervisor::MhcSupervisor {
-    async fn converse(
-        &self,
-        scope: &ConversationScope,
-        message: &str,
-    ) -> Result<String, SupervisorFault> {
-        self.converse_in_turn(scope, None, message).await
-    }
-}
-
 /// One app request on the installed core, with its owner message registered so the work tools
 /// the turn calls act for the owner.
 pub struct CoreAppTurn {

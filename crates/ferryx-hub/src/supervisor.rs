@@ -958,6 +958,8 @@ pub mod core_watch;
 pub mod cutover;
 pub mod delivery;
 pub mod discovery;
+#[cfg(test)]
+pub(crate) mod fake_core_host;
 pub mod dispatcher;
 pub mod fap_assets;
 pub mod fap_host;

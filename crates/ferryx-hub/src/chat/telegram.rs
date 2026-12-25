@@ -1933,7 +1933,7 @@ pub(crate) mod stub_tests {
     use super::super::owner_turn::{Conversation, ENGINE_UNAVAILABLE_NOTICE};
     use super::*;
     use crate::agent_control::{AgentOp, RecordingControl};
-    use crate::meta::mhc_supervisor::tests::{all_capabilities, Harness};
+    use crate::supervisor::fake_core_host;
     use crate::supervisor::system_work::tests::{owner_pool, owner_pool_on, OWNER};
 
     pub(crate) const TOKEN: &str = "123456:stub-token";
@@ -2206,14 +2206,8 @@ pub(crate) mod stub_tests {
     async fn an_owner_message_reaches_the_engine_and_its_reply_is_sent() {
         let pool = owner_pool().await;
         let (base, calls) = serve_stub(Vec::new()).await;
-        let harness = Harness::new("telegram-owner", all_capabilities());
-        let supervisor = harness.supervisor();
-        let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
-        supervisor.set_work_handler(
-            Arc::new(ChatWorkTools::new(pool.clone(), Arc::clone(&runtime))),
-            Arc::clone(&runtime),
-        );
-        let (telegram, _) = connector(&pool, Engine::Fixed(Arc::new(supervisor)));
+        let (core, host, _data) = fake_core_host::core(&pool).await;
+        let (telegram, _) = connector(&pool, Engine::Fixed(core));
         let handled = with_test_api(base.clone(), TOKEN.into(), async {
             telegram
                 .handle_update(parse_update(&private(1, OWNER_ID, 77, "hello there")).unwrap())
@@ -2230,13 +2224,14 @@ pub(crate) mod stub_tests {
             text.starts_with("answer:") && text.contains("hello there"),
             "{text}"
         );
-        // The engine conversed in the chat's own scope.
-        let scope = json!(scope("4242").key());
-        assert!(harness
-            .peer
-            .of_type("open_session")
-            .iter()
-            .any(|open| open["context"]["ferryx_scope"] == scope));
+        assert_eq!(host.messages().len(), 1);
+        // The core conversed in the chat's own scope.
+        let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM hub_meta WHERE key = ?")
+            .bind(format!("supervisor_core_scope:{}", scope("4242").key()))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, 1);
         // The chat is bound once, without a thread, to the installation owner.
         let bound: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT provider, channel_id, thread_id FROM supervisor_channel_bindings",

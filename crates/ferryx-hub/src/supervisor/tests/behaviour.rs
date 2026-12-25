@@ -1,7 +1,7 @@
 //! Supervisor behaviour scenarios (plan todo 20): one test per scenario, named `s<NN>_<what>`.
 //! Each drives the production path end to end on a real SQLite store: the real report gate and
-//! outbox, the real admission and completion code, a scripted engine (`Harness`, the mhc RPC
-//! stand-in) or a scripted conversation where the surface takes one, and a recording agent
+//! outbox, the real admission and completion code, a scripted core host
+//! or a scripted conversation where the surface takes one, and a recording agent
 //! control instead of panes. Only the edges are stand-ins: the model, the Slack and Telegram
 //! APIs (local stubs) and the `ferryx-cli` a cron verifier runs.
 //! No test sleeps: clock-dependent rules take the `now` the code already accepts, and
@@ -14,7 +14,7 @@ use tokio::time::timeout;
 
 use crate::inbox_prefilter::PrefilterRules;
 use crate::lanes::kibitzer::ModelTurn;
-use crate::meta::mhc_supervisor::tests::{all_capabilities, Harness};
+use crate::supervisor::fake_core_host;
 use crate::owner_alert::{self, sweep_with, KAKAO_HOLD_MINUTES};
 use crate::supervisor::system_work::tests::{dm, engine, owner_pool, queue_event, system_prompts};
 use crate::supervisor::system_work::SystemTurns;
@@ -1053,21 +1053,33 @@ mod slack {
 
 #[tokio::test]
 async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
-    use crate::supervisor::transcript::{converse, page, Converse, ConverseInput, Flights};
+    use crate::supervisor::transcript::{
+        converse, page, Converse, ConverseInput, CoreAppTurn, Flights,
+    };
     use crate::supervisor::ChannelProvider;
-    // One scripted engine answers NO_REPLY to a message that needs no answer.
-    let harness = Harness::new("behaviour-silence", all_capabilities());
-    let supervisor = harness.supervisor();
-
+    // The scripted core answers NO_REPLY to a message that needs no answer.
     // The app conversation stores the owner's message and no reply.
     let pool = crate::storage::memory().await.unwrap();
     let flights = Flights::default();
     let now = || 7_i64;
     let changed = || {};
+    let input = ConverseInput {
+        text: "SAY_NOTHING, thanks".into(),
+        mentions: Vec::new(),
+        request_id: "app-silent-1".into(),
+        question_id: None,
+    };
+    let (core, _, _data) = fake_core_host::core(&pool).await;
+    let app_turn = CoreAppTurn {
+        core,
+        pool: pool.clone(),
+        adapter: ChannelProvider::Desktop,
+        input: input.clone(),
+    };
     let done = converse(
         &Converse {
             pool: &pool,
-            engine: &supervisor,
+            engine: &app_turn,
             adapter: ChannelProvider::Desktop,
             rules: None,
             flights: &flights,
@@ -1075,12 +1087,7 @@ async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
             changed: &changed,
             learning: None,
         },
-        &ConverseInput {
-            text: "SAY_NOTHING, thanks".into(),
-            mentions: Vec::new(),
-            request_id: "app-silent-1".into(),
-            question_id: None,
-        },
+        &input,
     )
     .await
     .unwrap();
@@ -1102,7 +1109,8 @@ async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
         use crate::chat::slack_web::mock::serve_scripted;
         let pool = slack::slack_pool().await;
         let config = slack::config();
-        let conversation: Arc<dyn Conversation> = Arc::new(supervisor.clone());
+        let (core, _, _data) = fake_core_host::core(&pool).await;
+        let conversation: Arc<dyn Conversation> = core;
         let admitted = admit(
             &config,
             &slack::direct("DBHV12", "8012.000001", "SAY_NOTHING, thanks"),
@@ -1134,11 +1142,12 @@ async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
         use crate::chat::telegram::{parse_update, with_test_api, Handled, Telegram};
         let pool = owner_pool().await;
         let (base, calls) = serve_stub(Vec::new()).await;
+        let (core, _, _data) = fake_core_host::core(&pool).await;
         let telegram = Telegram::new(
             pool.clone(),
             Arc::new(crate::agent_control::RecordingControl::default()),
             &OWNER_ID.to_string(),
-            Engine::Fixed(Arc::new(supervisor.clone())),
+            Engine::Fixed(core),
         );
         let handled = with_test_api(base, TOKEN.into(), async {
             let message = parse_update(&private(1, OWNER_ID, 5, "SAY_NOTHING, thanks")).unwrap();
@@ -1315,25 +1324,15 @@ async fn s18_telegram_converses_with_the_owner_and_ignores_anyone_else() {
 
     use crate::chat::owner_turn::Engine;
     use crate::chat::telegram::stub_tests::{calls_of, private, serve_stub, OWNER_ID, TOKEN};
-    use crate::chat::telegram::{
-        parse_update, with_test_api, Handled, Telegram, ChatWorkTools,
-    };
+    use crate::chat::telegram::{parse_update, with_test_api, Handled, Telegram};
     let pool = owner_pool().await;
     let (base, calls) = serve_stub(Vec::new()).await;
-    let harness = Harness::new("behaviour-telegram", all_capabilities());
-    let supervisor = harness.supervisor();
-    supervisor.set_work_handler(
-        Arc::new(ChatWorkTools::new(
-            pool.clone(),
-            crate::supervisor::SupervisorRuntime::of_test_thread(),
-        )),
-        crate::supervisor::SupervisorRuntime::of_test_thread(),
-    );
+    let (core, host, _data) = fake_core_host::core(&pool).await;
     let telegram = Telegram::new(
         pool.clone(),
         Arc::new(crate::agent_control::RecordingControl::default()),
         &OWNER_ID.to_string(),
-        Engine::Fixed(Arc::new(supervisor)),
+        Engine::Fixed(core),
     );
     let (owner, stranger) = with_test_api(base, TOKEN.into(), async {
         let owner = telegram
@@ -1349,16 +1348,11 @@ async fn s18_telegram_converses_with_the_owner_and_ignores_anyone_else() {
     .await;
     assert_eq!(owner, Handled::Conversed { posted: true });
     assert_eq!(stranger, Handled::Ignored);
-    let prompts: Vec<String> = harness
-        .peer
-        .of_type("prompt")
-        .into_iter()
-        .filter_map(|prompt| prompt["message"].as_str().map(str::to_owned))
-        .collect();
+    let prompts = host.messages();
     assert_eq!(
         prompts.len(),
         1,
-        "only the owner reached the engine: {prompts:?}"
+        "only the owner reached the core: {prompts:?}"
     );
     assert!(prompts[0].contains("what is running?"), "{prompts:?}");
     let sent = calls_of(&calls, "sendMessage");

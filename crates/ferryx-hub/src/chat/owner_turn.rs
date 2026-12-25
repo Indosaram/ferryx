@@ -77,41 +77,6 @@ pub trait Conversation: Send + Sync {
     }
 }
 
-/// The scripted engine the channel tests drive; production turns run on the core.
-#[cfg(test)]
-#[async_trait]
-impl Conversation for crate::meta::mhc_supervisor::MhcSupervisor {
-    async fn converse(
-        &self,
-        scope: &ConversationScope,
-        turn: u64,
-        message: &str,
-    ) -> std::result::Result<String, String> {
-        self.converse_in_turn(scope, Some(turn), message)
-            .await
-            .map_err(|fault| format!("{}: {fault}", fault.code()))
-    }
-
-    async fn converse_raw(
-        &self,
-        scope: &ConversationScope,
-        turn: u64,
-        message: &str,
-    ) -> std::result::Result<String, String> {
-        crate::meta::mhc_supervisor::MhcSupervisor::converse_raw(self, scope, Some(turn), message)
-            .await
-            .map_err(|fault| format!("{}: {fault}", fault.code()))
-    }
-
-    fn runtime(&self) -> Arc<crate::supervisor::SupervisorRuntime> {
-        crate::meta::mhc_supervisor::MhcSupervisor::runtime(self)
-    }
-
-    fn engine_generation(&self) -> u64 {
-        self.health().generation
-    }
-}
-
 #[async_trait]
 impl Conversation for AgentCore {
     async fn converse(
