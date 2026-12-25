@@ -445,6 +445,19 @@ pub(super) fn failure_of(error: ClientError, holder: &Holder, peer: bool) -> Req
         };
         failure.holder = Some((text("holderMachineId"), text("holderLabel")));
     }
+    if let Some(user_message) = machine
+        .details
+        .get("userMessage")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    {
+        failure.user_message = Some(user_message);
+    }
+    if let Some(action) = machine.details.get("action").and_then(|value| {
+        serde_json::from_value::<ferryx_hub::supervisor::request::ErrorAction>(value.clone()).ok()
+    }) {
+        failure.action = Some(action);
+    }
     failure
 }
 
@@ -1420,6 +1433,56 @@ pub(crate) mod tests {
             link.pairing_reason(),
             None,
             "a refused redeem is not a missing session"
+        );
+    }
+
+    #[test]
+    fn failure_of_propagates_user_message_and_error_action_from_holder_details() {
+        use ferryx_hub::supervisor::request::ErrorAction;
+
+        let mut details = serde_json::Map::new();
+        details.insert("holderMachineId".into(), serde_json::json!("mach-b"));
+        details.insert("holderLabel".into(), serde_json::json!("Laptop B"));
+        details.insert(
+            "userMessage".into(),
+            serde_json::json!("Reconnect to Laptop B to continue."),
+        );
+        details.insert(
+            "action".into(),
+            serde_json::json!({
+                "kind": "reconnect",
+                "target": "mach-b",
+                "label": "Reconnect now"
+            }),
+        );
+        let err = ClientError {
+            code: "SUPERVISOR_UNAVAILABLE".into(),
+            machine_error: Some(Box::new(crate::remote::machine_protocol::MachineError {
+                code: "SUPERVISOR_UNAVAILABLE".into(),
+                message: "holder unreachable".into(),
+                retryable: true,
+                request_id: "req-act-1".into(),
+                details,
+            })),
+            request_id: None,
+            ambiguous: false,
+        };
+
+        let failure = failure_of(err, &holder(), true);
+        assert_eq!(
+            failure.user_message.as_deref(),
+            Some("Reconnect to Laptop B to continue.")
+        );
+        assert_eq!(
+            failure.action,
+            Some(ErrorAction::Reconnect {
+                target: "mach-b".into(),
+                label: "Reconnect now".into(),
+            })
+        );
+        assert_eq!(
+            failure.holder,
+            Some((Some("mach-b".into()), Some("Laptop B".into())))
         );
     }
 }

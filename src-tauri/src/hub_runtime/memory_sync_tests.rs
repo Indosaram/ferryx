@@ -706,30 +706,34 @@ fn memory_group_follows_hosted_bot_sync_group_or_refuses_bad_file() {
         }
     );
     assert_eq!(
-        memory_group_from(Ok(MachineSupervisors {
-            hosted_bot: Some(work.clone()),
-            memory_sync_group: Some(work.clone()),
-        })),
+        memory_group_from(Ok(MachineSupervisors::single(
+            Some(work.clone()),
+            Some(work.clone()),
+        ))),
         MemoryGroup::Bot {
-            bot: work,
+            bot: work.clone(),
             hosted: true,
         }
     );
     assert_eq!(
-        memory_group_from(Ok(MachineSupervisors {
-            hosted_bot: None,
-            memory_sync_group: Some(lab.clone()),
-        })),
+        memory_group_from(Ok(MachineSupervisors::multi(
+            vec![work.clone(), lab.clone()],
+            Some(lab.clone()),
+        ))),
+        MemoryGroup::Bot {
+            bot: lab.clone(),
+            hosted: true,
+        }
+    );
+    assert_eq!(
+        memory_group_from(Ok(MachineSupervisors::single(None, Some(lab.clone())))),
         MemoryGroup::Bot {
             bot: lab,
             hosted: false,
         }
     );
     assert_eq!(
-        memory_group_from(Ok(MachineSupervisors {
-            hosted_bot: None,
-            memory_sync_group: None,
-        })),
+        memory_group_from(Ok(MachineSupervisors::single(None, None))),
         MemoryGroup::None
     );
     let missing = ferryx_hub::supervisor_home::load_supervisors_in(

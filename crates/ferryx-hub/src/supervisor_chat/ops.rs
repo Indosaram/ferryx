@@ -125,6 +125,22 @@ pub enum ChatOp {
         thread_id: String,
         request_id: String,
     },
+    /// Resumes a thread's live streaming frame buffer after `after_seq`.
+    ResumeStream {
+        thread_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_seq: Option<u64>,
+    },
+    /// Lists registered external MCP servers.
+    ListMcpServers {},
+    /// Registers or updates an external MCP server.
+    UpsertMcpServer {
+        input: crate::mcp_client::UpsertMcpServerInput,
+    },
+    /// Removes an external MCP server by id.
+    DeleteMcpServer {
+        id: String,
+    },
 }
 
 impl ChatOp {
@@ -148,6 +164,10 @@ impl ChatOp {
             Self::OutboxList {} => "outboxList",
             Self::OutboxDiscard { .. } => "outboxDiscard",
             Self::CancelTurn { .. } => "cancelTurn",
+            Self::ResumeStream { .. } => "resumeStream",
+            Self::ListMcpServers {} => "listMcpServers",
+            Self::UpsertMcpServer { .. } => "upsertMcpServer",
+            Self::DeleteMcpServer { .. } => "deleteMcpServer",
         }
     }
 
@@ -164,6 +184,8 @@ impl ChatOp {
                 | Self::ForgetMemory { .. }
                 | Self::OutboxDiscard { .. }
                 | Self::CancelTurn { .. }
+                | Self::UpsertMcpServer { .. }
+                | Self::DeleteMcpServer { .. }
         )
     }
 
@@ -199,6 +221,12 @@ pub enum ChatCaller {
     Owner,
     PeerMachine(String),
     Device(String),
+    /// Internal-only caller for inbound webhook dispatches. `#[serde(skip)]` makes it impossible
+    /// to deserialize from any external JSON wire boundary.
+    #[serde(skip)]
+    Webhook {
+        hook_id: String,
+    },
 }
 
 /// The `originMachineId` a paired device's send is recorded with, so it is never mistaken for a
@@ -228,13 +256,14 @@ fn default_edited_by_user() -> bool {
     true
 }
 
-/// A turn's lifecycle: inserted `running`, then `completed` or `error`; never re-run.
+/// A turn's lifecycle: inserted `running`, then `completed`, `cancelled`, or `error`; never re-run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TurnStatus {
     Running,
     Completed,
     Error,
+    Cancelled,
 }
 
 impl TurnStatus {
@@ -243,8 +272,22 @@ impl TurnStatus {
             Self::Running => "running",
             Self::Completed => "completed",
             Self::Error => "error",
+            Self::Cancelled => "cancelled",
         }
     }
+}
+
+/// One tool call observed while a supervisor chat turn executed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupervisorToolCall {
+    pub call_id: String,
+    pub name: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
 }
 
 pub use super::cancel::CancelTurnResult;
@@ -385,6 +428,33 @@ pub enum ChatEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
     },
+    TurnCancelled {
+        thread_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_thread_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assistant_turn_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        partial_content: Option<String>,
+        created_at: String,
+    },
+    ToolCallUpdated {
+        thread_id: String,
+        turn_id: String,
+        request_id: String,
+        call_id: String,
+        name: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ok: Option<bool>,
+        seq: u64,
+    },
 }
 
 static MACHINE_ID: RwLock<Option<String>> = RwLock::new(None);
@@ -442,7 +512,7 @@ pub async fn fail_interrupted_turns(pool: &SqlitePool) -> Result<u64, RequestFai
         let live = serde_json::to_string(&super::in_flight_request_ids())
             .unwrap_or_else(|_| "[]".to_owned());
         let marked = sqlx::query(
-            "UPDATE supervisor_chat_turns SET status = 'error', error = ?
+            "UPDATE supervisor_chat_turns SET status = 'error', error = ?, failure_note = 1
               WHERE status = 'running'
                 AND (request_id IS NULL
                      OR request_id NOT IN (SELECT value FROM json_each(?)))",
@@ -481,16 +551,31 @@ pub async fn run_op(
     op: ChatOp,
     caller: ChatCaller,
 ) -> Result<Value, RequestFailure> {
-    if matches!(caller, ChatCaller::Device(_))
-        && matches!(
-            op,
-            ChatOp::UpsertHarness { .. } | ChatOp::DeleteHarness { .. }
-        )
-    {
+    if matches!(caller, ChatCaller::Webhook { .. }) && !matches!(op, ChatOp::SendTurn { .. }) {
         return Err(RequestFailure::new(
             "FORBIDDEN",
-            "a paired device cannot register or remove a harness",
+            "webhook caller may only send turns",
         ));
+    }
+    if matches!(caller, ChatCaller::Device(_)) {
+        if matches!(
+            op,
+            ChatOp::UpsertHarness { .. } | ChatOp::DeleteHarness { .. }
+        ) {
+            return Err(RequestFailure::new(
+                "FORBIDDEN",
+                "a paired device cannot register or remove a harness",
+            ));
+        }
+        if matches!(
+            op,
+            ChatOp::UpsertMcpServer { .. } | ChatOp::DeleteMcpServer { .. }
+        ) {
+            return Err(RequestFailure::new(
+                "FORBIDDEN",
+                "a paired device cannot register or remove an MCP server",
+            ));
+        }
     }
     if !op.is_memory() && !op.is_outbox() && !matches!(op, ChatOp::DiscoverHarnesses {}) {
         if let Some(refusal) = crate::holder::standby_refusal() {
@@ -551,13 +636,23 @@ pub async fn run_op(
             .map_err(hub_failure)?;
             Ok(json!({ "events": events }))
         }
-        ChatOp::SendTurn { thread_id, input } => {
-            let origin = match caller {
-                ChatCaller::PeerMachine(machine_id) => machine_id,
-                ChatCaller::Device(device_id) => device_origin(&device_id),
-                ChatCaller::Owner => installed_machine_id(),
+        ChatOp::SendTurn {
+            thread_id,
+            mut input,
+        } => {
+            let (origin, is_webhook) = match caller {
+                ChatCaller::PeerMachine(machine_id) => (machine_id, false),
+                ChatCaller::Device(device_id) => (device_origin(&device_id), false),
+                ChatCaller::Owner => (installed_machine_id(), false),
+                ChatCaller::Webhook { hook_id } => {
+                    input.permission_override = Some(PermissionMode::Supervised);
+                    (format!("webhook:{hook_id}"), true)
+                }
             };
-            to_value(&super::send_turn(pool, memory, &thread_id, input, &origin).await?)
+            to_value(
+                &super::send_turn_for_caller(pool, memory, &thread_id, input, &origin, is_webhook)
+                    .await?,
+            )
         }
         ChatOp::ListHarnesses {} => {
             let harnesses = harness::list_harnesses(pool).await.map_err(hub_failure)?;
@@ -611,10 +706,65 @@ pub async fn run_op(
             "INVALID_REQUEST",
             "the chat outbox is a daemon's own; a hub does not serve it",
         )),
-        ChatOp::CancelTurn { .. } => Err(RequestFailure::new(
-            "NOT_IMPLEMENTED",
-            "turn cancellation is not yet implemented",
-        )),
+        ChatOp::CancelTurn {
+            thread_id,
+            request_id,
+        } => to_value(&super::cancel::cancel_turn(&thread_id, &request_id)),
+        ChatOp::ResumeStream {
+            thread_id,
+            after_seq,
+        } => to_value(&super::cancel::resume_stream(&thread_id, after_seq)),
+        ChatOp::ListMcpServers {} => {
+            #[cfg(feature = "hub-mcp-client")]
+            {
+                let servers = crate::mcp_client::list_mcp_servers(pool)
+                    .await
+                    .map_err(hub_failure)?;
+                Ok(json!({ "servers": servers }))
+            }
+            #[cfg(not(feature = "hub-mcp-client"))]
+            {
+                let _ = pool;
+                Err(RequestFailure::new(
+                    "CAPABILITY_UNAVAILABLE",
+                    "external MCP client support is not enabled in this build",
+                ))
+            }
+        }
+        ChatOp::UpsertMcpServer { input } => {
+            #[cfg(feature = "hub-mcp-client")]
+            {
+                let server = crate::mcp_client::upsert_mcp_server(pool, input)
+                    .await
+                    .map_err(hub_failure)?;
+                Ok(json!({ "server": server }))
+            }
+            #[cfg(not(feature = "hub-mcp-client"))]
+            {
+                let _ = input;
+                Err(RequestFailure::new(
+                    "CAPABILITY_UNAVAILABLE",
+                    "external MCP client support is not enabled in this build",
+                ))
+            }
+        }
+        ChatOp::DeleteMcpServer { id } => {
+            #[cfg(feature = "hub-mcp-client")]
+            {
+                let deleted = crate::mcp_client::delete_mcp_server(pool, &id)
+                    .await
+                    .map_err(hub_failure)?;
+                Ok(json!({ "deleted": deleted, "id": id }))
+            }
+            #[cfg(not(feature = "hub-mcp-client"))]
+            {
+                let _ = id;
+                Err(RequestFailure::new(
+                    "CAPABILITY_UNAVAILABLE",
+                    "external MCP client support is not enabled in this build",
+                ))
+            }
+        }
     }
 }
 
@@ -1326,5 +1476,77 @@ mod tests {
             0,
             "an interrupted turn is never re-run"
         );
+    }
+
+    #[tokio::test]
+    async fn webhook_caller_is_send_only_and_device_cannot_write_mcp_servers() {
+        let pool = crate::storage::memory().await.unwrap();
+        let memory = MemoryStore::in_memory().await.unwrap();
+
+        // Webhook caller cannot deserialize from JSON.
+        assert!(serde_json::from_value::<ChatCaller>(json!({
+            "kind": "webhook",
+            "machineId": {"hook_id": "wh-1"}
+        }))
+        .is_err());
+
+        // Webhook caller is refused on any op other than SendTurn.
+        let refused = run_op(
+            &pool,
+            &memory,
+            ChatOp::ListThreads {
+                query: ThreadListQuery::default(),
+            },
+            ChatCaller::Webhook {
+                hook_id: "wh-1".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.code, "FORBIDDEN");
+
+        // Device caller is refused on UpsertMcpServer and DeleteMcpServer.
+        let refused_del = run_op(
+            &pool,
+            &memory,
+            ChatOp::DeleteMcpServer { id: "mcp-1".into() },
+            ChatCaller::Device("dev-1".into()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused_del.code, "FORBIDDEN");
+
+        // CancelTurn and ResumeStream are wired through ops::run_op.
+        let cancel_out = as_holder("mach-holder", async {
+            run_op(
+                &pool,
+                &memory,
+                ChatOp::CancelTurn {
+                    thread_id: "thr-1".into(),
+                    request_id: "req-unseen".into(),
+                },
+                ChatCaller::Owner,
+            )
+            .await
+            .unwrap()
+        })
+        .await;
+        assert_eq!(cancel_out["status"], "cancelling");
+
+        let resumed = as_holder("mach-holder", async {
+            run_op(
+                &pool,
+                &memory,
+                ChatOp::ResumeStream {
+                    thread_id: "thr-1".into(),
+                    after_seq: None,
+                },
+                ChatCaller::Device("dev-1".into()),
+            )
+            .await
+            .unwrap()
+        })
+        .await;
+        assert_eq!(resumed["state"], "idle");
     }
 }

@@ -22,6 +22,8 @@ export type SyncedMemoryDrawerProps = {
   /** Offers `thread` scope for this thread. */
   readonly threadId?: string | null;
   readonly variant: "desktop" | "mobile";
+  /** Render inline inside a parent drawer/tab without a dialog or MobileSheet wrapper. */
+  readonly embedded?: boolean;
 };
 
 const SCOPE_LABEL: Record<MemoryScope, string> = {
@@ -47,7 +49,7 @@ function memoryScopeName(memory: SyncedMemory): string {
 
 type LoadState = { readonly kind: "loading" } | { readonly kind: "ready"; readonly memories: readonly SyncedMemory[] } | { readonly kind: "error"; readonly message: string };
 
-export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding, threadId, variant, computer }: SyncedMemoryDrawerProps) {
+export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding, threadId, variant, computer, embedded = false }: SyncedMemoryDrawerProps) {
   const mobile = variant === "mobile";
   const scopes = availableMemoryScopes(threadId, projectBinding);
   const [search, setSearch] = useState("");
@@ -122,9 +124,9 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
     });
   }, [client, open, refresh]);
 
-  // Escape closes the desktop drawer (the mobile sheet owns its own Escape handling).
+  // Escape closes the desktop drawer (the mobile sheet or parent side panel owns its own Escape handling).
   useEffect(() => {
-    if (!open || mobile) return;
+    if (!open || mobile || embedded) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       if (scopeMenuOpen) {
@@ -135,7 +137,7 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [mobile, onOpenChange, open, scopeMenuOpen]);
+  }, [embedded, mobile, onOpenChange, open, scopeMenuOpen]);
 
   const onRemember = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -176,7 +178,7 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
   if (!open) return null;
 
   const body = (
-    <div data-testid="synced-memory-drawer" data-variant={variant} className={cn("flex min-h-0 flex-1 flex-col gap-3", mobile && "px-2 pb-3")}>
+    <div data-testid="synced-memory-drawer" data-variant={variant} className={cn("flex min-h-0 flex-1 flex-col gap-3", mobile && !embedded && "px-2 pb-3")}>
       <div className="flex flex-col gap-2">
         <label className="flex flex-col gap-1">
           <span className={cn("text-chat-foreground-secondary", mobile ? "text-phone-label" : "text-xs")}>Search memories</span>
@@ -375,6 +377,10 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
       </form>
     </div>
   );
+
+  if (embedded) {
+    return body;
+  }
 
   if (mobile) {
     return (

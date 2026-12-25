@@ -38,6 +38,7 @@ pub mod api;
 mod exchange;
 #[cfg(test)]
 mod exchange_tests;
+pub mod facade;
 
 pub use agent_memory::{
     append_export, export_cursor, pending_rows, record_outcomes, retry_refused, summary,
@@ -144,7 +145,7 @@ pub struct MemoryQuery {
 }
 
 /// Summary returned after merging remote memory deltas from a paired machine.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryMergeResult {
     pub applied: usize,

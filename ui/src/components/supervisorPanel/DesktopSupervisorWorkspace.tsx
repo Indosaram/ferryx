@@ -3,6 +3,8 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
 import type { ProjectMemoryActions } from "../../lib/projectMemory";
+import { DEFAULT_BOT_ID } from "../../lib/supervisorBots";
+import { setSupervisorDecisions } from "../../lib/supervisorMoodStore";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import { buildAllSessionsList, type SessionFilter, type UnifiedSessionItem } from "../../lib/supervisorPanel/allSessions";
 import type { PanelSnapshot, PrLane, WorkOrigin } from "../../lib/supervisorPanel/contract";
@@ -41,9 +43,10 @@ import { PrSection } from "./PrSection";
 import { DeliveryPill, HeldDraftIndicator, SnoozedPill, triageControlsFor, triageMenuItems, type HeldDraftControls } from "./Rows";
 import { SetupCard } from "./SetupCard";
 import { StatusGlyph } from "./StatusGlyph";
+import { SupervisorAvatar } from "./SupervisorAvatar";
 import { SupervisorEvent } from "./SupervisorEvent";
-import { SupervisorMark } from "./StatusLine";
 import { activeRuleCount, SupervisorRulesList } from "./SupervisorRulesList";
+import { SupervisorSidePanel, useSupervisorSidePanelOpen } from "./SupervisorSidePanel";
 import { TranscriptSection } from "./TranscriptSection";
 import type { GlyphState } from "./types";
 
@@ -270,7 +273,7 @@ export function DesktopSupervisorWorkspace({
 }: DesktopSupervisorWorkspaceProps) {
   const [activeSection, setActiveSection] = useState<SupervisorWorkspaceSection>(initialSection);
   const [filter, setFilter] = useState<SessionFilter>("all");
-  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useSupervisorSidePanelOpen();
   const [selectedRef, setSelectedRef] = useState<string | null>(null);
   const { ref: rootRef, width } = useElementWidth<HTMLDivElement>();
   const narrow = width !== null && width < FOLD_LEFT_PX;
@@ -281,6 +284,10 @@ export function DesktopSupervisorWorkspace({
   const listOpen = !chat && (listPinned ?? !narrow);
 
   const view = useMemo(() => (snapshot ? buildPanelView(snapshot, { nowMs }) : null), [snapshot, nowMs]);
+  const supervisorMoodId = chat?.client.botId ?? DEFAULT_BOT_ID;
+  useEffect(() => {
+    setSupervisorDecisions(supervisorMoodId, view?.decisions.length ?? 0, view?.handling.length ?? 0);
+  }, [supervisorMoodId, view?.decisions.length, view?.handling.length]);
   const controls = useSupervisorControls(actions, view?.paused ?? false);
   const { feedback } = controls;
   const allSessions = useMemo(
@@ -669,7 +676,7 @@ export function DesktopSupervisorWorkspace({
       <div data-testid="supervisor-status-line" className="flex flex-col gap-1 pb-1">
         {/* The switcher sits beside the title when it fits there and takes its own line when not. */}
         <div className="relative flex min-h-8 flex-wrap items-center gap-x-2 gap-y-1 pr-4">
-          <SupervisorMark className="size-6 rounded-lg" />
+          <SupervisorAvatar supervisorId={supervisorMoodId} size={24} className="size-6 rounded-lg" />
           <h1 className="text-sm font-semibold text-foreground">{SUPERVISOR_COPY.title}</h1>
           {switcher ? <div className="flex min-w-0 max-w-full">{switcher}</div> : null}
           <span
@@ -772,25 +779,15 @@ export function DesktopSupervisorWorkspace({
             readOnly={false}
             holderUnavailableReason={chat.holderUnavailableReason ?? (readOnly ? CHAT_HOLDER_AWAY : null)}
           />
-          {detailsOpen ? (
-            <aside
-              id="supervisor-details"
-              data-testid="supervisor-details"
-              aria-label="Supervisor details"
-              className="flex w-[360px] shrink-0 flex-col border-l border-border bg-worktree-sidebar"
-            >
-              <div className="flex h-10 shrink-0 items-center justify-between border-b border-border px-4">
-                <h2 className="text-sm font-semibold text-foreground">Details</h2>
-                <button
-                  type="button"
-                  aria-label="Close details"
-                  onClick={() => setDetailsOpen(false)}
-                  className="grid size-7 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                >
-                  <X aria-hidden className="size-4" />
-                </button>
-              </div>
-              <fieldset disabled={readOnly} className={cn(PANEL_FIELDSET, "min-h-0 flex-1 overflow-y-auto px-4 py-4 scrollbar-sleek")}>
+          <SupervisorSidePanel
+            open={detailsOpen}
+            onOpenChange={setDetailsOpen}
+            client={chat.client}
+            readOnly={readOnly}
+            computerLabel={computerLabel ?? "this computer"}
+            containerWidth={width}
+            activityContent={
+              <>
                 {workSection}
                 {prView ? <PrSection view={prView} actions={actions} checks={prChecks} status={prLane?.status} /> : null}
                 <section aria-label={SUPERVISOR_COPY.rules} className="flex flex-col gap-2">
@@ -804,9 +801,9 @@ export function DesktopSupervisorWorkspace({
                 {transcript && transcript.messages.length > 0 ? (
                   <TranscriptSection messages={transcript.messages} onExport={transcript.exportFile} />
                 ) : null}
-              </fieldset>
-            </aside>
-          ) : null}
+              </>
+            }
+          />
         </div>
       </div>
     );

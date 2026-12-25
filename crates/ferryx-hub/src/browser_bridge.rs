@@ -487,54 +487,19 @@ pub fn validate_resolved_ips(domain: &str, ips: &[IpAddr]) -> Result<()> {
 }
 
 fn is_blocked_domain(domain: &str) -> bool {
-    let domain = domain.trim_end_matches('.').to_ascii_lowercase();
-    domain.is_empty()
-        || domain == "localhost"
-        || domain.ends_with(".localhost")
-        || domain == "metadata.google.internal"
-        || domain.ends_with(".metadata.google.internal")
-        || domain == "metadata"
-        || domain == "instance-data"
+    crate::ssrf::is_blocked_domain(domain)
 }
 
 pub fn is_blocked_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_blocked_ipv4(v4),
-        IpAddr::V6(v6) => is_blocked_ipv6(v6),
-    }
-}
-
-fn is_cgnat_ipv4(addr: Ipv4Addr) -> bool {
-    let octets = addr.octets();
-    // 100.64.0.0/10 (RFC 6598 Shared Address Space / CGNAT)
-    octets[0] == 100 && (octets[1] & 0b1100_0000) == 64
+    crate::ssrf::is_blocked_ip(ip)
 }
 
 pub fn is_blocked_ipv4(addr: Ipv4Addr) -> bool {
-    let octets = addr.octets();
-    addr.is_loopback()
-        || addr.is_private()
-        || is_cgnat_ipv4(addr)
-        || addr.is_link_local()
-        || addr.is_unspecified()
-        || addr.is_broadcast()
-        || addr.is_multicast()
-        || addr.is_documentation()
-        || octets[0] == 0
-        || octets[0] >= 240
+    crate::ssrf::is_blocked_ipv4(addr)
 }
 
 pub fn is_blocked_ipv6(addr: Ipv6Addr) -> bool {
-    let segments = addr.segments();
-    let is_nat64 = segments[0] == 0x0064 && segments[1] == 0xff9b;
-    addr.is_loopback()
-        || addr.is_unspecified()
-        || addr.is_unique_local()
-        || addr.is_unicast_link_local()
-        || addr.is_multicast()
-        || addr.to_ipv4_mapped().is_some()
-        || addr.to_ipv4().is_some()
-        || is_nat64
+    crate::ssrf::is_blocked_ipv6(addr)
 }
 
 /// Validates that `raw_path` is an existing regular file strictly inside one of

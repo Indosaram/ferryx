@@ -19,6 +19,7 @@ pub enum WorkScopeKind {
     Telegram,
     Discord,
     Slack,
+    SupervisorChat,
 }
 
 impl WorkScopeKind {
@@ -36,6 +37,8 @@ impl WorkScopeKind {
             Some(Self::Discord)
         } else if scope.channel_key.starts_with("slack:") {
             Some(Self::Slack)
+        } else if scope.channel_key.starts_with("chat:") {
+            Some(Self::SupervisorChat)
         } else {
             None
         }
@@ -123,6 +126,13 @@ mod tests {
                     channel_key: "slack:T1:UBOT:C1:".into(),
                 },
             ),
+            (
+                WorkScopeKind::SupervisorChat,
+                ConversationScope {
+                    project_id: None,
+                    channel_key: "chat:thr-1".into(),
+                },
+            ),
         ];
         for (selected, scope) in &scopes {
             let mut router = WorkToolRouter::default();
@@ -179,6 +189,10 @@ mod tests {
             ConversationScope {
                 project_id: Some("project".into()),
                 channel_key: "app".into(),
+            },
+            ConversationScope {
+                project_id: None,
+                channel_key: "chat:thr-1".into(),
             },
         ] {
             let refused = router.handle(request(scope)).await.unwrap_err();

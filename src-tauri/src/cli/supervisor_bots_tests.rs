@@ -19,10 +19,10 @@ pub(crate) struct FakeDaemon {
 impl FakeDaemon {
     pub(crate) fn start(replies: Vec<DaemonResponse>) -> Self {
         let home = tempfile::tempdir().unwrap();
-        let settings = ferryx_hub::supervisor_home::MachineSupervisors {
-            hosted_bot: Some(SupervisorId::parse("home").unwrap()),
-            ..Default::default()
-        };
+        let settings = ferryx_hub::supervisor_home::MachineSupervisors::single(
+            Some(SupervisorId::parse("home").unwrap()),
+            None,
+        );
         ferryx_hub::supervisor_home::save_supervisors_in(home.path(), &settings).unwrap();
         let socket = home.path().join("d.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();

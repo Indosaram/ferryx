@@ -10,10 +10,11 @@
 //! stores HMAC-SHA256 of that hash under a random per-account key kept only in this store. A
 //! fingerprint belongs to at most one bot of the account.
 //!
-//! Which bot each machine hosts (`supervisor_hosting`, one row per machine) is what the machine
-//! last reported ([`record_hosting`]), so a stopped, standby or offline host still blocks a
-//! delete. Hosting another bot or none replaces the row, and a row counts only while its machine
-//! is enrolled in the account.
+//! Which bots each machine hosts (`supervisor_hosting`, keyed by `(user_id, machine_id,
+//! supervisor_id)`) is what the machine last reported ([`record_hosting`] /
+//! [`record_hosting_bots`]), so a stopped, standby or offline host still blocks a delete.
+//! Reporting another bot set or none replaces the machine's rows, and a row counts only while
+//! its machine is enrolled in the account.
 //!
 //! Like `account::supervisor_lease`, every function takes a connection (normally the
 //! `BEGIN IMMEDIATE` transaction from `lease_transaction`) and touches only its own tables plus
@@ -380,8 +381,30 @@ fn hosting_machines(
     Ok(machines)
 }
 
-/// Records what `machine_id` hosts now, replacing what it reported before: a live bot, or none
-/// (`None`, or a bot the account no longer has).
+fn in_savepoint<T>(
+    conn: &Connection,
+    name: &str,
+    work: impl FnOnce(&Connection) -> Result<T, BotError>,
+) -> Result<T, BotError> {
+    conn.execute_batch(&format!("SAVEPOINT {name};"))
+        .map_err(sql_error("Failed to open savepoint"))?;
+    match work(conn) {
+        Ok(value) => {
+            conn.execute_batch(&format!("RELEASE SAVEPOINT {name};"))
+                .map_err(sql_error("Failed to release savepoint"))?;
+            Ok(value)
+        }
+        Err(error) => {
+            let _ = conn.execute_batch(&format!(
+                "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name};"
+            ));
+            Err(error)
+        }
+    }
+}
+
+/// Records what single bot `machine_id` hosts now, replacing whatever it reported before: a live
+/// bot, or none (`None`, empty, or a bot the account no longer has).
 pub fn record_hosting(
     conn: &Connection,
     user_id: &str,
@@ -390,23 +413,66 @@ pub fn record_hosting(
 ) -> Result<(), BotError> {
     ensure_registry(conn)?;
     let live = match supervisor_id {
-        Some(bot) if is_live(conn, user_id, bot)? => Some(bot),
+        Some(bot) if !bot.is_empty() && is_live(conn, user_id, bot)? => Some(bot),
         _ => None,
     };
-    match live {
-        Some(bot) => conn.execute(
-            "INSERT INTO supervisor_hosting (user_id, machine_id, supervisor_id) \
-             VALUES (?1, ?2, ?3) \
-             ON CONFLICT(user_id, machine_id) DO UPDATE SET supervisor_id = excluded.supervisor_id",
-            params![user_id, machine_id, bot],
-        ),
-        None => conn.execute(
+    in_savepoint(conn, "fx_record_hosting", |conn| {
+        conn.execute(
             "DELETE FROM supervisor_hosting WHERE user_id = ?1 AND machine_id = ?2",
             params![user_id, machine_id],
-        ),
+        )
+        .map_err(sql_error("Failed to clear the hosted supervisor bots"))?;
+        if let Some(bot) = live {
+            conn.execute(
+                "INSERT OR IGNORE INTO supervisor_hosting (user_id, machine_id, supervisor_id) \
+                 VALUES (?1, ?2, ?3)",
+                params![user_id, machine_id, bot],
+            )
+            .map_err(sql_error("Failed to record the hosted supervisor bot"))?;
+        }
+        Ok(())
+    })
+}
+
+/// Records the full set of supervisor bots `machine_id` hosts now, validating each id,
+/// deduplicating in order, skipping any valid id that is no longer live, and atomically
+/// replacing `(user_id, machine_id)` rows in `supervisor_hosting`.
+pub fn record_hosting_bots(
+    conn: &Connection,
+    user_id: &str,
+    machine_id: &str,
+    supervisor_ids: &[String],
+) -> Result<(), BotError> {
+    ensure_registry(conn)?;
+    if supervisor_ids.len() > MAX_BOTS_PER_ACCOUNT {
+        return Err(BotError::LimitReached);
     }
-    .map_err(sql_error("Failed to record the hosted supervisor bot"))?;
-    Ok(())
+    let mut live_ids: Vec<&str> = Vec::with_capacity(supervisor_ids.len());
+    for raw in supervisor_ids {
+        let id = raw.as_str();
+        if !is_valid_supervisor_id(id) {
+            return Err(BotError::InvalidId);
+        }
+        if !live_ids.contains(&id) && is_live(conn, user_id, id)? {
+            live_ids.push(id);
+        }
+    }
+    in_savepoint(conn, "fx_record_hosting_bots", |conn| {
+        conn.execute(
+            "DELETE FROM supervisor_hosting WHERE user_id = ?1 AND machine_id = ?2",
+            params![user_id, machine_id],
+        )
+        .map_err(sql_error("Failed to clear the hosted supervisor bots"))?;
+        for bot in live_ids {
+            conn.execute(
+                "INSERT OR IGNORE INTO supervisor_hosting (user_id, machine_id, supervisor_id) \
+                 VALUES (?1, ?2, ?3)",
+                params![user_id, machine_id, bot],
+            )
+            .map_err(sql_error("Failed to record a hosted supervisor bot"))?;
+        }
+        Ok(())
+    })
 }
 
 /// Every live bot of the account with its holder, `default` first.
@@ -1438,5 +1504,218 @@ mod tests {
         let current: AccountStore =
             serde_json::from_value(serde_json::to_value(&store).unwrap()).unwrap();
         assert_eq!(current, store);
+    }
+
+    #[test]
+    fn record_hosting_bots_tracks_multiple_bots_on_one_machine_and_preserves_default_protection() {
+        let dir = seeded();
+        tx(dir.path(), |c| create(c, USER, "work", T0)).unwrap();
+        tx(dir.path(), |c| create(c, USER, "lab", T0)).unwrap();
+
+        // One machine hosts both `default` and `work` (with duplicate `work` deduplicated).
+        tx(dir.path(), |c| {
+            record_hosting_bots(
+                c,
+                USER,
+                A,
+                &[
+                    DEFAULT_SUPERVISOR_ID.to_string(),
+                    "work".to_string(),
+                    "work".to_string(),
+                ],
+            )
+        })
+        .unwrap();
+
+        let bots = tx(dir.path(), |c| list(c, USER, T0)).unwrap();
+        let hosted_by = |id: &str| {
+            bots.iter()
+                .find(|entry| entry.supervisor_id == id)
+                .expect("bot listed")
+                .hosted_by
+                .clone()
+        };
+        assert_eq!(hosted_by(DEFAULT_SUPERVISOR_ID), vec![A.to_string()]);
+        assert_eq!(hosted_by("work"), vec![A.to_string()]);
+        assert_eq!(hosted_by("lab"), Vec::<String>::new());
+
+        // `work` is blocked from deletion while hosted; `default` always returns DefaultProtected.
+        assert_eq!(
+            tx(dir.path(), |c| delete(c, USER, "work", T0)),
+            Err(BotError::Hosted {
+                holder_machine_id: A.into()
+            })
+        );
+        assert_eq!(
+            tx(dir.path(), |c| delete(c, USER, DEFAULT_SUPERVISOR_ID, T0)),
+            Err(BotError::DefaultProtected)
+        );
+
+        // An invalid id is refused atomically without disturbing existing hosted rows.
+        assert_eq!(
+            tx(dir.path(), |c| {
+                record_hosting_bots(c, USER, A, &["lab".to_string(), "Bad Id".to_string()])
+            }),
+            Err(BotError::InvalidId)
+        );
+        assert_eq!(
+            tx(dir.path(), |c| holder_lookup(c, USER, "work", T0))
+                .unwrap()
+                .hosted_by,
+            vec![A.to_string()]
+        );
+
+        // Replacing the set with `[lab]` frees `work` while keeping `lab` hosted.
+        tx(dir.path(), |c| {
+            record_hosting_bots(c, USER, A, &["lab".to_string()])
+        })
+        .unwrap();
+        assert_eq!(
+            tx(dir.path(), |c| holder_lookup(
+                c,
+                USER,
+                DEFAULT_SUPERVISOR_ID,
+                T0
+            ))
+            .unwrap()
+            .hosted_by,
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            tx(dir.path(), |c| delete(c, USER, DEFAULT_SUPERVISOR_ID, T0)),
+            Err(BotError::DefaultProtected),
+            "default stays protected even when unhosted"
+        );
+        tx(dir.path(), |c| delete(c, USER, "work", T0)).expect("work is no longer hosted");
+        assert_eq!(
+            tx(dir.path(), |c| holder_lookup(c, USER, "lab", T0))
+                .unwrap()
+                .hosted_by,
+            vec![A.to_string()]
+        );
+
+        // Passing a deleted bot alongside a live bot records only the live one.
+        tx(dir.path(), |c| {
+            record_hosting_bots(
+                c,
+                USER,
+                A,
+                &[
+                    DEFAULT_SUPERVISOR_ID.to_string(),
+                    "work".to_string(),
+                    "lab".to_string(),
+                ],
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            tx(dir.path(), |c| holder_lookup(
+                c,
+                USER,
+                DEFAULT_SUPERVISOR_ID,
+                T0
+            ))
+            .unwrap()
+            .hosted_by,
+            vec![A.to_string()]
+        );
+        assert_eq!(
+            tx(dir.path(), |c| holder_lookup(c, USER, "lab", T0))
+                .unwrap()
+                .hosted_by,
+            vec![A.to_string()]
+        );
+
+        // Single-bot `record_hosting` replaces the multi-bot set cleanly (backward compat).
+        tx(dir.path(), |c| record_hosting(c, USER, A, Some("lab"))).unwrap();
+        assert_eq!(
+            tx(dir.path(), |c| holder_lookup(
+                c,
+                USER,
+                DEFAULT_SUPERVISOR_ID,
+                T0
+            ))
+            .unwrap()
+            .hosted_by,
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            tx(dir.path(), |c| holder_lookup(c, USER, "lab", T0))
+                .unwrap()
+                .hosted_by,
+            vec![A.to_string()]
+        );
+
+        // Empty list clears all hosted rows for the machine.
+        tx(dir.path(), |c| record_hosting_bots(c, USER, A, &[])).unwrap();
+        assert_eq!(
+            tx(dir.path(), |c| holder_lookup(c, USER, "lab", T0))
+                .unwrap()
+                .hosted_by,
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn v10_to_v11_upgrade_preserves_existing_hosting_rows_and_accepts_multi_bot() {
+        let dir = seeded();
+        let db_path = crate::account::store::store_sqlite::sqlite_store_path(dir.path());
+        // Simulate a v10 database by recreating `supervisor_hosting` with the v9/v10 PK and
+        // setting user_version = 10.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "DROP TABLE supervisor_hosting;
+                 CREATE TABLE supervisor_hosting (
+                     user_id TEXT NOT NULL,
+                     machine_id TEXT NOT NULL,
+                     supervisor_id TEXT NOT NULL,
+                     PRIMARY KEY (user_id, machine_id)
+                 );
+                 INSERT INTO supervisor_hosting (user_id, machine_id, supervisor_id)
+                     VALUES ('u1', 'mach-a', 'default');
+                 PRAGMA user_version = 10;",
+            )
+            .unwrap();
+        }
+        // Opening through the store migrates v10 -> v11 while preserving `(u1, mach-a, default)`.
+        tx(dir.path(), |c| create(c, USER, "work", T0)).unwrap();
+        assert_eq!(
+            tx(dir.path(), |c| holder_lookup(
+                c,
+                USER,
+                DEFAULT_SUPERVISOR_ID,
+                T0
+            ))
+            .unwrap()
+            .hosted_by,
+            vec![A.to_string()]
+        );
+        tx(dir.path(), |c| {
+            record_hosting_bots(
+                c,
+                USER,
+                A,
+                &[DEFAULT_SUPERVISOR_ID.to_string(), "work".to_string()],
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            tx(dir.path(), |c| holder_lookup(
+                c,
+                USER,
+                DEFAULT_SUPERVISOR_ID,
+                T0
+            ))
+            .unwrap()
+            .hosted_by,
+            vec![A.to_string()]
+        );
+        assert_eq!(
+            tx(dir.path(), |c| holder_lookup(c, USER, "work", T0))
+                .unwrap()
+                .hosted_by,
+            vec![A.to_string()]
+        );
     }
 }

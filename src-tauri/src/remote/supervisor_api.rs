@@ -768,6 +768,12 @@ pub(crate) fn service_refusal(
         );
         details.insert("holderLabel".into(), serde_json::json!(holder_label));
     }
+    if let Some(user_message) = &failure.user_message {
+        details.insert("userMessage".into(), serde_json::json!(user_message));
+    }
+    if let Some(action) = &failure.action {
+        details.insert("action".into(), serde_json::json!(action));
+    }
     machine_error_with_details(status, &failure.code, &failure.message, details)
 }
 
@@ -1399,5 +1405,53 @@ pub(crate) async fn checkpoint_answer(
             "no supervisor checkpoint",
             serde_json::Map::new(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod service_refusal_tests {
+    use super::*;
+    use ferryx_hub::supervisor::request::{ErrorAction, RequestFailure};
+
+    #[tokio::test]
+    async fn service_refusal_serializes_user_message_and_action_in_details() {
+        let failure = RequestFailure::new("HARNESS_IN_USE", "harness h-1 is running a turn")
+            .with_user_message("Stop the active turn before removing this harness.")
+            .with_action(ErrorAction::OpenSettings {
+                section: "harnesses".into(),
+                label: "Open harnesses".into(),
+            });
+
+        let response = service_refusal(&failure);
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body bytes");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(body["error"]["code"], "HARNESS_IN_USE");
+        assert_eq!(body["error"]["message"], "harness h-1 is running a turn");
+        assert_eq!(
+            body["error"]["details"]["userMessage"],
+            "Stop the active turn before removing this harness."
+        );
+        assert_eq!(
+            body["error"]["details"]["action"],
+            serde_json::json!({
+                "kind": "openSettings",
+                "section": "harnesses",
+                "label": "Open harnesses"
+            })
+        );
+
+        let plain = RequestFailure::new("NOT_FOUND", "missing thread");
+        let plain_response = service_refusal(&plain);
+        assert_eq!(plain_response.status(), StatusCode::NOT_FOUND);
+        let plain_bytes = axum::body::to_bytes(plain_response.into_body(), usize::MAX)
+            .await
+            .expect("plain body bytes");
+        let plain_body: serde_json::Value =
+            serde_json::from_slice(&plain_bytes).expect("plain json");
+        assert!(plain_body["error"]["details"].get("userMessage").is_none());
+        assert!(plain_body["error"]["details"].get("action").is_none());
     }
 }

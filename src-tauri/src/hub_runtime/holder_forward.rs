@@ -444,6 +444,10 @@ pub(crate) async fn forward(
         call,
         HolderCall::Chat(ferryx_hub::supervisor_chat::ops::ChatOp::CancelTurn { .. })
     );
+    let resumes_a_stream = matches!(
+        call,
+        HolderCall::Chat(ferryx_hub::supervisor_chat::ops::ChatOp::ResumeStream { .. })
+    );
     let seen = match route.link.seen_from(route.holder) {
         Some(seen) if !read_snapshot => seen,
         _ => {
@@ -462,6 +466,16 @@ pub(crate) async fn forward(
         .map_err(|failure| {
             if stops_a_turn && failure.code == "INVALID_REQUEST" {
                 stop_unsupported(route.holder)
+            } else if resumes_a_stream && failure.code == "INVALID_REQUEST" {
+                // Older holder predates `resumeStream` and answers 400 INVALID_REQUEST: preserve
+                // `INVALID_REQUEST` (status 400) cleanly so UI clients silently fall back to
+                // `threadDetail` + `threadEvents` without surfacing a fatal connection error.
+                let mut mapped = RequestFailure::new("INVALID_REQUEST", failure.message);
+                mapped.status = 400;
+                mapped.holder = failure.holder;
+                mapped.user_message = failure.user_message;
+                mapped.action = failure.action;
+                mapped
             } else {
                 failure
             }
@@ -672,4 +686,60 @@ pub(crate) async fn holder_snapshot(route: &HolderRoute<'_>, mut local: Value) -
         );
     }
     local
+}
+
+#[cfg(test)]
+mod resume_stream_tests {
+    use super::*;
+    use crate::hub_runtime::holder_link::tests::{holder, host, FakeAccount, FakeHosts};
+    use crate::paired_host::client::ClientError;
+    use crate::paired_host::inventory::AuthStatus;
+    use ferryx_hub::supervisor_chat::ops::ChatOp;
+
+    #[tokio::test]
+    async fn resume_stream_invalid_request_from_older_holder_stays_400_invalid_request() {
+        let link = HolderLink::new();
+        let hosts = FakeHosts::default();
+        hosts.hosts.lock().push(host("mach-b", AuthStatus::Paired));
+        let holder = holder();
+        link.set_seen(HolderSeen {
+            holder: holder.machine_id.clone(),
+            names: HolderNames::default(),
+            snapshot: json!({}),
+            reached_at_ms: 1,
+        });
+        hosts.replies.lock().push_back(Err(ClientError {
+            code: "INVALID_REQUEST".into(),
+            machine_error: Some(Box::new(crate::remote::machine_protocol::MachineError {
+                code: "INVALID_REQUEST".into(),
+                message: "unknown chat op `resumeStream`".into(),
+                retryable: false,
+                request_id: "req-old".into(),
+                details: serde_json::Map::new(),
+            })),
+            request_id: None,
+            ambiguous: false,
+        }));
+        let account = FakeAccount {
+            session: true,
+            grants: parking_lot::Mutex::new(Vec::new()),
+        };
+        let route = HolderRoute {
+            link: &link,
+            holder: &holder,
+            hosts: &hosts,
+            account: &account,
+        };
+        let failure = forward(
+            &route,
+            HolderCall::Chat(ChatOp::ResumeStream {
+                thread_id: "thr-1".into(),
+                after_seq: Some(4),
+            }),
+        )
+        .await
+        .expect_err("older holder rejects unknown op");
+        assert_eq!(failure.code, "INVALID_REQUEST");
+        assert_eq!(failure.status, 400);
+    }
 }

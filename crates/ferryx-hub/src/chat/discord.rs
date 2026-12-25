@@ -478,7 +478,17 @@ pub async fn apply_dispatch(
                 super::approval::answer_op(click, &format!("discord-approval-{}", click.prompt_id));
             control.execute(None, op).await?;
         }
-        DiscordDispatch::Command { data, .. } => {
+        DiscordDispatch::Command { name, data } => {
+            let owner = owner_id.trim();
+            let caller = crate::discord_surface::interaction_user(data);
+            if owner.is_empty() || caller.is_none_or(|id| id.to_string() != owner) {
+                tracing::warn!(
+                    command = %name,
+                    caller = ?caller,
+                    "ignoring discord command from non-owner"
+                );
+                return Ok(DiscordDispatch::Ignore);
+            }
             let text = answer_command(pool, data, control).await?;
             if !text.is_empty() {
                 sqlx::query(
@@ -1285,5 +1295,117 @@ mod tests {
             assert!(rate.reserve("C", start).is_zero());
         }
         assert_eq!(rate.reserve("C", start), std::time::Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn apply_dispatch_rejects_non_owner_commands_and_allows_owner() {
+        let pool = crate::storage::memory().await.unwrap();
+        let profiles = super::super::router::ProfileRouter::default();
+        let control = crate::agent_control::RecordingControl::default();
+        issue_pairing(&pool, "discord", "pending-user", "654321")
+            .await
+            .unwrap();
+
+        let guild_pair_from = |user_id: &str| {
+            json!({
+                "op": 0,
+                "t": "INTERACTION_CREATE",
+                "d": {
+                    "type": 2,
+                    "member": {"user": {"id": user_id}},
+                    "data": {"name": "pair", "options": [{"name": "code", "value": "654321"}]}
+                }
+            })
+        };
+
+        // Non-owner command must be ignored with zero side effects.
+        let rejected = apply_dispatch(
+            &pool,
+            &guild_pair_from("999"),
+            "meta-1",
+            "42",
+            &profiles,
+            &control,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rejected, DiscordDispatch::Ignore);
+
+        // Missing caller identity must also be rejected.
+        let anonymous = json!({
+            "op": 0,
+            "t": "INTERACTION_CREATE",
+            "d": {
+                "type": 2,
+                "data": {"name": "status"}
+            }
+        });
+        assert_eq!(
+            apply_dispatch(&pool, &anonymous, "meta-1", "42", &profiles, &control)
+                .await
+                .unwrap(),
+            DiscordDispatch::Ignore
+        );
+
+        // Unconfigured (empty) owner_id must fail closed.
+        assert_eq!(
+            apply_dispatch(
+                &pool,
+                &guild_pair_from("42"),
+                "meta-1",
+                "",
+                &profiles,
+                &control
+            )
+            .await
+            .unwrap(),
+            DiscordDispatch::Ignore
+        );
+
+        let outbox_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(outbox_before, 0);
+
+        // Matching owner (guild member.user.id) executes `/pair` and consumes the code.
+        let accepted = apply_dispatch(
+            &pool,
+            &guild_pair_from("42"),
+            "meta-1",
+            "42",
+            &profiles,
+            &control,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            accepted,
+            DiscordDispatch::Command { ref name, .. } if name == "pair"
+        ));
+        assert!(consume_pairing(&pool, "654321").await.unwrap().is_none());
+
+        // Matching owner in DM (`user.id`) also succeeds.
+        let dm_status = json!({
+            "op": 0,
+            "t": "INTERACTION_CREATE",
+            "d": {
+                "type": 2,
+                "user": {"id": "42"},
+                "data": {"name": "status"}
+            }
+        });
+        let dm_accepted = apply_dispatch(&pool, &dm_status, "meta-1", "42", &profiles, &control)
+            .await
+            .unwrap();
+        assert!(matches!(
+            dm_accepted,
+            DiscordDispatch::Command { ref name, .. } if name == "status"
+        ));
+        let outbox_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(outbox_after, 2);
     }
 }

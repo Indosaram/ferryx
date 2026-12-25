@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
-import type { CancelTurnResult, ChatEvent, ChatResult } from "../../lib/supervisorChatTypes";
+import type { CancelTurnResult, ChatEvent, ChatResult, SupervisorToolCall } from "../../lib/supervisorChatTypes";
+import { observeSupervisorChatEvent, resetSupervisorStreaming } from "../../lib/supervisorMoodStore";
 import type { ActivityState } from "./MobileChatComponents";
 
 export interface UseStreamingTurnOptions {
@@ -9,7 +10,7 @@ export interface UseStreamingTurnOptions {
   supervisorId: string;
   /** Active thread id (null/undefined when no thread is selected). */
   threadId: string | null | undefined;
-  /** Called when an authoritative turnAssistant/turnError settles or fallback detects new threadEvents. */
+  /** Called when an authoritative turnAssistant/turnError/turnCancelled settles or fallback detects new threadEvents. */
   onReconcile?: () => void;
   /** Polling interval in ms for threadEvents fallback after socket drop (default: 2000). */
   fallbackPollMs?: number;
@@ -19,6 +20,7 @@ export interface UseStreamingTurnOptions {
 
 export interface UseStreamingTurnResult {
   streamingText: string;
+  streamingToolCalls: readonly SupervisorToolCall[];
   activeTurnId: string | null;
   activeRequestId: string | null;
   activityState: ActivityState;
@@ -38,8 +40,12 @@ export interface UseStreamingTurnResult {
 interface ThreadStreamEntry {
   turnId: string | null;
   requestId: string | null;
+  epoch: number;
+  settledTurnIds: Set<string>;
   deltasBySeq: Map<number, string>;
+  toolCallsById: Map<string, SupervisorToolCall>;
   streamingText: string;
+  lastSeq: number | null;
   activityState: ActivityState;
   activityLabel: string | undefined;
   isStopping: boolean;
@@ -53,8 +59,12 @@ function emptyEntry(): ThreadStreamEntry {
   return {
     turnId: null,
     requestId: null,
+    epoch: 0,
+    settledTurnIds: new Set(),
     deltasBySeq: new Map(),
+    toolCallsById: new Map(),
     streamingText: "",
+    lastSeq: null,
     activityState: "idle",
     activityLabel: undefined,
     isStopping: false,
@@ -63,6 +73,37 @@ function emptyEntry(): ThreadStreamEntry {
     lastCancelResult: null,
     lastFallbackEventCount: 0,
   };
+}
+
+function recordSettledTurn(entry: ThreadStreamEntry, turnId: string | null | undefined): void {
+  if (!turnId) return;
+  if (entry.settledTurnIds.size >= 32) {
+    entry.settledTurnIds.clear();
+  }
+  entry.settledTurnIds.add(turnId);
+}
+
+function hasActiveToolCall(toolCallsById: Map<string, SupervisorToolCall>): boolean {
+  for (const call of toolCallsById.values()) {
+    if (call.status === "running" || call.status === "pending" || call.status === "in_progress") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function eventTurnId(event: ChatEvent): string | null {
+  switch (event.kind) {
+    case "turnDelta":
+    case "toolCallUpdated":
+    case "activityChanged":
+    case "turnAssistant":
+    case "turnCancelled":
+    case "turnError":
+      return event.turnId ?? null;
+    default:
+      return null;
+  }
 }
 
 function scopeKey(supervisorId: string, threadId: string): string {
@@ -81,6 +122,7 @@ function assembleDeltas(deltasBySeq: Map<number, string>): string {
 
 interface Snapshot {
   streamingText: string;
+  streamingToolCalls: readonly SupervisorToolCall[];
   activeTurnId: string | null;
   activeRequestId: string | null;
   activityState: ActivityState;
@@ -92,10 +134,14 @@ interface Snapshot {
 }
 
 function snapshotOf(entry: ThreadStreamEntry): Snapshot {
+  const streamingToolCalls = Array.from(entry.toolCallsById.values());
   const isStreaming =
-    entry.streamingText.length > 0 || entry.activityState !== "idle";
+    entry.streamingText.length > 0 ||
+    entry.activityState !== "idle" ||
+    streamingToolCalls.length > 0;
   return {
     streamingText: entry.streamingText,
+    streamingToolCalls,
     activeTurnId: entry.turnId,
     activeRequestId: entry.requestId,
     activityState: entry.activityState,
@@ -108,6 +154,16 @@ function snapshotOf(entry: ThreadStreamEntry): Snapshot {
 }
 
 const EMPTY_SNAPSHOT: Snapshot = snapshotOf(emptyEntry());
+
+function isOlderHolderResumeUnsupported(code: string, status: number | null): boolean {
+  return (
+    code === "INVALID_REQUEST" ||
+    code === "NOT_FOUND" ||
+    code === "OP_UNAVAILABLE" ||
+    status === 400 ||
+    status === 404
+  );
+}
 
 export function useStreamingTurn({
   client,
@@ -170,25 +226,28 @@ export function useStreamingTurn({
     }
   }, []);
 
-  useEffect(() => {
-    if (!threadId || !activeKey) return;
-    const currentKey = activeKey;
+  const applyChatEvent = useCallback(
+    (currentKey: string, currentThreadId: string, event: ChatEvent): { terminal: boolean } => {
+      observeSupervisorChatEvent(supervisorId, event);
 
-    const unsubscribe = client.subscribe((event: ChatEvent) => {
       if (event.kind === "turnDelta") {
-        if (event.threadId !== threadId) return;
+        if (event.threadId !== currentThreadId) return { terminal: false };
         const entry = getOrCreateEntry(currentKey);
         if (entry.turnId !== null && entry.turnId !== event.turnId) {
+          entry.epoch += 1;
           entry.deltasBySeq.clear();
+          entry.toolCallsById.clear();
           entry.streamingText = "";
+          entry.lastSeq = null;
           entry.lastError = null;
           entry.isStopping = false;
           entry.stopInFlight = false;
         }
         entry.turnId = event.turnId;
         entry.requestId = event.requestId;
+        entry.lastSeq = entry.lastSeq === null ? event.seq : Math.max(entry.lastSeq, event.seq);
         if (entry.deltasBySeq.has(event.seq)) {
-          return;
+          return { terminal: false };
         }
         entry.deltasBySeq.set(event.seq, event.delta);
         entry.streamingText = assembleDeltas(entry.deltasBySeq);
@@ -196,38 +255,83 @@ export function useStreamingTurn({
           entry.activityState = "thinking";
         }
         commitIfActive(currentKey, entry);
-        return;
+        return { terminal: false };
       }
 
-      if (event.kind === "activityChanged") {
-        if (event.threadId !== threadId) return;
+      if (event.kind === "toolCallUpdated") {
+        if (event.threadId !== currentThreadId) return { terminal: false };
         const entry = getOrCreateEntry(currentKey);
         if (entry.turnId !== null && entry.turnId !== event.turnId) {
+          entry.epoch += 1;
           entry.deltasBySeq.clear();
+          entry.toolCallsById.clear();
           entry.streamingText = "";
-          entry.requestId = null;
+          entry.lastSeq = null;
           entry.lastError = null;
           entry.isStopping = false;
           entry.stopInFlight = false;
         }
         entry.turnId = event.turnId;
-        entry.activityState = event.state;
-        entry.activityLabel = event.label;
-        if (event.state === "idle") {
+        entry.requestId = event.requestId;
+        entry.lastSeq = entry.lastSeq === null ? event.seq : Math.max(entry.lastSeq, event.seq);
+        entry.toolCallsById.set(event.callId, {
+          callId: event.callId,
+          name: event.name,
+          status: event.status,
+          summary: event.summary ?? null,
+          ok: event.ok ?? null,
+        });
+        if (event.status === "running" || event.status === "pending" || event.status === "in_progress") {
+          entry.activityState = "running_tool";
+          entry.activityLabel = event.name;
+        } else if (entry.activityState === "running_tool" && !hasActiveToolCall(entry.toolCallsById)) {
+          entry.activityState = "thinking";
+          entry.activityLabel = undefined;
+        } else if (entry.activityState === "idle") {
+          entry.activityState = "thinking";
+        }
+        commitIfActive(currentKey, entry);
+        return { terminal: false };
+      }
+
+      if (event.kind === "activityChanged") {
+        if (event.threadId !== currentThreadId) return { terminal: false };
+        const entry = getOrCreateEntry(currentKey);
+        if (entry.turnId !== null && entry.turnId !== event.turnId) {
+          entry.epoch += 1;
+          entry.deltasBySeq.clear();
+          entry.toolCallsById.clear();
+          entry.streamingText = "";
+          entry.requestId = null;
+          entry.lastSeq = null;
+          entry.lastError = null;
           entry.isStopping = false;
           entry.stopInFlight = false;
         }
+        entry.activityState = event.state;
+        entry.activityLabel = event.label;
+        if (event.state === "idle") {
+          entry.turnId = null;
+          entry.isStopping = false;
+          entry.stopInFlight = false;
+        } else {
+          entry.turnId = event.turnId;
+        }
         commitIfActive(currentKey, entry);
-        return;
+        return { terminal: false };
       }
 
       if (event.kind === "turnAssistant") {
-        if (event.threadId !== threadId) return;
+        if (event.threadId !== currentThreadId) return { terminal: false };
         const entry = getOrCreateEntry(currentKey);
+        entry.epoch += 1;
+        recordSettledTurn(entry, event.turnId);
         entry.deltasBySeq.clear();
+        entry.toolCallsById.clear();
         entry.streamingText = "";
         entry.turnId = null;
         entry.requestId = null;
+        entry.lastSeq = null;
         entry.activityState = "idle";
         entry.activityLabel = undefined;
         entry.isStopping = false;
@@ -235,16 +339,41 @@ export function useStreamingTurn({
         entry.lastError = null;
         commitIfActive(currentKey, entry);
         onReconcileRef.current?.();
-        return;
+        return { terminal: true };
       }
 
-      if (event.kind === "turnError") {
-        if (event.threadId !== threadId) return;
+      if (event.kind === "turnCancelled") {
+        if (event.threadId !== currentThreadId) return { terminal: false };
         const entry = getOrCreateEntry(currentKey);
+        entry.epoch += 1;
+        recordSettledTurn(entry, event.turnId);
         entry.deltasBySeq.clear();
+        entry.toolCallsById.clear();
         entry.streamingText = "";
         entry.turnId = null;
         entry.requestId = null;
+        entry.lastSeq = null;
+        entry.activityState = "idle";
+        entry.activityLabel = undefined;
+        entry.isStopping = false;
+        entry.stopInFlight = false;
+        entry.lastError = null;
+        commitIfActive(currentKey, entry);
+        onReconcileRef.current?.();
+        return { terminal: true };
+      }
+
+      if (event.kind === "turnError") {
+        if (event.threadId !== currentThreadId) return { terminal: false };
+        const entry = getOrCreateEntry(currentKey);
+        entry.epoch += 1;
+        recordSettledTurn(entry, event.turnId);
+        entry.deltasBySeq.clear();
+        entry.toolCallsById.clear();
+        entry.streamingText = "";
+        entry.turnId = null;
+        entry.requestId = null;
+        entry.lastSeq = null;
         entry.activityState = "idle";
         entry.activityLabel = undefined;
         entry.isStopping = false;
@@ -252,13 +381,128 @@ export function useStreamingTurn({
         entry.lastError = event.error;
         commitIfActive(currentKey, entry);
         onReconcileRef.current?.();
+        return { terminal: true };
       }
+
+      return { terminal: false };
+    },
+    [commitIfActive, getOrCreateEntry, supervisorId],
+  );
+
+  useEffect(() => {
+    if (!threadId || !activeKey) return;
+    const currentKey = activeKey;
+    const currentThreadId = threadId;
+
+    const unsubscribe = client.subscribe((event: ChatEvent) => {
+      applyChatEvent(currentKey, currentThreadId, event);
     });
 
     return () => {
       unsubscribe();
     };
-  }, [activeKey, client, commitIfActive, getOrCreateEntry, threadId]);
+  }, [activeKey, applyChatEvent, client, threadId]);
+
+  // On socket reconnect, resume missed frames via ResumeStream(afterSeq) and fall back silently
+  // to threadDetail/threadEvents reconciliation when talking to an older holder (400/404).
+  const needsResumeRef = useRef(!socketConnected);
+  useEffect(() => {
+    if (!socketConnected) {
+      needsResumeRef.current = true;
+      return;
+    }
+    if (!needsResumeRef.current || !threadId || !activeKey) return;
+    needsResumeRef.current = false;
+    if (typeof client.resumeStream !== "function") return;
+
+    const currentKey = activeKey;
+    const currentThreadId = threadId;
+    const entry = getOrCreateEntry(currentKey);
+    const startEpoch = entry.epoch;
+    const afterSeq = entry.lastSeq ?? undefined;
+    const hadInFlight =
+      entry.streamingText.length > 0 ||
+      entry.activityState !== "idle" ||
+      entry.toolCallsById.size > 0;
+    let cancelled = false;
+
+    void client.resumeStream(currentThreadId, afterSeq).then((res) => {
+      if (cancelled || !mountedRef.current) return;
+      if (!res.ok) {
+        if (isOlderHolderResumeUnsupported(res.error.code, res.error.status)) {
+          onReconcileRef.current?.();
+        }
+        return;
+      }
+
+      const snap = res.value;
+      const beforeReplay = getOrCreateEntry(currentKey);
+      const epochAdvanced = beforeReplay.epoch !== startEpoch;
+      const snapTurnSettled = Boolean(snap.turnId && beforeReplay.settledTurnIds.has(snap.turnId));
+      const liveMovedToNewerTurn = Boolean(
+        beforeReplay.turnId && snap.turnId && beforeReplay.turnId !== snap.turnId,
+      );
+      if (epochAdvanced || snapTurnSettled || liveMovedToNewerTurn) {
+        if (snap.gap) {
+          onReconcileRef.current?.();
+        }
+        return;
+      }
+
+      const ordered = [...snap.frames].sort((a, b) => a.seq - b.seq);
+      let sawTerminal = false;
+      for (const frame of ordered) {
+        const tid = eventTurnId(frame.event);
+        if (tid && getOrCreateEntry(currentKey).settledTurnIds.has(tid)) {
+          continue;
+        }
+        const outcome = applyChatEvent(currentKey, currentThreadId, frame.event);
+        if (outcome.terminal) sawTerminal = true;
+      }
+
+      const latestEntry = getOrCreateEntry(currentKey);
+      if (snap.state === "setting_up" || snap.state === "streaming") {
+        if (
+          !sawTerminal &&
+          latestEntry.epoch === startEpoch &&
+          (!snap.turnId || !latestEntry.settledTurnIds.has(snap.turnId))
+        ) {
+          if (snap.turnId) latestEntry.turnId = snap.turnId;
+          if (snap.requestId) latestEntry.requestId = snap.requestId;
+          if (snap.lastSeq > (latestEntry.lastSeq ?? -1)) {
+            latestEntry.lastSeq = snap.lastSeq;
+          }
+          if (latestEntry.activityState === "idle") {
+            latestEntry.activityState = "thinking";
+          }
+          commitIfActive(currentKey, latestEntry);
+        }
+      } else if (snap.state === "idle" && hadInFlight && !sawTerminal && latestEntry.epoch === startEpoch) {
+        latestEntry.deltasBySeq.clear();
+        latestEntry.toolCallsById.clear();
+        latestEntry.streamingText = "";
+        latestEntry.turnId = null;
+        latestEntry.requestId = null;
+        latestEntry.lastSeq = null;
+        latestEntry.activityState = "idle";
+        latestEntry.activityLabel = undefined;
+        latestEntry.isStopping = false;
+        latestEntry.stopInFlight = false;
+        commitIfActive(currentKey, latestEntry);
+        resetSupervisorStreaming(supervisorId);
+        onReconcileRef.current?.();
+        return;
+      }
+
+      if (snap.gap && !sawTerminal) {
+        onReconcileRef.current?.();
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeKey, applyChatEvent, client, commitIfActive, getOrCreateEntry, socketConnected, supervisorId, threadId]);
 
   const usingFallback = Boolean(threadId) && !socketConnected;
 
@@ -292,7 +536,7 @@ export function useStreamingTurn({
       cancelled = true;
       clearInterval(timer);
     };
-  }, [activeKey, client, fallbackPollMs, getOrCreateEntry, threadId, usingFallback]);
+  }, [activeKey, client, fallbackPollMs, getOrCreateEntry, supervisorId, threadId, usingFallback]);
 
   const cancelTurn = useCallback(
     async (
@@ -335,7 +579,7 @@ export function useStreamingTurn({
         }
       } else {
         entry.isStopping = false;
-        entry.lastError = res.error.message;
+        entry.lastError = res.error.userMessage ?? res.error.message;
       }
       commitIfActive(key, entry);
       return res;

@@ -1426,10 +1426,7 @@ fn mcp_and_cli_resolve_the_hosted_bots_lease_file_and_fail_closed() {
     let work = SupervisorId::parse("work").unwrap();
     save_supervisors_in(
         home.path(),
-        &MachineSupervisors {
-            hosted_bot: Some(work.clone()),
-            memory_sync_group: None,
-        },
+        &MachineSupervisors::single(Some(work.clone()), None),
     )
     .unwrap();
     let work_path = remote.path().join("supervisor-lease-work.json");
@@ -1481,10 +1478,7 @@ fn mcp_and_cli_resolve_the_hosted_bots_lease_file_and_fail_closed() {
     let unhosted_home = tempfile::tempdir().unwrap();
     save_supervisors_in(
         unhosted_home.path(),
-        &MachineSupervisors {
-            hosted_bot: None,
-            memory_sync_group: None,
-        },
+        &MachineSupervisors::single(None, None),
     )
     .unwrap();
     assert!(mcp_lease_configured_for(
@@ -1619,7 +1613,7 @@ async fn switch_hosted_bot_in_replaces_bot_without_touching_daemon_or_reopening_
 
     assert_eq!(hosted_state(), HostedBot::Bot(work.clone()));
     assert_eq!(
-        load_supervisors_in(home.path()).unwrap().hosted_bot,
+        load_supervisors_in(home.path()).unwrap().hosted_bot(),
         Some(work.clone())
     );
     let expected_db = home
@@ -1655,7 +1649,7 @@ async fn switch_hosted_bot_in_replaces_bot_without_touching_daemon_or_reopening_
     .expect("unhost");
 
     assert_eq!(hosted_state(), HostedBot::Unhosted);
-    assert_eq!(load_supervisors_in(home.path()).unwrap().hosted_bot, None);
+    assert_eq!(load_supervisors_in(home.path()).unwrap().hosted_bot(), None);
     assert_eq!(opened.lock().unwrap().len(), 1);
     assert!(!hub_parked());
     let unhost_err = require_hosted_bot(None, AbsentBot::Hosted)
@@ -1709,7 +1703,7 @@ async fn switch_hosted_bot_in_refuses_an_invalid_bot_config_and_keeps_the_old_bo
     assert!(refused.is_err());
     assert!(!opened.load(Ordering::SeqCst));
     assert_eq!(
-        load_supervisors_in(home.path()).unwrap().hosted_bot,
+        load_supervisors_in(home.path()).unwrap().hosted_bot(),
         Some(work.clone())
     );
     assert_eq!(hosted_state(), HostedBot::Bot(work));
@@ -1785,10 +1779,7 @@ async fn boot_checkpoint_resolves_hosted_bot_first_and_never_seeds_default_for_o
     let work = SupervisorId::parse("work").unwrap();
     save_supervisors_in(
         home.path(),
-        &MachineSupervisors {
-            hosted_bot: Some(work.clone()),
-            memory_sync_group: None,
-        },
+        &MachineSupervisors::single(Some(work.clone()), None),
     )
     .unwrap();
 
@@ -1829,14 +1820,7 @@ async fn boot_checkpoint_resolves_hosted_bot_first_and_never_seeds_default_for_o
     );
 
     // Unhosted and unreadable settings resolve hosted_bot() to None and clear local seed.
-    save_supervisors_in(
-        home.path(),
-        &MachineSupervisors {
-            hosted_bot: None,
-            memory_sync_group: None,
-        },
-    )
-    .unwrap();
+    save_supervisors_in(home.path(), &MachineSupervisors::single(None, None)).unwrap();
     crate::hub_runtime::lifecycle::seed_local_checkpoint_for_boot_in(
         Some(home.path().to_path_buf()),
         Some(remote.path().to_path_buf()),
@@ -1879,10 +1863,7 @@ async fn mcp_for_non_default_bot_without_lease_file_refuses_when_daemon_is_stopp
     let db_path = hub_dir.path().join("hub.sqlite");
     save_supervisors_in(
         home.path(),
-        &MachineSupervisors {
-            hosted_bot: Some(SupervisorId::parse("work").unwrap()),
-            memory_sync_group: None,
-        },
+        &MachineSupervisors::single(Some(SupervisorId::parse("work").unwrap()), None),
     )
     .unwrap();
 
@@ -1924,10 +1905,7 @@ async fn mcp_on_a_parked_daemon_serves_only_the_default_bot() {
         let home = tempfile::tempdir().unwrap();
         save_supervisors_in(
             home.path(),
-            &MachineSupervisors {
-                hosted_bot: bot.map(|bot| SupervisorId::parse(bot).unwrap()),
-                memory_sync_group: None,
-            },
+            &MachineSupervisors::single(bot.map(|bot| SupervisorId::parse(bot).unwrap()), None),
         )
         .unwrap();
         home
@@ -2255,7 +2233,7 @@ async fn an_unhost_confirmed_for_a_bot_is_refused_after_the_switch_it_waited_beh
     assert_eq!(refused.code, SUPERVISOR_NOT_HOSTED);
     assert_eq!(hosted_state(), HostedBot::Bot(chosen_since.clone()));
     assert_eq!(
-        load_supervisors_in(home.path()).unwrap().hosted_bot,
+        load_supervisors_in(home.path()).unwrap().hosted_bot(),
         Some(chosen_since)
     );
     set_hosted_state_for_test(prev);

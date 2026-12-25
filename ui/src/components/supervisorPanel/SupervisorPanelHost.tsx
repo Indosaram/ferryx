@@ -1,7 +1,10 @@
 import { isTauri } from '@tauri-apps/api/core';
-import { Ellipsis, Pause, Play } from 'lucide-react';
+import { Ellipsis, PanelRight, Pause, Play } from 'lucide-react';
 import { useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { SidebarSupervisorVisibilityContext } from '../sidebar/SidebarView';
+import { cn } from '../../lib/cn';
+import { DEFAULT_BOT_ID } from '../../lib/supervisorBots';
+import { setSupervisorDecisions } from '../../lib/supervisorMoodStore';
 
 import type { HandOffTarget, PanelActionResult, PanelActions } from '../../lib/supervisorPanel/actions';
 import type { PanelEvent, PanelSnapshot, SessionRef } from '../../lib/supervisorPanel/contract';
@@ -20,7 +23,7 @@ import type { SupervisorCallResult, UnifiedSupervisorClient } from '../../lib/un
 import { getSupervisorPanel, getSupervisorPrs, listWorktrees, onSupervisorPanelEvent } from '../../lib/tauri';
 import { createSupervisorChatClient, desktopChatTransport, type SupervisorChatClient } from '../../lib/supervisorChat';
 import type { PrLane } from '../../lib/supervisorPanel/contract';
-import type { WorktreeOnBranch } from '../../lib/supervisorPanel/prLane';
+import { buildPrLaneView, prChecksByNumber, type WorktreeOnBranch } from '../../lib/supervisorPanel/prLane';
 import type { DecisionShelfItem } from '../../remote/chat/DockedDecisionShelf';
 import { SupervisorChatSurface, type ChatFeedEntry } from '../supervisorChat/SupervisorChatSurface';
 import { Button } from '../ui/button';
@@ -34,8 +37,11 @@ import { awayBotText, HolderBanner, holderFailureOf, holderFailureText, holderMe
 import { LeaseNotices, StandbyCard, useStandbyLease, type LeaseAdoptResult } from './LeaseStatus';
 import { LiveDecision } from './LiveDecision';
 import { logLine, PanelSurface } from './PanelSurface';
+import { PrSection } from './PrSection';
 import { StatusGlyph } from './StatusGlyph';
 import { SupervisorEvent } from './SupervisorEvent';
+import { activeRuleCount, SupervisorRulesList } from './SupervisorRulesList';
+import { SupervisorSidePanel } from './SupervisorSidePanel';
 import { desktopVoicePort } from '../../lib/voiceCallPort';
 import type { VoiceCallPort } from '../../lib/voiceCall';
 import { useVoiceConversation } from '../../lib/useVoiceConversation';
@@ -537,6 +543,16 @@ export function SupervisorPanelHost({
     () => (shownSnapshot ? buildPanelView(shownSnapshot, { nowMs: tick }) : null),
     [shownSnapshot, tick],
   );
+  const [sidebarDetailsOpen, setSidebarDetailsOpen] = useState(false);
+  const sidebarMoodId = chat.client.botId ?? DEFAULT_BOT_ID;
+  useEffect(() => {
+    setSupervisorDecisions(sidebarMoodId, sidebarView?.decisions.length ?? 0, sidebarView?.handling.length ?? 0);
+  }, [sidebarMoodId, sidebarView?.decisions.length, sidebarView?.handling.length]);
+  const sidebarPrView = useMemo(
+    () => (prLane ? buildPrLaneView(prLane, worktrees) : null),
+    [prLane, worktrees],
+  );
+  const sidebarPrChecks = useMemo(() => (prLane ? prChecksByNumber(prLane) : undefined), [prLane]);
   const sidebarControls = useSupervisorControls(actions, sidebarView?.paused ?? false);
   const sidebarSecretRequestFor = useDesktopSecretRequest(shownSnapshot, triagePort);
   const chatHostId = holderMachineId ?? bot?.heldBy ?? chat.client.computer ?? 'local';
@@ -720,6 +736,22 @@ export function SupervisorPanelHost({
     const sidebarHeaderActions = (
       <>
         {call ? <SupervisorCallButton variant="icon" view={call.view} client={call.client} projectId={call.projectId} /> : null}
+        <Button
+          type="button"
+          size="sm"
+          variant="ghost"
+          data-testid="supervisor-details-toggle"
+          aria-label="Supervisor details"
+          aria-expanded={sidebarDetailsOpen}
+          title="Activity, memory and harnesses"
+          onClick={() => setSidebarDetailsOpen((open) => !open)}
+          className={cn(
+            'h-7 w-7 p-0 text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-foreground',
+            sidebarDetailsOpen && 'bg-chat-row-hover text-chat-foreground',
+          )}
+        >
+          <PanelRight aria-hidden className="size-4" />
+        </Button>
         <OverflowMenu
           label="More supervisor actions"
           trigger={<Ellipsis aria-hidden className="size-4" />}
@@ -735,6 +767,7 @@ export function SupervisorPanelHost({
         />
       </>
     );
+    const sidebarRulesOnCount = activeRuleCount(shownSnapshot.rules);
     return (
       <div
         data-testid="supervisor-panel"
@@ -765,6 +798,27 @@ export function SupervisorPanelHost({
                 : null
           }
           className="min-h-0 flex-1"
+        />
+        <SupervisorSidePanel
+          open={sidebarDetailsOpen}
+          onOpenChange={setSidebarDetailsOpen}
+          forceSheet
+          client={sidebarChatClient}
+          readOnly={readOnlySidebar}
+          computerLabel={here}
+          activityContent={
+            <>
+              {sidebarPrView ? <PrSection view={sidebarPrView} actions={actions} checks={sidebarPrChecks} status={prLane?.status} /> : null}
+              <section aria-label={SUPERVISOR_COPY.rules} className="flex flex-col gap-2">
+                <div className="flex items-center justify-between px-0.5 text-xs font-medium uppercase tracking-wide text-muted-foreground">
+                  <span>{SUPERVISOR_COPY.rules}</span>
+                  <span className="tabular-nums">{sidebarRulesOnCount} on</span>
+                </div>
+                <SupervisorRulesList rules={shownSnapshot.rules} onChangeRule={(instruction) => actions.converse(instruction, [])} />
+              </section>
+              {projectMemory ? <ProjectMemorySwitches actions={projectMemory} /> : null}
+            </>
+          }
         />
       </div>
     );
