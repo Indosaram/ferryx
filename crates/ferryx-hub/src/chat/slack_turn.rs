@@ -3972,7 +3972,7 @@ mod tests {
     #[tokio::test]
     async fn a_queued_action_loop_event_reaches_the_engine_on_any_hub() {
         use crate::supervisor::system_work::{tests as system, SystemTurns};
-        for (upgraded, tag) in [(false, "lanes-fresh"), (true, "lanes-upgraded")] {
+        for upgraded in [false, true] {
             let pool = system::owner_pool().await;
             if upgraded {
                 crate::supervisor::cutover::note_import(&pool)
@@ -3986,12 +3986,11 @@ mod tests {
                 "a routine bot-handled item",
             )
             .await;
-            let (harness, supervisor) = system::engine(tag, &pool);
-            let turns =
-                SystemTurns::new(pool.clone(), std::sync::Arc::new(supervisor), system::dm());
+            let (core, host, _data) = crate::supervisor::fake_core_host::core(&pool).await;
+            let turns = SystemTurns::new(pool.clone(), core, system::dm());
             assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
             turns.settled().await;
-            let engine = system::system_prompts(&harness);
+            let engine = host.messages();
             assert_eq!(engine.len(), 1, "{engine:?}");
             assert!(engine[0].contains("action_loop"), "{engine:?}");
             let open: i64 =

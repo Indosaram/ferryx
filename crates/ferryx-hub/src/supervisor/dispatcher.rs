@@ -784,9 +784,6 @@ impl Dispatcher {
                         {
                             tracing::warn!(%error, "the lead recovery summary was not persisted");
                         }
-                        if let Some(supervisor) = crate::meta::mhc_supervisor::installed() {
-                            supervisor.set_lead_recovery_context(summary);
-                        }
                     }
                     Err(error) => {
                         tracing::warn!(%error, "the lead recovery summary was not built")

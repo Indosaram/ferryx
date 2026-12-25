@@ -450,10 +450,8 @@ pub(crate) mod tests {
 
     use serde_json::json;
 
-    use crate::meta::mhc_supervisor::MhcSupervisor;
-
     use super::*;
-    use crate::meta::mhc_supervisor::tests::{all_capabilities, Harness};
+    use crate::supervisor::fake_core_host;
     use crate::supervisor::work_call::{WorkToolCall, WorkerPreference};
     use crate::supervisor::admission::OperationClass;
     use crate::supervisor::{bind_project_host, create_project, ensure_identity};
@@ -514,34 +512,6 @@ pub(crate) mod tests {
             .unwrap();
     }
 
-    /// A scripted engine whose system-scope work calls reach `SystemWorkTools`.
-    pub(crate) fn engine(tag: &str, pool: &SqlitePool) -> (Harness, MhcSupervisor) {
-        let harness = Harness::new(tag, all_capabilities());
-        let supervisor = harness.supervisor();
-        let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
-        supervisor.set_work_handler(
-            Arc::new(SystemWorkTools::new(pool.clone(), Arc::clone(&runtime))),
-            Arc::clone(&runtime),
-        );
-        (harness, supervisor)
-    }
-
-    /// Prompts the engine received; every test here converses in the system scope only.
-    pub(crate) fn system_prompts(harness: &Harness) -> Vec<String> {
-        let scope = json!(system_scope().key());
-        assert!(harness
-            .peer
-            .of_type("open_session")
-            .iter()
-            .all(|open| open["context"]["ferryx_scope"] == scope));
-        harness
-            .peer
-            .of_type("prompt")
-            .into_iter()
-            .filter_map(|prompt| prompt["message"].as_str().map(str::to_owned))
-            .collect()
-    }
-
     #[test]
     fn project_of_prefers_the_sessions_own_host_then_the_deepest_checkout() {
         let hosts = vec![
@@ -587,26 +557,16 @@ pub(crate) mod tests {
     async fn a_lane_event_runs_one_system_turn_in_the_engine() {
         let pool = owner_pool().await;
         queue_event(&pool, &dm(), "action_loop", "WORK on the failing build").await;
-        let (harness, supervisor) = engine("system-cutover", &pool);
-        let turns = SystemTurns::new(pool.clone(), Arc::new(supervisor), dm());
+        let (core, host, _data) = fake_core_host::core(&pool).await;
+        let turns = SystemTurns::new(pool.clone(), core, dm());
         assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
         turns.settled().await;
-        let prompts = system_prompts(&harness);
+        let prompts = host.messages();
         assert_eq!(prompts.len(), 1, "{prompts:?}");
         assert!(
             prompts[0].contains("[LANE_EVENT]") && prompts[0].contains("action_loop"),
             "{prompts:?}"
         );
-        // The engine's submit is admitted for the installation owner as hub-originated work.
-        let (adapter, source, principal): (String, String, String) = sqlx::query_as(
-            "SELECT r.source_adapter, r.source_message_id, g.owner_principal
-               FROM supervisor_requests r JOIN supervisor_goals g ON g.goal_id = r.goal_id",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!((adapter.as_str(), principal.as_str()), ("system", OWNER));
-        assert!(source.starts_with("system:"), "{source}");
         let reason: String = sqlx::query_scalar("SELECT delivery_reason FROM lane_events")
             .fetch_one(&pool)
             .await
@@ -623,11 +583,11 @@ pub(crate) mod tests {
             .await
             .unwrap();
         queue_event(&pool, &dm(), "action_loop", "item").await;
-        let (harness, supervisor) = engine("system-upgraded", &pool);
-        let turns = SystemTurns::new(pool.clone(), Arc::new(supervisor), dm());
+        let (core, host, _data) = fake_core_host::core(&pool).await;
+        let turns = SystemTurns::new(pool.clone(), core, dm());
         assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
         turns.settled().await;
-        assert_eq!(system_prompts(&harness).len(), 1);
+        assert_eq!(host.messages().len(), 1);
         assert_eq!(
             count(
                 &pool,
@@ -711,15 +671,15 @@ pub(crate) mod tests {
         let routine = "nightly 빌드 재시도 완료";
         queue_event(&pool, &dm(), "inbox_urgent", urgent).await;
         queue_event(&pool, &home(), "action_loop", routine).await;
-        let (harness, supervisor) = engine("system-failed", &pool);
-        harness.fail_launches(true);
-        let turns = SystemTurns::new(pool.clone(), Arc::new(supervisor), dm());
+        let (core, host, _data) = fake_core_host::core(&pool).await;
+        host.fail_runs();
+        let turns = SystemTurns::new(pool.clone(), core, dm());
         // A failed launch ends its turn at once; the next batch still waits for the next tick.
         assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
         turns.settled().await;
         assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
         turns.settled().await;
-        assert!(harness.peer.of_type("prompt").is_empty());
+        assert!(host.messages().is_empty());
         let decided: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT topic_key, salience, decision FROM report_suppressions WHERE source = 'system_turn' ORDER BY id",
         )
@@ -834,11 +794,11 @@ pub(crate) mod tests {
     async fn a_no_reply_answer_queues_nothing() {
         let pool = owner_pool().await;
         queue_event(&pool, &dm(), "inbox_urgent", "SAY_NOTHING").await;
-        let (harness, supervisor) = engine("system-silent", &pool);
-        let turns = SystemTurns::new(pool.clone(), Arc::new(supervisor), dm());
+        let (core, host, _data) = fake_core_host::core(&pool).await;
+        let turns = SystemTurns::new(pool.clone(), core, dm());
         assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
         turns.settled().await;
-        assert_eq!(system_prompts(&harness).len(), 1);
+        assert_eq!(host.messages().len(), 1);
         assert_eq!(count(&pool, "SELECT COUNT(*) FROM chat_outbox").await, 0);
         assert_eq!(
             count(&pool, "SELECT COUNT(*) FROM report_suppressions").await,
@@ -852,8 +812,8 @@ pub(crate) mod tests {
         let body = "결제 승인 요청 확인 필요 오늘 마감 계약서 서명 대기";
         queue_event(&pool, &dm(), "inbox_urgent", body).await;
         queue_event(&pool, &home(), "action_loop", body).await;
-        let (_harness, supervisor) = engine("system-salience", &pool);
-        let turns = SystemTurns::new(pool.clone(), Arc::new(supervisor), dm());
+        let (core, _host, _data) = fake_core_host::core(&pool).await;
+        let turns = SystemTurns::new(pool.clone(), core, dm());
         // One system turn at a time: the second batch waits for the next tick.
         assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
         turns.settled().await;

@@ -16,7 +16,7 @@ use crate::inbox_prefilter::PrefilterRules;
 use crate::lanes::kibitzer::ModelTurn;
 use crate::supervisor::fake_core_host;
 use crate::owner_alert::{self, sweep_with, KAKAO_HOLD_MINUTES};
-use crate::supervisor::system_work::tests::{dm, engine, owner_pool, queue_event, system_prompts};
+use crate::supervisor::system_work::tests::{dm, owner_pool, queue_event};
 use crate::supervisor::system_work::SystemTurns;
 use crate::supervisor::RunState;
 
@@ -1216,8 +1216,8 @@ async fn s14_the_worker_instruction_carries_the_contract() {
 async fn s15_a_lane_event_runs_once_in_the_engine() {
     let pool = owner_pool().await;
     queue_event(&pool, &dm(), "action_loop", "nightly build failed twice").await;
-    let (harness, supervisor) = engine("behaviour-engine", &pool);
-    let turns = SystemTurns::new(pool.clone(), std::sync::Arc::new(supervisor), dm());
+    let (core, host, _data) = crate::supervisor::fake_core_host::core(&pool).await;
+    let turns = SystemTurns::new(pool.clone(), core, dm());
     assert_eq!(turns.tick(Utc::now()).await.unwrap(), 1);
     assert_eq!(
         turns.tick(Utc::now()).await.unwrap(),
@@ -1227,7 +1227,7 @@ async fn s15_a_lane_event_runs_once_in_the_engine() {
     timeout(DEADLINE, turns.settled())
         .await
         .expect("the lane event turn settles");
-    let prompts = system_prompts(&harness);
+    let prompts = host.messages();
     assert_eq!(prompts.len(), 1, "{prompts:?}");
     assert!(
         prompts[0].contains("[LANE_EVENT]") && prompts[0].contains("action_loop"),
@@ -1250,8 +1250,8 @@ async fn s16_on_an_upgraded_hub_lane_events_still_run_in_the_engine() {
         .await
         .unwrap();
     queue_event(&pool, &dm(), "action_loop", "nightly build failed twice").await;
-    let (harness, supervisor) = engine("behaviour-upgraded", &pool);
-    let turns = SystemTurns::new(pool.clone(), std::sync::Arc::new(supervisor), dm());
+    let (core, host, _data) = crate::supervisor::fake_core_host::core(&pool).await;
+    let turns = SystemTurns::new(pool.clone(), core, dm());
     assert_eq!(
         turns.tick(Utc::now()).await.unwrap(),
         1,
@@ -1260,7 +1260,7 @@ async fn s16_on_an_upgraded_hub_lane_events_still_run_in_the_engine() {
     timeout(DEADLINE, turns.settled())
         .await
         .expect("the lane event turn settles");
-    assert_eq!(system_prompts(&harness).len(), 1);
+    assert_eq!(host.messages().len(), 1);
     assert_eq!(
         count(
             &pool,

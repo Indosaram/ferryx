@@ -317,26 +317,6 @@ impl Drop for AppTurnGuard {
     }
 }
 
-/// One turn of the app conversation with its owner message registered, so the typed work
-/// tools the turn calls can act for the owner. `request_id` is the app request's id and
-/// `owner_text` the owner's own words; `message` is what the engine receives.
-pub async fn converse(
-    supervisor: &MhcSupervisor,
-    request_id: &str,
-    owner_text: &str,
-    message: &str,
-) -> Result<String, SupervisorFault> {
-    let turn = AppTurnGuard::begin_with_mentions(
-        &supervisor.turns(),
-        request_id,
-        owner_text,
-        super::transcript::addressed_sessions(message),
-    );
-    supervisor
-        .converse_in_turn(&app_scope(), Some(turn.token()), message)
-        .await
-}
-
 /// Whether `turn` may act: no token (an untracked caller) or the token of a live turn of
 /// `channel`.
 pub(super) fn turn_current(

@@ -1,6 +1,7 @@
 //! A scripted harness host, so channel tests run owner turns on the real supervisor core.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -11,7 +12,7 @@ use super::core_agent::{save_settings, AgentCore, CoreChoice, CoreSettings};
 use super::fap_host::{CoreHost, McpServer};
 use super::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
 use super::SupervisorRuntime;
-use crate::error::Result;
+use crate::error::{HubError, Result};
 use crate::goals::SqlitePool;
 
 const HARNESS: &str = "fake";
@@ -20,12 +21,18 @@ const HARNESS: &str = "fake";
 #[derive(Default)]
 pub(crate) struct FakeCoreHost {
     messages: Mutex<Vec<String>>,
+    failing: AtomicBool,
 }
 
 impl FakeCoreHost {
     /// The owner messages the core was asked to answer, oldest first.
     pub(crate) fn messages(&self) -> Vec<String> {
         self.messages.lock().expect("lock").clone()
+    }
+
+    /// Every later run fails to start.
+    pub(crate) fn fail_runs(&self) {
+        self.failing.store(true, Ordering::SeqCst);
     }
 }
 
@@ -41,6 +48,9 @@ impl AgentHost for FakeCoreHost {
     }
 
     async fn run(&self, request: RunRequest) -> Result<mpsc::Receiver<RunEvent>> {
+        if self.failing.load(Ordering::SeqCst) {
+            return Err(HubError::Message("the harness did not start".to_owned()));
+        }
         let message = request
             .prompt
             .rsplit("## The owner's message\n")
