@@ -338,9 +338,9 @@ function isDeviceAuthFailure(res: { status: number; body: Uint8Array }): boolean
   }
 }
 
-/** A refusal to pair this device, as opposed to a computer that did not answer. */
+/** A refusal to pair this device, as opposed to a computer that did not answer or a grant that ran out unused. */
 function isPairingRefusal(err: unknown): boolean {
-  return err instanceof AccountSessionError && (err.status === 401 || err.status === 403 || err.code === "MACHINE_NOT_FOUND") && !planLimitStateFromError(err);
+  return err instanceof AccountSessionError && err.code !== "GRANT_EXPIRED" && (err.status === 401 || err.status === 403 || err.code === "MACHINE_NOT_FOUND") && !planLimitStateFromError(err);
 }
 
 export function useAccountWorktrees(

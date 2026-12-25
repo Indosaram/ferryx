@@ -380,7 +380,11 @@ describe("useAccountWorktrees machine projects discovery", () => {
   const sshJson = (value: unknown): TunnelResponse => ({ status: 200, headers: {}, body: new TextEncoder().encode(JSON.stringify(value)) });
   const SSH_ID = "ssh:f41f0c2a";
 
-  it.each(["the new token", "pairing"])("removes a computer's chat drafts once it refuses %s too", async (refused) => {
+  it.each([
+    ["removes a computer's chat drafts once it refuses the new token too", null, ""],
+    ["removes a computer's chat drafts once it refuses pairing too", "UNAUTHORIZED", ""],
+    ["keeps a computer's chat drafts when the pairing grant ran out before it was used", "GRANT_EXPIRED", "private"],
+  ])("%s", async (_name, pairingRefusal, left) => {
     const machine = sshMachine("revoked-machine");
     localStorage.clear();
     mockPairing(machine);
@@ -400,10 +404,12 @@ describe("useAccountWorktrees machine projects discovery", () => {
     expect(loadDraft(localStorage, own).text).toBe("private");
 
     revoked = true;
-    if (refused === "pairing") vi.mocked(redeemInTunnel).mockRejectedValue(new AccountSessionError("UNAUTHORIZED", "refused", 401));
+    if (pairingRefusal) vi.mocked(redeemInTunnel).mockRejectedValue(new AccountSessionError(pairingRefusal, "refused", 401));
+    const paired = vi.mocked(redeemInTunnel).mock.calls.length;
     await act(async () => { await result.current.retryMachine(machine.machineId); });
 
-    await waitFor(() => expect(loadDraft(localStorage, own).text).toBe(""));
+    await waitFor(() => expect(vi.mocked(redeemInTunnel).mock.calls.length).toBeGreaterThan(paired));
+    await waitFor(() => expect(loadDraft(localStorage, own).text).toBe(left));
     expect(loadDraft(localStorage, other).text).toBe("private");
   });
 
