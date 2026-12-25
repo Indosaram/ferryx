@@ -5027,13 +5027,16 @@ function WorkspaceApp({
       refuseTerminalOpen("no-active-worktree", "Terminal was not opened: no worktree is selected.");
       return;
     }
+    if (targetWorktree) {
+      recordContinuityIntent({ workspaceId: activeProjectRef.current.workspaceId, worktreePath: targetWorktree.path });
+    }
     runTabOperation(async () => {
       const tabId = await openTab(activeWt, undefined, undefined, shell);
       // openTab discards the new terminal when the workspace changed while it was spawning.
       if (tabId === null) toast.warning("Terminal was not opened because the workspace changed while it was starting. Try again.");
       return tabId;
     });
-  }, [openTab, refuseTerminalOpen, runTabOperation]);
+  }, [openTab, recordContinuityIntent, refuseTerminalOpen, runTabOperation]);
 
   // Starts an agent in a new tab of the given worktree of the active project, which need not be
   // the active worktree (a freshly created one is not selected yet).

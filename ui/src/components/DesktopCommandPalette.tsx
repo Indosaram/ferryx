@@ -481,7 +481,9 @@ export function DesktopCommandPalette({
           title: "New terminal tab",
           icon: TerminalSquare,
           run: () => {
-            revealWorktreesAndSelect(worktree);
+            // Adding the tab also selects its worktree. Selecting it first would open a tab of its
+            // own in a worktree that has none.
+            if (activityMode !== "worktrees") onSelectActivityMode("worktrees");
             onAddTerminalTab(undefined, worktree);
           },
         });

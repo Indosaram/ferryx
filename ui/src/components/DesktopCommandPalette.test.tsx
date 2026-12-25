@@ -331,6 +331,8 @@ describe("DesktopCommandPalette", () => {
     const state = makeWorkspaceState();
     const onAddTerminalTab = vi.fn();
     const onRestartPane = vi.fn();
+    const onSelectWorktree = vi.fn();
+    const onSelectActivityMode = vi.fn();
 
     render(
       <DesktopCommandPalette
@@ -343,9 +345,9 @@ describe("DesktopCommandPalette", () => {
         activity={stubActivity}
         inboxItems={[]}
         onSelectProject={vi.fn()}
-        onSelectWorktree={vi.fn()}
+        onSelectWorktree={onSelectWorktree}
         onSelectTab={vi.fn()}
-        onSelectActivityMode={vi.fn()}
+        onSelectActivityMode={onSelectActivityMode}
         onFocusInboxItem={vi.fn()}
         onAddTerminalTab={onAddTerminalTab}
         onRestartPane={onRestartPane}
@@ -360,6 +362,9 @@ describe("DesktopCommandPalette", () => {
     fireEvent.keyDown(input, { key: ".", metaKey: isMac, ctrlKey: !isMac });
     fireEvent.click(within(dialog).getByRole("button", { name: /New terminal tab/i }));
     expect(onAddTerminalTab).toHaveBeenCalledWith(undefined, wtFeature);
+    expect(onSelectActivityMode).toHaveBeenCalledWith("worktrees");
+    // Selecting an empty worktree opens a tab in it, so doing both would leave two tabs.
+    expect(onSelectWorktree).not.toHaveBeenCalled();
 
     // Pop back out of Actions mode since the test keeps `open={true}` after `onClose`.
     fireEvent.click(within(dialog).getByRole("button", { name: "Back to commands" }));
