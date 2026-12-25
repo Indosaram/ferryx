@@ -87,6 +87,15 @@ export const KIND_DEFINITIONS = Object.freeze({
     stableAlias: "ferryx-cli-linux-amd64.tar.gz",
     allowedExtensions: ["ferryx-cli-linux-amd64.tar.gz"],
   },
+  // Thin static musl headless daemon/CLI for Linux x86_64 servers and containers (no desktop,
+  // hub, mail, calendar, cloud-host, or remote-desktop; zero shared library dependencies).
+  "cli-linux-amd64-headless": {
+    permittedHost: "omaki",
+    isUpdater: false,
+    expectedTargets: [],
+    stableAlias: "ferryx-cli-linux-amd64-headless",
+    allowedExtensions: ["ferryx-cli-linux-amd64-headless"],
+  },
   "cli-darwin-arm64": {
     permittedHost: "macbook",
     isUpdater: false,
@@ -101,8 +110,8 @@ export const KIND_DEFINITIONS = Object.freeze({
     stableAlias: "ferryx-cli-darwin-arm64.tar.gz",
     allowedExtensions: ["ferryx-cli-darwin-arm64.tar.gz"],
   },
-  // The daemon for SSH targets on the platforms no desktop build covers. Each is one
-  // self-contained binary built without `remote-desktop`, so there is no FFmpeg bundle beside it.
+  // Static musl thin headless daemon/CLI for Linux aarch64 targets (built without remote-desktop
+  // or desktop/hub/mail/calendar/cloud-host, so it ships as one self-contained static ELF).
   "cli-linux-arm64": {
     permittedHost: "omaki",
     isUpdater: false,
@@ -514,6 +523,7 @@ export function requiredKinds(plan) {
     "msix",
     "cli-linux-amd64",
     "cli-bundle-linux-amd64",
+    "cli-linux-amd64-headless",
     "cli-darwin-arm64",
     "cli-bundle-darwin-arm64",
     "cli-linux-arm64",

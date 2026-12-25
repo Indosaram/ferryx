@@ -12,6 +12,7 @@ set -eu
 #   --key-stdin    read the install key as exactly one line from stdin
 #   --email E      account email hint for the approval request
 #   --no-up        install the binary only; do not run "ferryx-cli up"
+#   --headless     on Linux x86_64, install the thin static musl binary (no RD/hub/mail/calendar/cloud-host)
 #   --json         progress goes to stderr; the last stdout line is ferryx-cli up's JSON summary
 #
 # Custom options via environment variables:
@@ -19,6 +20,7 @@ set -eu
 #   FERRYX_ORIGIN      : custom relay/download origin (default: https://relay.ferryx.dev, must be https or http on loopback)
 #   FERRYX_VERSION     : numeric dotted version or 'latest' (default: latest)
 #   FERRYX_INSTALL_KEY : install key (same as --key)
+#   FERRYX_HEADLESS    : set to 1 to install the thin static musl binary on Linux x86_64 (same as --headless)
 #
 # Every downloaded binary is checked against SHA256SUMS from the same download origin;
 # a source whose bytes do not match is skipped, and
@@ -32,6 +34,10 @@ INSTALL_EMAIL=""
 INSTALL_NO_UP=0
 INSTALL_JSON=0
 INSTALL_KEY_STDIN=0
+INSTALL_HEADLESS=0
+case "${FERRYX_HEADLESS:-0}" in
+  1|true|TRUE|yes|YES) INSTALL_HEADLESS=1 ;;
+esac
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -67,12 +73,16 @@ while [ "$#" -gt 0 ]; do
       INSTALL_NO_UP=1
       shift
       ;;
+    --headless)
+      INSTALL_HEADLESS=1
+      shift
+      ;;
     --json)
       INSTALL_JSON=1
       shift
       ;;
     *)
-      echo "Error: unknown option '$1'. Supported: --key K, --key-stdin, --email E, --no-up, --json." >&2
+      echo "Error: unknown option '$1'. Supported: --key K, --key-stdin, --email E, --no-up, --headless, --json." >&2
       exit 2
       ;;
   esac
@@ -159,12 +169,32 @@ case "$ARCH" in
     ;;
 esac
 
-# 3. Determine download artifact name: ferryx-cli-{linux,darwin}-{amd64,arm64}. Linux amd64 and
-# macOS arm64 ship remote desktop (and an FFmpeg bundle); Linux arm64 and macOS Intel do not.
-ARTIFACT_NAME="ferryx-cli-${PLATFORM_OS}-${PLATFORM_ARCH}"
+# 3. Determine download artifact name: ferryx-cli-{linux,darwin}-{amd64,arm64}, or the thin
+# static musl binary (ferryx-cli-linux-amd64-headless) on Linux amd64 when --headless /
+# FERRYX_HEADLESS=1 is set or the host is musl-only (e.g. Alpine). Linux arm64 already ships as a
+# static musl headless binary; Linux amd64 default and macOS arm64 keep remote desktop + FFmpeg.
+HEADLESS_SELECTED=0
+if [ "$PLATFORM_OS" = "linux" ] && [ "$PLATFORM_ARCH" = "amd64" ]; then
+  if [ "$INSTALL_HEADLESS" -eq 1 ]; then
+    ARTIFACT_NAME="ferryx-cli-linux-amd64-headless"
+    HEADLESS_SELECTED=1
+  elif [ -e /lib/ld-musl-x86_64.so.1 ] && [ ! -e /lib64/ld-linux-x86-64.so.2 ]; then
+    echo "--> Detected musl-only Linux x86_64 host; selecting static headless binary (${PLATFORM_OS}/${PLATFORM_ARCH})"
+    ARTIFACT_NAME="ferryx-cli-linux-amd64-headless"
+    HEADLESS_SELECTED=1
+  else
+    ARTIFACT_NAME="ferryx-cli-${PLATFORM_OS}-${PLATFORM_ARCH}"
+  fi
+else
+  ARTIFACT_NAME="ferryx-cli-${PLATFORM_OS}-${PLATFORM_ARCH}"
+fi
 
 # 4. Resolve download URLs
-BUNDLE_ARTIFACT_NAME="${ARTIFACT_NAME}.tar.gz"
+if [ "$HEADLESS_SELECTED" -eq 1 ]; then
+  BUNDLE_ARTIFACT_NAME=""
+else
+  BUNDLE_ARTIFACT_NAME="${ARTIFACT_NAME}.tar.gz"
+fi
 VERSION_QUERY=""
 if [ "$FERRYX_VERSION" != "latest" ]; then VERSION_QUERY="?version=${FERRYX_VERSION}"; fi
 PRIMARY_URL="${FERRYX_ORIGIN}/download/${ARTIFACT_NAME}${VERSION_QUERY}"
@@ -206,11 +236,20 @@ use_newest_stable_release() {
   echo "--> GitHub's latest release has no SHA256SUMS; using the newest stable release ${stable_tag}"
   RELEASE_BASE_URL="https://github.com/Indosaram/ferryx/releases/download/${stable_tag}"
   GITHUB_URL="${RELEASE_BASE_URL}/${ARTIFACT_NAME}"
-  GITHUB_BUNDLE_URL="${RELEASE_BASE_URL}/${BUNDLE_ARTIFACT_NAME}"
+  if [ -n "$BUNDLE_ARTIFACT_NAME" ]; then
+    GITHUB_BUNDLE_URL="${RELEASE_BASE_URL}/${BUNDLE_ARTIFACT_NAME}"
+  else
+    GITHUB_BUNDLE_URL=""
+  fi
 }
 GITHUB_URL="${RELEASE_BASE_URL}/${ARTIFACT_NAME}"
-PRIMARY_BUNDLE_URL="${FERRYX_ORIGIN}/download/${BUNDLE_ARTIFACT_NAME}${VERSION_QUERY}"
-GITHUB_BUNDLE_URL="${RELEASE_BASE_URL}/${BUNDLE_ARTIFACT_NAME}"
+if [ -n "$BUNDLE_ARTIFACT_NAME" ]; then
+  PRIMARY_BUNDLE_URL="${FERRYX_ORIGIN}/download/${BUNDLE_ARTIFACT_NAME}${VERSION_QUERY}"
+  GITHUB_BUNDLE_URL="${RELEASE_BASE_URL}/${BUNDLE_ARTIFACT_NAME}"
+else
+  PRIMARY_BUNDLE_URL=""
+  GITHUB_BUNDLE_URL=""
+fi
 
 # 5. Temporary download location
 make_tmp_dir() {
@@ -356,7 +395,11 @@ fetch_checksums() {
   sums_query="$2"
   for sums_name in SHA256SUMS SHA256SUMS.txt; do
     if download "${sums_base}/${sums_name}${sums_query}" "$TMP_SUMS" 2>/dev/null && [ -s "$TMP_SUMS" ]; then
-      EXPECTED_BUNDLE_SHA256="$(awk -v name="$BUNDLE_ARTIFACT_NAME" '$2 == name || $2 == "*" name { print tolower($1); exit }' "$TMP_SUMS")"
+      if [ -n "$BUNDLE_ARTIFACT_NAME" ]; then
+        EXPECTED_BUNDLE_SHA256="$(awk -v name="$BUNDLE_ARTIFACT_NAME" '$2 == name || $2 == "*" name { print tolower($1); exit }' "$TMP_SUMS")"
+      else
+        EXPECTED_BUNDLE_SHA256=""
+      fi
       EXPECTED_SHA256="$(awk -v name="$ARTIFACT_NAME" '$2 == name || $2 == "*" name { print tolower($1); exit }' "$TMP_SUMS")"
       return 0
     fi
@@ -447,7 +490,12 @@ if [ "$INSTALL_MODE" = "bundle" ]; then
 fi
 
 if [ "$INSTALL_MODE" = "binary" ] && [ "$DOWNLOAD_SUCCESS" -ne 1 ]; then
-  for url in "$PRIMARY_URL" "$SECONDARY_URL" "$GITHUB_URL"; do
+  if [ "$HEADLESS_SELECTED" -eq 1 ]; then
+    set -- "$PRIMARY_URL" "$GITHUB_URL"
+  else
+    set -- "$PRIMARY_URL" "$SECONDARY_URL" "$GITHUB_URL"
+  fi
+  for url in "$@"; do
     echo "    Trying $url ..."
     checksums_for_url "$url" || continue
     if download "$url" "$TMP_BIN" 2>/dev/null && [ -s "$TMP_BIN" ]; then
@@ -473,7 +521,11 @@ if [ "$DOWNLOAD_SUCCESS" -ne 1 ]; then
     echo "Error: no downloaded ferryx-cli matched the SHA256SUMS of the release (${ARTIFACT_NAME})." >&2
     exit 1
   fi
-  echo "Error: Failed to download ferryx-cli (${ARTIFACT_NAME}) from ${PRIMARY_URL}, ${SECONDARY_URL} or ${GITHUB_URL}." >&2
+  if [ "$HEADLESS_SELECTED" -eq 1 ]; then
+    echo "Error: Failed to download ferryx-cli (${ARTIFACT_NAME}) from ${PRIMARY_URL} or ${GITHUB_URL}." >&2
+  else
+    echo "Error: Failed to download ferryx-cli (${ARTIFACT_NAME}) from ${PRIMARY_URL}, ${SECONDARY_URL} or ${GITHUB_URL}." >&2
+  fi
   echo "       Set FERRYX_ORIGIN=<relay origin> or FERRYX_VERSION=<version> and retry." >&2
   exit 1
 fi

@@ -717,10 +717,10 @@ test("remote builders: generated scripts enforce exact isolated build and artifa
   assert.ok(windows.indexOf("fetch-mhc.mjs") < windows.indexOf("bun tauri build"), "windows fetch precedes the build");
   assert.match(windows, /\$nsisConfig\.bundle\.resources \| Add-Member -NotePropertyName 'resources\/mhc\/payload' -NotePropertyValue 'mhc' -Force/);
   assert.match(windows, /build-msix\.ps1'\) -ExePath .* -BundleMhc\n/);
-  // Windows SSH targets get a plain ferryx-cli .exe, built after the packages so no tauri build
-  // replaces it before it is copied out.
-  assert.match(windows, /cargo build --manifest-path \(Join-Path \$sourceDir 'src-tauri\/Cargo\.toml'\) --release --no-default-features --bin ferryx-cli; if \(\$LASTEXITCODE -ne 0\)/);
-  assert.ok(windows.indexOf("--bundles nsis") < windows.indexOf("--no-default-features --bin ferryx-cli"), "the CLI builds after the NSIS bundle");
+  // Windows SSH targets get a plain ferryx-cli .exe (cli-full, without remote-desktop), built
+  // after the packages so no tauri build replaces it before it is copied out.
+  assert.match(windows, /cargo build --manifest-path \(Join-Path \$sourceDir 'src-tauri\/Cargo\.toml'\) --release --no-default-features --features cli-full --bin ferryx-cli; if \(\$LASTEXITCODE -ne 0\)/);
+  assert.ok(windows.indexOf("--bundles nsis") < windows.indexOf("--no-default-features --features cli-full --bin ferryx-cli"), "the CLI builds after the NSIS bundle");
   assert.match(windows, /\$cliOut = Join-Path \$outDir 'ferryx-cli-windows-amd64\.exe'/);
 });
 
@@ -1274,38 +1274,48 @@ test("createLinuxBuildScript: refuses a ferryx-cli-linux-amd64 that links deskto
   }
 });
 
-test("createLinuxBuildScript: refuses a ferryx-cli-linux-arm64 that links more than the C runtime, and an unreadable one", () => {
+test("createLinuxBuildScript: check_cli_static enforces 0 NEEDED, no PT_INTERP, and fails closed", () => {
   const linux = createLinuxBuildScript({
     workspaceDir: "/tmp/release",
     plan: { commitSha: "5d5499806a1b207849778f488b4e3e7b821a751b", tag: "v2026.09.08.1", sourceDateEpoch: 1 },
     hostConfig: {},
   });
-  const start = linux.indexOf('arm64_cli_dynamic="$(objdump -p');
-  const end = linux.indexOf("fi\n", start) + 3;
-  assert.ok(start > 0 && end > start, "the linux build script must check the arm64 CLI's NEEDED entries");
-  const guard = linux.slice(start, end);
-  const tmp = mkdtempSync(join(tmpdir(), "ferryx-test-arm64-cli-needed-"));
+  const start = linux.indexOf("# BEGIN CLI STATIC GATE");
+  const end = linux.indexOf("# END CLI STATIC GATE");
+  assert.ok(start > 0 && end > start, "the linux build script must carry the CLI STATIC gate");
+  const gate = linux.slice(start, end);
+  const tmp = mkdtempSync(join(tmpdir(), "ferryx-test-cli-static-"));
   try {
-    const runGuard = (libs, status = 0) => {
+    const elf = join(tmp, "ferryx-cli-linux-amd64-headless");
+    writeFileSync(elf, "ELF_MOCK_STATIC");
+    const runGate = ({ needed = [], interp = false, objdumpStatus = 0, readelfStatus = 0 }) => {
+      const neededCmd = needed.length
+        ? `printf '  NEEDED               %s\\n' ${needed.join(" ")}`
+        : "printf 'Dynamic Section:\\n'";
+      writeFileSync(join(tmp, "objdump"), `#!/usr/bin/env bash\n${neededCmd}\nexit ${objdumpStatus}\n`);
       writeFileSync(
-        join(tmp, "objdump"),
-        `#!/usr/bin/env bash\nprintf '  NEEDED               %s\\n' ${libs.join(" ")}\nexit ${status}\n`,
+        join(tmp, "readelf"),
+        `#!/usr/bin/env bash\n${interp ? "printf '  INTERP         0x000000\\n'" : "printf '  LOAD           0x000000\\n'"}\nexit ${readelfStatus}\n`,
       );
       chmodSync(join(tmp, "objdump"), 0o755);
-      return spawnSync("bash", ["-c", `set -euo pipefail\nout_dir=${tmp}\n${guard}`], {
+      chmodSync(join(tmp, "readelf"), 0o755);
+      return spawnSync("bash", ["-c", `set -euo pipefail\n${gate}\ncheck_cli_static ${elf}`], {
         env: { ...process.env, PATH: `${tmp}:${process.env.PATH}` },
         encoding: "utf8",
       });
     };
-    const runtimeOnly = runGuard(["libgcc_s.so.1", "libm.so.6", "libc.so.6", "ld-linux-aarch64.so.1"]);
-    assert.equal(runtimeOnly.status, 0, runtimeOnly.stderr);
-    // remote-desktop is left out on aarch64, so its stack is as foreign here as the GUI stack.
-    const withRd = runGuard(["libc.so.6", "libpipewire-0.3.so.0", "libavcodec.so.63"]);
-    assert.equal(withRd.status, 1);
-    assert.match(withRd.stderr, /libpipewire-0\.3\.so\.0/);
-    assert.match(withRd.stderr, /libavcodec\.so\.63/);
-    const unreadable = runGuard(["libc.so.6"], 1);
-    assert.notEqual(unreadable.status, 0, "a failed objdump must fail closed, not pass with no NEEDED entries");
+    const pureStatic = runGate({});
+    assert.equal(pureStatic.status, 0, pureStatic.stderr);
+    const dynamicLib = runGate({ needed: ["libc.so.6"] });
+    assert.equal(dynamicLib.status, 1);
+    assert.match(dynamicLib.stderr, /libc\.so\.6/);
+    const withInterp = runGate({ interp: true });
+    assert.equal(withInterp.status, 1);
+    assert.match(withInterp.stderr, /PT_INTERP/);
+    const unreadableObjdump = runGate({ objdumpStatus: 1 });
+    assert.notEqual(unreadableObjdump.status, 0, "failed objdump must fail closed");
+    const unreadableReadelf = runGate({ readelfStatus: 1 });
+    assert.notEqual(unreadableReadelf.status, 0, "failed readelf must fail closed");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -1488,13 +1498,13 @@ fi
     );
     chmodSync(join(binDir, "dpkg-deb"), 0o755);
 
-    // Mock objdump: the mock CLI links only the C runtime plus PipeWire, like a real headless
-    // build. -p answers NEEDED; -T answers the dynamic symbol table the GLIBC gate reads.
+    // Mock objdump and readelf: the glibc RD CLI links C runtime + PipeWire, while the static
+    // musl CLIs (ferryx-cli-linux-amd64-headless, ferryx-cli-linux-arm64) have 0 NEEDED and no INTERP.
     writeFileSync(
       join(binDir, "objdump"),
       `#!/usr/bin/env bash
 case "$1:$2" in
-  -p:*-arm64) printf '  NEEDED               %s\\n' libgcc_s.so.1 libm.so.6 libc.so.6 ld-linux-aarch64.so.1 ;;
+  -p:*-headless|-p:*-arm64) printf 'Dynamic Section:\\n' ;;
   -p:*) printf '  NEEDED               %s\\n' libgcc_s.so.1 libm.so.6 libc.so.6 ld-linux-x86-64.so.2 libpipewire-0.3.so.0 ;;
   -T:*) printf '0000000000000000      DF *UND*  0000000000000000 (GLIBC_2.17) memcpy\\n' ;;
   *) exit 1 ;;
@@ -1502,17 +1512,24 @@ esac
 `,
     );
     chmodSync(join(binDir, "objdump"), 0o755);
+    writeFileSync(
+      join(binDir, "readelf"),
+      "#!/usr/bin/env bash\nprintf '  LOAD           0x000000\\n'\n",
+    );
+    chmodSync(join(binDir, "readelf"), 0o755);
 
-    // Mock cargo, including the zigbuild subcommand that emits the glibc-2.28 CLI.
+    // Mock cargo, including zigbuild for both the glibc-2.28 RD CLI and static musl headless CLIs.
     const cargoScript = `#!/usr/bin/env bash
 if [ "$1" = "--version" ]; then
   echo "cargo 1.92.0 (mock)"
 elif [ "$1" = "zigbuild" ] || [ "$1" = "build" ]; then
-  printf "%s\n" "$*" >> "$CARGO_TARGET_DIR/cargo-build-args.log"
+  printf "%s [RUSTFLAGS=%s]\n" "$*" "\${RUSTFLAGS:-}" >> "$CARGO_TARGET_DIR/cargo-build-args.log"
   if [ "$1" = "zigbuild" ]; then
     triple="\${3%.2.28}"
-    mkdir -p "$CARGO_TARGET_DIR/$triple/release"
-    printf 'ELF_MOCK_CLI_BYTES_%s' "$triple" > "$CARGO_TARGET_DIR/$triple/release/ferryx-cli"
+    profile="release"
+    case "$*" in *'--profile release-headless'*) profile="release-headless" ;; esac
+    mkdir -p "$CARGO_TARGET_DIR/$triple/$profile"
+    printf 'ELF_MOCK_CLI_BYTES_%s' "$triple" > "$CARGO_TARGET_DIR/$triple/$profile/ferryx-cli"
     exit 0
   fi
   mkdir -p "$CARGO_TARGET_DIR/release"
@@ -1558,17 +1575,20 @@ fi
     assert.equal(readFileSync(debFile, "utf8"), "DEB_MOCK_BYTES");
     assert.ok(existsSync(cliFile), "Standalone CLI binary must exist in output directory");
     assert.equal(readFileSync(cliFile, "utf8"), "ELF_MOCK_CLI_BYTES_x86_64-unknown-linux-gnu");
-    // aarch64 Linux SSH targets get their own CLI, a plain binary with no remote-desktop bundle.
-    assert.equal(readFileSync(join(workspaceDir, "out", "ferryx-cli-linux-arm64"), "utf8"), "ELF_MOCK_CLI_BYTES_aarch64-unknown-linux-gnu");
+    // Both thin headless Linux CLIs (x86_64 and aarch64) are static musl binaries with no bundle.
+    assert.equal(readFileSync(join(workspaceDir, "out", "ferryx-cli-linux-amd64-headless"), "utf8"), "ELF_MOCK_CLI_BYTES_x86_64-unknown-linux-musl");
+    assert.equal(existsSync(join(workspaceDir, "out", "ferryx-cli-linux-amd64-headless.tar.gz")), false);
+    assert.equal(readFileSync(join(workspaceDir, "out", "ferryx-cli-linux-arm64"), "utf8"), "ELF_MOCK_CLI_BYTES_aarch64-unknown-linux-musl");
     assert.equal(existsSync(join(workspaceDir, "out", "ferryx-cli-linux-arm64.tar.gz")), false);
     assert.equal(readFileSync(join(workspaceDir, "out", "ferryx-rd-client-linux-amd64"), "utf8"), "ELF_MOCK_RD_BYTES");
     assert.equal(existsSync(tarGzFile), false, "AppImage.tar.gz must NOT be created");
-    // The Linux CLI builds with remote-desktop hosting by default, without the desktop GUI stack (GTK/WebKit),
-    // and it is cross-compiled against glibc 2.28 instead of the release host's libc.
+    // The Linux RD CLI keeps cli-full + remote-desktop against glibc 2.28, while the headless
+    // x86_64 and aarch64 CLIs build statically against musl with release-headless and no default features.
     const cargoBuildArgs = readFileSync(join(workspaceDir, "cargo-target", "cargo-build-args.log"), "utf8");
-    assert.match(cargoBuildArgs, /--release --no-default-features --features remote-desktop --bin ferryx-cli/);
+    assert.match(cargoBuildArgs, /--release --no-default-features --features cli-full,remote-desktop --bin ferryx-cli/);
     assert.match(cargoBuildArgs, /^zigbuild --target x86_64-unknown-linux-gnu\.2\.28 /m);
-    assert.match(cargoBuildArgs, /^zigbuild --target aarch64-unknown-linux-gnu\.2\.28 --manifest-path \S+ --release --no-default-features --bin ferryx-cli$/m);
+    assert.match(cargoBuildArgs, /^zigbuild --target x86_64-unknown-linux-musl --manifest-path \S+ --profile release-headless --no-default-features --bin ferryx-cli \[RUSTFLAGS=.*-C target-feature=\+crt-static\]$/m);
+    assert.match(cargoBuildArgs, /^zigbuild --target aarch64-unknown-linux-musl --manifest-path \S+ --profile release-headless --no-default-features --bin ferryx-cli \[RUSTFLAGS=.*-C target-feature=\+crt-static\]$/m);
     // Two FFmpeg prefixes: the native one for the desktop bundles and a zig/glibc-2.28 one for the CLI.
     const uname = execFileSync("uname", ["-m"], { encoding: "utf8" }).trim();
     const nativeReceipt = readFileSync(join(workspaceDir, "ffmpeg-cache", `lgpl-0123456789abcdef-noopenh264-${uname}`, "build-receipt.txt"), "utf8");

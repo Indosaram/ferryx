@@ -4163,6 +4163,7 @@ fn is_downloadable_artifact(artifact: &str) -> bool {
         "ferryx-cli"
             | "ferryx-cli-linux-amd64"
             | "ferryx-cli-linux-amd64.tar.gz"
+            | "ferryx-cli-linux-amd64-headless"
             | "ferryx-cli-linux-arm64"
             | "ferryx-cli-darwin-arm64"
             | "ferryx-cli-darwin-arm64.tar.gz"
@@ -11125,6 +11126,8 @@ pub(crate) mod tests {
         assert!(is_downloadable_artifact("ferryx-cli-linux-amd64.tar.gz"));
         assert!(is_downloadable_artifact("ferryx-cli-darwin-arm64.tar.gz"));
         assert!(is_downloadable_artifact("ferryx-cli-linux-amd64"));
+        assert!(is_downloadable_artifact("ferryx-cli-linux-amd64-headless"));
+        assert!(is_downloadable_artifact("ferryx-cli-linux-arm64"));
         assert!(is_downloadable_artifact("ferryx-cli-darwin-arm64"));
         assert!(is_downloadable_artifact("ferryx-cli-darwin-amd64"));
         assert!(is_downloadable_artifact("ferryx-cli-darwin-amd64.tar.gz"));
