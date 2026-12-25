@@ -200,7 +200,10 @@ describe("EmailList", () => {
     });
   });
 
-  it("keeps focus on a mail that Pin moves to another Smart inbox section", async () => {
+  it.each([
+    ["scrolls to it after the keyboard", false],
+    ["leaves the list where it is after a click", true],
+  ])("keeps focus on a mail that Pin moves to another Smart inbox section and %s", async (_name, pointer) => {
     render(
       <EmailList
         emails={[createMockEmail({ id: "e1", subject: "Pin me" }), createMockEmail({ id: "e2", subject: "Other" })]}
@@ -217,12 +220,26 @@ describe("EmailList", () => {
     const rowOf = (subject: string) => screen.getByText(subject).closest<HTMLElement>('[role="row"]')!;
     const oldRow = rowOf("Pin me");
     oldRow.focus();
-    fireEvent.contextMenu(oldRow, { clientX: 0, clientY: 0 });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Pin" }));
-
-    await waitFor(() => expect(rowOf("Pin me").closest("[data-smart-section]")).toHaveAttribute("data-smart-section", "pinned"));
+    const use = (element: HTMLElement) => (pointer ? fireEvent.pointerDown(element) : fireEvent.keyDown(element, { key: "Enter" }));
+    if (pointer) use(oldRow);
+    fireEvent.contextMenu(oldRow, pointer ? { clientX: 40, clientY: 40 } : { clientX: 0, clientY: 0 });
+    const pin = await screen.findByRole("menuitem", { name: "Pin" });
+    use(pin);
+    const staysPut = new Map<HTMLElement, boolean>();
+    const focus = HTMLElement.prototype.focus;
+    const spy = vi.spyOn(HTMLElement.prototype, "focus").mockImplementation(function (this: HTMLElement, options?: FocusOptions) {
+      staysPut.set(this, options?.preventScroll ?? false);
+      focus.call(this, options);
+    });
+    try {
+      fireEvent.click(pin);
+      await waitFor(() => expect(rowOf("Pin me").closest("[data-smart-section]")).toHaveAttribute("data-smart-section", "pinned"));
+    } finally {
+      spy.mockRestore();
+    }
     expect(oldRow).not.toBeInTheDocument();
     expect(rowOf("Pin me")).toHaveFocus();
+    expect(staysPut.get(rowOf("Pin me"))).toBe(pointer);
     fireEvent.click(screen.getByRole("button", { name: "Classic" }));
   });
 
