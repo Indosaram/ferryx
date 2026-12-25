@@ -6985,8 +6985,8 @@ pub(crate) mod tests {
         server.abort();
     }
     use super::*;
-    use axum::body::to_bytes;
     use crate::remote::protocol::{DAEMON_WS_BRIDGE_CAPABILITIES, SUPERVISOR_LEASE_V2_CAPABILITY};
+    use axum::body::to_bytes;
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::Message as TMessage;
 

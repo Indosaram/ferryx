@@ -178,7 +178,8 @@ impl<'a> Site<'a> {
         machine.enroll(&login).await;
         let daemon = machine.daemon("machine").await;
         let machine_id = until("the machine on its relay", REQUEST, async || {
-            match control.machines(&login).await?.as_slice() {
+            let machines = control.machines(&login).await?;
+            match machines.as_slice() {
                 [machine] if machine["online"] == true => {
                     Ok(machine["machineId"].as_str().unwrap().to_owned())
                 }
