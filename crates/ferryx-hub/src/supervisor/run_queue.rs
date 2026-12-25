@@ -593,7 +593,9 @@ impl RunQueue {
                     SupervisorError::Storage(format!("the worktree was not created: {error}"))
                 })?
         };
+        let cwd = tree.unwrap_or(cwd);
         let mut prompt = super::admission::for_hub_run(&run.dispatch.instruction);
+        prompt.push_str(&self.merge_parts(&run.goal, &cwd).await?);
         if let Some(cause) = &run.cause {
             prompt.push_str(&format!(
                 "\n\nThe previous attempt at this work failed: {cause}\nDeal with that cause; keep what is already done."
@@ -608,7 +610,7 @@ impl RunQueue {
             run_id: run.run_id.clone(),
             harness_id: run.harness.id.clone(),
             model,
-            cwd: tree.unwrap_or(cwd),
+            cwd,
             prompt,
             thread: run.thread.clone(),
             image_paths: Vec::new(),
@@ -618,6 +620,47 @@ impl RunQueue {
             permission: None,
             effort: None,
         })
+    }
+
+    /// Brings the work of the parts this goal waited for into its own checkout `tree` and tells
+    /// the worker about it; empty for a goal that waited for none. Merging again changes nothing.
+    async fn merge_parts(
+        &self,
+        goal: &SupervisorGoal,
+        tree: &str,
+    ) -> Result<String, SupervisorError> {
+        let branches: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT done.branch FROM supervisor_waits w
+               JOIN supervisor_goals g ON g.goal_id = w.child_goal_id
+               JOIN lane_owned_worktrees done ON done.lane_key = g.lane_key
+               JOIN lane_owned_worktrees own ON own.lane_key = ? AND own.repo = done.repo
+              WHERE w.goal_id = ? AND w.kind = 'child_goal' AND w.state = 'satisfied'
+                AND done.branch IS NOT NULL AND own.branch IS NOT NULL
+              ORDER BY done.branch",
+        )
+        .bind(&goal.lane_key)
+        .bind(&goal.goal_id)
+        .fetch_all(&self.pool)
+        .await?;
+        if branches.is_empty() {
+            return Ok(String::new());
+        }
+        let refused = crate::lanes::worktree::merge_branches(std::path::Path::new(tree), &branches)
+            .await
+            .map_err(|error| {
+                SupervisorError::Storage(format!("the finished parts were not merged: {error}"))
+            })?;
+        let mut note = format!(
+            "\n\nThe parts before this one are finished on the branches {}. Their work is merged into your starting directory.",
+            branches.join(", ")
+        );
+        if !refused.is_empty() {
+            note.push_str(&format!(
+                " Except {}: git could not merge it. Merge it first, keep what both sides meant, and commit.",
+                refused.join(", ")
+            ));
+        }
+        Ok(note)
     }
 
     /// `None` when the claim was released before anything was sent.

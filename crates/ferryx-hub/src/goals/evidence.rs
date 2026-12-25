@@ -236,9 +236,15 @@ async fn git_item(pool: &SqlitePool, lane_key: &str, cwd: &str) -> EvidenceItem 
 }
 
 /// [`git_item`] of a lane worktree on paired host `host`, read with git on that host.
-async fn remote_git_item(host: &str, cwd: &str) -> EvidenceItem {
+async fn remote_git_item(
+    pool: &SqlitePool,
+    lane_key: &str,
+    host: &str,
+    cwd: &str,
+) -> Result<EvidenceItem, GoalError> {
     let reasons = crate::lanes::settle_worktree::remote_worktree_reasons(host, cwd).await;
-    match reasons.first() {
+    let reasons = crate::lanes::settle_worktree::within_grant(pool, lane_key, reasons).await?;
+    Ok(match reasons.first() {
         None => EvidenceItem {
             reference: "git:clean".into(),
             source: EvidenceSource::FerryxGit,
@@ -257,7 +263,7 @@ async fn remote_git_item(host: &str, cwd: &str) -> EvidenceItem {
             passed: Some(false),
             detail: reasons.join("; "),
         },
-    }
+    })
 }
 
 /// [`git_item`] of a cron goal's live checkout: what the worker changed there.
@@ -637,7 +643,7 @@ pub async fn collect_for_run<C: AgentControl + ?Sized>(
     {
         items.push(match host_id {
             None => git_item(pool, lane_key, &cwd).await,
-            Some(host) => remote_git_item(host, &cwd).await,
+            Some(host) => remote_git_item(pool, lane_key, host, &cwd).await?,
         });
         let admitted = admitted_revision(pool, lane_key).await?;
         for requirement in requirements {

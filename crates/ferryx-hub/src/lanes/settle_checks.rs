@@ -4,7 +4,7 @@
 use sqlx::SqlitePool;
 
 use super::settle::SettleTarget;
-use super::settle_worktree::{remote_worktree_reasons, worktree_reasons};
+use super::settle_worktree::{remote_worktree_reasons, within_grant, worktree_reasons};
 use super::signals::{check_signals_for_host, DoneSignal};
 use crate::error::Result;
 
@@ -26,7 +26,12 @@ pub(crate) async fn live_reasons(
         .as_deref()
         .filter(|host| crate::paired_lane::is_paired(Some(host)))
     {
-        remote_worktree_reasons(host, target.cwd).await
+        within_grant(
+            pool,
+            target.key,
+            remote_worktree_reasons(host, target.cwd).await,
+        )
+        .await?
     } else {
         worktree_reasons(pool, target.key, target.cwd).await?
     };

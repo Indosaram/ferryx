@@ -279,6 +279,31 @@ async fn parts_wait_for_their_dependencies_and_the_parent_for_all_after_a_restar
 }
 
 #[tokio::test]
+async fn unpushed_work_only_counts_against_a_goal_that_may_push() {
+    use crate::lanes::settle_worktree::within_grant;
+    let pool = owner_pool().await;
+    let rt = SupervisorRuntime::of_test_thread();
+    let parent = admitted(plan(&pool, &rt, "m-1", &[part("a", &[])]).await.unwrap());
+    let goal = goal_of(&pool, &parent.receipt.goal_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let reasons = || vec!["uncommitted a.txt".to_owned(), "unpushed /w".to_owned()];
+    for (grant, left) in [(r#"["commit"]"#, 1), (r#"["commit","push"]"#, 2)] {
+        sqlx::query("UPDATE supervisor_goals SET operation_grant = ? WHERE goal_id = ?")
+            .bind(grant)
+            .bind(&goal.goal_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let kept = within_grant(&pool, &goal.lane_key, reasons())
+            .await
+            .unwrap();
+        assert_eq!(kept.len(), left, "{grant}: {kept:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_part_settles_without_the_objection_window_of_its_parent() {
     use crate::lanes::settle::{claim_done, ClaimRequest, SettleTarget, OBJECTION_WINDOW_SECS};
     let pool = owner_pool().await;
