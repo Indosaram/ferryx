@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import {
   launchPairedIsolatedHarness,
@@ -20,6 +23,24 @@ test('launchPairedIsolatedHarness rejects with CANDIDATE_BINARY_REQUIRED when bi
     launchPairedIsolatedHarness({ binary: '/nonexistent/daemon/binary' }),
     (err) => err.code === 'CANDIDATE_BINARY_REQUIRED',
   );
+});
+
+test('launchPairedIsolatedHarness requires the ferryx-relay and ferryx-cli beside an app binary', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paired-binaries-'));
+  const exe = process.platform === 'win32' ? '.exe' : '';
+  const binary = join(dir, `ferryx${exe}`);
+  const missing = (name, code) => assert.rejects(
+    launchPairedIsolatedHarness({ binary }),
+    (err) => err.code === code && err.message.includes(join(dir, `${name}${exe}`)),
+  );
+  try {
+    writeFileSync(binary, '');
+    await missing('ferryx-relay', 'RELAY_BINARY_REQUIRED');
+    writeFileSync(join(dir, `ferryx-relay${exe}`), '');
+    await missing('ferryx-cli', 'CLI_BINARY_REQUIRED');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('provisionIsolatedPairedSession rejects invalid candidate binary with typed barrier', async () => {

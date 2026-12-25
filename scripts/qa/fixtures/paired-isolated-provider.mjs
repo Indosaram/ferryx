@@ -458,9 +458,15 @@ export async function launchPairedIsolatedHarness(options = {}) {
   if (!binary || !existsSync(binary)) {
     throw new TransportBarrier('CANDIDATE_BINARY_REQUIRED', String(options.binary || ''));
   }
-  const relayBinary = resolve(options.relayBinary ?? join(dirname(binary), 'ferryx-relay'));
+  const exe = process.platform === 'win32' ? '.exe' : '';
+  const relayBinary = resolve(options.relayBinary ?? join(dirname(binary), `ferryx-relay${exe}`));
   if (!existsSync(relayBinary)) {
     throw new TransportBarrier('RELAY_BINARY_REQUIRED', relayBinary);
+  }
+  // `binary` may be the desktop app, which runs the daemon but has no `account` command.
+  const cliBinary = resolve(options.cliBinary ?? join(dirname(binary), `ferryx-cli${exe}`));
+  if (!existsSync(cliBinary)) {
+    throw new TransportBarrier('CLI_BINARY_REQUIRED', cliBinary);
   }
   const relayPort = options.relayPort ?? 43831;
   const relayOrigin = `http://127.0.0.1:${relayPort}`;
@@ -562,7 +568,7 @@ export async function launchPairedIsolatedHarness(options = {}) {
     const enroll = (env) => enrollMachine({
       accountDataDir,
       timeoutMs,
-      login: () => runAccountLogin({ cli: binary, env, cwd: repoRoot, email: 'qa-owner@example.invalid', origin: relayOrigin }),
+      login: () => runAccountLogin({ cli: cliBinary, env, cwd: repoRoot, email: 'qa-owner@example.invalid', origin: relayOrigin }),
     });
     await enroll(hostEnv);
     await enroll(clientEnv);
