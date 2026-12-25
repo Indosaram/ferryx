@@ -94,7 +94,9 @@ gh_wait() {
   return "$rc"
 }
 
+# Sets run_conclusion to how GitHub says the run ended; empty when there is no such answer.
 dispatch_one() {
+  run_conclusion=""
   local target_ref="$1" cmd_str="$2" attach_id="${3:-}"
   if [[ "$target_ref" =~ ^[0-9a-fA-F]{7,39}$ ]]; then
     local resolved_sha
@@ -135,13 +137,12 @@ dispatch_one() {
     _spid=$!
     wait "$_spid" || return 1
   done
-  local conclusion
-  conclusion=$(gh_wait run view "$run_id" -R "$REPO" --json conclusion -q .conclusion)
+  run_conclusion=$(gh_wait run view "$run_id" -R "$REPO" --json conclusion -q .conclusion)
   gh_wait run view "$run_id" -R "$REPO" --log > "$log" 2>&1 || true
   grep -E '== farm-test|^.*(test result:|preflight:|Compile requests|Cache hits|Cache misses|Cache hits rate|Cache errors|Cache location)' "$log" | sed -E 's/^[^\t]+\t[^\t]+\t[^ ]+ //' || true
   gh_wait run view "$run_id" -R "$REPO" --json jobs -q '.jobs[0] | "WALL: \(.startedAt) -> \(.completedAt)"' || true
-  echo "STATUS: $conclusion"
-  if [ "$conclusion" = success ]; then
+  echo "STATUS: $run_conclusion"
+  if [ "$run_conclusion" = success ]; then
     return 0
   fi
   local pf_rc=""
@@ -206,23 +207,22 @@ if [ "$attribute" -eq 1 ]; then
   FERRYX_BATCH_PINNED_REFS="$FX_BATCH_RESOLVED_REFS"
   echo "batch-gate: attributing failure by rerunning failing command per ref" >&2
   declare -a attr_lines=()
-  any_fail=0
+  all_passed=1
   for r in "${refs[@]}"; do
     r_sha=$(fx_batch_resolve_ref "$repo_root" "$r" 2>/dev/null || echo "$r")
     r_rc=0
+    run_conclusion=""
     # Each ref is tested as the batch was: merged onto the same base commit.
     fx_batch_prepare "$repo_root" "$base_sha" 1 "$r" && dispatch_one "$FX_BATCH_CI_REF" "$cmd_str" || r_rc=$?
     fx_batch_cleanup
-    if [ "$r_rc" -eq 0 ]; then
-      attr_lines+=("  PASS  $r ($r_sha)")
-    else
-      any_fail=1
-      attr_lines+=("  FAIL  $r ($r_sha, exit $r_rc)")
-    fi
+    [ "$r_rc" -eq 0 ] || all_passed=0
+    not_run=""
+    case "$run_conclusion" in ''|cancelled|startup_failure) not_run=not-run ;; esac
+    attr_lines+=("$(fx_batch_attribution "$r" "$r_sha" "$r_rc" "$not_run")")
   done
   echo "batch-gate: attribution results (merged=$merged_sha):" >&2
   printf '%s\n' "${attr_lines[@]}" >&2
-  if [ "$any_fail" -eq 0 ]; then
+  if [ "$all_passed" -eq 1 ]; then
     echo "batch-gate: all refs passed individually; failure is a merge interaction across: ${refs[*]}" >&2
   fi
 fi

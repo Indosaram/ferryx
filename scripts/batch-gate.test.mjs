@@ -317,6 +317,12 @@ test("batch gate failure reports tested revision without guessing culprit, and -
   expect(git(f.origin, ["for-each-ref", "--format=%(refname:short)", "refs/heads/ci/"])).toBe("");
 });
 
+test("attribution calls a ref failing only when its command ran", () => {
+  const line = (...args) => Bun.spawnSync(["bash", "-c", `. '${join(SCRIPTS, "lib", "batch-gate.sh")}'; fx_batch_attribution feat/a abc "$@"`, "-", ...args]).stdout.toString().trim().split("  ")[0];
+  expect(["0", "1", "10", "101", "124", "3", "13", "12"].map(rc => line(rc))).toEqual(["PASS", "FAIL", "FAIL", "FAIL", "FAIL", "NOT RUN", "NOT RUN", "CONFLICT"]);
+  expect([line("1", "not-run"), line("12", "not-run"), line("1", "")]).toEqual(["NOT RUN", "CONFLICT", "FAIL"]);
+});
+
 test("batch gate cleans up throwaway worktree and temporary ci/* ref on SIGTERM", async () => {
   const f = setupBatchGitFixture("sigterm");
   const readyFile = join(f.root, "ready.flag");
@@ -486,6 +492,17 @@ esac
   const rCodespace = await runBR(["--no-preflight", "--ref", "feat/a", "cs-slug", "--", "true"]);
   expect([rCodespace.code, rCodespace.err]).toEqual([0, expect.any(String)]);
   expect(readFileSync(`${sshLog}.provision`, "utf8")).toContain(`'${git(f.repo, ["rev-parse", "feat/a"])}'`);
+
+  // 4) A rerun that finds no idle host says nothing about its ref.
+  writeFileSync(roster, "stubhost ssh-unix stub-target\n");
+  rmSync(sshLog);
+  const picker = join(scriptsDir, "pick-build-host.sh");
+  writeFileSync(picker, readFileSync(picker, "utf8").replace("\n", `\n[ ! -e "${f.root}/picked" ] || exit 3\n: >"${f.root}/picked"\n`));
+  const rNoHost = await runBR(["--no-preflight", "--ref", "feat/a", "--ref", "feat/b", "--attribute", "n-slug", "--", "true"]);
+  expect(rNoHost.code).toBe(1);
+  for (const ref of ["feat/a", "feat/b"]) expect(rNoHost.err).toMatch(new RegExp(`NOT RUN  ${ref} .*exit 3`));
+  expect(rNoHost.err).not.toContain("FAIL  ");
+  expect(rNoHost.err).not.toContain("merge interaction");
 });
 
 test("build-remote batch mode checks out exact FX_BATCH_MERGED_SHA (never FETCH_HEAD) and fails closed if clone missing", async () => {

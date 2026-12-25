@@ -82,6 +82,18 @@ fx_batch_resolve_ref() {
   return 1
 }
 
+# fx_batch_attribution <ref> <sha> <exit> [not-run]: the attribution line for one rerun. 3 to 6 and
+# 13 are build-remote.sh's codes for a command that never started, which says nothing about the ref;
+# farm-test.sh knows that case itself and passes the fourth argument.
+fx_batch_attribution() {
+  case "$3${4:+ not-run}" in
+    0) echo "  PASS  $1 ($2)" ;;
+    12|"12 not-run") echo "  CONFLICT  $1 ($2) does not merge onto the base" ;;
+    3|4|5|6|13|*" not-run") echo "  NOT RUN  $1 ($2, exit $3)" ;;
+    *) echo "  FAIL  $1 ($2, exit $3)" ;;
+  esac
+}
+
 fx_batch_cleanup() {
   if [ -n "${FX_BATCH_WT:-}" ] && [ -n "${FX_BATCH_REPO:-}" ]; then
     git -C "$FX_BATCH_REPO" worktree remove --force "$FX_BATCH_WT" >/dev/null 2>&1 || rm -rf -- "$FX_BATCH_WT" 2>/dev/null || true

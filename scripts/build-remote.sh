@@ -983,7 +983,7 @@ if [ "$batch_mode" -eq 1 ] && [ "${#batch_refs[@]}" -ge 2 ] && [ "$status" -ne 0
     export FERRYX_BATCH_PINNED_REFS="$FX_BATCH_RESOLVED_REFS"
     echo "batch-gate: attributing failure by rerunning failing command per ref" >&2
     declare -a attr_lines=()
-    any_fail=0
+    all_passed=1
     for r in "${batch_refs[@]}"; do
       r_sha=$(fx_batch_resolve_ref "$batch_repo" "$r" 2>/dev/null || echo "$r")
       r_rc=0
@@ -992,16 +992,12 @@ if [ "$batch_mode" -eq 1 ] && [ "${#batch_refs[@]}" -ge 2 ] && [ "$status" -ne 0
       [ "$no_preflight" = "1" ] && rerun_args+=(--no-preflight)
       rerun_args+=(--base "$batch_base_sha" --ref "$r" "$slug" -- "${cmd_argv[@]}")
       "$0" "${rerun_args[@]}" || r_rc=$?
-      if [ "$r_rc" -eq 0 ]; then
-        attr_lines+=("  PASS  $r ($r_sha)")
-      else
-        any_fail=1
-        attr_lines+=("  FAIL  $r ($r_sha, exit $r_rc)")
-      fi
+      [ "$r_rc" -eq 0 ] || all_passed=0
+      attr_lines+=("$(fx_batch_attribution "$r" "$r_sha" "$r_rc")")
     done
     echo "batch-gate: attribution results (merged=$merged_sha):" >&2
     printf '%s\n' "${attr_lines[@]}" >&2
-    if [ "$any_fail" -eq 0 ]; then
+    if [ "$all_passed" -eq 1 ]; then
       echo "batch-gate: all refs passed individually; failure is a merge interaction across: ${batch_refs[*]}" >&2
     fi
   fi
