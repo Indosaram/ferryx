@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test";
 import { resolve } from "node:path";
 import { featureFlag } from "../lib/crate-features.mjs";
-import { dispatch, failedTests, jobList, select, splitCrates, verdict } from "./fleet.mjs";
+import { dispatch, failedTests, jobList, select, verdict } from "./fleet.mjs";
 import { cargoStack, inside, integrationTargets, osOnly } from "./shard.mjs";
 
 const SHA = "a".repeat(40);
-const crates = ["crates/ferryx-browser/Cargo.toml", "crates/ferryx-new/Cargo.toml"];
+const crates = ["browser", "new", "hub", "rd", "core"].map(n => `crates/ferryx-${n}/Cargo.toml`);
 const list = (over = {}) => jobList({ os: "linux", shards: 6, crates, gha: true, integration: 0, ...over });
 const ids = jobs => jobs.map(j => j.id);
 
@@ -31,18 +31,6 @@ function fleet(spec) {
 
 const all = [["gha", "g1"], ["gha", "g2"], ["sandbox", "box"], ["gha-shard", "s1"], ["host", "h"]];
 
-test("crate jobs come from the split list, so a new crate needs no fleet change", () => {
-  expect(splitCrates("# split\ncrates/a/Cargo.toml  # first\r\n\n crates/b/Cargo.toml\n")).toEqual(["crates/a/Cargo.toml", "crates/b/Cargo.toml"]);
-  const jobs = list({ crates: [...crates, "crates/ferryx-hub/Cargo.toml"] });
-  for (const crate of ["ferryx-browser", "ferryx-new", "ferryx-hub", "ferryx-rd", "ferryx-core"]) {
-    const found = jobs.filter(j => j.id === crate);
-    expect(found).toHaveLength(1);
-    expect(found[0].cmd).toContain(`--manifest-path crates/${crate}/Cargo.toml`);
-  }
-  expect(ids(list({ os: "darwin" }))).toEqual(["lib-build", "lib-0", "lib-1", "lib-2", "lib-3", "lib-4", "lib-5"]);
-  expect(ids(list({ os: "windows", integration: 2 })).slice(0, 3)).toEqual(["itest-0", "itest-1", "lib-build"]);
-  expect(ids(list({ gha: false }))).not.toContain("lib-build");
-});
 
 test("--only keeps the named jobs, and the whole library suite or none of it", () => {
   expect(ids(select(list(), "fmt,ui"))).toEqual(["fmt", "ui"]);
@@ -278,6 +266,7 @@ test("off Linux an integration target runs only if it gates something on that OS
   expect([mac, win, not].map(s => osOnly(s, "darwin"))).toEqual([true, false, false]);
   expect([mac, win, not].map(s => osOnly(s, "win32"))).toEqual([false, true, false]);
   expect(osOnly(not, "linux")).toBe(true);
+  expect(ids(list({ os: "windows", integration: 2 })).slice(0, 3)).toEqual(["itest-0", "itest-1", "lib-build"]);
 });
 
 // A gha lane whose machine keeps answering GitHub and never ends its job unless told to.

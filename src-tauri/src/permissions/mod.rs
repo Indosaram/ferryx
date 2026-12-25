@@ -2,16 +2,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PermissionStatus {
-    Granted,
-    Denied,
-    NotDetermined,
-    Unsupported,
-    /// The OS manages this externally; Ferryx cannot query it authoritatively.
-    Unknown,
-}
+pub use crate::daemon::protocol::{DaemonPermissionsSnapshot, PermissionStatus};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,8 +20,12 @@ pub struct SystemPermissionsStatus {
     pub platform: String,
     pub full_disk_access: PermissionItemStatus,
     pub accessibility: PermissionItemStatus,
+    pub screen_recording: PermissionItemStatus,
     pub notifications: PermissionItemStatus,
     pub all_granted: bool,
+    pub daemon_tcc_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_bundle_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,9 +96,96 @@ pub fn check_accessibility() -> PermissionStatus {
 }
 
 #[cfg(target_os = "macos")]
+pub fn check_screen_recording() -> PermissionStatus {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGPreflightScreenCaptureAccess() -> bool;
+    }
+    if unsafe { CGPreflightScreenCaptureAccess() } {
+        PermissionStatus::Granted
+    } else {
+        PermissionStatus::Denied
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn check_screen_recording() -> PermissionStatus {
+    PermissionStatus::Unsupported
+}
+
+#[cfg(target_os = "macos")]
+pub fn request_screen_recording() -> bool {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGRequestScreenCaptureAccess() -> bool;
+    }
+    unsafe { CGRequestScreenCaptureAccess() }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn request_screen_recording() -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
+pub fn current_bundle_identity() -> (Option<String>, Option<String>) {
+    use objc2_foundation::NSBundle;
+
+    let bundle = NSBundle::mainBundle();
+    let bundle_id = bundle
+        .bundleIdentifier()
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty());
+    let bundle_name = bundle
+        .infoDictionary()
+        .and_then(|dict| {
+            let key = objc2_foundation::NSString::from_str("CFBundleName");
+            dict.objectForKey(&key)
+                .and_then(|obj| obj.downcast::<objc2_foundation::NSString>().ok())
+                .map(|s| s.to_string())
+        })
+        .filter(|s| !s.is_empty());
+    (bundle_id, bundle_name)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn current_bundle_identity() -> (Option<String>, Option<String>) {
+    (None, None)
+}
+
+/// Samples TCC permissions owned by the daemon process (`Ferryx Daemon.app` on macOS).
+pub fn daemon_permissions_snapshot() -> DaemonPermissionsSnapshot {
+    let (bundle_id, bundle_name) = current_bundle_identity();
+    DaemonPermissionsSnapshot {
+        full_disk_access: check_full_disk_access(),
+        accessibility: check_accessibility(),
+        screen_recording: check_screen_recording(),
+        bundle_id,
+        bundle_name,
+    }
+}
+
+/// Pure zero-I/O host platform identifier (`"macos"`, `"windows"`, or `"linux"`).
+pub fn current_host_platform() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "macos"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "windows"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "linux"
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub fn request_accessibility() -> bool {
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
+        static kAXTrustedCheckOptionPrompt: *const std::ffi::c_void;
         fn AXIsProcessTrustedWithOptions(options: *const std::ffi::c_void) -> bool;
     }
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -118,26 +200,13 @@ pub fn request_accessibility() -> bool {
             valueCallBacks: *const std::ffi::c_void,
         ) -> *const std::ffi::c_void;
         fn CFRelease(cf: *const std::ffi::c_void);
-        fn CFStringCreateWithCString(
-            allocator: *const std::ffi::c_void,
-            cStr: *const std::os::raw::c_char,
-            encoding: u32,
-        ) -> *const std::ffi::c_void;
         static kCFTypeDictionaryKeyCallBacks: std::ffi::c_void;
         static kCFTypeDictionaryValueCallBacks: std::ffi::c_void;
     }
 
-    let Ok(key_name) = std::ffi::CString::new("AXTrustedCheckOptionPrompt") else {
-        return false;
-    };
     unsafe {
-        let key = CFStringCreateWithCString(std::ptr::null(), key_name.as_ptr(), 0x0800_0100);
-        if key.is_null() {
-            return false;
-        }
-        let value = kCFBooleanTrue;
-        let keys = [key];
-        let values = [value];
+        let keys = [kAXTrustedCheckOptionPrompt];
+        let values = [kCFBooleanTrue];
         let dict = CFDictionaryCreate(
             std::ptr::null(),
             keys.as_ptr(),
@@ -150,7 +219,6 @@ pub fn request_accessibility() -> bool {
         if !dict.is_null() {
             CFRelease(dict);
         }
-        CFRelease(key);
         trusted
     }
 }
@@ -172,6 +240,17 @@ fn notification_item(
 ) -> PermissionItemStatus {
     const DEFAULT_DESC: &str =
         "Allows desktop alerts for agent task completions, background builds, and version updates.";
+
+    if !raw.supported {
+        return PermissionItemStatus {
+            status: PermissionStatus::Unsupported,
+            granted: false,
+            can_request: false,
+            can_open_settings: false,
+            description: "Desktop notifications require a bundled Ferryx app on this platform."
+                .to_string(),
+        };
+    }
 
     if raw.authoritative {
         return match raw.authorization {
@@ -221,27 +300,51 @@ fn notification_item(
 }
 
 pub fn get_system_permissions_status() -> SystemPermissionsStatus {
+    get_system_permissions_status_with_daemon(None)
+}
+
+pub fn get_system_permissions_status_with_daemon(
+    daemon: Option<DaemonPermissionsSnapshot>,
+) -> SystemPermissionsStatus {
     crate::notification::invalidate_permission_cache();
 
-    let fda_status = check_full_disk_access();
-    let ax_status = check_accessibility();
-
-    #[cfg(target_os = "macos")]
-    let platform = "macos".to_string();
-    #[cfg(target_os = "windows")]
-    let platform = "windows".to_string();
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let platform = "linux".to_string();
+    let platform = current_host_platform().to_string();
+    let (fda_status, ax_status, sr_status, daemon_tcc_source, daemon_bundle_name) = match daemon {
+        Some(snap) => (
+            snap.full_disk_access,
+            snap.accessibility,
+            snap.screen_recording,
+            if cfg!(target_os = "macos") {
+                "daemon".to_string()
+            } else {
+                "not_applicable".to_string()
+            },
+            snap.bundle_name
+                .or_else(|| cfg!(target_os = "macos").then(|| "Ferryx Daemon".to_string())),
+        ),
+        None => (
+            check_full_disk_access(),
+            check_accessibility(),
+            check_screen_recording(),
+            if cfg!(target_os = "macos") {
+                "gui_fallback".to_string()
+            } else {
+                "not_applicable".to_string()
+            },
+            cfg!(target_os = "macos").then(|| "Ferryx Daemon".to_string()),
+        ),
+    };
 
     let notif_raw = crate::notification::platform_permission_provider().status();
     let notifications = notification_item(&platform, &notif_raw);
 
     let fda_granted = fda_status == PermissionStatus::Granted;
     let ax_granted = ax_status == PermissionStatus::Granted;
+    let sr_granted = sr_status == PermissionStatus::Granted;
     let notif_granted = notifications.granted;
 
     #[cfg(target_os = "macos")]
-    let all_granted = fda_granted && ax_granted && notif_granted;
+    let all_granted = fda_granted && ax_granted && sr_granted && notif_granted;
     #[cfg(not(target_os = "macos"))]
     let all_granted = notif_granted;
 
@@ -257,17 +360,26 @@ pub fn get_system_permissions_status() -> SystemPermissionsStatus {
             granted: fda_granted,
             can_request: false,
             can_open_settings: deep_links,
-            description: "Allows terminal subagents, worktrees, and git tools to read project files without macOS Photo Library or folder access prompts.".to_string(),
+            description: "Allows Ferryx Daemon's terminal subagents, worktrees, and git tools to read project files without folder access prompts. Restart Ferryx Daemon after changing.".to_string(),
         },
         accessibility: PermissionItemStatus {
             status: ax_status,
             granted: ax_granted,
-            can_request: cfg!(target_os = "macos"),
+            can_request: cfg!(target_os = "macos") && !ax_granted,
             can_open_settings: deep_links,
-            description: "Allows global keyboard shortcuts, native terminal focus management, and automation.".to_string(),
+            description: "Allows Ferryx Daemon to inject Remote Desktop keyboard/mouse input and manage automation.".to_string(),
+        },
+        screen_recording: PermissionItemStatus {
+            status: sr_status,
+            granted: sr_granted,
+            can_request: cfg!(target_os = "macos") && !sr_granted,
+            can_open_settings: deep_links,
+            description: "Allows Ferryx Daemon to capture the display and system audio during Remote Desktop sessions. Restart Ferryx Daemon after granting.".to_string(),
         },
         notifications,
         all_granted,
+        daemon_tcc_source,
+        daemon_bundle_name,
     }
 }
 
@@ -291,6 +403,18 @@ pub fn open_system_settings_for_target_with_launcher(
     let _ = &mut launch;
     #[cfg(target_os = "macos")]
     {
+        if target == "notifications" {
+            let notif_result =
+                crate::notification::open_system_notification_settings_with_launcher(|p, a| {
+                    launch(p, a)
+                });
+            return OpenPermissionsSettingsResult {
+                opened: notif_result.opened,
+                target: target.to_string(),
+                reason: notif_result.reason,
+            };
+        }
+
         let url = match target {
             "full_disk_access" | "fullDiskAccess" => {
                 "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
@@ -298,9 +422,18 @@ pub fn open_system_settings_for_target_with_launcher(
             "accessibility" => {
                 "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
             }
-            "notifications" => "x-apple.systempreferences:com.apple.preference.notifications",
+            "screen_recording" | "screenRecording" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+            }
+            "calendars" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars"
+            }
             "microphone" => {
                 "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+            }
+            "camera" => "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera",
+            "local_network" | "localNetwork" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork"
             }
             _ => {
                 return OpenPermissionsSettingsResult {
@@ -329,6 +462,7 @@ pub fn open_system_settings_for_target_with_launcher(
         let uri = match target {
             "notifications" => Some("ms-settings:notifications"),
             "microphone" => Some("ms-settings:privacy-microphone"),
+            "camera" => Some("ms-settings:privacy-webcam"),
             _ => None,
         };
         if let Some(uri) = uri {
@@ -447,5 +581,39 @@ mod notification_item_tests {
         assert!(!item.granted);
         assert!(!item.can_request);
         assert!(!item.can_open_settings);
+    }
+
+    #[test]
+    fn unsupported_unbundled_notifications_map_to_unsupported() {
+        let raw = NotificationPermissionStatusDto::unsupported(NotificationPlatform::Macos);
+        let item = notification_item("macos", &raw);
+        assert_eq!(item.status, PermissionStatus::Unsupported);
+        assert!(!item.granted);
+        assert!(!item.can_request);
+        assert!(!item.can_open_settings);
+    }
+
+    #[test]
+    fn daemon_snapshot_overrides_tcc_items_and_records_source() {
+        let status = get_system_permissions_status_with_daemon(Some(DaemonPermissionsSnapshot {
+            full_disk_access: PermissionStatus::Granted,
+            accessibility: PermissionStatus::Granted,
+            screen_recording: PermissionStatus::Denied,
+            bundle_id: Some("com.ferryx.app.daemon".into()),
+            bundle_name: Some("Ferryx Daemon".into()),
+        }));
+        assert_eq!(status.full_disk_access.status, PermissionStatus::Granted);
+        assert!(status.full_disk_access.granted);
+        assert_eq!(status.accessibility.status, PermissionStatus::Granted);
+        assert!(!status.accessibility.can_request);
+        assert_eq!(status.screen_recording.status, PermissionStatus::Denied);
+        assert!(!status.screen_recording.granted);
+        assert_eq!(
+            status.screen_recording.can_request,
+            cfg!(target_os = "macos")
+        );
+        assert_eq!(status.daemon_bundle_name.as_deref(), Some("Ferryx Daemon"));
+        #[cfg(target_os = "macos")]
+        assert_eq!(status.daemon_tcc_source, "daemon");
     }
 }

@@ -160,7 +160,7 @@ export function AppearanceSection() {
             {settings.syncSystemAccent && systemAccent?.hex ? (
               <span
                 role="status"
-                className="inline-flex items-center gap-1.5 rounded-md border border-border bg-card px-2 py-0.5 text-[11px] text-muted-foreground"
+                className="inline-flex items-center gap-1.5 rounded-md border border-border bg-card px-2 py-0.5 text-[12px] text-muted-foreground"
               >
                 <span
                   aria-hidden="true"
@@ -196,7 +196,7 @@ export function AppearanceSection() {
               onChange={(event) => updateSettings({ glassOpacity: Number(event.target.value) })}
               className="h-2 w-28 accent-primary"
             />
-            <span className="w-10 text-right font-mono text-[12px] text-muted-foreground">
+            <span className="w-10 text-right font-mono text-[13px] text-muted-foreground">
               {glassOpacity}%
             </span>
             {glassOpacity !== DEFAULT_GLASS_OPACITY ? (
@@ -226,7 +226,7 @@ export function AppearanceSection() {
               onChange={(event) => updateSettings({ appearanceContrast: Number(event.target.value) })}
               className="h-2 w-28 accent-primary"
             />
-            <span className="w-10 text-right font-mono text-[12px] text-muted-foreground">
+            <span className="w-10 text-right font-mono text-[13px] text-muted-foreground">
               {appearanceContrast}%
             </span>
             {appearanceContrast !== DEFAULT_APPEARANCE_CONTRAST ? (
@@ -491,8 +491,8 @@ export function ThemeLibrary({
         ) : null}
 
         <div className="space-y-2">
-          <p className="text-[12.5px] font-medium text-foreground">Curated T3 Code themes</p>
-          <p className="text-[12px] text-muted-foreground">
+          <p className="text-[13px] font-medium text-foreground">Curated T3 Code themes</p>
+          <p className="text-[13px] text-muted-foreground">
             Click a theme to activate it, or click its light/dark circle to assign independent light and dark themes.
           </p>
           <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
@@ -515,10 +515,10 @@ export function ThemeLibrary({
                     onClick={selectDefaultTheme}
                     className="min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                   >
-                    <span className="block truncate text-[12.5px] font-medium text-foreground">
+                    <span className="block truncate text-[13px] font-medium text-foreground">
                       Default
                     </span>
-                    <span className="block text-[12px] text-muted-foreground">
+                    <span className="block text-[13px] text-muted-foreground">
                       Light &amp; Dark
                     </span>
                   </button>
@@ -557,10 +557,10 @@ export function ThemeLibrary({
                     }}
                     className="min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                   >
-                    <span className="block truncate text-[12.5px] font-medium text-foreground">
+                    <span className="block truncate text-[13px] font-medium text-foreground">
                       {curated.label}
                     </span>
-                    <span className="block text-[12px] text-muted-foreground">
+                    <span className="block text-[13px] text-muted-foreground">
                       Light &amp; Dark
                     </span>
                   </button>
@@ -581,7 +581,7 @@ export function ThemeLibrary({
 
         {publishedThemes.length > 0 ? (
           <div className="space-y-2">
-            <p className="flex items-center gap-1.5 text-[12.5px] font-medium text-foreground">
+            <p className="flex items-center gap-1.5 text-[13px] font-medium text-foreground">
               <Sparkles className="size-3.5 text-primary" aria-hidden="true" />
               Environment themes
             </p>
@@ -609,8 +609,8 @@ export function ThemeLibrary({
                         size="sm"
                       />
                       <div>
-                        <p className="text-[12.5px] font-medium text-foreground">{doc.name}</p>
-                        <p className="text-[12px] text-muted-foreground">
+                        <p className="text-[13px] font-medium text-foreground">{doc.name}</p>
+                        <p className="text-[13px] text-muted-foreground">
                           Published · {doc.appearance}
                           {doc.css ? " · CSS" : ""}
                           {hasBackground ? " · Wallpaper" : ""}
@@ -644,7 +644,7 @@ export function ThemeLibrary({
           </div>
         ) : null}
 
-        <p className="text-[12.5px] font-medium text-foreground">Installed themes</p>
+        <p className="text-[13px] font-medium text-foreground">Installed themes</p>
         <ul aria-label="Installed themes" className="space-y-2">
           {settings.customThemes.map((theme) => (
             <li

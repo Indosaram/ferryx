@@ -72,6 +72,9 @@ describe("RemoteAccessSection agent control card", () => {
 
     const card = await screen.findByRole("region", { name: "Agent control" });
     expect(within(card).getByText("Lets paired devices with a Control grant type into your terminals")).toBeInTheDocument();
+    // Recent activity starts collapsed to keep the main settings surface clean.
+    expect(within(card).queryByRole("list", { name: "Agent control audit" })).toBeNull();
+    fireEvent.click(within(card).getByRole("button", { name: /Recent activity/ }));
     const audit = within(card).getByRole("list", { name: "Agent control audit" });
     expect(within(audit).getAllByRole("listitem")).toHaveLength(50);
     expect(audit).toHaveTextContent("pane-0");

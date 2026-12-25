@@ -5,6 +5,7 @@ import { createSupervisorChatClient } from "../../lib/supervisorChat";
 import { polledChatTransport } from "../../lib/supervisorDesktopBot";
 import { createFakeChatTransport, type FakeChatTransport } from "../../lib/supervisorChatFake";
 import type { ChatOp, HarnessView, MemorySync, MemorySyncHarness, MemorySyncIdentity, OutboxEntry, RuntimeStamp, SupervisorTurn, SyncedMemory } from "../../lib/supervisorChatTypes";
+import type { VoiceCallPort } from "../../lib/voiceCall";
 import { SUPERVISOR_HARNESS_STORAGE_KEY } from "../../lib/storageKeys";
 import { assertChatThemeHooks } from "../../remote/chat/chatThemeHookAudit";
 import { createApprovalShelfItem, createGoalContractShelfItem } from "../../remote/chat/DockedDecisionShelf";
@@ -128,6 +129,32 @@ function harnessView(id: string, name: string, defaultModel: string, models: Har
 function typeAndSend(text: string) {
   fireEvent.change(screen.getByTestId("chat-composer-input"), { target: { value: text } });
   fireEvent.click(screen.getByTestId("chat-send"));
+}
+
+function fakeVoicePort(transcript: string): VoiceCallPort {
+  return {
+    status: vi.fn(async () => ({
+      available: true,
+      reason: null,
+      sttModel: "whisper-1",
+      ttsModel: "tts-1",
+      sttSource: "key" as const,
+      speakAvailable: false,
+      speakReason: null,
+      ttsVoice: "alloy",
+      sampleRate: 24_000,
+      channels: 1,
+      maxUtteranceMs: 30_000,
+      minSpeechMs: 400,
+      silenceMs: 700,
+    })),
+    record: vi.fn(async () => "UklGRg=="),
+    stopRecording: vi.fn(),
+    transcribe: vi.fn(async () => transcript),
+    speak: vi.fn(async () => ({ audioBase64: "", mimeType: "audio/wav", characters: 0, durationMs: 0 })),
+    play: vi.fn(async () => undefined),
+    stopPlayback: vi.fn(),
+  };
 }
 
 describe("SupervisorChatSurface", () => {
@@ -772,6 +799,215 @@ describe("SupervisorChatSurface", () => {
 
     fireEvent.click(screen.getByTestId("chat-empty-open-memory"));
     expect(await screen.findByTestId("memory-row")).toHaveTextContent("Keep memory usable");
+  });
+
+  it("renders the live streaming turn inside MobileChatMessage and falls back to polling when offline", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Release plan");
+    const client = createSupervisorChatClient(fake);
+    const { rerender } = render(
+      <SupervisorChatSurface client={client} variant="desktop" threadId="thr-a" offline={false} />,
+    );
+    await screen.findByTestId("chat-turns-empty");
+
+    act(() => {
+      fake.emit({ kind: "activityChanged", threadId: "thr-a", turnId: "t-live", state: "thinking", label: "Checking" });
+      fake.emit({ kind: "turnDelta", threadId: "thr-a", turnId: "t-live", requestId: "req-live", seq: 1, delta: "Streaming **reply**" });
+    });
+
+    const liveTurn = await screen.findByTestId("chat-streaming-turn");
+    expect(liveTurn.tagName).toBe("ARTICLE");
+    expect(liveTurn).toHaveAttribute("data-message-role", "assistant");
+    expect(liveTurn).toHaveAttribute("data-status", "running");
+    expect(within(liveTurn).getByTestId("assistant-message-body")).toHaveTextContent("Streaming reply");
+    expect(screen.getByTestId("chat-feed").contains(liveTurn)).toBe(true);
+    expect(screen.queryByTestId("chat-turns-empty")).toBeNull();
+
+    // Switching offline passes connected=false to useStreamingTurn so threadEvents fallback polling kicks in.
+    fake.calls.splice(0);
+    rerender(<SupervisorChatSurface client={client} variant="desktop" threadId="thr-a" offline={true} />);
+    await waitFor(() => expect(fake.calls.some((op) => op.op === "threadEvents")).toBe(true));
+  });
+
+  it("opens mobile access and model pickers inside MobileSheet with >=16px search and >=44px touch targets", async () => {
+    const fake = createFakeChatTransport();
+    fake.state.harnesses = [
+      harnessView("claude", "Claude Code", "claude-opus-5", [
+        { id: "claude-opus-5", name: "Opus 5", images: true, efforts: ["low", "medium", "high"], defaultEffort: "medium" },
+        { id: "claude-sonnet-5", name: "Sonnet 5", images: true, efforts: ["low", "high"], defaultEffort: "high" },
+      ]),
+    ];
+    await fake.run({ op: "createThread", input: { threadId: "thr-a", title: "Release plan", harnessId: "claude" } });
+    fake.calls.splice(0);
+
+    render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="mobile" threadId="thr-a" />);
+    await screen.findByTestId("chat-turns-empty");
+
+    // Access mode opens in a portaled MobileSheet (outside footer).
+    fireEvent.click(screen.getByTestId("chat-access-mode"));
+    const accessSheet = await screen.findByTestId("chat-access-sheet");
+    expect(within(accessSheet).getByTestId("chat-access-menu")).toBeInTheDocument();
+    expect(within(accessSheet).getByTestId("chat-access-option-full_access").className).toMatch(/min-h-11/);
+    fireEvent.click(within(accessSheet).getByTestId("chat-access-option-full_access"));
+    expect(screen.getByTestId("chat-access-mode")).toHaveAttribute("data-mode", "full_access");
+
+    // Model picker opens in a MobileSheet with text-base (>=16px) search and 44px targets on rail, rows, star, and effort.
+    fireEvent.click(screen.getByTestId("chat-model-chip"));
+    const modelSheet = await screen.findByTestId("chat-model-sheet");
+    const search = within(modelSheet).getByTestId("chat-model-search");
+    expect(search.className).toMatch(/\btext-base\b/);
+    expect(search.className).toMatch(/\bmin-h-11\b/);
+    expect(within(modelSheet).getByRole("button", { name: "Starred models" }).className).toMatch(/\bsize-11\b/);
+    expect(within(modelSheet).getByRole("button", { name: "Star Opus 5" }).className).toMatch(/\bsize-11\b/);
+    expect(within(modelSheet).getByTestId("chat-effort-option-high").className).toMatch(/\bmin-h-11\b/);
+    fireEvent.click(within(modelSheet).getByTestId("chat-effort-option-high"));
+    fireEvent.click(within(modelSheet).getByRole("button", { name: /Close/ }));
+    expect(screen.getByTestId("chat-effort")).toHaveAccessibleName("Effort: High");
+  });
+
+  it("keeps desktop popovers unclipped with data-native-terminal-yield='off' and cycles access mode via Mod+Shift+A", async () => {
+    const fake = createFakeChatTransport();
+    fake.state.harnesses = [
+      harnessView("claude", "Claude Code", "claude-opus-5", [{ id: "claude-opus-5", name: "Opus 5" }]),
+    ];
+    await fake.run({ op: "createThread", input: { threadId: "thr-a", title: "Release plan", harnessId: "claude" } });
+    fake.calls.splice(0);
+
+    render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" threadId="thr-a" />);
+    await screen.findByTestId("chat-turns-empty");
+
+    fireEvent.click(screen.getByTestId("chat-access-mode"));
+    const accessMenu = await screen.findByTestId("chat-access-menu");
+    const popupWrapper = accessMenu.closest('[data-native-terminal-yield="off"]');
+    expect(popupWrapper).not.toBeNull();
+    expect(accessMenu.closest("footer")).toBeNull();
+
+    // Mod+Shift+A cycles access mode without leaving a duplicate permission pill.
+    fireEvent.keyDown(screen.getByTestId("chat-composer-input"), { key: "A", metaKey: true, shiftKey: true });
+    expect(screen.getByTestId("chat-access-mode")).toHaveAttribute("data-mode", "full_access");
+    fireEvent.keyDown(screen.getByTestId("chat-composer-input"), { key: "a", ctrlKey: true, shiftKey: true });
+    expect(screen.getByTestId("chat-access-mode")).toHaveAttribute("data-mode", "supervised");
+  });
+
+  it("recalls previously sent prompts with ArrowUp/ArrowDown and scopes Cmd+F Find via active prop", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Release plan");
+    fake.state.turns.push(
+      turn({ turnId: "u1", threadId: "thr-a", role: "user", content: "first prompt" }),
+      turn({ turnId: "a1", threadId: "thr-a", role: "assistant", content: "first answer" }),
+      turn({ turnId: "u2", threadId: "thr-a", role: "user", content: "second prompt" }),
+      turn({ turnId: "a2", threadId: "thr-a", role: "assistant", content: "second answer" }),
+    );
+    const { rerender } = render(
+      <SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" threadId="thr-a" active={false} />,
+    );
+    await screen.findByText("second answer");
+
+    const input = screen.getByTestId<HTMLTextAreaElement>("chat-composer-input");
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    expect(input.value).toBe("second prompt");
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    expect(input.value).toBe("first prompt");
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(input.value).toBe("second prompt");
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(input.value).toBe("");
+
+    // Inactive surface ignores Cmd+F; active surface opens ThreadFindBar.
+    fireEvent.keyDown(window, { key: "f", metaKey: true });
+    expect(screen.queryByTestId("thread-find-bar")).toBeNull();
+    rerender(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" threadId="thr-a" active={true} />);
+    fireEvent.keyDown(window, { key: "f", metaKey: true });
+    expect(screen.getByTestId("thread-find-bar")).toBeInTheDocument();
+  });
+
+  it("uses a custom scope menu with zero native <select> in SyncedMemoryDrawer", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Release plan");
+    render(
+      <SupervisorChatSurface
+        client={createSupervisorChatClient(fake)}
+        variant="desktop"
+        threadId="thr-a"
+        projectBinding="ferryx"
+      />,
+    );
+
+    fireEvent.click(await screen.findByTestId("chat-memory-button"));
+    const drawer = await screen.findByTestId("synced-memory-drawer");
+    expect(drawer.querySelector("select")).toBeNull();
+
+    const scopeButton = within(drawer).getByTestId("memory-remember-scope");
+    expect(scopeButton).toHaveAttribute("data-value", "project");
+    fireEvent.click(scopeButton);
+    fireEvent.click(within(drawer).getByTestId("memory-remember-scope-option-thread"));
+    expect(scopeButton).toHaveAttribute("data-value", "thread");
+
+    fireEvent.change(within(drawer).getByTestId("memory-remember-input"), { target: { value: "Thread note" } });
+    fireEvent.click(within(drawer).getByTestId("memory-remember-submit"));
+    await waitFor(() =>
+      expect(fake.calls).toContainEqual({
+        op: "putMemory",
+        input: { scope: "thread", threadId: "thr-a", content: "Thread note", editedByUser: true },
+      }),
+    );
+  });
+
+  it("sends Live voice turns directly through SupervisorChatClient into the active thread", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Release plan");
+    const voicePort = fakeVoicePort("run the smoke suite");
+    render(
+      <SupervisorChatSurface
+        client={createSupervisorChatClient(fake)}
+        variant="desktop"
+        threadId="thr-a"
+        voicePort={voicePort}
+      />,
+    );
+    await screen.findByTestId("chat-turns-empty");
+
+    const voiceBtn = await screen.findByTestId("voice-conversation-button");
+    await act(async () => {
+      fireEvent.click(voiceBtn);
+    });
+
+    expect(await screen.findByText("echo: run the smoke suite")).toBeInTheDocument();
+    expect(sends(fake)).toHaveLength(1);
+    expect(sends(fake)[0]).toMatchObject({ threadId: "thr-a", input: { prompt: "run the smoke suite" } });
+  });
+
+  it("preserves sent image thumbnails on settled user turns and revokes them on thread switch", async () => {
+    let seq = 0;
+    const createUrl = vi.fn((file: File) => `blob:${file.name}-${++seq}`);
+    const revokeUrl = vi.fn();
+    Object.assign(URL, { createObjectURL: createUrl, revokeObjectURL: revokeUrl });
+
+    const fake = createFakeChatTransport();
+    fake.state.harnesses = [
+      harnessView("claude", "Claude Code", "claude-opus-5", [{ id: "claude-opus-5", name: "Opus 5", images: true }]),
+    ];
+    await fake.run({ op: "createThread", input: { threadId: "thr-a", title: "Thread A", harnessId: "claude" } });
+    await fake.run({ op: "createThread", input: { threadId: "thr-b", title: "Thread B", harnessId: "claude" } });
+    fake.calls.splice(0);
+
+    render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" threadId="thr-a" />);
+    await waitFor(() => expect(screen.getByTestId("chat-attach")).toBeEnabled());
+
+    const shot = new File(["PNG"], "shot.png", { type: "image/png" });
+    fireEvent.change(screen.getByTestId("chat-composer-file-input"), { target: { files: [shot] } });
+    typeAndSend("inspect this");
+
+    expect(await screen.findByText("echo: inspect this")).toBeInTheDocument();
+    const userTurn = screen.getAllByTestId("chat-turn")[0]!;
+    const thumb = within(userTurn).getByTestId("message-image-thumbnail");
+    expect(thumb).toHaveAttribute("src", "blob:shot.png-2");
+    expect(thumb).toHaveAttribute("alt", "shot.png");
+
+    // Switching to another thread revokes the previous thread's sent-turn thumbnail URL.
+    const rows = screen.getAllByTestId("chat-thread-row");
+    fireEvent.click(rows.find((row) => row.dataset.threadId === "thr-b")!);
+    await waitFor(() => expect(revokeUrl).toHaveBeenCalledWith("blob:shot.png-2"));
   });
 });
 

@@ -7,6 +7,7 @@ import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import type { PanelSnapshot, WorkItem } from "../../lib/supervisorPanel/contract";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
 import type { SessionTriageApi } from "../../lib/supervisorPanel/usePanelAttention";
+import type { VoiceCallPort } from "../../lib/voiceCall";
 import { DesktopSupervisorWorkspace } from "./DesktopSupervisorWorkspace";
 import { PanelSurface } from "./PanelSurface";
 
@@ -529,5 +530,84 @@ describe("DesktopSupervisorWorkspace chat", () => {
     render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actionsMock()} nowMs={NOW} />);
     expect(screen.queryByTestId("supervisor-chat-surface")).toBeNull();
     expect(screen.getByTestId("desktop-supervisor-workspace").dataset.layout).toBeUndefined();
+  });
+
+  it("docks pending decisions in DockedDecisionShelf outside the scrolling feed and aligns Details header height to h-10", async () => {
+    const { chat } = await chatFixture();
+    render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actionsMock()} nowMs={NOW} chat={chat} />);
+
+    const shelf = await screen.findByTestId("decision-shelf");
+    const feed = screen.getByTestId("chat-feed");
+    expect(feed.contains(shelf)).toBe(false);
+    expect(within(shelf).getByTestId("decision-shelf-pager")).toHaveTextContent("1 of 2");
+    expect(within(feed).queryByTestId("decision-card")).toBeNull();
+
+    // Details drawer header matches the unified desktop h-10 header height.
+    fireEvent.click(screen.getByTestId("supervisor-details-toggle"));
+    const details = screen.getByTestId("supervisor-details");
+    const detailsHeader = details.firstElementChild as HTMLElement;
+    expect(detailsHeader.className).toMatch(/\bh-10\b/);
+    expect(detailsHeader.className).not.toMatch(/\bh-12\b/);
+  });
+
+  it("routes Live voice through chat.client.sendTurn instead of actions.converse and scopes Cmd+F via visible", async () => {
+    const { fake, chat } = await chatFixture();
+    const actions = actionsMock();
+    const voicePort: VoiceCallPort = {
+      status: vi.fn(async () => ({
+        available: true,
+        reason: null,
+        sttModel: "whisper-1",
+        ttsModel: "tts-1",
+        sttSource: "key" as const,
+        speakAvailable: false,
+        speakReason: null,
+        ttsVoice: "alloy",
+        sampleRate: 24_000,
+        channels: 1,
+        maxUtteranceMs: 30_000,
+        minSpeechMs: 400,
+        silenceMs: 700,
+      })),
+      record: vi.fn(async () => "UklGRg=="),
+      stopRecording: vi.fn(),
+      transcribe: vi.fn(async () => "check build status"),
+      speak: vi.fn(async () => ({ audioBase64: "", mimeType: "audio/wav", characters: 0, durationMs: 0 })),
+      play: vi.fn(async () => undefined),
+      stopPlayback: vi.fn(),
+    };
+    const { rerender } = render(
+      <DesktopSupervisorWorkspace
+        snapshot={panelSnapshotFixture}
+        actions={actions}
+        nowMs={NOW}
+        chat={chat}
+        voicePort={voicePort}
+        visible={false}
+      />,
+    );
+
+    await screen.findByTestId("chat-thread-row");
+    fireEvent.keyDown(window, { key: "f", metaKey: true });
+    expect(screen.queryByTestId("thread-find-bar")).toBeNull();
+
+    rerender(
+      <DesktopSupervisorWorkspace
+        snapshot={panelSnapshotFixture}
+        actions={actions}
+        nowMs={NOW}
+        chat={chat}
+        voicePort={voicePort}
+        visible={true}
+      />,
+    );
+
+    const voiceBtn = await screen.findByTestId("voice-conversation-button");
+    await act(async () => {
+      fireEvent.click(voiceBtn);
+    });
+    expect(await screen.findByText("echo: check build status")).toBeInTheDocument();
+    expect(fake.calls.filter((op) => op.op === "sendTurn")).toHaveLength(1);
+    expect(actions.converse).not.toHaveBeenCalled();
   });
 });

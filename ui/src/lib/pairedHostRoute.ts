@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { extractPairedHostError } from "./pairedHostInventory";
 import { bootTrace } from "./tauri";
 
-// TS mirror of src-tauri/src/paired_host/route_view.rs. The direct route's address is never sent.
+// TS mirror of crates/ferryx-paired-host/src/route_view.rs. The direct route's address is never sent.
 export type HostRouteState = "relay" | "attempting" | "direct" | "ssh" | "disconnected";
 export interface HostRoute { hostId: string; state: HostRouteState }
 export interface PairedHostRouteList { supported: boolean; entries: HostRoute[] }

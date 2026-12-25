@@ -3,10 +3,11 @@
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { rustSourceRoots } from "./lib/rust-source-roots.mjs";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const RULE_FILE = join(REPO_ROOT, "scripts/native-terminal-thread-policy.rules.yml");
-const DEFAULT_TARGETS = [join(REPO_ROOT, "src-tauri/src")];
+const DEFAULT_TARGETS = rustSourceRoots(REPO_ROOT);
 
 // @ast-grep/cli is a pinned devDependency, so the checked-in binary must be preferred over a
 // system install: CI runners install the devDependency with `bun install` and have no ast-grep

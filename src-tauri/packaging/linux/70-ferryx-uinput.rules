@@ -1,0 +1,2 @@
+# Grants members of the `ferryx` group access to /dev/uinput for Wayland Remote Desktop input.
+KERNEL=="uinput", SUBSYSTEM=="misc", MODE="0660", GROUP="ferryx", OPTIONS+="static_node=uinput"

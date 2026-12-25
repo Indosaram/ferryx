@@ -56,6 +56,8 @@ import {
   type ActivityMode,
 } from "./lib/sidebarPersistence";
 import { deduplicateSidebarProjects } from "./components/sidebar/sidebarDedup";
+import { projectDisplayLabel } from "./components/sidebar/sidebarLabels";
+import { openExternal } from "./lib/externalLinks";
 import { liveSshWorkspaceKey, useSshProjectPromotion } from "./state/sshProjectPromotion";
 import { Button } from "./components/ui/button";
 import { copyTextToClipboard } from "./lib/clipboard";
@@ -142,6 +144,7 @@ import {
 } from "./state/paneBroadcast";
 import { BroadcastBanner } from "./components/BroadcastBanner";
 import { useShortcutOverrides, useShortcutPreset } from "./lib/shortcutOverrides";
+import { useAdvancedFeatures } from "./lib/advancedFeatures";
 import { initUpdateToasts } from "./lib/updateToast";
 // Wave 3a cross-platform onboarding, release notes, and getting started checklist
 import {
@@ -197,7 +200,7 @@ import {
   splitAgentArgs,
   type AgentSettings,
 } from "./lib/agentsSettings";
-import { chatSupportedAgents, loadLastChatAgentId, pickChatAgent, saveLastChatAgentId } from "./lib/paneChatPreferences";
+import { chatSupportedAgents, isChatSupportedAgent, loadLastChatAgentId, pickChatAgent, saveLastChatAgentId } from "./lib/paneChatPreferences";
 import {
   ACTIVE_PROJECT_STORAGE_KEY,
   getMigratedItem,
@@ -339,7 +342,7 @@ import {
 } from "./lib/types";
 import { registerWindowCloseGuard, startUpdatePolling } from "./lib/updater";
 import { maybeShowWindowsStoreMigrationNotice } from "./lib/windowsStoreMigration";
-import { collectLeafIds, type PaneDirection, type PaneView } from "./state/paneTree";
+import { collectLeafIds, findLeaf, type PaneDirection, type PaneView } from "./state/paneTree";
 import { usePendingWorktree } from "./state/pendingWorktree";
 import { openCreatedWorktree, type WorktreeSetupIo } from "./lib/worktreeSetup";
 import { findDirectionalLeafId, type PaneFocusDirection } from "./state/paneGeometry";
@@ -2047,16 +2050,27 @@ function WorkspaceApp({
   const agentSettingsRef = useRef(agentSettings);
   agentSettingsRef.current = agentSettings;
   const [agentDetections, setAgentDetections] = useState<AgentDetection[]>([]);
+  const [agentDetectionSettled, setAgentDetectionSettled] = useState(() => !isTauriRuntime());
+  const agentDetectionSettledRef = useRef(agentDetectionSettled);
+  agentDetectionSettledRef.current = agentDetectionSettled;
+  const advancedFeatures = useAdvancedFeatures();
+  const advancedFeaturesRef = useRef(advancedFeatures);
+  advancedFeaturesRef.current = advancedFeatures;
 
   useEffect(() => {
     let cancelled = false;
     async function runDetection() {
-      if (!isTauriRuntime()) return;
+      if (!isTauriRuntime()) {
+        setAgentDetectionSettled(true);
+        return;
+      }
       try {
         const results = await detectAgents(detectionTargets(agentSettings));
         if (!cancelled) setAgentDetections(results);
       } catch (error) {
         console.warn("Failed to detect agents:", error);
+      } finally {
+        if (!cancelled) setAgentDetectionSettled(true);
       }
     }
     void runDetection();
@@ -5139,6 +5153,8 @@ function WorkspaceApp({
     const live = stateRef.current;
     const sessionId = live.layout.layoutsByTabId?.[tabId]?.sessionIdsByLeafId?.[leafId];
     const session = sessionId ? live.sessions[sessionId] : undefined;
+    const paneActivity = sessionId ? live.activityBySessionId?.[sessionId] : undefined;
+    if (!isChatSupportedAgent(session?.agentType ?? paneActivity?.agentType)) return false;
     return isChatCapablePane(activeProjectRef.current, session?.backendSessionId);
   }, []);
 
@@ -5792,9 +5808,14 @@ function WorkspaceApp({
     setIsAddProjectOpen(true);
   }, []);
   const handleCloseAddProject = useCallback(() => {
+    const resume = onboardingResumeRef.current;
     onboardingResumeRef.current = null;
     setIsAddProjectOpen(false);
     setAddProjectTarget(undefined);
+    if (resume) {
+      setOnboardingInitialStepIndex(Math.max(0, resume.steps.indexOf("project")));
+      setOnboardingSteps(resume.steps);
+    }
   }, []);
   const handleOpenCreateWorktree = useCallback((project?: RegisteredProject) => {
     if (activeRemoteHostRef.current) return;
@@ -6096,7 +6117,7 @@ function WorkspaceApp({
   }, []);
 
   useEffect(() => {
-    if (!isNativeRuntime || !isPrimary || activeRemoteHostRef.current) return;
+    if (!isNativeRuntime || !isPrimary || activeRemoteHostRef.current || !agentDetectionSettled) return;
     let cancelled = false;
     const timer = setTimeout(async () => {
       if (activeRemoteHostRef.current) return;
@@ -6113,12 +6134,13 @@ function WorkspaceApp({
       }
       const ctx: OnboardingContext = {
         permissions,
-        agents: resolvedAgentsRef.current,
+        agents: agentDetectionSettledRef.current ? resolvedAgentsRef.current : null,
         cli,
         projectCount: projectsRef.current.length,
         accountLinked: enrollment?.enrolled === true,
         pairedDeviceCount: devices ? devices.filter((device) => !device.revoked).length : null,
         supervisorReady: setup.kind === "ok" ? setupFinished(setup.status) : null,
+        advancedFeatures: advancedFeaturesRef.current,
       };
       const state = loadOnboardingState();
       if (shouldAutoOpenOnboarding(state, ctx)) {
@@ -6132,11 +6154,13 @@ function WorkspaceApp({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [isNativeRuntime, isPrimary]);
+  }, [agentDetectionSettled, isNativeRuntime, isPrimary]);
 
   useEffect(() => {
     let cancelled = false;
-    const handleOpenOnboarding = async () => {
+    const handleOpenOnboarding = async (event: Event) => {
+      const detail = event instanceof CustomEvent ? (event.detail as { startAtPending?: boolean } | null) : null;
+      handleCloseSettings();
       const [permissions, cli, enrollment, devices, setup] = await Promise.all([
         getSystemPermissionsStatus().catch(() => null),
         getCliLauncherStatus().catch(() => null),
@@ -6150,15 +6174,18 @@ function WorkspaceApp({
       }
       const ctx: OnboardingContext = {
         permissions,
-        agents: resolvedAgentsRef.current,
+        agents: agentDetectionSettledRef.current ? resolvedAgentsRef.current : null,
         cli,
         projectCount: projectsRef.current.length,
         accountLinked: enrollment?.enrolled === true,
         pairedDeviceCount: devices ? devices.filter((device) => !device.revoked).length : null,
         supervisorReady: setup.kind === "ok" ? setupFinished(setup.status) : null,
+        advancedFeatures: advancedFeaturesRef.current,
       };
-      setOnboardingDoneSteps(satisfiedOnboardingSteps(loadOnboardingState(), ctx));
-      setOnboardingRecordedSteps(loadOnboardingState().completedSteps);
+      const state = loadOnboardingState();
+      const wizard = wizardSteps(ctx);
+      setOnboardingDoneSteps(satisfiedOnboardingSteps(state, ctx));
+      setOnboardingRecordedSteps(state.completedSteps);
       // Re-read the dismissal so "Show Welcome Setup" (which clears the key) brings the sidebar
       // panel back on the same event that reopens the wizard.
       try {
@@ -6166,15 +6193,17 @@ function WorkspaceApp({
       } catch {
         // Storage unavailable: keep whatever state this launch already resolved.
       }
-      setOnboardingInitialStepIndex(0);
-      setOnboardingSteps(wizardSteps(ctx));
+      setOnboardingInitialStepIndex(
+        detail?.startAtPending ? initialWizardStepIndex(wizard, state, ctx) : 0,
+      );
+      setOnboardingSteps(wizard);
     };
     window.addEventListener(OPEN_ONBOARDING_EVENT, handleOpenOnboarding);
     return () => {
       cancelled = true;
       window.removeEventListener(OPEN_ONBOARDING_EVENT, handleOpenOnboarding);
     };
-  }, []);
+  }, [handleCloseSettings]);
 
   useEffect(() => {
     if (!isNativeRuntime || !isPrimary) return;
@@ -6338,7 +6367,7 @@ function WorkspaceApp({
         return;
       }
       const pending = splitPane(tabId, leafId, direction, options);
-      if (options?.startup?.kind === "agentContinue") return pending;
+      if (options?.startup?.kind === "agentContinue" || options?.view === "chat") return pending;
       void pending.catch(reportRuntimeError);
     },
     [refuseTerminalOpen, reportRuntimeError, splitPane],
@@ -6622,13 +6651,21 @@ function WorkspaceApp({
       const leafId = tabLayout.activeLeafId ?? collectLeafIds(tabLayout.root)[0];
       if (!leafId) return;
       saveLastChatAgentId(agent.name);
-      handleSplitPane(tabId, leafId, direction, {
+      const pending = handleSplitPane(tabId, leafId, direction, {
         startup: { kind: "agentLaunch", command, args: splitAgentArgs(agent.args) },
         view: "chat",
         agentType: agent.name,
       });
+      if (!pending) return;
+      void pending.catch((error: unknown) => {
+        if (toIpcError(error).code === "UNSUPPORTED") {
+          toast.warning("This remote host does not support launching a chat split pane.");
+          return;
+        }
+        reportRuntimeError(error);
+      });
     },
-    [handleSplitPane],
+    [handleSplitPane, reportRuntimeError],
   );
 
   const handleSetPaneView = useCallback(
@@ -6638,6 +6675,60 @@ function WorkspaceApp({
       setPaneView(tabId, leafId, view);
     },
     [paneChatAvailable, setPaneView],
+  );
+
+  const handleToggleActivePaneChatView = useCallback(() => {
+    if (activeRemoteHostRef.current) return;
+    const live = stateRef.current;
+    const focusedGroup = live.layout.focusedGroupId
+      ? live.layout.tabGroups?.[live.layout.focusedGroupId]
+      : undefined;
+    const tabId = focusedGroup?.activeTabId ?? live.layout.activeTabId ?? live.layout.tabs[0]?.id;
+    if (!tabId) return;
+    const tabLayout = live.layout.layoutsByTabId?.[tabId];
+    if (!tabLayout) return;
+    const leafId = tabLayout.activeLeafId ?? collectLeafIds(tabLayout.root)[0];
+    if (!leafId) return;
+    const currentView = findLeaf(tabLayout.root, leafId)?.view ?? "terminal";
+    if (currentView === "chat") {
+      handleSetPaneView(tabId, leafId, "terminal");
+      return;
+    }
+    if (!paneChatAvailable(tabId, leafId)) return;
+    handleSetPaneView(tabId, leafId, "chat");
+  }, [handleSetPaneView, paneChatAvailable]);
+
+  const handleOpenChatFile = useCallback(
+    (session: TerminalSession, leafId: string, path: string, line?: number) => {
+      const backendSessionId = session.backendSessionId ?? "";
+      const source = {
+        leafId,
+        sessionId: session.id,
+        backendSessionId,
+        workspaceId: session.workspaceId || activeProjectRef.current.workspaceId || null,
+      };
+      const request = {
+        path,
+        backendSessionId,
+        line: line ?? null,
+        col: null,
+      };
+      openFilePreviewTab(source, previewRequestForSource(source, request));
+    },
+    [openFilePreviewTab],
+  );
+
+  const handleOpenChatExternal = useCallback(
+    (url: string) => {
+      if (isNativeRuntime) {
+        void openExternalUrl(url).catch(() => {
+          void openExternal(url);
+        });
+        return;
+      }
+      void openExternal(url);
+    },
+    [isNativeRuntime],
   );
 
   useEffect(() => {
@@ -7604,6 +7695,7 @@ function WorkspaceApp({
         "terminal.search": browserShortcutsActive ? undefined : handleOpenTerminalSearch,
         "terminal.copyMode": browserShortcutsActive ? undefined : handleToggleTerminalCopyMode,
         "terminal.restart": browserShortcutsActive ? undefined : restartFocusedPane,
+        "pane.toggleChatView": browserShortcutsActive ? undefined : handleToggleActivePaneChatView,
         "sidebar.left.toggle": toggleSidebar,
         "project.add": handleOpenAddProject,
         "commandPalette.open": handleOpenCommandPalette,
@@ -7643,6 +7735,7 @@ function WorkspaceApp({
       handleToggleTerminalCopyMode,
       handleRestartPane,
       restartFocusedPane,
+      handleToggleActivePaneChatView,
       handleSelectTerminalTabByIndex,
       handleSelectWorktreeByIndex,
       handleSplitActive,
@@ -7775,10 +7868,15 @@ function WorkspaceApp({
   const setupProgressItems = useMemo(() => {
     if (!setupProgressCtx) return [];
     return buildSetupProgress(
-      { ...setupProgressCtx, agents: resolvedAgents, projectCount: projects.length },
+      {
+        ...setupProgressCtx,
+        agents: resolvedAgents,
+        projectCount: projects.length,
+        advancedFeatures,
+      },
       onboardingRecordedSteps
     );
-  }, [onboardingRecordedSteps, projects.length, resolvedAgents, setupProgressCtx]);
+  }, [advancedFeatures, onboardingRecordedSteps, projects.length, resolvedAgents, setupProgressCtx]);
 
   const dismissSetupProgress = useCallback(() => {
     setSetupProgressDismissed(true);
@@ -7808,8 +7906,16 @@ function WorkspaceApp({
           accountLinked: enrollment?.enrolled === true,
           pairedDeviceCount: devices ? devices.filter((device) => !device.revoked).length : null,
           supervisorReady: setup.kind === "ok" ? setupFinished(setup.status) : null,
+          advancedFeatures: advancedFeaturesRef.current,
         });
       });
+      if (projectsRef.current.length === 0) {
+        void getSystemPermissionsStatus()
+          .then((permissions) => {
+            if (!cancelled && permissions) setOnboardingPermissions(permissions);
+          })
+          .catch(() => undefined);
+      }
     };
     refresh();
     // Refreshing on focus catches goals satisfied in another window (CLI install, pairing, sign-in)
@@ -7820,7 +7926,7 @@ function WorkspaceApp({
       cancelled = true;
       for (const name of events) window.removeEventListener(name, refresh);
     };
-  }, [activeRemoteHost, isNativeRuntime, isPrimary, projects.length, resolvedAgents]);
+  }, [activeRemoteHost, advancedFeatures, isNativeRuntime, isPrimary, projects.length, resolvedAgents]);
 
   const sshHostId = activeProject.target?.kind === "ssh" ? activeProject.target.hostId : null;
   const openRemoteMachineSettings = () => handleOpenSettings("remote", {
@@ -7852,6 +7958,23 @@ function WorkspaceApp({
   // avoid. Browser and Remote Desktop only hide it and draw their own canvas beside it.
   const worktreeDrawerMode = activityMode === "worktrees" ? activityMode : null;
   const workspaceContextChip = activeWorktree ? <WorkspaceContextChip project={activeProject} worktree={activeWorktree} /> : null;
+  const chatWorkspaceLabel = useMemo(
+    () => projectDisplayLabel(activeProject, activeProjectHostLabel ?? null, true),
+    [activeProject, activeProjectHostLabel],
+  );
+  const chatBranchName = activeWorktree?.branch?.replace(/^refs\/heads\//, "") ?? null;
+  const chatPrBadge = useMemo(() => {
+    if (!activeWorktree || !laneLifecycles) return null;
+    const { worktreeKey } = worktreeLifecycleIdentity(activeWorktree, activeProject.workspaceId, laneOwnerLookup(laneOwners));
+    const pr = laneLifecycles[worktreeKey]?.pullRequest ?? null;
+    if (!pr) return null;
+    return {
+      number: pr.prNumber,
+      label: `#${pr.prNumber}`,
+      url: pr.url,
+      state: pr.state,
+    };
+  }, [activeProject.workspaceId, activeWorktree, laneLifecycles, laneOwners]);
   const workspaceSurfaceVisible = worktreeDrawerMode !== null;
   // Browser mode's whole surface lives in one hook: the Maho drawer, the canvas, the Command Bar
   // and the Ctrl+Tab switcher. Splitting it this way keeps the always-mounted worktree surface
@@ -8130,12 +8253,14 @@ function WorkspaceApp({
               onOpenMachinesChange={setSidebarOpenMachines}
               onShortcutViewChange={handleSidebarShortcutViewChange}
               footerSlot={
-                !activeRemoteHost && setupProgressCtx && !setupProgressDismissed ? (
+                !activeRemoteHost && projects.length > 0 && setupProgressCtx && !setupProgressDismissed ? (
                   <SetupProgressPanel
                     items={setupProgressItems}
                     onDismiss={dismissSetupProgress}
                     onOpenSetup={() => {
-                      window.dispatchEvent(new CustomEvent(OPEN_ONBOARDING_EVENT));
+                      window.dispatchEvent(
+                        new CustomEvent(OPEN_ONBOARDING_EVENT, { detail: { startAtPending: true } }),
+                      );
                     }}
                   />
                 ) : null
@@ -8272,6 +8397,7 @@ function WorkspaceApp({
             onOpenWelcome={() => {
               window.dispatchEvent(new CustomEvent(OPEN_ONBOARDING_EVENT));
             }}
+            onOpenPermissions={() => handleOpenSettings("permissions")}
             permissionsSummary={permissionsSummary}
           />
         ) : showSshStatus && activeProject.target?.kind === "ssh" ? (
@@ -8329,6 +8455,11 @@ function WorkspaceApp({
             chatViewAvailable={chatLaunchAvailable}
             chatRemoteProject={isRemoteProject(activeProject)}
             remoteHostLabel={activeProjectHostLabel}
+            chatWorkspaceLabel={chatWorkspaceLabel}
+            chatBranchName={chatBranchName}
+            chatPrBadge={chatPrBadge}
+            onOpenChatFile={handleOpenChatFile}
+            onOpenChatExternal={handleOpenChatExternal}
             renderChatPane={renderLocalChatPane}
             defaultAgentId={agentSettings.defaultAgentId}
             onNavigateBrowserTab={handleNavigateBrowserTab}
@@ -8536,6 +8667,11 @@ function WorkspaceApp({
             doneSteps={onboardingDoneSteps}
             agents={resolvedAgents}
             isMac={isMacShortcutPlatform()}
+            advancedFeatures={advancedFeatures}
+            onCliInstalled={(status) => {
+              setCliInstalled(status.isInstalled);
+              setSetupProgressCtx((prev) => (prev ? { ...prev, cli: status } : prev));
+            }}
             onStepCompleted={(step) => {
               setOnboardingRecordedSteps(markOnboardingStepsCompleted([step]).completedSteps);
             }}
@@ -8642,10 +8778,23 @@ function WorkspaceApp({
             handleRegisteredProject(project);
             const resume = onboardingResumeRef.current;
             onboardingResumeRef.current = null;
-            if (!resume || project.target?.kind === "ssh" || project.target?.kind === "pairedDaemon") return;
-            setOnboardingAddedProject(project);
-            setOnboardingInitialStepIndex(Math.max(0, resume.steps.indexOf("try")));
+            if (!resume) return;
+            setOnboardingRecordedSteps(markOnboardingStepsCompleted(["project"]).completedSteps);
             setOnboardingDoneSteps((done) => (done.includes("project") ? done : [...done, "project"]));
+            const isRemoteTarget = project.target?.kind === "ssh" || project.target?.kind === "pairedDaemon";
+            if (!isRemoteTarget) {
+              setOnboardingAddedProject(project);
+            }
+            const projectIdx = resume.steps.indexOf("project");
+            const nextStepIndex = isRemoteTarget
+              ? (() => {
+                  const candidate = resume.steps.findIndex(
+                    (step, idx) => idx > projectIdx && step !== "try",
+                  );
+                  return candidate >= 0 ? candidate : Math.min(resume.steps.length - 1, Math.max(0, projectIdx + 1));
+                })()
+              : Math.min(resume.steps.length - 1, Math.max(0, projectIdx + 1));
+            setOnboardingInitialStepIndex(nextStepIndex);
             setOnboardingSteps(resume.steps);
           }}
           onOpenSettings={handleOpenSshSettings}

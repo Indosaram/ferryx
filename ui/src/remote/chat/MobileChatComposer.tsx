@@ -1,16 +1,8 @@
-import React, { useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
-import { FileText, Loader2, Plus, X } from "lucide-react";
+import React, { useCallback, useImperativeHandle, useState } from "react";
+import { Plus } from "lucide-react";
 import { cn } from "../../lib/cn";
-import { desktopChatSendMode, type DesktopChatSendChoice } from "../../lib/desktopChat";
-import {
-  ATTACHMENT_MAX_FILES_PER_TURN,
-  ATTACHMENT_MAX_FILE_BYTES,
-  ATTACHMENT_MAX_TURN_BYTES,
-} from "../../lib/scopedContracts";
-import { CHAT_ATTACHMENTS_NOT_QUEUEABLE, type AttachmentRef } from "../../lib/supervisorChatTypes";
+import { CHAT_ATTACHMENTS_NOT_QUEUEABLE } from "../../lib/supervisorChatTypes";
 import type { ChatAttachment } from "./MobileChatComponents";
-import { DictionaryHintsPanel, MultiTargetVoiceSheet } from "./MultiTargetVoiceSheet";
-import { MobileSheet } from "./MobileSheet";
 import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
 import { isImeConfirmingKey } from "./imeKeys";
 import { ComposerSessionOptions } from "./composer/ComposerSessionOptions";
@@ -42,59 +34,15 @@ export type { ChatAttachment };
 export type {
   ComposerControlChange,
   ComposerControlNotice,
-  ComposerMultiTargetVoice,
   FollowUpDefault,
   MobileChatComposerHandle,
   MobileChatComposerProps,
 } from "./composer/composerTypes";
 
-const ALLOWED_ATTACHMENT_MEDIA_TYPES = new Set([
-  "image/png",
-  "image/jpeg",
-  "image/webp",
-  "text/plain",
-  "application/pdf",
-]);
-
-type LocalStagedAttachment = {
-  readonly id: string;
-  readonly name: string;
-  readonly mediaType: string;
-  readonly sizeBytes: number;
-  readonly status: "uploading" | "ready" | "error";
-  readonly progress: number;
-  readonly previewUrl: string | null;
-  readonly ref?: AttachmentRef;
-  readonly error?: string;
-  readonly controller?: AbortController;
-};
-
 type MobileChatComposerFullProps = MobileChatComposerProps & {
-  /** Optional direct upload hook used by `+`, drag-and-drop, and clipboard paste. */
-  readonly stageAttachment?: (file: File, signal: AbortSignal) => Promise<AttachmentRef>;
   /** When true, sending with staged attachments is rejected with CHAT_ATTACHMENTS_NOT_QUEUEABLE. */
   readonly offline?: boolean;
 };
-
-function safeCreatePreviewUrl(file: File): string | null {
-  if (!file.type.startsWith("image/")) return null;
-  if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return null;
-  try {
-    return URL.createObjectURL(file);
-  } catch {
-    return null;
-  }
-}
-
-function safeRevokePreviewUrl(url: string | null): void {
-  if (!url) return;
-  if (typeof URL === "undefined" || typeof URL.revokeObjectURL !== "function") return;
-  try {
-    URL.revokeObjectURL(url);
-  } catch {
-    // ignore in non-browser test environments
-  }
-}
 
 /**
  * The message box of the reference chat. The draft, its assists and the toolbar parts live in
@@ -114,7 +62,6 @@ export const MobileChatComposer = React.forwardRef<
   attachmentPreviewUrl,
   attaching = false,
   attachError = null,
-  stageAttachment,
   offline = false,
   heldMessages = [],
   heldSendingIds = [],
@@ -138,7 +85,7 @@ export const MobileChatComposer = React.forwardRef<
   disabled = false,
   placeholder = "Ask the agent…",
   className,
-  footer,
+  keyboardOpen = false,
   composerCapabilities = null,
   onApplyControl,
   controlNotice = null,
@@ -148,22 +95,14 @@ export const MobileChatComposer = React.forwardRef<
   chipSources,
   permissionControl,
   executionModeControl,
-  agentControl,
   thinkingControl,
-  fastModeControl,
-  additionalDirsControl,
-  queueModeControl,
   followUpDefault = "queue",
   onEditQueued,
   onRemoveQueued,
   onSendQueuedNow,
   onInterruptQueued,
   onInterrupt,
-  onScheduledSend,
-  scheduledSendMinutes = 10,
   hostStt = null,
-  multiTargetVoice,
-  showDictionaryHints = false,
   harnessTrigger,
   leftControls,
   cardHeader,
@@ -219,19 +158,19 @@ export const MobileChatComposer = React.forwardRef<
   }), [clearDraft, focus, partialSpanRef, textRef, textareaRef, writeAt]);
 
   const handleQueue = useCallback(() => {
-    if (disabled || attaching || isPromptTooLong(textRef.current)) return;
+    if (!onQueue || disabled || attaching || isPromptTooLong(textRef.current)) return;
     const trimmed = text.trim();
     if (!trimmed) return;
-    const consumed = onQueue?.(trimmed);
+    const consumed = onQueue(trimmed);
     if (consumed === false) return;
     clearSentField();
   }, [attaching, clearSentField, disabled, onQueue, text, textRef]);
 
   const handleSteer = useCallback(() => {
-    if (disabled || attaching || isPromptTooLong(textRef.current)) return;
+    if (!onSteer || disabled || attaching || isPromptTooLong(textRef.current)) return;
     const trimmed = text.trim();
     if (!trimmed) return;
-    const consumed = onSteer?.(trimmed);
+    const consumed = onSteer(trimmed);
     if (consumed === false) return;
     clearSentField();
   }, [attaching, clearSentField, disabled, onSteer, text, textRef]);
@@ -248,171 +187,7 @@ export const MobileChatComposer = React.forwardRef<
     fileInputRef,
   });
   const { dictation, toggleDictation } = useComposerDictation(draft, { dictationFence, dictationSuspended, hostStt });
-  const [voiceSheetOpen, setVoiceSheetOpen] = useState(false);
-  const [hintsSheetOpen, setHintsSheetOpen] = useState(false);
-  const [stagedItems, setStagedItems] = useState<readonly LocalStagedAttachment[]>([]);
-  const [localAttachError, setLocalAttachError] = useState<string | null>(null);
   const [offlineNotice, setOfflineNotice] = useState<string | null>(null);
-  const stagedItemsRef = useRef<readonly LocalStagedAttachment[]>([]);
-  stagedItemsRef.current = stagedItems;
-  const mountedRef = useRef(true);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      for (const item of stagedItemsRef.current) {
-        item.controller?.abort();
-        safeRevokePreviewUrl(item.previewUrl);
-      }
-    };
-  }, []);
-
-  const hasUploadingStaged = stagedItems.some((item) => item.status === "uploading");
-  const effectiveAttaching = attaching || hasUploadingStaged;
-  const effectiveAttachError = localAttachError ?? attachError;
-
-  const removeStagedItem = useCallback((id: string) => {
-    setStagedItems((current) => {
-      const target = current.find((item) => item.id === id);
-      if (target) {
-        target.controller?.abort();
-        safeRevokePreviewUrl(target.previewUrl);
-      }
-      return current.filter((item) => item.id !== id);
-    });
-    setLocalAttachError(null);
-    setOfflineNotice(null);
-  }, []);
-
-  const enqueueStageFiles = useCallback(
-    (incoming: readonly File[]) => {
-      if (!stageAttachment || disabled || incoming.length === 0) return;
-      setLocalAttachError(null);
-      setOfflineNotice(null);
-      const current = stagedItemsRef.current;
-      let existingCount = current.length;
-      let existingBytes = current.reduce((sum, item) => sum + item.sizeBytes, 0);
-
-      for (const file of incoming) {
-        const mime = file.type.split(";")[0]?.trim().toLowerCase() ?? "";
-        if (!ALLOWED_ATTACHMENT_MEDIA_TYPES.has(mime)) {
-          setLocalAttachError(`Unsupported file type "${mime || file.name}". Allowed: PNG, JPEG, WebP, plain text, or PDF.`);
-          continue;
-        }
-        if (file.size > ATTACHMENT_MAX_FILE_BYTES) {
-          setLocalAttachError(
-            `"${file.name}" exceeds the ${Math.round(ATTACHMENT_MAX_FILE_BYTES / (1024 * 1024))} MB per-file limit.`,
-          );
-          continue;
-        }
-        if (existingCount + 1 > ATTACHMENT_MAX_FILES_PER_TURN) {
-          setLocalAttachError(`You can attach up to ${ATTACHMENT_MAX_FILES_PER_TURN} files per turn.`);
-          break;
-        }
-        if (existingBytes + file.size > ATTACHMENT_MAX_TURN_BYTES) {
-          setLocalAttachError(
-            `Total attachments exceed the ${Math.round(ATTACHMENT_MAX_TURN_BYTES / (1024 * 1024))} MB per-turn limit.`,
-          );
-          continue;
-        }
-        existingCount += 1;
-        existingBytes += file.size;
-        const id = `stage-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-        const controller = new AbortController();
-        const previewUrl = safeCreatePreviewUrl(file);
-        const pending: LocalStagedAttachment = {
-          id,
-          name: file.name,
-          mediaType: mime,
-          sizeBytes: file.size,
-          status: "uploading",
-          progress: 15,
-          previewUrl,
-          controller,
-        };
-        setStagedItems((prev) => [...prev, pending]);
-        stageAttachment(file, controller.signal).then(
-          (receipt) => {
-            if (!mountedRef.current || controller.signal.aborted) {
-              safeRevokePreviewUrl(previewUrl);
-              return;
-            }
-            setStagedItems((prev) =>
-              prev.map((item) =>
-                item.id === id
-                  ? { ...item, status: "ready", progress: 100, ref: receipt, controller: undefined }
-                  : item,
-              ),
-            );
-          },
-          (error: unknown) => {
-            if (!mountedRef.current || controller.signal.aborted) {
-              safeRevokePreviewUrl(previewUrl);
-              return;
-            }
-            const message = error instanceof Error ? error.message : "Failed to stage attachment.";
-            setLocalAttachError(message);
-            setStagedItems((prev) =>
-              prev.map((item) =>
-                item.id === id ? { ...item, status: "error", progress: 0, error: message, controller: undefined } : item,
-              ),
-            );
-          },
-        );
-      }
-    },
-    [disabled, stageAttachment],
-  );
-
-  const onComposerFileChange = useCallback(
-    (event: React.ChangeEvent<HTMLInputElement>) => {
-      if (stageAttachment) {
-        const files = event.target.files ? Array.from(event.target.files) : [];
-        if (files.length > 0) enqueueStageFiles(files);
-        event.target.value = "";
-        return;
-      }
-      handleFileChange(event);
-    },
-    [enqueueStageFiles, handleFileChange, stageAttachment],
-  );
-
-  const onComposerPaste = useCallback(
-    (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
-      if (stageAttachment) {
-        const files: File[] = [];
-        for (const item of Array.from(event.clipboardData?.items ?? [])) {
-          if (item.kind === "file") {
-            const file = item.getAsFile();
-            if (file && file.type.startsWith("image/")) files.push(file);
-          }
-        }
-        if (files.length > 0) {
-          event.preventDefault();
-          enqueueStageFiles(files);
-          return;
-        }
-      }
-      handlePaste(event);
-    },
-    [enqueueStageFiles, handlePaste, stageAttachment],
-  );
-
-  const onComposerDrop = useCallback(
-    (event: React.DragEvent<HTMLTextAreaElement>) => {
-      if (stageAttachment) {
-        const files = Array.from(event.dataTransfer?.files ?? []);
-        if (files.length > 0) {
-          event.preventDefault();
-          enqueueStageFiles(files);
-          return;
-        }
-      }
-      handleDrop(event);
-    },
-    [enqueueStageFiles, handleDrop, stageAttachment],
-  );
 
   const replaceCitation = useCallback((start: number, end: number, insertion: string) => {
     partialSpanRef.current = null;
@@ -430,10 +205,10 @@ export const MobileChatComposer = React.forwardRef<
     // A running pane still takes typed text (that is how a TUI is driven), and a prompt waiting
     // on the original pane takes a typed answer: the owner decides what the text means.
     // a file still staging has no mention yet: sending now would leave it behind
-    if (disabled || effectiveAttaching || submitDisabled || submitting || isPromptTooLong(textRef.current)) return;
+    if (disabled || attaching || submitDisabled || submitting || isPromptTooLong(textRef.current)) return;
     const trimmed = text.trim();
     if (!trimmed) return;
-    if (offline && (stagedItemsRef.current.length > 0 || attachments.length > 0)) {
+    if (offline && attachments.length > 0) {
       setOfflineNotice(
         `${CHAT_ATTACHMENTS_NOT_QUEUEABLE}: Attachments can't be queued while offline. Your draft and attachments are kept.`,
       );
@@ -444,47 +219,17 @@ export const MobileChatComposer = React.forwardRef<
       commitQueuedEdit();
       return;
     }
-    const readyRefs = stagedItemsRef.current
-      .filter((item): item is LocalStagedAttachment & { readonly ref: AttachmentRef } => item.status === "ready" && item.ref !== undefined)
-      .map((item) => item.ref);
-    const consumed = readyRefs.length > 0 ? onSend(trimmed, readyRefs) : onSend(trimmed);
+    const consumed = onSend(trimmed);
     if (consumed === false) return;
     // The owner keeps the sent text until the host acknowledges it, so a failed send puts it
     // back; the field itself clears the moment the send goes out.
     setOfflineNotice(null);
-    setLocalAttachError(null);
-    setStagedItems((current) => {
-      for (const item of current) safeRevokePreviewUrl(item.previewUrl);
-      return [];
-    });
     recallRef.current = INITIAL_RECALL;
     setText("");
     if (textareaRef.current) {
       textareaRef.current.style.height = "36px";
     }
-  }, [attachments.length, commitQueuedEdit, disabled, effectiveAttaching, submitDisabled, submitting, editingQueuedRef, offline, recallRef, text, textRef, textareaRef, onSend, setText]);
-
-  const handleScheduledSend = useCallback((choice: DesktopChatSendChoice) => {
-    if (!onScheduledSend || disabled || effectiveAttaching || submitDisabled || submitting || isPromptTooLong(textRef.current)) return;
-    const trimmed = textRef.current.trim();
-    if (!trimmed) return;
-    if (offline && (stagedItemsRef.current.length > 0 || attachments.length > 0)) {
-      setOfflineNotice(
-        `${CHAT_ATTACHMENTS_NOT_QUEUEABLE}: Attachments can't be queued while offline. Your draft and attachments are kept.`,
-      );
-      return;
-    }
-    const consumed = onScheduledSend(trimmed, desktopChatSendMode(choice, Date.now(), scheduledSendMinutes), choice);
-    if (consumed === false) return;
-    setOfflineNotice(null);
-    setLocalAttachError(null);
-    setStagedItems((current) => {
-      for (const item of current) safeRevokePreviewUrl(item.previewUrl);
-      return [];
-    });
-    recallRef.current = INITIAL_RECALL;
-    clearSentField();
-  }, [attachments.length, clearSentField, disabled, effectiveAttaching, offline, onScheduledSend, recallRef, scheduledSendMinutes, submitDisabled, submitting, textRef]);
+  }, [attachments.length, attaching, commitQueuedEdit, disabled, submitDisabled, submitting, editingQueuedRef, offline, recallRef, text, textRef, textareaRef, onSend, setText]);
 
   const applyRecall = useCallback((next: RecallState, direction: "up" | "down") => {
     recallRef.current = next;
@@ -561,6 +306,9 @@ export const MobileChatComposer = React.forwardRef<
       }
       if (event.key === "Enter" && !event.shiftKey && !mod) {
         if (isImeConfirmingKey(event as never, Boolean(event.isComposing))) return false;
+        // Soft touch keyboards (keyboardOpen=true) insert a newline on Enter; hardware keyboards
+        // on tablets (keyboardOpen=false even with coarsePointer) still send on Enter.
+        if (keyboardOpen) return false;
         // Enter sends, from a list or a quote too (composer.md:31 "Enter sends. In a list or
         // quote, Shift+Enter continues it"). A plain textarea has no code block to protect, so
         // Enter is always the send.
@@ -584,6 +332,7 @@ export const MobileChatComposer = React.forwardRef<
       handleQueue,
       handleSend,
       handleSteer,
+      keyboardOpen,
       onEditQueued,
       onSendQueuedNow,
       pasteChordRef,
@@ -614,7 +363,7 @@ export const MobileChatComposer = React.forwardRef<
     isComposingRef.current = false;
   }, [isComposingRef]);
 
-  const canSubmit = text.trim().length > 0 && !disabled && !effectiveAttaching && !submitDisabled && !submitting && !isPromptTooLong(text);
+  const canSubmit = text.trim().length > 0 && !disabled && !attaching && !submitDisabled && !submitting && !isPromptTooLong(text);
   // A prompt waiting on the original pane is a question this box answers, so the box keeps Send
   // beside Stop while one is up. Queue and steer appear only while the agent is working, the
   // draft is nonempty, and that target currently advertises the action.
@@ -644,26 +393,25 @@ export const MobileChatComposer = React.forwardRef<
       onApplyControl={onApplyControl}
       permissionControl={permissionControl}
       executionModeControl={executionModeControl}
-      agentControl={agentControl}
       thinkingControl={thinkingControl}
-      fastModeControl={fastModeControl}
-      additionalDirsControl={additionalDirsControl}
-      queueModeControl={queueModeControl}
     />
   );
+  const formClass = keyboardOpen
+    ? dc.composerForm.replace(/\bpb-safe\b/g, "").trim()
+    : dc.composerForm;
 
   return (
     <div
       data-testid="mobile-chat-composer"
       data-chat-composer-form=""
-      className={cn(dc.composerForm, className)}
+      className={cn(formClass, className)}
     >
       <ComposerQueueTray
         text={text}
         draftUnsaved={draftUnsaved}
         warning={warning}
         warningAction={warningAction}
-        attachError={effectiveAttachError}
+        attachError={attachError}
         attachments={attachments}
         attachmentPreviewUrl={attachmentPreviewUrl}
         onRemoveAttachment={onRemoveAttachment}
@@ -695,7 +443,7 @@ export const MobileChatComposer = React.forwardRef<
           multiple
           aria-label={attachTitle ?? "Attach files"}
           className="hidden"
-          onChange={onComposerFileChange}
+          onChange={handleFileChange}
           data-testid={fileInputTestId}
         />
 
@@ -708,74 +456,6 @@ export const MobileChatComposer = React.forwardRef<
           >
             {offlineNotice}
           </div>
-        )}
-
-        {stagedItems.length > 0 && (
-          <ul
-            data-testid="staged-attachments-list"
-            aria-label="Staged attachments"
-            className="mb-1.5 flex flex-wrap gap-2"
-          >
-            {stagedItems.map((item) => {
-              const isImage = item.mediaType.startsWith("image/");
-              return (
-                <li
-                  key={item.id}
-                  data-testid={`staged-attachment-${item.id}`}
-                  className="flex h-11 max-w-[220px] items-center gap-2 rounded-lg border border-chat-border bg-chat-surface py-1 pl-1 pr-1.5"
-                >
-                  {isImage && item.previewUrl ? (
-                    <img
-                      data-testid={`staged-attachment-thumbnail-${item.id}`}
-                      src={item.previewUrl}
-                      alt={item.name}
-                      className="size-8 shrink-0 rounded object-cover"
-                    />
-                  ) : (
-                    <span className="flex size-8 shrink-0 items-center justify-center rounded bg-chat-surface-raised text-chat-foreground-secondary">
-                      <FileText aria-hidden="true" className="size-4" />
-                    </span>
-                  )}
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-xs font-medium text-chat-foreground">{item.name}</div>
-                    {item.status === "uploading" ? (
-                      <div
-                        role="progressbar"
-                        aria-label={`Uploading ${item.name}`}
-                        aria-valuenow={item.progress}
-                        aria-valuemin={0}
-                        aria-valuemax={100}
-                        data-testid={`staged-attachment-progress-${item.id}`}
-                        className="mt-0.5 flex items-center gap-1 text-[11px] text-chat-foreground-secondary"
-                      >
-                        <Loader2 aria-hidden="true" className="size-3 animate-spin" />
-                        <span>{item.progress}%</span>
-                      </div>
-                    ) : item.status === "error" ? (
-                      <div className="truncate text-[11px] text-chat-danger">{item.error ?? "Upload failed"}</div>
-                    ) : (
-                      <div className="truncate text-[11px] text-chat-foreground-secondary">Ready</div>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    data-testid={
-                      item.status === "uploading"
-                        ? `cancel-staged-attachment-${item.id}`
-                        : `remove-staged-attachment-${item.id}`
-                    }
-                    aria-label={
-                      item.status === "uploading" ? `Cancel upload ${item.name}` : `Remove ${item.name}`
-                    }
-                    onClick={() => removeStagedItem(item.id)}
-                    className="flex size-6 shrink-0 items-center justify-center rounded-full text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                  >
-                    <X aria-hidden="true" className="size-3.5" />
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
         )}
 
         <div
@@ -835,8 +515,8 @@ export const MobileChatComposer = React.forwardRef<
             onKeyUp={(event) => rememberCaret(event.currentTarget)}
             onClick={(event) => rememberCaret(event.currentTarget)}
             onKeyDown={handleKeyDown}
-            onPaste={onComposerPaste}
-            onDrop={onComposerDrop}
+            onPaste={handlePaste}
+            onDrop={handleDrop}
             onDragOver={(event) => event.preventDefault()}
             onCompositionStart={handleCompositionStart}
             onCompositionEnd={handleCompositionEnd}
@@ -857,8 +537,8 @@ export const MobileChatComposer = React.forwardRef<
                   data-testid={attachTestId}
                   aria-label={attachTitle ?? "Attach file"}
                   title={attachTitle ?? "Attach file"}
-                  aria-busy={effectiveAttaching || undefined}
-                  disabled={disabled || effectiveAttaching || attachDisabled}
+                  aria-busy={attaching || undefined}
+                  disabled={disabled || attaching || attachDisabled}
                   onClick={() => fileInputRef.current?.click()}
                   className={toolButton}
                 >
@@ -888,20 +568,10 @@ export const MobileChatComposer = React.forwardRef<
                 handleQueue={handleQueue}
                 handleSteer={handleSteer}
                 onInterrupt={onInterrupt}
-                scheduledSend={onScheduledSend !== undefined}
-                scheduledSendMinutes={scheduledSendMinutes}
-                onScheduledChoice={handleScheduledSend}
                 dictationAvailable={dictation.available}
                 dictating={dictation.dictating}
                 dictationSuspended={dictationSuspended}
                 toggleDictation={toggleDictation}
-                showDictionaryHints={showDictionaryHints}
-                onOpenHints={() => setHintsSheetOpen(true)}
-                multiTargetVoice={multiTargetVoice}
-                onOpenVoiceSheet={() => {
-                  dictation.stop();
-                  setVoiceSheetOpen(true);
-                }}
                 voiceConversation={voiceConversation}
                 sendTestId={sendTestId}
                 submitting={submitting}
@@ -917,34 +587,7 @@ export const MobileChatComposer = React.forwardRef<
           ) : null}
           {cardOverlay}
         </div>
-        {footer ? (
-          <div data-testid="chat-composer-footer" className="flex min-w-0 items-center justify-between gap-3 px-2 pt-1.5 text-xs text-chat-foreground-tertiary">
-            {footer}
-          </div>
-        ) : null}
       </div>
-      {multiTargetVoice && voiceSheetOpen ? (
-        <MultiTargetVoiceSheet
-          open={voiceSheetOpen}
-          onOpenChange={setVoiceSheetOpen}
-          sessions={multiTargetVoice.sessions}
-          initialSessionIds={multiTargetVoice.currentSessionId ? [multiTargetVoice.currentSessionId] : []}
-          submit={multiTargetVoice.submit}
-          hostStt={hostStt}
-          scheduledSendMinutes={scheduledSendMinutes}
-        />
-      ) : null}
-      {showDictionaryHints ? (
-        <MobileSheet
-          open={hintsSheetOpen}
-          onOpenChange={setHintsSheetOpen}
-          title="Dictionary hints"
-          ariaLabel="Dictionary hints"
-          testId="dictionary-hints-sheet"
-        >
-          {hintsSheetOpen ? <DictionaryHintsPanel hints={dictation.hints} onSave={dictation.setHints} /> : null}
-        </MobileSheet>
-      ) : null}
     </div>
   );
 });

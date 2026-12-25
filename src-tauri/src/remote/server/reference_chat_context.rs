@@ -111,9 +111,12 @@ pub(crate) struct ReferenceChatReadQuery {
     /// Rev3 replacement anchor, JSON object text. Absent keeps the rev2 page.
     #[serde(default)]
     pub(super) after: Option<String>,
-    /// Opaque payload ref. Only the payload route reads it. A history read ignores it.
+    /// Opaque payload or image ref. Only the payload and image routes read it.
     #[serde(default, rename = "ref")]
     pub(super) payload_ref: Option<String>,
+    /// Case-insensitive substring query for workspace-files search.
+    #[serde(default)]
+    pub(super) q: Option<String>,
 }
 
 /// The frozen mutation envelope plus the identity fields the contract adds where identified.

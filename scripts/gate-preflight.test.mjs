@@ -346,6 +346,8 @@ test("ci-native-tests runs full gate across split-crates.txt and fails naming mi
   writeFileSync(join(repo, "scripts", "ci-native-tests.sh"), readFileSync(CI_NATIVE));
   chmodSync(join(repo, "scripts", "ci-native-tests.sh"), 0o755);
   writeFileSync(join(repo, "scripts", "lib", "split-crates.sh"), readFileSync(SPLIT_LIB));
+  // The real helper asks cargo metadata; this stands in so the gate's use of its answer is checked.
+  writeFileSync(join(repo, "scripts", "lib", "crate-features.mjs"), 'console.log("--features qa-fixture")\n');
 
   // 1) Missing split-crates.txt -> only src-tauri/Cargo.toml runs.
   const r1 = await runBash(`"${join(repo, "scripts", "ci-native-tests.sh")}" run full`, repo, {
@@ -368,6 +370,7 @@ test("ci-native-tests runs full gate across split-crates.txt and fails naming mi
   const c2 = readFileSync(log, "utf8").trim().split("\n");
   expect(c2).toHaveLength(2);
   expect(c2[1]).toContain("crates/split-a/Cargo.toml");
+  expect(c2[1]).toContain("--features qa-fixture");
 
   // 3) Listed manifest missing -> fails naming it.
   writeFileSync(join(repo, "crates", "split-crates.txt"), "crates/missing-crate/Cargo.toml\n");

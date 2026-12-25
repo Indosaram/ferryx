@@ -297,7 +297,7 @@ export function McpSection() {
 
       <Alert role="note" className="mb-6 border-status-warning/40 bg-card text-foreground">
         <AlertTriangle className="size-4 text-status-warning" />
-        <AlertDescription className="text-[12px] leading-5 text-muted-foreground">
+        <AlertDescription className="text-[13px] leading-5 text-muted-foreground">
           Full-access local bridge: enabling MCP lets any authenticated client on loopback (127.0.0.1) create or delete worktrees, spawn and write to terminals, automate browser tabs, and send notifications. It stays off by default.
         </AlertDescription>
       </Alert>
@@ -305,14 +305,14 @@ export function McpSection() {
       {effectiveError ? (
         <Alert variant="destructive" role="alert" className="mb-6 bg-card">
           <AlertTriangle className="size-4 text-destructive" />
-          <AlertDescription className="text-[12px] text-destructive">{effectiveError}</AlertDescription>
+          <AlertDescription className="text-[13px] text-destructive">{effectiveError}</AlertDescription>
         </Alert>
       ) : null}
 
       {warning ? (
         <Alert role="alert" className="mb-6 border-status-warning/40 bg-card text-foreground">
           <AlertTriangle className="size-4 text-status-warning" />
-          <AlertDescription className="text-[12px] text-status-warning">{warning}</AlertDescription>
+          <AlertDescription className="text-[13px] text-status-warning">{warning}</AlertDescription>
         </Alert>
       ) : null}
 
@@ -327,8 +327,8 @@ export function McpSection() {
               variant="outline"
               className={
                 isRunning
-                  ? "border-status-success/40 bg-status-success/10 text-[11px] font-medium text-status-success"
-                  : "border-border bg-card text-[11px] font-medium text-muted-foreground"
+                  ? "border-status-success/40 bg-status-success/10 text-[12px] font-medium text-status-success"
+                  : "border-border bg-card text-[12px] font-medium text-muted-foreground"
               }
             >
               {isRunning ? "Running" : "Off"}
@@ -348,7 +348,7 @@ export function McpSection() {
           label="Loopback endpoint"
           description="Bound strictly to 127.0.0.1; never exposed on LAN or public interfaces."
         >
-          <code className="selectable rounded-md border border-border bg-background px-2.5 py-1 font-mono text-[12px] text-foreground">
+          <code className="selectable rounded-md border border-border bg-background px-2.5 py-1 font-mono text-[13px] text-foreground">
             {endpointUrl}
           </code>
         </SettingRow>
@@ -356,8 +356,8 @@ export function McpSection() {
         <div className="border-t border-border/50 px-4 py-3.5">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0">
-              <div className="text-[13px] font-medium text-foreground">Bearer token</div>
-              <div className="mt-0.5 text-[12px] text-muted-foreground">
+              <div className="text-[14px] font-medium text-foreground">Bearer token</div>
+              <div className="mt-0.5 text-[13px] text-muted-foreground">
                 {revealedToken
                   ? "Shown once after rotation. Copy it now before leaving this view."
                   : status?.hasToken
@@ -407,7 +407,7 @@ export function McpSection() {
           <div className="mt-3 flex items-center gap-2">
             <code
               data-testid="mcp-token-value"
-              className="selectable min-w-0 flex-1 overflow-x-auto whitespace-nowrap rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-[12px] text-foreground"
+              className="selectable min-w-0 flex-1 overflow-x-auto whitespace-nowrap rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-[13px] text-foreground"
             >
               {revealedToken ?? (status?.hasToken ? status.tokenMasked : "Not generated yet")}
             </code>
@@ -430,7 +430,7 @@ export function McpSection() {
           {copyFeedback?.target === "token" ? (
             <p
               role={copyFeedback.ok ? "status" : "alert"}
-              className={`mt-1.5 text-[12px] ${copyFeedback.ok ? "text-status-success" : "text-destructive"}`}
+              className={`mt-1.5 text-[13px] ${copyFeedback.ok ? "text-status-success" : "text-destructive"}`}
             >
               {copyFeedback.message}
             </p>
@@ -470,7 +470,7 @@ export function McpSection() {
             {copyFeedback?.target === "snippet" ? (
               <span
                 role={copyFeedback.ok ? "status" : "alert"}
-                className={`text-[12px] ${copyFeedback.ok ? "text-status-success" : "text-destructive"}`}
+                className={`text-[13px] ${copyFeedback.ok ? "text-status-success" : "text-destructive"}`}
               >
                 {copyFeedback.message}
               </span>
@@ -478,7 +478,7 @@ export function McpSection() {
           </div>
           <pre
             data-testid="mcp-snippet-code"
-            className="selectable overflow-x-auto rounded-md border border-border bg-background p-3 font-mono text-[12px] leading-5 text-foreground"
+            className="selectable overflow-x-auto rounded-md border border-border bg-background p-3 font-mono text-[13px] leading-5 text-foreground"
           >
             {activeSnippet || "Enable the MCP server in the desktop app to generate a client snippet."}
           </pre>
@@ -516,7 +516,7 @@ export function McpSection() {
       >
         <Card className="rounded-[10px] border border-border bg-card p-0 shadow-none">
           {audit.length === 0 ? (
-            <div className="px-4 py-6 text-center text-[12px] text-muted-foreground">
+            <div className="px-4 py-6 text-center text-[13px] text-muted-foreground">
               No MCP tool calls recorded yet.
             </div>
           ) : (
@@ -525,29 +525,29 @@ export function McpSection() {
                 <li key={entry.id} className="px-4 py-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-2">
-                      <code className="font-mono text-[12px] font-medium text-foreground">
+                      <code className="font-mono text-[13px] font-medium text-foreground">
                         {entry.toolName}
                       </code>
                       <Badge
                         variant="outline"
-                        className={`text-[11px] font-medium ${outcomeBadgeClass(entry.outcome)}`}
+                        className={`text-[12px] font-medium ${outcomeBadgeClass(entry.outcome)}`}
                       >
                         {outcomeLabel(entry.outcome)}
                       </Badge>
                       {entry.errorCode ? (
-                        <span className="font-mono text-[11px] text-destructive">
+                        <span className="font-mono text-[12px] text-destructive">
                           {entry.errorCode}
                         </span>
                       ) : null}
                     </div>
-                    <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+                    <div className="flex items-center gap-2 text-[12px] text-muted-foreground">
                       <span>{entry.clientName}</span>
                       <span>{entry.durationMs}ms</span>
                       <span>{formatAuditTime(entry.timestampMs)}</span>
                     </div>
                   </div>
                   <div
-                    className="mt-1 truncate font-mono text-[11px] text-muted-foreground"
+                    className="mt-1 truncate font-mono text-[12px] text-muted-foreground"
                     title={JSON.stringify(entry.argumentsRedacted, null, 2)}
                   >
                     {formatRedactedArgs(entry.argumentsRedacted)}

@@ -269,6 +269,14 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             get(reference_chat_payload),
         )
         .route(
+            "/api/v1/reference-chat/{sessionId}/image",
+            get(reference_chat_image),
+        )
+        .route(
+            "/api/v1/reference-chat/{sessionId}/workspace-files",
+            get(reference_chat_workspace_files),
+        )
+        .route(
             "/api/v1/reference-chat/{sessionId}/screen",
             get(reference_chat_screen),
         )
@@ -279,6 +287,10 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         .route(
             "/api/v1/reference-chat/{sessionId}/prompt",
             get(reference_chat_prompt),
+        )
+        .route(
+            "/api/v1/reference-chat/{sessionId}/prompt/resolve",
+            post(reference_chat_resolve_prompt),
         )
         .route(
             "/api/v1/reference-chat/{sessionId}/submit",

@@ -217,8 +217,8 @@ export function SshTunnelsEditor(props: SshTunnelsEditorProps) {
         data-capability="absent"
         className="space-y-2 rounded border border-border bg-muted/30 p-3"
       >
-        <h3 className="text-[13px] font-semibold text-foreground">Tunnels</h3>
-        <p data-testid="ssh-tunnels-capability" className="text-[12.5px] text-muted-foreground">
+        <h3 className="text-[15px] font-semibold leading-5 tracking-[-0.01em] text-foreground">Tunnels</h3>
+        <p data-testid="ssh-tunnels-capability" className="text-[13px] text-muted-foreground">
           {TUNNELS_CAPABILITY_MESSAGE}
         </p>
       </section>
@@ -312,10 +312,10 @@ function SshTunnelsBody(props: SshTunnelsEditorProps) {
     >
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
         <div className="space-y-1">
-          <Label className="text-[12.5px]">Label</Label>
+          <Label className="text-[13px]">Label</Label>
           <Input
             aria-label="Label"
-            className="h-7 text-[12.5px]"
+            className="h-7 text-[13px]"
             value={draft.label}
             autoComplete="off"
             spellCheck={false}
@@ -323,10 +323,10 @@ function SshTunnelsBody(props: SshTunnelsEditorProps) {
           />
         </div>
         <div className="space-y-1">
-          <Label className="text-[12.5px]">Local port</Label>
+          <Label className="text-[13px]">Local port</Label>
           <Input
             aria-label="Local port"
-            className="h-7 text-[12.5px] font-mono"
+            className="h-7 text-[13px] font-mono"
             value={draft.localPort}
             inputMode="numeric"
             autoComplete="off"
@@ -335,10 +335,10 @@ function SshTunnelsBody(props: SshTunnelsEditorProps) {
           />
         </div>
         <div className="space-y-1">
-          <Label className="text-[12.5px]">Remote host</Label>
+          <Label className="text-[13px]">Remote host</Label>
           <Input
             aria-label="Remote host"
-            className="h-7 text-[12.5px] font-mono"
+            className="h-7 text-[13px] font-mono"
             value={draft.remoteHost}
             autoComplete="off"
             spellCheck={false}
@@ -346,10 +346,10 @@ function SshTunnelsBody(props: SshTunnelsEditorProps) {
           />
         </div>
         <div className="space-y-1">
-          <Label className="text-[12.5px]">Remote port</Label>
+          <Label className="text-[13px]">Remote port</Label>
           <Input
             aria-label="Remote port"
-            className="h-7 text-[12.5px] font-mono"
+            className="h-7 text-[13px] font-mono"
             value={draft.remotePort}
             inputMode="numeric"
             autoComplete="off"
@@ -364,10 +364,10 @@ function SshTunnelsBody(props: SshTunnelsEditorProps) {
           checked={draft.enabled}
           onCheckedChange={(checked) => setDraft({ ...draft, enabled: checked === true })}
         />
-        <span className="text-[12.5px] text-muted-foreground">Start with this tunnel enabled</span>
+        <span className="text-[13px] text-muted-foreground">Start with this tunnel enabled</span>
       </div>
       {formError ? (
-        <p role="alert" data-testid="ssh-tunnels-form-error" data-field={formError.field} className="text-[12.5px] text-destructive">
+        <p role="alert" data-testid="ssh-tunnels-form-error" data-field={formError.field} className="text-[13px] text-destructive">
           {formError.message}
         </p>
       ) : null}
@@ -391,7 +391,7 @@ function SshTunnelsBody(props: SshTunnelsEditorProps) {
       className="space-y-3 rounded border border-border bg-muted/30 p-3"
     >
       <div className="flex items-center justify-between gap-2">
-        <h3 className="text-[13px] font-semibold text-foreground">Tunnels</h3>
+        <h3 className="text-[15px] font-semibold leading-5 tracking-[-0.01em] text-foreground">Tunnels</h3>
         {!recoveryOnly && draft === null ? (
           <Button
             type="button"
@@ -407,7 +407,7 @@ function SshTunnelsBody(props: SshTunnelsEditorProps) {
       </div>
 
       {corrupt ? (
-        <div data-testid="ssh-tunnels-corrupt" className="space-y-2 rounded border border-destructive/40 bg-destructive/10 p-2 text-[12.5px]">
+        <div data-testid="ssh-tunnels-corrupt" className="space-y-2 rounded border border-destructive/40 bg-destructive/10 p-2 text-[13px]">
           <p className="text-destructive">{TUNNELS_CORRUPT_MESSAGE}</p>
           <Button type="button" variant="destructive" size="sm" disabled={busy} onClick={props.onReset}>
             Reset tunnel store
@@ -416,22 +416,22 @@ function SshTunnelsBody(props: SshTunnelsEditorProps) {
       ) : null}
 
       {resetPath ? (
-        <p data-testid="ssh-tunnels-quarantined-path" className="break-all font-mono text-[12px] text-muted-foreground">
+        <p data-testid="ssh-tunnels-quarantined-path" className="break-all font-mono text-[13px] text-muted-foreground">
           {resetPath}
         </p>
       ) : null}
 
       {unsupportedVersion ? (
-        <p data-testid="ssh-tunnels-unsupported-version" className="text-[12.5px] text-status-warning">
+        <p data-testid="ssh-tunnels-unsupported-version" className="text-[13px] text-status-warning">
           This tunnel definitions file was written by a newer Ferryx. Update Ferryx before editing these tunnels.
         </p>
       ) : null}
 
       {partial ? (
-        <div data-testid="ssh-tunnels-partial" className="space-y-2 rounded border border-status-warning/40 bg-status-warning/10 p-2 text-[12.5px]">
+        <div data-testid="ssh-tunnels-partial" className="space-y-2 rounded border border-status-warning/40 bg-status-warning/10 p-2 text-[13px]">
           <p>
             Some saved definitions could not be read:{" "}
-            <span data-testid="ssh-tunnels-invalid-hosts" className="font-mono text-[12px]">
+            <span data-testid="ssh-tunnels-invalid-hosts" className="font-mono text-[13px]">
               {status?.invalidHosts.join(", ")}
             </span>
           </p>
@@ -448,7 +448,7 @@ function SshTunnelsBody(props: SshTunnelsEditorProps) {
       ) : null}
 
       {!recoveryOnly && definitions.length === 0 && draft === null ? (
-        <p className="text-[12.5px] text-muted-foreground">No saved tunnels for this machine.</p>
+        <p className="text-[13px] text-muted-foreground">No saved tunnels for this machine.</p>
       ) : null}
 
       {!recoveryOnly ? (
@@ -463,22 +463,22 @@ function SshTunnelsBody(props: SshTunnelsEditorProps) {
                 data-testid={`ssh-tunnel-row-${spec.id}`}
                 data-state={state}
                 data-enabled={String(spec.enabled)}
-                className="space-y-1 rounded border border-border/60 bg-background/60 p-2 text-[12.5px]"
+                className="space-y-1 rounded border border-border/60 bg-background/60 p-2 text-[13px]"
               >
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-medium text-foreground">{spec.label}</span>
-                  <span className="font-mono text-[12px] text-muted-foreground">:{spec.localPort ?? "auto"}</span>
-                  <span className="font-mono text-[12px] text-muted-foreground">
+                  <span className="font-mono text-[13px] text-muted-foreground">:{spec.localPort ?? "auto"}</span>
+                  <span className="font-mono text-[13px] text-muted-foreground">
                     {spec.remoteHost}:{spec.remotePort}
                   </span>
-                  <span data-testid={`ssh-tunnel-enabled-${spec.id}`} className="text-[12px] text-muted-foreground">
+                  <span data-testid={`ssh-tunnel-enabled-${spec.id}`} className="text-[13px] text-muted-foreground">
                     {spec.enabled ? "Enabled" : "Disabled"}
                   </span>
-                  <span data-testid={`ssh-tunnel-state-${spec.id}`} data-state={state} className="text-[12px] text-muted-foreground">
+                  <span data-testid={`ssh-tunnel-state-${spec.id}`} data-state={state} className="text-[13px] text-muted-foreground">
                     {state}
                   </span>
                   {view?.failure ? (
-                    <span data-testid={`ssh-tunnel-failure-${spec.id}`} data-failure={view.failure} className="text-[12px] text-destructive">
+                    <span data-testid={`ssh-tunnel-failure-${spec.id}`} data-failure={view.failure} className="text-[13px] text-destructive">
                       {describeTunnelFailure(view.failure, view.failurePiece)}
                     </span>
                   ) : null}
@@ -542,14 +542,14 @@ function SshTunnelsBody(props: SshTunnelsEditorProps) {
           data-testid="ssh-tunnels-error"
           data-code={error.code}
           data-reason={error.reason ?? ""}
-          className="break-words text-[12.5px] text-destructive"
+          className="break-words text-[13px] text-destructive"
         >
           {error.message}
         </p>
       ) : null}
 
       {conflict ? (
-        <div data-testid="ssh-tunnels-conflict" data-reason={conflict.reason} className="space-y-2 rounded border border-status-warning/40 bg-status-warning/10 p-2 text-[12.5px]">
+        <div data-testid="ssh-tunnels-conflict" data-reason={conflict.reason} className="space-y-2 rounded border border-status-warning/40 bg-status-warning/10 p-2 text-[13px]">
           <p>{conflict.message}</p>
           <Button type="button" variant="outline" size="sm" disabled={busy} onClick={forceSave}>
             Overwrite with these definitions

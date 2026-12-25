@@ -532,6 +532,7 @@ export const ComposerCitationChips: React.FC<{
   /** Replace one citation's markdown span in the draft. */
   readonly onReplace: (start: number, end: number, insertion: string) => void;
 }> = ({ text, onReplace }) => {
+  const dc = chatDensityClasses(useChatDensity());
   const [citationEdit, setCitationEdit] = useState<{ index: number; comment: string } | null>(null);
   const citationSpans = useMemo(() => {
     const spans: { start: number; end: number; label: string; preview: string; text: string; messageId: string; comment: string }[] = [];
@@ -596,7 +597,10 @@ export const ComposerCitationChips: React.FC<{
                         }
                         if (event.key === "Escape") setCitationEdit(null);
                       }}
-                      className="min-h-11 min-w-0 flex-1 rounded-md border border-chat-border bg-chat-screen px-1 text-base text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      className={cn(
+                        "min-w-0 flex-1 rounded-md border border-chat-border bg-chat-screen px-1.5 text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                        dc.optionInput,
+                      )}
                     />
                   ) : null}
                   {citationEdit !== null && citationEdit.index === index ? (
@@ -605,7 +609,10 @@ export const ComposerCitationChips: React.FC<{
                       data-testid={`citation-comment-save-${index}`}
                       aria-label="Save citation comment"
                       onClick={saveCitationComment}
-                      className="flex size-11 shrink-0 items-center justify-center rounded-md text-chat-foreground-secondary hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      className={cn(
+                        "flex shrink-0 items-center justify-center rounded-md text-chat-foreground-secondary hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                        dc.trayIconButton,
+                      )}
                     >
                       <Check aria-hidden="true" className="size-3.5" />
                     </button>
@@ -615,7 +622,10 @@ export const ComposerCitationChips: React.FC<{
                       data-testid={`citation-comment-edit-${index}`}
                       aria-label={span.comment.length > 0 ? "Edit citation comment" : "Add citation comment"}
                       onClick={() => setCitationEdit({ index, comment: span.comment })}
-                      className="flex size-11 shrink-0 items-center justify-center rounded-md text-chat-foreground-secondary hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      className={cn(
+                        "flex shrink-0 items-center justify-center rounded-md text-chat-foreground-secondary hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                        dc.trayIconButton,
+                      )}
                     >
                       <Pencil aria-hidden="true" className="size-3.5" />
                     </button>

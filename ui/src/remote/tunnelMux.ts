@@ -1,6 +1,6 @@
 /**
  * FXMUX1 client: many gateway byte streams over one Noise-encrypted attach stream, the client half
- * of `src-tauri/src/remote/relay_mux.rs`. The WebRTC direct path opens one DataChannel per machine
+ * of `crates/ferryx-remote-core/src/relay_mux.rs`. The WebRTC direct path opens one DataChannel per machine
  * and carries every HTTP request and WebSocket of that machine on it, instead of one host session
  * per socket.
  *

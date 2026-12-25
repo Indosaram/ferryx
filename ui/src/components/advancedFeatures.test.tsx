@@ -156,9 +156,10 @@ const CORE_ENTRIES = {
   // Chat is a core entry point: SettingsDialog renders it outside the advanced gate, right after
   // Keyboard Shortcuts. It holds the pane chat preferences (tool-call visibility, announcement
   // level) that every chat pane reads, so it must be reachable on a fresh install.
-  // Order follows the grouped nav (Workspace, Agents, Connections, Account). Plan stays disabled
+  // Notifications is always enabled so newcomers can configure alerts and recover permission prompts.
+  // Order follows the grouped nav (Account, Workspace, Agents, Connections). Plan stays disabled
   // without an account session, which no test here stores.
-  settingsSections: ["General", "Appearance", "Terminal", "Keyboard Shortcuts", "Chat", "Agents", "Voice", "Remote", "MCP Server", "Vault", "Permissions"],
+  settingsSections: ["Account", "Vault", "General", "Appearance", "Terminal", "Keyboard Shortcuts", "Permissions", "Chat", "Agents", "Voice", "Remote", "MCP Server", "Notifications"],
   newBrowserTab: false,
   dagBadge: false,
 };
@@ -167,10 +168,13 @@ const ALL_ENTRIES = {
   activityModes: ACTIVITY_MODES,
   sidebarViews: ["Supervisor", "Worktrees"],
   settingsSections: [
+    "Account",
+    "Vault",
     "General",
     "Appearance",
     "Terminal",
     "Keyboard Shortcuts",
+    "Permissions",
     "Chat",
     "Agents",
     "Voice",
@@ -178,8 +182,6 @@ const ALL_ENTRIES = {
     "MCP Server",
     "Browser",
     "Notifications",
-    "Vault",
-    "Permissions",
   ],
   newBrowserTab: true,
   dagBadge: true,

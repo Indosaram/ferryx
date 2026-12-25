@@ -52,7 +52,7 @@ describe("RemoteAccessSection automatic direct trust", () => {
   });
 
   it("shows the auto-trust state and the pinned account key", async () => {
-    render(<RemoteAccessSection />);
+    render(<RemoteAccessSection view="advanced" />);
 
     const toggle = await screen.findByRole("switch", { name: "Automatic direct trust" });
     expect(toggle).toBeChecked();
@@ -61,7 +61,7 @@ describe("RemoteAccessSection automatic direct trust", () => {
   });
 
   it("persists the disable choice through the backend and shows the returned state", async () => {
-    render(<RemoteAccessSection />);
+    render(<RemoteAccessSection view="advanced" />);
 
     const toggle = await screen.findByRole("switch", { name: "Automatic direct trust" });
     await act(async () => {
@@ -77,7 +77,7 @@ describe("RemoteAccessSection automatic direct trust", () => {
   it("re-enables auto-trust by persisting disabled=false", async () => {
     getDirectAutoTrustStatus.mockResolvedValue(trustOff);
     setDirectAutoTrustDisabled.mockResolvedValue(trustOn);
-    render(<RemoteAccessSection />);
+    render(<RemoteAccessSection view="advanced" />);
 
     const toggle = await screen.findByRole("switch", { name: "Automatic direct trust" });
     expect(toggle).not.toBeChecked();
@@ -96,7 +96,7 @@ describe("RemoteAccessSection automatic direct trust", () => {
       disabledByEnv: true,
       pinnedAccountKey: null,
     });
-    render(<RemoteAccessSection />);
+    render(<RemoteAccessSection view="advanced" />);
 
     const toggle = await screen.findByRole("switch", { name: "Automatic direct trust" });
     expect(toggle).not.toBeChecked();
@@ -109,7 +109,7 @@ describe("RemoteAccessSection automatic direct trust", () => {
 
   it("preserves a saved trust mutation when an older refresh completes", async () => {
     // Given a pending refresh returning the old enabled trust setting.
-    await act(async () => { render(<RemoteAccessSection />); });
+    await act(async () => { render(<RemoteAccessSection view="advanced" />); });
     const resolvers: Array<(value: typeof trustOn) => void> = [];
     const stale = new Promise<typeof trustOn>(resolve => { resolvers.push(resolve); });
     getDirectAutoTrustStatus.mockReturnValueOnce(stale);
@@ -126,7 +126,7 @@ describe("RemoteAccessSection automatic direct trust", () => {
 
   it("reports a failed save and keeps the previous state", async () => {
     setDirectAutoTrustDisabled.mockRejectedValue(new Error("settings store unwritable"));
-    render(<RemoteAccessSection />);
+    render(<RemoteAccessSection view="advanced" />);
 
     const toggle = await screen.findByRole("switch", { name: "Automatic direct trust" });
     await act(async () => {

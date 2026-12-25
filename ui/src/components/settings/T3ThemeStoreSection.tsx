@@ -89,8 +89,8 @@ export function T3ThemeStoreSection({
     <div className="space-y-2.5 rounded-lg border border-border bg-background/60 p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <p className="text-[12.5px] font-medium text-foreground">t3code theme store</p>
-          <p className="text-[12px] text-muted-foreground">
+          <p className="text-[13px] font-medium text-foreground">t3code theme store</p>
+          <p className="text-[13px] text-muted-foreground">
             Community T3Code themes from t3themes.com.
           </p>
         </div>
@@ -104,7 +104,7 @@ export function T3ThemeStoreSection({
                 size="sm"
                 aria-pressed={appearanceFilter === mode}
                 onClick={() => setAppearanceFilter(mode)}
-                className="h-7 px-2 text-[12px] capitalize"
+                className="h-7 px-2 text-[13px] capitalize"
               >
                 {mode}
               </Button>
@@ -119,7 +119,7 @@ export function T3ThemeStoreSection({
           onChange={(event) => setQuery(event.target.value)}
           disabled={!loaded}
           placeholder={loaded ? "Filter by name, author or description..." : "Load the store first"}
-          className="h-8 text-[12.5px]"
+          className="h-8 text-[13px]"
         />
         <Button
           type="button"
@@ -127,7 +127,7 @@ export function T3ThemeStoreSection({
           size="sm"
           disabled={loading}
           onClick={() => void handleLoad()}
-          className="h-8 shrink-0 gap-1.5 px-3 text-[12px]"
+          className="h-8 shrink-0 gap-1.5 px-3 text-[13px]"
         >
           {loading ? <Loader2 className="size-3 animate-spin" aria-hidden="true" /> : <Search className="size-3" aria-hidden="true" />}
           {loaded ? "Reload" : "Browse"}
@@ -135,18 +135,18 @@ export function T3ThemeStoreSection({
       </div>
 
       {error ? (
-        <p role="alert" className="text-[12px] text-destructive">
+        <p role="alert" className="text-[13px] text-destructive">
           {error}
         </p>
       ) : null}
       {message ? (
-        <p role="status" className="text-[12px] text-muted-foreground">
+        <p role="status" className="text-[13px] text-muted-foreground">
           {message}
         </p>
       ) : null}
 
       {loaded && visible.length === 0 ? (
-        <p className="text-[12px] text-muted-foreground">No store theme matches that filter.</p>
+        <p className="text-[13px] text-muted-foreground">No store theme matches that filter.</p>
       ) : null}
 
       {visible.length > 0 ? (
@@ -175,16 +175,16 @@ export function T3ThemeStoreSection({
                   />
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
-                      <p className="truncate text-[12.5px] font-medium text-foreground">{theme.name}</p>
-                      {status === "active" ? <span className="shrink-0 text-[12px] text-primary">Active</span> : null}
-                      {status === "installed" ? <span className="shrink-0 text-[12px] text-muted-foreground">Installed</span> : null}
+                      <p className="truncate text-[13px] font-medium text-foreground">{theme.name}</p>
+                      {status === "active" ? <span className="shrink-0 text-[13px] text-primary">Active</span> : null}
+                      {status === "installed" ? <span className="shrink-0 text-[13px] text-muted-foreground">Installed</span> : null}
                       {theme.backgroundUrl ? (
-                        <span className="inline-flex shrink-0 items-center gap-0.5 text-[12px] text-muted-foreground" title="Includes wallpaper">
+                        <span className="inline-flex shrink-0 items-center gap-0.5 text-[13px] text-muted-foreground" title="Includes wallpaper">
                           <ImageIcon className="size-3" aria-hidden="true" />
                         </span>
                       ) : null}
                     </div>
-                    <p className="truncate text-[12px] text-muted-foreground">
+                    <p className="truncate text-[13px] text-muted-foreground">
                       {theme.author ?? "Unknown author"} · {theme.base}
                       {theme.doc.css ? " · CSS" : ""}
                       {theme.description ? ` · ${theme.description}` : ""}
@@ -198,7 +198,7 @@ export function T3ThemeStoreSection({
                     size="sm"
                     disabled={isInstallingBg}
                     onClick={() => handleInstall(theme)}
-                    className="h-7 shrink-0 gap-1 px-2.5 text-[12px]"
+                    className="h-7 shrink-0 gap-1 px-2.5 text-[13px]"
                   >
                     {isInstallingBg ? <Loader2 className="size-3 animate-spin" aria-hidden="true" /> : <Check className="size-3" aria-hidden="true" />}
                     Applied
@@ -212,7 +212,7 @@ export function T3ThemeStoreSection({
                       clearThemeDraftPreview();
                       onSelectTheme(theme.id);
                     }}
-                    className="h-7 shrink-0 gap-1 px-2.5 text-[12px]"
+                    className="h-7 shrink-0 gap-1 px-2.5 text-[13px]"
                   >
                     Use
                   </Button>
@@ -223,7 +223,7 @@ export function T3ThemeStoreSection({
                     size="sm"
                     disabled={isInstallingBg}
                     onClick={() => handleInstall(theme)}
-                    className="h-7 shrink-0 gap-1 px-2.5 text-[12px]"
+                    className="h-7 shrink-0 gap-1 px-2.5 text-[13px]"
                   >
                     {isInstallingBg ? <Loader2 className="size-3 animate-spin" aria-hidden="true" /> : <Download className="size-3" aria-hidden="true" />}
                     Install

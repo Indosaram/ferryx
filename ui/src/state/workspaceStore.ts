@@ -880,6 +880,7 @@ export type WorkspaceServices = {
   listTerminalSessions?: () => Promise<TerminalSessionSummary[]>;
   closeTerminal: (sessionId: string) => Promise<void>;
   waitForTerminalExit: (sessionId: string, timeoutMs: number) => Promise<void>;
+  writeTerminal?: (request: { sessionId: string; data: string }) => Promise<void>;
   splitOperation?: (request: import("../lib/types").SplitOperationRequest) => Promise<import("../lib/types").SplitOperationResponse>;
   splitCreate?: typeof tauriIpc.spawnTerminalDetailed;
   splitAttach?: typeof tauriIpc.attachTerminal;
@@ -1172,6 +1173,9 @@ const defaultServices: WorkspaceServices = {
   },
   closeTerminal,
   waitForTerminalExit,
+  get writeTerminal() {
+    return tauriIpc.writeTerminal;
+  },
   get splitOperation() {
     return tauriIpc.spawnTerminalSplitOperation;
   },
@@ -2860,22 +2864,40 @@ function useWorkspaceStoreCore({
       let inheritedCwd = sourceSession.cwd;
       // Pin the owner before the first await: a project switch mid-spawn must still land
       // the binding (or the failure) on the workspace that owns this pane.
+      const targetWorkspaceId = sourceSession.workspaceId || workspaceId;
       const isRemote = isRemoteWorkspaceId(workspaceId) || isRemoteWorkspaceId(sourceSession.workspaceId);
-      const owningWorkspaceId = isRemote ? (sourceSession.workspaceId || workspaceId) : mountedWorkspaceIdRef.current;
+      const isPaired = isPairedWorkspaceId(targetWorkspaceId);
+      const owningWorkspaceId = isRemote ? targetWorkspaceId : mountedWorkspaceIdRef.current;
+      const agentLaunchFallbackCommand =
+        options.startup?.kind === "agentLaunch" && !options.startup.accountId
+          ? [options.startup.command, ...(options.startup.args ?? [])].join(" ").trim()
+          : "";
+      let typedAgentCommand: string | null = null;
       try {
         await services.ensureTerminalEvents();
         if (services.spawnTerminalDetailed) {
           // CWD inheritance (M9): one IPC round trip — the daemon resolves the source
           // pane's live working directory server-side and returns it in the response.
-          const isPaired = isPairedWorkspaceId(sourceSession.workspaceId || workspaceId);
-          const result = await spawnDetailedForLogicalAction(services, {
-            workspaceId: sourceSession.workspaceId || workspaceId,
+          const baseRequest = {
+            workspaceId: targetWorkspaceId,
             worktree: sourceSession.worktree,
             cwd: isPaired ? sourceSession.cwd : null,
             inheritFromSessionId: sourceSession.backendSessionId,
-            ...(options.startup ? { startup: options.startup } : {}),
             ...initialGridFields(grid),
-          });
+          };
+          let result;
+          try {
+            result = await spawnDetailedForLogicalAction(services, {
+              ...baseRequest,
+              ...(options.startup ? { startup: options.startup } : {}),
+            });
+          } catch (error) {
+            if (!agentLaunchFallbackCommand || toIpcError(error).code !== "UNSUPPORTED") throw error;
+            // Older remote hosts lacking sessionAgentLaunchV1 refuse AgentLaunch: fall back to a
+            // plain shell and type the agent command, matching handleNewChat's fallback.
+            result = await spawnDetailedForLogicalAction(services, baseRequest);
+            typedAgentCommand = agentLaunchFallbackCommand;
+          }
           backendSessionId = result.sessionId;
           daemonEpoch = result.daemonEpoch ?? null;
           incarnation = result.session?.incarnation ?? null;
@@ -2891,13 +2913,22 @@ function useWorkspaceStoreCore({
             }
           }
           inheritedCwd = liveCwd;
-          backendSessionId = await spawnTerminalForLogicalAction(services, {
-            workspaceId: sourceSession.workspaceId || workspaceId,
+          const baseRequest = {
+            workspaceId: targetWorkspaceId,
             worktree: sourceSession.worktree,
             cwd: liveCwd,
-            ...(options.startup ? { startup: options.startup } : {}),
             ...initialGridFields(grid),
-          });
+          };
+          try {
+            backendSessionId = await spawnTerminalForLogicalAction(services, {
+              ...baseRequest,
+              ...(options.startup ? { startup: options.startup } : {}),
+            });
+          } catch (error) {
+            if (!agentLaunchFallbackCommand || toIpcError(error).code !== "UNSUPPORTED") throw error;
+            backendSessionId = await spawnTerminalForLogicalAction(services, baseRequest);
+            typedAgentCommand = agentLaunchFallbackCommand;
+          }
         }
 
         const ownerState = owningWorkspaceId === mountedWorkspaceIdRef.current
@@ -2913,6 +2944,20 @@ function useWorkspaceStoreCore({
             ...(daemonEpoch !== null ? { daemonEpoch } : {}),
             ...(incarnation !== null ? { incarnation } : {}),
           }, owningWorkspaceId);
+          if (typedAgentCommand) {
+            const write = services.writeTerminal ?? tauriIpc.writeTerminal;
+            await write({ sessionId: backendSessionId, data: `${typedAgentCommand}\r` }).catch(() => undefined);
+            // If an older remote/paired host spawned a non-proxied shell, switch the split leaf
+            // to terminal view so it does not sit behind a broken chat overlay.
+            if (options.view === "chat" && (isRemote || isPaired) && !isPairedProxySessionId(backendSessionId)) {
+              dispatchToOwner({
+                type: "SET_PANE_VIEW",
+                tabId: targetTab.id,
+                leafId: newLeafId,
+                view: "terminal",
+              }, owningWorkspaceId);
+            }
+          }
         } else {
           terminalEventBus.clearSession(backendSessionId);
           await services.closeTerminal(backendSessionId).catch(() => undefined);
@@ -2922,6 +2967,10 @@ function useWorkspaceStoreCore({
         if (backendSessionId) {
           terminalEventBus.clearSession(backendSessionId);
           await services.closeTerminal(backendSessionId).catch(() => undefined);
+        }
+        if (options.view === "chat" && options.startup?.kind === "agentLaunch" && toIpcError(error).code === "UNSUPPORTED") {
+          dispatchToOwner({ type: "CLOSE_PANE", tabId: targetTab.id, leafId: newLeafId }, owningWorkspaceId);
+          throw error;
         }
         dispatchToOwner({
           type: "SESSION_BACKEND_UNAVAILABLE",

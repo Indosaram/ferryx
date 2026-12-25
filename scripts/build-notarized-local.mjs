@@ -218,9 +218,20 @@ export async function finalizeLocally({
   // 3. Daemon helper bundle, before finalize so it is inside the notarized, stapled app.
   const assemble = assembleDaemonHelper ?? (await load("scripts/macos-daemon-helper.mjs", "assembleDaemonHelper"));
   const entitlements = path.join(runDir, "outer-entitlements.plist");
+  const appEntitlementsSource = path.join(repoDir, "src-tauri/Entitlements.plist");
+  const daemonEntitlementsSource = path.join(repoDir, "src-tauri/DaemonEntitlements.plist");
+  const sourceEntitlements = existsSync(appEntitlementsSource) ? appEntitlementsSource : null;
+  const daemonEntitlements = existsSync(daemonEntitlementsSource) ? daemonEntitlementsSource : null;
   let helper;
   try {
-    helper = assemble({ appPath, identity: signingIdentity, entitlements, exec });
+    helper = assemble({
+      appPath,
+      identity: signingIdentity,
+      entitlements,
+      ...(sourceEntitlements ? { sourceEntitlements } : {}),
+      ...(daemonEntitlements ? { daemonEntitlements } : {}),
+      exec,
+    });
   } catch (error) {
     throw new Error(`assembleDaemonHelper failed: ${error.message}`);
   }
@@ -280,6 +291,25 @@ export async function finalizeLocally({
       notaryProfile,
       approveNotarization: true,
       entitlements,
+      ...(daemonEntitlements ? { daemonEntitlements } : {}),
+      ...(sourceEntitlements
+        ? {
+            requiredAppEntitlements: [
+              "com.apple.security.device.camera",
+              "com.apple.security.device.audio-input",
+              "com.apple.security.personal-information.calendars",
+            ],
+          }
+        : {}),
+      ...(daemonEntitlements
+        ? {
+            requiredDaemonEntitlements: [
+              "com.apple.security.personal-information.calendars",
+              "com.apple.security.device.audio-input",
+              "com.apple.security.automation.apple-events",
+            ],
+          }
+        : {}),
       exec,
     });
   } catch (error) {

@@ -1,0 +1,28 @@
+@import "../../../ui/src/index.css";
+@config "../../tailwind.app.config.js";
+
+/* Splitting and closing panes have no scripted counterpart. The chat / terminal switch stays. */
+[data-testid="pane-toolbar"] button:is([aria-label*="plit"], [aria-label*="lose"], [aria-label*="roadcast"], [aria-label*="Debug"]) {
+  display: none;
+}
+
+/* The app reveals this bar on hover at the pane's top edge, which a visitor would not find. */
+[data-testid="pane-toolbar"]:has([data-pane-view="terminal"]) {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* Voice, page translation, engines, extensions and adding a folder need the installed app. */
+button:is([aria-label="Start dictation"], [aria-label="Translate page"], [aria-label^="Browser engine:"], [aria-label="Extensions"], [aria-label="Add project"], [aria-label*="voice call"], [aria-label="Talk to this conversation"]) {
+  display: none;
+}
+
+/* The window buttons sit over the start of this drawer's title. */
+[data-testid="activity-drawer-remote-desktop"] > header {
+  padding-left: 2rem;
+}
+
+/* Over a native page the app swaps in a placeholder while a menu is open. Here the page is part of the document. */
+[data-testid="browser-mask-placeholder"] {
+  display: none;
+}

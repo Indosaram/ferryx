@@ -29,6 +29,8 @@ pub mod prompt_omp;
 pub mod prompt_opencode;
 pub mod prompt_pi;
 pub mod prompts_core;
+pub mod transcript_image;
 pub mod types;
 
+pub use transcript_image::{resolve_reference_transcript_image, DecodedReferenceImage};
 pub use types::*;

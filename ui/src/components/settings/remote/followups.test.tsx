@@ -100,20 +100,20 @@ describe("remote settings follow-ups", () => {
     document.body.style.pointerEvents = "";
   });
 
-  it("shows the Access to This Machine title once and keeps the access region", async () => {
+  it("renders the Remote Access region without nested details chrome or duplicate trusted devices", async () => {
     await act(async () => {
       render(<ThisMachineSection />);
     });
-    expect(screen.getAllByText("Access to This Machine")).toHaveLength(1);
-    expect(screen.getByText("Access to This Machine", { selector: "summary" })).toBeInTheDocument();
+    expect(screen.queryByText("Access to This Machine", { selector: "summary" })).toBeNull();
     // aria-labelledby (the sr-only "Remote Access" heading) names the region; SettingsDialog tests query it.
     expect(screen.getByRole("region", { name: "Remote Access" })).toHaveAttribute("aria-label", "Access to This Machine");
+    expect(screen.queryByTestId("rd-host-trusted-devices")).toBeNull();
   });
 
-  it("signed-out empty list points at sign-in, never at an enrollment control", () => {
+  it("signed-out empty list points at sign-in under Account, never at an enrollment control", () => {
     renderList(false);
     expect(screen.queryByText(/Issue an enrollment code above/)).toBeNull();
-    expect(screen.getByText(/Sign in above to pair the machines/)).toBeInTheDocument();
+    expect(screen.getByText(/Sign in under Account to pair the machines/)).toBeInTheDocument();
   });
 
   it("signed-in empty list says machines pair themselves, with no code to issue", () => {

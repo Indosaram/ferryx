@@ -6,6 +6,7 @@ use ferryx_vault::mcp_register::{auto_register, AutoRegisterAction, SystemCliRun
 /// Runs [`auto_register`] for the real home on a blocking thread and logs each outcome. Called
 /// from the vault broker's readiness hook; every ready publish re-runs it, which is safe because
 /// it is idempotent.
+#[allow(dead_code)]
 pub async fn auto_register_on_ready() {
     // A test daemon starts the broker against an isolated vault home but the real `$HOME`; it must
     // never register into the developer's agent configs.

@@ -8,6 +8,9 @@ import {
   FieldLabel,
   FieldSelectTrigger,
   MicroButton,
+  SettingRow,
+  SettingsGroup,
+  SettingsHeading,
   SubsectionHeading,
 } from "./primitives";
 
@@ -31,7 +34,7 @@ describe("settings compact control primitives", () => {
 
     const trigger = screen.getByRole("combobox", { name: "Default search engine" });
     expect(trigger).toHaveAttribute("data-slot", "select-trigger");
-    expect(trigger).toHaveClass("h-8", "text-[12.5px]", "no-drag", "w-[220px]");
+    expect(trigger).toHaveClass("h-8", "text-[13px]", "no-drag", "w-[220px]");
     expect(trigger).not.toHaveClass("w-[200px]");
     expect(ref.current).toBe(trigger);
 
@@ -49,7 +52,7 @@ describe("settings compact control primitives", () => {
     );
 
     const defaultTrigger = screen.getByRole("combobox", { name: "Search engine default width" });
-    expect(defaultTrigger).toHaveClass("h-8", "w-[200px]", "text-[12.5px]");
+    expect(defaultTrigger).toHaveClass("h-8", "w-[200px]", "text-[13px]");
     expect(defaultTrigger).not.toHaveClass("h-9");
     expect(defaultTrigger).not.toHaveClass("text-sm");
   });
@@ -65,7 +68,7 @@ describe("settings compact control primitives", () => {
     const button = screen.getByRole("button", { name: "Remove" });
     expect(button).toHaveAttribute("data-slot", "button");
     expect(button).toHaveAttribute("type", "button");
-    expect(button).toHaveClass("h-7", "px-2.5", "text-[12.5px]", "gap-1");
+    expect(button).toHaveClass("h-7", "px-2.5", "text-[13px]", "gap-1");
     expect(button).not.toHaveClass("h-8");
     expect(button).not.toHaveClass("px-3");
     expect(button).not.toHaveClass("text-xs");
@@ -83,7 +86,7 @@ describe("settings compact control primitives", () => {
     const label = screen.getByText("Account id");
     expect(label.tagName).toBe("LABEL");
     expect(label).toHaveAttribute("for", "account-id");
-    expect(label).toHaveClass("text-[12.5px]", "font-medium", "text-foreground", "block");
+    expect(label).toHaveClass("text-[14px]", "font-medium", "text-foreground", "block");
     expect(ref.current).toBe(label);
   });
 
@@ -99,7 +102,7 @@ describe("settings compact control primitives", () => {
     expect(alert.tagName).toBe("P");
     expect(alert).toHaveTextContent("Failed to save");
     expect(alert).toHaveAttribute("data-testid", "settings-error");
-    expect(alert).toHaveClass("text-[12px]", "text-destructive", "mt-1");
+    expect(alert).toHaveClass("text-[13px]", "text-destructive", "mt-1");
     expect(ref.current).toBe(alert);
   });
 
@@ -113,7 +116,27 @@ describe("settings compact control primitives", () => {
 
     const heading = screen.getByRole("heading", { level: 4, name: "Claude" });
     expect(heading.tagName).toBe("H4");
-    expect(heading).toHaveClass("text-[12.5px]", "font-semibold", "text-foreground", "mb-2");
+    expect(heading).toHaveClass("text-[14px]", "font-semibold", "text-foreground", "mb-2");
     expect(ref.current).toBe(heading);
+  });
+
+  it("SettingsHeading, SettingsGroup, and SettingRow preserve a monotonic typography hierarchy", () => {
+    render(
+      <>
+        <SettingsHeading icon={<span />} title="General" description="Startup and tab behavior." />
+        <SettingsGroup title="Startup" description="Controls launch behavior.">
+          <SettingRow label="Show sidebar" description="Keep the project sidebar open.">
+            <span>Control</span>
+          </SettingRow>
+        </SettingsGroup>
+      </>,
+    );
+
+    expect(screen.getByRole("heading", { level: 2, name: "General" })).toHaveClass("text-[20px]", "font-semibold");
+    expect(screen.getByText("Startup and tab behavior.")).toHaveClass("text-[14px]");
+    expect(screen.getByRole("heading", { level: 3, name: "Startup" })).toHaveClass("text-[15px]", "font-semibold");
+    expect(screen.getByText("Controls launch behavior.")).toHaveClass("text-[13px]");
+    expect(screen.getByText("Show sidebar")).toHaveClass("text-[14px]", "font-medium");
+    expect(screen.getByText("Keep the project sidebar open.")).toHaveClass("text-[13px]");
   });
 });

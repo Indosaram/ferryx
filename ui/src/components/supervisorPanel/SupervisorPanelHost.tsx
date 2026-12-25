@@ -1,3 +1,5 @@
+import { isTauri } from '@tauri-apps/api/core';
+import { Ellipsis, Pause, Play } from 'lucide-react';
 import { useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { SidebarSupervisorVisibilityContext } from '../sidebar/SidebarView';
 
@@ -7,7 +9,7 @@ import { desktopPanelActions } from '../../lib/supervisorPanel/desktopActions';
 import { desktopSessionTriagePort } from '../../lib/supervisorPanel/desktopTriagePort';
 import { useSessionTriage, type SessionTriagePort } from '../../lib/supervisorPanel/usePanelAttention';
 import { emptyPanelSnapshot } from '../../lib/supervisorPanel/emptySnapshot';
-import { applyPanelEvent } from '../../lib/supervisorPanel/model';
+import { applyPanelEvent, buildPanelView } from '../../lib/supervisorPanel/model';
 import { legacyGoalsBySession } from '../../lib/supervisorPanel/legacyGoals';
 import { loadDesktopTranscriptPage, type TranscriptPageLoader } from '../../lib/supervisorPanel/transcript';
 import { useTranscript } from '../../lib/supervisorPanel/useTranscript';
@@ -19,11 +21,23 @@ import { getSupervisorPanel, getSupervisorPrs, listWorktrees, onSupervisorPanelE
 import { createSupervisorChatClient, desktopChatTransport, type SupervisorChatClient } from '../../lib/supervisorChat';
 import type { PrLane } from '../../lib/supervisorPanel/contract';
 import type { WorktreeOnBranch } from '../../lib/supervisorPanel/prLane';
+import type { DecisionShelfItem } from '../../remote/chat/DockedDecisionShelf';
+import { SupervisorChatSurface, type ChatFeedEntry } from '../supervisorChat/SupervisorChatSurface';
+import { Button } from '../ui/button';
+import { LogLine } from './ActionLog';
+import { BlockerSummary } from './BlockerSummary';
+import { SUPERVISOR_COPY, undoneNotice } from './copy';
+import { FeedbackLine, OverflowMenu, StopControl, useSupervisorControls } from './controls';
+import { useDesktopSecretRequest } from './DesktopSecretRequest';
 import { DesktopSupervisorWorkspace } from './DesktopSupervisorWorkspace';
 import { awayBotText, HolderBanner, holderFailureOf, holderFailureText, holderMenuItems, holderName, showsHolderSupervisor, type HolderFailure } from './HolderBanner';
 import { LeaseNotices, StandbyCard, useStandbyLease, type LeaseAdoptResult } from './LeaseStatus';
-import { PanelSurface } from './PanelSurface';
+import { LiveDecision } from './LiveDecision';
+import { logLine, PanelSurface } from './PanelSurface';
+import { StatusGlyph } from './StatusGlyph';
+import { SupervisorEvent } from './SupervisorEvent';
 import { desktopVoicePort } from '../../lib/voiceCallPort';
+import type { VoiceCallPort } from '../../lib/voiceCall';
 import { useVoiceConversation } from '../../lib/useVoiceConversation';
 import { desktopProjectMemoryActions } from '../../lib/supervisorSetup';
 import type { ProjectMemoryActions } from '../../lib/projectMemory';
@@ -62,6 +76,8 @@ export type SupervisorPanelHostProps = {
   registeredWorkspaceId?: string | null;
   /** Supervisor chat (tests); the default goes through this computer's daemon. */
   chatClient?: SupervisorChatClient;
+  /** Voice port test seam; defaults to this computer's desktop voice port. */
+  voicePort?: VoiceCallPort | null;
   /** Whether the supervisor panel is currently shown; defaults to sidebar visibility (true standalone). */
   visible?: boolean;
   /** The hub state of the bot shown; the default follows the bot this daemon hosts. */
@@ -77,6 +93,8 @@ export type SupervisorPanelHostProps = {
 };
 
 const READ_ERROR = "Couldn't read the supervisor.";
+const SIDEBAR_CHAT_HOLDER_AWAY =
+  "The supervisor's computer is unreachable, so new threads can't start. Messages in open threads are queued and delivered when it returns.";
 
 /** `actions` with every refused write that names an out-of-reach holder reported to `onFailure`. */
 function watchHolderFailures(actions: PanelActions, onFailure: (failure: HolderFailure) => void): PanelActions {
@@ -185,6 +203,7 @@ export function SupervisorPanelHost({
   layout = 'sidebar',
   trafficLightClearancePx = 0,
   chatClient,
+  voicePort: voicePortProp,
 }: SupervisorPanelHostProps) {
   const sidebarVisible = useContext(SidebarSupervisorVisibilityContext);
   const isVisible = visible ?? sidebarVisible;
@@ -397,12 +416,8 @@ export function SupervisorPanelHost({
   const triagePort = useMemo(() => triagePortFor({ onChanged: reload }), [triagePortFor, reload]);
   const triage = useSessionTriage(triagePort, snapshot?.sessions);
   const { apply: applyTriage } = triage;
-  const [voicePort] = useState(() => desktopVoicePort());
-  const voiceConversation = useVoiceConversation({
-    port: voicePort,
-    send: (text) =>
-      actions.converse(text, []).then((result) => (result.ok && result.reply ? result.reply.text : "")),
-  });
+  const [defaultVoicePort] = useState<VoiceCallPort | null>(() => (voicePortProp === undefined ? desktopVoicePort() : null));
+  const resolvedVoicePort = voicePortProp === undefined ? defaultVoicePort : voicePortProp;
 
   // Legacy lanes are a property of their session: the hub snapshot is read only to find which
   // sessions carry a goal and whether it is paused.
@@ -507,6 +522,24 @@ export function SupervisorPanelHost({
     : lastUnified && !holderFailure
       ? { view: lastUnified, client: unifiedClient, projectId: lastUnified.projects[0]?.projectId ?? null }
       : undefined;
+  const sidebarChatClient = chatClient ?? (typeof isTauri === 'function' && isTauri() ? chat.client : null);
+  const sidebarUsesChat =
+    layout === 'sidebar' && Boolean(sidebarChatClient) && !standbyCard && Boolean(shownSnapshot && !shownSnapshot.setupRequired);
+  const usesChatVoice = layout === 'workspace' || sidebarUsesChat;
+  // Legacy actions.converse voice is only used when the fallback PanelSurface is mounted; chat surfaces
+  // route voice directly through SupervisorChatClient.sendTurn.
+  const voiceConversation = useVoiceConversation({
+    port: usesChatVoice || awayBot ? null : resolvedVoicePort,
+    send: (text) =>
+      actions.converse(text, []).then((result) => (result.ok && result.reply ? result.reply.text : "")),
+  });
+  const sidebarView = useMemo(
+    () => (shownSnapshot ? buildPanelView(shownSnapshot, { nowMs: tick }) : null),
+    [shownSnapshot, tick],
+  );
+  const sidebarControls = useSupervisorControls(actions, sidebarView?.paused ?? false);
+  const sidebarSecretRequestFor = useDesktopSecretRequest(shownSnapshot, triagePort);
+  const chatHostId = holderMachineId ?? bot?.heldBy ?? chat.client.computer ?? 'local';
 
   if (layout === 'workspace') {
     const standby = standbyCard ? (
@@ -538,7 +571,7 @@ export function SupervisorPanelHost({
         projectMemory={projectMemory}
         call={call}
         transcript={transcript}
-        voiceConversation={awayBot ? undefined : voiceConversation}
+        voicePort={awayBot ? null : resolvedVoicePort}
         connection={{
           updatedAtMs: holderTimeMs,
           error: shownSnapshot || !offlineText ? shownReadError : offlineText,
@@ -549,8 +582,191 @@ export function SupervisorPanelHost({
         menuItems={holderShown ? holderMenuItems(hub.hub, lease) : undefined}
         readOnly={holderFailure !== null}
         visible={isVisible}
-        chat={awayBot && holderFailure ? { ...chat, holderUnavailableReason: awayBotText(awayBot, holder, holderFailure) } : chat}
+        chat={{
+          ...chat,
+          hostId: chatHostId,
+          ...(awayBot && holderFailure ? { holderUnavailableReason: awayBotText(awayBot, holder, holderFailure) } : {}),
+        }}
       />
+    );
+  }
+
+  if (sidebarUsesChat && sidebarChatClient && shownSnapshot && sidebarView) {
+    const readOnlySidebar = holderFailure !== null;
+    const { feedback: sidebarFeedback } = sidebarControls;
+    const sessionByRef = new Map(shownSnapshot.sessions.map((session) => [session.sessionRef, session] as const));
+    const decisionItems: DecisionShelfItem[] = sidebarView.decisions.map((decision) => ({
+      id: `decision:${decision.promptId}`,
+      label: decision.sessionTitle
+        ? `${decision.sessionTitle}${decision.hostLabel ? ` · ${decision.hostLabel}` : ''}`
+        : 'Needs your answer',
+      tone: decision.blocking ? 'danger' : 'warning',
+      kind: decision.origin === 'inboxAsk' || decision.origin === 'inboxSecret' ? 'question' : 'approval',
+      content: (
+        <fieldset disabled={readOnlySidebar} className="m-0 min-w-0 border-0 p-0">
+          <LiveDecision
+            decision={decision}
+            actions={actions}
+            showShortcuts
+            renderSecretRequest={sidebarSecretRequestFor(decision)}
+          />
+        </fieldset>
+      ),
+    }));
+    const waitingRows = sidebarView.sessions.filter((row) => row.waiting);
+    const undo = (id: number) => {
+      const entry = sidebarView.log.all.find((line) => line.id === id);
+      void sidebarFeedback.report(actions.undo(id), entry ? undoneNotice(entry.summary) : undefined);
+    };
+    const sidebarFeed: ChatFeedEntry[] = [
+      ...waitingRows.map((row) => {
+        const atMs = sessionByRef.get(row.sessionRef)?.stateSinceMs ?? tick;
+        return {
+          key: 'waiting:' + row.sessionRef,
+          atMs,
+          open: true,
+          node: (
+            <SupervisorEvent label={row.glyph === 'failed' ? 'stopped' : 'waiting'} tone="warning" atMs={atMs} disabled={readOnlySidebar}>
+              <article
+                data-testid="waiting-row"
+                aria-label={row.title + ' is waiting'}
+                className="flex flex-col gap-2 rounded-xl border border-chat-border bg-chat-surface-raised p-3"
+              >
+                <div className="flex items-center gap-1.5">
+                  <StatusGlyph state={row.glyph === 'failed' ? 'failed' : 'needs'} />
+                  <p className="min-w-0 flex-1 truncate text-[13px] font-medium text-chat-foreground">
+                    {row.title}
+                    {row.hostLabel ? <span className="font-normal text-chat-foreground-secondary">{' · ' + row.hostLabel}</span> : null}
+                  </p>
+                  {row.age ? <span className="shrink-0 text-xs tabular-nums text-chat-foreground-secondary">{row.age}</span> : null}
+                </div>
+                {(row.reason ?? row.why) ? <p className="text-[13px] leading-snug text-chat-foreground">{row.reason ?? row.why}</p> : null}
+                <Button
+                  type="button"
+                  size="sm"
+                  aria-label={'Open ' + row.title + ' terminal'}
+                  onClick={() => actions.openSession(row.sessionRef)}
+                  className="h-7 self-start font-semibold"
+                >
+                  {SUPERVISOR_COPY.openTerminal}
+                </Button>
+              </article>
+            </SupervisorEvent>
+          ),
+        };
+      }),
+      ...sidebarView.handling.map((entry) => {
+        const ref = entry.sessionRef;
+        const session = ref ? shownSnapshot.sessions.find((s) => s.sessionRef === ref) : undefined;
+        return {
+          key: 'handling:' + entry.id,
+          atMs: entry.createdAtMs,
+          open: true,
+          node: (
+            <SupervisorEvent label="working on it" atMs={entry.createdAtMs} disabled={readOnlySidebar}>
+              <div data-testid="handling-row" className="flex items-center gap-2 rounded-xl border border-chat-border bg-chat-surface-raised px-3 py-2">
+                <StatusGlyph state="working" />
+                <span className="min-w-0 flex-1 text-[13px] text-chat-foreground">{entry.summary}</span>
+                {ref ? <StopControl title={session?.title ?? entry.summary} onStop={() => actions.stop(ref)} feedback={sidebarFeedback} /> : null}
+              </div>
+            </SupervisorEvent>
+          ),
+        };
+      }),
+      ...sidebarView.log.all.map((entry) => ({
+        key: 'log:' + entry.id,
+        atMs: entry.createdAtMs,
+        node: (
+          <SupervisorEvent compact disabled={readOnlySidebar}>
+            <ol className="flex flex-col">
+              <LogLine line={logLine(entry, tick)} onUndo={undo} />
+            </ol>
+          </SupervisorEvent>
+        ),
+      })),
+    ];
+    const sidebarBanner = (
+      <>
+        {shownReadError ? (
+          <p role="alert" data-testid="supervisor-read-error" className="flex items-center gap-2 text-xs text-status-warning">
+            <span className="min-w-0 flex-1">{shownReadError}</span>
+            <button
+              type="button"
+              onClick={holderShown ? retry : reload}
+              className="shrink-0 rounded-md px-2 py-1 font-medium text-chat-foreground hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              Try again
+            </button>
+          </p>
+        ) : null}
+        <LeaseNotices hub={hub.hub} here={here} />
+        {holderBanner('card')}
+        <FeedbackLine feedback={sidebarFeedback} />
+        {sidebarView.paused ? (
+          <div className="flex items-center gap-2.5 rounded-xl border border-chat-border bg-chat-surface-raised px-3 py-2">
+            <Pause aria-hidden className="size-4 shrink-0 text-chat-foreground-secondary" />
+            <div className="min-w-0 flex-1">
+              <p className="text-[13px] font-semibold text-chat-foreground">{SUPERVISOR_COPY.paused}</p>
+              <p className="text-xs text-chat-foreground-secondary">{SUPERVISOR_COPY.pausedDetail}</p>
+            </div>
+            <Button type="button" size="sm" disabled={sidebarControls.pausing || readOnlySidebar} onClick={() => void sidebarControls.togglePause()} className="h-7">
+              Resume
+            </Button>
+          </div>
+        ) : null}
+        <BlockerSummary blockers={sidebarView.blockers.filter((line) => line.kind === 'stalled')} onOpen={(ref) => actions.openSession(ref)} />
+      </>
+    );
+    const sidebarHeaderActions = (
+      <>
+        {call ? <SupervisorCallButton variant="icon" view={call.view} client={call.client} projectId={call.projectId} /> : null}
+        <OverflowMenu
+          label="More supervisor actions"
+          trigger={<Ellipsis aria-hidden className="size-4" />}
+          items={[
+            {
+              label: sidebarView.paused ? SUPERVISOR_COPY.resume : SUPERVISOR_COPY.pause,
+              icon: sidebarView.paused ? <Play aria-hidden className="size-3.5" /> : <Pause aria-hidden className="size-3.5" />,
+              disabled: sidebarControls.pausing || readOnlySidebar,
+              onSelect: () => void sidebarControls.togglePause(),
+            },
+            ...(holderShown ? holderMenuItems(hub.hub, lease) : []),
+          ]}
+        />
+      </>
+    );
+    return (
+      <div
+        data-testid="supervisor-panel"
+        data-layout="chat"
+        className="flex min-h-0 flex-1 flex-col overflow-hidden text-xs"
+      >
+        {switcher ? <div className="flex min-w-0 shrink-0 justify-end px-3 pb-1 pt-1">{switcher}</div> : null}
+        <SupervisorChatSurface
+          client={sidebarChatClient}
+          variant="desktop"
+          compact
+          nowMs={tick}
+          headerActions={sidebarHeaderActions}
+          banner={sidebarBanner}
+          feed={sidebarFeed}
+          decisionItems={decisionItems}
+          voicePort={awayBot || readOnlySidebar ? null : resolvedVoicePort}
+          hostId={chatHostId}
+          offline={readOnlySidebar}
+          revoked={false}
+          active={isVisible}
+          readOnly={false}
+          holderUnavailableReason={
+            awayBot && holderFailure
+              ? awayBotText(awayBot, holder, holderFailure)
+              : readOnlySidebar
+                ? SIDEBAR_CHAT_HOLDER_AWAY
+                : null
+          }
+          className="min-h-0 flex-1"
+        />
+      </div>
     );
   }
 

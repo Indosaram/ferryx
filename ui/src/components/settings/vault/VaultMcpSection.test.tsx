@@ -5,12 +5,14 @@ import { VaultMcpSection } from "./VaultMcpSection";
 
 const vault = vi.hoisted(() => ({
   getVaultMcpRegistrations: vi.fn(),
+  installDetectedVaultMcpRegistrations: vi.fn(),
   setVaultMcpRegistration: vi.fn(),
 }));
 
 vi.mock("../../../lib/vault", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../../lib/vault")>()),
   getVaultMcpRegistrations: vault.getVaultMcpRegistrations,
+  installDetectedVaultMcpRegistrations: vault.installDetectedVaultMcpRegistrations,
   setVaultMcpRegistration: vault.setVaultMcpRegistration,
 }));
 
@@ -75,5 +77,23 @@ describe("VaultMcpSection", () => {
       expect(screen.getByTestId("vault-mcp-unloaded")).toHaveTextContent("METHOD_NOT_AVAILABLE"),
     );
     expect(screen.getByTestId("vault-mcp-retry")).toBeInTheDocument();
+  });
+
+  it("installs ferryx-vault for detected agents via the one-button action", async () => {
+    vault.installDetectedVaultMcpRegistrations.mockResolvedValue({
+      registrations: [
+        { agent: "claude", enabled: true, supported: true },
+        { agent: "codex", enabled: true, supported: true },
+        { agent: "cursor", enabled: false, supported: false },
+      ],
+      installed: ["claude"],
+      alreadyEnabled: ["codex"],
+      failed: [],
+    });
+    render(<VaultMcpSection />);
+    fireEvent.click(await screen.findByTestId("vault-mcp-install-detected"));
+    await vi.waitFor(() => expect(vault.installDetectedVaultMcpRegistrations).toHaveBeenCalledTimes(1));
+    expect(await screen.findByTestId("vault-mcp-notice")).toHaveTextContent("Installed ferryx-vault for: claude.");
+    expect(screen.getByTestId("vault-mcp-switch-claude")).toHaveAttribute("data-state", "checked");
   });
 });

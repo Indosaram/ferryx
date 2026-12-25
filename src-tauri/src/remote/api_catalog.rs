@@ -189,9 +189,12 @@ const ROUTES: &[RouteEntry] = &[
     // Reference chat
     route("GET", "/api/v1/reference-chat/{sessionId}/history", Device, "Reference-chat history."),
     route("GET", "/api/v1/reference-chat/{sessionId}/payload", Device, "One transcript part by opaque ref."),
+    route("GET", "/api/v1/reference-chat/{sessionId}/image", Device, "One transcript image by opaque ref."),
+    route("GET", "/api/v1/reference-chat/{sessionId}/workspace-files", Device, "Search relative files inside the pane's working directory."),
     route("GET", "/api/v1/reference-chat/{sessionId}/screen", Device, "Current screen of the pane."),
     route("POST", "/api/v1/reference-chat/{sessionId}/acknowledge-outcome", Device, "Acknowledge an agent outcome."),
     route("GET", "/api/v1/reference-chat/{sessionId}/prompt", Device, "Pending prompt card, or null."),
+    route("POST", "/api/v1/reference-chat/{sessionId}/prompt/resolve", Device, "Dismiss an ambiguous pending prompt card."),
     route("POST", "/api/v1/reference-chat/{sessionId}/submit", Device, "Submit a turn."),
     route("POST", "/api/v1/reference-chat/{sessionId}/stop", Device, "Stop the running turn."),
     route("POST", "/api/v1/reference-chat/{sessionId}/answer", Device, "Answer the prompt card."),

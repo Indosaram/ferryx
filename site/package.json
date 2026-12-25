@@ -8,6 +8,7 @@
     "prebuild": "bun ../scripts/gen-site-agents.mjs",
     "build": "astro build",
     "preview": "astro preview --port 14173",
+    "film": "bash film/render.sh",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.test.json",
     "deploy": "SITE_URL=https://ferryx.dev BASE_URL= astro build && wrangler deploy -c wrangler.jsonc && wrangler deploy -c wrangler.www.jsonc"
   },
@@ -17,6 +18,7 @@
     "@astrojs/starlight": "^0.32.0",
     "@astrojs/tailwind": "^5.1.4",
     "astro": "^5.3.0",
+    "baystyle": "github:Indosaram/baystyle#816193e",
     "clsx": "^2.1.1",
     "lucide-react": "^0.475.0",
     "react": "^18.3.1",

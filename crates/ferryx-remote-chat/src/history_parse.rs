@@ -2129,7 +2129,7 @@ fn phase_of(payload: &Map<String, Value>) -> Option<ReferenceTextPhase> {
 }
 
 /// The image values a native user record names (`codex-images.ts`: `imageValues`).
-fn codex_image_values(entry: &Map<String, Value>) -> Vec<String> {
+pub(crate) fn codex_image_values(entry: &Map<String, Value>) -> Vec<String> {
     let payload = entry.get("payload").and_then(Value::as_object);
     let kind = entry.get("type").and_then(Value::as_str).unwrap_or("");
     if kind == "event_msg" {
@@ -2694,7 +2694,7 @@ fn codex_question_reply_pattern() -> &'static Regex {
     })
 }
 
-fn codex_data_image_pattern() -> &'static Regex {
+pub(crate) fn codex_data_image_pattern() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     PATTERN.get_or_init(|| {
         Regex::new(r"^data:(image/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/]*={0,2})$")
