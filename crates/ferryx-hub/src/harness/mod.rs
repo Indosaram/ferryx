@@ -1118,10 +1118,7 @@ pub async fn execute_turn_with_control(
 
     let run: Result<CliExecutionOutcome> = match profile.kind {
         HarnessKind::Mhc => {
-            let combined_prompt = match req.system_context.as_deref() {
-                Some(ctx) if !ctx.trim().is_empty() => format!("{ctx}\n\n{}", req.prompt),
-                _ => req.prompt.clone(),
-            };
+            let combined_prompt = prompt_with_context(req.system_context.as_deref(), &req.prompt);
             if let (None, Some(mhc)) = (mhc_fallback_reason, installed_mhc) {
                 let channel_key = format!("chat:{}", req.thread_id);
                 let scope = crate::meta::mhc_profile::ConversationScope {
@@ -1875,6 +1872,18 @@ fn summarize_tool_input(input: Option<&serde_json::Value>) -> Option<String> {
     None
 }
 
+/// `prompt` after the turn's context (recalled memories, prior turns), if it has any.
+fn prompt_with_context(context: Option<&str>, prompt: &str) -> String {
+    match context.filter(|context| !context.trim().is_empty()) {
+        Some(context) => format!("{context}\n\n{prompt}"),
+        None => prompt.to_owned(),
+    }
+}
+
+/// The most bytes of context and prompt passed as one argument: below Windows' 32,767-character
+/// command line and Linux's 128 KiB per argument, with room for the other arguments.
+const ARG_PROMPT_MAX_BYTES: usize = if cfg!(windows) { 16 * 1024 } else { 96 * 1024 };
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_cli_subprocess(
     profile: &HarnessProfile,
@@ -1902,7 +1911,20 @@ async fn execute_cli_subprocess(
     let image_paths = images.map_or(&[][..], |dir| dir.paths.as_slice());
     let batch_script = discovery::is_batch_script(&program);
     check_image_args(profile.kind, image_paths, batch_script)?;
-    let prompt = catalog::prompt_with_images(profile.kind, &req.prompt, image_paths);
+    // A built-in CLI starts a new session each turn and reads only its prompt; a custom or ACP
+    // harness reads the context from the environment instead.
+    let context_in_env = matches!(profile.kind, HarnessKind::Custom | HarnessKind::Acp);
+    let context = req.system_context.as_deref();
+    let prompt = if context_in_env {
+        req.prompt.clone()
+    } else if !batch_script && profile.args.iter().any(|arg| arg.contains("{prompt}")) {
+        let room = ARG_PROMPT_MAX_BYTES.saturating_sub(req.prompt.len());
+        let bounded = context.map(|c| crate::supervisor_chat::bounded_turn_context(c, room));
+        prompt_with_context(bounded.as_deref(), &req.prompt)
+    } else {
+        prompt_with_context(context, &req.prompt)
+    };
+    let prompt = catalog::prompt_with_images(profile.kind, &prompt, image_paths);
     let (resolved_args, prompt_on_stdin) = render_args(
         &profile.args,
         &prompt,
@@ -1957,7 +1979,7 @@ async fn execute_cli_subprocess(
     if let Some(e) = effort {
         cmd.env("FERRYX_SUPERVISOR_EFFORT", e);
     }
-    if let Some(ctx) = req.system_context.as_deref() {
+    if let Some(ctx) = context.filter(|_| context_in_env) {
         cmd.env("FERRYX_SUPERVISOR_SYSTEM_CONTEXT", ctx);
     }
     if let Some(ws) = workspace_dir {
@@ -2854,6 +2876,55 @@ mod tests {
         }
         let trusted = run(HarnessKind::Custom, &[], false).await.unwrap();
         assert_eq!(trusted.reply, "ran");
+    }
+
+    /// A built-in CLI gets the turn's context in its prompt, on stdin or as an argument; a custom
+    /// harness gets it once, in the environment.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cli_turn_receives_its_context_once() {
+        let pool = crate::storage::memory().await.unwrap();
+        let script = "printf 'env=%s arg=%s in=' \"$FERRYX_SUPERVISOR_SYSTEM_CONTEXT\" \"$1\"; cat";
+        for (kind, prompt_arg, expected) in [
+            (HarnessKind::OpenCode, "{prompt}", "env= arg=ctx\n\nhi in="),
+            (HarnessKind::OpenCode, "-", "env= arg=- in=ctx\n\nhi"),
+            (HarnessKind::Custom, "-", "env=ctx arg=- in=hi"),
+        ] {
+            upsert_harness(
+                &pool,
+                HarnessUpsert {
+                    id: Some("context".into()),
+                    name: "Context".into(),
+                    kind,
+                    command: "/bin/sh".into(),
+                    args: ["-c", script, "sh", prompt_arg].map(str::to_owned).to_vec(),
+                    default_model: None,
+                    byok_provider: None,
+                    byok_env_var: None,
+                    permission_mode: PermissionMode::Supervised,
+                    enabled: true,
+                },
+            )
+            .await
+            .unwrap();
+            let request = HarnessTurnRequest {
+                thread_id: "thread-context".into(),
+                turn_id: "turn-context".into(),
+                request_id: None,
+                prompt: "hi".into(),
+                system_context: Some("ctx".into()),
+                model_override: None,
+                effort_override: None,
+                permission_override: None,
+                workspace_path: None,
+                host_id: "mac-studio".into(),
+                timeout: Duration::from_secs(10),
+                images: vec![],
+                tainted: false,
+            };
+            let out = execute_turn(&pool, "context", request).await.unwrap();
+            assert_eq!(out.reply, expected);
+        }
     }
 
     #[cfg(unix)]
