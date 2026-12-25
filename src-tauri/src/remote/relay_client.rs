@@ -966,7 +966,7 @@ impl RelayClient {
         // Data channels outlive the control session that announced them: each has its own relay
         // socket and liveness, so a same-network control reconnect must not cut a running terminal
         // or exec. If the control link comes back on a DIFFERENT non-loopback local IP (Wi-Fi/VPN
-        // switch), `active_local_ip` notifies older data sessions bound to the old IP to close.
+        // switch), `active_local_ip` lets data sessions whose own address is gone close.
         let mut sessions = tokio::task::JoinSet::new();
         let (active_local_ip, _) = watch::channel::<ActiveLocalIp>((0, None));
         loop {
@@ -1497,7 +1497,11 @@ impl RelayClient {
                 .await
         };
 
-        let stale = wait_until_local_ip_stale(session_local_ip, active_local_ip);
+        let stale = wait_until_local_ip_stale(
+            session_local_ip,
+            active_local_ip,
+            crate::remote::tcp_keepalive::local_ip_in_use,
+        );
         tokio::select! {
             result = run => result,
             new_ip = stale => {
@@ -1891,23 +1895,27 @@ fn publish_local_ip(active: &watch::Sender<ActiveLocalIp>, ip: Option<std::net::
 }
 
 /// Resolves with the new local IP once the control channel reconnects on a different non-loopback
-/// address after this session started dialing, proving this data channel's socket is bound to a
-/// stale network interface.
+/// address after this session started dialing and this machine no longer has the session's own
+/// address. A machine with two networks can move only the control link; a data channel whose
+/// address is still assigned is left to its own liveness check.
 async fn wait_until_local_ip_stale(
     session_ip: Option<std::net::IpAddr>,
     active_ip: Option<(u64, watch::Receiver<ActiveLocalIp>)>,
+    address_in_use: fn(std::net::IpAddr) -> bool,
 ) -> std::net::IpAddr {
     let (Some(session_ip), Some((spawn_epoch, mut active_ip))) =
         (session_ip.filter(|ip| !ip.is_loopback()), active_ip)
     else {
         return std::future::pending().await;
     };
+    let address_gone = |current_ip| {
+        crate::remote::tcp_keepalive::local_ip_changed(Some(session_ip), current_ip)
+            && !address_in_use(session_ip)
+    };
     let mut settled_epoch = spawn_epoch;
     if active_ip.has_changed().unwrap_or(false) {
         let (epoch, current_ip) = *active_ip.borrow_and_update();
-        if epoch.wrapping_sub(spawn_epoch) >= 2
-            || (epoch != spawn_epoch
-                && crate::remote::tcp_keepalive::local_ip_changed(Some(session_ip), current_ip))
+        if epoch.wrapping_sub(spawn_epoch) >= 2 || (epoch != spawn_epoch && address_gone(current_ip))
         {
             return current_ip.unwrap_or(session_ip);
         }
@@ -1919,8 +1927,7 @@ async fn wait_until_local_ip_stale(
         }
         let (epoch, current_ip) = *active_ip.borrow_and_update();
         if epoch.wrapping_sub(settled_epoch) >= 2
-            || (epoch != settled_epoch
-                && crate::remote::tcp_keepalive::local_ip_changed(Some(session_ip), current_ip))
+            || (epoch != settled_epoch && address_gone(current_ip))
         {
             return current_ip.unwrap_or(session_ip);
         }
@@ -4178,6 +4185,7 @@ mod tests {
         let new_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(172, 20, 10, 5));
         let v6_a = std::net::IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
         let v6_b = std::net::IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2));
+        let gone = |_: std::net::IpAddr| false;
 
         // 1. Dual-stack / IPv6 privacy rotation with no control-channel IP switch:
         //    control holds `v6_a` while the new data socket binds `v6_b` or IPv4 `old_ip`.
@@ -4188,6 +4196,7 @@ mod tests {
         let mut dual_stale = Box::pin(wait_until_local_ip_stale(
             Some(v6_b),
             Some((dual_epoch, rx_dual)),
+            gone,
         ));
         assert!(
             tokio::time::timeout(Duration::from_millis(50), &mut dual_stale)
@@ -4200,7 +4209,11 @@ mod tests {
         let (tx, _) = watch::channel::<ActiveLocalIp>((0, Some(old_ip)));
         let rx = tx.subscribe();
         let epoch = rx.borrow().0;
-        let mut stale = Box::pin(wait_until_local_ip_stale(Some(old_ip), Some((epoch, rx))));
+        let mut stale = Box::pin(wait_until_local_ip_stale(
+            Some(old_ip),
+            Some((epoch, rx)),
+            gone,
+        ));
         tx.send((0, Some(old_ip))).unwrap();
         assert!(
             tokio::time::timeout(Duration::from_millis(50), &mut stale)
@@ -4223,11 +4236,31 @@ mod tests {
         tx_flap.send((2, Some(old_ip))).unwrap();
         let flapped = tokio::time::timeout(
             Duration::from_millis(200),
-            wait_until_local_ip_stale(Some(old_ip), Some((spawn_epoch, rx_flap))),
+            wait_until_local_ip_stale(Some(old_ip), Some((spawn_epoch, rx_flap)), gone),
         )
         .await
         .expect("A -> B -> A flap must evict stale pre-flap socket");
         assert_eq!(flapped, old_ip);
+    }
+
+    #[tokio::test]
+    async fn a_data_channel_survives_a_control_move_while_its_address_is_assigned() {
+        let wired = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 20));
+        let wifi = std::net::IpAddr::V4(std::net::Ipv4Addr::new(172, 20, 10, 5));
+        let third = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 7));
+        let assigned = |_: std::net::IpAddr| true;
+
+        // The control link moved while the session was dialing, then once more while it runs.
+        let (tx, rx) = watch::channel::<ActiveLocalIp>((0, Some(wired)));
+        tx.send((1, Some(wifi))).unwrap();
+        let mut stale = Box::pin(wait_until_local_ip_stale(
+            Some(wired),
+            Some((0, rx)),
+            assigned,
+        ));
+        assert!(futures_util::poll!(stale.as_mut()).is_pending());
+        tx.send((2, Some(third))).unwrap();
+        assert!(futures_util::poll!(stale.as_mut()).is_pending());
     }
 
     #[tokio::test]
