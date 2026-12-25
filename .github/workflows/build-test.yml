@@ -1005,6 +1005,10 @@ jobs:
           BadgeConsistencyTrace badge_order.close_keeps_count.negative.ndjson ClosedLeaderFallsBack
           NotificationDeliveryTrace notification_fence.negative_resurrected_dispatch.ndjson NoStaleResurrection
           NotificationDeliveryTrace notification_fence.negative_dropped_withdraw.ndjson NoBannerAfterWithdraw
+          NotificationDeliveryTrace notification_fence.negative_hidden_dispatch.ndjson FreshDispatchShows
+          NotificationDeliveryTrace notification_fence.negative_refused_dispatch.ndjson SubmittedMatchesFence
+          NotificationDeliveryTrace notification_fence.negative_ignored_recall.ndjson RecallMatchesFence
+          NotificationDeliveryTrace notification_fence.negative_extra_banner.ndjson VisibleCountMatches
           PAIRS
 
   # =========================================================================
