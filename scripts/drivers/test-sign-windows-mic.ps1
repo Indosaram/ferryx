@@ -108,6 +108,9 @@ try {
   $good = New-FakeDriverOut (Join-Path $root 'good') @{ x64 = [uint16]0x8664; arm64 = [uint16]0xAA64 }
   Invoke-Case 'no EV certificate selected' @('-DriverOut', $good) 'no EV code-signing certificate selected'
   Invoke-Case 'EV certificate not in any store' @('-DriverOut', $good, '-CertThumbprint', ('0' * 40)) 'not found in CurrentUser\My or LocalMachine\My'
+  # `-File` passes the comma-separated list as one string; both entries must be read from it.
+  Invoke-Case 'malformed second -Resume entry' @('-DriverOut', $good, '-Resume', 'x64:1:2,arm64:3') "bad -Resume entry 'arm64:3'"
+  Invoke-Case 'two -Resume entries in one argument' @('-DriverOut', $good, '-Resume', 'x64:1:2,arm64:3:4') 'no EV code-signing certificate selected'
 
   $cabs = Join-Path $root 'cabs'
   New-Item -ItemType Directory -Path $cabs | Out-Null

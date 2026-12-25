@@ -1267,8 +1267,10 @@ The script refuses to start (exit 1, with the reason) when the build output is m
 the wrong architecture, `drivers/windows/FerryxMic` has uncommitted changes, no EV certificate is
 selected or it is not an EV code-signing certificate with a private key, the API credentials are
 missing, or it runs on CI. Microsoft typically signs within minutes; when it takes longer than
-`-TimeoutMinutes` (default 180) the script prints a `-Resume <arch>:<product>:<submission>,...`
-argument to continue polling. A failed submission prints Partner Center's messages.
+`-TimeoutMinutes` (default 180) the script prints the argument to continue polling, e.g.
+`-Resume "x64:<product>:<submission>,arm64:<product>:<submission>"`; keep the quotes, because
+PowerShell splits an unquoted list into separate arguments. A failed submission prints Partner
+Center's messages.
 
 Cloud HSM or a manual upload: `sign-windows-mic.ps1 -CabOnly -CertThumbprint ...` stops after
 building the CABs (`drivers\windows\FerryxMic\out\attestation\FerryxMic-{x64,arm64}.cab`); sign

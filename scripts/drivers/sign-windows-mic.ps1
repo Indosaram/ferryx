@@ -36,8 +36,9 @@
   in the hardware dashboard).
 
 .PARAMETER Resume
-  Continue polling earlier submissions instead of creating new ones: "<arch>:<productId>:<submissionId>"
-  per architecture, as printed by a run that timed out.
+  Continue polling earlier submissions instead of creating new ones: one
+  "<arch>:<productId>:<submissionId>" per architecture, comma-separated in one quoted argument, as
+  printed by a run that timed out.
 #>
 [CmdletBinding()]
 param(
@@ -143,6 +144,14 @@ function Assert-MicrosoftSigned([string]$path) {
 }
 
 # --- 1. inputs ---------------------------------------------------------------------------------
+$submissions = @{}
+# `powershell -File` passes "x64:..,arm64:.." as one string, so the entries are split here.
+foreach ($entry in ($Resume | ForEach-Object { $_ -split ',' })) {
+  $parts = $entry.Split(':')
+  if ($parts.Count -ne 3 -or $architectures -notcontains $parts[0]) { Fail "bad -Resume entry '$entry' (expected <arch>:<productId>:<submissionId>)" }
+  $submissions[$parts[0]] = @{ productId = $parts[1]; submissionId = $parts[2] }
+}
+
 $inputs = @{}
 if (-not $SignedCabDir) {
   foreach ($arch in $architectures) {
@@ -276,12 +285,6 @@ function Invoke-Hardware([string]$method, [string]$path, $body = $null) {
 }
 
 $driverVer = ((Select-String -LiteralPath (Join-Path $driverSource 'FerryxMic.inx') -Pattern '^\s*DriverVer\s*=\s*(.+)$').Matches[0].Groups[1].Value).Trim()
-$submissions = @{}
-foreach ($entry in $Resume) {
-  $parts = $entry.Split(':')
-  if ($parts.Count -ne 3 -or $architectures -notcontains $parts[0]) { Fail "bad -Resume entry '$entry' (expected <arch>:<productId>:<submissionId>)" }
-  $submissions[$parts[0]] = @{ productId = $parts[1]; submissionId = $parts[2] }
-}
 
 foreach ($arch in $architectures) {
   if ($submissions.ContainsKey($arch)) { continue }
@@ -329,7 +332,7 @@ while ($signedUrls.Count -lt $architectures.Count) {
     }
   }
   if ($signedUrls.Count -lt $architectures.Count) {
-    if ((Get-Date) -gt $deadline) { Fail "timed out after $TimeoutMinutes min; resume with -Resume $resumeHint" }
+    if ((Get-Date) -gt $deadline) { Fail "timed out after $TimeoutMinutes min; resume with -Resume `"$resumeHint`"" }
     Start-Sleep -Seconds $PollSeconds
   }
 }
