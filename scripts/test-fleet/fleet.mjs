@@ -415,6 +415,30 @@ export async function onGhaShards(batch, ctx, alive, signal) {
   return readResults(out).filter(s => ran || s.complete).map(s => shardResult({ ...s, machine: `${s.machine}#${id}` }));
 }
 
+// Cancels every run of this fleet and waits until GitHub has ended them; returns what it could not
+// do. limit: ms one GitHub answer may take, for a caller that cannot wait out an outage.
+export async function cancelRuns(ctx, limit) {
+  const answer = p => (limit ? Promise.race([p, Bun.sleep(limit).then(() => { throw new Error(`no answer in ${limit / 1000} s`); })]) : p);
+  const cancelled = new Set();
+  let mine = [];
+  try {
+    // A runner can still upload while it is being cancelled, which the cleanup has to see.
+    for (let i = 0; ctx.gh && i < 12; i++) {
+      mine = (await answer(ctx.watcher.list())).filter(r => r.display_title.includes(` ${ctx.tag}-g`) && r.status !== "completed");
+      if (!mine.length) break;
+      for (const r of mine.filter(r => !cancelled.has(r.id))) {
+        await answer(ctx.gh.request("POST", `/actions/runs/${r.id}/cancel`));
+        cancelled.add(r.id);
+      }
+      await ctx.gh.sleep(10_000);
+    }
+  } catch (e) {
+    const left = mine.filter(r => !cancelled.has(r.id)).map(r => `https://github.com/${REPO}/actions/runs/${r.id}`);
+    return [`GitHub runs may still be going (${e.message}): ${left.join(" ") || `those named ${ctx.tag}-g*`}`];
+  }
+  return [];
+}
+
 async function onSandbox(provider, batch, ctx, alive) {
   const id = `${ctx.tag}-s${++ctx.seq}`;
   alive(`${NAME_PREFIX}${id}-${provider}`);
@@ -687,35 +711,34 @@ async function main() {
     writeFileSync(join(dir, "jobs.json"), JSON.stringify(table, null, 2));
   };
   // Stops what is still out there: on a signal, and at the end for lanes given up on.
-  const halt = async signal => {
+  const halt = async (signal, limit) => {
     for (const p of ctx.procs) p.kill("SIGTERM");
     ctx.signals.emit(signal, signal);
     await Promise.allSettled(ctx.sandboxRuns);
-    // A runner can still upload while it is being cancelled, which the cleanup has to see.
-    const cancelled = new Set();
-    for (let i = 0; ctx.gh && i < 12; i++) {
-      const mine = (await ctx.watcher.list()).filter(r => r.display_title.includes(` ${tag}-g`) && r.status !== "completed");
-      if (!mine.length) break;
-      for (const r of mine.filter(r => !cancelled.has(r.id))) {
-        cancelled.add(r.id);
-        await ctx.gh.request("POST", `/actions/runs/${r.id}/cancel`);
-      }
-      await ctx.gh.sleep(10_000);
-    }
+    return cancelRuns(ctx, limit);
   };
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
-    process.on(signal, () => (ctx.stopping ??= (async () => {
-      await halt(signal);
-      for (const p of await cleanup(ctx, providers)) console.log(`fleet: ${p}`);
-      process.exit(130);
-    })()));
+    process.on(signal, () => {
+      // A closing terminal can send SIGHUP twice, which is nobody asking again.
+      if (ctx.stopping && signal !== "SIGHUP") {
+        console.log(`fleet: stopped before the cleanup of ${tag} ended`);
+        process.exit(130);
+      }
+      ctx.stopping ??= (async () => {
+        const left = await halt(signal, 30_000);
+        for (const p of [...left, ...(await cleanup(ctx, providers))]) console.log(`fleet: ${p}`);
+        process.exit(130);
+      })();
+    });
   }
   console.log(`fleet: ${sha.slice(0, 9)} ${o.os}, ${jobs.length} jobs, run directory ${dir}`);
   record([]);
   table.dropped = await dispatch(jobs, lanes, { options: { batch: o.batch, hostJobs: o["host-jobs"], seconds: SECONDS }, record, timer: clock.timer });
+  // The signal handler ends the process.
+  if (ctx.stopping) await ctx.stopping;
   if (unusable) table.dropped.push(unusable);
-  await halt("SIGTERM");
-  table.leftovers = [...ctx.leftovers, ...(await cleanup(ctx, providers))];
+  const left = await halt("SIGTERM");
+  table.leftovers = [...ctx.leftovers, ...left, ...(await cleanup(ctx, providers))];
   record([]);
   if (ctx.gh) console.log(`fleet: ${ctx.gh.requests} GitHub API requests`);
   process.exit(report(table, dir));

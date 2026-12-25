@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { resolve } from "node:path";
 import { featureFlag } from "../lib/crate-features.mjs";
-import { dispatch, failedTests, jobList, select, verdict } from "./fleet.mjs";
+import { cancelRuns, dispatch, failedTests, jobList, select, verdict } from "./fleet.mjs";
 import { cargoStack, inside, integrationTargets } from "./shard.mjs";
 
 const SHA = "a".repeat(40);
@@ -367,6 +367,19 @@ test("a job that failed once and then passed is listed as unstable, and still pa
   expect([v.problems, v.moves]).toEqual([[], []]);
   expect(v.unstable).toEqual(["UNSTABLE fmt: failed (mod::flaky) on g1, then passed on g2"]);
   expect(failedTests("test a::b ... ok\ntest a::c ... FAILED\n(fail) suite > name [1.23ms]\n")).toEqual(["a::c", "suite > name"]);
+});
+
+test("runs that GitHub does not let us cancel are named instead of waited for", async () => {
+  const never = () => new Promise(() => {});
+  const run = { id: 7, display_title: "farm-test on x fleet-t-g1", status: "in_progress" };
+  const stop = (list, request) => cancelRuns({ tag: "fleet-t", gh: { request, sleep: async () => {} }, watcher: { list } }, 1);
+  expect((await stop(never, never)).join()).toContain("fleet-t-g*");
+  expect((await stop(async () => [run], never)).join()).toContain("/actions/runs/7");
+  expect((await stop(async () => { throw new Error("GitHub run list -> 401"); }, never)).join()).toContain("401");
+  const asked = [];
+  const list = async () => [{ ...run, status: asked.length ? "completed" : "in_progress" }];
+  expect(await stop(list, async (...a) => asked.push(a.join(" ")))).toEqual([]);
+  expect(asked).toEqual(["POST /actions/runs/7/cancel"]);
 });
 
 test("a build output outside the checkout is recognised, so that it is copied before packing", () => {
