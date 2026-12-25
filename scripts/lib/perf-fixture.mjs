@@ -350,7 +350,7 @@ export function takeBinaryFrames(buffer) {
  * has no unix sockets: the daemon binds 127.0.0.1:0 and publishes the port (`daemon.port`,
  * `control.port`, as found in a maho-win run dir) next to a per-boot token (`daemon.token`,
  * `control.token`) that the first frame of every connection must carry
- * (src-tauri/src/daemon/server.rs publish_transport_rendezvous, daemon/control.rs connect).
+ * (src-tauri/src/daemon/server.rs publish_transport_rendezvous; ferryx-daemon-protocol control.rs connect).
  * Returns `{ path }` or `{ host, port, token }`, or null while the Windows files are not all there.
  */
 export function daemonEndpoint(layout, which, platform = process.platform) {
@@ -477,7 +477,7 @@ export function connectJsonLines(endpoint, timeoutMs = 15_000, callTimeoutMs = 3
 
 /** The data protocol version this build speaks. Learned, never assumed: see handshakeWith. */
 export async function handshakeWith(connection, pid) {
-  let version = 6; // src-tauri/src/daemon/protocol.rs DAEMON_PROTOCOL_VERSION
+  let version = 6; // crates/ferryx-daemon-client/src/daemon/protocol.rs
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const reply = await connection.call({ type: 'handshake', version });
     if (reply?.type === 'handshakeOk') {

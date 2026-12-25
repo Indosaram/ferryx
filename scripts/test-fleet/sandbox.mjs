@@ -10,7 +10,7 @@
 // Exits 1 when a shard is not proven passed or a box or object may be left behind.
 // Keys come from the environment: SCCACHE_ENDPOINT, SCCACHE_BUCKET, AWS_ACCESS_KEY_ID,
 // AWS_SECRET_ACCESS_KEY and the providers' own (E2B_API_KEY, DAYTONA_API_KEY, ...).
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -18,6 +18,15 @@ export const PREFIX = "dbf-proof";
 export const NAME_PREFIX = "dbf4-";
 const E2B_TEMPLATE = "dbf4-ubuntu2404";
 const BOX_SCRIPT = join(import.meta.dir, "box.sh");
+
+// The keys every fleet tool reads; what the environment already has wins.
+export function loadKeys(home = homedir()) {
+  for (const file of [".config/sccache/s3.env", ".config/compute-secrets.env"]) {
+    const path = join(home, file);
+    if (!existsSync(path)) continue;
+    for (const m of readFileSync(path, "utf8").matchAll(/^\s*(?:export\s+)?([A-Za-z_]\w*)=(.*)$/gm)) process.env[m[1]] ??= m[2].trim().replace(/^(["'])(.*)\1$/, "$2");
+  }
+}
 
 const env = name => {
   const v = process.env[name];
@@ -344,7 +353,9 @@ export const PROVIDERS = {
 const RUN_DEFAULT = "e2b,daytona,daytona-alt,freestyle";
 
 export const r2 = () => new Bun.S3Client({
-  endpoint: env("SCCACHE_ENDPOINT"), bucket: env("SCCACHE_BUCKET"), region: "auto",
+  // The defaults of scripts/sccache/sccache-wrap.
+  endpoint: process.env.SCCACHE_ENDPOINT || "https://b1c1bfc44b1313b6f51553095ccb2eb4.r2.cloudflarestorage.com",
+  bucket: process.env.SCCACHE_BUCKET || "ferryx-sccache", region: "auto",
   accessKeyId: env("AWS_ACCESS_KEY_ID"), secretAccessKey: env("AWS_SECRET_ACCESS_KEY"),
 });
 
@@ -627,8 +638,19 @@ export function summary(r) {
   return `sandbox: ${r.provider} rc=${r.rc} ${tests}, box ${r.seconds ?? "?"}s, wall ${r.wallSeconds}s, peak RSS ${r.peakRssKb ? Math.round(r.peakRssKb / 1024) : "?"} MB${r.leaks?.length ? `, LEAKED ${r.leaks.map(l => l.box ?? l.key ?? l.name).join(", ")}` : ""}${r.error ? `\n  ${r.error.replaceAll("\n", "\n  ")}` : ""}`;
 }
 
+// Deletes every box carrying our name prefix and nothing else; a box without a name is not ours.
+export async function deleteOurs(p) {
+  const mine = (await p.list()).filter(b => b.name.startsWith(NAME_PREFIX));
+  for (const b of mine) await p.destroy(b.id);
+  return mine.map(b => b.name);
+}
+
+const USAGE = "usage: sandbox.mjs run --bundle FILE --rev SHA40 [--shards N --index I --providers a,b --ttl SEC --out DIR] | list [--providers a,b] | delete [--providers a,b] | delete-template";
+
 async function main() {
   const [mode, ...rest] = process.argv.slice(2);
+  if (mode === "--help" || mode === "-h") return console.log(USAGE);
+  loadKeys();
   const o = { providers: mode === "run" ? RUN_DEFAULT : Object.keys(PROVIDERS).join(","), ttl: "1800", shards: "24", index: "0" };
   for (let i = 0; i < rest.length; i += 2) o[rest[i].replace(/^--/, "")] = rest[i + 1];
   const names = o.providers.split(",");
@@ -644,13 +666,23 @@ async function main() {
         process.exitCode = 1;
       }
     }
+  } else if (mode === "delete") {
+    for (const n of names) {
+      try {
+        const gone = await deleteOurs(PROVIDERS[n]());
+        console.log(`sandbox: ${n} deleted ${gone.length} box(es) ${gone.join(" ")}`);
+      } catch (e) {
+        console.log(`sandbox: ${n} delete failed: ${e.message}`);
+        process.exitCode = 1;
+      }
+    }
   } else if (mode === "delete-template") {
     console.log(`sandbox: E2B template ${(await e2b().deleteTemplate()) ?? "not found"} deleted`);
   } else if (mode === "run" && o.bundle && /^[0-9a-f]{40}$/.test(o.rev ?? "")) {
     const out = o.out ?? join(homedir(), ".cache/test-fleet", `sandbox-${Date.now().toString(36)}`);
     process.exit(await runFleet({ names, store: r2(), bundle: o.bundle, rev: o.rev, shards: o.shards, index: o.index, ttl: Number(o.ttl), out }));
   } else {
-    console.error("usage: sandbox.mjs run --bundle FILE --rev SHA40 [--shards N --index I --providers a,b --ttl SEC --out DIR] | list | delete-template");
+    console.error(USAGE);
     process.exit(2);
   }
 }
