@@ -31,7 +31,14 @@ struct Sessions {
 
 impl RemoteSessionBackend for Sessions {
     fn list_sessions(&self) -> BoxFuture<'_, Vec<String>> {
-        Box::pin(async { vec!["local".into(), "remote".into(), "feat".into()] })
+        Box::pin(async {
+            vec![
+                "local".into(),
+                "remote".into(),
+                "feat".into(),
+                "stray".into(),
+            ]
+        })
     }
     fn live_cwd<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Option<PathBuf>> {
         let cwd = (session_id == "local")
@@ -511,6 +518,42 @@ async fn a_session_whose_cwd_left_its_workspace_has_no_root() {
                 "WORKTREE_NOT_FOUND",
             )
             .await;
+    }
+    fixture.close().await;
+}
+
+/// The chat's file search follows the agent's folder for a Control device only; a View device is
+/// held to the session's registered workspace.
+#[tokio::test]
+async fn a_view_phone_cannot_search_file_names_outside_the_workspace() {
+    let fixture = fixture().await;
+    let (view, _) = fixture.view_phone();
+    let control = fixture.control_phone();
+    for (session, token, expected) in [
+        ("stray", &view, json!([])),
+        ("stray", &control, json!(["secret.txt"])),
+        ("local", &view, json!(["big.log", "logo.png", "src/a.rs"])),
+    ] {
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap()
+            .get(format!(
+                "{}/api/v1/reference-chat/{session}/workspace-files",
+                fixture.base
+            ))
+            .query(&[
+                ("ownerId", fixture.state.reference_owner_id.as_str()),
+                ("epoch", "0"),
+            ])
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200, "{session}");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["files"], expected, "{session}");
     }
     fixture.close().await;
 }

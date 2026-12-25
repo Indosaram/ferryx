@@ -860,27 +860,37 @@ pub(super) async fn reference_chat_workspace_files(
         .flatten(),
         None => None,
     };
-    let spawn_worktree = state
+    let (workspace_id, bound_cwd) = match state
         .session_backend
         .describe_session(read.target.target.backend_session_id.as_str())
         .await
-        .ok()
-        .and_then(|details| details.worktree_path)
-        .filter(|path| path.is_dir());
-    let Some(root) = live_cwd.or(spawn_worktree) else {
-        return (
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(serde_json::json!({ "files": Vec::<String>::new() })),
-        )
-            .into_response();
+    {
+        Ok(details) => (details.workspace_id, details.worktree_path),
+        Err(_) => (None, None),
     };
+    // A session's folder follows its processes and can leave every workspace. A Control device may
+    // follow it, because its mentions must resolve where the agent runs; any other device is held
+    // to the session's registered workspace, as it is for file reads.
+    let jail =
+        (read.device.permission != DevicePermission::Control).then(|| SessionRoots::of(&state));
     let filter = query.q.unwrap_or_default();
     let limit = query
         .limit
         .unwrap_or(REFERENCE_WORKSPACE_FILES_MAX_LIMIT)
         .clamp(1, REFERENCE_WORKSPACE_FILES_MAX_LIMIT);
     let searched = crate::ipc::run_blocking(move || {
-        Ok::<_, crate::ipc::error::IpcError>(search_workspace_files(&root, &filter, limit))
+        let root = live_cwd.into_iter().chain(bound_cwd).find(|dir| {
+            dir.is_dir()
+                && jail.as_ref().is_none_or(|roots| {
+                    roots
+                        .registered_session_root(workspace_id.as_deref(), dir)
+                        .is_some()
+                })
+        });
+        Ok::<_, crate::ipc::error::IpcError>(
+            root.map(|root| search_workspace_files(&root, &filter, limit))
+                .unwrap_or_default(),
+        )
     })
     .await;
     match searched {
