@@ -132,6 +132,8 @@ const Toaster = ({ ...props }: ToasterProps) => {
   const phone = useToastOnPhone();
   const { toasts } = useSonner();
   const hasToasts = toasts.length > 0;
+  // sonner never times out either kind, so a browser page must not wait under them.
+  const hasPersistentToast = toasts.some((item) => item.duration === Infinity || item.type === "loading");
 
   React.useLayoutEffect(() => {
     notifyNativeSurfaceOcclusionChanged();
@@ -140,8 +142,13 @@ const Toaster = ({ ...props }: ToasterProps) => {
   return (
     // Keep data-native-terminal-yield="off": toasts never take focus or hide/detach terminals.
     // Browser views sit above the DOM, so individual toast cards and the Clear all pill mask
-    // overlapping browser panes via browser-only rect occlusion without touching terminals.
-    <div data-native-terminal-yield="off" className="selectable ferryx-toaster">
+    // overlapping browser panes via browser-only rect occlusion without touching terminals. While
+    // a toast that stays until dismissed is up, browser panes make room for the stack instead.
+    <div
+      data-native-terminal-yield="off"
+      data-persistent-toasts={hasPersistentToast ? "true" : undefined}
+      className="selectable ferryx-toaster"
+    >
       <Sonner
         theme={theme}
         position={phone ? "top-center" : "bottom-right"}

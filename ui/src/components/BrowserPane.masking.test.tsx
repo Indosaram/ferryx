@@ -118,6 +118,48 @@ describe("BrowserPane global surface masking", () => {
     wrapper.remove();
   });
 
+  it("makes room for a toast that stays until dismissed instead of masking the page", async () => {
+    const { getByTestId, queryByTestId } = render(<BrowserPane tab={tab} onNavigate={() => undefined} onReload={() => undefined} />);
+    await waitFor(() => expect(lastVisibleCall()).toBe(true));
+    const page = getByTestId("browser-viewport");
+    const gutterHeight = () => Number.parseInt(queryByTestId("browser-toast-gutter")?.style.height ?? "0", 10);
+    vi.spyOn(page.parentElement!, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 1000, 800));
+    vi.spyOn(page, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, 0, 1000, 800 - gutterHeight()));
+
+    const toaster = document.createElement("div");
+    const toast = document.createElement("li");
+    toast.setAttribute("data-sonner-toast", "");
+    toast.getBoundingClientRect = () => new DOMRect(600, 690, 380, 50);
+    toaster.appendChild(toast);
+
+    // A toast that times out only masks the page for that time.
+    await act(async () => {
+      document.body.appendChild(toaster);
+    });
+    expect(gutterHeight()).toBe(0);
+    await waitFor(() => expect(lastVisibleCall()).toBe(false));
+    await act(async () => {
+      toaster.remove();
+    });
+
+    toaster.setAttribute("data-persistent-toasts", "true");
+    await act(async () => {
+      document.body.appendChild(toaster);
+    });
+    expect(gutterHeight()).toBeGreaterThanOrEqual(110);
+    await waitFor(() => {
+      expect(lastVisibleCall()).toBe(true);
+      expect(browserMocks.setBrowserBounds).toHaveBeenLastCalledWith("browser-1", {
+        x: 0, y: 0, width: 1000, height: 800 - gutterHeight(),
+      });
+    });
+
+    await act(async () => {
+      toaster.remove();
+    });
+    expect(gutterHeight()).toBe(0);
+  });
+
   it("keeps a role=search surface masking the child webview", async () => {
     render(<BrowserPane tab={tab} onNavigate={() => undefined} onReload={() => undefined} />);
     await waitFor(() => expect(lastVisibleCall()).toBe(true));

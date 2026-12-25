@@ -52,7 +52,12 @@ import {
   type BrowserViewportHandle,
   type BrowserViewportOperation,
 } from "../lib/browserViewportCoordinator";
-import { useNativeSurfaceOwnerOccluded, useNativeSurfaceOwnerVisible, useNativeSurfaceUnobstructed } from "../lib/nativeTerminalVisibility";
+import {
+  useNativeSurfaceOwnerOccluded,
+  useNativeSurfaceOwnerVisible,
+  useNativeSurfaceUnobstructed,
+  usePersistentToastInset,
+} from "../lib/nativeTerminalVisibility";
 import { BrowserToolbar } from "./BrowserToolbar";
 import { BrowserEngineChromeTools } from "./browser/BrowserEngineChromeTools";
 import { BrowserBookmarkBar } from "./BrowserBookmarkBar";
@@ -222,6 +227,7 @@ export function BrowserPane({
   chromeMode = "default",
   layoutKey,
 }: BrowserPaneProps) {
+  const paneRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const toolbarRef = useRef<HTMLDivElement>(null);
   // The native browser surface outlives every React node here, so this pane's claim on it is
@@ -337,6 +343,7 @@ export function BrowserPane({
   // pane is mounted, then be restored only if this owner is itself visible. A popover elsewhere
   // on screen leaves it alone.
   const surfaceVisible = useNativeSurfaceUnobstructed(containerRef);
+  const toastInset = usePersistentToastInset(paneRef);
   // A tab restored at launch has no webview until it is first shown; the surface waits for it.
   const [sessionPending, setSessionPending] = useState(() => browserSessionPendingOnShow(tab.browserId));
   // The store can unload this tab (or record a failed restore) after the pane mounted, so the
@@ -1277,7 +1284,7 @@ export function BrowserPane({
   };
 
   return (
-    <div className="flex flex-col w-full h-full bg-background overflow-hidden">
+    <div ref={paneRef} className="flex flex-col w-full h-full bg-background overflow-hidden">
       <div ref={toolbarRef} className="relative">
         {liveTab.loading && !chromiumDrawsChrome ? (
           <div
@@ -1671,6 +1678,9 @@ export function BrowserPane({
           </div>
         ) : null}
       </div>
+      {toastInset > 0 ? (
+        <div aria-hidden="true" data-testid="browser-toast-gutter" className="shrink-0" style={{ height: toastInset }} />
+      ) : null}
     </div>
   );
 }
