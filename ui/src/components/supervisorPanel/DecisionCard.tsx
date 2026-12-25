@@ -447,7 +447,8 @@ export function DecisionCard({
         </div>
       )}
       {showShortcuts && !touch && !queued ? (
-        <p aria-hidden className="hidden text-xs text-muted-foreground group-focus-within:block">
+        // Always takes its line: a hint that appeared on focus moved the buttons out from under the pointer mid-click.
+        <p aria-hidden className="invisible text-xs text-muted-foreground group-focus-within:visible">
           ⏎ recommended · 1–{Math.min(options.length, 9)} pick an option · Esc cancel
         </p>
       ) : null}
