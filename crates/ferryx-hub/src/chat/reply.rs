@@ -426,15 +426,30 @@ async fn post_claimed(
     session: &SessionKey,
     claim: &str,
 ) -> Result<Option<PostedMessage>> {
-    if let Some(adapter) =
-        super::adapter::adapter_for(&session.platform).filter(|_| !has_test_transport())
-    {
+    if let Some(adapter) = outbox_adapter(&session.platform) {
         return post_parts(pool, id, session, claim, adapter).await;
     }
     let Some(text) = crate::report_gate::prepare_delivery(pool, id).await? else {
         return Ok(None);
     };
     publish_posted(session, &text).await
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// A stand-in messenger that takes the parts posted to its platform by this task.
+    pub(super) static STAND_IN: &'static dyn super::adapter::ChannelAdapter;
+}
+
+/// The adapter that posts a claimed row of `platform` part by part.
+fn outbox_adapter(platform: &str) -> Option<&'static dyn super::adapter::ChannelAdapter> {
+    #[cfg(test)]
+    if let Ok(stand_in) = STAND_IN.try_with(|adapter| *adapter) {
+        if stand_in.provider().as_str() == platform {
+            return Some(stand_in);
+        }
+    }
+    super::adapter::adapter_for(platform).filter(|_| !has_test_transport())
 }
 
 type ChunkRow = (
