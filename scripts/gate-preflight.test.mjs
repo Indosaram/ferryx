@@ -305,6 +305,12 @@ bash -l -s
   ]);
 });
 
+// The real helper asks cargo metadata; this stands in so the use of its answer is checked.
+function writeFeaturesHelper(repo, body = 'console.log("--features qa-fixture")') {
+  mkdirSync(join(repo, "scripts", "lib"), { recursive: true });
+  writeFileSync(join(repo, "scripts", "lib", "crate-features.mjs"), `${body}\n`);
+}
+
 test("split-crates.txt parser handles missing file, comments/blank lines, and missing manifest error", async () => {
   const { repo, bin, log } = makeFixtureRepo("split-crates");
 
@@ -321,6 +327,7 @@ test("split-crates.txt parser handles missing file, comments/blank lines, and mi
   const rList = await runBash(`. '${SPLIT_LIB}' && fx_split_crates_list '${repo}'`, repo);
   expect(rList.code).toBe(0);
   expect(rList.out.trim()).toBe("crates/split-a/Cargo.toml");
+  writeFeaturesHelper(repo);
 
   const rPreflight = await runBash(
     `. '${SPLIT_LIB}' && . '${PREFLIGHT_LIB}' && fx_preflight_install_shim && cargo test --manifest-path src-tauri/Cargo.toml -j 4 --lib -- moved_test --nocapture`,
@@ -372,8 +379,7 @@ test("ci-native-tests runs full gate across split-crates.txt and fails naming mi
   writeFileSync(join(repo, "scripts", "ci-native-tests.sh"), readFileSync(CI_NATIVE));
   chmodSync(join(repo, "scripts", "ci-native-tests.sh"), 0o755);
   writeFileSync(join(repo, "scripts", "lib", "split-crates.sh"), readFileSync(SPLIT_LIB));
-  // The real helper asks cargo metadata; this stands in so the gate's use of its answer is checked.
-  writeFileSync(join(repo, "scripts", "lib", "crate-features.mjs"), 'console.log("--features qa-fixture")\n');
+  writeFeaturesHelper(repo);
 
   // 1) Missing split-crates.txt -> only src-tauri/Cargo.toml runs.
   const r1 = await runBash(`"${join(repo, "scripts", "ci-native-tests.sh")}" run full`, repo, {
@@ -548,6 +554,7 @@ test("the early rustfmt result is not reused after the command changes the check
 
 function splitFixture(name) {
   const fixture = makeFixtureRepo(name);
+  writeFeaturesHelper(fixture.repo);
   writeFileSync(join(fixture.repo, "crates", "split-crates.txt"), "crates/split-a/Cargo.toml\n");
   const splitCall = async (command, cwd = fixture.repo) => {
     writeFileSync(fixture.log, "");
@@ -581,6 +588,27 @@ test("split crates run when git spells the checkout root another way, as on Wind
   expect(existsSync(join(root, "target/.fx-checkout.src-tauri"))).toBe(true);
   await splitCall("cargo test --manifest-path crates/split-a/Cargo.toml");
   expect(readFileSync(log, "utf8").match(/^fmt .*split-a/gm)).toHaveLength(1);
+});
+
+test("split crates are checked and tested with the features src-tauri enables", async () => {
+  const { repo, bin, log, splitCall } = splitFixture("split-features");
+  const command = "cargo test --manifest-path src-tauri/Cargo.toml --lib";
+  expect(await splitCall(command)).toEndWith("split-a/Cargo.toml --features qa-fixture --lib");
+  expect(readFileSync(log, "utf8")).toMatch(/^check .*split-a\/Cargo\.toml --features qa-fixture --tests$/m);
+
+  writeFeaturesHelper(repo, "process.exit(1)");
+  // --all-features needs no list.
+  expect(await splitCall(`${command} --all-features`)).toBeDefined();
+  for (const check of ["auto", "never"]) {
+    writeFileSync(log, "");
+    const r = await runBash(`. '${SPLIT_LIB}' && . '${PREFLIGHT_LIB}' && fx_preflight_install_shim && ${command}`, repo, {
+      PATH: `${bin}:${process.env.PATH}`,
+      CARGO_CALL_LOG: log,
+      FERRYX_PREFLIGHT_CHECK: check,
+    });
+    expect(r.code).toBe(11);
+    expect(readFileSync(log, "utf8")).not.toMatch(/^(check|test) .*split-a/m);
+  }
 });
 
 test("nextest runs split crates too", async () => {

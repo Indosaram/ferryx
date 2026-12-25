@@ -4,7 +4,8 @@
 #
 # Exit codes:
 #   10  preflight: rustfmt failed (no check or test build runs)
-#   11  preflight: cargo check failed (no test/clippy/nextest build runs)
+#   11  preflight: cargo check failed (no test/clippy/nextest build runs), or the features
+#       src-tauri enables for a split crate are unknown (no split crate runs without them)
 #
 # Env controls:
 #   FERRYX_NO_PREFLIGHT=1             skip all preflight checks (--no-preflight)
@@ -105,6 +106,22 @@ fx_preflight_changed_manifests() {
     esac
   done <<EOF
 $changed
+EOF
+}
+
+# Prints each manifest listed in $2 followed by the feature flags src-tauri's build enables for it, so
+# a crate compiled on its own keeps the tests behind them. Fails rather than leaving any flag out.
+fx_preflight_split_features() {
+  local repo_root="$1" rel features
+  while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    features=$(cd "$repo_root" && PATH="$PATH:$HOME/.bun/bin" bun scripts/lib/crate-features.mjs "$rel" </dev/null) || {
+      echo "preflight: scripts/lib/crate-features.mjs could not tell which features src-tauri enables for $rel" >&2
+      return 1
+    }
+    printf '%s %s\n' "$rel" "$features"
+  done <<EOF
+$2
 EOF
 }
 
@@ -392,7 +409,7 @@ fx_preflight_cargo_wrapper() {
   local toolchain="" subcmd="" sub_subcmd="" workdir="$PWD"
   local manifest="" seen_sep=0 has_help=0 has_filter=0
   local has_lib=0 has_tests=0 has_bins=0 has_all_targets=0 has_profile=0
-  local has_explicit_target=0 has_named_target=0
+  local has_explicit_target=0 has_named_target=0 has_all_features=0
   local -a check_pkg_args=()
   local -a check_target_args=()
   local -a split_common_args=()
@@ -510,6 +527,7 @@ fx_preflight_cargo_wrapper() {
         split_common_args+=("$tok")
         i=$((i + 1)) ;;
       --all-features)
+        has_all_features=1
         check_pkg_args+=("$tok")
         split_common_args+=("$tok")
         i=$((i + 1)) ;;
@@ -604,11 +622,13 @@ fx_preflight_cargo_wrapper() {
     echo "preflight: rustfmt ok ($((t1_fmt - t0_fmt))s)" >&2
   fi
 
-  local repo_root="" split_list="" rel="" abs=""
+  local repo_root="" split_list="" split_runs="" rel="" abs="" features=""
   repo_root=$(fx_preflight_repo_root "$(dirname "$manifest")" || true)
   if [ -n "$repo_root" ] && command -v fx_split_crates_list >/dev/null 2>&1; then
     split_list=$(fx_split_crates_list "$repo_root") || exit 11
   fi
+  # The list with each crate's feature flags; read once src-tauri itself passed, when first needed.
+  [ "$has_all_features" -eq 0 ] || split_runs="$split_list"
 
   local check_mode="${FERRYX_PREFLIGHT_CHECK:-auto}"
   local run_check=1
@@ -649,13 +669,15 @@ fx_preflight_cargo_wrapper() {
     echo "preflight: cargo check ok ($((t1_chk - t0_chk))s)" >&2
 
     if [ -n "$repo_root" ] && [ -n "$split_list" ] && [ "$manifest" = "$repo_root/src-tauri/Cargo.toml" ]; then
-      while IFS= read -r rel; do
+      [ -n "$split_runs" ] || split_runs=$(fx_preflight_split_features "$repo_root" "$split_list") || exit 11
+      while read -r rel features; do
         [ -n "$rel" ] || continue
         abs="$repo_root/$rel"
         [ "$abs" = "$manifest" ] && continue
         local -a split_args=()
         [ -n "$toolchain" ] && split_args+=("$toolchain")
-        split_args+=(check --manifest-path "$abs" --tests)
+        # shellcheck disable=SC2206 # the flags are separate words
+        split_args+=(check --manifest-path "$abs" $features --tests)
         [ ${#split_common_args[@]} -gt 0 ] && split_args+=(${split_common_args[@]+"${split_common_args[@]}"})
         chk_rc=0
         t0_chk=$(date +%s)
@@ -667,7 +689,7 @@ fx_preflight_cargo_wrapper() {
         fi
         echo "preflight: cargo check ok ($rel, $((t1_chk - t0_chk))s)" >&2
       done <<EOF
-$split_list
+$split_runs
 EOF
     fi
   fi
@@ -679,7 +701,8 @@ EOF
     if [ "$test_rc" -ne 0 ]; then
       exit "$test_rc"
     fi
-    while IFS= read -r rel; do
+    [ -n "$split_runs" ] || split_runs=$(fx_preflight_split_features "$repo_root" "$split_list") || exit 11
+    while read -r rel features; do
       [ -n "$rel" ] || continue
       abs="$repo_root/$rel"
       [ "$abs" = "$manifest" ] && continue
@@ -691,6 +714,8 @@ EOF
       else
         split_run_args+=(test --manifest-path "$abs")
       fi
+      # shellcheck disable=SC2206 # the flags are separate words
+      split_run_args+=($features)
       [ ${#split_common_args[@]} -gt 0 ] && split_run_args+=(${split_common_args[@]+"${split_common_args[@]}"})
       local sel
       for sel in ${split_test_args[@]+"${split_test_args[@]}"}; do
@@ -708,7 +733,7 @@ EOF
         exit "$split_rc"
       fi
     done <<EOF
-$split_list
+$split_runs
 EOF
     exit 0
   fi
@@ -771,6 +796,7 @@ fx_preflight_install_shim() {
     fx_preflight_repo_root
     fx_preflight_changed_rs
     fx_preflight_changed_manifests
+    fx_preflight_split_features
     fx_preflight_check_one_fmt
     fx_preflight_run_fmt
     fx_preflight_tree_sig
