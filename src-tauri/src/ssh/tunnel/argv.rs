@@ -1953,6 +1953,27 @@ mod tests {
     }
     #[test]
     fn per_setting_equivalence_refusals() {
+        // Git for Windows' ssh expands `~` from HOME, which the hermetic test home moves, while
+        // Ferryx resolves the account profile. Run with them equal, as with HOME unset.
+        #[cfg(windows)]
+        if std::env::var_os("HOME") != Some(ssh_home().into_os_string()) {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "ssh::tunnel::argv::tests::per_setting_equivalence_refusals",
+                    "--nocapture",
+                ])
+                .env("HOME", ssh_home())
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&child.stdout);
+            let errors = String::from_utf8_lossy(&child.stderr);
+            assert!(
+                child.status.success() && text.contains("1 passed"),
+                "{text}{errors}"
+            );
+            return;
+        }
         let f = Fixture::new();
         let rows = [
             (
