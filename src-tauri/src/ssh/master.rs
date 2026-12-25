@@ -364,7 +364,12 @@ fn remove_entry(
     Some(removed)
 }
 
-fn reap_when_idle(key: ConnectionKey, entry: Arc<MasterEntry>, grace: std::time::Duration) {
+/// The returned task ends once the entry was reaped, socket included, or found in use.
+fn reap_when_idle(
+    key: ConnectionKey,
+    entry: Arc<MasterEntry>,
+    grace: std::time::Duration,
+) -> tokio::task::JoinHandle<()> {
     ferryx_foundation::task::spawn(async move {
         tokio::time::sleep(grace).await;
         if entry.busy() || entry.is_closed() {
@@ -400,7 +405,7 @@ fn reap_when_idle(key: ConnectionKey, entry: Arc<MasterEntry>, grace: std::time:
             drop(entry);
             unlink_socket(&socket).await;
         }
-    });
+    })
 }
 
 #[cfg(windows)]
@@ -867,18 +872,23 @@ mod tests {
             .push(entry);
     }
 
+    /// Runs the reaper of `entry` to its end.
+    async fn reap(key: &ConnectionKey, entry: &Arc<MasterEntry>) {
+        let grace = std::time::Duration::from_millis(20);
+        let reaper = reap_when_idle(key.clone(), Arc::clone(entry), grace);
+        tokio::time::timeout(std::time::Duration::from_secs(20), reaper)
+            .await
+            .expect("the reaper must finish")
+            .expect("the reaper must not panic");
+    }
+
     #[tokio::test]
     async fn a_held_lease_keeps_the_master_past_its_idle_grace() {
         let key = ConnectionKey::of(&host("held.example"));
         let entry = entry_for(&key).await;
         insert_entry(&key, Arc::clone(&entry));
         let held = lease(key.clone(), Arc::clone(&entry));
-        reap_when_idle(
-            key.clone(),
-            Arc::clone(&entry),
-            std::time::Duration::from_millis(20),
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        reap(&key, &entry).await;
         assert!(
             MASTERS
                 .lock()
@@ -901,12 +911,7 @@ mod tests {
         }
         std::fs::write(&socket, b"stale").expect("placeholder socket is writable");
         insert_entry(&key, Arc::clone(&entry));
-        reap_when_idle(
-            key.clone(),
-            Arc::clone(&entry),
-            std::time::Duration::from_millis(20),
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        reap(&key, &entry).await;
         assert!(
             !MASTERS
                 .lock()
@@ -932,12 +937,7 @@ mod tests {
         std::fs::write(&socket, b"live-replacement").expect("placeholder socket is writable");
         insert_entry(&key, Arc::clone(&new_entry));
 
-        reap_when_idle(
-            key.clone(),
-            Arc::clone(&old_entry),
-            std::time::Duration::from_millis(20),
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        reap(&key, &old_entry).await;
 
         let surviving = lookup(&key);
         assert!(
@@ -1140,12 +1140,7 @@ mod tests {
         insert_entry(&key, Arc::clone(&slot1));
 
         let held_slot1 = lease(key.clone(), Arc::clone(&slot1));
-        reap_when_idle(
-            key.clone(),
-            Arc::clone(&slot0),
-            std::time::Duration::from_millis(20),
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        reap(&key, &slot0).await;
 
         assert!(!slot0.socket.exists(), "idle slot0 socket must be unlinked");
         assert!(slot1.socket.exists(), "busy slot1 socket must stay intact");
