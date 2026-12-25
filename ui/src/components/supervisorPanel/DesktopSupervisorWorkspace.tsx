@@ -48,6 +48,7 @@ import { SupervisorEvent } from "./SupervisorEvent";
 import { activeRuleCount, SupervisorRulesList } from "./SupervisorRulesList";
 import { SupervisorSidePanel, useSupervisorSidePanelOpen } from "./SupervisorSidePanel";
 import { TranscriptSection } from "./TranscriptSection";
+import { OrchestrationPanel } from "./OrchestrationPanel";
 import type { GlyphState } from "./types";
 
 const WORK_GLYPH: Record<SupervisorRunState, GlyphState> = {
@@ -435,6 +436,10 @@ export function DesktopSupervisorWorkspace({
   const selectedDecision = selected && view ? view.decisions.find((d) => d.sessionRef === selected.sessionRef) ?? null : null;
   const selectedHandling = selected && view ? view.handling.find((h) => h.sessionRef === selected.sessionRef) ?? null : null;
 
+  const orchestration = call?.client ? (
+    <OrchestrationPanel client={call.client} changed={call.view} surface="desktop" />
+  ) : null;
+
   // An older hub sends no work list: the section stays out.
   const workSection =
     work.length > 0 ? (
@@ -789,6 +794,7 @@ export function DesktopSupervisorWorkspace({
             activityContent={
               <>
                 {workSection}
+                {orchestration}
                 {prView ? <PrSection view={prView} actions={actions} checks={prChecks} status={prLane?.status} /> : null}
                 <section aria-label={SUPERVISOR_COPY.rules} className="flex flex-col gap-2">
                   <div className={SECTION_HEADING}>
@@ -1159,6 +1165,7 @@ export function DesktopSupervisorWorkspace({
                   </section>
 
                   {workSection}
+                  {orchestration}
 
                   {view.handling.length > 0 ? (
                     <section aria-label={SUPERVISOR_COPY.inProgress} className="flex flex-col gap-2">
