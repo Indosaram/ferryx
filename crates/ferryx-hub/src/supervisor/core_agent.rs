@@ -5,7 +5,7 @@
 //! handed the hub's task records and the recent exchange, which the hub keeps. A core that cannot
 //! run is reported with its reason; only the owner's configured fallback takes its place.
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -15,13 +15,17 @@ use serde_json::Value;
 use sqlx::SqlitePool;
 use tokio::sync::mpsc;
 
-use super::fap_host::{load_bins, save_bins, CoreHost, FapHost, FapHostConfig, McpServer};
+use super::core_tools::{self, Grants, IssuedTools};
+use super::fap_host::{
+    load_bins, save_bins, CoreHost, FapHost, FapHostConfig, McpServer, MCP_UNSUPPORTED,
+};
 use super::orchestration::{AgentHost, RunEnd, RunEvent, RunRequest};
 use super::panel_contract::WorkSource;
 use super::work_list::SqliteWorkList;
 use super::SupervisorRuntime;
+use crate::checkpoint_import::write_private_file;
 use crate::error::{HubError, Result};
-use crate::meta::mhc_profile::ConversationScope;
+use crate::meta::mhc_profile::{ConversationScope, PLAN_INSTRUCTIONS};
 use crate::running_bot::BotSlot;
 
 /// The `hub_meta` key of [`CoreSettings`].
@@ -92,21 +96,15 @@ pub(super) async fn write_meta<T: Serialize>(pool: &SqlitePool, key: &str, value
     Ok(())
 }
 
-/// How the core reaches the hub's orchestration tools.
-#[derive(Debug, Clone, Default)]
-pub struct CoreTools {
-    /// Handed to a harness that takes MCP servers.
-    pub mcp: Vec<McpServer>,
-    /// The `ferryx-cli` commands named to a harness that does not.
-    pub cli_instructions: String,
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ScopeState {
     /// The harness `thread` belongs to; only kept for a harness that resumes.
     harness: String,
     thread: Option<String>,
+    /// Whether `thread` was created with the tools' MCP server, else with the CLI form.
+    #[serde(default)]
+    mcp: bool,
     /// Owner message and reply, oldest first.
     history: Vec<(String, String)>,
 }
@@ -124,11 +122,14 @@ pub struct CoreStatus {
 /// What callers need from a supervisor conversation, whatever harness it runs on.
 #[async_trait]
 pub trait SupervisorCore: Send + Sync {
-    /// One owner turn in `scope`. With `events`, progress and questions are forwarded to it and a
-    /// question waits for [`Self::answer`]; without, a question ends the turn.
+    /// One owner turn in `scope`; `token` is the live turn the orchestration tools act in. With
+    /// `events`, progress and questions are forwarded to it and a question waits for
+    /// [`Self::answer`]; without, the question is the reply, and the owner's next message
+    /// continues the same thread with the answer.
     async fn turn(
         &self,
         scope: &ConversationScope,
+        token: u64,
         message: &str,
         events: Option<mpsc::Sender<RunEvent>>,
     ) -> Result<String>;
@@ -159,6 +160,24 @@ impl Failure {
 struct Reply {
     text: String,
     thread: String,
+    /// The text is the agent's question to the owner, not its result.
+    asked: bool,
+}
+
+/// Lets the conversation's tool credential act until the turn ends, however it ends.
+struct LiveTurn(u64);
+
+impl LiveTurn {
+    fn begin(scope: &ConversationScope, token: u64) -> Self {
+        core_tools::begin_turn(scope, token, Grants::All);
+        Self(token)
+    }
+}
+
+impl Drop for LiveTurn {
+    fn drop(&mut self) {
+        core_tools::end_turn(self.0);
+    }
 }
 
 pub struct AgentCore {
@@ -166,7 +185,6 @@ pub struct AgentCore {
     host: Arc<dyn CoreHost>,
     runtime: Arc<SupervisorRuntime>,
     cwd: String,
-    tools: CoreTools,
     scope_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// The thread of each scope's running turn.
     live: Mutex<HashMap<String, String>>,
@@ -178,14 +196,12 @@ impl AgentCore {
         host: Arc<dyn CoreHost>,
         runtime: Arc<SupervisorRuntime>,
         cwd: String,
-        tools: CoreTools,
     ) -> Self {
         Self {
             pool,
             host,
             runtime,
             cwd,
-            tools,
             scope_locks: Mutex::default(),
             live: Mutex::default(),
         }
@@ -213,13 +229,19 @@ impl AgentCore {
     }
 
     /// The task records and recent exchange a new thread starts from.
-    async fn opening(&self, state: &ScopeState, mcp: bool, message: &str) -> Result<String> {
-        let mut out = format!("{ROLE}\n\n");
+    async fn opening(
+        &self,
+        state: &ScopeState,
+        tools: &IssuedTools,
+        mcp: bool,
+        message: &str,
+    ) -> Result<String> {
+        let mut out = format!("{ROLE}\n\n{PLAN_INSTRUCTIONS}\n\n");
         if mcp {
-            let names: Vec<&str> = self.tools.mcp.iter().map(|server| server.name.as_str()).collect();
+            let names: Vec<&str> = tools.mcp.iter().map(|server| server.name.as_str()).collect();
             out.push_str(&format!("Orchestration tools: MCP server {}.\n", names.join(", ")));
         } else {
-            out.push_str(&self.tools.cli_instructions);
+            out.push_str(&tools.cli_instructions);
             out.push('\n');
         }
         let now = chrono::Utc::now().timestamp_millis();
@@ -246,7 +268,13 @@ impl AgentCore {
         Ok(out)
     }
 
-    fn request(&self, choice: &CoreChoice, thread: Option<String>, prompt: String) -> RunRequest {
+    fn request(
+        &self,
+        choice: &CoreChoice,
+        thread: Option<String>,
+        prompt: String,
+        env: Vec<(String, String)>,
+    ) -> RunRequest {
         RunRequest {
             run_id: uuid::Uuid::new_v4().to_string(),
             harness_id: choice.harness.clone(),
@@ -255,30 +283,80 @@ impl AgentCore {
             prompt,
             thread,
             image_paths: Vec::new(),
-            env: Vec::new(),
+            env,
         }
+    }
+
+    /// Where the credential of a conversation's kept thread is stored, readable by the owner only.
+    fn credential_path(&self, scope_key: &str) -> PathBuf {
+        Path::new(&self.cwd)
+            .join("secrets")
+            .join("core-tools")
+            .join(scope_key)
+    }
+
+    async fn stored_credential(&self, scope_key: &str) -> Option<String> {
+        match tokio::fs::read_to_string(self.credential_path(scope_key)).await {
+            Ok(credential) => Some(credential),
+            Err(error) => {
+                tracing::warn!(%error, "the core thread's tool credential was not read");
+                None
+            }
+        }
+    }
+
+    async fn store_credential(&self, scope_key: &str, credential: String) -> Result<()> {
+        let path = self.credential_path(scope_key);
+        crate::running_bot::spawn_blocking(move || {
+            if let Some(folder) = path.parent() {
+                std::fs::create_dir_all(folder)?;
+            }
+            // Written beside and renamed, so an interrupted write never leaves half a secret.
+            let staged = path.with_extension(uuid::Uuid::new_v4().to_string());
+            write_private_file(&staged, credential.as_bytes())?;
+            std::fs::rename(&staged, &path)
+        })
+        .await
+        .map_err(|error| HubError::message(format!("the tool credential: {error}")))??;
+        Ok(())
     }
 
     /// One turn on `choice`, continuing the scope's thread where it can.
     async fn attempt(
         &self,
         choice: &CoreChoice,
-        scope_key: &str,
+        scope: &ConversationScope,
+        token: u64,
         state: &mut ScopeState,
         message: &str,
         events: Option<&mpsc::Sender<RunEvent>>,
     ) -> std::result::Result<Reply, Failure> {
+        let scope_key = scope.key();
+        let _live = LiveTurn::begin(scope, token);
         if state.harness == choice.harness {
             if let Some(thread) = state.thread.clone() {
-                let request = self.request(choice, Some(thread.clone()), message.to_owned());
-                match self.host.run_with_mcp(request, &self.tools.mcp).await {
-                    Ok(receiver) => return self.collect(scope_key, receiver, events).await,
-                    Err(error) => {
-                        // The harness lost the thread: a new one is opened from the records.
-                        tracing::warn!(%error, thread, "the core thread was not continued");
-                        state.thread = None;
+                if let Some(credential) = self.stored_credential(&scope_key).await {
+                    core_tools::bind(&credential, scope, &choice.harness);
+                    let tools = core_tools::tools(&credential);
+                    let (servers, env): (&[McpServer], _) = if state.mcp {
+                        (&tools.mcp, Vec::new())
+                    } else {
+                        (&[], tools.env.clone())
+                    };
+                    let request =
+                        self.request(choice, Some(thread.clone()), message.to_owned(), env);
+                    let run = request.run_id.clone();
+                    match self.host.run_with_mcp(request, servers).await {
+                        Ok(receiver) => {
+                            return self.collect(&scope_key, &run, receiver, events).await
+                        }
+                        Err(error) => {
+                            // The harness lost the thread: a new one is opened from the records.
+                            tracing::warn!(%error, thread, "the core thread was not continued");
+                        }
                     }
                 }
+                state.thread = None;
             }
         }
         let info = self
@@ -295,23 +373,44 @@ impl AgentCore {
                     .unwrap_or_else(|| "the harness is unavailable".to_owned()),
             ));
         }
-        let mcp = info.mcp && !self.tools.mcp.is_empty();
-        let prompt = self
-            .opening(state, mcp, message)
-            .await
-            .map_err(Failure::before)?;
-        let servers: &[McpServer] = if mcp { &self.tools.mcp } else { &[] };
-        let receiver = self
-            .host
-            .run_with_mcp(self.request(choice, None, prompt), servers)
-            .await
-            .map_err(Failure::before)?;
-        let reply = self.collect(scope_key, receiver, events).await?;
+        let credential = core_tools::new_credential();
+        core_tools::bind(&credential, scope, &choice.harness);
+        let tools = core_tools::tools(&credential);
+        let mut mcp = info.mcp && !tools.mcp.is_empty();
+        let (run, receiver) = loop {
+            let prompt = self
+                .opening(state, &tools, mcp, message)
+                .await
+                .map_err(Failure::before)?;
+            let (servers, env): (&[McpServer], _) = if mcp {
+                (&tools.mcp, Vec::new())
+            } else {
+                (&[], tools.env.clone())
+            };
+            let request = self.request(choice, None, prompt, env);
+            let run = request.run_id.clone();
+            match self.host.run_with_mcp(request, servers).await {
+                Ok(receiver) => break (run, receiver),
+                // This agent takes no MCP server after all: the same tools as commands.
+                Err(error) if mcp && error.code() == Some(MCP_UNSUPPORTED) => mcp = false,
+                Err(error) => return Err(Failure::before(error)),
+            }
+        };
+        let reply = self.collect(&scope_key, &run, receiver, events).await?;
         if let Some(old) = state.thread.take() {
             self.close(&old).await;
         }
         state.harness = info.id;
-        if info.resume {
+        state.mcp = mcp;
+        let kept = info.resume
+            && match self.store_credential(&scope_key, credential).await {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(%error, "the core thread cannot be continued");
+                    false
+                }
+            };
+        if kept {
             state.thread = Some(reply.thread.clone());
         } else {
             self.close(&reply.thread).await;
@@ -328,12 +427,14 @@ impl AgentCore {
     async fn collect(
         &self,
         scope_key: &str,
+        run_id: &str,
         mut receiver: mpsc::Receiver<RunEvent>,
         events: Option<&mpsc::Sender<RunEvent>>,
     ) -> std::result::Result<Reply, Failure> {
         let deadline = tokio::time::Instant::now() + TURN_TIMEOUT;
         let mut thread = String::new();
         let mut acted = false;
+        let mut asked = false;
         let outcome = loop {
             let event = match tokio::time::timeout_at(deadline, receiver.recv()).await {
                 Ok(Some(event)) => event,
@@ -355,12 +456,10 @@ impl AgentCore {
                 }
                 RunEvent::Tool { .. } => acted = true,
                 RunEvent::NeedsAnswer { prompt, .. } if events.is_none() => {
+                    // The turn is ended here; the thread keeps the question for the answer.
                     self.interrupt(&thread).await;
-                    acted = true;
-                    let asked = prompt["title"].as_str().unwrap_or("a question");
-                    break Err(format!(
-                        "the agent asked \"{asked}\" and this channel cannot answer it; the turn was stopped"
-                    ));
+                    asked = true;
+                    break Ok(question_text(&prompt));
                 }
                 RunEvent::Ended(RunEnd::Succeeded { response }) => break Ok(response),
                 RunEvent::Ended(RunEnd::Failed { code, message }) => {
@@ -370,12 +469,23 @@ impl AgentCore {
                     acted = true;
                     break Err("the turn was stopped".to_owned());
                 }
-                RunEvent::Text(_) | RunEvent::NeedsAnswer { .. } | RunEvent::Usage { .. } => {}
+                RunEvent::Usage { tokens } => {
+                    if let Err(error) =
+                        super::usage_limits::record_usage(&self.pool, run_id, tokens).await
+                    {
+                        tracing::warn!(%error, "the core turn's usage was not recorded");
+                    }
+                }
+                RunEvent::Text(_) | RunEvent::NeedsAnswer { .. } => {}
             }
         };
         self.live().remove(scope_key);
         match outcome {
-            Ok(text) => Ok(Reply { text, thread }),
+            Ok(text) => Ok(Reply {
+                text,
+                thread,
+                asked,
+            }),
             Err(reason) => Err(Failure { reason, acted }),
         }
     }
@@ -394,6 +504,26 @@ fn stopped(reason: impl std::fmt::Display) -> HubError {
     }
 }
 
+/// A harness's question as the owner reads it in a chat.
+fn question_text(prompt: &Value) -> String {
+    let mut out = ["title", "message", "question"]
+        .iter()
+        .find_map(|key| prompt[*key].as_str())
+        .unwrap_or("The agent has a question.")
+        .to_owned();
+    for option in prompt["options"].as_array().into_iter().flatten() {
+        if let Some(label) = option
+            .as_str()
+            .or_else(|| option["label"].as_str())
+            .or_else(|| option["name"].as_str())
+        {
+            out.push_str("\n- ");
+            out.push_str(label);
+        }
+    }
+    out
+}
+
 fn clipped(text: &str) -> String {
     text.chars().take(HISTORY_CHARS).collect()
 }
@@ -403,6 +533,7 @@ impl SupervisorCore for AgentCore {
     async fn turn(
         &self,
         scope: &ConversationScope,
+        token: u64,
         message: &str,
         events: Option<mpsc::Sender<RunEvent>>,
     ) -> Result<String> {
@@ -420,7 +551,7 @@ impl SupervisorCore for AgentCore {
         let mut state: ScopeState = read_meta(&self.pool, &meta_key).await?.unwrap_or_default();
         let events = events.as_ref();
         let (reply, notice) = match self
-            .attempt(&settings.core, &scope_key, &mut state, message, events)
+            .attempt(&settings.core, scope, token, &mut state, message, events)
             .await
         {
             Ok(reply) => (reply, None),
@@ -431,7 +562,7 @@ impl SupervisorCore for AgentCore {
                 };
                 tracing::warn!(core = primary, reason = failed.reason, "using the fallback core");
                 let reply = self
-                    .attempt(fallback, &scope_key, &mut state, message, events)
+                    .attempt(fallback, scope, token, &mut state, message, events)
                     .await
                     .map_err(|second| {
                         stopped(format!(
@@ -461,18 +592,22 @@ impl SupervisorCore for AgentCore {
         let mut reasons = Vec::new();
         for choice in std::iter::once(&settings.core).chain(settings.fallback.as_ref()) {
             let key = format!("decide:{}", uuid::Uuid::new_v4());
-            let run = self
-                .host
-                .run_with_mcp(self.request(choice, None, prompt.to_owned()), &[])
-                .await;
-            let outcome = match run {
-                Ok(receiver) => self.collect(&key, receiver, None).await,
+            let request = self.request(choice, None, prompt.to_owned(), Vec::new());
+            let id = request.run_id.clone();
+            let outcome = match self.host.run_with_mcp(request, &[]).await {
+                Ok(receiver) => self.collect(&key, &id, receiver, None).await,
                 Err(error) => Err(Failure::before(error)),
             };
             match outcome {
                 Ok(reply) => {
                     self.close(&reply.thread).await;
-                    return Ok(reply.text);
+                    if !reply.asked {
+                        return Ok(reply.text);
+                    }
+                    reasons.push(format!(
+                        "{}: asked a question instead of judging",
+                        choice.harness
+                    ));
                 }
                 Err(failed) => reasons.push(format!("{}: {}", choice.harness, failed.reason)),
             }
@@ -565,7 +700,6 @@ pub async fn start(
     pool: &SqlitePool,
     data_dir: &Path,
     runtime: Arc<SupervisorRuntime>,
-    tools: CoreTools,
 ) -> Result<Arc<dyn AgentHost>> {
     write_default(pool).await?;
     tokio::fs::create_dir_all(data_dir).await?;
@@ -576,7 +710,6 @@ pub async fn start(
         host.clone(),
         runtime,
         cwd,
-        tools,
     )));
     Ok(host)
 }
@@ -596,13 +729,35 @@ pub async fn stop(runtime_id: u64) {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::super::orchestration::HarnessInfo;
     use super::*;
+    use crate::meta::mhc_supervisor::{WorkToolHandler, WorkToolRejection, WorkToolRequest};
 
-    /// Harness `down` is unavailable; every other id answers with its prompt.
+    /// Accepts every tool call: which calls reach it is what the credential decides.
+    struct Accept;
+
+    #[async_trait]
+    impl WorkToolHandler for Accept {
+        async fn handle(
+            &self,
+            _: WorkToolRequest,
+        ) -> std::result::Result<Value, WorkToolRejection> {
+            Ok(json!({}))
+        }
+    }
+
+    fn submit(credential: &str) -> Value {
+        json!({"credential": credential, "tool": "supervisor_submit",
+            "arguments": {"title": "t", "requirements": ["r"]}})
+    }
+
+    /// Harness `down` is unavailable; every other id resumes, submits a task with the credential
+    /// it was handed, and answers with its prompt.
     #[derive(Default)]
     struct Echo {
-        closed: Mutex<Vec<String>>,
+        credentials: Mutex<Vec<String>>,
     }
 
     #[async_trait]
@@ -612,14 +767,20 @@ mod tests {
                 id: id.to_owned(),
                 available,
                 unavailable_reason: (!available).then(|| "signed out".to_owned()),
+                resume: true,
+                mcp: true,
                 ..HarnessInfo::default()
             };
-            Ok(vec![info("down", false), info("up", true)])
+            Ok(vec![
+                info("down", false),
+                info("up", true),
+                info("other", true),
+            ])
         }
         async fn run(&self, request: RunRequest) -> Result<mpsc::Receiver<RunEvent>> {
             let (events, receiver) = mpsc::channel(4);
             let started = RunEvent::Started {
-                thread: request.run_id.clone(),
+                thread: request.thread.unwrap_or(request.run_id),
             };
             let ended = RunEvent::Ended(RunEnd::Succeeded {
                 response: request.prompt,
@@ -638,8 +799,7 @@ mod tests {
         async fn stop(&self, _: &str) -> Result<()> {
             Ok(())
         }
-        async fn close(&self, thread: &str) -> Result<()> {
-            self.closed.lock().expect("lock").push(thread.to_owned());
+        async fn close(&self, _: &str) -> Result<()> {
             Ok(())
         }
     }
@@ -649,13 +809,31 @@ mod tests {
         async fn run_with_mcp(
             &self,
             request: RunRequest,
-            _: &[McpServer],
+            servers: &[McpServer],
         ) -> Result<mpsc::Receiver<RunEvent>> {
+            let credential = servers[0].env[0].1.clone();
+            core_tools::hub()
+                .dispatch(&submit(&credential))
+                .await
+                .expect("a running turn submits work");
+            self.credentials.lock().expect("lock").push(credential);
             self.run(request).await
         }
     }
 
-    async fn agent(settings: CoreSettings) -> (AgentCore, Arc<Echo>) {
+    struct DataDir(PathBuf);
+
+    impl Drop for DataDir {
+        fn drop(&mut self) {
+            if let Err(error) = std::fs::remove_dir_all(&self.0) {
+                tracing::warn!(%error, "the test data folder was not removed");
+            }
+        }
+    }
+
+    async fn agent(settings: CoreSettings) -> (AgentCore, Arc<Echo>, DataDir) {
+        static HANDLER: std::sync::Once = std::sync::Once::new();
+        HANDLER.call_once(|| core_tools::install(Arc::new(Accept)));
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
@@ -664,14 +842,14 @@ mod tests {
         sqlx::migrate!("./migrations").run(&pool).await.expect("migrate");
         save_settings(&pool, &settings).await.expect("settings");
         let host = Arc::new(Echo::default());
+        let data = DataDir(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
         let core = AgentCore::new(
             pool,
             host.clone(),
             SupervisorRuntime::new(),
-            ".".to_owned(),
-            CoreTools::default(),
+            data.0.to_string_lossy().into_owned(),
         );
-        (core, host)
+        (core, host, data)
     }
 
     fn choice(harness: &str) -> CoreChoice {
@@ -681,40 +859,54 @@ mod tests {
         }
     }
 
+    /// Its own conversation per test: the tool registry is the process's.
     fn scope() -> ConversationScope {
         ConversationScope {
             project_id: None,
-            channel_key: "app".to_owned(),
+            channel_key: uuid::Uuid::new_v4().to_string(),
         }
     }
 
     #[tokio::test]
-    async fn a_harness_that_cannot_resume_is_fed_the_recent_exchange() {
-        let (core, host) = agent(CoreSettings {
+    async fn a_kept_thread_keeps_its_credential_until_the_core_is_swapped() {
+        let (core, host, _data) = agent(CoreSettings {
             core: choice("up"),
             fallback: None,
         })
         .await;
-        core.turn(&scope(), "first-token", None).await.expect("turn");
-        let second = core.turn(&scope(), "second-token", None).await.expect("turn");
-        assert!(second.contains("first-token") && second.contains("second-token"));
-        assert_eq!(host.closed.lock().expect("lock").len(), 2);
+        let scope = scope();
+        core.turn(&scope, 1, "first", None).await.expect("turn");
+        core.turn(&scope, 2, "second", None).await.expect("turn");
+        let held = host.credentials.lock().expect("lock").clone();
+        assert_eq!(held[0], held[1]);
+        let between = core_tools::hub().dispatch(&submit(&held[0])).await;
+        assert_eq!(between.expect_err("no turn").code, "UNAUTHORIZED");
+        let swapped = CoreSettings {
+            core: choice("other"),
+            fallback: None,
+        };
+        save_settings(&core.pool, &swapped).await.expect("swap");
+        core.turn(&scope, 3, "third", None).await.expect("turn");
+        core_tools::begin_turn(&scope, 4, Grants::All);
+        let old = core_tools::hub().dispatch(&submit(&held[0])).await;
+        assert_eq!(old.expect_err("revoked").code, "UNAUTHORIZED");
+        core_tools::end_turn(4);
     }
 
     #[tokio::test]
     async fn a_stopped_core_is_refused_unless_the_owner_set_a_fallback() {
-        let (alone, _) = agent(CoreSettings {
+        let (alone, _, _data) = agent(CoreSettings {
             core: choice("down"),
             fallback: None,
         })
         .await;
-        let refused = alone.turn(&scope(), "hi", None).await.expect_err("stopped");
+        let refused = alone.turn(&scope(), 1, "hi", None).await.expect_err("stopped");
         assert_eq!(refused.code(), Some("CORE_STOPPED"));
-        let (covered, _) = agent(CoreSettings {
+        let (covered, _, _other) = agent(CoreSettings {
             core: choice("down"),
             fallback: Some(choice("up")),
         })
         .await;
-        covered.turn(&scope(), "hi", None).await.expect("fallback answers");
+        covered.turn(&scope(), 1, "hi", None).await.expect("fallback answers");
     }
 }

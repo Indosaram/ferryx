@@ -32,6 +32,9 @@ pub const HARNESS_BINS_KEY: &str = "supervisor_harness_bins";
 /// install put it.
 const BUNDLED_BIN: &str = "@bundled";
 
+/// The error code of a thread refused because its agent takes no MCP server.
+pub const MCP_UNSUPPORTED: &str = "HARNESS_MCP_UNSUPPORTED";
+
 /// The bun script every call goes through: `connect` with the configured binaries, one call.
 const LAUNCHER: &str = r#"const [scripts] = process.argv.slice(2);
 const { connect } = await import(`${scripts}/sdk.ts`);
@@ -112,18 +115,21 @@ fn child_path(bun: &Path, search_path: &OsString) -> Result<OsString> {
 }
 
 /// An MCP server a thread's agent connects to (stdio). `command` must be absolute.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct McpServer {
     pub name: String,
     pub command: String,
     pub args: Vec<String>,
+    /// Secrets of the server's process. fap keeps them off disk, so a continued thread is handed
+    /// the same values again.
+    pub env: Vec<(String, String)>,
 }
 
 /// An [`AgentHost`] that can also hand a new thread MCP servers, which only the core gets.
 #[async_trait]
 pub trait CoreHost: AgentHost {
     /// [`AgentHost::run`]; a created thread connects to `servers`. A continued thread keeps the
-    /// servers it was created with.
+    /// servers it was created with, and `servers` re-hands their values.
     async fn run_with_mcp(
         &self,
         request: RunRequest,
@@ -253,6 +259,17 @@ impl FapHost {
                 params.insert("thread".into(), json!(thread));
                 params.insert("message".into(), json!(message));
                 params.insert("delivery".into(), json!("follow_up"));
+                let values: Vec<Value> = servers
+                    .iter()
+                    .flat_map(|server| {
+                        server.env.iter().map(|(name, value)| {
+                            json!({"server": server.name, "name": name, "value": value})
+                        })
+                    })
+                    .collect();
+                if !values.is_empty() {
+                    params.insert("mcp_values".into(), Value::Array(values));
+                }
                 self.call("thread_send", Value::Object(params), &request.env).await?
             }
             None => {
@@ -269,8 +286,13 @@ impl FapHost {
                     let servers: Vec<Value> = servers
                         .iter()
                         .map(|server| {
+                            let env: Vec<Value> = server
+                                .env
+                                .iter()
+                                .map(|(name, value)| json!({"name": name, "value": value}))
+                                .collect();
                             json!({"type": "stdio", "name": server.name,
-                                   "command": server.command, "args": server.args})
+                                   "command": server.command, "args": server.args, "env": env})
                         })
                         .collect();
                     params.insert("mcp_servers".into(), Value::Array(servers));
@@ -478,7 +500,11 @@ fn parse_answer(op: &str, answer: Value) -> Result<Value> {
                 message.push(' ');
                 message.push_str(next);
             }
-            Err(failure(error_code(code), crate::meta::mhc_fault::redact(&message)))
+            let code = match error["details"]["reason"].as_str() {
+                Some("mcp_unsupported") => MCP_UNSUPPORTED,
+                _ => error_code(code),
+            };
+            Err(failure(code, crate::meta::mhc_fault::redact(&message)))
         }
         _ => Err(failure("HARNESS_HOST_FAILED", format!("{op} answered without a kind"))),
     }

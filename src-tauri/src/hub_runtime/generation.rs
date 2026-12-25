@@ -647,7 +647,6 @@ pub(super) async fn spawn_generation(
         &launch.hub.pool,
         &data_dir,
         Arc::clone(&supervisor),
-        ferryx_hub::supervisor::core_agent::CoreTools::default(),
     )
     .await
     {
