@@ -17,6 +17,7 @@ use sqlx::{SqliteConnection, SqlitePool};
 use tokio::sync::{broadcast, Mutex};
 
 use super::autonomy::DecisionGate;
+use super::changes::Change;
 use super::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
 use super::usage_limits::record_usage;
 use super::{
@@ -153,7 +154,7 @@ pub struct AdmittedRun {
     harness: HarnessInfo,
     thread: Option<String>,
     cause: Option<String>,
-    changes: broadcast::Receiver<String>,
+    changes: broadcast::Receiver<Change>,
 }
 
 impl AdmittedRun {
@@ -709,7 +710,8 @@ impl RunQueue {
                 },
                 change = run.changes.recv() => {
                     let mine = match change {
-                        Ok(goal_id) => goal_id == run.goal.goal_id,
+                        Ok(Change::Goal(goal_id)) => goal_id == run.goal.goal_id,
+                        Ok(Change::Converse(_)) => false,
                         Err(broadcast::error::RecvError::Lagged(_)) => true,
                         Err(broadcast::error::RecvError::Closed) => false,
                     };

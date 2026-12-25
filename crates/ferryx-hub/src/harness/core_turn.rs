@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::{mpsc, watch};
 
 use super::{
-    core_stopped, paragraph_gap, prompt_with_context, record_tool_call_event, wait_generation_cancel, CliExecutionOutcome,
-    unattended_preset, HarnessStreamEvent, HarnessTurnRequest, Unattendee,
+    core_stopped, paragraph_gap, prompt_with_context, record_tool_call_event, unattended_preset,
+    wait_generation_cancel, CliExecutionOutcome, HarnessStreamEvent, HarnessTurnRequest,
+    Unattendee,
 };
 use crate::error::{HubError, Result};
 use crate::supervisor::app_work::{AppTurnGuard, OwnerChannel};

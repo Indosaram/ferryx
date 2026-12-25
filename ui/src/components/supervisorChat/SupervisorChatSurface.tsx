@@ -1146,11 +1146,11 @@ export function SupervisorChatSurface({
   });
 
   const cycleAccessMode = useCallback(() => {
-    if (effectiveReadOnly) return;
+    if (readOnly) return;
     const idx = accessModes.indexOf(accessMode);
     const next = accessModes[(idx + 1) % accessModes.length] ?? "supervised";
     setAccessByThread((current) => ({ ...current, [threadKey]: next }));
-  }, [accessMode, accessModes, effectiveReadOnly, threadKey]);
+  }, [accessMode, accessModes, readOnly, threadKey]);
 
   const stageFiles = useCallback(
     (files: readonly File[]) => {

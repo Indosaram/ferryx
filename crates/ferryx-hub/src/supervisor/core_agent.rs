@@ -499,7 +499,7 @@ impl AgentCore {
         }
     }
 
-    pub(super) async fn settings(&self) -> Result<CoreSettings> {
+    pub(crate) async fn settings(&self) -> Result<CoreSettings> {
         load_settings(&self.pool)
             .await?
             .ok_or_else(|| stopped("no core harness is configured"))

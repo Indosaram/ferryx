@@ -2515,6 +2515,16 @@ pub(crate) mod stub_tests {
         }
     }
 
+    /// Runs `message` as the hub does when it takes up its stored request.
+    async fn converse(telegram: &Telegram, message: &OwnerText) -> Handled {
+        let id = message.message_id.to_string();
+        let request = telegram
+            .open(&telegram.owner_message(message, &id), message)
+            .await;
+        let message = message.clone();
+        telegram.run(Queued { message, request }).await
+    }
+
     fn connector(pool: &SqlitePool, engine: Engine) -> (Telegram, Arc<RecordingControl>) {
         let control = Arc::new(RecordingControl::default());
         let telegram = Telegram::new(pool.clone(), control.clone(), &OWNER_ID.to_string(), engine);
@@ -2728,14 +2738,14 @@ pub(crate) mod stub_tests {
             reply_to: None,
         };
         with_test_api(base, TOKEN.into(), async {
-            assert_eq!(absent.converse(&message).await, Handled::Unavailable);
+            assert_eq!(converse(&absent, &message).await, Handled::Unavailable);
             // The hub runs it again once an engine is there, as a resumed request.
             sqlx::query("UPDATE owner_answer_obligations SET attempts = 1")
                 .execute(&pool)
                 .await
                 .unwrap();
             for _ in 0..2 {
-                let handled = answering.converse(&message).await;
+                let handled = converse(&answering, &message).await;
                 assert!(matches!(handled, Handled::Conversed { .. }), "{handled:?}");
             }
         })
@@ -2765,7 +2775,7 @@ pub(crate) mod stub_tests {
                 files: Vec::new(),
                 reply_to: None,
             };
-            with_test_api(base.clone(), token.into(), telegram.converse(&message)).await;
+            with_test_api(base.clone(), token.into(), converse(&telegram, &message)).await;
         }
         let stored: Vec<String> = sqlx::query_scalar(
             "SELECT content FROM messages WHERE role = 'user' ORDER BY sequence",

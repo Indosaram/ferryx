@@ -13,8 +13,8 @@ use tokio::process::Command;
 use tokio::sync::watch;
 
 use super::{
-    byok_secret, discovery, paragraph_gap, prompt_with_context, wait_generation_cancel, CliExecutionOutcome, HarnessProfile,
-    HarnessStreamEvent, HarnessTurnRequest, PermissionMode,
+    byok_secret, discovery, paragraph_gap, prompt_with_context, wait_generation_cancel,
+    CliExecutionOutcome, HarnessProfile, HarnessStreamEvent, HarnessTurnRequest, PermissionMode,
 };
 use crate::error::{HubError, Result};
 use crate::supervisor_chat::cancel::TurnCancelHandle;

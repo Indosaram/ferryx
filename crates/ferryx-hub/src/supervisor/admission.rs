@@ -857,7 +857,7 @@ pub(super) async fn admitted_before(
     actor: &ActorContext,
 ) -> Result<Option<SubmitOutcome>, AdmissionError> {
     let identity = authenticate(pool, actor).await?;
-    replay(pool, &identity, &Source::of(actor)).await
+    replay(pool, &identity, &Source::of(actor), None).await
 }
 
 /// The goal an earlier admission of this source message created. Checked before any scope is

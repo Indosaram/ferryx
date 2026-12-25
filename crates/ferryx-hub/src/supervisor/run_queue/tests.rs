@@ -146,7 +146,7 @@ async fn start(f: &mut Fixture, thread: &str) -> (RunRequest, mpsc::Sender<RunEv
 /// Waits, on goal change announcements, until `query` of `value` is true.
 async fn until(
     pool: &SqlitePool,
-    changes: &mut tokio::sync::broadcast::Receiver<String>,
+    changes: &mut tokio::sync::broadcast::Receiver<Change>,
     query: &str,
     value: &str,
 ) {
