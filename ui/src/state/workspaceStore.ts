@@ -2941,6 +2941,8 @@ function useWorkspaceStoreCore({
             sessionId: localSessionId,
             backendSessionId,
             cwd: inheritedCwd,
+            // The pane's first backend replaces no process, so the agent it was split to run stays.
+            clearAgent: false,
             ...(daemonEpoch !== null ? { daemonEpoch } : {}),
             ...(incarnation !== null ? { incarnation } : {}),
           }, owningWorkspaceId);
