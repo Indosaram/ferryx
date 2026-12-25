@@ -30,6 +30,7 @@ pub const PAIRING_LOCKOUT_SECONDS: i64 = 900;
 
 const ADAPTER: DiscordAdapter = DiscordAdapter;
 
+#[cfg(feature = "hub-discord")]
 const API: &str = "https://discord.com/api/v10";
 
 // The REST base and token a test task talks to instead of Discord.

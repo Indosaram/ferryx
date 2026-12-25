@@ -130,7 +130,7 @@ impl ChannelAdapter for MemoryAdapter {
             .parse::<usize>()
             .ok()
             .and_then(|id| id.checked_sub(1));
-        with_room(|room| {
+        with_room(|room| -> Delivery<bool> {
             let slot = index.and_then(|index| room.posted.get_mut(index));
             let slot = slot.ok_or_else(|| {
                 DeliveryError::Permanent(HubError::message("no such message"))
