@@ -3531,10 +3531,12 @@ async fn an_app_turn_reaches_submit_and_the_session_tools_through_the_engine() {
 }
 
 /// An app request that runs again is the owner's own turn: its submit is admitted under the
-/// original request id, and the question it answers is still the one named in the request.
+/// original request id, and the question it answers is still the one named in the request. Its
+/// answer is announced to the open views.
 #[tokio::test]
 async fn an_app_request_run_again_acts_for_the_owner_and_keeps_its_question() {
     use crate::supervisor::app_work::AppWorkTools;
+    use crate::supervisor::changes::Change;
     use crate::supervisor::transcript::{by_request, resume, ConverseInput};
     use crate::supervisor::{
         bind_project_host, create_project, ensure_identity, ChannelProvider, SupervisorRuntime,
@@ -3586,8 +3588,15 @@ async fn an_app_request_run_again_acts_for_the_owner_and_keeps_its_question() {
         }
     };
 
+    let mut changes = runtime.changes().subscribe();
     let submitted = run_again("app-req-1", None).await;
     assert_eq!(submitted["ok"], true, "{submitted}");
+    let last = std::iter::from_fn(|| changes.try_recv().ok()).last();
+    assert_eq!(
+        last,
+        Some(Change::Converse("app-req-1".into())),
+        "the stored reply is announced after the turn's own changes"
+    );
     let owner: String = sqlx::query_scalar("SELECT owner_principal FROM supervisor_goals")
         .fetch_one(&pool)
         .await

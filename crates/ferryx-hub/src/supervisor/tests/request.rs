@@ -1242,12 +1242,16 @@ async fn the_snapshot_names_the_owner_projects_and_each_goal_budget_and_grant() 
 
 /// Drains every announcement so far and says whether `goal_id` was among them. The channel is
 /// process-wide, so other tests' goals appear too and are skipped.
-fn announced(changes: &mut tokio::sync::broadcast::Receiver<String>, goal_id: &str) -> bool {
+fn announced(
+    changes: &mut tokio::sync::broadcast::Receiver<crate::supervisor::changes::Change>,
+    goal_id: &str,
+) -> bool {
+    use crate::supervisor::changes::Change;
     use tokio::sync::broadcast::error::TryRecvError;
     let mut seen = false;
     loop {
         match changes.try_recv() {
-            Ok(id) => seen |= id == goal_id,
+            Ok(change) => seen |= change == Change::Goal(goal_id.to_owned()),
             Err(TryRecvError::Empty) => return seen,
             Err(TryRecvError::Lagged(missed)) => panic!("change channel lagged by {missed}"),
             Err(TryRecvError::Closed) => panic!("change channel closed"),

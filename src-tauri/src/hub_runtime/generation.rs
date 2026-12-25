@@ -380,21 +380,24 @@ pub(super) fn spawn_lane_oversight(
     ))
 }
 
-/// Forwards the generation's goal-change announcements ([`ferryx_hub::supervisor::changes`]) to
-/// the desktop and phone Supervisor views as `supervisor_changed {goalId}`, so a goal the
-/// dispatcher, a worker receipt or the wake scheduler moved is refetched without an owner
-/// action. A lagged forwarder sends one `{lagged: true}` change: the views refetch everything.
+/// Forwards the generation's change announcements ([`ferryx_hub::supervisor::changes`]) to the
+/// desktop and phone Supervisor views as `supervisor_changed {goalId}`, so a goal the dispatcher,
+/// a worker receipt or the wake scheduler moved is refetched without an owner action, and as
+/// `{supervisorConverse}` for an app request the hub answered by running it again. A lagged
+/// forwarder sends one `{lagged: true}` change: the views refetch everything.
 pub(super) fn spawn_supervisor_change_forwarder(
     launch: &HubLaunch,
     supervisor: &ferryx_hub::supervisor::SupervisorRuntime,
 ) -> tokio::task::JoinHandle<()> {
+    use ferryx_hub::supervisor::changes::Change;
     use tokio::sync::broadcast::error::RecvError;
     let state = Arc::clone(launch.server.remote_state());
     let mut changes = supervisor.changes().subscribe();
     ferryx_foundation::task::spawn(ferryx_hub::running_bot::carry(async move {
         loop {
             let payload = match changes.recv().await {
-                Ok(goal_id) => json!({ "goalId": goal_id }),
+                Ok(Change::Goal(goal_id)) => json!({ "goalId": goal_id }),
+                Ok(Change::Converse(request_id)) => json!({ "supervisorConverse": request_id }),
                 Err(RecvError::Lagged(_)) => json!({ "lagged": true }),
                 Err(RecvError::Closed) => break,
             };

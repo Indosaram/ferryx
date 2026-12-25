@@ -113,7 +113,7 @@ impl SupervisorRuntime {
         Arc::clone(&self.due_signal)
     }
 
-    /// Goal-change announcements.
+    /// Goal and app transcript change announcements.
     pub fn changes(&self) -> &Changes {
         &self.changes
     }
@@ -205,6 +205,7 @@ mod tests {
 
     use super::*;
     use crate::supervisor::app_work::{live_turn_channel, AppTurnGuard};
+    use crate::supervisor::changes::Change;
     use crate::supervisor::role_health::{RoleHealth, Transition};
 
     const BOUND: Duration = Duration::from_secs(5);
@@ -285,18 +286,21 @@ mod tests {
             .await
             .expect("generation 2's change arrives")
             .expect("the channel is open");
-        assert_eq!(heard, "goal-g2");
+        assert_eq!(heard, Change::Goal("goal-g2".into()));
         assert!(
             second_changes.try_recv().is_err(),
             "nothing of generation 1 reached it"
         );
         let mut first_heard = Vec::new();
-        while let Ok(goal_id) = first_changes.try_recv() {
-            first_heard.push(goal_id);
+        while let Ok(change) = first_changes.try_recv() {
+            first_heard.push(change);
         }
         assert_eq!(
             first_heard,
-            ["goal-g1", "goal-g1-late"],
+            [
+                Change::Goal("goal-g1".into()),
+                Change::Goal("goal-g1-late".into()),
+            ],
             "and generation 1 heard none of generation 2"
         );
     }
