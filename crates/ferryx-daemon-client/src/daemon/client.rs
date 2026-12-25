@@ -3380,8 +3380,6 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         request: crate::paired_host::service::RedeemGrantRequest,
     ) -> crate::paired_host::service::Result<crate::paired_host::inventory::HostView> {
         match self
-            .paired_host_request(DaemonRequest::Paired_host::service::Result<crate::paired_host::inventory::HostView> {
-        match self
             .paired_host_request(DaemonRequest::PairedHostRedeemGrant { request })
             .await?
         {
