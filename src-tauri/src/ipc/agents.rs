@@ -76,10 +76,6 @@ pub async fn cmd_agent_acknowledge_outcome(
     Ok(())
 }
 
-pub(crate) fn discover_agent_session_id(root_pid: u32, agent_type: &str) -> Option<String> {
-    discover_agent_session(root_pid, agent_type).map(|(id, _)| id)
-}
-
 /// Where a discovered provider id came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DiscoverySource {
@@ -90,7 +86,7 @@ pub(crate) enum DiscoverySource {
     LaunchArgv,
 }
 
-/// [`discover_agent_session_id`] plus where the id came from.
+/// The provider session id of the agent running under `root_pid`, and where it came from.
 pub(crate) fn discover_agent_session(
     root_pid: u32,
     agent_type: &str,

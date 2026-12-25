@@ -193,7 +193,8 @@ pub struct NativeTerminalAgentStatePayload {
     pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_snapshot: bool,
-    /// `protocol` when the pane program reported this state over OSC 7501.
+    /// `protocol` when the pane program reported this state over OSC 7501; `launchArgv` when
+    /// `provider_session` is only what the agent was started with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_source: Option<crate::daemon::protocol::AgentStateWireSource>,
     /// How the turn behind an `idle` ended, when the producer said so.
@@ -6317,6 +6318,8 @@ impl NativeTerminalSurfaceHostState {
                             origin,
                             state_source,
                         );
+                        let launch_argv = state_source
+                            == Some(crate::daemon::protocol::AgentStateWireSource::LaunchArgv);
                         if let Some(reported) =
                             crate::agent_detect::AgentActivity::from_wire(&state)
                         {
@@ -6355,7 +6358,10 @@ impl NativeTerminalSurfaceHostState {
                                         // is a change in its own right.
                                         let provider_rotated = provider_session.is_some()
                                             && sess.last_provider_session != provider_session;
-                                        if provider_rotated {
+                                        // An id read only from the launch arguments is not
+                                        // recorded: the agent's own report of the same id is
+                                        // still news, because it may replace a stored one.
+                                        if provider_rotated && !launch_argv {
                                             sess.last_provider_session = provider_session.clone();
                                         }
                                         let repeats = sess.last_agent_activity == Some(reported);
@@ -6407,7 +6413,7 @@ impl NativeTerminalSurfaceHostState {
                                             provider_session: provider_session.clone(),
                                             detail: detail.as_ref().map(|value| value.to_string()),
                                             is_snapshot,
-                                            state_source: origin.wire_source(),
+                                            state_source,
                                             outcome,
                                             kind,
                                             authoritative_identity: agent_identity_is_authoritative(

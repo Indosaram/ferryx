@@ -37,7 +37,12 @@ function fixture(agentType: string | null, providerSession: AgentProviderSession
 function report(
   state: WorkspaceState,
   agentType: string,
-  options: { authoritativeIdentity?: boolean; state?: "working" | "idle" } = {},
+  options: {
+    authoritativeIdentity?: boolean;
+    state?: "working" | "idle";
+    providerSession?: AgentProviderSession;
+    stateSource?: "launchArgv";
+  } = {},
 ): WorkspaceState {
   return workspaceReducer(state, {
     type: "SESSION_SCREEN_ACTIVITY",
@@ -48,8 +53,32 @@ function report(
     manifestId: agentType,
     agentType,
     ...(options.authoritativeIdentity ? { authoritativeIdentity: true } : {}),
+    ...(options.providerSession ? { providerSession: options.providerSession, isSnapshot: true } : {}),
+    ...(options.stateSource ? { stateSource: options.stateSource } : {}),
   });
 }
+
+describe("a conversation known only from the agent's launch arguments", () => {
+  const LAUNCHED: AgentProviderSession = { key: "session_id", id: "claude-launched" };
+
+  it("fills an empty conversation but never replaces the stored one", () => {
+    const argv = { providerSession: LAUNCHED, stateSource: "launchArgv" } as const;
+    expect(report(fixture("claude"), "claude", argv).sessions.a.providerSession).toEqual(LAUNCHED);
+    const state = report(fixture("claude", CLAUDE_CONVERSATION), "claude", argv);
+    expect(state.sessions.a.providerSession).toEqual(CLAUDE_CONVERSATION);
+    // The agent's own report of that conversation still replaces it.
+    expect(report(state, "claude", { providerSession: LAUNCHED }).sessions.a.providerSession).toEqual(LAUNCHED);
+  });
+
+  it("goes to the pane when a different agent replaced the one it had", () => {
+    const state = report(fixture("codex", { key: "session_id", id: "codex-conv" }), "claude", {
+      authoritativeIdentity: true,
+      providerSession: LAUNCHED,
+      stateSource: "launchArgv",
+    });
+    expect(state.sessions.a.providerSession).toEqual(LAUNCHED);
+  });
+});
 
 describe("a different agent replacing the pane's agent", () => {
   it("replaces the latched identity and drops the old conversation on a process sighting", () => {

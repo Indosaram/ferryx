@@ -2,7 +2,7 @@
 mod legacy_peer_liveness;
 #[path = "machine_peer.rs"]
 mod machine_peer;
-use crate::daemon::agent_state::{AgentState, AgentStateHub, AgentStateSubscription};
+use crate::daemon::agent_state::{wire_identity, AgentState, AgentStateHub, AgentStateSubscription};
 use crate::daemon::client::read_transport_token;
 use crate::daemon::manifest::{get_manifest_path, HandoverManifest};
 use crate::daemon::protocol::{
@@ -507,15 +507,17 @@ impl LegacyPeer {
         client_writer.flush().await.map_err(|e| e.to_string())?;
 
         if let Some(snapshot) = agent_states.snapshot.as_ref() {
+            let (provider_session, state_source) =
+                wire_identity(snapshot, agent_states.snapshot_launch_argv);
             let message = DaemonStreamMessage::AgentState {
                 session_id: snapshot.session_id.as_str().into(),
                 state: snapshot.state.as_str().into(),
                 agent: snapshot.agent.as_deref().map(Into::into),
-                provider_session: snapshot.provider_session.clone(),
+                provider_session,
                 detail: snapshot.detail.as_deref().map(Into::into),
                 is_snapshot: true,
                 origin: snapshot.origin,
-                state_source: snapshot.origin.wire_source(),
+                state_source,
                 outcome: snapshot.outcome,
                 kind: snapshot.kind,
                 last_action: agent_states.snapshot_last_action.as_deref().map(Into::into),
@@ -553,15 +555,17 @@ impl LegacyPeer {
                 // next frame (especially Exit), preserving fast working -> idle transitions.
                 report = agent_states.receiver.recv() => match report {
                     Ok(report) if report.state.session_id == session_id => {
+                        let (provider_session, state_source) =
+                            wire_identity(&report.state, report.launch_argv);
                         let message = DaemonStreamMessage::AgentState {
                             session_id: report.state.session_id.as_str().into(),
                             state: report.state.state.as_str().into(),
                             agent: report.state.agent.as_deref().map(Into::into),
-                            provider_session: report.state.provider_session,
+                            provider_session,
                             detail: report.state.detail.as_deref().map(Into::into),
                             is_snapshot: report.is_snapshot,
                             origin: report.state.origin,
-                            state_source: report.state.origin.wire_source(),
+                            state_source,
                             outcome: report.state.outcome,
                             kind: report.state.kind,
                             last_action: report.last_action.as_deref().map(Into::into),
@@ -574,13 +578,15 @@ impl LegacyPeer {
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         if let Some(current) = agent_states.resynchronize(session_id) {
+                            let (provider_session, state_source) =
+                                wire_identity(&current, agent_states.snapshot_launch_argv);
                             let message = DaemonStreamMessage::AgentState {
                                 session_id: current.session_id.as_str().into(), state: current.state.as_str().into(),
-                                agent: current.agent.as_deref().map(Into::into), provider_session: current.provider_session,
+                                agent: current.agent.as_deref().map(Into::into), provider_session,
                                 detail: current.detail.as_deref().map(Into::into),
                                 is_snapshot: true,
                                 origin: current.origin,
-                                state_source: current.origin.wire_source(),
+                                state_source,
                                 outcome: current.outcome,
                                 kind: current.kind,
                                 last_action: agent_states.snapshot_last_action.as_deref().map(Into::into),
@@ -601,6 +607,8 @@ impl LegacyPeer {
                             // The predecessor's frame names the newest action it holds for the
                             // session (a snapshot included), so it is kept as the current one.
                             agent_state_hub.note_last_action(&session_id, last_action.map(|value| value.into_owned()));
+                            let launch_argv = state_source == Some(crate::daemon::protocol::AgentStateWireSource::LaunchArgv);
+                            agent_state_hub.note_launch_argv(&session_id, provider_session.as_ref().filter(|_| launch_argv));
                             agent_state_hub.publish_legacy(AgentState {
                                 session_id: session_id.into_owned(), state: state.into_owned(),
                                 agent: agent.map(|value| value.into_owned()), provider_session,

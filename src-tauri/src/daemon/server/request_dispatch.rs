@@ -1221,7 +1221,11 @@ impl DaemonServer {
                             Some(pid) => {
                                 let agent_type = agent_type.clone();
                                 ferryx_foundation::task::spawn_blocking(move || {
-                                    crate::ipc::agents::discover_agent_session_id(pid, &agent_type)
+                                    let (id, source) =
+                                        crate::ipc::agents::discover_agent_session(pid, &agent_type)?;
+                                    // The caller stores the answer as the current conversation,
+                                    // which an argv the agent may have left cannot prove.
+                                    binding_discovery(&agent_type, id, source)
                                 })
                                 .await
                                 .ok()

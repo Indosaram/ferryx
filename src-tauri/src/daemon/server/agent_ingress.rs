@@ -1021,16 +1021,17 @@ impl DaemonServer {
         baseline: Option<AgentProviderSession>,
     ) -> bool {
         let discovered = crate::ipc::run_blocking(move || {
-            Ok(crate::ipc::agents::discover_agent_session_id(
-                pty_pid, agent,
-            ))
+            Ok(crate::ipc::agents::discover_agent_session(pty_pid, agent))
         })
         .await
         .ok()
         .flatten();
-        let Some(id) = discovered else {
+        let Some((id, source)) = discovered else {
             return false;
         };
+        // Still the best guess for a pane nothing else names, but it must not replace the
+        // conversation a client already stored.
+        let launch_argv = binding_discovery(agent, id.clone(), source).is_none();
         let retained = self.agent_states.current(session_id);
         let already_published = retained
             .as_ref()
@@ -1057,8 +1058,13 @@ impl DaemonServer {
             Some((IngressOutcome::Admitted | IngressOutcome::Local, state))
                 if state.provider_session.is_some() =>
             {
-                self.agent_states
-                    .publish_discovered(state, baseline.as_ref());
+                if launch_argv {
+                    self.agent_states
+                        .publish_launch_argv(state, baseline.as_ref());
+                } else {
+                    self.agent_states
+                        .publish_discovered(state, baseline.as_ref());
+                }
                 true
             }
             Some((outcome, _)) => {

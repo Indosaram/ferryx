@@ -73,6 +73,7 @@ import type {
   AgentProviderSession,
   AgentBlockedKind,
   AgentOutcome,
+  AgentStateSource,
   ActiveAgent,
   BrowserState,
   BrowserTab,
@@ -1120,6 +1121,9 @@ export type WorkspaceAction =
       /// `agentType` is the daemon's settled identity for the pane; only such a report may replace
       /// an identity the pane already holds.
       authoritativeIdentity?: boolean;
+      /// `launchArgv`: `providerSession` is only what the agent was started with, so it may fill
+      /// an empty conversation but not replace a stored one.
+      stateSource?: AgentStateSource | null;
     }
   | { type: "RESET_AGENT_STATE"; sessionId: string }
   | { type: "MARK_TAB_UNREAD"; tabId: string; observed?: boolean; bell?: boolean }
@@ -1900,6 +1904,7 @@ function useWorkspaceStoreCore({
           outcome: payload.outcome,
           kind: payload.kind,
           authoritativeIdentity: payload.authoritativeIdentity,
+          stateSource: payload.stateSource,
         }));
         return;
       }
@@ -1918,6 +1923,7 @@ function useWorkspaceStoreCore({
         outcome: payload.outcome,
         kind: payload.kind,
         authoritativeIdentity: payload.authoritativeIdentity,
+        stateSource: payload.stateSource,
       });
       if (
         !stateRef.current.sessions[resolved.sessionId]?.workspaceId.startsWith("daemon:")
@@ -6246,6 +6252,10 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       // that guard drops a non-snapshot `idle` report when nothing was working, which is exactly
       // the shape a reloaded pane arrives in (`omo` stored, `maho` reported, nothing running).
       const identityBefore = state.sessions[action.sessionId];
+      // The launch arguments still name the conversation the agent left with `/clear` or `/new`.
+      const reportedProviderSession = action.stateSource === "launchArgv" && identityBefore?.providerSession
+        ? null
+        : action.providerSession;
       let nextState = state;
       if (
         identityBefore
@@ -6287,7 +6297,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
             [action.sessionId]: {
               ...identityBefore,
               agentType: action.agentType as string,
-              ...(action.providerSession ? { providerSession: action.providerSession } : {}),
+              ...(reportedProviderSession ? { providerSession: reportedProviderSession } : {}),
             },
           },
         };
@@ -6359,7 +6369,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       const session = nextState.sessions[action.sessionId];
       if (!session) return nextState;
 
-      const updatedProviderSession = action.providerSession ?? session.providerSession;
+      const updatedProviderSession = reportedProviderSession ?? session.providerSession;
       const isAuthoritative = Boolean(agentType && canCaptureAuthoritativeProviderSession(agentType));
       const hasProviderSession = Boolean(updatedProviderSession);
       const shouldAdoptAgentType = Boolean(session.agentType || !isAuthoritative || hasProviderSession);

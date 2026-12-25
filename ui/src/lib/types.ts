@@ -840,8 +840,12 @@ export type AgentOutcome = "done" | "error";
 /** What a blocked session needs from the user (daemon `kind`, set on `blocked` frames only). */
 export type AgentBlockedKind = "permission" | "question" | "auth";
 
-/** Producer marker the daemon adds when `origin` cannot name it (`protocol` = OSC 7501 report). */
-export type AgentStateSource = "protocol";
+/**
+ * Producer marker the daemon adds when `origin` cannot name it: `protocol` is an OSC 7501 report,
+ * `launchArgv` a `providerSession` read only from the arguments the agent was started with, which
+ * the agent may have left since.
+ */
+export type AgentStateSource = "protocol" | "launchArgv";
 
 export type ActiveAgent = {
   id: string;

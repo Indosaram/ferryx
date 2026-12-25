@@ -171,12 +171,15 @@ pub enum AgentStateOrigin {
     Protocol,
 }
 
-/// Wire marker for producers that `origin` cannot name compatibly. See [`AgentStateOrigin`].
+/// Wire marker for what `origin` cannot name compatibly. See [`AgentStateOrigin`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(all(feature = "serde", not(kani)), derive(Serialize, Deserialize))]
 #[cfg_attr(all(feature = "serde", not(kani)), serde(rename_all = "camelCase"))]
 pub enum AgentStateWireSource {
     Protocol,
+    /// The frame's provider session was read only from the agent's launch arguments. The agent may
+    /// have switched conversations since, so it may fill an empty identity but never replace one.
+    LaunchArgv,
 }
 
 /// How a reported turn ended.
