@@ -743,6 +743,39 @@ async fn a_typed_prompt_event_is_answered_but_screen_text_only_is_refused() {
     assert!(fixture.control.calls().is_empty());
 }
 
+/// A question is judged by the same rules for every supported agent and wherever it runs: a
+/// taught one is answered, and an irreversible one always goes to the owner.
+#[tokio::test]
+async fn every_supported_agent_on_every_computer_is_answered_by_the_same_rules() {
+    let fixture = fixture().await;
+    teach(&fixture, 1, 3).await;
+    let mut expected = Vec::new();
+    for agent in ["claude", "codex", "mhc", "omp"] {
+        for host in ["mac", "paired-linux"] {
+            let id = format!("{agent}-taught");
+            let mut live = session(Some(question(
+                &id,
+                "Which package manager should I use?",
+                None,
+            )));
+            live.session_ref = SessionRef::new(host, agent);
+            live.host_id = host.to_owned();
+            live.agent = agent.to_owned();
+            fixture.autonomy.observe(&live).await;
+            expected.push(format!("answer {host}:{agent} {id} 1"));
+            assert_eq!(fixture.control.calls(), expected);
+
+            live.pending_prompt = Some(question(
+                &format!("{agent}-push"),
+                "Run this command?",
+                Some("git push --force origin main"),
+            ));
+            fixture.autonomy.observe(&live).await;
+            assert_eq!(fixture.control.calls(), expected, "{agent} on {host}");
+        }
+    }
+}
+
 /// Teaches three owner answers, lets the supervisor answer `p4` on its own, and returns the
 /// answered action entry.
 async fn autonomous_answer(fixture: &Fixture) -> ActionEntry {

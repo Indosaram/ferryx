@@ -1807,3 +1807,60 @@ async fn an_observe_only_session_never_gets_a_stall_restart() {
     assert!(rig.world.ops().is_empty(), "{:?}", rig.world.ops());
     assert!(rig.rows().is_empty());
 }
+
+/// Every agent the supervisor recovers, on this computer and on a paired one.
+fn supported_sessions(state: &str) -> Vec<FleetSession> {
+    ["claude", "codex", "mhc", "omp"]
+        .into_iter()
+        .flat_map(|agent| {
+            ["this-mac", "paired-linux"]
+                .into_iter()
+                .map(move |host| session(host, agent, agent, state, "provider", T0))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn every_supported_agent_resumes_after_an_upstream_error_on_every_computer() {
+    let rig = rig(supported_sessions("idle"), BAD_GATEWAY);
+    rig.world.up.store(true, Ordering::SeqCst);
+    rig.sched.tick().await;
+    rig.outbreak(BAD_GATEWAY);
+    for _ in 0..20 {
+        rig.step(30_000).await;
+    }
+    for r in &rig.refs {
+        assert_eq!(rig.world.sends_to(r), 1, "{r}: {:?}", rig.world.ops());
+    }
+    assert!(rig.opened().is_empty(), "{:?}", rig.opened());
+}
+
+#[tokio::test]
+async fn every_supported_agent_resumes_at_its_quota_reset_on_every_computer() {
+    const LIMIT: &str = "Usage limit reached. Try again in 3 minutes";
+    let rig = rig(supported_sessions("idle"), LIMIT);
+    rig.world.up.store(true, Ordering::SeqCst);
+    rig.sched.tick().await;
+    rig.outbreak(LIMIT);
+    rig.sched.tick().await;
+    rig.step(2 * MIN).await;
+    assert!(rig.world.ops().is_empty(), "still before the reset");
+    for _ in 0..6 {
+        rig.step(31_000).await;
+    }
+    for r in &rig.refs {
+        assert_eq!(rig.world.sends_to(r), 1, "{r}: {:?}", rig.world.ops());
+    }
+}
+
+#[tokio::test]
+async fn every_supported_agent_is_restarted_once_when_it_stalls_on_every_computer() {
+    let rig = rig(supported_sessions("working"), "thinking...");
+    rig.world.up.store(true, Ordering::SeqCst);
+    quiet_until_stalled(&rig).await;
+    for r in &rig.refs {
+        let stop = format!("stop {r}");
+        assert_eq!(rig.world.ops().iter().filter(|op| **op == stop).count(), 1);
+        assert_eq!(rig.world.sends_to(r), 1, "{r}: {:?}", rig.world.ops());
+    }
+}
