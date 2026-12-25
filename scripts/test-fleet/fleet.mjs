@@ -22,7 +22,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { loadKeys, manifest, NAME_PREFIX, PREFIX, PROVIDERS, r2, runFleet, stage } from "./sandbox.mjs";
-import { merge } from "./shard.mjs";
+import { merge, testTargets } from "./shard.mjs";
 import { github, pausableClock, runWatcher } from "./github.mjs";
 import { NOT_ON_LINUX, testedCrates } from "../crate-policy.mjs";
 
@@ -63,6 +63,10 @@ function crateCommand(manifest) {
   return CRATE_ALSO[manifest] ? `${test} && ${CRATE_ALSO[manifest]}` : test;
 }
 
+
+// Integration targets in which no test runs on Linux, and why. Every other target of src-tauri has to
+// run a test, whatever features it needs.
+export const NOT_RUN_ON_LINUX = {};
 
 export function jobList({ os, shards, crates, gha, integration = 4 }) {
   const command = (id, cmd, group = id) => ({ id, group, kind: "cmd", cmd });
@@ -263,8 +267,10 @@ export async function dispatch(jobs, lanes, { options, record = () => {}, timer 
 // What a failed command's log names as the failing tests (libtest and bun test).
 export const failedTests = log => [...new Set([...log.matchAll(/(?:^|[\t ])test (\S+) \.\.\. FAILED|\(fail\) (.+?)(?: \[[\d.]+m?s\])?$/gm)].map(m => m[1] ?? m[2]))].slice(0, 20);
 
-export function verdict(jobs, { sha, shards, results, integration = [], leftovers = [] }) {
+// leftovers: what the cleanup found, or null when it never ran to its end.
+export function verdict(jobs, { sha, shards, results, integration = [], leftovers = [], groups = [], targets = [] }) {
   const problems = [];
+  for (const g of groups) if (!jobs.some(j => j.id === g || j.group === g)) problems.push(`${g} was selected and has no job`);
   const suite = (reports, count, label) => {
     const v = merge(reports, count);
     problems.push(...v.problems.map(p => label + p));
@@ -275,6 +281,12 @@ export function verdict(jobs, { sha, shards, results, integration = [], leftover
   // Counted by target: each is in exactly one slice, and each slice accounts for every test it listed.
   const slices = jobs.filter(j => j.group === "integration").length;
   const itests = slices ? suite(integration, slices, "integration: ") : undefined;
+  if (lib && !lib.total) problems.push("no library test was listed");
+  if (itests) {
+    if (!integration.some(r => r.listed)) problems.push("integration: no test was listed");
+    const ran = new Set(integration.flatMap(r => r.ran ?? []));
+    for (const t of targets) if (!ran.has(t) && !NOT_RUN_ON_LINUX[t]) problems.push(`integration: no test of ${t} ran and it has no written exception`);
+  }
   // A lost bundle build does not matter once every shard has run some other way.
   const covered = jobs.every(j => j.kind !== "shard" || results.some(r => r.index === j.index));
   for (const j of jobs.filter(j => j.kind !== "shard")) {
@@ -290,7 +302,8 @@ export function verdict(jobs, { sha, shards, results, integration = [], leftover
     const then = j.state === "pending" ? "no machine was left to run it" : `then ${j.state !== "done" ? j.state : j.ok ? "ok" : "FAILED"} on ${j.machine}`;
     return `moved ${j.id}: ${j.moved.why} on ${j.moved.from}, ${then}`;
   });
-  return { problems: [...problems, ...leftovers], lib, itests, moves, unstable };
+  if (!leftovers) problems.push("leftover boxes and R2 objects were never checked");
+  return { problems: [...problems, ...(leftovers ?? [])], lib, itests, moves, unstable };
 }
 
 export const hostEnv = env => ({ ...env, FERRYX_BUILD_NO_CLOUD: "1", FERRYX_BUILD_NO_METERED: "1", FERRYX_BUILD_RAM_FLOOR_GB: HOST_RAM_FLOOR_GB });
@@ -565,7 +578,7 @@ async function cleanup(ctx, providers) {
 function report(table, dir) {
   const results = readResults(join(dir, "results"));
   const integration = readResults(join(dir, "results"), "itest");
-  const v = verdict(table.jobs, { ...table, results, integration });
+  const v = verdict(table.jobs, { ...table, leftovers: table.leftovers ?? null, results, integration });
   const state = j => j.kind === "shard" && j.state === "done" && !results.some(r => r.index === j.index) ? "MISSING"
     : j.state === "done" ? (j.ok ? "ok" : "FAILED") : j.state;
   for (const j of table.jobs) console.log(`fleet: ${j.id.padEnd(20)} ${state(j)} ${j.machine ?? "-"} ${j.seconds === undefined ? "-" : `${j.seconds}s`}`);
@@ -576,7 +589,9 @@ function report(table, dir) {
   if (v.lib) console.log(`fleet: ${v.lib.total} library tests, ${v.lib.passed} passed, ${v.lib.failed.length} failed, ${v.lib.ignored} ignored`);
   if (v.itests) {
     for (const s of integration.flatMap(r => r.skipped)) console.log(`fleet: skipped ${s.name}: ${s.reason}`);
-    console.log(`fleet: ${v.itests.total} integration targets, ${integration.reduce((a, r) => a + r.listed, 0)} tests listed, ${v.itests.passed} passed, ${v.itests.failed.length} failed, ${v.itests.ignored} ignored`);
+    const ran = new Set(integration.flatMap(r => r.ran ?? []));
+    for (const t of table.targets ?? []) if (!ran.has(t) && NOT_RUN_ON_LINUX[t]) console.log(`fleet: not run ${t}: ${NOT_RUN_ON_LINUX[t]}`);
+    console.log(`fleet: ${v.itests.total} integration targets, ${ran.size} ran a test, ${integration.reduce((a, r) => a + r.listed, 0)} tests listed, ${v.itests.passed} passed, ${v.itests.failed.length} failed, ${v.itests.ignored} ignored`);
   }
   console.log(`fleet: ${table.jobs.length} jobs, wall ${table.wallSeconds}s: ${v.problems.length ? "FAIL" : "PASS"}`);
   return v.problems.length ? 1 : 0;
@@ -586,6 +601,14 @@ const USAGE = `usage: fleet.mjs [--ref REV] [--os linux|darwin|windows] [--only 
   [--sandboxes e2b,daytona,daytona-alt,freestyle|none] [--xeno 0] [--deadline SEC] [--hedge SEC] [--shards 24]
   [--integration-jobs 4] [--batch 2] [--host-jobs 3] [--host-shards 8] [--ttl 1800] [--workflow-ref main]
   fleet.mjs verdict RUN_DIR`;
+
+// The smallest value of each numeric option.
+const MINIMUM = { gha: 0, hosts: 0, xeno: 0, shards: 1, "integration-jobs": 1, batch: 1, "host-jobs": 1, "host-shards": 1, ttl: 60, deadline: 1, hedge: 1 };
+
+function badUsage(why) {
+  console.error(`fleet: ${why}\n${USAGE}`);
+  process.exit(2);
+}
 
 async function main() {
   const [mode, ...args] = process.argv.slice(2);
@@ -606,8 +629,11 @@ async function main() {
   const a = process.argv.slice(2);
   for (let i = 0; i < a.length; i += 2) {
     const k = a[i].replace(/^--/, "");
-    if (!(k in o) || a[i + 1] === undefined) { console.error(`fleet: bad option ${a[i]}`); process.exit(2); }
-    o[k] = typeof o[k] === "number" ? Number(a[i + 1]) : a[i + 1];
+    const value = a[i + 1];
+    if (!Object.hasOwn(o, k) || value === undefined) badUsage(`bad option ${a[i]}`);
+    if (!Object.hasOwn(MINIMUM, k)) { o[k] = value; continue; }
+    o[k] = /^\d+$/.test(value) ? Number(value) : NaN;
+    if (!(Number.isSafeInteger(o[k]) && o[k] >= MINIMUM[k])) badUsage(`${a[i]} needs an integer of at least ${MINIMUM[k]}, not "${value}"`);
   }
   if (o.hosts < 0) o.hosts = o.os === "linux" ? 1 : 0;
   o.deadline ||= LIMITS[o.os]?.deadline;
@@ -673,7 +699,10 @@ async function main() {
   ];
 
   const started = Date.now();
-  const table = { sha, shards: o.shards, jobs };
+  // What the verdict holds the run to, taken from the request and the revision, not from the jobs.
+  const groups = o.only ? o.only.split(",") : o.os === "linux" ? [...Object.keys(GATE), "crates", "integration", "lib"] : ["lib"];
+  const targets = testTargets((await sh(["git", "ls-tree", "-r", "--name-only", sha, "src-tauri/tests"])).split("\n"), await sh(["git", "show", `${sha}:src-tauri/Cargo.toml`]));
+  const table = { sha, shards: o.shards, groups, targets, jobs };
   let files = 0;
   const record = results => {
     for (const r of results) if (r.built) ctx.built = r.built;

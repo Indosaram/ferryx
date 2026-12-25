@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
-import { resolve } from "node:path";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { featureFlag } from "../lib/crate-features.mjs";
 import { dispatch, failedTests, jobList, select, verdict } from "./fleet.mjs";
-import { cargoStack, inside, integrationTargets } from "./shard.mjs";
+import { cargoStack, inside, integrationTargets, testTargets } from "./shard.mjs";
 
 const SHA = "a".repeat(40);
 const crates = ["browser", "new", "hub", "rd", "core"].map(n => `crates/ferryx-${n}/Cargo.toml`);
@@ -258,7 +260,7 @@ test("a split crate is tested with the features src-tauri enables for it", () =>
 
 test("integration targets come from cargo, with required features and own harnesses", () => {
   const meta = { packages: [{ id: "s", manifest_path: resolve("src-tauri/Cargo.toml"), targets: [{ name: "b", kind: ["test"], "required-features": ["desktop", "qa"] }, { name: "lib", kind: ["lib"] }, { name: "a", kind: ["test"] }] }], resolve: { nodes: [{ id: "s", features: ["desktop"] }] } };
-  expect(integrationTargets(meta, { test: [{ name: "a", harness: false }] })).toEqual([{ name: "a", missing: [], harness: false }, { name: "b", missing: ["qa"], harness: true }]);
+  expect(integrationTargets(meta, { test: [{ name: "a", harness: false }] })).toEqual([{ name: "a", features: [], harness: false }, { name: "b", features: ["qa"], harness: true }]);
 });
 
 // A gha lane whose machine keeps answering GitHub and never ends its job unless told to.
@@ -348,4 +350,56 @@ test("a build output outside the checkout is recognised, so that it is copied be
 
 test("test binaries run directly get the stack size cargo would give them", () => {
   expect(Number(cargoStack().RUST_MIN_STACK)).toBeGreaterThan(2 * 1024 * 1024);
+});
+
+const cli = (...args) => {
+  const p = Bun.spawnSync(["bun", "scripts/test-fleet/fleet.mjs", ...args], { cwd: resolve(import.meta.dir, "../.."), stdout: "pipe", stderr: "pipe" });
+  return { code: p.exitCode, out: p.stdout.toString(), err: p.stderr.toString() };
+};
+
+test("a numeric option that is not an integer of its minimum is refused with the usage", () => {
+  // The revision does not exist, so an accepted value fails later and never starts a fleet.
+  const run = (name, value) => cli("--ref", "no-such-revision", name, value);
+  for (const [name, value] of [["--shards", "2O"], ["--shards", "0"], ["--integration-jobs", "0"], ["--integration-jobs", "1.5"], ["--gha", "-1"], ["--hosts", "x"], ["--batch", "0"], ["--host-jobs", ""], ["--host-shards", "0"], ["--ttl", "5"], ["--deadline", "0"]]) {
+    const { code, err } = run(name, value);
+    expect([name, value, code]).toEqual([name, value, 2]);
+    expect(err).toContain(`${name} needs an integer`);
+    expect(err).toContain("usage: fleet.mjs");
+  }
+  expect(run("--gha", "0").code).not.toBe(2);
+});
+
+test("a selected group without a job and a suite that listed no test never pass", () => {
+  const judge = (jobs, more) => verdict(jobs, { sha: SHA, shards: 0, results: [], integration: [], ...more }).problems.join("\n");
+  const done = jobs => jobs.map(j => ({ ...j, state: "done", ok: true }));
+  expect(judge(done(select(list({ shards: 0 }), "fmt")), { groups: ["fmt", "lib", "integration"] })).toBe("lib was selected and has no job\nintegration was selected and has no job");
+  const shards = done(list({ os: "darwin", shards: 1, gha: false }));
+  expect(judge(shards, { shards: 1, results: [shard(0, { shards: 1, total: 0, tests: [], passed: 0 })] })).toContain("no library test was listed");
+  const slices = done(select(list({ integration: 1 }), "integration"));
+  expect(judge(slices, { integration: [slice(0, { shards: 1, total: 1, tests: ["a"], listed: 0, passed: 0, ignored: 0 })] })).toContain("integration: no test was listed");
+});
+
+test("every integration target of the revision runs a test or has a written exception", () => {
+  const targets = testTargets(["src-tauri/tests/a.rs", "src-tauri/tests/b/main.rs", "src-tauri/tests/b/part.rs", "src-tauri/tests/support/x.rs", "src-tauri/tests/keeper_adopt_real_launchd.rs"], '[[test]]\nname = "declared"\n');
+  expect(targets).toEqual(["a", "b", "declared", "keeper_adopt_real_launchd"]);
+  const slices = select(list({ integration: 1 }), "integration").map(j => ({ ...j, state: "done", ok: true }));
+  const report = slice(0, { shards: 1, total: 2, tests: ["a", "b"], ran: ["a", "b"] });
+  expect(verdict(slices, { sha: SHA, shards: 6, results: [], integration: [report], targets }).problems).toEqual(["integration: no test of declared ran and it has no written exception"]);
+});
+
+test("a verdict read again fails when the leftover checks never ran", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fleet-test-"));
+  try {
+    const table = { sha: SHA, shards: 6, jobs: [{ id: "fmt", group: "fmt", kind: "cmd", state: "done", ok: true, reports: 1 }] };
+    const replay = more => {
+      writeFileSync(join(dir, "jobs.json"), JSON.stringify({ ...table, ...more }));
+      return cli("verdict", dir);
+    };
+    const killed = replay({});
+    expect(killed.code).toBe(1);
+    expect(killed.out).toContain("leftover boxes and R2 objects were never checked");
+    expect(replay({ leftovers: [] }).code).toBe(0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

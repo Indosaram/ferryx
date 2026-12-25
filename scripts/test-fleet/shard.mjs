@@ -6,7 +6,8 @@
 //                                          run those shards of the build in DIR, one DIR/shard-<i>.json each
 //   merge --shards N DIR...                one verdict; fails on a missing, doubled or failed test
 //   integration --index I --of N           compile and run slice I of src-tauri's integration test
-//                                          targets (from cargo metadata), print one FLEET_RESULT line
+//                                          targets (from cargo metadata), each with the features it
+//                                          requires, and print one FLEET_RESULT line
 // Every machine derives the same split from the sorted `--list` output, so nothing but the
 // shard number has to be agreed on. merge proves it: all shards must report the same list hash.
 import { createHash } from "node:crypto";
@@ -29,14 +30,21 @@ export function parseList(text) {
   return listed(text).filter(n => !SKIP.some(s => n.includes(s))).sort();
 }
 
-// Every integration test target of src-tauri, with what its default build lacks to compile it.
+// Every integration test target of src-tauri, with the features it needs on top of the default ones.
 export function integrationTargets(meta, manifest) {
   const { pkg, features } = packageOf(meta, "src-tauri/Cargo.toml");
   return pkg.targets.filter(t => t.kind.includes("test")).map(t => ({
     name: t.name,
-    missing: (t["required-features"] ?? []).filter(f => !features.includes(f)),
+    features: (t["required-features"] ?? []).filter(f => !features.includes(f)),
     harness: manifest.test?.find(x => x.name === t.name)?.harness !== false,
   })).sort((a, b) => (a.name < b.name ? -1 : 1));
+}
+
+// The same targets by name, from the revision's file list and manifest, without cargo.
+export function testTargets(files, manifestText) {
+  const found = files.map(f => f.match(/^src-tauri\/tests\/([^/]+)(?:\.rs|\/main\.rs)$/)?.[1]).filter(Boolean);
+  const declared = (Bun.TOML.parse(manifestText).test ?? []).map(t => t.name);
+  return [...new Set([...found, ...declared])].sort();
 }
 
 export function shardOf(tests, shards, index) {
@@ -195,7 +203,15 @@ async function runNames(bin, tests, env) {
       const c = parseRun(so, names.length);
       const culprit = c.complete ? undefined : lastStarted(so, names);
       if (!culprit) {
-        r.passed += c.passed; r.ignored += c.ignored; r.failed.push(...c.failed); r.complete &&= c.complete;
+        r.passed += c.passed; r.ignored += c.ignored; r.failed.push(...c.failed);
+        // A process can print its summary and still die, in a destructor or an exit handler.
+        const clean = c.complete && (c.failed.length > 0 || p.exitCode === 0);
+        if (!clean && !c.failed.length) {
+          const line = `fleet: ${basename(bin)} exited with ${p.signalCode ?? p.exitCode} without reporting a failed test`;
+          console.log(line);
+          r.log += `${line}\n`;
+        }
+        r.complete &&= clean;
         break;
       }
       // The process never reported, so nothing it ran counts: fail the culprit, run the rest again.
@@ -208,25 +224,47 @@ async function runNames(bin, tests, env) {
   return r;
 }
 
-// One compile per machine, of this slice's targets only: linked against ferryx_lib they are far too
-// big to ship in the bundle. The unit that merge() counts is the target.
+// One compile per machine and feature set, of this slice's targets only: linked against ferryx_lib
+// they are far too big to ship in the bundle. The unit that merge() counts is the target.
 async function integration({ index, of }) {
   const all = integrationTargets(metadata(), Bun.TOML.parse(readFileSync("src-tauri/Cargo.toml", "utf8")));
-  const mine = shardOf(all, of, index), runnable = mine.filter(t => !t.missing.length);
+  const mine = shardOf(all, of, index);
   // Each target links all of ferryx_lib. Four links at once starved 16 GB GitHub runners until they
   // stopped answering, so a small machine builds two things at a time.
   const jobs = totalmem() < 32 * 2 ** 30 ? ["--jobs", "2"] : [];
-  const exe = await cargo("test", "--manifest-path", "src-tauri/Cargo.toml", "--no-run", ...jobs, ...runnable.flatMap(t => ["--test", t.name]));
+  const r = { kind: "integration", index, shards: of, commit: await head(), listSha: listHash(all.map(t => t.name)), total: all.length, machine: process.env.FLEET_MACHINE ?? process.platform, tests: mine.map(t => t.name), ran: [], listed: 0, passed: 0, ignored: 0, failed: [], skipped: [], complete: true };
+  const started = Date.now();
+  // A build overwrites the programs of the one before it, so each feature set runs before the next.
+  for (const features of new Set(mine.map(t => t.features.join(",")))) {
+    const group = mine.filter(t => t.features.join(",") === features);
+    const exe = await cargo("test", "--manifest-path", "src-tauri/Cargo.toml", "--no-run", ...jobs, ...(features ? ["--features", features] : []), ...group.flatMap(t => ["--test", t.name]));
+    await runTargets(r, group, exe);
+  }
+  r.seconds = (Date.now() - started) / 1000;
+  for (const f of r.failed) console.log(`fleet: FAILED ${f}`);
+  for (const s of r.skipped) console.log(`fleet: SKIPPED ${s.name}: ${s.reason}`);
+  console.log(`FLEET_RESULT ${gzipSync(JSON.stringify(r)).toString("base64")}`);
+  return !r.complete || r.failed.length ? 1 : 0;
+}
+
+// relay_mixed_versions runs this build against the programs of an earlier revision.
+async function baseEnv() {
+  const dir = resolve("..", `relay-base-${process.pid}`);
+  const built = await capture(["bash", "scripts/relay-base-programs.sh", dir]);
+  if (built.code) throw new Error(`scripts/relay-base-programs.sh exited ${built.code}`);
+  return { dir, FERRYX_BASE_BIN_DIR: built.text.trim().split("\n").at(-1) };
+}
+
+async function runTargets(r, targets, exe) {
   const env = { ...cargoStack(), ...process.env, CARGO_MANIFEST_DIR: resolve("src-tauri") };
   for (const m of exe.built.filter(m => m.target.kind.includes("bin") && !m.profile.test)) env[`CARGO_BIN_EXE_${m.target.name}`] = m.executable;
   if (process.platform !== "win32") env.FERRYX_PTY_KEEPER_BIN = (await cargo("build", "--manifest-path", "crates/ferryx-ptykeeper/Cargo.toml"))("ferryx-ptykeeper", "bin");
-  const r = { kind: "integration", index, shards: of, commit: await head(), listSha: listHash(all.map(t => t.name)), total: all.length, machine: process.env.FLEET_MACHINE ?? process.platform, tests: mine.map(t => t.name), listed: 0, passed: 0, ignored: 0, failed: [], skipped: [], complete: true };
-  const started = Date.now();
-  for (const t of mine) {
-    if (t.missing.length) {
-      r.skipped.push({ name: t.name, reason: `target needs features ${t.missing}` });
-      continue;
-    }
+  let base;
+  if (process.platform !== "win32" && !env.FERRYX_BASE_BIN_DIR && targets.some(t => t.name === "relay_mixed_versions")) {
+    base = await baseEnv();
+    env.FERRYX_BASE_BIN_DIR = base.FERRYX_BASE_BIN_DIR;
+  }
+  for (const t of targets) {
     const bin = exe(t.name, "test");
     let done;
     if (t.harness) {
@@ -248,12 +286,9 @@ async function integration({ index, of }) {
     if (!done.complete) console.log(done.log.slice(-3000));
     else for (const f of done.failed) console.log(done.log.split(`---- ${f} stdout ----`)[1]?.slice(0, 1500) ?? "");
     r.complete &&= done.complete;
+    if (done.passed + done.failed.length) r.ran.push(t.name);
   }
-  r.seconds = (Date.now() - started) / 1000;
-  for (const f of r.failed) console.log(`fleet: FAILED ${f}`);
-  for (const s of r.skipped) console.log(`fleet: SKIPPED ${s.name}: ${s.reason}`);
-  console.log(`FLEET_RESULT ${gzipSync(JSON.stringify(r)).toString("base64")}`);
-  return !r.complete || r.failed.length ? 1 : 0;
+  if (base) await capture(["git", "worktree", "remove", "--force", base.dir]);
 }
 
 async function run({ from, shards, index, out }) {

@@ -360,3 +360,27 @@ test("run refuses binaries of another revision or with another test list", async
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a binary that dies after or before its summary is never counted as passed", async () => {
+  const root = resolve(import.meta.dir, "../..");
+  const head = Bun.spawn(["git", "rev-parse", "HEAD"], { cwd: root, stdout: "pipe" });
+  const commit = (await new Response(head.stdout).text()).trim();
+  const listSha = new Bun.CryptoHasher("sha256").update("a::one").digest("hex");
+  const dir = mkdtempSync(join(tmpdir(), "shard-test-"));
+  try {
+    const exe = join(dir, "exe");
+    writeFileSync(join(dir, "bins.json"), JSON.stringify({ exe, commit, listSha }));
+    const summary = "echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'";
+    for (const [end, status] of [["exit 3", "3"], ["kill -SEGV $$", "SIGSEGV"], ["exit 0", null]]) {
+      writeFileSync(exe, `#!/bin/sh\nif [ "$1" = "--list" ]; then echo "a::one: test"; exit 0; fi\n${summary}\n${end}\n`);
+      chmodSync(exe, 0o755);
+      const run = Bun.spawn(["bun", "scripts/test-fleet/shard.mjs", "run", "--from", dir, "--shards", "1", "--index", "0", "--out", join(dir, "out")], { cwd: root, stdout: "pipe", stderr: "inherit" });
+      const out = await new Response(run.stdout).text();
+      expect([end, await run.exited]).toEqual([end, status ? 1 : 0]);
+      expect(JSON.parse(readFileSync(join(dir, "out", "shard-0.json"), "utf8")).complete).toBe(!status);
+      if (status) expect(out).toContain(`exited with ${status} without reporting a failed test`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -56,6 +56,10 @@ harness = false
 required-features = ["desktop"]
 
 [[test]]
+name = "relay_node_processes"
+required-features = ["server"]
+
+[[test]]
 name = "relay_two_node"
 required-features = ["server"]
 
