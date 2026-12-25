@@ -17,9 +17,8 @@ pub enum WorkScopeKind {
     /// The project assistant's wakes and briefs
     /// ([`crate::supervisor::assistant::assistant_scope`]).
     Assistant,
-    Telegram,
-    Discord,
-    Slack,
+    /// A messenger's owner conversation ([`crate::chat::adapter::ChannelAdapter::scope_owner`]).
+    Chat,
     SupervisorChat,
 }
 
@@ -32,12 +31,11 @@ impl WorkScopeKind {
             Some(Self::System)
         } else if *scope == crate::supervisor::assistant::assistant_scope() {
             Some(Self::Assistant)
-        } else if crate::chat::telegram::channel_of_scope(scope).is_some() {
-            Some(Self::Telegram)
-        } else if crate::chat::discord_supervisor::channel_of_scope(scope).is_some() {
-            Some(Self::Discord)
-        } else if scope.channel_key.starts_with("slack:") {
-            Some(Self::Slack)
+        } else if crate::chat::adapter::ADAPTERS
+            .iter()
+            .any(|adapter| adapter.scope_owner(scope).is_some())
+        {
+            Some(Self::Chat)
         } else if scope.channel_key.starts_with("chat:") {
             Some(Self::SupervisorChat)
         } else {
@@ -115,13 +113,8 @@ mod tests {
                 WorkScopeKind::Assistant,
                 crate::supervisor::assistant::assistant_scope(),
             ),
-            (WorkScopeKind::Telegram, crate::chat::telegram::scope("123")),
             (
-                WorkScopeKind::Discord,
-                crate::chat::discord_supervisor::scope("456"),
-            ),
-            (
-                WorkScopeKind::Slack,
+                WorkScopeKind::Chat,
                 ConversationScope {
                     project_id: Some("project".into()),
                     channel_key: "slack:T1:UBOT:C1:".into(),

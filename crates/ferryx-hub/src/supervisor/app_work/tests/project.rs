@@ -724,7 +724,7 @@ async fn router_keeps_app_calls_with_the_app_handler() {
             crate::supervisor::SupervisorRuntime::of_test_thread(),
         )),
     );
-    tools.register(WorkScopeKind::Slack, other.clone());
+    tools.register(WorkScopeKind::Chat, other.clone());
     let slack = ConversationScope {
         project_id: None,
         channel_key: "slack:T1:UBOT:D1:".into(),

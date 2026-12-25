@@ -43,3 +43,4 @@ pub mod turn_outcome;
 #[cfg(feature = "hub-slack")]
 pub mod turn_status;
 pub mod turns;
+pub mod work_tools;

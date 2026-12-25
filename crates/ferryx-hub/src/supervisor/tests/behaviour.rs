@@ -704,7 +704,7 @@ mod slack {
     use crate::chat::owner_turn::{Conversation, TEST_CONVERSATION};
     use crate::chat::slack::with_test_api;
     use crate::chat::slack_supervisor::route;
-    use crate::chat::telegram::ChatWorkTools;
+    use crate::chat::work_tools::ChatWorkTools;
     use crate::chat::slack_turn::{admit, handle, known_thread, AllowBots, SlackTurnConfig};
     use crate::chat::slack_web::mock::{serve_scripted, Calls};
     use crate::supervisor::scope::ConversationScope;

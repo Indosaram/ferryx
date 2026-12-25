@@ -6,7 +6,7 @@ use sqlx::SqlitePool;
 
 use super::adapter::{
     Abilities, Attachment, Capabilities, ChannelAdapter, Delivery, DeliveryError, ListenContext,
-    ChannelHealth, HealthProbe, Listener, Received, Secret,
+    ChannelHealth, HealthProbe, ScopeOwner, Listener, Received, Secret,
 };
 use super::intake::Incoming;
 use super::reply::PostedMessage;
@@ -15,6 +15,7 @@ use super::slack::{
     approval_blocks, deliver_omo, finish_outbox_post, outbox_chunks, post_chunk, publish_posted,
     SlackSend,
 };
+use crate::supervisor::scope::ConversationScope;
 use crate::config::{normalize_slack_home, slack_owner_from, HubConfig};
 #[cfg(feature = "hub-slack")]
 use crate::error::HubError;
@@ -160,6 +161,10 @@ impl ChannelAdapter for SlackChannel {
                     .collect()
             })
             .unwrap_or_default())
+    }
+
+    fn scope_owner(&self, scope: &ConversationScope) -> Option<ScopeOwner> {
+        scope.channel_key.starts_with("slack:").then_some(ScopeOwner::LiveTurn)
     }
 
     fn configured_owner<'a>(&self, config: &'a HubConfig) -> Option<&'a str> {

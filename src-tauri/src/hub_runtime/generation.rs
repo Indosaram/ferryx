@@ -677,20 +677,14 @@ pub(super) async fn spawn_generation(
     );
     #[cfg(any(feature = "hub-telegram", feature = "hub-discord", feature = "hub-slack"))]
     {
-        let mut chats = ferryx_hub::chat::telegram::ChatWorkTools::new(
+        let mut chats = ferryx_hub::chat::work_tools::ChatWorkTools::new(
             launch.hub.pool.clone(),
             Arc::clone(&supervisor),
         );
         if let Some(sessions) = &sessions {
             chats = chats.with_sessions(sessions.clone());
         }
-        let chats = std::sync::Arc::new(chats);
-        #[cfg(feature = "hub-telegram")]
-        router.register(WorkScopeKind::Telegram, chats.clone());
-        #[cfg(feature = "hub-discord")]
-        router.register(WorkScopeKind::Discord, chats.clone());
-        #[cfg(feature = "hub-slack")]
-        router.register(WorkScopeKind::Slack, chats);
+        router.register(WorkScopeKind::Chat, std::sync::Arc::new(chats));
     }
     // Every core turn's tools call this one router.
     ferryx_hub::supervisor::core_tools::install(std::sync::Arc::new(router));

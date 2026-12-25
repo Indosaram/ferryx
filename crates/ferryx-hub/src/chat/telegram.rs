@@ -55,7 +55,7 @@ use sqlx::SqlitePool;
 use super::adapter::{
     Abilities, Attachment, Capabilities, ChannelAdapter, Delivery, DeliveryError, LengthUnit,
     ListenContext, Listener, Received,
-    Secret, ChannelHealth, HealthProbe,
+    Secret, ChannelHealth, HealthProbe, ScopeOwner,
 };
 use super::approval::{answer_op, ApprovalClick};
 use super::intake::{intake, Incoming, Intake};
@@ -68,9 +68,7 @@ use crate::config::{telegram_owner_from, HubConfig};
 use crate::error::{HubError, Result};
 use crate::sessions::watch::ApprovalCard;
 use crate::supervisor::scope::ConversationScope;
-use crate::supervisor::session_tools::SessionTools;
-use crate::supervisor::work_call::{WorkToolCall, WorkToolHandler, WorkToolRejection, WorkToolRequest};
-use crate::supervisor::app_work::{AppWorkTools, OwnerChannel};
+use crate::supervisor::app_work::OwnerChannel;
 use crate::supervisor::obligations::{OpenRequest, Resume};
 use crate::supervisor::ChannelProvider;
 
@@ -397,21 +395,12 @@ pub(crate) fn owner_channel(chat_id: &str) -> OwnerChannel {
 }
 
 /// The same chat for a message its owner forwarded: someone else's words, so the turn reads
-/// and reports status only ([`forwarded_allows`]).
+/// and reports status only ([`super::work_tools`]).
 pub(crate) fn quoted_channel(chat_id: &str) -> OwnerChannel {
     OwnerChannel {
         owner_authored: false,
         ..owner_channel(chat_id)
     }
-}
-
-/// What a forwarded (quoted) turn may call: reading and status. Starting work, answering a
-/// prompt, typing into or stopping a session are the owner's own decisions.
-fn forwarded_allows(call: &WorkToolCall) -> bool {
-    matches!(
-        call,
-        WorkToolCall::Status { .. } | WorkToolCall::ListSessions | WorkToolCall::ReadSession { .. }
-    )
 }
 
 /// The conversation scope of the private chat `chat_id`: no project, `telegram:<chat id>`.
@@ -424,87 +413,6 @@ pub(crate) fn channel_of_scope(scope: &ConversationScope) -> Option<OwnerChannel
     let chat = scope.channel_key.strip_prefix(CHANNEL_PREFIX)?;
     let numeric = !chat.is_empty() && chat.bytes().all(|byte| byte.is_ascii_digit());
     (scope.project_id.is_none() && numeric).then(|| owner_channel(chat))
-}
-
-/// The typed work tools of Telegram, Discord and Slack owner conversations. A request of a
-/// `telegram:<chat id>`, `discord:<channel id>` or `slack:...` scope is
-/// answered by the app's handler on that chat's channel ([`AppWorkTools`]): the same
-/// scope-to-actor path as the app and the hub's own events, acting only for the live Telegram
-/// turn the request carries. Every other scope is refused.
-pub struct ChatWorkTools {
-    pool: SqlitePool,
-    /// The hub generation the tools act in (its turns and its admissions).
-    runtime: Arc<crate::supervisor::SupervisorRuntime>,
-    sessions: Option<Arc<SessionTools>>,
-}
-
-impl ChatWorkTools {
-    pub fn new(pool: SqlitePool, runtime: Arc<crate::supervisor::SupervisorRuntime>) -> Self {
-        Self {
-            pool,
-            runtime,
-            sessions: None,
-        }
-    }
-
-    /// Serves the session tools (list, read, answer, send, stop) too.
-    pub fn with_sessions(mut self, sessions: Arc<SessionTools>) -> Self {
-        self.sessions = Some(sessions);
-        self
-    }
-}
-
-#[async_trait]
-impl WorkToolHandler for ChatWorkTools {
-    async fn handle(
-        &self,
-        request: WorkToolRequest,
-    ) -> std::result::Result<Value, WorkToolRejection> {
-        // A Slack conversation has a thread identity, so only its live turn names its channel.
-        if request.scope.channel_key.starts_with("slack:") {
-            let Some(live) =
-                crate::supervisor::app_work::live_turn_channel(self.runtime.turns(), request.turn)
-                    .filter(|live| live.channel_key == request.scope.channel_key)
-            else {
-                return Err(WorkToolRejection::new(
-                    "SUPERVISOR_WORK_SCOPE",
-                    "no authenticated owner message is in flight for this conversation turn",
-                ));
-            };
-            let mut tools = AppWorkTools::on(self.pool.clone(), Arc::clone(&self.runtime), live);
-            if let Some(sessions) = &self.sessions {
-                tools = tools.with_sessions(sessions.clone());
-            }
-            return tools.handle(request).await;
-        }
-        // A Discord owner channel (`discord:<channel id>`) takes the same path: the owner chats
-        // share one scope-to-actor handler, registered separately for both kinds by the router.
-        let Some(channel) = channel_of_scope(&request.scope)
-            .or_else(|| super::discord_supervisor::channel_of_scope(&request.scope))
-        else {
-            return Err(WorkToolRejection::new(
-                "SUPERVISOR_WORK_SCOPE",
-                "no authenticated owner message is in flight for this conversation turn",
-            ));
-        };
-        // The live turn says whether this is the owner's own message or one he forwarded.
-        let channel =
-            crate::supervisor::app_work::live_turn_channel(self.runtime.turns(), request.turn)
-                .filter(|live| live.channel_key == channel.channel_key)
-                .unwrap_or(channel);
-        if !channel.owner_authored && !forwarded_allows(&request.call) {
-            return Err(WorkToolRejection::new(
-                "SUPERVISOR_WORK_SCOPE",
-                "a forwarded message is quoted text from someone else: it can read and report \
-                 status, not start, hand over, pause, resume or answer anything",
-            ));
-        }
-        let mut tools = AppWorkTools::on(self.pool.clone(), Arc::clone(&self.runtime), channel);
-        if let Some(sessions) = &self.sessions {
-            tools = tools.with_sessions(sessions.clone());
-        }
-        tools.handle(request).await
-    }
 }
 
 /// `ap:<prompt_id>:<index>`, refused when it would exceed Telegram's 64-byte `callback_data`
@@ -1690,6 +1598,10 @@ impl ChannelAdapter for TelegramAdapter {
         true
     }
 
+    fn scope_owner(&self, scope: &ConversationScope) -> Option<ScopeOwner> {
+        channel_of_scope(scope).map(|_| ScopeOwner::Chat)
+    }
+
     fn configured_owner<'a>(&self, config: &'a HubConfig) -> Option<&'a str> {
         config.setting(CONFIG_OWNER_KEY)
     }
@@ -2381,6 +2293,10 @@ pub(crate) mod stub_tests {
 
     use super::super::owner_turn::{Conversation, ENGINE_UNAVAILABLE_NOTICE};
     use super::*;
+    use crate::chat::work_tools::ChatWorkTools;
+    use crate::supervisor::work_call::{
+        WorkToolCall, WorkToolHandler, WorkToolRejection, WorkToolRequest,
+    };
     use crate::agent_control::{AgentOp, RecordingControl};
     use crate::supervisor::fake_core_host;
     use crate::supervisor::system_work::tests::{owner_pool, owner_pool_on, OWNER};

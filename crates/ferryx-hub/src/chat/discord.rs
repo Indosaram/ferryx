@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use super::adapter::{
     split_text, Abilities, Attachment, Capabilities, ChannelAdapter, Delivery, DeliveryError,
-    LengthUnit, ListenContext, Listener, Received, Secret, ChannelHealth, HealthProbe,
+    LengthUnit, ListenContext, Listener, Received, Secret, ChannelHealth, HealthProbe, ScopeOwner,
 };
 use super::approval::{parse_omon_approval, ApprovalClick};
 use super::intake::{intake, keep, Incoming, Intake};
@@ -13,6 +13,7 @@ use super::reply::PostedMessage;
 use super::session::SessionKey;
 use super::slack::SlackSend;
 use super::router::Inbound;
+use crate::supervisor::scope::ConversationScope;
 use crate::config::{normalize_channel_home, secret_from_env, HubConfig};
 use crate::error::{HubError, Result};
 use crate::supervisor::ChannelProvider;
@@ -1149,6 +1150,10 @@ impl ChannelAdapter for DiscordAdapter {
             configured,
             ..ChannelHealth::default()
         }
+    }
+
+    fn scope_owner(&self, scope: &ConversationScope) -> Option<ScopeOwner> {
+        crate::chat::discord_supervisor::channel_of_scope(scope).map(|_| ScopeOwner::Chat)
     }
 
     fn configured_owner<'a>(&self, config: &'a HubConfig) -> Option<&'a str> {

@@ -16,6 +16,7 @@ use super::reply::PostedMessage;
 use super::router::ProfileRouter;
 use super::session::SessionKey;
 use super::slack::SlackSend;
+use crate::supervisor::scope::ConversationScope;
 use crate::agent_control::AgentControl;
 use crate::config::HubConfig;
 use crate::error::{HubError, Result};
@@ -144,6 +145,15 @@ pub struct Secret {
     pub file: &'static str,
     /// What every valid value starts with; empty for any value.
     pub prefix: &'static str,
+}
+
+/// Where the channel of a supervisor conversation comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeOwner {
+    /// The scope names the chat itself.
+    Chat,
+    /// The scope names a thread: only its live turn names the channel.
+    LiveTurn,
 }
 
 /// What a messenger's hub status entry is read from.
@@ -353,6 +363,13 @@ pub trait ChannelAdapter: Send + Sync {
     /// lane as the inbound message it answers. `owner_id` is the owner's user id here.
     fn bound_session(&self, channel: &str, thread: Option<String>, owner_id: &str) -> SessionKey {
         SessionKey::new(self.id(), None::<String>, channel, thread, owner_id)
+    }
+
+    /// How a supervisor conversation scope of this messenger names its channel; `None` for a
+    /// scope that is not its own.
+    fn scope_owner(&self, scope: &ConversationScope) -> Option<ScopeOwner> {
+        let _ = scope;
+        None
     }
 
     /// Whether the owner's private chat here is the lead itself, with nothing to look up.

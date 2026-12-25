@@ -883,7 +883,7 @@ pub(crate) mod tests {
                 crate::supervisor::SupervisorRuntime::of_test_thread(),
             )),
         );
-        tools.register(WorkScopeKind::Slack, other_handler.clone());
+        tools.register(WorkScopeKind::Chat, other_handler.clone());
         let submit = WorkToolCall::Submit {
             title: "ship it".into(),
             requirements: vec!["tests pass | check: command [\"cargo\",\"test\"]".into()],
