@@ -1,10 +1,10 @@
-//! The supervisor's work tools for any core harness: one tool table, a per-turn credential, and
-//! the call into the same [`WorkToolHandler`] every other conversation engine uses. A harness
+//! The supervisor's work tools for any core harness: one tool table, a credential per
+//! conversation thread that acts only while the conversation has a live turn, and the call into
+//! the same [`WorkToolHandler`] every other conversation engine uses. A harness
 //! with MCP gets the table as an MCP server ([`crate::mcp::dispatch_core`]); one without gets
 //! the same calls as `core-tools` subcommands. Both send [`envelope`] to the running hub.
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -16,14 +16,12 @@ use crate::meta::mhc_supervisor::{
     parse_work_call, WorkToolHandler, WorkToolRejection, WorkToolRequest,
 };
 
-/// The environment variable a turn's credential travels in.
+/// The environment variable a thread's credential travels in.
 pub const CREDENTIAL_ENV: &str = "FERRYX_CORE_CREDENTIAL";
 /// The member of a supervisor request envelope that carries a tool call.
 pub const ENVELOPE_KEY: &str = "workTool";
 /// The subcommand, offered by both Ferryx executables, that serves these tools.
 pub const SUBCOMMAND: &str = "core-tools";
-/// A credential whose turn was never revoked expires after this; longer than a core turn.
-const CREDENTIAL_TTL: Duration = Duration::from_secs(31 * 60);
 
 /// One supervisor tool: `action` is the work request's action, and only the arguments its
 /// schema names are passed on (anything else a model adds, an actor included, is dropped).
@@ -178,21 +176,9 @@ impl Grants {
     }
 }
 
-/// What a turn's credential stands for.
-#[derive(Debug, Clone)]
-pub struct TurnGrant {
-    /// The conversation turn's token; the work handlers act only while that turn is live.
-    pub turn: u64,
-    pub scope: ConversationScope,
-    /// Who the turn answers, for the hub's log. The handlers derive the acting owner from the
-    /// live turn.
-    pub actor: String,
-    pub grants: Grants,
-}
-
-/// What a core turn is handed: MCP servers for a harness that takes them, the environment of
-/// its process, and the commands to name to a harness without MCP.
-#[derive(Debug, Clone, Default)]
+/// What a core thread is handed: the MCP server for a harness that takes one, or the environment
+/// of its process and the commands to name to a harness without MCP.
+#[derive(Clone, Default)]
 pub struct IssuedTools {
     pub mcp: Vec<McpServer>,
     pub env: Vec<(String, String)>,
@@ -206,19 +192,31 @@ pub struct Answer {
     pub mutated: bool,
 }
 
-struct Held {
-    grant: TurnGrant,
-    expires: Instant,
+/// The conversation a thread's credential belongs to.
+#[derive(Clone)]
+struct Binding {
+    scope: ConversationScope,
+    /// The core harness, for the hub's log. The handlers derive the acting owner from the live
+    /// turn.
+    actor: String,
+}
+
+#[derive(Clone)]
+struct Live {
+    turn: u64,
+    grants: Grants,
 }
 
 #[derive(Default)]
 struct State {
     handler: Option<Arc<dyn WorkToolHandler>>,
-    /// By the credential's SHA-256; the credential itself is never kept.
-    held: HashMap<[u8; 32], Held>,
+    /// By the credential's SHA-256; the credential itself is not kept here.
+    bound: HashMap<[u8; 32], Binding>,
+    /// The running turn of each conversation, by [`ConversationScope::key`].
+    live: HashMap<String, Live>,
 }
 
-/// The live credentials of one hub and the handler their calls go to.
+/// The bound credentials and live turns of one hub, and the handler their calls go to.
 #[derive(Default)]
 pub struct Registry(Mutex<State>);
 
@@ -229,14 +227,38 @@ pub fn hub() -> &'static Registry {
     &HUB
 }
 
-/// Takes the hub generation's work handler; credentials of an earlier generation end.
+/// Takes the hub generation's work handler.
 pub fn install(handler: Arc<dyn WorkToolHandler>) {
     HUB.install(handler);
 }
 
-/// Mints the turn's credential. It lives until [`revoke`], a hub restart or its expiry.
-pub fn issue(grant: TurnGrant) -> IssuedTools {
-    let env = vec![(CREDENTIAL_ENV.to_owned(), HUB.mint(grant, Instant::now()))];
+/// A secret for a new core thread. The caller keeps it in private storage, because the harness
+/// is handed the same value again whenever its runner is restarted.
+pub fn new_credential() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+/// Makes `credential` the only one of `scope`'s conversation; an earlier thread's ends.
+pub fn bind(credential: &str, scope: &ConversationScope, actor: &str) {
+    HUB.bind(credential, scope, actor);
+}
+
+/// Lets the conversation's credential act in the live turn `turn` until [`end_turn`].
+pub fn begin_turn(scope: &ConversationScope, turn: u64, grants: Grants) {
+    HUB.begin_turn(scope, turn, grants);
+}
+
+pub fn end_turn(turn: u64) {
+    HUB.end_turn(turn);
+}
+
+/// How `credential` is handed to a harness.
+pub fn tools(credential: &str) -> IssuedTools {
+    let env = vec![(CREDENTIAL_ENV.to_owned(), credential.to_owned())];
     match std::env::current_exe() {
         Ok(path) => {
             let executable = path.to_string_lossy().into_owned();
@@ -246,6 +268,7 @@ pub fn issue(grant: TurnGrant) -> IssuedTools {
                     name: "ferryx-supervisor".to_owned(),
                     command: executable,
                     args: vec![SUBCOMMAND.to_owned(), "mcp".to_owned()],
+                    env: env.clone(),
                 }],
                 env,
             }
@@ -259,11 +282,6 @@ pub fn issue(grant: TurnGrant) -> IssuedTools {
             }
         }
     }
-}
-
-/// Ends every credential of `turn`.
-pub fn revoke(turn: u64) {
-    HUB.revoke(turn);
 }
 
 fn instructions(executable: &str) -> String {
@@ -295,59 +313,52 @@ impl Registry {
     }
 
     pub fn install(&self, handler: Arc<dyn WorkToolHandler>) {
-        let mut state = self.state();
-        state.handler = Some(handler);
-        state.held.clear();
+        self.state().handler = Some(handler);
     }
 
-    fn mint(&self, grant: TurnGrant, now: Instant) -> String {
-        let credential = format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        );
+    fn bind(&self, credential: &str, scope: &ConversationScope, actor: &str) {
         let mut state = self.state();
-        state.held.retain(|_, held| held.expires > now);
-        state.held.insert(
-            digest(&credential),
-            Held {
-                grant,
-                expires: now + CREDENTIAL_TTL,
+        state.bound.retain(|_, binding| binding.scope != *scope);
+        state.bound.insert(
+            digest(credential),
+            Binding {
+                scope: scope.clone(),
+                actor: actor.to_owned(),
             },
         );
-        credential
     }
 
-    fn revoke(&self, turn: u64) {
-        self.state().held.retain(|_, held| held.grant.turn != turn);
+    fn begin_turn(&self, scope: &ConversationScope, turn: u64, grants: Grants) {
+        self.state()
+            .live
+            .insert(scope.key(), Live { turn, grants });
+    }
+
+    fn end_turn(&self, turn: u64) {
+        self.state().live.retain(|_, live| live.turn != turn);
     }
 
     /// Serves the value under [`ENVELOPE_KEY`].
     pub async fn dispatch(&self, call: &Value) -> Result<Answer, RequestFailure> {
-        self.dispatch_at(call, Instant::now()).await
-    }
-
-    async fn dispatch_at(&self, call: &Value, now: Instant) -> Result<Answer, RequestFailure> {
         let credential = call["credential"].as_str().unwrap_or_default();
-        let (grant, handler) = {
+        let (binding, live, handler) = {
             let state = self.state();
-            let grant = state
-                .held
-                .get(&digest(credential))
-                .filter(|held| held.expires > now)
-                .map(|held| held.grant.clone())
-                .ok_or_else(|| {
-                    RequestFailure::new(
-                        "UNAUTHORIZED",
-                        "the turn credential is unknown, expired or its turn has ended",
-                    )
-                })?;
-            (grant, state.handler.clone())
+            let held = state.bound.get(&digest(credential)).and_then(|binding| {
+                let live = state.live.get(&binding.scope.key())?;
+                Some((binding.clone(), live.clone()))
+            });
+            let (binding, live) = held.ok_or_else(|| {
+                RequestFailure::new(
+                    "UNAUTHORIZED",
+                    "the credential is unknown or its conversation has no running turn",
+                )
+            })?;
+            (binding, live, state.handler.clone())
         };
         let Some(name) = call["tool"].as_str() else {
             let tools: Vec<Value> = TOOLS
                 .iter()
-                .filter(|tool| grant.grants.allows(tool.name))
+                .filter(|tool| live.grants.allows(tool.name))
                 .map(CoreTool::declaration)
                 .collect();
             return Ok(Answer {
@@ -357,7 +368,7 @@ impl Registry {
         };
         let tool = TOOLS
             .iter()
-            .find(|tool| tool.name == name && grant.grants.allows(name))
+            .find(|tool| tool.name == name && live.grants.allows(name))
             .ok_or_else(|| {
                 RequestFailure::new("FORBIDDEN", "this turn was not granted that tool")
             })?;
@@ -371,12 +382,12 @@ impl Registry {
             &json!({"action": tool.action, "payload": tool.accepted(&call["arguments"])}),
         )
         .map_err(refused)?;
-        tracing::info!(tool = tool.name, actor = %grant.actor, turn = grant.turn, "core tool call");
+        tracing::info!(tool = tool.name, actor = %binding.actor, turn = live.turn, "core tool call");
         let value = handler
             .handle(WorkToolRequest {
                 request_id: uuid::Uuid::new_v4().to_string(),
-                scope: grant.scope,
-                turn: Some(grant.turn),
+                scope: binding.scope,
+                turn: Some(live.turn),
                 engine_corrects: true,
                 call: work,
             })
@@ -429,13 +440,11 @@ mod tests {
         (registry, recording)
     }
 
-    fn grant(scope: ConversationScope) -> TurnGrant {
-        TurnGrant {
-            turn: 7,
-            scope,
-            actor: "harness-nobody-knows".to_owned(),
-            grants: Grants::All,
-        }
+    fn thread(registry: &Registry, scope: &ConversationScope, turn: u64) -> String {
+        let credential = new_credential();
+        registry.bind(&credential, scope, "harness-nobody-knows");
+        registry.begin_turn(scope, turn, Grants::All);
+        credential
     }
 
     fn app() -> ConversationScope {
@@ -451,7 +460,7 @@ mod tests {
     #[tokio::test]
     async fn an_unseen_harness_submits_work_and_stops_a_session() {
         let (registry, recording) = hub_with_app_tools();
-        let credential = registry.mint(grant(app()), Instant::now());
+        let credential = thread(&registry, &app(), 7);
         let submitted = call(
             &registry,
             &credential,
@@ -475,25 +484,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_ended_expired_or_foreign_credential_is_refused() {
+    async fn a_credential_acts_only_during_its_conversations_turn() {
         let (registry, recording) = hub_with_app_tools();
-        let now = Instant::now();
         let status =
             |credential: &str| json!({"credential": credential, "tool": "supervisor_status"});
-        let ended = registry.mint(grant(app()), now);
-        registry.revoke(7);
-        let expired = registry.mint(grant(app()), now);
-        let late = registry
-            .dispatch_at(&status(&expired), now + CREDENTIAL_TTL)
-            .await;
-        assert_eq!(late.expect_err("expired").code, "UNAUTHORIZED");
-        let other_hub = Registry::default().mint(grant(app()), now);
-        for credential in [ended.as_str(), other_hub.as_str(), ""] {
-            let refused = registry.dispatch(&status(credential)).await;
+        let credential = thread(&registry, &app(), 7);
+        registry.end_turn(7);
+        let between = registry.dispatch(&status(&credential)).await;
+        assert_eq!(between.expect_err("between turns").code, "UNAUTHORIZED");
+        registry.begin_turn(&app(), 8, Grants::All);
+        registry.dispatch(&status(&credential)).await.expect("next turn");
+        let replaced = thread(&registry, &app(), 9);
+        let other_hub = thread(&Registry::default(), &app(), 9);
+        for stale in [credential.as_str(), other_hub.as_str(), ""] {
+            let refused = registry.dispatch(&status(stale)).await;
             assert_eq!(refused.expect_err("refused").code, "UNAUTHORIZED");
         }
+        registry.dispatch(&status(&replaced)).await.expect("new thread");
+        recording.0.lock().expect("lock").clear();
         let system = crate::supervisor::system_work::system_scope();
-        let other_scope = registry.mint(grant(system), now);
+        let other_scope = thread(&registry, &system, 10);
         let refused = registry.dispatch(&status(&other_scope)).await;
         assert_eq!(refused.expect_err("scope").code, "SUPERVISOR_WORK_SCOPE");
         assert!(recording.0.lock().expect("lock").is_empty());
