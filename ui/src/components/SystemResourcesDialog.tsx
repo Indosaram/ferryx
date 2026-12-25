@@ -112,6 +112,15 @@ type ProcessKillTarget = {
   readonly process: ProcessResourceInfo;
 };
 
+/** Keeps Tab and Shift+Tab inside a confirmation: focus wraps around its enabled buttons. */
+function wrapTabWithin(event: KeyboardEvent, container: HTMLElement) {
+  const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>("button:not([disabled])"));
+  const index = buttons.findIndex((button) => button === document.activeElement);
+  const next = event.shiftKey ? (index <= 0 ? buttons.length - 1 : index - 1) : (index + 1) % buttons.length;
+  event.preventDefault();
+  (buttons[next] ?? container).focus();
+}
+
 type MachineEntry = {
   readonly machineKey: string;
   readonly title: string;
@@ -1734,6 +1743,10 @@ export function SystemResourcesDialog({
   const killingProcessRef = useRef(false);
   const killCancelRef = useRef<HTMLButtonElement>(null);
   const processKillCancelRef = useRef<HTMLButtonElement>(null);
+  /** The open kill confirmation, session or process. */
+  const confirmRef = useRef<HTMLDivElement>(null);
+  /** What asked for the confirmation; focus returns there when it closes. */
+  const confirmOpenerRef = useRef<HTMLElement | null>(null);
   const localReqIdRef = useRef(0);
   const pairedReqIdRef = useRef<Map<string, number>>(new Map());
   const sshReqIdRef = useRef<Map<string, number>>(new Map());
@@ -2165,16 +2178,36 @@ export function SystemResourcesDialog({
     });
   }, []);
 
-  const handleRequestKill = useCallback((session: SessionResourceUsage) => {
-    setKillError(null);
-    setKillTarget(session);
+  const rememberConfirmOpener = useCallback(() => {
+    const active = document.activeElement;
+    confirmOpenerRef.current =
+      active instanceof HTMLElement && dialogRef.current?.contains(active) ? active : null;
   }, []);
 
+  const handleRequestKill = useCallback((session: SessionResourceUsage) => {
+    if (killingRef.current || killingProcessRef.current) return;
+    rememberConfirmOpener();
+    setKillError(null);
+    setKillTarget(session);
+  }, [rememberConfirmOpener]);
+
   const handleRequestKillProcess = useCallback((target: ProcessKillTarget) => {
-    if (target.process.protected) return;
+    if (target.process.protected || killingRef.current || killingProcessRef.current) return;
+    rememberConfirmOpener();
     setProcessKillError(null);
     setProcessKillTarget(target);
-  }, []);
+  }, [rememberConfirmOpener]);
+
+  const confirming = killTarget !== null || processKillTarget !== null;
+  useEffect(() => {
+    if (!confirming) return;
+    return () => {
+      const opener = confirmOpenerRef.current;
+      confirmOpenerRef.current = null;
+      if (opener?.isConnected) opener.focus();
+      else dialogRef.current?.focus();
+    };
+  }, [confirming]);
 
   useEffect(() => {
     if (killTarget) killCancelRef.current?.focus();
@@ -2201,6 +2234,8 @@ export function SystemResourcesDialog({
         throw { code: "HOST_UNAVAILABLE", message: "Host target unavailable." };
       }
       if (!alive.current) return;
+      // The killed row is about to leave the list, so focus goes to the dialog instead.
+      confirmOpenerRef.current = null;
       setProcessKillTarget(null);
       setProcessRefreshNonce((prev) => ({
         ...prev,
@@ -2237,6 +2272,7 @@ export function SystemResourcesDialog({
     try {
       await killSession(killTarget.sessionId);
       if (!alive.current) return;
+      confirmOpenerRef.current = null;
       setKillTarget(null);
       void refresh();
     } catch (cause) {
@@ -2249,6 +2285,10 @@ export function SystemResourcesDialog({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Tab" && confirmRef.current) {
+        wrapTabWithin(event, confirmRef.current);
+        return;
+      }
       if (event.key !== "Escape") return;
       if (processKillTarget) {
         event.preventDefault();
@@ -2471,9 +2511,10 @@ export function SystemResourcesDialog({
         aria-modal="true"
         aria-label="System resources"
         data-testid="system-resources-dialog"
+        tabIndex={-1}
         className={floatingSurface(
           cn(
-            "relative flex h-[82vh] max-h-[760px] w-full max-w-5xl flex-col overflow-hidden rounded-xl motion-reduce:animate-none",
+            "relative flex outline-none h-[82vh] max-h-[760px] w-full max-w-5xl flex-col overflow-hidden rounded-xl motion-reduce:animate-none",
             closing
               ? "animate-out fade-out-0 zoom-out-[0.96] fill-mode-forwards duration-quick ease-out-expo"
               : "animate-in fade-in-0 zoom-in-[0.96] duration-base ease-out-expo",
@@ -2766,10 +2807,12 @@ export function SystemResourcesDialog({
         {killTarget ? (
           <div className="absolute inset-0 z-10 flex items-center justify-center bg-black/50 p-6">
             <div
+              ref={confirmRef}
               role="alertdialog"
               aria-modal="true"
               aria-label="Kill session"
-              className={floatingSurface("w-full max-w-sm rounded-xl p-4")}
+              tabIndex={-1}
+              className={floatingSurface("w-full max-w-sm rounded-xl p-4 outline-none")}
             >
               <h2 className="truncate text-sm font-semibold text-foreground">
                 Kill{" "}
@@ -2808,10 +2851,12 @@ export function SystemResourcesDialog({
         {processKillTarget ? (
           <div className="absolute inset-0 z-10 flex items-center justify-center bg-black/50 p-6">
             <div
+              ref={confirmRef}
               role="alertdialog"
               aria-modal="true"
               aria-label="Kill process"
-              className={floatingSurface("w-full max-w-sm rounded-xl p-4")}
+              tabIndex={-1}
+              className={floatingSurface("w-full max-w-sm rounded-xl p-4 outline-none")}
             >
               <h2 className="truncate text-sm font-semibold text-foreground">
                 Kill {displaySafeText(processKillTarget.process.name) || `pid-${processKillTarget.process.pid}`} (PID {processKillTarget.process.pid})?

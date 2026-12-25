@@ -241,6 +241,23 @@ describe("SystemResourcesDialog", () => {
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
   });
 
+  it("keeps Tab inside the session confirmation and returns focus to the button that opened it", async () => {
+    fetchSystemResources.mockResolvedValue(snapshot);
+    render(<SystemResourcesDialog onClose={() => undefined} killSession={vi.fn(async () => undefined)} />);
+    await screen.findAllByTestId("resource-session-row");
+
+    const opener = screen.getByRole("button", { name: "Kill session backend-1" });
+    opener.focus();
+    fireEvent.click(opener);
+    const confirm = screen.getByRole("alertdialog", { name: "Kill session" });
+    const cancel = within(confirm).getByRole("button", { name: "Cancel" });
+    fireEvent.keyDown(cancel, { key: "Tab", shiftKey: true });
+    expect(within(confirm).getByRole("button", { name: "Kill session" })).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(opener).toHaveFocus();
+  });
+
   it("keeps the confirmation open and shows the failure when the kill is refused", async () => {
     fetchSystemResources.mockResolvedValue(snapshot);
     const killSession = vi.fn(async () => { throw { code: "SESSION_NOT_FOUND", message: "session already gone" }; });
@@ -1253,6 +1270,51 @@ describe("SystemResourcesDialog process viewer and kill", () => {
       finishKill();
     });
     await waitFor(() => expect(screen.queryByRole("alertdialog", { name: "Kill process" })).not.toBeInTheDocument());
+  });
+
+  it("keeps Tab inside the process confirmation and returns focus to the button that opened it", async () => {
+    fetchSystemResources.mockResolvedValue(snapshot);
+    fetchSystemProcesses.mockResolvedValue(localProcs);
+    let finishKill!: () => void;
+    killSystemProcess.mockImplementation(
+      () => new Promise<void>((resolve) => {
+        finishKill = resolve;
+      }),
+    );
+    render(<SystemResourcesDialog onClose={() => undefined} />);
+    await screen.findAllByTestId("resource-session-row");
+    fireEvent.click(screen.getByRole("tab", { name: /Processes/ }));
+    await screen.findAllByTestId("resource-process-row");
+
+    const opener = screen.getByRole("button", { name: "Kill process cargo (4299)" });
+    opener.focus();
+    fireEvent.click(opener);
+    const confirm = screen.getByRole("alertdialog", { name: "Kill process" });
+    const cancel = within(confirm).getByRole("button", { name: "Cancel" });
+    const kill = within(confirm).getByRole("button", { name: "Kill process" });
+    expect(cancel).toHaveFocus();
+    fireEvent.keyDown(cancel, { key: "Tab", shiftKey: true });
+    expect(kill).toHaveFocus();
+    fireEvent.keyDown(kill, { key: "Tab" });
+    expect(cancel).toHaveFocus();
+    fireEvent.click(cancel);
+    expect(opener).toHaveFocus();
+
+    // While the kill runs, both buttons are disabled and another row cannot take over the confirmation.
+    fireEvent.click(opener);
+    const pending = screen.getByRole("alertdialog", { name: "Kill process" });
+    fireEvent.click(within(pending).getByRole("button", { name: "Kill process" }));
+    fireEvent.keyDown(document.body, { key: "Tab" });
+    expect(pending).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Kill process worker-daemon (9001)" }));
+    expect(pending).toHaveTextContent("Kill cargo (PID 4299)?");
+
+    // The killed row leaves the list, so focus lands on the dialog.
+    await act(async () => {
+      finishKill();
+    });
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "System resources" })).toHaveFocus();
   });
 
   it("shows repair-required notice for paired hosts and polls them less often", async () => {
