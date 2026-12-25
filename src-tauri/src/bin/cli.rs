@@ -47,6 +47,13 @@ fn main() -> std::process::ExitCode {
     if args.get(1).map(String::as_str) == Some("vault") {
         return ferryx_lib::vault::cli::run_vault_cli(&args);
     }
+    // A core turn's tools, before the host prefix for the same reason: `core-tools mcp` would
+    // otherwise read as `<host=core-tools> mcp`.
+    if args.get(1).map(String::as_str) == Some("core-tools") {
+        if let Some(code) = dispatch::run_shared_command(&args) {
+            std::process::exit(code);
+        }
+    }
     // `ferryx-cli <host> <group> ...`: the paired host may lead, and a group that cannot
     // reach one is refused here instead of running against this machine under a host name.
     let args = match ferryx_lib::cli::host_ref::apply_host_prefix(&args) {

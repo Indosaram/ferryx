@@ -837,79 +837,84 @@ pub(super) async fn spawn_generation(
             )
         })
     });
+    // Each conversation scope has exactly one work-tool handler, registered with the router:
+    // the app conversation (`AppWorkTools`, independent of Slack), the hub's own events in the
+    // system scope (`SystemWorkTools`), the owner's Telegram and Discord chats
+    // (`TelegramWorkTools`), and Slack owner conversations (the Slack handler, which acts only
+    // for the authenticated Slack turn in flight). A scope with no handler is refused.
+    use ferryx_hub::meta::mhc_supervisor::{WorkScopeKind, WorkToolRouter};
+    let sessions = panel_autonomy::session_tools();
+    let mut work_tools = ferryx_hub::supervisor::app_work::AppWorkTools::new(
+        launch.hub.pool.clone(),
+        Arc::clone(&supervisor),
+    );
+    let mut system_tools = ferryx_hub::supervisor::system_work::SystemWorkTools::new(
+        launch.hub.pool.clone(),
+        Arc::clone(&supervisor),
+    );
+    // Project wakes and briefs converse in their own scope with the hub-event tools.
+    let mut assistant_tools = ferryx_hub::supervisor::assistant::AssistantWorkTools::new(
+        launch.hub.pool.clone(),
+        Arc::clone(&supervisor),
+    );
+    let mut supervisor_chat_tools =
+        ferryx_hub::supervisor::app_work::SupervisorChatWorkTools::new(
+            launch.hub.pool.clone(),
+            Arc::clone(&supervisor),
+        );
+    if let Some(sessions) = &sessions {
+        work_tools = work_tools.with_sessions(sessions.clone());
+        system_tools = system_tools.with_sessions(sessions.clone());
+        assistant_tools = assistant_tools.with_sessions(sessions.clone());
+        supervisor_chat_tools = supervisor_chat_tools.with_sessions(sessions.clone());
+    }
+    let mut router = WorkToolRouter::default();
+    router.register(WorkScopeKind::App, std::sync::Arc::new(work_tools));
+    router.register(WorkScopeKind::System, std::sync::Arc::new(system_tools));
+    router.register(
+        WorkScopeKind::Assistant,
+        std::sync::Arc::new(assistant_tools),
+    );
+    router.register(
+        WorkScopeKind::SupervisorChat,
+        std::sync::Arc::new(supervisor_chat_tools),
+    );
+    #[cfg(any(feature = "hub-telegram", feature = "hub-discord"))]
+    {
+        let mut chats = ferryx_hub::chat::telegram::TelegramWorkTools::new(
+            launch.hub.pool.clone(),
+            Arc::clone(&supervisor),
+        );
+        if let Some(sessions) = &sessions {
+            chats = chats.with_sessions(sessions.clone());
+        }
+        let chats = std::sync::Arc::new(chats);
+        #[cfg(feature = "hub-telegram")]
+        router.register(WorkScopeKind::Telegram, chats.clone());
+        #[cfg(feature = "hub-discord")]
+        router.register(WorkScopeKind::Discord, chats);
+    }
+    #[cfg(feature = "hub-slack")]
+    {
+        let mut slack = ferryx_hub::chat::slack_supervisor::SlackWorkTools::new(
+            launch.hub.pool.clone(),
+            Arc::clone(&supervisor),
+        );
+        if let Some(sessions) = sessions {
+            slack = slack.with_sessions(sessions);
+        }
+        router.register(WorkScopeKind::Slack, std::sync::Arc::new(slack));
+    }
+    // Every conversation engine calls the same router: a core turn's tools and, when it is
+    // configured, the mhc engine.
+    let router: std::sync::Arc<dyn ferryx_hub::meta::mhc_supervisor::WorkToolHandler> =
+        std::sync::Arc::new(router);
+    ferryx_hub::supervisor::core_tools::install(std::sync::Arc::clone(&router));
     if let Some(runtime) = &mhc_supervisor {
         tracing::info!(cwd = %runtime.profile().cwd().display(), "mhc supervisor engine is configured");
         // Every engine call (decision, convergence, conversation, ingest) is recorded with its
         // cause and usage in this hub's `supervisor_model_calls`.
-        // Each conversation scope has exactly one work-tool handler, registered with the router:
-        // the app conversation (`AppWorkTools`, independent of Slack), the hub's own events in the
-        // system scope (`SystemWorkTools`), the owner's Telegram and Discord chats
-        // (`TelegramWorkTools`), and Slack owner conversations (the Slack handler, which acts only
-        // for the authenticated Slack turn in flight). A scope with no handler is refused.
-        use ferryx_hub::meta::mhc_supervisor::{WorkScopeKind, WorkToolRouter};
-        let sessions = panel_autonomy::session_tools();
-        let mut work_tools = ferryx_hub::supervisor::app_work::AppWorkTools::new(
-            launch.hub.pool.clone(),
-            Arc::clone(&supervisor),
-        );
-        let mut system_tools = ferryx_hub::supervisor::system_work::SystemWorkTools::new(
-            launch.hub.pool.clone(),
-            Arc::clone(&supervisor),
-        );
-        // Project wakes and briefs converse in their own scope with the hub-event tools.
-        let mut assistant_tools = ferryx_hub::supervisor::assistant::AssistantWorkTools::new(
-            launch.hub.pool.clone(),
-            Arc::clone(&supervisor),
-        );
-        let mut supervisor_chat_tools =
-            ferryx_hub::supervisor::app_work::SupervisorChatWorkTools::new(
-                launch.hub.pool.clone(),
-                Arc::clone(&supervisor),
-            );
-        if let Some(sessions) = &sessions {
-            work_tools = work_tools.with_sessions(sessions.clone());
-            system_tools = system_tools.with_sessions(sessions.clone());
-            assistant_tools = assistant_tools.with_sessions(sessions.clone());
-            supervisor_chat_tools = supervisor_chat_tools.with_sessions(sessions.clone());
-        }
-        let mut router = WorkToolRouter::default();
-        router.register(WorkScopeKind::App, std::sync::Arc::new(work_tools));
-        router.register(WorkScopeKind::System, std::sync::Arc::new(system_tools));
-        router.register(
-            WorkScopeKind::Assistant,
-            std::sync::Arc::new(assistant_tools),
-        );
-        router.register(
-            WorkScopeKind::SupervisorChat,
-            std::sync::Arc::new(supervisor_chat_tools),
-        );
-        #[cfg(any(feature = "hub-telegram", feature = "hub-discord"))]
-        {
-            let mut chats = ferryx_hub::chat::telegram::TelegramWorkTools::new(
-                launch.hub.pool.clone(),
-                Arc::clone(&supervisor),
-            );
-            if let Some(sessions) = &sessions {
-                chats = chats.with_sessions(sessions.clone());
-            }
-            let chats = std::sync::Arc::new(chats);
-            #[cfg(feature = "hub-telegram")]
-            router.register(WorkScopeKind::Telegram, chats.clone());
-            #[cfg(feature = "hub-discord")]
-            router.register(WorkScopeKind::Discord, chats);
-        }
-        #[cfg(feature = "hub-slack")]
-        {
-            let mut slack = ferryx_hub::chat::slack_supervisor::SlackWorkTools::new(
-                launch.hub.pool.clone(),
-                Arc::clone(&supervisor),
-            );
-            if let Some(sessions) = sessions {
-                slack = slack.with_sessions(sessions);
-            }
-            router.register(WorkScopeKind::Slack, std::sync::Arc::new(slack));
-        }
-        runtime.set_work_handler(std::sync::Arc::new(router), Arc::clone(&supervisor));
+        runtime.set_work_handler(router, Arc::clone(&supervisor));
         // An owner message that names a project gets its Project picture, live sessions read
         // from this computer and the paired hosts.
         runtime.set_fleet(Arc::new(panel_autonomy::FullFleet {

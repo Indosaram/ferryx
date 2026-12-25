@@ -73,7 +73,7 @@ fn texts() -> Value {
 
 macro_rules! tool {
     ($name:literal, $action:literal, $mutates:literal, $required:expr,
-     {$($field:literal: $kind:expr),*}, $description:literal) => {
+     {$($field:literal: $kind:expr),*}, $description:expr) => {
         CoreTool {
             name: $name,
             action: $action,
@@ -90,6 +90,15 @@ pub static TOOLS: &[CoreTool] = &[
         {"title": text(), "requirements": texts(), "project": text(), "cwd": text(),
          "checks": json!({"type": "array"})},
         "Register a task with the hub. Each requirement must be checkable."),
+    tool!("supervisor_submit_plan", "submit_plan", true, ["title", "requirements", "parts"],
+        {"title": text(), "requirements": texts(), "project": text(), "cwd": text(),
+         "checks": json!({"type": "array"}),
+         "parts": json!({"type": "array", "items": {"type": "object",
+             "properties": {"key": text(), "title": text(), "requirements": texts(),
+                 "checks": {"type": "array"}, "after": texts(), "writeScope": texts(),
+                 "harness": text()},
+             "required": ["key", "title", "requirements"], "additionalProperties": false}})},
+        crate::meta::mhc_profile::PLAN_INSTRUCTIONS),
     tool!("supervisor_status", "status", false, [], {"goalId": text()},
         "Read the hub's task records, all of them or one goal."),
     tool!("supervisor_correct", "correct", true, ["goalId", "text"],
