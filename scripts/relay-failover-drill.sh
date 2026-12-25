@@ -18,6 +18,10 @@
 # Needs Linux, bun, curl, rsync and sqlite3. Takes about eight minutes, mostly waiting out the 120 s
 # backup limit twice: once idle, where nothing may fail, and once with replication stopped.
 set -euo pipefail
+# The relay and daemons started here must not see this machine's own Ferryx settings.
+fx_lib=$(cd "$(dirname "$0")/lib" && pwd)
+. "$fx_lib/test-env.sh"
+eval "$(fx_scrub_script "$fx_lib/test-inputs.txt")"
 
 SCRIPTS="$(cd "$(dirname "$0")" && pwd)"
 LITESTREAM_VERSION=0.3.13

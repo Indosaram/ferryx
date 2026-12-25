@@ -1,3 +1,4 @@
+import { testEnv } from './lib/test-env.mjs';
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { mkdtemp, mkdir, readFile, readdir, rm } from "node:fs/promises";
@@ -220,7 +221,7 @@ try {
   execFileSync("git", ["init", "-q", repository]);
   initial = spawn(initialBinary, ["--daemon"], {
     env: {
-      ...process.env,
+      ...testEnv(),
       HOME: path.join(root, "home"),
       FERRYX_RUNTIME_DIR: runtime,
       FERRYX_DATA_DIR: path.join(root, "data"),

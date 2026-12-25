@@ -11,7 +11,12 @@ fn key_host(hostname: &str) -> SshHost {
         port: None,
         // Key auth is only plannable with an absolute identity path; this test never touches
         // the file, it only has to survive the plan's own validation.
-        identity_file: Some("/tmp/ferryx-test-identity".into()),
+        identity_file: Some(
+            std::env::temp_dir()
+                .join("ferryx-test-identity")
+                .to_string_lossy()
+                .into_owned(),
+        ),
         jump_host: None,
         source: SshHostSource::Manual,
         auth_method: SshAuthMethod::Key,

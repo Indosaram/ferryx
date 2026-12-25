@@ -90,6 +90,13 @@ fn parse_rejects_unsupported_agents() {
 }
 
 #[test]
+fn parse_round_trips_every_supported_agent() {
+    for agent in McpAgent::ALL {
+        assert_eq!(McpAgent::parse(agent.as_str()).unwrap(), agent);
+    }
+}
+
+#[test]
 fn list_registrations_names_every_unsupported_agent_explicitly() {
     let home = TempDir::new().unwrap();
     let list = list_registrations(Some(home.path())).unwrap();

@@ -391,7 +391,7 @@ test("build-remote batch mode exits 12 on conflict before claiming host and --at
     writeFileSync(join(scriptsDir, name), readFileSync(src));
     chmodSync(join(scriptsDir, name), 0o755);
   }
-  for (const libName of ["build-host-claims.sh", "batch-gate.sh", "gate-preflight.sh", "split-crates.sh", "batch-setup.sh"]) {
+  for (const libName of ["build-host-claims.sh", "batch-gate.sh", "gate-preflight.sh", "split-crates.sh", "batch-setup.sh", "test-env.sh", "test-inputs.txt"]) {
     writeFileSync(join(scriptsDir, "lib", libName), readFileSync(join(SCRIPTS, "lib", libName)));
   }
   writeFileSync(join(scriptsDir, "lib", "prune-shared-target.sh"), "");
@@ -519,7 +519,7 @@ test("build-remote batch mode checks out exact FX_BATCH_MERGED_SHA (never FETCH_
 
   writeFileSync(join(scriptsDir, "build-remote.sh"), readFileSync(join(SCRIPTS, "build-remote.sh")));
   chmodSync(join(scriptsDir, "build-remote.sh"), 0o755);
-  for (const libName of ["build-host-claims.sh", "batch-gate.sh", "gate-preflight.sh", "split-crates.sh", "batch-setup.sh"]) {
+  for (const libName of ["build-host-claims.sh", "batch-gate.sh", "gate-preflight.sh", "split-crates.sh", "batch-setup.sh", "test-env.sh", "test-inputs.txt"]) {
     writeFileSync(join(scriptsDir, "lib", libName), readFileSync(join(SCRIPTS, "lib", libName)));
   }
   writeFileSync(join(scriptsDir, "lib", "prune-shared-target.sh"), "");

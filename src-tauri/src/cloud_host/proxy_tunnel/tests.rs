@@ -249,18 +249,31 @@ async fn a_timeout_and_an_interrupt_kill_a_command_that_ignores_signals() {
     assert!(!alive(&pid));
 }
 
+/// Ignores SIGTERM and holds a connection to the port it is given for as long as it lives.
+const HOLDER: &str = "import signal, socket, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+held = socket.create_connection(('127.0.0.1', int(sys.argv[1])))
+print('holding', flush=True)
+time.sleep(3600)";
+
 #[tokio::test]
 async fn a_lost_host_kills_the_command() {
     let (_listener, address) = listener().await;
-    let mut session = Session::start(address, upstream_client(), SLEEPER, None).await;
-    let pid = session.line().await;
-    assert!(alive(&pid));
+    let (held, held_address) = listener().await;
+    let port = held_address.port().to_string();
+    let command = ["python3", "-c", HOLDER, &port];
+    let mut session = Session::start(address, upstream_client(), &command, None).await;
+    assert_eq!(session.line().await, "holding");
+    let (mut held, _) = held.accept().await.unwrap();
     session.run.abort();
     tokio::time::timeout(Duration::from_secs(60), session.child.wait())
         .await
         .expect("the box script ends")
         .unwrap();
-    assert!(!alive(&pid));
+    // The script does not reap what it kills, so the pid can outlive it. The kernel closes the
+    // connection when the command dies.
+    let end = tokio::time::timeout(Duration::from_secs(60), held.read(&mut [0; 1])).await;
+    assert_eq!(end.expect("the command ends").unwrap(), 0);
 }
 
 /// A box that speaks the protocol itself, for what the real script never sends.

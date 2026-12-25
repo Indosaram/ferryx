@@ -264,6 +264,26 @@ mod security_contract_tests {
     use super::*;
 
     #[test]
+    fn test_validate_url_rejects_embedded_credentials_and_overlong_urls() {
+        let credentialed = validate_url("https://user:password@github.com/repo");
+        assert!(matches!(credentialed, Err(BrowserError::InvalidUrl(_))));
+        let username_only = validate_url("https://user@github.com");
+        assert!(matches!(username_only, Err(BrowserError::InvalidUrl(_))));
+
+        let overlong = format!("https://example.com/{}", "a".repeat(9000));
+        assert!(matches!(
+            validate_url(&overlong),
+            Err(BrowserError::InvalidUrl(_))
+        ));
+
+        // Normal URLs still validate.
+        assert_eq!(
+            validate_url("https://example.com/path").unwrap(),
+            "https://example.com/path"
+        );
+    }
+
+    #[test]
     fn test_validate_url_local_file_policy() {
         assert_eq!(
             validate_url("file:///tmp/x.html").unwrap(),

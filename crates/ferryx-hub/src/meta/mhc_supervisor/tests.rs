@@ -1289,7 +1289,7 @@ async fn an_acked_unfinished_turn_uses_english_notice_for_english_owner() {
     match fault {
         SupervisorFault::EngineExited { detail } => {
             assert!(
-                detail.contains(crate::meta::omo_client::ENGINE_RESTARTED_PREFIX_EN),
+                detail.contains(crate::meta::mhc_fault::ENGINE_RESTARTED_PREFIX_EN),
                 "detail: {detail}"
             );
         }
