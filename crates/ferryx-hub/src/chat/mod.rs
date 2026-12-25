@@ -37,6 +37,7 @@ pub mod telegram;
 pub mod transcript;
 #[cfg(feature = "hub-slack")]
 pub mod turn_approval;
+pub mod turn_outcome;
 #[cfg(feature = "hub-slack")]
 pub mod turn_status;
 pub mod turns;

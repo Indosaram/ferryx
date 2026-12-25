@@ -242,7 +242,7 @@ pub async fn try_handle(
         Ok(text) => super::slack_turn::outgoing_text(text),
         Err(error) => {
             tracing::warn!(%error, "supervisor conversation turn failed");
-            crate::meta::omo_client::owner_failure_text(error)
+            crate::chat::turn_outcome::owner_failure_text(error)
         }
     };
     let (model, claims) = super::report_claims::strip_reply(&model);
@@ -319,7 +319,7 @@ fn slack_reply(answer: Result<String, String>) -> Result<Reply, Failure> {
             Ok(Reply { text, silent })
         }
         Err(error) => {
-            let notice = crate::meta::omo_client::owner_failure_text(&error);
+            let notice = crate::chat::turn_outcome::owner_failure_text(&error);
             Err(Failure { error, notice })
         }
     }

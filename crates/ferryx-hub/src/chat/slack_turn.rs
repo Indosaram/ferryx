@@ -16,7 +16,8 @@ use super::intake::{intake, Incoming, Intake};
 use crate::supervisor::ChannelProvider;
 use super::session::{SessionKey, SessionState};
 use crate::error::Result;
-use crate::meta::omo_client::{self, OmoClientConfig, TurnRequest};
+use super::turn_outcome::{self, TurnRequest};
+use crate::meta::omo_client::{self, OmoClientConfig};
 use crate::running_bot::BotSlot;
 
 #[path = "slack_turn_legacy.rs"]
@@ -422,7 +423,7 @@ pub fn outgoing_text(text: &str) -> String {
     } else {
         text.to_owned()
     };
-    crate::outbound_redact::strip_scaffolding(&omo_client::filter_reasoning(&stripped))
+    crate::outbound_redact::strip_scaffolding(&turn_outcome::filter_reasoning(&stripped))
 }
 
 /// Binding reply rules every Slack session turn carries: in the thread's developer
@@ -520,11 +521,11 @@ pub fn apply_commitments(report: &mut crate::report_gate::Report, commitments: C
 /// The one notice of a turn the hub truly cannot deliver: no resume lane could be queued, so
 /// the message will not be answered unless the owner sends it again. States what happened and
 /// what the owner should do, with no internal name in it. A `failure` that carries
-/// [`omo_client::REFLECTION_BUSY`] also names that cause: the bot's memory reflection run held
+/// [`turn_outcome::REFLECTION_BUSY`] also names that cause: the bot's memory reflection run held
 /// the engine, which the owner can wait out instead of suspecting the message itself.
 fn undeliverable_notice(failure: &str) -> String {
-    if failure.contains(omo_client::REFLECTION_BUSY) {
-        let reason = omo_client::owner_failure_reason(failure);
+    if failure.contains(turn_outcome::REFLECTION_BUSY) {
+        let reason = turn_outcome::owner_failure_reason(failure);
         let text = crate::locale::text(
             &format!("메시지를 엔진에 전달하지 못했고 자동 재시도도 걸지 못했어요 ({reason}). 잠시 뒤 다시 보내 주세요."),
             &format!("I couldn't hand the message to the engine or schedule an automatic retry ({reason}). Please send it again in a moment."),
@@ -564,7 +565,7 @@ async fn settle_failure(
     turn: &SessionTurn,
     failure: &str,
     owner_turn: &str,
-    result: &Result<omo_client::TurnOutcome>,
+    result: &Result<turn_outcome::TurnOutcome>,
 ) {
     let storage_key = turn.key.storage_key();
     let thread = turn.reply_thread.as_deref();
@@ -572,7 +573,7 @@ async fn settle_failure(
         Resume::Queued {
             attempt: 1,
             minutes,
-        } => omo_client::owner_resume_text(failure, minutes),
+        } => turn_outcome::owner_resume_text(failure, minutes),
         // Later rungs are the hub's own retries: the owner already has the one line.
         Resume::Queued { attempt, minutes } => {
             tracing::info!(session = %storage_key, attempt, minutes, "failed resume queued again");
@@ -626,7 +627,7 @@ async fn notify_unqueued(
     turn: &SessionTurn,
     failure: &str,
     owner_turn: &str,
-    result: &Result<omo_client::TurnOutcome>,
+    result: &Result<turn_outcome::TurnOutcome>,
 ) {
     let storage_key = turn.key.storage_key();
     match notify_ack_failure_for(pool, turn, owner_turn, result).await {
@@ -642,10 +643,10 @@ async fn notify_unqueued(
         None => {
             // A prompt the engine never acknowledged says that plainly; any other failure keeps
             // its own reason, which is the only thing the owner can act on.
-            let notice = if failure.contains(omo_client::TURN_START_ACK_TIMEOUT) {
+            let notice = if failure.contains(turn_outcome::TURN_START_ACK_TIMEOUT) {
                 undeliverable_notice(failure)
             } else {
-                omo_client::owner_failure_text(failure)
+                turn_outcome::owner_failure_text(failure)
             };
             if let Some(channel) = turn.reply_channel.as_deref() {
                 say(pool, channel, turn.reply_thread.as_deref(), &notice).await;
@@ -688,7 +689,7 @@ fn owner_turn_id(turn: &SessionTurn) -> Option<String> {
 pub(crate) async fn notify_ack_failure(
     pool: &SqlitePool,
     turn: &SessionTurn,
-    result: &Result<omo_client::TurnOutcome>,
+    result: &Result<turn_outcome::TurnOutcome>,
 ) -> Option<AckNotice> {
     let owner_turn = owner_turn_id(turn)?;
     notify_ack_failure_for(pool, turn, &owner_turn, result).await
@@ -702,10 +703,10 @@ async fn notify_ack_failure_for(
     pool: &SqlitePool,
     turn: &SessionTurn,
     owner_turn: &str,
-    result: &Result<omo_client::TurnOutcome>,
+    result: &Result<turn_outcome::TurnOutcome>,
 ) -> Option<AckNotice> {
-    let failure = omo_client::attempt_failure(result)?;
-    if !failure.contains(omo_client::TURN_START_ACK_TIMEOUT) {
+    let failure = turn_outcome::attempt_failure(result)?;
+    if !failure.contains(turn_outcome::TURN_START_ACK_TIMEOUT) {
         return None;
     }
     let channel = turn.reply_channel.as_ref()?;
@@ -823,7 +824,7 @@ async fn emit_result(
     match &turn.reply_channel {
         Some(channel) => {
             let text = outgoing_text(text);
-            if text.is_empty() || omo_client::is_explicit_silence(&text) {
+            if text.is_empty() || turn_outcome::is_explicit_silence(&text) {
                 return false;
             }
             let mut report = match delivery_report(pool, turn, &text, final_answer).await {
@@ -1254,12 +1255,12 @@ pub async fn run_session_turn(
         // failed attempt is retried once more by the hub itself, so the owner never has to
         // resend; a failure after side effects resumes the session the failed run worked in.
         let Some(error) =
-            omo_client::attempt_failure(&result).filter(|_| omo_client::retry_eligible(&result))
+            turn_outcome::attempt_failure(&result).filter(|_| turn_outcome::retry_eligible(&result))
         else {
             return result;
         };
-        let mut retry = omo_client::retry_request(&request, &result);
-        if result.is_err() && !omo_client::replays_unchanged(&result) {
+        let mut retry = turn_outcome::retry_request(&request, &result);
+        if result.is_err() && !turn_outcome::replays_unchanged(&result) {
             if let Some((thread, _)) = super::turns::ids(&storage_key) {
                 retry.thread_id = Some(thread);
             }
@@ -1290,8 +1291,8 @@ pub async fn run_session_turn(
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .take();
-    let stopped = matches!(&result, Err(error) if error.to_string().contains(omo_client::STOPPED));
-    let failure = omo_client::attempt_failure(&result);
+    let stopped = matches!(&result, Err(error) if error.to_string().contains(turn_outcome::STOPPED));
+    let failure = turn_outcome::attempt_failure(&result);
     if let Some(status_message) = status_message {
         let outcome = match (&failure, stopped) {
             (_, true) => Err(crate::locale::text("중단됨", "stopped")),
@@ -1308,8 +1309,8 @@ pub async fn run_session_turn(
         return None;
     }
     if let Some(failure) = failure {
-        if matches!(omo_client::classify_attempt(&result), omo_client::AttemptOutcome::Ambiguous(ref error)
-            if error.contains(omo_client::TURN_START_ACK_TIMEOUT))
+        if matches!(turn_outcome::classify_attempt(&result), turn_outcome::AttemptOutcome::Ambiguous(ref error)
+            if error.contains(turn_outcome::TURN_START_ACK_TIMEOUT))
         {
             state.metadata.remove("omo_thread_id");
             state
@@ -1351,10 +1352,10 @@ pub async fn run_session_turn(
         tracing::warn!(%error, "session state was not saved");
     }
     // `attempt_failure` found no failure, so the outcome has a reply or chose silence.
-    let reply = omo_client::final_reply(&outcome).ok().flatten();
+    let reply = turn_outcome::final_reply(&outcome).ok().flatten();
     // A turn whose last words were an interim note folded into the status message answers
     // with that note: it is the answer, and the status message is gone.
-    let reply = final_or_held(reply, held, omo_client::is_explicit_silence(&outcome.text));
+    let reply = final_or_held(reply, held, turn_outcome::is_explicit_silence(&outcome.text));
     let mut pending = false;
     let (reply, claims) = match reply {
         Some(text) => {
@@ -1476,7 +1477,7 @@ async fn relay_interim(
     text: &str,
 ) {
     let text = outgoing_text(text);
-    if text.is_empty() || omo_client::is_explicit_silence(&text) {
+    if text.is_empty() || turn_outcome::is_explicit_silence(&text) {
         return;
     }
     let Some(channel) = &turn.reply_channel else {
@@ -1601,7 +1602,7 @@ async fn schedule_resume_at(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Resume {
     // Declined approvals would only be put to the owner again: never retried.
-    if turn.reply_channel.is_none() || failure.contains(omo_client::DENIAL_LIMIT) {
+    if turn.reply_channel.is_none() || failure.contains(turn_outcome::DENIAL_LIMIT) {
         return Resume::NotQueued;
     }
     let supervised = sqlx::query_scalar::<_, i64>(
@@ -1621,8 +1622,8 @@ async fn schedule_resume_at(
     // the prompt most likely never began a run. It climbs the ladder exactly like a definite
     // failure. Every other ambiguous outcome may already have produced side effects, so it is
     // recorded and only the owner can retry it.
-    let recorded = if omo_client::is_ambiguous_failure(failure)
-        && !failure.contains(omo_client::TURN_START_ACK_TIMEOUT)
+    let recorded = if turn_outcome::is_ambiguous_failure(failure)
+        && !failure.contains(turn_outcome::TURN_START_ACK_TIMEOUT)
     {
         record_ambiguous(pool, turn, failure, owner_turn, now).await
     } else {
@@ -1641,7 +1642,7 @@ fn resume_delay(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<chrono::Duration> {
     let rung = chrono::Duration::minutes(*RESUME_LADDER_MINUTES.get(usize::try_from(done).ok()?)?);
-    if !omo_client::is_usage_limit(failure) {
+    if !turn_outcome::is_usage_limit(failure) {
         return Some(rung);
     }
     Some(usage_reset_wait(failure, now).unwrap_or(if done == 0 {
@@ -2633,7 +2634,7 @@ mod tests {
         let resumed = schedule_resume_for(
             &pool,
             &turn,
-            omo_client::TRANSPORT_LOST_MID_TURN,
+            turn_outcome::TRANSPORT_LOST_MID_TURN,
             "slack:D1:1.0",
         )
         .await;
@@ -3570,7 +3571,7 @@ mod tests {
             }
         );
         assert_eq!(
-            schedule_resume(&pool, &turn, omo_client::DENIAL_LIMIT).await,
+            schedule_resume(&pool, &turn, turn_outcome::DENIAL_LIMIT).await,
             Resume::NotQueued
         );
         let web = SessionTurn {
@@ -3608,8 +3609,8 @@ mod tests {
         }
     }
 
-    fn ack_timeout() -> Result<omo_client::TurnOutcome> {
-        Err(crate::HubError::message(omo_client::TURN_START_ACK_TIMEOUT))
+    fn ack_timeout() -> Result<turn_outcome::TurnOutcome> {
+        Err(crate::HubError::message(turn_outcome::TURN_START_ACK_TIMEOUT))
     }
 
     async fn ack_notices(pool: &SqlitePool) -> Vec<(String, Option<i64>)> {
@@ -3630,7 +3631,7 @@ mod tests {
     async fn ack_timeout_recovered_by_the_retry_sends_no_notice() {
         let pool = crate::storage::memory().await.unwrap();
         // The hub's retry replaced the timed-out attempt with an answer: the final result is Ok.
-        let recovered: Result<omo_client::TurnOutcome> = Ok(omo_client::TurnOutcome {
+        let recovered: Result<turn_outcome::TurnOutcome> = Ok(turn_outcome::TurnOutcome {
             thread_id: "t".into(),
             resumed: false,
             turn_id: "u".into(),
@@ -3667,7 +3668,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             text,
-            undeliverable_notice(omo_client::TURN_START_ACK_TIMEOUT)
+            undeliverable_notice(turn_outcome::TURN_START_ACK_TIMEOUT)
         );
         assert_eq!(outbox_count(&pool).await, 1);
     }
@@ -3678,10 +3679,10 @@ mod tests {
         let (base, calls) = super::super::slack_web::mock::serve_scripted("UBOT", Vec::new()).await;
         let busy = format!(
             "{}: {}",
-            omo_client::REFLECTION_BUSY,
-            omo_client::TURN_START_ACK_TIMEOUT
+            turn_outcome::REFLECTION_BUSY,
+            turn_outcome::TURN_START_ACK_TIMEOUT
         );
-        let busy_result: Result<omo_client::TurnOutcome> =
+        let busy_result: Result<turn_outcome::TurnOutcome> =
             Err(crate::HubError::message(busy.clone()));
         // Supervised owner turns stay off the resume ladder, so their ACK timeout ends in the
         // one undeliverable notice.
@@ -3705,7 +3706,7 @@ mod tests {
             settle_failure(
                 &pool,
                 &ack_turn("plain.1"),
-                omo_client::TURN_START_ACK_TIMEOUT,
+                turn_outcome::TURN_START_ACK_TIMEOUT,
                 "plain.1",
                 &ack_timeout(),
             )
@@ -3722,7 +3723,7 @@ mod tests {
         assert_eq!(texts[0], undeliverable_notice(&busy));
         assert_eq!(
             texts[1],
-            undeliverable_notice(omo_client::TURN_START_ACK_TIMEOUT)
+            undeliverable_notice(turn_outcome::TURN_START_ACK_TIMEOUT)
         );
         assert!(!texts[1].contains("reflection"), "{}", texts[1]);
         assert_eq!(ack_notices(&pool).await.len(), 2);
@@ -3867,7 +3868,7 @@ mod tests {
         // on the resume lane exactly like a definite failure, so the owner is never warned
         // about a turn the hub is already repairing.
         assert!(
-            schedule_resume(&pool, &turn, omo_client::TURN_START_ACK_TIMEOUT)
+            schedule_resume(&pool, &turn, turn_outcome::TURN_START_ACK_TIMEOUT)
                 .await
                 .queued()
         );
@@ -3904,7 +3905,7 @@ mod tests {
         let pool = crate::storage::connect(&path).await.unwrap();
         let turn = ack_turn("1.0");
         assert!(
-            schedule_resume(&pool, &turn, omo_client::TURN_START_ACK_TIMEOUT)
+            schedule_resume(&pool, &turn, turn_outcome::TURN_START_ACK_TIMEOUT)
                 .await
                 .queued()
         );
@@ -4200,7 +4201,7 @@ mod tests {
         // The owner declined approvals: never retried, never on the ladder.
         let denied = ladder_turn("301.1");
         assert_eq!(
-            schedule_resume_at(&pool, &denied, omo_client::DENIAL_LIMIT, "301.1", now).await,
+            schedule_resume_at(&pool, &denied, turn_outcome::DENIAL_LIMIT, "301.1", now).await,
             Resume::NotQueued
         );
         assert_eq!(ladder_row(&pool, &denied, "301.1").await, None);
@@ -4212,14 +4213,14 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let (base, calls) = super::super::slack_web::mock::serve_scripted("UBOT", Vec::new()).await;
         let turn = ladder_turn("400.1");
-        let failed: Result<omo_client::TurnOutcome> = Err(crate::HubError::message(
-            omo_client::TRANSPORT_LOST_MID_TURN,
+        let failed: Result<turn_outcome::TurnOutcome> = Err(crate::HubError::message(
+            turn_outcome::TRANSPORT_LOST_MID_TURN,
         ));
         super::super::slack::with_test_api(base.clone(), "xoxb-test".into(), async {
             settle_failure(
                 &pool,
                 &turn,
-                omo_client::TRANSPORT_LOST_MID_TURN,
+                turn_outcome::TRANSPORT_LOST_MID_TURN,
                 "400.1",
                 &failed,
             )
@@ -4228,7 +4229,7 @@ mod tests {
             settle_failure(
                 &pool,
                 &turn,
-                omo_client::TRANSPORT_LOST_MID_TURN,
+                turn_outcome::TRANSPORT_LOST_MID_TURN,
                 "400.1",
                 &failed,
             )
