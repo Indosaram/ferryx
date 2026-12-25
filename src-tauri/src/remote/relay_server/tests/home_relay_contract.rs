@@ -411,6 +411,7 @@ async fn a_saved_route_is_compared_again_after_a_store_failure() {
         generation: 1,
         tx: mpsc::channel(1).0,
         capabilities: Arc::from([HOME_RELAY_CAPABILITY.to_string()]),
+        account_enrolled: false,
     };
     let mut home = world.relay.open_home_channel("m1", &channel).await;
 
