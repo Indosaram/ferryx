@@ -1477,7 +1477,7 @@ mod stream_tests {
             &pool,
             NewMemory {
                 kind: MemoryKind::Preference,
-                text: "Always answer concisely about ferryx.",
+                text: "Always answer concisely about ferryx deployment status.",
                 source: SOURCE_OWNER,
                 source_ref: "test-skip",
                 project_id: None,
@@ -1511,25 +1511,25 @@ mod stream_tests {
         };
 
         let with_mem = supervisor
-            .with_owner_memory(&scope, "where is ferryx at?", false)
+            .with_owner_memory(&scope, "where is ferryx deployment status?", false)
             .await;
         assert!(with_mem.contains(owner_memory::INJECTION_HEADER), "{with_mem}");
         assert!(
-            with_mem.contains("Always answer concisely about ferryx."),
+            with_mem.contains("Always answer concisely about ferryx deployment status."),
             "{with_mem}"
         );
         assert!(with_mem.contains("Project picture: ferryx"), "{with_mem}");
         assert!(with_mem.contains("Disk filling"), "{with_mem}");
 
         let without_mem = supervisor
-            .with_owner_memory(&scope, "where is ferryx at?", true)
+            .with_owner_memory(&scope, "where is ferryx deployment status?", true)
             .await;
         assert!(
             !without_mem.contains(owner_memory::INJECTION_HEADER),
             "{without_mem}"
         );
         assert!(
-            !without_mem.contains("Always answer concisely about ferryx."),
+            !without_mem.contains("Always answer concisely about ferryx deployment status."),
             "{without_mem}"
         );
         assert!(
