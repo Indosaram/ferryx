@@ -44,6 +44,10 @@ const answer = await connect(options).call(op, params);
 process.stdout.write(JSON.stringify(answer) + "\n", () => process.exit(0));
 "#;
 const LAUNCHER_FILE: &str = "ferryx-fap-call.ts";
+/// The folder under the state directory holding each thread's last reported token total.
+const TOTALS_DIR: &str = "usage-totals";
+/// The shipped configuration data; its `harnesses` say what a driver's reports mean.
+const SHIPPED: &str = include_str!("default_core.json");
 /// A listing probes every harness; a create may start a shared server.
 const CALL_TIMEOUT: Duration = Duration::from_secs(150);
 /// A message longer than this goes in a file the agent is told to read (fap's limit is 32768).
@@ -72,6 +76,9 @@ pub struct FapHostConfig {
     pub bins: BTreeMap<String, String>,
     /// `PATH` of every child process, behind the bundled bun's folder.
     pub search_path: OsString,
+    /// Harness ids whose usage reports are the session's total rather than the turn's
+    /// ([`session_total_harnesses`]).
+    pub session_totals: HashSet<String>,
 }
 
 impl FapHostConfig {
@@ -89,8 +96,44 @@ impl FapHostConfig {
             state_dir: hub_data_dir.join("fap-drivers"),
             bins,
             search_path,
+            session_totals: session_total_harnesses()?,
         })
     }
+}
+
+/// The harnesses the shipped data marks `usage: "session_total"`; the event protocol itself does
+/// not say which kind of amount a driver reports.
+fn session_total_harnesses() -> Result<HashSet<String>> {
+    #[derive(Deserialize)]
+    struct Shipped {
+        harnesses: BTreeMap<String, Reports>,
+    }
+    #[derive(Deserialize)]
+    struct Reports {
+        usage: String,
+    }
+    let shipped: Shipped = serde_json::from_str(SHIPPED)
+        .map_err(|error| failure("HARNESS_HOST_FAILED", format!("the shipped data: {error}")))?;
+    Ok(shipped
+        .harnesses
+        .into_iter()
+        .filter(|(_, reports)| reports.usage == "session_total")
+        .map(|(id, _)| id)
+        .collect())
+}
+
+/// What this turn used of a session total, remembering the total for the thread's next turn. A
+/// total below the last one is a session that started over.
+async fn turn_amount(totals: &Path, thread: &str, total: u64) -> std::io::Result<u64> {
+    let path = totals.join(thread);
+    let last = match tokio::fs::read_to_string(&path).await {
+        Ok(text) => text.trim().parse::<u64>().unwrap_or(0),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => return Err(error),
+    };
+    tokio::fs::create_dir_all(totals).await?;
+    tokio::fs::write(&path, total.to_string()).await?;
+    Ok(total.checked_sub(last).unwrap_or(total))
 }
 
 /// [`BUNDLED_BIN`] entries as the runtime's path; without one the entry is dropped and the driver
@@ -353,7 +396,18 @@ impl FapHost {
     }
 
     /// Streams the events of `turn` and later until this turn ends.
-    fn follow(&self, thread: String, turn: String) -> Result<mpsc::Receiver<RunEvent>> {
+    fn follow(
+        &self,
+        harness: &str,
+        thread: String,
+        turn: String,
+    ) -> Result<mpsc::Receiver<RunEvent>> {
+        let totals = self
+            .config
+            .session_totals
+            .contains(harness)
+            .then(|| self.config.state_dir.join(TOTALS_DIR));
+        let usage_thread = thread.clone();
         let mut command = self.command(self.assets()?.scripts_dir.join("cli.ts"))?;
         command
             .args(["events", &thread, "--from-turn", &turn, "--until-idle", "--vocabulary", "2"])
@@ -380,7 +434,19 @@ impl FapHost {
                 };
                 match line {
                     Ok(Some(line)) => {
-                        for event in reader.read(&line) {
+                        for mut event in reader.read(&line) {
+                            if let (Some(totals), RunEvent::Usage { tokens }) =
+                                (&totals, &mut event)
+                            {
+                                match turn_amount(totals, &usage_thread, *tokens).await {
+                                    Ok(amount) => *tokens = amount,
+                                    Err(error) => {
+                                        // An unknown share is left out rather than counted twice.
+                                        tracing::warn!(%error, "a turn's usage was not counted");
+                                        continue;
+                                    }
+                                }
+                            }
                             let ended = matches!(event, RunEvent::Ended(_));
                             if events.send(event).await.is_err() || ended {
                                 return;
@@ -469,7 +535,7 @@ impl CoreHost for FapHost {
         servers: &[McpServer],
     ) -> Result<mpsc::Receiver<RunEvent>> {
         let (thread, turn) = self.start(&request, servers).await?;
-        self.follow(thread, turn)
+        self.follow(&request.harness_id, thread, turn)
     }
 
     fn unsupported(&self) -> Option<String> {
@@ -811,6 +877,7 @@ mod tests {
             state_dir: dir.join("state"),
             bins: BTreeMap::new(),
             search_path: std::env::var_os("PATH").unwrap_or_default(),
+            session_totals: HashSet::new(),
         });
         let mut events = host
             .run(RunRequest {
@@ -833,5 +900,66 @@ mod tests {
             }))
         );
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// The tokens reported for a new thread's turn and for the turn that resumes it, when the
+    /// stream says 100 and then 150.
+    #[cfg(unix)]
+    async fn reported(session_total: bool) -> Vec<u64> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("fap-usage-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let bun = dir.join("bun");
+        let script = format!(
+            "#!/bin/sh\ncase \"$2\" in\n\
+             events) echo \"{{\\\"kind\\\":\\\"usage\\\",\\\"turn_id\\\":\\\"t1\\\",\\\"total_tokens\\\":$(cat '{0}/total')}}\"\n\
+             echo '{{\"kind\":\"turn_ended\",\"turn_id\":\"t1\",\"status\":\"success\"}}' ;;\n\
+             *) cat >/dev/null; echo '{{\"kind\":\"ok\",\"thread\":\"th\",\"turn_id\":\"t1\",\"prompt\":{{\"thread\":\"th\",\"turn_id\":\"t1\"}}}}' ;;\nesac\n",
+            dir.display()
+        );
+        std::fs::write(&bun, script).expect("script");
+        std::fs::set_permissions(&bun, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let host = FapHost::new(FapHostConfig {
+            assets: Ok(FapAssets {
+                bun,
+                scripts_dir: dir.join("scripts"),
+            }),
+            state_dir: dir.join("state"),
+            bins: BTreeMap::new(),
+            search_path: std::env::var_os("PATH").unwrap_or_default(),
+            session_totals: session_total.then(|| "h".to_owned()).into_iter().collect(),
+        });
+        let mut reported = Vec::new();
+        for (thread, total) in [(None, "100"), (Some("th".to_owned()), "150")] {
+            std::fs::write(dir.join("total"), total).expect("total");
+            let mut events = host
+                .run(RunRequest {
+                    run_id: uuid::Uuid::new_v4().to_string(),
+                    harness_id: "h".into(),
+                    model: None,
+                    cwd: dir.display().to_string(),
+                    prompt: "p".into(),
+                    thread,
+                    image_paths: Vec::new(),
+                    env: Vec::new(),
+                })
+                .await
+                .expect("run");
+            while let Some(event) = events.recv().await {
+                if let RunEvent::Usage { tokens } = event {
+                    reported.push(tokens);
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+        reported
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_resumed_thread_counts_only_its_own_turn() {
+        assert_eq!(reported(true).await, [100, 50]);
+        assert_eq!(reported(false).await, [100, 150]);
+        assert!(session_total_harnesses().expect("shipped data").len() > 1);
     }
 }

@@ -1,4 +1,8 @@
 {
   "settings": { "core": { "harness": "omo-compatible" } },
-  "bins": { "omo-compatible": "@bundled" }
+  "bins": { "omo-compatible": "@bundled" },
+  "harnesses": {
+    "omp": { "usage": "session_total" },
+    "omo-compatible": { "usage": "session_total" }
+  }
 }
