@@ -7,6 +7,7 @@ const control = "inline-flex h-11 items-center gap-2 rounded-full bg-page/90 px-
 /** The HyperFrames product film (site/film), looping. The web copy has no sound. */
 export function ProductFilm({ basePath, locale }: { readonly basePath: string; readonly locale: LandingLocale }) {
   const video = useRef<HTMLVideoElement>(null);
+  const pausedByVisitor = useRef(false);
   const [playing, setPlaying] = useState(false);
 
   // Autoplay is started here rather than by attribute so a reduced-motion visitor gets the
@@ -15,8 +16,8 @@ export function ProductFilm({ basePath, locale }: { readonly basePath: string; r
     const element = video.current;
     if (!element || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
     const observer = new IntersectionObserver(([entry]) => {
-      if (entry!.isIntersecting) element.play().catch(() => setPlaying(false));
-      else element.pause();
+      if (!entry!.isIntersecting) element.pause();
+      else if (!pausedByVisitor.current) element.play().catch(() => setPlaying(false));
     }, { threshold: 0.2 });
     observer.observe(element);
     return () => observer.disconnect();
@@ -24,6 +25,7 @@ export function ProductFilm({ basePath, locale }: { readonly basePath: string; r
 
   const togglePlay = () => {
     const element = video.current!;
+    pausedByVisitor.current = !element.paused;
     if (element.paused) void element.play();
     else element.pause();
   };
