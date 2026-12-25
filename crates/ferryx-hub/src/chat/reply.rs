@@ -271,9 +271,6 @@ async fn publish_posted(session: &SessionKey, text: &str) -> Result<Option<Poste
     {
         return adapter.send(session, text).await;
     }
-    if session.platform.eq_ignore_ascii_case("discord") && !has_test_transport() {
-        return super::discord::publish_posted(session, text).await;
-    }
     Ok(publish(session, text).await?.then(|| PostedMessage {
         channel: session.channel_id.clone(),
         ts: None,
@@ -297,10 +294,6 @@ async fn publish(session: &SessionKey, text: &str) -> Result<bool> {
     if let Some(adapter) = super::adapter::adapter_for(&session.platform) {
         return Ok(adapter.send(session, text).await?.is_some());
     }
-    if session.platform.eq_ignore_ascii_case("discord") {
-        return super::discord::publish(session, text).await;
-    }
-    let _ = text;
     Ok(false)
 }
 

@@ -334,7 +334,7 @@ impl Hub {
     ) -> Result<()> {
         use crate::storage::WriteTx;
         let report = notice_report(notice);
-        let text = format!("{}\n{}", report.body, notice.text);
+        let mut text = format!("{}\n{}", report.body, notice.text);
         let mut tx = self.pool.begin_write().await?;
         // Approval buttons are Slack Block Kit JSON on Slack and an inline keyboard on Telegram
         // (its rows stored where the blocks go); another platform posts the notice as text and
@@ -342,6 +342,7 @@ impl Hub {
         let adapter = crate::chat::adapter::adapter_for(&session.platform);
         let mut blocks = None;
         if let (Some(adapter), Some(card)) = (adapter, notice.approval.as_ref()) {
+            text = adapter.notice_text(&text, card);
             blocks = adapter.buttons(&text, card);
             if blocks.is_some() {
                 adapter.remember_buttons(&mut tx, card).await?;

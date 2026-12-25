@@ -133,6 +133,20 @@ pub trait ChannelAdapter: Send + Sync {
         Ok(())
     }
 
+    /// The notice text of `card`: where there are no buttons its options are numbered.
+    fn notice_text(&self, text: &str, card: &ApprovalCard) -> String {
+        if self.abilities().buttons || card.options.is_empty() {
+            return text.to_owned();
+        }
+        let options: Vec<String> = card
+            .options
+            .iter()
+            .enumerate()
+            .map(|(index, option)| format!("{}. {option}", index + 1))
+            .collect();
+        format!("{text}\n\n{}", options.join("\n"))
+    }
+
     /// Posts a notice with its approval options into the chat and settles outbox row `id`.
     async fn send_card(
         &self,
@@ -141,7 +155,16 @@ pub trait ChannelAdapter: Send + Sync {
         session: &SessionKey,
         text: &str,
         card: &ApprovalCard,
-    ) -> Result<()>;
+    ) -> Result<()> {
+        let text = self.notice_text(text, card);
+        sqlx::query("UPDATE chat_outbox SET text = ? WHERE id = ?")
+            .bind(crate::outbound_redact::redact(&text))
+            .bind(id)
+            .execute(pool)
+            .await?;
+        super::reply::deliver_in_parts(pool, id, session, &text).await;
+        Ok(())
+    }
 
     /// What follows outbox row `id` once every part of it is posted. Best effort: the text is
     /// delivered, so a failure is only logged.
@@ -161,6 +184,7 @@ pub trait ChannelAdapter: Send + Sync {
 static ADAPTERS: &[&dyn ChannelAdapter] = &[
     &super::slack::SlackAdapter,
     &super::telegram::TelegramAdapter,
+    &super::discord::DiscordAdapter,
 ];
 
 /// The adapter of the messenger named `platform`.
