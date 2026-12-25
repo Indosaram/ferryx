@@ -27,6 +27,7 @@ import {
   readEnvironmentThemeBackground,
   setTerminalAppearance,
   setTerminalThemePalette,
+  type PlatformAccent,
 } from "./tauri";
 import { setBrowserAppearance } from "./browserTauri";
 import { themeColorToHex } from "./themePalettes";
@@ -62,7 +63,8 @@ let lastBackgroundKey: string | null | undefined;
 let browserPushRequest = 0;
 let lastPushedBrowserAppearanceKey: string | null = null;
 let systemAccentRequest = 0;
-let lastSystemAccentHex: string | null = null;
+let systemAccent: PlatformAccent | null = null;
+const systemAccentListeners = new Set<() => void>();
 let uninstallListeners: (() => void) | null = null;
 
 export function _resetSettingsRuntimeBridgeForTest() {
@@ -84,7 +86,21 @@ export function _resetSettingsRuntimeBridgeForTest() {
   browserPushRequest = 0;
   lastPushedBrowserAppearanceKey = null;
   systemAccentRequest++;
-  lastSystemAccentHex = null;
+  publishSystemAccent(null);
+}
+
+/** The OS accent this window last read: null while sync is off or unread, `hex: null` when there is none. */
+export function getSystemAccent(): PlatformAccent | null { return systemAccent; }
+
+export function subscribeSystemAccent(listener: () => void): () => void {
+  systemAccentListeners.add(listener);
+  return () => { systemAccentListeners.delete(listener); };
+}
+
+function publishSystemAccent(next: PlatformAccent | null) {
+  if (next?.hex === systemAccent?.hex && next?.source === systemAccent?.source) return;
+  systemAccent = next;
+  for (const listener of systemAccentListeners) listener();
 }
 
 function isDesktopShell() {
@@ -313,16 +329,24 @@ function resolveThemeMode(): ThemeMode {
   return "charcoal";
 }
 
+function adoptSystemAccent(accent: PlatformAccent) {
+  const hadAccent = Boolean(systemAccent?.hex);
+  publishSystemAccent(accent);
+  const applied = applyResolvedSystemAccent(accent.hex, resolveThemeMode());
+  // Removing the accent also removes the theme values it had overwritten.
+  if (!applied && hadAccent) applyAppearanceSettings(loadAppearanceSettings());
+}
+
 function syncSystemAccent(settings: AppearanceSettingsState) {
   if (settings.syncSystemAccent !== true) {
     systemAccentRequest++;
-    lastSystemAccentHex = null;
+    publishSystemAccent(null);
     applyResolvedSystemAccent(null, resolveThemeMode());
     return;
   }
   const mode = resolveThemeMode();
-  if (lastSystemAccentHex) {
-    applyResolvedSystemAccent(lastSystemAccentHex, mode);
+  if (systemAccent?.hex) {
+    applyResolvedSystemAccent(systemAccent.hex, mode);
   }
   if (!isDesktopShell() || typeof getPlatformAccent !== "function") {
     applyResolvedSystemAccent(null, mode);
@@ -333,13 +357,11 @@ function syncSystemAccent(settings: AppearanceSettingsState) {
     (accent) => {
       if (!installed || request !== systemAccentRequest) return;
       if (loadAppearanceSettings().syncSystemAccent !== true) return;
-      lastSystemAccentHex = accent?.hex ?? null;
-      applyResolvedSystemAccent(lastSystemAccentHex, resolveThemeMode());
+      adoptSystemAccent(accent ?? { hex: null, source: "none" });
     },
     (error: unknown) => {
       if (!installed || request !== systemAccentRequest) return;
-      lastSystemAccentHex = null;
-      applyResolvedSystemAccent(null, resolveThemeMode());
+      adoptSystemAccent({ hex: null, source: "none" });
       console.warn("Ferryx could not read the OS accent color", error);
     },
   );

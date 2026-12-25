@@ -815,6 +815,37 @@ describe("OS system accent color sync", () => {
     }
   });
 
+  it.each(["missing", "unreadable"])("gives the custom theme its own accent back when the OS accent becomes %s", async (outcome) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    const first = theme("accent-a", "dark", "#111111");
+    const second = theme("accent-b", "dark", "#222222");
+    const style = document.documentElement.style;
+    const accents = () => accentProps.map((prop) => style.getPropertyValue(prop));
+    applyAppearanceSettings(saveAppearanceSettings({ customThemes: [first, second], activeCustomThemeId: second.id }));
+    const themed = accents();
+    expect(style.getPropertyValue("--primary")).not.toBe("");
+
+    terminalIpc.getPlatformAccent.mockResolvedValue({ hex: "#facc15", source: "kdeglobals" });
+    saveAppearanceSettings({ activeCustomThemeId: first.id, syncSystemAccent: true });
+    installSettingsRuntimeBridge();
+    await flushMicrotasks();
+    // Switching themes while the accent is on must not record the accent as the theme's own value.
+    act(() => { saveAppearanceSettings({ activeCustomThemeId: second.id }); });
+    await flushMicrotasks();
+    expect(style.getPropertyValue("--primary")).toBe("#facc15");
+
+    if (outcome === "missing") terminalIpc.getPlatformAccent.mockResolvedValue({ hex: null, source: "none" });
+    else terminalIpc.getPlatformAccent.mockRejectedValue(new Error("portal unavailable"));
+    act(() => { window.dispatchEvent(new Event("focus")); });
+    await flushMicrotasks();
+    expect(accents()).toEqual(themed);
+
+    act(() => { saveAppearanceSettings({ activeCustomThemeId: null, customThemes: [], syncSystemAccent: false }); });
+    expect(style.getPropertyValue("--primary")).toBe("");
+    warn.mockRestore();
+  });
+
   it("handles getPlatformAccent rejection gracefully and clears overrides", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
