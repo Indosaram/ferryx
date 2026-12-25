@@ -2823,7 +2823,6 @@ pub fn create_app_with_options<R: tauri::Runtime>(
     #[cfg(feature = "native-terminal")]
     let builder = builder.manage(native_terminal_surface_host);
 
-    #[cfg(feature = "remote-desktop")]
     let builder = builder.plugin(crate::webview_recovery::remote_desktop_pages());
 
     #[tauri::command]
