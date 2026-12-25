@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import {
   _resetNativeOsThemeForTest,
@@ -356,6 +356,51 @@ describe("pinned T3 ThemeFile boundaries and bridge", () => {
     expect(koA).toMatch(/^theme-[a-z0-9]+$/);
     expect(koA).not.toBe(koB);
     expect(parseT3ThemeFile({ ...full, variants: { light: {} } }).ok).toBe(false);
+  });
+  describe("contrast setting", () => {
+    let palette: HTMLStyleElement;
+    beforeEach(() => {
+      palette = document.createElement("style");
+      palette.textContent = `:root { --background: #000000; --foreground: #c8c8c8; --border: #ffffff12; }
+        :root[data-theme="light"] { --background: #ffffff; --foreground: #646464; }
+        .remote-app-root { --background: #000000; --foreground: #646464; }`;
+      document.head.appendChild(palette);
+    });
+    afterEach(() => palette.remove());
+
+    function applied(selector: string) {
+      const sheet = document.querySelector<HTMLStyleElement>("style[data-appearance-contrast]")?.sheet;
+      const rule = [...(sheet?.cssRules ?? [])].map((entry) => entry as CSSStyleRule).find((entry) => entry.selectorText === selector);
+      return {
+        foreground: rule?.style.getPropertyValue("--foreground-rgb").trim(),
+        priority: rule?.style.getPropertyPriority("--foreground-rgb"),
+        borderAlpha: Number(rule?.style.getPropertyValue("--border-alpha")),
+      };
+    }
+
+    it("moves the text and border tokens of the desktop and remote palettes", () => {
+      applyAppearanceSettings({ ...DEFAULT_APPEARANCE_SETTINGS, appearanceContrast: 150 });
+      expect(applied(":root").foreground).toBe("228 228 228");
+      expect(applied(":root").borderAlpha).toBeGreaterThan(0.15);
+      expect(applied(".remote-app-root").foreground).toBe("178 178 178");
+
+      // Recomputed from the palette, not from the previous contrast.
+      applyAppearanceSettings({ ...DEFAULT_APPEARANCE_SETTINGS, appearanceContrast: 50 });
+      expect(applied(":root").foreground).toBe("100 100 100");
+      expect(applied(":root").borderAlpha).toBeLessThan(0.04);
+
+      applyAppearanceSettings({ ...DEFAULT_APPEARANCE_SETTINGS, theme: "light", appearanceContrast: 150 });
+      expect(applied(":root").foreground).toBe("50 50 50");
+
+      applyAppearanceSettings(DEFAULT_APPEARANCE_SETTINGS);
+      expect(document.querySelector("style[data-appearance-contrast]")).toBeNull();
+    });
+
+    it("overrides the tokens a custom theme writes inline", () => {
+      const doc = parsed({ version: 1, id: "contrast", name: "Contrast", appearance: "dark", colors: { canvas: "#000000", text: "#c8c8c8" } }).doc;
+      applyAppearanceSettings({ ...DEFAULT_APPEARANCE_SETTINGS, customThemes: [doc], activeCustomThemeId: doc.id, appearanceContrast: 200 });
+      expect(applied(":root")).toMatchObject({ foreground: "255 255 255", priority: "important" });
+    });
   });
   it("persists and previews theme background images cleanly", async () => {
     _resetThemeBackgroundStoreForTest();

@@ -30,7 +30,9 @@
   --appearance-contrast-boost: 0%;
   --appearance-contrast-border-boost: 0%;
   --appearance-contrast-target: white;
-  --contrast-foreground: color-mix(in srgb, var(--foreground) var(--appearance-contrast-base), var(--appearance-contrast-target));
+  /* --foreground already carries the contrast setting (lib/appearanceContrast.ts). This name and
+     the four values above are for imported T3 Code theme CSS. */
+  --contrast-foreground: var(--foreground);
 
   --radius: 0.5rem;
 

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
+import { applyAppearanceContrast } from "./appearanceContrast";
 import { isDesktopShell } from "./clientRuntime";
 import { deriveAccentRingHex, parseHexRgb, pickAccessibleForeground, type ThemeMode } from "./contrastAudit";
 import { isSettingsRuntimeBridgeInstalled } from "./settingsRuntimeBridge";
@@ -659,6 +660,7 @@ export function applyAppearanceSettings(
       applyAppThemeCss(activeTheme.css, root.ownerDocument);
     }
   }
+  applyAppearanceContrast(root, contrast, isLight);
 
   if (draftPreviewDoc) {
     applyThemeBackgroundUrl(draftPreviewBackgroundUrl, root);
