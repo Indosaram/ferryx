@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { resolve } from "node:path";
 import { featureFlag } from "../lib/crate-features.mjs";
 import { dispatch, failedTests, jobList, select, splitCrates, verdict } from "./fleet.mjs";
-import { inside, integrationTargets } from "./shard.mjs";
+import { cargoStack, inside, integrationTargets } from "./shard.mjs";
 
 const SHA = "a".repeat(40);
 const crates = ["crates/ferryx-browser/Cargo.toml", "crates/ferryx-new/Cargo.toml"];
@@ -355,4 +355,8 @@ test("a job that failed once and then passed is listed as unstable, and still pa
 
 test("a build output outside the checkout is recognised, so that it is copied before packing", () => {
   expect([inside("src-tauri/target"), inside("."), inside(".."), inside("../t/debug"), inside("/t")]).toEqual([true, true, false, false, false]);
+});
+
+test("test binaries run directly get the stack size cargo would give them", () => {
+  expect(Number(cargoStack().RUST_MIN_STACK)).toBeGreaterThan(2 * 1024 * 1024);
 });
