@@ -181,7 +181,7 @@ pub trait ChannelAdapter: Send + Sync {
 }
 
 /// Every messenger with an implementation.
-static ADAPTERS: &[&dyn ChannelAdapter] = &[
+pub(super) static ADAPTERS: &[&dyn ChannelAdapter] = &[
     &super::slack::SlackAdapter,
     &super::telegram::TelegramAdapter,
     &super::discord::DiscordAdapter,

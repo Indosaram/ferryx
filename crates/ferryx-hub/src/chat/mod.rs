@@ -1,4 +1,6 @@
 pub mod adapter;
+#[cfg(test)]
+mod adapter_contract_tests;
 pub mod approval;
 pub mod buttons;
 pub mod claims;
