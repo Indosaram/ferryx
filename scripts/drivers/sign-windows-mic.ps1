@@ -8,7 +8,8 @@
   microphone drivers"); it refuses to run on GitHub Actions or any other CI.
 
   1. Checks the unsigned build output of drivers/windows/FerryxMic/build.ps1
-     (drivers/windows/FerryxMic/out/<arch>/{ferryxmic.sys,FerryxMic.inf,FerryxMic.cat}).
+     (drivers/windows/FerryxMic/out/<arch>/{ferryxmic.sys,FerryxMic.inf,FerryxMic.cat}) and that
+     its source-tree.txt names the driver source at HEAD.
   2. Builds one attestation CAB per architecture (the driver package in a subfolder, as Partner
      Center requires; one CAB per architecture because every driver folder in a CAB must target
      the same architectures) and EV-signs it with the certificate selected by -CertThumbprint.
@@ -29,7 +30,8 @@
 
 .PARAMETER SignedCabDir
   Directory with FerryxMic-x64.cab and FerryxMic-arm64.cab already EV-signed (built earlier with
-  -CabOnly and signed with the HSM vendor's tool). Skips CAB creation and signing.
+  -CabOnly and signed with the HSM vendor's tool), each with the FerryxMic-<arch>.cab.source-tree.txt
+  that -CabOnly wrote beside it. Skips CAB creation and signing.
 
 .PARAMETER CabOnly
   Build and EV-sign the CABs, then stop before the Partner Center submission (for a manual upload
@@ -38,7 +40,8 @@
 .PARAMETER Resume
   Continue polling earlier submissions instead of creating new ones: one
   "<arch>:<productId>:<submissionId>" per architecture, comma-separated in one quoted argument, as
-  printed by a run that timed out.
+  printed by a run that timed out. The source tree of each submission is read from
+  <DriverOut>\submissions, where the submitting run recorded it.
 #>
 [CmdletBinding()]
 param(
@@ -73,6 +76,7 @@ $driverSource = Join-Path $repoRoot 'drivers\windows\FerryxMic'
 if (-not $DriverOut) { $DriverOut = Join-Path $driverSource 'out' }
 if (-not $OutDir) { $OutDir = Join-Path $repoRoot 'src-tauri\resources\drivers\windows\signed' }
 $workDir = Join-Path $driverSource 'out\attestation'
+$submissionDir = Join-Path $DriverOut 'submissions'
 $architectures = @('x64', 'arm64')
 $peMachine = @{ 'x64' = 0x8664; 'arm64' = 0xAA64 }
 $requested = @{ 'x64' = $X64Signatures; 'arm64' = $Arm64Signatures }
@@ -124,8 +128,22 @@ function Find-SignTool {
   $tool.FullName
 }
 
+# The manifest names the driver source at HEAD, so everything signed must have been built from it.
+function Assert-BuiltFromHead([string]$what, [string]$record) {
+  if (-not (Test-Path -LiteralPath $record -PathType Leaf)) {
+    Fail "no record of the driver source of ${what}: $record is missing (drivers/windows/FerryxMic/build.ps1 writes it in a clean, committed checkout, and this script keeps one with every CAB and submission)"
+  }
+  $builtFrom = "$(Get-Content -LiteralPath $record -Raw)".Trim()
+  if ($builtFrom -ne $sourceTree) {
+    Fail "$what was built from driver source tree $builtFrom, but HEAD has ${sourceTree}: build and sign the current driver"
+  }
+}
+
+function Get-SubmissionRecord([string]$arch) {
+  Join-Path $submissionDir "$arch-$($submissions[$arch].productId)-$($submissions[$arch].submissionId).source-tree.txt"
+}
+
 function Assert-CabEvSigned([string]$cab) {
-  if (-not (Test-Path -LiteralPath $cab -PathType Leaf)) { Fail "missing CAB $cab" }
   $signature = Get-AuthenticodeSignature -LiteralPath $cab
   if ($signature.Status -ne 'Valid') {
     Fail "CAB $cab is not validly signed ($($signature.Status): $($signature.StatusMessage)): Partner Center accepts only EV-signed attestation CABs"
@@ -179,6 +197,16 @@ if ($LASTEXITCODE -ne 0) { Fail "git status failed in $repoRoot" }
 if ($dirty) { Fail "drivers/windows/FerryxMic has uncommitted changes; commit them so the signed package pairs with its source:`n$($dirty -join "`n")" }
 $sourceTree = (& git -C $repoRoot rev-parse HEAD:drivers/windows/FerryxMic).Trim()
 if ($LASTEXITCODE -ne 0 -or -not $sourceTree) { Fail 'cannot resolve the git tree of drivers/windows/FerryxMic' }
+foreach ($arch in $architectures) {
+  if ($submissions.ContainsKey($arch)) { Assert-BuiltFromHead "the $arch submission" (Get-SubmissionRecord $arch) }
+  if ($SignedCabDir) {
+    $cab = Join-Path $SignedCabDir "FerryxMic-$arch.cab"
+    if (-not (Test-Path -LiteralPath $cab -PathType Leaf)) { Fail "missing CAB $cab" }
+    Assert-BuiltFromHead $cab "$cab.source-tree.txt"
+  } else {
+    Assert-BuiltFromHead "the $arch build output" (Join-Path $DriverOut "$arch\source-tree.txt")
+  }
+}
 
 # --- 2. EV certificate -------------------------------------------------------------------------
 $cert = $null
@@ -248,6 +276,7 @@ if ($SignedCabDir) {
     & $signtool sign /fd sha256 /sha1 $cert.Thumbprint /tr $TimestampUrl /td sha256 /v $cab | Out-Host
     if ($LASTEXITCODE -ne 0) { Fail "signtool failed to EV-sign $cab (exit $LASTEXITCODE)" }
     Assert-CabEvSigned $cab
+    Set-Content -LiteralPath "$cab.source-tree.txt" -Value $sourceTree
     $cabs[$arch] = $cab
     Write-Host "EV-signed $cab sha256 $(Get-Sha256 $cab)"
   }
@@ -305,9 +334,11 @@ foreach ($arch in $architectures) {
   $submission = Invoke-Hardware Post "/products/$($product.id)/submissions" @{ name = "FerryxMic $driverVer $arch"; type = 'initial' }
   $upload = @($submission.downloads.items | Where-Object { $_.type -eq 'initialPackage' })[0]
   if (-not $upload) { Fail "Partner Center returned no upload URL for $arch (product $($product.id), submission $($submission.id))" }
+  $submissions[$arch] = @{ productId = "$($product.id)"; submissionId = "$($submission.id)" }
+  New-Item -ItemType Directory -Path $submissionDir -Force | Out-Null
+  Set-Content -LiteralPath (Get-SubmissionRecord $arch) -Value $sourceTree
   Invoke-WebRequest -Method Put -Uri $upload.url -InFile $cabs[$arch] -Headers @{ 'x-ms-blob-type' = 'BlockBlob' } -ContentType 'application/octet-stream' -UseBasicParsing | Out-Null
   Invoke-Hardware Post "/products/$($product.id)/submissions/$($submission.id)/commit" | Out-Null
-  $submissions[$arch] = @{ productId = "$($product.id)"; submissionId = "$($submission.id)" }
   Write-Host "submitted ${arch}: product $($product.id), submission $($submission.id)"
 }
 

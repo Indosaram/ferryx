@@ -8,8 +8,12 @@
 # Usage:
 #   scripts/drivers/build-macos-mic.sh --identity "Developer ID Application: ..." \
 #     --notary-profile FerryxNotary [--bundle <prebuilt FerryxMic.driver>] [--out <dir>]
+#   scripts/drivers/build-macos-mic.sh --build-only <dir>
 # Without --bundle the driver is built here with drivers/macos/FerryxMic/build.sh (cmake, Xcode).
-# --bundle takes one built on the Darwin build host (copied back unchanged); it is re-signed here.
+# --build-only only builds, on any Mac (the Darwin build host): it needs no identity and leaves
+# FerryxMic.driver and FerryxMic.driver.source-tree.txt, the git tree it was built from, in <dir>.
+# --bundle takes that bundle, copied back unchanged with the record beside it, and re-signs it here;
+# a bundle without the record, or built from another tree than HEAD's drivers/macos, is refused.
 # Defaults: FERRYX_MAC_SIGNING_IDENTITY, FERRYX_NOTARY_PROFILE, out = src-tauri/resources/drivers/macos/signed.
 # The output directory is replaced only after every step succeeded.
 set -euo pipefail
@@ -20,6 +24,7 @@ repo=$(cd "$(dirname "$0")/../.." && pwd)
 identity=${FERRYX_MAC_SIGNING_IDENTITY:-}
 profile=${FERRYX_NOTARY_PROFILE:-}
 bundle_in=""
+build_only=""
 out=$repo/src-tauri/resources/drivers/macos/signed
 
 while [ $# -gt 0 ]; do
@@ -27,13 +32,49 @@ while [ $# -gt 0 ]; do
     --identity) [ $# -ge 2 ] || die "--identity needs a value"; identity=$2; shift 2 ;;
     --notary-profile) [ $# -ge 2 ] || die "--notary-profile needs a value"; profile=$2; shift 2 ;;
     --bundle) [ $# -ge 2 ] || die "--bundle needs a value"; bundle_in=${2%/}; shift 2 ;;
+    --build-only) [ $# -ge 2 ] || die "--build-only needs a value"; build_only=${2%/}; shift 2 ;;
     --out) [ $# -ge 2 ] || die "--out needs a value"; out=${2%/}; shift 2 ;;
     *) die "unknown argument: $1" ;;
   esac
 done
 
+# The git tree of drivers/macos at HEAD; fails when the checkout has uncommitted changes to it.
+committed_source_tree() {
+  local dirty
+  dirty=$(git -C "$repo" status --porcelain --untracked-files=no -- drivers/macos) || die "git status failed in $repo"
+  [ -z "$dirty" ] || die "drivers/macos has uncommitted changes; commit them so the signed package pairs with its source:
+$dirty"
+  git -C "$repo" rev-parse HEAD:drivers/macos
+}
+
+# Builds the driver in $1 and refuses the result when the source changed meanwhile.
+build_driver() {
+  FERRYXMIC_BUILD_DIR=$1 bash "$repo/drivers/macos/FerryxMic/build.sh"
+  local after
+  after=$(committed_source_tree)
+  [ "$after" = "$source_tree" ] || die "drivers/macos changed during the build; build again"
+}
+
+source_tree=$(committed_source_tree)
+if [ -n "$build_only" ]; then
+  mkdir -p "$build_only"
+  build_only=$(cd "$build_only" && pwd)
+  rm -f "$build_only/FerryxMic.driver.source-tree.txt"
+  build_driver "$build_only"
+  echo "$source_tree" >"$build_only/FerryxMic.driver.source-tree.txt"
+  echo "FERRYXMIC_BUILD_OK $build_only/FerryxMic.driver"
+  exit 0
+fi
+
 if [ "${GITHUB_ACTIONS:-}" = true ] || [ -n "${CI:-}" ]; then
   die "refusing to sign or notarize on CI: release signing runs only on the release Mac (LOCAL_RELEASE_RUNBOOK.md)"
+fi
+if [ -n "$bundle_in" ]; then
+  record=$bundle_in.source-tree.txt
+  [ -f "$record" ] || die "no record of the driver source of $bundle_in: $record is missing (build the bundle with --build-only)"
+  built_from=$(<"$record")
+  [ "$built_from" = "$source_tree" ] \
+    || die "$bundle_in was built from drivers/macos tree $built_from, but HEAD has $source_tree: build the current driver"
 fi
 [ "$(uname -s)" = Darwin ] || die "needs macOS (codesign, notarytool, stapler)"
 [ -n "$identity" ] || die "no signing identity: pass --identity or set FERRYX_MAC_SIGNING_IDENTITY"
@@ -49,16 +90,11 @@ identities=$(security find-identity -v -p codesigning)
 grep -Fq "\"$identity\"" <<<"$identities" \
   || die "identity '$identity' is not in the keychain (or its private key is missing)"
 
-dirty=$(git -C "$repo" status --porcelain --untracked-files=no -- drivers/macos)
-[ -z "$dirty" ] || die "drivers/macos has uncommitted changes; commit them so the signed package pairs with its source:
-$dirty"
-source_tree=$(git -C "$repo" rev-parse HEAD:drivers/macos)
-
 work=$(mktemp -d "${TMPDIR:-/tmp}/ferryxmic-sign.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
 if [ -z "$bundle_in" ]; then
-  FERRYXMIC_BUILD_DIR=$work/build bash "$repo/drivers/macos/FerryxMic/build.sh"
+  build_driver "$work/build"
   bundle_in=$work/build/FerryxMic.driver
 fi
 [ "$(basename "$bundle_in")" = FerryxMic.driver ] || die "expected a bundle named FerryxMic.driver, got $bundle_in"

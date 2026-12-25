@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -334,6 +334,49 @@ test("the runbook's macOS signing script is committed executable", () => {
   const listed = spawnSync("git", ["-C", REPO_ROOT, "ls-files", "-s", "scripts/drivers/build-macos-mic.sh"], { encoding: "utf8" });
   assert.equal(listed.status, 0, listed.stderr);
   assert.match(listed.stdout, /^100755 /);
+});
+
+test("the macOS signing script refuses a prebuilt bundle not built from HEAD's driver source", { skip: process.platform === "win32" }, (t) => {
+  const root = tempDir(t);
+  const repo = join(root, "repo");
+  const env = { ...process.env };
+  for (const name of ["CI", "GITHUB_ACTIONS", "FERRYX_MAC_SIGNING_IDENTITY", "FERRYX_NOTARY_PROFILE"]) delete env[name];
+  const git = (...args) => {
+    const res = spawnSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args], { encoding: "utf8" });
+    assert.equal(res.status, 0, res.stderr);
+    return res.stdout.trim();
+  };
+  const script = join(repo, "scripts/drivers/build-macos-mic.sh");
+  const run = (...args) => spawnSync("bash", [script, ...args], { encoding: "utf8", env });
+  mkdirSync(dirname(script), { recursive: true });
+  copyFileSync(join(REPO_ROOT, "scripts/drivers/build-macos-mic.sh"), script);
+  writeFile(join(repo, "drivers/macos/FerryxMic/build.sh"), 'mkdir -p "$FERRYXMIC_BUILD_DIR/FerryxMic.driver"\n');
+  git("init", "--quiet");
+  git("add", ".");
+  git("commit", "--quiet", "-m", "driver");
+
+  const built = run("--build-only", join(root, "build"));
+  assert.equal(built.status, 0, built.stderr);
+  const bundle = join(root, "build/FerryxMic.driver");
+  const record = `${bundle}.source-tree.txt`;
+  assert.equal(readFileSync(record, "utf8").trim(), git("rev-parse", "HEAD:drivers/macos"));
+
+  // A bundle of the current source gets past the check, to the missing platform or identity.
+  const current = run("--bundle", bundle);
+  assert.equal(current.status, 1);
+  assert.match(current.stderr, /needs macOS|no signing identity/);
+
+  writeFile(join(repo, "drivers/macos/FerryxMic/src/driver.cpp"), "changed");
+  git("add", ".");
+  git("commit", "--quiet", "-m", "change the driver");
+  const stale = run("--bundle", bundle);
+  assert.equal(stale.status, 1);
+  assert.match(stale.stderr, /was built from drivers\/macos tree/);
+
+  rmSync(record);
+  const unrecorded = run("--bundle", bundle);
+  assert.equal(unrecorded.status, 1);
+  assert.match(unrecorded.stderr, /no record of the driver source/);
 });
 
 test("tauri config bundles each driver payload only on its own platform", () => {
