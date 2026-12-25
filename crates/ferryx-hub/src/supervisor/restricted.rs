@@ -375,3 +375,68 @@ pub async fn run_job(
     }
     Ok(text)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::fake_core_host::{core, core_on};
+    use super::*;
+
+    fn turn(prompt: &str) -> RestrictedTurn {
+        RestrictedTurn {
+            instructions: None,
+            prompt: prompt.to_owned(),
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            thread: None,
+            model: None,
+            deadline: Duration::from_secs(30),
+            language: OwnerLanguage::English,
+            progress: None,
+            session: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_guest_gets_no_tools_of_the_owner_and_no_memory() {
+        let pool = crate::storage::memory().await.unwrap();
+        let (core, host, _data) = core_on(&pool, "omo-compatible").await;
+        let plan = plan(&core, Unattendee::Guest, &[]).await.unwrap();
+        run(&core, &plan, turn("hello")).await.unwrap();
+        let runs = host.runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].servers, 0);
+        assert!(runs[0].request.env.is_empty());
+        assert_eq!(runs[0].request.permission.as_deref(), Some("read-only"));
+        // Exactly what was asked: no role, task records or owner memory around it.
+        assert_eq!(runs[0].request.prompt, "hello");
+        assert!(runs[0].args.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_declined_call_is_reported() {
+        let pool = crate::storage::memory().await.unwrap();
+        let (core, _host, _data) = core_on(&pool, "omo-compatible").await;
+        let plan = plan(&core, Unattendee::Guest, &[]).await.unwrap();
+        let outcome = run(&core, &plan, turn("DECLINE_ME")).await.unwrap();
+        assert_eq!(outcome.approvals_denied, 1);
+        assert!(outcome.text.contains("bash"));
+    }
+
+    #[tokio::test]
+    async fn an_unproven_harness_is_refused_before_anything_runs() {
+        let pool = crate::storage::memory().await.unwrap();
+        let (core, host, _data) = core(&pool).await;
+        assert!(plan(&core, Unattendee::Guest, &[]).await.is_err());
+        let error = run_job(&core, "do it", None, &[]).await.unwrap_err();
+        assert!(error.to_string().starts_with(JOB_REFUSED));
+        assert!(host.runs().is_empty());
+    }
+
+    #[test]
+    fn the_cron_turn_ceiling_follows_omo() {
+        assert_eq!(cron_total_timeout(None), CRON_TURN_TOTAL_TIMEOUT);
+        assert_eq!(cron_total_timeout(Some(" ")), CRON_TURN_TOTAL_TIMEOUT);
+        assert_eq!(cron_total_timeout(Some("120")), Duration::from_secs(120));
+        assert_eq!(cron_total_timeout(Some("0")), CRON_TURN_TOTAL_TIMEOUT);
+        assert_eq!(cron_total_timeout(Some("later")), CRON_TURN_TOTAL_TIMEOUT);
+    }
+}

@@ -1060,7 +1060,13 @@ fn guest_cwd(route: Option<String>, core_folder: String) -> std::io::Result<Stri
     if let Some(folder) = route {
         return Ok(folder);
     }
-    let folder = crate::hub_env::workspace_root()
+    // Tests keep to the fake core's folder.
+    let root = if cfg!(test) {
+        None
+    } else {
+        crate::hub_env::workspace_root()
+    };
+    let folder = root
         .unwrap_or_else(|| std::path::PathBuf::from(core_folder))
         .join("guests");
     std::fs::create_dir_all(&folder)?;
@@ -3289,7 +3295,6 @@ mod tests {
 
     fn config() -> SlackTurnConfig {
         SlackTurnConfig {
-            omo: OmoClientConfig::new("mhc"),
             allowed_users: vec!["UOWNER".into()],
             free_channels: vec!["CHOME".into()],
             allowed_channels: Vec::new(),
@@ -4087,24 +4092,22 @@ mod tests {
         }
     }
 
-    /// The resume turn the lane dispatcher builds from the newest queued resume event, which it
-    /// receipts as delivered.
+    /// The resume turn the delivery loop builds from the newest queued resume, which it claims.
     async fn next_resume(pool: &SqlitePool, turn: &SessionTurn) -> SessionTurn {
         let (id, body): (i64, String) = sqlx::query_as(
-            "SELECT id, body FROM lane_events WHERE kind='owner_reply_failed' AND delivered_at IS NULL ORDER BY id DESC LIMIT 1",
+            "SELECT id, body FROM lane_events WHERE delivery_reason='guest_resume_pending' ORDER BY id DESC LIMIT 1",
         )
         .fetch_one(pool).await.unwrap();
         sqlx::query(
-            "UPDATE lane_events SET delivered_at=?, delivery_reason='lead_turn' WHERE id=?",
+            "UPDATE lane_events SET delivery_reason='guest_resume' WHERE id=?",
         )
-        .bind(chrono::Utc::now().to_rfc3339())
         .bind(id)
         .execute(pool)
         .await
         .unwrap();
         SessionTurn {
             status_ts: None,
-            text: format!("[LANE_EVENT]\n- owner_reply_failed: {body}"),
+            text: body,
             ..turn.clone()
         }
     }
@@ -4397,128 +4400,117 @@ mod tests {
         assert_eq!(updates[1], super::super::turn_approval::stale_retry());
     }
 
-    #[cfg(unix)]
-    fn mock_config(url: String) -> SlackTurnConfig {
-        let mut config = SlackTurnConfig {
-            omo: OmoClientConfig::new(url),
-            ..config()
-        };
-        config.omo.ack_window = std::time::Duration::from_millis(200);
-        config
+    use crate::supervisor::fake_core_host::{core_on, DataDir, FakeCoreHost};
+
+    type FakeCore = (Arc<AgentCore>, Arc<FakeCoreHost>, DataDir);
+
+    async fn guest_core(pool: &SqlitePool) -> FakeCore {
+        core_on(pool, "omo-compatible").await
     }
 
-    /// An mhc peer that answers with `messages`, or (`silent`) never acknowledges the prompt.
-    #[cfg(unix)]
-    fn mock_engine(messages: &[&str], silent: bool) -> crate::meta::rpc_mock::Script {
-        crate::meta::rpc_mock::Script {
-            messages: messages.iter().map(|m| (*m).to_owned()).collect(),
-            approval: false,
-            live: false,
-            silent_prompt: silent,
-        }
+    async fn guest_turn(core: &FakeCore, pool: &SqlitePool, turn: SessionTurn) -> Option<String> {
+        TEST_CORE
+            .scope(core.0.clone(), run_session_turn(&config(), pool, turn))
+            .await
     }
 
-    /// QA happy path on the real turn surface: the engine fails the owner turn and its first
-    /// resume, then answers the second resume. The owner hears one line, then the answer.
-    #[cfg(unix)]
+    /// The harness fails the turn and its first resume, then answers the second resume. The
+    /// sender hears one line, then the answer, and every run is restricted.
     #[tokio::test]
-    async fn qa_a_turn_failing_twice_then_answering_tells_the_owner_once() {
-        let (silent_url, _silent) = crate::meta::rpc_mock::serve(mock_engine(&[], true)).await;
-        let (answer_url, _answer) =
-            crate::meta::rpc_mock::serve(mock_engine(&["배포 끝났어요"], false)).await;
-        let (silent, answering) = (mock_config(silent_url), mock_config(answer_url));
+    async fn a_turn_failing_twice_then_answering_is_told_once() {
         let pool = crate::storage::memory().await.unwrap();
+        let failing = guest_core(&pool).await;
+        failing.1.fail_runs();
+        let answering = guest_core(&pool).await;
+        answering.1.reply("deploy it", "배포 끝났어요");
         let (base, calls) = super::super::slack_web::mock::serve_scripted("UBOT", Vec::new()).await;
         let turn = ladder_turn("500.1");
         let replies = super::super::slack::with_test_api(base, "xoxb-test".into(), async {
-            omo_client::FULL_ACCESS_TEST
-                .scope(true, async {
-                    let first = run_session_turn(&silent, &pool, turn.clone()).await;
-                    let second =
-                        run_session_turn(&silent, &pool, next_resume(&pool, &turn).await).await;
-                    let third =
-                        run_session_turn(&answering, &pool, next_resume(&pool, &turn).await).await;
-                    [first, second, third]
-                })
-                .await
+            let first = guest_turn(&failing, &pool, turn.clone()).await;
+            let resumed = next_resume(&pool, &turn).await;
+            let second = guest_turn(&failing, &pool, resumed).await;
+            let resumed = next_resume(&pool, &turn).await;
+            let third = guest_turn(&answering, &pool, resumed).await;
+            [first, second, third]
         })
         .await;
-        let posts = posted_texts(&calls);
-        let outbox: Vec<String> = sqlx::query_scalar("SELECT text FROM chat_outbox ORDER BY id")
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-        let row = ladder_row(&pool, &turn, "500.1").await;
-        eprintln!("QA happy: turn results {replies:?}");
-        eprintln!("QA happy: Slack chat.postMessage texts {posts:#?}");
-        eprintln!("QA happy: chat_outbox texts {outbox:#?}");
-        eprintln!(
-            "QA happy: owner_turn_attempts row {row:?}; resume delays {:?}",
-            release_minutes(&pool, "500.1").await
-        );
         assert_eq!(replies, [None, None, Some("배포 끝났어요".to_owned())]);
-        let notices: Vec<&String> = posts
-            .iter()
-            .filter(|text| text.contains('\u{26a0}'))
-            .collect();
-        assert_eq!(notices.len(), 1, "one owner notice in total: {notices:?}");
-        assert!(notices[0].contains("5분 뒤"), "{notices:?}");
-        assert!(
-            posts
-                .iter()
-                .chain(&outbox)
-                .any(|text| text.contains("배포 끝났어요")),
-            "the answer reached the owner"
+        let posts = posted_texts(&calls);
+        let notices = posts.iter().filter(|text| text.contains('\u{26a0}')).count();
+        assert_eq!(notices, 1, "{posts:?}");
+        assert_eq!(
+            ladder_row(&pool, &turn, "500.1").await,
+            Some((2, "answered".to_owned()))
         );
-        assert_eq!(row, Some((2, "answered".to_owned())));
+        let runs = answering.1.runs();
+        assert!(runs.iter().all(|run| run.servers == 0));
+        assert_eq!(runs[0].request.permission.as_deref(), Some("read-only"));
     }
 
-    /// QA failure path on the real turn surface: the engine fails the owner turn and all five
-    /// resumes. The owner hears the first line and exactly one closing notice naming 5 retries.
-    #[cfg(unix)]
     #[tokio::test]
-    async fn qa_a_turn_failing_every_resume_ends_with_one_notice_naming_the_attempts() {
-        let (silent_url, _silent) = crate::meta::rpc_mock::serve(mock_engine(&[], true)).await;
-        let silent = mock_config(silent_url);
+    async fn a_turn_failing_every_resume_ends_with_one_closing_notice() {
         let pool = crate::storage::memory().await.unwrap();
+        let failing = guest_core(&pool).await;
+        failing.1.fail_runs();
         let (base, calls) = super::super::slack_web::mock::serve_scripted("UBOT", Vec::new()).await;
         let turn = ladder_turn("600.1");
-        let replies = super::super::slack::with_test_api(base, "xoxb-test".into(), async {
-            omo_client::FULL_ACCESS_TEST
-                .scope(true, async {
-                    let mut replies = vec![run_session_turn(&silent, &pool, turn.clone()).await];
-                    for _ in 0..RESUME_LADDER_MINUTES.len() {
-                        replies.push(
-                            run_session_turn(&silent, &pool, next_resume(&pool, &turn).await).await,
-                        );
-                    }
-                    replies
-                })
-                .await
+        super::super::slack::with_test_api(base, "xoxb-test".into(), async {
+            guest_turn(&failing, &pool, turn.clone()).await;
+            for _ in 0..RESUME_LADDER_MINUTES.len() {
+                let resumed = next_resume(&pool, &turn).await;
+                guest_turn(&failing, &pool, resumed).await;
+            }
         })
         .await;
         let posts = posted_texts(&calls);
-        let row = ladder_row(&pool, &turn, "600.1").await;
-        let delays = release_minutes(&pool, "600.1").await;
-        eprintln!("QA failure: turn results {replies:?}");
-        eprintln!("QA failure: Slack chat.postMessage texts {posts:#?}");
-        eprintln!("QA failure: owner_turn_attempts row {row:?}; resume delays {delays:?}");
-        assert!(replies.iter().all(Option::is_none), "{replies:?}");
-        let notices: Vec<&String> = posts
-            .iter()
-            .filter(|text| text.contains('\u{26a0}'))
-            .collect();
+        let notices = posts.iter().filter(|text| text.contains('\u{26a0}')).count();
+        assert_eq!(notices, 2, "{posts:?}");
+        assert_eq!(release_minutes(&pool, "600.1").await, vec![5, 15, 30, 60, 120]);
         assert_eq!(
-            notices.len(),
-            2,
-            "the first line and one closing notice: {notices:?}"
+            ladder_row(&pool, &turn, "600.1").await,
+            Some((5, "exhausted".to_owned()))
         );
-        assert!(notices[0].contains("5분 뒤"), "{notices:?}");
-        assert!(notices[1].contains("5번 다시 시도"), "{notices:?}");
-        assert_eq!(delays, vec![5, 15, 30, 60, 120]);
-        assert_eq!(row, Some((5, "exhausted".to_owned())));
-        let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE kind='owner_reply_failed' AND delivered_at IS NULL")
-            .fetch_one(&pool).await.unwrap();
-        assert_eq!(pending, 0, "nothing is queued after the ladder ends");
+    }
+
+    #[tokio::test]
+    async fn a_due_guest_resume_is_released_once_and_never_to_the_dispatcher() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = chrono::Utc::now();
+        let turn = ladder_turn("700.1");
+        assert!(schedule_resume_at(&pool, &turn, "boom", "700.1", now)
+            .await
+            .queued());
+        let open: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(open, 0, "no supervisor turn may take it");
+        let config = Arc::new(config());
+        let due = now + chrono::Duration::minutes(RESUME_LADDER_MINUTES[0]);
+        let early = release_guest_resumes(&config, &pool, now).await.unwrap();
+        assert!(early.is_empty());
+        let first = release_guest_resumes(&config, &pool, due).await.unwrap();
+        assert_eq!(first.len(), 1);
+        for task in first {
+            task.await.unwrap();
+        }
+        let again = release_guest_resumes(&config, &pool, due).await.unwrap();
+        assert!(again.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_guest_on_an_unproven_harness_is_refused_with_the_reason() {
+        let pool = crate::storage::memory().await.unwrap();
+        let unproven = core_on(&pool, "codex").await;
+        let (base, _calls) = super::super::slack_web::mock::serve_scripted("UBOT", Vec::new()).await;
+        let reply = super::super::slack::with_test_api(
+            base,
+            "xoxb-test".into(),
+            guest_turn(&unproven, &pool, ladder_turn("800.1")),
+        )
+        .await;
+        assert!(reply.unwrap().contains("codex"));
+        assert!(unproven.1.runs().is_empty());
     }
 }

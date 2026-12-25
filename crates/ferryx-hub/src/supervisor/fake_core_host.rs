@@ -17,6 +17,13 @@ use crate::goals::SqlitePool;
 
 const HARNESS: &str = "fake";
 
+/// A run as the core asked for it, with the number of MCP servers and the harness arguments.
+pub(crate) struct Asked {
+    pub(crate) request: RunRequest,
+    pub(crate) servers: usize,
+    pub(crate) args: Vec<String>,
+}
+
 /// Answers `answer: <owner message>`, or `NO_REPLY` to a message holding `SAY_NOTHING`.
 #[derive(Default)]
 pub(crate) struct FakeCoreHost {
@@ -27,6 +34,7 @@ pub(crate) struct FakeCoreHost {
     /// A message holding this marker starts a run that never ends.
     hold: Mutex<Option<String>>,
     held: Mutex<Vec<mpsc::Sender<RunEvent>>>,
+    runs: Mutex<Vec<Asked>>,
     asked: Notify,
 }
 
@@ -46,6 +54,19 @@ impl FakeCoreHost {
     /// Leaves every later run of a message holding `marker` unfinished.
     pub(crate) fn hold(&self, marker: &str) {
         *self.hold.lock().expect("lock") = Some(marker.to_owned());
+    }
+
+    /// Every run started so far, oldest first.
+    pub(crate) fn runs(&self) -> std::sync::MutexGuard<'_, Vec<Asked>> {
+        self.runs.lock().expect("lock")
+    }
+
+    fn record(&self, request: &RunRequest, servers: usize, args: &[String]) {
+        self.runs().push(Asked {
+            request: request.clone(),
+            servers,
+            args: args.to_vec(),
+        });
     }
 
     /// Waits until the core has asked for a run not yet waited for.
@@ -71,6 +92,30 @@ impl AgentHost for FakeCoreHost {
     }
 
     async fn run(&self, request: RunRequest) -> Result<mpsc::Receiver<RunEvent>> {
+        self.record(&request, 0, &[]);
+        self.script(request)
+    }
+
+    async fn steer(&self, _: &str, _: &str) -> Result<()> {
+        Ok(())
+    }
+
+    async fn answer(&self, _: &str, _: &str, _: Value) -> Result<()> {
+        Ok(())
+    }
+
+    async fn stop(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+
+    async fn close(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl FakeCoreHost {
+    /// A message holding `DECLINE_ME` has its `bash` call declined before the answer.
+    fn script(&self, request: RunRequest) -> Result<mpsc::Receiver<RunEvent>> {
         if self.failing.load(Ordering::SeqCst) {
             return Err(HubError::Message("the harness did not start".to_owned()));
         }
@@ -100,36 +145,29 @@ impl AgentHost for FakeCoreHost {
             .is_some_and(|marker| message.contains(marker.as_str()));
         self.messages.lock().expect("lock").push(message);
         self.asked.notify_one();
-        let (events, receiver) = mpsc::channel(2);
+        let declined = message.contains("DECLINE_ME");
+        let (events, receiver) = mpsc::channel(4);
         if held {
             self.held.lock().expect("lock").push(events);
             return Ok(receiver);
         }
-        for event in [
-            RunEvent::Started {
-                thread: request.thread.unwrap_or(request.run_id),
-            },
-            RunEvent::Ended(RunEnd::Succeeded { response }),
-        ] {
+        let tool = |done| RunEvent::Tool {
+            id: "1".to_owned(),
+            name: "bash".to_owned(),
+            done,
+            failed: done,
+        };
+        let mut script = vec![RunEvent::Started {
+            thread: request.thread.unwrap_or(request.run_id),
+        }];
+        if declined {
+            script.extend([tool(false), tool(true)]);
+        }
+        script.push(RunEvent::Ended(RunEnd::Succeeded { response }));
+        for event in script {
             events.try_send(event).expect("the channel holds the whole run");
         }
         Ok(receiver)
-    }
-
-    async fn steer(&self, _: &str, _: &str) -> Result<()> {
-        Ok(())
-    }
-
-    async fn answer(&self, _: &str, _: &str, _: Value) -> Result<()> {
-        Ok(())
-    }
-
-    async fn stop(&self, _: &str) -> Result<()> {
-        Ok(())
-    }
-
-    async fn close(&self, _: &str) -> Result<()> {
-        Ok(())
     }
 }
 
@@ -138,9 +176,19 @@ impl CoreHost for FakeCoreHost {
     async fn run_with_mcp(
         &self,
         request: RunRequest,
-        _: &[McpServer],
+        servers: &[McpServer],
     ) -> Result<mpsc::Receiver<RunEvent>> {
-        self.run(request).await
+        self.record(&request, servers.len(), &[]);
+        self.script(request)
+    }
+
+    async fn run_with_args(
+        &self,
+        request: RunRequest,
+        extra_args: &[String],
+    ) -> Result<mpsc::Receiver<RunEvent>> {
+        self.record(&request, 0, extra_args);
+        self.script(request)
     }
 }
 
@@ -160,9 +208,17 @@ impl Drop for DataDir {
 
 /// A core on a [`FakeCoreHost`] over `pool`.
 pub(crate) async fn core(pool: &SqlitePool) -> (Arc<AgentCore>, Arc<FakeCoreHost>, DataDir) {
+    core_on(pool, HARNESS).await
+}
+
+/// [`core`] whose setting names `harness`.
+pub(crate) async fn core_on(
+    pool: &SqlitePool,
+    harness: &str,
+) -> (Arc<AgentCore>, Arc<FakeCoreHost>, DataDir) {
     let settings = CoreSettings {
         core: CoreChoice {
-            harness: HARNESS.to_owned(),
+            harness: harness.to_owned(),
             model: None,
         },
         fallback: None,

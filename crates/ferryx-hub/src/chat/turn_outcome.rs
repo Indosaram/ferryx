@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use crate::error::{HubError, Result};
 
-/// mhc's prompt rejection while a compaction owns admission; the prompt was not taken.
+/// A harness's prompt rejection while a compaction owns admission; the prompt was not taken.
 pub(crate) const COMPACTION_IN_PROGRESS: &str = "while compaction is in progress";
 
 pub const TURN_START_ACK_TIMEOUT: &str =
-    "timeout waiting for mhc prompt acknowledgement; submission outcome unknown, do not resubmit";
+    "timeout waiting for the prompt acknowledgement; submission outcome unknown, do not resubmit";
 /// Leads the error of an ACK timeout that happened while the turn's memory agent had a live
 /// reflection (or dream) run holding its lock. mhc 2026.1124.1 admitted no prompt of that agent
 /// until such a run ended; the error still carries [`TURN_START_ACK_TIMEOUT`], so it classifies
@@ -18,7 +18,7 @@ pub const REFLECTION_BUSY: &str = "REFLECTION_BUSY";
 /// The error of a turn whose transport died after the prompt was sent: the engine may already
 /// have run tools, so the outcome is unknown. Carries `OPERATION_OUTCOME_UNKNOWN` upward.
 pub const TRANSPORT_LOST_MID_TURN: &str =
-    "OPERATION_OUTCOME_UNKNOWN: mhc RPC stdout closed before completing the turn";
+    "OPERATION_OUTCOME_UNKNOWN: the harness stream closed before completing the turn";
 
 /// The three outcomes of one turn attempt. `Ambiguous` is neither a success nor a definite
 /// failure: the provider may have performed side effects, so it is never retried or resumed.
@@ -113,7 +113,7 @@ pub fn final_reply(outcome: &TurnOutcome) -> Result<Option<String>> {
         }
         if outcome.tool_calls == 0 && outcome.messages_delivered == 0 {
             return Err(HubError::message(
-                "omo turn ended with no content (likely upstream LLM failure)",
+                "the turn ended with no content (likely upstream LLM failure)",
             ));
         }
         if outcome.messages_delivered > 0 {
@@ -152,7 +152,7 @@ pub fn is_model_switch_rejection(result: &Result<TurnOutcome>) -> bool {
 
 /// Prefix of a provider failure (quota, overload, an unknown or refused model) that mhc's own
 /// retry and model fallback did not recover, raised before the turn had any side effect.
-pub(crate) const PROVIDER_FAILURE_BEFORE_EFFECTS: &str = "mhc provider failure before side effects:";
+pub(crate) const PROVIDER_FAILURE_BEFORE_EFFECTS: &str = "provider failure before side effects:";
 
 /// True when a failed attempt had no side effect, so its retry replays the request unchanged:
 /// it produced nothing at all, or mhc reported a provider failure before any tool ran.
@@ -179,7 +179,7 @@ pub fn attempt_failure(result: &Result<TurnOutcome>) -> Option<String> {
 }
 
 /// The error of a turn ended because the owner or policy declined too many tool requests.
-pub const DENIAL_LIMIT: &str = "mhc approval denial limit reached";
+pub const DENIAL_LIMIT: &str = "approval denial limit reached";
 
 /// True when a failed attempt is retried: every definite failure except one that ended on
 /// declined approvals, which a retry would only put to the owner again. An ACK timeout or any
@@ -316,4 +316,4 @@ pub fn owner_failure_reason(error: &str) -> &'static str {
     }
 }
 
-pub const STOPPED: &str = "omo turn stopped by /omo-stop";
+pub const STOPPED: &str = "turn stopped by /omo-stop";

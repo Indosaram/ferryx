@@ -173,7 +173,8 @@ pub async fn ensure_lead(pool: &SqlitePool, lead: &str) -> Result<()> {
     Ok(())
 }
 
-/// One mhc RPC turn. The production backend is `meta::backend::RpcModel`.
+/// One model turn. The production backends are in `supervisor::core_model` and
+/// `supervisor::restricted`.
 #[async_trait]
 pub trait ModelTurn: Send + Sync {
     async fn complete(&self, prompt: &str) -> Result<String>;

@@ -344,22 +344,8 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    fn engine_prompt(log: &crate::meta::rpc_mock::MockLog) -> String {
-        log.frames
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|frame| frame["type"] == "prompt")
-            .and_then(|frame| frame["message"].as_str())
-            .unwrap_or_default()
-            .to_owned()
-    }
-
-    #[cfg(unix)]
-    fn engine_config(url: String) -> super::super::SlackTurnConfig {
+    fn engine_config() -> super::super::SlackTurnConfig {
         super::super::SlackTurnConfig {
-            omo: crate::meta::omo_client::OmoClientConfig::new(url),
             allowed_users: vec!["UOWNER".into()],
             free_channels: vec!["CT22F".into()],
             allowed_channels: Vec::new(),
@@ -371,19 +357,8 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
-    fn answering_engine() -> crate::meta::rpc_mock::Script {
-        crate::meta::rpc_mock::Script {
-            messages: vec!["ok".into()],
-            approval: false,
-            live: false,
-            silent_prompt: false,
-        }
-    }
-
     /// The real turn surface: a reply in a card's thread reaches the engine with the card and
     /// the bot's posts above the owner's words; a top-level DM turn is sent exactly as written.
-    #[cfg(unix)]
     #[tokio::test]
     async fn thread_turn_prompt_carries_the_card_and_a_top_level_dm_is_unchanged() {
         let (base, calls) = serve_scripted(
@@ -392,7 +367,8 @@ mod tests {
         )
         .await;
         let pool = crate::storage::memory().await.unwrap();
-        let (thread_url, thread_log) = crate::meta::rpc_mock::serve(answering_engine()).await;
+        let (core, host, _data) =
+            crate::supervisor::fake_core_host::core_on(&pool, "omo-compatible").await;
         let reply = super::super::SessionTurn {
             key: thread_key("CT22F", "2206.000001"),
             reply_channel: Some("CT22F".into()),
@@ -408,7 +384,6 @@ mod tests {
         )
         .await
         .unwrap();
-        let (dm_url, dm_log) = crate::meta::rpc_mock::serve(answering_engine()).await;
         let dm = super::super::SessionTurn {
             key: SessionKey::new("slack", None::<String>, "DT22F", None::<String>, "UOWNER"),
             reply_channel: Some("DT22F".into()),
@@ -416,20 +391,21 @@ mod tests {
             status_ts: Some("2206.500000".into()),
             text: "[Mon 2026-12-14 03:06:00 UTC] 오늘 일정 알려줘".into(),
         };
-        with_test_api(base, "xoxb-test".into(), async {
-            super::super::run_session_turn(&engine_config(thread_url), &pool, reply).await;
-            super::super::run_session_turn(&engine_config(dm_url), &pool, dm.clone()).await;
-        })
-        .await;
-        let prompt = engine_prompt(&thread_log);
-        eprintln!("thread turn prompt:\n{prompt}");
+        let turns = async {
+            super::super::run_session_turn(&engine_config(), &pool, reply).await;
+            super::super::run_session_turn(&engine_config(), &pool, dm.clone()).await;
+        };
+        with_test_api(base, "xoxb-test".into(), super::super::TEST_CORE.scope(core, turns)).await;
+        let prompt = host.runs()[0].request.prompt.clone();
         assert!(
             prompt.contains("root (you): BOOST 카드: 외주 입찰 170,000원 제출할까요?"),
             "{prompt}"
         );
         assert!(prompt.contains("you: bot post 7\n"), "{prompt}");
         assert!(prompt.ends_with("이거 제출해줘"), "{prompt}");
-        assert_eq!(engine_prompt(&dm_log), dm.text);
+        let dm_prompt = host.runs()[1].request.prompt.clone();
+        assert!(dm_prompt.ends_with(&dm.text), "{dm_prompt}");
+        assert!(!dm_prompt.contains("bot post"), "{dm_prompt}");
         let read: Vec<String> = calls
             .lock()
             .unwrap()
@@ -442,7 +418,6 @@ mod tests {
 
     /// A thread session's first turn already quotes the root (ingress enrichment), so the
     /// block carries only the bot's posts.
-    #[cfg(unix)]
     #[tokio::test]
     async fn thread_session_first_turn_quotes_the_root_once() {
         let (base, _calls) = serve_scripted(
@@ -451,7 +426,8 @@ mod tests {
         )
         .await;
         let pool = crate::storage::memory().await.unwrap();
-        let (url, log) = crate::meta::rpc_mock::serve(answering_engine()).await;
+        let (core, host, _data) =
+            crate::supervisor::fake_core_host::core_on(&pool, "omo-compatible").await;
         let first = super::super::SessionTurn {
             key: thread_key("CT22G", "2207.000001"),
             reply_channel: Some("CT22G".into()),
@@ -459,11 +435,9 @@ mod tests {
             status_ts: Some("2207.0000018".into()),
             text: "> [Replying to @wawabot]: BOOST 카드\n\n이거 제출해줘".into(),
         };
-        with_test_api(base, "xoxb-test".into(), async {
-            super::super::run_session_turn(&engine_config(url), &pool, first).await;
-        })
-        .await;
-        let prompt = engine_prompt(&log);
+        let turn = super::super::run_session_turn(&engine_config(), &pool, first);
+        with_test_api(base, "xoxb-test".into(), super::super::TEST_CORE.scope(core, turn)).await;
+        let prompt = host.runs()[0].request.prompt.clone();
         assert!(!prompt.contains("root (you)"), "{prompt}");
         assert_eq!(prompt.matches("BOOST 카드").count(), 1, "{prompt}");
         assert!(prompt.contains("you: bot post 7\n"), "{prompt}");

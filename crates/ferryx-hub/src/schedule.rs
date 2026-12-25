@@ -1321,7 +1321,7 @@ pub async fn run_native_job(
     .bind(i64::from(std::process::id()))
     .execute(pool)
     .await?;
-    let model = cron_model();
+    let model = crate::supervisor::restricted::JobModel;
     let skills = skills_root_from_env();
     let outcome = crate::cron_exec::with_run(
         &run_id,
@@ -2879,13 +2879,9 @@ pub async fn drive_due_now(pool: &SqlitePool) -> Result<Vec<DueDelivery>> {
 /// Like [`drive_due_now`], also reporting how many jobs were claimed so callers can distinguish
 /// a silent job execution from an unproductive empty pass.
 pub async fn drive_due_now_outcome(pool: &SqlitePool) -> Result<DriveOutcome> {
-    let model = cron_model();
+    let model = crate::supervisor::restricted::JobModel;
     let skills = skills_root_from_env();
     drive_due_outcome_with(pool, Utc::now(), &model, skills.as_deref()).await
-}
-
-fn cron_model() -> crate::meta::backend::RpcModel {
-    crate::meta::backend::RpcModel::for_cron(crate::meta::supervisor::mhc_bin())
 }
 
 fn skills_root_from_env() -> Option<std::path::PathBuf> {
@@ -3036,7 +3032,7 @@ pub async fn execute_claimed_now(
     pool: &SqlitePool,
     claimed: ClaimedJob,
 ) -> Result<Option<DueDelivery>> {
-    let model = cron_model();
+    let model = crate::supervisor::restricted::JobModel;
     let skills = skills_root_from_env();
     let run_ids = vec![claimed.run_id.clone()];
     let _in_flight = InFlight::new(pool.clone(), &run_ids);
@@ -3218,6 +3214,16 @@ pub(crate) async fn note_run_health(
         }
         _ => None,
     };
+    // A job refused for lack of a proven limit cannot be remediated: the owner is told once,
+    // and again only after a clean run or a changed reason. `payload` is the job before this run.
+    if let Some(("failed", detail)) = &problem {
+        if detail.starts_with(crate::supervisor::restricted::JOB_REFUSED) {
+            if payload.get("last_error").and_then(Value::as_str) != Some(detail.as_str()) {
+                announce_cron_failure(pool, job_id, detail, false).await;
+            }
+            return Ok(());
+        }
+    }
     let Some((kind, detail)) = problem else {
         // A clean run ends the job's known outage: the owner hears "recovered" once.
         // The outage key is the failure signature, which is not prose, so the text is built here.
@@ -3423,7 +3429,9 @@ async fn announce_cron_failure(
     }
     // The remediator either verifies a repair or escalates a concrete owner action. Do not
     // send its input error first, nor a recovery for an outage the owner never had to handle.
-    if remediation_opened || crate::cron_remediate::installed().is_some() {
+    // A refusal has nothing to repair, so it always reaches him.
+    let refused = notice.starts_with(crate::supervisor::restricted::JOB_REFUSED);
+    if !refused && (remediation_opened || crate::cron_remediate::installed().is_some()) {
         return;
     }
     let mode = crate::sessions::watch::effective_notify_mode(pool)
@@ -4017,6 +4025,59 @@ mod tests {
             crate::report_gate::decide(&report, None, None, false),
             crate::report_gate::Decision::Empty
         );
+    }
+
+    #[tokio::test]
+    async fn a_refused_job_loads_and_reaches_the_owner_once() {
+        struct Refused;
+        #[async_trait::async_trait]
+        impl crate::lanes::kibitzer::ModelTurn for Refused {
+            async fn complete(&self, _: &str) -> Result<String> {
+                Err(HubError::message(format!(
+                    "{}no proven limit",
+                    crate::supervisor::restricted::JOB_REFUSED
+                )))
+            }
+        }
+        let pool = crate::storage::memory().await.unwrap();
+        // A stored job as earlier builds wrote it, legacy toolsets included.
+        let payload = serde_json::json!({
+            "prompt": "check status",
+            "enabled_toolsets": ["terminal", "file"],
+        });
+        sqlx::query(
+            "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled) VALUES('refused', 'every 10m', ?, 1)",
+        )
+        .bind(payload.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        for _ in 0..2 {
+            let now = Utc::now();
+            sqlx::query("UPDATE scheduled_jobs SET next_run_at = ? WHERE id = 'refused'")
+                .bind((now - TimeDelta::seconds(5)).to_rfc3339())
+                .execute(&pool)
+                .await
+                .unwrap();
+            let claimed = claim_due_as(
+                &pool,
+                now,
+                std::process::id(),
+                &crate::cron_pin::Pinning::default(),
+            )
+            .await
+            .unwrap();
+            run_one_claimed(&pool, claimed[0].clone(), &Refused, None)
+                .await
+                .unwrap();
+        }
+        let told: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM hub_log WHERE level = 'error' AND message LIKE '%job refused:%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(told, 1);
     }
 
     #[test]
