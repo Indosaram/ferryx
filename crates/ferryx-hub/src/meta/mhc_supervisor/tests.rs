@@ -3530,6 +3530,75 @@ async fn an_app_turn_reaches_submit_and_the_session_tools_through_the_engine() {
     assert_eq!(goals, 1);
 }
 
+/// An app request that runs again is the owner's own turn: its submit is admitted under the
+/// original request id, and the question it answers is still the one named in the request.
+#[tokio::test]
+async fn an_app_request_run_again_acts_for_the_owner_and_keeps_its_question() {
+    use crate::supervisor::app_work::AppWorkTools;
+    use crate::supervisor::transcript::{by_request, resume, ConverseInput};
+    use crate::supervisor::{
+        bind_project_host, create_project, ensure_identity, ChannelProvider, SupervisorRuntime,
+    };
+    let pool = crate::storage::memory().await.unwrap();
+    let identity = ensure_identity(&pool, "desktop:owner").await.unwrap();
+    let project = create_project(
+        &pool,
+        &identity.supervisor_id,
+        "ferryx",
+        "github.com/example/ferryx",
+    )
+    .await
+    .unwrap();
+    bind_project_host(
+        &pool,
+        &project.project_id,
+        "host-a",
+        "/home/owner/code/ferryx/.git",
+    )
+    .await
+    .unwrap();
+    let harness = Harness::new("app-again", all_capabilities());
+    let supervisor = harness.supervisor();
+    let runtime = SupervisorRuntime::new();
+    supervisor.set_work_handler(
+        Arc::new(AppWorkTools::new(pool.clone(), Arc::clone(&runtime))),
+        Arc::clone(&runtime),
+    );
+    let bot = crate::running_bot::BotScope::open(Default::default(), None);
+    bot.scope_sync(|| install_with(|| supervisor.clone()));
+
+    let run_again = |request_id: &'static str, question_id: Option<&str>| {
+        let input = ConverseInput {
+            text: " Create result.txt containing READY. WORK please. ".into(),
+            mentions: Vec::new(),
+            request_id: request_id.into(),
+            question_id: question_id.map(str::to_owned),
+        };
+        let (pool, bot) = (pool.clone(), bot.clone());
+        async move {
+            bot.scope(resume(&pool, ChannelProvider::Desktop.as_str(), &input))
+                .await;
+            let reply = by_request(&pool, &format!("reply:{request_id}"))
+                .await
+                .unwrap()
+                .expect("the request was answered");
+            serde_json::from_str::<Value>(&reply.text).unwrap()
+        }
+    };
+
+    let submitted = run_again("app-req-1", None).await;
+    assert_eq!(submitted["ok"], true, "{submitted}");
+    let owner: String = sqlx::query_scalar("SELECT owner_principal FROM supervisor_goals")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(owner, "desktop:owner");
+
+    let stale = run_again("app-req-2", Some("no-such-question")).await;
+    assert_eq!(stale["ok"], false, "{stale}");
+    assert_eq!(stale["error"]["code"], "SUPERVISOR_QUESTION_INVALID");
+}
+
 /// A decision turn whose provider/model report does not match the lane's owner pin is aborted
 /// with a typed mismatch; no answer from another model is ever accepted.
 #[tokio::test]

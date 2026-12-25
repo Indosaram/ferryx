@@ -381,35 +381,6 @@ pub async fn supervisor_conversation(
 /// Capability a daemon advertises once it serves `DaemonRequest::SupervisorConverseV1`.
 pub const SUPERVISOR_CONVERSE_CAPABILITY: &str = "supervisorConverseV1";
 
-#[async_trait]
-impl ferryx_hub::supervisor::transcript::AppConversation for AppTurnEngine {
-    async fn converse(
-        &self,
-        scope: &ferryx_hub::meta::mhc_profile::ConversationScope,
-        message: &str,
-    ) -> Result<String, ferryx_hub::meta::mhc_fault::SupervisorFault> {
-        debug_assert_eq!(scope, &ferryx_hub::supervisor::app_work::app_scope());
-        if let Some(question_id) = &self.question_id {
-            ferryx_hub::supervisor::app_work::converse_for_question(
-                &self.supervisor,
-                &self.request_id,
-                &self.owner_text,
-                question_id,
-                message,
-            )
-            .await
-        } else {
-            ferryx_hub::supervisor::app_work::converse(
-                &self.supervisor,
-                &self.request_id,
-                &self.owner_text,
-                message,
-            )
-            .await
-        }
-    }
-}
-
 /// The supervisor conversation the app channel talks to for one request: the installed mhc
 /// engine, through the turn-token helper.
 pub(super) fn app_conversation(
@@ -422,12 +393,9 @@ pub(super) fn app_conversation(
     }
     let _ = state;
     ferryx_hub::meta::mhc_supervisor::installed().map(|supervisor| {
-        Arc::new(AppTurnEngine {
-            supervisor,
-            request_id: input.request_id.clone(),
-            owner_text: input.text.trim().to_owned(),
-            question_id: input.question_id.clone(),
-        }) as Arc<dyn ferryx_hub::supervisor::transcript::AppConversation>
+        Arc::new(ferryx_hub::supervisor::transcript::AppTurnEngine::new(
+            supervisor, input,
+        )) as Arc<dyn ferryx_hub::supervisor::transcript::AppConversation>
     })
 }
 

@@ -122,14 +122,53 @@ pub trait AppConversation: Send + Sync {
     ) -> Result<String, SupervisorFault>;
 }
 
+/// The mhc engine as one app request's conversation: the turn registers the owner's message with
+/// [`super::app_work::converse`], so the work tools the turn calls (submit and the session tools)
+/// act for the installation's owner and only while this turn is live.
+pub struct AppTurnEngine {
+    supervisor: MhcSupervisor,
+    request_id: String,
+    owner_text: String,
+    question_id: Option<String>,
+}
+
+impl AppTurnEngine {
+    pub fn new(supervisor: MhcSupervisor, input: &ConverseInput) -> Self {
+        Self {
+            supervisor,
+            request_id: input.request_id.clone(),
+            owner_text: input.text.trim().to_owned(),
+            question_id: input.question_id.clone(),
+        }
+    }
+}
+
 #[async_trait]
-impl AppConversation for MhcSupervisor {
+impl AppConversation for AppTurnEngine {
     async fn converse(
         &self,
         scope: &ConversationScope,
         message: &str,
     ) -> Result<String, SupervisorFault> {
-        self.converse_in_turn(scope, None, message).await
+        debug_assert_eq!(scope, &super::app_work::app_scope());
+        if let Some(question_id) = &self.question_id {
+            super::app_work::converse_for_question(
+                &self.supervisor,
+                &self.request_id,
+                &self.owner_text,
+                question_id,
+                message,
+            )
+            .await
+        } else {
+            super::app_work::converse(
+                &self.supervisor,
+                &self.request_id,
+                &self.owner_text,
+                message,
+            )
+            .await
+        }
     }
 }
 
@@ -644,12 +683,13 @@ pub async fn converse(ctx: &Converse<'_>, input: &ConverseInput) -> Outcome {
 /// Runs an app request again: its earlier turn failed or was cut off. The answer lands in the
 /// transcript, where every panel surface reads it.
 pub(crate) async fn resume(pool: &SqlitePool, adapter: &str, input: &ConverseInput) {
-    let (Some(engine), Some(adapter)) = (
+    let (Some(supervisor), Some(adapter)) = (
         crate::meta::mhc_supervisor::installed(),
         adapter.parse::<ChannelProvider>().ok(),
     ) else {
         return;
     };
+    let engine = AppTurnEngine::new(supervisor, input);
     let ctx = Converse {
         pool,
         engine: &engine,
