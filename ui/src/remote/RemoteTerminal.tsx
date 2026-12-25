@@ -998,6 +998,9 @@ export function RemoteTerminal({
   const lastSentGenerationRef = useRef<string | null>(null);
   const machineGenerationRef = useRef<string | null>(null);
   const lastSentMachineGenerationRef = useRef<string | null>(null);
+  // The size a machine host last got for a session, and whether that host reads `reattach`.
+  const reportedMachineSizeRef = useRef<{ sessionId: string; geometry: GridGeometry } | null>(null);
+  const hostReadsReattachRef = useRef(false);
   const pendingMachineSignalRef = useRef<string | null>(null);
   const pendingMachineScrollRowsRef = useRef(0);
   const isTerminalReadyRef = useRef(false);
@@ -1458,12 +1461,18 @@ export function RemoteTerminal({
         // MachineTerminalControl rejects an unfenced resize; hold geometry until
         // `attached` names the generation, then send it on the attached-triggered pass.
         if (generation === null) return;
+        // A new socket repeating the known size must not take it from someone at the desktop.
+        const reported = reportedMachineSizeRef.current;
+        const reattach = hostReadsReattachRef.current && generationChanged &&
+          reported?.sessionId === sessionId && geometriesEqual(reported.geometry, geometry);
         socket.send(JSON.stringify({
           type: "resize",
           generation,
           cols: geometry.cols,
           rows: geometry.rows,
+          ...(reattach ? { reattach: true } : {}),
         }));
+        reportedMachineSizeRef.current = { sessionId, geometry };
         lastSentMachineGenerationRef.current = generation;
       } else if (generationRef.current !== null) {
         socket.send(JSON.stringify({
@@ -2243,6 +2252,7 @@ export function RemoteTerminal({
                   machineGenerationRef.current = parsed.generation;
                   acknowledgeOutcome(socket, parsed.generation);
                   lastSentMachineGenerationRef.current = null;
+                  hostReadsReattachRef.current = parsed.reattachResize === true;
                   flushOutboundBuffer();
                   requestResizeRef.current();
                   flushMachineControls();

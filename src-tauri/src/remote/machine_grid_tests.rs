@@ -987,6 +987,8 @@ where
 
 #[tokio::test]
 async fn a_reattach_resize_leaves_a_desktop_sized_terminal_alone_until_the_viewer_types() {
+    use crate::remote::server::machine_teardown_probe;
+    let bound = std::time::Duration::from_secs(10);
     let fixture = MachineTestFixture::new().await;
     let session = fixture
         .owner
@@ -1025,8 +1027,11 @@ async fn a_reattach_resize_leaves_a_desktop_sized_terminal_alone_until_the_viewe
     sessions.take_desktop_size(&fixture.session_id, b" ").await;
     assert_eq!(session.get_size(), (82, 30));
 
+    let (first_gone, resume, _finished) = machine_teardown_probe::register(&fixture.session_id);
     let mut second = open_ws(fixture.server.addr, &path, Some(&fixture.token)).await;
     let Attached::Attached { generation, .. } = read_attached_frame(&mut second).await;
+    tokio::time::timeout(bound, first_gone).await.unwrap().unwrap();
+    resume.send(()).unwrap();
     resize_and_settle(&mut second, resize(generation.0, true)).await;
     assert_eq!(session.get_size(), (82, 30));
     assert!(sessions.desktop_drives_size(&fixture.session_id));
@@ -1041,8 +1046,20 @@ async fn a_reattach_resize_leaves_a_desktop_sized_terminal_alone_until_the_viewe
     resize_and_settle(&mut second, resize(generation.0, false)).await;
     assert_eq!(session.get_size(), (100, 40));
 
-    drop(first);
-    let _ = second.close(None).await;
+    // The viewer moves to a new socket while it holds the size: the size stays, and typing at
+    // the desktop still takes it back.
+    let (second_gone, resume, _finished) = machine_teardown_probe::register(&fixture.session_id);
+    let mut third = open_ws(fixture.server.addr, &path, Some(&fixture.token)).await;
+    let Attached::Attached { generation, .. } = read_attached_frame(&mut third).await;
+    tokio::time::timeout(bound, second_gone).await.unwrap().unwrap();
+    resume.send(()).unwrap();
+    resize_and_settle(&mut third, resize(generation.0, true)).await;
+    assert_eq!(session.get_size(), (100, 40));
+    sessions.take_desktop_size(&fixture.session_id, b" ").await;
+    assert_eq!(session.get_size(), (82, 30));
+
+    drop((first, second));
+    let _ = third.close(None).await;
     fixture.stop().await;
 }
 

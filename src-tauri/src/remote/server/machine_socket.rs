@@ -260,9 +260,24 @@ pub(super) async fn machine_terminal_upgrade(
             // upgrades also drop the captured lease without closing the PTY.
             drop(lease);
             if let Some(services) = state.machine_services.as_ref() {
-                let _ = services
-                    .sessions
-                    .release_remote_size(&session_id, &device_id, generation);
+                let sessions = &services.sessions;
+                let controllers = sessions.machine_controllers.lock().await;
+                if sessions.release_remote_size(&session_id, &device_id, generation) {
+                    // The device moved to a newer socket while its size applied: that socket
+                    // drives now, so desktop typing still takes the size back from it.
+                    let successor = controllers.get(&session_id).filter(|current| {
+                        current.generation != generation
+                            && current.device == device_id
+                            && current.disconnected.lock().is_none()
+                    });
+                    if let Some(successor) = successor {
+                        let _ = sessions.claim_remote_size(
+                            &session_id,
+                            &device_id,
+                            successor.generation,
+                        );
+                    }
+                }
             }
             #[cfg(test)]
             let teardown_finished = machine_teardown_probe::before(&session_id).await;
