@@ -39,13 +39,24 @@ pub struct RunRequest {
     pub thread: Option<String>,
     pub image_paths: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// The permission mode of a new thread, one of [`HarnessInfo::permissions`]; the harness's
+    /// own default when absent. A thread keeps the mode it was created with, so a continued
+    /// thread names none.
+    pub permission: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunEvent {
     Started { thread: String },
     Text(String),
-    Tool { name: String, done: bool },
+    /// A tool call started (`done` false) or ended; `id` pairs the two, `failed` says an ended
+    /// call did not succeed.
+    Tool {
+        id: String,
+        name: String,
+        done: bool,
+        failed: bool,
+    },
     NeedsAnswer { request_id: String, prompt: Value },
     Usage { tokens: u64 },
     Ended(RunEnd),
@@ -71,6 +82,8 @@ pub struct HarnessInfo {
     pub images: bool,
     pub mcp: bool,
     pub models: Vec<String>,
+    /// The permission modes a new thread can be given.
+    pub permissions: Vec<String>,
 }
 
 /// The one way the hub runs an agent, as the bot's core or as a worker.

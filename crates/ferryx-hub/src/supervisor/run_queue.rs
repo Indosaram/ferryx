@@ -552,6 +552,7 @@ impl RunQueue {
             // Who the worker is to `lane_report` and `lane_ask`, which also refuse the owner's
             // own actions to anything that names a session.
             env: vec![(SESSION_ENV.to_owned(), run.run_id.clone())],
+            permission: None,
         })
     }
 

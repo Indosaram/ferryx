@@ -34,6 +34,8 @@ const BUNDLED_BIN: &str = "@bundled";
 
 /// The error code of a thread refused because its agent takes no MCP server.
 pub const MCP_UNSUPPORTED: &str = "HARNESS_MCP_UNSUPPORTED";
+/// The error code of a run asking for a permission mode its harness does not offer.
+pub const PERMISSION_UNSUPPORTED: &str = "HARNESS_PERMISSION_UNSUPPORTED";
 
 /// The bun script every call goes through: `connect` with the configured binaries, one call.
 const LAUNCHER: &str = r#"const [scripts] = process.argv.slice(2);
@@ -316,6 +318,9 @@ impl FapHost {
 
     /// Sends the request and returns `(thread, turn)`.
     async fn start(&self, request: &RunRequest, servers: &[McpServer]) -> Result<(String, String)> {
+        if let Some(mode) = &request.permission {
+            self.check_permission(request, mode).await?;
+        }
         let message = self.message(&request.prompt).await?;
         let mut params = Map::new();
         params.insert("idempotency_key".into(), json!(request.run_id));
@@ -354,6 +359,9 @@ impl FapHost {
                 if let Some(model) = &request.model {
                     params.insert("model".into(), json!(model));
                 }
+                if let Some(mode) = &request.permission {
+                    params.insert("permission_preset".into(), json!(mode));
+                }
                 if !servers.is_empty() {
                     let servers: Vec<Value> = servers
                         .iter()
@@ -379,6 +387,38 @@ impl FapHost {
             (Some(thread), Some(turn)) => Ok((thread.to_owned(), turn.to_owned())),
             _ => Err(failure("HARNESS_HOST_FAILED", "the turn receipt names no thread and turn")),
         }
+    }
+
+    /// Refuses a permission mode the run cannot be given, with the reason.
+    async fn check_permission(&self, request: &RunRequest, mode: &str) -> Result<()> {
+        if request.thread.is_some() {
+            return Err(failure(
+                PERMISSION_UNSUPPORTED,
+                "a thread keeps the permission mode it was created with",
+            ));
+        }
+        let offered = self
+            .listing()
+            .await?
+            .into_iter()
+            .find(|info| info.id == request.harness_id)
+            .map(|info| info.permissions)
+            .unwrap_or_default();
+        if offered.iter().any(|offer| offer == mode) {
+            return Ok(());
+        }
+        let offered = if offered.is_empty() {
+            "none".to_owned()
+        } else {
+            offered.join(", ")
+        };
+        Err(failure(
+            PERMISSION_UNSUPPORTED,
+            format!(
+                "harness {} does not offer the permission mode {mode} (offered: {offered})",
+                request.harness_id
+            ),
+        ))
     }
 
     async fn message(&self, prompt: &str) -> Result<String> {
@@ -657,6 +697,10 @@ fn parse_harnesses(answer: &Value) -> Vec<HarnessInfo> {
                 images: listed("content").iter().any(|kind| kind == "image"),
                 mcp: listed("mcp").iter().any(|transport| transport == "stdio"),
                 models: Vec::new(),
+                permissions: listed("presets")
+                    .iter()
+                    .filter_map(|preset| preset.as_str().map(str::to_owned))
+                    .collect(),
                 id,
             })
         })
@@ -745,14 +789,22 @@ impl EventReader {
                 if !self.tools.contains_key(&id) {
                     let name = named.unwrap_or("tool").to_owned();
                     events.push(RunEvent::Tool {
+                        id: id.clone(),
                         name: name.clone(),
                         done: false,
+                        failed: false,
                     });
                     self.tools.insert(id.clone(), name);
                 }
                 if done && self.finished_tools.insert(id.clone()) {
                     let name = self.tools[&id].clone();
-                    events.push(RunEvent::Tool { name, done: true });
+                    let failed = fields["status"] != "completed";
+                    events.push(RunEvent::Tool {
+                        id,
+                        name,
+                        done: true,
+                        failed,
+                    });
                 }
                 events
             }
@@ -824,11 +876,14 @@ mod tests {
     fn a_harness_row_reports_only_what_it_lists() {
         let listed = parse_harnesses(&json!({"harnesses": [
             {"id": "a", "label": "A", "available": true,
-             "capabilities": {"steer": true, "resume": true, "mcp": ["stdio"], "content": ["image"]}},
+             "capabilities": {"steer": true, "resume": true, "mcp": ["stdio"], "content": ["image"],
+                              "presets": ["read-only"]}},
             {"id": "b", "available": false, "capabilities": {},
              "surfaces": [{"id": "s", "reason": "not_located"}]},
         ]}));
         assert!(listed[0].steer && listed[0].mcp && listed[0].images);
+        assert_eq!(listed[0].permissions, ["read-only"]);
+        assert!(listed[1].permissions.is_empty());
         assert_eq!(listed[0].unavailable_reason, None);
         assert!(!listed[1].mcp);
         assert_eq!(listed[1].unavailable_reason.as_deref(), Some("not_located"));
@@ -845,6 +900,16 @@ mod tests {
         let tool = r#"{"kind":"tool_call","turn_id":"t2","tool_call_id":"c","name":"Edit","status":"completed"}"#;
         assert_eq!(reader.read(tool).len(), 2);
         assert!(reader.read(tool).is_empty());
+        let broken = r#"{"kind":"tool_call","turn_id":"t2","tool_call_id":"d","name":"Run","status":"failed"}"#;
+        assert_eq!(
+            reader.read(broken)[1],
+            RunEvent::Tool {
+                id: "d".into(),
+                name: "Run".into(),
+                done: true,
+                failed: true,
+            }
+        );
         assert_eq!(
             reader.read(r#"{"kind":"turn_ended","turn_id":"t2","status":"success"}"#),
             vec![RunEvent::Ended(RunEnd::Succeeded {
@@ -889,6 +954,7 @@ mod tests {
                 thread: None,
                 image_paths: Vec::new(),
                 env: Vec::new(),
+                permission: None,
             })
             .await
             .expect("run");

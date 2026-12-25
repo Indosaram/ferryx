@@ -573,6 +573,7 @@ impl Finisher {
             thread: None,
             image_paths: Vec::new(),
             env: Vec::new(),
+            permission: None,
         };
         let finisher = self.clone();
         let goal_id = goal.goal_id.clone();

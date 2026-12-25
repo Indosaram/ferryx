@@ -1,5 +1,4 @@
 //! A chat turn of the supervisor profile: it runs on the configured core, whatever harness that is.
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -25,9 +24,6 @@ struct Forward {
     on_event: Arc<dyn Fn(HarnessStreamEvent) + Send + Sync>,
     text: String,
     tools: Mutex<Vec<SupervisorToolCall>>,
-    /// Call ids of the tools still running, by name; the core reports calls without ids.
-    open: HashMap<String, Vec<String>>,
-    calls: u64,
 }
 
 impl Forward {
@@ -37,31 +33,27 @@ impl Forward {
                 self.text.push_str(&delta);
                 HarnessStreamEvent::TextDelta(delta)
             }
-            RunEvent::Tool { name, done: false } => {
-                let call_id = self.next_call();
-                self.open
-                    .entry(name.clone())
-                    .or_default()
-                    .push(call_id.clone());
-                HarnessStreamEvent::ToolStart {
-                    call_id,
-                    name,
-                    summary: None,
-                }
-            }
-            RunEvent::Tool { name, done: true } => {
-                let call_id = self
-                    .open
-                    .get_mut(&name)
-                    .and_then(Vec::pop)
-                    .unwrap_or_else(|| self.next_call());
-                HarnessStreamEvent::ToolEnd {
-                    call_id,
-                    name,
-                    ok: true,
-                    summary: None,
-                }
-            }
+            RunEvent::Tool {
+                id,
+                name,
+                done: false,
+                ..
+            } => HarnessStreamEvent::ToolStart {
+                call_id: id,
+                name,
+                summary: None,
+            },
+            RunEvent::Tool {
+                id,
+                name,
+                done: true,
+                failed,
+            } => HarnessStreamEvent::ToolEnd {
+                call_id: id,
+                name,
+                ok: !failed,
+                summary: None,
+            },
             RunEvent::Started { .. }
             | RunEvent::NeedsAnswer { .. }
             | RunEvent::Usage { .. }
@@ -69,11 +61,6 @@ impl Forward {
         };
         record_tool_call_event(&self.tools, &mapped);
         (self.on_event)(mapped);
-    }
-
-    fn next_call(&mut self) -> String {
-        self.calls += 1;
-        format!("call-{}", self.calls)
     }
 
     fn tool_calls(&self) -> Vec<SupervisorToolCall> {
@@ -131,8 +118,6 @@ pub(super) async fn execute(
         on_event,
         text: String::new(),
         tools: Mutex::default(),
-        open: HashMap::new(),
-        calls: 0,
     };
     let turn = core.turn(&scope, guard.token(), request);
     tokio::pin!(turn);

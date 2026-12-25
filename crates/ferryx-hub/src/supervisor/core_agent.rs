@@ -113,6 +113,9 @@ struct ScopeState {
     /// The work folder `thread` was created in.
     #[serde(default)]
     cwd: String,
+    /// The permission mode `thread` was created with.
+    #[serde(default)]
+    permission: Option<String>,
     /// Owner message and reply, oldest first.
     history: Vec<(String, String)>,
     /// The turn that is running, so a restart finds it.
@@ -132,6 +135,8 @@ struct Running {
     mcp: bool,
     resume: bool,
     cwd: String,
+    #[serde(default)]
+    permission: Option<String>,
 }
 
 /// Whether the configured core can take a turn, and why not.
@@ -161,6 +166,8 @@ pub struct TurnRequest {
     pub model: Option<String>,
     /// The work folder; the hub data folder when absent.
     pub cwd: Option<String>,
+    /// The permission mode of the thread, one the harness offers; its default when absent.
+    pub permission: Option<String>,
     /// How long the turn may run.
     pub deadline: Duration,
     /// Receives the run's text, tool and question events as they happen.
@@ -175,6 +182,7 @@ impl TurnRequest {
             image_paths: Vec::new(),
             model: None,
             cwd: None,
+            permission: None,
             deadline: TURN_TIMEOUT,
             events: None,
         }
@@ -384,6 +392,7 @@ impl AgentCore {
             thread,
             image_paths,
             env,
+            permission: None,
         }
     }
 
@@ -463,7 +472,10 @@ impl AgentCore {
         } else {
             turn.request.message.clone()
         };
-        if state.harness == choice.harness && state.cwd == turn.cwd {
+        if state.harness == choice.harness
+            && state.cwd == turn.cwd
+            && state.permission == turn.request.permission
+        {
             if let Some(thread) = state.thread.clone() {
                 if let Some(credential) = self.stored_credential(&scope_key).await {
                     core_tools::bind(&credential, turn.scope, &choice.harness);
@@ -491,6 +503,7 @@ impl AgentCore {
                                 mcp: state.mcp,
                                 resume: true,
                                 cwd: turn.cwd.to_owned(),
+                                permission: turn.request.permission.clone(),
                             };
                             return self.follow(turn, state, running, &run, receiver).await;
                         }
@@ -532,7 +545,7 @@ impl AgentCore {
             } else {
                 (&[], tools.env.clone())
             };
-            let request = self.request(
+            let mut request = self.request(
                 &choice,
                 turn.cwd,
                 None,
@@ -540,6 +553,7 @@ impl AgentCore {
                 turn.request.image_paths.clone(),
                 env,
             );
+            request.permission.clone_from(&turn.request.permission);
             let run = request.run_id.clone();
             match self.host.run_with_mcp(request, servers).await {
                 Ok(receiver) => break (run, receiver),
@@ -575,6 +589,7 @@ impl AgentCore {
             mcp,
             resume: info.resume,
             cwd: turn.cwd.to_owned(),
+            permission: turn.request.permission.clone(),
         };
         // Stored before the run is followed, so a restarted turn can continue this thread.
         let kept = info.resume
@@ -593,6 +608,7 @@ impl AgentCore {
         state.harness = info.id;
         state.mcp = mcp;
         state.cwd = turn.cwd.to_owned();
+        state.permission.clone_from(&turn.request.permission);
         if kept {
             state.thread = Some(reply.thread.clone());
         } else {
@@ -723,6 +739,7 @@ impl AgentCore {
             state.harness = running.harness;
             state.mcp = running.mcp;
             state.cwd = running.cwd;
+            state.permission = running.permission;
         }
     }
 }
@@ -1359,6 +1376,7 @@ mod tests {
             mcp: true,
             resume: true,
             cwd: state.cwd.clone(),
+            permission: None,
         });
         write_meta(&core.pool, &meta, &state).await.expect("write");
         let again = || TurnRequest {
