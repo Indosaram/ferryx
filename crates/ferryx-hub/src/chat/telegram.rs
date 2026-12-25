@@ -1094,7 +1094,10 @@ impl Telegram {
         let storage_key = session.storage_key();
         // Each bot numbers a chat's messages itself, so the number alone may name an earlier
         // bot's message.
+        #[cfg(feature = "hub-telegram")]
         let bot = Api::current().map_or_else(String::new, |api| api.bot_id().to_owned());
+        #[cfg(not(feature = "hub-telegram"))]
+        let bot = "";
         let transcript_source = format!("{bot}:{source}");
         if let Err(error) = super::transcript::record_owner_message(
             &self.pool,
