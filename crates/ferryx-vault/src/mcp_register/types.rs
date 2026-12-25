@@ -171,6 +171,10 @@ pub struct AgentRegistrationStatus {
     /// skips it. Always `false` for servers other than `ferryx-vault`.
     #[serde(default)]
     pub auto_opted_out: bool,
+    /// Config file an earlier Ferryx build left a registration in, while the agent is not
+    /// registered in `config_path`. Uninstalling removes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_config_path: Option<PathBuf>,
 }
 
 impl AgentRegistrationStatus {
@@ -187,6 +191,7 @@ impl AgentRegistrationStatus {
             error_code: None,
             error_message: None,
             auto_opted_out: false,
+            legacy_config_path: None,
         }
     }
 }

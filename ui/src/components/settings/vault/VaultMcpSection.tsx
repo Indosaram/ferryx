@@ -153,7 +153,23 @@ export function VaultMcpSection() {
                       : "Not installed; turn on to register ferryx-vault"
                     : "This agent has no MCP support"}
                 </div>
+                {registration.legacyConfigPath ? (
+                  <div className="break-words text-muted-foreground">
+                    An older Ferryx left an entry in {registration.legacyConfigPath}
+                  </div>
+                ) : null}
               </div>
+              {registration.legacyConfigPath ? (
+                <MicroButton
+                  type="button"
+                  variant="outline"
+                  disabled={pending !== null || installingDetected}
+                  onClick={() => toggle(registration.agent, false)}
+                  aria-label={`Remove the old ${registration.agent} entry`}
+                >
+                  Remove
+                </MicroButton>
+              ) : null}
               {supported ? (
                 <Switch
                   checked={registration.enabled}

@@ -62,6 +62,19 @@ describe("VaultMcpSection", () => {
     await vi.waitFor(() => expect(screen.getByTestId("vault-mcp-switch-codex")).toHaveAttribute("data-state", "unchecked"));
   });
 
+  it("offers to remove an entry an older build left while the switch stays off", async () => {
+    vault.getVaultMcpRegistrations.mockResolvedValue([
+      { agent: "mhc", enabled: false, supported: true, legacyConfigPath: "/home/u/.maho/agent/mcp.json" },
+    ]);
+    render(<VaultMcpSection />);
+    const remove = await screen.findByRole("button", { name: "Remove the old mhc entry" });
+    expect(screen.getByTestId("vault-mcp-switch-mhc")).toHaveAttribute("data-state", "unchecked");
+    expect(screen.getByTestId("vault-mcp-row")).toHaveTextContent("/home/u/.maho/agent/mcp.json");
+    fireEvent.click(remove);
+    await vi.waitFor(() => expect(vault.setVaultMcpRegistration).toHaveBeenCalledWith("mhc", false));
+    await vi.waitFor(() => expect(screen.queryByRole("button", { name: "Remove the old mhc entry" })).toBeNull());
+  });
+
   it("reports a registration failure by its structured code and keeps the old state", async () => {
     vault.setVaultMcpRegistration.mockRejectedValue({ code: "CONFIG_UNPARSABLE", message: "claude config is not valid JSON" });
     render(<VaultMcpSection />);

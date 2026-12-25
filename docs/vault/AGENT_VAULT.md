@@ -133,6 +133,11 @@ Turning it back on, or `ferryx-cli vault mcp install <agent>`, removes it from t
 or corrupt opt-out file reads as an empty set, with a warning for the corrupt case. `mcp.list`
 reports the set per row as `autoOptedOut`.
 
+Earlier builds registered `mhc` in `~/.maho/agent/mcp.json`. While `mhc` is not registered in its
+current file, `mcp.list` names an old file that still holds a Ferryx-owned entry as
+`legacyConfigPath`, and settings offers to remove it. Uninstalling always cleans that file too; a
+failure there is only logged.
+
 | Agent | Config file | Format |
 | --- | --- | --- |
 | `claude` | `~/.claude.json` | `mcpServers` JSON |

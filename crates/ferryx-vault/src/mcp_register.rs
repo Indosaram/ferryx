@@ -178,7 +178,8 @@ pub fn uninstall(
 }
 
 /// Removes `server` from `agent`'s config only when it has the exact Ferryx-owned shape, and from
-/// the config file an earlier Ferryx build registered it in. `removed` covers both files.
+/// the config file an earlier Ferryx build registered it in. `removed` covers both files. Current
+/// agents do not read that old file, so failing to clean it is logged and never fails the call.
 pub fn uninstall_server(
     server: McpServerSpec,
     agent: McpAgent,
@@ -190,16 +191,20 @@ pub fn uninstall_server(
     let Some(legacy_path) = legacy_config_path_for(agent, &home, isolated) else {
         return current;
     };
-    // Run before either error is reported, so one broken file never keeps the other registered.
+    // Runs even when the current file failed, so one broken file never keeps the other registered.
     let legacy = uninstall_from(server, agent, legacy_path);
-    let (current, legacy) = (current?, legacy?);
-    if current.removed || !legacy.removed {
-        return Ok(current);
+    let current = current?;
+    match legacy {
+        Ok(legacy) if legacy.removed && !current.removed => Ok(UninstallResult {
+            preserved_user_entry: current.preserved_user_entry,
+            ..legacy
+        }),
+        Ok(_) => Ok(current),
+        Err(error) => {
+            tracing::warn!(%error, "could not remove the MCP entry an older Ferryx registered");
+            Ok(current)
+        }
     }
-    Ok(UninstallResult {
-        preserved_user_entry: current.preserved_user_entry,
-        ..legacy
-    })
 }
 
 fn uninstall_from(
@@ -322,7 +327,12 @@ pub fn list_server_registrations(
     let mut out = Vec::with_capacity(McpAgent::ALL.len() + UNSUPPORTED_AGENTS.len());
     for agent in McpAgent::ALL {
         let config_path = config_path_for(agent, &home, isolated);
-        out.push(inspect_agent_status(server, agent, config_path));
+        let mut row = inspect_agent_status(server, agent, config_path);
+        if !row.enabled {
+            row.legacy_config_path = legacy_config_path_for(agent, &home, isolated)
+                .filter(|path| has_owned_entry(server, agent, path));
+        }
+        out.push(row);
     }
     out.extend(
         UNSUPPORTED_AGENTS
@@ -330,6 +340,15 @@ pub fn list_server_registrations(
             .map(|name| AgentRegistrationStatus::unsupported(name)),
     );
     Ok(out)
+}
+
+fn has_owned_entry(server: McpServerSpec, agent: McpAgent, path: &Path) -> bool {
+    read_existing_utf8(path).ok().flatten().is_some_and(|raw| {
+        matches!(
+            inspect_text(agent.format(), server, &raw),
+            Ok(EntryStatus::FerryxOwned { .. })
+        )
+    })
 }
 
 fn inspect_agent_status(
@@ -348,6 +367,7 @@ fn inspect_agent_status(
             error_code: None,
             error_message: None,
             auto_opted_out: false,
+            legacy_config_path: None,
         },
         Ok(Some(raw)) => match inspect_text(agent.format(), server, &raw) {
             Ok(EntryStatus::Absent) => status_ok(agent, config_path, RegistrationState::Disabled),
@@ -367,6 +387,7 @@ fn inspect_agent_status(
                 error_code: Some("CONFIG_UNPARSABLE".to_owned()),
                 error_message: Some(detail),
                 auto_opted_out: false,
+                legacy_config_path: None,
             },
         },
         Err(error) => AgentRegistrationStatus {
@@ -379,6 +400,7 @@ fn inspect_agent_status(
             error_code: Some(error.code().to_owned()),
             error_message: Some(error.to_string()),
             auto_opted_out: false,
+            legacy_config_path: None,
         },
     }
 }
@@ -398,5 +420,6 @@ fn status_ok(
         error_code: None,
         error_message: None,
         auto_opted_out: false,
+        legacy_config_path: None,
     }
 }

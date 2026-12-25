@@ -129,6 +129,17 @@ describe("BrowserAgentAccessGroup", () => {
     await vi.waitFor(() => expect(agent.setBrowserMcpRegistration).toHaveBeenCalledWith("claude", false));
   });
 
+  it("removes a browser MCP entry an older build left and still offers to register", async () => {
+    mcpBackend([
+      { agent: "mhc", enabled: false, supported: true, state: "disabled", legacyConfigPath: "/home/u/.maho/agent/mcp.json" },
+    ]);
+    backend({ settings: { requirePairing: true }, pending: [], controllers: [] });
+    render(<BrowserAgentAccessGroup />);
+    fireEvent.click(await screen.findByRole("button", { name: "Remove the old browser MCP entry for mhc" }));
+    await vi.waitFor(() => expect(agent.setBrowserMcpRegistration).toHaveBeenCalledWith("mhc", false));
+    expect(screen.getByRole("button", { name: "Register browser MCP for mhc" })).toBeInTheDocument();
+  });
+
   it("removes a controller", async () => {
     backend({ settings: { requirePairing: true }, pending: [], controllers: [{ id, label: "qa-a", revoked: false, grants: [] }] });
     render(<BrowserAgentAccessGroup />);

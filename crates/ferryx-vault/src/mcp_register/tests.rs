@@ -773,8 +773,15 @@ fn mhc_uninstall_also_removes_the_entry_an_older_build_wrote() {
         config["mcpServers"].clone()
     };
 
-    // Only the old file has an entry.
+    let listed = || {
+        let rows = list_registrations(Some(home.path())).unwrap();
+        rows.into_iter().find(|row| row.agent == "mhc").unwrap()
+    };
+
+    // Only the old file has an entry: it is not a registration, but the list names it.
     fs::write(&legacy, owned).unwrap();
+    assert_eq!(listed().state, RegistrationState::Disabled);
+    assert_eq!(listed().legacy_config_path.as_ref(), Some(&legacy));
     let outcome = uninstall(McpAgent::Mhc, Some(home.path())).unwrap();
     assert!(outcome.removed);
     assert_eq!(outcome.config_path, legacy);
@@ -784,6 +791,7 @@ fn mhc_uninstall_also_removes_the_entry_an_older_build_wrote() {
     );
     assert!(servers(&legacy).get("ferryx-vault").is_none());
     assert!(servers(&legacy).get("mahord").is_some());
+    assert_eq!(listed().legacy_config_path, None);
 
     // Both files have one.
     fs::write(&legacy, owned).unwrap();
@@ -809,9 +817,24 @@ fn mhc_uninstall_also_removes_the_entry_an_older_build_wrote() {
     // An entry the user edited stays.
     let edited = owned.replace("/opt/ferryx/ferryx-cli", "/usr/bin/custom");
     fs::write(&legacy, &edited).unwrap();
+    assert_eq!(listed().legacy_config_path, None);
     let outcome = uninstall(McpAgent::Mhc, Some(home.path())).unwrap();
     assert!(!outcome.removed);
     assert_eq!(fs::read_to_string(&legacy).unwrap(), edited);
+
+    // A broken old file never fails the uninstall of the current entry.
+    fs::write(&legacy, "{ not valid json").unwrap();
+    install_at(
+        McpAgent::Mhc,
+        home.path(),
+        "/opt/ferryx/ferryx-cli",
+        &NoCliRunner,
+    )
+    .unwrap();
+    let outcome = uninstall(McpAgent::Mhc, Some(home.path())).unwrap();
+    assert!(outcome.removed);
+    assert_eq!(outcome.config_path, current);
+    assert!(servers(&current).get("ferryx-vault").is_none());
 }
 
 #[test]

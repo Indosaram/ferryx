@@ -130,7 +130,13 @@ export type VaultRemovalResult = { rotatedItems: VaultRotatedItem[] };
 export const VAULT_MCP_AGENTS = ["claude", "codex", "opencode", "mhc"] as const;
 export type VaultMcpAgent = (typeof VAULT_MCP_AGENTS)[number];
 
-export type VaultMcpRegistration = { agent: string; enabled: boolean; supported: boolean };
+export type VaultMcpRegistration = {
+  agent: string;
+  enabled: boolean;
+  supported: boolean;
+  /** Config file that still holds an entry an older Ferryx wrote; turning the agent off removes it. */
+  legacyConfigPath?: string;
+};
 
 /** Owner-authored remote exec pin. A remote agent may only request execution through these. */
 export type VaultRemotePinParam = { name: string; pattern?: string };

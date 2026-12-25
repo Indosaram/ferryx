@@ -65,6 +65,19 @@ export function BrowserMcpRegistrationSection() {
                         : "(not registered)"}
                 </span>
               </span>
+              {row.legacyConfigPath ? (
+                <MicroButton
+                  type="button"
+                  variant="outline"
+                  className="ml-auto"
+                  title={row.legacyConfigPath}
+                  disabled={pending !== null}
+                  onClick={() => toggle(row.agent, false)}
+                  aria-label={`Remove the old browser MCP entry for ${row.agent}`}
+                >
+                  Remove old entry
+                </MicroButton>
+              ) : null}
               {userModified || row.errorCode ? null : (
                 <MicroButton
                   type="button"
