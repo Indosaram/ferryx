@@ -1,4 +1,5 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { OVERLAY_HISTORY_KEY, PHONE_HISTORY_KEY, useOverlayHistory, usePhoneNavigation } from "./usePhoneNavigation";
@@ -6,6 +7,15 @@ import { OVERLAY_HISTORY_KEY, PHONE_HISTORY_KEY, useOverlayHistory, usePhoneNavi
 function popTo(state: unknown) {
   act(() => {
     window.dispatchEvent(new PopStateEvent("popstate", { state }));
+  });
+}
+
+/** The platform back gesture: a real traversal, awaited through the popstate it fires. */
+async function goBack() {
+  await act(async () => {
+    const popped = new Promise((resolve) => window.addEventListener("popstate", resolve, { once: true }));
+    window.history.back();
+    await popped;
   });
 }
 
@@ -162,6 +172,45 @@ describe("useOverlayHistory", () => {
     expect(window.history.state?.[OVERLAY_HISTORY_KEY]).toBeDefined();
     popTo(null);
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps catching back while the overlay declines to close", async () => {
+    const { result } = renderHook(() => usePhoneNavigation(true));
+    act(() => result.current.openSession());
+    const decline = vi.fn();
+    renderHook(() => useOverlayHistory(true, decline));
+    await goBack();
+    await goBack();
+    expect(decline).toHaveBeenCalledTimes(2);
+    expect(result.current.screen).toEqual({ kind: "session", from: "worktrees" });
+    expect(window.history.state?.[OVERLAY_HISTORY_KEY]).toBeDefined();
+  });
+
+  it("leaves the sheet underneath open while the one on top declines to close", async () => {
+    const closeLower = vi.fn();
+    const declineUpper = vi.fn();
+    renderHook(() => useOverlayHistory(true, closeLower));
+    const lowerId = window.history.state?.[OVERLAY_HISTORY_KEY];
+    const upper = renderHook(({ open }) => useOverlayHistory(open, declineUpper), { initialProps: { open: true } });
+    await goBack();
+    await goBack();
+    expect(declineUpper).toHaveBeenCalledTimes(2);
+    expect(closeLower).not.toHaveBeenCalled();
+
+    const popped = new Promise((resolve) => window.addEventListener("popstate", resolve, { once: true }));
+    upper.rerender({ open: false });
+    await popped;
+    expect(window.history.state?.[OVERLAY_HISTORY_KEY]).toBe(lowerId);
+    expect(closeLower).not.toHaveBeenCalled();
+  });
+
+  it("adds no entry when the back gesture closes the overlay", async () => {
+    renderHook(() => {
+      const [open, setOpen] = useState(true);
+      useOverlayHistory(open, () => setOpen(false));
+    });
+    await goBack();
+    expect(window.history.state?.[OVERLAY_HISTORY_KEY]).toBeUndefined();
   });
 
   it("keeps the page's own history key on the overlay entry", () => {

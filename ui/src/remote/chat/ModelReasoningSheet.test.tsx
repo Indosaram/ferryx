@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -296,6 +296,41 @@ describe("ModelReasoningSheet", () => {
     expect(screen.getByTestId("harness-tab-claude")).toBeInTheDocument();
     expect(screen.getByTestId("harness-tab-pi")).toBeInTheDocument();
     expect(screen.queryByTestId("harness-tab-codex")).not.toBeInTheDocument();
+  });
+
+  it("closes the permission menu, then the sheet, and never the screen underneath on back", async () => {
+    const goBack = () =>
+      act(async () => {
+        const popped = new Promise((resolve) => window.addEventListener("popstate", resolve, { once: true }));
+        window.history.back();
+        await popped;
+      });
+    window.history.pushState({ screen: "chat" }, "");
+    const onClose = vi.fn();
+    render(
+      <ModelReasoningSheet
+        open
+        onClose={onClose}
+        selectedHarness="claude"
+        selectedModelId={null}
+        selectedEffort="standard"
+        selectedPermissionMode="supervised"
+        onSelectHarness={vi.fn()}
+        onSelectModel={vi.fn()}
+        onSelectEffort={vi.fn()}
+        onSelectPermissionMode={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("model-sheet-permission-button"));
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+
+    await goBack();
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+
+    await goBack();
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(window.history.state).toMatchObject({ screen: "chat" });
   });
 
   it("renders on the shared MobileSheet primitive with drag handle, backdrop close, and background isolation", () => {
