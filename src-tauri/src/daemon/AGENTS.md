@@ -8,13 +8,14 @@ Standalone background daemon managing persistent terminal PTY processes, session
 ## WHERE TO LOOK
 | Task | Location | Notes |
 |---|---|---|
-| UDS client & reconnect logic | `client.rs` | Connection retry classification, streaming channels, request proxy |
+| UDS client & reconnect logic | `client.rs` | Server lifecycle (connect or spawn); the client core is in `crates/ferryx-daemon-client/` |
 | UDS server & concurrency | `server.rs` | Socket listener, `flock` lockfile, UID validation, session registry |
-| Wire protocol serialization | `protocol.rs` | Wire schemas v6 (`DaemonRequest`/`Response`), capability names, JSON-line and binary stream frame codecs |
+| Wire protocol serialization | `crates/ferryx-daemon-client/src/daemon/protocol.rs` | Wire schemas v6 (`DaemonRequest`/`Response`), capability names, JSON-line and binary stream frame codecs |
 | Keeper-owned sessions (retired keeper; remove in the release after `remove-ssh-remote-helper`) | `keeper_adopt.rs`, `keeper_session.rs`, `keeper_client.rs` | Sessions an earlier build spawned on the keeper, which no longer ships; `keeper_adopt` moves them into the daemon at startup: durable per-session owner, checkpoints, the `KeeperPump` (direct `fd-handoff-v1` reads or `REPLAY` paging). No new spawn goes to the keeper; `keeper_startup` attaches what it holds and writes the routing flag off |
 | Agent state from the screen | `agent_observer.rs` | One task per live PTY; reads the hub's `ScreenMirror` (`visible_screen_text`), parses nothing itself |
 | Title / cwd metadata events | `session_metadata_events.rs` | Titles come from the mirror's title signal (`screen_title`); output chunks only wake it |
 | macOS launchd ownership | `launchd.rs` | One job per runtime generation, `com.ferryx.daemon.<generation key>`, running the staged runtime; `RunAtLoad` only for the newest |
+| Wire models with no backend types | `crates/ferryx-daemon-protocol/` | Control-v1, runtime manifest, tunnel messages, capability names and the data-protocol models `protocol.rs` re-exports; requests, responses and stream framing are in `crates/ferryx-daemon-client/` |
 | Module entry & exports | `mod.rs` | Public re-exports of client, server, protocol, and launchd |
 
 ## CONVENTIONS
@@ -63,7 +64,7 @@ Standalone background daemon managing persistent terminal PTY processes, session
   session output or 60 s, whichever comes first (`CheckpointCadence`).
 
 ## CONTROL CHANNEL (control-v1)
-- `daemon/control.rs` is FROZEN: schema v1 is additive-only forever (new optional fields and new ops only; never remove, rename or retype). `src-tauri/tests/fixtures/control-v1.json` pins it.
+- `control.rs` (now `crates/ferryx-daemon-protocol/src/control.rs`, re-exported as `daemon::control`) is FROZEN: schema v1 is additive-only forever (new optional fields and new ops only; never remove, rename or retype). `src-tauri/tests/fixtures/control-v1.json` pins it.
 - Every DAEMON_PROTOCOL_VERSION bump must keep control v1 working; the control channel is how a client of another revision talks to this daemon.
 
 ## COMMANDS

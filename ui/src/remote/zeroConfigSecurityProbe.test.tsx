@@ -1,4 +1,5 @@
 import { openRemoteTerminalView } from "./testOpenTerminal";
+import { RELAY_ATTACH_INFO, stubRelayTunnels } from "../test/relayTunnel";
 // Permanent security regressions derived from the 2026-09-10 final audit probes.
 import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, onTestFailed, vi } from "vitest";
@@ -138,7 +139,7 @@ function fetcher() {
 function paired(hints: { type: "lan"; url: string; priority: number }[] = [], machineId = "audit-a") {
   const origin = window.location.origin;
   remoteHostStore.upsertHost({ machineId, displayName: "A", relayOrigin: origin,
-    deviceToken: "audit-device-a", lastSeenAt: 1, directHints: hints });
+    deviceToken: "audit-device-a", lastSeenAt: 1, directHints: hints, ...RELAY_ATTACH_INFO });
   remoteHostStore.setActiveHost(remoteHostKey(origin, machineId));
 }
 
@@ -150,7 +151,10 @@ async function mount(fetch: ReturnType<typeof fetcher>) {
   await act(async () => { window.dispatchEvent(new HashChangeEvent("hashchange")); });
 }
 
+let tunnels: ReturnType<typeof stubRelayTunnels>;
+
 beforeEach(() => {
+  tunnels = stubRelayTunnels();
   // This file owns its inventory before it reads it. `remoteHostStore` is a module singleton
   // whose `hosts` map hydrates from the persisted inventory at module load, and that inventory is
   // shared with every other file in the run: `Sidebar.remote.test.tsx` writes its own `host-alpha`
@@ -176,7 +180,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("retains the machine prefix, ticket and grid geometry in the real terminal socket URL", async () => {
+it("retains the machine prefix and grid geometry on the real encrypted terminal socket", async () => {
   paired();
   const fetch = fetcher();
   await mount(fetch);
@@ -194,11 +198,17 @@ it("retains the machine prefix, ticket and grid geometry in the real terminal so
   expect(socket).toBeDefined();
   const url = new URL(socket!.url);
   expect(url.pathname).toBe("/host/audit-a/api/v1/terminal/audit-terminal");
-  expect(Object.fromEntries(url.searchParams)).toEqual({ ticket: "audit-ticket", render: "grid", cols: "80", rows: "20", inputAck: "1" });
-  expect(fetch).toHaveBeenCalledWith(`${window.location.origin}/host/audit-a/api/v1/socket-ticket`, expect.objectContaining({
-    headers: { Authorization: "Bearer audit-device-a", "Content-Type": "application/json" },
-    body: JSON.stringify({ target: "/api/v1/terminal/audit-terminal" }),
-  }));
+  expect(Object.fromEntries(url.searchParams)).toEqual({ render: "grid", cols: "80", rows: "20", inputAck: "1" });
+  const tunnel = tunnels.of("audit-a");
+  expect(tunnel.openWebSocket).toHaveBeenCalledWith(
+    "/api/v1/terminal/audit-terminal?render=grid&cols=80&rows=20&inputAck=1",
+    { Authorization: "Bearer audit-device-a" },
+  );
+  // Every host request is tunneled, terminal preferences included.
+  const carried = tunnel.fetchLike.mock.calls.map(([path]) => `${window.location.origin}/host/audit-a${path}`);
+  const relayed = fetch.mock.calls.map(([url]) => url).filter((url) => url.includes("/host/"));
+  expect(relayed.sort()).toEqual(carried.sort());
+  expect(fetch.mock.calls.filter(([url]) => url.includes("socket-ticket"))).toEqual([]);
 });
 
 it("never discloses credentials to an unverified direct candidate and stays on relay", async () => {

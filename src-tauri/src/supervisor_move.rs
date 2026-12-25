@@ -140,14 +140,14 @@ async fn wire_bot(
     let tells_bots_apart = value["capabilities"].as_array().is_some_and(|names| {
         names
             .iter()
-            .any(|name| name == crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY)
+            .any(|name| name == ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY)
     });
     match (tells_bots_apart, bot.is_default()) {
         (true, _) => Ok(Some(bot.to_string())),
         (false, true) => Ok(None),
         (false, false) => Err(MoveError::new(
             409,
-            crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD,
+            ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD,
             "the holder cannot tell supervisor bots apart; update it first",
         )),
     }
@@ -215,7 +215,7 @@ async fn ask_to_take_over(
     if wire_bot(channel, target, bot).await?.is_none() {
         return Err(MoveError::new(
             409,
-            crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD,
+            ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD,
             "that machine cannot switch supervisor bots; update it first",
         ));
     }
@@ -320,7 +320,7 @@ impl PairedMovePeer<'_> {
 }
 
 /// The holder's agent-control access refusal (403 FORBIDDEN with the fixed marker,
-/// [`crate::agent_control::policy::is_agent_control_refusal`]); any other answer is the holder's.
+/// [`ferryx_agent_control_proto::policy::is_agent_control_refusal`]); any other answer is the holder's.
 fn agent_control_refusal(response: &HttpResponse) -> bool {
     if response.status != 403 {
         return false;
@@ -329,7 +329,7 @@ fn agent_control_refusal(response: &HttpResponse) -> bool {
     value["error"]["code"] == "FORBIDDEN"
         && value["error"]["details"]
             .as_object()
-            .is_some_and(crate::agent_control::policy::is_agent_control_refusal)
+            .is_some_and(ferryx_agent_control_proto::policy::is_agent_control_refusal)
 }
 
 fn peer_error(error: crate::paired_host::client::ClientError) -> MoveError {
@@ -528,17 +528,18 @@ async fn refuse_unless_live_provider_rollback(
     archive: &std::path::Path,
 ) -> Result<(), ReplaceError> {
     let archive = archive.to_owned();
-    let manifest =
-        tokio::task::spawn_blocking(move || ferryx_hub::checkpoint::peek_manifest(&archive))
-            .await
-            .map_err(|error| ReplaceError {
-                code: "INTERNAL_ERROR".into(),
-                message: error.to_string(),
-            })?
-            .map_err(|error| ReplaceError {
-                code: error.code().to_owned(),
-                message: error.to_string(),
-            })?;
+    let manifest = ferryx_foundation::task::spawn_blocking(move || {
+        ferryx_hub::checkpoint::peek_manifest(&archive)
+    })
+    .await
+    .map_err(|error| ReplaceError {
+        code: "INTERNAL_ERROR".into(),
+        message: error.to_string(),
+    })?
+    .map_err(|error| ReplaceError {
+        code: error.code().to_owned(),
+        message: error.to_string(),
+    })?;
     let provider = manifest.and_then(|manifest| manifest.provider);
     let Some(provider) = provider else {
         return Ok(());
@@ -586,7 +587,7 @@ async fn stage_import(
     };
     let dir = hub_dir.to_owned();
     let now = options().now_ts;
-    let archived = tokio::task::spawn_blocking(move || {
+    let archived = ferryx_foundation::task::spawn_blocking(move || {
         ferryx_hub::adoption::archive_before_replace(&dir, now)
     })
     .await
@@ -809,7 +810,7 @@ async fn import_checkpoint(
     kind: ImportKind,
 ) -> Result<(), MoveError> {
     let (importer, archive) = (importer.clone(), store.path_of(id));
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         let _one = IMPORTING.lock().await;
         cp::MoveImport::import(&importer, &archive, kind).await
     })
@@ -1047,7 +1048,7 @@ async fn restore_newest(
     now: u64,
 ) -> Option<cp::StoredCheckpoint> {
     let (store, id) = (store.clone(), id.to_owned());
-    tokio::task::spawn_blocking(move || {
+    ferryx_foundation::task::spawn_blocking(move || {
         let found = store.find(&id)?;
         let bytes = std::fs::read(store.path_of(&id)).ok()?;
         store.save(&id, &bytes, now, found.pulled).ok()
@@ -1079,7 +1080,7 @@ async fn pull(
     }
     let recorded = ack.checkpoint_id.clone()?;
     let (lookup, id) = (store.clone(), recorded.clone());
-    if tokio::task::spawn_blocking(move || lookup.find(&id).is_some())
+    if ferryx_foundation::task::spawn_blocking(move || lookup.find(&id).is_some())
         .await
         .unwrap_or(false)
     {
@@ -1119,7 +1120,7 @@ pub(crate) async fn known_holder_supervisor_id() -> Option<String> {
         return Some(known);
     }
     let dir = cp::checkpoint_dir()?;
-    tokio::task::spawn_blocking(move || {
+    ferryx_foundation::task::spawn_blocking(move || {
         let store = cp::CheckpointStore::new(dir);
         let newest = store.newest().filter(|entry| entry.pulled)?;
         ferryx_hub::adoption::checkpoint_supervisor_id(&store.path_of(&newest.id))
@@ -1137,9 +1138,10 @@ pub(crate) async fn known_holder_supervisor_id() -> Option<String> {
 /// archived.
 async fn learn_holder_identity(store: &cp::CheckpointStore, id: &str) {
     let path = store.path_of(id);
-    let read =
-        tokio::task::spawn_blocking(move || ferryx_hub::adoption::checkpoint_supervisor_id(&path))
-            .await;
+    let read = ferryx_foundation::task::spawn_blocking(move || {
+        ferryx_hub::adoption::checkpoint_supervisor_id(&path)
+    })
+    .await;
     let supervisor_id = match read {
         Ok(Ok(Some(supervisor_id))) => supervisor_id,
         Ok(Ok(None)) => return,
@@ -2264,7 +2266,7 @@ mod tests {
             };
             if path == "/api/v1/capabilities" {
                 let names = if self.bots_capable {
-                    vec![crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY]
+                    vec![ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY]
                 } else {
                     Vec::new()
                 };
@@ -2365,7 +2367,7 @@ mod tests {
                 })
             };
             if path == "/api/v1/capabilities" {
-                let bots = crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY;
+                let bots = ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY;
                 let names = if self.bots_capable {
                     vec![bots]
                 } else {
@@ -2435,7 +2437,7 @@ mod tests {
             let refused = ask_to_take_over(&link, &hosts, &account, &old, bot, "mach-b").await;
             assert_eq!(
                 refused.unwrap_err().code,
-                crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD
+                ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD
             );
         }
         // Two machines with one label: the owner must say which.
@@ -2491,7 +2493,7 @@ mod tests {
         assert_eq!(old.unwrap(), None);
         assert_eq!(
             refused.unwrap_err().code,
-            crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD
+            ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD
         );
     }
 }

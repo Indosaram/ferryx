@@ -140,6 +140,16 @@ fn file_link_resolution_expands_home_joins_cwd_and_preserves_absolute_paths() {
         resolve_file_link("src/app.rs", Some("   "), None),
         PathBuf::from("src/app.rs")
     );
+    // A Windows profile home: bare `~` ignores the cwd, and `~/` expands under the profile.
+    let profile = PathBuf::from("C:/Users/P13 fixture");
+    assert_eq!(
+        resolve_file_link("~", Some("C:/work"), Some(profile.clone())),
+        profile
+    );
+    assert_eq!(
+        resolve_file_link("~/two words & notes.txt", None, Some(profile.clone())),
+        profile.join("two words & notes.txt")
+    );
     // Windows-shaped absolute paths stay verbatim even when resolved on POSIX.
     assert_eq!(
         resolve_file_link("C:\\proj\\main.rs", Some("/work/repo"), None),

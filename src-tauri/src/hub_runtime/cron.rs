@@ -86,7 +86,7 @@ static RELAY_LEASE_FOLLOWER: std::sync::Mutex<Option<tokio::task::AbortHandle>> 
 /// the claim hold, and every reconnect pulls the holder's checkpoint at once.
 pub(super) fn follow_relay_lease(relay: &crate::remote::relay_client::RelayClient) {
     let mut capability = relay.subscribe_lease_capability();
-    let task = tokio::spawn(ferryx_hub::running_bot::carry(async move {
+    let task = ferryx_foundation::task::spawn(ferryx_hub::running_bot::carry(async move {
         let mut lost_at: Option<std::time::SystemTime> = None;
         loop {
             let advertised = *capability.borrow_and_update();
@@ -135,7 +135,7 @@ fn refresh_definitions() {
         Some(crate::daemon::supervisor_lease_role::Role::Standby { .. })
     );
     if standby {
-        BOOT_TASKS.track(&tokio::spawn(ferryx_hub::running_bot::carry(
+        BOOT_TASKS.track(&ferryx_foundation::task::spawn(ferryx_hub::running_bot::carry(
             pull_and_merge_definitions(),
         )));
     }
@@ -525,7 +525,7 @@ pub(super) fn start_cron(pool: ferryx_hub::goals::SqlitePool) {
     *CRON_POOL.write().unwrap_or_else(|e| e.into_inner()) = Some(pool.clone());
     #[cfg(unix)]
     for path in ferryx_hub::schedule::native_socket_paths(&home_dir()) {
-        CRON_TASKS.track(&tokio::spawn(ferryx_hub::running_bot::carry(
+        CRON_TASKS.track(&ferryx_foundation::task::spawn(ferryx_hub::running_bot::carry(
             ferryx_hub::lifecycle::serve_native_socket_with_retry(
                 path,
                 pool.clone(),
@@ -534,7 +534,7 @@ pub(super) fn start_cron(pool: ferryx_hub::goals::SqlitePool) {
             ),
         )));
     }
-    CRON_TASKS.track(&tokio::spawn(ferryx_hub::running_bot::carry(
+    CRON_TASKS.track(&ferryx_foundation::task::spawn(ferryx_hub::running_bot::carry(
         run_scheduler(pool),
     )));
 }

@@ -242,7 +242,7 @@ async fn auth_boundary_fixture(revoke: bool, inject: bool) {
         assert!(!inject, "injected auth fixture failure");
         if revoke {
             let auth = state.auth_manager.clone();
-            crate::ipc::run_blocking(move || {
+            ferryx_foundation::blocking::run_blocking(move || {
                 assert!(auth.revoke_device(&device.id).unwrap());
                 Ok(())
             })
@@ -390,7 +390,7 @@ async fn a06_http_send_failure_still_tears_down() {
 }
 
 async fn directory_http_fixture(inject_send_failure: bool) {
-    let (fixture, daemon) = crate::ipc::run_blocking(|| {
+    let (fixture, daemon) = ferryx_foundation::blocking::run_blocking(|| {
         let fixture = tempfile::tempdir().unwrap();
         let home = fixture.path().join("home");
         std::fs::create_dir(&home).unwrap();
@@ -433,7 +433,7 @@ async fn directory_http_fixture(inject_send_failure: bool) {
     .unwrap();
     let state = Arc::clone(daemon.remote_state());
     let auth = Arc::clone(&state.auth_manager);
-    let (token, device, mirror) = crate::ipc::run_blocking(move || {
+    let (token, device, mirror) = ferryx_foundation::blocking::run_blocking(move || {
         let pin = auth
             .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
@@ -730,7 +730,7 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             .unwrap()
             .unwrap();
         let auth = request_state.auth_manager.clone();
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             assert!(auth.revoke_device(&device.id).unwrap());
             Ok(())
         })
@@ -764,7 +764,7 @@ async fn directory_http_fixture(inject_send_failure: bool) {
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
     }
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -820,7 +820,7 @@ async fn a06_native_bounds_and_query_contract() {
         filesystem::query(Some("path=%2520&includeHidden=true")).unwrap(),
         ("%20".into(), true)
     );
-    crate::ipc::run_blocking(|| {
+    ferryx_foundation::blocking::run_blocking(|| {
         use std::{sync::atomic::AtomicBool, time::Instant};
         let fixture = tempfile::tempdir().unwrap();
         assert!(filesystem::resolve_directory(&"x".repeat(4097), fixture.path()).is_err());
@@ -850,7 +850,7 @@ async fn a06_native_bounds_and_query_contract() {
 
 #[tokio::test]
 async fn r6_empty_deadline_and_independent_bytes() {
-    crate::ipc::run_blocking(|| {
+    ferryx_foundation::blocking::run_blocking(|| {
         use std::{sync::atomic::AtomicBool, time::Instant};
         let fixture = tempfile::tempdir().unwrap();
         let outcome = std::panic::catch_unwind(|| {
@@ -993,7 +993,7 @@ async fn a06_cancelled_worker_cannot_publish() {
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
         let _guard = guard;
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             let fixture = tempfile::tempdir().unwrap();
             entered_tx.send(()).unwrap();
             release_rx.recv_timeout(Duration::from_secs(10)).unwrap();

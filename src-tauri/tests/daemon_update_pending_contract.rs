@@ -8,7 +8,9 @@
 //!     --test daemon_update_pending_contract -- --ignored --test-threads=1
 //! Without the variable the test is ignored, never silently passed.
 
-use ferryx_lib::daemon::client::DaemonClient;
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
+use ferryx_lib::daemon::client::{DaemonClient, DaemonUpdateControl as _};
 use ferryx_lib::daemon::update_pending::RestartOutcome;
 use ferryx_lib::ipc::error::IpcErrorCode;
 use serde_json::{json, Value};

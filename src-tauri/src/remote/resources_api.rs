@@ -15,10 +15,9 @@ use crate::daemon::resource_usage::{
     HostResourceSnapshot, KillProcessError, ResourceSampler, SessionProbe,
 };
 use crate::remote::state::RemoteGatewayState;
-
-pub const RESOURCE_USAGE_CAPABILITY: &str = "resourceUsageV1";
-pub const RESOURCE_PROCESSES_CAPABILITY: &str =
-    crate::daemon::protocol::RESOURCE_PROCESSES_CAPABILITY;
+pub use ferryx_daemon_client::remote::resources_api::{
+    RESOURCE_PROCESSES_CAPABILITY, RESOURCE_USAGE_CAPABILITY,
+};
 
 /// Shared so CPU utilization is differenced against the previous remote read.
 static SAMPLER: LazyLock<Arc<ResourceSampler>> = LazyLock::new(|| Arc::new(ResourceSampler::new()));
@@ -35,7 +34,8 @@ pub(super) async fn read(
     let probes = probes(&state);
     let sampler = Arc::clone(&SAMPLER);
     let disk = crate::daemon::server::get_runtime_dir();
-    let Ok(snapshot) = crate::ipc::run_blocking(move || Ok(sampler.sample(&probes, &disk))).await
+    let Ok(snapshot) =
+        ferryx_foundation::blocking::run_blocking(move || Ok(sampler.sample(&probes, &disk))).await
     else {
         return super::session_api::failure("MACHINE_SERVICE_UNAVAILABLE", &id);
     };
@@ -90,7 +90,7 @@ pub(super) async fn read_processes(
     let session_id = query.session_id;
     let sampled = tokio::time::timeout_at(
         admission.deadline.into(),
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             Ok(sampler.sample_processes(&probes, session_id.as_deref(), &[]))
         }),
     )
@@ -155,7 +155,7 @@ pub(super) async fn kill_process(
     let revoked = admission.revoked.clone();
     let result = tokio::time::timeout_at(
         admission.deadline.into(),
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             if *revoked.borrow() {
                 return Ok(Err(KillProcessError::PermissionDenied { pid: req.pid }));
             }
@@ -205,10 +205,12 @@ pub(crate) fn placement_value(snapshot: HostResourceSnapshot) -> serde_json::Val
 }
 
 /// This machine's host-wide reading (no process table) for `AgentControlOp::HostResources`.
-pub(crate) async fn host_resources() -> Result<serde_json::Value, crate::ipc::error::IpcError> {
+pub(crate) async fn host_resources(
+) -> Result<serde_json::Value, ferryx_foundation::ipc_error::IpcError> {
     let sampler = Arc::clone(&SAMPLER);
     let disk = crate::daemon::server::get_runtime_dir();
-    let snapshot = crate::ipc::run_blocking(move || Ok(sampler.sample_host(&disk))).await?;
+    let snapshot =
+        ferryx_foundation::blocking::run_blocking(move || Ok(sampler.sample_host(&disk))).await?;
     Ok(placement_value(snapshot))
 }
 
@@ -392,7 +394,7 @@ mod tests {
         use futures_util::FutureExt;
         use std::time::Duration;
 
-        let (data, daemon) = crate::ipc::run_blocking(|| {
+        let (data, daemon) = ferryx_foundation::blocking::run_blocking(|| {
             let data = tempfile::tempdir().unwrap();
             let daemon = crate::daemon::server::DaemonServer::new_with_paths(
                 Some(data.path().join("config.json")),
@@ -404,7 +406,7 @@ mod tests {
         .unwrap();
         let state = Arc::clone(daemon.remote_state());
         let auth = Arc::clone(&state.auth_manager);
-        let (machine, mirror) = crate::ipc::run_blocking(move || {
+        let (machine, mirror) = ferryx_foundation::blocking::run_blocking(move || {
             let pin = auth
                 .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
                 .unwrap();
@@ -476,7 +478,7 @@ mod tests {
         stop_tx.send(()).unwrap();
         server.await.unwrap();
         drop(daemon);
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             data.close().unwrap();
             Ok(())
         })
@@ -494,7 +496,7 @@ mod tests {
         use futures_util::FutureExt;
         use std::time::Duration;
 
-        let (data, daemon) = crate::ipc::run_blocking(|| {
+        let (data, daemon) = ferryx_foundation::blocking::run_blocking(|| {
             let data = tempfile::tempdir().unwrap();
             let daemon = crate::daemon::server::DaemonServer::new_with_paths(
                 Some(data.path().join("config.json")),
@@ -506,7 +508,7 @@ mod tests {
         .unwrap();
         let state = Arc::clone(daemon.remote_state());
         let auth = Arc::clone(&state.auth_manager);
-        let (machine, mirror_view, mirror) = crate::ipc::run_blocking(move || {
+        let (machine, mirror_view, mirror) = ferryx_foundation::blocking::run_blocking(move || {
             let pin = auth
                 .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
                 .unwrap();
@@ -767,7 +769,7 @@ mod tests {
         stop_tx.send(()).unwrap();
         server.await.unwrap();
         drop(daemon);
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             data.close().unwrap();
             Ok(())
         })

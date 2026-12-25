@@ -278,7 +278,7 @@ pub fn schedule_windows_save<R: Runtime>(app: &AppHandle<R>) {
         return;
     }
     let app = app.clone();
-    tauri::async_runtime::spawn(async move {
+    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
         loop {
             tokio::time::sleep(SAVE_DEBOUNCE).await;
             SAVE_DIRTY.store(false, Ordering::SeqCst);
@@ -294,7 +294,7 @@ pub fn schedule_windows_save<R: Runtime>(app: &AppHandle<R>) {
                 break;
             }
         }
-    });
+    }));
 }
 
 /// Window event hook: placement changes of a secondary window are persisted.

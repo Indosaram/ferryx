@@ -224,7 +224,7 @@ unsafe fn apply_viewport(
             configure_window_background(
                 &window,
                 crate::native_terminal::renderer::RendererTheme::from(
-                    crate::terminal::preferences::cached_terminal_preferences().as_ref(),
+                    ferryx_terminal_types::preferences::cached_terminal_preferences().as_ref(),
                 )
                 .background,
             );
@@ -359,7 +359,7 @@ impl MacosCompositorTarget {
         configure_window_background(
             ns_window,
             crate::native_terminal::renderer::RendererTheme::from(
-                crate::terminal::preferences::cached_terminal_preferences().as_ref(),
+                ferryx_terminal_types::preferences::cached_terminal_preferences().as_ref(),
             )
             .background,
         );
@@ -690,14 +690,14 @@ fn trace_revealed_view(view: &FerryxNativeTerminalView) {
             "window": window,
         })
     };
-    tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(ferryx_foundation::task::boxed_job(move || {
         let _ = crate::ipc::diagnostics::append_boot_trace(
             &crate::ipc::diagnostics::boot_trace_path(),
             "native.revealed.geometry",
             &details,
             1024 * 1024,
         );
-    });
+    }));
 }
 impl Drop for MacosCompositorTarget {
     fn drop(&mut self) {

@@ -13,8 +13,10 @@ use crate::{
     },
     scoped_contracts::Epoch,
 };
+pub use ferryx_daemon_client::terminal::paired_daemon::Descriptor;
+#[cfg(feature = "local-split-qa")]
+pub use ferryx_daemon_client::terminal::paired_daemon::PairedRouteReceipt;
 use futures_util::{SinkExt, StreamExt};
-use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 use tokio_tungstenite::tungstenite::Message;
 use {crate::paired_host::secure_http::PairedStream, tokio_tungstenite::MaybeTlsStream};
@@ -38,9 +40,7 @@ const BACKFILL_PUBLISH_BYTES: usize = 64 * 1024;
 /// Live output kept while nobody has asked for the older history. Past this the history is
 /// fetched anyway, because a later rebuild needs all the output that followed the attach.
 const UNREQUESTED_LIVE_MAX_BYTES: usize = 4 * 1024 * 1024;
-/// Ends a rebuilt history: an OSC no terminal acts on, so a viewer knows the older rows are all
-/// in and can put its viewport back where the reader left it.
-pub(crate) const HISTORY_REBUILT: &[u8] = b"\x1b]6973;ferryx-history\x1b\\";
+pub(crate) use ferryx_terminal_types::session::HISTORY_REBUILT;
 /// The codes an owner without operation-tagged error frames answers a rejected
 /// acknowledgement with while its session lives. Such an owner admits its machine
 /// socket only for a local PTY (`machine_pty`), so its router takes the local
@@ -70,15 +70,6 @@ fn invalid_response(session_id: &str, reason: &'static str, sample: &str) -> Cli
     error("PAIRED_HOST_INVALID_RESPONSE")
 }
 
-/// Credential-free durable identity. Local output cursors are never remote cursors.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Descriptor {
-    pub host_id: String,
-    pub generation: Epoch,
-    pub target: m::RemoteTerminalTarget,
-    pub after_sequence: Option<Epoch>,
-}
 pub struct Transport {
     pub(crate) socket: crate::paired_host::secure_http::PairedSocket,
     pub(crate) lease: CredentialLease,
@@ -186,18 +177,6 @@ impl Backfill {
         };
         target.extend_from_slice(bytes);
     }
-}
-#[cfg(feature = "local-split-qa")]
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PairedRouteReceipt {
-    pub selected: String,
-    pub websocket: bool,
-    pub target: m::RemoteTerminalTarget,
-    pub generation: Option<Epoch>,
-    pub direct_epoch: Option<u64>,
-    pub loopback: bool,
-    pub after_sequence: Option<Epoch>,
 }
 impl Proxy {
     pub fn new(mut descriptor: Descriptor, hub: Arc<TerminalOutputHub>) -> Result<Self> {

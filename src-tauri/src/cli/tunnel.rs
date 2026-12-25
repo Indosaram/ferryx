@@ -333,7 +333,7 @@ async fn run_forwards(cmd: TunnelCliCommand) -> i32 {
     let mut tasks = Vec::with_capacity(listeners.len());
     for (listener, spec) in listeners {
         let host = Arc::clone(&host);
-        tasks.push(tokio::spawn(async move {
+        tasks.push(ferryx_foundation::task::spawn(async move {
             loop {
                 let (mut client_tcp, peer) = match listener.accept().await {
                     Ok(accepted) => accepted,
@@ -353,7 +353,7 @@ async fn run_forwards(cmd: TunnelCliCommand) -> i32 {
                 let host = Arc::clone(&host);
                 let remote_host = spec.remote_host.clone();
                 let remote_port = spec.remote_port;
-                tokio::spawn(async move {
+                ferryx_foundation::task::spawn(async move {
                     let target = format!("{peer} -> {remote_host}:{remote_port}");
                     let daemon = match connect_daemon().await {
                         Ok(daemon) => daemon,

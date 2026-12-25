@@ -253,7 +253,7 @@ pub async fn cmd_terminal_grid_attach(
     let owned_stream_id = stream_id.clone();
     let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let task_exited = Arc::clone(&exited);
-    let task = tokio::spawn(async move {
+    let task = ferryx_foundation::task::spawn(async move {
         pump_grid_stream(upstream, command_rx, |text| channel.send(text).is_ok()).await;
         task_exited.store(true, std::sync::atomic::Ordering::Release);
         registry.lock().remove(&owned_stream_id);

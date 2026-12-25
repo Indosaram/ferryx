@@ -1,6 +1,6 @@
 // @vitest-environment node
 //
-// Runs the real password fill script (src-tauri/src/browser/vault/fill.js) in jsdom fixture
+// Runs the real password fill script (crates/ferryx-browser/src/browser/vault/fill.js) in jsdom fixture
 // pages the way the host does: the saved login embedded as JSON in place of __FERRYX_FILL__,
 // evaluated in the frame the engine targets. Covers the exact-origin gate (http never gets an
 // https login), cross-origin and same-origin iframes (never filled), and fields the user cannot
@@ -10,7 +10,7 @@ import { resolve } from "node:path";
 import { JSDOM } from "jsdom";
 import { describe, expect, it } from "vitest";
 
-const SOURCE = readFileSync(resolve(__dirname, "../../../src-tauri/src/browser/vault/fill.js"), "utf8");
+const SOURCE = readFileSync(resolve(__dirname, "../../../crates/ferryx-browser/src/browser/vault/fill.js"), "utf8");
 const SAVED = { origin: "https://example.com", username: "ada@example.com", password: "ferryx-fixture-pw-7f3c" };
 
 type Evaluating = { eval: (code: string) => unknown };

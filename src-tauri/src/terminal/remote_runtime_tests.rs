@@ -402,7 +402,7 @@ fn ssh_reconnect_safety_erased_ipc_errors_are_not_classified_by_prose() {
 
 #[tokio::test]
 async fn ssh_reconnect_safety_setup_classifies_structured_transport_and_authentication() {
-    use crate::ipc::{IpcError, IpcErrorCode};
+    use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
     let cases = [
         (
             IpcErrorCode::IoError,

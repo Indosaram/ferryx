@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { HostResourceSnapshot, ProcessListSnapshot } from "../lib/systemResources";
+import type { HostResourceSnapshot, PairedResourceResult, ProcessListSnapshot } from "../lib/systemResources";
 import { remoteHostStore, type HostEndpoint } from "../state/remoteHostStore";
 
 const {

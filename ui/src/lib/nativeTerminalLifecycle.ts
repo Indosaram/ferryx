@@ -1,5 +1,5 @@
 import { switchDebug } from "./switchDebug";
-import type { PaneAttachTuple } from "./types";
+import type { PaneAttachTuple, TerminalSession } from "./types";
 import { createAttemptBudget, matchesAttachTuple, type AttemptBudget } from "./localSplitContract";
 import { isPairedProxySessionId, isPairedWorkspaceId } from "./remoteProject";
 
@@ -20,6 +20,8 @@ export function nativeTerminalBindingKey(
     readonly daemonEpoch?: string | null;
     readonly remoteGeneration?: number | null;
     readonly incarnation?: string | null;
+    /** Callers pass it with the session; it never feeds the key. */
+    readonly remoteConnectionState?: TerminalSession["remoteConnectionState"];
   } | null,
 ): string {
   const isPaired =

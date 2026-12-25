@@ -1,5 +1,9 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # Ferryx sccache wrapper (cargo rustc-wrapper).
+#
+# The shebang must be bash. Cargo passes `CARGO_BIN_EXE_<name>` to rustc through this script, and
+# dash (/bin/sh on Debian and Ubuntu) drops environment variables whose name is not a shell
+# identifier, so `env!("CARGO_BIN_EXE_ferryx-cli")` failed to compile on those hosts.
 #
 # Modes (FERRYX_SCCACHE_MODE: auto | s3 | local, default auto):
 #   - auto: probes SCCACHE_ENDPOINT (from ~/.config/sccache/s3.env) once per TTL

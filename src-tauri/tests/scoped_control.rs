@@ -1,3 +1,6 @@
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
+
 pub use ferryx_lib::{remote, scoped_contracts, terminal};
 #[path = "../src/ferryx_scope/control/mod.rs"]
 mod control;

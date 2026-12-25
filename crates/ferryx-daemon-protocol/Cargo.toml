@@ -1,0 +1,29 @@
+[package]
+name = "ferryx-daemon-protocol"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Daemon wire protocol below the server: control channel, runtime manifest and shared wire models"
+license = "MIT"
+publish = false
+
+[dependencies]
+# Same versions and features src-tauri already resolves.
+ferryx-agent-control-proto = { path = "../ferryx-agent-control-proto" }
+ferryx-foundation = { path = "../ferryx-foundation" }
+ferryx-hub = { path = "../ferryx-hub" }
+ferryx-remote-chat = { path = "../ferryx-remote-chat" }
+base64 = "0.23"
+bytes = "1.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+tokio = { version = "1.53", features = ["fs", "io-util", "net"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3.17"
+tokio = { version = "1.53", features = ["macros", "rt"] }
+
+[workspace]

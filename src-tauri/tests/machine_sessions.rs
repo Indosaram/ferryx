@@ -1,3 +1,5 @@
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use ferryx_lib::{daemon::server::DaemonServer, remote::server::create_remote_router};
 use futures_util::FutureExt;
 use serde_json::{json, Value};
@@ -178,8 +180,19 @@ async fn machine_session_creation_uses_owner() {
         response(client.get(format!("{sessions_url}/{id}")).bearer_auth("mirror-token"), 403).await;
         response(client.post(&sessions_url).body(request.to_string()), 401).await;
         response(client.post(&sessions_url).bearer_auth(&token).body("x".repeat(65537)), 413).await;
-        for (field, value) in [("shell", json!("/bin/sh")), ("env", json!({"PATH":"/tmp"})), ("cwd", json!("/tmp"))] {
+        for (field, value) in [("env", json!({"PATH":"/tmp"})), ("cwd", json!("/tmp"))] {
             let mut invalid = request.clone(); invalid[field] = value;
+            response(client.post(&sessions_url).bearer_auth(&token).body(invalid.to_string()), 400).await;
+        }
+        // `shell` is part of the request, so naming one under a used id changes its digest.
+        let mut reused = request.clone(); reused["shell"] = json!("/bin/sh");
+        response(client.post(&sessions_url).bearer_auth(&token).body(reused.to_string()), 409).await;
+        for (shell, startup) in [
+            (json!("/bin/sh\n"), json!({"kind":"shell"})),
+            (json!("x".repeat(4097)), json!({"kind":"shell"})),
+            (json!("/bin/sh"), json!({"kind":"agentLaunch","agentType":"claude"})),
+        ] {
+            let mut invalid = request.clone(); invalid["requestId"] = json!(uuid::Uuid::new_v4().to_string()); invalid["shell"] = shell; invalid["startup"] = startup;
             response(client.post(&sessions_url).bearer_auth(&token).body(invalid.to_string()), 400).await;
         }
         for cwd in ["../second", "/tmp", "escape"] {

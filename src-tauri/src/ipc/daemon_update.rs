@@ -2,7 +2,7 @@
 //! Both talk to the previous daemon only over the frozen control channel.
 
 use super::error::IpcError;
-use crate::daemon::client::DaemonClient;
+use crate::daemon::client::{DaemonClient, DaemonUpdateControl as _};
 use crate::daemon::crash_supervisor::RestartLog;
 use crate::daemon::update_pending::RestartOutcome;
 use serde::Serialize;

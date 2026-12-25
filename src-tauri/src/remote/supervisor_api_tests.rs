@@ -3,7 +3,7 @@
 //! the access rules, and the machine event the phone refetches on.
 
 use super::*;
-use crate::agent_control::AgentControlOp;
+use ferryx_agent_control_proto::AgentControlOp;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -495,7 +495,7 @@ async fn the_capability_is_absent_while_the_hub_is_closed() {
     assert!(
         capabilities
             .iter()
-            .any(|value| value == crate::agent_control::AGENT_CONTROL_CAPABILITY),
+            .any(|value| value == ferryx_agent_control_proto::AGENT_CONTROL_CAPABILITY),
         "a machine Control device sees agent control: {body}"
     );
     assert!(

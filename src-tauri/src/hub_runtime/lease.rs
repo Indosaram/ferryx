@@ -621,7 +621,7 @@ pub(crate) async fn read_hosted_bot() -> HostedBot {
 
 pub(super) async fn read_hosted_bot_for_home(home: Option<std::path::PathBuf>) -> HostedBot {
     let read =
-        crate::ipc::run_blocking(move || Ok(read_hosted_bots_and_primary_in(home.as_deref())))
+        ferryx_foundation::blocking::run_blocking(move || Ok(read_hosted_bots_and_primary_in(home.as_deref())))
             .await;
     let (hosted, bots) = match read {
         Ok(pair) => pair,
@@ -647,7 +647,7 @@ pub(super) async fn boot_lease_facts() -> BootLeaseFacts {
     use crate::daemon::supervisor_lease_client::{lease_file_path_for, load_persisted};
     // Resolved here, as the lease file below: both are read from the same directory.
     let dir = crate::remote::auth::canonical_remote_dir();
-    let enrolled = crate::ipc::run_blocking(move || {
+    let enrolled = ferryx_foundation::blocking::run_blocking(move || {
         Ok(dir.is_some_and(|dir| {
             crate::account::enroll_client::load_enrollment_record_in(&dir).is_some()
         }))
@@ -725,7 +725,7 @@ pub(super) fn unleased_bot_gate(
         Box::new(|| false),
     ));
     install_holder_gate(Some(Arc::clone(&gate)));
-    (gate, tokio::spawn(async {}))
+    (gate, ferryx_foundation::task::spawn(async {}))
 }
 
 /// Waits [`BOOT_UNREACHABLE_AFTER`] for a relay client; without one the pending lease applies
@@ -1091,7 +1091,7 @@ pub(super) async fn ungated_role_refusal(
     if lease_gate().is_some() {
         return None;
     }
-    let read = crate::ipc::run_blocking(move || {
+    let read = ferryx_foundation::blocking::run_blocking(move || {
         let hosted = read_hosted_bot_in(home.as_deref());
         let Some(bot) = hosted.bot() else {
             return Ok(hosted.not_leased());
@@ -1244,7 +1244,7 @@ pub(super) fn drop_observation_on_standby(what: &str, observation: impl FnOnce()
     };
     let observation = observation();
     let what = what.to_owned();
-    runtime.spawn(async move {
+    runtime.spawn(ferryx_foundation::task::boxed(async move {
         let hosts = holder_link::DaemonPairedHosts(DaemonClient::new());
         let sent = holder_link::LINK
             .forward(
@@ -1263,7 +1263,7 @@ pub(super) fn drop_observation_on_standby(what: &str, observation: impl FnOnce()
                 }
             }
         }
-    });
+    }));
     true
 }
 
@@ -1465,11 +1465,12 @@ pub(super) async fn spawn_lease_client(
     carried: Option<crate::daemon::supervisor_lease_client::LiveGrant>,
     supervisor: ferryx_hub::supervisor_home::SupervisorId,
 ) -> (Arc<dyn LeaseGate>, tokio::task::JoinHandle<()>) {
-    let enrollment =
-        crate::ipc::run_blocking(|| Ok(crate::account::enroll_client::load_enrollment_record()))
-            .await
-            .ok()
-            .flatten();
+    let enrollment = ferryx_foundation::blocking::run_blocking(|| {
+        Ok(crate::account::enroll_client::load_enrollment_record())
+    })
+    .await
+    .ok()
+    .flatten();
     let account = enrollment.map(|record| record.account_id);
     let machine_id = lease_machine_id().await;
     // A handover successor renews the lease its predecessor handed over at commit (same
@@ -1525,13 +1526,15 @@ where
     // The hub crate's holder predicate (chat sends, goal settles) follows this client; a
     // rebound client replaces the previous client's gate.
     install_holder_gate(Some(Arc::clone(&gate)));
-    let pairing = tokio::spawn(follow_holder_pairing(handle_roles, own_machine_id.clone()));
+    let pairing =
+        ferryx_foundation::task::spawn(follow_holder_pairing(handle_roles, own_machine_id.clone()));
     BOOT_TASKS.track(&pairing);
-    let archiving = tokio::spawn(archive_on_first_standby(roles, own_machine_id));
+    let archiving = ferryx_foundation::task::spawn(archive_on_first_standby(roles, own_machine_id));
     BOOT_TASKS.track(&archiving);
-    let checks = tokio::spawn(self_check_on_lease_change(gate_roles, no_holder, settled));
+    let checks =
+        ferryx_foundation::task::spawn(self_check_on_lease_change(gate_roles, no_holder, settled));
     BOOT_TASKS.track(&checks);
-    let retries = tokio::spawn(retry_unsent_lines(
+    let retries = ferryx_foundation::task::spawn(retry_unsent_lines(
         UNSENT_LINES.subscribe(),
         client_alive,
         move |span| delivered_state.note_no_holder_delivered(span),
@@ -1837,7 +1840,7 @@ pub(super) async fn delivery_settings(launch: &HubLaunch) -> Option<DeliverySett
     let on_slack = local_home.platform.eq_ignore_ascii_case("slack");
     let bot = hosted_bot_or_default();
     // The local secret chain reads files: off the async runtime threads.
-    let local = crate::ipc::run_blocking(move || {
+    let local = ferryx_foundation::blocking::run_blocking(move || {
         // Another bot's token is in its own home, never in the gateway secrets file.
         let token = ferryx_hub::config::configured_secret_for("SLACK_BOT_TOKEN", &bot);
         let gateway_home = ferryx_hub::config::secret_home().filter(|_| bot.is_default());
@@ -1942,8 +1945,8 @@ async fn checkpoint_delivery_env() -> Option<std::collections::BTreeMap<String, 
     }
     let dir = crate::supervisor_checkpoint::checkpoint_dir()?;
     let path = crate::supervisor_checkpoint::CheckpointStore::new(dir).path_of(&newest.id);
-    let read = crate::ipc::run_blocking(move || {
-        let internal = |error: String| crate::ipc::error::IpcError::internal(error);
+    let read = ferryx_foundation::blocking::run_blocking(move || {
+        let internal = |error: String| ferryx_foundation::ipc_error::IpcError::internal(error);
         let bytes = std::fs::read(&path).map_err(|error| internal(error.to_string()))?;
         ferryx_hub::hub_env::archive_delivery_env(&bytes)
             .map_err(|error| internal(error.to_string()))

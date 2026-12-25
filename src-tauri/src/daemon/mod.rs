@@ -5,7 +5,7 @@ pub(crate) mod agent_state;
 pub mod browser_command;
 pub mod client;
 // Frozen, version-stable control channel ("control-v1"), separate from the data protocol.
-pub mod control;
+pub use ferryx_daemon_protocol::control;
 // Abnormal-exit supervision: the restart decision, its crash log, and the gate that keeps
 // supervised restart off unless a PTY keeper an older release left running is still registered
 // (`crash_supervisor::KeeperPresence`).
@@ -15,6 +15,7 @@ pub(crate) mod gateway_restore;
 pub mod git_hook_install;
 pub mod git_shim_install;
 pub mod handover;
+pub(crate) mod instance_lock;
 pub mod pid1_init;
 // Predecessor-authored handover request that authorizes one HandoverCandidate start (todo 8).
 pub(crate) mod handover_request;
@@ -51,7 +52,7 @@ pub mod launchd;
 // The daemon-owned mail backend behind `DaemonRequest::Mail` / `SubscribeMail`.
 pub(crate) mod logging;
 pub mod mail_service;
-pub mod manifest;
+pub use ferryx_daemon_protocol::manifest;
 pub(crate) mod owner_admission;
 pub(crate) mod paired_ssh_panes;
 pub mod parent_notice;
@@ -73,6 +74,7 @@ pub mod workload_window;
 // could not adopt), with the typed count, plus the plist-only switch that a successful rollback
 // performs. `service rollback` reaches this, and nothing here signals, stops or restarts a daemon.
 pub mod rollback;
+pub(crate) mod runtime_fs;
 // Immutable generation-keyed copies of the daemon runtime outside the GUI install; the OS job of
 // each generation runs its own copy, so replacing or moving the app never changes a live daemon.
 pub mod runtime_stage;

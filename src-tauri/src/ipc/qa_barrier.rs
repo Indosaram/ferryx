@@ -2339,7 +2339,7 @@ pub fn start_gui_boot_channel<R: tauri::Runtime>(
         let fixture_channel = Arc::clone(&channel);
         let fixture_client = Arc::clone(&daemon_client);
         let fixture_app = app.clone();
-        tauri::async_runtime::spawn(async move {
+        tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
             // The settlement reads the surface host through this owned handle
             // (see `SurfaceHostObservations`), so the spawned future holds no
             // `State` borrow across an await and its `Send` proof never reaches
@@ -2357,7 +2357,7 @@ pub fn start_gui_boot_channel<R: tauri::Runtime>(
                     outcome.sessions.len()
                 );
             }
-        });
+        }));
     }
     // The stale-binding watch calls an async method ON the managed surface host,
     // so its future holds `State<'_, NativeTerminalSurfaceHostState>` across its
@@ -2848,7 +2848,7 @@ pub(crate) async fn append_receipt_off_runtime(
     // The sync append already tolerates every failure by returning without a
     // line; a failed blocking hop is the same non-event, never a fabricated
     // receipt.
-    let _ = tokio::task::spawn_blocking(move || {
+    let _ = ferryx_foundation::task::spawn_blocking(move || {
         channel.append_receipt(&name, &operation_id, settlement)
     })
     .await;
@@ -2869,9 +2869,10 @@ pub(crate) async fn write_held_off_runtime(
     let session_id = session_id.to_string();
     let stage = stage.to_string();
     // `write_held` returns `()` and already discards its own write error.
-    let _ =
-        tokio::task::spawn_blocking(move || channel.write_held(&spec, &session_id, &stage, extra))
-            .await;
+    let _ = ferryx_foundation::task::spawn_blocking(move || {
+        channel.write_held(&spec, &session_id, &stage, extra)
+    })
+    .await;
 }
 
 /// Off-runtime arm binding. A failed blocking hop is reported as a refusal
@@ -2887,7 +2888,7 @@ pub(crate) async fn bind_target_session_off_runtime(
     let name = name.to_string();
     let operation_id = operation_id.to_string();
     let session_id = session_id.to_string();
-    match tokio::task::spawn_blocking(move || {
+    match ferryx_foundation::task::spawn_blocking(move || {
         channel.bind_target_session(&name, &operation_id, &session_id)
     })
     .await
@@ -2908,10 +2909,16 @@ pub(crate) async fn adopt_runner_bind_off_runtime(
 ) -> Result<String, String> {
     let channel = Arc::clone(channel);
     let name = name.to_string();
-    match tokio::task::spawn_blocking(move || channel.adopt_runner_bind(&name)).await {
+    match ferryx_foundation::task::spawn_blocking(move || channel.adopt_runner_bind(&name)).await {
         Ok(result) => result,
         Err(error) => Err(format!("adopt_runner_bind blocking hop failed: {error}")),
     }
+}
+
+/// Runs QA evidence I/O on Tauri's blocking pool, which a caller outside any ambient runtime
+/// (the native terminal's main-thread completion) can also reach.
+pub(crate) fn run_off_runtime(task: impl FnOnce() + Send + 'static) {
+    tauri::async_runtime::spawn_blocking(ferryx_foundation::task::boxed_job(task));
 }
 
 /// Off-runtime GUI `fixture-setup` settlement. The inventory and the creation
@@ -2925,7 +2932,7 @@ pub(crate) async fn emit_fixture_setup_from_sessions_off_runtime(
     let channel = Arc::clone(channel);
     let inventory = inventory.clone();
     let creation = creation.clone();
-    match tokio::task::spawn_blocking(move || {
+    match ferryx_foundation::task::spawn_blocking(move || {
         channel.emit_fixture_setup_from_sessions(&inventory, &creation)
     })
     .await
@@ -2946,7 +2953,7 @@ pub(crate) async fn scan_and_ack_arms_off_runtime(
     channel: &Arc<QaBarrierChannel>,
 ) -> (Vec<String>, Vec<String>) {
     let channel = Arc::clone(channel);
-    match tokio::task::spawn_blocking(move || channel.scan_and_ack_arms()).await {
+    match ferryx_foundation::task::spawn_blocking(move || channel.scan_and_ack_arms()).await {
         Ok(result) => result,
         Err(_) => (Vec::new(), Vec::new()),
     }
@@ -3092,7 +3099,7 @@ pub(crate) async fn settle_backend_write_barrier(
         let session_id = session_id.to_string();
         let operation_id = operation_id.to_string();
         let channel = Arc::clone(channel);
-        tauri::async_runtime::spawn(async move {
+        tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
             let facts = observe_daemon_liveness(&client, &session_id).await;
             facts.apply(&mut fresh_snapshot);
             append_backend_write_settlement(
@@ -3106,7 +3113,7 @@ pub(crate) async fn settle_backend_write_barrier(
                 Some(facts),
             )
             .await;
-        });
+        }));
         return;
     }
     append_backend_write_settlement(
@@ -3252,9 +3259,9 @@ fn run_headless_stages(
         // Keep the sender alive like the frozen R9 fixture so the pump sees
         // an open stream for the whole headless run.
         let _keep_output_tx = output_tx;
-        let stream_task = tokio::spawn(std::future::pending());
+        let stream_task = ferryx_foundation::task::spawn(std::future::pending());
         state
-            .attach_daemon_attachment_with_bounds::<tauri::test::MockRuntime>(
+            .attach_daemon_attachment_with_bounds::<tauri::AppHandle<tauri::test::MockRuntime>>(
                 write_session,
                 crate::daemon::DaemonAttachment {
                     session_id: write_session.to_string(),

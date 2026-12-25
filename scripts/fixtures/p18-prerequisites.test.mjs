@@ -45,7 +45,7 @@ for (const [os, abi, target, manifests] of [
 ]) {
   test(`build script emits MSVC manifest arguments only for ${os}/${abi}`, t => {
     const root = owned(t);
-    // Execute the real build-script control flow; external Tauri/Ghostty builders are replaced,
+    // Execute the real build-script control flow; the external Tauri builder is replaced,
     // not the environment checks or emitted Cargo directives. Every `mod` the script declares has
     // to be replaced as well: the probe compiles a copy of build.rs in a temp dir, so a module
     // that still resolves against src-tauri/ fails with E0583 before any assertion can run.
@@ -54,8 +54,8 @@ for (const [os, abi, target, manifests] of [
     // `build`.
     const source = readFileSync(join(repo, 'src-tauri/build.rs'), 'utf8')
       .replace(
-        '#[path = "native_terminal/build_ghostty.rs"]\nmod build_ghostty;',
-        `mod build_ghostty { pub fn build_ghostty_vt() -> Result<(), String> { Ok(()) } }
+        'mod build_platform;',
+        `mod build_platform { pub fn cdylib_export_link_arg(_: &str) -> Option<String> { None } }
 mod tauri_build {
  pub struct Attributes { own_manifest: bool }
  pub struct WindowsAttributes; pub struct CodegenContext;
@@ -72,10 +72,6 @@ mod tauri_build {
  }
  pub fn build() { println!("BUILDER=default"); }
 }`,
-      )
-      .replace(
-        'mod build_platform;',
-        `mod build_platform { pub fn cdylib_export_link_arg(_: &str) -> Option<String> { None } }`,
       );
     writeFileSync(join(root, 'build.rs'), source);
     const binary = join(root, 'build-probe');

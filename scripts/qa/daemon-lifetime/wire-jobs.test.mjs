@@ -101,7 +101,7 @@ test('todo 8 receipt names match qa_producers.rs and every server.rs authority s
   assert.equal(constant('HANDOVER_TRANSFER'), HANDOVER_TRANSFER);
   assert.equal(constant('ROLLBACK_RELINQUISHMENT'), ROLLBACK_RELINQUISHMENT);
   for (const role of LISTENER_ROLES) assert.match(producers, new RegExp(`"${role}": manager\\.accept_count`));
-  const server = src('daemon/server.rs');
+  const server = ['serve_loop', 'request_dispatch', 'handover_authority'].map((m) => src(`daemon/server/${m}.rs`)).join('\n');
   const emitted = new Set([...server.matchAll(/note_authority_stage\(\s*"([a-z-]+)"/g)].map((m) => m[1]));
   assert.deepEqual([...emitted].sort(), [...CANDIDATE_STAGES, ...PREDECESSOR_STAGES].sort());
   for (const s of PRE_COMMIT_STAGES) assert.ok(CANDIDATE_STAGES.includes(s));

@@ -150,7 +150,7 @@ async fn a07_http_request_failure_joins_fixture() {
 
 async fn project_http_fixture(inject_request_failure: bool) {
     use futures_util::FutureExt;
-    let (root, plain, server) = crate::ipc::run_blocking(|| {
+    let (root, plain, server) = ferryx_foundation::blocking::run_blocking(|| {
         let root = tempfile::tempdir().unwrap();
         let plain = root.path().join("plain");
         std::fs::create_dir(&plain).unwrap();
@@ -331,7 +331,7 @@ async fn project_http_fixture(inject_request_failure: bool) {
         }
         let config = root.path().join("data/config");
         let auth = root.path().join("data/auth");
-        let restored = crate::ipc::run_blocking(move || {
+        let restored = ferryx_foundation::blocking::run_blocking(move || {
             Ok(DaemonServer::new_with_paths(Some(config), Some(auth)))
         })
         .await
@@ -355,7 +355,7 @@ async fn project_http_fixture(inject_request_failure: bool) {
     .catch_unwind()
     .await;
     let receipt = root.path().to_owned();
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         root.close().unwrap();
         Ok(())
     })
@@ -449,7 +449,7 @@ fn a07_journal_restart_and_device_scope() {
 async fn r12_unreadable_root() {
     use axum::{extract::State, http::HeaderMap};
     use std::os::unix::fs::PermissionsExt;
-    let (root, plain, server) = crate::ipc::run_blocking(|| {
+    let (root, plain, server) = ferryx_foundation::blocking::run_blocking(|| {
         let root = tempfile::tempdir().unwrap();
         let plain = root.path().join("plain");
         std::fs::create_dir(&plain).unwrap();
@@ -1243,7 +1243,7 @@ async fn desktop_scope_retains_offline_members_without_registering_or_deleting_l
         extract::{Query, State},
         http::HeaderMap,
     };
-    let (root, server, token, parent, ready) = crate::ipc::run_blocking(|| {
+    let (root, server, token, parent, ready) = ferryx_foundation::blocking::run_blocking(|| {
         let root = tempfile::tempdir().unwrap();
         let parent = root.path().join("volume");
         let ready = parent.join("repo");
@@ -1320,7 +1320,7 @@ async fn desktop_scope_retains_offline_members_without_registering_or_deleting_l
     let owned = service.clone();
     let saved = ready.clone();
     let absent = root.path().join("missing/repo");
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         owned
             .sync_desktop_local_projects(vec![
                 super::workspace_catalog::DesktopLocalProject {
@@ -1376,7 +1376,7 @@ async fn desktop_scope_retains_offline_members_without_registering_or_deleting_l
             super::machine_protocol::Availability::Ready
         );
         let parent = parent.clone();
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             let offline = parent.with_file_name("offline");
             if unavailable {
                 std::fs::rename(&offline, &parent).unwrap();
@@ -1399,7 +1399,7 @@ async fn desktop_scope_retains_offline_members_without_registering_or_deleting_l
         vec!["legacy"]
     );
     let owned = service.clone();
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         owned.sync_desktop_local_projects(vec![]).unwrap();
         Ok(())
     })
@@ -1417,7 +1417,7 @@ async fn desktop_scope_retains_offline_members_without_registering_or_deleting_l
         empty.completeness,
         super::machine_protocol::Completeness::Complete
     );
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         assert!(service.catalog().unwrap().workspaces.contains_key("legacy"));
         assert!(parent.with_file_name("offline").join("repo").is_dir());
         drop(service);

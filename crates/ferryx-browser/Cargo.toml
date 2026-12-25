@@ -3,33 +3,73 @@ name = "ferryx-browser"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
-description = "Browser stores, wire protocol and pure policy for Ferryx"
+description = "Browser stores, wire protocol, pure policy and the engine-independent browser core of Ferryx"
 license = "MIT"
 publish = false
+
+[features]
+default = []
+# The app's GUI build: the modules and hooks only a webview host uses. Forwarded from
+# src-tauri's `desktop` feature; it never pulls in tauri.
+desktop = []
+# Scripted broker and in-memory keystore for the app crate's tests. Dev-dependencies only.
+test-support = ["dep:keyferryx-core"]
 
 [dependencies]
 aes-gcm = "0.10.3"
 base64 = "0.23"
+bytes = "1.12"
 chacha20poly1305 = "0.10"
+cookie = "0.18"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+ferryx-browser-engine-protocol = { path = "../browser-engine-protocol" }
+ferryx-browser-import = { path = "../ferryx-browser-import" }
 ferryx-foundation = { path = "../ferryx-foundation" }
 futures-util = "0.3"
 hmac = "=0.12.1"
+keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74", features = ["scripted-presence"], optional = true }
 parking_lot = "0.12"
 rand = "0.8"
 regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 sha2 = "0.10"
 tempfile = "3.17"
 thiserror = "2.0"
-tokio = { version = "1.53", features = ["sync", "time"] }
+time = { version = "0.3", features = ["parsing"] }
+tokio = { version = "1.53", features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
 tracing = "0.1"
 url = "2"
 uuid = { version = "1.26", features = ["v4"] }
 zeroize = { version = "1.9", features = ["zeroize_derive"] }
+zip = { version = "4.6", default-features = false, features = ["deflate"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = { version = "0.6", features = ["exception"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSString"] }
+security-framework = "3.7.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.61", default-features = false, features = ["Security_Credentials_UI", "Win32_Foundation", "Win32_Security_Cryptography"] }
+windows-sys = { version = "0.59", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+] }
 
 [dev-dependencies]
-tokio = { version = "1.53", features = ["macros", "rt-multi-thread", "test-util"] }
+axum = "0.8"
+# The cookie import tests drive the app-bound refusal path through the importer's test seam.
+ferryx-browser-import = { path = "../ferryx-browser-import", features = ["testing"] }
+keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74", features = ["scripted-presence"] }
+tokio = { version = "1.53", features = ["macros", "net", "rt-multi-thread", "test-util"] }
 
 [workspace]

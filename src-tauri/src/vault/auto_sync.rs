@@ -104,7 +104,7 @@ pub fn local_change() {
 /// Starts the coordinator for this daemon generation. A predecessor's loop stops doing work as
 /// soon as its broker is drained, because every round starts by asking for a live broker.
 pub fn spawn(vault: Arc<VaultBrokerSlot>, paired_hosts: PairedHostService) {
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         loop {
             tokio::select! {
                 () = coordinator().wake.notified() => {}
@@ -399,7 +399,7 @@ async fn enroll(
         return Err(VaultBrokerError::Unavailable.code().to_owned());
     }
     let home_owned = home.to_path_buf();
-    let (identity, name) = tokio::task::spawn_blocking(move || {
+    let (identity, name) = ferryx_foundation::task::spawn_blocking(move || {
         let identity = super::owner_ipc::load_identity(&home_owned);
         let name = crate::remote::local_hostname::local_hostname_label_blocking()
             .unwrap_or_else(|| "Ferryx device".to_owned());
@@ -432,7 +432,7 @@ async fn enroll(
     let label = host.display_label.clone();
     let device_id = outcome.host_device_id.clone();
     let home_owned = home.to_path_buf();
-    tokio::task::spawn_blocking(move || {
+    ferryx_foundation::task::spawn_blocking(move || {
         name_host_device(&home_owned, &identity, &device_id, &label)
     })
     .await
@@ -599,14 +599,14 @@ fn save_links(home: &Path, links: &Links) -> std::io::Result<()> {
 
 async fn load_links_async(home: &Path) -> Links {
     let home = home.to_path_buf();
-    tokio::task::spawn_blocking(move || load_links(&home))
+    ferryx_foundation::task::spawn_blocking(move || load_links(&home))
         .await
         .unwrap_or_default()
 }
 
 async fn save_links_async(home: &Path, links: Links) -> Result<(), String> {
     let home = home.to_path_buf();
-    tokio::task::spawn_blocking(move || save_links(&home, &links))
+    ferryx_foundation::task::spawn_blocking(move || save_links(&home, &links))
         .await
         .map_err(|_| "VAULT_STORE_ERROR".to_owned())?
         .map_err(|error| {

@@ -17,7 +17,7 @@ pub fn git_hooks_dir(data_dir: &Path) -> PathBuf {
 
 /// Writes every managed wrapper into `dir`, naming `exe` as the attribution executable for panes
 /// whose environment lacks `FERRYX_ATTRIBUTION_BIN`. Returns how many files changed. Blocking:
-/// performs disk I/O, so async callers go through `crate::ipc::run_blocking`.
+/// performs disk I/O, so async callers go through `ferryx_foundation::blocking::run_blocking`.
 pub fn install_git_hooks(dir: &Path, exe: &Path) -> std::io::Result<usize> {
     git_hook_stage::stage_git_hooks(dir, &exe.to_string_lossy(), cfg!(windows))
 }

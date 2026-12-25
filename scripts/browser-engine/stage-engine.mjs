@@ -4,7 +4,7 @@
  * so release builds bundle it and first run needs no download (browser-engine-automation T1).
  *
  * The payload is the same per-platform zip the on-demand install downloads (MANIFEST_URL in
- * src-tauri/src/browser/engine_install.rs): the script downloads the published manifest and its
+ * crates/ferryx-browser/src/browser/engine_install.rs): the script downloads the published manifest and its
  * detached ed25519 signature, verifies the signature against the key compiled into
  * TRUSTED_MANIFEST_KEYS, then downloads this platform's archive and checks its size and SHA-256
  * against the signed manifest before staging it. A stale, corrupted or wrongly signed payload

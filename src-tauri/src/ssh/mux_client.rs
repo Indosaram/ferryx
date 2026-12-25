@@ -461,9 +461,9 @@ impl HostMux {
         if let Err(mpsc::error::TrySendError::Full(frame)) = self.outbound_high.try_send(frame) {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let outbound = self.outbound_high.clone();
-                handle.spawn(async move {
+                handle.spawn(ferryx_foundation::task::boxed(async move {
                     let _ = outbound.send(frame).await;
-                });
+                }));
             }
         }
     }
@@ -548,14 +548,14 @@ impl HostMux {
             }),
             _transport: std::sync::Mutex::new(transport),
         });
-        tokio::spawn(write_task(
+        ferryx_foundation::task::spawn(write_task(
             writer,
             outbound_high_rx,
             outbound_background_rx,
             Arc::downgrade(&mux),
         ));
-        tokio::spawn(read_task(reader, Arc::downgrade(&mux)));
-        tokio::spawn(ping_task(Arc::downgrade(&mux)));
+        ferryx_foundation::task::spawn(read_task(reader, Arc::downgrade(&mux)));
+        ferryx_foundation::task::spawn(ping_task(Arc::downgrade(&mux)));
         mux
     }
 

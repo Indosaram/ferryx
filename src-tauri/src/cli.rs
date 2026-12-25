@@ -3521,8 +3521,8 @@ fn live_status_from_daemon(status: &crate::daemon::DaemonRemoteStatus) -> Remote
 
 /// The `daemon` marker for a status request that `error` failed: `notRunning` only when no daemon
 /// owns the endpoint; any other failure (e.g. a retiring daemon's handover timeout) is `unreachable`.
-fn daemon_absence(error: &crate::ipc::IpcError) -> &'static str {
-    if error.code == crate::ipc::IpcErrorCode::HostUnavailable
+fn daemon_absence(error: &ferryx_foundation::ipc_error::IpcError) -> &'static str {
+    if error.code == ferryx_foundation::ipc_error::IpcErrorCode::HostUnavailable
         && error.message == crate::daemon::EXISTING_ONLY_NO_DAEMON_MESSAGE
     {
         "notRunning"
@@ -5560,8 +5560,8 @@ where
     }
 }
 
-fn session_error_from_ipc(error: crate::ipc::IpcError) -> SessionCliError {
-    use crate::ipc::IpcErrorCode;
+fn session_error_from_ipc(error: ferryx_foundation::ipc_error::IpcError) -> SessionCliError {
+    use ferryx_foundation::ipc_error::IpcErrorCode;
     let message = format!("{}: {}", error.code, error.message);
     match error.code {
         IpcErrorCode::HostUnavailable
@@ -7244,7 +7244,7 @@ pub fn run_daemon_headless(
         let lifecycle_fixture = false;
         let mut hub_server: Option<Arc<crate::daemon::server::DaemonServer>> = None;
         let server_task = if lifecycle_fixture {
-            tokio::spawn(async move {
+            ferryx_foundation::task::spawn(async move {
                 let _ = ready_tx.send(());
                 crate::daemon::agent_state::AgentStateHub::default()
                     .release_manual("failure-fixture");
@@ -7263,14 +7263,14 @@ pub fn run_daemon_headless(
             // Every spawn needs the login-shell PATH; resolve it now, off the runtime.
             crate::ipc::agents::prewarm_search_paths();
             let server_clone = Arc::clone(&server);
-            let server_task = tokio::spawn(async move {
+            let server_task = ferryx_foundation::task::spawn(async move {
                 server_clone
                     .run_server_with_handover_and_readiness(handover_from, Some(ready_tx))
                     .await
             });
 
             let registry = server.workspace_registry().clone();
-            tokio::task::spawn_blocking(move || {
+            ferryx_foundation::task::spawn_blocking(move || {
                 if let Ok(initial) = crate::ipc::project::initial_project(&registry) {
                     tracing::info!(
                         workspace_id = %initial.workspace_id,
@@ -7286,7 +7286,7 @@ pub fn run_daemon_headless(
             #[cfg(unix)]
             {
                 let signal_server = Arc::clone(&server);
-                tokio::spawn(async move {
+                ferryx_foundation::task::spawn(async move {
                     let Some(signal) = crate::daemon::logging::next_shutdown_signal().await else {
                         return;
                     };
@@ -7316,7 +7316,7 @@ pub fn run_daemon_headless(
                 // persisted hub_stopped flag decides whether Slack opens again. A hub failure is
                 // logged and the daemon keeps serving panes.
                 if let Some(server) = hub_server {
-                    tokio::spawn(async move {
+                    ferryx_foundation::task::spawn(async move {
                         if let Err(error) = crate::hub_runtime::start(server).await {
                             tracing::warn!(%error, "ferryx hub did not start");
                         }
@@ -7325,7 +7325,7 @@ pub fn run_daemon_headless(
                 // Auto-open an already-configured mail store after readiness so background IMAP
                 // IDLE, scheduled sends/reminders/snoozes, and live unread/OTP events stay active
                 // from daemon boot without touching the OS keystore on non-mail machines.
-                tokio::spawn(async {
+                ferryx_foundation::task::spawn(async {
                     let opened = crate::daemon::mail_service::open_if_configured().await;
                     tracing::debug!(opened, "daemon boot mail auto-open completed");
                 });
@@ -8498,7 +8498,7 @@ mod tests {
 
     #[test]
     fn daemon_absence_is_not_running_only_when_no_daemon_owns_the_endpoint() {
-        use crate::ipc::{IpcError, IpcErrorCode};
+        use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
         let no_daemon = IpcError::new(
             IpcErrorCode::HostUnavailable,
             crate::daemon::EXISTING_ONLY_NO_DAEMON_MESSAGE,

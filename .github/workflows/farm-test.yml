@@ -1,5 +1,5 @@
 name: Farm Test
-run-name: farm-test@${{ inputs.ref || github.ref_name }} on ${{ inputs.runner }} ${{ inputs.tag }}
+run-name: farm-test@${{ inputs.ref || github.ref_name }} on ${{ inputs.runner }} ${{ inputs.job }}${{ inputs.index }} ${{ inputs.tag }}
 
 on:
   workflow_dispatch:
@@ -10,8 +10,8 @@ on:
         default: ''
         type: string
       cmd:
-        description: 'Cargo check/test command to run inside scripts/farm-test/ferryx-test.sh'
-        required: true
+        description: 'Cargo check/test command to run inside scripts/farm-test/ferryx-test.sh (unused with bundle)'
+        required: false
         type: string
       runner:
         description: 'GitHub-hosted runner label'
@@ -61,8 +61,18 @@ on:
         required: false
         default: ''
         type: string
-      shard_groups:
-        description: 'Test fleet: JSON array with the shards of each runner, e.g. ["0,1","2,3"]; cmd has to build artifact fleet-bundle'
+      index:
+        description: 'Test fleet: the shards to run, e.g. 4,5'
+        required: false
+        default: ''
+        type: string
+      bundle:
+        description: 'Test fleet: R2 key of a prebuilt test bundle; runs its shards instead of cmd'
+        required: false
+        default: ''
+        type: string
+      job:
+        description: 'Test fleet: the gate job this run is'
         required: false
         default: ''
         type: string
@@ -73,6 +83,7 @@ permissions:
 jobs:
   farm-test:
     name: Farm Test (${{ inputs.runner }})
+    if: ${{ inputs.bundle == '' }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 120
     steps:
@@ -127,18 +138,13 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The farm-test job above compiled the test binary once; these runners only execute it.
-  # Started by scripts/test-fleet/fleet.mjs, which merges their results.
+  # Runs shards of a test binary an earlier run built and put in R2. Started by
+  # scripts/test-fleet/fleet.mjs, which merges the results.
   fleet-run:
-    name: Fleet shards ${{ matrix.shards }} (${{ inputs.runner }})
-    needs: farm-test
-    if: ${{ inputs.shard_groups != '' }}
+    name: Fleet shards ${{ inputs.index }} (${{ inputs.runner }})
+    if: ${{ inputs.bundle != '' }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        shards: ${{ fromJSON(inputs.shard_groups || '["none"]') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -146,15 +152,26 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
-      - uses: actions/download-artifact@v4
-        with:
-          name: fleet-bundle
+      # Its own step, so that the tests below never see the R2 keys.
+      - name: Fetch the bundle
+        shell: bash
+        env:
+          BUNDLE: ${{ inputs.bundle }}
+          SCCACHE_ENDPOINT: ${{ vars.SCCACHE_S3_ENDPOINT }}
+          SCCACHE_BUCKET: ferryx-sccache
+          AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          source scripts/farm-test/lib.sh
+          ensure_bun
+          bun scripts/test-fleet/fleet.mjs get "$BUNDLE" fleet.tgz
 
       - name: Run the shards
         shell: bash
         env:
           SHARDS: ${{ inputs.shards }}
-          INDEX: ${{ matrix.shards }}
+          INDEX: ${{ inputs.index }}
           FLEET_MACHINE: gha-${{ inputs.runner }}
         run: |
           set -euo pipefail
@@ -177,7 +194,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: fleet-results-${{ strategy.job-index }}
+          name: fleet-results
           path: fleet-results
           if-no-files-found: ignore
           retention-days: 7

@@ -864,14 +864,14 @@ pub(crate) async fn parse_json<T: for<'de> Deserialize<'de>>(body: Bytes) -> Res
         .map_err(|error| ApiError::new(StatusCode::BAD_REQUEST, "BAD_REQUEST", error.to_string()))
 }
 
-/// Runs a synchronous account-store operation on a blocking thread (`crate::ipc::run_blocking`)
+/// Runs a synchronous account-store operation on a blocking thread (`ferryx_foundation::blocking::run_blocking`)
 /// and flattens the join failure into an internal `ApiError`.
 pub(crate) async fn run_account_blocking<T, F>(operation: F) -> Result<T, ApiError>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, ApiError> + Send + 'static,
 {
-    crate::ipc::run_blocking(move || Ok(operation()))
+    ferryx_foundation::blocking::run_blocking(move || Ok(operation()))
         .await
         .map_err(|error| ApiError::internal(format!("account blocking task failed: {error}")))?
 }
@@ -2209,7 +2209,7 @@ pub async fn get_peer_record(
     }
     let (caller_id, sig) = (caller_id.to_string(), sig.to_string());
     let read_state = Arc::clone(&state);
-    let (caller, caller_owner, target) = crate::ipc::run_blocking(move || {
+    let (caller, caller_owner, target) = ferryx_foundation::blocking::run_blocking(move || {
         Ok(read_state.read(|store| {
             let caller = store
                 .machines
@@ -2255,7 +2255,7 @@ pub async fn get_peer_record(
         ));
     }
     let expires_at = now.saturating_add(pr::PEER_RECORD_TTL_SECS);
-    let record = crate::ipc::run_blocking(move || {
+    let record = ferryx_foundation::blocking::run_blocking(move || {
         Ok((|| {
             let key = state
                 .signing_key()
@@ -2370,7 +2370,7 @@ pub async fn enroll(
 
     let state_clone = state.clone();
     let request_clone = request.clone();
-    let (user_id, machine_record_id, epoch) = crate::ipc::run_blocking(move || {
+    let (user_id, machine_record_id, epoch) = ferryx_foundation::blocking::run_blocking(move || {
         Ok((|| -> Result<(String, String, u64), ApiError> {
             let decision = state_clone.mutate(|store| {
                 let record = store
@@ -2620,7 +2620,7 @@ pub async fn issue_grant(
     let headers_clone = headers.clone();
 
     let (grant, pairing_token, machine, _offer, sealed_offer, submission) =
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             Ok((|| -> Result<_, ApiError> {
                 let user = require_user(&state_clone, &headers_clone)?;
 
@@ -2770,7 +2770,7 @@ pub async fn issue_grant(
         let rollback_grant_id = grant.grant_id.clone();
         let log_grant_id = rollback_grant_id.clone();
         async move {
-            let rollback_res = crate::ipc::run_blocking(move || {
+            let rollback_res = ferryx_foundation::blocking::run_blocking(move || {
                 Ok(rollback_state.mutate(|store| {
                     store.grants.remove(&rollback_grant_id);
                     Ok(())

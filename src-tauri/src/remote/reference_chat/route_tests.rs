@@ -5517,7 +5517,7 @@ async fn durable_phone_pane(
     screen: &str,
 ) -> (Arc<ScreenStubBackend>, Arc<RemoteGatewayState>, String) {
     let root = root.to_path_buf();
-    let services = crate::ipc::run_blocking(move || {
+    let services = ferryx_foundation::blocking::run_blocking(move || {
         let server = crate::daemon::server::DaemonServer::new_with_paths(
             Some(root.join("config")),
             Some(root.join("auth")),
@@ -5820,7 +5820,7 @@ async fn a_generic_answer_replays_the_phones_receipt_and_types_nothing() {
     // When: the desktop's generic answer op answers the same card, under its own request id.
     let replayed = crate::remote::server::agent_control_service::handle(
         &state,
-        crate::agent_control::AgentControlOp::Answer {
+        ferryx_agent_control_proto::AgentControlOp::Answer {
             session_id: session_id.to_string(),
             prompt_id: prompt_id.clone(),
             screen_revision: revision.clone(),
@@ -5908,7 +5908,7 @@ async fn a_phone_read_and_answer_refuse_two_open_occurrences_of_one_card() {
             .unwrap_or_default()
             .to_string();
         let revision = revision.clone();
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             crate::agent_control::pending_input::open_observed(
                 &seeded_services.workspaces.journal,
                 crate::agent_control::pending_input::NewPendingInput {
@@ -5922,7 +5922,7 @@ async fn a_phone_read_and_answer_refuse_two_open_occurrences_of_one_card() {
                 },
                 1_700_000_000,
             )
-            .map_err(crate::ipc::error::IpcError::internal)
+            .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
     };

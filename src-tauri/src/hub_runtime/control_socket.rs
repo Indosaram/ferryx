@@ -53,7 +53,7 @@ pub(super) fn serve_control() {
             return;
         }
         let path = ferryx_hub::control::control_socket(&home_dir());
-        let control = tokio::spawn(async move {
+        let control = ferryx_foundation::task::spawn(async move {
             let mut backoff = ferryx_hub::lifecycle::BindBackoff::default();
             let listener = loop {
                 match ferryx_hub::lifecycle::bind_control_socket(&path).await {
@@ -73,7 +73,7 @@ pub(super) fn serve_control() {
                         continue;
                     }
                 };
-                tokio::spawn(async move {
+                ferryx_foundation::task::spawn(async move {
                     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
                     let mut reader = tokio::io::BufReader::new(stream);
                     let mut line = String::new();

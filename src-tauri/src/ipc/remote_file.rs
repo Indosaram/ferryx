@@ -784,48 +784,48 @@ mod tests {
 
     #[test]
     fn test_remote_target_path_absolute_passthrough() {
-        assert_eq!(
-            remote_target_path("/var/log/syslog", "/home/user").unwrap(),
-            "/var/log/syslog"
-        );
-        assert_eq!(
-            remote_target_path("/etc/nginx/nginx.conf", "/home/user").unwrap(),
-            "/etc/nginx/nginx.conf"
-        );
-    }
-
-    #[test]
-    fn test_remote_target_path_relative_join() {
-        assert_eq!(
-            remote_target_path("src/lib.rs", "/home/user/project").unwrap(),
-            "/home/user/project/src/lib.rs"
-        );
-        assert_eq!(
-            remote_target_path("config.json", "/home/user/project/").unwrap(),
-            "/home/user/project/config.json"
-        );
-        assert_eq!(
-            remote_target_path("./file.txt", "/home/user/project").unwrap(),
-            "/home/user/project/file.txt"
-        );
-    }
-
-    #[test]
-    fn test_remote_target_path_dot_dot_normalization_inside_root() {
-        assert_eq!(
-            remote_target_path("src/../docs/readme.md", "/home/user/project").unwrap(),
-            "/home/user/project/docs/readme.md"
-        );
-        assert_eq!(
-            remote_target_path("/a/b/../c/./d", "/base").unwrap(),
-            "/a/c/d"
-        );
-        assert_eq!(remote_target_path("..", "/a/b").unwrap(), "/a");
-        assert_eq!(remote_target_path("../c", "/a/b").unwrap(), "/a/c");
-        assert_eq!(
-            remote_target_path("sub/../../a/b", "/home/user").unwrap(),
-            "/home/a/b"
-        );
+        for (input, base, expected) in [
+            ("/var/log/syslog", "/home/user", "/var/log/syslog"),
+            (
+                "/etc/nginx/nginx.conf",
+                "/home/user",
+                "/etc/nginx/nginx.conf",
+            ),
+            (
+                "src/lib.rs",
+                "/home/user/project",
+                "/home/user/project/src/lib.rs",
+            ),
+            (
+                "config.json",
+                "/home/user/project/",
+                "/home/user/project/config.json",
+            ),
+            (
+                "./file.txt",
+                "/home/user/project",
+                "/home/user/project/file.txt",
+            ),
+            (
+                "src/../docs/readme.md",
+                "/home/user/project",
+                "/home/user/project/docs/readme.md",
+            ),
+            ("/a/b/../c/./d", "/base", "/a/c/d"),
+            ("..", "/a/b", "/a"),
+            ("../c", "/a/b", "/a/c"),
+            ("sub/../../a/b", "/home/user", "/home/a/b"),
+            ("~/logs/run.png", "/home/u/proj", "~/logs/run.png"),
+            ("~", "/home/u/proj", "~"),
+            ("~/", "/home/u/proj", "~"),
+            ("~/a/./b/../c.txt", "/home/u/proj", "~/a/c.txt"),
+        ] {
+            assert_eq!(
+                remote_target_path(input, base).unwrap(),
+                expected,
+                "{input}"
+            );
+        }
     }
 
     #[test]
@@ -897,20 +897,6 @@ mod tests {
         assert_eq!(
             err_empty.details.as_ref().unwrap().get("reason").unwrap(),
             "invalidRemotePath"
-        );
-    }
-
-    #[test]
-    fn test_remote_target_path_home_relative_stays_home_relative() {
-        assert_eq!(
-            remote_target_path("~/logs/run.png", "/home/u/proj").unwrap(),
-            "~/logs/run.png"
-        );
-        assert_eq!(remote_target_path("~", "/home/u/proj").unwrap(), "~");
-        assert_eq!(remote_target_path("~/", "/home/u/proj").unwrap(), "~");
-        assert_eq!(
-            remote_target_path("~/a/./b/../c.txt", "/home/u/proj").unwrap(),
-            "~/a/c.txt"
         );
     }
 
@@ -1063,33 +1049,23 @@ mod tests {
         let p1 = remote_cache_path(cache_root, "ssh:ws-1", "/home/user/project/file.txt");
         let p2 = remote_cache_path(cache_root, "ssh:ws-1", "/home/user/project/file.txt");
         assert_eq!(p1, p2);
-    }
 
-    #[test]
-    fn test_remote_cache_path_differs_per_workspace() {
-        let cache_root = Path::new("/var/cache/ferryx");
-        let p1 = remote_cache_path(cache_root, "ssh:ws-1", "/home/user/project/file.txt");
-        let p2 = remote_cache_path(cache_root, "ssh:ws-2", "/home/user/project/file.txt");
-        assert_ne!(p1, p2);
+        let p3 = remote_cache_path(cache_root, "ssh:ws-2", "/home/user/project/file.txt");
+        assert_ne!(p1, p3);
     }
 
     #[test]
     fn test_remote_cache_path_sanitizes_basename() {
         let cache_root = Path::new("/var/cache/ferryx");
-        let path = remote_cache_path(cache_root, "ssh:ws-1", "/home/user/a b;.txt");
-        assert_eq!(path.file_name().unwrap().to_str().unwrap(), "a_b_.txt");
-
-        let path_empty_slash = remote_cache_path(cache_root, "ssh:ws-1", "/");
-        assert_eq!(
-            path_empty_slash.file_name().unwrap().to_str().unwrap(),
-            "file"
-        );
-
-        let path_trailing_slash = remote_cache_path(cache_root, "ssh:ws-1", "/dir/");
-        assert_eq!(
-            path_trailing_slash.file_name().unwrap().to_str().unwrap(),
-            "file"
-        );
+        for (remote_path, expected_name) in [
+            ("/home/user/a b;.txt", "a_b_.txt"),
+            ("/", "file"),
+            ("/dir/", "file"),
+            (r"C:\Users\sook\run.png", "run.png"),
+        ] {
+            let path = remote_cache_path(cache_root, "ssh:ws-1", remote_path);
+            assert_eq!(path.file_name().unwrap().to_str().unwrap(), expected_name);
+        }
     }
 
     #[test]
@@ -1201,13 +1177,6 @@ mod tests {
         );
         let max = vec![0u8; REMOTE_FILE_MAX_BYTES + 1];
         assert_eq!(STANDARD.encode(max).len(), windows_remote_wire_limit());
-    }
-
-    #[test]
-    fn cache_path_uses_windows_basename() {
-        let cache_root = Path::new("/var/cache/ferryx");
-        let path = remote_cache_path(cache_root, "ssh:ws-1", r"C:\Users\sook\run.png");
-        assert_eq!(path.file_name().unwrap().to_str().unwrap(), "run.png");
     }
 
     #[cfg(target_os = "macos")]

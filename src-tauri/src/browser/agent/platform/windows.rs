@@ -208,9 +208,10 @@ fn deliver(
     raw: Result<Vec<u8>, String>,
     options: SnapshotOptions,
 ) {
-    let _encoding = tauri::async_runtime::spawn_blocking(move || {
-        let _ = coordinator.complete(preview_result(raw, options));
-    });
+    let _encoding =
+        tauri::async_runtime::spawn_blocking(ferryx_foundation::task::boxed_job(move || {
+            let _ = coordinator.complete(preview_result(raw, options));
+        }));
 }
 
 /// Starts one CapturePreview into a fresh in-memory stream. Must run on the WebView2 UI

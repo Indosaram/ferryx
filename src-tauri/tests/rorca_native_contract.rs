@@ -1,4 +1,6 @@
 #![cfg(unix)]
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use ferryx_lib::daemon::client::DaemonClient;
 use ferryx_lib::daemon::server::DaemonServer;
 use ferryx_lib::ipc::{

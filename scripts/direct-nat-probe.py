@@ -3,7 +3,7 @@
 
 For machines that must not build Ferryx (the owner's Mac). One UDP socket sends a STUN binding
 request to each of the two default STUN servers (`DEFAULT_STUN_SERVERS` in
-src-tauri/src/paired_host/direct_connect.rs) and compares the full mapped ip:port (D1.14):
+crates/ferryx-paired-host/src/direct_connect.rs) and compares the full mapped ip:port (D1.14):
 equal -> endpoint_independent; a different port or a different IP -> endpoint_dependent; any
 missing answer -> unknown. `udp_out` is `blocked` when no server answered.
 

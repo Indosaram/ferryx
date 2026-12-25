@@ -161,7 +161,7 @@ pub(super) fn parse(rest: &[String]) -> Result<RunCommand, String> {
 fn interrupt_token() -> CancellationToken {
     let token = CancellationToken::new();
     let cancelled = token.clone();
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         #[cfg(unix)]
         {
             use tokio::signal::unix::{signal, SignalKind};

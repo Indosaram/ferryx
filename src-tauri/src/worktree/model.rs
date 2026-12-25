@@ -1,36 +1,9 @@
+pub use ferryx_daemon_client::worktree::model::{OrcaWorktreeInfo, Worktree, WorktreeIdentity};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::path::PathBuf;
 use thiserror::Error;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Worktree {
-    pub path: PathBuf,
-    pub head: String,
-    pub branch: Option<String>,
-    pub bare: bool,
-    pub detached: bool,
-    pub locked: Option<String>,
-    pub prunable: Option<String>,
-}
-
-impl Worktree {
-    /// Returns the short branch name if this worktree is checked out on a branch.
-    /// For example, `refs/heads/ferryx/ws1/feat` -> `ferryx/ws1/feat`.
-    pub fn branch_short_name(&self) -> Option<&str> {
-        self.branch
-            .as_deref()
-            .map(|b| b.strip_prefix("refs/heads/").unwrap_or(b))
-    }
-
-    /// Extracts the workspace ID and slug when the branch follows `<prefix>/<ws-id>/<slug>` for
-    /// the Ferryx prefix, a legacy prefix (`orca`) or a configured one.
-    pub fn orca_info(&self) -> Option<OrcaWorktreeInfo> {
-        let branch = self.branch_short_name()?;
-        crate::worktree::naming::parse_known_branch(branch)
-            .map(|(ws_id, slug)| OrcaWorktreeInfo { ws_id, slug })
-    }
-}
 
 /// A linked worktree of a registered repository that lives outside its root jail.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,20 +39,6 @@ pub fn is_orca_workspace_path(path: &std::path::Path) -> bool {
     names
         .windows(2)
         .any(|pair| pair[0] == "orca" && pair[1] == "workspaces")
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OrcaWorktreeInfo {
-    pub ws_id: String,
-    pub slug: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct WorktreeIdentity {
-    pub ws_id: String,
-    pub slug: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -296,4 +255,146 @@ pub struct RetirementPurgePreview {
     pub branch: Option<String>,
     pub dirty: bool,
     pub unpushed: bool,
+}
+
+impl From<WorktreeError> for IpcError {
+    fn from(error: WorktreeError) -> Self {
+        let message = error.to_string();
+        match error {
+            WorktreeError::LockedByActiveSessions { session_ids } => {
+                Self::new(IpcErrorCode::WorktreeBusy, message)
+                    .with_details(json!({ "liveSessionIds": session_ids }))
+            }
+            WorktreeError::RetirementHandleBusy { path } => {
+                Self::new(IpcErrorCode::WorktreeLocked, message)
+                    .with_details(json!({ "path": path }))
+            }
+            WorktreeError::WorktreeBusy {
+                path,
+                live_session_ids,
+            } => Self::new(IpcErrorCode::WorktreeBusy, message).with_details(json!({
+                "path": path, "liveSessionIds": live_session_ids,
+            })),
+            WorktreeError::WorktreeLocked { path, reason } => {
+                Self::new(IpcErrorCode::WorktreeLocked, message).with_details(json!({
+                    "path": path, "reason": reason,
+                }))
+            }
+            WorktreeError::WorktreeRemovedBranchRetained {
+                path,
+                branch,
+                source,
+            } => Self::new(IpcErrorCode::WorktreeRemovedBranchRetained, message).with_details(
+                json!({
+                    "path": path, "branch": branch, "worktreeRemoved": true,
+                    "branchDeleted": false, "cause": Self::from(*source),
+                }),
+            ),
+            WorktreeError::WorktreeRemovedPruneFailed { path, source } => {
+                Self::new(IpcErrorCode::WorktreeRemovedPruneFailed, message).with_details(json!({
+                    "path": path, "worktreeRemoved": true, "pruned": false,
+                    "branchDeleted": false, "cause": Self::from(*source),
+                }))
+            }
+            WorktreeError::DirtyWorktree { path, count, files } => {
+                Self::new(IpcErrorCode::DirtyWorktree, message).with_details(json!({
+                    "path": path,
+                    "count": count,
+                    "files": files,
+                }))
+            }
+            WorktreeError::WriterAlreadyActive { path, owner_id } => {
+                Self::new(IpcErrorCode::WriterAlreadyActive, message).with_details(json!({
+                    "path": path,
+                    "ownerId": owner_id,
+                }))
+            }
+            WorktreeError::WriterLeaseOwnerMismatch {
+                path,
+                owner_id,
+                requested_owner_id,
+            } => Self::new(IpcErrorCode::WriterLeaseOwnerMismatch, message).with_details(json!({
+                "path": path,
+                "ownerId": owner_id,
+                "requestedOwnerId": requested_owner_id,
+            })),
+            WorktreeError::UnmergedBranch { branch, head } => {
+                Self::new(IpcErrorCode::UnmergedBranch, message).with_details(json!({
+                    "branch": branch,
+                    "head": head,
+                }))
+            }
+            WorktreeError::WorkspaceNotFound { workspace_id } => {
+                Self::new(IpcErrorCode::WorkspaceNotFound, message).with_details(json!({
+                    "workspaceId": workspace_id,
+                }))
+            }
+            WorktreeError::WorkspaceAlreadyRegistered { workspace_id } => {
+                Self::new(IpcErrorCode::WorkspaceAlreadyRegistered, message).with_details(json!({
+                    "workspaceId": workspace_id,
+                }))
+            }
+            WorktreeError::WorktreeIdentityNotFound {
+                workspace_id,
+                ws_id,
+                slug,
+            } => Self::new(IpcErrorCode::WorktreeNotFound, message).with_details(json!({
+                "workspaceId": workspace_id,
+                "worktree": { "wsId": ws_id, "slug": slug },
+            })),
+            WorktreeError::PathOutsideWorkspace { path, root } => {
+                Self::new(IpcErrorCode::PathOutsideWorkspace, message).with_details(json!({
+                    "path": path,
+                    "root": root,
+                }))
+            }
+            WorktreeError::InvalidPath { path, reason } => {
+                Self::new(IpcErrorCode::InvalidPath, message).with_details(json!({
+                    "path": path,
+                    "reason": reason,
+                }))
+            }
+            WorktreeError::WorktreeNotFound { path } => {
+                Self::new(IpcErrorCode::WorktreeNotFound, message)
+                    .with_details(json!({ "path": path }))
+            }
+            WorktreeError::WorktreeAlreadyExists { path } => {
+                Self::new(IpcErrorCode::WorktreeAlreadyExists, message)
+                    .with_details(json!({ "path": path }))
+            }
+            WorktreeError::BranchAlreadyExists { branch } => {
+                Self::new(IpcErrorCode::WorktreeAlreadyExists, message)
+                    .with_details(json!({ "branch": branch }))
+            }
+            WorktreeError::InvalidNamespace { reason } => {
+                Self::new(IpcErrorCode::InvalidNamespace, message)
+                    .with_details(json!({ "reason": reason }))
+            }
+            WorktreeError::InvalidSetupCommand { reason } => {
+                Self::new(IpcErrorCode::WorktreeSetupCommandInvalid, message)
+                    .with_details(json!({ "reason": reason }))
+            }
+            WorktreeError::InvalidRepoRoot { path } => {
+                Self::new(IpcErrorCode::InvalidRepoRoot, message)
+                    .with_details(json!({ "path": path }))
+            }
+            WorktreeError::NotAGitRepository { path } => {
+                Self::new(IpcErrorCode::InvalidRepoRoot, message)
+                    .with_details(json!({ "path": path }))
+            }
+            WorktreeError::GitError {
+                command,
+                stderr,
+                stdout: _,
+                code,
+            } => Self::new(IpcErrorCode::GitError, message).with_details(json!({
+                "command": command,
+                "stderr": stderr,
+                "exitCode": code,
+            })),
+            WorktreeError::ParseError(_) => Self::new(IpcErrorCode::ParseError, message),
+            WorktreeError::Io(_) => Self::new(IpcErrorCode::IoError, message),
+            WorktreeError::RemoteUnsupported => Self::new(IpcErrorCode::Unsupported, message),
+        }
+    }
 }

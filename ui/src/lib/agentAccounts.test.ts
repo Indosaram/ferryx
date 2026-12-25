@@ -131,7 +131,6 @@ describe("effectiveQuotaSnapshot & formatAccountMenuLabel", () => {
         profile({
           quotaBlockedUntilMs: nowMs + 60_000,
           lastQuota: {
-            provider: "claude",
             fiveHourRemainingPct: 20,
             weeklyRemainingPct: 80,
             resetsAtMs: null,
@@ -150,7 +149,6 @@ describe("effectiveQuotaSnapshot & formatAccountMenuLabel", () => {
           provider: "codex",
           label: "Low",
           lastQuota: {
-            provider: "codex",
             fiveHourRemainingPct: 0.2,
             weeklyRemainingPct: 40,
             resetsAtMs: null,

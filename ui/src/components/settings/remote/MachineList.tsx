@@ -72,7 +72,7 @@ export function MachineList({
     <section aria-labelledby="remote-my-machines" className="space-y-2.5">
       <header className="flex flex-wrap items-end justify-between gap-2 px-1">
         <div>
-          <h2 id="remote-my-machines" className="text-[12.5px] font-semibold text-foreground">
+          <h2 id="remote-my-machines" className="text-[13px] font-semibold text-foreground">
             My machines
           </h2>
           <p className="mt-0.5 text-[12px] text-muted-foreground">Connect to another machine.</p>
@@ -87,7 +87,7 @@ export function MachineList({
           placeholder="Search machines…"
           value={searchQuery}
           onChange={e => onSearchChange(e.target.value)}
-          className="h-8 min-w-0 flex-1 text-[12.5px] sm:max-w-64"
+          className="h-8 min-w-0 flex-1 text-[13px] sm:max-w-64"
         />
         <div className="ml-auto flex items-center gap-1.5">
           <Button type="button" variant="ghost" size="sm" aria-label="Refresh machines" onClick={onRefresh} className="gap-1.5 text-muted-foreground hover:text-foreground">
@@ -101,7 +101,7 @@ export function MachineList({
         </div>
       </div>
       {actionError ? (
-        <div role="alert" className="flex items-center gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2.5 text-[12.5px] text-destructive">
+        <div role="alert" className="flex items-center gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2.5 text-[13px] text-destructive">
           <AlertCircle className="size-4 shrink-0" />
           <span>{actionError}</span>
         </div>

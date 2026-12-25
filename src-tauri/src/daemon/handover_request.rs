@@ -158,8 +158,9 @@ pub(crate) async fn record_candidate_outcome(
         code: code.to_string(),
         request_expires_at_unix_ms,
     };
-    let written = crate::ipc::run_blocking(move || {
-        write_outcome(&runtime_dir, &outcome).map_err(crate::ipc::IpcError::internal)
+    let written = ferryx_foundation::blocking::run_blocking(move || {
+        write_outcome(&runtime_dir, &outcome)
+            .map_err(ferryx_foundation::ipc_error::IpcError::internal)
     })
     .await;
     if let Err(error) = written {
@@ -612,7 +613,7 @@ pub(crate) async fn record_session_accounting(
     keeper_attached: Option<HashSet<String>>,
 ) {
     pending.observed.keeper_attached = keeper_attached;
-    let written = crate::ipc::run_blocking(move || {
+    let written = ferryx_foundation::blocking::run_blocking(move || {
         let Some(generation_key) = own_generation_key() else {
             return Ok(None);
         };
@@ -622,7 +623,7 @@ pub(crate) async fn record_session_accounting(
             crate::daemon::owner_admission::unix_now_ms(),
         )
         .map(Some)
-        .map_err(crate::ipc::IpcError::internal)
+        .map_err(ferryx_foundation::ipc_error::IpcError::internal)
     })
     .await;
     let record = match written {

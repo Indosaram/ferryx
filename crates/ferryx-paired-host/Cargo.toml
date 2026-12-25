@@ -1,0 +1,48 @@
+[package]
+name = "ferryx-paired-host"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Paired-host core below the backend: the direct QUIC path and candidate path selection"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+# Test-only seams for the crates that depend on this one.
+test-support = []
+
+[dependencies]
+# Same versions and features src-tauri already resolves.
+ferryx-attach-core = { path = "../ferryx-attach-core" }
+ferryx-daemon-protocol = { path = "../ferryx-daemon-protocol" }
+ferryx-foundation = { path = "../ferryx-foundation" }
+ferryx-remote-core = { path = "../ferryx-remote-core" }
+base64 = "0.23"
+bytes = "1.12"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+futures-util = "0.3"
+if-addrs = "0.13"
+parking_lot = "0.12"
+quinn = { version = "=0.11.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rand = "0.8"
+rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+rustls = { version = "=0.23.43", default-features = false, features = ["ring", "std"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.53", features = ["full"] }
+tracing = "0.1"
+url = "2"
+uuid = { version = "1.26", features = ["v4"] }
+
+[dev-dependencies]
+axum = { version = "0.8", features = ["ws"] }
+ferryx-remote-core = { path = "../ferryx-remote-core", features = ["test-support"] }
+tempfile = "3.17"
+tokio = { version = "1.53", features = ["test-util"] }
+x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
+
+[workspace]

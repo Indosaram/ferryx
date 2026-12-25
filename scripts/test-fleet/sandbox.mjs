@@ -10,14 +10,23 @@
 // Exits 1 when a shard is not proven passed or a box or object may be left behind.
 // Keys come from the environment: SCCACHE_ENDPOINT, SCCACHE_BUCKET, AWS_ACCESS_KEY_ID,
 // AWS_SECRET_ACCESS_KEY and the providers' own (E2B_API_KEY, DAYTONA_API_KEY, ...).
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 export const PREFIX = "dbf-proof";
-const NAME_PREFIX = "dbf4-";
+export const NAME_PREFIX = "dbf4-";
 const E2B_TEMPLATE = "dbf4-ubuntu2404";
 const BOX_SCRIPT = join(import.meta.dir, "box.sh");
+
+// The keys every fleet tool reads; what the environment already has wins.
+export function loadKeys(home = homedir()) {
+  for (const file of [".config/sccache/s3.env", ".config/compute-secrets.env"]) {
+    const path = join(home, file);
+    if (!existsSync(path)) continue;
+    for (const m of readFileSync(path, "utf8").matchAll(/^\s*(?:export\s+)?([A-Za-z_]\w*)=(.*)$/gm)) process.env[m[1]] ??= m[2].trim().replace(/^(["'])(.*)\1$/, "$2");
+  }
+}
 
 const env = name => {
   const v = process.env[name];
@@ -343,15 +352,17 @@ export const PROVIDERS = {
 // What `run` uses unasked: the providers with their own hard TTL, a free quota and room for the bundle.
 const RUN_DEFAULT = "e2b,daytona,daytona-alt,freestyle";
 
-const r2 = () => new Bun.S3Client({
-  endpoint: env("SCCACHE_ENDPOINT"), bucket: env("SCCACHE_BUCKET"), region: "auto",
+export const r2 = () => new Bun.S3Client({
+  // The defaults of scripts/sccache/sccache-wrap.
+  endpoint: process.env.SCCACHE_ENDPOINT || "https://b1c1bfc44b1313b6f51553095ccb2eb4.r2.cloudflarestorage.com",
+  bucket: process.env.SCCACHE_BUCKET || "ferryx-sccache", region: "auto",
   accessKeyId: env("AWS_ACCESS_KEY_ID"), secretAccessKey: env("AWS_SECRET_ACCESS_KEY"),
 });
 
 const DAY_MS = 24 * 3600_000;
 export const TIMING = { pollMs: 10_000, probeMs: 45_000, everyMs: 3000, confirmMs: 120_000, deleteMs: 300_000, lateMs: 60_000, attempts: 3 };
 
-async function stage(store, key, path, signal) {
+export async function stage(store, key, path, signal = new AbortController().signal) {
   const size = Bun.file(path).size;
   if (!size) throw new Error(`${path} is missing or empty`);
   const started = Date.now();
@@ -536,13 +547,14 @@ async function onProvider(provider, run) {
 
 // One run over every named provider. Resolves with the exit status; a signal resolves it with 130
 // once every box, created or still being created, and every object of this run is gone.
-export async function runFleet({ names, providers = PROVIDERS, store, bundle, rev, shards, index, ttl, out, signals = process, timing }) {
-  const built = await manifest(bundle);
+// staged: a bundle the caller already put in R2, {key, commit, listSha}; it stays there for the caller.
+export async function runFleet({ names, providers = PROVIDERS, store, bundle, staged, rev, shards, index, ttl, out, signals = process, timing, id = `${Date.now().toString(36)}${crypto.randomUUID().slice(0, 4)}` }) {
+  const built = staged ?? (await manifest(bundle));
   if (built.commit !== rev) throw new Error(`${bundle} was built from ${built.commit ?? "an unrecorded revision"}, not ${rev}`);
   if (!built.listSha) throw new Error(`${bundle} records no test list hash`);
   const t = { ...TIMING, ...timing };
-  const id = `${Date.now().toString(36)}${crypto.randomUUID().slice(0, 4)}`;
-  const bundleKey = `${PREFIX}/${id}/fleet.tgz`;
+  const bundleKey = staged?.key ?? `${PREFIX}/${id}/fleet.tgz`;
+  const dropBundle = () => staged || run.drop(bundleKey);
   const claims = new Set(), leaks = [], abort = new AbortController();
   const run = {
     id, providers, store, bundleKey, ttl, out, t, leaks,
@@ -580,7 +592,7 @@ export async function runFleet({ names, providers = PROVIDERS, store, bundle, re
     abort.abort();
     interrupted = (async () => {
       await Promise.all([...claims].map(run.reap));
-      await Promise.all([bundleKey, ...[...claims].map(c => c.resultKey)].map(run.drop));
+      await Promise.all([dropBundle(), ...[...claims].map(c => run.drop(c.resultKey))]);
       writeFileSync(join(out, "leaks.json"), JSON.stringify(leaks, null, 2));
       return 130;
     })();
@@ -598,7 +610,7 @@ export async function runFleet({ names, providers = PROVIDERS, store, bundle, re
     let reports;
     try {
       run.check();
-      await stage(store, bundleKey, bundle, abort.signal);
+      if (!staged) await stage(store, bundleKey, bundle, abort.signal);
       console.log(`sandbox: run ${id}, shard ${index}/${shards} of ${rev.slice(0, 9)} on ${names.join(",")}, results ${out}`);
       reports = await Promise.all(names.map(async n => {
         const r = await onProvider(n, run);
@@ -606,7 +618,7 @@ export async function runFleet({ names, providers = PROVIDERS, store, bundle, re
         return r;
       }));
     } finally {
-      await run.drop(bundleKey);
+      await dropBundle();
     }
     writeFileSync(join(out, "report.json"), JSON.stringify(reports, null, 2));
     writeFileSync(join(out, "leaks.json"), JSON.stringify(leaks, null, 2));
@@ -626,8 +638,19 @@ export function summary(r) {
   return `sandbox: ${r.provider} rc=${r.rc} ${tests}, box ${r.seconds ?? "?"}s, wall ${r.wallSeconds}s, peak RSS ${r.peakRssKb ? Math.round(r.peakRssKb / 1024) : "?"} MB${r.leaks?.length ? `, LEAKED ${r.leaks.map(l => l.box ?? l.key ?? l.name).join(", ")}` : ""}${r.error ? `\n  ${r.error.replaceAll("\n", "\n  ")}` : ""}`;
 }
 
+// Deletes every box carrying our name prefix and nothing else; a box without a name is not ours.
+export async function deleteOurs(p) {
+  const mine = (await p.list()).filter(b => b.name.startsWith(NAME_PREFIX));
+  for (const b of mine) await p.destroy(b.id);
+  return mine.map(b => b.name);
+}
+
+const USAGE = "usage: sandbox.mjs run --bundle FILE --rev SHA40 [--shards N --index I --providers a,b --ttl SEC --out DIR] | list [--providers a,b] | delete [--providers a,b] | delete-template";
+
 async function main() {
   const [mode, ...rest] = process.argv.slice(2);
+  if (mode === "--help" || mode === "-h") return console.log(USAGE);
+  loadKeys();
   const o = { providers: mode === "run" ? RUN_DEFAULT : Object.keys(PROVIDERS).join(","), ttl: "1800", shards: "24", index: "0" };
   for (let i = 0; i < rest.length; i += 2) o[rest[i].replace(/^--/, "")] = rest[i + 1];
   const names = o.providers.split(",");
@@ -643,13 +666,23 @@ async function main() {
         process.exitCode = 1;
       }
     }
+  } else if (mode === "delete") {
+    for (const n of names) {
+      try {
+        const gone = await deleteOurs(PROVIDERS[n]());
+        console.log(`sandbox: ${n} deleted ${gone.length} box(es) ${gone.join(" ")}`);
+      } catch (e) {
+        console.log(`sandbox: ${n} delete failed: ${e.message}`);
+        process.exitCode = 1;
+      }
+    }
   } else if (mode === "delete-template") {
     console.log(`sandbox: E2B template ${(await e2b().deleteTemplate()) ?? "not found"} deleted`);
   } else if (mode === "run" && o.bundle && /^[0-9a-f]{40}$/.test(o.rev ?? "")) {
     const out = o.out ?? join(homedir(), ".cache/test-fleet", `sandbox-${Date.now().toString(36)}`);
     process.exit(await runFleet({ names, store: r2(), bundle: o.bundle, rev: o.rev, shards: o.shards, index: o.index, ttl: Number(o.ttl), out }));
   } else {
-    console.error("usage: sandbox.mjs run --bundle FILE --rev SHA40 [--shards N --index I --providers a,b --ttl SEC --out DIR] | list | delete-template");
+    console.error(USAGE);
     process.exit(2);
   }
 }

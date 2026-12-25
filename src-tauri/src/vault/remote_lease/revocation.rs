@@ -12,6 +12,7 @@ use uuid::Uuid;
 use super::VaultRevokeV1;
 #[cfg(test)]
 use super::{RemoteLeaseError, RemoteVaultBroker};
+pub use ferryx_daemon_client::vault::remote_lease::revocation::{RevocationFrame, RevocationPage};
 
 const REVOCATION_CHANNEL_CAPACITY: usize = 64;
 // Only the NDJSON consumer below enforces this bound; the live server stream is bounded by
@@ -119,25 +120,6 @@ impl RemoteLeaseRevocationHub {
                 .collect(),
         }
     }
-}
-
-/// One revocation plus the sequence number that orders it.
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RevocationFrame {
-    pub seq: u64,
-    pub revoke: VaultRevokeV1,
-}
-
-/// Answer to one revocation poll.
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RevocationPage {
-    pub seq: u64,
-    /// Ring identity. A client echoes it back so a reset is detectable rather than silent.
-    pub epoch: String,
-    pub truncated: bool,
-    pub frames: Vec<RevocationFrame>,
 }
 
 /// Maps a broker owner `"revoke"` IPC operation into a [`VaultRevokeV1`] broadcast payload.

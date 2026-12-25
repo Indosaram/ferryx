@@ -931,7 +931,7 @@ pub(crate) async fn exchange_once(
             if capabilities.iter().any(|known| known == capability) =>
         {
             if let Some(bot_id) = request.supervisor_id().map(str::to_owned) {
-                let bots_cap = crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY;
+                let bots_cap = ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY;
                 if !capabilities.iter().any(|known| known == bots_cap) {
                     if bot_id != ferryx_hub::supervisor_home::DEFAULT_SUPERVISOR_ID {
                         return Err(failure(

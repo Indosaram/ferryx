@@ -107,7 +107,7 @@ pub fn init<R: tauri::Runtime>(
         return;
     };
     STATE.lock().store_path = Some(path.clone());
-    tauri::async_runtime::spawn(async move {
+    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
         let loaded = crate::ipc::run_blocking(move || {
             load_store(&path)
                 .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))
@@ -126,7 +126,7 @@ pub fn init<R: tauri::Runtime>(
                 tracing::warn!(error = %error.message, "could not read remembered site permissions")
             }
         }
-    });
+    }));
 }
 
 /// Writes the store in the background; returns at once.
@@ -137,7 +137,7 @@ fn save(state: &mut State) {
     state.save_seq += 1;
     let seq = state.save_seq;
     let snapshot = state.store.clone();
-    tauri::async_runtime::spawn(async move {
+    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
         let saved = crate::ipc::run_blocking(move || {
             let mut last = SAVED.lock();
             if seq > *last {
@@ -151,7 +151,7 @@ fn save(state: &mut State) {
         if let Err(error) = saved {
             tracing::warn!(error = %error.message, "could not save site permission decisions");
         }
-    });
+    }));
 }
 
 fn capture_payload(browser_id: &str, capture: Option<&Capture>) -> serde_json::Value {

@@ -60,41 +60,6 @@ fn has_package_identity() -> bool {
     rc == 122 || rc == 0
 }
 
-/// Returns the running MSIX package family name on Windows (e.g. `ProjectMaho.Ferryx_<hash>`),
-/// or `None` for unpackaged / NSIS / dev runs.
-#[cfg(windows)]
-pub fn current_package_family_name() -> Option<String> {
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetCurrentPackageFamilyName(
-            packageFamilyNameLength: *mut u32,
-            packageFamilyName: *mut u16,
-        ) -> i32;
-    }
-    let mut len: u32 = 0;
-    let rc = unsafe { GetCurrentPackageFamilyName(&mut len, std::ptr::null_mut()) };
-    // ERROR_INSUFFICIENT_BUFFER = 122
-    if rc != 122 || len == 0 {
-        return None;
-    }
-    let mut buf = vec![0u16; len as usize];
-    let rc = unsafe { GetCurrentPackageFamilyName(&mut len, buf.as_mut_ptr()) };
-    if rc != 0 {
-        return None;
-    }
-    let trimmed_len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    let name = String::from_utf16_lossy(&buf[..trimmed_len])
-        .trim()
-        .to_string();
-    (!name.is_empty()).then_some(name)
-}
-
-#[cfg(not(windows))]
-#[allow(dead_code)]
-pub fn current_package_family_name() -> Option<String> {
-    None
-}
-
 /// Store (MSIX) installs live under the write-protected `WindowsApps` tree where the Store
 /// owns update delivery; self-updating those installs would fail or duplicate the app. The
 /// bundle term is always false here and keeps the whole decision in one place.
@@ -495,7 +460,7 @@ pub async fn cmd_updater_download<R: Runtime>(
     let (tx, rx) = mpsc::unbounded_channel();
     let download = {
         let update = update.clone();
-        tauri::async_runtime::spawn(async move {
+        tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
             let chunk_tx = tx.clone();
             let finish_tx = tx.clone();
             let result = update
@@ -513,7 +478,7 @@ pub async fn cmd_updater_download<R: Runtime>(
                 .await
                 .map_err(|error| error.to_string());
             let _ = tx.send(DownloadSignal::Done(result));
-        })
+        }))
     };
 
     let outcome = supervise_download(rx, ticket.token.clone(), stall_window(), |event| {

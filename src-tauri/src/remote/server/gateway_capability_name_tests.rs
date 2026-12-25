@@ -1,0 +1,102 @@
+use super::gateway_capability_names;
+use crate::remote::reference_chat::control::REFERENCE_COMPOSER_CONTROL_CAPABILITY;
+use crate::remote::reference_chat::types::{
+    REFERENCE_HISTORY_DELTA_V1, REFERENCE_IMAGE_V1_CAPABILITY, REFERENCE_PAYLOAD_V1,
+    REFERENCE_WORKSPACE_FILES_V1_CAPABILITY,
+};
+
+#[test]
+fn mirror_control_sees_reference_chat_and_not_machine_powers() {
+    let names = gateway_capability_names(true, false, true, true, true, true);
+    assert_eq!(
+        names,
+        vec![
+            REFERENCE_HISTORY_DELTA_V1,
+            REFERENCE_PAYLOAD_V1,
+            REFERENCE_IMAGE_V1_CAPABILITY,
+            REFERENCE_WORKSPACE_FILES_V1_CAPABILITY,
+            REFERENCE_COMPOSER_CONTROL_CAPABILITY,
+        ]
+    );
+}
+
+#[test]
+fn mirror_without_a_ready_terminal_sees_nothing() {
+    assert!(gateway_capability_names(true, false, true, false, true, false).is_empty());
+}
+
+#[test]
+fn a_view_device_sees_the_two_read_caps_when_the_terminal_is_ready() {
+    let expected = vec![
+        REFERENCE_HISTORY_DELTA_V1,
+        REFERENCE_PAYLOAD_V1,
+        REFERENCE_IMAGE_V1_CAPABILITY,
+        REFERENCE_WORKSPACE_FILES_V1_CAPABILITY,
+    ];
+    assert_eq!(
+        gateway_capability_names(true, false, false, true, true, true),
+        expected,
+        "a mirror view device"
+    );
+    assert_eq!(
+        gateway_capability_names(true, true, false, true, true, true),
+        expected,
+        "a machine view device"
+    );
+    assert!(!expected.contains(&REFERENCE_COMPOSER_CONTROL_CAPABILITY));
+    assert!(gateway_capability_names(true, false, false, false, true, true).is_empty());
+    assert!(gateway_capability_names(true, true, false, false, true, false).is_empty());
+    assert!(gateway_capability_names(false, true, false, false, false, false).is_empty());
+}
+
+#[test]
+fn machine_control_keeps_continuation_beside_reference_chat() {
+    let names = gateway_capability_names(true, true, true, true, false, false);
+    assert!(names.contains(&"directoryBrowseV1"));
+    assert!(names.contains(&"terminalContinueV1"));
+    assert!(names.contains(&"sessionAgentLaunchV1"));
+    assert!(names.contains(&REFERENCE_HISTORY_DELTA_V1));
+    assert_eq!(
+        names
+            .iter()
+            .filter(|name| **name == REFERENCE_HISTORY_DELTA_V1)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn machine_control_advertises_exec_and_tcp_forward() {
+    let names = gateway_capability_names(true, true, true, true, false, false);
+    assert!(names.contains(&crate::remote::exec_api::EXEC_CAPABILITY));
+    assert!(names.contains(&crate::remote::tcp_forward::TCP_FORWARD_CAPABILITY));
+    assert!(names.contains(&crate::remote::ssh_server::SSH_CAPABILITY));
+}
+
+#[test]
+fn only_machine_control_is_told_the_event_socket_carries_panel_sessions() {
+    let capability = crate::remote::machine_protocol::PANEL_SESSION_EVENTS_CAPABILITY;
+    assert!(gateway_capability_names(true, true, true, true, false, false).contains(&capability));
+    assert!(!gateway_capability_names(true, true, false, true, false, false).contains(&capability));
+    assert!(!gateway_capability_names(true, false, true, true, true, true).contains(&capability));
+}
+
+#[test]
+fn a_view_device_is_never_offered_exec_or_tcp_forward() {
+    assert!(
+        !gateway_capability_names(true, true, false, true, true, true)
+            .contains(&crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY)
+    );
+    assert!(
+        gateway_capability_names(true, true, true, false, false, false)
+            .contains(&crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY)
+    );
+    assert!(
+        !gateway_capability_names(true, false, true, true, true, true)
+            .contains(&crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY)
+    );
+    let names = gateway_capability_names(true, true, false, true, false, false);
+    assert!(!names.contains(&crate::remote::exec_api::EXEC_CAPABILITY));
+    assert!(!names.contains(&crate::remote::tcp_forward::TCP_FORWARD_CAPABILITY));
+    assert!(!names.contains(&crate::remote::ssh_server::SSH_CAPABILITY));
+}

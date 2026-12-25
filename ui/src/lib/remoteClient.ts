@@ -3,6 +3,8 @@ import type {
   WorktreeIdentity,
 } from "./types";
 import type { RegisteredProject } from "./tauri";
+import type { TunnelWebSocket } from "../remote/attachTunnel";
+import { remoteFetch, remoteSocketTarget } from "../remote/relayE2E";
 
 const TOKEN_KEY = "ferryx_remote_token";
 const LEGACY_TOKEN_KEY = "rorca_remote_token";
@@ -70,7 +72,7 @@ export type RemotePreferenceTarget = { baseUrl: string; token: string };
 
 export class RemoteClient {
   private baseUrl: string;
-  private ws: WebSocket | null = null;
+  private ws: WebSocket | TunnelWebSocket | null = null;
   private connectingPromise: Promise<void> | null = null;
   private eventListeners: Map<string, Set<(payload: any) => void>> = new Map();
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -195,7 +197,8 @@ export class RemoteClient {
   }
 
   async fetchJson<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
-    const res = await fetch(`${this.baseUrl}${endpoint}`, {
+    // A relay-paired base is reached only inside its encrypted tunnel, never by plain fetch.
+    const res = await remoteFetch(this.baseUrl, endpoint, {
       ...options,
       headers: {
         "Content-Type": "application/json",
@@ -282,21 +285,11 @@ export class RemoteClient {
     const epoch = ++this.connectEpoch;
     const run = (async () => {
       const origin = this.baseUrl || window.location.origin;
-      const protocol = origin.startsWith("https") ? "wss:" : "ws:";
-      const host = origin.replace(/^https?:\/\//, "").replace(/\/$/, "");
-      // Mint a single-use ticket rather than putting the permanent device token in
-      // the URL, where it persists in browser history and gateway access logs.
-      let wsUrl: string;
+      // The device token never rides the socket URL: inside a relay host's encrypted tunnel it is
+      // a tunnel header, otherwise it buys a single-use ticket.
+      let target: string | TunnelWebSocket;
       try {
-        const response = await fetch(`${origin.replace(/\/$/, "")}/api/v1/socket-ticket`, {
-          method: "POST",
-          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-          body: JSON.stringify({ target: "/api/v1/events" }),
-        });
-        if (!response.ok) throw new Error(`Socket ticket request failed (${response.status})`);
-        const data = await response.json();
-        if (!data?.ticket) throw new Error("Invalid socket ticket response");
-        wsUrl = `${protocol}//${host}/api/v1/events?ticket=${encodeURIComponent(data.ticket)}`;
+        target = await remoteSocketTarget(origin, "/api/v1/events", token);
       } catch (error) {
         if (epoch !== this.connectEpoch) return;
         console.error("Failed to open the remote event stream:", error);
@@ -309,14 +302,17 @@ export class RemoteClient {
         return;
       }
 
-      if (epoch !== this.connectEpoch || !this.shouldMaintainEvents()) return;
+      if (epoch !== this.connectEpoch || !this.shouldMaintainEvents()) {
+        if (typeof target !== "string") target.close();
+        return;
+      }
 
       try {
-        const socket = new WebSocket(wsUrl);
+        const socket = typeof target === "string" ? new WebSocket(target) : target;
         this.ws = socket;
-        socket.onmessage = (ev) => {
+        socket.onmessage = (ev: { data: unknown }) => {
           try {
-            const msg = JSON.parse(ev.data);
+            const msg = JSON.parse(String(ev.data));
             const listeners = this.eventListeners.get(msg.event);
             if (listeners) {
               for (const fn of listeners) {

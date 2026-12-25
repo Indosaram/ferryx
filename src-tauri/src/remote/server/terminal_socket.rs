@@ -1,0 +1,611 @@
+//! The terminal WebSocket for desktop-mirrored sessions.
+
+use super::*;
+
+pub(super) async fn ws_terminal_handler(
+    ws: WebSocketUpgrade,
+    AxumPath(requested_session_id): AxumPath<String>,
+    Query(query): Query<AuthQuery>,
+    headers: HeaderMap,
+    State(state): State<Arc<RemoteGatewayState>>,
+) -> Result<Response, (StatusCode, String)> {
+    // Callers may address a session by its raw ID or by a host-scoped ID of the form
+    // "<host_id>::<session_id>" (see `worktree::parse_host_scoped_session_id`). The
+    // session backend itself only knows about raw session IDs, so unwrap the scope
+    // (if present) before doing any lookups or routing.
+    let token = socket_token(
+        &state,
+        &headers,
+        &query,
+        // The ticket audience MUST be the path the client actually requested and
+        // minted against. A host-scoped id (`<host_id>::<session_id>`) survives
+        // `valid_socket_target` and is what the shipped client sends, so rebuilding
+        // the audience from the unwrapped id here would never match the issued
+        // target and every scoped connect would 401 with its ticket already spent.
+        &format!("/api/v1/terminal/{requested_session_id}"),
+    )
+    .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
+    let device = state
+        .auth_manager
+        .validate_token_async(&token)
+        .await
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
+    let mut revocation = state
+        .auth_manager
+        .device_revocation(&device.id)
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
+    if device.access_scope == DeviceAccessScope::Machine {
+        let json_refusal = headers
+            .get("x-ferryx-refusal-format")
+            .and_then(|value| value.to_str().ok())
+            == Some("json");
+        if let Some(peer) = state.machine_services.as_ref().and_then(|services| {
+            services
+                .sessions
+                .router()
+                .find_legacy_peer_for_session(&requested_session_id)
+        }) {
+            return machine_owner_socket::upgrade(
+                ws,
+                peer,
+                requested_session_id,
+                query,
+                token,
+                revocation,
+                json_refusal,
+            )
+            .await;
+        }
+        return machine_terminal_upgrade(
+            ws,
+            requested_session_id,
+            query,
+            device,
+            revocation,
+            state,
+            json_refusal,
+        )
+        .await;
+    }
+    let session_id = parse_host_scoped_session_id(&requested_session_id)
+        .map(|(_, id)| id.to_string())
+        .unwrap_or(requested_session_id);
+    let render_grid = query.render.as_deref() == Some("grid");
+    if let Some(services) = &state.machine_services {
+        match services.sessions.machine_only_async(&session_id).await {
+            Ok(false) => {}
+            Ok(true) => return Err((StatusCode::FORBIDDEN, "MACHINE_ACCESS_REQUIRED".into())),
+            Err(code) => return Err(machine_socket_error(&code)),
+        }
+    }
+    let requested_geometry = render_grid
+        .then(|| requested_grid_geometry(&query))
+        .flatten();
+    let input_ack = query.input_ack.as_deref() == Some("1");
+
+    let is_session_valid = match state.session_backend.describe_session(&session_id).await {
+        Ok(details) if details.running => true,
+        _ => {
+            if let Some(session) = state.terminal_service.get_session(&session_id) {
+                matches!(
+                    session.state(),
+                    crate::terminal::PtySessionState::Running
+                        | crate::terminal::PtySessionState::Starting
+                )
+            } else if let Some(details) = state.terminal_service.remote().details(&session_id) {
+                matches!(
+                    details.state,
+                    crate::terminal::remote::RemoteConnectionState::Connected
+                )
+            } else {
+                state.terminal_service.list_sessions().contains(&session_id)
+                    || state
+                        .session_backend
+                        .list_sessions()
+                        .await
+                        .contains(&session_id)
+            }
+        }
+    };
+
+    let active_selection = state.active_selection.read().clone();
+    let declared_active_id = active_selection
+        .as_ref()
+        .and_then(|active| active.session_id.as_deref());
+    let is_declared_active = declared_active_id == Some(session_id.as_str());
+    // Validity is not exposure: a connected SSH session may still be private.
+    // Preserve admission of a declared session while its backend is starting.
+    if !is_session_valid && !is_declared_active {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Forbidden: session is not the active desktop session".into(),
+        ));
+    }
+    // Listing does not grant input; attach also checks selection for local panes.
+    if !mirror_lists_session(&state, &session_id, declared_active_id)
+        || declared_active_id.is_some_and(|id| id != session_id.as_str())
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Forbidden: session is not the active desktop session".into(),
+        ));
+    }
+
+    let mut initial_resized = false;
+    let attachment = while_device_authorized(&mut revocation, async {
+        if let Some((cols, rows)) =
+            requested_geometry.filter(|_| device.permission == DevicePermission::Control)
+        {
+            if state.session_backend.recovery(&session_id).await?.is_none()
+                && state
+                    .session_backend
+                    .resize(&session_id, cols, rows)
+                    .await
+                    .is_ok()
+            {
+                initial_resized = true;
+            }
+        }
+        state
+            .session_backend
+            .attach_with_sequence(&session_id, None)
+            .await
+    })
+    .await
+    .ok_or((StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?
+    .map_err(|_| (StatusCode::NOT_FOUND, "Session not found".into()))?;
+
+    Ok(ws.on_upgrade(move |socket| async move {
+        let _awake = state.activity_lease.attach();
+        let resized = Arc::new(std::sync::atomic::AtomicBool::new(initial_resized));
+        let _ = while_device_authorized(
+            &mut revocation,
+            handle_terminal_socket(
+                socket,
+                session_id.clone(),
+                attachment,
+                GatewaySocketContext {
+                    device,
+                    state: Arc::clone(&state),
+                },
+                TerminalSocketOptions {
+                    render_grid,
+                    requested_geometry,
+                    input_ack,
+                    resized: Arc::clone(&resized),
+                },
+            ),
+        )
+        .await;
+        if resized.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = state
+                .session_backend
+                .restore_desktop_geometry(&session_id)
+                .await;
+        }
+    }))
+}
+
+/// How one legacy terminal socket was asked to run.
+pub(super) struct TerminalSocketOptions {
+    pub(super) render_grid: bool,
+    pub(super) requested_geometry: Option<(u16, u16)>,
+    /// Sequenced input (`inputAckV1`): whether the client asked for it (`inputAck=1`) until the
+    /// socket's handshake, and from then on whether the socket advertised it.
+    pub(super) input_ack: bool,
+    pub(super) resized: Arc<std::sync::atomic::AtomicBool>,
+}
+
+pub(super) async fn handle_terminal_socket(
+    mut socket: WebSocket,
+    session_id: String,
+    attachment: SessionAttachment,
+    context: GatewaySocketContext,
+    options: TerminalSocketOptions,
+) {
+    let GatewaySocketContext { device, state } = context;
+    let TerminalSocketOptions {
+        render_grid,
+        requested_geometry,
+        input_ack,
+        resized,
+    } = options;
+    let recovery_state = Arc::new(parking_lot::RwLock::new(None));
+    let mut recovery = match state.session_backend.recovery(&session_id).await {
+        Ok(recovery) => recovery,
+        Err(_) => return,
+    };
+    let is_ssh = recovery.is_some();
+    if let Some(stream) = recovery.as_mut() {
+        let Some(status) = stream.next().await else {
+            return;
+        };
+        if device.permission == DevicePermission::Control {
+            if let Some((cols, rows)) = requested_geometry {
+                if state
+                    .session_backend
+                    .resize_generation(&session_id, status.generation, cols, rows)
+                    .await
+                    .is_ok()
+                {
+                    resized.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+        }
+        *recovery_state.write() = Some(status.clone());
+        if socket
+            .send(terminal_status_message(status, input_ack))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+    // A local PTY has no recovery generation; a client that asked for sequenced input gets a
+    // `remoteStatus` binding it to the PTY's incarnation instead.
+    let pty_incarnation = if input_ack && !is_ssh {
+        live_pty_incarnation(&state, &session_id)
+    } else {
+        None
+    };
+    // An SSH session fences sequenced input on its recovery generation instead, so it keeps the
+    // client's request and advertises `inputAckV1` on every `remoteStatus`.
+    let input_ack = if is_ssh {
+        input_ack
+    } else {
+        pty_incarnation.is_some()
+    };
+    if let Some(pty_incarnation) = pty_incarnation {
+        if socket
+            .send(local_input_status_message(&pty_incarnation))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+    if render_grid {
+        handle_terminal_grid_socket(
+            socket,
+            session_id,
+            attachment,
+            GatewaySocketContext { device, state },
+            recovery,
+            recovery_state,
+            TerminalSocketOptions {
+                render_grid,
+                requested_geometry,
+                input_ack,
+                resized,
+            },
+        )
+        .await;
+        return;
+    }
+
+    let (mut sender, mut receiver) = socket.split();
+    let SessionAttachment {
+        snapshot,
+        receiver: mut output_rx,
+    } = attachment;
+    let mut last_emitted_sequence = None;
+
+    if snapshot.gap.is_some() || !snapshot.history.is_empty() {
+        let frame = encode_remote_terminal_snapshot_frame(&snapshot, snapshot.gap.is_some());
+        if sender.send(Message::Binary(frame.into())).await.is_err() {
+            return;
+        }
+        last_emitted_sequence = snapshot.history_end_sequence;
+    }
+
+    // Answers to sequenced `remoteWrite` frames, sent by the writer below.
+    let (input_answer_tx, mut input_answer_rx) = mpsc::channel::<Message>(GRID_OUTBOUND_CAPACITY);
+    let session_backend = Arc::clone(&state.session_backend);
+    let send_session_id = session_id.clone();
+    let send_recovery_state = Arc::clone(&recovery_state);
+    let mut send_task = std::pin::pin!(async move {
+        loop {
+            let output = tokio::select! {
+                status = next_recovery(&mut recovery) => {
+                    let Some(status) = status else { break; };
+                    *send_recovery_state.write() = Some(status.clone());
+                    if sender.send(terminal_status_message(status, input_ack)).await.is_err() { break; }
+                    continue;
+                }
+                Some(answer) = input_answer_rx.recv() => {
+                    if sender.send(answer).await.is_err() { break; }
+                    continue;
+                }
+                output = output_rx.recv() => output,
+            };
+            match output {
+                Ok(chunk) => {
+                    if chunk.replay_gap.is_none()
+                        && last_emitted_sequence.is_some_and(|last| chunk.sequence <= last)
+                    {
+                        continue;
+                    }
+                    let frame = encode_remote_terminal_output_frame(&chunk);
+                    if sender.send(Message::Binary(frame.into())).await.is_err() {
+                        break;
+                    }
+                    last_emitted_sequence = Some(chunk.sequence);
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let recovered = match recover_remote_terminal_attachment(
+                        &session_backend,
+                        &send_session_id,
+                        last_emitted_sequence,
+                    )
+                    .await
+                    {
+                        Ok(attachment) => attachment,
+                        Err(_) => break,
+                    };
+                    output_rx = recovered.receiver;
+                    let snapshot = recovered.snapshot;
+                    let frame = encode_remote_terminal_snapshot_frame(&snapshot, true);
+                    if sender.send(Message::Binary(frame.into())).await.is_err() {
+                        break;
+                    }
+                    if let Some(end_sequence) = snapshot.history_end_sequence {
+                        last_emitted_sequence = Some(end_sequence);
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
+    let session_backend = Arc::clone(&state.session_backend);
+    let session_id_clone = session_id.clone();
+    let can_control = device.permission == DevicePermission::Control;
+    let recv_recovery_state = Arc::clone(&recovery_state);
+    let input_marks = Arc::clone(&state.agent_events);
+    let read_state = Arc::clone(&state);
+
+    let mut recv_task = std::pin::pin!(async move {
+        while let Some(Ok(msg)) = receiver.next().await {
+            match msg {
+                Message::Binary(bytes) => {
+                    let is_outage = recv_recovery_state.read().as_ref().is_some_and(|status| {
+                        matches!(
+                            status.state,
+                            crate::terminal::remote::RemoteConnectionState::Reconnecting
+                                | crate::terminal::remote::RemoteConnectionState::Disconnected
+                                | crate::terminal::remote::RemoteConnectionState::Expired
+                        )
+                    });
+                    if can_control && !is_outage && !is_ssh {
+                        note_remote_input(&read_state, &bytes);
+                        agent_control_service::note_raw_write(&input_marks, &session_id_clone);
+                        agent_control_service::note_human_keystrokes_bytes(
+                            &session_id_clone,
+                            &bytes,
+                        );
+                        let _ = session_backend.write_input(&session_id_clone, &bytes).await;
+                        // A chat submit right behind these keys waits for the pane to read them.
+                        reference_chat_runtime().input.note_raw_input(
+                            &session_id_clone,
+                            reference_input::SystemReferenceClock.now_ms(),
+                        );
+                    }
+                }
+                Message::Text(text) => {
+                    if let Ok(ctrl) = serde_json::from_str::<ClientControlMessage>(&text) {
+                        if is_ssh {
+                            if let ClientControlMessage::RemoteWrite { data, .. } = &ctrl {
+                                if can_control {
+                                    note_remote_input(&read_state, data.as_bytes());
+                                    agent_control_service::note_raw_write(
+                                        &input_marks,
+                                        &session_id_clone,
+                                    );
+                                }
+                            }
+                            if input_ack
+                                && can_control
+                                && matches!(ctrl, ClientControlMessage::RemoteWrite { .. })
+                            {
+                                if let Some(answer) = ssh_remote_write(
+                                    &session_backend,
+                                    &session_id_clone,
+                                    &ctrl,
+                                    &recv_recovery_state,
+                                )
+                                .await
+                                {
+                                    if input_answer_tx.send(answer).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                continue;
+                            }
+                            let ok = ssh_control(
+                                &session_backend,
+                                &session_id_clone,
+                                &ctrl,
+                                can_control,
+                            )
+                            .await;
+                            if can_control
+                                && matches!(&ctrl, ClientControlMessage::Signal { signal } if signal == "interrupt")
+                            {
+                                let generation = recv_recovery_state
+                                    .read()
+                                    .as_ref()
+                                    .map(|status| status.generation);
+                                if let Some(generation) = generation {
+                                    let _ = session_backend
+                                        .write_generation(&session_id_clone, generation, b"\x03")
+                                        .await;
+                                }
+                            }
+                            if ok && matches!(ctrl, ClientControlMessage::RemoteResize { .. }) {
+                                resized.store(true, std::sync::atomic::Ordering::Release);
+                            }
+                            if !matches!(
+                                ctrl,
+                                ClientControlMessage::Scroll { .. }
+                                    | ClientControlMessage::Ping
+                                    | ClientControlMessage::AcknowledgeAgentOutcome
+                            ) {
+                                continue;
+                            }
+                        }
+                        if input_ack
+                            && can_control
+                            && matches!(ctrl, ClientControlMessage::RemoteWrite { .. })
+                        {
+                            if let Some(answer) =
+                                local_remote_write(&read_state, &session_id_clone, &ctrl).await
+                            {
+                                if input_answer_tx.send(answer).await.is_err() {
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                        let ctrl = local_remote_resize(ctrl, input_ack);
+                        match ctrl {
+                            ClientControlMessage::AcknowledgeAgentOutcome => {
+                                if !can_control {
+                                    continue;
+                                }
+                                let read = agent_control_service::acknowledge_read(
+                                    &read_state,
+                                    &session_id_clone,
+                                );
+                                if let Err(error) = session_backend
+                                    .acknowledge_agent_outcome(&session_id_clone)
+                                    .await
+                                    .or_else(|error| match error {
+                                        crate::remote::backend::OutcomeAckError::NoMirror
+                                            if read =>
+                                        {
+                                            Ok(())
+                                        }
+                                        other => Err(other),
+                                    })
+                                {
+                                    tracing::warn!(session_id = session_id_clone, %error, "outcome acknowledgement failed");
+                                }
+                            }
+                            ClientControlMessage::RemoteWrite { .. }
+                            | ClientControlMessage::RemoteResize { .. } => {}
+                            ClientControlMessage::Resize { cols, rows } => {
+                                if !can_control {
+                                    continue;
+                                }
+                                if let Some((cols, rows)) = validated_grid_geometry(cols, rows) {
+                                    if session_backend
+                                        .resize(&session_id_clone, cols, rows)
+                                        .await
+                                        .is_ok()
+                                    {
+                                        resized.store(true, std::sync::atomic::Ordering::Release);
+                                    }
+                                }
+                            }
+                            ClientControlMessage::Signal { signal } => {
+                                if can_control && signal == "interrupt" {
+                                    let _ = session_backend
+                                        .signal(&session_id_clone, TerminalSignal::Interrupt)
+                                        .await;
+                                }
+                            }
+                            ClientControlMessage::Ping => {}
+                            ClientControlMessage::Scroll { .. } => {}
+                        }
+                    }
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+    });
+
+    let has_active_selection = state.active_selection.read().is_some();
+    let active_session_rx = state.active_session_watch_rx();
+    let target_session_id = session_id.clone();
+    let mut focus_watcher = std::pin::pin!(async move {
+        if !has_active_selection {
+            std::future::pending::<()>().await;
+            return;
+        }
+        watch_active_session_focus(active_session_rx, &target_session_id, || ()).await;
+    });
+
+    tokio::select! {
+        _ = &mut focus_watcher => {},
+        _ = &mut send_task => {},
+        _ = &mut recv_task => {},
+    };
+}
+
+/// The input incarnation of an SSH session at `generation`. The remote PTY's own incarnation is
+/// not visible here; the recovery generation is what fences its input, so it stands in.
+pub(super) fn ssh_input_incarnation(generation: u64) -> String {
+    format!("ssh:{generation}")
+}
+
+pub(super) async fn next_recovery(
+    stream: &mut Option<RecoveryStream>,
+) -> Option<RemoteRecoveryStatus> {
+    match stream {
+        Some(stream) => stream.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Records a paired device's keyboard input on the awake lease. A terminal report (a focus, cursor
+/// or colour answer) is the client's terminal replying to the pane, not the user typing, so it does
+/// not count.
+pub(super) fn note_remote_input(state: &RemoteGatewayState, bytes: &[u8]) {
+    if !crate::daemon::session_service::is_terminal_report(bytes) {
+        state.activity_lease.touch();
+    }
+}
+
+/// SSH input always carries the generation chosen by the client, never one sampled
+/// by the gateway after buffering or recovery. The runtime performs atomic admission.
+pub(in crate::remote) async fn ssh_control(
+    backend: &Arc<dyn RemoteSessionBackend>,
+    id: &str,
+    control: &ClientControlMessage,
+    can_control: bool,
+) -> bool {
+    if !can_control {
+        return false;
+    }
+    match control {
+        ClientControlMessage::RemoteWrite {
+            generation, data, ..
+        } => {
+            if let Ok(generation) = generation.parse::<u64>() {
+                return backend
+                    .write_generation(id, generation, data.as_bytes())
+                    .await
+                    .is_ok();
+            }
+            false
+        }
+        ClientControlMessage::RemoteResize {
+            generation,
+            cols,
+            rows,
+        } => {
+            if let (Ok(generation), Some((cols, rows))) = (
+                generation.parse::<u64>(),
+                validated_grid_geometry(*cols, *rows),
+            ) {
+                return backend
+                    .resize_generation(id, generation, cols, rows)
+                    .await
+                    .is_ok();
+            }
+            false
+        }
+        _ => false,
+    }
+}

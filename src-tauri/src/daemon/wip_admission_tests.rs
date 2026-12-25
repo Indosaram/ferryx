@@ -53,7 +53,7 @@ async fn sixty_four_live_machine_sessions_are_the_admission_limit() {
         }
         let workspaces = service.workspace_service.clone();
         let second_path = root.path().join("second-project");
-        let second_workspace = crate::ipc::run_blocking(move || {
+        let second_workspace = ferryx_foundation::blocking::run_blocking(move || {
             std::fs::create_dir(&second_path).unwrap();
             Ok(workspaces.register_machine(second_path.to_str().unwrap()).unwrap())
         }).await.unwrap();
@@ -175,7 +175,7 @@ async fn local_split_reliability_journal_failure_retains_original_target() {
     }
     drop(service);
     drop(owner);
-    crate::ipc::run_blocking(move || { root.close().unwrap(); Ok(()) }).await.unwrap();
+    ferryx_foundation::blocking::run_blocking(move || { root.close().unwrap(); Ok(()) }).await.unwrap();
     if let Err(panic) = result { std::panic::resume_unwind(panic); }
 }
 
@@ -194,7 +194,7 @@ async fn local_split_reliability_journal_begin_failure_has_no_child() {
     let retained = service.machine_capacity.lock().len();
     drop(service);
     drop(owner);
-    crate::ipc::run_blocking(move || { root.close().unwrap(); Ok(()) }).await.unwrap();
+    ferryx_foundation::blocking::run_blocking(move || { root.close().unwrap(); Ok(()) }).await.unwrap();
     assert_eq!(outcome.unwrap_err(), "OPERATION_OUTCOME_UNKNOWN");
     assert!(sessions.is_empty());
     assert_eq!(retained, 1);
@@ -207,7 +207,7 @@ async fn local_split_reliability_journal_exit_failure_retains_uncertain_capacity
     let id = service.spawn_machine(request, "device".into(), "digest".into(), target(),
         Instant::now() + Duration::from_secs(10), Arc::new(|| Ok(()))).await.unwrap();
     let path = root.path().join("machine-operations.v1.json");
-    crate::ipc::run_blocking(move || { std::fs::remove_file(&path).unwrap(); std::fs::create_dir(path).unwrap(); Ok(()) }).await.unwrap();
+    ferryx_foundation::blocking::run_blocking(move || { std::fs::remove_file(&path).unwrap(); std::fs::create_dir(path).unwrap(); Ok(()) }).await.unwrap();
     let mut lifecycle = service.machine_lifecycles.lock().get(&id).unwrap().clone();
     let pty = service.terminal_service.get_session(&id).unwrap();
     service.terminal_service.close_session(&id).await.unwrap();
@@ -220,6 +220,6 @@ async fn local_split_reliability_journal_exit_failure_retains_uncertain_capacity
     drop(pty);
     drop(service);
     drop(owner);
-    crate::ipc::run_blocking(move || { root.close().unwrap(); Ok(()) }).await.unwrap();
+    ferryx_foundation::blocking::run_blocking(move || { root.close().unwrap(); Ok(()) }).await.unwrap();
     assert!(retained && metadata && reaped);
 }

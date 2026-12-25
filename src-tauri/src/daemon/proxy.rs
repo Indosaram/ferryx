@@ -123,7 +123,7 @@ impl LegacyPeer {
     #[cfg(unix)]
     async fn connect_stream(&self) -> Result<LegacyStream, String> {
         let socket_path = self.socket_path.clone();
-        tokio::task::spawn_blocking(move || {
+        ferryx_foundation::task::spawn_blocking(move || {
             crate::daemon::server::validate_runtime_socket_path(&socket_path)
         })
         .await
@@ -284,7 +284,7 @@ impl LegacyPeer {
         };
         let socket = self.socket_path.clone();
         let sessions = self.known_sessions.read().clone();
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             HandoverManifest::update_at_path(&path, |manifest| {
                 if let Some(route) = manifest
                     .routes
@@ -295,7 +295,7 @@ impl LegacyPeer {
                 }
                 manifest.routes.retain(|route| !route.sessions.is_empty());
             })
-            .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))?;
+            .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))?;
             Ok(())
         })
         .await
@@ -662,7 +662,7 @@ impl LegacyPeer {
             self.request_attach(session_id, after_sequence).await?;
         let (tx, rx) = broadcast::channel(2048);
 
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             let _keepalive = write_half;
             let mut line = String::new();
             while let Ok(n) = reader.read_line(&mut line).await {
@@ -895,7 +895,7 @@ impl LegacyPeer {
                 // The attach stream supplies its own initial status, avoiding a stale independent
                 // Describe snapshot racing the subscription. The task owns both halves, so the
                 // predecessor subscription closes as soon as the task ends.
-                tokio::spawn(async move {
+                ferryx_foundation::task::spawn(async move {
                     let _write = write;
                     loop {
                         let mut line = String::new();
@@ -992,9 +992,11 @@ impl SessionRouter {
     async fn validate_ssh_workspace(&self, session_id: &str) -> Result<(), String> {
         let target = self.workspace_ids.read().get(session_id).cloned();
         if let Some((id, Some(path))) = target {
-            crate::ipc::run_blocking(move || crate::ssh::projects::resolve(&path, &id))
-                .await
-                .map_err(|error| error.to_string())?;
+            ferryx_foundation::blocking::run_blocking(move || {
+                crate::ssh::projects::resolve(&path, &id)
+            })
+            .await
+            .map_err(|error| error.to_string())?;
         }
         Ok(())
     }
@@ -1047,12 +1049,14 @@ impl SessionRouter {
         if !manifest_path.exists() {
             return Ok(());
         }
-        let manifest = crate::ipc::run_blocking(move || {
+        let manifest = ferryx_foundation::blocking::run_blocking(move || {
             HandoverManifest::update_at_path(&manifest_path, |manifest| {
                 manifest.prune_dead_routes();
             })
             .map_err(|error| {
-                crate::ipc::IpcError::internal(format!("Failed to load handover routes: {error}"))
+                ferryx_foundation::ipc_error::IpcError::internal(format!(
+                    "Failed to load handover routes: {error}"
+                ))
             })
         })
         .await
@@ -1088,14 +1092,14 @@ impl SessionRouter {
 
         if !unreachable_routes.is_empty() {
             let manifest_path = pruned_path;
-            let _ = crate::ipc::run_blocking(move || {
+            let _ = ferryx_foundation::blocking::run_blocking(move || {
                 HandoverManifest::update_at_path(&manifest_path, |manifest| {
                     for path in &unreachable_routes {
                         manifest.remove_route(path);
                     }
                 })
                 .map_err(|error| {
-                    crate::ipc::IpcError::internal(format!(
+                    ferryx_foundation::ipc_error::IpcError::internal(format!(
                         "Failed to prune stale handover routes: {error}"
                     ))
                 })
@@ -1395,8 +1399,10 @@ impl RemoteSessionBackend for SessionRouter {
                         // worker rather than stalling the runtime on a describe.
                         let service = Arc::clone(&self.terminal_service);
                         let lookup = session_id.clone();
-                        let geometry = crate::ipc::run_blocking(move || {
-                            Ok::<_, crate::ipc::IpcError>(service.keeper_geometry(&lookup))
+                        let geometry = ferryx_foundation::blocking::run_blocking(move || {
+                            Ok::<_, ferryx_foundation::ipc_error::IpcError>(
+                                service.keeper_geometry(&lookup),
+                            )
                         })
                         .await
                         .ok()

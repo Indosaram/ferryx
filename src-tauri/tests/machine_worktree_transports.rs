@@ -3,6 +3,8 @@
 #![cfg(unix)]
 #[path = "support/e2e_device.rs"]
 mod e2e_device;
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use e2e_device::PairedDevice;
 use ferryx_lib::{
     daemon::{

@@ -3,7 +3,7 @@
 
 use super::manager::BrowserManager;
 use super::model::*;
-use super::remote_bridge_protocol::{decode_frame, FRAME_FORMAT_JPEG, MAX_FRAME_PAYLOAD_BYTES};
+use super::remote_bridge_protocol::{decode_frame, FRAME_FORMAT_JPEG};
 use super::remote_driver::*;
 use super::remote_service::*;
 use super::snapshot_source::{FakeBrowserSnapshotSource, FakeSnapshotBehavior};
@@ -197,46 +197,6 @@ fn test_producer_lifecycle_pause_on_zero_subscribers_and_resume() {
 
     assert!(service.unsubscribe(&b1, &sub3));
     assert!(!service.is_producer_active(&b1));
-}
-
-#[test]
-fn test_latest_only_frame_admission_and_oversized_drop() {
-    let (service, _manager, b1, _) = setup_test_environment();
-    let sub1 = service.subscribe(&b1, "dev1", "v1").unwrap();
-
-    // 1. Frame 1 admitted immediately (1 in-flight)
-    let frame1 = vec![0x11, 0x22, 0x33];
-    let immediate1 = service.admit_frame(&b1, 101, frame1.clone()).unwrap();
-    assert_eq!(immediate1, vec![sub1.clone()]);
-
-    // 2. While Frame 1 is unacknowledged, Frame 2 arrives -> queued in pending slot
-    let frame2 = vec![0x44, 0x55, 0x66];
-    let immediate2 = service.admit_frame(&b1, 102, frame2.clone()).unwrap();
-    assert!(
-        immediate2.is_empty(),
-        "Busy viewer should not get immediate delivery"
-    );
-
-    // 3. Frame 3 arrives before Frame 1 is acknowledged -> displaces Frame 2 (latest-only)
-    let frame3 = vec![0x77, 0x88, 0x99];
-    let immediate3 = service.admit_frame(&b1, 103, frame3.clone()).unwrap();
-    assert!(immediate3.is_empty());
-
-    // 4. Viewer acknowledges Frame 1 -> pending Frame 3 is returned (Frame 2 was dropped)
-    let next_frame = service.acknowledge_frame(&b1, &sub1, 101);
-    assert_eq!(
-        next_frame,
-        Some(frame3),
-        "Viewer must receive the latest pending frame (frame 3)"
-    );
-
-    // 5. Oversized frame (> 2 MiB) is permanently dropped
-    let oversized = vec![0xAA; MAX_FRAME_PAYLOAD_BYTES + 1];
-    let oversized_admitted = service.admit_frame(&b1, 104, oversized).unwrap();
-    assert!(
-        oversized_admitted.is_empty(),
-        "Oversized frame must be permanently dropped"
-    );
 }
 
 #[test]

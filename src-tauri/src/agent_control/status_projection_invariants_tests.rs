@@ -241,7 +241,7 @@ async fn invariant_1_outcome_done_and_error_open_episodes_and_error_projects_fai
     }
 
     let id = "inv1-error-projection";
-    let (root, services) = crate::ipc::run_blocking(|| {
+    let (root, services) = ferryx_foundation::blocking::run_blocking(|| {
         let root = tempfile::tempdir().expect("temporary daemon root");
         let server = crate::daemon::server::DaemonServer::new_with_paths(
             Some(root.path().join("config")),
@@ -317,7 +317,7 @@ async fn invariant_1_outcome_done_and_error_open_episodes_and_error_projects_fai
     });
     assert_eq!(contract_attention.group, AttentionGroup::NeedsYou);
 
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         drop(root);
         Ok(())
     })

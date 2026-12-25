@@ -44,7 +44,7 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, String> + Send + 'static,
 {
-    crate::ipc::run_blocking(move || Ok(operation()))
+    ferryx_foundation::blocking::run_blocking(move || Ok(operation()))
         .await
         .map_err(|error| format!("account blocking task failed: {error}"))?
 }
@@ -468,9 +468,10 @@ where
     D: FnOnce(Option<u64>, Option<u64>, Option<&str>, u64) -> Option<NoticeKind> + Send + 'static,
 {
     let data_dir = state.data_dir.clone();
-    let lock_guard = crate::ipc::run_blocking(move || Ok(NoticeFileLock::acquire(&data_dir)))
-        .await
-        .map_err(|error| format!("billing notices lock thread panicked: {error}"))??;
+    let lock_guard =
+        ferryx_foundation::blocking::run_blocking(move || Ok(NoticeFileLock::acquire(&data_dir)))
+            .await
+            .map_err(|error| format!("billing notices lock thread panicked: {error}"))??;
 
     let state_for_read = Arc::clone(state);
     let owner_key_for_read = owner_key.to_string();
@@ -627,7 +628,7 @@ pub async fn sweep_billing_notices(
 /// included). The first tick runs immediately, so a restart re-checks outstanding notices; a
 /// failed tick is logged and never stops the loop.
 pub fn spawn_billing_notice_sweeper(state: Arc<AccountState>) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         let mut ticker = tokio::time::interval(NOTICE_SWEEP_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_error: Option<String> = None;

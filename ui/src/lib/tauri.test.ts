@@ -1159,7 +1159,7 @@ describe("Tauri IPC wrapper contract", () => {
       return Promise.resolve(undefined);
     });
     const fresh = await import("./tauri");
-    const target = { workspaceId: "ws-1", paneId: "pane-1" };
+    const target = { workspaceId: "ws-1", sessionId: "session-1" };
     await expect(
       fresh.dispatchNotification({
         target,
@@ -1191,7 +1191,7 @@ describe("Tauri IPC wrapper contract", () => {
       return Promise.resolve(undefined);
     });
     const fresh = await import("./tauri");
-    const target = { workspaceId: "ws-1", paneId: "pane-1" };
+    const target = { workspaceId: "ws-1", sessionId: "session-1" };
     const pDispatch = fresh.dispatchNotification({
       target,
       title: "Done",

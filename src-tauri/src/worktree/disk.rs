@@ -1,6 +1,6 @@
 //! On-demand apparent-size measurement. Never follows links or publishes partial sizes.
-use crate::ipc::{IpcError, IpcErrorCode};
 use crate::worktree::{git, DirtyFile, Worktree, WorktreeManager};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -168,7 +168,7 @@ mod platform {
     pub fn dir_identity(
         _path: &std::path::Path,
         metadata: &std::fs::Metadata,
-    ) -> Result<DirIdentity, crate::ipc::IpcError> {
+    ) -> Result<DirIdentity, ferryx_foundation::ipc_error::IpcError> {
         use std::os::unix::fs::MetadataExt;
         Ok((metadata.dev(), metadata.ino()))
     }
@@ -180,7 +180,7 @@ mod platform {
     pub fn dir_identity(
         path: &std::path::Path,
         _metadata: &std::fs::Metadata,
-    ) -> Result<DirIdentity, crate::ipc::IpcError> {
+    ) -> Result<DirIdentity, ferryx_foundation::ipc_error::IpcError> {
         std::fs::canonicalize(path).map_err(|error| super::io_error(path, error))
     }
 }

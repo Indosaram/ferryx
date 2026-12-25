@@ -18,9 +18,9 @@ test('Q03b is a mac+linux scenario next to Q03 with a runner', () => {
   assert.deepEqual([applicable('mac'), applicable('linux'), applicable('windows')], [true, true, false]);
 });
 
-test('the transfer log line is server.rs transfer_sessions_reply and parses in any field order', () => {
-  const server = readFileSync(`${REPO}src-tauri/src/daemon/server.rs`, 'utf8');
-  assert.ok(server.includes(`"${TRANSFERRED_LINE}"`), 'server.rs logs the exact message Q03b waits for');
+test('the transfer log line is handover_authority.rs transfer_sessions_reply and parses in any field order', () => {
+  const server = readFileSync(`${REPO}src-tauri/src/daemon/server/handover_authority.rs`, 'utf8');
+  assert.ok(server.includes(`"${TRANSFERRED_LINE}"`), 'handover_authority.rs logs the exact message Q03b waits for');
   const line = `2026-10-24T12:00:01.000Z  INFO ferryx_lib::daemon::server: ${TRANSFERRED_LINE} requested=3 transferred=2`;
   assert.deepEqual(parseTransferredLine(line), { requested: 3, transferred: 2 });
   assert.deepEqual(parseTransferredLine(`x transferred=2 requested=2 ${TRANSFERRED_LINE}`), { requested: 2, transferred: 2 });
