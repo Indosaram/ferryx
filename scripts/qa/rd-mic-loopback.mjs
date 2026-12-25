@@ -280,7 +280,7 @@ function hostShell() {
     };
     const fetch = async (file) => {
       const encode = os === "windows"
-        ? ["powershell", "-NoProfile", "-Command", `[Convert]::ToBase64String([IO.File]::ReadAllBytes('${file}'))`]
+        ? ["powershell", "-NoProfile", "-Command", `$ErrorActionPreference='Stop'; [Convert]::ToBase64String([IO.File]::ReadAllBytes('${file}')); Remove-Item -LiteralPath '${file}'`]
         : ["sh", "-c", `base64 < '${file}' && rm '${file}'`];
       return Buffer.from((await exec(encode)).replace(/\s+/g, ""), "base64");
     };
