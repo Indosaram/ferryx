@@ -122,7 +122,7 @@ it, and prefer a trusted network path.
 | Layer | Implementation | Source |
 | :--- | :--- | :--- |
 | Terminal parser | `libghostty-vt` via FFI | `crates/ferryx-native-vt/src/sys/ffi.rs` |
-| Desktop renderer | WGPU native child surfaces (Metal, Vulkan, DX12) | `src-tauri/src/native_terminal/renderer/` |
+| Desktop renderer | WGPU native child surfaces (Metal, Vulkan, DX12) | `crates/ferryx-native-terminal/src/renderer/` |
 | Application shell | Tauri v2 with the OS webview; no Electron or bundled Chromium | `src-tauri/tauri.conf.json` |
 | Embedded browser | Native WebView split-tabs beside terminal panes | `ui/src/components/browser/` |
 | UI | React 18 with a hook-based workspace store and binary pane split trees | `ui/src/state/` |
