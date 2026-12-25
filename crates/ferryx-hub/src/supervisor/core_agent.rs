@@ -1127,7 +1127,7 @@ impl SupervisorCore for AgentCore {
                 Ok(()) => {
                     let choice = self.chosen(choice).await;
                     log.ran_on(&choice);
-                    let request = self.request(
+                    let mut request = self.request(
                         &choice,
                         &self.cwd,
                         None,
@@ -1135,6 +1135,8 @@ impl SupervisorCore for AgentCore {
                         Vec::new(),
                         Vec::new(),
                     );
+                    // A judge only writes text. A harness without this mode refuses the run.
+                    request.permission = Some("read-only".to_owned());
                     let id = request.run_id.clone();
                     match self.host.run_with_mcp(request, &[]).await {
                         Ok(receiver) => {
