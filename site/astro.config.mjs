@@ -82,7 +82,7 @@ export default defineConfig({
         { tag: 'meta', attrs: { property: 'og:image:type', content: 'image/png' } },
         {
           tag: 'meta',
-          attrs: { property: 'og:image:alt', content: 'Ferryx — a native terminal for coding agents' },
+          attrs: { property: 'og:image:alt', content: 'One window for your coding agents: Claude Code beside the browser in Ferryx' },
         },
         { tag: 'meta', attrs: { name: 'twitter:image', content: socialImage } },
       ],

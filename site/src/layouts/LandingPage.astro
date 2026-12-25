@@ -19,8 +19,11 @@ const title = language === 'en' ? 'Ferryx — A Native Terminal for Coding Agent
 const description = language === 'en'
   ? 'A native terminal for Claude Code, Codex and any CLI agent on macOS, Windows and Linux. Agents keep running when the app closes; remote boxes need no SSH.'
   : '面向 Claude Code、Codex 以及任意 CLI 智能体的原生终端，支持 macOS、Windows 和 Linux。关闭应用后智能体继续运行，远程 Linux 机器无需 SSH 即可连接，每个标签页都会显示哪个智能体在等你。';
-const socialDescription = description;
-const socialImageAlt = language === 'en' ? 'Ferryx — a native terminal for coding agents' : 'Ferryx — 为编码智能体打造的原生终端';
+const socialTitle = language === 'en' ? 'Ferryx — One window for your coding agents' : 'Ferryx — 所有编码智能体，都在一个窗口里';
+const socialDescription = language === 'en'
+  ? 'Run Claude Code, Codex and any CLI agent on macOS, Windows and Linux, with a browser, remote desktop and email in the same window.'
+  : '在 macOS、Windows 和 Linux 上运行 Claude Code、Codex 和任意 CLI 智能体，浏览器、远程桌面和邮件都在同一个窗口里。';
+const socialImageAlt = language === 'en' ? 'One window for your coding agents: Claude Code beside the browser in Ferryx' : 'Ferryx 应用窗口：Claude Code 与浏览器并排';
 // Crawlers reject relative social URLs, so resolve everything against the deployed origin.
 const canonical = new URL(locale.basePath, Astro.site ?? Astro.url).href;
 const socialImage = new URL(`${baseUrl}og-image.png`, Astro.site ?? Astro.url).href;
@@ -99,7 +102,7 @@ const structuredData = {
     <meta property="og:site_name" content="Ferryx" />
     <meta property="og:locale" content={language === 'en' ? 'en_US' : 'zh_CN'} />
     <meta property="og:url" content={canonical} />
-    <meta property="og:title" content={title} />
+    <meta property="og:title" content={socialTitle} />
     <meta property="og:description" content={socialDescription} />
     <meta property="og:image" content={socialImage} />
     <meta property="og:image:secure_url" content={socialImage} />
@@ -109,7 +112,7 @@ const structuredData = {
     <meta property="og:image:alt" content={socialImageAlt} />
 
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content={title} />
+    <meta name="twitter:title" content={socialTitle} />
     <meta name="twitter:description" content={socialDescription} />
     <meta name="twitter:image" content={socialImage} />
     <meta name="twitter:image:alt" content={socialImageAlt} />
