@@ -1,8 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { Pause, Play } from "lucide-react";
+import { PlaybackButton } from "@/components/landing/PlaybackButton";
 import type { LandingLocale } from "@/lib/locale";
-
-const control = "inline-flex h-11 items-center gap-2 rounded-full bg-page/90 px-4 text-[13px] font-medium text-ink transition-colors hover:bg-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-bay-focus";
 
 /** The HyperFrames product film (site/film), looping. The web copy has no sound. */
 export function ProductFilm({ basePath, locale }: { readonly basePath: string; readonly locale: LandingLocale }) {
@@ -49,9 +47,7 @@ export function ProductFilm({ basePath, locale }: { readonly basePath: string; r
         <source src={`${basePath}media/ferryx-demo.mp4`} type="video/mp4" />
       </video>
       <div className="flex items-center justify-end gap-2 p-2 sm:absolute sm:bottom-3 sm:right-3 sm:p-0">
-        <button type="button" onClick={togglePlay} aria-label={playing ? locale.film.pause : locale.film.play} className={`${control} w-11 justify-center px-0`}>
-          {playing ? <Pause aria-hidden="true" className="h-4 w-4" /> : <Play aria-hidden="true" className="h-4 w-4" />}
-        </button>
+        <PlaybackButton playing={playing} labels={locale.film} onToggle={togglePlay} />
       </div>
     </div>
   );

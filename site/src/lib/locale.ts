@@ -10,6 +10,7 @@ export interface LandingLocale {
   nav: { release: string; features: string; docs: string; architecture: string; language: string; theme: string; discord: string; github: string };
   hero: { title: string; titleEnd: string; github: string; license: string; facts: string };
   film: { label: string; pause: string; play: string };
+  scene: { pause: string; play: string };
   features: {
     persistence: { title: string; description: string; ask: string; running: string; result: string; working: string; workingClosed: string; finished: string; close: string; reopen: string; link: string };
     workbench: { title: string; description: string; panes: { chat: string; terminal: string; browser: string; desktop: string; mail: string }; points: ReadonlyArray<{ name: string; text: string }> };
@@ -32,6 +33,7 @@ const messages = {
     nav: { release: 'Latest release', features: 'Features', docs: 'Docs', architecture: 'Architecture', language: '中文', theme: 'Switch theme', discord: 'Join the Ferryx Discord', github: 'Ferryx on GitHub' },
     hero: { title: 'One window', titleEnd: 'for your coding agents.', github: 'View on GitHub', license: 'macOS, Windows, and Linux · source-available under the', facts: 'product facts' },
     film: { label: 'Ferryx product film: one task from chat to browser, remote desktop, email and Slack', pause: 'Pause film', play: 'Play film' },
+    scene: { pause: 'Pause animation', play: 'Play animation' },
     features: {
       persistence: {
         title: 'Quit the app halfway.\nCome back to finished work.',
@@ -82,6 +84,7 @@ const messages = {
     nav: { release: '最新版本', features: '功能', docs: '文档（英文）', architecture: '架构', language: 'English', theme: '切换主题', discord: '加入 Ferryx Discord', github: '在 GitHub 上查看 Ferryx' },
     hero: { title: '所有编码智能体，', titleEnd: '都在一个窗口里。', github: '在 GitHub 上查看', license: 'macOS、Windows 和 Linux · 源代码可用，采用', facts: '产品事实（英文）' },
     film: { label: 'Ferryx 产品影片：一项任务，从聊天到浏览器、远程桌面、邮件和 Slack', pause: '暂停影片', play: '播放影片' },
+    scene: { pause: '暂停动画', play: '播放动画' },
     features: {
       persistence: {
         title: '中途退出应用，\n回来时工作已完成。',
@@ -137,6 +140,7 @@ export function getLocale(code: LocaleCode, baseUrl: string): LandingLocale {
     nav: locale.nav,
     hero: locale.hero,
     film: locale.film,
+    scene: locale.scene,
     features: locale.features,
     agents: locale.agents,
     footer: locale.footer,

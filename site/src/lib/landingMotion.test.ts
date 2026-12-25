@@ -10,19 +10,22 @@ let JSDOM: JSDOMConstructor;
 let react: typeof import('react');
 let reactDomClient: typeof import('react-dom/client');
 let filmModule: typeof import('../components/landing/ProductFilm');
+let workbenchModule: typeof import('../components/landing/WorkbenchStage');
 let cleanup: (() => Promise<void>) | null = null;
 
 beforeAll(async () => {
-  const [jsdomModule, reactModule, clientModule, film] = await Promise.all([
+  const [jsdomModule, reactModule, clientModule, film, workbench] = await Promise.all([
     import('../../../ui/node_modules/jsdom/lib/api.js'),
     import('react'),
     import('react-dom/client'),
     import('../components/landing/ProductFilm'),
+    import('../components/landing/WorkbenchStage'),
   ]);
   JSDOM = jsdomModule.JSDOM;
   react = reactModule;
   reactDomClient = clientModule;
   filmModule = film;
+  workbenchModule = workbench;
 }, 180_000);
 
 afterEach(async () => {
@@ -54,6 +57,18 @@ async function mount(element: () => import('react').ReactElement, { reducedMotio
     paused = true;
     this.dispatchEvent(new win.Event('pause'));
   };
+
+  // The scenes schedule their next move with window.setTimeout: hold the moves and run them by hand.
+  const moves = new Map<number, () => void>();
+  let nextMove = 0;
+  Object.defineProperty(win, 'setTimeout', {
+    configurable: true,
+    value: (move: () => void) => {
+      moves.set(++nextMove, move);
+      return nextMove;
+    },
+  });
+  Object.defineProperty(win, 'clearTimeout', { configurable: true, value: (id: number) => moves.delete(id) });
 
   let notify: ((entries: { isIntersecting: boolean }[]) => void) | undefined;
   Object.defineProperty(win, 'IntersectionObserver', {
@@ -89,6 +104,13 @@ async function mount(element: () => import('react').ReactElement, { reducedMotio
   const button = win.document.querySelector('button')!;
   return {
     button,
+    text: () => win.document.body.textContent,
+    pendingMoves: () => moves.size,
+    runMoves: () => act(async () => {
+      const due = [...moves.values()];
+      moves.clear();
+      for (const move of due) move();
+    }),
     isPaused: () => paused,
     scrollIntoView: (visible: boolean) => act(async () => notify?.([{ isIntersecting: visible }])),
     click: () => act(async () => { button.dispatchEvent(new win.MouseEvent('click', { bubbles: true })); }),
@@ -119,5 +141,40 @@ describe('product film', () => {
     expect(isPaused()).toBe(true);
     await scrollIntoView(true);
     expect(isPaused()).toBe(false);
+  });
+});
+
+describe('staged scenes', () => {
+  const workbench = () => react.createElement(workbenchModule.WorkbenchStage, { locale });
+
+  test('hold still while the visitor has them paused, also after scrolling away and back', async () => {
+    const { button, text, pendingMoves, runMoves, scrollIntoView, click } = await mount(workbench);
+    expect(button.closest('[aria-hidden="true"]')).toBeNull();
+    await scrollIntoView(true);
+    await runMoves();
+    expect(pendingMoves()).toBeGreaterThan(0);
+    expect(button.getAttribute('aria-label')).toBe(locale.scene.pause);
+
+    await click();
+    const held = text();
+    expect(pendingMoves()).toBe(0);
+    expect(button.getAttribute('aria-label')).toBe(locale.scene.play);
+    await scrollIntoView(false);
+    await scrollIntoView(true);
+    expect(pendingMoves()).toBe(0);
+    expect(text()).toBe(held);
+
+    await click();
+    expect(pendingMoves()).toBeGreaterThan(0);
+  });
+
+  test('start on the finished picture for a reduced-motion visitor and play on request', async () => {
+    const { text, pendingMoves, scrollIntoView, click } = await mount(workbench, { reducedMotion: true });
+    await scrollIntoView(true);
+    const finished = text();
+    expect(pendingMoves()).toBe(0);
+    await click();
+    expect(pendingMoves()).toBeGreaterThan(0);
+    expect(text()).not.toBe(finished);
   });
 });
