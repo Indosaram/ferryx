@@ -1111,6 +1111,46 @@ describe("SystemResourcesDialog process viewer and kill", () => {
     await waitFor(() => expect(killSystemProcess).toHaveBeenCalledWith(4299, 101));
   });
 
+  it.each([
+    ["the Processes tab", { name: /Processes/ }, "tab"],
+    ["an expanded session", { name: "Show processes for backend-1" }, "button"],
+  ] as const)("keeps asking an update-required host for processes in %s, but less often", async (_where, query, role) => {
+    vi.useFakeTimers();
+    try {
+      fetchSystemResources.mockResolvedValue(snapshot);
+      withHosts([pairedHost("h-old", "old-box")]);
+      fetchPairedResources.mockResolvedValue({ status: "sampled", snapshot });
+      fetchPairedProcesses.mockResolvedValueOnce({ status: "update-required" });
+      fetchPairedProcesses.mockResolvedValue({ status: "sampled", snapshot: localProcs });
+
+      render(<SystemResourcesDialog onClose={() => undefined} />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      const machine = screen.getAllByTestId("resource-machine")[1]!;
+      fireEvent.click(within(machine).getByRole(role, query));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(fetchPairedProcesses).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(SSH_RESOURCE_SAMPLE_INTERVAL_MS - 1);
+      });
+      expect(fetchPairedProcesses).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(fetchPairedProcesses).toHaveBeenCalledTimes(2);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(RESOURCE_SAMPLE_INTERVAL_MS);
+      });
+      expect(fetchPairedProcesses).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("handles paired update-required, repair-required, and remote process kill while keeping session kill hidden", async () => {
     fetchSystemResources.mockResolvedValue(snapshot);
     withHosts([

@@ -112,6 +112,14 @@ type ProcessKillTarget = {
   readonly process: ProcessResourceInfo;
 };
 
+/**
+ * These hosts answer the same way until someone updates or re-adds them, so ask less often, but keep
+ * asking: the panel recovers on its own once they do.
+ */
+function awaitsUserFix(result: PairedResourceResult | PairedProcessListResult): boolean {
+  return result.status === "update-required" || result.status === "repair-required";
+}
+
 /** Keeps Tab and Shift+Tab inside a confirmation: focus wraps around its enabled buttons. */
 function wrapTabWithin(event: KeyboardEvent, container: HTMLElement) {
   const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>("button:not([disabled])"));
@@ -783,12 +791,7 @@ const MachineSection = memo(function MachineSection({
         if (!cancelled) setHostProcessesLoading(false);
       }
       if (cancelled || isHidden()) return;
-      if (
-        result &&
-        (result.status === "update-required" ||
-          result.status === "repair-required" ||
-          result.status === "unsupported")
-      ) {
+      if (result?.status === "unsupported") {
         stopped = true;
         return;
       }
@@ -796,7 +799,7 @@ const MachineSection = memo(function MachineSection({
       timer = window.setTimeout(() => {
         timer = undefined;
         void poll();
-      }, intervalMs);
+      }, result && awaitsUserFix(result) ? SSH_RESOURCE_SAMPLE_INTERVAL_MS : intervalMs);
     };
     const onVisibilityChange = () => {
       if (cancelled || stopped) return;
@@ -845,40 +848,32 @@ const MachineSection = memo(function MachineSection({
     const poll = async () => {
       if (cancelled || stopped || inFlight || isHidden()) return;
       inFlight = true;
-      let shouldStop = false;
+      let results: PairedProcessListResult[] = [];
       try {
         const entries = await Promise.all(
           sessionIds.map(async (sid) => [sid, await sampleProcessesOnce(sid)] as const),
         );
         if (cancelled) return;
+        results = entries.map(([, result]) => result);
         setSessionProcesses((prev) => {
           const next = { ...prev };
           for (const [sid, res] of entries) next[sid] = res;
           return next;
         });
-        if (
-          entries.every(
-            ([, res]) =>
-              res.status === "update-required" ||
-              res.status === "repair-required" ||
-              res.status === "unsupported",
-          )
-        ) {
-          shouldStop = true;
-        }
       } finally {
         inFlight = false;
       }
       if (cancelled || isHidden()) return;
-      if (shouldStop) {
+      if (results.every((result) => result.status === "unsupported")) {
         stopped = true;
         return;
       }
+      const waiting = results.every((result) => result.status === "unsupported" || awaitsUserFix(result));
       clear();
       timer = window.setTimeout(() => {
         timer = undefined;
         void poll();
-      }, RESOURCE_SAMPLE_INTERVAL_MS);
+      }, waiting ? SSH_RESOURCE_SAMPLE_INTERVAL_MS : RESOURCE_SAMPLE_INTERVAL_MS);
     };
     const onVisibilityChange = () => {
       if (cancelled || stopped) return;
@@ -1965,12 +1960,7 @@ export function SystemResourcesDialog({
         inFlight.delete(target.hostId);
       }
       if (cancelled || isHidden()) return;
-      // These hosts answer the same way until someone updates or re-adds them, so ask less often,
-      // but keep asking: the panel recovers on its own once they do.
-      const intervalMs =
-        result?.status === "update-required" || result?.status === "repair-required"
-          ? SSH_RESOURCE_SAMPLE_INTERVAL_MS
-          : RESOURCE_SAMPLE_INTERVAL_MS;
+      const intervalMs = result && awaitsUserFix(result) ? SSH_RESOURCE_SAMPLE_INTERVAL_MS : RESOURCE_SAMPLE_INTERVAL_MS;
       const existing = timers.get(target.hostId);
       if (existing !== undefined) window.clearTimeout(existing);
       timers.set(
