@@ -93,21 +93,31 @@ pub fn is_settled(state: RunState) -> bool {
 }
 
 /// The outcome word of a settle, as the owner reads it.
-fn outcome(state: RunState) -> Option<&'static str> {
+fn outcome(state: RunState) -> Option<String> {
     match state {
-        RunState::Completed => Some("completed"),
-        RunState::Degraded => Some("failed"),
-        RunState::AwaitingOwner => Some("needs owner"),
+        RunState::Completed => Some(crate::locale::text("완료", "completed")),
+        RunState::Degraded => Some(crate::locale::text("실패", "failed")),
+        RunState::AwaitingOwner => Some(crate::locale::text("확인 필요", "needs owner")),
         _ => None,
     }
 }
 
-fn next_step(state: RunState) -> &'static str {
-    match state {
-        RunState::Completed => "Review the result; nothing else is pending.",
-        RunState::Degraded => "Tell me to retry, or give a correction.",
-        _ => "Answer the question above so the goal can continue.",
-    }
+fn next_step(state: RunState) -> String {
+    let (korean, english) = match state {
+        RunState::Completed => (
+            "결과를 확인해 주세요. 남은 일은 없습니다.",
+            "Review the result; nothing else is pending.",
+        ),
+        RunState::Degraded => (
+            "다시 하라고 하거나 고칠 점을 알려 주세요.",
+            "Tell me to retry, or give a correction.",
+        ),
+        _ => (
+            "위 내용에 답해 주시면 이어서 합니다.",
+            "Answer the question above so the goal can continue.",
+        ),
+    };
+    crate::locale::text(korean, english)
 }
 
 /// The requirements of the goal's lane split into the checks that ran and those that did not.
@@ -125,7 +135,8 @@ async fn checks_of(
     let mut run = Vec::new();
     let mut not_run = Vec::new();
     for (id, text, verifier, status) in rows {
-        let line = format!("{id} {status}: {text} (verifier: {verifier})");
+        let line =
+            crate::locale::text(&text, &format!("{id} {status}: {text} (verifier: {verifier})"));
         if status == "pending" {
             not_run.push(line);
         } else {
@@ -137,7 +148,7 @@ async fn checks_of(
 
 fn list_or_none(lines: &[String]) -> String {
     if lines.is_empty() {
-        "none".to_owned()
+        crate::locale::text("없음", "none")
     } else {
         lines.join("; ")
     }
@@ -182,7 +193,7 @@ fn body_of(facts: &Facts<'_>) -> String {
     let (word, next) = if facts.setup_wait && facts.state == RunState::Degraded {
         setup_wait_words()
     } else {
-        (word.to_owned(), next_step(facts.state).to_owned())
+        (word, next_step(facts.state))
     };
     let detail = facts
         .detail
@@ -191,14 +202,18 @@ fn body_of(facts: &Facts<'_>) -> String {
         .unwrap_or("no detail was recorded");
     let change = facts
         .change
-        .as_deref()
-        .unwrap_or("Ferryx recorded no change for this goal");
-    let text = format!(
-        "{word}: {}\nOutcome: {detail}\nWhat changed: {change}\nChecks run: {}\nChecks not run: {}\nNext step: {}",
-        facts.title,
-        list_or_none(&facts.run),
-        list_or_none(&facts.not_run),
-        next,
+        .clone()
+        .unwrap_or_else(|| {
+            crate::locale::text(
+                "아직 확정된 변경이 없습니다",
+                "Ferryx recorded no change for this goal",
+            )
+        });
+    let (run, not_run) = (list_or_none(&facts.run), list_or_none(&facts.not_run));
+    let title = facts.title;
+    let text = crate::locale::text(
+        &format!("{word}: {title}\n결과: {detail}\n바뀐 것: {change}\n확인한 것: {run}\n확인하지 못한 것: {not_run}\n다음: {next}"),
+        &format!("{word}: {title}\nOutcome: {detail}\nWhat changed: {change}\nChecks run: {run}\nChecks not run: {not_run}\nNext step: {next}"),
     );
     let text = match &facts.parts {
         Some(parts) => format!("{text}\n{parts}"),

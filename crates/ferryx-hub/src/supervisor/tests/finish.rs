@@ -438,9 +438,15 @@ async fn a_reviewer_that_is_not_signed_in_is_replaced_by_another() {
             code: REVIEW_PENDING.into()
         }
     );
-    let requests = host.requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert_ne!(requests[0].harness_id, requests[1].harness_id);
+    let reviewers: Vec<String> = sqlx::query_scalar(
+        "SELECT harness_id FROM supervisor_goal_runs
+          WHERE instr(run_id, 'review:') = 1 ORDER BY attempt",
+    )
+    .fetch_all(&split.pool)
+    .await
+    .unwrap();
+    assert_eq!(reviewers.len(), 2);
+    assert_ne!(reviewers[0], reviewers[1]);
 }
 
 #[tokio::test]
