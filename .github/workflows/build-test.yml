@@ -656,6 +656,12 @@ jobs:
       - name: Fetch FFmpeg SDK (remote-desktop)
         run: bun scripts/fetch-ffmpeg.mjs --target ${{ matrix.target }}
 
+      # Refusals of the attestation signing script; needs no certificate, WDK or Partner Center.
+      - name: Test the Windows mic signing refusals
+        if: matrix.os_name == 'windows'
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\drivers\test-sign-windows-mic.ps1
+
       - name: Cargo Check
         run: cargo check --manifest-path src-tauri/Cargo.toml --features server --target ${{ matrix.target }}
 
