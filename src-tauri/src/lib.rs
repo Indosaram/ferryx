@@ -2584,20 +2584,23 @@ pub fn create_app_with_options<R: tauri::Runtime>(
             // Register this build for the next login and, only when no daemon owner exists, hand
             // the daemon's lifetime to the supervisor before a terminal can ask for one. An alive
             // or unidentifiable owner is never reloaded or replaced (owner admission). A failure
-            // is not fatal: the client falls back to spawning a detached daemon.
-            tauri::async_runtime::spawn_blocking(ferryx_foundation::task::boxed_job(|| {
-                match crate::daemon::supervisor::ensure_if_absent() {
-                    Ok(started) => tracing::info!(
-                        started,
-                        supported = crate::daemon::supervisor::supported(),
-                        "Daemon supervisor armed"
-                    ),
-                    Err(error) => tracing::warn!(
-                        %error,
-                        "Could not arm the daemon supervisor; the daemon will be spawned detached"
-                    ),
-                }
-            }));
+            // is not fatal: the client falls back to spawning a detached daemon. The demo runs
+            // without a daemon, so it must not register or start one.
+            if !demo_mode {
+                tauri::async_runtime::spawn_blocking(ferryx_foundation::task::boxed_job(|| {
+                    match crate::daemon::supervisor::ensure_if_absent() {
+                        Ok(started) => tracing::info!(
+                            started,
+                            supported = crate::daemon::supervisor::supported(),
+                            "Daemon supervisor armed"
+                        ),
+                        Err(error) => tracing::warn!(
+                            %error,
+                            "Could not arm the daemon supervisor; the daemon will be spawned detached"
+                        ),
+                    }
+                }));
+            }
             #[cfg(not(target_os = "linux"))]
             {
                 // A menu the platform refuses must not stop the app: the palette and the
