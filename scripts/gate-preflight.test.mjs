@@ -531,6 +531,21 @@ test("split crates run through a symlinked checkout path", async () => {
   expect(await splitCall(`cd '${join(root, "link")}' && cargo test --manifest-path src-tauri/Cargo.toml`)).toBeDefined();
 });
 
+test("split crates run when git spells the checkout root another way, as on Windows", async () => {
+  const { root, repo, bin, log, splitCall } = splitFixture("split-git-root");
+  symlinkSync(repo, join(root, "link"));
+  writeFileSync(
+    join(bin, "git"),
+    `#!/bin/sh\ncase "$*" in *--show-toplevel*) echo '${join(root, "link")}' ;; *) exec '${Bun.which("git")}' "$@" ;; esac\n`,
+  );
+  chmodSync(join(bin, "git"), 0o755);
+  expect(await splitCall("cargo test --manifest-path src-tauri/Cargo.toml")).toBeDefined();
+  expect(readFileSync(log, "utf8")).toMatch(/^check .*split-a/m);
+  expect(existsSync(join(repo, "src-tauri/target/.fx-checkout.src-tauri"))).toBe(true);
+  await splitCall("cargo test --manifest-path crates/split-a/Cargo.toml");
+  expect(readFileSync(log, "utf8").match(/^fmt .*split-a/gm)).toHaveLength(1);
+});
+
 test("nextest runs split crates too", async () => {
   const { splitCall } = splitFixture("split-nextest");
   const call = await splitCall("cargo nextest run --manifest-path src-tauri/Cargo.toml my_filter");

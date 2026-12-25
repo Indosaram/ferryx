@@ -54,6 +54,14 @@ fx_preflight_find_manifest() {
   return 1
 }
 
+# The checkout's root, spelled like the `pwd -P` paths it is compared with: Git for Windows prints
+# C:/..., while Git Bash's own paths are /c/....
+fx_preflight_repo_root() {
+  local top
+  top=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null) && [ -n "$top" ] || return 1
+  (cd "$top" 2>/dev/null && pwd -P)
+}
+
 fx_preflight_changed_rs() {
   local repo_root="$1" base="${2:-origin/main}" mb=""
   git -C "$repo_root" rev-parse --verify "$base" >/dev/null 2>&1 || return 1
@@ -112,7 +120,7 @@ fx_preflight_run_fmt() {
   local m_dir repo_root extra_m split_list="" rel abs seen_list=":$manifest:"
   fx_preflight_check_one_fmt "$real_cargo" "$manifest" "$toolchain" || return 10
   m_dir=$(cd "$(dirname "$manifest")" 2>/dev/null && pwd -P) || m_dir="$PWD"
-  repo_root=$(git -C "$m_dir" rev-parse --show-toplevel 2>/dev/null || true)
+  repo_root=$(fx_preflight_repo_root "$m_dir" || true)
   if [ -n "$repo_root" ]; then
     if command -v fx_split_crates_list >/dev/null 2>&1; then
       split_list=$(fx_split_crates_list "$repo_root") || return 10
@@ -307,7 +315,7 @@ fx_fresh_cargo() {
   local root repo rel marker rc=0
   root=$(cd "$(dirname "$manifest")" && pwd -P) || return 1
   root=$(fx_checkout_workspace_root "$root")
-  repo=$(git -C "$root" rev-parse --show-toplevel 2>/dev/null) || repo=$(dirname "$root")
+  repo=$(fx_preflight_repo_root "$root") || repo=$(dirname "$root")
   rel=${root#"$repo"/}
   [ "$rel" != "$root" ] || rel="."
   # --target-dir, then --config, then the environment, then config files: cargo's own order.
@@ -591,7 +599,7 @@ fx_preflight_cargo_wrapper() {
   fi
 
   local repo_root="" split_list="" rel="" abs=""
-  repo_root=$(git -C "$(dirname "$manifest")" rev-parse --show-toplevel 2>/dev/null || true)
+  repo_root=$(fx_preflight_repo_root "$(dirname "$manifest")" || true)
   if [ -n "$repo_root" ] && command -v fx_split_crates_list >/dev/null 2>&1; then
     split_list=$(fx_split_crates_list "$repo_root") || exit 11
   fi
@@ -753,6 +761,7 @@ fx_preflight_install_shim() {
   local -a fns=(
     fx_preflight_real_cargo
     fx_preflight_find_manifest
+    fx_preflight_repo_root
     fx_preflight_changed_rs
     fx_preflight_changed_manifests
     fx_preflight_check_one_fmt
