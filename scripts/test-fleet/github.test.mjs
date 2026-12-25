@@ -91,6 +91,31 @@ test("a long network outage ends no lane, and the run is dispatched once after i
   expect(f.events).toEqual(["pause", "resume"]);
 });
 
+const cut = () => new Response(new ReadableStream({ pull: c => c.error(new Error("socket closed")) }), { status: 200 });
+for (const [what, path] of [["run list", /\/runs$/], ["job list", /\/jobs$/]]) {
+  test(`a ${what} whose body breaks off is asked for again and ends no lane`, async () => {
+    const f = fake({ fail: first(2, path, cut) });
+    expect((await farm(f))[0].ok).toBe(true);
+    expect(f.runs).toHaveLength(1);
+    expect(f.events).toEqual(["pause", "resume"]);
+  });
+}
+
+test("a dispatch whose answer breaks off is not repeated", async () => {
+  let broken = false;
+  const f = fake({
+    fail: (method, url) => {
+      if (broken || !url.pathname.endsWith("/dispatches")) return;
+      broken = true;
+      // GitHub took the dispatch: the run exists although its answer never arrives.
+      f.runs.push({ id: 1, inputs: { cmd: "" }, display_title: "farm-test on x tag-1", at: f.clock() });
+      return cut();
+    },
+  });
+  await f.watcher.dispatch({}, "tag-1");
+  expect(f.runs).toHaveLength(1);
+});
+
 test("a run GitHub ends without a result is still a lost machine", async () => {
   expect(await farm(fake({ conclusion: "cancelled" }))).toEqual([]);
 });

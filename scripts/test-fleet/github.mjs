@@ -20,13 +20,15 @@ export function github({ repo, token, fetch = globalThis.fetch, sleep = Bun.slee
   const client = {
     events, quota, requests: 0, sleep, now,
     // once: a request that may have taken effect is not repeated here.
-    async request(method, path, { body, etag, once = false } = {}) {
+    // read: the answer is { status, ok, headers, text }, and a body that breaks off counts as an
+    // outage like a failed connection does.
+    async request(method, path, { body, etag, once = false, read = false } = {}) {
       for (let failures = 0; ;) {
         if (blockedUntil > now()) {
           await sleep(blockedUntil - now());
           continue;
         }
-        let res, problem;
+        let res, text, problem;
         try {
           client.requests++;
           res = await fetch(`${API}/repos/${repo}${path}`, {
@@ -36,6 +38,7 @@ export function github({ repo, token, fetch = globalThis.fetch, sleep = Bun.slee
             body: body && JSON.stringify(body),
             signal: AbortSignal.timeout(60_000),
           });
+          if (read || res.status === 403) text = await res.text();
         } catch (e) {
           problem = e.message;
         }
@@ -43,7 +46,7 @@ export function github({ repo, token, fetch = globalThis.fetch, sleep = Bun.slee
           const remaining = res.headers.get("x-ratelimit-remaining"), reset = res.headers.get("x-ratelimit-reset");
           if (remaining !== null) Object.assign(quota, { remaining: Number(remaining), reset: Number(reset) });
           const after = res.headers.get("retry-after");
-          if (res.status === 429 || (res.status === 403 && (after || remaining === "0" || /rate limit/i.test(await res.clone().text())))) {
+          if (res.status === 429 || (res.status === 403 && (after || remaining === "0" || /rate limit/i.test(text)))) {
             pause(`HTTP ${res.status} rate limit`, after ? now() + Number(after) * 1000 : remaining === "0" ? Number(reset) * 1000 + 1000 : now() + 60_000);
             continue;
           }
@@ -59,13 +62,13 @@ export function github({ repo, token, fetch = globalThis.fetch, sleep = Bun.slee
           log("fleet: GitHub answers again");
           events.emit("resume");
         }
-        return res;
+        return text === undefined ? res : { status: res.status, ok: res.ok, headers: res.headers, text };
       }
     },
     async json(method, path, options) {
-      const res = await client.request(method, path, options);
-      if (!res.ok) throw new Error(`GitHub ${method} ${path} -> ${res.status} ${(await res.text()).slice(0, 300)}`);
-      return res.status === 204 ? {} : res.json();
+      const res = await client.request(method, path, { ...options, read: true });
+      if (!res.ok) throw new Error(`GitHub ${method} ${path} -> ${res.status} ${res.text.slice(0, 300)}`);
+      return res.status === 204 ? {} : JSON.parse(res.text);
     },
     // A log or artifact: GitHub redirects to storage, which must not get the token.
     async download(path, tries = 5) {
@@ -107,10 +110,10 @@ export function runWatcher(client, { workflow = "farm-test.yml", ref, since }) {
       const path = `/actions/workflows/${workflow}/runs?${query}&page=${page}`;
       const cached = pages.get(path);
       // An unchanged page answers 304, which costs no quota.
-      const res = await client.request("GET", path, { etag: cached?.etag });
+      const res = await client.request("GET", path, { etag: cached?.etag, read: true });
       if (res.status !== 304) {
         if (!res.ok) throw new Error(`GitHub run list -> ${res.status}`);
-        pages.set(path, { etag: res.headers.get("etag"), runs: (await res.json()).workflow_runs });
+        pages.set(path, { etag: res.headers.get("etag"), runs: JSON.parse(res.text).workflow_runs });
       }
       runs.push(...pages.get(path).runs);
       if (pages.get(path).runs.length < 100) return runs;
