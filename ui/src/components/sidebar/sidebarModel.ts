@@ -508,23 +508,34 @@ export function resolveVisibleSidebarSections(
   const entries = filterSidebarModel(model, filterQuery);
   return entries.map(({ group: project, rows, forceExpanded }) => {
     const expanded = forceExpanded || !collapsed.has(project.groupId);
-    const blocks = sidebarMachineBlocks(
-      rows,
-      (node) =>
-        listAll
-        || searching
-        || options.isRowActive?.(node, project) === true
-        || node.lifecycle === "pinned",
-    ).map((block) => {
-      const toggleId = sidebarMachineToggleId(project.groupId, block.machineKey);
-      const open = options.openMachines?.has(toggleId) === true;
-      return {
-        ...block,
-        toggleId,
-        open,
-        visible: open ? block.rows : block.shown,
-      };
-    });
+    // When every worktree is shown (showWorktrees on, or active search), there are no
+    // per-machine `> N worktrees` toggles: preserve the flat cross-machine row order
+    // so interleaved worktrees across machines stay where the user dragged them.
+    const blocks: SidebarVisibleMachineBlock[] = listAll || searching
+      ? [{
+          machineKey: "",
+          rows,
+          shown: rows,
+          hidden: [],
+          toggleId: sidebarMachineToggleId(project.groupId, ""),
+          open: false,
+          visible: rows,
+        }]
+      : sidebarMachineBlocks(
+          rows,
+          (node) =>
+            options.isRowActive?.(node, project) === true
+            || node.lifecycle === "pinned",
+        ).map((block) => {
+          const toggleId = sidebarMachineToggleId(project.groupId, block.machineKey);
+          const open = options.openMachines?.has(toggleId) === true;
+          return {
+            ...block,
+            toggleId,
+            open,
+            visible: open ? block.rows : block.shown,
+          };
+        });
     return { project, rows, expanded, blocks };
   });
 }

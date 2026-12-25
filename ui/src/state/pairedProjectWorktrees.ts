@@ -26,10 +26,12 @@ export async function listPairedProjectWorktrees(project: RegisteredProject): Pr
   // The relay tunnel loses ~1 in 3 body-bearing responses right after a daemon
   // handover (measured 5 OK / 8 FAIL in 13 probes). Backend spawn carries a
   // bounded resubmit for this exact class; the listing path must too, or one
-  // lost response disables every sidebar row for the TTL.
+  // lost response disables every sidebar row for the TTL. Do not retry TIMEOUT
+  // here: the Rust transport already spent its full 30 s budget across mux
+  // reprobe, redial, and legacy fallback, so repeating TIMEOUT freezes the UI.
   const retryable = (error: unknown): boolean =>
     error instanceof PairedOperationError &&
-    ["PAIRED_HOST_INVALID_RESPONSE", "TIMEOUT", "PAIRED_HOST_UNAVAILABLE"].includes(error.code);
+    ["PAIRED_HOST_INVALID_RESPONSE", "PAIRED_HOST_UNAVAILABLE"].includes(error.code);
   let attempts = 0;
   for (;;) {
     try {
