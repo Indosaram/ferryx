@@ -85,7 +85,10 @@ describe("TerminalSplitView pane click focus restoration", () => {
     expect(focusSpy).toHaveBeenCalled();
   });
 
-  it("activates an inactive pane on right click without scheduling a sink refocus", () => {
+  it.each([
+    { name: "middle", button: 1 },
+    { name: "right", button: 2 },
+  ])("activates an inactive pane on $name click without scheduling a sink refocus", ({ button }) => {
     const onFocusPane = vi.fn();
     render(
       <TerminalSplitView
@@ -97,10 +100,10 @@ describe("TerminalSplitView pane click focus restoration", () => {
     const secondLeaf = screen.getAllByTestId("pane-leaf")[1];
     const focusSpy = vi.spyOn(screen.getAllByTestId("native-terminal-focus-sink")[1], "focus");
 
-    fireEvent.pointerDown(secondLeaf, { button: 1 });
+    fireEvent.pointerDown(secondLeaf, { button: 3 });
     expect(onFocusPane).not.toHaveBeenCalled();
 
-    fireEvent.pointerDown(secondLeaf, { button: 2 });
+    fireEvent.pointerDown(secondLeaf, { button });
     expect(onFocusPane).toHaveBeenCalledOnce();
     expect(onFocusPane).toHaveBeenCalledWith("tab-1", "leaf-2");
     expect(focusSpy).not.toHaveBeenCalled();
