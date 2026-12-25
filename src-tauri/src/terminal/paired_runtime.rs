@@ -4346,12 +4346,22 @@ mod tests {
                 .unwrap();
             let status = published_status(&mut events, &id, "blocked").await;
             assert_eq!(status.3.as_deref(), Some("SESSION_NOT_FOUND"));
+            let (reply, scheduled) = oneshot::channel();
+            runtime
+                .sender(&id)
+                .unwrap()
+                .send(Command::RecoveryScheduled(reply))
+                .await
+                .unwrap();
+            let scheduled = tokio::time::timeout(Duration::from_secs(5), scheduled)
+                .await
+                .unwrap()
+                .unwrap();
             assert!(
-                tokio::time::timeout(Duration::from_millis(800), arrivals.recv())
-                    .await
-                    .is_err(),
+                !scheduled,
                 "SESSION_NOT_FOUND must not trigger another attach attempt"
             );
+            assert!(arrivals.try_recv().is_err());
             runtime.detach(&id).await.unwrap();
             shutdown.send(()).unwrap();
             server.await.unwrap();
@@ -4425,15 +4435,30 @@ mod tests {
             .get_or_rearm(descriptor, hub.clone(), service, None)
             .unwrap();
         // Drive backoff past several seconds (0.5s -> 1s -> 2s -> 4s).
-        for _ in 0..4 {
+        for _ in 0..3 {
             let sock = tokio::time::timeout(Duration::from_secs(5), arrivals.recv())
                 .await
                 .expect("attempt arrived")
                 .unwrap();
             drop(sock);
         }
+        let last = tokio::time::timeout(Duration::from_secs(5), arrivals.recv())
+            .await
+            .expect("attempt arrived")
+            .unwrap();
+        let mut events = runtime.subscribe_recovery_events(&id).await;
+        drop(last);
+        for expected in [
+            RecoveryTestEvent::Completed { failed: true },
+            RecoveryTestEvent::Scheduled,
+        ] {
+            let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .expect("the failed attempt schedules the next one")
+                .unwrap();
+            assert_eq!(event, expected);
+        }
         // Now the proxy is sleeping for ~8s. A network change must wake it immediately.
-        tokio::time::sleep(Duration::from_millis(100)).await;
         let started = std::time::Instant::now();
         crate::paired_host::direct_route::GLOBAL_DIRECT_ROUTES.clear_backoff_all();
         let woke = tokio::time::timeout(Duration::from_secs(2), arrivals.recv())
