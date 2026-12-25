@@ -454,18 +454,17 @@ async fn chat_runtime_on_generation_open(
 }
 
 /// Daemon-side delivery callback wired into [`ferryx_hub::http::router_with_cron_deliverer`]
-/// so loopback `POST /api/cron/runs/{run_id}/deliver` routes through [`post_cron_delivery`]
-/// with `ack: None` (so `schedule::run_one_claimed` runs `ack_command` once).
+/// so loopback `POST /api/cron/runs/{run_id}/deliver` routes through [`post_cron_targets`],
+/// which never acknowledges (so `schedule::run_one_claimed` runs `ack_command` once).
 struct DaemonCronDeliverer;
 
 #[async_trait]
 impl ferryx_hub::http::CronDeliverer for DaemonCronDeliverer {
-    async fn deliver(&self, mut item: ferryx_hub::schedule::DueDelivery) -> ferryx_hub::Result<()> {
-        item.ack = None;
-        match post_cron_delivery(&item).await {
-            None => Ok(()),
-            Some(error) => Err(ferryx_hub::HubError::message(error)),
-        }
+    async fn deliver(
+        &self,
+        item: ferryx_hub::schedule::DueDelivery,
+    ) -> Vec<ferryx_hub::schedule::MissedTarget> {
+        post_cron_targets(&item).await
     }
 }
 
@@ -1407,7 +1406,22 @@ async fn assistant_owner_home() -> Option<String> {
 }
 
 pub(super) async fn post_cron_delivery(item: &ferryx_hub::schedule::DueDelivery) -> Option<String> {
-    let mut errors = Vec::new();
+    let missed = post_cron_targets(item).await;
+    if !missed.is_empty() {
+        let errors: Vec<String> = missed.into_iter().map(|miss| miss.error).collect();
+        return Some(errors.join("; "));
+    }
+    let ack = item.ack.as_ref()?;
+    let ran = ferryx_hub::schedule::run_ack(ack).await;
+    ran.err().map(|error| error.to_string())
+}
+
+/// Posts `item` to every target and returns the ones it missed.
+async fn post_cron_targets(
+    item: &ferryx_hub::schedule::DueDelivery,
+) -> Vec<ferryx_hub::schedule::MissedTarget> {
+    use ferryx_hub::schedule::MissedTarget;
+    let mut missed = Vec::new();
     for target in &item.targets {
         let platform = match target.platform.as_str() {
             "slack" => Some(ferryx_hub::chat_gate::SLACK),
@@ -1418,7 +1432,8 @@ pub(super) async fn post_cron_delivery(item: &ferryx_hub::schedule::DueDelivery)
         if let Some(platform) = platform {
             // A token nobody answered about yet is waited for, not reported as unconfigured.
             if let Some(reason) = chat_tokens::settle(platform).await {
-                errors.push(reason);
+                let refused = Err(ferryx_hub::HubError::Unsent(reason));
+                missed.extend(MissedTarget::of(target, refused));
                 continue;
             }
         }
@@ -1428,29 +1443,11 @@ pub(super) async fn post_cron_delivery(item: &ferryx_hub::schedule::DueDelivery)
             }
             "discord" => post_discord_delivery(&target.chat_id, &item.text).await,
             "telegram" => post_telegram_delivery(&target.chat_id, &item.text).await,
-            other => Err(ferryx_hub::HubError::message(format!(
-                "unconfigured delivery transport: {other}"
-            ))),
+            _ => Ok(false),
         };
-        match posted {
-            Ok(true) => {}
-            Ok(false) => errors.push(format!(
-                "unconfigured delivery transport: {}",
-                target.platform
-            )),
-            Err(error) => errors.push(error.to_string()),
-        }
+        missed.extend(MissedTarget::of(target, posted));
     }
-    if errors.is_empty() {
-        if let Some(ack) = &item.ack {
-            if let Err(error) = ferryx_hub::schedule::run_ack(ack).await {
-                return Some(error.to_string());
-            }
-        }
-        None
-    } else {
-        Some(errors.join("; "))
-    }
+    missed
 }
 
 pub(super) async fn post_slack_delivery(

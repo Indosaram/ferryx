@@ -773,7 +773,10 @@ async fn post_message(
     // The owner DM is addressed by user id, as Slack DMs are: Discord needs the DM channel that
     // user opens with this bot, so it is resolved once and reused.
     let channel = if session.channel_id == session.user_id && !session.user_id.is_empty() {
-        dm_channel(&client, &token, &session.user_id).await?
+        // Nothing is posted before the channel is known.
+        dm_channel(&client, &token, &session.user_id)
+            .await
+            .map_err(|error| HubError::Unsent(error.to_string()))?
     } else {
         session.channel_id.clone()
     };
@@ -802,7 +805,7 @@ async fn post_message(
             .json(&body)
             .send()
             .await
-            .map_err(|error| HubError::message(error.to_string()))?
+            .map_err(post_error)?
     } else {
         let attachments: Vec<_> = images
             .iter()
@@ -825,14 +828,18 @@ async fn post_message(
             .multipart(form)
             .send()
             .await
-            .map_err(|error| HubError::message(error.to_string()))?
+            .map_err(post_error)?
     };
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
-        return Err(HubError::message(format!(
-            "discord channel message failed: {status} {body}"
-        )));
+        let error = format!("discord channel message failed: {status} {body}");
+        // A server error may have come after the message was created.
+        return Err(if status.is_client_error() {
+            HubError::Unsent(error)
+        } else {
+            HubError::message(error)
+        });
     }
     let posted: Value = response
         .json()
@@ -844,6 +851,16 @@ async fn post_message(
         .filter(|id| !id.trim().is_empty())
         .map(str::to_owned);
     Ok(Some(super::reply::PostedMessage { channel, ts: id }))
+}
+
+/// A message request that got no answer; only one that never connected certainly posted nothing.
+#[cfg(feature = "hub-discord")]
+fn post_error(error: reqwest::Error) -> HubError {
+    if error.is_connect() || error.is_builder() {
+        HubError::Unsent(error.to_string())
+    } else {
+        HubError::message(error.to_string())
+    }
 }
 
 /// The direct-message channel between the bot and `user_id`. Discord creates it on first ask and

@@ -1456,6 +1456,7 @@ impl From<ApiError> for HubError {
             ApiError::Refused {
                 code, description, ..
             } => HubError::TelegramRefused { code, description },
+            error @ ApiError::Unsent(_) => HubError::Unsent(error.to_string()),
             error => HubError::message(error.to_string()),
         }
     }
@@ -1667,7 +1668,17 @@ impl Api {
             if let Some(rows) = keyboard.filter(|_| index == last) {
                 body["reply_markup"] = json!({ "inline_keyboard": rows });
             }
-            let sent = self.call("sendMessage", &body, SEND_TIMEOUT).await?;
+            let sent = match self.call("sendMessage", &body, SEND_TIMEOUT).await {
+                Ok(sent) => sent,
+                // Earlier parts are in the chat already, so this is no refusal of the whole text.
+                Err(error) if index > 0 => {
+                    return Err(HubError::message(format!(
+                        "telegram took {index} of {} parts: {error}",
+                        parts.len()
+                    )));
+                }
+                Err(error) => return Err(error.into()),
+            };
             if index == 0 {
                 first = sent
                     .get("message_id")
@@ -3524,6 +3535,24 @@ pub(crate) mod stub_tests {
             .await,
             0
         );
+    }
+
+    /// A cron delivery is sent again only when nothing of it arrived.
+    #[tokio::test]
+    async fn a_delivery_refused_after_its_first_part_is_not_reported_unsent() {
+        let refused = json!({"ok": false, "error_code": 400, "description": "Bad Request"});
+        let posted = (200, json!({"ok": true, "result": {"message_id": 501}}));
+        let long = "a".repeat(MESSAGE_LIMIT + 1);
+        for (text, script, unsent) in [
+            ("short", vec![(400, refused.clone())], true),
+            (long.as_str(), vec![posted, (400, refused)], false),
+        ] {
+            let (base, _calls) = serve_stub(vec![("sendMessage", script)]).await;
+            let error = with_test_api(base, TOKEN.into(), deliver("4242", text))
+                .await
+                .unwrap_err();
+            assert_eq!(error.certainly_unsent(), unsent, "{error}");
+        }
     }
 
     #[tokio::test]

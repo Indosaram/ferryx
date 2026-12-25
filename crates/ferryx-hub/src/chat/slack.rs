@@ -1359,12 +1359,10 @@ async fn slack_call_checked(
         .await
         .map_err(|error| {
             // Only a failed connection or an unbuildable request certainly never reached Slack.
-            let definite = error.is_connect() || error.is_builder();
-            let error = HubError::message(error.to_string());
-            if definite {
-                CallFailure::Definite(error)
+            if error.is_connect() || error.is_builder() {
+                CallFailure::Definite(HubError::Unsent(error.to_string()))
             } else {
-                CallFailure::Uncertain(error)
+                CallFailure::Uncertain(HubError::message(error.to_string()))
             }
         })?;
     let value: Value = response

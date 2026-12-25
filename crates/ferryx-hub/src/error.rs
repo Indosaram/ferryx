@@ -11,6 +11,9 @@ pub enum HubError {
     SlackRejected { method: String, code: String },
     #[error("telegram refused the call: {code} {description}")]
     TelegramRefused { code: u16, description: String },
+    /// A chat request that certainly posted nothing: it never left, or the platform refused it.
+    #[error("{0}")]
+    Unsent(String),
     #[error("Slack attachment was not shared: {0}")]
     SlackNotShared(String),
     #[error(transparent)]
@@ -97,6 +100,16 @@ impl HubError {
                 PermanentRefusal::Content
             }),
             _ => None,
+        }
+    }
+
+    /// Whether a failed chat post certainly left nothing in the chat, so posting it again cannot
+    /// duplicate it. False when the outcome is unknown (a timeout, an unreadable answer).
+    pub fn certainly_unsent(&self) -> bool {
+        match self {
+            Self::Unsent(_) | Self::SlackRejected { .. } => true,
+            Self::TelegramRefused { code, .. } => *code < 500,
+            _ => false,
         }
     }
 
