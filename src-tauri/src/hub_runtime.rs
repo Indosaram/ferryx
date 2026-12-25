@@ -395,16 +395,6 @@ struct HubLeaseSwitch {
     wanted: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
-/// The installed mhc engine as one app request's conversation: the turn registers the owner's
-/// message with `app_work::converse`, so the work tools the turn calls (submit and the session
-/// tools) act for the installation's owner and only while this turn is live.
-struct AppTurnEngine {
-    supervisor: ferryx_hub::meta::mhc_supervisor::MhcSupervisor,
-    request_id: String,
-    owner_text: String,
-    question_id: Option<String>,
-}
-
 #[derive(Clone)]
 struct HubLaunch {
     server: Arc<DaemonServer>,

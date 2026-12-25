@@ -39,8 +39,9 @@ use super::request::{RequestContext, RequestFailure};
 use super::ChannelProvider;
 use crate::meta::mhc_fault::SupervisorFault;
 use crate::meta::mhc_profile::ConversationScope;
-use super::core_agent::{AgentCore, SupervisorCore};
-use crate::meta::mhc_supervisor::MhcSupervisor;
+use super::app_work::AppTurnGuard;
+use super::core_agent::{AgentCore, TurnRequest, TURN_TIMED_OUT};
+use crate::chat::owner_turn::{self, Conversation};
 
 /// The conversation channel of the app transcript.
 pub const APP_CHANNEL: &str = "app";
@@ -123,8 +124,10 @@ pub trait AppConversation: Send + Sync {
     ) -> Result<String, SupervisorFault>;
 }
 
+/// The scripted engine the transcript tests drive; production turns run on the core.
+#[cfg(test)]
 #[async_trait]
-impl AppConversation for MhcSupervisor {
+impl AppConversation for crate::meta::mhc_supervisor::MhcSupervisor {
     async fn converse(
         &self,
         scope: &ConversationScope,
@@ -134,16 +137,73 @@ impl AppConversation for MhcSupervisor {
     }
 }
 
+/// One app request on the installed core, with its owner message registered so the work tools
+/// the turn calls act for the owner.
+pub struct CoreAppTurn {
+    pub core: std::sync::Arc<AgentCore>,
+    pub pool: SqlitePool,
+    pub adapter: ChannelProvider,
+    pub input: ConverseInput,
+}
+
 #[async_trait]
-impl AppConversation for AgentCore {
+impl AppConversation for CoreAppTurn {
     async fn converse(
         &self,
         scope: &ConversationScope,
         message: &str,
     ) -> Result<String, SupervisorFault> {
-        SupervisorCore::turn(self, scope, message, None)
+        let failed = |error: String| {
+            if error.starts_with(TURN_TIMED_OUT) {
+                SupervisorFault::timeout("the supervisor turn")
+            } else {
+                SupervisorFault::provider(&error)
+            }
+        };
+        let input = &self.input;
+        let text = input.text.trim();
+        let runtime = self.core.runtime();
+        let answered = match &input.question_id {
+            Some(question_id) => owner_turn::core_answer(&self.pool, question_id, text).await,
+            None => None,
+        };
+        owner_turn::close_core_questions(&self.pool, self.adapter, APP_CHANNEL).await;
+        let guard = match (&input.question_id, &answered) {
+            (Some(question_id), None) => AppTurnGuard::begin_for_question(
+                runtime.turns(),
+                &input.request_id,
+                text,
+                question_id,
+            ),
+            _ => AppTurnGuard::begin_with_mentions(
+                runtime.turns(),
+                &input.request_id,
+                text,
+                addressed_sessions(message),
+            ),
+        };
+        let request = TurnRequest {
+            request_id: Some(input.request_id.clone()),
+            ..TurnRequest::new(answered.as_deref().unwrap_or(message))
+        };
+        let reply = self
+            .core
+            .converse_request(scope, guard.token(), request)
             .await
-            .map_err(|error| SupervisorFault::provider(&error.to_string()))
+            .map_err(failed)?;
+        let Some(owner) = owner_turn::owner_principal(&self.pool).await else {
+            return Ok(reply.text);
+        };
+        owner_turn::record_question(
+            &self.pool,
+            &owner,
+            self.adapter,
+            APP_CHANNEL,
+            APP_CHANNEL,
+            reply,
+        )
+        .await
+        .map_err(failed)
     }
 }
 
@@ -658,17 +718,21 @@ pub async fn converse(ctx: &Converse<'_>, input: &ConverseInput) -> Outcome {
 /// Runs an app request again: its earlier turn failed or was cut off. The answer lands in the
 /// transcript, where every panel surface reads it.
 pub(crate) async fn resume(pool: &SqlitePool, adapter: &str, input: &ConverseInput) {
-    let engine: Option<std::sync::Arc<dyn AppConversation>> = match super::core_agent::installed() {
-        Some(core) => Some(core),
-        None => crate::meta::mhc_supervisor::installed()
-            .map(|mhc| std::sync::Arc::new(mhc) as std::sync::Arc<dyn AppConversation>),
-    };
-    let (Some(engine), Some(adapter)) = (engine, adapter.parse::<ChannelProvider>().ok()) else {
+    let (Some(core), Ok(adapter)) = (
+        super::core_agent::installed(),
+        adapter.parse::<ChannelProvider>(),
+    ) else {
         return;
+    };
+    let engine = CoreAppTurn {
+        core,
+        pool: pool.clone(),
+        adapter,
+        input: input.clone(),
     };
     let ctx = Converse {
         pool,
-        engine: engine.as_ref(),
+        engine: &engine,
         adapter,
         rules: None,
         flights: &Flights::default(),

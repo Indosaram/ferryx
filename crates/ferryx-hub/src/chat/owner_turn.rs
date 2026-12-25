@@ -18,10 +18,10 @@ use sqlx::SqlitePool;
 use super::owner_reply::finish_reply;
 use super::session::SessionKey;
 use crate::meta::mhc_profile::ConversationScope;
-use crate::meta::mhc_supervisor::MhcSupervisor;
 use crate::supervisor::app_work::{AppTurnGuard, OwnerChannel, QuestionAnswer};
-use crate::supervisor::core_agent::{AgentCore, SupervisorCore};
+use crate::supervisor::core_agent::{AgentCore, SupervisorCore, TurnReply, TurnRequest};
 use crate::supervisor::obligations::{self, OpenRequest, Resume, TurnEnd};
+use crate::supervisor::questions::{self, QuestionDraft, QuestionOption};
 use crate::supervisor::{ChannelAddress, ChannelProvider};
 
 /// The owner gets this when no ready supervisor engine can take his message.
@@ -40,6 +40,21 @@ pub trait Conversation: Send + Sync {
         message: &str,
     ) -> std::result::Result<String, String>;
 
+    /// [`Self::converse`] for a whole turn request; the reply carries the question a core ended on.
+    async fn converse_request(
+        &self,
+        scope: &ConversationScope,
+        turn: u64,
+        request: TurnRequest,
+    ) -> std::result::Result<TurnReply, String> {
+        self.converse(scope, turn, &request.message)
+            .await
+            .map(|text| TurnReply {
+                text,
+                question: None,
+            })
+    }
+
     /// The supervisor runtime of the hub generation this conversation's work tools act in: a
     /// turn registers in its turns, and a thread hold revokes claimed sends there.
     fn runtime(&self) -> Arc<crate::supervisor::SupervisorRuntime>;
@@ -50,8 +65,10 @@ pub trait Conversation: Send + Sync {
     }
 }
 
+/// The scripted engine the channel tests drive; production turns run on the core.
+#[cfg(test)]
 #[async_trait]
-impl Conversation for MhcSupervisor {
+impl Conversation for crate::meta::mhc_supervisor::MhcSupervisor {
     async fn converse(
         &self,
         scope: &ConversationScope,
@@ -64,7 +81,7 @@ impl Conversation for MhcSupervisor {
     }
 
     fn runtime(&self) -> Arc<crate::supervisor::SupervisorRuntime> {
-        MhcSupervisor::runtime(self)
+        crate::meta::mhc_supervisor::MhcSupervisor::runtime(self)
     }
 
     fn engine_generation(&self) -> u64 {
@@ -80,13 +97,154 @@ impl Conversation for AgentCore {
         turn: u64,
         message: &str,
     ) -> std::result::Result<String, String> {
-        SupervisorCore::turn(self, scope, turn, message, None)
+        self.converse_request(scope, turn, TurnRequest::new(message))
+            .await
+            .map(|reply| reply.text)
+    }
+
+    async fn converse_request(
+        &self,
+        scope: &ConversationScope,
+        turn: u64,
+        request: TurnRequest,
+    ) -> std::result::Result<TurnReply, String> {
+        SupervisorCore::turn(self, scope, turn, request)
             .await
             .map_err(|error| error.to_string())
     }
 
     fn runtime(&self) -> Arc<crate::supervisor::SupervisorRuntime> {
         AgentCore::runtime(self)
+    }
+}
+
+/// The `missing` of a question record the core itself asked.
+const CORE_QUESTION: &str = "core";
+
+/// Turns the question a turn ended on into a hub question record of the owner in this chat, and
+/// returns what he reads: its id, the question and its numbered options. A reply without a
+/// question is returned as it is.
+pub(crate) async fn record_question(
+    pool: &SqlitePool,
+    owner: &str,
+    adapter: ChannelProvider,
+    conversation_id: &str,
+    channel_id: &str,
+    reply: TurnReply,
+) -> std::result::Result<String, String> {
+    let Some(prompt) = &reply.question else {
+        return Ok(reply.text);
+    };
+    let stored = |error: &dyn std::fmt::Display| format!("SUPERVISOR_STORE: {error}");
+    let identity = crate::supervisor::identity_of(pool, owner)
+        .await
+        .map_err(|error| stored(&error))?
+        .ok_or_else(|| stored(&"the owner has no supervisor"))?;
+    let options: Vec<QuestionOption> = prompt["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|option| {
+            let text = |keys: &[&str]| keys.iter().find_map(|key| option[*key].as_str());
+            let id = option
+                .as_str()
+                .or_else(|| text(&["optionId", "option_id", "id", "label", "name"]))?;
+            let name = option.as_str().or_else(|| text(&["name", "label"])).unwrap_or(id);
+            Some(QuestionOption {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                path: None,
+            })
+        })
+        .collect();
+    let asked = ["title", "message", "question"]
+        .iter()
+        .find_map(|key| prompt[*key].as_str())
+        .unwrap_or(&reply.text);
+    let work = serde_json::from_value(serde_json::json!({
+        "title": asked, "instruction": "", "requirements": [],
+    }))
+    .map_err(|error| stored(&error))?;
+    let (question_id, _) = questions::ask(
+        pool,
+        &QuestionDraft {
+            work,
+            supervisor_id: identity.supervisor_id,
+            owner_principal: owner.to_owned(),
+            adapter,
+            conversation_id: conversation_id.to_owned(),
+            channel_id: channel_id.to_owned(),
+            thread_id: String::new(),
+            missing: CORE_QUESTION.to_owned(),
+        },
+        &options,
+    )
+    .await
+    .map_err(|error| stored(&error))?;
+    let mut out = format!("Question {question_id}: {asked}");
+    for (index, option) in options.iter().enumerate() {
+        out.push_str(&format!("\n{}. {}", index + 1, option.name));
+    }
+    Ok(out)
+}
+
+/// What the core reads when `text` answers its question `question_id`; `None` when that is not a
+/// question of the core.
+pub(crate) async fn core_answer(
+    pool: &SqlitePool,
+    question_id: &str,
+    text: &str,
+) -> Option<String> {
+    let (draft, options): (String, String) = sqlx::query_as(
+        "SELECT draft_json, options_json FROM supervisor_questions
+         WHERE question_id = ? AND missing = ?",
+    )
+    .bind(question_id)
+    .bind(CORE_QUESTION)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| tracing::warn!(%error, "a core question was not read"))
+    .ok()??;
+    let draft: QuestionDraft = serde_json::from_str(&draft)
+        .map_err(|error| tracing::warn!(%error, "a core question is unreadable"))
+        .ok()?;
+    let options: Vec<QuestionOption> = serde_json::from_str(&options)
+        .map_err(|error| tracing::warn!(%error, "a core question's options are unreadable"))
+        .ok()?;
+    let answer = text.replace(question_id, "");
+    let answer = answer.trim();
+    let picked = answer
+        .trim_end_matches('.')
+        .parse::<usize>()
+        .ok()
+        .and_then(|number| number.checked_sub(1))
+        .and_then(|index| options.get(index))
+        .map_or(answer, |option| option.name.as_str());
+    Some(format!(
+        "The owner's answer to your question \"{}\": {picked}",
+        draft.work.title
+    ))
+}
+
+/// Closes the core's open questions of a chat: the owner's next message there reaches the same
+/// thread, whatever it says.
+pub(crate) async fn close_core_questions(
+    pool: &SqlitePool,
+    adapter: ChannelProvider,
+    channel_id: &str,
+) {
+    if let Err(error) = sqlx::query(
+        "UPDATE supervisor_questions SET status = 'answered', answered_at = ?
+         WHERE adapter = ? AND channel_id = ? AND missing = ? AND status = 'open'",
+    )
+    .bind(chrono::Utc::now().to_rfc3339())
+    .bind(adapter.as_str())
+    .bind(channel_id)
+    .bind(CORE_QUESTION)
+    .execute(pool)
+    .await
+    {
+        tracing::warn!(%error, "an answered core question was not closed");
     }
 }
 
@@ -113,14 +271,7 @@ pub fn engine() -> Option<Arc<dyn Conversation>> {
     #[cfg(not(test))]
     {
         // A configured core reports its own stop as the turn's answer.
-        if let Some(core) = crate::supervisor::core_agent::installed() {
-            return Some(core);
-        }
-        crate::meta::mhc_supervisor::installed()
-            .filter(|supervisor| {
-                crate::supervisor::cutover::takes_turns(Some(&supervisor.health()))
-            })
-            .map(|supervisor| Arc::new(supervisor) as Arc<dyn Conversation>)
+        crate::supervisor::core_agent::installed().map(|core| core as Arc<dyn Conversation>)
     }
 }
 
@@ -483,7 +634,21 @@ impl<'a> OwnerMessage<'a> {
                 self.prompt,
                 chrono::Utc::now(),
             );
-            (question.await, prompt.await)
+            let (question, prompt) = (question.await, prompt.await);
+            let answered = match &question {
+                Some(question) => core_answer(pool, question.id(), text).await,
+                None => None,
+            };
+            close_core_questions(
+                pool,
+                self.channel.adapter,
+                self.channel.question_channel_id(),
+            )
+            .await;
+            match answered {
+                Some(answer) => (None, answer),
+                None => (question, prompt),
+            }
         } else {
             (None, self.prompt.to_owned())
         };
@@ -530,7 +695,26 @@ impl<'a> OwnerMessage<'a> {
         let cause = crate::usage::CallCause::new(format!("{kind}:{adapter}"))
             .events([format!("{adapter}:{chat}/{}", self.message_id)]);
         let scope = self.channel.scope();
-        let turn = engine.converse(&scope, guard.token(), prompt);
+        let token = guard.token();
+        let request = TurnRequest {
+            request_id: Some(match kind {
+                "owner_message" => self.exchange.source_message_id.clone(),
+                _ => format!("{}:{kind}", self.exchange.source_message_id),
+            }),
+            ..TurnRequest::new(prompt)
+        };
+        let turn = async {
+            let reply = engine.converse_request(&scope, token, request).await?;
+            record_question(
+                self.exchange.pool,
+                owner,
+                self.channel.adapter,
+                &self.exchange.conversation_id,
+                chat,
+                reply,
+            )
+            .await
+        };
         let model = crate::usage::with_cause(cause, turn)
             .await
             .map_err(|error| {
@@ -818,15 +1002,19 @@ pub(crate) async fn hub_command(
 
 /// The owner-facing line of a failed turn: its code, never the raw engine error.
 pub(crate) fn failure_text(error: &str) -> String {
-    let code = error
-        .split(':')
-        .next()
-        .map(str::trim)
+    let (head, detail) = error.split_once(':').unwrap_or((error, ""));
+    let code = Some(head.trim())
         .filter(|code| !code.is_empty() && code.chars().all(|c| c.is_ascii_uppercase() || c == '_'))
         .unwrap_or("SUPERVISOR_TURN_FAILED");
-    format!(
+    let mut notice = format!(
         "The supervisor could not answer this message ({code}). Nothing new was registered by it."
-    )
+    );
+    // A core's refusal is written for the owner: what is missing and where to set it.
+    if code.starts_with("CORE_") && !detail.trim().is_empty() {
+        notice.push('\n');
+        notice.push_str(detail.trim());
+    }
+    notice
 }
 
 /// The engine's message for a forwarded `text`: marked as quoted, every line prefixed.
@@ -855,6 +1043,35 @@ mod tests {
         assert_eq!(thread_hold_command("이대로 계속해도 돼?"), None);
         assert_eq!(thread_hold_command("멈춰?"), None);
         assert_eq!(thread_hold_command("other"), None);
+    }
+
+    #[tokio::test]
+    async fn a_core_question_is_recorded_and_its_number_answers_it() {
+        let pool = crate::storage::memory().await.unwrap();
+        let owner = "slack:C:U";
+        crate::supervisor::provision_identity(&pool, owner).await.unwrap();
+        let reply = TurnReply {
+            text: "Which?".into(),
+            question: Some(serde_json::json!({"question": "Which?", "options": ["a", "b"]})),
+        };
+        let app = ChannelProvider::Desktop;
+        record_question(&pool, owner, app, "app", "app", reply).await.unwrap();
+        let id: String = sqlx::query_scalar(
+            "SELECT question_id FROM supervisor_questions WHERE status = 'open'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let answer = core_answer(&pool, &id, "2").await.expect("a core question");
+        assert!(answer.ends_with(": b"), "{answer}");
+        close_core_questions(&pool, app, "app").await;
+        let open: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM supervisor_questions WHERE status = 'open'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(open, 0);
     }
 
     #[test]

@@ -260,7 +260,7 @@ impl AppTurnGuard {
         )
     }
 
-    /// The turn token to pass to `MhcSupervisor::converse_in_turn`.
+    /// The token the turn's work tools carry.
     pub fn token(&self) -> u64 {
         self.token
     }
@@ -332,21 +332,6 @@ pub async fn converse(
         owner_text,
         super::transcript::addressed_sessions(message),
     );
-    supervisor
-        .converse_in_turn(&app_scope(), Some(turn.token()), message)
-        .await
-}
-
-/// Like [`converse`], with an explicit clarification question id from the owner.
-pub async fn converse_for_question(
-    supervisor: &MhcSupervisor,
-    request_id: &str,
-    owner_text: &str,
-    question_id: &str,
-    message: &str,
-) -> Result<String, SupervisorFault> {
-    let turn =
-        AppTurnGuard::begin_for_question(&supervisor.turns(), request_id, owner_text, question_id);
     supervisor
         .converse_in_turn(&app_scope(), Some(turn.token()), message)
         .await
