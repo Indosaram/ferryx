@@ -61,7 +61,8 @@ Init ==
     /\ lastSub = [p \in Panes |-> 0]
     /\ lastWd = [p \in Panes |-> 0]
     /\ visible = [p \in Panes |-> {}]
-    /\ viol = [dup |-> FALSE, lost |-> FALSE, stale |-> FALSE, left |-> FALSE]
+    /\ viol = [dup |-> FALSE, lost |-> FALSE, stale |-> FALSE, left |-> FALSE,
+               hidden |-> FALSE, submitted |-> FALSE, applied |-> FALSE, count |-> FALSE]
 
 AwaitingWithdraw(c) == c.pWd
 
@@ -71,16 +72,33 @@ AllQuiet == \A w \in Windows : \A p \in Panes : ~cs[w][p].pSound /\ cs[w][p].pDi
 
 Inputs == {"advance", "focus", "frame", "bell", "ack", "resolve"}
 
-\* Violations an event exposes, judged on the state before it.
+\* What the fence decides for a dispatch_done or withdraw_done event, on the state before it.
+Claimed(e) == \E o \in rOps : o.s = e.seq /\ o.claimed
+DispatchStale(e) == ~Claimed(e) /\ e.seq <= Max(lastSub[e.pane], lastWd[e.pane])
+DispatchShows(e) == ~DispatchStale(e) /\ lastWd[e.pane] < e.seq
+RecallApplies(e) == lastSub[e.pane] <= e.seq
+BannersAfter(e) ==
+    IF e.event = "dispatch_done"
+    THEN IF DispatchShows(e) THEN visible[e.pane] \cup {e.seq} ELSE visible[e.pane]
+    ELSE IF RecallApplies(e) THEN {} ELSE visible[e.pane]
+
+\* Violations an event exposes, judged on the state before it. One wrong result sets one flag:
+\* submitted and count are judged only when the banner or recall itself went as the fence decided.
 Viol(e) ==
     [dup |-> viol.dup \/ (e.event = "dispatch" /\
                 (cs[e.window][e.pane].pSound \/ cs[e.window][e.pane].pDisp # e.source)),
      lost |-> viol.lost \/ (e.event \in Inputs /\
                 \E w \in Windows : \E p \in Panes : AwaitingWithdraw(cs[w][p])),
-     stale |-> viol.stale \/ (e.event = "dispatch_done" /\ e.shown /\
-                (e.seq <= lastWd[e.pane] \/ \E o \in rOps : o.s = e.seq /\ ~o.claimed
-                                              /\ e.seq <= Max(lastSub[e.pane], lastWd[e.pane]))),
-     left |-> viol.left \/ (e.event = "withdraw_done" /\ e.applied /\ e.visible > 0)]
+     stale |-> viol.stale \/ (e.event = "dispatch_done" /\ e.shown /\ ~DispatchShows(e)),
+     left |-> viol.left \/ (e.event = "withdraw_done" /\ e.applied /\ e.visible > 0),
+     hidden |-> viol.hidden \/ (e.event = "dispatch_done" /\ ~e.shown /\ DispatchShows(e)),
+     submitted |-> viol.submitted \/ (e.event = "dispatch_done" /\ e.shown = DispatchShows(e)
+                                        /\ e.submitted = DispatchStale(e)),
+     applied |-> viol.applied \/ (e.event = "withdraw_done" /\ e.applied # RecallApplies(e)
+                                    /\ ~(e.applied /\ e.visible > 0)),
+     count |-> viol.count \/ (/\ \/ e.event = "dispatch_done" /\ e.shown = DispatchShows(e)
+                                 \/ e.event = "withdraw_done" /\ ~e.applied /\ ~RecallApplies(e)
+                              /\ e.visible # Cardinality(BannersAfter(e)))]
 
 \* withdrawForTarget
 WithdrawC(c) == [c EXCEPT !.timerAt = -1, !.pWd = TRUE]
@@ -198,25 +216,18 @@ ApplyEvent(e) ==
        [] e.event = "dispatch_done" ->
             /\ \E o \in rOps :
                  /\ o.k = "dispatch" /\ o.p = e.pane /\ o.s = e.seq
-                 /\ LET stale == ~o.claimed /\ e.seq <= Max(lastSub[e.pane], lastWd[e.pane])
-                        shown == ~stale /\ lastWd[e.pane] < e.seq
-                        vis == IF shown THEN visible[e.pane] \cup {e.seq} ELSE visible[e.pane]
-                    IN
-                    /\ lastSub' = IF stale \/ o.claimed THEN lastSub
-                                  ELSE [lastSub EXCEPT ![e.pane] = e.seq]
-                    /\ visible' = [visible EXCEPT ![e.pane] = vis]
+                 /\ lastSub' = IF DispatchStale(e) \/ o.claimed THEN lastSub
+                               ELSE [lastSub EXCEPT ![e.pane] = e.seq]
                  /\ rOps' = rOps \ {o}
+            /\ visible' = [visible EXCEPT ![e.pane] = BannersAfter(e)]
             /\ UNCHANGED <<now, focused, cs, rNext, lastWd>>
        [] e.event = "withdraw_done" ->
             /\ \E o \in rOps :
                  /\ o.k = "withdraw" /\ o.p = e.pane /\ o.s = e.seq
-                 /\ LET applied == lastSub[e.pane] <= e.seq
-                        vis == IF applied THEN {} ELSE visible[e.pane]
-                    IN
-                    /\ lastWd' = IF applied THEN [lastWd EXCEPT ![e.pane] = Max(@, e.seq)]
-                                 ELSE lastWd
-                    /\ visible' = [visible EXCEPT ![e.pane] = vis]
                  /\ rOps' = rOps \ {o}
+            /\ lastWd' = IF RecallApplies(e) THEN [lastWd EXCEPT ![e.pane] = Max(@, e.seq)]
+                         ELSE lastWd
+            /\ visible' = [visible EXCEPT ![e.pane] = BannersAfter(e)]
             /\ UNCHANGED <<now, focused, cs, rNext, lastSub>>
 
 Next ==
@@ -236,6 +247,10 @@ NoBannerAfterWithdraw == ~viol.left /\ \A p \in Panes : \A s \in visible[p] : s 
 NoDuplicatePerEdge == ~viol.dup
 RecallReachesOs == ~viol.lost
 NoStaleResurrection == ~viol.stale
+FreshDispatchShows == ~viol.hidden
+SubmittedMatchesFence == ~viol.submitted
+RecallMatchesFence == ~viol.applied
+VisibleCountMatches == ~viol.count
 
 SingleNotifier == \A p \in Panes : Cardinality({w \in Windows : cs[w][p].pDisp # ""}) <= 1
 

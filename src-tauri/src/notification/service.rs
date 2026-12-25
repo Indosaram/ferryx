@@ -1928,5 +1928,61 @@ mod tests {
                 serde_json::json!(1),
             ),
         );
+        // A fresh prompt that never showed, one reported as refused, and a wrong banner count.
+        let hidden = mutate_trace(
+            &events,
+            "dispatch_done",
+            fresh,
+            "shown",
+            serde_json::json!(false),
+        );
+        write_trace(
+            "notification_fence.negative_hidden_dispatch.ndjson",
+            &mutate_trace(
+                &hidden,
+                "dispatch_done",
+                fresh,
+                "visible",
+                serde_json::json!(0),
+            ),
+        );
+        write_trace(
+            "notification_fence.negative_refused_dispatch.ndjson",
+            &mutate_trace(
+                &events,
+                "dispatch_done",
+                fresh,
+                "submitted",
+                serde_json::json!(false),
+            ),
+        );
+        write_trace(
+            "notification_fence.negative_extra_banner.ndjson",
+            &mutate_trace(
+                &events,
+                "dispatch_done",
+                fresh,
+                "visible",
+                serde_json::json!(2),
+            ),
+        );
+        // A due recall the fence ignored, so the banner stayed.
+        let ignored = mutate_trace(
+            &events,
+            "withdraw_done",
+            recall,
+            "applied",
+            serde_json::json!(false),
+        );
+        write_trace(
+            "notification_fence.negative_ignored_recall.ndjson",
+            &mutate_trace(
+                &ignored,
+                "withdraw_done",
+                recall,
+                "visible",
+                serde_json::json!(1),
+            ),
+        );
     }
 }
