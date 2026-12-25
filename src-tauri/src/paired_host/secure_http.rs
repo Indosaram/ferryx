@@ -1645,7 +1645,8 @@ fn mux_lane(path_and_query: &str) -> MuxLane {
         | "/api/v1/tunnel/tcp"
         | "/api/v1/workspace/file-read"
         | "/api/v1/workspace/worktree-file-read"
-        | "/api/v1/workspace/file-write" => MuxLane::Bulk,
+        | "/api/v1/workspace/file-write"
+        | "/api/v1/workspace/paste-upload" => MuxLane::Bulk,
         _ => MuxLane::Interactive,
     }
 }
@@ -2339,6 +2340,7 @@ mod tests {
             "/api/v1/workspace/file-read",
             "/api/v1/workspace/worktree-file-read",
             "/api/v1/workspace/file-write",
+            "/api/v1/workspace/paste-upload",
         ] {
             assert_eq!(mux_lane(path), MuxLane::Bulk, "{path}");
         }
