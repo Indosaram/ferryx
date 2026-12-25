@@ -39,6 +39,8 @@ const CONVERGED: &str =
 #[derive(Default)]
 struct Reviewer {
     requests: Mutex<Vec<RunRequest>>,
+    /// The first run ends because nobody is signed in.
+    first_signed_out: bool,
 }
 
 #[async_trait]
@@ -54,8 +56,20 @@ impl AgentHost for Reviewer {
             .collect())
     }
     async fn run(&self, request: RunRequest) -> Result<mpsc::Receiver<RunEvent>> {
-        self.requests.lock().unwrap().push(request);
+        let first = {
+            let mut requests = self.requests.lock().unwrap();
+            requests.push(request);
+            requests.len() == 1
+        };
         let (events, receiver) = mpsc::channel(1);
+        if first && self.first_signed_out {
+            let end = RunEnd::Failed {
+                code: "error".into(),
+                message: "Internal error: api key revoked".into(),
+            };
+            events.try_send(RunEvent::Ended(end)).unwrap();
+            return Ok(receiver);
+        }
         let response = r#"{"pass":false,"defects":["the second half is missing"]}"#;
         events
             .try_send(RunEvent::Ended(RunEnd::Succeeded {
@@ -402,6 +416,31 @@ async fn verify_after_review(split: &Split, driver: &CompletionDriver) -> Verifi
     .await
     .unwrap();
     driver.verify(&split.parent).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_reviewer_that_is_not_signed_in_is_replaced_by_another() {
+    let split = Split::new("a.txt").await;
+    split.part("part-a", 0, "a.txt").await;
+    split.part("part-b", 1, "b.txt").await;
+    split.settle_parent("run-1").await;
+    let host = Arc::new(Reviewer {
+        first_signed_out: true,
+        ..Reviewer::default()
+    });
+    let answers = [ASSESS_COMPLETE, CONVERGED].repeat(3);
+    let driver = split.driver(&answers, Arc::clone(&host));
+
+    let again = verify_after_review(&split, &driver).await;
+    assert_eq!(
+        again,
+        Verification::Skipped {
+            code: REVIEW_PENDING.into()
+        }
+    );
+    let requests = host.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_ne!(requests[0].harness_id, requests[1].harness_id);
 }
 
 #[tokio::test]

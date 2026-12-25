@@ -622,8 +622,9 @@ impl RunQueue {
         })
     }
 
-    /// Brings the work of the parts this goal waited for into its own checkout `tree` and tells
-    /// the worker about it; empty for a goal that waited for none. Merging again changes nothing.
+    /// Brings the work of the parts this part waited for into its own checkout `tree` and tells
+    /// the worker about it; empty when it waited for none. Merging again changes nothing. The
+    /// split goal itself is put together by [`super::parts_finish::integrate`].
     async fn merge_parts(
         &self,
         goal: &SupervisorGoal,
@@ -635,6 +636,7 @@ impl RunQueue {
                JOIN lane_owned_worktrees done ON done.lane_key = g.lane_key
                JOIN lane_owned_worktrees own ON own.lane_key = ? AND own.repo = done.repo
               WHERE w.goal_id = ? AND w.kind = 'child_goal' AND w.state = 'satisfied'
+                AND EXISTS(SELECT 1 FROM supervisor_goal_parts p WHERE p.child_goal_id = w.goal_id)
                 AND done.branch IS NOT NULL AND own.branch IS NOT NULL
               ORDER BY done.branch",
         )
@@ -1206,7 +1208,7 @@ impl RunQueue {
 
 /// Whether `failure` says the harness itself cannot work here (nobody is signed in, or it lacks
 /// something the run needs), so running it again would only fail again.
-fn cannot_work(failure: &str) -> bool {
+pub(super) fn cannot_work(failure: &str) -> bool {
     failure.contains("HARNESS_UNSUPPORTED") || super::fault::is_sign_in(failure)
 }
 

@@ -21,6 +21,7 @@ use sqlx::SqlitePool;
 use super::autonomy_rules::{self, Action, Decision};
 use super::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
 use super::plan_parts::{parts_of, PartStatus};
+use super::run_queue::cannot_work;
 use super::{RunState, SupervisorError, SupervisorGoal, SupervisorRuntime};
 use crate::lanes::worktree::{git, git_raw};
 use crate::storage::now_rfc3339;
@@ -32,7 +33,7 @@ pub const REVIEW_MARKER: &str = "An independent review of the combined change fo
 /// A reviewer that has not answered within this is stopped and the run counts as failed.
 const REVIEW_DEADLINE: Duration = Duration::from_secs(30 * 60);
 /// Review runs of one commit that may end without a verdict before the owner is asked.
-const REVIEW_ATTEMPTS: usize = 2;
+const REVIEW_ATTEMPTS: usize = 3;
 /// Stored failure prefix of a review that answered with defects.
 const DEFECTS: &str = "defects:";
 
@@ -504,8 +505,8 @@ impl Finisher {
         };
         let head = head_of(&tree).await?;
         let prefix = review_prefix(goal, &head);
-        let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
-            "SELECT run_id, state, failure FROM supervisor_goal_runs
+        let rows: Vec<(String, String, Option<String>, String)> = sqlx::query_as(
+            "SELECT run_id, state, failure, harness_id FROM supervisor_goal_runs
               WHERE goal_id = ? AND instr(run_id, ?) = 1 ORDER BY attempt",
         )
         .bind(&goal.goal_id)
@@ -513,7 +514,8 @@ impl Finisher {
         .fetch_all(&self.pool)
         .await?;
         let mut unanswered = Vec::new();
-        for (run_id, state, failure) in &rows {
+        let mut tried = Vec::new();
+        for (run_id, state, failure, harness) in &rows {
             let failure = failure.as_deref().unwrap_or_default();
             match state.as_str() {
                 "succeeded" => return Ok(Review::Passed),
@@ -528,12 +530,17 @@ impl Finisher {
                         let first = self.first_defects(&goal.goal_id).await?;
                         return Ok(Review::Defects { defects, first });
                     }
-                    None => unanswered.push(failure.to_owned()),
+                    None => {
+                        tried.push(harness.clone());
+                        unanswered.push(format!("{harness}: {failure}"));
+                    }
                 },
                 _ => {}
             }
         }
-        if unanswered.len() >= REVIEW_ATTEMPTS {
+        // A harness that cannot work here does not use up an attempt.
+        let answered_badly = unanswered.iter().filter(|why| !cannot_work(why)).count();
+        if answered_badly >= REVIEW_ATTEMPTS {
             return Ok(Review::Unavailable(unanswered.join("; ")));
         }
         let stopped: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM supervisor_stop)")
@@ -542,9 +549,12 @@ impl Finisher {
         if stopped {
             return Ok(Review::Pending);
         }
-        let harness = match self.reviewer(&goal.goal_id).await? {
+        let harness = match self.reviewer(&goal.goal_id, &tried).await? {
             Ok(harness) => harness,
-            Err(why) => return Ok(Review::Unavailable(why)),
+            Err(why) => {
+                unanswered.push(why);
+                return Ok(Review::Unavailable(unanswered.join("; ")));
+            }
         };
         let listed = self
             .host
@@ -736,31 +746,42 @@ impl Finisher {
     }
 
     /// A harness that wrote none of the change when one is available, else any available one
-    /// (in a fresh thread).
-    async fn reviewer(&self, goal_id: &str) -> Result<Result<String, String>, SupervisorError> {
-        let authors: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT r.harness_id FROM supervisor_goal_runs r
-              WHERE instr(r.run_id, 'review:') <> 1
-                AND (r.goal_id = ? OR r.goal_id IN
+    /// (in a fresh thread). One of `tried` is asked again only when no other is left, and one
+    /// that cannot work here never.
+    async fn reviewer(
+        &self,
+        goal_id: &str,
+        tried: &[String],
+    ) -> Result<Result<String, String>, SupervisorError> {
+        let runs: Vec<(String, bool, Option<String>)> = sqlx::query_as(
+            "SELECT r.harness_id, instr(r.run_id, 'review:') <> 1 AND r.state <> 'failed', r.failure
+               FROM supervisor_goal_runs r
+              WHERE (r.goal_id = ? OR r.goal_id IN
                      (SELECT child_goal_id FROM supervisor_goal_parts WHERE parent_goal_id = ?))",
         )
         .bind(goal_id)
         .bind(goal_id)
         .fetch_all(&self.pool)
         .await?;
+        let authors: Vec<&String> = runs.iter().filter(|run| run.1).map(|run| &run.0).collect();
+        let broken = |id: &String| {
+            runs.iter()
+                .any(|(harness, _, why)| harness == id && why.as_deref().is_some_and(cannot_work))
+        };
         let available: Vec<HarnessInfo> = match self.host.harnesses().await {
             Ok(harnesses) => harnesses
                 .into_iter()
-                .filter(|info| info.available)
+                .filter(|info| info.available && !broken(&info.id))
                 .collect(),
             Err(error) => return Ok(Err(error.to_string())),
         };
         Ok(available
             .iter()
-            .find(|info| !authors.contains(&info.id))
+            .find(|info| !authors.contains(&&info.id) && !tried.contains(&info.id))
+            .or_else(|| available.iter().find(|info| !tried.contains(&info.id)))
             .or_else(|| available.first())
             .map(|info| info.id.clone())
-            .ok_or_else(|| "no agent harness is available to review".to_owned()))
+            .ok_or_else(|| "no other agent harness can review".to_owned()))
     }
 
     async fn prompt(

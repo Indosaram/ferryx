@@ -217,7 +217,8 @@ fn classify_error_text(text: &str) -> ErrorClass {
         "credit balance",
         "resource_exhausted",
     ];
-    const AUTH: [&str; 13] = [
+    const AUTH: [&str; 14] = [
+        "key revoked",
         "401",
         "403",
         "unauthorized",
