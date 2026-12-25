@@ -890,6 +890,10 @@ fn mhc_delegation_fallback_reason(
     if has_model_override {
         return Some("model_override");
     }
+    // The retained engine takes no per-turn model, so it would answer with its own.
+    if profile.default_model.is_some() {
+        return Some("default_model");
+    }
     if profile.byok_env_var.is_some() {
         return Some("byok_env_var");
     }
@@ -3169,6 +3173,41 @@ mod tests {
                 "expected {rejected} to be rejected"
             );
         }
+    }
+
+    /// The retained engine answers with its own model, so a profile naming one bypasses it.
+    #[tokio::test]
+    async fn an_mhc_profile_with_a_default_model_bypasses_the_retained_engine() {
+        let pool = crate::storage::memory().await.unwrap();
+        let mut reasons = Vec::new();
+        for default_model in [None, Some("m1".to_owned())] {
+            let profile = upsert_harness(
+                &pool,
+                HarnessUpsert {
+                    id: Some("mhc".into()),
+                    name: "mhc".into(),
+                    kind: HarnessKind::Mhc,
+                    command: "mhc".into(),
+                    args: vec![],
+                    default_model,
+                    byok_provider: None,
+                    byok_env_var: None,
+                    permission_mode: PermissionMode::Supervised,
+                    enabled: true,
+                },
+            )
+            .await
+            .unwrap();
+            reasons.push(mhc_delegation_fallback_reason(
+                &profile,
+                false,
+                false,
+                PermissionMode::Supervised,
+                false,
+                true,
+            ));
+        }
+        assert_eq!(reasons, [None, Some("default_model")]);
     }
 
     /// Text, a tool, then text again are two paragraphs, live and stored alike; pieces of one
