@@ -5,8 +5,9 @@
 //! Terminals are expected to select the *entire* URL on double click, so the
 //! selection layer asks this module for the URL span covering the clicked cell.
 //!
-//! The accepted shape intentionally mirrors `ui/src/lib/linkRouting.ts` so that
-//! double-click selection and Cmd+click opening agree on where a URL ends.
+//! The accepted shape follows `ui/src/lib/linkRouting.ts`, except next to Hangul, Han and
+//! kana: Cmd+click opens the whole run, so a page such as `/wiki/C언어` stays reachable, while
+//! a selection leaves out text attached to the URL, such as the particle in `/docs에서`.
 
 use std::sync::LazyLock;
 
@@ -40,9 +41,19 @@ static WIDE_SCRIPT: LazyLock<Regex> = LazyLock::new(|| {
 /// ASCII characters after which wide-script text is still part of the URL.
 const WIDE_SCRIPT_LEADS: &str = "/=?&#%-_+~@:.";
 
+/// A last path segment that is only a Korean particle or copula, as in `http://host/에서`.
+static PARTICLE_SEGMENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"/(?:에|에서|에는|에도|에서는|에서도|으로|로|로는|로도|은|는|이|가|을|를|의|와|과|도|만",
+        r"|까지|부터|처럼|보다|라고|이고|이다|입니다)[.,;:!?)\]]*$",
+    ))
+    .expect("particle pattern is a valid regex")
+});
+
 /// Ends the URL before wide-script text attached to an ASCII word or closing mark, such as the
-/// particle in `https://host/docs에서`. Text after a URL delimiter (`/wiki/한국`) or after other
-/// non-ASCII text stays, also inside a bracket opened there (`/수도_(도시)`).
+/// particle in `https://host/docs에서`, and before a particle that follows the last slash. Other
+/// text after a URL delimiter (`/wiki/한국`) or after non-ASCII text stays, also inside a bracket
+/// opened there (`/수도_(도시)`).
 fn trim_attached_text(candidate: &str) -> &str {
     for wide in WIDE_SCRIPT.find_iter(candidate) {
         let before = &candidate[..wide.start()];
@@ -55,7 +66,9 @@ fn trim_attached_text(candidate: &str) -> &str {
             return lead;
         }
     }
-    candidate
+    PARTICLE_SEGMENT
+        .find(candidate)
+        .map_or(candidate, |particle| &candidate[..=particle.start()])
 }
 
 /// Trailing characters that are almost always sentence punctuation rather than
@@ -90,11 +103,12 @@ fn trim_trailing(candidate: &str) -> &str {
 /// Returns the character range `[start, end)` of the URL covering `char_index`,
 /// or `None` when the clicked character is not inside a URL.
 pub fn url_span_at(text: &str, char_index: usize) -> Option<(usize, usize)> {
-    for candidate in URL_PATTERN.find_iter(text) {
+    let mut from = 0;
+    while let Some(candidate) = URL_PATTERN.find_at(text, from) {
+        // Trimming never reaches into the scheme, so every round moves forward.
         let matched = trim_trailing(trim_attached_text(candidate.as_str()));
-        if matched.is_empty() {
-            continue;
-        }
+        // Trimmed text can hold the next URL: `https://a/x和https://b/y`.
+        from = candidate.start() + matched.len();
         let start_char = text[..candidate.start()].chars().count();
         let end_char = start_char + matched.chars().count();
         if char_index >= start_char && char_index < end_char {
@@ -180,12 +194,22 @@ mod tests {
     fn url_span_ends_before_attached_wide_script_and_punctuation() {
         for (line, url) in [
             ("http://localhost:3000입니다", "http://localhost:3000"),
+            ("http://localhost:3000/에서", "http://localhost:3000/"),
+            ("http://localhost:3000/입니다.", "http://localhost:3000/"),
             ("https://ferryx.dev/docs(참고)", "https://ferryx.dev/docs"),
             ("https://ferryx.dev/docs/，然后", "https://ferryx.dev/docs/"),
             ("(https://ferryx.dev/한국)는", "https://ferryx.dev/한국"),
         ] {
             assert_eq!(span_text(line, 10).as_deref(), Some(url));
         }
+    }
+
+    #[test]
+    fn url_span_finds_a_url_joined_to_another_by_unspaced_text() {
+        let line = "见https://a.com/x和https://b.com/y";
+        assert_eq!(span_text(line, 3).as_deref(), Some("https://a.com/x"));
+        assert_eq!(span_text(line, 16), None);
+        assert_eq!(span_text(line, 20).as_deref(), Some("https://b.com/y"));
     }
 
     #[test]

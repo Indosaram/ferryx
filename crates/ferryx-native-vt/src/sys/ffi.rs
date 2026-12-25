@@ -94,6 +94,8 @@ extern "C" {
         buf_len: usize,
         out_len: *mut usize,
     ) -> c_int;
+    pub fn ghostty_grid_ref_cell(grid_ref: *const GhosttyGridRef, out_cell: *mut GhosttyCell)
+        -> c_int;
     pub fn ghostty_grid_ref_row(grid_ref: *const GhosttyGridRef, out_row: *mut GhosttyRow)
         -> c_int;
     pub fn ghostty_row_get(row: GhosttyRow, data: c_int, out: *mut c_void) -> c_int;

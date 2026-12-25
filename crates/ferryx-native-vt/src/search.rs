@@ -1,26 +1,55 @@
 //! Scrollback-aware terminal grid text search.
 
+use std::ffi::{c_int, c_void};
 use std::ptr::NonNull;
 
 #[path = "search_matching.rs"]
 mod matching;
 
 use super::error::NativeTerminalError;
+use super::snapshot::CellWide;
 use super::sys::ffi::{
-    ghostty_grid_ref_graphemes, ghostty_terminal_grid_ref, ghostty_terminal_point_from_grid_ref,
+    ghostty_cell_get, ghostty_grid_ref_cell, ghostty_grid_ref_graphemes, ghostty_terminal_grid_ref,
+    ghostty_terminal_point_from_grid_ref,
 };
 use super::sys::search::{
     ghostty_search_free, ghostty_search_get, ghostty_search_new, ghostty_search_run,
     ghostty_search_set, GhosttySearch, GhosttySearchImpl, GhosttySelectionBuffer,
 };
 use super::sys::types::{
-    GhosttyGridRef, GhosttyPoint, GhosttyPointCoordinate, GhosttyPointValue, GhosttySelection,
-    GhosttyString, GhosttyTerminalImpl, GHOSTTY_POINT_TAG_SCREEN, GHOSTTY_SEARCH_DATA_MATCHES,
-    GHOSTTY_SEARCH_OPT_NEEDLE,
+    GhosttyCell, GhosttyGridRef, GhosttyPoint, GhosttyPointCoordinate, GhosttyPointValue,
+    GhosttySelection, GhosttyString, GhosttyTerminalImpl, GHOSTTY_CELL_DATA_WIDE,
+    GHOSTTY_POINT_TAG_SCREEN, GHOSTTY_SEARCH_DATA_MATCHES, GHOSTTY_SEARCH_OPT_NEEDLE,
 };
 
+/// True for the cells a wide glyph leaves without text: the one after it, and the last
+/// column of a row whose next glyph did not fit and wrapped.
+fn is_wide_spacer(grid_ref: &GhosttyGridRef) -> Result<bool, NativeTerminalError> {
+    let mut cell: GhosttyCell = 0;
+    // SAFETY: Category: Foreign Cell Extraction.
+    // Invariant: grid_ref is fresh and valid until the next mutation; cell is writable stack storage.
+    let result = unsafe { ghostty_grid_ref_cell(grid_ref, &mut cell) };
+    NativeTerminalError::from_c_result(result, "ghostty_grid_ref_cell")?;
+    let mut wide: c_int = 0;
+    // SAFETY: Category: Foreign Cell Data Extraction.
+    // Invariant: cell is passed by value; wide is writable stack storage of the documented c_int type.
+    let result = unsafe {
+        ghostty_cell_get(
+            cell,
+            GHOSTTY_CELL_DATA_WIDE,
+            &mut wide as *mut c_int as *mut c_void,
+        )
+    };
+    NativeTerminalError::from_c_result(result, "ghostty_cell_get(Wide)")?;
+    Ok(matches!(
+        CellWide::try_from(wide)?,
+        CellWide::SpacerTail | CellWide::SpacerHead
+    ))
+}
+
 /// Read the grapheme cluster rendered by a single screen-coordinate cell.
-/// Empty cells read as a single space so a row reads as contiguous text.
+/// Blank cells read as a single space so a row reads as contiguous text; a wide glyph's
+/// spacer reads as an empty string, because it is part of the glyph.
 pub fn screen_cell_text(
     handle: NonNull<GhosttyTerminalImpl>,
     col: u16,
@@ -48,6 +77,9 @@ pub fn screen_cell_text(
         other => other?,
     }
     if required == 0 {
+        if is_wide_spacer(&grid_ref)? {
+            return Ok(String::new());
+        }
         return Ok(" ".to_string());
     }
 
@@ -99,7 +131,12 @@ pub fn search_grid(
     for row in 0..row_count {
         let mut cells = Vec::with_capacity(cols as usize);
         for col in 0..cols {
-            cells.push(screen_cell_text(handle, col, row as u32)?);
+            let mut text = screen_cell_text(handle, col, row as u32)?;
+            if text.is_empty() {
+                // An empty cell would start a second match for the glyph after it.
+                text.push(' ');
+            }
+            cells.push(text);
         }
 
         matching::append_row_matches(

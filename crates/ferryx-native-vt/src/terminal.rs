@@ -1609,12 +1609,21 @@ mod tests {
     /// Double click at column `press`, drag to column `drag` before releasing, and
     /// return the selected text.
     fn double_click_with_motion(line: &str, press: u16, drag: u16) -> Option<String> {
-        let mut terminal = NativeTerminal::new(80, 24).expect("create native terminal");
+        double_click_with_motion_at_width(80, line, press, drag)
+    }
+
+    fn double_click_with_motion_at_width(
+        cols: u16,
+        line: &str,
+        press: u16,
+        drag: u16,
+    ) -> Option<String> {
+        let mut terminal = NativeTerminal::new(cols, 24).expect("create native terminal");
         terminal
             .feed(format!("{line}\r\n").as_bytes())
             .expect("write terminal line");
         let size = MouseRendererSize {
-            screen_width: 800,
+            screen_width: u32::from(cols) * 10,
             screen_height: 480,
             cell_width: 10,
             cell_height: 20,
@@ -1671,6 +1680,53 @@ mod tests {
                 double_click_with_motion(line, col, col).as_deref(),
                 Some(expected),
                 "double click on column {col} of {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_terminal_double_click_selects_urls_containing_wide_glyphs() {
+        // Column 30 is the first cell of the glyph after "/wiki/".
+        for url in [
+            "https://ko.wikipedia.org/wiki/한국",
+            "https://ko.wikipedia.org/wiki/분류:대한민국",
+            "https://ja.wikipedia.org/wiki/サーバー",
+        ] {
+            for col in [10, 30] {
+                assert_eq!(
+                    double_click_with_motion(&format!("{url} x"), col, col).as_deref(),
+                    Some(url),
+                    "double click on column {col}"
+                );
+            }
+        }
+        for (line, col, expected) in [
+            (
+                "http://localhost:3000/에서 확인",
+                10,
+                "http://localhost:3000/",
+            ),
+            ("https://a.com/x和https://b.com/y", 5, "https://a.com/x"),
+            ("https://a.com/x和https://b.com/y", 20, "https://b.com/y"),
+        ] {
+            assert_eq!(
+                double_click_with_motion(line, col, col).as_deref(),
+                Some(expected),
+                "double click on column {col} of {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_terminal_double_click_selects_a_wide_url_across_a_soft_wrap() {
+        let url = "https://ko.wikipedia.org/wiki/한국";
+        // At 31 columns the first wide glyph does not fit and leaves a blank last column;
+        // at 32 the wrap falls between the two glyphs.
+        for cols in [31, 32] {
+            assert_eq!(
+                double_click_with_motion_at_width(cols, &format!("{url} x"), 10, 10).as_deref(),
+                Some(url),
+                "{cols} columns"
             );
         }
     }
