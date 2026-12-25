@@ -3,32 +3,19 @@
 //!
 //! Harnesses come only from the running agent host; nothing here names one.
 
-use serde::{Deserialize, Serialize};
+use chrono::Utc;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
+use super::autonomy_rules::{self, Action, Decision};
+use super::core_agent::{self, CoreChoice, CoreSettings};
 use super::orchestration::HarnessInfo;
+use super::usage_limits::{self, Scope};
 use crate::error::{HubError, Result};
-use crate::storage::now_rfc3339;
-
-/// The `hub_meta` key of the core choice.
-pub const CORE_KEY: &str = "supervisor_core";
-
-/// Actions an autonomy rule covers (migration 0945).
-pub const RULE_ACTIONS: [&str; 6] = ["push_branch", "open_pr", "merge", "deploy", "delete", "spend"];
 
 /// Parent goals listed: open ones first, then the latest ended ones.
 const MAX_PARENTS: i64 = 30;
-
-/// The harness that runs the bot, and the one it may fall back to. Unset means the hub's default.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CoreChoice {
-    #[serde(default)]
-    pub core: Option<String>,
-    #[serde(default)]
-    pub fallback: Option<String>,
-}
 
 /// One owner setting change. `None` in a value field removes the row.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -67,19 +54,6 @@ pub enum OwnerChange {
     },
 }
 
-/// The stored core choice.
-pub async fn core_choice(pool: &SqlitePool) -> Result<CoreChoice> {
-    let stored: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?1")
-        .bind(CORE_KEY)
-        .fetch_optional(pool)
-        .await?;
-    match stored {
-        None => Ok(CoreChoice::default()),
-        Some(text) => serde_json::from_str(&text)
-            .map_err(|error| HubError::message(format!("core choice is unreadable: {error}"))),
-    }
-}
-
 fn registered<'a>(harnesses: &'a [HarnessInfo], id: &str) -> Result<&'a HarnessInfo> {
     harnesses
         .iter()
@@ -92,29 +66,33 @@ fn registered<'a>(harnesses: &'a [HarnessInfo], id: &str) -> Result<&'a HarnessI
 pub async fn apply(pool: &SqlitePool, change: OwnerChange, harnesses: &[HarnessInfo]) -> Result<()> {
     match change {
         OwnerChange::Core { core, fallback } => {
-            let before = core_choice(pool).await?;
-            for (next, previous) in [(&core, &before.core), (&fallback, &before.fallback)] {
-                let Some(id) = next.as_deref().filter(|_| next != previous) else {
-                    continue;
-                };
-                let harness = registered(harnesses, id)?;
-                if !harness.available {
-                    return Err(HubError::config(format!("harness {id} is not available")));
-                }
-            }
-            if fallback.is_some() && fallback == core {
+            let core = core.ok_or_else(|| HubError::config("choose a core harness"))?;
+            if fallback.as_ref() == Some(&core) {
                 return Err(HubError::config("the fallback core must differ from the core"));
             }
-            let text = serde_json::to_string(&CoreChoice { core, fallback })
-                .map_err(|error| HubError::message(error.to_string()))?;
-            sqlx::query(
-                "INSERT INTO hub_meta(key, value) VALUES(?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            )
-            .bind(CORE_KEY)
-            .bind(text)
-            .execute(pool)
-            .await?;
+            let before = core_agent::load_settings(pool).await?;
+            let (was_core, was_fallback) = match before {
+                Some(settings) => (Some(settings.core), settings.fallback),
+                None => (None, None),
+            };
+            // A harness already chosen keeps its model and stays choosable while unavailable.
+            let choose = |id: String, was: Option<CoreChoice>| -> Result<CoreChoice> {
+                if let Some(was) = was.filter(|was| was.harness == id) {
+                    return Ok(was);
+                }
+                if !registered(harnesses, &id)?.available {
+                    return Err(HubError::config(format!("harness {id} is not available")));
+                }
+                Ok(CoreChoice {
+                    harness: id,
+                    model: None,
+                })
+            };
+            let settings = CoreSettings {
+                core: choose(core, was_core)?,
+                fallback: fallback.map(|id| choose(id, was_fallback)).transpose()?,
+            };
+            core_agent::save_settings(pool, &settings).await?;
         }
         OwnerChange::Limit {
             harness_id,
@@ -151,75 +129,40 @@ pub async fn apply(pool: &SqlitePool, change: OwnerChange, harnesses: &[HarnessI
             action,
             decision,
         } => {
-            if !RULE_ACTIONS.contains(&action.as_str()) {
-                return Err(HubError::config(format!("unknown action {action}")));
-            }
-            match decision.as_deref() {
-                None => {
-                    sqlx::query(
-                        "DELETE FROM supervisor_autonomy_rules WHERE project_id = ? AND action = ?",
-                    )
-                    .bind(&project_id)
-                    .bind(&action)
-                    .execute(pool)
-                    .await?;
-                }
-                Some(decision @ ("allow" | "ask" | "deny")) => {
-                    if !project_id.is_empty() {
-                        let known: Option<i64> = sqlx::query_scalar(
-                            "SELECT 1 FROM supervisor_projects WHERE project_id = ?",
-                        )
+            let action = Action::parse(&action)
+                .ok_or_else(|| HubError::config(format!("unknown action {action}")))?;
+            let Some(decision) = decision else {
+                autonomy_rules::remove_rule(pool, &project_id, action).await?;
+                return Ok(());
+            };
+            let decision = Decision::parse(&decision)
+                .ok_or_else(|| HubError::config(format!("unknown decision {decision}")))?;
+            if !project_id.is_empty() {
+                let known: Option<i64> =
+                    sqlx::query_scalar("SELECT 1 FROM supervisor_projects WHERE project_id = ?")
                         .bind(&project_id)
                         .fetch_optional(pool)
                         .await?;
-                        if known.is_none() {
-                            return Err(HubError::config(format!("unknown project {project_id}")));
-                        }
-                    }
-                    sqlx::query(
-                        "INSERT INTO supervisor_autonomy_rules(project_id, action, decision, updated_at)
-                         VALUES(?, ?, ?, ?)
-                         ON CONFLICT(project_id, action)
-                         DO UPDATE SET decision = excluded.decision, updated_at = excluded.updated_at",
-                    )
-                    .bind(&project_id)
-                    .bind(&action)
-                    .bind(decision)
-                    .bind(now_rfc3339())
-                    .execute(pool)
-                    .await?;
-                }
-                Some(other) => {
-                    return Err(HubError::config(format!("unknown decision {other}")));
+                if known.is_none() {
+                    return Err(HubError::config(format!("unknown project {project_id}")));
                 }
             }
+            autonomy_rules::set_rule(pool, &project_id, action, decision).await?;
         }
         OwnerChange::UsageLimit { scope, max_tokens } => {
-            if scope != "goal" && scope != "day" {
-                return Err(HubError::config(format!("unknown usage scope {scope}")));
-            }
-            match max_tokens {
-                None => {
-                    sqlx::query("DELETE FROM supervisor_usage_limits WHERE scope = ?")
-                        .bind(&scope)
-                        .execute(pool)
-                        .await?;
-                }
-                Some(max) => {
-                    let max = i64::try_from(max)
+            let scope = [Scope::Goal, Scope::Day]
+                .into_iter()
+                .find(|known| known.as_str() == scope)
+                .ok_or_else(|| HubError::config(format!("unknown usage scope {scope}")))?;
+            let max = max_tokens
+                .map(|max| {
+                    i64::try_from(max)
                         .ok()
                         .filter(|max| *max > 0)
-                        .ok_or_else(|| HubError::config("a usage limit must be a positive number"))?;
-                    sqlx::query(
-                        "INSERT INTO supervisor_usage_limits(scope, max_tokens) VALUES(?, ?)
-                         ON CONFLICT(scope) DO UPDATE SET max_tokens = excluded.max_tokens",
-                    )
-                    .bind(&scope)
-                    .bind(max)
-                    .execute(pool)
-                    .await?;
-                }
-            }
+                        .ok_or_else(|| HubError::config("a usage limit must be a positive number"))
+                })
+                .transpose()?;
+            usage_limits::set_limit(pool, scope, max).await?;
         }
     }
     Ok(())
@@ -369,54 +312,44 @@ pub async fn view(
     )
     .fetch_all(pool)
     .await?;
-    let rules: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT project_id, action, decision FROM supervisor_autonomy_rules
-         ORDER BY project_id, action",
-    )
-    .fetch_all(pool)
-    .await?;
+    let rules = autonomy_rules::list_rules(pool).await?;
     let projects: Vec<(String, String)> =
         sqlx::query_as("SELECT project_id, name FROM supervisor_projects ORDER BY name")
             .fetch_all(pool)
             .await?;
-    let usage_limits: Vec<(String, i64)> =
-        sqlx::query_as("SELECT scope, max_tokens FROM supervisor_usage_limits")
-            .fetch_all(pool)
-            .await?;
-    let tokens_today: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(tokens), 0) FROM supervisor_run_usage
-         WHERE julianday(updated_at) >= julianday('now', 'start of day')",
-    )
-    .fetch_one(pool)
-    .await?;
+    let goal_limit = usage_limits::limit(pool, Scope::Goal).await?;
+    let day_limit = usage_limits::limit(pool, Scope::Day).await?;
+    let tokens_today = usage_limits::used_today(pool, Utc::now()).await?;
+    let core = core_agent::load_settings(pool).await?;
     let stopped_at: Option<String> =
         sqlx::query_scalar("SELECT stopped_at FROM supervisor_stop WHERE id = 1")
             .fetch_optional(pool)
             .await?;
-    let limit_of = |scope: &str| {
-        usage_limits
-            .iter()
-            .find(|(name, _)| name == scope)
-            .map(|(_, max)| *max)
-    };
     Ok(json!({
         "parents": parents(pool).await?,
         "harnesses": harnesses,
         "harnessError": harness_error,
-        "core": core_choice(pool).await?,
+        "core": {
+            "core": core.as_ref().map(|settings| &settings.core.harness),
+            "fallback": core.as_ref()
+                .and_then(|settings| settings.fallback.as_ref())
+                .map(|choice| &choice.harness),
+        },
         "limits": limits.into_iter().map(|(harness, account, max)| json!({
             "harnessId": harness, "accountId": account, "maxRunning": max,
         })).collect::<Vec<_>>(),
         "projects": projects.into_iter().map(|(id, name)| json!({
             "projectId": id, "name": name,
         })).collect::<Vec<_>>(),
-        "ruleActions": RULE_ACTIONS,
-        "rules": rules.into_iter().map(|(project, action, decision)| json!({
-            "projectId": project, "action": action, "decision": decision,
+        "ruleActions": Action::ALL.map(Action::as_str),
+        "rules": rules.iter().map(|rule| json!({
+            "projectId": rule.project_id,
+            "action": rule.action.as_str(),
+            "decision": rule.decision.as_str(),
         })).collect::<Vec<_>>(),
         "usage": {
-            "goalLimit": limit_of("goal"),
-            "dayLimit": limit_of("day"),
+            "goalLimit": goal_limit,
+            "dayLimit": day_limit,
             "tokensToday": tokens_today,
         },
         "stoppedAt": stopped_at,
@@ -555,13 +488,18 @@ mod tests {
     async fn refuses_a_core_that_is_unregistered_unavailable_or_its_own_fallback() {
         let pool = fixture().await;
         let harnesses = [harness("a", true), harness("b", false)];
-        for (core, fallback) in [(Some("x"), None), (Some("b"), None), (Some("a"), Some("a"))] {
+        for (core, fallback) in [
+            (None, None),
+            (Some("x"), None),
+            (Some("b"), None),
+            (Some("a"), Some("a")),
+        ] {
             let change = OwnerChange::Core {
                 core: core.map(Into::into),
                 fallback: fallback.map(Into::into),
             };
             assert!(apply(&pool, change, &harnesses).await.is_err());
         }
-        assert_eq!(core_choice(&pool).await.unwrap(), CoreChoice::default());
+        assert_eq!(core_agent::load_settings(&pool).await.unwrap(), None);
     }
 }

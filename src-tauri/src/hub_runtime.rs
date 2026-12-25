@@ -99,7 +99,7 @@ pub use engine_api::*;
 pub use lease::*;
 pub use lifecycle::*;
 pub use mcp::*;
-pub use orchestration::{install_orchestration_control, OrchestrationControl};
+pub use orchestration::install_orchestration_host;
 pub use panel::*;
 
 pub(crate) use observer::*;

@@ -28,7 +28,7 @@ export const ORCHESTRATION_COPY = {
   noHarnesses: "The hub reports no harnesses.",
   core: "Core",
   fallback: "Fallback core",
-  hubDefault: "Hub default",
+  notChosen: "Not chosen",
   noFallback: "None",
   limits: "Run limits",
   rules: "Autonomy rules",
@@ -70,6 +70,8 @@ export function OrchestrationPanel({
   const [view, setView] = useState<OrchestrationView | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
+  // Kept until the next change, so the refetch that follows a stop does not hide it.
+  const [unstopped, setUnstopped] = useState("");
   // The phone rebuilds its client on each render; a ref keeps that from refetching forever.
   const clientRef = useRef(client);
   clientRef.current = client;
@@ -90,6 +92,7 @@ export function OrchestrationPanel({
       }
       const next = parseOrchestration(result.value);
       setError(next ? null : ORCHESTRATION_COPY.unsupported);
+      if (writes) setUnstopped(Array.isArray(result.value.stopFailures) ? result.value.stopFailures.join("; ") : "");
       if (next) setView(next);
       if (writes) clientRef.current.refresh();
     },
@@ -127,6 +130,7 @@ export function OrchestrationPanel({
           </button>
         </div>
       ) : null}
+      {unstopped ? <p role="alert" className="break-words text-status-warning">{`Some runs could not be stopped: ${unstopped}`}</p> : null}
       {error ? (
         <div role="alert" className="flex flex-wrap items-center gap-2 text-status-warning">
           <p className="min-w-0 flex-1">{error}</p>
@@ -170,7 +174,7 @@ export function OrchestrationPanel({
             <Rules view={view} save={save} pending={pending} control={control} />
           </Disclosure>
           <Disclosure title={ORCHESTRATION_COPY.usage} touch={touch}>
-            <p className="text-muted-foreground">{`${view.usage.tokensToday.toLocaleString("en-US")} tokens used today (UTC).`}</p>
+            <p className="text-muted-foreground">{`${view.usage.tokensToday.toLocaleString("en-US")} tokens used today.`}</p>
             {(
               [
                 ["goal", "Tokens per goal", view.usage.goalLimit],
@@ -244,11 +248,11 @@ function abilities(harness: OrchestrationHarness): string {
 
 function Harnesses({ view, save, pending, control }: SettingsProps) {
   const { core, fallback } = view.core;
-  const select = (name: string, value: string | null, none: string, onPick: (next: string | null) => void) => (
+  const select = (name: string, value: string | null, none: string, required: boolean, onPick: (next: string | null) => void) => (
     <label className="flex flex-wrap items-center justify-between gap-2 text-foreground">
       <span>{name}</span>
       <select className={cn(control, "max-w-full")} disabled={pending} value={value ?? ""} onChange={(event) => onPick(event.target.value || null)}>
-        <option value="">{none}</option>
+        <option value="" disabled={required && value !== null}>{none}</option>
         {view.harnesses.map((harness) => (
           <option key={harness.id} value={harness.id} disabled={!harness.available}>
             {harness.available ? harness.label : `${harness.label} (unavailable)`}
@@ -264,10 +268,10 @@ function Harnesses({ view, save, pending, control }: SettingsProps) {
     <>
       {view.harnessError ? <p role="alert" className="text-status-warning">{view.harnessError}</p> : null}
       {view.harnesses.length === 0 && !view.harnessError ? <p className="text-muted-foreground">{ORCHESTRATION_COPY.noHarnesses}</p> : null}
-      {select(ORCHESTRATION_COPY.core, core, ORCHESTRATION_COPY.hubDefault, (next) =>
+      {select(ORCHESTRATION_COPY.core, core, ORCHESTRATION_COPY.notChosen, true, (next) =>
         save({ op: "setCore", core: next, fallback: next === fallback ? null : fallback }),
       )}
-      {select(ORCHESTRATION_COPY.fallback, fallback, ORCHESTRATION_COPY.noFallback, (next) =>
+      {select(ORCHESTRATION_COPY.fallback, fallback, ORCHESTRATION_COPY.noFallback, false, (next) =>
         save({ op: "setCore", core, fallback: next }),
       )}
       <ul className="flex flex-col gap-1.5">

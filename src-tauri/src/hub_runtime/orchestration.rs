@@ -2,12 +2,13 @@
 //! everything / Resume. It travels the same route as every supervisor request, so the desktop, a
 //! phone and a standby all reach the lease holder's hub.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-use async_trait::async_trait;
 use ferryx_hub::goals::SqlitePool;
-use ferryx_hub::supervisor::orchestration::HarnessInfo;
+use ferryx_hub::running_bot::BotSlot;
+use ferryx_hub::supervisor::orchestration::{AgentHost, HarnessInfo};
 use ferryx_hub::supervisor::orchestration_view::{self, OwnerChange};
+use ferryx_hub::supervisor::owner_commands;
 use ferryx_hub::supervisor::request::RequestFailure;
 use ferryx_hub::HubError;
 use serde_json::{json, Value};
@@ -17,29 +18,12 @@ use crate::remote::state::RemoteGatewayState;
 
 pub(super) const ORCHESTRATION_ACTION: &str = "orchestration";
 
-/// What needs the running agent host: its harness list, and stopping or resuming live runs.
-#[async_trait]
-pub trait OrchestrationControl: Send + Sync {
-    async fn harnesses(&self) -> ferryx_hub::Result<Vec<HarnessInfo>>;
-    async fn stop_everything(&self, pool: &SqlitePool) -> ferryx_hub::Result<()>;
-    async fn resume(&self, pool: &SqlitePool) -> ferryx_hub::Result<()>;
-}
+static HOST: BotSlot<Arc<dyn AgentHost>> = BotSlot::new();
 
-static CONTROL: OnceLock<Arc<dyn OrchestrationControl>> = OnceLock::new();
-
-/// Installs the daemon's one agent host. A second install is ignored.
-pub fn install_orchestration_control(control: Arc<dyn OrchestrationControl>) {
-    if CONTROL.set(control).is_err() {
-        tracing::warn!("the orchestration control is already installed");
-    }
-}
-
-const NO_HOST: &str = "no agent host runs in this hub";
-
-fn control() -> Result<&'static Arc<dyn OrchestrationControl>, RequestFailure> {
-    CONTROL
-        .get()
-        .ok_or_else(|| RequestFailure::new("UNSUPPORTED", NO_HOST))
+/// Gives the owner's views the harness list, and "stop everything" the runs' host.
+pub fn install_orchestration_host(host: Arc<dyn AgentHost>) {
+    owner_commands::install_agent_host(host.clone());
+    HOST.set(host);
 }
 
 fn failure(error: HubError) -> RequestFailure {
@@ -69,9 +53,9 @@ pub(super) fn admit(caller: &SupervisorCaller, envelope: &Value) -> Result<(), R
 }
 
 async fn harnesses() -> Result<Vec<HarnessInfo>, String> {
-    match CONTROL.get() {
-        Some(control) => control.harnesses().await.map_err(|error| error.to_string()),
-        None => Err(NO_HOST.to_owned()),
+    match HOST.get() {
+        Some(host) => host.harnesses().await.map_err(|error| error.to_string()),
+        None => Err("no agent host runs in this hub".to_owned()),
     }
 }
 
@@ -82,22 +66,24 @@ pub(super) async fn serve(
     envelope: &Value,
 ) -> Result<Value, RequestFailure> {
     let op = operation(envelope);
-    let writes = op != "view";
+    let mut stop_failures = Vec::new();
     match op {
         "view" => {}
-        "stop" => control()?.stop_everything(pool).await.map_err(failure)?,
-        "resume" => control()?.resume(pool).await.map_err(failure)?,
+        "stop" => stop_failures = owner_commands::stop_all(pool).await.map_err(failure)?.failed,
+        "resume" => {
+            owner_commands::resume(pool).await.map_err(failure)?;
+        }
         _ => {
             let change: OwnerChange = serde_json::from_value(envelope["payload"].clone())
                 .map_err(|error| RequestFailure::new("INVALID_REQUEST", error.to_string()))?;
-            // Removing a row or a usage limit works without a host; naming a harness needs it.
+            // Removing a limit works without a host; naming a harness needs it.
             let known = harnesses().await.unwrap_or_default();
             orchestration_view::apply(pool, change, &known)
                 .await
                 .map_err(failure)?;
         }
     }
-    if writes {
+    if op != "view" {
         mark_committed();
         crate::remote::server::agent_control_service::publish_supervisor_changed(
             state,
@@ -107,7 +93,7 @@ pub(super) async fn serve(
     let view = orchestration_view::view(pool, harnesses().await)
         .await
         .map_err(failure)?;
-    Ok(json!({ "action": ORCHESTRATION_ACTION, "view": view }))
+    Ok(json!({ "action": ORCHESTRATION_ACTION, "view": view, "stopFailures": stop_failures }))
 }
 
 #[cfg(test)]
