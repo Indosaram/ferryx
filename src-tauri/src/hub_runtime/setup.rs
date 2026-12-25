@@ -1,14 +1,12 @@
-//! Automatic supervisor setup: the one owner action that turns the bundled mhc engine on,
-//! records the owner's setup choices, restarts the hub generation in-process so the engine is
-//! installed (never the daemon, so PTY sessions stay up), creates the owner identity and maps
-//! the requested projects. Every step is idempotent; the answer is the shared SetupStatus.
-use std::collections::BTreeMap;
+//! Automatic supervisor setup: the one owner action that records the owner's setup choices,
+//! installs the bundled agent runtime, creates the owner identity and maps the requested
+//! projects. A hub generation whose supervisor core did not start is restarted in-process (never
+//! the daemon, so PTY sessions stay up). Every step is idempotent; the answer is the shared
+//! SetupStatus.
 use std::future::Future;
 use std::path::{Path, PathBuf};
 
-use ferryx_hub::meta::mhc_profile::{MhcProfileConfig, ENABLE_KEY};
-use ferryx_hub::meta::mhc_supervisor::{HealthState, SupervisorHealth};
-use ferryx_hub::supervisor::setup::{self, EngineView};
+use ferryx_hub::supervisor::setup::{self, CoreReading};
 use ferryx_hub::supervisor::SupervisorError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -125,37 +123,18 @@ async fn off_runtime<T: Send + 'static>(
         .map_err(|error| SetupError::EnvFile(format!("blocking task failed: {error}")))
 }
 
-/// Where setup reads and writes the engine flag: this user's hub env file and this process's
-/// environment, or (tests) a given file and a given process value.
+/// Whose home setup keeps its resumable state and runtime in: this user's, or (tests) the
+/// folder of a given file.
 #[derive(Debug, Clone)]
 pub(crate) enum HubEnv {
     Live,
     #[cfg(test)]
     At {
         file: PathBuf,
-        process: Option<String>,
     },
 }
 
 impl HubEnv {
-    /// The env file entries as they are on disk now. Blocking.
-    fn read(&self) -> BTreeMap<String, String> {
-        match self {
-            Self::Live => ferryx_hub::hub_env::read_file_env(),
-            #[cfg(test)]
-            Self::At { file, .. } => read_env_at(file),
-        }
-    }
-
-    /// This process's ENABLE_KEY, which may turn the engine off but never on.
-    fn process(&self) -> Option<String> {
-        match self {
-            Self::Live => ferryx_hub::hub_env::process_setting(ENABLE_KEY),
-            #[cfg(test)]
-            Self::At { process, .. } => process.clone(),
-        }
-    }
-
     /// Whether setup installs the supervisor runtime into this user's home (never for a test
     /// env file, which must not download anything).
     fn installs_runtime(&self) -> bool {
@@ -175,41 +154,8 @@ impl HubEnv {
         }
     }
 
-    /// Merges ENABLE_KEY=1 into the env file. Blocking.
-    fn enable(&self) -> Result<(), SetupError> {
-        let entries = BTreeMap::from([(ENABLE_KEY.to_owned(), "1".to_owned())]);
-        let written = match self {
-            Self::Live => ferryx_hub::hub_env::set_file_entries(&entries),
-            #[cfg(test)]
-            Self::At { file, .. } => ferryx_hub::hub_env::write_merged(file, &entries),
-        };
-        written
-            .map(drop)
-            .map_err(|error| SetupError::EnvFile(error.to_string()))
-    }
 }
 
-#[cfg(test)]
-fn read_env_at(path: &Path) -> BTreeMap<String, String> {
-    std::fs::read_to_string(path)
-        .map(|text| ferryx_hub::hub_env::parse_env_file(&text))
-        .unwrap_or_default()
-}
-
-/// The engine as setup sees it: the env file read now (off the runtime threads), this
-/// process's override, and this process's engine.
-pub(crate) async fn engine_view(env: &HubEnv) -> Result<EngineView, SetupError> {
-    let reader = env.clone();
-    let shared = off_runtime(move || reader.read()).await?;
-    let installed = ferryx_hub::meta::mhc_supervisor::installed();
-    Ok(EngineView {
-        enabled: EngineView::enabled_for(&shared, env.process().as_deref()),
-        installed: installed.is_some(),
-        health: installed.map(|engine| engine.health()),
-    })
-}
-
-/// This OS account's name, the local:<account> owner when Slack does not name one.
 pub(crate) fn local_account() -> String {
     std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
@@ -427,7 +373,6 @@ async fn map_projects(
 fn setup_step_specs(installs_runtime: bool) -> Vec<setup::SetupStepSpec> {
     let mut specs = vec![
         setup::SetupStepSpec::new("provision_owner").with_consumers(["map_projects"]),
-        setup::SetupStepSpec::new("enable_engine"),
         setup::SetupStepSpec::new("setup_flags"),
         setup::SetupStepSpec::new("map_projects"),
     ];
@@ -462,15 +407,14 @@ fn save_setup_state_opt(state_home: Option<&Path>, state: &setup::SetupState) {
 
 /// The setup run over an explicit pool and hub env. restart is false for a hub that is not
 /// this daemon's live one (tests, the desktop-independent CLI), whose generation cannot be
-/// restarted from here; a live hub the owner stopped is not restarted either. engine is the
-/// health of the engine installed in the running generation, if any.
+/// restarted from here; a live hub the owner stopped is not restarted either. core is what this
+/// process knows of its supervisor core.
 ///
 /// The owner is resolved first, so a refusal (a Slack owner whose team is not known yet)
-/// changes nothing. The owner and projects are written before the generation restarts, so
-/// the new generation's first Ready already finds them. There is no cutover step: a legacy
-/// installation is converted when its hub generation starts. An engine that is already Ready
-/// sees no new Ready transition, so the answer's `seedDue` tells the caller to seed owner
-/// memory with that engine.
+/// changes nothing. The owner and projects are written before a generation restarts. There is no
+/// cutover step: a legacy installation is converted when its hub generation starts. A core that
+/// is already available is not seen turning available again, so the answer's `seedDue` tells the
+/// caller to seed owner memory.
 pub(crate) async fn run_setup_on(
     pool: &ferryx_hub::goals::SqlitePool,
     env: &HubEnv,
@@ -478,7 +422,7 @@ pub(crate) async fn run_setup_on(
     slack: &SlackOwner,
     account: &str,
     restart: bool,
-    engine: Option<SupervisorHealth>,
+    core: CoreReading,
 ) -> Result<Value, SetupError> {
     let state_home = env.setup_state_home();
     let specs = setup_step_specs(env.installs_runtime());
@@ -506,26 +450,9 @@ pub(crate) async fn run_setup_on(
             return Err(SetupError::StoppedAfterStep("provision_owner"));
         }
     }
-    // The env file is the active bot's: a request that lost its bot must not enable another's.
+    // A request that lost its bot must not set up another's.
     if !super::admitted_is_hosted() {
         return Err(SetupError::Unavailable);
-    }
-    if should_run("enable_engine") {
-        let writer = env.clone();
-        off_runtime(move || {
-            if MhcProfileConfig::enabled_in(&writer.read()) {
-                Ok(())
-            } else {
-                writer.enable()
-            }
-        })
-        .await??;
-        resume_state.mark_completed("enable_engine");
-        let (dir, snapshot) = (state_home.clone(), resume_state.clone());
-        off_runtime(move || save_setup_state_opt(dir.as_deref(), &snapshot)).await?;
-        if setup::stop_after_hook_matches("enable_engine") {
-            return Err(SetupError::StoppedAfterStep("enable_engine"));
-        }
     }
     if should_run("setup_flags") {
         setup::set_setup_flags(pool, Some(request.import_memory)).await?;
@@ -559,15 +486,13 @@ pub(crate) async fn run_setup_on(
             return Err(SetupError::StoppedAfterStep("ensure_runtime"));
         }
     }
-    // An engine this process turns off never installs: a restart would change nothing.
-    let may_restart = restart && engine.is_none() && engine_view(env).await?.enabled;
     let mut restarted = false;
     let mut seed_due = false;
     if should_run("restart_generation") {
-        match &engine {
-            None if may_restart => restarted = restart_generation().await?,
-            Some(health) if health.state == HealthState::Ready => seed_due = request.import_memory,
-            _ => {}
+        if core.status.available {
+            seed_due = request.import_memory;
+        } else if restart && !core.started {
+            restarted = restart_generation().await?;
         }
         resume_state.mark_completed("restart_generation");
         let (dir, snapshot) = (state_home.clone(), resume_state.clone());
@@ -576,7 +501,13 @@ pub(crate) async fn run_setup_on(
             return Err(SetupError::StoppedAfterStep("restart_generation"));
         }
     }
-    let status = setup::setup_status(pool, engine_view(env).await?).await?;
+    // A restarted generation installed another core than the one read before the run.
+    let core = if restarted {
+        CoreReading::current().await
+    } else {
+        core
+    };
+    let status = setup::setup_status(pool, core).await?;
     let mut answer = serde_json::to_value(status).unwrap_or(Value::Null);
     if let Some(fields) = answer.as_object_mut() {
         fields.insert("projectResults".into(), Value::Array(projects));
@@ -587,9 +518,8 @@ pub(crate) async fn run_setup_on(
     Ok(answer)
 }
 
-/// Asks mhc which default model and fallback chain every hub turn runs on and records the
-/// answer, so the setup status shows it (`mhcModels`) or names why mhc could not say
-/// (`MHC_MODEL_UNRESOLVED`). The hub chooses no model of its own.
+/// Asks mhc which default model and fallback chain it is configured with and records the
+/// answer for the hub dashboard.
 async fn record_mhc_models(pool: &ferryx_hub::goals::SqlitePool) {
     let outcome = ferryx_hub::model_policy::probe().await;
     match &outcome {
@@ -627,7 +557,7 @@ async fn ensure_runtime(pool: &ferryx_hub::goals::SqlitePool) -> Result<(), Setu
 }
 
 /// The upgrade path at hub start: an installation whose hub resolves no mhc at all, not even on
-/// PATH, installs the pinned runtime once per process in the background. The engine and per-turn
+/// PATH, installs the pinned runtime once per process in the background. The core and per-turn
 /// children resolve mhc at each launch, so it takes effect without a restart. A PATH mhc is
 /// looked up the way the hub launches it (`PATHEXT` on Windows, so `mhc.exe` counts). An attempt
 /// cancelled with its generation (hub stop, handover) does not count as the one try: the
@@ -656,7 +586,7 @@ pub(super) async fn ensure_runtime_on_start(pool: ferryx_hub::goals::SqlitePool)
         return;
     }
     let mut attempt = Attempt(false);
-    // The error is recorded for `hub status`; the hub keeps running without an engine.
+    // The error is recorded for `hub status`; the hub keeps running without it.
     let _ = ensure_runtime(&pool).await;
     attempt.0 = true;
     record_mhc_models(&pool).await;
@@ -707,7 +637,7 @@ async fn seed_if_wanted(
     state: &RemoteGatewayState,
     home: PathBuf,
 ) -> bool {
-    let status = match setup::setup_status(pool, EngineView::default()).await {
+    let status = match setup::setup_status(pool, CoreReading::default()).await {
         Ok(status) => status,
         Err(error) => {
             tracing::warn!(
@@ -1032,17 +962,7 @@ async fn memory_block_on(
 
 /// The snapshot's `setup` field: the SetupStatus, or null when it cannot be read.
 pub(super) async fn snapshot_setup(pool: &ferryx_hub::goals::SqlitePool) -> Value {
-    let engine = match engine_view(&HubEnv::Live).await {
-        Ok(engine) => engine,
-        Err(error) => {
-            tracing::warn!(
-                code = error.code(),
-                "supervisor setup engine view was not read"
-            );
-            return Value::Null;
-        }
-    };
-    match setup::setup_status(pool, engine).await {
+    match setup::setup_status(pool, CoreReading::current().await).await {
         Ok(status) => serde_json::to_value(status).unwrap_or(Value::Null),
         Err(error) => {
             tracing::warn!(code = error.code(), "supervisor setup status was not read");
@@ -1054,7 +974,7 @@ pub(super) async fn snapshot_setup(pool: &ferryx_hub::goals::SqlitePool) -> Valu
 /// The shared SetupStatus of this installation. Reads only.
 pub async fn supervisor_setup_status(state: &RemoteGatewayState) -> Result<Value, SetupError> {
     let (pool, _) = hub_pool(state).await?;
-    let status = setup::setup_status(&pool, engine_view(&HubEnv::Live).await?).await?;
+    let status = setup::setup_status(&pool, CoreReading::current().await).await?;
     super::admitted_is_hosted();
     Ok(serde_json::to_value(status).unwrap_or(Value::Null))
 }
@@ -1071,12 +991,11 @@ pub async fn supervisor_setup_run(
     } else {
         SlackOwner::default()
     };
-    let installed = if live {
-        ferryx_hub::meta::mhc_supervisor::installed()
+    let core = if live {
+        CoreReading::current().await
     } else {
-        None
+        CoreReading::default()
     };
-    let health = installed.as_ref().map(|engine| engine.health());
     let answer = run_setup_on(
         &pool,
         &HubEnv::Live,
@@ -1084,14 +1003,14 @@ pub async fn supervisor_setup_run(
         &slack,
         &local_account(),
         live,
-        health,
+        core,
     )
     .await?;
-    if let (Some(_), true) = (installed, answer["seedDue"] == true) {
-        // The engine was already Ready, so its generation's task saw no new Ready: seed here,
+    if answer["seedDue"] == true {
+        // The core was already available, so the generation's task saw no change: seed here,
         // off the request path (once; a finished import makes this a no-op). It joins the
         // running generation's tasks, so a lease stand-down or `hub stop` ends it; with no
-        // generation running there is no engine to seed and nothing is spawned.
+        // generation running there is no core to seed with and nothing is spawned.
         if let Some((_, running)) = supervisor_view() {
             if let Some(generation) = running.lock().await.as_mut() {
                 let state = std::sync::Arc::clone(state);
@@ -1198,7 +1117,7 @@ async fn setup_via_daemon(
 }
 
 /// Setup over the hub database this user's hub opens, without a daemon: the env file and the
-/// owner, projects and choices are written; the engine starts with the next hub generation.
+/// owner, projects and choices are written; the core starts with the next hub generation.
 async fn setup_locally(args: &HubSetupArgs) -> Result<Value, (String, String)> {
     let fail = |error: SetupError| (error.code().to_owned(), error.to_string());
     let hosted = super::read_hosted_bot().await;
@@ -1227,13 +1146,10 @@ async fn setup_locally(args: &HubSetupArgs) -> Result<Value, (String, String)> {
         .await
         .map_err(|error| ("STORAGE".to_owned(), error.to_string()))?;
     let answer = if args.status {
-        match engine_view(&HubEnv::Live).await {
-            Ok(engine) => setup::setup_status(&pool, engine)
-                .await
-                .map(|status| serde_json::to_value(status).unwrap_or(Value::Null))
-                .map_err(|error| fail(error.into())),
-            Err(error) => Err(fail(error)),
-        }
+        setup::setup_status(&pool, CoreReading::default())
+            .await
+            .map(|status| serde_json::to_value(status).unwrap_or(Value::Null))
+            .map_err(|error| fail(error.into()))
     } else {
         let slack = slack_owner_of(&pool, config.owner_slack_id.clone()).await;
         run_setup_on(
@@ -1243,7 +1159,7 @@ async fn setup_locally(args: &HubSetupArgs) -> Result<Value, (String, String)> {
             &slack,
             &local_account(),
             false,
-            None,
+            CoreReading::default(),
         )
         .await
         .map_err(fail)
@@ -1255,18 +1171,22 @@ async fn setup_locally(args: &HubSetupArgs) -> Result<Value, (String, String)> {
 fn print_human(value: &Value) {
     let text = |key: &str| value[key].as_str().unwrap_or("-").to_owned();
     println!("next action      {}", text("nextAction"));
+    let core = &value["core"];
     println!(
-        "engine           enabled={} installed={} state={}",
-        value["engineEnabled"],
-        value["engineInstalled"],
-        text("engineState")
+        "supervisor core  harness={} available={}",
+        core["harness"].as_str().unwrap_or("-"),
+        core["available"]
     );
-    if value["supervisorHealthy"] == false {
-        println!("engine calls     failing: the supervisor answers nothing until they recover");
+    if let Some(reason) = core["reason"].as_str() {
+        println!("core reason      {reason}");
     }
-    if let Some(fault) = value["engineFault"].as_object() {
+    println!("core model       {}", text("coreModel"));
+    if value["supervisorHealthy"] == false {
+        println!("supervisor       failing: it answers nothing until this is fixed");
+    }
+    if let Some(fault) = value["fault"].as_object() {
         println!(
-            "engine fault     {} {}",
+            "fault            {} {}",
             fault["code"].as_str().unwrap_or(""),
             fault["message"].as_str().unwrap_or("")
         );
@@ -1277,39 +1197,6 @@ fn print_human(value: &Value) {
             fault["code"].as_str().unwrap_or(""),
             fault["message"].as_str().unwrap_or("")
         );
-    }
-    match value["mhcModels"]["models"].as_object() {
-        Some(models) => {
-            let chain: Vec<&str> = models["fallbackChain"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
-            println!(
-                "mhc model        {} (from mhc's configuration)",
-                models["defaultModel"].as_str().unwrap_or("-")
-            );
-            println!(
-                "mhc fallback     {} {}",
-                if models["modelFallback"] == true {
-                    "on"
-                } else {
-                    "off"
-                },
-                if chain.is_empty() {
-                    "(mhc's built-in chain)".to_owned()
-                } else {
-                    chain.join(" -> ")
-                }
-            );
-        }
-        None => println!(
-            "mhc model        {}",
-            value["mhcModels"]["error"]
-                .as_str()
-                .unwrap_or("not probed yet")
-        ),
     }
     for key in value["retiredModelKeys"]
         .as_array()
@@ -1579,6 +1466,7 @@ pub(super) fn hub_setup_cli(args: &[String]) -> i32 {
 #[cfg(all(test, feature = "desktop"))]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     fn words(args: &[&str]) -> Vec<String> {
         args.iter().map(|arg| (*arg).to_owned()).collect()
@@ -1587,7 +1475,6 @@ mod tests {
     fn env_at(file: &Path) -> HubEnv {
         HubEnv::At {
             file: file.to_path_buf(),
-            process: None,
         }
     }
 
@@ -1638,7 +1525,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn setup_run_enables_the_engine_creates_the_owner_maps_projects_and_is_idempotent() {
+    async fn setup_run_creates_the_owner_maps_projects_and_is_idempotent() {
         let temp = tempfile::tempdir().unwrap();
         let env_file = temp.path().join("hub").join("env");
         let repo = git_repo(temp.path());
@@ -1667,27 +1554,21 @@ mod tests {
             &slack,
             "tester",
             false,
-            None,
+            CoreReading::default(),
         )
         .await
         .unwrap();
-        assert_eq!(
-            read_env_at(&env_file).get(ENABLE_KEY).map(String::as_str),
-            Some("1")
-        );
-        assert_eq!(first["engineEnabled"], true);
         assert_eq!(first["autoCutover"], true);
         assert_eq!(first["memoryImport"]["enabled"], true);
         assert_eq!(first["owner"]["ownerPrincipal"], "local:tester");
         assert_eq!(first["projects"], 1);
-        // No engine is installed in a unit test, so the generation still has to restart.
-        assert_eq!(first["nextAction"], "restart_required");
+        // No core is installed in a unit test.
+        assert_eq!(first["nextAction"], "wait_core");
         let results = first["projectResults"].as_array().unwrap();
         assert_eq!(results[0]["ok"], true, "{results:?}");
         assert_eq!(results[1]["ok"], false, "{results:?}");
         assert_eq!(results[1]["code"], "NOT_A_GIT_DIR");
 
-        let env_before = std::fs::read_to_string(&env_file).unwrap();
         let second = run_setup_on(
             &pool,
             &env_at(&env_file),
@@ -1695,11 +1576,10 @@ mod tests {
             &slack,
             "someone-else",
             false,
-            None,
+            CoreReading::default(),
         )
         .await
         .unwrap();
-        assert_eq!(std::fs::read_to_string(&env_file).unwrap(), env_before);
         assert_eq!(second["owner"], first["owner"]);
         assert_eq!(second["projects"], 1);
         assert_eq!(
@@ -1723,13 +1603,13 @@ mod tests {
             &slack,
             "tester",
             false,
-            None,
+            CoreReading::default(),
         )
         .await
         .unwrap();
         assert_eq!(answer["owner"]["ownerPrincipal"], "slack:T1:U9");
         assert_eq!(answer["memoryImport"]["enabled"], false);
-        assert_eq!(answer["nextAction"], "restart_required");
+        assert_eq!(answer["nextAction"], "wait_core");
     }
 
     /// An installation set up while the hub did not know its Slack owner has a local owner. A
@@ -1749,7 +1629,7 @@ mod tests {
         };
         for _ in 0..2 {
             let request = SetupRunRequest::default();
-            let answer = run_setup_on(&pool, &env, request, &slack, "tester", false, None)
+            let answer = run_setup_on(&pool, &env, request, &slack, "tester", false, CoreReading::default())
                 .await
                 .unwrap();
             assert_eq!(answer["owner"]["ownerPrincipal"], "slack:T1:U9");
@@ -1803,7 +1683,7 @@ mod tests {
             &slack,
             "tester",
             false,
-            None,
+            CoreReading::default(),
         )
         .await
         .unwrap_err();
@@ -1815,47 +1695,10 @@ mod tests {
                 .is_empty(),
             "no local: fallback"
         );
-        assert!(!env_file.exists(), "a refused run writes nothing");
     }
 
     #[tokio::test]
-    async fn a_process_disable_shows_the_engine_off_even_when_the_file_turns_it_on() {
-        let temp = tempfile::tempdir().unwrap();
-        let file = temp.path().join("env");
-        std::fs::write(&file, format!("{ENABLE_KEY}=1\n")).unwrap();
-        assert!(engine_view(&env_at(&file)).await.unwrap().enabled);
-        let off = HubEnv::At {
-            file: file.clone(),
-            process: Some("0".into()),
-        };
-        assert!(!engine_view(&off).await.unwrap().enabled);
-        // A process value never turns the engine on.
-        let empty = temp.path().join("empty");
-        let on = HubEnv::At {
-            file: empty,
-            process: Some("1".into()),
-        };
-        assert!(!engine_view(&on).await.unwrap().enabled);
-        // Setup with the process override off answers enable_engine, never restart_required.
-        let pool = ferryx_hub::storage::memory().await.unwrap();
-        let answer = run_setup_on(
-            &pool,
-            &off,
-            SetupRunRequest::default(),
-            &SlackOwner::default(),
-            "tester",
-            true,
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(answer["engineEnabled"], false);
-        assert_eq!(answer["restarted"], false);
-        assert_eq!(answer["nextAction"], "enable_engine");
-    }
-
-    #[tokio::test]
-    async fn env_file_work_runs_off_the_async_runtime_thread() {
+    async fn blocking_work_runs_off_the_async_runtime_thread() {
         let caller = std::thread::current().id();
         let worker = off_runtime(|| std::thread::current().id()).await.unwrap();
         assert_ne!(caller, worker);
@@ -1888,27 +1731,24 @@ mod tests {
         assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
-    fn ready_health() -> ferryx_hub::meta::mhc_supervisor::SupervisorHealth {
-        ferryx_hub::meta::mhc_supervisor::SupervisorHealth {
-            state: ferryx_hub::meta::mhc_supervisor::HealthState::Ready,
-            generation: 1,
-            pid: None,
-            capabilities: ferryx_hub::meta::mhc_profile::REQUIRED_CAPABILITIES
-                .iter()
-                .map(|c| (*c).to_owned())
-                .collect(),
-            server_version: None,
-            fault: None,
-            detail: None,
-            queued_decisions: 0,
+    fn available_core() -> CoreReading {
+        CoreReading {
+            started: true,
+            unsupported: false,
+            status: ferryx_hub::supervisor::core_agent::CoreStatus {
+                harness: Some("h".to_owned()),
+                available: true,
+                reason: None,
+                fallback: None,
+            },
         }
     }
 
-    /// On an upgraded installation with an engine already Ready, setup restarts nothing and asks
+    /// On an upgraded installation with a core already available, setup restarts nothing and asks
     /// the caller to seed; there is no cutover for it to run, and the status it answers reads
     /// the unified intake open.
     #[tokio::test]
-    async fn setup_on_an_already_ready_engine_seeds_without_a_restart_or_a_cutover() {
+    async fn setup_with_an_available_core_seeds_without_a_restart_or_a_cutover() {
         let temp = tempfile::tempdir().unwrap();
         let env_file = temp.path().join("env");
         let pool = ferryx_hub::storage::memory().await.unwrap();
@@ -1937,7 +1777,7 @@ mod tests {
             &SlackOwner::default(),
             "tester",
             false,
-            Some(ready_health()),
+            available_core(),
         )
         .await
         .unwrap();
@@ -1954,7 +1794,7 @@ mod tests {
             &SlackOwner::default(),
             "tester",
             false,
-            Some(ready_health()),
+            available_core(),
         )
         .await
         .unwrap();
@@ -2637,7 +2477,7 @@ mod tests {
                 &SlackOwner::default(),
                 "tester",
                 false,
-                None,
+                CoreReading::default(),
             ),
         )
         .await
@@ -2646,7 +2486,7 @@ mod tests {
 
         let persisted = setup::SetupState::load_in(&bot_home).unwrap();
         assert!(persisted.is_completed("provision_owner"));
-        assert!(!persisted.is_completed("enable_engine"));
+        assert!(!persisted.is_completed("restart_generation"));
 
         let resumed = run_setup_on(
             &pool,
@@ -2655,13 +2495,12 @@ mod tests {
             &SlackOwner::default(),
             "tester",
             false,
-            None,
+            CoreReading::default(),
         )
         .await
         .unwrap();
-        assert_eq!(resumed["engineEnabled"], true);
+        assert_eq!(resumed["owner"]["ownerPrincipal"], "local:tester");
         let finished = setup::SetupState::load_in(&bot_home).unwrap();
-        assert!(finished.is_completed("enable_engine"));
         assert!(finished.is_completed("restart_generation"));
     }
 }
