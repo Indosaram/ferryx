@@ -5741,7 +5741,9 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
     /// the keys typed after it wait for the paste, so a capability check must not queue behind
     /// an unrelated request in flight on that connection. A miss handshakes on its own
     /// connection, which refreshes the cache for the daemon's epoch.
-    async fn supports_capability(&self, capability: &str) -> Result<bool, IpcError> {
+    ///
+    /// An error says the daemon could not be asked, which is not an answer of "unsupported".
+    pub async fn supports_capability(&self, capability: &str) -> Result<bool, IpcError> {
         if let Some(supported) = self.cached_capability(capability) {
             return Ok(supported);
         }

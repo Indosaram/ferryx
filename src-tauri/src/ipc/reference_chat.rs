@@ -84,8 +84,8 @@ pub async fn cmd_desktop_reference_chat(
     );
     if needs_v2
         && !daemon
-            .supports_capability_or_false(DESKTOP_REFERENCE_CHAT_V2_CAPABILITY)
-            .await
+            .supports_capability(DESKTOP_REFERENCE_CHAT_V2_CAPABILITY)
+            .await?
     {
         return Err(crate::daemon::client::local_daemon_too_old_for_chat());
     }
@@ -169,7 +169,8 @@ fn daemon_transport_refusal(error: IpcError) -> DesktopChatFileReply {
 /// A local pane goes through `DaemonRequest::ReferenceChatFile` whenever the daemon advertises
 /// `desktopReferenceChatV2`, populating/removing the daemon's own `reference_chat_runtime().staged`
 /// map so subsequent submits find the staged mention; an older daemon without that capability
-/// returns `None` to fall back gracefully to local disk handling.
+/// returns `None` to fall back gracefully to local disk handling. A daemon that could not be asked
+/// is refused as an outage: a file staged here would be missing from its map at submit.
 async fn forwarded_file(
     daemon: &Arc<DaemonClient>,
     session_id: &str,
@@ -182,13 +183,13 @@ async fn forwarded_file(
     if crate::terminal::paired_runtime::Runtime::owns(session_id) {
         return forwarded_reply(daemon.send_pane_chat_forward(request).await);
     }
-    if daemon
-        .supports_capability_or_false(DESKTOP_REFERENCE_CHAT_V2_CAPABILITY)
+    match daemon
+        .supports_capability(DESKTOP_REFERENCE_CHAT_V2_CAPABILITY)
         .await
     {
-        forwarded_reply(daemon.send_request_one_shot(request).await)
-    } else {
-        None
+        Ok(true) => forwarded_reply(daemon.send_request_one_shot(request).await),
+        Ok(false) => None,
+        Err(error) => Some(daemon_transport_refusal(error)),
     }
 }
 
@@ -835,6 +836,25 @@ mod tests {
         .expect("an outage is final");
         assert_eq!(down.status, 503);
         assert_eq!(wire_code(&down), "HOST_UNAVAILABLE");
+    }
+
+    /// A daemon that could not be asked is an outage, not an older daemon: staging locally would
+    /// leave the file out of the daemon's staged map and the submit would refuse its mention.
+    #[tokio::test]
+    async fn an_unreachable_daemon_refuses_a_file_instead_of_staging_it_here() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let daemon = Arc::new(DaemonClient::existing_only_at(
+            dir.path().join("daemon.sock"),
+            std::time::Duration::ZERO,
+        ));
+        let forward = ReferenceChatFileOp::Stage {
+            params: serde_json::json!({}),
+        };
+        let refusal = forwarded_file(&daemon, "local-pane", forward)
+            .await
+            .expect("an unanswered capability check is final");
+        assert_eq!(refusal.status, 503);
+        assert_eq!(wire_code(&refusal), "HOST_UNAVAILABLE");
     }
 
     #[test]
