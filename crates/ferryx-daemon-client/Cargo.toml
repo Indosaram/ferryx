@@ -21,6 +21,7 @@ ferryx-agent-control-proto = { path = "../ferryx-agent-control-proto" }
 ferryx-core = { path = "../ferryx-core" }
 ferryx-daemon-protocol = { path = "../ferryx-daemon-protocol" }
 ferryx-foundation = { path = "../ferryx-foundation" }
+ferryx-notify = { path = "../ferryx-notify" }
 ferryx-hub = { path = "../ferryx-hub" }
 ferryx-mail = { path = "../ferryx-mail" }
 ferryx-paired-host = { path = "../ferryx-paired-host" }
