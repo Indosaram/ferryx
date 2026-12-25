@@ -336,9 +336,8 @@ impl Hub {
         let report = notice_report(notice);
         let mut text = format!("{}\n{}", report.body, notice.text);
         let mut tx = self.pool.begin_write().await?;
-        // Approval buttons are Slack Block Kit JSON on Slack and an inline keyboard on Telegram
-        // (its rows stored where the blocks go); another platform posts the notice as text and
-        // its options are still answerable from the pane.
+        // The messenger's answer buttons (stored where the blocks go), or, without buttons, the
+        // options numbered in the notice text.
         let adapter = crate::chat::adapter::adapter_for(&session.platform);
         let mut blocks = None;
         if let (Some(adapter), Some(card)) = (adapter, notice.approval.as_ref()) {
