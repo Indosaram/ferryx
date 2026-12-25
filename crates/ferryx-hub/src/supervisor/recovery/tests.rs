@@ -136,6 +136,7 @@ impl RecoveryEscalations for Cards {
 #[derive(Default, Clone)]
 struct Stream {
     seq: u64,
+    reported_at_ms: Option<i64>,
     fault: Option<HealthKind>,
 }
 
@@ -193,11 +194,19 @@ impl World {
     }
     /// One typed event of `session`: a fault report when `report` names one, else activity.
     fn push(&self, session: &SessionRef, report: &str) {
-        let fault = typed_fault_of(report, self.now());
+        let now = self.now();
+        let fault = typed_fault_of(report, now);
         let mut streams = self.streams.lock().unwrap();
         let stream = streams.entry(session.clone()).or_default();
         stream.seq += 1;
+        stream.reported_at_ms = Some(now);
         stream.fault = fault;
+    }
+    /// The daemon publishes `session` again though its agent reported nothing: a lease renewal,
+    /// a repaint or a read mark.
+    fn republish(&self, session: &SessionRef) {
+        let mut streams = self.streams.lock().unwrap();
+        streams.entry(session.clone()).or_default().seq += 1;
     }
     fn ops(&self) -> Vec<String> {
         self.ops.lock().unwrap().clone()
@@ -224,6 +233,7 @@ impl World {
         } else {
             session.event_sequence = Some(stream.seq);
         }
+        session.agent_reported_at_ms = stream.reported_at_ms;
         if session.health.is_none() || stream.fault.is_some() {
             session.health = stream.fault;
         }
@@ -928,6 +938,35 @@ fn provider_working(state_since: i64) -> FleetSession {
 async fn quiet_until_stalled(rig: &Rig) {
     rig.sched.tick().await;
     rig.step(5 * MIN).await;
+}
+
+#[tokio::test]
+async fn lease_renewals_do_not_hide_a_stall() {
+    let rig = rig(vec![provider_working(T0 - 10 * MIN)], "thinking...");
+    rig.sched.tick().await;
+    for _ in 0..9 {
+        rig.world.republish(&rig.refs[0]);
+        rig.step(30_000).await;
+    }
+    assert!(rig.world.ops().is_empty(), "{:?}", rig.world.ops());
+    rig.world.republish(&rig.refs[0]);
+    rig.step(30_000).await;
+    assert_eq!(rig.world.ops().len(), 2, "{:?}", rig.world.ops());
+}
+
+#[tokio::test]
+async fn a_long_tool_call_that_still_repaints_the_screen_is_no_stall() {
+    let rig = rig(vec![provider_working(T0 - 10 * MIN)], "running a build");
+    rig.sched.tick().await;
+    for _ in 0..40 {
+        let now = rig.clock.0.load(Ordering::SeqCst);
+        rig.fleet.0.lock().unwrap()[0].screen_changed_at_ms = Some(now);
+        rig.step(30_000).await;
+    }
+    assert!(rig.world.ops().is_empty(), "{:?}", rig.world.ops());
+    // The screen freezes too: now it is a stall.
+    rig.step(5 * MIN).await;
+    assert_eq!(rig.world.ops().len(), 2, "{:?}", rig.world.ops());
 }
 
 #[tokio::test]

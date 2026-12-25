@@ -13,8 +13,8 @@ pub(super) struct Obs {
     pub kind: HealthKind,
     /// A typed event arrived since the baseline: evidence a resume produced something (H3).
     pub progress: bool,
-    /// When the hub first saw `seq`: the session's last typed activity.
-    pub last_event_ms: i64,
+    /// When the hub first saw the session's newest [`Activity`].
+    pub last_activity_ms: i64,
 }
 
 fn faulted(kind: &HealthKind) -> bool {
@@ -138,10 +138,16 @@ impl RecoveryScheduler {
                 continue;
             };
             let r = session.session_ref.clone();
-            let last_event_ms = match st.seen_seq.get(&r) {
-                Some((known, at)) if *known == seq => *at,
+            let reported_at_ms = session.agent_reported_at_ms;
+            let activity = Activity {
+                reported_at_ms,
+                unreported_seq: reported_at_ms.is_none().then_some(seq),
+                screen_changed_at_ms: session.screen_changed_at_ms,
+            };
+            let last_activity_ms = match st.activity.get(&r) {
+                Some((known, at)) if *known == activity => *at,
                 _ => {
-                    st.seen_seq.insert(r.clone(), (seq, now));
+                    st.activity.insert(r.clone(), (activity, now));
                     now
                 }
             };
@@ -157,7 +163,7 @@ impl RecoveryScheduler {
                             seq,
                             kind: HealthKind::Healthy,
                             progress: true,
-                            last_event_ms,
+                            last_activity_ms,
                         },
                     );
                 }
@@ -185,7 +191,7 @@ impl RecoveryScheduler {
             };
             let typed = TypedReading {
                 fresh_fault,
-                quiet_since_ms: Some(last_event_ms),
+                quiet_since_ms: Some(last_activity_ms),
             };
             let kind = self.deps.classifier.classify(&session, &typed, &rules, now);
             obs.insert(
@@ -195,7 +201,7 @@ impl RecoveryScheduler {
                     seq,
                     kind,
                     progress,
-                    last_event_ms,
+                    last_activity_ms,
                 },
             );
         }
@@ -270,7 +276,7 @@ impl RecoveryScheduler {
         for r in gone {
             st.sent.remove(&r);
             st.base.remove(&r);
-            st.seen_seq.remove(&r);
+            st.activity.remove(&r);
         }
     }
 

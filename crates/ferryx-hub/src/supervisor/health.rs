@@ -10,8 +10,9 @@
 //! is observe-only: the recovery scheduler never calls this for it.
 //!
 //! Precedence: a fresh typed fault (quota, then upstream), then stalled, then failed. A stall is
-//! a judgment, not a state (D4): provider-reported `working` whose typed event sequence has not
-//! moved for the `stallRestart` threshold.
+//! a judgment, not a state (D4): provider-reported `working` while neither the agent's own reports
+//! nor its screen has moved for the `stallRestart` threshold. A long silent tool call repaints the
+//! agent's timer, so an unmoving screen is what tells a hang from a slow build.
 //!
 //! A quota fault without a reset time yields `Quota { reset_at_ms: None }`; the recovery
 //! scheduler applies the `quotaResume` fallback, not the classifier.

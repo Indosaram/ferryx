@@ -143,6 +143,16 @@ struct Incident {
     choices: Vec<Choice>,
 }
 
+/// What moves while a session is alive: the agent's own report time and its screen. The event
+/// sequence also moves for lease renewals, so it stands in for the report time only for a peer
+/// too old to send one, whose session then never counts as stalled.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Activity {
+    reported_at_ms: Option<i64>,
+    unreported_seq: Option<u64>,
+    screen_changed_at_ms: Option<i64>,
+}
+
 #[derive(Default)]
 struct State {
     incidents: Vec<Incident>,
@@ -152,9 +162,9 @@ struct State {
     /// handled fault): only a typed fault reported after it is news, and only events after it
     /// are progress.
     base: HashMap<SessionRef, u64>,
-    /// The newest typed event sequence of each session and when the hub first saw it: the
-    /// quiet clock a stall is judged on.
-    seen_seq: HashMap<SessionRef, (u64, i64)>,
+    /// The newest activity of each session and when the hub first saw it: the quiet clock a
+    /// stall is judged on.
+    activity: HashMap<SessionRef, (Activity, i64)>,
     /// Every session in the fleet this pass, readable or not.
     present: HashSet<SessionRef>,
     /// Since when a tracked session has been missing from the fleet (L2).

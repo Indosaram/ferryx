@@ -641,8 +641,8 @@ pub struct TypedReading {
     /// A typed fault (the agent's own error/quota/rate-limit report, carried in
     /// [`FleetSession::health`]) that is news: its event arrived after the session's baseline.
     pub fresh_fault: bool,
-    /// When the hub first saw the session's current typed event sequence: the quiet clock a
-    /// stall is judged on. `None` before the first typed event.
+    /// When the hub first saw the session's newest agent report or screen change: the quiet clock
+    /// a stall is judged on. `None` before the first typed event.
     pub quiet_since_ms: Option<i64>,
 }
 
