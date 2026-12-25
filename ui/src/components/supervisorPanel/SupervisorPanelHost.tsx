@@ -30,7 +30,7 @@ import { SupervisorChatSurface, type ChatFeedEntry } from '../supervisorChat/Sup
 import { Button } from '../ui/button';
 import { LogLine } from './ActionLog';
 import { BlockerSummary } from './BlockerSummary';
-import { HandlingFeedCard, PausedNotice, SessionFeedCard } from './ChatFeedCards';
+import { HandlingFeedCard, PausedNotice, SessionFeedCard, UnsupervisedNotice } from './ChatFeedCards';
 import { SUPERVISOR_COPY, undoneNotice } from './copy';
 import { FeedbackLine, OverflowMenu, useLanePause, useSupervisorControls } from './controls';
 import { useDesktopSecretRequest } from './DesktopSecretRequest';
@@ -732,6 +732,7 @@ export function SupervisorPanelHost({
         {sidebarView.paused ? (
           <PausedNotice disabled={sidebarControls.pausing || readOnlySidebar} onResume={() => void sidebarControls.togglePause()} />
         ) : null}
+        {sidebarView.unsupervisedHosts ? <UnsupervisedNotice text={sidebarView.unsupervisedHosts} /> : null}
         <BlockerSummary blockers={sidebarView.blockers.filter((line) => line.kind === 'stalled')} onOpen={(ref) => actions.openSession(ref)} />
       </>
     );

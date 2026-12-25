@@ -350,6 +350,16 @@ describe("SupervisorPanelHost", () => {
     expect(actions.converse).not.toHaveBeenCalled();
   });
 
+  it("names the computers it does not supervise in the sidebar chat", async () => {
+    renderHost({ ...panelSnapshotFixture, unsupervisedHosts: ["Lab"] }, {}, {
+      layout: "sidebar",
+      chatClient: createSupervisorChatClient(createFakeChatTransport()),
+      voicePort: null,
+    });
+    const surface = await screen.findByTestId("supervisor-chat-surface");
+    expect(within(surface).getByTestId("unsupervised-notice")).toHaveTextContent("Lab");
+  });
+
   it("lists a held draft and a goal in the sidebar chat, with their controls", async () => {
     act(() =>
       setSupervisorSnapshotForTest({

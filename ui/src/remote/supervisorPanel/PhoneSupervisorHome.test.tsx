@@ -385,6 +385,18 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
     expect(lastSurface()?.revoked).toBe(true);
   });
 
+  it("names the computers it does not supervise in the wide chat", () => {
+    render(
+      <WidePanel
+        state={{ kind: "ready", snapshot: { ...panelSnapshotFixture, unsupervisedHosts: ["Lab"] } }}
+        now={NOW}
+        actions={actionsMock()}
+        chat={chatInputs([fakeMachine("mach-holder", "Studio", {})], "mach-holder")}
+      />,
+    );
+    expect(within(screen.getByTestId("chat-surface")).getByTestId("unsupervised-notice")).toHaveTextContent("Lab");
+  });
+
   it("shows what waits, stops, undoes, pauses and resumes from the wide chat", async () => {
     const actions = actionsMock({ undo: vi.fn(async () => ({ ok: false, stale: false, message: "It was already reopened." }) as const) });
     const wide = (paused: boolean) => (

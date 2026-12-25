@@ -8,7 +8,7 @@ import { useEffect, useMemo, type ReactNode } from "react";
 import type { ChatFeedEntry } from "../../components/supervisorChat/SupervisorChatSurface";
 import { ActionLog, LogLine } from "../../components/supervisorPanel/ActionLog";
 import { BlockerSummary } from "../../components/supervisorPanel/BlockerSummary";
-import { HandlingFeedCard, PausedNotice, SessionFeedCard } from "../../components/supervisorPanel/ChatFeedCards";
+import { HandlingFeedCard, PausedNotice, SessionFeedCard, UnsupervisedNotice } from "../../components/supervisorPanel/ChatFeedCards";
 import { FeedbackLine, OverflowMenu, useSupervisorControls } from "../../components/supervisorPanel/controls";
 import { SUPERVISOR_COPY, undoneNotice } from "../../components/supervisorPanel/copy";
 import { LiveDecision } from "../../components/supervisorPanel/LiveDecision";
@@ -163,6 +163,7 @@ export function WidePanel({
           <>
             <FeedbackLine feedback={feedback} />
             {view.paused ? <PausedNotice disabled={pausing} onResume={() => void togglePause()} /> : null}
+            {view.unsupervisedHosts ? <UnsupervisedNotice text={view.unsupervisedHosts} /> : null}
             <BlockerSummary blockers={view.blockers.filter((line) => line.kind === "stalled")} onOpen={actions.openSession} />
           </>
         }
