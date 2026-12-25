@@ -2296,8 +2296,8 @@ pub(crate) async fn run_admitted_turn(
     if supervised {
         return;
     }
-    // The owner is never answered by omo: a message of his that the supervisor did not take (a
-    // slash-command turn, or no supervisor owner set up for him) gets a typed refusal instead.
+    // The owner is never answered by omo: a message of his that the supervisor did not take (no
+    // supervisor owner set up for him) gets a typed refusal instead.
     if is_owner(config, pool, &admitted.user).await {
         super::slack_supervisor::refuse_owner_route(pool, &admitted).await;
         return;

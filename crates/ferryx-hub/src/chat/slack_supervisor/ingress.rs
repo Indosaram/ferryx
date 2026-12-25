@@ -591,21 +591,15 @@ pub async fn refuse_without_engine(pool: &SqlitePool, admitted: &Admitted) -> bo
     true
 }
 
-/// The owner's message the supervisor cannot take on this path: a slash-command turn.
-pub const OWNER_SLASH_NOTICE: &str = "SUPERVISOR_OWNER_ROUTE: your messages are answered by your supervisor, and a slash-command turn does not reach it, so nothing was started. Send it as a DM, or mention the bot in a thread.";
-
 /// The owner's message on a hub that has no supervisor owner for him.
 pub const OWNER_NOT_SET_UP_NOTICE: &str = "SUPERVISOR_NOT_SET_UP: your messages are answered by your supervisor, but this hub has no supervisor owner for you yet, so nothing was started. Run `ferryx hub setup` (or the desktop Supervisor setup) first.";
 
 /// Answers the owner's message that no supervisor route took ([`route_owner`] read it as not
-/// the supervisor's: a slash-command turn has no event, or no supervisor owner principal
-/// matches him) with a typed notice in its thread. omo never answers the owner.
+/// the supervisor's: no supervisor owner principal matches him) with the setup notice in its
+/// thread. The owner's slash-command turns do not come here: they start in his supervisor
+/// conversation.
 pub async fn refuse_owner_route(pool: &SqlitePool, admitted: &Admitted) {
-    let team = team_of(admitted);
-    let notice = match owner_principal(pool, team.as_deref(), &admitted.user).await {
-        Some(_) => OWNER_SLASH_NOTICE,
-        None => OWNER_NOT_SET_UP_NOTICE,
-    };
+    let notice = OWNER_NOT_SET_UP_NOTICE;
     let storage_key = admitted.key.storage_key();
     persist_session(pool, &admitted.key).await;
     if let Err(error) = super::transcript::record(pool, &storage_key, "assistant", notice).await {

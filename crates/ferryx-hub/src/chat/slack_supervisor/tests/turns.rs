@@ -227,56 +227,22 @@ async fn without_an_engine_the_owner_gets_the_notice_on_every_hub_and_a_stranger
     assert!(!refuse_without_engine(&pool, &stranger).await);
 }
 
-/// A slash-command turn (`/omo-thread` with a starter, `/omo-steer`) has no Slack event, so
-/// no supervisor route takes it. For the owner it never becomes an omo turn, engine or not:
-/// he gets the typed route notice, and with no supervisor owner set up for him the setup
-/// notice. A stranger's slash turn is not refused (it keeps its omo turn).
+/// The owner's slash-command turn (`/omo-thread` with a starter, `/omo-steer`) has no Slack
+/// event; it starts in his supervisor conversation and the core answers it.
 #[tokio::test]
-async fn an_owner_slash_turn_never_runs_omo_and_gets_a_typed_notice() {
-    let config = slack_config(false);
-    let slash = |user: &str, channel: &str, ts: &str| crate::chat::slack_turn::Admitted {
-        key: crate::chat::session::SessionKey::new("slack", Some("T1"), channel, Some(ts), user),
-        channel: channel.into(),
-        reply_thread: Some(ts.into()),
-        message_ts: ts.into(),
-        user: user.into(),
-        text: WORK.into(),
-        files: Vec::new(),
-        event: Value::Null,
-        dm: false,
-        bot_user: String::new(),
-    };
-    for (set_up, with_engine, channel, notice) in [
-        (true, false, "C-slash-1", OWNER_SLASH_NOTICE),
-        (true, true, "C-slash-2", OWNER_SLASH_NOTICE),
-        (false, false, "C-slash-3", OWNER_NOT_SET_UP_NOTICE),
-    ] {
-        let pool = if set_up {
-            owner_pool().await.0
-        } else {
-            crate::storage::memory().await.unwrap()
-        };
-        let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
-        let fake: Arc<dyn Conversation> = FakeConversation::new(&pool, false, "should not run");
-        let turn = handle(&config, &pool, slash("UOWNER", channel, "8101.000001"));
-        let handled = with_test_api(base, "xoxb-test".into(), async {
-            if with_engine {
-                TEST_CONVERSATION.scope(fake, turn).await
-            } else {
-                turn.await
-            }
-        })
-        .await;
-        assert!(handled, "{channel}");
-        let posts = posted(&calls);
-        assert_eq!(
-            posts.len(),
-            1,
-            "only the notice, no omo turn or status: {posts:?}"
-        );
-        assert_eq!(posts[0]["text"], notice, "{channel}");
-        assert_eq!(goals(&pool).await, 0);
-    }
+async fn an_owner_slash_turn_is_answered_by_the_core() {
+    let (pool, _, _) = owner_pool().await;
+    let fake: Arc<dyn Conversation> = FakeConversation::new(&pool, false, "the core's answer");
+    let key = crate::chat::session::SessionKey::new(
+        "slack",
+        Some("T1"),
+        "C-slash",
+        Some("8101.000001"),
+        "UOWNER",
+    );
+    let turn = crate::chat::slack_turn::run_dashboard_turn(&pool, key, WORK.into());
+    let answer = TEST_CONVERSATION.scope(fake, turn).await;
+    assert_eq!(answer, "the core's answer");
 }
 
 /// An installation set up before the hub knew its Slack owner has a `local:<account>` owner

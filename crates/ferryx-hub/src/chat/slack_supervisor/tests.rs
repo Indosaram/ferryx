@@ -22,7 +22,6 @@ use crate::chat::slack_turn::{admit, handle, AllowBots};
 use crate::chat::slack_web::mock::{serve_scripted, Calls};
 use crate::lanes::state::{insert_lane, transition as transition_lane, LaneStatus};
 use crate::supervisor::work_call::WorkerPreference;
-use crate::meta::omo_client::OmoClientConfig;
 use crate::supervisor::{
     bind_channel, bind_project_host, create_project, ensure_identity, ChannelAddress,
 };
@@ -227,7 +226,6 @@ impl Conversation for FakeConversation {
 
 fn slack_config(allow_all_users: bool) -> SlackTurnConfig {
     SlackTurnConfig {
-        omo: OmoClientConfig::new("ws://127.0.0.1:9"),
         allowed_users: vec!["UOWNER".into()],
         free_channels: Vec::new(),
         allowed_channels: Vec::new(),
