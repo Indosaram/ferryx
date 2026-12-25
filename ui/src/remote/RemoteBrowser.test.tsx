@@ -167,7 +167,7 @@ afterEach(() => {
   MockWebSocket.instances = [];
 });
 
-async function establishStreaming(ws: MockWebSocket) {
+async function establishStreaming(ws: MockWebSocket, supportedCommands = ["navigate"]) {
   await act(async () => {
     ws.onmessage?.({
       data: JSON.stringify({
@@ -177,7 +177,7 @@ async function establishStreaming(ws: MockWebSocket) {
         browserServiceEpoch: "1",
         desktopEpoch: "1",
         protocolVersion: 1,
-        supportedCommands: ["navigate"],
+        supportedCommands,
       }),
     });
     await drainAsync();
@@ -1056,6 +1056,61 @@ describe("RemoteBrowser component", () => {
     expect(ws).toBeDefined();
     // Exactly 1 WebSocket client created (no duplicate client from RemoteBrowser inside Workspace)
     expect(MockWebSocket.instances.length).toBe(1);
+  });
+
+  it("sends a click after the text typed before it and before the text typed after it", async () => {
+    render(<RemoteBrowserWorkspace baseUrl="http://localhost:8080" browserId="b1" deviceToken="mock-token" directInput />);
+    const ws = await waitForSocket(0);
+    await establishStreaming(ws, ["click", "scroll", "insertText", "keypress"]);
+    await act(async () => {
+      ws.onmessage?.({ data: encodeFrame(makeTestFrame(1)).buffer });
+    });
+    await act(async () => {
+      fireEvent.load(screen.getByAltText("Remote browser stream"));
+    });
+    const viewport = screen.getByTestId("remote-browser-viewport");
+    vi.spyOn(viewport, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 640, 400));
+
+    const sent = (type: string) =>
+      ws.sentMessages.map((message) => JSON.parse(message as string)).filter((message) => message.type === type);
+    const commands = () => sent("browserCommand").map(({ command, params }) => params.text ?? command);
+    const type = (value: string) =>
+      act(async () => {
+        fireEvent.input(screen.getByTestId("remote-browser-keyboard"), { target: { value } });
+        await drainAsync();
+      });
+    const reply = (message: Record<string, unknown>) =>
+      act(async () => {
+        ws.onmessage?.({ data: JSON.stringify(message) });
+        await vi.advanceTimersByTimeAsync(100);
+      });
+    const answerCommand = () => reply({ type: "browserResult", requestId: sent("browserCommand").slice(-1)[0].requestId, result: { ok: true } });
+
+    vi.useFakeTimers();
+    try {
+      await type("a");
+      await reply({
+        type: "browserDriverClaimed",
+        requestId: sent("browserDriverClaim")[0].requestId,
+        leaseEpoch: "10",
+        expiresAt: Date.now() + 15000,
+      });
+      await type("b");
+      await act(async () => {
+        fireEvent.click(viewport, { clientX: 320, clientY: 200 });
+        await drainAsync();
+      });
+      await type("c");
+      expect(commands()).toEqual(["a"]);
+      await answerCommand();
+      expect(commands()).toEqual(["a", "b"]);
+      await answerCommand();
+      expect(commands()).toEqual(["a", "b", "click"]);
+      await answerCommand();
+      expect(commands()).toEqual(["a", "b", "click", "c"]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("validates documentGeneration and viewportRevision in driver mutation commands (P1-10)", async () => {

@@ -15,7 +15,7 @@ import {
 } from "./RemoteBrowser";
 import { RemoteBrowserControls } from "./RemoteBrowserControls";
 import { reconcileMapRevision, type BrowserSubscribeOptions } from "./browserProtocol";
-import { createRemoteInputQueue, type RemoteInput } from "./remoteInputQueue";
+import { createRemoteInputQueue } from "./remoteInputQueue";
 import { useRemoteBrowser, type UseRemoteBrowserOptions } from "./useRemoteBrowser";
 import { useRemoteBrowserDriver } from "./useRemoteBrowserDriver";
 import { userFacingError } from "./userFacingError";
@@ -204,28 +204,26 @@ export const RemoteBrowserWorkspace: React.FC<RemoteBrowserWorkspaceProps> = ({
   const latestQueuedRevRef = useRef<Map<string, number>>(new Map());
 
   // Wire point click with normalized (u, v) coordinates when in driving mode
-  const lastClickRef = useRef<Promise<unknown>>(Promise.resolve());
   const handlePointClick = (point: RemoteBrowserPointClickEvent) => {
     if (!canPointClick || !pointClickEnabled) return;
-    if (driver.driverState === "driving") return (lastClickRef.current = clickPoint(point));
-    if (directInput && driver.driverState === "viewing") return (lastClickRef.current = driver.claim().then(() => clickPoint(point)));
+    // Text typed before a click belongs to the old field, text typed after it to the clicked one.
+    if (directInput) return inputQueue.run(async () => ((await takeControl()) ? clickPoint(point) : undefined));
+    if (driver.driverState === "driving") return clickPoint(point);
   };
   const supportsInput = ["scroll", "insertText"].every((command) => hello?.supportedCommands?.includes(command));
-  const sendInput = async (input: RemoteInput) => {
-    // Typing right after a click belongs to the field that click focuses.
-    await lastClickRef.current.catch(() => undefined);
-    const { driverState, claim, input: send } = driverRef.current;
-    if (driverState === "viewing") await claim();
-    else if (driverState !== "driving") return;
-    await send(input);
-  };
   const driverRef = useRef(driver);
   driverRef.current = driver;
-  const sendInputRef = useRef(sendInput);
-  sendInputRef.current = sendInput;
-  const [queueInput] = useState(() =>
+  /** Claims the page when nobody drives it; false when someone else does. */
+  const takeControl = async () => {
+    const { driverState, claim } = driverRef.current;
+    if (driverState === "viewing") await claim();
+    return driverState === "viewing" || driverState === "driving";
+  };
+  const [inputQueue] = useState(() =>
     createRemoteInputQueue(
-      (input) => sendInputRef.current(input),
+      async (input) => {
+        if (await takeControl()) await driverRef.current.input(input);
+      },
       (err) => setActionError(err instanceof Error ? err : new Error(String(err))),
     ),
   );
@@ -560,7 +558,7 @@ export const RemoteBrowserWorkspace: React.FC<RemoteBrowserWorkspaceProps> = ({
         session={session}
         controls={controls}
         onPointClick={handlePointClick}
-        onInput={directInput && supportsInput ? queueInput : undefined}
+        onInput={directInput && supportsInput ? inputQueue.push : undefined}
         onShowOnComputer={canShowOnComputer ? () => surfaceAction(driver.show()) : undefined}
       />
     </div>
