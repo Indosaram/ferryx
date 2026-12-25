@@ -604,6 +604,16 @@ impl AgentCore {
                 {
                     let models = self.host.models(&choice.harness).await;
                     let Some(model) = models.into_iter().next() else {
+                        // Setup asks the owner to choose one from this.
+                        if let Err(error) = write_meta(
+                            &self.pool,
+                            super::setup::MODEL_REQUIRED_KEY,
+                            &choice.harness,
+                        )
+                        .await
+                        {
+                            tracing::warn!(%error, "the missing core model was not recorded");
+                        }
                         return Err(Failure {
                             code: MODEL_REQUIRED,
                             reason: format!(
