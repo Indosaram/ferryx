@@ -1,15 +1,15 @@
-//! Owner memory continuity through the native mhc memory (todo 15).
+//! Owner memory requests over hub storage, the same whatever harness is the core.
 //!
-//! mhc owns learning, recall, correction, forgetting and replay suppression. The hub keeps
-//! only provenance: the original owner message behind each request, its adapter and source
-//! message id, and the opaque mhc receipt it produced (`supervisor_memory_sources`, 0023).
+//! The hub stores what it knows about its owner ([`super::owner_memory`]) and, per request,
+//! its provenance: the original owner message, its adapter and source message id, and the
+//! receipt it produced (`supervisor_memory_sources`, 0023). A receipt id is the memory's id.
 //!
-//! - `teach` sends one owner-authored item to the engine's `memory_receipts` teach, idempotent
-//!   by the source id `<adapter>:<requestId>`; with `replaces` it is a `memory_correct` of that
-//!   receipt instead. A project-scoped item names the project by its repository identity,
-//!   never a host path, so it applies in every worktree and on every host of the project.
-//! - `forget` closes a receipt with `memory_forget`; mhc records the suppression, so replaying
-//!   an old transcript never teaches the item again.
+//! - `teach` stores one owner-authored item, idempotent by the source id
+//!   `<adapter>:<requestId>`; with `replaces` it replaces that receipt. A project-scoped item
+//!   names the project by its repository identity, never a host path, so it applies in every
+//!   worktree and on every host of the project.
+//! - `forget` removes a memory and records the suppression, so replaying or re-importing old
+//!   text never stores it again. Teaching it again lifts the suppression.
 //! - Owner-authored channel text is appended to the durable owner-message log
 //!   ([`queue_owner_text`], state [`super::owner_memory::QUEUED`]) without its task-only lines
 //!   ([`split_task_only`]) and never with quoted, forwarded, worker or supervisor text: callers
@@ -20,21 +20,207 @@
 //! - A task-only exception is task context for one goal: it is appended to that goal's
 //!   instruction and never reaches learning.
 use std::sync::Arc;
+use std::time::Duration;
 
+use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
+use super::core_agent::SupervisorCore;
+use super::memory_import::looks_like_secret;
+use super::owner_memory::{self, MemoryKind, NewMemory, SOURCE_OWNER};
 use super::request::{RequestContext, RequestFailure};
-use super::{identity_of, ChannelProvider, SupervisorIdentity};
-use crate::meta::mhc_supervisor::{IngestOutcome, MemoryRequestError, OwnerMemory};
+use super::{identity_of, ChannelProvider, SupervisorError, SupervisorIdentity};
+use crate::meta::mhc_fault::SupervisorFault;
 
-/// No memory engine is reachable from this process (the MCP server and CLI never run one).
+/// How long one learning turn on the core may take.
+const LEARN_DEADLINE: Duration = Duration::from_secs(120);
+
+/// The owner memory requests [`OwnerMemory::memory_request`] answers.
+pub const OWNER_MEMORY_REQUESTS: [&str; 3] = ["memory_receipts", "memory_forget", "memory_correct"];
+
+/// Why an owner memory request did not answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryRequestError {
+    /// Refused with a typed code (`receipt_not_found`, `invalid_request`, ...). Not retried.
+    Refused { code: String, message: String },
+    /// The memory could not be reached.
+    Fault(SupervisorFault),
+}
+
+impl std::fmt::Display for MemoryRequestError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused { code, message } => write!(formatter, "{code}: {message}"),
+            Self::Fault(fault) => write!(formatter, "{}: {fault}", fault.code()),
+        }
+    }
+}
+
+/// What an owner ingest did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IngestOutcome {
+    Learned {
+        reply: String,
+    },
+    /// The source message was already ingested; nothing was sent.
+    Duplicate,
+}
+
+/// Owner memory as the hub's request service and digest use it.
+#[async_trait]
+pub trait OwnerMemory: Send + Sync {
+    /// One of [`OWNER_MEMORY_REQUESTS`].
+    async fn memory_request(&self, name: &str, data: Value) -> Result<Value, MemoryRequestError>;
+    /// Authenticated owner-authored text for learning, once per source message.
+    async fn ingest_owner_text(
+        &self,
+        source_message_id: &str,
+        text: &str,
+    ) -> Result<IngestOutcome, SupervisorFault>;
+}
+
+/// Owner memory in hub storage; learning turns run on the configured core.
+pub struct HubMemory {
+    pool: SqlitePool,
+}
+
+impl HubMemory {
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+
+    pub fn shared(pool: SqlitePool) -> Arc<dyn OwnerMemory> {
+        Arc::new(Self::new(pool))
+    }
+
+    /// Stores what the owner said to remember; returns the receipt id and whether it is new.
+    async fn teach_text(
+        &self,
+        source_id: &str,
+        text: &str,
+    ) -> Result<(String, bool), MemoryRequestError> {
+        let text = text.trim();
+        if text.is_empty() || looks_like_secret(text) {
+            return Err(refused(
+                "invalid_request",
+                "empty or credential-shaped text is never stored",
+            ));
+        }
+        let text: String = text.chars().take(owner_memory::MAX_TEXT_CHARS).collect();
+        owner_memory::allow_again(&self.pool, &text)
+            .await
+            .map_err(storage)?;
+        let kind = if owner_memory::is_preference(&text) {
+            MemoryKind::Preference
+        } else {
+            MemoryKind::Fact
+        };
+        let item = NewMemory {
+            kind,
+            text: &text,
+            source: SOURCE_OWNER,
+            source_ref: source_id,
+            project_id: None,
+        };
+        let new = owner_memory::remember(&self.pool, item)
+            .await
+            .map_err(storage)?;
+        Ok((owner_memory::memory_id(&text), new))
+    }
+
+    async fn forget_receipt(&self, receipt_id: &str) -> Result<bool, MemoryRequestError> {
+        owner_memory::forget(&self.pool, receipt_id)
+            .await
+            .map_err(storage)?
+            .ok_or_else(|| refused("receipt_not_found", "no memory has this id"))
+    }
+}
+
+fn refused(code: &str, message: &str) -> MemoryRequestError {
+    MemoryRequestError::Refused {
+        code: code.to_owned(),
+        message: message.to_owned(),
+    }
+}
+
+fn storage(error: SupervisorError) -> MemoryRequestError {
+    refused("memory_storage_failed", &error.to_string())
+}
+
+fn field<'a>(data: &'a Value, name: &str) -> Result<&'a str, MemoryRequestError> {
+    data.get(name)
+        .and_then(Value::as_str)
+        .ok_or_else(|| refused("invalid_request", &format!("{name} is required")))
+}
+
+#[async_trait]
+impl OwnerMemory for HubMemory {
+    async fn memory_request(&self, name: &str, data: Value) -> Result<Value, MemoryRequestError> {
+        match name {
+            "memory_receipts" if data["action"] == "teach" => {
+                let (id, new) = self
+                    .teach_text(field(&data, "sourceId")?, field(&data, "text")?)
+                    .await?;
+                Ok(json!({"receipt": {"receiptId": id, "state": "active"}, "changed": new}))
+            }
+            "memory_receipts" if data["action"] == "list" => {
+                let limit = data["limit"].as_i64().unwrap_or(100);
+                let receipts: Vec<Value> = owner_memory::newest(&self.pool, limit)
+                    .await
+                    .map_err(storage)?
+                    .into_iter()
+                    .map(|(id, kind, text)| {
+                        json!({"receiptId": id, "state": "active", "kind": kind, "text": text})
+                    })
+                    .collect();
+                Ok(json!({ "receipts": receipts }))
+            }
+            "memory_forget" => {
+                let id = field(&data, "receiptId")?;
+                let changed = self.forget_receipt(id).await?;
+                Ok(json!({"receipt": {"receiptId": id, "state": "forgotten"}, "changed": changed}))
+            }
+            "memory_correct" => {
+                let old = field(&data, "receiptId")?;
+                let (id, _) = self
+                    .teach_text(field(&data, "sourceId")?, field(&data, "replacement")?)
+                    .await?;
+                if id != old {
+                    self.forget_receipt(old).await?;
+                }
+                Ok(json!({
+                    "receipt": {"receiptId": id, "state": "active"},
+                    "changed": id != old,
+                    "corrected": old,
+                }))
+            }
+            _ => Err(refused("invalid_request", "not an owner memory request")),
+        }
+    }
+
+    async fn ingest_owner_text(
+        &self,
+        _source_message_id: &str,
+        text: &str,
+    ) -> Result<IngestOutcome, SupervisorFault> {
+        let core = super::core_agent::installed().ok_or_else(|| {
+            SupervisorFault::not_running("no supervisor core is running in this process")
+        })?;
+        let reply = core
+            .decide(text, LEARN_DEADLINE)
+            .await
+            .map_err(|error| SupervisorFault::provider(&error.to_string()))?;
+        Ok(IngestOutcome::Learned { reply })
+    }
+}
+
+/// No owner memory is reachable from this process (the MCP server and CLI serve none).
 pub const MEMORY_UNAVAILABLE: &str = "MEMORY_UNAVAILABLE";
-/// A forget or correction could not remove every restatement; mhc recorded the suppression and
-/// kept the receipt open (409).
+/// A forget or correction could not remove every restatement; the receipt stays open (409).
 pub const MEMORY_CONTENT_RETAINED: &str = "MEMORY_CONTENT_RETAINED";
-/// The engine refused a memory request with a code the hub does not map.
+/// A memory request was refused with a code the hub does not map.
 pub const MEMORY_REFUSED: &str = "MEMORY_REFUSED";
 
 /// Line prefixes an owner uses to mark text as an exception for this one task. Such a line is
@@ -375,7 +561,7 @@ pub async fn teach(
     }))
 }
 
-/// `forget`: closes one receipt; mhc suppresses replay of its content.
+/// `forget`: closes one receipt and suppresses replay of its content.
 pub async fn forget(
     pool: &SqlitePool,
     context: &RequestContext,
@@ -427,7 +613,7 @@ pub async fn forget(
     }))
 }
 
-/// The engine's receipts, newest last, each with the hub's provenance of the request that
+/// The memory's receipts, each with the hub's provenance of the request that
 /// produced it (adapter, source message id, original text) and of the request that closed it.
 pub async fn receipts(
     pool: &SqlitePool,

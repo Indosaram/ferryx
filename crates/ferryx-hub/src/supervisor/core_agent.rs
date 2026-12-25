@@ -467,10 +467,13 @@ impl AgentCore {
                 .running
                 .as_ref()
                 .is_some_and(|running| running.request_id == turn.request.request_id);
+        // Every core gets the same owner memory, whatever it remembers itself.
+        let message =
+            super::owner_memory::conversation_message(&self.pool, &turn.request.message).await;
         let message = if restarted {
-            format!("{RESTARTED}\n\n{}", turn.request.message)
+            format!("{RESTARTED}\n\n{message}")
         } else {
-            turn.request.message.clone()
+            message
         };
         if state.harness == choice.harness
             && state.cwd == turn.cwd

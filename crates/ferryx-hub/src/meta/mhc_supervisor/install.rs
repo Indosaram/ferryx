@@ -117,11 +117,6 @@ pub fn poke_installed_lead() {
     }
 }
 
-/// The installed supervisor as the request service's native owner memory.
-pub fn installed_memory() -> Option<Arc<dyn OwnerMemory>> {
-    installed().map(|supervisor| Arc::new(supervisor) as Arc<dyn OwnerMemory>)
-}
-
 /// [`MhcSupervisor::engine_snapshot`] of the engine installed in this process, or
 /// [`SupervisorFault::NotRunning`] when this process owns none.
 pub async fn installed_engine_snapshot() -> Result<Value, SupervisorFault> {

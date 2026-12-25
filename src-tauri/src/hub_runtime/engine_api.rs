@@ -357,7 +357,7 @@ pub async fn supervisor_request(
         adapter: caller.adapter(),
         channel_binding_id: None,
         control,
-        memory: ferryx_hub::meta::mhc_supervisor::installed_memory(),
+        memory: Some(ferryx_hub::supervisor::memory::HubMemory::shared(pool.clone())),
         runtime: generation_runtime(),
     };
     let writes = request_writes(&envelope);
@@ -478,7 +478,7 @@ pub async fn supervisor_converse(
         adapter: caller.adapter(),
         channel_binding_id: None,
         control: None,
-        memory: ferryx_hub::meta::mhc_supervisor::installed_memory(),
+        memory: Some(ferryx_hub::supervisor::memory::HubMemory::shared(pool.clone())),
         runtime: generation_runtime(),
     };
     let announce = || {
@@ -541,7 +541,7 @@ pub async fn supervisor_memory(
         adapter: caller.adapter(),
         channel_binding_id: None,
         control: None,
-        memory: ferryx_hub::meta::mhc_supervisor::installed_memory(),
+        memory: Some(ferryx_hub::supervisor::memory::HubMemory::shared(pool.clone())),
         runtime: generation_runtime(),
     };
     let receipts = request::memory_receipts(&pool, &context).await;
