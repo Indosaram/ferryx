@@ -225,7 +225,7 @@ export function AccountSection({
     setAccountOriginError(null);
     if (result.origin === accountOrigin) return;
     storeAccountOrigin(result.origin);
-    endAccountSession(accountOrigin, { forgetAccountHosts: true });
+    handleSignOut();
     setConfiguredOrigin(result.origin);
     setAccountOriginDraft(result.origin);
   };

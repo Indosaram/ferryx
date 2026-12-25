@@ -144,6 +144,10 @@ describe("AccountSection", () => {
 
     expect(screen.getByRole("textbox", { name: "Account server URL" })).toHaveValue("https://account.selfhost.example");
     expect(calls.filter(({ url }) => url.startsWith("https://account.selfhost.example"))).toEqual([]);
+    expect(calls).toContainEqual({
+      url: `${DEFAULT_RELAY_ORIGIN}/api/account/v1/logout`,
+      authorization: "Bearer old-account-token",
+    });
     expect(screen.queryByText("Account Active")).toBeNull();
     expect(invokeMock).toHaveBeenCalledWith("paired_host_adopt_account_session", {
       accountOrigin: DEFAULT_RELAY_ORIGIN,

@@ -246,6 +246,7 @@ mod native_transport_tests {
     }
 }
 
+use super::account_reconcile::AccountSessionFence;
 use super::direct_connect::stop_direct;
 use super::direct_route::GLOBAL_DIRECT_ROUTES;
 use super::inventory::{
@@ -917,7 +918,24 @@ impl PairedHostService {
         })
     }
     pub async fn redeem_grant(&self, request: RedeemGrantRequest) -> Result<HostView> {
-        let host = tokio::time::timeout(Duration::from_secs(45), self.redeem_inner(request))
+        self.redeem_within_deadline(request, None).await
+    }
+    /// [`Self::redeem_grant`] for a pass of the account reconcile: nothing is stored once
+    /// `session` has ended.
+    pub(super) async fn redeem_account_grant(
+        &self,
+        request: RedeemGrantRequest,
+        session: AccountSessionFence,
+    ) -> Result<HostView> {
+        self.redeem_within_deadline(request, Some(session)).await
+    }
+    async fn redeem_within_deadline(
+        &self,
+        request: RedeemGrantRequest,
+        session: Option<AccountSessionFence>,
+    ) -> Result<HostView> {
+        let redeem = self.redeem_inner(request, session);
+        let host = tokio::time::timeout(Duration::from_secs(45), redeem)
             .await
             .map_err(|_| ServiceError {
                 code: "TIMEOUT".into(),
@@ -1035,7 +1053,11 @@ impl PairedHostService {
             .await?;
         Ok(self.announce_paired(host).await)
     }
-    async fn redeem_inner(&self, request: RedeemGrantRequest) -> Result<HostView> {
+    async fn redeem_inner(
+        &self,
+        request: RedeemGrantRequest,
+        account_session: Option<AccountSessionFence>,
+    ) -> Result<HostView> {
         use super::secure_http::SecureHttpSession;
         let origin = self.origin(&request.relay_origin)?;
         let host_id = inventory::host_key(&origin, &request.machine_id)?;
@@ -1141,9 +1163,20 @@ impl PairedHostService {
                 if store.generation_snapshot()?.get(&host_id) != snapshot.get(&host_id) {
                     return Err(InventoryError::StaleGeneration);
                 }
-                store.pair_attached(&pairing, device_id, attach)
+                // Checked under the store lock: a sign-out ends the session before it takes the
+                // snapshot it prunes, so a row is either in that snapshot or refused here.
+                if account_session.is_some_and(|session| !session.is_current()) {
+                    return Ok(None);
+                }
+                store.pair_attached(&pairing, device_id, attach).map(Some)
             })
-            .await?;
+            .await?
+            .ok_or_else(|| {
+                ServiceError::new(
+                    "ACCOUNT_SESSION_ENDED",
+                    "the account signed out while this host was being paired",
+                )
+            })?;
         self.adopt_advertised_origins(host_id_for_origins, host.generation, advertised_origins)
             .await;
         Ok(host)
