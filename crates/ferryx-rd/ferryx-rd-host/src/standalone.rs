@@ -78,7 +78,8 @@ struct Cli {
     service_run: bool,
 
     /// Install or update the FerryxMic virtual microphone from this INF and exit
-    /// (Windows, elevated). Running it again updates the driver in place.
+    /// (Windows, elevated). Running it again updates the driver in place. Exits 25
+    /// when Windows must restart to finish, like --uninstall-mic-driver.
     #[arg(long, value_name = "INF", conflicts_with = "uninstall_mic_driver")]
     install_mic_driver: Option<std::path::PathBuf>,
 
@@ -132,24 +133,33 @@ where
     }
 }
 
-/// Ends a `--install-mic-driver` / `--uninstall-mic-driver` run. The process
-/// that asked for it usually started it elevated and can read nothing but the
-/// exit status, so a failure exits with its kind's
+/// What a `--install-mic-driver` / `--uninstall-mic-driver` run did and whether
+/// Windows must restart to finish it, or why it failed.
+#[cfg(any(target_os = "windows", test))]
+type MicDriverChange = std::result::Result<(String, bool), crate::virtual_mic::MicInstallError>;
+
+/// Exit status of a mic driver run. The process that asked for it usually
+/// started it elevated and can read nothing else, so a failure and a pending
+/// restart both exit with their kind's
 /// [`crate::virtual_mic::MicInstallError::exit_code`].
-#[cfg(target_os = "windows")]
-fn finish_mic_driver_change(
-    outcome: std::result::Result<String, crate::virtual_mic::MicInstallError>,
-) -> ! {
+#[cfg(any(target_os = "windows", test))]
+fn mic_driver_exit_status(outcome: &MicDriverChange) -> i32 {
     match outcome {
-        Ok(text) => {
-            println!("{text}");
-            std::process::exit(0)
-        }
-        Err(error) => {
-            eprintln!("{} ({error})", error.code());
-            std::process::exit(error.exit_code())
-        }
+        Ok((_, false)) => 0,
+        Ok((_, true)) => crate::virtual_mic::MicInstallError::RestartRequired.exit_code(),
+        Err(error) => error.exit_code(),
     }
+}
+
+/// Ends a `--install-mic-driver` / `--uninstall-mic-driver` run.
+#[cfg(target_os = "windows")]
+fn finish_mic_driver_change(outcome: MicDriverChange) -> ! {
+    let status = mic_driver_exit_status(&outcome);
+    match outcome {
+        Ok((text, _)) => println!("{text}"),
+        Err(error) => eprintln!("{} ({error})", error.code()),
+    }
+    std::process::exit(status)
 }
 
 #[cfg(target_os = "windows")]
@@ -207,13 +217,13 @@ where
         if let Some(inf) = cli.install_mic_driver.as_deref() {
             finish_mic_driver_change(
                 crate::virtual_mic_windows::install_mic_driver(inf)
-                    .map(|outcome| outcome.describe()),
+                    .map(|outcome| (outcome.describe(), outcome.reboot_required)),
             );
         }
         if cli.uninstall_mic_driver {
             finish_mic_driver_change(
                 crate::virtual_mic_windows::uninstall_mic_driver()
-                    .map(|outcome| outcome.describe()),
+                    .map(|outcome| (outcome.describe(), outcome.reboot_required)),
             );
         }
     }
@@ -774,6 +784,22 @@ mod tests {
         ])
         .is_err());
         assert!(Cli::try_parse_from(["ferryx-rd-host", "--install-mic-driver"]).is_err());
+    }
+
+    #[test]
+    fn mic_driver_exit_status_reports_a_pending_restart() {
+        use crate::virtual_mic::MicInstallError;
+
+        let done = |reboot_required| Ok(("Installed FerryxMic".to_string(), reboot_required));
+        assert_eq!(mic_driver_exit_status(&done(false)), 0);
+        assert_eq!(
+            MicInstallError::from_exit_code(mic_driver_exit_status(&done(true)), ""),
+            MicInstallError::RestartRequired
+        );
+        assert_eq!(
+            mic_driver_exit_status(&Err(MicInstallError::NeedsAdministrator)),
+            20
+        );
     }
 
     #[test]
