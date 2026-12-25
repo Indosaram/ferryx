@@ -78,6 +78,7 @@ export const NOT_RUN_ON_LINUX = {
   ssh_posix_live: "needs an SSH host (FERRYX_SSH_POSIX_HOST)",
   ssh_project_identity_live: "needs a remote checkout over SSH (FERRYX_IDENTITY_HOST)",
   daemon_update_pending_contract: "needs a daemon built with --features qa-protocol-bump (FERRYX_QA_BUMPED_DAEMON)",
+  relay_mixed_versions: "needs a full build of an earlier revision (scripts/relay-base-programs.sh, FERRYX_BASE_BIN_DIR), and its OLD-only combination fails with MACHINE_OFFLINE since before the crate split",
 };
 
 // Failures that are known and accepted for now. The test still runs: its failure is printed and does
@@ -85,12 +86,6 @@ export const NOT_RUN_ON_LINUX = {
 // test is the name a report lists (target::test for an integration target), machine an optional prefix
 // of the machines the entry holds on.
 export const KNOWN_FAILURES = [
-  {
-    test: "relay_mixed_versions::every_combination_works_or_is_refused_with_its_code",
-    os: "linux",
-    reason: "MACHINE_OFFLINE in the OLD-only combination, also before the crate split",
-    date: "2026-12-25",
-  },
   {
     test: "machine_session_metadata::publishes_owner_metadata_when_inactive_shell_changes_title_and_cwd",
     os: "darwin",

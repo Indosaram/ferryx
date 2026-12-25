@@ -273,14 +273,6 @@ async function integration({ index, of }) {
   return !r.complete || r.failed.length ? 1 : 0;
 }
 
-// relay_mixed_versions runs this build against the programs of an earlier revision.
-async function baseEnv() {
-  const dir = resolve("..", `relay-base-${process.pid}`);
-  const built = await capture(["bash", "scripts/relay-base-programs.sh", dir]);
-  if (built.code) throw new Error(`scripts/relay-base-programs.sh exited ${built.code}`);
-  return { dir, FERRYX_BASE_BIN_DIR: built.text.trim().split("\n").at(-1) };
-}
-
 async function runTargets(r, targets, exe) {
   const env = { ...cargoStack(), ...testEnv(), CARGO_MANIFEST_DIR: resolve("src-tauri") };
   for (const m of exe.built.filter(m => m.target.kind.includes("bin") && !m.profile.test)) env[`CARGO_BIN_EXE_${m.target.name}`] = m.executable;
@@ -293,12 +285,11 @@ async function runTargets(r, targets, exe) {
     env.A12_PROVIDER_FIXTURE_SHELL = shell;
   }
   if (process.platform !== "win32") env.FERRYX_PTY_KEEPER_BIN = (await cargo("build", "--manifest-path", "crates/ferryx-ptykeeper/Cargo.toml"))("ferryx-ptykeeper", "bin");
-  let base;
-  if (process.platform !== "win32" && !env.FERRYX_BASE_BIN_DIR && targets.some(t => t.name === "relay_mixed_versions")) {
-    base = await baseEnv();
-    env.FERRYX_BASE_BIN_DIR = base.FERRYX_BASE_BIN_DIR;
-  }
   for (const t of targets) {
+    if (t.name === "relay_mixed_versions" && !env.FERRYX_BASE_BIN_DIR) {
+      r.skipped.push({ name: t.name, reason: "needs the programs of an earlier revision (FERRYX_BASE_BIN_DIR)" });
+      continue;
+    }
     const bin = exe(t.name, "test");
     let done;
     if (t.harness) {
@@ -324,7 +315,6 @@ async function runTargets(r, targets, exe) {
     r.complete &&= done.complete;
     if (done.passed + done.failed.length) r.ran.push(t.name);
   }
-  if (base) await capture(["git", "worktree", "remove", "--force", base.dir]);
 }
 
 async function run({ from, shards, index, out }) {

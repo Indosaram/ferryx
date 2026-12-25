@@ -542,11 +542,11 @@ test("an entry for hosted runners holds only there, and a slice with only known 
 test("the final line of a run with a known failure is never a plain PASS", () => {
   const dir = mkdtempSync(join(tmpdir(), "fleet-test-"));
   try {
-    const entry = KNOWN_FAILURES.find(k => k.os === "linux");
+    const entry = KNOWN_FAILURES.find(k => k.machine === "gha-");
     const [target] = entry.test.split("::");
     mkdirSync(join(dir, "results"));
-    writeFileSync(join(dir, "results", "0-itest-0.json"), JSON.stringify(slice(0, { shards: 1, total: 1, tests: [target], ran: [target], names: [entry.test], listed: 1, passed: 0, ignored: 0, failed: [entry.test] })));
-    writeFileSync(join(dir, "jobs.json"), JSON.stringify({ sha: SHA, os: "linux", shards: 0, leftovers: [], targets: [target], jobs: [{ id: "itest-0", group: "integration", kind: "cmd", state: "done", ok: true, reports: 1 }] }));
+    writeFileSync(join(dir, "results", "0-itest-0.json"), JSON.stringify(slice(0, { machine: "gha-macos-15#1", shards: 1, total: 1, tests: [target], ran: [target], names: [entry.test], listed: 1, passed: 0, ignored: 0, failed: [entry.test] })));
+    writeFileSync(join(dir, "jobs.json"), JSON.stringify({ sha: SHA, os: "darwin", shards: 0, leftovers: [], targets: [target], jobs: [{ id: "itest-0", group: "integration", kind: "cmd", state: "done", ok: true, reports: 1 }] }));
     const { code, out } = cli("verdict", dir);
     expect(code).toBe(0);
     expect(out).toContain(`fleet: KNOWN FAILURE ${entry.test}: ${entry.reason}`);
