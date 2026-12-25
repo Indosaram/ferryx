@@ -930,6 +930,61 @@ async fn detached_dial_survives_leader_timeout_and_delivers_mux_to_waiter() {
 }
 
 #[tokio::test]
+async fn a_dial_evicted_while_it_runs_is_closed_and_leaves_a_newer_dial_alone() {
+    let evictions: [fn(&Mutex<Registry>, &MuxKey); 2] = [
+        |registry, key| evict_host_in(registry, &key.host_id),
+        |registry, key| evict_generation_in(registry, &key.host_id, key.generation),
+    ];
+    for evict in evictions {
+        let registry = Arc::new(Mutex::new(Registry::new()));
+        let key = MuxKey {
+            host_id: "host-evict-dial".into(),
+            generation: 1,
+        };
+        let start_dial = |mux: Arc<RelayMuxClient>| {
+            let (started_tx, started) = tokio::sync::oneshot::channel();
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
+            let (registry, key) = (Arc::clone(&registry), key.clone());
+            let opened = tokio::spawn(async move {
+                open_channel_in(&registry, key, true, move || async move {
+                    started_tx.send(()).unwrap();
+                    released.await.unwrap();
+                    Ok((mux, AttachPath::Relay.into()))
+                })
+                .await
+            });
+            (started, release, opened)
+        };
+
+        let (evicted_mux, _evicted_srv) = make_mux_pair().await;
+        let (started, release_evicted, evicted) = start_dial(Arc::clone(&evicted_mux));
+        started.await.unwrap();
+        evict(&registry, &key);
+
+        let (newer_mux, _newer_srv) = make_mux_pair().await;
+        let (started, release_newer, newer) = start_dial(Arc::clone(&newer_mux));
+        started.await.unwrap();
+
+        release_evicted.send(()).unwrap();
+        assert!(evicted.await.unwrap().is_err());
+        assert!(!evicted_mux.is_live(), "the evicted dial's mux must close");
+        {
+            let reg = registry.lock().unwrap();
+            assert!(!reg.live.contains_key(&key));
+            assert!(reg.dialing.contains_key(&key), "the newer dial still runs");
+        }
+
+        release_newer.send(()).unwrap();
+        assert!(matches!(
+            newer.await.unwrap(),
+            Ok(OpenChannelOutcome::Stream { reused: false, .. })
+        ));
+        assert!(newer_mux.is_live());
+        assert!(registry.lock().unwrap().dialing.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn probe_slot_liveness_targets_only_matching_live_slot() {
     let registry = Arc::new(Mutex::new(Registry::new()));
     let key = MuxKey {

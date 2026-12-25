@@ -182,9 +182,14 @@ struct PromotingSlot {
     done: watch::Receiver<Option<Option<AttachPath>>>,
 }
 
+struct DialingSlot {
+    id: u64,
+    done: watch::Receiver<Option<DialOutcome>>,
+}
+
 struct Registry {
     live: HashMap<MuxKey, LiveSlot>,
-    dialing: HashMap<MuxKey, watch::Receiver<Option<DialOutcome>>>,
+    dialing: HashMap<MuxKey, DialingSlot>,
     legacy_no_mux: HashMap<MuxKey, LegacyPin>,
     promote: HashMap<MuxKey, PromoteState>,
     promoting: HashMap<MuxKey, PromotingSlot>,
@@ -215,6 +220,16 @@ impl Registry {
             self.next_slot_id = 1;
         }
         self.next_slot_id
+    }
+
+    /// Ends the dial `dial_id` of `key`. False when an eviction took it out while it ran, after
+    /// which another dial may hold the key.
+    fn end_dial(&mut self, key: &MuxKey, dial_id: u64) -> bool {
+        let current = self.dialing.get(key).is_some_and(|d| d.id == dial_id);
+        if current {
+            self.dialing.remove(key);
+        }
+        current
     }
 
     /// Takes out the replaced muxes of the matching generations that channels still hold.
@@ -651,6 +666,7 @@ fn evict_host_in(registry: &Mutex<Registry>, host_id: &str) {
         reg.no_resume.retain(|k, _| k.host_id != host_id);
         reg.promote.retain(|k, _| k.host_id != host_id);
         reg.promoting.retain(|k, _| k.host_id != host_id);
+        reg.dialing.retain(|k, _| k.host_id != host_id);
         let keys: Vec<MuxKey> = reg
             .live
             .keys()
@@ -690,6 +706,7 @@ fn evict_generation_in(registry: &Mutex<Registry>, host_id: &str, generation: u6
         reg.no_resume.remove(&key);
         reg.promote.remove(&key);
         reg.promoting.remove(&key);
+        reg.dialing.remove(&key);
         let mut removed = reg.take_replaced(|replaced| *replaced == key);
         removed.extend(reg.live.remove(&key).map(|slot| slot.entry.client));
         removed
@@ -956,10 +973,11 @@ enum OpenAction {
     /// request delivered even after the caller gave up.
     Reattach(Arc<RelayMuxClient>),
     Wait(watch::Receiver<Option<DialOutcome>>),
-    Dial(
-        watch::Sender<Option<DialOutcome>>,
-        watch::Receiver<Option<DialOutcome>>,
-    ),
+    Dial {
+        id: u64,
+        tx: watch::Sender<Option<DialOutcome>>,
+        done: watch::Receiver<Option<DialOutcome>>,
+    },
 }
 
 fn prepare_open_action(reg: &mut Registry, key: &MuxKey, now: Instant) -> OpenAction {
@@ -1031,13 +1049,19 @@ fn prepare_open_action(reg: &mut Registry, key: &MuxKey, now: Instant) -> OpenAc
         reg.live.remove(key);
         reg.promote.remove(key);
         reg.promoting.remove(key);
-        if let Some(rx) = reg.dialing.get(key) {
-            OpenAction::Wait(rx.clone())
+        if let Some(dial) = reg.dialing.get(key) {
+            OpenAction::Wait(dial.done.clone())
         } else {
-            let (tx, rx) = watch::channel(None);
-            let wait_rx = rx.clone();
-            reg.dialing.insert(key.clone(), rx);
-            OpenAction::Dial(tx, wait_rx)
+            let id = reg.alloc_slot_id();
+            let (tx, done) = watch::channel(None);
+            reg.dialing.insert(
+                key.clone(),
+                DialingSlot {
+                    id,
+                    done: done.clone(),
+                },
+            );
+            OpenAction::Dial { id, tx, done }
         }
     }
 }
@@ -1073,15 +1097,15 @@ where
         match action {
             OpenAction::Done(outcome) => return Ok(outcome),
             OpenAction::Reattach(client) => client.wait_attached().await,
-            OpenAction::Dial(tx, mut wait_rx) => {
+            OpenAction::Dial { id, tx, mut done } => {
                 tokio::spawn(async move {
-                    run_dial(registry.clone(), key.clone(), tx, now_override, dial).await;
+                    run_dial(registry.clone(), key.clone(), id, tx, now_override, dial).await;
                     if let RegistryRef::Global(lane @ MuxLane::Bulk) = registry {
                         close_when_idle(lane.registry(), key).await;
                     }
                 });
-                let _ = wait_rx.wait_for(|v| v.is_some()).await;
-                let outcome = wait_rx
+                let _ = done.wait_for(|v| v.is_some()).await;
+                let outcome = done
                     .borrow()
                     .clone()
                     .unwrap_or_else(|| DialOutcome::Failed(ClientError::local("HOST_UNAVAILABLE")));
@@ -1102,13 +1126,14 @@ where
 struct DialCleanup {
     registry: RegistryRef,
     key: MuxKey,
+    dial_id: u64,
     tx: Option<watch::Sender<Option<DialOutcome>>>,
 }
 
 impl Drop for DialCleanup {
     fn drop(&mut self) {
         if let Some(tx) = self.tx.take() {
-            self.registry.lock().dialing.remove(&self.key);
+            self.registry.lock().end_dial(&self.key, self.dial_id);
             let _ = tx.send(Some(DialOutcome::Failed(ClientError::local(
                 "HOST_UNAVAILABLE",
             ))));
@@ -1139,7 +1164,6 @@ fn settle_dial_outcome(
                     _local_route: super::local_route::subscribe(),
                 },
             );
-            reg.dialing.remove(key);
             reg.promoting.remove(key);
             if entry.path == AttachPath::Relay {
                 reg.promote.insert(
@@ -1157,7 +1181,6 @@ fn settle_dial_outcome(
         Err(Ok(MuxHandshakeError::Unsupported)) => {
             reg.legacy_no_mux
                 .insert(key.clone(), LegacyPin::Unsupported);
-            reg.dialing.remove(key);
             reg.promote.remove(key);
             reg.promoting.remove(key);
             DialOutcome::Unsupported
@@ -1179,13 +1202,11 @@ fn settle_dial_outcome(
                 key.clone(),
                 LegacyPin::Until(settled_at + TRANSIENT_LEGACY_PIN),
             );
-            reg.dialing.remove(key);
             reg.promote.remove(key);
             reg.promoting.remove(key);
             DialOutcome::Unsupported
         }
         Err(Err(client_err)) => {
-            reg.dialing.remove(key);
             reg.promote.remove(key);
             reg.promoting.remove(key);
             DialOutcome::Failed(client_err)
@@ -1196,6 +1217,7 @@ fn settle_dial_outcome(
 async fn run_dial<F, Fut>(
     registry: RegistryRef,
     key: MuxKey,
+    dial_id: u64,
     tx: watch::Sender<Option<DialOutcome>>,
     now_override: Option<Instant>,
     dial: F,
@@ -1208,14 +1230,26 @@ async fn run_dial<F, Fut>(
     let mut cleanup = DialCleanup {
         registry: registry.clone(),
         key: key.clone(),
+        dial_id,
         tx: Some(tx),
     };
     let result = dial().await;
     let settled_at = now_override.unwrap_or_else(Instant::now);
-    let outcome = {
+    let settled = {
         let mut reg = registry.lock();
-        settle_dial_outcome(&mut reg, &key, settled_at, result)
+        if reg.end_dial(&key, dial_id) {
+            Ok(settle_dial_outcome(&mut reg, &key, settled_at, result))
+        } else {
+            Err(result)
+        }
     };
+    let outcome = settled.unwrap_or_else(|evicted| {
+        // The host was forgotten or its credential replaced during the dial.
+        if let Ok((client, _)) = evicted {
+            client.mark_dead();
+        }
+        DialOutcome::Failed(ClientError::local("HOST_UNAVAILABLE"))
+    });
     if let Some(tx) = cleanup.tx.take() {
         let _ = tx.send(Some(outcome));
     }
