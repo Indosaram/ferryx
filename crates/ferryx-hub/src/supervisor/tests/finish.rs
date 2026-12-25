@@ -1,0 +1,439 @@
+//! A split goal's finish: a real merge conflict between two parts, a whole check that fails
+//! although every part succeeded, a review that rejects the change, and one report after a
+//! crash. No test sleeps: a review's end is awaited on the goal-change channel.
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::Value;
+use sqlx::SqlitePool;
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+
+use super::completion::{git, judge, ScriptedModel, ASSESS_COMPLETE};
+use crate::agent_control::RecordingControl;
+use crate::error::Result;
+use crate::goals::contract::RequirementSpec;
+use crate::goals::types::GoalMode;
+use crate::lanes::state::{self as lane, LaneStatus, GOAL_CONVERGED_REASON};
+use crate::supervisor::admission::OperationClass;
+use crate::supervisor::completion::{
+    CompletionDriver, Verification, REVIEW_DEFECTS, REVIEW_PENDING,
+};
+use crate::supervisor::goal_report::report_settled;
+use crate::supervisor::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
+use crate::supervisor::parts_finish::{integrate, merge_when_allowed, Integration};
+use crate::supervisor::{
+    admit_request_bound, bind_project_host, create_project, ensure_identity, goal_of,
+    AdmitRequest, AdmitTerms, ChannelProvider, ExecutionKind, ExecutionTarget, RunState,
+    SupervisorRuntime,
+};
+
+const OWNER: &str = "slack:T1:U-owner";
+const HOST: &str = "host-a";
+const DEADLINE: Duration = Duration::from_secs(10);
+const CONVERGED: &str =
+    r#"{"requirements":[{"req_id":"r1","met":true,"evidence_refs":["sig:req:r1"]}]}"#;
+
+/// Answers every review with a rejection.
+#[derive(Default)]
+struct Reviewer {
+    requests: Mutex<Vec<RunRequest>>,
+}
+
+#[async_trait]
+impl AgentHost for Reviewer {
+    async fn harnesses(&self) -> Result<Vec<HarnessInfo>> {
+        Ok(["author", "other"]
+            .into_iter()
+            .map(|id| HarnessInfo {
+                id: id.into(),
+                available: true,
+                ..HarnessInfo::default()
+            })
+            .collect())
+    }
+    async fn run(&self, request: RunRequest) -> Result<mpsc::Receiver<RunEvent>> {
+        self.requests.lock().unwrap().push(request);
+        let (events, receiver) = mpsc::channel(1);
+        let response = r#"{"pass":false,"defects":["the second half is missing"]}"#;
+        events
+            .try_send(RunEvent::Ended(RunEnd::Succeeded {
+                response: response.into(),
+            }))
+            .unwrap();
+        Ok(receiver)
+    }
+    async fn steer(&self, _: &str, _: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn answer(&self, _: &str, _: &str, _: Value) -> Result<()> {
+        Ok(())
+    }
+    async fn stop(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn close(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// A temporary directory, removed when dropped.
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Split {
+    _dir: TempDir,
+    repo: PathBuf,
+    pool: SqlitePool,
+    rt: Arc<SupervisorRuntime>,
+    supervisor_id: String,
+    project_id: String,
+    parent: String,
+}
+
+fn commit(tree: &Path, file: &str, text: &str) {
+    std::fs::write(tree.join(file), text).unwrap();
+    git(tree, &["add", "--", file]);
+    git(tree, &["commit", "-q", "-m", file]);
+}
+
+impl Split {
+    /// A repository and a parent goal whose whole check is that `wanted` is committed.
+    async fn new(wanted: &str) -> Self {
+        crate::lanes::worktree::isolate_test_env();
+        let dir = TempDir(
+            std::env::temp_dir().join(format!("ferryx-hub-finish-{}", uuid::Uuid::new_v4())),
+        );
+        // The parent's worktree is created beside the repository, so both stay inside `dir`.
+        let repo = dir.0.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.name", "qa"]);
+        git(&repo, &["config", "user.email", "qa@example.invalid"]);
+        commit(&repo, "base.txt", "base\n");
+
+        let pool = crate::storage::memory().await.unwrap();
+        let identity = ensure_identity(&pool, OWNER).await.unwrap();
+        let project = create_project(
+            &pool,
+            &identity.supervisor_id,
+            "ferryx",
+            "github.com/example/ferryx",
+        )
+        .await
+        .unwrap();
+        let common = repo.join(".git").to_string_lossy().into_owned();
+        bind_project_host(&pool, &project.project_id, HOST, &common)
+            .await
+            .unwrap();
+        let mut split = Self {
+            _dir: dir,
+            repo,
+            pool,
+            rt: SupervisorRuntime::of_test_thread(),
+            supervisor_id: identity.supervisor_id,
+            project_id: project.project_id,
+            parent: String::new(),
+        };
+        let check = serde_json::json!([{
+            "kind": "command",
+            "argv": ["git", "cat-file", "-e", format!("HEAD:{wanted}")],
+        }]);
+        split.parent = split.admit("parent", &check.to_string()).await;
+        split
+    }
+
+    async fn admit(&self, message: &str, verifier: &str) -> String {
+        let request = AdmitRequest {
+            supervisor_id: self.supervisor_id.clone(),
+            owner_principal: OWNER.into(),
+            source_adapter: ChannelProvider::Desktop,
+            source_message_id: message.into(),
+            body: "Add both halves".into(),
+            project_id: self.project_id.clone(),
+            channel_binding_id: None,
+            target: ExecutionTarget {
+                kind: ExecutionKind::Pty,
+                host_id: HOST.into(),
+            },
+            title: message.into(),
+            cwd: self.repo.to_string_lossy().into_owned(),
+            instruction: "Add both halves.".into(),
+            requirements: vec![RequirementSpec {
+                id: "r1".into(),
+                text: "both halves are there".into(),
+                verifier: verifier.into(),
+            }],
+            mode: GoalMode::Full,
+            turn_limit: 5,
+            operation_grant: vec![OperationClass::Edit, OperationClass::Commit],
+        };
+        admit_request_bound(&self.pool, &self.rt, &request, &AdmitTerms::default(), None)
+            .await
+            .unwrap()
+            .receipt
+            .goal_id
+    }
+
+    /// A completed part whose lane branch `key` commits `file`.
+    async fn part(&self, key: &str, position: i64, file: &str) -> String {
+        git(&self.repo, &["checkout", "-q", "-b", key, "main"]);
+        commit(&self.repo, file, &format!("{key}\n"));
+        git(&self.repo, &["checkout", "-q", "main"]);
+        let child = self.admit(key, "verify.sh exits 0").await;
+        let goal = goal_of(&self.pool, &child).await.unwrap().unwrap();
+        let repo = self.repo.to_string_lossy().into_owned();
+        sqlx::query(
+            "INSERT INTO lane_owned_worktrees(lane_key, path, state, repo, branch, origin_cwd)
+             VALUES(?, ?, 'removed', ?, ?, ?)",
+        )
+        .bind(&goal.lane_key)
+        .bind(format!("{repo}-{key}"))
+        .bind(&repo)
+        .bind(key)
+        .bind(&repo)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO supervisor_goal_parts(child_goal_id, parent_goal_id, part_key, position,
+                    write_scope) VALUES(?,?,?,?,?)",
+        )
+        .bind(&child)
+        .bind(&self.parent)
+        .bind(key)
+        .bind(position)
+        .bind(serde_json::json!([file]).to_string())
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, state,
+                    created_at) VALUES(?, ?, 1, 'author', 'succeeded', '2026-12-25T00:00:00Z')",
+        )
+        .bind(format!("run-{key}"))
+        .bind(&child)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        self.complete(&child).await;
+        child
+    }
+
+    /// Completes a goal as a committed settlement does, without reporting it.
+    async fn complete(&self, goal_id: &str) {
+        let goal = goal_of(&self.pool, goal_id).await.unwrap().unwrap();
+        lane::transition(
+            &self.pool,
+            &goal.lane_key,
+            LaneStatus::VerifiedDone,
+            Some(GOAL_CONVERGED_REASON),
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE supervisor_goals SET run_state = 'completed' WHERE goal_id = ?")
+            .bind(goal_id)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+
+    /// The parent's queued run settled and is about to be graded.
+    async fn settle_parent(&self, run_id: &str) {
+        sqlx::query(
+            "UPDATE supervisor_dispatches SET state = 'settled', run_id = ?
+              WHERE goal_id = ? AND state = 'ready'",
+        )
+        .bind(run_id)
+        .bind(&self.parent)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE supervisor_goals SET run_state = 'verifying' WHERE goal_id = ?")
+            .bind(&self.parent)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+
+    fn driver(&self, answers: &[&str], host: Arc<Reviewer>) -> CompletionDriver {
+        CompletionDriver::new(
+            self.pool.clone(),
+            Arc::clone(&self.rt),
+            judge(&self.pool, ScriptedModel::new(answers)),
+            Arc::new(RecordingControl::default()),
+            HOST,
+        )
+        .with_agent_host(host)
+    }
+
+    async fn parent_tree(&self) -> PathBuf {
+        let cwd: String = sqlx::query_scalar(
+            "SELECT l.cwd FROM lanes l JOIN supervisor_goals g ON g.lane_key = l.key
+              WHERE g.goal_id = ?",
+        )
+        .bind(&self.parent)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap();
+        PathBuf::from(cwd)
+    }
+}
+
+#[tokio::test]
+async fn a_conflict_between_two_parts_is_left_for_the_integration_run() {
+    let split = Split::new("shared.txt").await;
+    split.part("part-a", 0, "shared.txt").await;
+    split.part("part-b", 1, "shared.txt").await;
+    let parent = goal_of(&split.pool, &split.parent).await.unwrap().unwrap();
+
+    let Integration::Ready { brief, merged } = integrate(&split.pool, &parent).await.unwrap() else {
+        panic!("both parts completed");
+    };
+    assert!(!merged);
+    assert!(brief.contains("shared.txt") && brief.contains("part-b"));
+    let tree = split.parent_tree().await;
+    assert_ne!(tree, split.repo, "parts are merged in the parent's own tree");
+
+    commit(&tree, "shared.txt", "part-a\npart-b\n");
+    assert!(matches!(
+        integrate(&split.pool, &parent).await.unwrap(),
+        Integration::Ready { merged: true, .. }
+    ));
+    split.complete(&split.parent).await;
+    merge_when_allowed(&split.pool, &split.parent).await.unwrap();
+    assert_eq!(
+        git(&split.repo, &["log", "--format=%s", "main"]),
+        "base.txt",
+        "no rule allows merging"
+    );
+    sqlx::query(
+        "INSERT INTO supervisor_autonomy_rules(project_id, action, decision, updated_at)
+         VALUES('', 'merge', 'allow', '2026-12-25T00:00:00Z')",
+    )
+    .execute(&split.pool)
+    .await
+    .unwrap();
+    merge_when_allowed(&split.pool, &split.parent).await.unwrap();
+    assert_eq!(
+        git(&split.repo, &["rev-parse", "main"]),
+        git(&tree, &["rev-parse", "HEAD"])
+    );
+}
+
+#[tokio::test]
+async fn successful_parts_do_not_complete_a_parent_whose_whole_check_fails() {
+    let split = Split::new("never-written.txt").await;
+    split.part("part-a", 0, "a.txt").await;
+    split.part("part-b", 1, "b.txt").await;
+    split.settle_parent("run-1").await;
+    let host = Arc::new(Reviewer::default());
+
+    let verification = split
+        .driver(&[ASSESS_COMPLETE, CONVERGED], Arc::clone(&host))
+        .verify(&split.parent)
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(verification, Verification::Corrective { .. }),
+        "{verification:?}"
+    );
+    assert!(host.requests.lock().unwrap().is_empty());
+}
+
+async fn verify_after_review(split: &Split, driver: &CompletionDriver) -> Verification {
+    let mut changes = split.rt.changes().subscribe();
+    let pending = driver.verify(&split.parent).await.unwrap();
+    assert_eq!(
+        pending,
+        Verification::Skipped {
+            code: REVIEW_PENDING.into()
+        }
+    );
+    timeout(DEADLINE, async {
+        loop {
+            changes.recv().await.unwrap();
+            let running: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM supervisor_goal_runs WHERE state = 'running'",
+            )
+            .fetch_one(&split.pool)
+            .await
+            .unwrap();
+            if running == 0 {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    driver.verify(&split.parent).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_rejected_review_goes_back_once_and_then_to_the_owner() {
+    let split = Split::new("a.txt").await;
+    split.part("part-a", 0, "a.txt").await;
+    split.settle_parent("run-1").await;
+    let host = Arc::new(Reviewer::default());
+    let answers = [ASSESS_COMPLETE, CONVERGED].repeat(4);
+    let driver = split.driver(&answers, Arc::clone(&host));
+
+    let first = verify_after_review(&split, &driver).await;
+    assert!(
+        matches!(first, Verification::Corrective { .. }),
+        "{first:?}"
+    );
+    let goal = goal_of(&split.pool, &split.parent).await.unwrap().unwrap();
+    assert!(goal.state_detail.unwrap().starts_with(REVIEW_DEFECTS));
+    assert_eq!(host.requests.lock().unwrap()[0].harness_id, "other");
+
+    commit(&split.parent_tree().await, "fix.txt", "fix\n");
+    split.settle_parent("run-2").await;
+    let second = verify_after_review(&split, &driver).await;
+    assert!(
+        matches!(
+            second,
+            Verification::Held {
+                state: RunState::AwaitingOwner,
+                ..
+            }
+        ),
+        "{second:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_crash_between_merge_and_report_still_gives_one_report() {
+    let split = Split::new("a.txt").await;
+    let child = split.part("part-a", 0, "a.txt").await;
+    let parent = goal_of(&split.pool, &split.parent).await.unwrap().unwrap();
+    integrate(&split.pool, &parent).await.unwrap();
+    // The hub dies here; the restarted one merges again, then completes and reports.
+    assert!(matches!(
+        integrate(&split.pool, &parent).await.unwrap(),
+        Integration::Ready { merged: true, .. }
+    ));
+    split.complete(&split.parent).await;
+
+    assert!(!report_settled(&split.pool, &split.rt, &child).await.unwrap());
+    assert!(report_settled(&split.pool, &split.rt, &split.parent)
+        .await
+        .unwrap());
+    assert!(!report_settled(&split.pool, &split.rt, &split.parent)
+        .await
+        .unwrap());
+
+    let reports: Vec<String> = sqlx::query_scalar("SELECT text FROM supervisor_app_transcript")
+        .fetch_all(&split.pool)
+        .await
+        .unwrap();
+    assert_eq!(reports.len(), 1);
+}

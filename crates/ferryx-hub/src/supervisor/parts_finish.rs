@@ -1,8 +1,8 @@
 //! Finishing a split goal. The work parts of a parent (`supervisor_goal_parts`, role `work`)
 //! each commit on their own lane branch. Once all of them completed, [`integrate`] merges those
 //! branches into the parent's own worktree in dependency order; a conflict is left in the tree
-//! for the parent's integration run. Nothing is ever merged into the project's main branch or
-//! pushed here. The parent is then graded and settled like any goal, so the hub itself re-runs
+//! for the parent's integration run. Nothing is pushed, and the project's main branch moves only
+//! after completion when the owner's rules allow merging ([`merge_when_allowed`]). The parent is then graded and settled like any goal, so the hub itself re-runs
 //! every parent check, and [`Finisher::review`] additionally has an agent that did not write the
 //! change read it against the owner's words before a done claim opens. [`completion_block`] is
 //! the last gate, asked when the claim closes.
@@ -18,6 +18,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use sqlx::SqlitePool;
 
+use super::autonomy_rules::{self, Action, Decision};
 use super::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
 use super::{RunState, SupervisorError, SupervisorGoal, SupervisorRuntime};
 use crate::lanes::worktree::{git, git_raw};
@@ -120,11 +121,84 @@ pub async fn parts_summary(
             lines.join("; ")
         }
     };
-    Ok(Some(format!(
+    let mut summary = format!(
         "Parts finished: {}\nParts not finished: {}",
         list(finished),
         list(unfinished)
-    )))
+    );
+    if let Some(line) = main_branch_line(pool, goal_id).await? {
+        summary.push('\n');
+        summary.push_str(&line);
+    }
+    Ok(Some(summary))
+}
+
+/// The parent's lane branch and the repository it belongs to, once it has its own worktree.
+async fn parent_branch(
+    pool: &SqlitePool,
+    goal_id: &str,
+) -> Result<Option<(PathBuf, String)>, SupervisorError> {
+    let owned: Option<(String, String)> = sqlx::query_as(
+        "SELECT o.repo, o.branch FROM lane_owned_worktrees o
+           JOIN supervisor_goals g ON g.lane_key = o.lane_key
+          WHERE g.goal_id = ? AND o.repo IS NOT NULL AND o.branch IS NOT NULL
+                AND o.host_id IS NULL
+          ORDER BY o.rowid DESC LIMIT 1",
+    )
+    .bind(goal_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(owned.map(|(repo, branch)| (PathBuf::from(repo), branch)))
+}
+
+/// Where a completed parent's change is: in the main checkout or only on its branch.
+async fn main_branch_line(
+    pool: &SqlitePool,
+    goal_id: &str,
+) -> Result<Option<String>, SupervisorError> {
+    let completed = super::goal_of(pool, goal_id)
+        .await?
+        .is_some_and(|goal| goal.run_state == RunState::Completed);
+    let Some((repo, branch)) = parent_branch(pool, goal_id).await?.filter(|_| completed) else {
+        return Ok(None);
+    };
+    Ok(Some(if contains(&repo, &branch).await? {
+        format!("Main branch: the change from {branch} is merged")
+    } else {
+        format!("Main branch: not merged; the change is on branch {branch}")
+    }))
+}
+
+/// Fast-forwards the project's main branch to a completed parent's branch when the owner's rules
+/// allow merging. It moves only a clean main checkout that is on `main` or `master`; anything
+/// else leaves the change on its branch, which the report says.
+pub async fn merge_when_allowed(pool: &SqlitePool, goal_id: &str) -> Result<(), SupervisorError> {
+    let Some(goal) = super::goal_of(pool, goal_id).await? else {
+        return Ok(());
+    };
+    if parts_of(pool, goal_id).await?.is_empty()
+        || autonomy_rules::decide(pool, &goal.project_id, Action::Merge)
+            .await
+            .map_err(storage)?
+            != Decision::Allow
+    {
+        return Ok(());
+    }
+    let Some((repo, branch)) = parent_branch(pool, goal_id).await? else {
+        return Ok(());
+    };
+    let current = git(&repo, &["branch", "--show-current"])
+        .await
+        .map_err(storage)?;
+    let dirty = git(&repo, &["status", "--porcelain", "--untracked-files=no"])
+        .await
+        .map_err(storage)?;
+    if matches!(current.as_str(), "main" | "master") && dirty.is_empty() {
+        git(&repo, &["merge", "--ff-only", &branch])
+            .await
+            .map_err(storage)?;
+    }
+    Ok(())
 }
 
 /// Where a parent stands before it is graded.
