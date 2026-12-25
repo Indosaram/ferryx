@@ -1852,14 +1852,6 @@ export type RemoteGatewayStatus = {
   bindScope?: RemoteBindScope;
   /** True while the relay is connected or an insecure transport mode is in effect. */
   publicExposure?: boolean;
-  pairingWindow?: { open: boolean; secondsLeft: number };
-  /** This machine's attach public key (base64), carried by invite QR payloads. */
-  machineAttachPubkey?: string;
-  /** Published direct/LAN/tailnet route hints for invite QRs. */
-  routeHints?: Array<{
-    kind: "tailscale" | "mdns" | "lan";
-    origin: string;
-  }>;
 };
 
 export type RemoteBindScope = "loopback" | "lan" | "relay";
@@ -1875,14 +1867,6 @@ export type DeviceInfo = {
   createdAt: number;
   lastSeenAt: number;
   revoked: boolean;
-};
-
-export type CreatePairingCodeResponse = {
-  code: string;
-  expiresInSeconds: number;
-  pairingToken?: string;
-  machineId?: string;
-  relayUrl?: string;
 };
 
 export async function getRemoteStatus(): Promise<RemoteGatewayStatus> {
@@ -1910,10 +1894,6 @@ export async function enableRemoteGateway(request: {
 
 export async function disableRemoteGateway(): Promise<RemoteGatewayStatus> {
   return invokeCommand<RemoteGatewayStatus>("cmd_remote_disable");
-}
-
-export async function createPairingCode(permission?: "view" | "control"): Promise<CreatePairingCodeResponse> {
-  return invokeCommand<CreatePairingCodeResponse>("cmd_remote_pairing_create", { permission });
 }
 
 export async function listRemoteDevices(): Promise<DeviceInfo[]> {

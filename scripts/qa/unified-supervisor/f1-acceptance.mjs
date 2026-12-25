@@ -12,8 +12,8 @@
 //   loopback mock Web Push service, and an f1-host-agent.mjs child that owns this computer's
 //   fixture provider proxy and pane logs. Its panes: the stalled session, later the approval.
 // - targets[0], targets[1]: f1-host-agent.mjs over `ssh -T`, each starting one isolated target
-//   daemon (hub off, relay mode, agent control on), paired to the hub through the relay with a
-//   machine grant (the product's pairedHostPair). targets[0] runs the four outage sessions behind
+//   daemon (hub off, relay mode, agent control on), added to the hub through the relay from the
+//   run's account. targets[0] runs the four outage sessions behind
 //   its proxy; targets[1] runs the 429 session.
 // - Relay reachability: the product dials a plaintext relay only on loopback (or RFC1918 with the
 //   insecure opt-in; validate_relay_url refuses http on a tailnet 100.x address) and pairs only
@@ -42,6 +42,7 @@ import { fileURLToPath } from 'node:url';
 import { AgentChannel, backoffDelay, RECONNECT_BUDGET_MS } from './f1-agent-link.mjs';
 import { fleetTeardownClean } from './f1-process-identity.mjs';
 import { HarnessError, isInside, POSIX } from './harness.mjs';
+import { accountRelayEnv, addAccountMachine, enrollMachine, machineGrantRequest, runAccountLogin } from '../fixtures/machine-pairing.mjs';
 
 export const F1_REQUIRED_ASSERTIONS = Object.freeze([
   'fleet-agents-ready', 'fleet-same-revision', 'relay-listening', 'hub-open', 'owner-device-paired', 'owner-push-subscribed',
@@ -254,9 +255,10 @@ export async function runF1Acceptance(ctx, deps) {
     const relayPort = await deps.freeLoopbackPort();
     const relayUrl = `http://${fleet.relayHost}:${relayPort}`;
     const machineToken = `f1-${ctx.runId}-${randomUUID()}`;
+    const accountDataDir = join(data, 'relay-account');
     const relayCursor = ctx.journal.cursor();
     const relay = await ctx.spawn('relay', config.ferryxRelay, ['--port', String(relayPort)], {
-      env: ctx.productEnv({ FERRYX_DEPLOYMENT_MODE: 'selfhost', FERRYX_RELAY_MACHINE_TOKENS: machineToken, FERRYX_ACCOUNT_DATA_DIR: join(data, 'relay-account'), RUST_LOG: 'info' }), cwd: data, graceMs: 5_000,
+      env: ctx.productEnv({ FERRYX_DEPLOYMENT_MODE: 'selfhost', FERRYX_RELAY_MACHINE_TOKENS: machineToken, ...accountRelayEnv(`http://127.0.0.1:${relayPort}`, accountDataDir), RUST_LOG: 'info' }), cwd: data, graceMs: 5_000,
     });
     await ctx.waitFor('relay listening', (e) => e.source === 'relay' && String(e.line ?? '').includes('ferryx-relay listening'), { after: relayCursor, deadlineMs: 30_000 });
     const hubRelayOrigin = `http://127.0.0.1:${relayPort}`;
@@ -356,8 +358,8 @@ export async function runF1Acceptance(ctx, deps) {
       ctx.evidence.appendJsonl('f1/http.jsonl', entry);
       return entry;
     };
-    const code = await hubCall('owner-pairing-code', { type: 'remoteCreateMachinePairingCode' });
-    const paired = await http('owner-pair', 'POST', '/api/v1/pair/exchange', { body: { code: code?.code, deviceName: 'f1-owner-phone', installationId: `f1-owner-${ctx.runId}` } });
+    const issued = await hubCall('owner-machine-grant', machineGrantRequest());
+    const paired = await http('owner-pair', 'POST', '/api/v1/pair/exchange', { body: { code: issued?.grant?.pairingToken, deviceName: 'f1-owner-phone', installationId: `f1-owner-${ctx.runId}` } });
     const owner = { token: paired.body?.token ?? null, id: paired.body?.device?.id ?? null };
     const policy = await hubCall('hub-agent-control-on', { type: 'agentControlSettingsSet', enabled: true, excludedDeviceIds: [] });
     clause('owner-device-paired', paired.status === 200 && Boolean(owner.token) && policy?.type === 'agentControlSettingsOk', { status: paired.status, device: paired.body?.device ?? null, policy });
@@ -402,7 +404,9 @@ export async function runF1Acceptance(ctx, deps) {
       return snapshot;
     };
 
-    // 5. Targets: isolated daemons in relay mode, paired to the hub with a machine grant.
+    // 5. Targets: isolated daemons in relay mode, on the hub's account.
+    const ownerEmail = 'f1-owner@example.invalid';
+    await enrollMachine({ accountDataDir, login: () => runAccountLogin({ cli: config.ferryxCli, env: hubEnv, cwd: data, email: ownerEmail, origin: hubRelayOrigin }) });
     const targets = [];
     for (const [index, target] of fleet.targets.entries()) {
       const agent = agents[index + 1];
@@ -412,15 +416,20 @@ export async function runF1Acceptance(ctx, deps) {
       const daemon = await agent.rpc('daemonStart', { ferryxCli: target.ferryxCli, env: { FERRYX_ALLOW_INSECURE_RELAY: '1', FERRYX_MACHINE_TOKEN: machineToken, FERRYX_RELAY_URL: targetUrl } });
       const call = (request) => agent.rpc('call', { request });
       const control = await call({ type: 'agentControlSettingsSet', enabled: true, excludedDeviceIds: [] });
+      let machineId = null;
+      await enrollMachine({ accountDataDir, login: async () => {
+        const login = await agent.rpc('accountLogin', { ferryxCli: target.ferryxCli, email: ownerEmail, origin: targetUrl }, 130_000);
+        machineId = login.machineId;
+        return login.code;
+      } });
       const relayMode = await call({ type: 'remoteConfigure', config: { mode: 'relay', port: GATEWAY_PORT, allowControl: true, relayUrl: targetUrl } });
       await agent.rpc('waitLog', { path: daemon.log, needle: 'relay control channel connected', deadlineMs: 90_000 }, 100_000);
-      const pin = await call({ type: 'remoteCreateMachinePairingCode' });
-      const pair = await hubCall(`hub-pair-${target.label}`, { type: 'pairedHostPair', request: { relayOrigin: hubRelayOrigin, pin: pin?.code, displayLabel: target.label } }, 90_000);
+      const host = await addAccountMachine((request) => hubCall(`hub-add-${target.label}`, request, 90_000), machineId);
       const repo = await agent.rpc('repo');
       const ws = await call({ type: 'registerWorkspace', workspaceId: TARGET_WORKSPACE, repoRoot: repo.workspaceRoot });
-      targets.push({ label: target.label, agent, daemon, hostId: pair?.host?.hostId ?? null, grant: pair?.host?.grantScope ?? null, repo, control, relayMode, ws });
+      targets.push({ label: target.label, agent, daemon, hostId: host.hostId, grant: host.grantScope, repo, control, relayMode, ws });
       evidence.hosts[agent.id].daemon = { pid: daemon.pid, executable: daemon.executable, args: daemon.args, socket: daemon.socket };
-      evidence.hosts[agent.id].hostId = pair?.host?.hostId ?? null;
+      evidence.hosts[agent.id].hostId = host.hostId;
     }
     clause('targets-paired-by-machine-grant', targets.every((t) => t.hostId && t.grant === 'machine' && t.control?.type === 'agentControlSettingsOk' && t.relayMode?.type === 'remoteConfigureOk' && t.ws?.type === 'registerWorkspaceOk') && registered?.type === 'registerWorkspaceOk',
       { targets: targets.map(({ label, hostId, grant, control, relayMode, ws }) => ({ label, hostId, grant, control: control?.type, relayMode: relayMode?.type, ws: ws?.type })), hubWorkspace: registered?.type });

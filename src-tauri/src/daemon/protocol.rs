@@ -759,13 +759,6 @@ pub struct DaemonRemoteStatus {
     /// A static relay machine token (`FERRYX_MACHINE_TOKEN`) is set in the daemon process.
     #[serde(default)]
     pub token_configured: bool,
-    /// Live pairing code state; absent from a daemon that predates it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pairing_window: Option<crate::remote::auth::PairingWindowStatus>,
-    /// Origins the gateway's listeners publish for a paired device to dial without the relay;
-    /// empty for a loopback-only or stopped gateway and from a daemon that predates the field.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub published_origins: Vec<crate::paired_host::inventory::PublishedOrigin>,
 }
 
 /// One action on a lane's goal contract, as the desktop (`cmd_supervisor_goal`), the CLI
@@ -2259,9 +2252,6 @@ pub enum DaemonRequest {
     SshInstallProgress {
         host_id: String,
     },
-    PairedHostPair {
-        request: crate::paired_host::service::PairRequest,
-    },
     PairedHostMigrateLegacy {
         request: crate::paired_host::service::MigrationRequest,
     },
@@ -2287,9 +2277,6 @@ pub enum DaemonRequest {
         host_id: String,
         generation: crate::scoped_contracts::Epoch,
     },
-    /// Separate variant: an old daemon rejects machine issuance instead of
-    /// ignoring an unknown scope field and accidentally issuing a mirror PIN.
-    RemoteCreateMachinePairingCode,
     /// Owner socket only: a machine grant for the SSH login that ran `ferryx-cli remote
     /// ssh-grant`, bound to that client's attach key (`AuthManager::issue_ssh_login_grant`).
     #[serde(rename_all = "camelCase")]
@@ -2300,10 +2287,6 @@ pub enum DaemonRequest {
     #[serde(rename_all = "camelCase")]
     RemoteConfigure {
         config: RemoteGatewayConfig,
-    },
-    #[serde(rename_all = "camelCase")]
-    RemoteCreatePairingCode {
-        permission: Option<DevicePermission>,
     },
     RemoteListDevices,
     #[serde(rename_all = "camelCase")]
@@ -3522,16 +3505,6 @@ pub enum DaemonResponse {
     #[serde(rename_all = "camelCase")]
     CapabilitiesOk {
         capabilities: Vec<String>,
-    },
-    #[serde(rename_all = "camelCase")]
-    RemotePairingCodeOk {
-        code: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pairing_token: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        machine_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        relay_url: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     RemoteListDevicesOk {
@@ -6626,22 +6599,11 @@ mod tests {
                 gate_reason: None,
                 insecure_modes: Vec::new(),
                 token_configured: false,
-                pairing_window: None,
-                published_origins: Vec::new(),
             },
         };
         let status_json = serde_json::to_string(&remote_status_resp).expect("serialize status");
         assert!(status_json.contains(r#""isRunning":true"#));
         assert!(status_json.contains(r#""boundAddress":"0.0.0.0:43821""#));
-
-        let pair_resp = DaemonResponse::RemotePairingCodeOk {
-            code: "123456".to_string(),
-            pairing_token: None,
-            machine_id: None,
-            relay_url: None,
-        };
-        let pair_json = serde_json::to_string(&pair_resp).expect("serialize pair code");
-        assert!(pair_json.contains(r#""code":"123456""#));
     }
 
     #[test]

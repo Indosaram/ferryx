@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { createRemoteHostStore, remoteHostKey, REMOTE_HOST_STORAGE_KEY } from "../state/remoteHostStore";
 import { bootTrace } from "./tauri";
-import { createPairedHostInventory, nativePairedHostCommands, normalizeRelayOrigin, parsePairingInvite, type HostView, type PairedHostCommands } from "./pairedHostInventory";
+import { createPairedHostInventory, nativePairedHostCommands, normalizeRelayOrigin, type HostView, type PairedHostCommands } from "./pairedHostInventory";
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn().mockResolvedValue(() => {}) }));
 vi.mock("./tauri", () => ({ bootTrace: vi.fn().mockResolvedValue(undefined) }));
@@ -14,7 +14,7 @@ const tokenKey = `ferryx_remote_token_${hostId}`;
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(r => { resolve = r; }); return { promise, resolve }; }
 function fixture() {
   const store = createRemoteHostStore();
-  const commands: PairedHostCommands = { list: vi.fn().mockResolvedValue([view]), capabilities: vi.fn().mockResolvedValue({ pairedHostInventoryV1: true, pairedDaemonProxyV1: true }), pair: vi.fn().mockResolvedValue({ ...view, generation: "10" }), forget: vi.fn().mockResolvedValue(undefined), migrate: vi.fn().mockResolvedValue({ hostId, generation: "9" }), read: vi.fn().mockResolvedValue(view) };
+  const commands: PairedHostCommands = { list: vi.fn().mockResolvedValue([view]), capabilities: vi.fn().mockResolvedValue({ pairedHostInventoryV1: true, pairedDaemonProxyV1: true }), forget: vi.fn().mockResolvedValue(undefined), migrate: vi.fn().mockResolvedValue({ hostId, generation: "9" }), read: vi.fn().mockResolvedValue(view) };
   return { store, commands, inventory: createPairedHostInventory(store, commands, localStorage) };
 }
 function legacy() {
@@ -231,33 +231,27 @@ it("generation fence cancels in-flight refresh from overwriting newer generation
   // The generation fence must PREVENT older generation "9" from overwriting newer "10"!
   expect(store.getState().hosts[hostId].generation).toBe("10");
 });
-it("forget fences pending refresh and host callbacks, re-pair creates a new generation", async () => {
+it("forget fences pending refresh and host callbacks, a native pair event creates a new generation", async () => {
   const { inventory, store, commands } = fixture(); await inventory.refresh();
   const current = inventory.capture(hostId); const old = deferred<HostView[]>();
   vi.mocked(commands.list).mockReturnValueOnce(old.promise);
   const pending = inventory.refresh(); expect(await inventory.forget(hostId)).toBe(true);
   old.resolve([view]); await pending;
   expect(store.getState().hosts[hostId]).toBeUndefined(); expect(current()).toBe(false);
-  const pairResult = await inventory.pair({ relayOrigin: view.relayOrigin, pin: "123456", displayLabel: "Fixture" });
-  expect(pairResult.ok).toBe(true);
-  expect(await inventory.pairBoolean({ relayOrigin: view.relayOrigin, pin: "123456", displayLabel: "Fixture" })).toBe(true);
+  await inventory.handleNativeEvent({ type: "pair", hostId, generation: "10", host: { ...view, generation: "10" } });
   expect(store.getState().hosts[hostId].generation).toBe("10"); expect(current()).toBe(false);
 });
-it("re-pair fences a pending migration without deleting original credentials", async () => {
+it("a native pair event fences a pending migration without deleting original credentials", async () => {
   const original = legacy(); const { inventory, commands } = fixture(); const read = deferred<HostView>(); const entered = deferred<void>();
   vi.mocked(commands.read).mockImplementation(() => { entered.resolve(); return read.promise; });
   const pending = inventory.migrateLegacy(); await entered.promise;
-  await inventory.pair({ relayOrigin: view.relayOrigin, pin: "123456", displayLabel: "Fixture" });
+  await inventory.handleNativeEvent({ type: "pair", hostId, generation: "10", host: { ...view, generation: "10" } });
   read.resolve(view); await pending;
   expect(localStorage.getItem(REMOTE_HOST_STORAGE_KEY)).toBe(original);
 });
-it("native pair invokes PIN-only command and errors are sanitized", async () => {
-  vi.mocked(invoke).mockResolvedValue(view);
-  const request = { relayOrigin: view.relayOrigin, pin: "123456", displayLabel: "Fixture" };
-  expect(await nativePairedHostCommands.pair(request)).toEqual(view);
-  expect(invoke).toHaveBeenCalledWith("paired_host_pair", { request });
+it("native command errors are sanitized", async () => {
   vi.mocked(invoke).mockRejectedValue(new Error(token));
-  await expect(nativePairedHostCommands.migrate({ ...request, machineId: "fixture", deviceToken: token })).rejects.toThrow("PAIRED_HOST_UNAVAILABLE");
+  await expect(nativePairedHostCommands.migrate({ relayOrigin: view.relayOrigin, displayLabel: "Fixture", machineId: "fixture", deviceToken: token })).rejects.toThrow("PAIRED_HOST_UNAVAILABLE");
 });
 it("subscribes app-wide to native inventory generation/online/auth change events and atomically updates entries", async () => {
   let eventHandler!: (event: { payload: any }) => void;
@@ -345,112 +339,13 @@ it("R5-N4: authoritative revoke sets a generation barrier and stale lists cannot
   expect(store.getState().hosts[hostId].authStatus).toBe("paired");
   expect(store.getState().hosts[hostId].generation).toBe("11");
 });
-it("preserves structured error {code, message, details, retryable} on pair failure", async () => {
-  const { inventory, commands } = fixture();
-  const structuredError = {
-    code: "PIN_EXPIRED",
-    message: "The pairing PIN has expired",
-    details: { expiredAt: 12345 },
-    retryable: false,
-  };
-  vi.mocked(commands.pair).mockRejectedValue(structuredError);
-
-  const result = await (inventory as any).pair({
-    relayOrigin: view.relayOrigin,
-    pin: "123456",
-    displayLabel: "Fixture",
-  });
-
-  expect(result).toEqual({
-    ok: false,
-    error: expect.objectContaining({
-      code: "PIN_EXPIRED",
-      message: expect.stringContaining("expired"),
-      retryable: false,
-    }),
-  });
-});
-
-it("pairing stores canonical custom relayOrigin and persists it across refresh and subsequent connections", async () => {
-  const store = createRemoteHostStore();
-  const customOrigin = "https://custom-relay.example.com";
-  const customHostId = remoteHostKey(customOrigin, "fixture");
-  const customView: HostView = {
-    hostId: customHostId,
-    relayOrigin: customOrigin,
-    machineId: "fixture",
-    displayLabel: "Custom Fixture",
-    generation: "1",
-    grantScope: "machine",
-    authStatus: "paired",
-    online: true,
-  };
-  const commands: PairedHostCommands = {
-    list: vi.fn().mockResolvedValue([customView]),
-    capabilities: vi.fn().mockResolvedValue({ pairedHostInventoryV1: true, pairedDaemonProxyV1: true }),
-    pair: vi.fn().mockResolvedValue(customView),
-    forget: vi.fn().mockResolvedValue(undefined),
-    migrate: vi.fn().mockResolvedValue({ hostId: customHostId, generation: "1" }),
-    read: vi.fn().mockResolvedValue(customView),
-  };
-  const inventory = createPairedHostInventory(store, commands, localStorage);
-
-  const pairResult = await inventory.pair({
-    relayOrigin: customOrigin,
-    pin: "654321",
-    displayLabel: "Custom Fixture",
-  });
-
-  expect(pairResult.ok).toBe(true);
-  expect(commands.pair).toHaveBeenCalledWith({
-    relayOrigin: customOrigin,
-    pin: "654321",
-    displayLabel: "Custom Fixture",
-  });
-
-  // Host in store has custom relayOrigin and address
-  const host = store.getState().hosts[customHostId];
-  expect(host).toBeDefined();
-  expect(host.relayOrigin).toBe(customOrigin);
-  expect(host.address).toBe(customOrigin);
-  expect(host.hostId).toBe(customHostId);
-
-  // Subsequent refresh retains the custom relay origin from native list
-  await inventory.refresh();
-  const refreshedHost = store.getState().hosts[customHostId];
-  expect(refreshedHost.relayOrigin).toBe(customOrigin);
-  expect(refreshedHost.address).toBe(customOrigin);
-});
-
-it("normalizes relay origin and extracts origin and pin from invite links with #pair=", () => {
+it("normalizes relay origins", () => {
   expect(normalizeRelayOrigin("https://relay.ferryx.dev")).toBe("https://relay.ferryx.dev");
   expect(normalizeRelayOrigin("https://relay.ferryx.dev/")).toBe("https://relay.ferryx.dev");
   expect(normalizeRelayOrigin("http://localhost:43821")).toBe("http://localhost:43821");
   expect(normalizeRelayOrigin("http://127.0.0.1:43821/")).toBe("http://127.0.0.1:43821");
   expect(() => normalizeRelayOrigin("http://insecure-remote.com")).toThrow("INVALID_RELAY_ORIGIN");
   expect(() => normalizeRelayOrigin("https://relay.example.com/subpath")).toThrow("INVALID_RELAY_ORIGIN");
-
-  const invite1 = parsePairingInvite("https://custom-relay.org/#pair=849201");
-  expect(invite1).toEqual({ pin: "849201", relayOrigin: "https://custom-relay.org" });
-
-  const invite2 = parsePairingInvite("https://relay.org/#pair=123456&relay=https%3A%2F%2Fother-relay.org");
-  expect(invite2).toEqual({ pin: "123456", relayOrigin: "https://other-relay.org" });
-
-  const invite3 = parsePairingInvite("http://localhost:43821/#pair=654321");
-  expect(invite3).toEqual({ pin: "654321", relayOrigin: "http://localhost:43821" });
-
-  expect(parsePairingInvite("123456")).toBeNull();
-  expect(parsePairingInvite("")).toBeNull();
-});
-
-it("I1: accepts the pairing PIN only from the fragment and only as exactly 6 digits", () => {
-  expect(parsePairingInvite("https://relay.org/?pair=123456")).toEqual({ pin: undefined, relayOrigin: "https://relay.org" });
-  expect(parsePairingInvite("https://relay.org/?pair=123456#pair=654321")).toEqual({ pin: "654321", relayOrigin: "https://relay.org" });
-  expect(parsePairingInvite("https://relay.org/#pair=12345")?.pin).toBeUndefined();
-  expect(parsePairingInvite("https://relay.org/#pair=1234567")?.pin).toBeUndefined();
-  expect(parsePairingInvite("https://relay.org/#pair=12345a")?.pin).toBeUndefined();
-  expect(parsePairingInvite("#pair=12345a")).toEqual({ pin: undefined, relayOrigin: undefined });
-  expect(parsePairingInvite("#pair=123456")?.pin).toBe("123456");
 });
 
 it("I2: an invalid host view never advances the generation fence", async () => {
@@ -500,25 +395,6 @@ it("R3-N4: ignores stale revoke events with older generation than current store 
   });
   expect(store.getState().hosts[hostId].authStatus).toBe("revoked");
   expect(store.getState().hosts[hostId].online).toBe(false);
-});
-
-it("R3-N3: pair rejects revision mismatch if intervening change was a revoke even at matching generation", async () => {
-  const { inventory, store, commands } = fixture();
-  await inventory.refresh();
-  // Simulate command returning paired host with generation 10
-  vi.mocked(commands.pair).mockImplementation(async () => {
-    // Intervening event changes store to revoked at same generation 10
-    store.upsertHost({ ...store.getState().hosts[hostId], generation: "10", authStatus: "revoked", online: false });
-    // And increments revision
-    await inventory.handleNativeEvent({ type: "revoke", hostId, generation: "10" });
-    return { ...view, generation: "10" };
-  });
-
-  const res = await inventory.pair({ relayOrigin: view.relayOrigin, pin: "123456", displayLabel: "Fixture" });
-  expect(res.ok).toBe(false);
-  if (!res.ok) {
-    expect(res.error.code).toBe("STALE_HOST_GENERATION");
-  }
 });
 
 it("a revoke event without the daemon's revoked view sets no barrier, so the daemon's paired list still applies", async () => {

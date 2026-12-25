@@ -33,7 +33,6 @@ vi.mock("./AccountStep", () => ({
 const remoteCalls = vi.hoisted(() => ({
   getRemoteStatus: vi.fn(),
   listRemoteDevices: vi.fn(),
-  createPairingCode: vi.fn(),
   enableRemoteGateway: vi.fn(),
   createWorktree: vi.fn(),
 }));
@@ -54,7 +53,7 @@ const gatewayOff = {
   localIp: null,
   relayUrl: null,
 };
-const gatewayOn = { ...gatewayOff, enabled: true, mode: "localNetwork" as const, localIp: "192.168.0.5" };
+const gatewayOn = { ...gatewayOff, enabled: true, mode: "relay" as const };
 const pairedPhone = {
   id: "phone-1",
   name: "Phone",
@@ -445,34 +444,13 @@ describe("WelcomeWizard", () => {
       });
 
       expect(remoteCalls.enableRemoteGateway).not.toHaveBeenCalled();
-      expect(screen.queryByRole("button", { name: "Pair a device" })).toBeNull();
+      expect(screen.queryByTestId("onboarding-phone-sign-in")).toBeNull();
       await act(async () => {
         fireEvent.click(screen.getByTestId("onboarding-phone-enable"));
       });
       expect(remoteCalls.enableRemoteGateway).toHaveBeenCalledTimes(1);
       expect(screen.queryByTestId("onboarding-phone-enable")).toBeNull();
-      expect(screen.getByRole("button", { name: "Pair a device" })).toBeDefined();
-    });
-
-    it("shows the issued code with a countdown", async () => {
-      vi.useFakeTimers({ shouldAdvanceTime: false });
-      remoteCalls.getRemoteStatus.mockResolvedValue(gatewayOn);
-      remoteCalls.listRemoteDevices.mockResolvedValue([]);
-      remoteCalls.createPairingCode.mockResolvedValue({ code: "482913", expiresInSeconds: 600 });
-      await act(async () => {
-        render(<WelcomeWizard {...createDefaultProps({ steps: phoneSteps, initialStepIndex: 1 })} />);
-      });
-
-      await act(async () => {
-        fireEvent.click(screen.getByRole("button", { name: "Pair a device" }));
-      });
-      expect(remoteCalls.createPairingCode).toHaveBeenCalledWith("view");
-      expect(screen.getByTestId("pair-device-code").textContent).toBe("482913");
-      expect(screen.getByTestId("pair-device-countdown").textContent).toContain("10:00");
-      await act(async () => {
-        vi.advanceTimersByTime(1000);
-      });
-      expect(screen.getByTestId("pair-device-countdown").textContent).toContain("9:59");
+      expect(screen.getByTestId("onboarding-phone-sign-in")).toBeDefined();
     });
 
     it("completes once a new device appears in the polled device list", async () => {

@@ -57,7 +57,7 @@ impl Fixture {
         let state = owner.remote_state().clone();
         let pin = state
             .auth_manager
-            .create_scoped_pairing_code(
+            .issue_test_grant(
                 crate::remote::DevicePermission::Control,
                 crate::remote::DeviceAccessScope::Machine,
             )

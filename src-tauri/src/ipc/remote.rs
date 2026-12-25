@@ -1,7 +1,7 @@
 // allow: SIZE_OK — IPC remote gateway command handlers and forwarding bridge within constrained write scope
 use crate::daemon::client::DaemonClient;
 use crate::ipc::IpcError;
-use crate::remote::auth::{DeviceInfo, DevicePermission, PairingWindowStatus};
+use crate::remote::auth::{DeviceInfo, DevicePermission};
 use crate::remote::protocol::{
     RemoteActiveDesktopSelection, RemoteSessionAttention, RemoteTerminalTabInfo,
     RemoteWorktreeAttention,
@@ -171,15 +171,6 @@ pub struct RemoteGatewayStatusResponse {
     pub bind_scope: RemoteBindScope,
     /// True while the relay is connected or an insecure transport mode is in effect.
     pub public_exposure: bool,
-    #[serde(default)]
-    pub pairing_window: PairingWindowStatus,
-    /// This machine's attach public key (standard base64), which a pairing QR carries so the
-    /// device can bind its end-to-end channel to it; absent when the identity cannot be read.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub machine_attach_pubkey: Option<String>,
-    /// Origins a paired device may dial without the relay, as the gateway publishes them.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub route_hints: Vec<crate::paired_host::inventory::PublishedOrigin>,
     /// Direct-path telemetry of the process that runs the direct paths (the daemon, or this
     /// process when it owns the gateway). Empty against a daemon that predates it.
     #[serde(default)]
@@ -225,19 +216,6 @@ pub struct EnableRemoteGatewayRequest {
     pub relay_url: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CreatePairingCodeResponse {
-    pub code: String,
-    pub expires_in_seconds: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pairing_token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub machine_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub relay_url: Option<String>,
-}
-
 #[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn cmd_remote_status(
@@ -247,14 +225,6 @@ pub async fn cmd_remote_status(
     let local_insecure =
         crate::ipc::run_blocking(|| Ok(crate::remote::security_settings::active_insecure_modes()))
             .await?;
-    let machine_attach_pubkey = crate::ipc::run_blocking(|| {
-        crate::remote::attach_identity::load_or_generate_canonical_attach_identity()
-            .map(|identity| identity.public_key)
-            .map_err(IpcError::internal)
-    })
-    .await
-    .inspect_err(|error| tracing::warn!(error = %error.message, "Machine attach key unavailable"))
-    .ok();
 
     match &manager.inner {
         RemoteGatewayManagerInner::Daemon(client) => {
@@ -289,9 +259,6 @@ pub async fn cmd_remote_status(
                 token_configured: status.token_configured,
                 bind_scope,
                 public_exposure,
-                pairing_window: status.pairing_window.unwrap_or_default(),
-                machine_attach_pubkey,
-                route_hints: status.published_origins,
                 direct_path: client.direct_path_status().await.unwrap_or_else(|error| {
                     tracing::debug!(error = %error.message, "direct-path status unavailable");
                     Default::default()
@@ -321,7 +288,6 @@ pub async fn cmd_remote_status(
                 token_configured: crate::remote::server::machine_token_configured(),
                 bind_scope,
                 public_exposure,
-                pairing_window: state.auth_manager.pairing_window_status(),
                 enabled: is_running,
                 mode: config.mode,
                 port: config.port,
@@ -347,8 +313,6 @@ pub async fn cmd_remote_status(
                     })
                 },
                 insecure_modes: local_insecure,
-                machine_attach_pubkey,
-                route_hints: state.published_origins.read().clone(),
                 direct_path: crate::paired_host::direct_metrics::GLOBAL_DIRECT_METRICS.snapshot(),
             })
         }
@@ -436,75 +400,6 @@ pub async fn cmd_remote_disable(
         }
     }
     cmd_remote_status(manager).await
-}
-
-#[cfg(feature = "desktop")]
-#[tauri::command]
-pub async fn cmd_remote_pairing_create(
-    manager: State<'_, Arc<RemoteGatewayManager>>,
-    permission: Option<DevicePermission>,
-) -> Result<CreatePairingCodeResponse, IpcError> {
-    let perm = permission.unwrap_or(DevicePermission::Control);
-    match &manager.inner {
-        RemoteGatewayManagerInner::Daemon(client) => {
-            let (code, pairing_token, machine_id, relay_url) = client
-                .remote_create_pairing_code_detailed(Some(perm))
-                .await?;
-            Ok(CreatePairingCodeResponse {
-                code,
-                expires_in_seconds: 60,
-                pairing_token,
-                machine_id,
-                relay_url,
-            })
-        }
-        RemoteGatewayManagerInner::State { state, .. } => {
-            let coordinator = state
-                .relay_pairing
-                .read()
-                .as_ref()
-                .map(|published| published.coordinator.clone());
-            if let Some(coordinator) = coordinator {
-                let info = coordinator
-                    .generate_pairing_with_permission(std::time::Duration::from_secs(60), perm)
-                    .await
-                    .map_err(IpcError::internal)?;
-                let effective_relay = state
-                    .config
-                    .read()
-                    .relay_url
-                    .clone()
-                    .or_else(|| {
-                        std::env::var("FERRYX_RELAY_URL")
-                            .ok()
-                            .filter(|s| !s.trim().is_empty())
-                    })
-                    .or_else(|| Some(crate::remote::relay_server::DEFAULT_RELAY_URL.to_string()));
-                Ok(CreatePairingCodeResponse {
-                    code: info.pin,
-                    expires_in_seconds: 60,
-                    pairing_token: Some(info.pairing_token),
-                    machine_id: Some(info.machine_id),
-                    relay_url: effective_relay,
-                })
-            } else {
-                let code = state.auth_manager.create_pairing_code(perm);
-                let machine_id = crate::remote::auth::canonical_identity_dir()
-                    .ok()
-                    .and_then(|dir| {
-                        crate::remote::auth::load_or_generate_machine_identity(&dir).ok()
-                    })
-                    .map(|id| id.machine_id);
-                Ok(CreatePairingCodeResponse {
-                    code,
-                    expires_in_seconds: 60,
-                    pairing_token: None,
-                    machine_id,
-                    relay_url: None,
-                })
-            }
-        }
-    }
 }
 
 #[cfg(feature = "desktop")]

@@ -944,6 +944,26 @@ describe("RemoteDesktopPane", () => {
     );
   });
 
+  it("reserves the telemetry's width before the numbers arrive", async () => {
+    invoke.mockImplementation(async (command: string) => (command === "cmd_rd_connect" ? { rdSessionId: "rd-1" } : undefined));
+
+    render(<RemoteDesktopPane hostId="host-1" label="Studio" visible />);
+    await waitFor(() => expect(remoteDesktopStore.getSession("host-1")?.rdSessionId).toBe("rd-1"));
+    const telemetry = screen.getByTestId("rd-telemetry");
+    const reserved = telemetry.className;
+    expect(telemetry).toBeEmptyDOMElement();
+    expect(telemetry).toHaveClass("w-[28ch]", "truncate");
+
+    act(() => {
+      channels[0].onmessage(statusFrame("connected"));
+      channels[0].onmessage(metaFrame());
+    });
+
+    expect(screen.getByTestId("rd-telemetry")).toBe(telemetry);
+    expect(telemetry).toHaveTextContent("2560×1440 · 30 fps · 12 ms");
+    expect(telemetry.className).toBe(reserved);
+  });
+
   it("renders route badge, telemetry and drives display, special keys, quality, clipboard, audio, fullscreen and disconnect", async () => {
     const updatedMeta = {
       route: "direct",

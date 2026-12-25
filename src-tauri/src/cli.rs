@@ -2662,47 +2662,10 @@ fn browser_cli_request(command: BrowserCliCommand) -> BrowserCliRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PairCliCommand {
-    List,
-    GeneratePin,
-    GenerateMachinePin,
-    Approve { pin: String },
-}
+const PAIR_USAGE: &str = "expected `ferryx pair list`";
 
-const PAIR_USAGE: &str = "expected `ferryx pair <list|generate|--generate-pin|approve <pin>>`";
-
-/// Parses a pair subcommand (`list`, `generate`, `--generate-pin`, `approve <pin>`)
-/// starting at `args[subcommand_index]`. Shared by both `ferryx pair <...>` and
-/// `ferryx remote pair <...>`.
-fn parse_pair_subcommand(
-    args: &[String],
-    subcommand_index: usize,
-) -> Result<PairCliCommand, String> {
-    match args.get(subcommand_index).map(String::as_str) {
-        Some("list") => Ok(PairCliCommand::List),
-        Some("--generate-pin") | Some("generate") => match &args[subcommand_index + 1..] {
-            [] => Ok(PairCliCommand::GeneratePin),
-            [flag, scope] if flag == "--access" && scope == "mirror" => {
-                Ok(PairCliCommand::GeneratePin)
-            }
-            [flag, scope] if flag == "--access" && scope == "machine" => {
-                Ok(PairCliCommand::GenerateMachinePin)
-            }
-            _ => Err("expected pair generate [--access mirror|machine]".into()),
-        },
-        Some("approve") => {
-            let pin = args
-                .get(subcommand_index + 1)
-                .cloned()
-                .ok_or_else(|| "missing <pin> for `ferryx pair approve`".to_string())?;
-            Ok(PairCliCommand::Approve { pin })
-        }
-        _ => Err(PAIR_USAGE.into()),
-    }
-}
-
-pub fn parse_pair_cli<I, T>(args: I) -> Result<PairCliCommand, String>
+/// Accepts `ferryx pair list`, the only pair subcommand.
+pub fn parse_pair_cli<I, T>(args: I) -> Result<(), String>
 where
     I: IntoIterator<Item = T>,
     T: AsRef<str>,
@@ -2711,10 +2674,10 @@ where
         .into_iter()
         .map(|arg| arg.as_ref().to_string())
         .collect::<Vec<_>>();
-    if args.get(1).is_none_or(|arg| arg != "pair") {
-        return Err(PAIR_USAGE.into());
+    match args.get(1..) {
+        Some([pair, list]) if pair == "pair" && list == "list" => Ok(()),
+        _ => Err(PAIR_USAGE.into()),
     }
-    parse_pair_subcommand(&args, 2)
 }
 
 fn remote_auth_manager() -> Result<crate::remote::AuthManager, String> {
@@ -2745,45 +2708,16 @@ fn remote_auth_manager() -> Result<crate::remote::AuthManager, String> {
     )))
 }
 
-pub const ACCOUNT_LOGIN_REQUIRED: &str = "ACCOUNT_LOGIN_REQUIRED";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PairCliOutcome {
-    Done,
-    AccountLoginRequired,
-}
-
-pub fn run_pair_cli(command: PairCliCommand) -> Result<PairCliOutcome, String> {
-    let manager = remote_auth_manager()?;
-    match command {
-        PairCliCommand::List => {
-            let devices = manager.list_devices();
-            if devices.is_empty() {
-                println!("No paired devices");
-            } else {
-                for device in devices {
-                    println!("{}\t{}\t{:?}", device.id, device.name, device.permission);
-                }
-            }
-            Ok(PairCliOutcome::Done)
-        }
-        PairCliCommand::GeneratePin | PairCliCommand::GenerateMachinePin => {
-            Ok(PairCliOutcome::AccountLoginRequired)
-        }
-        PairCliCommand::Approve { pin } => match manager.approve_pairing_code_cli(&pin) {
-            Ok(_device) => {
-                println!("Pairing approved for {pin}; ready for remote client exchange");
-                Ok(PairCliOutcome::Done)
-            }
-            Err(error) => Err(format!(
-                "Failed to approve pairing: {error}; PINs are issued from the desktop's \
-                 Settings > Remote access > \"Pair a device\" card (on a desktop with remote access \
-                 enabled); if this machine itself needs pairing, use the account enrollment flow: \
-                 issue a code from Settings > Remote > Add machine and run \
-                 `ferryx-cli account enroll --code <code>` on this machine"
-            )),
-        },
+/// Prints the devices paired with this machine.
+pub fn run_pair_list_cli() -> Result<(), String> {
+    let devices = remote_auth_manager()?.list_devices();
+    if devices.is_empty() {
+        println!("No paired devices");
     }
+    for device in devices {
+        println!("{}\t{}\t{:?}", device.id, device.name, device.permission);
+    }
+    Ok(())
 }
 
 pub fn print_browser_cli_error(code: &str, message: impl AsRef<str>) {
@@ -2798,7 +2732,8 @@ pub enum RemoteCliCommand {
     Status {
         json: bool,
     },
-    Pair(PairCliCommand),
+    /// Devices paired with this machine.
+    PairList,
     /// Machines this daemon has paired with, and why any of them cannot be used.
     Hosts {
         json: bool,
@@ -2817,7 +2752,7 @@ pub enum RemoteCliCommand {
     SshGrant,
 }
 
-const REMOTE_USAGE: &str = "expected `ferryx remote <status|pair|hosts|repair|forget|ssh-grant>`\n  status [--json]\n  hosts [--json]\n  repair [--json]   re-pair account machines whose enrollment changed\n  forget <host-id|machine-id>\n  ssh-grant         reads an attach public key on stdin, prints a machine grant (JSON)";
+const REMOTE_USAGE: &str = "expected `ferryx remote <status|pair|hosts|repair|forget|ssh-grant>`\n  status [--json]\n  pair list\n  hosts [--json]\n  repair [--json]   re-pair account machines whose enrollment changed\n  forget <host-id|machine-id>\n  ssh-grant         reads an attach public key on stdin, prints a machine grant (JSON)";
 
 pub fn parse_remote_cli<I, T>(args: I) -> Result<RemoteCliCommand, String>
 where
@@ -2834,7 +2769,7 @@ where
     let json = args.iter().skip(3).any(|arg| arg == "--json");
     match args.get(2).map(String::as_str) {
         Some("status") => Ok(RemoteCliCommand::Status { json }),
-        Some("pair") => parse_pair_subcommand(&args, 3).map(RemoteCliCommand::Pair),
+        Some("pair") if args.len() == 4 && args[3] == "list" => Ok(RemoteCliCommand::PairList),
         Some("hosts") => Ok(RemoteCliCommand::Hosts { json }),
         Some("repair") => Ok(RemoteCliCommand::Repair { json }),
         Some("ssh-grant") if args.len() == 3 => Ok(RemoteCliCommand::SshGrant),
@@ -4894,7 +4829,7 @@ pub fn run_remote_cli(command: RemoteCliCommand) -> Result<(), String> {
             }
             Ok(())
         }
-        RemoteCliCommand::Pair(pair_command) => run_pair_cli(pair_command).map(|_| ()),
+        RemoteCliCommand::PairList => run_pair_list_cli(),
         RemoteCliCommand::Hosts { json } => {
             let runtime = account_cli_runtime().map_err(|error| error.message)?;
             let client =
@@ -12366,28 +12301,6 @@ mod tests {
                 workspace_id: Some("ws-from-env".into()),
                 worktree_path: Some("/path/from/env".into()),
             }
-        );
-    }
-
-    #[test]
-    fn pair_generate_requires_account() {
-        let dir = tempfile::tempdir().expect("temp");
-        let previous = std::env::var_os("FERRYX_DATA_DIR");
-        std::env::set_var("FERRYX_DATA_DIR", dir.path());
-        let machine = run_pair_cli(PairCliCommand::GenerateMachinePin);
-        let mirror = run_pair_cli(PairCliCommand::GeneratePin);
-        if let Some(value) = previous {
-            std::env::set_var("FERRYX_DATA_DIR", value);
-        } else {
-            std::env::remove_var("FERRYX_DATA_DIR");
-        }
-        assert_eq!(
-            machine.expect("machine pin"),
-            PairCliOutcome::AccountLoginRequired
-        );
-        assert_eq!(
-            mirror.expect("mirror pin"),
-            PairCliOutcome::AccountLoginRequired
         );
     }
 

@@ -28,7 +28,6 @@ const { getCliLauncherStatus, installCliLauncher } = vi.hoisted(() => ({
 
 vi.mock("../lib/tauri", () => ({
   DEFAULT_TERMINAL_FONT_STACK: 'MesloLGS NF, "Noto Sans KR", monospace',
-  createPairingCode: vi.fn(),
   detectAgents: vi.fn(),
   disableRemoteGateway: vi.fn(),
   enableRemoteGateway: vi.fn(),

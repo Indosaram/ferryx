@@ -590,7 +590,7 @@ async fn a11c_teardown_fence_outlives_a_replacement_that_resizes_first() {
         assert_eq!(pty.get_size(), (90, 30));
 
         let (entered, release, finished) = machine_teardown_probe::register(id);
-        let pin = fixture.state.auth_manager.create_scoped_pairing_code(
+        let pin = fixture.state.auth_manager.issue_test_grant(
             DevicePermission::Control, crate::remote::DeviceAccessScope::Machine,
         ).unwrap();
         let (token, other) = fixture.state.auth_manager.exchange_pairing_code(&pin, "takeover").unwrap();
@@ -901,7 +901,7 @@ async fn a10_real_socket_reservation_transfers_http_close_authority() {
     let machine_pair = |name: &str| {
         let pin = state
             .auth_manager
-            .create_scoped_pairing_code(
+            .issue_test_grant(
                 DevicePermission::Control,
                 crate::remote::DeviceAccessScope::Machine,
             )

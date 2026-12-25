@@ -253,7 +253,7 @@ async fn scenario(root: &Path, injection: Injection) -> anyhow::Result<()> {
             println!("A04 LIVE owner_pid={} pty_pid={pid} ipc={} http={address} metadata={details} process_cwd={process_cwd:?}", std::process::id(), socket.display());
             let code = gateway
                 .auth_manager
-                .create_pairing_code(DevicePermission::Control);
+                .issue_mirror_test_grant(crate::remote::DevicePermission::Control);
             let (token, _) = gateway.auth_manager.exchange_pairing_code(&code, "A04")?;
             let client = reqwest::Client::builder()
                 .no_proxy()

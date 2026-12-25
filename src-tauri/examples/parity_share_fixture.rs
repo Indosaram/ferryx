@@ -26,7 +26,7 @@ mod unix_fixture {
     use ferryx_lib::{
         daemon::server::DaemonServer,
         remote::{
-            auth::DevicePermission,
+            auth::{DeviceAccessScope, DevicePermission},
             protocol::{RemoteActiveDesktopSelection, RemoteTerminalTabInfo},
             server::create_remote_router,
         },
@@ -296,12 +296,16 @@ mod unix_fixture {
         ));
         let state = Arc::clone(daemon.remote_state());
         let session = PtyGuard::spawn(Arc::clone(&state)).await?;
-        let pin = state
-            .auth_manager
-            .create_pairing_code(DevicePermission::Control);
+        state.auth_manager.register_account_machine_capability(
+            "share-fixture-grant",
+            DevicePermission::Control,
+            DeviceAccessScope::Mirror,
+            None,
+            None,
+        )?;
         let (host_token, host_device) = state
             .auth_manager
-            .exchange_pairing_code(&pin, "private-share-fixture-host")?;
+            .exchange_pairing_code("share-fixture-grant", "private-share-fixture-host")?;
         state.set_active_selection(RemoteActiveDesktopSelection {
             workspace_id: Some("default".into()),
             session_id: Some(session.id.clone()),

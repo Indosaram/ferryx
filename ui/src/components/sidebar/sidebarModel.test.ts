@@ -320,7 +320,7 @@ describe("filterSidebarModel", () => {
 });
 
 describe("sidebarLiveState", () => {
-  it("counts running and needs-input rows once each and ignores paired rows in the footer", () => {
+  it("computes project slots for local rows and keeps paired rows independent of path-only activity", () => {
     const model = buildSidebarModel(fixture());
 
     const live = sidebarLiveState(model, {
@@ -333,7 +333,6 @@ describe("sidebarLiveState", () => {
       activePath: "/code/ferryx",
     }, "");
 
-    expect(live.footer).toBe("1 running · 1 needs input");
     expect(live.projects.ferryx).toMatchObject({ kind: "attention", state: "waiting" });
     expect(live.projects["daemon:site"]).toMatchObject({ kind: "paired", label: "Offline", connected: false });
   });
@@ -409,7 +408,6 @@ describe("sidebarLiveState", () => {
     }, "");
 
     expect(pairedRow && live.rows[pairedRow.key]).toMatchObject({ active: false, slot: "working" });
-    expect(live.footer).toBe("1 running");
   });
 
   it("carries a stale paired row through the published signals as a stale slot, not running", () => {
@@ -421,7 +419,6 @@ describe("sidebarLiveState", () => {
     const live = sidebarLiveState(model, JSON.parse(JSON.stringify(signals)), "");
 
     expect(live.rows[pairedRow.key]).toMatchObject({ slot: "stale" });
-    expect(live.footer).toBe("");
     const fresh = sidebarLiveState(model, sidebarSessionSignals(model, { activityByWorktreeKey: { [key]: activity("working") } }), "");
     expect(fresh.rows[pairedRow.key]).toMatchObject({ slot: "working" });
   });

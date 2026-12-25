@@ -398,7 +398,7 @@ async fn session_list_routes_machine_scope_to_machine_endpoint_not_mirror_exposu
     let (mirror, _) = pair(&state, DevicePermission::Control);
     let machine = state
         .auth_manager
-        .create_scoped_pairing_code(
+        .issue_test_grant(
             DevicePermission::Control,
             crate::remote::auth::DeviceAccessScope::Machine,
         )

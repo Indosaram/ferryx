@@ -159,10 +159,11 @@ describe("Sidebar top: worktree filter", () => {
 });
 
 describe("Sidebar status footer", () => {
-  it("aggregates running and needs-input worktrees across visible projects", () => {
-    render(
+  it("omits the running/needs-input footer summary and hides the footer bar at rest", () => {
+    const view = render(
       <Sidebar
         {...props({
+          hideRailControls: true,
           activityByWorktreePath: {
             [mainRow.path]: summary({ workingCount: 1, runningCount: 1, hasWorking: true }),
             [sidebarRow.path]: summary({ workingCount: 1, runningCount: 1, hasWorking: true }),
@@ -171,17 +172,11 @@ describe("Sidebar status footer", () => {
         })}
       />,
     );
-    expect(screen.getByTestId("sidebar-status-footer")).toHaveTextContent(/^2 running · 1 needs input$/);
-  });
+    expect(screen.queryByTestId("sidebar-status-footer")).toBeNull();
+    expect(screen.queryByTestId("sidebar-sync-status")).toBeNull();
 
-  it("omits zero parts and is empty when nothing runs or waits", () => {
-    const view = render(
-      <Sidebar {...props({ activityByWorktreePath: { [relayRow.path]: summary({ waitingCount: 1, hasWaiting: true }) } })} />,
-    );
-    expect(screen.getByTestId("sidebar-status-footer")).toHaveTextContent(/^1 needs input$/);
-
-    view.rerender(<Sidebar {...props()} />);
-    expect(screen.getByTestId("sidebar-status-footer")).toHaveTextContent(/^$/);
+    view.rerender(<Sidebar {...props({ hideRailControls: true })} />);
+    expect(screen.queryByTestId("sidebar-status-footer")).toBeNull();
   });
 });
 
@@ -196,7 +191,7 @@ describe("Sidebar design-token and layout invariants", () => {
     advancedFeatures: false,
     emptyState: "noProjects",
   };
-  const emptyLive: SidebarLive = { rows: {}, projects: {}, footer: "" };
+  const emptyLive: SidebarLive = { rows: {}, projects: {} };
 
   it("adds pt-2 to SidebarViewTabs only when the titlebar is hidden", () => {
     const view = render(

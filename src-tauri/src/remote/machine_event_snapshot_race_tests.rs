@@ -27,7 +27,7 @@ async fn machine_event_snapshot_recovers_when_commit_overlaps_inventory() {
         );
         let auth = &owner.remote_state().auth_manager;
         let pin = auth
-            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
         let (token, _) = auth.exchange_pairing_code(&pin, "snapshot-race").unwrap();
         Ok((root, owner, token))
@@ -170,7 +170,7 @@ async fn stale_snapshot_retry_does_not_discard_worktree_commit_event() {
         );
         let auth = &owner.remote_state().auth_manager;
         let pin = auth
-            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
         let (token, _) = auth
             .exchange_pairing_code(&pin, "snapshot-worktree-race")

@@ -12,17 +12,10 @@ Ferryx reaches a machine in one of three ways: on the local network (the daemon'
 
 - **Direct path:** end-to-end encrypted between the two machines. The relay only carries the signed offer/answer exchange and is the fallback when the direct path breaks.
 - **Account attach sessions:** a Noise handshake runs between the client and the machine before any gateway byte, so the relay forwards ciphertext. The relay marks these sessions `opaque` and never parses their frames.
-- **Relay-proxied web and paired-host traffic (`/host/{id}/...`):** this is the part that is changing.
+- **Web and paired-host traffic (`/host/{id}/...`):** requests and terminal streams travel inside the same Noise tunnel. The relay forwards ciphertext and refuses plaintext with `E2E_REQUIRED`. Its operator sees session metadata only: machine ID, timing and byte counts.
+- **Machines saved by an old PIN pairing:** they have no attach key, so the client refuses to connect (`REPAIR_REQUIRED`) and asks you to add the machine again with your account. PIN registration no longer exists.
 
-| | Before | After the end-to-end change |
-| --- | --- | --- |
-| What the relay forwards | Plain HTTP and WebSocket bytes between the browser or paired desktop and the machine's gateway (TLS ends at the relay) | Ciphertext only; requests and terminal streams travel inside the same Noise tunnel that account attach uses |
-| What the relay operator could read | Terminal input and output, API requests and responses for that session | Session metadata only: machine ID, timing and byte counts |
-| How a client opts in | Not possible | Updated clients ask for an opaque session (`?e2e=1`) when the device has an attach key |
-| Older clients | Plaintext | Keep working over plaintext for one release, with a deprecation warning logged by the relay; then plaintext is refused |
-| Devices paired by PIN | Plaintext | Get a typed `REPAIR_REQUIRED` and a re-pair prompt, because they have no attach key |
-
-Until the end-to-end change ships in a release and the relay runs it, treat relay-proxied browser and paired-host sessions as readable by whoever operates the relay. Use the direct path, the local network, or [your own relay](/docs/self-hosted-relay/) if that matters to you.
+Until a release with this change is out and the relay runs it, treat relay-proxied browser and paired-host sessions as readable by whoever operates the relay. Use the direct path, the local network, or [your own relay](/docs/self-hosted-relay/) if that matters to you.
 
 ## Agent control is off by default
 

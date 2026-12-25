@@ -80,7 +80,6 @@ function captureOnFailure(label: string, ...mocks: unknown[]): void {
 
 import { resolveAgentLogo } from "../lib/agentIcon";
 import { MobileKeyDock } from "../components/MobileKeyDock";
-import { PairingPage } from "./PairingPage";
 import { RemoteApp, RemoteHostConnection } from "./RemoteApp";
 import { normalizeRemoteWorkspaceState, RemoteWorkspaceMirror, type RemoteContextOption } from "./RemoteSessionList";
 import {
@@ -814,14 +813,6 @@ describe("Remote UI Components", () => {
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Confirm disconnect" })); });
     expect(screen.getByRole("heading", { name: "Sign in to Ferryx" })).toBeInTheDocument();
     expect(screen.queryByTestId("remote-terminal")).toBeNull();
-  });
-
-  it("PairingPage renders the Ferryx Desktop PIN flow", () => {
-    render(<PairingPage onPaired={vi.fn()} onContinue={vi.fn()} />);
-
-    const input = screen.getByLabelText("Pairing code");
-    expect(input).toHaveAttribute("maxLength", "6");
-    expect(screen.getByText(/Ferryx Desktop settings/i)).toBeInTheDocument();
   });
 
   it("renders the native active-only state as one mirrored terminal without exposing paths", async () => {
@@ -1747,10 +1738,9 @@ describe("Remote UI Components", () => {
 
     // Authorization token must NOT be cleared from localStorage on non-401/403 failure
     expect(localStorage.getItem(`ferryx_remote_token_local:${window.location.origin}`)).toBe("paired-device-token");
-    expect(screen.queryByPlaceholderText(/6-digit PIN/i)).not.toBeInTheDocument();
   });
 
-  // Plan ordering constraint (.omo/plans/account-issued-remote-grants.md): browser account attach retired the PIN surface in favour of the account sign-in surface.
+  // Plan ordering constraint (.omo/plans/account-issued-remote-grants.md): browser account attach replaced the code surface with the account sign-in surface.
   it("returns to the account sign-in surface when the session token is revoked (401)", async () => {
     localStorage.setItem("ferryx_remote_token", "revoked-device-token");
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue({
@@ -2582,7 +2572,7 @@ describe("Remote UI Components", () => {
     expect(screen.getByTestId("remote-terminal")).toHaveAttribute("data-session-id", "session-editor");
   });
 
-  // Plan ordering constraint (.omo/plans/account-issued-remote-grants.md): browser account attach retired the PIN surface in favour of the account sign-in surface.
+  // Plan ordering constraint (.omo/plans/account-issued-remote-grants.md): browser account attach replaced the code surface with the account sign-in surface.
   it("clears optimistic session override and returns to account sign-in when user disconnects", async () => {
     localStorage.setItem("ferryx_remote_token", "test-token");
     const selectionResponse = deferred<Response>();
@@ -2651,7 +2641,6 @@ describe("Remote UI Components", () => {
     fireEvent.click(screen.getByRole("button", { name: "Computers" }));
     fireEvent.click(screen.getByRole("button", { name: "Remove pairing" }));
 
-    expect(screen.queryByPlaceholderText(/6-digit PIN/i)).not.toBeInTheDocument();
     expect(screen.getByTestId("remote-terminal")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Confirm disconnect" })).toBeInTheDocument();
 
@@ -2659,7 +2648,6 @@ describe("Remote UI Components", () => {
 
     expect(screen.getByRole("button", { name: "Remove pairing" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Confirm disconnect" })).not.toBeInTheDocument();
-    expect(screen.queryByPlaceholderText(/6-digit PIN/i)).not.toBeInTheDocument();
     expect(screen.getByTestId("remote-terminal")).toBeInTheDocument();
   });
 
@@ -2683,7 +2671,6 @@ describe("Remote UI Components", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
 
-    expect(screen.queryByPlaceholderText(/6-digit PIN/i)).not.toBeInTheDocument();
     expect(screen.getByTestId("remote-terminal")).toBeInTheDocument();
   });
 

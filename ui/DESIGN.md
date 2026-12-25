@@ -205,7 +205,6 @@ Projects 4                               <- SectionHeader, count = project group
 +- > maho-ws                    [] daas  <- collapsed project row with status slot
 +- > piratetalk                      o   <- unread
 \- > site
-2 running · 1 needs input                <- footer
 ```
 
 Rules:
@@ -241,8 +240,8 @@ Rules:
    project menu (Past conversations, Remove Project); no DOM dropdown in the sidebar.
 10. **Anatomy, top to bottom**: `SegmentedControl` Supervisor / Worktrees (the Supervisor panel
     opens by default; there is no Inbox view), a filter `Input` ("Filter worktrees", Escape clears, not persisted), `SectionHeader`
-    "Projects N", the tree, and a footer reading `<n> running · <m> needs input` in
-    `text-[10px] text-muted-foreground`. Each footer part is omitted at zero; both zero = empty footer.
+    "Projects N", the tree, and an optional footer that renders only while not synced (`Not synced: ...` in
+    `text-[10px] text-muted-foreground`) or when standalone rail controls are offered (hidden at rest).
     A non-empty filter forces projects with a matching worktree expanded.
 
 ## 5. Motion

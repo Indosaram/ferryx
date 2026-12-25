@@ -2,8 +2,8 @@
 //! Does not open a desktop window, contact the daemon, or persist pairing data.
 use anyhow::{anyhow, Context, Result};
 use ferryx_lib::remote::{
-    create_remote_router, DevicePermission, RemoteActiveDesktopSelection, RemoteGatewayState,
-    RemoteTerminalTabInfo,
+    create_remote_router, DeviceAccessScope, DevicePermission, RemoteActiveDesktopSelection,
+    RemoteGatewayState, RemoteTerminalTabInfo,
 };
 use ferryx_lib::terminal::{PtyManager, TerminalOutputHub, TerminalService};
 use ferryx_lib::worktree::WorkspaceRegistry;
@@ -87,7 +87,14 @@ async fn main() -> Result<()> {
         while let Some(line) = lines.next_line().await? {
             match serde_json::from_str::<Command>(&line).context("QA stdin command")? {
                 Command::Pair { permission } => {
-                    let code = state.auth_manager.create_pairing_code(permission);
+                    let code = uuid::Uuid::new_v4().to_string();
+                    state.auth_manager.register_account_machine_capability(
+                        &code,
+                        permission,
+                        DeviceAccessScope::Mirror,
+                        None,
+                        None,
+                    )?;
                     output(json!({ "event": "pairingCode", "code": code }))?;
                 }
                 Command::Event { marker } => {
