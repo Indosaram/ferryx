@@ -413,6 +413,144 @@ export function forgetEnvelope(surface: SupervisorSurface, memoryId: string): Su
   return { requestId: newRequestId(surface, "forget"), action: "forget", payload: { memoryId } };
 }
 
+/** What a harness reports it can do (hub `HarnessInfo`). */
+export type OrchestrationHarness = {
+  id: string;
+  label: string;
+  available: boolean;
+  unavailableReason: string | null;
+  steer: boolean;
+  resume: boolean;
+  images: boolean;
+  mcp: boolean;
+  models: string[];
+};
+
+export type OrchestrationRun = { attempt: number; harnessId: string; accountId: string; state: string };
+
+export type OrchestrationGoal = {
+  goalId: string;
+  title: string;
+  runState: string;
+  reason: string | null;
+  waitingOn: string[];
+  tokens: number;
+  run: OrchestrationRun | null;
+};
+
+export type OrchestrationPart = OrchestrationGoal & { key: string; role: string; writeScope: string[] };
+
+export type OrchestrationParent = OrchestrationGoal & { parts: OrchestrationPart[] };
+
+export type RuleDecision = "allow" | "ask" | "deny";
+
+export type OrchestrationView = {
+  parents: OrchestrationParent[];
+  harnesses: OrchestrationHarness[];
+  harnessError: string | null;
+  core: { core: string | null; fallback: string | null };
+  limits: { harnessId: string; accountId: string; maxRunning: number }[];
+  projects: UnifiedProject[];
+  ruleActions: string[];
+  rules: { projectId: string; action: string; decision: RuleDecision }[];
+  usage: { goalLimit: number | null; dayLimit: number | null; tokensToday: number };
+  stoppedAt: string | null;
+};
+
+/** The `orchestration` request operations (hub `OwnerChange` plus view, stop and resume). */
+export type OrchestrationOp =
+  | { op: "view" | "stop" | "resume" }
+  | { op: "setCore"; core: string | null; fallback: string | null }
+  | { op: "setLimit"; harnessId: string; accountId: string; maxRunning: number | null }
+  | { op: "setRule"; projectId: string; action: string; decision: RuleDecision | null }
+  | { op: "setUsageLimit"; scope: "goal" | "day"; maxTokens: number | null };
+
+export function orchestrationEnvelope(surface: SupervisorSurface, operation: OrchestrationOp): SupervisorEnvelope {
+  return { requestId: newRequestId(surface, "orchestration"), action: "orchestration", payload: { ...operation } };
+}
+
+function records(value: unknown): Record<string, unknown>[] {
+  return Array.isArray(value) ? value.flatMap((item) => record(item) ?? []) : [];
+}
+
+function strings(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+}
+
+function orchestrationGoal(raw: Record<string, unknown>): OrchestrationGoal {
+  const run = record(raw.run);
+  return {
+    goalId: text(raw.goalId) ?? "",
+    title: text(raw.title) ?? "",
+    runState: text(raw.runState) ?? "",
+    reason: text(raw.reason),
+    waitingOn: strings(raw.waitingOn),
+    tokens: integer(raw.tokens) ?? 0,
+    run: run
+      ? {
+          attempt: integer(run.attempt) ?? 0,
+          harnessId: text(run.harnessId) ?? "",
+          accountId: text(run.accountId) ?? "",
+          state: text(run.state) ?? "",
+        }
+      : null,
+  };
+}
+
+/** The `view` of an `orchestration` answer; null when the answer carries none. */
+export function parseOrchestration(value: Record<string, unknown>): OrchestrationView | null {
+  const raw = record(value.view);
+  if (!raw) return null;
+  const core = record(raw.core);
+  const usage = record(raw.usage);
+  return {
+    parents: records(raw.parents).map((parent) => ({
+      ...orchestrationGoal(parent),
+      parts: records(parent.parts).map((part) => ({
+        ...orchestrationGoal(part),
+        key: text(part.key) ?? "",
+        role: text(part.role) ?? "work",
+        writeScope: strings(part.writeScope),
+      })),
+    })),
+    harnesses: records(raw.harnesses).map((harness) => ({
+      id: text(harness.id) ?? "",
+      label: text(harness.label) || (text(harness.id) ?? ""),
+      available: harness.available === true,
+      unavailableReason: text(harness.unavailableReason),
+      steer: harness.steer === true,
+      resume: harness.resume === true,
+      images: harness.images === true,
+      mcp: harness.mcp === true,
+      models: strings(harness.models),
+    })),
+    harnessError: text(raw.harnessError),
+    core: { core: text(core?.core), fallback: text(core?.fallback) },
+    limits: records(raw.limits).map((limit) => ({
+      harnessId: text(limit.harnessId) ?? "",
+      accountId: text(limit.accountId) ?? "",
+      maxRunning: integer(limit.maxRunning) ?? 0,
+    })),
+    projects: records(raw.projects).map((project) => ({
+      projectId: text(project.projectId) ?? "",
+      name: text(project.name) ?? "",
+    })),
+    ruleActions: strings(raw.ruleActions),
+    rules: records(raw.rules).flatMap((rule) => {
+      const decision = rule.decision;
+      return decision === "allow" || decision === "ask" || decision === "deny"
+        ? [{ projectId: text(rule.projectId) ?? "", action: text(rule.action) ?? "", decision }]
+        : [];
+    }),
+    usage: {
+      goalLimit: integer(usage?.goalLimit),
+      dayLimit: integer(usage?.dayLimit),
+      tokensToday: integer(usage?.tokensToday) ?? 0,
+    },
+    stoppedAt: text(raw.stoppedAt),
+  };
+}
+
 /** One call to the supervisor host: its JSON answer, or the typed refusal. */
 export type SupervisorCallResult =
   | { kind: "ok"; value: Record<string, unknown> }

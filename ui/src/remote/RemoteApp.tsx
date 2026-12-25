@@ -5066,6 +5066,7 @@ export const RemoteHostConnection: React.FC<{
           projectId: phoneCallHost.view.projects[0]?.projectId ?? null,
         }
       : null;
+  const phoneOrchestration = phoneCallHost?.client ? { client: phoneCallHost.client, changed: phoneCallHost.view } : null;
   // The events socket above runs only for the active connection; every other reachable machine
   // gets its own, so supervisor and sidebar changes reach a home that opened no worktree.
   const openMachineEvents = useCallback(
@@ -8200,6 +8201,7 @@ export const RemoteHostConnection: React.FC<{
       actions={{ ...phonePanel.actions, turnOn: panelTurnOn, openSession: (ref) => openPanelSessionRef.current(ref) }}
       chat={phoneChat}
       chatThreadId={chatThreadId}
+      orchestration={phoneOrchestration}
     />
   );
   // The wide remote's Supervisor tab is the same panel the phone home shows: the pinned host's
@@ -9425,6 +9427,7 @@ export const RemoteHostConnection: React.FC<{
             notices: phoneLeaseNotices,
             suppressSetupCard: panelHostId === null && setupHost.kind === "none" && phoneLeaseNotices.length > 0,
             voice: phoneCall,
+            orchestration: phoneOrchestration,
             chat: phoneChat,
             chatThreadId,
           }}

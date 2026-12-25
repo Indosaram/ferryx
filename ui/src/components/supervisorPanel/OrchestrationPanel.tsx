@@ -1,0 +1,424 @@
+// One owner command split into parts, and what bounds it: the harnesses the hub reports, the
+// core choice, run limits, autonomy rules, usage limits and Stop everything / Resume. Shared by
+// the desktop workspace and the phone. Every harness name comes from the hub.
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+
+import { cn } from "../../lib/cn";
+import {
+  orchestrationEnvelope,
+  parseOrchestration,
+  type OrchestrationGoal,
+  type OrchestrationHarness,
+  type OrchestrationOp,
+  type OrchestrationView,
+  type RuleDecision,
+  type SupervisorSurface,
+  type UnifiedSupervisorClient,
+} from "../../lib/unifiedSupervisor";
+
+export const ORCHESTRATION_COPY = {
+  title: "Agents and parts",
+  loading: "Loading agents…",
+  unsupported: "The hub on this computer does not support parts yet. Update Ferryx on it.",
+  empty: "No split commands yet. When one command is split into parts, they show here.",
+  stop: "Stop everything",
+  resume: "Resume",
+  stopped: "Everything is stopped. Nothing starts until you resume.",
+  harnesses: "Harnesses",
+  noHarnesses: "The hub reports no harnesses.",
+  core: "Core",
+  fallback: "Fallback core",
+  notChosen: "Not chosen",
+  noFallback: "None",
+  limits: "Run limits",
+  rules: "Autonomy rules",
+  usage: "Usage limits",
+  tryAgain: "Try again",
+  offline: "The supervisor's computer cannot be reached right now.",
+} as const;
+
+const RULE_LABELS: Record<string, string> = {
+  push_branch: "Push a branch",
+  open_pr: "Open a pull request",
+  merge: "Merge",
+  deploy: "Deploy",
+  delete: "Delete",
+  spend: "Spend money",
+};
+
+const FOCUS = "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+const HEADING = "text-xs font-medium uppercase tracking-wide text-muted-foreground";
+
+function words(value: string): string {
+  return value.replace(/_/g, " ");
+}
+
+type Save = (operation: OrchestrationOp) => void;
+
+export function OrchestrationPanel({
+  client,
+  changed,
+  surface,
+  touch = false,
+}: {
+  readonly client: UnifiedSupervisorClient;
+  /** A new value (the supervisor snapshot's view) refetches. */
+  readonly changed: unknown;
+  readonly surface: SupervisorSurface;
+  readonly touch?: boolean;
+}) {
+  const [view, setView] = useState<OrchestrationView | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [pending, setPending] = useState(false);
+  // Kept until the next change, so the refetch that follows a stop does not hide it.
+  const [unstopped, setUnstopped] = useState("");
+  // The phone rebuilds its client on each render; a ref keeps that from refetching forever.
+  const clientRef = useRef(client);
+  clientRef.current = client;
+  const latest = useRef(0);
+
+  const call = useCallback(
+    async (operation: OrchestrationOp) => {
+      const sequence = ++latest.current;
+      const writes = operation.op !== "view";
+      if (writes) setPending(true);
+      const result = await clientRef.current.request(orchestrationEnvelope(surface, operation));
+      if (writes) setPending(false);
+      // A write's answer is never dropped: its refusal has no later fetch to report it.
+      if (!writes && sequence !== latest.current) return;
+      if (result.kind === "error") {
+        setError(!writes && result.message.startsWith("unknown action") ? ORCHESTRATION_COPY.unsupported : result.message);
+        return;
+      }
+      const next = parseOrchestration(result.value);
+      setError(next ? null : ORCHESTRATION_COPY.unsupported);
+      if (writes) setUnstopped(Array.isArray(result.value.stopFailures) ? result.value.stopFailures.join("; ") : "");
+      if (next) setView(next);
+      if (writes) clientRef.current.refresh();
+    },
+    [surface],
+  );
+
+  useEffect(() => {
+    void call({ op: "view" });
+  }, [call, changed]);
+
+  const save: Save = (operation) => void call(operation);
+  const control = cn(
+    "rounded-md border border-border bg-card px-2 text-foreground disabled:opacity-50",
+    FOCUS,
+    touch ? "min-h-11 text-sm" : "h-7 text-xs",
+  );
+  const button = cn(control, "shrink-0 font-semibold hover:bg-accent");
+  const label = (harnessId: string) => view?.harnesses.find((harness) => harness.id === harnessId)?.label ?? harnessId;
+
+  return (
+    <section aria-label={ORCHESTRATION_COPY.title} data-testid="orchestration-panel" className={cn("flex min-w-0 flex-col gap-3", touch ? "text-sm" : "text-xs")}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className={HEADING}>{ORCHESTRATION_COPY.title}</h2>
+        {view && !view.stoppedAt ? (
+          <button type="button" disabled={pending} onClick={() => save({ op: "stop" })} className={cn(button, "text-status-warning")}>
+            {ORCHESTRATION_COPY.stop}
+          </button>
+        ) : null}
+      </div>
+      {view?.stoppedAt ? (
+        <div role="status" className="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-card px-3.5 py-2.5">
+          <p className="min-w-0 flex-1 font-semibold text-foreground">{ORCHESTRATION_COPY.stopped}</p>
+          <button type="button" disabled={pending} onClick={() => save({ op: "resume" })} className={button}>
+            {ORCHESTRATION_COPY.resume}
+          </button>
+        </div>
+      ) : null}
+      {unstopped ? <p role="alert" className="break-words text-status-warning">{`Some runs could not be stopped: ${unstopped}`}</p> : null}
+      {error ? (
+        <div role="alert" className="flex flex-wrap items-center gap-2 text-status-warning">
+          <p className="min-w-0 flex-1">{error}</p>
+          <button type="button" onClick={() => save({ op: "view" })} className={button}>
+            {ORCHESTRATION_COPY.tryAgain}
+          </button>
+        </div>
+      ) : null}
+      {!view ? (
+        error ? null : <p role="status" className="text-muted-foreground">{ORCHESTRATION_COPY.loading}</p>
+      ) : (
+        <>
+          {view.parents.length === 0 ? (
+            <p className="text-muted-foreground">{ORCHESTRATION_COPY.empty}</p>
+          ) : (
+            <ul className="flex flex-col gap-2">
+              {view.parents.map((parent) => (
+                <li key={parent.goalId} data-testid="orchestration-goal" className="rounded-xl border border-border bg-card p-3">
+                  <GoalLines goal={parent} label={label} />
+                  <ul aria-label={`Parts of ${parent.title}`} className="mt-2 flex flex-col gap-2 border-l border-border pl-3">
+                    {parent.parts.map((part) => (
+                      <li key={part.goalId} data-testid="orchestration-part">
+                        <GoalLines goal={part} label={label} tag={part.role === "review" ? "Review" : part.key} />
+                        {part.writeScope.length > 0 ? (
+                          <p className="truncate text-muted-foreground">{`Changes ${part.writeScope.join(", ")}`}</p>
+                        ) : null}
+                      </li>
+                    ))}
+                  </ul>
+                </li>
+              ))}
+            </ul>
+          )}
+          <Disclosure title={ORCHESTRATION_COPY.harnesses} touch={touch}>
+            <Harnesses view={view} save={save} pending={pending} control={control} />
+          </Disclosure>
+          <Disclosure title={ORCHESTRATION_COPY.limits} touch={touch}>
+            <Limits view={view} save={save} pending={pending} control={control} button={button} label={label} />
+          </Disclosure>
+          <Disclosure title={ORCHESTRATION_COPY.rules} touch={touch}>
+            <Rules view={view} save={save} pending={pending} control={control} />
+          </Disclosure>
+          <Disclosure title={ORCHESTRATION_COPY.usage} touch={touch}>
+            <p className="text-muted-foreground">{`${view.usage.tokensToday.toLocaleString("en-US")} tokens used today.`}</p>
+            {(
+              [
+                ["goal", "Tokens per goal", view.usage.goalLimit],
+                ["day", "Tokens per day", view.usage.dayLimit],
+              ] as const
+            ).map(([scope, name, value]) => (
+              <NumberSetting
+                key={scope}
+                label={name}
+                value={value}
+                disabled={pending}
+                control={control}
+                button={button}
+                onSave={(maxTokens) => save({ op: "setUsageLimit", scope, maxTokens })}
+              />
+            ))}
+          </Disclosure>
+        </>
+      )}
+    </section>
+  );
+}
+
+function GoalLines({ goal, label, tag }: { goal: OrchestrationGoal; label: (id: string) => string; tag?: string }) {
+  const facts = [
+    words(goal.runState),
+    goal.run ? label(goal.run.harnessId) : null,
+    goal.run?.accountId || null,
+    goal.run ? `attempt ${goal.run.attempt}` : null,
+    goal.run && goal.run.state !== goal.runState ? `run ${words(goal.run.state)}` : null,
+  ].filter(Boolean);
+  return (
+    <div className="min-w-0">
+      <p className="break-words font-semibold text-foreground">
+        {tag ? <span className="mr-1.5 rounded bg-muted px-1 font-medium text-muted-foreground">{tag}</span> : null}
+        {goal.title}
+      </p>
+      <p className="text-muted-foreground">{facts.join(" · ")}</p>
+      {goal.waitingOn.length > 0 ? <p className="text-muted-foreground">{`Waiting for ${goal.waitingOn.join(", ")}`}</p> : null}
+      {goal.reason ? <p className={cn("break-words", goal.run?.state === "failed" ? "text-status-warning" : "text-muted-foreground")}>{goal.reason}</p> : null}
+    </div>
+  );
+}
+
+function Disclosure({ title, touch, children }: { title: string; touch: boolean; children: ReactNode }) {
+  return (
+    <details className="rounded-xl border border-border bg-card px-3">
+      <summary className={cn("cursor-pointer font-semibold text-foreground", FOCUS, touch ? "py-3" : "py-2")}>{title}</summary>
+      <div className="flex flex-col gap-2 pb-3">{children}</div>
+    </details>
+  );
+}
+
+type SettingsProps = {
+  readonly view: OrchestrationView;
+  readonly save: Save;
+  readonly pending: boolean;
+  readonly control: string;
+};
+
+function abilities(harness: OrchestrationHarness): string {
+  const named = [
+    harness.steer ? "steering" : null,
+    harness.resume ? "resume" : null,
+    harness.images ? "images" : null,
+    harness.mcp ? "MCP tools" : null,
+  ].filter(Boolean);
+  const models = harness.models.length > 0 ? `; models: ${harness.models.join(", ")}` : "";
+  return `${named.length > 0 ? `Supports ${named.join(", ")}` : "Reports no extra abilities"}${models}`;
+}
+
+function Harnesses({ view, save, pending, control }: SettingsProps) {
+  const { core, fallback } = view.core;
+  const select = (name: string, value: string | null, none: string, required: boolean, onPick: (next: string | null) => void) => (
+    <label className="flex flex-wrap items-center justify-between gap-2 text-foreground">
+      <span>{name}</span>
+      <select className={cn(control, "max-w-full")} disabled={pending} value={value ?? ""} onChange={(event) => onPick(event.target.value || null)}>
+        <option value="" disabled={required && value !== null}>{none}</option>
+        {view.harnesses.map((harness) => (
+          <option key={harness.id} value={harness.id} disabled={!harness.available}>
+            {harness.available ? harness.label : `${harness.label} (unavailable)`}
+          </option>
+        ))}
+        {value && !view.harnesses.some((harness) => harness.id === value) ? (
+          <option value={value}>{`${value} (not registered)`}</option>
+        ) : null}
+      </select>
+    </label>
+  );
+  return (
+    <>
+      {view.harnessError ? <p role="alert" className="text-status-warning">{view.harnessError}</p> : null}
+      {view.harnesses.length === 0 && !view.harnessError ? <p className="text-muted-foreground">{ORCHESTRATION_COPY.noHarnesses}</p> : null}
+      {select(ORCHESTRATION_COPY.core, core, ORCHESTRATION_COPY.notChosen, true, (next) =>
+        save({ op: "setCore", core: next, fallback: next === fallback ? null : fallback }),
+      )}
+      {select(ORCHESTRATION_COPY.fallback, fallback, ORCHESTRATION_COPY.noFallback, false, (next) =>
+        save({ op: "setCore", core, fallback: next }),
+      )}
+      <ul className="flex flex-col gap-1.5">
+        {view.harnesses.map((harness) => (
+          <li key={harness.id} data-testid="orchestration-harness">
+            <p className="font-semibold text-foreground">{harness.label}</p>
+            <p className="break-words text-muted-foreground">{abilities(harness)}</p>
+            {harness.available ? null : (
+              <p className="break-words text-status-warning">{`Unavailable: ${harness.unavailableReason ?? "no reason reported"}`}</p>
+            )}
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
+/** A positive whole number, or empty for no limit. Saved on submit. */
+function NumberSetting({
+  label,
+  value,
+  disabled,
+  control,
+  button,
+  onSave,
+}: {
+  label: string;
+  value: number | null;
+  disabled: boolean;
+  control: string;
+  button: string;
+  onSave: (value: number | null) => void;
+}) {
+  const [draft, setDraft] = useState(value === null ? "" : String(value));
+  useEffect(() => setDraft(value === null ? "" : String(value)), [value]);
+  const next = draft.trim() === "" ? null : Number(draft);
+  const valid = next === null || (Number.isSafeInteger(next) && next > 0);
+  return (
+    <form
+      className="flex flex-wrap items-center gap-2 text-foreground"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (valid) onSave(next);
+      }}
+    >
+      <label className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-2">
+        <span className="break-words">{label}</span>
+        <input
+          className={cn(control, "w-28")}
+          inputMode="numeric"
+          placeholder="No limit"
+          aria-invalid={!valid}
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+        />
+      </label>
+      <button type="submit" aria-label={`Save ${label}`} disabled={disabled || !valid || next === value} className={button}>
+        Save
+      </button>
+    </form>
+  );
+}
+
+function Limits({ view, save, pending, control, button, label }: SettingsProps & { button: string; label: (id: string) => string }) {
+  const [harnessId, setHarnessId] = useState("");
+  const [accountId, setAccountId] = useState("");
+  const rows = [
+    ...view.harnesses.map((harness) => ({ harnessId: harness.id, accountId: "" })),
+    ...view.limits.filter((limit) => limit.accountId !== "" || !view.harnesses.some((harness) => harness.id === limit.harnessId)),
+  ];
+  return (
+    <>
+      <p className="text-muted-foreground">Runs at once. A full limit queues the work; it never fails.</p>
+      {rows.length === 0 ? <p className="text-muted-foreground">{ORCHESTRATION_COPY.noHarnesses}</p> : null}
+      {rows.map((row) => (
+        <NumberSetting
+          key={`${row.harnessId}\n${row.accountId}`}
+          label={row.accountId ? `${label(row.harnessId)}, account ${row.accountId}` : label(row.harnessId)}
+          value={view.limits.find((limit) => limit.harnessId === row.harnessId && limit.accountId === row.accountId)?.maxRunning ?? null}
+          disabled={pending}
+          control={control}
+          button={button}
+          onSave={(maxRunning) => save({ op: "setLimit", harnessId: row.harnessId, accountId: row.accountId, maxRunning })}
+        />
+      ))}
+      {view.harnesses.length > 0 ? (
+        <form
+          className="flex flex-wrap items-center gap-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!harnessId || !accountId.trim()) return;
+            // A new account row starts at one run at a time; edit it above afterwards.
+            save({ op: "setLimit", harnessId, accountId: accountId.trim(), maxRunning: 1 });
+            setAccountId("");
+          }}
+        >
+          <select aria-label="Harness for an account limit" className={control} value={harnessId} onChange={(event) => setHarnessId(event.target.value)}>
+            <option value="">Harness…</option>
+            {view.harnesses.map((harness) => (
+              <option key={harness.id} value={harness.id}>
+                {harness.label}
+              </option>
+            ))}
+          </select>
+          <input aria-label="Account id" placeholder="Account id" className={cn(control, "w-32 min-w-0 flex-1")} value={accountId} onChange={(event) => setAccountId(event.target.value)} />
+          <button type="submit" disabled={pending || !harnessId || !accountId.trim()} className={button}>
+            Add account limit
+          </button>
+        </form>
+      ) : null}
+    </>
+  );
+}
+
+function Rules({ view, save, pending, control }: SettingsProps) {
+  const [projectId, setProjectId] = useState("");
+  return (
+    <>
+      <label className="flex flex-wrap items-center justify-between gap-2 text-foreground">
+        <span>Project</span>
+        <select className={cn(control, "max-w-full")} value={projectId} onChange={(event) => setProjectId(event.target.value)}>
+          <option value="">Every project</option>
+          {view.projects.map((project) => (
+            <option key={project.projectId} value={project.projectId}>
+              {project.name}
+            </option>
+          ))}
+        </select>
+      </label>
+      {view.ruleActions.map((action) => (
+        <label key={action} className="flex flex-wrap items-center justify-between gap-2 text-foreground">
+          <span>{RULE_LABELS[action] ?? words(action)}</span>
+          <select
+            className={control}
+            disabled={pending}
+            value={view.rules.find((rule) => rule.projectId === projectId && rule.action === action)?.decision ?? ""}
+            onChange={(event) =>
+              save({ op: "setRule", projectId, action, decision: (event.target.value || null) as RuleDecision | null })
+            }
+          >
+            <option value="">{projectId ? "Same as every project" : "Ask (default)"}</option>
+            <option value="allow">Allow</option>
+            <option value="ask">Ask</option>
+            <option value="deny">Deny</option>
+          </select>
+        </label>
+      ))}
+    </>
+  );
+}

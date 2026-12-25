@@ -304,7 +304,12 @@ pub async fn supervisor_request(
 ) -> Result<Value, ferryx_hub::supervisor::request::RequestFailure> {
     use ferryx_hub::supervisor::request::{self, RequestContext, RequestFailure};
     // A malformed envelope is refused before the hub is even consulted.
-    request::parse_envelope(envelope.clone())?;
+    let orchestration = envelope["action"] == orchestration::ORCHESTRATION_ACTION;
+    if orchestration {
+        orchestration::admit(&caller, &envelope)?;
+    } else {
+        request::parse_envelope(envelope.clone())?;
+    }
     // On standby the owner's CLI/MCP request runs on the holder over the paired channel; a
     // phone is answered 409 with the holder instead, so it switches to it.
     if let (Some(holder), true) = (current_holder(), caller.is_local()) {
@@ -325,6 +330,9 @@ pub async fn supervisor_request(
             "this installation has no single supervisor owner",
         )
     })?;
+    if orchestration {
+        return orchestration::serve(state, &pool, &envelope).await;
+    }
     let context = RequestContext {
         principal: owner,
         adapter: caller.adapter(),
