@@ -868,6 +868,20 @@ const MobileChatWorkspaceBody: React.FC<
 
   // Zen keeps the reply that closes a turn; a legacy turn carries no phase to say which it is.
   const finalIds = useMemo(() => finalReplyIds(messages), [messages]);
+  // One filtered array per reply: a new one on every key press would draw each reply again.
+  const visibleToolCalls = useMemo(() => {
+    type ToolCalls = MobileChatMessageProps["toolCalls"];
+    const filtered = new WeakMap<NonNullable<ToolCalls>, { readonly calls: ToolCalls }>();
+    return (toolCalls: ToolCalls): ToolCalls => {
+      if (!toolCalls) return toolCalls;
+      let kept = filtered.get(toolCalls);
+      if (!kept) {
+        kept = { calls: applyToolCallVisibility(toolCallVisibility, toolCalls) };
+        filtered.set(toolCalls, kept);
+      }
+      return kept.calls;
+    };
+  }, [toolCallVisibility]);
   const minimapMessages = useMemo(
     () => messages.filter((msg) => msg.customContent === undefined),
     [messages],
@@ -978,9 +992,12 @@ const MobileChatWorkspaceBody: React.FC<
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        {/* In a narrow column the activity gives way first: the actions stay inside the header. */}
+        <div className="flex min-w-0 items-center gap-1.5">
           {activityState !== "idle" && (
-            <ActivityIndicator state={activityState} label={activityLabel} />
+            <div className="min-w-0 overflow-hidden">
+              <ActivityIndicator state={activityState} label={activityLabel} />
+            </div>
           )}
 
           {desktop && headerBranch ? (
@@ -1236,7 +1253,7 @@ const MobileChatWorkspaceBody: React.FC<
                   avatarUrl={msg.avatarUrl}
                   senderName={msg.senderName}
                   attachments={msg.attachments}
-                  toolCalls={applyToolCallVisibility(toolCallVisibility, msg.toolCalls)}
+                  toolCalls={visibleToolCalls(msg.toolCalls)}
                   approvalAction={msg.approvalAction}
                   // The live turn is the last assistant row: it is the one whose end is announced.
                   // A row that carries its own state keeps it.
