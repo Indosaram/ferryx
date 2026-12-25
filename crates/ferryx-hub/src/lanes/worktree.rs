@@ -639,8 +639,11 @@ mod merge_tests {
         git(repo, &["commit", "-q", "--allow-empty", "-m", "init"])
             .await
             .unwrap();
-        for (branch, file, text) in [("a", "a.txt", "a"), ("b", "b.txt", "b"), ("c", "a.txt", "c")]
-        {
+        for (branch, file, text) in [
+            ("a", "a.txt", "a"),
+            ("b", "b.txt", "b"),
+            ("c", "a.txt", "c"),
+        ] {
             git(repo, &["checkout", "-q", "-b", branch, "main"])
                 .await
                 .unwrap();
