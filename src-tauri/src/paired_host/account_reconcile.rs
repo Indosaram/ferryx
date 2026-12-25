@@ -883,8 +883,9 @@ impl PairedHostService {
 
     /// Forgets the account-sourced rows of the account at `origin`. Rows name the relay their
     /// machine enrolled through, which a self-hosted account serves on another origin than its
-    /// own; this machine's enrollment record and the lists of earlier passes say which ones. The session has ended by now, so a
-    /// pass still pairing one of them can no longer store it and its claim protects nothing.
+    /// own; this machine's enrollment record and the lists of earlier passes say which ones. The
+    /// session has ended by now, so a pass still pairing one of them can no longer store it and
+    /// its claim protects nothing.
     async fn forget_account_hosts_for_origin(
         &self,
         origin: &str,
