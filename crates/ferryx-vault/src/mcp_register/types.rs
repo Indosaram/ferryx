@@ -167,8 +167,8 @@ pub struct AgentRegistrationStatus {
     pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
-    /// The user turned this agent off, so automatic `ferryx-vault` registration skips it. Always
-    /// `false` for servers other than `ferryx-vault`.
+    /// The user turned this agent off, so registering `ferryx-vault` for all detected agents
+    /// skips it. Always `false` for servers other than `ferryx-vault`.
     #[serde(default)]
     pub auto_opted_out: bool,
 }

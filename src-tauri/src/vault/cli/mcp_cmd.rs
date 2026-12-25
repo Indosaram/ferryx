@@ -235,8 +235,9 @@ fn write_register_error(err: &mut dyn Write, error: &McpRegisterError) -> i32 {
     }
 }
 
-/// A CLI `install` opts the agent back into automatic registration and an `uninstall` opts it out,
-/// exactly like the settings toggle, so the broker never re-adds an entry the user just removed.
+/// A CLI `uninstall` opts the agent out of the settings action that registers every detected agent,
+/// and an `install` opts it back in, exactly like the settings toggle, so that action never re-adds
+/// an entry the user removed.
 fn record_opt_out(
     home_override: Option<&Path>,
     agent: McpAgent,

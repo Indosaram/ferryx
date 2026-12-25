@@ -1,8 +1,8 @@
-//! Automatic `ferryx-vault` registration once the vault broker is ready, with a persisted
-//! per-agent opt-out.
+//! `ferryx-vault` registration for every detected agent at once, started by the user, with a
+//! persisted per-agent opt-out.
 //!
 //! The opt-out set lives in `<vault home>/mcp-auto.json` (`{"optedOut":["codex"]}`). Turning an
-//! agent off through the settings surface adds it there; turning it back on removes it. Automatic
+//! agent off through the settings surface adds it there; turning it back on removes it. Bulk
 //! registration never touches an opted-out agent, an agent that is not installed, an agent that is
 //! already registered, or an agent whose `ferryx-vault` entry the user edited.
 

@@ -85,13 +85,15 @@ Dispatched through `VaultOwnerV1`:
 `import`, `policy.apply`, `policy.show`, `revoke`, `audit.tail`, `audit.verify`,
 `audit.stats`.
 
-Two more are answered by the daemon itself, without a presence prompt, because they only edit
+Three more are answered by the daemon itself, without a presence prompt, because they only edit
 agent configuration files and never touch a secret:
 
 - `mcp.list` returns per-agent registration state.
 - `mcp.set` takes `{ agent, enabled }` and registers or removes the `ferryx-vault` MCP server.
   A missing boolean `enabled` is `INVALID_ARGUMENT`; an unknown agent name is
   `AGENT_UNSUPPORTED`.
+- `mcp.install_detected` registers `ferryx-vault` for every detected agent at once and returns the
+  agents it `installed`, those `alreadyEnabled`, and those that `failed`.
 
 Three cloud verbs are Ferryx-only and dispatched in `owner_ipc` rather than forwarded to the pinned
 core (`dispatch_cloud_secrets`):
@@ -109,9 +111,11 @@ writer epoch and pending approvals straight from the broker, so `ferryx-cli vaul
 
 ## MCP registration
 
-Registration is automatic, per agent, and reversible. When the vault broker becomes ready, the
-daemon calls `mcp_register::auto_register_on_ready`, which runs `auto_register` on a blocking
-thread and registers `ferryx-vault` for every supported agent that:
+Registration is started by the user, per agent, and reversible. Starting the daemon or the vault
+broker never writes an agent config. The user registers one agent (its toggle in settings, or
+`ferryx-cli vault mcp install <agent>`) or all detected agents at once (the install button in
+settings, owner `mcp.install_detected`). The latter runs `mcp_register::auto_register`, which
+registers `ferryx-vault` for every supported agent that:
 
 - is installed: its MCP config file exists, its config directory exists (`~/.claude` for
   `claude`, the config file's directory for the others), or its CLI (`claude`, `codex`,
@@ -120,7 +124,7 @@ thread and registers `ferryx-vault` for every supported agent that:
 - has no `ferryx-vault` entry yet. An existing Ferryx-owned entry is left as is, and an entry the
   user edited is never touched.
 
-Every ready publish re-runs it; the run is idempotent. Each agent's outcome is logged.
+Running it again is idempotent.
 
 Turning an agent off in settings (`cmd_vault_mcp_set` / owner `mcp.set` with `enabled: false`) or
 running `ferryx-cli vault mcp uninstall <agent|--all>` removes the entry and adds the agent to the

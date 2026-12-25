@@ -3,12 +3,11 @@
 //! The functions without a server argument register `ferryx-vault` ([`VAULT_SERVER`]); the
 //! `*_server` variants take any [`McpServerSpec`] (the browser registers `ferryx-browser`).
 //!
-//! `ferryx-vault` is registered automatically once the vault broker is ready ([`auto_register`])
-//! for every installed agent the user has not opted out of; every other write follows an explicit
-//! user action ([`install`], [`uninstall`], [`uninstall_all`]). Existing config files are always
-//! backed up to `<file>.ferryx-backup-<ts>` before any write, sibling entries (such as `mahord`)
-//! are never modified, and any `ferryx-vault` entry edited by the user is neither overwritten
-//! (`NAME_TAKEN`) nor removed on uninstall.
+//! Every write follows an explicit user action: [`install`], [`uninstall`], [`uninstall_all`], or
+//! [`auto_register`], which registers `ferryx-vault` for every installed agent the user has not
+//! turned off. Existing config files are always backed up to `<file>.ferryx-backup-<ts>` before any
+//! write, sibling entries (such as `mahord`) are never modified, and any `ferryx-vault` entry
+//! edited by the user is neither overwritten (`NAME_TAKEN`) nor removed on uninstall.
 
 mod auto;
 mod cli_runner;
@@ -300,7 +299,7 @@ pub fn uninstall_all_server(
 
 /// Lists registration state (`enabled`, `disabled`, or `user-modified`) for every supported agent,
 /// then one explicit `supported: false` row for every agent Ferryx knows but cannot register.
-/// Each supported row also carries whether the user opted the agent out of automatic registration.
+/// Each supported row also carries whether the user turned the agent off for [`auto_register`].
 pub fn list_registrations(
     home_override: Option<&Path>,
 ) -> Result<Vec<AgentRegistrationStatus>, McpRegisterError> {
