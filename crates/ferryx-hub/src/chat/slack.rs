@@ -64,21 +64,6 @@ impl ChannelAdapter for SlackAdapter {
         approval_blocks(text, card)
     }
 
-    /// The stored row is the text alone, so a later flush never replays a stale card.
-    async fn send_card(
-        &self,
-        pool: &sqlx::SqlitePool,
-        id: i64,
-        session: &SessionKey,
-        text: &str,
-        card: &ApprovalCard,
-    ) -> Result<()> {
-        if crate::holder::is_holder_now() && publish_card(session, text, card).await? {
-            super::reply::mark_delivered(pool, id).await?;
-        }
-        Ok(())
-    }
-
     /// The voice reply and table images, and, for what the hub posted on its own (notices,
     /// alerts, reports), a mirror into the conversation as context. The supervisor's own turn
     /// replies are already there.
@@ -950,23 +935,6 @@ pub fn approval_blocks(text: &str, card: &crate::sessions::watch::ApprovalCard) 
         {"type": "section", "text": {"type": "mrkdwn", "text": section}},
         {"type": "actions", "block_id": format!("ferryx_approval_{}", card.prompt_id), "elements": buttons},
     ]))
-}
-
-/// Posts a notice with answer buttons. Without valid buttons it is the plain text post.
-pub async fn publish_card(
-    session: &super::session::SessionKey,
-    text: &str,
-    card: &crate::sessions::watch::ApprovalCard,
-) -> Result<bool> {
-    #[cfg(feature = "hub-slack")]
-    {
-        return post_message(session, text, approval_blocks(text, card)).await;
-    }
-    #[cfg(not(feature = "hub-slack"))]
-    {
-        let _ = (session, text, card);
-        Ok(false)
-    }
 }
 
 /// Posts `text` when `SLACK_BOT_TOKEN` is set. No token reports that nothing was sent.

@@ -221,30 +221,6 @@ async fn note_failed_post(
     Ok(())
 }
 
-/// An owner notice. On Slack a detected prompt is posted as answer buttons under the text;
-/// the stored outbox row is the text alone, so a later flush never replays a stale card.
-pub async fn chat_reply_card(
-    pool: &SqlitePool,
-    session: &SessionKey,
-    text: &str,
-    approval: Option<&crate::sessions::watch::ApprovalCard>,
-) -> Result<i64> {
-    let Some(card) = approval else {
-        return chat_reply(pool, session, text, None).await;
-    };
-    let id = enqueue(&mut *pool.acquire().await?, session, text, false).await?;
-    if let Some(adapter) =
-        super::adapter::adapter_for(&session.platform).filter(|_| !has_test_transport())
-    {
-        adapter.send_card(pool, id, session, text, card).await?;
-        return Ok(id);
-    }
-    if publish(session, text).await? {
-        mark_delivered(pool, id).await?;
-    }
-    Ok(id)
-}
-
 /// Where a posted message landed: the channel the platform reports and the message id
 /// (Slack `ts`) when it returned one.
 #[derive(Debug, Clone, PartialEq, Eq)]

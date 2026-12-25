@@ -1402,30 +1402,6 @@ impl ChannelAdapter for TelegramAdapter {
     ) -> Result<()> {
         remember_card(conn, card).await
     }
-
-    /// The keyboard names only the prompt, the option and the screen revision; the click finds
-    /// the pane from what is remembered here. The rows stay with the outbox row, so a retry by
-    /// part still carries them.
-    async fn send_card(
-        &self,
-        pool: &SqlitePool,
-        id: i64,
-        session: &SessionKey,
-        text: &str,
-        card: &ApprovalCard,
-    ) -> Result<()> {
-        if let Some(rows) = self.buttons(text, card) {
-            sqlx::query("UPDATE chat_outbox SET blocks_json = ? WHERE id = ?")
-                .bind(rows.to_string())
-                .bind(id)
-                .execute(pool)
-                .await?;
-            let mut conn = pool.acquire().await?;
-            self.remember_buttons(&mut conn, card).await?;
-        }
-        super::reply::post_queued(pool, id, session).await;
-        Ok(())
-    }
 }
 
 /// Posts one cron or lane delivery into a Telegram chat.
@@ -2321,19 +2297,13 @@ pub(crate) mod stub_tests {
     #[tokio::test]
     async fn an_approval_click_answers_the_prompt_and_is_acknowledged() {
         let pool = owner_pool().await;
-        let (base, calls) = serve_stub(Vec::new()).await;
+        let (base, _) = serve_stub(Vec::new()).await;
         let (telegram, control) = connector(&pool, Engine::Fixed(scripted(&pool, "unused")));
-        // The notice went out with its keyboard and remembered what its buttons answer.
-        let session = SessionKey::new(PLATFORM, None::<String>, "4242", None::<String>, "4242");
+        // What the notice with the buttons remembered about them.
         with_test_api(base, TOKEN.into(), async {
-            super::super::reply::chat_reply_card(
-                &pool,
-                &session,
-                "Proceed?",
-                Some(&card("prompt-7")),
-            )
-            .await
-            .unwrap();
+            remember_card(&mut pool.acquire().await.unwrap(), &card("prompt-7"))
+                .await
+                .unwrap();
             let click = json!({"update_id": 9, "callback_query": {"id": "cb-1",
                 "from": {"id": OWNER_ID}, "data": callback_data("prompt-7", "rev-1", 1).unwrap()}});
             assert_eq!(
@@ -2355,12 +2325,6 @@ pub(crate) mod stub_tests {
             );
         })
         .await;
-        let sent = calls_of(&calls, "sendMessage");
-        assert_eq!(sent.len(), 1);
-        assert_eq!(
-            sent[0]["reply_markup"]["inline_keyboard"][1][0]["callback_data"],
-            callback_data("prompt-7", "rev-1", 1).unwrap()
-        );
         let ops = control.ops();
         assert_eq!(ops.len(), 1, "{ops:?}");
         match &ops[0].1 {
@@ -3150,29 +3114,18 @@ pub(crate) mod stub_tests {
         let pool = owner_pool().await;
         let (base, calls) = serve_stub(Vec::new()).await;
         let (telegram, control) = connector(&pool, Engine::Fixed(scripted(&pool, "unused")));
-        let session = SessionKey::new(PLATFORM, None::<String>, "4242", None::<String>, "4242");
         let newer = crate::sessions::watch::ApprovalCard {
             screen_revision: "rev-2".into(),
             ..card("prompt-7")
         };
         with_test_api(base, TOKEN.into(), async {
-            super::super::reply::chat_reply_card(
-                &pool,
-                &session,
-                "Proceed?",
-                Some(&card("prompt-7")),
-            )
-            .await
-            .unwrap();
+            remember_card(&mut pool.acquire().await.unwrap(), &card("prompt-7"))
+                .await
+                .unwrap();
             // The same prompt is shown again on a changed screen.
-            super::super::reply::chat_reply_card(
-                &pool,
-                &session,
-                "Proceed? (changed)",
-                Some(&newer),
-            )
-            .await
-            .unwrap();
+            remember_card(&mut pool.acquire().await.unwrap(), &newer)
+                .await
+                .unwrap();
             let old = json!({"update_id": 9, "callback_query": {"id": "cb-old",
                 "from": {"id": OWNER_ID}, "data": callback_data("prompt-7", "rev-1", 0).unwrap()}});
             assert_eq!(

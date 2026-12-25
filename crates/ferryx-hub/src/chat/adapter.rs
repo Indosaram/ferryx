@@ -143,25 +143,6 @@ pub trait ChannelAdapter: Send + Sync {
         format!("{text}\n\n{}", options.join("\n"))
     }
 
-    /// Posts a notice with its approval options into the chat and settles outbox row `id`.
-    async fn send_card(
-        &self,
-        pool: &SqlitePool,
-        id: i64,
-        session: &SessionKey,
-        text: &str,
-        card: &ApprovalCard,
-    ) -> Result<()> {
-        let text = self.notice_text(text, card);
-        sqlx::query("UPDATE chat_outbox SET text = ? WHERE id = ?")
-            .bind(crate::outbound_redact::redact(&text))
-            .bind(id)
-            .execute(pool)
-            .await?;
-        super::reply::post_queued(pool, id, session).await;
-        Ok(())
-    }
-
     /// What follows outbox row `id` once every part of it is posted. Best effort: the text is
     /// delivered, so a failure is only logged.
     async fn delivered(
