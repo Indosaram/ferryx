@@ -704,36 +704,6 @@ async fn ssh_forward_mux_promotes_directly_when_direct_route_publishes() {
 }
 
 #[tokio::test]
-async fn evict_generation_if_dead_preserves_live_mux_and_evicts_dead_mux() {
-    let registry = Arc::new(Mutex::new(Registry::new()));
-    let key = MuxKey {
-        host_id: "host-evict-guard".into(),
-        generation: 1,
-    };
-    let (mux, _srv) = make_mux_pair().await;
-    let mux_ref = Arc::clone(&mux);
-    let _ = open_channel_in(&registry, key.clone(), true, || async move {
-        Ok((mux, AttachPath::Direct.into()))
-    })
-    .await
-    .unwrap();
-
-    assert!(
-        !evict_generation_if_dead_in(&registry, &key.host_id, key.generation),
-        "live mux must survive single-channel failure"
-    );
-    assert!(mux_ref.is_live());
-    assert!(registry.lock().unwrap().live.contains_key(&key));
-
-    mux_ref.mark_dead();
-    assert!(
-        evict_generation_if_dead_in(&registry, &key.host_id, key.generation),
-        "dead mux must be evicted"
-    );
-    assert!(!registry.lock().unwrap().live.contains_key(&key));
-}
-
-#[tokio::test]
 async fn evict_direct_for_host_only_drops_direct_mux_leaving_ssh_and_relay() {
     let registry = Arc::new(Mutex::new(Registry::new()));
     let key_direct = MuxKey {

@@ -705,38 +705,6 @@ pub fn evict_generation(host_id: &str, generation: u64) {
     }
 }
 
-fn evict_generation_if_dead_in(registry: &Mutex<Registry>, host_id: &str, generation: u64) -> bool {
-    let key = MuxKey {
-        host_id: host_id.to_owned(),
-        generation,
-    };
-    let removed = {
-        let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
-        if reg
-            .live
-            .get(&key)
-            .is_some_and(|slot| slot.entry.client.is_live())
-        {
-            return false;
-        }
-        reg.legacy_no_mux.remove(&key);
-        reg.promote.remove(&key);
-        reg.promoting.remove(&key);
-        reg.live.remove(&key).map(|slot| slot.entry)
-    };
-    if let Some(entry) = removed {
-        entry.client.mark_dead();
-    }
-    true
-}
-
-/// Evicts `(host_id, generation)` ONLY when its live mux is already dead (or absent).
-/// Prevents a single channel's clean EOF/reset on a healthy mux from killing every other
-/// multiplexed terminal stream sharing that connection.
-pub fn evict_generation_if_dead(lane: MuxLane, host_id: &str, generation: u64) -> bool {
-    evict_generation_if_dead_in(lane.registry(), host_id, generation)
-}
-
 fn evict_dead_slot_in(
     registry: &Mutex<Registry>,
     host_id: &str,
