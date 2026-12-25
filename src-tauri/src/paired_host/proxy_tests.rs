@@ -742,6 +742,76 @@ async fn unrequested_live_output_past_limit_drops_deferred_backfill_without_down
     root.close().unwrap();
 }
 
+/// A paired host `a` whose session `s` answers terminal sockets with `terminal`.
+fn terminal_gateway(terminal: axum::routing::MethodRouter) -> Router {
+    Router::new()
+        .route("/api/v1/capabilities", get(|| async { Json(json!({"apiVersion":1,"machineId":"a","daemonEpoch":"1","platform":"linux","accessScope":"machine","permission":"control","capabilities":["terminalCreateV1","terminalStreamV1"],"limits":{"directoryEntries":1000,"terminalSessions":64}})) }))
+        .route("/api/v1/sessions/s", get(|| async { Json(json!({"status":"running","session":{"target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"workspaceId":"w","worktree":null,"cwd":"/fixture","cols":80,"rows":24,"running":true,"providerSession":null,"startSequence":"1","endSequence":"10"}})) }))
+        .route("/api/v1/terminal/s", terminal)
+}
+
+#[tokio::test]
+async fn a_reattach_marks_the_remembered_size_only_for_a_host_that_reads_the_mark() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let attaches = Arc::new(AtomicUsize::new(0));
+    let (resizes_tx, mut resizes) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    let gateway = terminal_gateway(get(move |ws: WebSocketUpgrade| {
+        let connection = attaches.fetch_add(1, SeqCst);
+        let resizes_tx = resizes_tx.clone();
+        async move {
+            ws.on_upgrade(move |mut socket| async move {
+                let mut attached = json!({"type":"attached","target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"generation":"7","cols":80,"rows":24,"startSequence":"1","endSequence":"1","replayGap":null});
+                // The host is replaced by an older one before the last attach.
+                if connection < 2 {
+                    attached["reattachResize"] = true.into();
+                }
+                socket.send(Message::Text(attached.to_string().into())).await.unwrap();
+                while let Some(Ok(message)) = socket.recv().await {
+                    if let Message::Text(text) = message {
+                        resizes_tx.send(serde_json::from_str(&text).unwrap()).unwrap();
+                    }
+                }
+            })
+        }
+    }));
+    let root = tempfile::tempdir().unwrap();
+    let relay = super::test_e2e_relay::MockE2eRelay::spawn("a", gateway).await;
+    let service = super::service::PairedHostService::open_test_loopback(root.path().join("data"));
+    let host = relay.pair(&service).await;
+    let descriptor = Descriptor {
+        host_id: host.host_id,
+        generation: host.generation,
+        target: m::RemoteTerminalTarget {
+            machine_id: "a".into(),
+            daemon_epoch: Epoch(1),
+            session_id: "s".into(),
+        },
+        after_sequence: None,
+    };
+    let hub = Arc::new(TerminalOutputHub::new(4096));
+    let mut proxy = Proxy::new(descriptor, hub).unwrap();
+    let client = MachineClient::new();
+    let plain = json!({"type":"resize","generation":"7","cols":100,"rows":40});
+    let mut marked = plain.clone();
+    marked["reattach"] = true.into();
+    // The user's own resize, the reattach, and the reattach to the older host.
+    for (attach, expected) in [&plain, &marked, &plain].into_iter().enumerate() {
+        proxy.reattach(&client, &service).await.unwrap();
+        if attach == 0 {
+            proxy.resize(Epoch(7), 100, 40).await.unwrap();
+        }
+        let resize = tokio::time::timeout(Duration::from_secs(5), resizes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&resize, expected);
+    }
+    drop(proxy);
+    relay.shutdown().await;
+    drop(service);
+    root.close().unwrap();
+}
+
 #[tokio::test]
 async fn rapid_consecutive_stream_drops_back_off_exponentially_until_stream_stabilizes() {
     let root = tempfile::tempdir().unwrap();

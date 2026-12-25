@@ -454,6 +454,7 @@ impl Proxy {
             rows,
             host_answers_vt_queries,
             deferred_history,
+            reattach_resize,
             ..
         } = serde_json::from_str(&text)
             .map_err(|_| invalid_response(&self.id, "attach_invalid_json", &text))?;
@@ -469,7 +470,13 @@ impl Proxy {
             return Err(invalid_response(&self.id, "attach_invalid_geometry", &text));
         }
         if let Some((cols, rows)) = self.desired_geometry {
-            transport.send(Message::Text(serde_json::json!({"type":"resize","generation":generation,"cols":cols,"rows":rows}).to_string().into())).await?;
+            let mut resize = serde_json::json!({"type":"resize","generation":generation,"cols":cols,"rows":rows});
+            if reattach_resize {
+                resize["reattach"] = true.into();
+            }
+            transport
+                .send(Message::Text(resize.to_string().into()))
+                .await?;
         }
         // A rebuild from an earlier socket cannot continue on this one.
         self.backfill = None;

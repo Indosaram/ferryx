@@ -17,6 +17,9 @@ pub enum MachineTerminalControl {
         generation: crate::scoped_contracts::Epoch,
         cols: u16,
         rows: u16,
+        /// The size a client remembered across a reconnect, not one its user just chose.
+        #[serde(default)]
+        reattach: bool,
     },
     Signal {
         generation: crate::scoped_contracts::Epoch,

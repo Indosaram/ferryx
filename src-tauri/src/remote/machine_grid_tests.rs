@@ -946,6 +946,106 @@ async fn machine_grid_rejects_oversized_resize_and_allows_raw_resize() {
     fixture.stop().await;
 }
 
+/// Sends a resize and waits until the host handled it.
+async fn resize_and_settle<S>(stream: &mut S, resize: serde_json::Value)
+where
+    S: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+        + SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error>
+        + Unpin,
+{
+    send_and_settle(stream, Message::Text(resize.to_string().into())).await;
+}
+
+async fn send_and_settle<S>(stream: &mut S, message: Message)
+where
+    S: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+        + SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error>
+        + Unpin,
+{
+    stream.send(message).await.expect("send message");
+    let ping = serde_json::json!({ "type": "ping" });
+    stream
+        .send(Message::Text(ping.to_string().into()))
+        .await
+        .expect("send ping");
+    tokio::time::timeout(DEADLINE, async {
+        while let Some(message) = stream.next().await {
+            let Message::Text(text) = message.expect("ws stream message") else {
+                continue;
+            };
+            let value: serde_json::Value = serde_json::from_str(&text).expect("control JSON");
+            assert_ne!(value["type"], "error", "{value}");
+            if value["type"] == "pong" {
+                return;
+            }
+        }
+        panic!("stream ended before the pong");
+    })
+    .await
+    .expect("bounded pong wait");
+}
+
+#[tokio::test]
+async fn a_reattach_resize_leaves_a_desktop_sized_terminal_alone_until_the_viewer_types() {
+    let fixture = MachineTestFixture::new().await;
+    let session = fixture
+        .owner
+        .terminal_service()
+        .get_session(&fixture.session_id)
+        .expect("session exists");
+    let state = fixture.owner.remote_state().clone();
+    let sessions = &state.machine_services.as_ref().unwrap().sessions;
+    let path = format!(
+        "/api/v1/terminal/{}?daemonEpoch={}",
+        fixture.session_id, fixture.epoch
+    );
+    let resize = |generation: u64, reattach: bool| {
+        let mut resize = serde_json::json!({
+            "type": "resize", "generation": generation.to_string(), "cols": 100, "rows": 40
+        });
+        if reattach {
+            resize["reattach"] = true.into();
+        }
+        resize
+    };
+
+    // No desktop has sized the terminal yet, so a reconnecting viewer gets its size back.
+    let mut first = open_ws(fixture.server.addr, &path, Some(&fixture.token)).await;
+    let Attached::Attached {
+        generation,
+        reattach_resize,
+        ..
+    } = read_attached_frame(&mut first).await;
+    assert!(reattach_resize);
+    resize_and_settle(&mut first, resize(generation.0, true)).await;
+    assert_eq!(session.get_size(), (100, 40));
+
+    // The desktop sizes the terminal and someone types there.
+    sessions.record_desktop_geometry(&fixture.session_id, 82, 30);
+    sessions.take_desktop_size(&fixture.session_id, b" ").await;
+    assert_eq!(session.get_size(), (82, 30));
+
+    let mut second = open_ws(fixture.server.addr, &path, Some(&fixture.token)).await;
+    let Attached::Attached { generation, .. } = read_attached_frame(&mut second).await;
+    resize_and_settle(&mut second, resize(generation.0, true)).await;
+    assert_eq!(session.get_size(), (82, 30));
+    assert!(sessions.desktop_drives_size(&fixture.session_id));
+
+    // Typing in the viewer applies the size it reported.
+    send_and_settle(&mut second, Message::Binary(b" ".to_vec().into())).await;
+    assert_eq!(session.get_size(), (100, 40));
+
+    // A resize its user makes still takes the terminal.
+    sessions.take_desktop_size(&fixture.session_id, b" ").await;
+    assert_eq!(session.get_size(), (82, 30));
+    resize_and_settle(&mut second, resize(generation.0, false)).await;
+    assert_eq!(session.get_size(), (100, 40));
+
+    drop(first);
+    let _ = second.close(None).await;
+    fixture.stop().await;
+}
+
 #[tokio::test]
 async fn machine_grid_rejects_historical_invalid_geometry_segments() {
     let fixture = MachineTestFixture::new().await;

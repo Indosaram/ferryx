@@ -538,6 +538,7 @@ pub(super) async fn handle_machine_terminal_socket(
             .output_hub()
             .daemon_query_replies_enabled(&target.session_id),
         deferred_history: deferred_offered,
+        reattach_resize: true,
     };
     let Ok(boundary) = serde_json::to_string(&boundary) else {
         return;
@@ -1137,6 +1138,7 @@ pub(super) async fn handle_machine_terminal_socket(
                                 generation: supplied,
                                 cols,
                                 rows,
+                                reattach,
                             }) if supplied.0 == generation
                                 && cols > 0
                                 && rows > 0
@@ -1147,6 +1149,21 @@ pub(super) async fn handle_machine_terminal_socket(
                                         && rows <= REMOTE_GRID_MAX_ROWS)) =>
                             {
                                 *requested_size.lock() = Some((cols, rows));
+                                // A viewer that only reconnected leaves a terminal the desktop
+                                // sized alone; its size applies once it types or resizes.
+                                if reattach
+                                    && services
+                                        .sessions
+                                        .desktop_geometry(&target.session_id)
+                                        .is_some()
+                                    && !services.sessions.remote_drives_size(
+                                        &target.session_id,
+                                        &device.id,
+                                        generation,
+                                    )
+                                {
+                                    return Ok(());
+                                }
                                 let _ = services.sessions.claim_remote_size(
                                     &target.session_id,
                                     &device.id,

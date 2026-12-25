@@ -552,6 +552,11 @@ pub enum Attached {
         /// sends `historyBackfill`. A client that never asks keeps the tail.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         deferred_history: bool,
+        /// True when the host reads `reattach` on `resize`: the size a reconnecting client
+        /// remembered, which must not take the terminal back from the desktop. A client sends
+        /// the field only to such a host, because older ones refuse unknown fields.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reattach_resize: bool,
     },
 }
 
