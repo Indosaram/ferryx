@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import type { SidebarModel } from "../components/sidebar/sidebarModel";
 import { sidebarRowOption, sidebarSessionOption, sshOwnerTarget, type RemoteWorkspaceModel } from "./RemoteSessionList";
-import type { RemoteSessionInventoryEntry } from "./remoteSessionInventory";
+import { assignSessionsToWorktrees } from "./RemoteSidebar";
+import { selectInventorySession, type RemoteSessionInventoryEntry } from "./remoteSessionInventory";
 import type { RemoteSidebarSection } from "./useRemoteSidebarModel";
 
 function section(
@@ -144,5 +145,63 @@ describe("sshOwnerTarget (D8)", () => {
     });
     expect(picked.sessionId).toBeUndefined();
     expect(picked.daemonEpoch).toBeUndefined();
+  });
+});
+
+describe("sidebarSessionOption for a session that changed folder", () => {
+  const nodes = [
+    { key: "home", workspaceId: "ws-home", worktreeSlug: null, path: "/home/u", label: "main" },
+    { key: "app", workspaceId: "ws-app", worktreeSlug: null, path: "/home/u/code/app", label: "main" },
+    { key: "feat", workspaceId: "ws-app", worktreeSlug: "feat", path: "/home/u/code/app/.ferryx-worktrees/ws-app/feat", label: "feat" },
+  ] as unknown as SidebarModel["projects"][number]["worktrees"];
+  const projects = [
+    { groupId: "g-home", members: [{ workspaceId: "ws-home", kind: "local", machineId: null }], worktrees: [nodes[0]] },
+    { groupId: "g-app", members: [{ workspaceId: "ws-app", kind: "local", machineId: null }], worktrees: [nodes[1], nodes[2]] },
+  ] as unknown as SidebarModel["projects"];
+
+  it.each([
+    { name: "another project", workspaceId: "ws-home", cwd: "/home/u/code/app/src", row: "app" },
+    { name: "a managed worktree of its own project", workspaceId: "ws-app", cwd: "/home/u/code/app/.ferryx-worktrees/ws-app/feat/ui", row: "feat" },
+  ])("opens a session that moved to $name", ({ workspaceId, cwd, row }) => {
+    const session: RemoteSessionInventoryEntry = {
+      machineId: "m-pro",
+      workspaceId,
+      worktreeSlug: null,
+      worktreeLabel: null,
+      cwd,
+      sessionId: "moved",
+      daemonEpoch: "7",
+      title: "zsh",
+      running: true,
+      agentType: null,
+      providerSessionId: null,
+      activityState: null,
+    };
+    expect(assignSessionsToWorktrees([session], nodes).get(row)).toEqual([session]);
+    const node = nodes.find((candidate) => candidate.key === row)!;
+    const project = projects.find((candidate) => candidate.worktrees.includes(node))!;
+    const model = {
+      options: nodes.map(({ workspaceId: id, worktreeSlug, label, path }) => ({
+        workspaceId: id, worktreeSlug, worktreeLabel: label, worktreePath: path, machineId: "m-pro",
+      })),
+      context: {},
+    } as unknown as RemoteWorkspaceModel;
+
+    const picked = sidebarSessionOption(model, [section("m-pro", "ok", { projects }, [session])], {
+      machineId: "m-pro", project, node, session,
+    });
+
+    expect(picked).toMatchObject({ machineId: "m-pro", workspaceId, worktreeSlug: null, sessionId: "moved" });
+    const inventory = {
+      machineId: "m-pro", revision: "1", completeness: "complete" as const, entries: [session],
+      unavailableWorkspaceIds: [], fetchedAt: 0,
+    };
+    expect(selectInventorySession(inventory, {
+      workspaceId: picked.workspaceId,
+      worktreeSlug: picked.worktreeSlug,
+      worktreePath: picked.worktreePath,
+      sessionId: "moved",
+      daemonEpoch: "7",
+    })?.entry).toBe(session);
   });
 });

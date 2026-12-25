@@ -884,8 +884,20 @@ export function sidebarSessionOption(
       ...(session.agentType?.trim() ? { agentType: session.agentType } : { preferTerminal: true }),
     };
   }
+  // The sidebar lists a session under the folder it moved to, but its machine still files it under
+  // the workspace and worktree it started in, and opening it looks it up there.
+  const sessionSlug = session.worktreeSlug ?? null;
+  const context: RemoteContextOption =
+    baseOption.workspaceId === session.workspaceId && (baseOption.worktreeSlug ?? null) === sessionSlug
+      ? baseOption
+      : {
+          workspaceId: session.workspaceId,
+          worktreeSlug: sessionSlug,
+          worktreeLabel: session.worktreeLabel ?? sessionSlug,
+          ...(baseOption.machineId !== undefined ? { machineId: target.machineId } : {}),
+        };
   return {
-    ...baseOption,
+    ...context,
     sessionId: session.sessionId,
     ...(session.daemonEpoch ? { daemonEpoch: session.daemonEpoch } : {}),
     ...(session.agentType?.trim() ? { agentType: session.agentType } : { preferTerminal: true }),
