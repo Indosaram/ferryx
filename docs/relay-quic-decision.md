@@ -55,7 +55,8 @@ scripts/relay-perf/netem.sh --bin-dir <dir> \
 
 - Terminals: undecided. The relay's 201 ms was measured next to a download and the direct path's
   313 ms next to the media stream, so the two say nothing about each other. `direct-echo` and
-  `direct-echo+bulk` run the relay's typing workloads on the direct path and have not been run yet.
+  `direct-echo+bulk` run the relay's typing workloads on the direct path and have not been run yet. A run of
+  theirs fails if its typing or its download went over the relay.
   The verdict turns to GO if the `direct-echo+bulk` typing p95 at 2 percent loss is below
   201 / 1.5 = 134 ms on this setup.
 - Media falls seconds behind on the direct QUIC path too (8606 ms at 2 percent), because the
