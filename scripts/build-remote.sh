@@ -904,16 +904,17 @@ PY
       printf '%s\n' "$quoted" >"$stage/job/cmd.sh"
       cat >"$stage/job/job.sh" <<JOB
 cd "\$HOME"
-{
+# A subshell, so that an exit below still reaches the rc file.
+(
   echo '== provision $rev'
-  bash "\$HOME/fxjob/provision.sh" '$repo_url' '$rev' "\$HOME/code/ferryx" &&
-  { _fx_c_head=\$(git -C "\$HOME/code/ferryx" rev-parse HEAD 2>/dev/null || true); [ "\$_fx_c_head" = '$rev' ] || { echo "batch-gate: cloud HEAD \$_fx_c_head != $rev" >&2; exit 1; }; echo "batch-gate: cloud testing \$_fx_c_head"; } &&
-  { echo '== sccache'; sh "\$HOME/fxjob/sccache-ensure.sh" >/dev/null; } &&
+  bash "\$HOME/fxjob/provision.sh" '$repo_url' '$rev' "\$HOME/code/ferryx" || exit $not_started
+  { _fx_c_head=\$(git -C "\$HOME/code/ferryx" rev-parse HEAD 2>/dev/null || true); [ "\$_fx_c_head" = '$rev' ] || { echo "batch-gate: cloud HEAD \$_fx_c_head != $rev" >&2; exit $not_started; }; echo "batch-gate: cloud testing \$_fx_c_head"; }
+  echo '== sccache'; sh "\$HOME/fxjob/sccache-ensure.sh" >/dev/null || exit 6
   { echo '== command'; [ ! -f "\$HOME/.cargo/env" ] || . "\$HOME/.cargo/env"; export PATH="\$HOME/.bun/bin:\$PATH"
     # Boxes have 10-14 GB of disk: debuginfo and incremental state would fill it in one test build.
     export CARGO_PROFILE_DEV_DEBUG=\${CARGO_PROFILE_DEV_DEBUG:-0} CARGO_PROFILE_TEST_DEBUG=\${CARGO_PROFILE_TEST_DEBUG:-0} CARGO_INCREMENTAL=\${CARGO_INCREMENTAL:-0}
     cd "\$HOME"; bash "\$HOME/fxjob/cmd.sh"; }
-} >"\$HOME/fxjob/log" 2>&1
+) >"\$HOME/fxjob/log" 2>&1
 rc=\$?
 # A command that filled the disk would leave no room for the rc file, and the poll below would
 # wait forever; the box is thrown away, so drop the cargo target and write it again.

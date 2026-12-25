@@ -497,7 +497,46 @@ esac
   writeFileSync(join(sBin, "gh"), "#!/bin/sh\nexit 1\n");
   expect((await runBR(["--no-preflight", "--ref", "feat/a", "cs-slug", "--", "true"])).code).toBe(13);
 
-  // 4) A rerun that finds no idle host says nothing about its ref.
+  // 4) A cloud box whose setup fails never starts the command; the command's own status passes through.
+  const box = join(f.root, "box");
+  mkdirSync(box);
+  writeFileSync(roster, "stubhost cloud stub\n");
+  // The launch returns once the detached job has ended, and a poll without its rc file fails.
+  writeFileSync(
+    join(sBin, "ferryx-cli"),
+    `#!/usr/bin/env bash
+export HOME="${box}"
+cmd="\${*: -1}"
+case "$1 $2" in
+  "cloud acquire") echo '{"machine":"box-1","leaseId":"lease-1"}' ;;
+  "cloud exec")
+    case "$cmd" in
+      *"nohup setsid"*) rm -f "$HOME/ended"; mkfifo "$HOME/ended"; bash -c "$cmd" && cat "$HOME/ended" ;;
+      *"fxjob/rc"*) [ -e "$HOME/fxjob/rc" ] && bash -c "$cmd" ;;
+      *) bash -c "$cmd" ;;
+    esac ;;
+esac
+`,
+  );
+  writeFileSync(join(sBin, "setsid"), '#!/bin/sh\n"$@"\necho ended >"$HOME/ended"\n');
+  writeFileSync(join(sBin, "sleep"), "#!/bin/sh\n");
+  for (const stub of ["ferryx-cli", "setsid", "sleep"]) chmodSync(join(sBin, stub), 0o755);
+  const checkout = `rm -rf "$3"; git clone -q '${f.origin}' "$3"`;
+  for (const [provision, sccache, code, log] of [
+    ["exit 1", "", 13, "== provision"],
+    [checkout, "", 13, "batch-gate: cloud HEAD"],
+    [`${checkout} && git -C "$3" checkout -q "$2"`, "exit 6", 6, "== sccache"],
+    [`${checkout} && git -C "$3" checkout -q "$2"`, "", 7, "== command"],
+  ]) {
+    writeFileSync(join(scriptsDir, "lib", "linux-build-provision.sh"), `${provision}\n`);
+    writeFileSync(join(scriptsDir, "sccache", "ensure-host.sh"), `${sccache}\n`);
+    const r = await runBR(["--no-preflight", "--ref", "feat/a", "cl-slug", "--", "bash", "-c", "exit 7"]);
+    expect([r.code, r.out]).toEqual([code, expect.stringContaining(log)]);
+    expect(r.out.includes("== command")).toBe(code === 7);
+  }
+  rmSync(join(sBin, "sleep"));
+
+  // 5) A rerun that finds no idle host says nothing about its ref.
   writeFileSync(roster, "stubhost ssh-unix stub-target\n");
   rmSync(sshLog);
   const picker = join(scriptsDir, "pick-build-host.sh");
