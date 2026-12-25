@@ -183,13 +183,13 @@ async fn publishes_owner_metadata_when_inactive_shell_changes_title_and_cwd() {
         let authority = &state.machine_services.as_ref().expect("authority").sessions;
         let hint = ferryx_lib::daemon::protocol::AgentStateReport { session_id: id.into(), state: "idle".into(), agent: Some("omo".into()), detail: None, provider_session: Some(ferryx_lib::daemon::protocol::AgentProviderSession { launcher: None, key: ferryx_lib::daemon::protocol::AgentProviderSessionKey::SessionId, id: "forged-provider".into(), transcript_path: None }), files: None, last_action: None, degraded_policy_reason: None, model: None };
         let mut stale = target.clone(); stale.daemon_epoch.0 += 1;
-        assert!(authority.validate_machine_agent_report(stale, hint.clone()).await.is_err());
+        assert!(authority.validate_machine_agent_report(stale, hint.clone(), false).await.is_err());
         let mut foreign = target.clone(); foreign.machine_id = "forged-machine".into();
-        assert!(authority.validate_machine_agent_report(foreign, hint.clone()).await.is_err());
+        assert!(authority.validate_machine_agent_report(foreign, hint.clone(), false).await.is_err());
         let mut missing = target.clone(); missing.session_id = "unowned-session".into();
         let mut missing_hint = hint.clone(); missing_hint.session_id = missing.session_id.clone();
-        assert!(authority.validate_machine_agent_report(missing, missing_hint).await.is_err());
-        assert!(authority.validate_machine_agent_report(target, hint).await.is_err());
+        assert!(authority.validate_machine_agent_report(missing, missing_hint, false).await.is_err());
+        assert!(authority.validate_machine_agent_report(target, hint, false).await.is_err());
         let after: Value = serde_json::from_str(&client.get(format!("{base}/api/v1/sessions")).bearer_auth("owner-token").send().await.expect("inventory").text().await.expect("body")).expect("JSON");
         assert_eq!(after["sessions"][0]["title"], event["payload"]["title"]);
         assert_eq!(after["sessions"][0]["providerSession"], Value::Null);
