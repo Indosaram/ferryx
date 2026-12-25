@@ -343,7 +343,7 @@ export function patchAppGradleFirebaseGuard(source) {
     `        add("implementation", "${FIREBASE_MESSAGING_DEPENDENCY}")`,
     "    }",
     "} else {",
-    '    logger.warn("WARNING: google-services.json missing; FCM Firebase plugin skipped.")',
+    '    logger.warn("WARNING: google-services.json missing; FCM Firebase plugin skipped. Run android:init again after adding it.")',
     "}",
     "",
   ].join("\n");

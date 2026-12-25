@@ -28,7 +28,7 @@ if (process.env.FERRYX_ANDROID_GOOGLE_SERVICES_JSON) {
 }
 const fcm = existsSync(googleServices);
 if (!fcm) {
-  console.warn(`WARNING: no ${GOOGLE_SERVICES_TARGET} (set FERRYX_ANDROID_GOOGLE_SERVICES_JSON); FCM push service skipped.`);
+  console.warn(`WARNING: no ${GOOGLE_SERVICES_TARGET} (set FERRYX_ANDROID_GOOGLE_SERVICES_JSON); FCM push service skipped. Run android:init again after adding the file: a build alone cannot apply it.`);
 }
 
 function patch(file, transform) {
