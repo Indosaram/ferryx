@@ -217,7 +217,7 @@ pub async fn views(profiles: Vec<HarnessProfile>) -> Result<Vec<HarnessView>> {
                     .map_err(|error| HubError::message(format!("harness view: {error}")))?;
                 (found, Vec::new())
             }
-            (_, None) => (false, Vec::new()),
+            (_, None) | (HarnessKind::Custom, _) => (false, Vec::new()),
             (kind, Some(core)) if kind.is_core() => match &core_harness {
                 Some(status) => (status.available, core_models(core.as_ref()).await),
                 None => (false, Vec::new()),

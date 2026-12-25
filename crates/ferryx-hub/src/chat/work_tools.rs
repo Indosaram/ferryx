@@ -28,9 +28,9 @@ fn forwarded_allows(call: &WorkToolCall) -> bool {
 /// app and the hub's own events, acting only for the live owner turn the request carries. Every
 /// other scope is refused.
 pub struct ChatWorkTools {
-    pool: SqlitePool,
+    pub(crate) pool: SqlitePool,
     /// The hub generation the tools act in (its turns and its admissions).
-    runtime: Arc<crate::supervisor::SupervisorRuntime>,
+    pub(crate) runtime: Arc<crate::supervisor::SupervisorRuntime>,
     sessions: Option<Arc<SessionTools>>,
 }
 

@@ -176,7 +176,7 @@ mod tests {
             HarnessUpsert {
                 id: Some("kept".into()),
                 name: "Kept".into(),
-                kind: HarnessKind::Codex,
+                kind: HarnessKind::parse("codex").unwrap(),
                 command: "codex".into(),
                 args: vec![],
                 default_model: None,

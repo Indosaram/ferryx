@@ -401,8 +401,8 @@ impl RunState {
 /// Channel provider of a binding, and the source adapter of an admitted request: the stored id
 /// of a messenger in the adapter table ([`crate::chat::adapter`]), or one of the internal
 /// sources below. Serde uses the same string.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(into = "&'static str", try_from = "String")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(into = "&'static str")]
 pub struct ChannelProvider(&'static str);
 
 impl ChannelProvider {
@@ -469,11 +469,12 @@ impl FromStr for ChannelProvider {
     }
 }
 
-impl TryFrom<String> for ChannelProvider {
-    type Error = SupervisorError;
-
-    fn try_from(text: String) -> Result<Self, Self::Error> {
-        text.parse()
+// Written out: the derive reads the `&'static str` field as borrowed input.
+impl<'de> Deserialize<'de> for ChannelProvider {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
     }
 }
 

@@ -440,7 +440,8 @@ mod tests {
             status_ts: Some("2207.0000018".into()),
             text: "> [Replying to @wawabot]: BOOST 카드\n\n이거 제출해줘".into(),
         };
-        let turn = super::super::run_session_turn(&engine_config(), &pool, first);
+        let config = engine_config();
+        let turn = super::super::run_session_turn(&config, &pool, first);
         with_test_api(
             base,
             "xoxb-test".into(),
