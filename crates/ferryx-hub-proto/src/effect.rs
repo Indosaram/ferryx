@@ -1930,7 +1930,7 @@ fn has_unquoted_substitution(input: &str) -> bool {
 }
 
 /// Splits a command line on unquoted `;`, `&&`, `||`, `|`, `&` and newlines.
-pub(crate) fn split_shell_segments(input: &str) -> Vec<String> {
+pub fn split_shell_segments(input: &str) -> Vec<String> {
     let blank = blank_shell_quotes(input);
     let mut segments = Vec::new();
     let mut current = String::new();
@@ -1979,7 +1979,7 @@ pub(crate) fn split_shell_segments(input: &str) -> Vec<String> {
     segments
 }
 
-pub(crate) fn tokenize_shell(input: &str) -> Vec<String> {
+pub fn tokenize_shell(input: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut chars = input.chars().peekable();

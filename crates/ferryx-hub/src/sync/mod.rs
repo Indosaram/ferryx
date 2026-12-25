@@ -70,8 +70,6 @@ use crate::storage::{now_rfc3339, WriteTx};
 use crate::supervisor::memory_import::looks_like_secret;
 
 /// Visibility scope of a synced memory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub use ferryx_hub_proto::sync::MemoryScope;
 
 /// One synced memory record.
@@ -106,8 +104,6 @@ pub struct MemoryWriteInput {
 }
 
 /// Query filter for listing or FTS5-searching synced memories.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub use ferryx_hub_proto::sync::MemoryQuery;
 
 /// Summary returned after merging remote memory deltas from a paired machine.

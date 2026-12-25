@@ -82,8 +82,6 @@ pub struct SupervisorThread {
 }
 
 /// Input to create a supervisor chat thread (or delegated child thread).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub use ferryx_hub_proto::supervisor_chat::{
     AttachmentRef, CreateThreadInput, SendTurnInput, ThreadListQuery, TurnAttachment,
     MAX_TURN_IMAGES, MAX_TURN_IMAGE_BYTES, SEND_TURN_BODY_MAX,
@@ -138,9 +136,6 @@ pub struct ThreadDetail {
     pub children: Vec<FoldedChildSummary>,
 }
 
-/// Input to send a user prompt turn to a supervisor chat thread.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 // `SendTurnInput`, `AttachmentRef`, `TurnAttachment`, and body-size constants are re-exported above.
 
 fn invalid(message: String) -> RequestFailure {

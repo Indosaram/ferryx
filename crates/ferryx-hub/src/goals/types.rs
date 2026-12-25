@@ -359,7 +359,7 @@ mod tests {
         ));
         assert!(matches!(
             "auto".parse::<GoalMode>(),
-            Err(GoalError::Unknown {
+            Err(ferryx_hub_proto::ProtoError::Unknown {
                 kind: "goal mode",
                 ..
             })

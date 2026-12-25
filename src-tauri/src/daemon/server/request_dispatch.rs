@@ -3333,6 +3333,7 @@ impl DaemonServer {
                     let serve = async {
                         // A card answer mutates the hosted bot's hub; the fence below keeps
                         // its own per-pane meaning of `supervisorId`.
+                        #[cfg(feature = "hub")]
                         if crate::remote::server::agent_control_service::is_recovery_card_answer(&request) {
                             if let Err(failure) = crate::hub_runtime::require_hosted_bot_async(
                                 Some(&self.remote_state),
@@ -3519,6 +3520,7 @@ impl DaemonServer {
             if caller_gone {
                 break;
             }
+            #[cfg(feature = "hub")]
             if let Some(failure) = crate::hub_runtime::admission_override() {
                 resp = DaemonResponse::Error {
                     message: failure.message.clone(),

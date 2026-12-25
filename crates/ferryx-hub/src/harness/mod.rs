@@ -113,8 +113,6 @@ impl HarnessProfile {
 }
 
 /// Input payload to register or update a BYO harness profile.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub use ferryx_hub_proto::harness::HarnessUpsert;
 
 /// One harness CLI this machine could run, found on `PATH` without executing anything.

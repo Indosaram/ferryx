@@ -455,6 +455,7 @@ pub async fn apply_summaries(
 mod tests {
     use super::*;
     use crate::agent_control::RecordingControl;
+    use crate::supervisor::panel_contract::PendingPrompt;
     use serde_json::json;
     use std::sync::atomic::Ordering;
 

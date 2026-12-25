@@ -198,6 +198,12 @@ impl From<crate::goals::types::GoalError> for RequestFailure {
     }
 }
 
+impl From<ferryx_hub_proto::ProtoError> for RequestFailure {
+    fn from(error: ferryx_hub_proto::ProtoError) -> Self {
+        RequestFailure::new("INVALID_REQUEST", error.to_string())
+    }
+}
+
 /// Who asks and through which channel, as the authenticated adapter established it.
 #[derive(Clone)]
 pub struct RequestContext {

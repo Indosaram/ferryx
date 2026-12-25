@@ -246,11 +246,8 @@ async fn row_counts(pool: &SqlitePool) -> BTreeMap<String, i64> {
 
 fn assert_vocabulary<T>(all: &[T], as_str: fn(T) -> &'static str)
 where
-    T: Copy
-        + std::fmt::Debug
-        + PartialEq
-        + serde::Serialize
-        + std::str::FromStr<Err = SupervisorError>,
+    T: Copy + std::fmt::Debug + PartialEq + serde::Serialize + std::str::FromStr,
+    T::Err: std::fmt::Debug + Into<SupervisorError>,
 {
     for value in all {
         let text = as_str(*value);

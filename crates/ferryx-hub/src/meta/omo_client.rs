@@ -367,8 +367,7 @@ pub fn retry_request(request: &TurnRequest, first: &Result<TurnOutcome>) -> Turn
     }
 }
 
-pub(crate) const ENGINE_RESTARTED_PREFIX_KO: &str = "엔진이 재시작되어 작업이 중단됐습니다";
-pub(crate) const ENGINE_RESTARTED_PREFIX_EN: &str = "The engine restarted and interrupted the work";
+pub(crate) use super::{ENGINE_RESTARTED_PREFIX_EN, ENGINE_RESTARTED_PREFIX_KO};
 
 /// The owner-facing line for a turn that failed with no automatic resume left (the raw error
 /// stays in the logs). It never asks the owner to resend.
