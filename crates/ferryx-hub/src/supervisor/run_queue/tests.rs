@@ -448,6 +448,46 @@ async fn a_correction_restarts_a_run_that_cannot_be_steered() {
     assert!(request.prompt.contains("Write STEADY instead."));
 }
 
+/// Every launch waits for a second one, so launches that queue behind each other never finish.
+struct PairedLauncher(tokio::sync::Barrier);
+
+#[async_trait]
+impl crate::agent_control::TaskLauncher for PairedLauncher {
+    async fn launch_pane(&self, _cwd: &str, _command: &[String]) -> crate::error::Result<String> {
+        unreachable!("a supervisor goal launches an agent pane")
+    }
+
+    async fn launch_agent_pane(
+        &self,
+        _cwd: &str,
+    ) -> crate::error::Result<crate::agent_control::LaunchedAgent> {
+        let session = if self.0.wait().await.is_leader() { "pane-a" } else { "pane-b" };
+        Ok(crate::agent_control::LaunchedAgent {
+            agent: "fixed".into(),
+            session_id: session.into(),
+            hold: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn pane_launches_start_side_by_side() {
+    let f = fixture().await;
+    admit(&f.pool, "m-1").await;
+    admit(&f.pool, "m-2").await;
+    let dispatcher = Dispatcher::new(
+        f.pool.clone(),
+        SupervisorRuntime::of_test_thread(),
+        Arc::new(RecordingControl::observing()),
+        Arc::new(PairedLauncher(tokio::sync::Barrier::new(2))),
+        LOCAL_HOST_ID,
+    );
+    let results = timeout(DEADLINE, dispatcher.drain())
+        .await
+        .expect("both launches under way at once");
+    assert_eq!(results.len(), 2, "{results:?}");
+}
+
 #[test]
 fn write_scopes_overlap_by_path_prefix() {
     let scope = |entries: &[&str]| entries.iter().map(|e| (*e).to_owned()).collect::<Vec<_>>();
