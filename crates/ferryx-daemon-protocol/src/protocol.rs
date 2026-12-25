@@ -21,6 +21,33 @@ pub const LIST_SESSION_SUMMARIES_CAPABILITY: &str = "listSessionSummariesV1";
 /// On-demand process listing and force-termination in the Resource Viewer.
 pub const RESOURCE_PROCESSES_CAPABILITY: &str = "resourceProcessesV1";
 
+/// Daemon-side macOS TCC status/prompt RPCs (`PermissionsStatus`, `RequestPermission`).
+pub const DAEMON_PERMISSIONS_CAPABILITY: &str = "daemonPermissionsV1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionStatus {
+    Granted,
+    Denied,
+    NotDetermined,
+    Unsupported,
+    /// The OS manages this externally; Ferryx cannot query it authoritatively.
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonPermissionsSnapshot {
+    pub full_disk_access: PermissionStatus,
+    pub accessibility: PermissionStatus,
+    pub screen_recording: PermissionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_name: Option<String>,
+}
+
+
 /// Advertised in `HandshakeOk.capabilities` (and `GetCapabilities`) by a daemon whose
 /// handshake already carries its full capability list, so clients skip a follow-up
 /// `GetCapabilities` round trip when a capability is absent.

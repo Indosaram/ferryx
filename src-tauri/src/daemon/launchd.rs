@@ -153,6 +153,10 @@ pub fn generate_launchd_plist(
 <dict>
     <key>Label</key>
     <string>{label}</string>
+    <key>AssociatedBundleIdentifiers</key>
+    <array>
+        <string>com.ferryx.app</string>
+    </array>
     <key>ProgramArguments</key>
     <array>
         <string>{executable_path}</string>

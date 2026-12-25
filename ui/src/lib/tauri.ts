@@ -2020,6 +2020,13 @@ export async function openNotificationSystemSettings(): Promise<import('./types'
   return invokeCommand<import('./types').OpenSystemSettingsResult>('cmd_notification_open_system_settings');
 }
 
+export async function getHostPlatformFromBackend(): Promise<string> {
+  if (!isTauri()) {
+    return 'web';
+  }
+  return invokeCommand<string>('cmd_permissions_get_platform');
+}
+
 export async function getSystemPermissionsStatus(): Promise<import('./types').SystemPermissionsStatus> {
   if (!isTauri()) {
     return {
@@ -2038,6 +2045,13 @@ export async function getSystemPermissionsStatus(): Promise<import('./types').Sy
         canOpenSettings: false,
         description: 'Permissions are managed by the host desktop application.',
       },
+      screenRecording: {
+        status: 'unsupported',
+        granted: false,
+        canRequest: false,
+        canOpenSettings: false,
+        description: 'Permissions are managed by the host desktop application.',
+      },
       notifications: {
         status: 'unsupported',
         granted: false,
@@ -2046,13 +2060,15 @@ export async function getSystemPermissionsStatus(): Promise<import('./types').Sy
         description: 'Permissions are managed by the host desktop application.',
       },
       allGranted: true,
+      daemonTccSource: 'not_applicable',
+      daemonBundleName: null,
     };
   }
   return invokeCommand<import('./types').SystemPermissionsStatus>('cmd_permissions_get_status');
 }
 
 export async function openPermissionsSystemSettings(
-  target: 'full_disk_access' | 'accessibility' | 'notifications' | string
+  target: 'full_disk_access' | 'accessibility' | 'screen_recording' | 'notifications' | 'calendars' | 'microphone' | 'camera' | 'local_network' | string
 ): Promise<import('./types').OpenPermissionsSettingsResult> {
   if (!isTauri()) {
     return { opened: false, target, reason: 'unsupported outside desktop environment' };
@@ -2065,6 +2081,13 @@ export async function requestAccessibilityPermission(): Promise<boolean> {
     return false;
   }
   return invokeCommand<boolean>('cmd_permissions_request_accessibility');
+}
+
+export async function requestScreenRecordingPermission(): Promise<boolean> {
+  if (!isTauri()) {
+    return false;
+  }
+  return invokeCommand<boolean>('cmd_permissions_request_screen_recording');
 }
 
 export async function playNotificationSound(args: {

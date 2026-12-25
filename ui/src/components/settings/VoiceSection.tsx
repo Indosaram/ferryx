@@ -63,7 +63,19 @@ export function VoiceSection() {
       // state itself comes from the save response: re-reading it here would race the write.
       await readStatus();
     } catch (error) {
-      setSave({ kind: "error", message: error instanceof Error ? error.message : String(error) });
+      const structuredMessage =
+        typeof error === "object" &&
+        error !== null &&
+        "message" in error &&
+        typeof (error as { message?: unknown }).message === "string" &&
+        (error as { message: string }).message.trim().length > 0
+          ? (error as { message: string }).message
+          : null;
+      const message =
+        error instanceof Error && error.message
+          ? error.message
+          : structuredMessage ?? "Could not save speech API key.";
+      setSave({ kind: "error", message });
     }
   }, [readStatus]);
 
@@ -92,7 +104,7 @@ export function VoiceSection() {
         >
           {saved ? (
             <div className="flex items-center gap-2">
-              <span className="flex items-center gap-1.5 text-[12.5px] text-muted-foreground">
+              <span className="flex items-center gap-1.5 text-[13px] text-muted-foreground">
                 <CheckCircle2 className="size-3.5 text-status-success" />
                 Saved
               </span>
@@ -119,7 +131,7 @@ export function VoiceSection() {
                 aria-label="Speech provider API key"
                 value={draft}
                 onChange={(event) => setDraft(event.target.value)}
-                className="h-8 w-[260px] font-mono text-[12.5px]"
+                className="h-8 w-[260px] font-mono text-[13px]"
               />
               <Button type="submit" size="sm" disabled={draft.trim() === "" || save.kind === "saving"}>
                 {save.kind === "saving" ? "Saving…" : "Save"}
@@ -135,12 +147,12 @@ export function VoiceSection() {
               : "Spoken replies use the realtime voice on your Codex sign-in. Until you sign in, replies arrive as text."
           }
         >
-          <span className="text-[12.5px] text-muted-foreground">
+          <span className="text-[13px] text-muted-foreground">
             {voice?.speakAvailable ? "Codex sign-in" : "Text replies only"}
           </span>
         </SettingRow>
         {save.kind === "error" ? (
-          <p role="alert" className="px-4 py-2 text-[12.5px] text-destructive">
+          <p role="alert" className="px-4 py-2 text-[13px] text-destructive">
             {save.message}
           </p>
         ) : null}

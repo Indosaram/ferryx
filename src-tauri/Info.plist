@@ -10,6 +10,18 @@
 	<string>The supervisor reads your calendars to answer schedule questions and brief you, and adds an event only after you approve it.</string>
 	<key>NSCalendarsUsageDescription</key>
 	<string>The supervisor reads your calendars to answer schedule questions and brief you, and adds an event only after you approve it.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Ferryx discovers paired computers and connects to local remote-desktop and terminal gateways on your network.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_maho-rd._tcp</string>
+	</array>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Ferryx accesses folders you open as projects or preview in the workspace.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Ferryx accesses folders you open as projects or preview in the workspace.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Ferryx saves browser downloads and opens projects in your Downloads folder when requested.</string>
   <!-- The built-in browser is a WKWebView, so App Transport Security applies to every page it
        loads: without this key a plain http:// site fails with NSURLErrorDomain -1022 before DNS
        or the connection is even tried. The exception covers web views only; the app's own

@@ -136,6 +136,7 @@ impl DaemonServer {
         }
         capabilities.push(crate::daemon::protocol::LIST_SESSION_SUMMARIES_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::RESOURCE_PROCESSES_CAPABILITY.into());
+        capabilities.push(crate::daemon::protocol::DAEMON_PERMISSIONS_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::HANDSHAKE_FULL_CAPABILITIES_V1.into());
         capabilities.push(crate::daemon::protocol::LOCAL_SPLIT_LIFECYCLE_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::CLOSE_WORKSPACE_SESSIONS_CAPABILITY.into());
