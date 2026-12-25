@@ -351,7 +351,7 @@ async fn negotiate(
     let slot = manager.admit(permit, session_id.clone(), device_key);
     let answer = prepared.answer.clone();
     tracing::info!(session = %session_id, "webrtc direct: offer answered");
-    tokio::spawn(run_session(SessionPlan {
+    ferryx_foundation::task::spawn(run_session(SessionPlan {
         auth: Arc::clone(&state.auth_manager),
         registry: Arc::clone(&state.attach_peers),
         gateway,
@@ -388,14 +388,14 @@ struct AttachContext {
 /// read on a blocking worker as the relay client reads them.
 async fn load_attach_context(state: &RemoteGatewayState) -> Result<AttachContext, Refusal> {
     let dir = state.identity_dir.clone();
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         let dir = match dir {
             Some(dir) => dir,
             None => crate::remote::auth::canonical_identity_dir()
-                .map_err(crate::ipc::IpcError::internal)?,
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)?,
         };
         let identity = super::attach_identity::load_or_generate_attach_identity(&dir)
-            .map_err(crate::ipc::IpcError::internal)?;
+            .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
         let enrollment_epoch = crate::account::enroll_client::load_enrollment_record_in(&dir)
             .map(|record| record.enrollment_epoch)
             .unwrap_or_default();
@@ -729,7 +729,9 @@ fn start_driver(
         peer_closed: false,
         failed: false,
     };
-    tasks.spawn(driver.run(Arc::new(discovery)));
+    tasks.spawn(ferryx_foundation::task::boxed(
+        driver.run(Arc::new(discovery)),
+    ));
     opened_rx
 }
 
@@ -755,12 +757,12 @@ impl Driver {
         let (net_tx, mut net_rx) = mpsc::channel(NET_QUEUE);
         let mut readers = JoinSet::new();
         for ice in &self.sockets {
-            readers.spawn(read_socket(
+            readers.spawn(ferryx_foundation::task::boxed(read_socket(
                 Arc::clone(&ice.socket),
                 ice.local,
                 Arc::clone(&discovery),
                 net_tx.clone(),
-            ));
+            )));
         }
         drop(net_tx);
         let mut draining: Option<tokio::time::Instant> = None;

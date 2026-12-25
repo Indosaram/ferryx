@@ -69,6 +69,31 @@ done
 
 mkdir -p "$logdir"
 
+# gh, waiting out a rate limit or a network error: neither says anything about the run. The reset
+# time comes from the headers of a real response (/rate_limit reports another quota). A dispatch may
+# have taken effect despite a network error, so it sets GH_AGAIN to repeat only refused requests.
+gh_wait() {
+  local out rc err wait told=0
+  err=$(mktemp) || return 1
+  while :; do
+    rc=0
+    out=$(gh "$@" 2>"$err") || rc=$?
+    [ "$rc" -ne 0 ] || break
+    grep -qiE "${GH_AGAIN:-rate limit|HTTP 429|HTTP 5[0-9][0-9]|dial tcp|timeout|connection re|unexpected EOF}" "$err" || { cat "$err" >&2; break; }
+    wait=$(gh api -i "repos/$REPO" 2>/dev/null | tr -d '\r' | awk -v now="$(date +%s)" -v other="${FERRYX_FARM_RETRY_WAIT:-60}" '
+      tolower($1) == "retry-after:" { after = $2 }
+      tolower($1) == "x-ratelimit-remaining:" { left = $2 }
+      tolower($1) == "x-ratelimit-reset:" { reset = $2 }
+      END { if (after != "") print after; else if (left == "0") print (reset > now ? reset - now + 1 : 0); else print other }') || true
+    [ "$told" = 1 ] || echo "farm-test: GitHub unavailable ($(head -c 160 "$err")); waiting ${wait:-60}s" >&2
+    told=1
+    sleep "${wait:-60}"
+  done
+  rm -f "$err"
+  [ "$rc" -ne 0 ] || printf '%s\n' "$out"
+  return "$rc"
+}
+
 dispatch_one() {
   local target_ref="$1" cmd_str="$2" attach_id="${3:-}"
   if [[ "$target_ref" =~ ^[0-9a-fA-F]{7,39}$ ]]; then
@@ -85,11 +110,11 @@ dispatch_one() {
   local run_id="$attach_id" tag=""
   if [ -z "$run_id" ]; then
     tag="ft-$(date +%s)-$$-$RANDOM"
-    gh workflow run "$WORKFLOW" -R "$REPO" --ref "$WORKFLOW_REF" \
+    GH_AGAIN='rate limit|HTTP 429' gh_wait workflow run "$WORKFLOW" -R "$REPO" --ref "$WORKFLOW_REF" \
       -f ref="$target_ref" -f cmd="$effective_cmd" -f runner="$runner" -f profile="$profile" -f tag="$tag" >/dev/null
     local _attempt _pid
     for _attempt in $(seq 1 30); do
-      run_id=$(gh run list -R "$REPO" -w "$WORKFLOW" -L 30 --json databaseId,displayTitle -q "[.[] | select(.displayTitle | contains(\"$tag\"))][0].databaseId")
+      run_id=$(gh_wait run list -R "$REPO" -w "$WORKFLOW" -L 30 --json databaseId,displayTitle -q "[.[] | select(.displayTitle | contains(\"$tag\"))][0].databaseId")
       [ -n "$run_id" ] && break
       sleep "${FERRYX_FARM_POLL_INTERVAL:-2}" &
       _pid=$!
@@ -104,17 +129,17 @@ dispatch_one() {
   echo "LOG: $log"
   [ "$detach" = 1 ] && return 0
 
-  local poll_s="${FERRYX_FARM_POLL_INTERVAL:-20}" _spid
-  while [ "$(gh run view "$run_id" -R "$REPO" --json status -q .status 2>/dev/null || echo unknown)" != completed ]; do
+  local poll_s="${FERRYX_FARM_POLL_INTERVAL:-90}" _spid
+  while [ "$(gh_wait run view "$run_id" -R "$REPO" --json status -q .status || echo unknown)" != completed ]; do
     sleep "$poll_s" &
     _spid=$!
     wait "$_spid" || return 1
   done
   local conclusion
-  conclusion=$(gh run view "$run_id" -R "$REPO" --json conclusion -q .conclusion)
-  gh run view "$run_id" -R "$REPO" --log > "$log" 2>&1 || true
+  conclusion=$(gh_wait run view "$run_id" -R "$REPO" --json conclusion -q .conclusion)
+  gh_wait run view "$run_id" -R "$REPO" --log > "$log" 2>&1 || true
   grep -E '== farm-test|^.*(test result:|preflight:|Compile requests|Cache hits|Cache misses|Cache hits rate|Cache errors|Cache location)' "$log" | sed -E 's/^[^\t]+\t[^\t]+\t[^ ]+ //' || true
-  gh run view "$run_id" -R "$REPO" --json jobs -q '.jobs[0] | "WALL: \(.startedAt) -> \(.completedAt)"' || true
+  gh_wait run view "$run_id" -R "$REPO" --json jobs -q '.jobs[0] | "WALL: \(.startedAt) -> \(.completedAt)"' || true
   echo "STATUS: $conclusion"
   if [ "$conclusion" = success ]; then
     return 0

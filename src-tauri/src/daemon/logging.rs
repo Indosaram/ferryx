@@ -91,7 +91,7 @@ impl Sink {
             tx: tx.clone(),
             dropped: dropped.clone(),
         };
-        let task = tokio::spawn(async move {
+        let task = ferryx_foundation::task::spawn(async move {
             let mut target = opened;
             // A failed write (a full disk) drops its record and is reported once; the next
             // record tries again, so the log resumes once space is back instead of ending.
@@ -108,7 +108,7 @@ impl Sink {
                     );
                 }
                 if !bytes.is_empty() {
-                    let written = crate::ipc::run_blocking(move || {
+                    let written = ferryx_foundation::blocking::run_blocking(move || {
                         let mut target = target;
                         let result = append_to(&mut target, open, &bytes);
                         Ok((target, result))
@@ -168,9 +168,11 @@ fn append_to(
 
 impl DaemonLogging {
     pub(crate) async fn start() -> anyhow::Result<Self> {
-        let opened = crate::ipc::run_blocking(|| {
+        let opened = ferryx_foundation::blocking::run_blocking(|| {
             open_log().map_err(|e| {
-                crate::ipc::error::IpcError::internal(format!("daemon log initialization: {e}"))
+                ferryx_foundation::ipc_error::IpcError::internal(format!(
+                    "daemon log initialization: {e}"
+                ))
             })
         })
         .await
@@ -360,7 +362,7 @@ fn open_log() -> io::Result<(std::fs::File, std::path::PathBuf)> {
 /// Opens [`HANDOVER_LOG_FILE`] in the runtime dir the same way. A missing runtime dir is an error
 /// here, never created: the daemon creates it, with its own checks, before it can hand over.
 fn open_handover_log() -> io::Result<(std::fs::File, std::path::PathBuf)> {
-    open_private(crate::daemon::server::get_runtime_dir().join(HANDOVER_LOG_FILE))
+    open_private(ferryx_foundation::runtime_paths::get_runtime_dir().join(HANDOVER_LOG_FILE))
 }
 
 /// Opens [`HANDOVER_LOG_FILE`] at `path` as a successor's stdout: append-only, created 0600, and,

@@ -4,6 +4,8 @@
 //! or an equivalent hostile input at a public `ferryx_lib` / `ferryx_hub` boundary and asserts
 //! the boundary fails closed. Each refusal is paired with a positive control so no assertion
 //! can pass vacuously, and the canary scanner itself is tamper-checked first.
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};

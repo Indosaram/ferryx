@@ -1310,7 +1310,7 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
                             let app = bridge_app.clone();
                             let manager = Arc::clone(&bridge_manager);
                             let opener_browser_id = bridge_browser_id.clone();
-                            tauri::async_runtime::spawn(async move {
+                            tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
                                 if let Err(error) = navigate_linked_popup(
                                     &app,
                                     &manager,
@@ -1322,14 +1322,14 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
                                 {
                                     tracing::warn!(%error, opener = %opener_browser_id, "popup navigation refused");
                                 }
-                            });
+                            }));
                             false
                         }
                         Some(BrowserGuestAction::OpenerMessage { message }) => {
                             let app = bridge_app.clone();
                             let manager = Arc::clone(&bridge_manager);
                             let popup_browser_id = bridge_browser_id.clone();
-                            tauri::async_runtime::spawn(async move {
+                            tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
                                 deliver_popup_opener_message(
                                     &app,
                                     &manager,
@@ -1337,23 +1337,23 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
                                     &message,
                                 )
                                 .await;
-                            });
+                            }));
                             false
                         }
                         Some(BrowserGuestAction::PopupCloseHandle { handle }) => {
                             let app = bridge_app.clone();
                             let manager = Arc::clone(&bridge_manager);
                             let opener_browser_id = bridge_browser_id.clone();
-                            tauri::async_runtime::spawn(async move {
+                            tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
                                 close_linked_popup(&app, &manager, &opener_browser_id, &handle).await;
-                            });
+                            }));
                             false
                         }
                         Some(BrowserGuestAction::PopupMessage { handle, message }) => {
                             let app = bridge_app.clone();
                             let manager = Arc::clone(&bridge_manager);
                             let opener_browser_id = bridge_browser_id.clone();
-                            tauri::async_runtime::spawn(async move {
+                            tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
                                 deliver_popup_handle_message(
                                     &app,
                                     &manager,
@@ -1362,7 +1362,7 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
                                     &message,
                                 )
                                 .await;
-                            });
+                            }));
                             false
                         }
                         Some(BrowserGuestAction::PageNotification { message }) => {
@@ -2162,9 +2162,9 @@ fn cef_event_sink<R: tauri::Runtime>(
                 cef_engine::repaint(&tab);
                 // Every new engine browser (an open, a reopen, a restarted engine) gets the probe
                 // that offers the system engine when its media cannot play.
-                tauri::async_runtime::spawn(async move {
+                tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
                     crate::browser::codec_fallback::arm_engine_tab(&tab).await
-                });
+                }));
                 return;
             }
             Event::Address { tab, url } => {
@@ -2622,7 +2622,7 @@ pub(crate) fn trusted_bridge_sink<R: tauri::Runtime>(
                     }
                     let app = app.clone();
                     let manager = Arc::clone(&manager);
-                    tauri::async_runtime::spawn(async move {
+                    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
                         let _ = app.emit(
                             crate::browser::guest::BROWSER_CLOSE_REQUESTED_EVENT,
                             crate::browser::model::BrowserCloseRequestedPayload {
@@ -2635,7 +2635,7 @@ pub(crate) fn trusted_bridge_sink<R: tauri::Runtime>(
                         {
                             tracing::debug!(%error, %tab, "the closed handle's tab was not open yet");
                         }
-                    });
+                    }));
                     return;
                 }
                 tracing::debug!(browser_id = %browser_id, url = %url, %tab, "popup already opened from the native new-window request");
@@ -2645,9 +2645,9 @@ pub(crate) fn trusted_bridge_sink<R: tauri::Runtime>(
         let app = app.clone();
         let manager = Arc::clone(&manager);
         let browser_id = browser_id.to_string();
-        tauri::async_runtime::spawn(async move {
+        tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
             dispatch_trusted_action(&app, &manager, &browser_id, action, attestation).await;
-        });
+        }));
     })
 }
 
@@ -2866,10 +2866,10 @@ pub async fn cmd_browser_inject_element_picker<R: tauri::Runtime>(
                 browser_id: browser_id.clone(),
                 token,
             };
-            tauri::async_runtime::spawn(async move {
+            tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
                 let ticks = crate::browser::pick_hover::interval_ticks();
                 crate::browser::pick_hover::drive(&host, ticks).await;
-            });
+            }));
         }
         return Ok(());
     }
@@ -7177,11 +7177,11 @@ fn handle_native_new_window<R: tauri::Runtime>(
         let browser_id = browser_id.to_string();
         let script =
             crate::browser::popup::page_warning_script(&format!("[ferryx] {reason}: {url}"));
-        tauri::async_runtime::spawn(async move {
+        tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
             if let Err(error) = eval_browser_session(&app, &manager, &browser_id, &script).await {
                 tracing::debug!(%error, "could not report a denied new window to the page");
             }
-        });
+        }));
     }
     // Unproven: the user decides from the offer bar instead of the page.
     if http {
@@ -8129,26 +8129,6 @@ mod tests {
                 WindowsOpenRequest::ShellExecute { target }
             );
         }
-    }
-
-    #[test]
-    fn file_link_expands_bare_home() {
-        use crate::ipc::file_link::resolve_file_link;
-        let home = std::path::PathBuf::from("C:/Users/P13 fixture");
-        assert_eq!(
-            resolve_file_link("~", Some("C:/work"), Some(home.clone())),
-            home
-        );
-    }
-
-    #[test]
-    fn file_link_expands_profile_relative_path() {
-        use crate::ipc::file_link::resolve_file_link;
-        let home = std::path::PathBuf::from("C:/Users/P13 fixture");
-        assert_eq!(
-            resolve_file_link("~/two words & notes.txt", None, Some(home.clone())),
-            home.join("two words & notes.txt")
-        );
     }
 
     #[test]
@@ -10907,9 +10887,11 @@ mod r6_fill_tests {
         assert!(script.contains("fill superseded"), "Must abort on mismatch");
     }
 
+    /// Fill and click decode through one variant-based mapping: a typed refusal is
+    /// `InputRefused` on every path, never a generic execution failure.
     #[test]
     fn fill_decode_error_maps_by_variant_not_text() {
-        use crate::browser::remote_input::ActionDecodeError;
+        use crate::browser::remote_input::{ActionDecodeError, RefusedInputToken};
         use crate::remote::browser_backend::RemoteBrowserError;
         assert!(matches!(
             fill_decode_error_to_remote(ActionDecodeError::Failed("element not found".into())),
@@ -10928,6 +10910,11 @@ mod r6_fill_tests {
         assert!(matches!(
             fill_decode_error_to_remote(ActionDecodeError::Malformed("bad".into())),
             RemoteBrowserError::ExecutionFailed(_)
+        ));
+        let refused = ActionDecodeError::Refused(RefusedInputToken::Iframe.to_input_error());
+        assert!(matches!(
+            fill_decode_error_to_remote(refused),
+            RemoteBrowserError::InputRefused(_)
         ));
     }
 
@@ -11592,19 +11579,6 @@ mod r6_fill_tests {
                 Err(RemoteBrowserError::InvalidRequest(_))
             ));
         }
-    }
-
-    /// Fill and click decode through one variant-based mapping: a typed refusal is
-    /// `InputRefused` on every path, never a generic execution failure.
-    #[test]
-    fn fill_decode_refusal_maps_like_click_refusal() {
-        use crate::browser::remote_input::{ActionDecodeError, RefusedInputToken};
-        use crate::remote::browser_backend::RemoteBrowserError;
-        let refused = ActionDecodeError::Refused(RefusedInputToken::Iframe.to_input_error());
-        assert!(matches!(
-            fill_decode_error_to_remote(refused),
-            RemoteBrowserError::InputRefused(_)
-        ));
     }
 
     #[test]

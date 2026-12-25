@@ -484,7 +484,7 @@ async fn next_event(socket: &mut EventsSocket) -> serde_json::Value {
 #[tokio::test]
 async fn a_machine_scope_events_socket_hears_the_engine_install() {
     use crate::remote::auth::DeviceAccessScope;
-    let (root, owner, token) = crate::ipc::run_blocking(|| {
+    let (root, owner, token) = ferryx_foundation::blocking::run_blocking(|| {
         let root = tempfile::tempdir().unwrap();
         let owner = crate::daemon::server::DaemonServer::new_with_paths(
             Some(root.path().join("config")),
@@ -566,7 +566,7 @@ async fn a_machine_scope_events_socket_hears_the_engine_install() {
     while tasks.join_next().await.is_some() {}
     owner.tunnel_dispatch.stop_background_tasks().await;
     drop((state, owner));
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         root.close().unwrap();
         Ok(())
     })

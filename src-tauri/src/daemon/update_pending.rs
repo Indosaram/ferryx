@@ -19,7 +19,7 @@ use serde_json::json;
 use crate::daemon::control::{
     self, ControlConnection, ControlReply, ControlRequest, CODE_COUNT_CHANGED,
 };
-use crate::ipc::{IpcError, IpcErrorCode};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 
 /// What the GUI knows about a running owner it may not attach to.
 #[derive(Debug, Clone, PartialEq, Eq)]

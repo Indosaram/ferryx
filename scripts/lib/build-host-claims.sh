@@ -270,6 +270,34 @@ fx_guard_pid() {
   return 0
 }
 
+# fx_guard_break <path> <seen> -> removes the guard at <path> while it still holds <seen>,
+# the dead pid (or no pid at all) its caller read there; 1 on error. A guard is removed
+# only by its own holder or here, and here only by the run that installs
+# <path>.break-<seen>: the holder is gone and every other breaker is shut out, so the
+# name cannot change hands between the check and the removal. The file is judged through
+# a second link to it, never through the name, which may by now be somebody else's guard.
+# A breaker that died is broken the same way.
+fx_guard_break() {
+  local g=$1 seen=$2 b tmp holder
+  case "$seen" in ''|*[!0-9]*) b=$g.break-none ;; *) b=$g.break-$seen ;; esac
+  tmp=$(mktemp "$g.XXXXXX" 2>/dev/null) || return 1
+  printf '%s\n' "$$" >"$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+  if ! ln "$tmp" "$b" 2>/dev/null; then
+    rm -f "$tmp"
+    holder=$(fx_guard_pid "$b")
+    fx_pid_alive "$holder" || [ ! -e "$b" ] || fx_guard_break "$b" "$holder"
+    return
+  fi
+  rm -f "$tmp"
+  if [ -d "$g" ]; then
+    [ "$(fx_guard_pid "$g")" != "$seen" ] || rm -rf "$g"
+  elif ln "$g" "$tmp" 2>/dev/null; then
+    [ "$(fx_guard_pid "$tmp")" = "$seen" ] && [ "$g" -ef "$tmp" ] && rm -f "$g"
+    rm -f "$tmp"
+  fi
+  rm -f "$b"
+}
+
 # fx_claim_guard <host> -> 0 mutex held, 1 not taken (caller must not mutate).
 # A hard link is the mutex: exactly one caller installs the guard name, and its pid
 # travels inside the same atomic step, so the guard never exists without an owner.
@@ -298,84 +326,30 @@ fx_claim_guard() {
         age=$(fx_claim_age "$g") || return 1
         [ "$age" -ge 5 ] || return 1
       fi
-      tmp=$(mktemp -d "$dir/.$host.guard.XXXXXX" 2>/dev/null) || return 1
-      rmdir "$tmp" 2>/dev/null
-      mv -f "$g" "$tmp" 2>/dev/null || return 1
-      pid=$(fx_guard_pid "$tmp")
+    else
+      tmp=$(mktemp "$dir/.$host.guard.XXXXXX" 2>/dev/null) || return 1
+      printf '%s\n' "$$" >"$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+      if ln "$tmp" "$g" 2>/dev/null; then rm -f "$tmp"; return 0; fi
+      rm -f "$tmp"
+      pid=$(fx_guard_pid "$g")
       case "${pid:-}" in
-        ''|*[!0-9]*) rm -rf "$tmp" ;;
-        *) if fx_pid_alive "$pid"; then
-             # Alive after all, so it keeps its guard. If the copy cannot be put
-             # back, leave it and fail: deleting it would drop a live holder's
-             # guard and let a second run mutate the same claim. Litter is the
-             # lesser fault, and the guard name still holds a live pid anyway.
-             mv -f "$tmp" "$g" 2>/dev/null || return 1
-           else
-             rm -rf "$tmp"
-           fi ;;
+        # No pid and no file: its holder dropped it after the link above failed.
+        ''|*[!0-9]*) [ -e "$g" ] || continue ;;
+        *) fx_pid_alive "$pid" && return 1 ;;
       esac
-      continue
     fi
-    tmp=$(mktemp "$dir/.$host.guard.XXXXXX" 2>/dev/null) || return 1
-    printf '%s\n' "$$" >"$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
-    if ln "$tmp" "$g" 2>/dev/null; then rm -f "$tmp"; return 0; fi
-    rm -f "$tmp"
-    pid=$(fx_guard_pid "$g")
-    case "${pid:-}" in
-      ''|*[!0-9]*) ;;
-      *) fx_pid_alive "$pid" && return 1 ;;
-    esac
-    # Abandoned: take the guard away by rename and put it back when the copy that
-    # landed turns out to belong to a live pid after all, so a guard reinstalled in
-    # this instant survives. The destination must not exist - mv(1) will not replace
-    # a file with a directory, and this path has to handle both layouts.
-    tmp=$(mktemp -d "$dir/.$host.guard.XXXXXX" 2>/dev/null) || return 1
-    rmdir "$tmp" 2>/dev/null
-    mv -f "$g" "$tmp" 2>/dev/null || return 1
-    pid=$(fx_guard_pid "$tmp")
-    case "${pid:-}" in
-      ''|*[!0-9]*) rm -rf "$tmp" ;;
-      *) if fx_pid_alive "$pid"; then
-           # Same rule as above: restore or fail, never delete a live guard. The
-           # directory case is reachable here because $g may have become one
-           # between the layout test and the rename.
-           if [ -d "$tmp" ]; then
-             mv -f "$tmp" "$g" 2>/dev/null || return 1
-           else
-             [ -e "$g" ] && return 1
-             ln "$tmp" "$g" 2>/dev/null || return 1
-             rm -f "$tmp"
-           fi
-         else
-           rm -rf "$tmp"
-         fi ;;
-    esac
+    fx_guard_break "$g" "$pid" || return 1
   done
   return 1
 }
 
-# Drops only the guard this pid holds: a guard broken as abandoned and taken by
-# another run must survive this call, so its pid is checked first and the guard is
-# removed only while it still names this process. The check and the removal are not
-# atomic, so the removal is a rename and the copy is inspected once more - a guard
-# reinstalled in between keeps its own name and is left alone.
+# Drops only the guard this pid holds. No run of this code removes a live holder's guard,
+# so a guard that names this process stays its own between the check and the removal.
 fx_claim_unguard() {
-  local dir g tmp pid
-  dir=$(fx_lockdir); g=$dir/.${1:-}.guard
+  local g
   [ "${1:-}" ] || return 0
-  pid=$(fx_guard_pid "$g")
-  [ "${pid:-}" = "$$" ] || return 0
-  if [ -d "$g" ]; then
-    rm -f "$g/pid" 2>/dev/null
-    rmdir "$g" 2>/dev/null
-    return 0
-  fi
-  tmp=$(mktemp "$dir/.${1}.guard.XXXXXX" 2>/dev/null) || return 1
-  if mv -f "$g" "$tmp" 2>/dev/null; then
-    pid=$(fx_guard_pid "$tmp")
-    [ "${pid:-}" = "$$" ] || ln "$tmp" "$g" 2>/dev/null
-  fi
-  rm -f "$tmp" 2>/dev/null
+  g=$(fx_lockdir)/.$1.guard
+  [ "$(fx_guard_pid "$g")" != "$$" ] || rm -f "$g"
   return 0
 }
 

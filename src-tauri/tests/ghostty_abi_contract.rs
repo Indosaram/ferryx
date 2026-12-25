@@ -70,7 +70,9 @@ fn vt_include_dir() -> PathBuf {
 }
 
 fn sys_file(name: &str) -> PathBuf {
-    manifest_dir().join("src/native_terminal/sys").join(name)
+    manifest_dir()
+        .join("../crates/ferryx-native-vt/src/sys")
+        .join(name)
 }
 
 /// Compares each `(rust_name, header_name, rust_value)` and returns one line per problem.

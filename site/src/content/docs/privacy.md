@@ -26,7 +26,7 @@ Local state lives in predictable paths:
 
 - **Diagnostic logs:** In headless daemon mode, agent activity release reasons (`manual_reset`, `foreground_agent_to_shell`) are recorded to a bounded local log file at `~/.ferryx/logs/daemon.log` or `$FERRYX_DATA_DIR/logs/daemon.log` (`src-tauri/src/daemon/logging.rs:33-80`). This log is created with 0600 permissions, bounded to a maximum of 1 MiB (truncating oldest records when exceeded), and fed through a non-blocking 256-record queue. It records only session identifiers, previous activity states, and release triggers without logging terminal output or command history.
 
-Terminal output stays in an in-memory ring buffer with a default capacity of 512 KiB per session (`src-tauri/src/terminal/output_hub.rs:7,100-154`). Monotonic sequence numbers let reattaching clients catch up on retained chunks without writing raw terminal streams to persistent logs (`src-tauri/src/daemon/server.rs:2890-2953`). Chunks evicted past the buffer capacity can't be replayed, and this in-memory buffer doesn't prevent running tools or agents from keeping their own logs.
+Terminal output stays in an in-memory ring buffer with a default capacity of 512 KiB per session (`crates/ferryx-terminal/src/output_hub.rs:15`). Monotonic sequence numbers let reattaching clients catch up on retained chunks without writing raw terminal streams to persistent logs (`src-tauri/src/daemon/server.rs:2890-2953`). Chunks evicted past the buffer capacity can't be replayed, and this in-memory buffer doesn't prevent running tools or agents from keeping their own logs.
 
 ## Zero desktop telemetry
 
@@ -96,7 +96,7 @@ Client permissions govern available actions:
 
 - **Keystrokes and input:** Raw text chunks sent to active PTY processes require Control permission (`src-tauri/src/remote/server.rs:1477-1485,1850-1858`).
 - **Window geometry:** Terminal resize events can be sent by clients with either Control or View permission (`src-tauri/src/remote/server.rs:1511-1516,1885-1895`). The server does not gate resize commands on control permissions in text or grid handlers.
-- **Control signals:** Interrupt signals (VINTR byte 0x03) require Control permission (`src-tauri/src/remote/server.rs:1520-1528,1912-1920`, `src-tauri/src/terminal/session.rs:210-215`), directing SIGINT through the PTY line discipline to the foreground process group rather than guaranteeing child process termination.
+- **Control signals:** Interrupt signals (VINTR byte 0x03) require Control permission (`src-tauri/src/remote/server.rs:1520-1528,1912-1920`, `crates/ferryx-terminal/src/session.rs:2156-2165`), directing SIGINT through the PTY line discipline to the foreground process group rather than guaranteeing child process termination.
 - **Worktree actions:** Creating or removing Git worktrees requires Control permission (`src-tauri/src/remote/server.rs:963-969,1090-1096`).
 
 Clients paired with View permission have input keystrokes discarded (`src-tauri/src/remote/server.rs:1477-1485,1850-1858`), but can still trigger terminal resizes and revoke their own tokens (`:1191-1197,1511-1516,1885-1895`). The gateway HTTP router exposes routes for session streaming and metadata without endpoints for repository tree browsing (`:2132-2162`), though Control sessions can execute arbitrary shell commands inside terminals.

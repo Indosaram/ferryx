@@ -1,3 +1,5 @@
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use ferryx_lib::{daemon::server::DaemonServer, remote::server::create_remote_router};
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -245,7 +247,12 @@ async fn machine_streams_use_original_owner_and_ignore_mirror_focus() {
         assert!(empty_boundary["replayGap"].is_null());
         control(&mut empty, json!({"type":"ping"}), "pong").await;
         empty.send(Message::Text(" ".repeat(16385).into())).await.unwrap(); closed(&mut empty).await;
-        assert_eq!(pty.get_size(), (101,31)); assert_eq!(pty.pid(), original_pid);
+        // Closing the controller that resized restores the size the pane opened at. The
+        // restore runs after the socket is dropped, and the PTY has no resize event.
+        tokio::time::timeout(DEADLINE, async {
+            while pty.get_size() != (80,24) { tokio::task::yield_now().await; }
+        }).await.expect("closing the resizing controller restores the spawn geometry");
+        assert_eq!(pty.pid(), original_pid);
         let t = ticket(&client, &base, "other-token", id).await;
         denied(format!("{ws}/api/v1/terminal/{id}?ticket={t}&daemonEpoch={epoch}"), 409).await;
         let fresh = ticket(&client, &base, "owner-token", id).await;

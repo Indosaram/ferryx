@@ -8,6 +8,22 @@ fn write_exe(path: &Path, bytes: &[u8]) {
     fs::write(path, bytes).unwrap();
 }
 
+/// Copies an executable that the test then runs. On Unix `cp` does the writing: a thread of this
+/// process that forks while it holds the destination open for writing keeps that descriptor until
+/// it execs, and running the file in that window fails with ETXTBSY.
+fn copy_executable(source: &Path, destination: &Path) {
+    #[cfg(unix)]
+    assert!(std::process::Command::new("cp")
+        .arg("-p")
+        .arg(source)
+        .arg(destination)
+        .status()
+        .unwrap()
+        .success());
+    #[cfg(not(unix))]
+    fs::copy(source, destination).unwrap();
+}
+
 fn file_source(executable: &Path) -> StageSource {
     StageSource::File {
         executable: executable.to_path_buf(),
@@ -274,7 +290,7 @@ fn gc_leaves_a_generation_with_a_running_process_intact() {
     fake_generation(root, "1.0.0-00000004", 4);
     // Run a real process from inside the oldest generation dir.
     let child_exe = in_use.join(DAEMON_FILE_NAME);
-    fs::copy(std::env::current_exe().unwrap(), &child_exe).unwrap();
+    copy_executable(&std::env::current_exe().unwrap(), &child_exe);
     let mut child = std::process::Command::new(&child_exe)
         .args([
             "--exact",

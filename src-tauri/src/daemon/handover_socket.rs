@@ -10,6 +10,7 @@ use super::handover_wire::{
     peer_credentials, recv_frame, send_frame, HandoverFrame, HandoverWireError, PeerCredentials,
 };
 use super::server::DaemonLockFiles;
+pub use ferryx_daemon_client::daemon::runtime_fs::lock_is_held_elsewhere;
 
 pub const KIND_SESSION: u16 = 0x0001;
 pub const KIND_SESSION_ACK: u16 = 0x0002;
@@ -405,25 +406,6 @@ fn validate_listener(
         )));
     }
     Ok(())
-}
-
-/// True when some open file description holds an exclusive flock on path: a fresh open of the
-/// file (a new open file description, exactly what another process would get) cannot take it.
-pub fn lock_is_held_elsewhere(path: &Path) -> io::Result<bool> {
-    let probe = std::fs::OpenOptions::new().read(true).open(path)?;
-    // SAFETY: probe is an open file for the duration of the call.
-    let ret = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if ret == 0 {
-        // The probe took a free lock; closing its only fd releases it again.
-        drop(probe);
-        return Ok(false);
-    }
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
-        Ok(true)
-    } else {
-        Err(error)
-    }
 }
 
 fn validate_lock(role: &'static str, fd: &OwnedFd, path: &Path) -> Result<(), HandoverSocketError> {

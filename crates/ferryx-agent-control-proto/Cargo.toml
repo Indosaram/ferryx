@@ -1,0 +1,17 @@
+[package]
+name = "ferryx-agent-control-proto"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Agent-control wire types shared by the daemon, paired hosts and clients"
+license = "MIT"
+publish = false
+
+[dependencies]
+# Same versions and features src-tauri already resolves.
+ferryx-hub = { path = "../ferryx-hub" }
+ferryx-remote-chat = { path = "../ferryx-remote-chat" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+
+[workspace]

@@ -1,3 +1,5 @@
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use ferryx_lib::permissions::{
     get_system_permissions_status, open_system_settings_for_target_with_launcher,
 };

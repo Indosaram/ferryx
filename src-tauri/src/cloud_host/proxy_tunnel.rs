@@ -321,15 +321,15 @@ where
     // Every task ends with this function, whichever way it returns.
     let mut tasks = tokio::task::JoinSet::new();
     let (frames, mut outgoing) = mpsc::channel::<Vec<u8>>(64);
-    tasks.spawn(async move {
+    tasks.spawn(ferryx_foundation::task::boxed(async move {
         while let Some(frame) = outgoing.recv().await {
             if writer.write_all(&frame).await.is_err() || writer.flush().await.is_err() {
                 return;
             }
         }
-    });
+    }));
     let (incoming, mut received) = mpsc::channel(16);
-    tasks.spawn(async move {
+    tasks.spawn(ferryx_foundation::task::boxed(async move {
         loop {
             let frame = read_frame(&mut reader).await;
             let failed = frame.is_err();
@@ -337,22 +337,22 @@ where
                 return;
             }
         }
-    });
+    }));
     let link = Link(frames);
     let pinger = link.clone();
-    tasks.spawn(async move {
+    tasks.spawn(ferryx_foundation::task::boxed(async move {
         loop {
             tokio::time::sleep(PING_EVERY).await;
             if pinger.send(PING, 0, &[]).await.is_err() {
                 return;
             }
         }
-    });
+    }));
 
     let peers = Peers::default();
     let mut out = Inbox::register(&peers, STDOUT, &link);
     let mut err = Inbox::register(&peers, STDERR, &link);
-    let output = tokio::spawn(async move {
+    let output = ferryx_foundation::task::spawn(async move {
         let _ = tokio::join!(out.copy_to(&mut stdout), err.copy_to(&mut stderr));
     });
     let _output_guard = AbortOnDrop(output.abort_handle());
@@ -413,14 +413,14 @@ where
                 let full = lock(&peers).len() >= MAX_STREAMS;
                 if full || !proxy.binds(&open.host, open.port) {
                     let link = link.clone();
-                    tasks.spawn(async move {
+                    tasks.spawn(ferryx_foundation::task::boxed(async move {
                         let detail = if full {
                             "too many open connections".to_string()
                         } else {
                             format!("{}:{} is not bound to a credential", open.host, open.port)
                         };
                         let _ = link.send(REFUSED, frame.stream, detail.as_bytes()).await;
-                    });
+                    }));
                     continue;
                 }
                 if lock(&peers).contains_key(&frame.stream) {
@@ -428,13 +428,13 @@ where
                 }
                 let inbox = Inbox::register(&peers, frame.stream, &link);
                 let host = open.host.to_ascii_lowercase();
-                tasks.spawn(serve_stream(
+                tasks.spawn(ferryx_foundation::task::boxed(serve_stream(
                     peers.clone(),
                     inbox,
                     proxy.clone(),
                     host,
                     open.port,
-                ));
+                )));
             }
             DATA => {
                 // Data for a stream that just ended is dropped.
@@ -506,7 +506,7 @@ where
     let (near, far) = tokio::io::duplex(4 * CHUNK);
     let (mut from_tunnel, mut to_tunnel) = tokio::io::split(far);
     let (mut sink, mut source) = socket.split();
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         let send = async {
             let mut buffer = vec![0u8; CHUNK];
             let mut ping = tokio::time::interval(WEBSOCKET_PING);

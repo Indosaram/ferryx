@@ -1178,7 +1178,7 @@ impl SecureHttpSession {
         machine_id: &str,
         attach: &HostAttach,
     ) -> Result<Self, ClientError> {
-        let identity = tokio::task::spawn_blocking(|| {
+        let identity = ferryx_foundation::task::spawn_blocking(|| {
             crate::remote::attach_client::load_or_generate_client_attach_identity(
                 &client_attach_dir()?,
             )
@@ -1390,7 +1390,7 @@ fn maybe_spawn_relay_promotion(target: &SecureTarget<'_>, key: &MuxKey) {
     let attach = target.attach.clone();
     let published_origins = target.published_origins.to_vec();
 
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         let deadline = establish_deadline();
         let dialed = match establish_stream_with_path(
             &http,
@@ -1610,7 +1610,7 @@ fn maybe_spawn_direct_promotion(target: &SecureTarget<'_>, key: &MuxKey) {
     let attach = target.attach.clone();
     let published_origins = target.published_origins.to_vec();
 
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         let deadline = establish_deadline();
         let dialed = dial_direct_promotion_mux(
             &http,
@@ -2173,7 +2173,7 @@ pub async fn open_secure_websocket_with_path(
     .await?;
     let (local, gateway) = tokio::io::duplex(256 * 1024);
     let session_kind = target.session_kind;
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         // Ends when either side closes; dropping the socket closes `local`.
         if let Err(error) =
             crate::remote::session_transport::proxy_secure_to_gateway(secure, gateway).await
@@ -2334,34 +2334,35 @@ mod tests {
     }
 
     #[test]
-    fn an_e2e_required_refusal_is_a_repair_prompt() {
-        let body = br#"{"error":{"code":"E2E_REQUIRED","message":"x","retryable":false,"requestId":"","details":{}}}"#;
-        assert_eq!(allocation_error(426, body).code, "REPAIR_REQUIRED");
-        assert_eq!(allocation_error(401, b"{}").code, "E2E_UNSUPPORTED");
-        assert_eq!(
-            allocation_error(409, br#"{"code":"MACHINE_OFFLINE"}"#).code,
-            "HOST_UNAVAILABLE"
-        );
-    }
-
-    #[test]
     fn an_old_relay_refusal_is_e2e_unsupported() {
-        assert_eq!(allocation_error(404, b"").code, "E2E_UNSUPPORTED");
-        assert_eq!(allocation_error(405, b"").code, "E2E_UNSUPPORTED");
-        assert_eq!(
-            allocation_error(401, br#"{"code":"UNAUTHORIZED"}"#).code,
-            "E2E_UNSUPPORTED"
-        );
-        assert_eq!(
-            allocation_error(401, br#"{"code":"TOKEN_REVOKED"}"#).code,
-            "UNAUTHORIZED"
-        );
-        assert_eq!(
-            allocation_error(404, br#"{"code":"MACHINE_NOT_FOUND"}"#).code,
-            "PAIRED_HOST_WRONG_MACHINE"
-        );
-        assert_eq!(allocation_error(426, b"").code, "REPAIR_REQUIRED");
-        assert_eq!(allocation_error(409, b"").code, "HOST_UNAVAILABLE");
+        let e2e_required = br#"{"error":{"code":"E2E_REQUIRED","message":"x","retryable":false,"requestId":"","details":{}}}"#;
+        for (status, body, expected_code) in [
+            (404u16, &b""[..], "E2E_UNSUPPORTED"),
+            (405, &b""[..], "E2E_UNSUPPORTED"),
+            (401, &b"{}"[..], "E2E_UNSUPPORTED"),
+            (401, &br#"{"code":"UNAUTHORIZED"}"#[..], "E2E_UNSUPPORTED"),
+            (401, &br#"{"code":"TOKEN_REVOKED"}"#[..], "UNAUTHORIZED"),
+            (
+                404,
+                &br#"{"code":"MACHINE_NOT_FOUND"}"#[..],
+                "PAIRED_HOST_WRONG_MACHINE",
+            ),
+            (426, &b""[..], "REPAIR_REQUIRED"),
+            (426, &e2e_required[..], "REPAIR_REQUIRED"),
+            (409, &b""[..], "HOST_UNAVAILABLE"),
+            (
+                409,
+                &br#"{"code":"MACHINE_OFFLINE"}"#[..],
+                "HOST_UNAVAILABLE",
+            ),
+        ] {
+            assert_eq!(
+                allocation_error(status, body).code,
+                expected_code,
+                "status={status} body={}",
+                String::from_utf8_lossy(body)
+            );
+        }
     }
 
     /// A relay that answers 429 pauses every allocation to it for its `Retry-After`, so a
@@ -2846,7 +2847,7 @@ mod tests {
         GLOBAL_DIRECT_ROUTES.reset(host_id);
 
         // Seed a live SshForward mux into GLOBAL_RELAY_MUXES.
-        let (mux, srv) = relay_mux::tests::make_mux_pair().await;
+        let (mux, srv) = ferryx_remote_core::test_support::make_mux_pair().await;
         let seeded = relay_mux::open_channel_with(key, || async move {
             Ok((mux, AttachPath::SshForward.into()))
         })

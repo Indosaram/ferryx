@@ -136,6 +136,8 @@ vi.mock("./lib/tauri", () => ({
   discardWindowSession: vi.fn(async () => undefined),
   onWindowSessionsOrphaned: vi.fn(async () => () => undefined),
   onSessionCorrupted: vi.fn(async () => () => undefined),
+  // The paired remote watcher subscribes as soon as a paired project is open.
+  onTerminalRemoteStatus: vi.fn(async () => () => undefined),
   onWindowSessionsAdopt: vi.fn(async () => () => undefined),
   takePendingWindowAdoptions: vi.fn(async () => []),
   moveSessionsToWindow: vi.fn(async () => ({ targetLabel: "ws-new", moved: [], skipped: [], queued: false })),

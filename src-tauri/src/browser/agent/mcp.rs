@@ -688,7 +688,7 @@ async fn screenshot_result(outcome: Result<Value, CallError>) -> Value {
     else {
         return tool_result(outcome);
     };
-    let encoded = tokio::task::spawn_blocking(move || inline_png(&path))
+    let encoded = ferryx_foundation::task::spawn_blocking(move || inline_png(&path))
         .await
         .unwrap_or_else(|error| Err(error.to_string()));
     match encoded {

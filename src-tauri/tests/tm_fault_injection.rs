@@ -13,6 +13,8 @@
 //! 6. Multi-device triage, `mutation.failed`, send-queue CAS and receipted git writes.
 #![cfg(unix)]
 
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

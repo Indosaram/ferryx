@@ -1,0 +1,75 @@
+#!/usr/bin/env bun
+// Which crates the fleet tests, derived from the tree, and the dependency edges that must not exist.
+//   bun scripts/crate-policy.mjs      fails on an untested crate or a forbidden edge
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
+
+// Crates with tests that cannot run on Linux: manifest -> why. None today.
+export const NOT_ON_LINUX = {};
+
+const WINDOW = ["wgpu", "winit", "raw-window-handle", "tauri"];
+// [crate directory under the repository, package names it must never reach, why]
+export const FORBIDDEN = [
+  ["crates/ferryx-terminal", ["ferryx-native-terminal"], "the terminal backend and the renderer share only ferryx-terminal-types"],
+  ["crates/ferryx-native-terminal", ["ferryx-terminal"], "the terminal backend and the renderer share only ferryx-terminal-types"],
+  ["crates/ferryx-native-vt", [...WINDOW, "ferryx-native-terminal"], "the VT engine is GPU and window free"],
+  ["crates/ferryx-browser", ["tauri"], "the browser core is engine independent"],
+  ["crates/ferryx-ptykeeper", ["ferryx", "tauri"], "the keeper binary never links the app"],
+];
+
+const TEST = /#\[(tokio::)?test\b/;
+
+// Every crates/<name> holding a Rust test, as manifest paths.
+export function testedCrates(files, read) {
+  const roots = new Set(files.filter(f => /^crates\/[^/]+\/Cargo\.toml$/.test(f)).map(dirname));
+  const tested = new Set();
+  for (const f of files) {
+    const root = f.split("/").slice(0, 2).join("/");
+    if (f.endsWith(".rs") && roots.has(root) && !tested.has(root) && TEST.test(read(f))) tested.add(root);
+  }
+  return [...tested].sort().map(d => `${d}/Cargo.toml`);
+}
+
+// The names a crate reaches through normal and build dependencies, following path dependencies.
+export function reached(dir, seen = new Set(), names = new Set()) {
+  const file = join(dir, "Cargo.toml");
+  if (seen.has(resolve(dir)) || !existsSync(file)) return names;
+  seen.add(resolve(dir));
+  const toml = Bun.TOML.parse(readFileSync(file, "utf8"));
+  for (const table of [toml, ...Object.values(toml.target ?? {})]) {
+    for (const deps of [table.dependencies, table["build-dependencies"]]) {
+      for (const [key, spec] of Object.entries(deps ?? {})) {
+        names.add(spec.package ?? key);
+        if (spec.path) reached(join(dir, spec.path), seen, names);
+      }
+    }
+  }
+  return names;
+}
+
+export function forbiddenEdges(root, rules = FORBIDDEN) {
+  return rules.flatMap(([dir, banned, why]) => {
+    const names = reached(join(root, dir));
+    return banned.filter(n => names.has(n)).map(n => `${dir} must not depend on ${n}: ${why}`);
+  });
+}
+
+export function treeFiles(root) {
+  const p = Bun.spawnSync(["git", "ls-files", "crates"], { cwd: root });
+  if (p.exitCode) throw new Error(p.stderr.toString());
+  return p.stdout.toString().split("\n").filter(Boolean);
+}
+
+if (import.meta.main) {
+  const root = resolve(import.meta.dir, "..");
+  const { jobList } = await import("./test-fleet/fleet.mjs");
+  const crates = testedCrates(treeFiles(root), f => readFileSync(join(root, f), "utf8"));
+  const run = jobList({ os: "linux", shards: 1, gha: true, crates }).map(j => j.cmd ?? "").join("\n");
+  const problems = [
+    ...crates.filter(m => !NOT_ON_LINUX[m] && !run.includes(`--manifest-path ${relative(".", m)} `)).map(m => `${m} has tests and no fleet job`),
+    ...forbiddenEdges(root),
+  ];
+  for (const p of problems) console.log(`crate-policy: ${p}`);
+  console.log(`crate-policy: ${crates.length} crates with tests, ${problems.length} problem(s)`);
+  process.exit(problems.length ? 1 : 0);
+}

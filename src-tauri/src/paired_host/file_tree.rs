@@ -4,12 +4,13 @@
 //! followed. Each page stays under the relay's 64 KiB body cap. `mkdir` creates only the named
 //! directory; the caller creates parents one level at a time.
 use crate::remote::machine_protocol as m;
+pub use ferryx_daemon_client::paired_host::file_tree::{
+    PAIRED_FILE_LIST_CAPABILITY, PAIRED_FILE_MKDIR_CAPABILITY,
+};
 use std::path::{Path, PathBuf};
 
-pub const PAIRED_FILE_LIST_CAPABILITY: &str = "pairedFileListV1";
 /// Advertised by a local daemon whose protocol carries [crate::paired_host::client::Operation::FileList].
 pub const PAIRED_FILE_LIST_PROXY_CAPABILITY: &str = "pairedFileListProxyV1";
-pub const PAIRED_FILE_MKDIR_CAPABILITY: &str = "pairedFileMkdirV1";
 /// Advertised by a local daemon whose protocol carries [crate::paired_host::client::Operation::FileMkdir].
 pub const PAIRED_FILE_MKDIR_PROXY_CAPABILITY: &str = "pairedFileMkdirProxyV1";
 

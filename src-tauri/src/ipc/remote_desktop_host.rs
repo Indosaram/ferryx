@@ -303,9 +303,9 @@ pub async fn follow_mic_guests<R: Runtime>(
     }
     for guest in started {
         let notify_app = app.clone();
-        tauri::async_runtime::spawn_blocking(move || {
+        tauri::async_runtime::spawn_blocking(ferryx_foundation::task::boxed_job(move || {
             crate::ipc::notifications::notify_remote_microphone(&notify_app, &guest);
-        });
+        }));
     }
 }
 

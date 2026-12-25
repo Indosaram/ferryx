@@ -218,7 +218,7 @@ pub(crate) struct PanelTransitions {
     seen: std::collections::HashMap<
         String,
         (
-            crate::agent_control::AgentControlState,
+            ferryx_agent_control_proto::AgentControlState,
             Option<String>,
             bool,
             Option<i64>,
@@ -467,7 +467,7 @@ pub(crate) async fn serve(
     >(PANEL_WORK_QUEUE);
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<PanelWork>(PANEL_WORK_QUEUE);
     let mut panel_worker = tokio::task::JoinSet::new();
-    panel_worker.spawn({
+    panel_worker.spawn(ferryx_foundation::task::boxed({
         let state = Arc::clone(&state);
         let is_owner = Arc::clone(&is_owner);
         async move {
@@ -498,7 +498,7 @@ pub(crate) async fn serve(
                 }
             }
         }
-    });
+    }));
     loop {
         // The cursor is read BEFORE inventory construction. Any overlapping commit
         // is therefore replayed, never discarded as already in this boundary.
@@ -517,22 +517,25 @@ pub(crate) async fn serve(
                     .clone()
                     .acquire_owned()
                     .await
-                    .map_err(|_| crate::ipc::IpcError::internal("MACHINE_SERVICE_UNAVAILABLE"))?;
+                    .map_err(|_| {
+                        ferryx_foundation::ipc_error::IpcError::internal(
+                            "MACHINE_SERVICE_UNAVAILABLE",
+                        )
+                    })?;
                 let watch = match watcher.take() {
                     Some(watch) => watch,
                     None => {
                         crate::daemon::workspace_service::workspace_watcher::WorkspaceWatch::new()
-                            .map_err(crate::ipc::IpcError::internal)?
+                            .map_err(ferryx_foundation::ipc_error::IpcError::internal)?
                     }
                 };
                 let watch = watch
                     .refresh_bounded(workspaces.clone(), slot)
                     .await
-                    .map_err(crate::ipc::IpcError::internal)?;
-                let _slot =
-                    events.snapshot_slots.acquire().await.map_err(|_| {
-                        crate::ipc::IpcError::internal("MACHINE_SERVICE_UNAVAILABLE")
-                    })?;
+                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
+                let _slot = events.snapshot_slots.acquire().await.map_err(|_| {
+                    ferryx_foundation::ipc_error::IpcError::internal("MACHINE_SERVICE_UNAVAILABLE")
+                })?;
                 let catalog = match super::workspace_api::event_projects(workspaces).await {
                     Ok(catalog) => catalog,
                     Err(error) if error == "STALE_REVISION" => {
@@ -541,12 +544,14 @@ pub(crate) async fn serve(
                             watch,
                         ))
                     }
-                    Err(error) => return Err(crate::ipc::IpcError::internal(error)),
+                    Err(error) => {
+                        return Err(ferryx_foundation::ipc_error::IpcError::internal(error))
+                    }
                 };
                 let mut inventory = sessions
                     .machine_sessions_routed(epoch)
                     .await
-                    .map_err(crate::ipc::IpcError::internal)?;
+                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
                 sessions
                     .merge_legacy_peer_sessions(&mut inventory, &token)
                     .await;
@@ -562,7 +567,7 @@ pub(crate) async fn serve(
                         let changed = owner_changed.clone();
                         let owner = sessions.clone();
                         let target = session.target.clone();
-                        metadata_forwarders.spawn(async move {
+                        metadata_forwarders.spawn(ferryx_foundation::task::boxed(async move {
                             for attempt in 0..3 {
                                 let mut updates = status.subscribe();
                                 let forwarding = owner.forward_metadata(target.clone(), status.clone());
@@ -584,7 +589,7 @@ pub(crate) async fn serve(
                                 if attempt < 2 { tokio::time::sleep(std::time::Duration::from_secs(1 << attempt)).await; }
                             }
                             target.session_id
-                        });
+                        }));
                     }
                 }
                 for session in &inventory.sessions {
@@ -608,14 +613,16 @@ pub(crate) async fn serve(
                     Some(json!({"scope":"desktopLocal","invalidated":true}))
                 } else { None }, "projects":catalog,"sessions":sessions});
                 if payload.to_string().len() > 1024 * 1024 {
-                    return Err(crate::ipc::IpcError::internal("OUTPUT_LIMIT_EXCEEDED"));
+                    return Err(ferryx_foundation::ipc_error::IpcError::internal(
+                        "OUTPUT_LIMIT_EXCEEDED",
+                    ));
                 }
-                Ok::<_, crate::ipc::IpcError>((payload, watch))
+                Ok::<_, ferryx_foundation::ipc_error::IpcError>((payload, watch))
             };
             let snapshot = async {
                 tokio::time::timeout(std::time::Duration::from_secs(10), snapshot)
                     .await
-                    .map_err(|_| crate::ipc::IpcError::internal("TIMEOUT"))?
+                    .map_err(|_| ferryx_foundation::ipc_error::IpcError::internal("TIMEOUT"))?
             };
             tokio::pin!(snapshot);
             loop {

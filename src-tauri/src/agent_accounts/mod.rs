@@ -279,7 +279,7 @@ pub fn now_ms() -> u64 {
 
 /// Probes one profile now (bounded by the provider's cadence and timeout) and stores the
 /// reading. Blocking: spawns the provider CLI and writes the store; call through
-/// `crate::ipc::run_blocking`.
+/// `ferryx_foundation::blocking::run_blocking`.
 pub fn probe_profile_blocking(
     store: &AgentAccountStore,
     account_id: &str,
@@ -347,7 +347,7 @@ pub fn spawn_account_probe_scheduler(
     tick: std::time::Duration,
     keep_running: impl Fn() -> bool + Send + 'static,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         let mut ticks = tokio::time::interval(tick);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut attempted: HashMap<String, u64> = HashMap::new();
@@ -357,7 +357,7 @@ pub fn spawn_account_probe_scheduler(
                 break;
             }
             let reader = store.clone();
-            let file = match tokio::task::spawn_blocking(move || reader.load()).await {
+            let file = match ferryx_foundation::task::spawn_blocking(move || reader.load()).await {
                 Ok(Ok(file)) => file,
                 Ok(Err(error)) => {
                     tracing::warn!(
@@ -380,7 +380,7 @@ pub fn spawn_account_probe_scheduler(
                 attempted.insert(account_id.clone(), started_ms);
                 let prober = store.clone();
                 let id = account_id.clone();
-                match tokio::task::spawn_blocking(move || {
+                match ferryx_foundation::task::spawn_blocking(move || {
                     probe_profile_blocking(&prober, &id, started_ms)
                 })
                 .await

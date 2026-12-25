@@ -16,15 +16,15 @@
 //!
 //! A machine without a key stays on the relay. All methods here do synchronous disk IO; async
 //! callers go through [`trusted_key`] / [`provision`] / [`provision_from_account`], which run on
-//! `crate::ipc::run_blocking`.
+//! `ferryx_foundation::blocking::run_blocking`.
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ed25519_dalek::VerifyingKey;
+pub use ferryx_paired_host::direct_trust::{validate_machine_id, TrustError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub const TRUST_FILE: &str = "direct-trust.json";
-const MAX_MACHINE_ID: usize = 128;
 
 /// Set to `0` to disable account-attested automatic pinning on this machine (default on).
 pub const AUTO_TRUST_ENV: &str = "FERRYX_DIRECT_AUTO_TRUST";
@@ -41,26 +41,6 @@ pub fn auto_trust_enabled_from(value: Option<&str>) -> bool {
         value.map(str::trim),
         Some("0") | Some("false") | Some("off") | Some("no")
     )
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum TrustError {
-    #[error("invalid machine id")]
-    InvalidMachineId,
-    #[error("invalid ed25519 public key")]
-    InvalidKey,
-    #[error("direct trust store unavailable: {0}")]
-    Io(String),
-    #[error("direct trust store is corrupt")]
-    Corrupt,
-    #[error("a different key is already pinned for this machine; pass --replace")]
-    PinConflict,
-    #[error("a manual pin exists for this machine; account keys never override it")]
-    ManualPinWins,
-    #[error("account key change requires a strictly newer enrollment epoch")]
-    StaleEpoch,
-    #[error("this machine was revoked; only a manual provision can trust it again")]
-    Revoked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,15 +270,6 @@ impl DirectTrustStore {
     }
 }
 
-pub fn validate_machine_id(machine_id: &str) -> Result<(), TrustError> {
-    let ok = !machine_id.is_empty()
-        && machine_id.len() <= MAX_MACHINE_ID
-        && machine_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'));
-    ok.then_some(()).ok_or(TrustError::InvalidMachineId)
-}
-
 pub fn parse_verifying_key(public_key_b64: &str) -> Result<VerifyingKey, TrustError> {
     let bytes: [u8; 32] = STANDARD
         .decode(public_key_b64.trim())
@@ -311,10 +282,10 @@ pub fn parse_verifying_key(public_key_b64: &str) -> Result<VerifyingKey, TrustEr
 /// Async lookup on a blocking worker. Any failure (corrupt store, IO) is reported
 /// as "not trusted" to the route layer, which keeps the relay; the error is logged.
 pub async fn trusted_key(store: DirectTrustStore, machine_id: String) -> Option<VerifyingKey> {
-    let result = crate::ipc::run_blocking(move || {
+    let result = ferryx_foundation::blocking::run_blocking(move || {
         store
             .trusted_key(&machine_id)
-            .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))
+            .map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))
     })
     .await;
     match result {
@@ -332,11 +303,11 @@ pub async fn provision(
     machine_id: String,
     public_key_b64: String,
     replace: bool,
-) -> Result<(), crate::ipc::IpcError> {
-    crate::ipc::run_blocking(move || {
+) -> Result<(), ferryx_foundation::ipc_error::IpcError> {
+    ferryx_foundation::blocking::run_blocking(move || {
         store
             .provision(&machine_id, &public_key_b64, replace)
-            .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))
+            .map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))
     })
     .await
 }
@@ -348,7 +319,7 @@ pub async fn provision_from_account(
     public_key_b64: String,
     epoch: u64,
 ) -> Result<(), TrustError> {
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         Ok(store.provision_from_account(&machine_id, &public_key_b64, epoch))
     })
     .await

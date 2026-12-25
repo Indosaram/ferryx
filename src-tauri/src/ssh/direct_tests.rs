@@ -175,16 +175,16 @@ async fn windows_finite_deadline_kills_and_reaps_exact_child_pid() {
         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
     }
 
-    let (stdout_file, child_stdout) = crate::ipc::run_blocking(|| {
+    let (stdout_file, child_stdout) = ferryx_foundation::blocking::run_blocking(|| {
         let file = tempfile::tempfile().map_err(|error| {
-            crate::ipc::error::IpcError::new(
-                crate::ipc::error::IpcErrorCode::IoError,
+            ferryx_foundation::ipc_error::IpcError::new(
+                ferryx_foundation::ipc_error::IpcErrorCode::IoError,
                 error.to_string(),
             )
         })?;
         let child_file = file.try_clone().map_err(|error| {
-            crate::ipc::error::IpcError::new(
-                crate::ipc::error::IpcErrorCode::IoError,
+            ferryx_foundation::ipc_error::IpcError::new(
+                ferryx_foundation::ipc_error::IpcErrorCode::IoError,
                 error.to_string(),
             )
         })?;

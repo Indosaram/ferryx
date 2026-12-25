@@ -610,7 +610,7 @@ impl TransportChild {
     /// Waits for the child to exit, off the async reactor.
     pub(super) async fn wait(&mut self) -> io::Result<ExitStatus> {
         let process = self.process.try_clone()?;
-        tokio::task::spawn_blocking(move || {
+        ferryx_foundation::task::spawn_blocking(move || {
             let handle = process.as_raw_handle() as HANDLE;
             // SAFETY: `process` is a live process handle owned by this closure.
             if unsafe { WaitForSingleObject(handle, INFINITE) } != WAIT_OBJECT_0 {

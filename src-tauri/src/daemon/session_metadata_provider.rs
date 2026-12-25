@@ -1,8 +1,7 @@
 //! Agent reports are hints; only the PTY owner can admit provider metadata.
 use crate::daemon::{
     protocol::{
-        AgentProviderSession, AgentStateReport, AgentStateReportLine, DaemonRequest,
-        DaemonResponse, TerminalStartup,
+        AgentStateReport, AgentStateReportLine, DaemonRequest, DaemonResponse, TerminalStartup,
     },
     session_service::{DaemonSessionService, ProviderSessionClaimKey},
 };
@@ -87,7 +86,7 @@ pub(crate) async fn persist_session_file_edits(
         return Ok(0);
     }
     let files = observation.files.clone();
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         CompanionStateStore::open(store_path)
             .and_then(|store| {
                 store.update(now_ms, |state| {
@@ -102,7 +101,7 @@ pub(crate) async fn persist_session_file_edits(
                     ))
                 })
             })
-            .map_err(crate::ipc::IpcError::internal)
+            .map_err(ferryx_foundation::ipc_error::IpcError::internal)
     })
     .await
     .map_err(|error| error.to_string())
@@ -193,10 +192,10 @@ impl DaemonSessionService {
             };
         }
         let owner = self.clone();
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             owner
                 .admit_agent_report(&target, &report)
-                .map_err(crate::ipc::IpcError::internal)
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
         .map_err(|error| error.to_string())

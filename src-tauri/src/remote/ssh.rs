@@ -1,7 +1,8 @@
 use super::state::RemoteGatewayState;
-use crate::ipc::{run_blocking, IpcError};
 use crate::ssh::projects::{self, RemoteProject};
 use crate::ssh::SshHost;
+use ferryx_foundation::blocking::run_blocking;
+use ferryx_foundation::ipc_error::IpcError;
 
 pub(super) async fn projects(state: &RemoteGatewayState) -> Result<Vec<RemoteProject>, IpcError> {
     Ok(labeled_projects(state)

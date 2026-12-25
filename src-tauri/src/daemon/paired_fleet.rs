@@ -110,7 +110,7 @@ impl DaemonServer {
         let Some(watcher) = self.paired_fleet.get() else {
             return;
         };
-        tokio::spawn(forward(
+        ferryx_foundation::task::spawn(forward(
             Arc::downgrade(watcher),
             watcher.subscribe(),
             self.remote_event_tx.clone(),

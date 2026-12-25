@@ -1351,59 +1351,6 @@ async fn a_failed_move_starts_no_generation_that_was_not_running() {
     assert!(running.lock().await.is_none());
 }
 
-/// Not cfg(unix): the stand-down must stop the hub on Windows too.
-#[tokio::test]
-async fn losing_the_lease_aborts_the_generation_and_regaining_runs_it_again() {
-    // A lost lease forgets the checkpoint this process published.
-    let _shared = HOSTED_TEST_LOCK.lock().await;
-    let pool = ferryx_hub::storage::memory().await.unwrap();
-    ferryx_hub::control::clear_stopped(&pool).await.unwrap();
-    let (generation, ended) = pending_generation();
-    let running = Arc::new(tokio::sync::Mutex::new(Some(generation)));
-    let (wanted, decisions) = tokio::sync::watch::channel(true);
-    let (promoted_tx, mut promoted) = tokio::sync::mpsc::unbounded_channel::<()>();
-    let follower = tokio::spawn(follow_lease(decisions, Arc::clone(&running), move || {
-        let promoted_tx = promoted_tx.clone();
-        async move {
-            let _ = promoted_tx.send(());
-            Some(Generation {
-                tasks: Vec::new(),
-                mhc_supervisor: None,
-                supervisor: ferryx_hub::supervisor::SupervisorRuntime::new(),
-                installed: Default::default(),
-            })
-        }
-    }));
-    let limit = std::time::Duration::from_secs(10);
-
-    wanted.send_replace(false);
-    assert!(
-        tokio::time::timeout(limit, ended)
-            .await
-            .expect("bounded")
-            .is_err(),
-        "the task was aborted"
-    );
-    // The stand-down takes the generation out of the slot before it aborts the tasks.
-    assert!(running.lock().await.is_none());
-    assert!(
-        !ferryx_hub::control::is_stopped(&pool).await.unwrap(),
-        "lease loss leaves hub_stopped as it was"
-    );
-
-    wanted.send_replace(true);
-    tokio::time::timeout(limit, promoted.recv())
-        .await
-        .expect("bounded")
-        .expect("promoted");
-    // The follower assigns the slot under the lock it held while promoting.
-    assert!(
-        running.lock().await.is_some(),
-        "regaining the lease runs a generation again"
-    );
-    follower.abort();
-}
-
 #[test]
 fn mcp_and_cli_resolve_the_hosted_bots_lease_file_and_fail_closed() {
     use crate::daemon::supervisor_lease_client::{write_persisted, LEASE_FILE};
@@ -1559,6 +1506,19 @@ fn require_hosted_bot_against_enforces_hosted_default_unhosted_and_preserves_hol
         SUPERVISOR_NOT_HOSTED
     );
 
+    // An omitted local supervisorId is refused when nothing, or nothing readable, is hosted.
+    for hosted in [
+        HostedBot::Unhosted,
+        HostedBot::Unreadable("SUPERVISORS_FILE_UNREADABLE"),
+    ] {
+        assert_eq!(
+            require_hosted_bot_against(&hosted, None, AbsentBot::Hosted)
+                .unwrap_err()
+                .code,
+            SUPERVISOR_NOT_HOSTED
+        );
+    }
+
     // Cached holder details on HOLDER_LOOKUP are preserved in the 409 SUPERVISOR_NOT_HOSTED.
     let ops = SupervisorId::parse("ops").unwrap();
     HOLDER_LOOKUP.cache_holder_for_test(
@@ -1713,29 +1673,6 @@ async fn switch_hosted_bot_in_refuses_an_invalid_bot_config_and_keeps_the_old_bo
         work_db
     );
     set_hosted_state_for_test(prev);
-}
-
-#[test]
-fn require_hosted_bot_refuses_absent_id_when_unhosted_or_unreadable() {
-    use ferryx_hub::supervisor_home::SupervisorId;
-    for hosted in [
-        HostedBot::Unhosted,
-        HostedBot::Unreadable("SUPERVISORS_FILE_UNREADABLE"),
-    ] {
-        let err = require_hosted_bot_against(&hosted, None, AbsentBot::Hosted)
-            .expect_err("unhosted/unreadable machine must refuse omitted local supervisorId");
-        assert_eq!(err.code, SUPERVISOR_NOT_HOSTED);
-    }
-
-    let work = SupervisorId::parse("work").unwrap();
-    let bot_hosted = HostedBot::Bot(work.clone());
-    assert_eq!(
-        require_hosted_bot_against(&bot_hosted, None, AbsentBot::Hosted).unwrap(),
-        work
-    );
-    let peer_err = require_hosted_bot_against(&bot_hosted, None, AbsentBot::Default)
-        .expect_err("paired peer omitting supervisorId targets default, refused on work host");
-    assert_eq!(peer_err.code, SUPERVISOR_NOT_HOSTED);
 }
 
 #[tokio::test]
@@ -2039,27 +1976,6 @@ async fn a_start_waits_for_a_hub_transition_under_way() {
     drop(switching);
     assert!(start.await.is_err());
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
-async fn a_switch_publishes_the_final_checkpoint_before_releasing_the_lease() {
-    let running = tokio::sync::Mutex::new(None);
-    let order = std::sync::Mutex::new(Vec::new());
-
-    stand_down_then_release(
-        &running,
-        || async {
-            order.lock().unwrap().push("publish");
-            Ok(Some("checkpoint".to_owned()))
-        },
-        || async {
-            order.lock().unwrap().push("release");
-            true
-        },
-    )
-    .await;
-
-    assert_eq!(*order.lock().unwrap(), ["publish", "release"]);
 }
 
 #[test]

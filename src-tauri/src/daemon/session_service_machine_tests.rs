@@ -244,12 +244,7 @@ async fn path_bearing_report_child() {
         .workspace_service
         .register_machine(root.join("project").to_str().unwrap())
         .unwrap();
-    // A symlink keeps `argv[0]` spelled `mhc` while the body is a real program that idles.
-    let mhc = root.join("bin/mhc");
-    std::os::unix::fs::symlink("/bin/sleep", &mhc).unwrap();
-    let mut command = portable_pty::CommandBuilder::new(&mhc);
-    command.arg("300");
-    service.set_test_shell_command(command);
+    service.set_test_shell_command(crate::test_support::mhc_command(&root.join("bin")));
     let target = target();
     let id = service
         .spawn_machine(
@@ -263,6 +258,7 @@ async fn path_bearing_report_child() {
         .await
         .expect("the pane spawns");
     assert_eq!(id, target.session_id);
+    crate::test_support::await_mhc_running(&owner, &id).await;
     let report = crate::daemon::protocol::AgentStateReport {
         session_id: id.clone(),
         state: "idle".into(),

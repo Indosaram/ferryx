@@ -53,7 +53,7 @@ pub async fn cmd_paired_browser_attach(
     let owned_id = stream_id.clone();
     // The lock is held until the entry exists, so a pump that ends at once still finds it.
     let mut map = streams.streams.lock();
-    let pump = tokio::spawn(async move {
+    let pump = ferryx_foundation::task::spawn(async move {
         while let Some(message) = incoming.recv().await {
             if channel.send(Response::new(message)).is_err() {
                 break;

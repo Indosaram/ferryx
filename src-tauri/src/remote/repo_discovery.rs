@@ -16,6 +16,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+pub use ferryx_daemon_client::remote::repo_discovery::{MAX_DEPTH, REPO_DISCOVERY_CAPABILITY};
 use std::{
     collections::{HashMap, VecDeque},
     io::Read,
@@ -27,10 +28,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Advertised under the same Machine+Control condition as `directoryBrowseV1`.
-pub const REPO_DISCOVERY_CAPABILITY: &str = "repoDiscoveryV1";
 pub const DEFAULT_DEPTH: u8 = 3;
-pub const MAX_DEPTH: u8 = 4;
 /// Directory names never descended into, hidden or not.
 const SKIPPED_DIRS: &[&str] = &[
     "node_modules",
@@ -458,7 +456,7 @@ pub(crate) async fn repositories(
         })?;
     let auth_state = state.clone();
     let auth_headers = headers.clone();
-    let auth_work = crate::ipc::run_blocking(move || {
+    let auth_work = ferryx_foundation::blocking::run_blocking(move || {
         let permit = auth_permit;
         let result = if auth_flag.load(Ordering::Acquire) || tokio::time::Instant::now() >= deadline
         {
@@ -499,7 +497,7 @@ pub(crate) async fn repositories(
     let permit = limits.acquire(&device.id).map_err(|response| *response)?;
     let flag = cancel.0.clone();
     let started = Instant::now();
-    let work = crate::ipc::run_blocking(move || {
+    let work = ferryx_foundation::blocking::run_blocking(move || {
         let _permit = permit; // Cancellation cannot free a still-blocked worker slot.
         #[cfg(test)]
         let home = state.browse_home.read().clone();

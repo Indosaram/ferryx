@@ -353,7 +353,7 @@ pub(crate) async fn seed_omo_memory_for(
 ) -> Result<OmoMemoryReport, SupervisorError> {
     let started_at = ferryx_hub::storage::now_rfc3339();
     let scan_scope = scope.clone();
-    let scan = crate::ipc::run_blocking(move || Ok(scan_for(&home, &scan_scope)))
+    let scan = ferryx_foundation::blocking::run_blocking(move || Ok(scan_for(&home, &scan_scope)))
         .await
         .map_err(|error| {
             tracing::warn!(%error, "reading the agent memory failed");
@@ -394,7 +394,7 @@ async fn resolve_scope(
     home: PathBuf,
     launched: &ferryx_hub::supervisor_home::SupervisorId,
 ) -> Option<OmoMemoryScope> {
-    let settings = crate::ipc::run_blocking(move || {
+    let settings = ferryx_foundation::blocking::run_blocking(move || {
         Ok(ferryx_hub::supervisor_home::load_supervisors_in(&home))
     })
     .await;

@@ -1,0 +1,24 @@
+[package]
+name = "ferryx-terminal-types"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Terminal preferences, attach tuple and replay types shared by the terminal backend and the native terminal"
+license = "MIT"
+publish = false
+
+[features]
+# Test-only hooks for the crates that depend on this one.
+test-support = []
+
+[dependencies]
+# Same versions and features src-tauri already resolves.
+ferryx-foundation = { path = "../ferryx-foundation" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+thiserror = "2.0"
+
+[dev-dependencies]
+tempfile = "3.17"
+
+[workspace]

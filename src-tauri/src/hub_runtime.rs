@@ -38,7 +38,7 @@ pub(crate) fn spawn_chat_runtime(state: &Arc<RemoteGatewayState>) {
     // drops its gateway (and the machine services the parent-notice watcher waits on).
     let gateway = Arc::downgrade(state);
     memory_sync::register_gateway(gateway.clone());
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         if let Err(failure) = memory_sync::reload_active_bot().await {
             tracing::debug!(code = %failure.code, "the supervisor memory store was not opened");
         }
@@ -662,6 +662,8 @@ mod bot_spawn_carry_tests {
             "tokio::task::spawn(",
             "tokio::task::spawn_blocking(",
             "tokio::task::spawn_local(",
+            "ferryx_foundation::task::spawn(",
+            "ferryx_foundation::task::spawn_blocking(",
             "std::thread::spawn(",
         ] {
             for (at, _) in text.match_indices(call) {

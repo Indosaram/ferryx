@@ -134,6 +134,7 @@ const split = vi.hoisted(() => ({ props: null as null | {
   sessions: Record<string, import("./lib/types").TerminalSession>;
   onNewChat?: (agent: { name: string; command: string; args: string }) => Promise<void>;
   onSetPaneView?: (tabId: string, leafId: string, view: "terminal" | "chat") => void;
+  onSplitPane?: (tabId: string, leafId: string, direction: "horizontal" | "vertical", options?: { startup?: import("./lib/tauri").SpawnTerminalRequest["startup"]; agentType?: string }) => void;
   chatViewAvailable?: boolean;
   chatRemoteProject?: boolean;
   remoteHostLabel?: string;
@@ -510,11 +511,17 @@ describe("App paired desktop shell", () => {
       await act(async () => { tips.run!("use-chat-ui"); });
       expect(toastMocks.info).toHaveBeenLastCalledWith("Chat needs Ferryx's daemon on Host A. Reopen this pane to use chat.");
 
-      // A split whose spawn has not answered has no binding yet: it is still connecting.
+      // A split whose spawn has not answered has no binding yet: it is still connecting. It runs an
+      // agent, since a plain shell has no chat to open.
       let bind!: (value: unknown) => void;
       const binding = new Promise((resolve) => { bind = resolve; });
       native.spawnTerminalDetailed.mockReturnValueOnce(binding);
-      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Split remote pane" })); });
+      await act(async () => {
+        split.props!.onSplitPane!(tab, leafOf(tab).leafId, "horizontal", {
+          startup: { kind: "agentLaunch", command: "claude", args: [] },
+          agentType: "claude",
+        });
+      });
       const pending = leafOf(tab);
       expect(pending.session.backendSessionId).toBeNull();
       await act(async () => { tips.run!("use-chat-ui"); });

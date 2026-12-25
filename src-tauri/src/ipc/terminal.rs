@@ -5,6 +5,8 @@ use crate::ipc::{run_blocking, IpcError, IpcErrorCode};
 use crate::terminal::TerminalSignal;
 use crate::worktree::{WorkspaceRegistry, WorktreeError, WorktreeIdentity};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+pub(crate) use ferryx_daemon_client::ipc::terminal::remote_control_result;
+pub use ferryx_daemon_client::ipc::terminal::SpawnTerminalRequest;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -417,7 +419,7 @@ pub fn start_managed_pump_token<R: Runtime>(
     let session_id_clone = session_id.clone();
     let app = app_handle.clone();
 
-    let task = tokio::spawn(async move {
+    let task = ferryx_foundation::task::spawn(async move {
         let epoch_str = epoch.to_string();
         let mut buffer = Vec::with_capacity(BATCH_MAX_BYTES);
         let mut last_seq: Option<u64> = None;
@@ -784,39 +786,6 @@ fn spawn_dimension(value: Option<u16>, default: u16, max: u16) -> u16 {
         Some(value) if value > 0 && value <= max => value,
         _ => default,
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SpawnTerminalRequest {
-    pub workspace_id: String,
-    pub worktree: Option<WorktreeIdentity>,
-    /// Optional inherited CWD for an Orca split/restore. The command validates that
-    /// this path exists and remains inside the resolved worktree before spawning.
-    pub cwd: Option<PathBuf>,
-    pub cols: Option<u16>,
-    pub rows: Option<u16>,
-    pub client_request_id: Option<String>,
-    #[serde(default)]
-    pub shell: Option<String>,
-    #[serde(default)]
-    pub startup: Option<TerminalStartup>,
-    /// Spawn inheriting the live working directory of an existing backend session so
-    /// split/restore paths do not need a separate getTerminalCwd round trip first.
-    /// Ignored when `cwd` is explicitly provided.
-    #[serde(default)]
-    pub inherit_from_session_id: Option<String>,
-    #[serde(default)]
-    pub create_only: Option<bool>,
-    #[serde(default)]
-    pub prepared_local_split: Option<crate::daemon::protocol::PreparedLocalSplit>,
-    #[serde(default)]
-    pub remaining_ms: Option<u64>,
-    /// GUI-minted canonical UUID for the new session so the pane can mount before
-    /// the daemon replies. The response `sessionId` is authoritative (older daemons
-    /// ignore this and mint their own).
-    #[serde(default)]
-    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1812,7 +1781,7 @@ fn spawn_background_create_reconciler(
     let client = daemon_client.clone();
     let host_id = host_id.to_string();
     let request_id = request_id.to_string();
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         let deadline = std::time::Instant::now()
             + std::time::Duration::from_secs(PENDING_CREATE_BACKGROUND_WINDOW_SECS);
         let mut poll_delay_ms = PENDING_CREATE_BACKGROUND_POLL_MS;
@@ -1981,7 +1950,7 @@ pub async fn start_pending_create_reaper(daemon_client: Arc<DaemonClient>) {
     if REAPER_STARTED.set(()).is_err() {
         return;
     }
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         loop {
             let pending: Vec<PendingCreateRecord> = {
                 ensure_pending_creates_loaded();
@@ -2308,7 +2277,7 @@ pub async fn start_cleanup_reaper(daemon_client: Arc<DaemonClient>) {
     if REAPER_STARTED.set(()).is_err() {
         return;
     }
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         loop {
             let resolved = reap_cleanup_unknowns(&daemon_client).await;
             if resolved > 0 {
@@ -3993,14 +3962,20 @@ mod qa_split_producers {
     /// the channel, so a launch without the runner env returns immediately.
     pub fn start_watchers(daemon_client: Arc<DaemonClient>) {
         let cancel_client = Arc::clone(&daemon_client);
-        tauri::async_runtime::spawn(async move { run_cancel_watcher(cancel_client).await });
+        tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
+            run_cancel_watcher(cancel_client).await
+        }));
         let retry_client = Arc::clone(&daemon_client);
-        tauri::async_runtime::spawn(async move { run_retry_watcher(retry_client).await });
+        tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
+            run_retry_watcher(retry_client).await
+        }));
         let batch_client = Arc::clone(&daemon_client);
-        tauri::async_runtime::spawn(
-            async move { run_concurrent_batch_watcher(batch_client).await },
-        );
-        tauri::async_runtime::spawn(async move { run_handover_watcher(daemon_client).await });
+        tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
+            run_concurrent_batch_watcher(batch_client).await
+        }));
+        tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
+            run_handover_watcher(daemon_client).await
+        }));
     }
 
     async fn run_cancel_watcher(daemon_client: Arc<DaemonClient>) {
@@ -4141,6 +4116,7 @@ mod qa_split_producers {
                 continue;
             }
             triggered = true;
+            use crate::daemon::client::DaemonUpdateControl as _;
             if let Err(error) = daemon_client.upgrade_binary().await {
                 eprintln!("FERRYX_QA_HANDOVER_TRIGGER_FAILED: {}", error.message);
             }
@@ -6619,22 +6595,6 @@ pub async fn cmd_terminal_remote_resize(
     daemon_client
         .resize_terminal_at_generation(&session_id, Some(generation), cols, rows)
         .await
-}
-
-pub(crate) fn remote_control_result(
-    reply: crate::daemon::protocol::DaemonResponse,
-) -> Result<(), IpcError> {
-    use crate::daemon::protocol::DaemonResponse;
-    match reply {
-        DaemonResponse::WriteOk | DaemonResponse::ResizeOk => Ok(()),
-        DaemonResponse::RemoteSessionError { failure } => {
-            Err(IpcError::internal(failure.to_string()).with_details(
-                serde_json::to_value(failure).map_err(|e| IpcError::internal(e.to_string()))?,
-            ))
-        }
-        DaemonResponse::Error { message, .. } => Err(IpcError::internal(message)),
-        _ => Err(IpcError::internal("Unexpected remote control response")),
-    }
 }
 
 #[cfg(feature = "desktop")]

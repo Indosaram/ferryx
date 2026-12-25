@@ -52,7 +52,7 @@ impl Fixture {
     }
     async fn native(&mut self, root: PathBuf) -> anyhow::Result<(DaemonClient, PairedHostService)> {
         let data = root.join("native");
-        let server = crate::ipc::run_blocking(move || {
+        let server = ferryx_foundation::blocking::run_blocking(move || {
             let mut server =
                 DaemonServer::new_with_paths(Some(data.join("config")), Some(data.join("auth")));
             server.paired_hosts =
@@ -78,11 +78,11 @@ impl Fixture {
         Ok((DaemonClient::new_with_socket(socket), service))
     }
     async fn gateway(&mut self, data: PathBuf, origin: String) -> anyhow::Result<Gateway> {
-        let (server, identity) = crate::ipc::run_blocking(move || {
+        let (server, identity) = ferryx_foundation::blocking::run_blocking(move || {
             let server =
                 DaemonServer::new_with_paths(Some(data.join("config")), Some(data.join("auth")));
             let identity = crate::remote::auth::load_or_generate_machine_identity(&data)
-                .map_err(crate::ipc::IpcError::internal)?;
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
             Ok((server, identity))
         })
         .await
@@ -204,7 +204,7 @@ fn native_operations_force_relay_equal_paths_restart() {
 }
 
 async fn native_operations_force_relay_equal_paths_restart_body() {
-    let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+    let root = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
         .await
         .unwrap();
     let mut fixture = Fixture::new();
@@ -215,7 +215,7 @@ async fn native_operations_force_relay_equal_paths_restart_body() {
     .await;
     eprintln!("A14 exercise result={result:?}");
     fixture.close().await.unwrap();
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         root.close().unwrap();
         Ok(())
     })
@@ -225,9 +225,9 @@ async fn native_operations_force_relay_equal_paths_restart_body() {
 }
 async fn exercise(root: &Path, fixture: &mut Fixture) -> anyhow::Result<()> {
     let relay_path = root.join("relay.json");
-    let relay = crate::ipc::run_blocking(move || {
+    let relay = ferryx_foundation::blocking::run_blocking(move || {
         crate::remote::relay_server::RelayState::new_with_key_store(vec![], relay_path)
-            .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))
+            .map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))
     })
     .await
     .map_err(|e| anyhow::anyhow!("{e:?}"))?;
@@ -248,7 +248,7 @@ async fn exercise(root: &Path, fixture: &mut Fixture) -> anyhow::Result<()> {
     ensure!(host_a.host_id != host_b.host_id, "hosts aliased");
     let plain = root.join("same-path");
     let path = plain.clone();
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         fs::create_dir(path).unwrap();
         Ok(())
     })
@@ -282,8 +282,9 @@ async fn exercise(root: &Path, fixture: &mut Fixture) -> anyhow::Result<()> {
         "desktop IDs aliased"
     );
     let private_path = root.join("native/paired-hosts.v1.json");
-    let bytes = crate::ipc::run_blocking(move || {
-        fs::read(private_path).map_err(|e| crate::ipc::IpcError::internal(e.to_string()))
+    let bytes = ferryx_foundation::blocking::run_blocking(move || {
+        fs::read(private_path)
+            .map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))
     })
     .await
     .map_err(|e| anyhow::anyhow!("{e:?}"))?;
@@ -303,9 +304,9 @@ async fn exercise(root: &Path, fixture: &mut Fixture) -> anyhow::Result<()> {
     let old = std::mem::replace(fixture, Fixture::new());
     old.close().await?;
     let relay_path = root.join("relay.json");
-    let relay = crate::ipc::run_blocking(move || {
+    let relay = ferryx_foundation::blocking::run_blocking(move || {
         crate::remote::relay_server::RelayState::new_with_key_store(vec![], relay_path)
-            .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))
+            .map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))
     })
     .await
     .map_err(|e| anyhow::anyhow!("{e:?}"))?;

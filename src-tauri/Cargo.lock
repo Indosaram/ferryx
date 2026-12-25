@@ -1982,6 +1982,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd121741cf3eb82c08dd3023eb55bf2665e5f60ec20f89760cf836ae4562e6a0"
 
 [[package]]
+name = "crc32c"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f132a176423ee852e8f0a35d43088d1850966b50745be818a88b76f64b1c6cb"
+dependencies = [
+ "rustc_version",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3351,17 +3360,24 @@ dependencies = [
  "cookie",
  "dirs",
  "dispatch2",
+ "dpi",
  "ed25519-dalek 2.2.0",
+ "ferryx-agent-control-proto",
+ "ferryx-agent-detect",
  "ferryx-attach-core",
  "ferryx-browser",
  "ferryx-browser-engine-protocol",
- "ferryx-browser-import",
  "ferryx-calendar",
  "ferryx-cloud-host",
  "ferryx-core",
+ "ferryx-daemon-client",
+ "ferryx-daemon-protocol",
  "ferryx-foundation",
  "ferryx-hub",
  "ferryx-mail",
+ "ferryx-native-terminal",
+ "ferryx-native-vt",
+ "ferryx-paired-host",
  "ferryx-ptykeeper",
  "ferryx-rd-app",
  "ferryx-rd-decode",
@@ -3371,6 +3387,9 @@ dependencies = [
  "ferryx-rd-render",
  "ferryx-rd-voice",
  "ferryx-remote-chat",
+ "ferryx-remote-core",
+ "ferryx-terminal",
+ "ferryx-terminal-types",
  "ferryx-vault",
  "flate2",
  "futures-util",
@@ -3421,7 +3440,6 @@ dependencies = [
  "rustls 0.23.43",
  "rustls-acme",
  "rustls-pki-types",
- "security-framework 3.7.0",
  "serde",
  "serde_json",
  "sha1 0.10.7",
@@ -3466,6 +3484,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferryx-agent-control-proto"
+version = "0.1.0"
+dependencies = [
+ "ferryx-hub",
+ "ferryx-remote-chat",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ferryx-agent-detect"
+version = "0.1.0"
+dependencies = [
+ "ferryx-foundation",
+ "regex",
+ "serde",
+ "thiserror 2.0.21",
+ "toml 0.9.12+spec-1.1.0",
+]
+
+[[package]]
 name = "ferryx-attach-core"
 version = "0.1.0"
 dependencies = [
@@ -3486,24 +3525,41 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64 0.23.1",
+ "block2 0.6.2",
+ "bytes",
  "chacha20poly1305 0.10.1",
+ "cookie",
+ "ed25519-dalek 2.2.0",
+ "ferryx-browser-engine-protocol",
+ "ferryx-browser-import",
  "ferryx-foundation",
  "futures-util",
  "hmac 0.12.1",
+ "keyferryx-core",
+ "libc",
+ "objc2 0.6.4",
+ "objc2-foundation 0.3.2",
  "parking_lot",
  "rand 0.8.7",
  "regex",
+ "reqwest 0.12.28",
  "rusqlite",
+ "security-framework 3.7.0",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
+ "time",
  "tokio",
  "tracing",
  "url",
  "uuid",
+ "windows 0.61.3",
+ "windows-sys 0.59.0",
+ "zbus 5.19.0",
  "zeroize",
+ "zip",
 ]
 
 [[package]]
@@ -3592,6 +3648,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferryx-daemon-client"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "ferryx-agent-control-proto",
+ "ferryx-core",
+ "ferryx-daemon-protocol",
+ "ferryx-foundation",
+ "ferryx-hub",
+ "ferryx-mail",
+ "ferryx-paired-host",
+ "ferryx-remote-core",
+ "ferryx-terminal",
+ "ferryx-terminal-types",
+ "libc",
+ "parking_lot",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "ferryx-daemon-protocol"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "ferryx-agent-control-proto",
+ "ferryx-foundation",
+ "ferryx-hub",
+ "ferryx-remote-chat",
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "ferryx-foundation"
 version = "0.1.0"
 dependencies = [
@@ -3608,6 +3707,14 @@ dependencies = [
  "tracing",
  "uuid",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "ferryx-fxsh"
+version = "0.1.0"
+dependencies = [
+ "crc32c",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -3707,6 +3814,75 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "urlencoding",
+ "uuid",
+]
+
+[[package]]
+name = "ferryx-native-terminal"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "ferryx-native-vt",
+ "ferryx-terminal-types",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-text",
+ "parking_lot",
+ "png 0.18.1",
+ "png",
+ "pollster",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "wgpu",
+]
+
+[[package]]
+name = "ferryx-native-vt"
+version = "0.1.0"
+dependencies = [
+ "ferryx-foundation",
+ "ferryx-terminal-types",
+ "ferryx-vt",
+ "objc2 0.6.4",
+ "parking_lot",
+ "png 0.18.1",
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "ferryx-paired-host"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "ed25519-dalek 2.2.0",
+ "ferryx-attach-core",
+ "ferryx-daemon-protocol",
+ "ferryx-foundation",
+ "ferryx-remote-core",
+ "futures-util",
+ "if-addrs",
+ "parking_lot",
+ "quinn",
+ "rand 0.8.7",
+ "rcgen 0.14.10",
+ "reqwest 0.12.28",
+ "rustls 0.23.43",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
  "uuid",
 ]
 
@@ -3884,6 +4060,75 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferryx-remote-core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "blake2 0.10.6",
+ "bytes",
+ "chacha20poly1305 0.10.1",
+ "ferryx-attach-core",
+ "ferryx-foundation",
+ "libc",
+ "parking_lot",
+ "rand 0.8.7",
+ "serde",
+ "serde_json",
+ "snow",
+ "socket2 0.6.5",
+ "tokio",
+ "tokio-tungstenite 0.29.0",
+ "tracing",
+ "x25519-dalek 2.0.1",
+ "zeroize",
+]
+
+[[package]]
+name = "ferryx-session-core"
+version = "0.1.0"
+dependencies = [
+ "ferryx-fxsh",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "ferryx-terminal"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "ferryx-agent-detect",
+ "ferryx-core",
+ "ferryx-foundation",
+ "ferryx-native-vt",
+ "ferryx-ptykeeper",
+ "ferryx-terminal-types",
+ "futures-util",
+ "libc",
+ "memchr",
+ "parking_lot",
+ "portable-pty",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "ferryx-terminal-types"
+version = "0.1.0"
+dependencies = [
+ "ferryx-foundation",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ferryx-vault"
 version = "0.1.0"
 dependencies = [
@@ -3908,6 +4153,15 @@ dependencies = [
  "tracing",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "ferryx-vt"
+version = "0.1.0"
+dependencies = [
+ "ferryx-fxsh",
+ "ferryx-session-core",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -14722,6 +14976,12 @@ name = "xmlwriter"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
+
+[[package]]
+name = "xxhash-rust"
+version = "0.8.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "yasna"

@@ -13,6 +13,8 @@
 
 #![cfg(unix)]
 
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

@@ -168,20 +168,22 @@ fn stat_file(path: &Path) -> Option<FileStamp> {
 
 async fn stat_aligned(paths: &[PathBuf]) -> Option<Vec<Option<FileStamp>>> {
     let paths = paths.to_vec();
-    crate::ipc::run_blocking(move || {
-        Ok::<_, crate::ipc::error::IpcError>(paths.iter().map(|path| stat_file(path)).collect())
+    ferryx_foundation::blocking::run_blocking(move || {
+        Ok::<_, ferryx_foundation::ipc_error::IpcError>(
+            paths.iter().map(|path| stat_file(path)).collect(),
+        )
     })
     .await
     .ok()
 }
 
 async fn stat_map(paths: Vec<PathBuf>) -> Option<HashMap<PathBuf, Option<FileStamp>>> {
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         let mut stamps = HashMap::with_capacity(paths.len());
         for path in paths {
             stamps.insert(path.clone(), stat_file(&path));
         }
-        Ok::<_, crate::ipc::error::IpcError>(stamps)
+        Ok::<_, ferryx_foundation::ipc_error::IpcError>(stamps)
     })
     .await
     .ok()
@@ -368,7 +370,7 @@ impl Drop for HistoryWatchStop {
     }
 }
 
-/// Owning-host registry. Disk IO goes through [`crate::ipc::run_blocking`].
+/// Owning-host registry. Disk IO goes through [`ferryx_foundation::blocking::run_blocking`].
 pub struct ReferenceHistoryWatch {
     registry: Mutex<Registry>,
     bus: Arc<AgentEventBus>,
@@ -452,7 +454,7 @@ impl ReferenceHistoryWatch {
         if *stop.borrow() {
             return;
         }
-        *slot = Some(runtime.spawn(async move {
+        *slot = Some(runtime.spawn(ferryx_foundation::task::boxed(async move {
             let mut interval = tokio::time::interval(REFERENCE_HISTORY_WATCH_POLL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -468,7 +470,7 @@ impl ReferenceHistoryWatch {
                     }
                 }
             }
-        }));
+        })));
     }
 
     async fn poll_once(&self) -> Vec<ReferenceHistoryEvent> {

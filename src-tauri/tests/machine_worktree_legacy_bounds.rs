@@ -1,3 +1,5 @@
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use ferryx_lib::{
     remote::{
         auth::{DeviceAccessScope, DevicePermission},

@@ -1,5 +1,5 @@
 use super::SshHost;
-use crate::ipc::{IpcError, IpcErrorCode};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 

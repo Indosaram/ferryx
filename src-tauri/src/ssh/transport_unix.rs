@@ -330,7 +330,7 @@ impl Owner {
         // The bounded report read blocks, so it runs off the reactor. The lease stays with this
         // owner: a caller cancelled while the task runs still drops it, and that drop is what ends
         // any transport the supervisor already started.
-        let pid = tokio::task::spawn_blocking(move || {
+        let pid = ferryx_foundation::task::spawn_blocking(move || {
             let pid = read_reported_pid(report.as_raw_fd(), REPORT_DEADLINE);
             drop(report);
             pid

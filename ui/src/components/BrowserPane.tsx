@@ -606,7 +606,7 @@ export function BrowserPane({
       // A restarted engine reports its reopened tab, which ends the crash notice.
       setEngineCrash(null);
       // History is recorded host-side from the same state change (both engines), and never for
-      // private-profile tabs; see src-tauri/src/browser/library/recorder.rs.
+      // private-profile tabs; see crates/ferryx-browser/src/browser/library/recorder.rs.
     };
 
     void listen<BrowserStateChangedPayload>("browser_state_changed", (event) => {

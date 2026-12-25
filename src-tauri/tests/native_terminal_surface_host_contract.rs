@@ -1,3 +1,5 @@
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use bytes::Bytes;
 use ferryx_lib::daemon::{DaemonAttachment, DaemonStreamMessage};
 use ferryx_lib::native_terminal::composition::{
@@ -97,7 +99,7 @@ async fn native_session_renders_bytes_from_daemon_attachment_history_and_live_st
     };
 
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, attachment, None)
         .expect("attach daemon session to native surface host state");
 
     let mut updates = state
@@ -164,7 +166,7 @@ async fn native_session_handles_replay_gaps_and_session_cleanup_deterministicall
     };
 
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, attachment, None)
         .expect("attach daemon session");
 
     let mut updates = state
@@ -372,7 +374,7 @@ async fn native_terminal_host_retains_independent_geometry_and_live_content_for_
 
     for (session_id, rx) in [(session_a, rx_a), (session_b, rx_b)] {
         state
-            .attach_daemon_attachment::<tauri::Wry>(
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(
                 session_id,
                 DaemonAttachment {
                     session_id: session_id.to_string(),
@@ -503,7 +505,7 @@ async fn native_terminal_daemon_pump_pushes_title_and_bell_and_detach_stops_even
 
     let (tx, rx) = tokio::sync::mpsc::channel(16);
     state
-        .attach_daemon_attachment::<tauri::Wry>(
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(
             session_id,
             DaemonAttachment {
                 session_id: session_id.to_string(),
@@ -651,7 +653,7 @@ async fn native_terminal_daemon_pump_emits_scrollbar_only_for_scrollback_state_c
 
     let (tx, rx) = tokio::sync::mpsc::channel(16);
     state
-        .attach_daemon_attachment::<tauri::Wry>(
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(
             session_id,
             DaemonAttachment {
                 session_id: session_id.to_string(),
@@ -776,10 +778,10 @@ async fn native_terminal_active_session_detach_resets_host_layout_and_preserves_
     };
 
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_a, attachment_a, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_a, attachment_a, None)
         .expect("attach session A");
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_b, attachment_b, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_b, attachment_b, None)
         .expect("attach session B");
 
     // Both sessions exist and are queryable
@@ -811,7 +813,7 @@ async fn native_terminal_reattach_preserves_retained_output_without_replaying_hi
     let startup_block = b"unique-agent-startup-block\r\n";
 
     state
-        .attach_daemon_attachment::<tauri::Wry>(
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(
             session_id,
             DaemonAttachment {
                 session_id: session_id.to_string(),
@@ -889,7 +891,7 @@ async fn native_terminal_recovery_attach_replaces_stale_terminal_history() {
     let (_old_tx, old_rx) = tokio::sync::mpsc::channel(16);
 
     state
-        .attach_daemon_attachment::<tauri::Wry>(
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(
             session_id,
             DaemonAttachment {
                 session_id: session_id.to_string(),
@@ -912,7 +914,7 @@ async fn native_terminal_recovery_attach_replaces_stale_terminal_history() {
 
     let (_fresh_tx, fresh_rx) = tokio::sync::mpsc::channel(16);
     state
-        .attach_daemon_attachment::<tauri::Wry>(
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(
             session_id,
             DaemonAttachment {
                 session_id: session_id.to_string(),
@@ -959,7 +961,7 @@ async fn native_terminal_geometry_update_after_detach_is_refused_until_reattach(
     let (_tx, rx) = tokio::sync::mpsc::channel(16);
 
     state
-        .attach_daemon_attachment::<tauri::Wry>(
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(
             session_id,
             DaemonAttachment {
                 session_id: session_id.to_string(),
@@ -1003,7 +1005,7 @@ async fn native_terminal_geometry_update_after_detach_is_refused_until_reattach(
     // Re-attaching the same session restores geometry handling.
     let (_tx2, rx2) = tokio::sync::mpsc::channel(16);
     state
-        .attach_daemon_attachment_with_bounds::<tauri::Wry>(
+        .attach_daemon_attachment_with_bounds::<tauri::AppHandle<tauri::Wry>>(
             session_id,
             DaemonAttachment {
                 session_id: session_id.to_string(),
@@ -1148,7 +1150,7 @@ async fn native_terminal_surface_host_state_coalescing_seam_tracks_session_lifec
 
     let (_tx, rx) = tokio::sync::mpsc::channel(16);
     state
-        .attach_daemon_attachment::<tauri::Wry>(
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(
             session_id,
             DaemonAttachment {
                 session_id: session_id.to_string(),
@@ -1243,7 +1245,7 @@ async fn native_terminal_attach_with_target_geometry_replays_rprompt_at_target_c
     };
 
     state
-        .attach_daemon_attachment_with_bounds::<tauri::Wry>(
+        .attach_daemon_attachment_with_bounds::<tauri::AppHandle<tauri::Wry>>(
             session_id,
             attachment,
             None,
@@ -1309,7 +1311,7 @@ async fn native_terminal_legacy_attach_without_geometry_replays_at_default_80_co
     };
 
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, attachment, None)
         .expect("legacy attach daemon session");
 
     let snapshot = state
@@ -1348,7 +1350,7 @@ async fn native_terminal_hit_test_maps_exact_split_coordinates_with_half_open_bo
 
     for (session_id, rx) in [(session_left, rx_l), (session_right, rx_r)] {
         state
-            .attach_daemon_attachment::<tauri::Wry>(
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(
                 session_id,
                 DaemonAttachment {
                     session_id: session_id.to_string(),

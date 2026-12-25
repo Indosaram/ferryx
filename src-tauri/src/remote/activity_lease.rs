@@ -164,7 +164,7 @@ impl Shared {
             match tokio::runtime::Handle::try_current() {
                 Ok(runtime) => {
                     if !self.driver_started.swap(true, Ordering::AcqRel) {
-                        runtime.spawn(drive(Arc::clone(self)));
+                        runtime.spawn(ferryx_foundation::task::boxed(drive(Arc::clone(self))));
                     }
                 }
                 Err(_) => {
@@ -264,7 +264,7 @@ impl ActivityLease {
         Fut: Future<Output = bool> + Send + 'static,
     {
         let turn = self.turn();
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             let started = Instant::now();
             let mut poll = tokio::time::interval_at(started + TURN_POLL, TURN_POLL);
             poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -336,7 +336,7 @@ async fn blocking<T: Send + 'static>(
     what: &'static str,
     operation: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
-    match crate::ipc::run_blocking(move || Ok(operation())).await {
+    match ferryx_foundation::blocking::run_blocking(move || Ok(operation())).await {
         Ok(value) => Some(value),
         Err(error) => {
             tracing::warn!(what, %error, "awake lease blocking call failed");

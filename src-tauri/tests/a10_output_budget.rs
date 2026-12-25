@@ -1,3 +1,5 @@
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use ferryx_lib::terminal::output_hub::{machine_output::*, TerminalOutputHub};
 use tokio::time::{timeout, Duration};
 
@@ -147,14 +149,24 @@ async fn snapshot_precedes_live_output_when_replay_has_a_gap() {
 }
 
 #[test]
-fn replay_is_rejected_when_history_exceeds_machine_budget() {
+fn replay_over_machine_budget_is_admitted_as_a_tail_with_the_rest_deferred() {
     // Given a hub with a legacy history capacity larger than the machine ceiling.
     let hub = TerminalOutputHub::new(2 * MACHINE_OUTPUT_BYTES);
     hub.register_session("held");
     hub.publish("held", vec![1; MACHINE_OUTPUT_BYTES]);
     // When attaching without a suffix cursor.
     let result = hub.subscribe_machine("held", None).unwrap();
-    // Then admission rejects rather than allocating an over-budget machine replay.
-    assert!(matches!(result, Err(MachineOutputError::Overflow)));
-    assert!(hub.subscribe_machine("held", Some(1)).unwrap().is_ok());
+    // Then the attachment charges only the newest tail, behind a gap, within the ceiling.
+    let attachment = result.expect("an over-budget replay is admitted");
+    let tail = &attachment.snapshot.value;
+    assert!(tail.gap.is_some(), "the client must reset before the tail");
+    assert!(!tail.history.is_empty() && tail.history.len() < MACHINE_OUTPUT_BYTES);
+    assert!(attachment.receiver.pending_bytes() <= MACHINE_OUTPUT_BYTES);
+    // And the whole replay is held back for the client to backfill.
+    let deferred = attachment.deferred.expect("full replay held back");
+    assert_eq!(deferred.history, vec![1; MACHINE_OUTPUT_BYTES]);
+    // A cursor already at the head owes nothing.
+    let current = hub.subscribe_machine("held", Some(1)).unwrap().unwrap();
+    assert!(current.snapshot.value.history.is_empty());
+    assert!(current.deferred.is_none());
 }

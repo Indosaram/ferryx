@@ -24,7 +24,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
 
-WATCH_PATHS=("ui/src" "src-tauri/src")
+WATCH_PATHS=("ui/src" "src-tauri/src" crates/*/src crates/*/*/src)
 EXISTING_PATHS=()
 for p in "${WATCH_PATHS[@]}"; do
   if [ -d "$p" ]; then

@@ -2059,84 +2059,54 @@ test('a fully-declared non-local session binds to its receipt, and an undeclared
 });
 
 /* --------------------------------------------------------------------------
- * The harness read-field mirror is checked against the relay's own allowlist (F2R-4)
+ * The harness read-field mirror is checked against the host's own query struct (F2R-4)
  *
- * REFERENCE_READ_QUERY_FIELDS in herdr-reference-fixtures.mjs is a HAND COPY of the allowlist the
- * relay builds in validate_http_query. The two agree today, and nothing kept them that way:
- * widening one side - a field the host's ReferenceChatReadQuery starts accepting, or a field the
- * harness starts sending - would leave the other behind with every suite still green, and the
- * disagreement would surface only as a 400 from a live relay.
- *
- * So the mirror is read back out of the relay's own source and compared with the harness table IN
- * ORDER, and all four read routes are checked to point at that one list. The literal is located by
- * its own identifier rather than by line number, and a literal that cannot be found FAILS this
- * check instead of passing vacuously.
+ * REFERENCE_READ_QUERY_FIELDS in herdr-reference-fixtures.mjs is a HAND COPY of the fields the
+ * host's ReferenceChatReadQuery accepts. The relay held a second allowlist until b638e0fbc dropped
+ * its plaintext routes, so the host struct is the one remaining source. It is read back and
+ * compared with the harness table IN ORDER, and all four read routes are checked to point at that
+ * one list. A struct that cannot be found FAILS this check instead of passing vacuously.
  * ------------------------------------------------------------------------ */
 
-/** The relay source that owns the allowlist, relative to the repository root. */
-const RELAY_SOURCE_RELATIVE_PATH = 'src-tauri/src/remote/relay_server.rs';
-
-/** The identifier the relay binds its allowlist literal to. */
-const RELAY_READ_FIELDS_IDENTIFIER = 'reference_chat_read_fields';
+/** The host source that owns the query struct, relative to the repository root. */
+const HOST_SOURCE_RELATIVE_PATH = 'src-tauri/src/remote/server/reference_chat_context.rs';
 
 /** The four reference-chat read routes the harness mirror backs. */
 const REFERENCE_READ_MIRROR_KEYS = ['history', 'screen', 'prompt', 'file'];
 
 /**
- * The field names in the relay's own reference_chat_read_fields literal, in source order.
- *
- * Answers { found: false, reason } when the literal cannot be located, so the caller reports WHAT
- * it searched for instead of comparing against nothing.
+ * The wire names of ReferenceChatReadQuery (serde camelCase), in declaration order. `ref` is left
+ * out: it belongs to the payload route, which the mirror does not back.
  */
-function relayReadFields(source) {
-  const identifier = source.indexOf(RELAY_READ_FIELDS_IDENTIFIER);
-  if (identifier === -1) {
-    return { found: false, reason: 'the identifier ' + RELAY_READ_FIELDS_IDENTIFIER + ' does not appear in the file' };
-  }
-  // The identifier is bound through a bracketed TYPE (`&[&str]`) before its literal, so the first
-  // `[` after it is not the literal's opener. Every `[` after the identifier is tried in turn and
-  // the first whose slice to its own `]` yields string literals is the literal; a type annotation
-  // cannot hold quoted strings, so this cannot select the wrong bracket - it only stops the check
-  // from reading `&str` as the allowlist.
-  const fields = [];
-  for (let open = source.indexOf('[', identifier); open !== -1; open = source.indexOf('[', open + 1)) {
-    const close = source.indexOf(']', open);
-    if (close === -1) break;
-    const candidate = [...source.slice(open + 1, close).matchAll(/"([^"]*)"/g)].map((match) => match[1]);
-    if (candidate.length > 0) {
-      fields.push(...candidate);
-      break;
-    }
-  }
-  if (fields.length === 0) {
-    return {
-      found: false,
-      reason: 'no [ ... ] literal of string literals follows ' + RELAY_READ_FIELDS_IDENTIFIER,
-    };
-  }
-  return { found: true, fields };
+function hostReadFields(source) {
+  const body = /struct ReferenceChatReadQuery \{([^}]*)\}/.exec(source)?.[1];
+  if (!body) return { found: false, reason: 'no struct ReferenceChatReadQuery in the file' };
+  const fields = [...body.matchAll(/(?:#\[serde\(([^\]]*)\)\]\s*)?pub\(super\) (\w+):/g)]
+    .map(([, serde, name]) => /rename = "([^"]*)"/.exec(serde ?? '')?.[1]
+      ?? name.replace(/_(\w)/g, (_, letter) => letter.toUpperCase()))
+    .filter((field) => field !== 'ref');
+  return fields.length ? { found: true, fields } : { found: false, reason: 'the struct has no fields' };
 }
 
-test('the harness read-field mirror agrees with the relay allowlist it copies, in order', () => {
+test('the harness read-field mirror agrees with the host query struct it copies, in order', () => {
   const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
-  const relayPath = join(repositoryRoot, RELAY_SOURCE_RELATIVE_PATH);
+  const hostPath = join(repositoryRoot, HOST_SOURCE_RELATIVE_PATH);
   let source = null;
   try {
-    source = readFileSync(relayPath, 'utf8');
+    source = readFileSync(hostPath, 'utf8');
   } catch (error) {
-    assert.fail('the relay source could not be read at ' + relayPath + ': ' + error.message);
+    assert.fail('the host source could not be read at ' + hostPath + ': ' + error.message);
   }
-  const located = relayReadFields(source);
+  const located = hostReadFields(source);
   assert.ok(
     located.found,
-    'the relay allowlist could not be located in ' + relayPath + ' (searched for ' +
-      RELAY_READ_FIELDS_IDENTIFIER + ' followed by a [ ... ] literal of string literals): ' + located.reason,
+    'the host query fields could not be located in ' + hostPath + ': ' + located.reason,
   );
   const mirror = REFERENCE_READ_QUERY_FIELDS;
   assert.deepEqual(
     mirror.history,
     located.fields,
-    'the harness mirror and the relay allowlist disagree, in order: relay=' + JSON.stringify(located.fields) +
+    'the harness mirror and the host query disagree, in order: host=' + JSON.stringify(located.fields) +
       ' mirror=' + JSON.stringify(mirror.history),
   );
   for (const key of REFERENCE_READ_MIRROR_KEYS) {
@@ -2144,7 +2114,7 @@ test('the harness read-field mirror agrees with the relay allowlist it copies, i
     assert.deepEqual(
       mirror[key],
       located.fields,
-      'the ' + key + ' mirror does not admit the relay fields, in order: relay=' +
+      'the ' + key + ' mirror does not admit the host fields, in order: host=' +
         JSON.stringify(located.fields) + ' mirror=' + JSON.stringify(mirror[key]),
     );
     assert.equal(

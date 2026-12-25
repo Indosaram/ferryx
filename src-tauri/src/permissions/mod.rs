@@ -2,16 +2,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PermissionStatus {
-    Granted,
-    Denied,
-    NotDetermined,
-    Unsupported,
-    /// The OS manages this externally; Ferryx cannot query it authoritatively.
-    Unknown,
-}
+pub use crate::daemon::protocol::{DaemonPermissionsSnapshot, PermissionStatus};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -21,18 +12,6 @@ pub struct PermissionItemStatus {
     pub can_request: bool,
     pub can_open_settings: bool,
     pub description: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DaemonPermissionsSnapshot {
-    pub full_disk_access: PermissionStatus,
-    pub accessibility: PermissionStatus,
-    pub screen_recording: PermissionStatus,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bundle_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bundle_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

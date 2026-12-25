@@ -34,7 +34,7 @@ pub(crate) fn spawn(
     let _ = supervisor;
     // Subscribe before spawning, so a turn sent right after the generation opens is not missed.
     let events = ferryx_hub::supervisor_chat::chat_bus().subscribe();
-    tokio::spawn(forward(events, GatewaySink(Arc::downgrade(state))))
+    ferryx_foundation::task::spawn(forward(events, GatewaySink(Arc::downgrade(state))))
 }
 
 /// Where reply pushes go: the gateway's phone subscriptions, a recorder in tests.

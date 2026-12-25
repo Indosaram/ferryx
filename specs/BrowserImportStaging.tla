@@ -2,8 +2,8 @@
 (*
  * Ferryx Browser Import Staging & Ingest formal model.
  * Mirrors (post-#75/#84):
- *   - src-tauri/src/browser/import/staging.rs (StagingWriter: .partial -> rename .jsonl)
- *   - src-tauri/src/browser/import/ingest.rs (ingest_pending: shreds .partial only when
+ *   - crates/ferryx-browser/src/browser/import/staging.rs (StagingWriter: .partial -> rename .jsonl)
+ *   - crates/ferryx-browser/src/browser/import/ingest.rs (ingest_pending: shreds .partial only when
  *     pid != self.pid /\ !is_process_alive(pid))
  *)
 EXTENDS Naturals

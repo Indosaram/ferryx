@@ -473,7 +473,11 @@ pub(crate) mod tests {
 
     /// A hub with one owner and one project on one host.
     pub(crate) async fn owner_pool() -> SqlitePool {
-        let pool = crate::storage::memory().await.unwrap();
+        owner_pool_on(crate::storage::memory().await.unwrap()).await
+    }
+
+    /// [`owner_pool`] over a database the caller opened.
+    pub(crate) async fn owner_pool_on(pool: SqlitePool) -> SqlitePool {
         let identity = ensure_identity(&pool, OWNER).await.unwrap();
         let project = create_project(
             &pool,

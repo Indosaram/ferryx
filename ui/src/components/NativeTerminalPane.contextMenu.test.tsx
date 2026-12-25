@@ -12,7 +12,7 @@ import {
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn<(cmd: string, args?: any) => Promise<any>>(async () => undefined),
-  openContextMenu: vi.fn(async () => () => undefined),
+  openContextMenu: vi.fn<typeof import("../lib/contextMenu").openContextMenu>(async () => () => undefined),
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -38,7 +38,7 @@ vi.mock("../lib/contextMenu", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../lib/contextMenu")>();
   return {
     ...actual,
-    openContextMenu: (...args: any[]) => mocks.openContextMenu(...args),
+    openContextMenu: (...args: Parameters<typeof actual.openContextMenu>) => mocks.openContextMenu(...args),
   };
 });
 
@@ -60,12 +60,12 @@ function makeSession(id = "sess-ctx", backendSessionId = "backend-ctx"): Termina
   return {
     id,
     backendSessionId,
-    title: "zsh",
     cwd: "/tmp/project",
     workspaceId: "ws-1",
     worktreePath: "/tmp/project",
-    status: "running",
-  } as TerminalSession;
+    worktree: { wsId: "ws-1", slug: "main" },
+    lifecycle: "running",
+  };
 }
 
 describe("NativeTerminalPane context menu", () => {
@@ -144,12 +144,8 @@ describe("NativeTerminalPane context menu", () => {
     });
 
     await waitFor(() => expect(mocks.openContextMenu).toHaveBeenCalledTimes(1));
-    const [command, items, position, onAction] = mocks.openContextMenu.mock.calls[0] as [
-      string,
-      Array<{ kind: string; id?: string; label?: string; enabled?: boolean; checked?: boolean }>,
-      { x: number; y: number },
-      (id: string) => void,
-    ];
+    const [command, entries, position, onAction] = mocks.openContextMenu.mock.calls[0];
+    const items = entries.filter((entry) => entry.kind === "item");
     expect(command).toBe("cmd_native_terminal_context_menu");
     expect(position).toEqual({ x: 40, y: 20 });
     expect(items.find((i) => i.id === "link-open")?.label).toBe("Open Link");

@@ -441,7 +441,7 @@ pub async fn stage_git_guard(
     }
     let exe = std::env::current_exe().ok();
     let hooks_data_dir = data_dir.clone();
-    let mut staged = match crate::ipc::run_blocking(move || {
+    let mut staged = match ferryx_foundation::blocking::run_blocking(move || {
         Ok(stage_git_hooks_and_snapshot(
             &hooks_data_dir,
             exe.as_deref(),
@@ -459,7 +459,7 @@ pub async fn stage_git_guard(
         Ok(shim_dir) => {
             let path_var = std::env::var_os("PATH").unwrap_or_default();
             let lookup_dir = shim_dir.clone();
-            staged.real_git_path = match crate::ipc::run_blocking(move || {
+            staged.real_git_path = match ferryx_foundation::blocking::run_blocking(move || {
                 Ok(crate::daemon::git_shim_install::resolve_real_git(
                     &path_var,
                     &lookup_dir,
@@ -492,7 +492,7 @@ fn spawn_login_shell_path_check(inputs: crate::terminal::spawn_env::PaneEnvInput
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/bin/sh"));
     let inherited: Vec<(String, String)> = std::env::vars().collect();
-    drop(tokio::spawn(async move {
+    drop(ferryx_foundation::task::spawn(async move {
         match check_login_shell_path_order(shell, inherited, inputs).await {
             ShimPathStatus::InOrder { .. } => {
                 tracing::debug!("Login shell resolves git to the Ferryx shim")
@@ -1508,8 +1508,8 @@ mod p09_tests {
     #[tokio::test]
     async fn disabled_integration_skips_env_injection() {
         let setting = std::sync::Arc::new(AgentIntegration::in_memory(false));
-        let manager = crate::terminal::pty::PtyManager::new()
-            .with_agent_integration(std::sync::Arc::clone(&setting));
+        let manager =
+            crate::terminal::pty::PtyManager::new().with_agent_integration(setting.clone());
         let env = pane_env(&manager).await;
         assert!(
             env.contains("FERRYX_SESSION_ID="),

@@ -256,95 +256,16 @@ use super::reachability::{
     now_ms, HostReachability, ReachabilityBook, ReachabilitySink, ReachabilityState,
 };
 use crate::scoped_contracts::Epoch;
+pub use ferryx_daemon_client::paired_host::service::Result;
+pub use ferryx_daemon_client::paired_host::service::{
+    MigrationRequest, RedeemGrantRequest, Secret, ServiceError,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Secret(pub String);
-impl std::fmt::Debug for Secret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("[REDACTED]")
-    }
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct MigrationRequest {
-    pub relay_origin: String,
-    pub machine_id: String,
-    pub display_label: String,
-    pub device_token: Secret,
-}
-/// Redeems an account grant end-to-end encrypted: the relay only allocates the opaque
-/// session (with the account session token) and never sees the exchange or the token.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RedeemGrantRequest {
-    pub relay_origin: String,
-    pub machine_id: String,
-    pub display_label: String,
-    pub pairing_token: Secret,
-    pub machine_attach_public_key: String,
-    pub enrollment_epoch: String,
-    pub account_session_token: Secret,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ServiceError {
-    pub code: String,
-    pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub details: Option<Box<serde_json::Value>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub retryable: Option<bool>,
-}
-impl ServiceError {
-    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            code: code.into(),
-            message: message.into(),
-            details: None,
-            retryable: None,
-        }
-    }
-    pub fn with_details(mut self, details: Option<serde_json::Value>) -> Self {
-        self.details = details.map(Box::new);
-        self
-    }
-    pub fn with_retryable(mut self, retryable: bool) -> Self {
-        self.retryable = Some(retryable);
-        self
-    }
-    pub fn unavailable() -> Self {
-        InventoryError::Unavailable.into()
-    }
-    fn invalid() -> Self {
-        InventoryError::InvalidInput.into()
-    }
-}
-impl From<InventoryError> for ServiceError {
-    fn from(error: InventoryError) -> Self {
-        let (code, retryable) = match error {
-            InventoryError::InvalidInput => ("PAIRED_HOST_INVALID_INPUT", false),
-            InventoryError::StaleGeneration => ("PAIRED_HOST_STALE_GENERATION", true),
-            InventoryError::Unauthorized => ("PAIRED_HOST_UNAUTHORIZED", false),
-            InventoryError::MigrationPending => ("PAIRED_HOST_MIGRATION_PENDING", false),
-            InventoryError::InsecureRelay => ("PAIRED_HOST_INSECURE_RELAY", false),
-            _ => ("PAIRED_HOST_UNAVAILABLE", true),
-        };
-        Self {
-            code: code.into(),
-            message: error.to_string(),
-            details: None,
-            retryable: Some(retryable),
-        }
-    }
-}
-pub type Result<T> = std::result::Result<T, ServiceError>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -686,7 +607,7 @@ impl PairedHostService {
             + 'static,
     ) -> Result<T> {
         let inventory = Arc::clone(&self.inventory);
-        let (result, external) = crate::ipc::run_blocking(move || {
+        let (result, external) = ferryx_foundation::blocking::run_blocking(move || {
             let mut external = ExternalChange::default();
             let result = (|| {
                 let mut owner = inventory.lock().map_err(|_| InventoryError::Unavailable)?;
@@ -799,7 +720,7 @@ impl PairedHostService {
     /// beside it. `None` when the inventory lock is poisoned.
     pub(crate) async fn data_directory(&self) -> Option<PathBuf> {
         let inventory = Arc::clone(&self.inventory);
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             Ok(inventory.lock().ok().map(|owner| owner.directory.clone()))
         })
         .await

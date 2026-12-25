@@ -3,22 +3,13 @@
 //! name, and the drain that retires helpers owning no session. Remove this module in the release
 //! after.
 
-use crate::ipc::{IpcError, IpcErrorCode};
 use crate::ssh::direct;
 use crate::ssh::helper_runtime::hygiene::drain;
 use crate::ssh::runtime::{self, RemoteEnvironment, RemoteExecutor, RemotePlatform};
 use crate::ssh::SshHost;
-use serde::{Deserialize, Serialize};
+pub use ferryx_daemon_client::ssh::helper_setup::HelperLocation;
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use std::time::Duration;
-
-/// Where an earlier release installed a remote helper. Persisted SSH session descriptors still
-/// carry it, and their bridge reconnects to that helper until the session ends.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HelperLocation {
-    pub executable: String,
-    pub root: String,
-}
 
 /// Budget for each drain script: the survey asks every live helper for `pty.list` (bounded per
 /// helper on the host), the action waits for each stopped helper to exit.

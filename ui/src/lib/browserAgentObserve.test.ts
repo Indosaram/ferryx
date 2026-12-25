@@ -1,6 +1,6 @@
 // @vitest-environment node
 //
-// Runs the real agent page observer (src-tauri/src/browser/agent/observe.js) in a jsdom page
+// Runs the real agent page observer (crates/ferryx-browser/src/browser/agent/observe.js) in a jsdom page
 // the way the host does: `(<source>)(<op>)` evaluated as page script. Covers stable refs
 // across node replacement, a page that tampers with the globals the observer would otherwise
 // use, password values, frames, postcondition checks and the identity check before acting.
@@ -9,7 +9,7 @@ import { resolve } from "node:path";
 import { JSDOM } from "jsdom";
 import { describe, expect, it } from "vitest";
 
-const SOURCE = readFileSync(resolve(__dirname, "../../../src-tauri/src/browser/agent/observe.js"), "utf8");
+const SOURCE = readFileSync(resolve(__dirname, "../../../crates/ferryx-browser/src/browser/agent/observe.js"), "utf8");
 const KEY = "__ferryxAgentTest";
 const FIELDS = ["isolated", "max", "ref", "expect", "action", "check", "mode", "maxChars"] as const;
 
