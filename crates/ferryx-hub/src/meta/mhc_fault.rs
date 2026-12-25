@@ -10,6 +10,10 @@ use serde::Serialize;
 
 use crate::error::HubError;
 
+/// Starts the detail of a turn an engine restart interrupted, in the owner's language.
+pub(crate) const ENGINE_RESTARTED_PREFIX_KO: &str = "엔진이 재시작되어 작업이 중단됐습니다";
+pub(crate) const ENGINE_RESTARTED_PREFIX_EN: &str = "The engine restarted and interrupted the work";
+
 /// Longest free-text detail a fault keeps, in characters.
 pub const FAULT_DETAIL_MAX_CHARS: usize = 512;
 
