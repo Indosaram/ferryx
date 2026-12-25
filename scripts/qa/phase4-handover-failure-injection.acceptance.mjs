@@ -78,7 +78,7 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 // Constants pinned to real interfaces. Each names the item it mirrors; drift is a harness bug.
 // -------------------------------------------------------------------------------------------
 
-/** `daemon/protocol.rs`: DAEMON_PROTOCOL_VERSION under default features. */
+/** `ferryx-daemon-client` protocol.rs: DAEMON_PROTOCOL_VERSION under default features. */
 const DAEMON_PROTOCOL_VERSION = 6;
 /** `endpoint.rs` / `handover_socket.rs`: macOS `sun_path` budget, NUL excluded. */
 const MAX_SOCKET_PATH_BYTES = 103;

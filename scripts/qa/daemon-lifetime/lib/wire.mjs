@@ -1,5 +1,5 @@
 // Pure wire helpers: daemon data protocol v5 (JSON lines, serde tag "type", camelCase) and the
-// frozen control-v1 channel (src-tauri/src/daemon/control.rs, tests/fixtures/control-v1.json).
+// frozen control-v1 channel (crates/ferryx-daemon-protocol/src/control.rs, tests/fixtures/control-v1.json).
 
 export const DATA_PROTOCOL_VERSION = 6;
 export const CONTROL_SCHEMA = 1;

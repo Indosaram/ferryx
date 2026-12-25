@@ -16,7 +16,7 @@ workflows:
       vars:
         CARGO_INCREMENTAL: "0"
         CARGO_TERM_COLOR: always
-        # Pinned by src-tauri/build_ghostty.rs; any other version fails the gate.
+        # Pinned by src-tauri/native_terminal/build_ghostty.rs; any other version fails the gate.
         ZIG_VERSION: "0.17.0"
     # src-tauri/target is 4.7 GB, past Codemagic's 3 GB cache cap, so only the registry
     # and bun caches are kept; a cold compile is the accepted cost of a manual gate.
@@ -121,7 +121,7 @@ workflows:
         CARGO_PROFILE_RELEASE_STRIP: none
         CARGO_PROFILE_RELEASE_DEBUG: "1"
         FERRYX_FFMPEG_OPENH264: "0"
-        # Pinned by src-tauri/build_ghostty.rs; any other version fails the build.
+        # Pinned by src-tauri/native_terminal/build_ghostty.rs; any other version fails the build.
         ZIG_VERSION: "0.17.0"
         TARGET_TRIPLE: aarch64-apple-darwin
     cache:
