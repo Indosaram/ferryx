@@ -35,8 +35,16 @@ export function integrationTargets(meta, manifest) {
   return pkg.targets.filter(t => t.kind.includes("test")).map(t => ({
     name: t.name,
     missing: (t["required-features"] ?? []).filter(f => !features.includes(f)),
+    source: t.src_path,
     harness: manifest.test?.find(x => x.name === t.name)?.harness !== false,
   })).sort((a, b) => (a.name < b.name ? -1 : 1));
+}
+
+// Off Linux only the targets that compile something this OS alone has are run: their source gates an
+// item on it, outside not() and any(). The rest is the Linux run's, which lists them all.
+export function osOnly(source, platform) {
+  const gate = { darwin: 'target_os = "macos"', win32: "\\bwindows\\b" }[platform];
+  return !gate || new RegExp(`#!?\\[cfg(_attr)?\\((?![^\\]]*\\b(not|any)\\()[^\\]]*${gate}`).test(source);
 }
 
 export function shardOf(tests, shards, index) {
@@ -211,7 +219,8 @@ async function runNames(bin, tests, env) {
 // One compile per machine, of this slice's targets only: linked against ferryx_lib they are far too
 // big to ship in the bundle. The unit that merge() counts is the target.
 async function integration({ index, of }) {
-  const all = integrationTargets(metadata(), Bun.TOML.parse(readFileSync("src-tauri/Cargo.toml", "utf8")));
+  const all = integrationTargets(metadata(), Bun.TOML.parse(readFileSync("src-tauri/Cargo.toml", "utf8")))
+    .filter(t => osOnly(readFileSync(t.source, "utf8"), process.platform));
   const mine = shardOf(all, of, index), runnable = mine.filter(t => !t.missing.length);
   // Each target links all of ferryx_lib. Four links at once starved 16 GB GitHub runners until they
   // stopped answering, so a small machine builds two things at a time.

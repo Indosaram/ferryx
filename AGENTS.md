@@ -167,13 +167,13 @@ One command runs the whole gate for a pushed revision on GitHub-hosted runners, 
 ```bash
 bun scripts/test-fleet/fleet.mjs --ref <pushed-rev>          # whole Linux gate
 bun scripts/test-fleet/fleet.mjs --ref <rev> --only lib      # one job or group: clippy, check, <crate dir>, crates, fmt, ui, policy, lib
-bun scripts/test-fleet/fleet.mjs --ref <rev> --os windows --hosts 1   # library suite only; also --os darwin
+bun scripts/test-fleet/fleet.mjs --ref <rev> --os windows --hosts 1   # library suite and OS-only integration targets; also --os darwin
 bun scripts/test-fleet/fleet.mjs verdict <run-dir>           # print the verdict of a finished run again
 ```
 
 Needs: `bun`, a signed-in `gh`, the revision on a remote branch, the R2 keys (`SCCACHE_ENDPOINT`, `SCCACHE_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`; from the environment or `~/.config/sccache/s3.env`), the sandbox keys (`E2B_API_KEY`, `DAYTONA_API_KEY`, `DAYTONA_ALT_API_KEY`, `FREESTYLE_API_KEY`; from the environment or `~/.config/compute-secrets.env`) and, for host jobs, the roster `~/.config/ferryx/build-hosts`. Other options (defaults): `--gha 8`, `--hosts 1` (0 outside Linux), `--sandboxes e2b,daytona,daytona-alt,freestyle` or `none`, `--xeno 0`, `--shards 24`, `--batch 2`, `--host-jobs 3`, `--host-shards 8`, `--ttl 1800`, `--workflow-ref main` (the branch whose `farm-test.yml` is dispatched).
 
-The Linux jobs are `cargo clippy` and `cargo check --features server` of `src-tauri`, `cargo test` of each crate in `crates/split-crates.txt` and of `ferryx-hub`, `ferryx-rd` and `ferryx-core`, rustfmt, the UI build and tests, the policy checks, the `src-tauri --lib` suite in shards, and `src-tauri`'s integration test targets (from cargo metadata) in `--integration-jobs` slices, each compiled where it runs; ignored tests, targets whose required features are off and the renderer (real GPU) and omo CLI tests are listed by name as skipped. Every split crate is tested with the features `src-tauri` enables for it (`scripts/lib/crate-features.mjs`, which the CI loops over split crates use too).
+The Linux jobs are `cargo clippy` and `cargo check --features server` of `src-tauri`, `cargo test` of each crate in `crates/split-crates.txt` and of `ferryx-hub`, `ferryx-rd` and `ferryx-core`, rustfmt, the UI build and tests, the policy checks, the `src-tauri --lib` suite in shards, and `src-tauri`'s integration test targets (from cargo metadata) in `--integration-jobs` slices, each compiled where it runs; ignored tests, targets whose required features are off and the renderer (real GPU) and omo CLI tests are listed by name as skipped. With `--os darwin|windows` the integration slices keep only the targets whose root source gates an item on that OS (outside `not()`/`any()`), so what exists only there is listed, run and counted. Every split crate is tested with the features `src-tauri` enables for it (`scripts/lib/crate-features.mjs`, which the CI loops over split crates use too).
 
 ### What each machine class does
 

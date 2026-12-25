@@ -69,7 +69,7 @@
 //!   file instead of reporting a pass.
 //! * Off Darwin the module does not exist at all, so `--ignored` would select nothing and report
 //!   success. `real_launchd_cases_fail_rather_than_vanish_off_darwin` occupies that slot and fails
-//!   when selected, so the gate command in `.omo/evidence/supervisor/GATE-COMMAND.md` cannot pass
+//!   when selected, so the gate command in `docs/qa/supervisor-launchd-gate.md` cannot pass
 //!   empty on a host that has no launchd.
 //!
 //! Isolation is the same as everywhere else in this file plus two rules the ownership cases add:
@@ -2435,7 +2435,7 @@ fn the_real_launchd_cases_state_their_gate_and_the_command_file_exists() {
     );
     let command_file = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .map(|root| root.join(".omo/evidence/supervisor/GATE-COMMAND.md"));
+        .map(|root| root.join("docs/qa/supervisor-launchd-gate.md"));
     let path = command_file.expect("the repository root above src-tauri");
     // Asked means somebody intends to produce the gate's evidence from this tree, and the command
     // they must run is this file. Checked on every platform, not only on Darwin: off Darwin the
@@ -2469,7 +2469,7 @@ fn real_launchd_cases_fail_rather_than_vanish_off_darwin() {
     panic!(
         "the three launchd cases are compiled only for macOS, so `--ignored` selected none of them \
          and this {} run would have reported success having tested nothing. Run the Phase 2 launchd \
-         gate on a Darwin host - see .omo/evidence/supervisor/GATE-COMMAND.md",
+         gate on a Darwin host - see docs/qa/supervisor-launchd-gate.md",
         std::env::consts::OS
     );
 }
