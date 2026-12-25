@@ -761,6 +761,10 @@ async fn run(
         None if mentions.is_empty() => super::owner_commands::handle(pool, &owner.text).await,
         _ => None,
     };
+    let command = match command {
+        None if change.is_none() => super::owner_commands::stopped_notice(pool).await,
+        command => command,
+    };
     let (answer, evidence) = match (change, command) {
         (_, Some(reply)) => (reply, Vec::new()),
         (Some(change), None) => apply_rule_change(ctx, &owner, change).await?,

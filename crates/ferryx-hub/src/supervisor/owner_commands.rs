@@ -121,6 +121,17 @@ pub async fn is_stopped(pool: &SqlitePool) -> Result<bool> {
     )
 }
 
+/// The reply to an ordinary app message under a stop, in place of a turn that cannot start.
+pub async fn stopped_notice(pool: &SqlitePool) -> Option<String> {
+    // An unreadable stop state leaves the message to the turn, which reports the failure.
+    is_stopped(pool).await.unwrap_or(false).then(|| {
+        crate::locale::text(
+            "모두 멈춘 상태라 이 메시지는 처리하지 않았습니다. '재개'라고 한 뒤 다시 보내 주세요.",
+            "Everything is stopped, so this message was not handled. Say 'resume', then send it again.",
+        )
+    })
+}
+
 /// Work that is running now: hub runs and terminal workers with a dispatch in flight.
 pub async fn live_runs(pool: &SqlitePool) -> Result<i64> {
     Ok(sqlx::query_scalar(
@@ -479,6 +490,7 @@ mod tests {
         assert!(handle(&pool, "resume").await.is_none());
         assert!(handle(&pool, "stop everything").await.is_some());
         assert!(is_stopped(&pool).await.unwrap());
+        assert!(stopped_notice(&pool).await.is_some());
         assert!(usage_limits::may_start(&pool, "r2")
             .await
             .unwrap()
@@ -502,6 +514,7 @@ mod tests {
         assert_eq!(states, ["stopped", "queued"]);
         assert!(handle(&pool, "resume").await.is_some());
         assert!(!is_stopped(&pool).await.unwrap());
+        assert!(stopped_notice(&pool).await.is_none());
         assert_eq!(usage_limits::may_start(&pool, "r2").await.unwrap(), None);
         assert!(!crate::control::is_paused(&pool).await.unwrap());
         assert_eq!(
