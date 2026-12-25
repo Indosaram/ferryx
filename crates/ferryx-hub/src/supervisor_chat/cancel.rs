@@ -596,7 +596,7 @@ static STREAM_REPLAY: crate::running_bot::BotSlot<Arc<StreamReplayStore>> =
 
 /// Returns the active bot's [`StreamReplayStore`].
 pub fn stream_replay_store() -> Arc<StreamReplayStore> {
-    STREAM_REPLAY.with(Arc::clone)
+    STREAM_REPLAY.with(|store| Arc::clone(store))
 }
 
 /// Resumes `thread_id`'s live frame ring from the active bot's [`StreamReplayStore`].

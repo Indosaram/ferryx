@@ -1116,7 +1116,7 @@ static CHAT_TURN_DRAIN: crate::running_bot::BotSlot<Arc<ChatTurnDrain>> =
     crate::running_bot::BotSlot::new();
 
 fn current_drain() -> Arc<ChatTurnDrain> {
-    CHAT_TURN_DRAIN.with(Arc::clone)
+    CHAT_TURN_DRAIN.with(|drain| Arc::clone(drain))
 }
 
 /// Waits up to `timeout` for every in-flight supervisor chat turn of the active bot to finish
