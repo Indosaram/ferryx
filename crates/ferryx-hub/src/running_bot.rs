@@ -284,7 +284,7 @@ impl<T> BotSlot<T> {
             }
         };
         if created {
-            let erased: Arc<dyn EvictableSlot> = Arc::clone(&arc);
+            let erased: Arc<dyn EvictableSlot> = Arc::clone(&arc) as Arc<dyn EvictableSlot>;
             register_slot(Arc::downgrade(&erased));
         }
         arc

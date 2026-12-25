@@ -1092,7 +1092,7 @@ async fn settle_turn_task(
             cancel::stream_replay_store().finish_after_persist(
                 &thread_id,
                 Some(ops::ChatEvent::TurnError {
-                    thread_id,
+                    thread_id: thread_id.clone(),
                     parent_thread_id,
                     turn_id: Some(turn_id),
                     request_id: Some(request_id),
