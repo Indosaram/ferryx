@@ -22,9 +22,10 @@ use super::sys::types::{
     GHOSTTY_POINT_TAG_SCREEN, GHOSTTY_SEARCH_DATA_MATCHES, GHOSTTY_SEARCH_OPT_NEEDLE,
 };
 
-/// True for the cells a wide glyph leaves without text: the one after it, and the last
-/// column of a row whose next glyph did not fit and wrapped.
-fn is_wide_spacer(grid_ref: &GhosttyGridRef) -> Result<bool, NativeTerminalError> {
+/// Whether a cell holds a narrow or wide glyph, or is one of the cells a wide glyph leaves
+/// without text: the one after it (tail), and the last column of a row whose next glyph did
+/// not fit and wrapped (head).
+pub fn cell_wide(grid_ref: &GhosttyGridRef) -> Result<CellWide, NativeTerminalError> {
     let mut cell: GhosttyCell = 0;
     // SAFETY: Category: Foreign Cell Extraction.
     // Invariant: grid_ref is fresh and valid until the next mutation; cell is writable stack storage.
@@ -41,10 +42,7 @@ fn is_wide_spacer(grid_ref: &GhosttyGridRef) -> Result<bool, NativeTerminalError
         )
     };
     NativeTerminalError::from_c_result(result, "ghostty_cell_get(Wide)")?;
-    Ok(matches!(
-        CellWide::try_from(wide)?,
-        CellWide::SpacerTail | CellWide::SpacerHead
-    ))
+    CellWide::try_from(wide)
 }
 
 /// Read the grapheme cluster rendered by a single screen-coordinate cell.
@@ -77,7 +75,10 @@ pub fn screen_cell_text(
         other => other?,
     }
     if required == 0 {
-        if is_wide_spacer(&grid_ref)? {
+        if matches!(
+            cell_wide(&grid_ref)?,
+            CellWide::SpacerTail | CellWide::SpacerHead
+        ) {
             return Ok(String::new());
         }
         return Ok(" ".to_string());

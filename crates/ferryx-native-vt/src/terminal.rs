@@ -1618,6 +1618,12 @@ mod tests {
         press: u16,
         drag: u16,
     ) -> Option<String> {
+        double_clicked_terminal(cols, line, press, drag)
+            .selection_text()
+            .expect("query selection text")
+    }
+
+    fn double_clicked_terminal(cols: u16, line: &str, press: u16, drag: u16) -> NativeTerminal {
         let mut terminal = NativeTerminal::new(cols, 24).expect("create native terminal");
         terminal
             .feed(format!("{line}\r\n").as_bytes())
@@ -1652,7 +1658,7 @@ mod tests {
                 })
                 .expect("double click gesture");
         }
-        terminal.selection_text().expect("query selection text")
+        terminal
     }
 
     #[test]
@@ -1686,13 +1692,13 @@ mod tests {
 
     #[test]
     fn native_terminal_double_click_selects_urls_containing_wide_glyphs() {
-        // Column 30 is the first cell of the glyph after "/wiki/".
+        // Columns 30 and 31 are the two cells of the glyph after "/wiki/".
         for url in [
             "https://ko.wikipedia.org/wiki/한국",
             "https://ko.wikipedia.org/wiki/분류:대한민국",
             "https://ja.wikipedia.org/wiki/サーバー",
         ] {
-            for col in [10, 30] {
+            for col in [10, 30, 31] {
                 assert_eq!(
                     double_click_with_motion(&format!("{url} x"), col, col).as_deref(),
                     Some(url),
@@ -1722,11 +1728,32 @@ mod tests {
         let url = "https://ko.wikipedia.org/wiki/한국";
         // At 31 columns the first wide glyph does not fit and leaves a blank last column;
         // at 32 the wrap falls between the two glyphs.
-        for cols in [31, 32] {
+        for (cols, col) in [(31, 10), (31, 30), (32, 10), (32, 31)] {
             assert_eq!(
-                double_click_with_motion_at_width(cols, &format!("{url} x"), 10, 10).as_deref(),
+                double_click_with_motion_at_width(cols, &format!("{url} x"), col, col).as_deref(),
                 Some(url),
-                "{cols} columns"
+                "double click on column {col} of {cols}"
+            );
+        }
+        // The blank last column belongs to the particle that wrapped, not to the URL before it.
+        assert_eq!(
+            double_click_with_motion_at_width(24, "https://ferryx.dev/docs에서 x", 10, 10)
+                .as_deref(),
+            Some("https://ferryx.dev/docs")
+        );
+    }
+
+    #[test]
+    fn native_terminal_double_click_covers_both_cells_of_a_final_wide_glyph() {
+        for (line, expected) in [
+            ("https://ko.wikipedia.org/wiki/한국 x", (0, 0, 33, 0)),
+            ("https://ferryx.dev/docs에서 x", (0, 0, 22, 0)),
+        ] {
+            let terminal = double_clicked_terminal(80, line, 10, 10);
+            assert_eq!(
+                terminal.selection_range().unwrap(),
+                Some(expected),
+                "{line:?}"
             );
         }
     }

@@ -9,7 +9,8 @@ use regex::Regex;
 use super::error::NativeTerminalError;
 use super::guards::{SelectionGestureEventGuard, SelectionGestureGuard};
 use super::mouse::{MouseAction, MouseButton, MouseEvent};
-use super::search::screen_cell_text;
+use super::search::{cell_wide, screen_cell_text};
+use super::snapshot::CellWide;
 use super::sys::ffi::{
     ghostty_free, ghostty_grid_ref_hyperlink_uri, ghostty_grid_ref_row, ghostty_row_get,
     ghostty_selection_gesture_event, ghostty_selection_gesture_event_new,
@@ -407,13 +408,16 @@ fn url_selection_at(
         &grid_ref,
         "ghostty_terminal_point_from_grid_ref(UrlSpanPressed)",
     )?;
+    // A spacer carries no text of its own: a press on it belongs to its wide glyph.
+    let pressed_cell = match cell_wide(&grid_ref)? {
+        CellWide::SpacerTail => (pressed.x.saturating_sub(1), pressed.y),
+        CellWide::SpacerHead => (0, pressed.y.saturating_add(1)),
+        CellWide::Narrow | CellWide::Wide => (pressed.x, pressed.y),
+    };
     let Some((text, positions)) = logical_line_cells(handle, grid_ref)? else {
         return Ok(None);
     };
-    let Some(pressed_index) = positions
-        .iter()
-        .position(|&(col, row)| col == pressed.x && row == pressed.y)
-    else {
+    let Some(pressed_index) = positions.iter().position(|&cell| cell == pressed_cell) else {
         return Ok(None);
     };
 
@@ -422,11 +426,16 @@ fn url_selection_at(
     };
     let (start_col, start_row) = positions[span_start];
     let (end_col, end_row) = positions[span_end - 1];
+    let mut end = screen_ref(handle, end_col, end_row)?;
+    if cell_wide(&end)? == CellWide::Wide {
+        // The selection covers both cells of a final wide glyph.
+        end = screen_ref(handle, end_col + 1, end_row)?;
+    }
 
     Ok(Some(GhosttySelection {
         size: std::mem::size_of::<GhosttySelection>(),
         start: screen_ref(handle, start_col, start_row)?,
-        end: screen_ref(handle, end_col, end_row)?,
+        end,
         rectangle: false,
     }))
 }
