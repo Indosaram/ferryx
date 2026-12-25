@@ -1,7 +1,7 @@
 //! The pull request a lane's branch has open, read from an already authenticated `gh`.
 //!
-//! Read only, by construction: this module can construct exactly one `gh` argument vector,
-//! `pr view`, which `crates/ferryx-hub/src/effect.rs:1187` classifies as `Effect::Read`. It never
+//! Read only, by construction: the only `gh` command this module can construct is `pr view`,
+//! which `crates/ferryx-hub/src/effect.rs:1187` classifies as `Effect::Read`. It never
 //! issues `pr create`, `pr merge`, `pr close`, `pr ready`, `pr review`, `gh api`, or any other
 //! mutating command, so it cannot reach the `Effect::VcsProtected` gate at `effect.rs:1228`.
 //! A merged PR is only ever *observed* again: when the owner merges through their own shell, the
@@ -42,6 +42,12 @@ const GH_DRAIN_GRACE: Duration = Duration::from_secs(5);
 /// The `--json` field list. Every name is a field `gh pr view` documents.
 const PR_JSON_FIELDS: &str =
     "number,state,url,title,headRefName,headRefOid,statusCheckRollup,isDraft";
+/// [`PR_JSON_FIELDS`] for a token that may read pull requests but not checks: `gh` fails the whole
+/// read when one field is refused.
+const PR_JSON_FIELDS_NO_CHECKS: &str = "number,state,url,title,headRefName,headRefOid,isDraft";
+
+/// The code of a read GitHub refused because the token lacks a permission for part of it.
+const GH_RESOURCE_NOT_ACCESSIBLE: &str = "GH_RESOURCE_NOT_ACCESSIBLE";
 
 /// The Tauri command's request body. Only the command takes one: the hub's sync reads from a lane
 /// directory through [`GhPrSource`] and never builds this.
@@ -288,8 +294,9 @@ pub(crate) fn validate_branch(raw: &str) -> Result<String, IpcError> {
 ///
 /// `pr view` is in the `Effect::Read` set (`effect.rs:1187`). There is no other argv in this
 /// module: no `pr merge`, `pr close`, `pr create`, `pr edit`, `pr ready`, `pr review`, and no
-/// `gh api`.
-fn gh_pr_view_args(target: &PrTarget) -> Vec<String> {
+/// `gh api`. Only `json_fields` varies, between [`PR_JSON_FIELDS`] and
+/// [`PR_JSON_FIELDS_NO_CHECKS`].
+fn gh_pr_view_args(target: &PrTarget, json_fields: &str) -> Vec<String> {
     vec![
         "pr".to_string(),
         "view".to_string(),
@@ -297,17 +304,27 @@ fn gh_pr_view_args(target: &PrTarget) -> Vec<String> {
         "--repo".to_string(),
         target.repository.full_name(),
         "--json".to_string(),
-        PR_JSON_FIELDS.to_string(),
+        json_fields.to_string(),
     ]
 }
 
 fn fetch_pr(program: &Path, target: &PrTarget) -> Result<Option<LanePullRequestView>, IpcError> {
-    let stdout = match run_gh(
-        program,
-        &gh_pr_view_args(target),
-        PR_TIMEOUT,
-        PR_MAX_STDOUT_BYTES,
-    )? {
+    let read = |json_fields| {
+        run_gh(
+            program,
+            &gh_pr_view_args(target, json_fields),
+            PR_TIMEOUT,
+            PR_MAX_STDOUT_BYTES,
+        )
+    };
+    let outcome = match read(PR_JSON_FIELDS) {
+        // The checks may be all the token cannot read; the pull request itself still counts.
+        Err(error) if error.code == IpcErrorCode::Custom(GH_RESOURCE_NOT_ACCESSIBLE.into()) => {
+            read(PR_JSON_FIELDS_NO_CHECKS)?
+        }
+        outcome => outcome?,
+    };
+    let stdout = match outcome {
         GhOutcome::NoPullRequest => return Ok(None),
         GhOutcome::Stdout(stdout) => stdout,
     };
@@ -663,8 +680,13 @@ fn classify_gh_failure(stderr: &str, repository: &str) -> IpcError {
             "The GitHub CLI failed to read the pull request.",
         );
     }
+    let code = if mentions(&["resource not accessible"]) {
+        IpcErrorCode::Custom(GH_RESOURCE_NOT_ACCESSIBLE.into())
+    } else {
+        IpcErrorCode::InternalError
+    };
     IpcError::new(
-        IpcErrorCode::InternalError,
+        code,
         format!("The GitHub CLI failed to read the pull request: {detail}"),
     )
 }
@@ -813,12 +835,13 @@ pub(crate) mod tests {
         }
     }
 
-    /// The one argv this module can build. If a future edit adds a second one, this assertion and
-    /// the absence of any other `vec![` argv in the module are what the read-only claim rests on.
+    /// The one argv this module can build, for either field list. If a future edit adds a second
+    /// one, this assertion and the absence of any other `vec![` argv in the module are what the
+    /// read-only claim rests on.
     #[test]
     fn gh_arguments_are_a_fixed_read_only_array() {
         assert_eq!(
-            gh_pr_view_args(&target("lane/ledger")),
+            gh_pr_view_args(&target("lane/ledger"), PR_JSON_FIELDS),
             vec![
                 "pr",
                 "view",
@@ -833,7 +856,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_argument_array_never_carries_a_mutating_pr_subcommand() {
-        let args = gh_pr_view_args(&target("lane/ledger"));
+        let args = gh_pr_view_args(&target("lane/ledger"), PR_JSON_FIELDS);
         assert_eq!(args[0], "pr");
         assert_eq!(args[1], "view");
         for forbidden in [
@@ -852,7 +875,7 @@ pub(crate) mod tests {
     #[test]
     fn the_argument_array_classifies_as_read_in_the_hub_effect_gate() {
         let mut argv = vec!["gh".to_string()];
-        argv.extend(gh_pr_view_args(&target("lane/ledger")));
+        argv.extend(gh_pr_view_args(&target("lane/ledger"), PR_JSON_FIELDS));
         assert_eq!(
             ferryx_hub::effect::classify_argv(&argv, None).effect,
             ferryx_hub::effect::Effect::Read,
@@ -1146,6 +1169,62 @@ pub(crate) mod tests {
                     .state,
                 "merged"
             );
+        }
+
+        const CHECKS_REFUSED: &str = "GraphQL: Resource not accessible by personal access token \
+            (repository.pullRequest.statusCheckRollup.contexts)";
+
+        /// A `gh` that logs one line per call and refuses with `stderr` any call whose arguments
+        /// match the shell pattern `refused`; every other call answers with a merged PR.
+        fn refusing_gh(dir: &Path, log: &Path, refused: &str, stderr: &str) -> PathBuf {
+            let body = format!(
+                "echo call >> {}\ncase \"$*\" in {refused}) echo '{stderr}' >&2; exit 1;; esac\n\
+                 cat <<'FERRYX_FIXTURE'\n{}\nFERRYX_FIXTURE\n",
+                log.display(),
+                pr_json("MERGED", "lane/ledger")
+            );
+            fixture_gh(dir, &body, None)
+        }
+
+        fn calls(log: &Path) -> usize {
+            std::fs::read_to_string(log).unwrap().lines().count()
+        }
+
+        /// A fine-grained token without the checks permission still reads the PR and its merge.
+        #[test]
+        fn a_token_that_cannot_read_checks_still_reads_the_pull_request() {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("calls.txt");
+            let gh = refusing_gh(dir.path(), &log, "*statusCheckRollup*", CHECKS_REFUSED);
+            let pr = fetch_pr(&gh, &target("lane/ledger")).unwrap().unwrap();
+            assert_eq!(pr.state, "merged");
+            assert_eq!(pr.checks_state, None);
+            assert_eq!(calls(&log), 2);
+        }
+
+        #[test]
+        fn a_refused_read_is_repeated_once_and_other_failures_are_not() {
+            for (stderr, code, expected_calls) in [
+                (
+                    CHECKS_REFUSED,
+                    IpcErrorCode::Custom(GH_RESOURCE_NOT_ACCESSIBLE.into()),
+                    2,
+                ),
+                (
+                    "GraphQL: Something went wrong",
+                    IpcErrorCode::InternalError,
+                    1,
+                ),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let log = dir.path().join("calls.txt");
+                let gh = refusing_gh(dir.path(), &log, "*", stderr);
+                assert_eq!(
+                    fetch_pr(&gh, &target("lane/ledger")).unwrap_err().code,
+                    code
+                );
+                assert_eq!(calls(&log), expected_calls, "{stderr}");
+            }
         }
 
         #[test]
