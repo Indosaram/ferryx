@@ -1,10 +1,10 @@
 use super::*;
-use ferryx_remote_core::test_support::make_delayed_mux;
 use axum::{
     http::StatusCode,
     routing::{get, post},
     Json, Router,
 };
+use ferryx_remote_core::test_support::make_delayed_mux;
 
 fn attempt(base_url: String) -> DirectAttempt {
     DirectAttempt {

@@ -91,10 +91,11 @@ pub async fn start_static(
     cert_path: PathBuf,
     key_path: PathBuf,
 ) -> Result<TlsAcceptorMode, String> {
-    let (files, config) =
-        ferryx_foundation::task::spawn_blocking(move || CertificateFiles::open(cert_path, key_path))
-            .await
-            .map_err(|err| format!("TLS setup task failed: {err}"))??;
+    let (files, config) = ferryx_foundation::task::spawn_blocking(move || {
+        CertificateFiles::open(cert_path, key_path)
+    })
+    .await
+    .map_err(|err| format!("TLS setup task failed: {err}"))??;
     let (current, served) = watch::channel(config);
     ferryx_foundation::task::spawn(reload_certificate(files, current));
     Ok(TlsAcceptorMode::Static(served))

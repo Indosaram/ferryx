@@ -25,14 +25,14 @@
 //! across active channels so one busy terminal cannot stall another pane's input or HTTP RPC.
 
 use crate::attached_via::DialedVia;
-use ferryx_attach_core::crypto::{
-    read_frame_or_end, write_frame, AttachError, SecureStream, MAX_ATTACH_FRAME,
-};
 use crate::resume_pipe::{
     is_valid_resume_id, Attachment, AttachmentExit, ResumeIo, ResumeOwner, ResumePipe,
     ResumeRefusal, ResumeRegistry, ResumeState,
 };
 use crate::session_transport::proxy_secure_to_gateway;
+use ferryx_attach_core::crypto::{
+    read_frame_or_end, write_frame, AttachError, SecureStream, MAX_ATTACH_FRAME,
+};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;

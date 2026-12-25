@@ -1,7 +1,5 @@
 use super::*;
-use crate::relay_mux::{
-    self, DirectPromotionAction, MuxKey, MuxLane, OpenChannelOutcome,
-};
+use crate::relay_mux::{self, DirectPromotionAction, MuxKey, MuxLane, OpenChannelOutcome};
 use ferryx_attach_core::crypto::AttachInitiator;
 use ferryx_attach_core::identity::AttachIdentity;
 use ferryx_remote_core::relay_mux::{RelayMuxStream, ResumeDenial, ResumeHost};
