@@ -43,18 +43,21 @@ pub(crate) fn samples_duration(samples: usize) -> Duration {
 /// Called by a sink's device callback before it takes `requested` samples:
 /// keeps the backlog it leaves behind bounded. The mixer and the device run at
 /// the same rate, so whatever queued up while nothing was recording would
-/// otherwise delay every later block for as long as the sink lives.
+/// otherwise delay every later block for as long as the sink lives. Returns
+/// whether it dropped anything, which leaves a step in the audio.
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
-pub(crate) fn discard_backlog(consumer: &mut rtrb::Consumer<f32>, requested: usize) {
+pub(crate) fn discard_backlog(consumer: &mut rtrb::Consumer<f32>, requested: usize) -> bool {
     let queued = consumer.slots();
     // Two blocks of slack absorb the phase between the mixer's tick and the
     // device's cycle; past that the oldest audio goes, down to one block.
     if queued <= requested + 2 * MIC_BLOCK_SAMPLES {
-        return;
+        return false;
     }
-    if let Ok(stale) = consumer.read_chunk(queued - requested - MIC_BLOCK_SAMPLES) {
-        stale.commit_all();
-    }
+    let Ok(stale) = consumer.read_chunk(queued - requested - MIC_BLOCK_SAMPLES) else {
+        return false;
+    };
+    stale.commit_all();
+    true
 }
 
 /// How long a block written behind `queued` samples waits for a device that
@@ -86,7 +89,8 @@ pub(crate) const RING_SAMPLES: usize = 2 * MAX_CYCLE_SAMPLES + 4 * MIC_BLOCK_SAM
 /// short.
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 const JITTER_MARGIN_SAMPLES: usize = 48;
-/// Fade into and out of a gap: 1 ms, so a gap never starts or ends with a step.
+/// Fade into and out of a gap, and across audio dropped while playing: 1 ms, so
+/// neither leaves a step.
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 const FADE_SAMPLES: usize = 48;
 
@@ -102,6 +106,10 @@ pub(crate) struct SinkFeed {
     last: f32,
     /// Silent samples since `last`, saturating at the end of the fade.
     faded_out: usize,
+    /// The last sample played before the backlog was trimmed, and how many
+    /// samples still blend from it into the audio that was kept.
+    splice_from: f32,
+    splice_left: usize,
     underruns: Arc<AtomicU64>,
     cycle: Arc<AtomicUsize>,
     /// Set by [`write_block`] when it had to drop a block.
@@ -142,12 +150,18 @@ impl SinkFeed {
             }
             self.primed = false;
         }
-        discard_backlog(consumer, frames);
+        // A device clock slower than the mixer's gets here every so often in the
+        // middle of playback. After silence the fade in already hides the step.
+        if discard_backlog(consumer, frames) && self.primed && self.faded_out == 0 {
+            self.splice_from = self.last;
+            self.splice_left = FADE_SAMPLES;
+        }
         let queued = consumer.slots();
         if !self.primed && queued >= frames {
             self.primed = true;
             self.margin = JITTER_MARGIN_SAMPLES;
             self.faded_in = 0;
+            self.splice_left = 0;
         }
         let mut written = 0;
         if self.primed {
@@ -165,7 +179,10 @@ impl SinkFeed {
                 let Ok(sample) = consumer.pop() else { break };
                 let gain = self.faded_in as f32 / FADE_SAMPLES as f32;
                 self.faded_in = (self.faded_in + 1).min(FADE_SAMPLES);
-                self.last = sample * gain;
+                let kept = sample * gain;
+                let blend = self.splice_left as f32 / FADE_SAMPLES as f32;
+                self.splice_left = self.splice_left.saturating_sub(1);
+                self.last = kept + (self.splice_from - kept) * blend;
                 self.faded_out = 0;
                 put(self.last);
                 written += 1;
@@ -582,6 +599,28 @@ mod tests {
             "{}",
             consumer.slots()
         );
+    }
+
+    #[test]
+    fn mic_sink_blends_over_a_backlog_dropped_while_playing() {
+        let (mut producer, mut consumer) = rtrb::RingBuffer::new(RING_SAMPLES);
+        let mut feed = SinkFeed::default();
+        let overflowed = feed.overflowed();
+        write_block(&mut producer, &[0.5; MIC_BLOCK_SAMPLES], &overflowed);
+        let before = cycle_of(&mut feed, &mut consumer);
+        assert_eq!(before[255], 0.5);
+        // The trim takes the rest of the first block and part of these, so the
+        // two levels meet at the start of the next cycle.
+        for _ in 0..3 {
+            write_block(&mut producer, &[-0.5; MIC_BLOCK_SAMPLES], &overflowed);
+        }
+        let after = cycle_of(&mut feed, &mut consumer);
+        assert_eq!(consumer.slots(), MIC_BLOCK_SAMPLES);
+        let step = largest_step(&[&before[255..], &after[..]].concat());
+        assert!(step <= 1.0 / 48.0 + 1e-6, "step {step}");
+        // The audio goes on without a gap.
+        assert!(after[48..].iter().all(|&s| s == -0.5), "{after:?}");
+        assert_eq!(feed.underruns().load(Ordering::Relaxed), 0);
     }
 
     #[test]
