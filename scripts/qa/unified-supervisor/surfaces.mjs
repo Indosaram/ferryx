@@ -157,7 +157,7 @@ async function runSurfacesWith(ctx, stub) {
   ctx.assert('machine-enrolled-in-account', approved.status === 200 && loginExit.code === 0, { approveStatus: approved.status, exit: loginExit.code });
 
   // 4. The isolated daemon in relay mode with agent control on; the hub runs the dispatcher.
-  const daemon = await ctx.startDaemon({ env, deadlineMs: 60_000 });
+  await ctx.startDaemon({ env, deadlineMs: 60_000 });
   const engine = await awaitEngine(ctx, env, 'surfaces-ready', (json) => json?.engine?.state === 'ready' && json?.hubOpen === true, 120_000);
   ctx.assert('engine-ready', engine?.engine?.state === 'ready', { engine });
   const registered = await exchange('register-workspace', { type: 'registerWorkspace', workspaceId: WORKSPACE_ID, repoRoot: realpathSync(workspaceRoot) });

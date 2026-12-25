@@ -756,6 +756,11 @@ async function openChatPage(ctx, host, session, options) {
     }));
     localStorage.setItem("ferryx_device_id_" + seed.hostId, seed.deviceId);
   }, { hostId: host.id, base: apiBase, token, deviceId: host.id + "-device" });
+  // The gateway serves no client: its files come from the candidate build, everything else from the gateway.
+  const clientFile = (url) => (url.origin === new URL(entryUrl).origin
+    ? join(ctx.candidateRaw.uiDist, url.pathname === "/" ? "index.html" : url.pathname) : null);
+  await context.route((url) => { const file = clientFile(url); return file !== null && existsSync(file); },
+    (route) => route.fulfill({ path: clientFile(new URL(route.request().url())) }));
   const page = await context.newPage();
   page.setDefaultTimeout(ctx.args.timeoutMs);
   const pageErrors = [];
