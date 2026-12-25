@@ -12,7 +12,7 @@
 #[cfg(feature = "desktop")]
 pub mod attach;
 pub mod authority;
-mod catalog;
+use ferryx_browser::browser::agent::catalog;
 #[cfg(all(
     feature = "desktop",
     any(target_os = "windows", target_os = "macos", target_os = "linux")
@@ -35,18 +35,18 @@ pub mod client;
     any(target_os = "windows", target_os = "macos", target_os = "linux")
 ))]
 mod fake_cdp;
-pub mod grants;
+pub use ferryx_browser::browser::agent::grants;
 pub use ferryx_browser::browser::agent::limits;
 pub mod mcp;
 pub mod mcp_registration;
 #[cfg(feature = "desktop")]
-pub mod observe;
+pub use ferryx_browser::browser::agent::observe;
 #[cfg(feature = "desktop")]
 pub mod page;
 pub mod pipe;
 pub(crate) mod platform;
 mod policy;
-mod protocol;
+use ferryx_browser::browser::agent::protocol;
 pub use ferryx_browser::browser::agent::redact;
 pub mod repl;
 #[cfg(feature = "desktop")]

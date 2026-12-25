@@ -1,6 +1,9 @@
+use crate::daemon::instance_lock::DaemonLockFiles;
 use crate::daemon::manifest::{HandoverManifest, HandoverRoute};
-use crate::daemon::server::{get_runtime_dir, DaemonLockFiles};
 use crate::terminal::TerminalService;
+pub(crate) use ferryx_daemon_client::daemon::handover::COMMIT_DRAIN_DEADLINE;
+pub(crate) use ferryx_daemon_client::daemon::handover::HANDOVER_BUSY;
+use ferryx_foundation::runtime_paths::get_runtime_dir;
 use parking_lot::{Mutex, RwLock};
 use std::fs;
 #[cfg(unix)]
@@ -70,18 +73,6 @@ pub(crate) fn upgrade_action(
     }
 }
 
-/// Stable prefix of every refusal produced by the spawn/handover gate: the token
-/// `retain_spawn_owner` returns to a spawn that arrives while a handover is prepared, and
-/// the token `prepare_handover`, `commit_handover_v4` and `commit_handover_v5` return
-/// while a spawn is in flight.
-///
-/// The token is the caller's retry signal, so it is part of the contract: the gate reopens
-/// as soon as the last in-flight spawn's `SpawnOwnerGuard` drops, and a caller that
-/// receives the refusal must retry rather than read it as a structural handover failure.
-/// Every refusal also names the guard identity (the handover status, or the in-flight
-/// spawn count), so a blocked handover is observable instead of a bare token.
-pub(crate) const HANDOVER_BUSY: &str = "HANDOVER_BUSY";
-
 /// Answer of a committed predecessor to a request for a local session it transferred to its
 /// successor (todo 8): the successor is that session's only owner.
 pub(crate) const SESSION_NOT_OWNED: &str = "SESSION_NOT_OWNED";
@@ -126,9 +117,6 @@ impl HandoverStatus {
         }
     }
 }
-
-/// Bounded wait for in-flight requests to finish before a commit decision is written.
-pub(crate) const COMMIT_DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Bounded wait of a committed v5 predecessor for its CommitHandoverOk to be written (after the
 /// transferred sessions, revocations and the vault writer were released) before it exits.
@@ -229,9 +217,7 @@ mod upgrade_action_tests {
     /// Restores the previous flag value on drop, including while unwinding from a panic.
     #[cfg(unix)]
     struct V5EnvGuard {
-        /// Held while this guard owns the lock; `None` when the caller already holds it (see
-        /// `set_locked`), which keeps the guard usable inside a fully serialized test body.
-        _serialized: Option<std::sync::MutexGuard<'static, ()>>,
+        _serialized: std::sync::MutexGuard<'static, ()>,
         previous: Option<std::ffi::OsString>,
     }
 
@@ -241,19 +227,6 @@ mod upgrade_action_tests {
             let serialized = V5_ENV_LOCK
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            Self::install(Some(serialized), value)
-        }
-
-        /// Installs `value` assuming the caller already holds `V5_ENV_LOCK`. Used by tests that must
-        /// keep the lock across their own read/assert/restore so no other env test can interleave.
-        fn set_locked(value: Option<&str>) -> Self {
-            Self::install(None, value)
-        }
-
-        fn install(
-            serialized: Option<std::sync::MutexGuard<'static, ()>>,
-            value: Option<&str>,
-        ) -> Self {
             let previous = std::env::var_os("FERRYX_HANDOVER_V5");
             match value {
                 Some(value) => std::env::set_var("FERRYX_HANDOVER_V5", value),
@@ -278,14 +251,11 @@ mod upgrade_action_tests {
 
     #[cfg(unix)]
     #[test]
-    fn absent_flag_enables_v5_ownership_transfer() {
-        let _env = V5EnvGuard::set(None);
-        assert!(is_v5_ownership_transfer_enabled());
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn explicit_zero_or_false_opts_out_to_legacy_routing() {
+        {
+            let _env = V5EnvGuard::set(None);
+            assert!(is_v5_ownership_transfer_enabled());
+        }
         for opt_out in ["0", "false", "FALSE", "no", ""] {
             let _env = V5EnvGuard::set(Some(opt_out));
             assert!(
@@ -293,11 +263,6 @@ mod upgrade_action_tests {
                 "{opt_out:?} must opt out of v5 ownership transfer"
             );
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn explicit_affirmative_values_enable_v5_ownership_transfer() {
         for opt_in in ["1", "true", "TRUE", "True"] {
             let _env = V5EnvGuard::set(Some(opt_in));
             assert!(
@@ -305,23 +270,6 @@ mod upgrade_action_tests {
                 "{opt_in:?} must enable v5 ownership transfer"
             );
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn flag_guard_restores_the_previous_value() {
-        // The whole body holds the serialization lock: reading the flag outside it would race another
-        // env-mutating test and make the restoration assertion non-deterministic.
-        let serialized = V5_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let before = std::env::var_os("FERRYX_HANDOVER_V5");
-        {
-            let _env = V5EnvGuard::set_locked(Some("0"));
-            assert!(!is_v5_ownership_transfer_enabled());
-        }
-        assert_eq!(std::env::var_os("FERRYX_HANDOVER_V5"), before);
-        drop(serialized);
     }
 }
 
@@ -2443,7 +2391,7 @@ impl HandoverManager {
         // vault writer lock and write CommitHandoverOk; exiting on a fixed delay cut that short.
         let reply = self.commit_reply.lock().take();
         if tokio::runtime::Handle::try_current().is_ok() {
-            tokio::spawn(async move {
+            ferryx_foundation::task::spawn(async move {
                 if let Some(reply) = reply {
                     if tokio::time::timeout(COMMIT_REPLY_DEADLINE, reply)
                         .await
@@ -2561,11 +2509,11 @@ impl HandoverManager {
         self.set_accept_gate(false);
         let legacy_path = self.legacy_socket_path.write().take();
         let retirement_action = self.retirement_action.read().clone();
-        tokio::spawn(async move {
-            let cleanup = crate::ipc::run_blocking(move || {
+        ferryx_foundation::task::spawn(async move {
+            let cleanup = ferryx_foundation::blocking::run_blocking(move || {
                 if let Some(path) = legacy_path {
                     fs::remove_file(&path).map_err(|error| {
-                        crate::ipc::IpcError::internal(format!(
+                        ferryx_foundation::ipc_error::IpcError::internal(format!(
                             "Legacy socket cleanup failed: {error}"
                         ))
                     })?;
@@ -2573,7 +2521,7 @@ impl HandoverManager {
                         manifest.remove_route(&path);
                     })
                     .map_err(|error| {
-                        crate::ipc::IpcError::internal(format!(
+                        ferryx_foundation::ipc_error::IpcError::internal(format!(
                             "Legacy route cleanup failed: {error}"
                         ))
                     })?;

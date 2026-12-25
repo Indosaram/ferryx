@@ -72,7 +72,7 @@ const pairedProvider = () => import('./fixtures/paired-isolated-provider.mjs');
 
 export const WIRE = Object.freeze({
   /** The default arm of `pub const DAEMON_PROTOCOL_VERSION` is read from this file at run time. */
-  protocolSource: ['src-tauri', 'src', 'daemon', 'protocol.rs'],
+  protocolSource: ['crates', 'ferryx-daemon-client', 'src', 'daemon', 'protocol.rs'],
   proxyPrefix: 'daemon-session:',
   request: Object.freeze({
     registerWorkspace: (workspaceId, repoRoot) => ({ type: 'registerWorkspace', workspaceId, repoRoot }),

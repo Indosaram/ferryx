@@ -158,6 +158,7 @@ fn a_switch_to_another_bot_and_back_uses_nothing_of_the_other() {
     };
     // Before any thread but the stand-in's: the daemon carries the settings of `default`.
     std::env::set_var("HOME", &home);
+    std::env::set_var("FERRYX_HUB_ISOLATED_HOME", &home);
     std::env::remove_var("OMON_WORKSPACE_ROOT");
     std::env::set_var("FERRYX_HUB_SLACK_API", &api);
     std::env::set_var("SLACK_BOT_TOKEN", first.token);

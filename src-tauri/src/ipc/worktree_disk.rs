@@ -241,7 +241,7 @@ pub async fn cmd_worktree_disk_scan_start<R: Runtime>(
         return Err(error);
     }
     let scan_id = snapshot.scan_id.clone();
-    tauri::async_runtime::spawn(async move {
+    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
         let worker_scans = scans.clone();
         let worker_app = app.clone();
         let worker_workspace = workspace_id.clone();
@@ -264,7 +264,7 @@ pub async fn cmd_worktree_disk_scan_start<R: Runtime>(
                 tracing::error!(workspace_id, scan_id, error = %error, "disk scan terminal event delivery failed");
             }
         }
-    });
+    }));
     Ok(snapshot)
 }
 

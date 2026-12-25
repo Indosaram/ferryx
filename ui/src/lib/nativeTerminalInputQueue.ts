@@ -187,7 +187,7 @@ const DEFAULT_MAX_QUEUE_ENTRIES = 17;
 // One bracketed paste may be admitted whole; held outside maxQueueBytes so it never starves typing.
 const DEFAULT_MAX_PASTE_BYTES = 512 * 1024;
 // One coalesced text write never exceeds the backend's per-input text limit
-// (MAX_NATIVE_INPUT_BYTES in src-tauri/src/native_terminal/input.rs).
+// (MAX_NATIVE_INPUT_BYTES in crates/ferryx-native-terminal/src/input.rs).
 const MAX_COALESCED_TEXT_BYTES = 8192;
 
 function notifySuperseded<T>(

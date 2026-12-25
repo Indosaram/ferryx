@@ -21,9 +21,9 @@ use ferryx_hub::supervisor::Admission;
 use tokio::sync::broadcast::{self, error::RecvError};
 
 use super::HubLaunch;
-use crate::agent_control::AgentControlOp;
 use crate::paired_host::fleet_watcher::FleetChange;
 use crate::remote::state::RemoteGatewayState;
+use ferryx_agent_control_proto::AgentControlOp;
 
 /// The autonomy service of one opened hub and everything built over its stores: the recovery
 /// scheduler and the engine's session tools. Held in the swappable
@@ -376,10 +376,11 @@ pub async fn fleet_sessions(state: &Arc<RemoteGatewayState>) -> Vec<FleetSession
     // Opt-in rolling summaries (T24): only written summary rows, only with the switch on. The
     // switch is read fresh from the hub env file, so off the runtime.
     if let Some(installed) = current() {
-        let enabled =
-            ferryx_hub::running_bot::spawn_blocking(ferryx_hub::sessions::summary::enabled_now)
-                .await
-                .unwrap_or(false);
+        let enabled = ferryx_hub::running_bot::spawn_blocking(ferryx_foundation::task::boxed_job(
+            ferryx_hub::sessions::summary::enabled_now,
+        ))
+        .await
+        .unwrap_or(false);
         ferryx_hub::fleet::apply_summaries(&installed.hub.pool, &mut overlaid, enabled).await;
     }
     overlaid

@@ -25,6 +25,8 @@
 
 #![cfg(unix)]
 
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use ferryx_lib::daemon::protocol::{
     DaemonRequest, DaemonResponse, TunnelForgetHostRequest, TunnelListResponse,
     TunnelSpecsSaveRequest, TunnelStartRequest, TunnelStopRequest, DAEMON_PROTOCOL_VERSION,

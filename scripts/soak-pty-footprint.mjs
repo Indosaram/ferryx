@@ -119,7 +119,7 @@ export const TREND_FROM_MS = 40 * 60_000;
 export const TREND_TOLERANCE = 0.05;
 
 /** The daemon's per-session OUTPUT ring: `DEFAULT_BUFFER_CAPACITY` in
- *  src-tauri/src/terminal/output_hub.rs:11 (`512 * 1024`). The keeper's checkpoint is a
+ *  crates/ferryx-terminal/src/output_hub.rs:11 (`512 * 1024`). The keeper's checkpoint is a
  *  serialization of this same ring (`TerminalOutputHub::checkpoint_bytes`), so filling it bounds
  *  both sides at once. */
 export const OUTPUT_RING_CAPACITY_BYTES = 524288; // output_hub.rs:11
@@ -132,7 +132,7 @@ export const SATURATION_DEADLINE_RATIO = 0.75;
 /** Retained reconstruction history the daemon may keep for ONE session during this soak.
  *
  *  The daemon's per-session ceiling is `SCROLLBACK_BUDGET_BYTES / live sessions`
- *  (src-tauri/src/terminal/scrollback_budget.rs:30-38 `session_ceiling_bytes_with_floor`), so the
+ *  (crates/ferryx-terminal/src/scrollback_budget.rs `session_ceiling_bytes_with_floor`), so the
  *  plan's default 1536 MiB budget spreads to 1536 MiB / 71 = 21.6 MiB per session. At 12288 B per
  *  30 s tick that needs ~14.5 h to fill - it never saturates inside a 60 min run, which is the
  *  same unbounded-fill defect the 512 KiB ring had before run14b. The run therefore sets the
@@ -141,7 +141,7 @@ export const SATURATION_DEADLINE_RATIO = 0.75;
  *  both can be full before the t=40 min reference.
  *
  *  Read by the daemon at startup through `FERRYX_SCROLLBACK_BUDGET_BYTES` /
- *  `FERRYX_MIN_SESSION_HISTORY_BYTES` (src-tauri/src/terminal/preferences.rs:36-39, 69-73), which
+ *  `FERRYX_MIN_SESSION_HISTORY_BYTES` (crates/ferryx-terminal-types/src/preferences.rs:36-39, 69-73), which
  *  `DaemonServer::new()` picks up via `TerminalOutputHub::for_daemon()`
  *  (src-tauri/src/daemon/server.rs:4185, output_hub.rs:949-951). The keeper reads neither variable. */
 export const SOAK_RETAINED_CEILING_BYTES = 524288;
@@ -154,7 +154,7 @@ export const SOAK_RETAINED_CEILING_BYTES = 524288;
  *  pair can never be inverted. */
 export const SOAK_MIN_SESSION_HISTORY_BYTES = SOAK_RETAINED_CEILING_BYTES;
 
-/** `IMAGE_RETENTION_RATIO` in src-tauri/src/terminal/retained_history.rs:14. */
+/** `IMAGE_RETENTION_RATIO` in crates/ferryx-terminal/src/retained_history.rs:14. */
 export const IMAGE_RETENTION_RATIO = 16;
 
 /** Produced OUTPUT bytes per pane per tick - what the child prints, not what is typed at it.
@@ -176,7 +176,7 @@ const DEFAULT_BYTES_PER_TICK = 12288;
 /** Ceiling on what this workload may type into one pane in one tick.
  *
  *  Deliberately far below MAX_CANON (1024 B on macOS) and below the 65536 B PTY input limit
- *  (src-tauri/src/terminal/session.rs:1600): the point of the budget is that the soak can never
+ *  (crates/ferryx-terminal/src/session.rs:1600): the point of the budget is that the soak can never
  *  again measure its own tty write cost instead of the product's footprint. */
 export const MAX_INPUT_BYTES_PER_TICK = 256;
 
@@ -256,7 +256,7 @@ export function ringFillMs(options) {
 /**
  * The text half of a retained-history ceiling.
  *
- * Mirrors `RetentionBudget::from_total` (src-tauri/src/terminal/retained_history.rs:37-45), which
+ * Mirrors `RetentionBudget::from_total` (crates/ferryx-terminal/src/retained_history.rs:37-45), which
  * splits a total ceiling by `divisor = IMAGE_RETENTION_RATIO + 1` and takes
  * `text_bytes = total - total / divisor`. Only text is stored per tick by this workload (the panes
  * print ASCII, no images), so the text share is the ceiling that actually has to fill.
@@ -417,7 +417,7 @@ export function isFullSpec(options) {
  * The retained-scrollback pair the daemon reads at startup, as environment strings.
  *
  * `FERRYX_SCROLLBACK_BUDGET_BYTES` / `FERRYX_MIN_SESSION_HISTORY_BYTES`
- * (src-tauri/src/terminal/preferences.rs:36-39) are read by `configured_scrollback_budget()`
+ * (crates/ferryx-terminal-types/src/preferences.rs:36-39) are read by `configured_scrollback_budget()`
  * (preferences.rs:69-73) from `TerminalOutputHub::for_daemon()` (output_hub.rs:949-951), which
  * `DaemonServer::new()` builds at startup (server.rs:4185) - the path `--daemon` takes
  * (src-tauri/src/main.rs:146 -> cli.rs:4643). Values are decimal, exactly what `str::parse::<usize>`

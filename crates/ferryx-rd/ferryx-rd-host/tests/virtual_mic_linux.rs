@@ -202,10 +202,17 @@ fn run_bounded(program: &str, args: &[&str]) -> String {
 struct Recorder {
     child: Child,
     chunks: mpsc::Receiver<Vec<u8>>,
+    /// Holds the `.raw` link pw-record writes to.
+    _out: tempfile::TempDir,
 }
 
 impl Recorder {
-    fn start(node_name: &str, samples: usize) -> Self {
+    fn start(node_name: &str) -> Self {
+        // pw-record picks the container from the file name, and PipeWire 1.0 (ubuntu-24.04)
+        // has no `--raw`: a `.raw` link to stdout gets bare samples from every version.
+        let out = tempfile::tempdir().expect("recording directory");
+        let link = out.path().join("take.raw");
+        std::os::unix::fs::symlink("/dev/stdout", &link).expect("link stdout");
         let mut child = Command::new("pw-record")
             .args([
                 "--target",
@@ -216,11 +223,8 @@ impl Recorder {
                 "1",
                 "--format",
                 "f32",
-                "--raw",
-                "--sample-count",
-                &samples.to_string(),
-                "-",
             ])
+            .arg(&link)
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
@@ -235,7 +239,11 @@ impl Recorder {
                 }
             }
         });
-        Self { child, chunks }
+        Self {
+            child,
+            chunks,
+            _out: out,
+        }
     }
 
     /// Collects `samples` samples, or fewer if the stream ends; never waits
@@ -374,7 +382,7 @@ fn pipewire_virtual_mic_lifecycle() {
 
     // When: a 1 kHz tone is written. Then: pw-record hears 1 kHz for 1 s.
     let writer = ToneWriter::start(sink);
-    let mut recorder = Recorder::start(&node_name, RATE);
+    let mut recorder = Recorder::start(&node_name);
     let take = recorder.collect(RATE, Instant::now() + RECORD_TIMEOUT);
     drop(recorder);
     assert_tone(&take, "first open");
@@ -388,7 +396,7 @@ fn pipewire_virtual_mic_lifecycle() {
     // goes away and the recorder is bounded by its deadline, never hung.
     let (sink, node) = open_ready(&watcher, &node_name);
     let writer = ToneWriter::start(sink);
-    let mut recorder = Recorder::start(&node_name, RATE * 10);
+    let mut recorder = Recorder::start(&node_name);
     let head = recorder.collect(RATE / 10, Instant::now() + RECORD_TIMEOUT);
     assert_eq!(head.len(), RATE / 10, "recorder never started streaming");
     drop(writer.finish());
@@ -401,7 +409,7 @@ fn pipewire_virtual_mic_lifecycle() {
     // When: the sink reopens after that. Then: it works like the first time.
     let (sink, node) = open_ready(&watcher, &node_name);
     let writer = ToneWriter::start(sink);
-    let mut recorder = Recorder::start(&node_name, RATE);
+    let mut recorder = Recorder::start(&node_name);
     let take = recorder.collect(RATE, Instant::now() + RECORD_TIMEOUT);
     drop(recorder);
     assert_tone(&take, "reopened");

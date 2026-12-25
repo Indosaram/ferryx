@@ -476,7 +476,7 @@ pub fn install_engine_media_poller<R: tauri::Runtime>(
         feature = "desktop",
         any(target_os = "windows", target_os = "macos", target_os = "linux")
     ))]
-    tauri::async_runtime::spawn(run_engine_poll(
+    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(run_engine_poll(
         ENGINE_POLL_INTERVAL,
         crate::browser::cef_engine::wait_for_tabs,
         move || {
@@ -484,7 +484,7 @@ pub fn install_engine_media_poller<R: tauri::Runtime>(
             let manager = std::sync::Arc::clone(&manager);
             async move { poll_engine_tabs(&app, &manager).await }
         },
-    ));
+    )));
     #[cfg(not(all(
         feature = "desktop",
         any(target_os = "windows", target_os = "macos", target_os = "linux")

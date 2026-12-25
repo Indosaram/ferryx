@@ -252,7 +252,7 @@ pub(crate) fn refresh_panel_session(
         return;
     }
     let session_id = session_ref.backend_session_id().to_string();
-    ferryx_hub::running_bot::spawn(async move {
+    ferryx_hub::running_bot::spawn(ferryx_foundation::task::boxed(async move {
         let Some(state) = state.upgrade() else { return };
         let read = tokio::time::timeout(
             crate::remote::machine_events::PANEL_SESSION_READ,
@@ -261,7 +261,7 @@ pub(crate) fn refresh_panel_session(
         if let Ok(Some(session)) = read.await {
             publish_panel_session(&session);
         }
-    });
+    }));
 }
 
 /// The supervisor pause flag the panel reports. The pause route sets it.

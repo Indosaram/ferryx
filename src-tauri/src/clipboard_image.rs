@@ -9,7 +9,7 @@
 //! session's own helper (`wl-paste` under Wayland, `xclip` under X11), so a host with neither
 //! installed reports an empty clipboard rather than a broken paste.
 
-use crate::ipc::IpcError;
+use ferryx_foundation::ipc_error::IpcError;
 
 /// Upper bound on what one paste may push across the connection. Enforced by the caller so an
 /// oversized clipboard reports why it was refused instead of looking like an empty clipboard.
@@ -428,24 +428,25 @@ fn read_clipboard_image_from(tools: &[(&str, &[&str])]) -> Option<ClipboardImage
 /// already uses; other platforms read on a blocking worker.
 pub async fn read_clipboard_image_for_app<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
-) -> Result<Option<ClipboardImage>, crate::ipc::IpcError> {
+) -> Result<Option<ClipboardImage>, ferryx_foundation::ipc_error::IpcError> {
     #[cfg(target_os = "macos")]
     {
         // Any app window only serves as the main-thread hop; the paste comes from the focused one.
-        let window = crate::window_registry::focused_window(app)
-            .ok_or_else(|| crate::ipc::IpcError::internal("No Ferryx window is available"))?;
+        let window = crate::window_registry::focused_window(app).ok_or_else(|| {
+            ferryx_foundation::ipc_error::IpcError::internal("No Ferryx window is available")
+        })?;
         let (sender, receiver) = tokio::sync::oneshot::channel();
         window
             .run_on_main_thread(move || {
                 let _ = sender.send(read_clipboard_image());
             })
             .map_err(|error| {
-                crate::ipc::IpcError::internal(format!(
+                ferryx_foundation::ipc_error::IpcError::internal(format!(
                     "Could not dispatch native clipboard read: {error}"
                 ))
             })?;
         receiver.await.map_err(|_| {
-            crate::ipc::IpcError::internal(
+            ferryx_foundation::ipc_error::IpcError::internal(
                 "Main thread stopped before native clipboard read completed",
             )
         })
@@ -453,10 +454,12 @@ pub async fn read_clipboard_image_for_app<R: tauri::Runtime>(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = app;
-        tokio::task::spawn_blocking(read_clipboard_image)
+        ferryx_foundation::task::spawn_blocking(read_clipboard_image)
             .await
             .map_err(|error| {
-                crate::ipc::IpcError::internal(format!("blocking clipboard read failed: {error}"))
+                ferryx_foundation::ipc_error::IpcError::internal(format!(
+                    "blocking clipboard read failed: {error}"
+                ))
             })
     }
 }
@@ -618,41 +621,42 @@ pub fn write_clipboard_image_png(png: &[u8]) -> Result<(), String> {
 pub async fn write_clipboard_image_png_for_app<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     png: Vec<u8>,
-) -> Result<(), crate::ipc::IpcError> {
+) -> Result<(), ferryx_foundation::ipc_error::IpcError> {
     #[cfg(target_os = "macos")]
     {
-        let window = crate::window_registry::focused_window(app)
-            .ok_or_else(|| crate::ipc::IpcError::internal("No Ferryx window is available"))?;
+        let window = crate::window_registry::focused_window(app).ok_or_else(|| {
+            ferryx_foundation::ipc_error::IpcError::internal("No Ferryx window is available")
+        })?;
         let (sender, receiver) = tokio::sync::oneshot::channel();
         window
             .run_on_main_thread(move || {
                 let _ = sender.send(write_clipboard_image_png(&png));
             })
             .map_err(|error| {
-                crate::ipc::IpcError::internal(format!(
+                ferryx_foundation::ipc_error::IpcError::internal(format!(
                     "Could not dispatch native clipboard image write: {error}"
                 ))
             })?;
         receiver
             .await
             .map_err(|_| {
-                crate::ipc::IpcError::internal(
+                ferryx_foundation::ipc_error::IpcError::internal(
                     "Main thread stopped before native clipboard image write completed",
                 )
             })?
-            .map_err(crate::ipc::IpcError::internal)
+            .map_err(ferryx_foundation::ipc_error::IpcError::internal)
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = app;
-        tokio::task::spawn_blocking(move || write_clipboard_image_png(&png))
+        ferryx_foundation::task::spawn_blocking(move || write_clipboard_image_png(&png))
             .await
             .map_err(|error| {
-                crate::ipc::IpcError::internal(format!(
+                ferryx_foundation::ipc_error::IpcError::internal(format!(
                     "blocking clipboard image write failed: {error}"
                 ))
             })?
-            .map_err(crate::ipc::IpcError::internal)
+            .map_err(ferryx_foundation::ipc_error::IpcError::internal)
     }
 }
 
@@ -755,7 +759,10 @@ pub fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
 const MAX_PASTE_FILE_NAME_LEN: usize = 128;
 
 fn invalid_arg(msg: impl Into<String>) -> IpcError {
-    IpcError::new(crate::ipc::error::IpcErrorCode::InvalidArgument, msg)
+    IpcError::new(
+        ferryx_foundation::ipc_error::IpcErrorCode::InvalidArgument,
+        msg,
+    )
 }
 
 pub fn validate_paste_file_name(file_name: &str) -> Result<(), IpcError> {
@@ -1085,7 +1092,7 @@ pub fn save_paste_chunk_v2_in_dir(
 
     if total_bytes == 0 || total_bytes > MAX_REMOTE_DROP_FILE_BYTES as u64 {
         return Err(IpcError::new(
-            crate::ipc::error::IpcErrorCode::PayloadTooLarge,
+            ferryx_foundation::ipc_error::IpcErrorCode::PayloadTooLarge,
             format!(
                 "Drop upload totalBytes {} exceeds limit of {} bytes",
                 total_bytes, MAX_REMOTE_DROP_FILE_BYTES
@@ -1335,7 +1342,7 @@ where
     let byte_length = image.bytes.len();
     if byte_length > MAX_CLIPBOARD_IMAGE_BYTES {
         return Err(IpcError::new(
-            crate::ipc::error::IpcErrorCode::PayloadTooLarge,
+            ferryx_foundation::ipc_error::IpcErrorCode::PayloadTooLarge,
             format!(
                 "Clipboard image exceeds maximum size of {} bytes",
                 MAX_CLIPBOARD_IMAGE_BYTES
@@ -1349,8 +1356,10 @@ where
         None => None,
     };
     let Some(before) = before else {
-        let path =
-            crate::ipc::run_blocking(move || save_paste_file(&file_name, &image.bytes)).await?;
+        let path = ferryx_foundation::blocking::run_blocking(move || {
+            save_paste_file(&file_name, &image.bytes)
+        })
+        .await?;
         // An ssh started while the file was written would receive a path its host cannot read.
         if let Some(id) = session_id {
             if detect(id).await?.is_some() {
@@ -1375,7 +1384,7 @@ where
 
 fn changed_during_paste() -> IpcError {
     IpcError::new(
-        crate::ipc::error::IpcErrorCode::Unsupported,
+        ferryx_foundation::ipc_error::IpcErrorCode::Unsupported,
         "The SSH session changed during the image paste",
     )
     .with_details(serde_json::json!({ "code": crate::terminal::manual_ssh::CODE_CHANGED }))
@@ -1482,12 +1491,12 @@ mod tests {
         .unwrap_err();
         assert!(matches!(
             old_daemon.code,
-            crate::ipc::error::IpcErrorCode::DaemonProtocolMismatch
+            ferryx_foundation::ipc_error::IpcErrorCode::DaemonProtocolMismatch
         ));
         let err = route(vec![Err(old_daemon)]).await.unwrap_err();
         assert!(matches!(
             err.code,
-            crate::ipc::error::IpcErrorCode::DaemonProtocolMismatch
+            ferryx_foundation::ipc_error::IpcErrorCode::DaemonProtocolMismatch
         ));
     }
 
@@ -1503,7 +1512,7 @@ mod tests {
         .unwrap_err();
         assert!(matches!(
             err.code,
-            crate::ipc::error::IpcErrorCode::Unsupported
+            ferryx_foundation::ipc_error::IpcErrorCode::Unsupported
         ));
         let io = crate::daemon::client::manual_ssh_response(
             crate::daemon::protocol::DaemonResponse::Error {
@@ -1513,7 +1522,10 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(matches!(io.code, crate::ipc::error::IpcErrorCode::IoError));
+        assert!(matches!(
+            io.code,
+            ferryx_foundation::ipc_error::IpcErrorCode::IoError
+        ));
     }
 
     fn bitmap_info_header(width: i32, height: i32, bit_count: u16, compression: u32) -> Vec<u8> {

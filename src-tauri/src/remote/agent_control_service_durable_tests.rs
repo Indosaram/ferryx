@@ -199,7 +199,7 @@ async fn a_dropped_generic_answer_caller_still_finishes_its_keys_and_keeps_the_r
     let journal_path = journal_root.join("machine-operations.v1.json");
     let services = {
         let root = root.path().to_path_buf();
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             let server = crate::daemon::server::DaemonServer::new_with_paths(
                 Some(root.join("config")),
                 Some(root.join("auth")),

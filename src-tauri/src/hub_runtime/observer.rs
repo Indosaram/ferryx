@@ -108,13 +108,13 @@ pub(crate) fn note_lane_keystrokes(session_id: &str, now_ms: u64) {
     }
     let pool = hub.pool.clone();
     let session_id = session_id.to_owned();
-    ferryx_hub::running_bot::spawn(async move {
+    ferryx_hub::running_bot::spawn(ferryx_foundation::task::boxed(async move {
         if let Err(error) =
             record_human_keystrokes(&pool, &KEYSTROKE_BURSTS, &session_id, now_ms).await
         {
             tracing::warn!(%error, session_id = %session_id, "a human typing turn was not recorded");
         }
-    });
+    }));
 }
 
 /// The pane, request id and raw words of a send or answer; `None` for any other op.
@@ -207,11 +207,11 @@ pub(crate) fn note_agent_control_input(op: &AgentControlOp) {
     }
     let pool = hub.pool.clone();
     let op = op.clone();
-    ferryx_hub::running_bot::spawn(async move {
+    ferryx_hub::running_bot::spawn(ferryx_foundation::task::boxed(async move {
         if let Err(error) = record_control_turn(&pool, &op).await {
             tracing::warn!(%error, "a lane turn was not recorded");
         }
-    });
+    }));
 }
 
 /// Settles the supervisor PTY run bound to a local pane from an idle reading of it. Noted in
@@ -229,7 +229,7 @@ pub(super) fn settle_pty_run(
     let session_id = observation.session_id.clone();
     let instance = instance.to_owned();
     let sequence = observation.sequence;
-    ferryx_hub::running_bot::spawn(async move {
+    ferryx_hub::running_bot::spawn(ferryx_foundation::task::boxed(async move {
         use ferryx_hub::supervisor::receipts::{record_pty_settle_across_restart, PtySettle};
         // A run that started under an earlier daemon is ended by an idle reading of this one.
         match record_pty_settle_across_restart(
@@ -255,7 +255,7 @@ pub(super) fn settle_pty_run(
                 tracing::warn!(%error, session_id = %session_id, "a supervisor run settle was not recorded");
             }
         }
-    });
+    }));
 }
 
 /// How long a hub generation's startup conversion waits for legacy turns still running in their
@@ -292,13 +292,13 @@ pub(super) fn settle_legacy_turn(
         return;
     }
     let pool = pool.clone();
-    ferryx_hub::running_bot::spawn(async move {
+    ferryx_hub::running_bot::spawn(ferryx_foundation::task::boxed(async move {
         if let Err(error) =
             ferryx_hub::supervisor::cutover::settle_legacy_turn(&pool, &session_id).await
         {
             tracing::warn!(%error, session_id = %session_id, "a settled legacy turn was not cleared");
         }
-    });
+    }));
 }
 
 /// The settles of the latest reading of every pane: at generation start (readings published

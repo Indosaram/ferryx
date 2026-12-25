@@ -7,9 +7,10 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).with_name('ci-native-tests.sh').resolve()
-REPO = SCRIPT.parents[1]
-SPLIT_MANIFESTS = [line.split('#')[0].strip() for line in
-                   (REPO / 'crates/split-crates.txt').read_text().splitlines() if line.split('#')[0].strip()]
+ROOT = SCRIPT.parent.parent
+SPLIT_CRATES = [line.split('#')[0].strip()
+                for line in (ROOT / 'crates/split-crates.txt').read_text().splitlines()
+                if line.split('#')[0].strip()]
 TARGETS = '''backend_hardening daemon_handover_contract daemon_handover_transfer_contract
  daemon_persistence_contract e2e_agent_workflow ghostty_build_contract ghostty_build_info_ffi
  ipc_hardening_contract native_terminal_capability_contract native_terminal_child_surface_contract
@@ -25,7 +26,8 @@ class NativeSuiteTests(unittest.TestCase):
             cargo.write_text('#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n')
             cargo.chmod(0o755)
             env = dict(os.environ, PATH=directory + os.pathsep + os.environ['PATH'], TEST_SUITE=suite)
-            return subprocess.run(['bash', str(SCRIPT), mode], env=env, capture_output=True, text=True)
+            return subprocess.run(['bash', str(SCRIPT), mode], cwd=ROOT, env=env,
+                                  capture_output=True, text=True)
 
     def test_compile_and_run_use_the_original_suite_and_skips(self):
         for suite in ('full', 'integration'):
@@ -38,22 +40,23 @@ class NativeSuiteTests(unittest.TestCase):
                     expected += ['--test', target]
                 expected += ['--', '--test-threads=1', '--skip', 'native_terminal::renderer::',
                              '--skip', 'terminal::tests::test_spawn_startup_command_omo']
-                calls = [expected]
-                for manifest in SPLIT_MANIFESTS:
-                    split = ['test', '--manifest-path', manifest, '--target', 'aarch64-apple-darwin', '--no-fail-fast']
+                runs = [expected]
+                for manifest in SPLIT_CRATES:
+                    crate = ['test', '--manifest-path', manifest, '--target',
+                             'aarch64-apple-darwin', '--no-fail-fast']
                     if suite == 'full':
-                        calls.append(split)
-                    elif (REPO / manifest).with_name('tests').is_dir():
-                        calls.append(split + ['--test', '*'])
-                self.assertGreater(len(calls), 1, 'no split crate is tested')
+                        runs.append(crate)
+                    elif (ROOT / manifest).parent.joinpath('tests').is_dir():
+                        runs.append(crate + ['--test', '*'])
                 for mode in ('compile', 'run'):
                     result = self.invoke(mode, suite)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    made = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('[')]
+                    # The fake cargo prints one JSON array per call; the script also prints notes.
+                    calls = [json.loads(line) for line in result.stdout.splitlines()
+                             if line.startswith('[')]
                     if mode == 'compile':
-                        for args in made:
-                            self.assertEqual(args.pop(1), '--no-run')
-                    self.assertEqual(made, calls)
+                        self.assertEqual([call.pop(1) for call in calls], ['--no-run'] * len(calls))
+                    self.assertEqual(calls, runs)
 
     def test_invalid_mode_or_scope_fails_instead_of_selecting_less_coverage(self):
         self.assertNotEqual(self.invoke('invalid', 'full').returncode, 0)

@@ -5,7 +5,7 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, IpcError> + Send + 'static,
 {
-    tokio::task::spawn_blocking(operation)
+    crate::task::spawn_blocking(operation)
         .await
         .map_err(|error| IpcError::internal(format!("blocking task failed: {error}")))?
 }

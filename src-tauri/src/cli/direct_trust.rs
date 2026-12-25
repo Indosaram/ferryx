@@ -7,7 +7,7 @@
 //! The relay is untrusted, so each side exchanges `identity` output by hand and runs
 //! `provision` with the other machine's values. Never contacts or launches the daemon:
 //! it only touches `<data>/remote/{identity,attach-identity,direct-trust}.json`, with that
-//! disk IO offloaded through `crate::ipc::run_blocking` per project convention.
+//! disk IO offloaded through `ferryx_foundation::blocking::run_blocking` per project convention.
 //!
 //! `identity` also names the attach key and gateway port of this machine's daemon, so an
 //! SSH client can reach that daemon (`ssh::daemon_probe`) without pairing first.
@@ -90,8 +90,8 @@ pub fn run_direct_trust_cli_in(
         .build()
         .map_err(|e| format!("failed to start CLI runtime: {e}"))?;
     let line = runtime
-        .block_on(crate::ipc::run_blocking(move || {
-            apply(command, &dir).map_err(crate::ipc::IpcError::internal)
+        .block_on(ferryx_foundation::blocking::run_blocking(move || {
+            apply(command, &dir).map_err(ferryx_foundation::ipc_error::IpcError::internal)
         }))
         .map_err(|e| e.message)?;
     writeln!(out, "{line}").map_err(|e| format!("failed to write output: {e}"))

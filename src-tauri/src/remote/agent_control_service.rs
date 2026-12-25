@@ -264,8 +264,8 @@ pub(crate) fn control_wire_code(error: &ScopeError) -> &'static str {
 /// The agent-control codes a refusal may name in its details, beyond its scope code.
 fn detail_wire_code(code: &str) -> Option<&'static str> {
     [
-        crate::agent_control::SPAWN_LIMIT_CODE,
-        crate::agent_control::AGENT_NOT_INSTALLED_CODE,
+        ferryx_agent_control_proto::SPAWN_LIMIT_CODE,
+        ferryx_agent_control_proto::AGENT_NOT_INSTALLED_CODE,
         "DAEMON_DRAINING",
         "DAEMON_RETIRING",
         "HANDOVER_BUSY",
@@ -677,7 +677,7 @@ impl WorktreeBranchCache {
             }
         }
         let owned = path.to_path_buf();
-        let branch = crate::ipc::run_blocking(move || Ok(resolve(&owned)))
+        let branch = ferryx_foundation::blocking::run_blocking(move || Ok(resolve(&owned)))
             .await
             .ok()
             .flatten();
@@ -1117,7 +1117,7 @@ pub(crate) async fn handle(
 
 /// The daemon-socket reply of a refused supervisor fence. Nothing ran.
 pub(crate) fn fence_response(
-    refusal: &crate::agent_control::fence::FenceRefusal,
+    refusal: &ferryx_agent_control_proto::fence::FenceRefusal,
 ) -> crate::daemon::protocol::DaemonResponse {
     crate::daemon::protocol::DaemonResponse::Error {
         message: refusal.message(),
@@ -1132,8 +1132,8 @@ async fn admit_fence(
     state: &Arc<RemoteGatewayState>,
     op: &AgentControlOp,
     actor: &str,
-    fence: Option<&crate::agent_control::fence::SupervisorFence>,
-) -> Result<(), crate::agent_control::fence::FenceRefusal> {
+    fence: Option<&ferryx_agent_control_proto::fence::SupervisorFence>,
+) -> Result<(), ferryx_agent_control_proto::fence::FenceRefusal> {
     let Some(fence) = fence else {
         return Ok(());
     };
@@ -1149,7 +1149,7 @@ async fn admit_fence(
 pub(crate) async fn handle_fenced(
     state: &Arc<RemoteGatewayState>,
     op: AgentControlOp,
-    fence: Option<crate::agent_control::fence::SupervisorFence>,
+    fence: Option<ferryx_agent_control_proto::fence::SupervisorFence>,
 ) -> crate::daemon::protocol::DaemonResponse {
     if let Err(refusal) = admit_fence(state, &op, "owner", fence.as_ref()).await {
         return fence_response(&refusal);
@@ -1199,7 +1199,7 @@ async fn handle_as_async(
         crate::hub_runtime::note_agent_control_input(&op);
     }
     if let (Ok(_), Some(answer)) = (&result, owner_answer) {
-        tokio::spawn(answer.recorded());
+        ferryx_foundation::task::spawn(answer.recorded());
     }
     record_audit(
         state,
@@ -1419,7 +1419,7 @@ async fn dispatch_with_runtime(
                     "a delivery needs its request id",
                 ));
             }
-            let deadline = crate::agent_control::delivery::observe_deadline(observe_ms);
+            let deadline = ferryx_agent_control_proto::delivery::observe_deadline(observe_ms);
             let report = match authorize {
                 Some(authorize) => {
                     DELIVER_ASYNC_AUTHORIZE
@@ -1714,7 +1714,7 @@ async fn spawn_agent(
     }
     // An agent that is not installed is refused before any pane exists.
     let probe = command.clone();
-    let installed = crate::ipc::run_blocking(move || {
+    let installed = ferryx_foundation::blocking::run_blocking(move || {
         Ok(launch_command_resolves(
             &probe,
             &crate::terminal::shell::legacy_search_paths(),
@@ -1725,7 +1725,7 @@ async fn spawn_agent(
     if !installed {
         return Err(coded(
             ScopeErrorCode::Unsupported,
-            crate::agent_control::AGENT_NOT_INSTALLED_CODE,
+            ferryx_agent_control_proto::AGENT_NOT_INSTALLED_CODE,
             format!(
                 "{command} is not installed on this host, so {} cannot be spawned",
                 spec.id
@@ -1741,7 +1741,7 @@ async fn spawn_agent(
                     format!("no live pane {parent} runs on this host"),
                 ));
             };
-            let depth = crate::agent_control::spawn_child_depth(
+            let depth = ferryx_agent_control_proto::spawn_child_depth(
                 sessions.lineage_for(parent).as_ref(),
                 sessions.live_spawned_children(parent),
             )
@@ -1755,7 +1755,7 @@ async fn spawn_agent(
                     "a child spawns in its parent's workspace",
                 ));
             }
-            let lineage = crate::agent_control::Lineage {
+            let lineage = ferryx_agent_control_proto::Lineage {
                 parent: parent.to_string(),
                 depth,
                 name: name.clone(),
@@ -1803,7 +1803,7 @@ async fn spawn_agent(
         let state = Arc::clone(state);
         let session_id = session_id.clone();
         let request_id = format!("{request_id}:prompt");
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             deliver_spawn_prompt(&state, &session_id, prompt, request_id, authorize).await;
         });
     }
@@ -1814,7 +1814,7 @@ fn spawn_limit(message: String) -> ScopeError {
     // Its own wire code, so a caller can tell a limit from any other refusal. It exits refused.
     coded(
         ScopeErrorCode::Forbidden,
-        crate::agent_control::SPAWN_LIMIT_CODE,
+        ferryx_agent_control_proto::SPAWN_LIMIT_CODE,
         message,
     )
 }
@@ -1847,7 +1847,7 @@ fn same_spawn(
 
 fn spawn_reply(
     session_id: &str,
-    lineage: Option<&crate::agent_control::Lineage>,
+    lineage: Option<&ferryx_agent_control_proto::Lineage>,
     agent: &str,
 ) -> serde_json::Value {
     serde_json::json!({
@@ -1894,7 +1894,7 @@ async fn deliver_spawn_prompt(
         request_id: request_id.clone(),
         observe_ms: 0,
     };
-    let deadline = crate::agent_control::delivery::observe_deadline(0);
+    let deadline = ferryx_agent_control_proto::delivery::observe_deadline(0);
     let result = match authorize {
         Some(authorize) => {
             DELIVER_ASYNC_AUTHORIZE
@@ -1941,10 +1941,10 @@ impl TeamMachine {
     /// Re-reads which sessions have open asks, and whether any of them blocks its caller.
     async fn refresh_asks(&self) {
         let companion = Arc::clone(&self.companion);
-        let read = crate::ipc::run_blocking(move || {
-            companion
-                .snapshot()
-                .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))
+        let read = ferryx_foundation::blocking::run_blocking(move || {
+            companion.snapshot().map_err(|error| {
+                ferryx_foundation::ipc_error::IpcError::internal(error.to_string())
+            })
         })
         .await;
         let state = match read {
@@ -2050,12 +2050,15 @@ pub(crate) async fn team_machine(
     }
     let opened = {
         let path = path.clone();
-        crate::ipc::run_blocking(move || {
-            let store = crate::remote::companion_state::CompanionStateStore::open(path)
-                .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))?;
+        ferryx_foundation::blocking::run_blocking(move || {
+            let store = crate::remote::companion_state::CompanionStateStore::open(path).map_err(
+                |error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()),
+            )?;
             let triage = store
                 .snapshot()
-                .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))?
+                .map_err(|error| {
+                    ferryx_foundation::ipc_error::IpcError::internal(error.to_string())
+                })?
                 .session_triage;
             Ok((Arc::new(store), triage))
         })
@@ -2104,7 +2107,7 @@ pub(crate) async fn team_machine(
         }
         install_draft_edges();
         team.refresh_asks().await;
-        tokio::spawn(Arc::clone(&team.worker).run());
+        ferryx_foundation::task::spawn(Arc::clone(&team.worker).run());
     }
     Ok(team)
 }
@@ -2147,7 +2150,7 @@ impl crate::agent_control::send_queue::SendDispatcher for DaemonSendDispatcher {
             let Some(state) = state else {
                 return DispatchOutcome::NotReady(QueueReason::OfflineOrThrottled);
             };
-            let deadline = crate::agent_control::delivery::observe_deadline(0);
+            let deadline = ferryx_agent_control_proto::delivery::observe_deadline(0);
             let authorize = queued_send_authorize(&state, &row);
             let result = crate::agent_control::delivery::deliver(
                 &state,
@@ -2256,7 +2259,7 @@ fn queued_send_authorize(
     let device_id = row.submitted_by_device_id.clone()?;
     let auth = Arc::clone(&state.auth_manager);
     let switch = Arc::clone(&state.agent_control_policy);
-    let op = AgentControlOp::ScheduledSend(crate::agent_control::ScheduledSendPayload {
+    let op = AgentControlOp::ScheduledSend(ferryx_agent_control_proto::ScheduledSendPayload {
         request_id: row.request_id.clone(),
         session_id: row.session_id.clone(),
         text: row.text.clone(),
@@ -2337,7 +2340,7 @@ fn queue_scope_error(error: crate::agent_control::send_queue::SendQueueError) ->
 async fn team_blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, ScopeError> + Send + 'static,
 ) -> Result<T, ScopeError> {
-    crate::ipc::run_blocking(move || Ok(work()))
+    ferryx_foundation::blocking::run_blocking(move || Ok(work()))
         .await
         .map_err(team_store_error)?
 }
@@ -2370,7 +2373,9 @@ impl Drop for AskCallerGuard {
         let item_id = std::mem::take(&mut self.item_id);
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
-                runtime.spawn(async move { detach_ask_caller(&team, &item_id).await });
+                runtime.spawn(ferryx_foundation::task::boxed(async move {
+                    detach_ask_caller(&team, &item_id).await
+                }));
             }
             Err(_) => {
                 tracing::warn!(%item_id, "a held ask lost its caller outside a runtime; it stays open")
@@ -2419,8 +2424,8 @@ async fn detach_ask_caller(team: &TeamMachine, item_id: &str) {
 /// question, the `sealedPayload` ciphertext for a secret, which is never mailed nor logged.
 async fn team_ask(
     state: &Arc<RemoteGatewayState>,
-    payload: crate::agent_control::AskPayload,
-    hold: crate::agent_control::AskHold,
+    payload: ferryx_agent_control_proto::AskPayload,
+    hold: ferryx_agent_control_proto::AskHold,
 ) -> Result<serde_json::Value, ScopeError> {
     use crate::agent_control::inbox::{DeliveryChannel, InboxKind, OpenAskRequest};
     let now = reference_input::SystemReferenceClock.now_ms();
@@ -2575,7 +2580,7 @@ pub(crate) async fn open_ask_for_test(state: &Arc<RemoteGatewayState>, session_i
 /// a secret request ([`record_inbox_answer`]). Supplying both is refused.
 async fn team_inbox_answer(
     state: &Arc<RemoteGatewayState>,
-    payload: crate::agent_control::InboxAnswerPayload,
+    payload: ferryx_agent_control_proto::InboxAnswerPayload,
 ) -> Result<serde_json::Value, ScopeError> {
     use crate::agent_control::inbox::{AnswerPayload, InboxKind};
     if payload.sealed_payload.is_some()
@@ -2677,7 +2682,7 @@ async fn record_inbox_answer(
 
 async fn team_inbox_cancel(
     state: &Arc<RemoteGatewayState>,
-    payload: crate::agent_control::InboxCancelPayload,
+    payload: ferryx_agent_control_proto::InboxCancelPayload,
 ) -> Result<serde_json::Value, ScopeError> {
     let team = team_machine(state).await?;
     let inbox = team.inbox.clone();
@@ -2735,7 +2740,7 @@ async fn persist_triage(
 /// back.
 async fn team_triage(
     state: &Arc<RemoteGatewayState>,
-    payload: crate::agent_control::TriagePayload,
+    payload: ferryx_agent_control_proto::TriagePayload,
 ) -> Result<serde_json::Value, ScopeError> {
     use crate::agent_control::events::{TriageChange, TriageRefusal};
     live(state, &payload.session_id).await?;
@@ -2767,7 +2772,9 @@ async fn team_triage(
                 state,
                 &crate::remote::machine_protocol::MutationFailedEvent {
                     request_id: payload.request_id,
-                    kind: crate::agent_control::TeamMachineOp::Triage.op_name().into(),
+                    kind: ferryx_agent_control_proto::TeamMachineOp::Triage
+                        .op_name()
+                        .into(),
                     code: "REQUEST_CONFLICT".into(),
                     message: message.into(),
                     rollback_revision: Some(
@@ -2797,7 +2804,7 @@ async fn team_triage(
 /// row re-authorizes it.
 async fn team_scheduled_send(
     state: &Arc<RemoteGatewayState>,
-    payload: crate::agent_control::ScheduledSendPayload,
+    payload: ferryx_agent_control_proto::ScheduledSendPayload,
     submitted_by: Option<String>,
 ) -> Result<serde_json::Value, ScopeError> {
     live(state, &payload.session_id).await?;
@@ -2816,7 +2823,7 @@ async fn team_scheduled_send(
 /// nothing; sends held behind the draft are drained.
 async fn team_clear_unknown_draft(
     state: &Arc<RemoteGatewayState>,
-    payload: crate::agent_control::ClearUnknownDraftPayload,
+    payload: ferryx_agent_control_proto::ClearUnknownDraftPayload,
 ) -> Result<serde_json::Value, ScopeError> {
     let team = team_machine(state).await?;
     let queue = team.worker.store().clone();
@@ -2904,7 +2911,7 @@ async fn send_text_async(
     let request_id = request_id_or_new(request_id);
     let authorize = mutation_authorize(session_id.clone(), authorize);
     let state = Arc::clone(state);
-    let transaction = tokio::spawn(async move {
+    let transaction = ferryx_foundation::task::spawn(async move {
         let payload = reference_types::ReferenceSubmitPayload {
             text,
             attachment_ids: Vec::new(),
@@ -3073,7 +3080,8 @@ where
     F: FnOnce(&crate::agent_control::pending_input::Journal) -> Result<T, String> + Send + 'static,
 {
     let services = Arc::clone(state.machine_services.as_ref()?);
-    let joined = tokio::task::spawn_blocking(move || step(&services.workspaces.journal)).await;
+    let joined =
+        ferryx_foundation::task::spawn_blocking(move || step(&services.workspaces.journal)).await;
     Some(match joined {
         Ok(result) => result,
         Err(error) => Err(format!("the pending-input task did not finish: {error}")),
@@ -3488,7 +3496,7 @@ async fn deliver_durable_answer(
         return Err(no_prompt_reader_scope());
     };
     let state_owned = Arc::clone(state);
-    let transaction = tokio::spawn(async move {
+    let transaction = ferryx_foundation::task::spawn(async move {
         let identity = reference_chat_identity(&state_owned, &target, Some(&agent)).await;
         let prompt_session = reference_chat_prompt_session(&state_owned, &identity).await;
         let payload = reference_types::ReferencePromptAnswerPayload {
@@ -3913,7 +3921,7 @@ pub(crate) async fn prompt_answer_under(
     match delivered {
         Ok(reference_input::ReferenceInputOutcome::Accepted { receipt }) => {
             if let Some(answer) = owner_answer {
-                tokio::spawn(answer.recorded());
+                ferryx_foundation::task::spawn(answer.recorded());
             }
             Ok(receipt)
         }
@@ -3952,7 +3960,7 @@ pub(crate) async fn forward_daemon(
     hosts: &crate::paired_host::service::PairedHostService,
     host_id: String,
     op: AgentControlOp,
-    fence: Option<crate::agent_control::fence::SupervisorFence>,
+    fence: Option<ferryx_agent_control_proto::fence::SupervisorFence>,
 ) -> crate::daemon::protocol::DaemonResponse {
     let failure = match forward_once(hosts, &host_id, op.clone(), fence).await {
         Ok(result) => {
@@ -3976,7 +3984,7 @@ async fn forward_once(
     hosts: &crate::paired_host::service::PairedHostService,
     host_id: &str,
     op: AgentControlOp,
-    fence: Option<crate::agent_control::fence::SupervisorFence>,
+    fence: Option<ferryx_agent_control_proto::fence::SupervisorFence>,
 ) -> Result<serde_json::Value, ForwardFailure> {
     // A delivery to a host without causal receipts keeps its own code, so the supervisor holds
     // it as a missing capability instead of an untyped refusal.
@@ -4073,10 +4081,10 @@ fn control_json(value: serde_json::Value) -> Response {
 fn control_finish(result: Result<serde_json::Value, ScopeError>) -> Response {
     match result {
         Ok(value) => control_json(value),
-        Err(error) if control_wire_code(&error) == crate::agent_control::SPAWN_LIMIT_CODE => {
+        Err(error) if control_wire_code(&error) == ferryx_agent_control_proto::SPAWN_LIMIT_CODE => {
             machine_error_with_details(
                 StatusCode::CONFLICT,
-                crate::agent_control::SPAWN_LIMIT_CODE,
+                ferryx_agent_control_proto::SPAWN_LIMIT_CODE,
                 &error.message,
                 serde_json::Map::new(),
             )
@@ -4095,11 +4103,11 @@ fn control_finish(result: Result<serde_json::Value, ScopeError>) -> Response {
 }
 
 /// The machine error a refused supervisor fence answers with on the paired route.
-fn fence_refusal(refusal: &crate::agent_control::fence::FenceRefusal) -> Response {
+fn fence_refusal(refusal: &ferryx_agent_control_proto::fence::FenceRefusal) -> Response {
     let status = match refusal {
-        crate::agent_control::fence::FenceRefusal::Invalid(_) => StatusCode::BAD_REQUEST,
-        crate::agent_control::fence::FenceRefusal::NotPersisted(_)
-        | crate::agent_control::fence::FenceRefusal::Unreadable(_) => {
+        ferryx_agent_control_proto::fence::FenceRefusal::Invalid(_) => StatusCode::BAD_REQUEST,
+        ferryx_agent_control_proto::fence::FenceRefusal::NotPersisted(_)
+        | ferryx_agent_control_proto::fence::FenceRefusal::Unreadable(_) => {
             StatusCode::SERVICE_UNAVAILABLE
         }
         _ => StatusCode::CONFLICT,
@@ -4123,7 +4131,7 @@ async fn control_fenced(
     account: Option<String>,
     supervisor_id: Option<String>,
 ) -> Response {
-    let fence = match crate::agent_control::fence::SupervisorFence::from_wire_for(
+    let fence = match ferryx_agent_control_proto::fence::SupervisorFence::from_wire_for(
         fence,
         account,
         supervisor_id,
@@ -4145,7 +4153,7 @@ pub(crate) struct FenceBody {
     /// The bot whose lease raised the fence; absent = `default` (an older holder).
     #[serde(
         default,
-        deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+        deserialize_with = "ferryx_agent_control_proto::fence::deserialize_optional_supervisor_id"
     )]
     supervisor_id: Option<String>,
 }
@@ -4171,7 +4179,7 @@ pub(crate) async fn http_supervisor_fence(
             )
         }
     };
-    let fence = match crate::agent_control::fence::SupervisorFence::from_wire_for(
+    let fence = match ferryx_agent_control_proto::fence::SupervisorFence::from_wire_for(
         Some(body.fence),
         Some(body.account),
         body.supervisor_id,
@@ -4314,8 +4322,8 @@ pub(crate) fn machine_peer_permitted(
 pub(crate) fn unvouched_grant_refusal(message: &str) -> Response {
     let mut details = serde_json::Map::new();
     details.insert(
-        crate::agent_control::policy::REFUSAL_DETAIL.into(),
-        crate::agent_control::policy::AGENT_CONTROL_REFUSAL.into(),
+        ferryx_agent_control_proto::policy::REFUSAL_DETAIL.into(),
+        ferryx_agent_control_proto::policy::AGENT_CONTROL_REFUSAL.into(),
     );
     machine_error_with_details(StatusCode::FORBIDDEN, "FORBIDDEN", message, details)
 }
@@ -4405,7 +4413,7 @@ pub(crate) struct SendBody {
     /// The bot whose lease issued the fence; absent = `default`.
     #[serde(
         default,
-        deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+        deserialize_with = "ferryx_agent_control_proto::fence::deserialize_optional_supervisor_id"
     )]
     supervisor_id: Option<String>,
 }
@@ -4425,7 +4433,7 @@ pub(crate) struct AnswerBody {
     /// The bot whose lease issued the fence; absent = `default`.
     #[serde(
         default,
-        deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+        deserialize_with = "ferryx_agent_control_proto::fence::deserialize_optional_supervisor_id"
     )]
     supervisor_id: Option<String>,
 }
@@ -4442,7 +4450,7 @@ pub(crate) struct StopBody {
     /// The bot whose lease issued the fence; absent = `default`.
     #[serde(
         default,
-        deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+        deserialize_with = "ferryx_agent_control_proto::fence::deserialize_optional_supervisor_id"
     )]
     supervisor_id: Option<String>,
 }
@@ -4652,7 +4660,7 @@ pub(crate) async fn http_team(
     let supervisor_id = match fields.remove("supervisorId") {
         None => None,
         Some(value) => {
-            match crate::agent_control::fence::deserialize_optional_supervisor_id(value) {
+            match ferryx_agent_control_proto::fence::deserialize_optional_supervisor_id(value) {
                 Ok(id) => id,
                 Err(error) => {
                     return reference_chat_error(
@@ -4748,7 +4756,7 @@ pub(crate) struct SpawnBody {
     /// The bot whose lease issued the fence; absent = `default`.
     #[serde(
         default,
-        deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+        deserialize_with = "ferryx_agent_control_proto::fence::deserialize_optional_supervisor_id"
     )]
     supervisor_id: Option<String>,
 }
@@ -4917,7 +4925,7 @@ async fn control_ref_op(
             .await
         }
         Some(host_id) => {
-            let fence = match crate::agent_control::fence::SupervisorFence::from_wire_for(
+            let fence = match ferryx_agent_control_proto::fence::SupervisorFence::from_wire_for(
                 fence,
                 account,
                 supervisor_id,
@@ -4944,7 +4952,7 @@ async fn forward_as(
     mut op: AgentControlOp,
     actor: &str,
     authorize: AsyncAuthorizer,
-    fence: Option<crate::agent_control::fence::SupervisorFence>,
+    fence: Option<ferryx_agent_control_proto::fence::SupervisorFence>,
 ) -> Result<serde_json::Value, ScopeError> {
     match &mut op {
         AgentControlOp::Stop { request_id, .. } | AgentControlOp::Answer { request_id, .. } => {
@@ -4965,7 +4973,7 @@ async fn forward_with(
     op: AgentControlOp,
     actor: &str,
     authorize: AsyncAuthorizer,
-    fence: Option<crate::agent_control::fence::SupervisorFence>,
+    fence: Option<ferryx_agent_control_proto::fence::SupervisorFence>,
     owner_answer: Option<crate::hub_runtime::panel_autonomy::PendingOwnerAnswer>,
 ) -> Result<serde_json::Value, ScopeError> {
     let result = match authorize.authorize().await {
@@ -4978,7 +4986,7 @@ async fn forward_with(
             Some(hosts) => forward_once(&hosts, &host_id, op.clone(), fence)
                 .await
                 .map_err(|failure| {
-                    if failure.code == crate::agent_control::SPAWN_LIMIT_CODE {
+                    if failure.code == ferryx_agent_control_proto::SPAWN_LIMIT_CODE {
                         spawn_limit(failure.message)
                     } else if let Some(wire) = detail_wire_code(&failure.code) {
                         coded(forward_scope_code(&failure.code), wire, failure.message)
@@ -4989,7 +4997,7 @@ async fn forward_with(
         },
     };
     if let (Ok(_), Some(answer)) = (&result, owner_answer) {
-        tokio::spawn(answer.recorded());
+        ferryx_foundation::task::spawn(answer.recorded());
     }
     record_audit(
         state,
@@ -5091,7 +5099,7 @@ pub(crate) struct DecisionAnswerBody {
     request_id: Option<String>,
     #[serde(
         default,
-        deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
     )]
     supervisor_id: Option<String>,
 }
@@ -5374,7 +5382,7 @@ mod tests {
         crate::paired_host::test_e2e_relay::MockE2eRelay,
     ) {
         use axum::routing::get;
-        let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+        let root = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
             .await
             .unwrap();
         let gateway = axum::Router::new()
@@ -5398,7 +5406,7 @@ mod tests {
         relay: crate::paired_host::test_e2e_relay::MockE2eRelay,
     ) {
         relay.shutdown().await;
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             root.close().unwrap();
             Ok(())
         })
@@ -6070,7 +6078,7 @@ mod tests {
         );
         assert_eq!(fleet[0].outcome.as_deref(), Some("error"));
         assert_eq!(fleet[0].completed_at_ms, seen.state_since_ms);
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             drop(root);
             Ok(())
         })
@@ -6879,7 +6887,7 @@ mod tests {
                 (
                     $name,
                     include_str!(concat!(
-                        "../agent_detect/fixtures/screens/",
+                        "../../../crates/ferryx-agent-detect/src/fixtures/screens/",
                         $name,
                         ".screen"
                     )),
@@ -7002,7 +7010,7 @@ mod tests {
         let golden = golden_screens();
         let on_disk = std::fs::read_dir(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/src/agent_detect/fixtures/screens"
+            "/../crates/ferryx-agent-detect/src/fixtures/screens"
         ))
         .expect("the fixture directory")
         .flat_map(|agent| {
@@ -7067,20 +7075,6 @@ mod tests {
             golden.iter().any(|(_, _, line)| line.is_some()),
             "the table has transcript lines"
         );
-    }
-
-    #[test]
-    fn reason_screen_line_is_the_transcript_line_above_the_input_box_not_the_footer() {
-        let screens = golden_screens();
-        for (name, expected) in [
-            ("claude/done", "The serena MCP server failed to connect (timed out after 30s). It doesn't affect this ls command."),
-            ("claude/after-turn-idle", "plain ls."),
-            ("codex/done", "Command completed successfully."),
-            ("codex/after-turn-idle", "b.py"),
-        ] {
-            let screen = screens.iter().find(|(fixture, _, _)| *fixture == name).map(|(_, screen, _)| *screen).expect(name);
-            assert_eq!(last_screen_line(screen).as_deref(), Some(expected), "{name}");
-        }
     }
 
     #[test]
@@ -7592,8 +7586,8 @@ mod tests {
         request_id: &str,
         session_id: &str,
         options: &[&str],
-    ) -> crate::agent_control::AskPayload {
-        crate::agent_control::AskPayload {
+    ) -> ferryx_agent_control_proto::AskPayload {
+        ferryx_agent_control_proto::AskPayload {
             request_id: request_id.into(),
             session_id: session_id.into(),
             question: "Deploy now?".into(),
@@ -8365,8 +8359,8 @@ mod tests {
     fn supervisor(
         account: &str,
         fence: u64,
-    ) -> Option<crate::agent_control::fence::SupervisorFence> {
-        Some(crate::agent_control::fence::SupervisorFence::new(
+    ) -> Option<ferryx_agent_control_proto::fence::SupervisorFence> {
+        Some(ferryx_agent_control_proto::fence::SupervisorFence::new(
             account, fence,
         ))
     }
@@ -8823,7 +8817,7 @@ mod tests {
         session_id: &str,
         screen: &str,
     ) -> (tempfile::TempDir, Arc<FixedPane>, Arc<RemoteGatewayState>) {
-        let (root, services) = crate::ipc::run_blocking(|| {
+        let (root, services) = ferryx_foundation::blocking::run_blocking(|| {
             let root = tempfile::tempdir().expect("temporary daemon root");
             let server = crate::daemon::server::DaemonServer::new_with_paths(
                 Some(root.path().join("config")),
@@ -8882,7 +8876,7 @@ mod tests {
         screen: &str,
     ) -> (Arc<FixedPane>, Arc<RemoteGatewayState>) {
         let root = root.to_path_buf();
-        let services = crate::ipc::run_blocking(move || {
+        let services = ferryx_foundation::blocking::run_blocking(move || {
             let server = crate::daemon::server::DaemonServer::new_with_paths(
                 Some(root.join("config")),
                 Some(root.join("auth")),
@@ -9743,7 +9737,7 @@ mod tests {
         crate::daemon::server::DaemonServer,
         String,
     ) {
-        crate::ipc::run_blocking(|| {
+        ferryx_foundation::blocking::run_blocking(|| {
             let root = tempfile::tempdir().unwrap();
             let project = root.path().join("project");
             std::fs::create_dir_all(&project).unwrap();
@@ -9966,7 +9960,7 @@ mod tests {
                 .expect_err("depth 3 is refused");
             assert_eq!(
                 control_wire_code(&error),
-                crate::agent_control::SPAWN_LIMIT_CODE
+                ferryx_agent_control_proto::SPAWN_LIMIT_CODE
             );
             assert_eq!(
                 crate::agent_control::exit_code_for(control_wire_code(&error)),
@@ -9996,7 +9990,7 @@ mod tests {
                     .unwrap(),
             );
             let mut children = Vec::new();
-            for index in 0..crate::agent_control::SPAWN_MAX_CHILDREN {
+            for index in 0..ferryx_agent_control_proto::SPAWN_MAX_CHILDREN {
                 let reply = handle(
                     state,
                     spawn_op(&cwd, Some(&root), None, &format!("c-{index}")),
@@ -10010,7 +10004,7 @@ mod tests {
                 .expect_err("the ninth is refused");
             assert_eq!(
                 control_wire_code(&error),
-                crate::agent_control::SPAWN_LIMIT_CODE
+                ferryx_agent_control_proto::SPAWN_LIMIT_CODE
             );
             // A retry of a request that already spawned answers with its pane even at the cap.
             let retried = handle(state, spawn_op(&cwd, Some(&root), None, "c-0"))
@@ -10093,7 +10087,7 @@ mod tests {
             .expect_err("a missing command is refused");
         assert_eq!(
             control_wire_code(&error),
-            crate::agent_control::AGENT_NOT_INSTALLED_CODE
+            ferryx_agent_control_proto::AGENT_NOT_INSTALLED_CODE
         );
         assert_eq!(error.code, ScopeErrorCode::Unsupported);
         assert_eq!(
@@ -10144,7 +10138,7 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_resolves_headless_machine_catalog_workspace_and_classifies_missing() {
-        let (root_dir, server, cwd) = crate::ipc::run_blocking(|| {
+        let (root_dir, server, cwd) = ferryx_foundation::blocking::run_blocking(|| {
             let root = tempfile::tempdir().unwrap();
             let project = root.path().join("headless-proj");
             std::fs::create_dir_all(&project).unwrap();

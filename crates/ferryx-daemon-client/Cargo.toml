@@ -1,0 +1,47 @@
+[package]
+name = "ferryx-daemon-client"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Daemon request/response enums, framing and payload types above the daemon transport"
+license = "MIT"
+publish = false
+
+[features]
+# Forwarded from the backend's features of the same names.
+local-split-qa = ["ferryx-foundation/local-split-qa", "ferryx-terminal/local-split-qa"]
+qa-protocol-bump = ["local-split-qa"]
+qa-protocol-next = []
+# The ephemeral gateway port and flag checks the backend's tests use.
+test-support = []
+
+[dependencies]
+# Same versions and features src-tauri already resolves.
+ferryx-agent-control-proto = { path = "../ferryx-agent-control-proto" }
+ferryx-core = { path = "../ferryx-core" }
+ferryx-daemon-protocol = { path = "../ferryx-daemon-protocol" }
+ferryx-foundation = { path = "../ferryx-foundation" }
+ferryx-hub = { path = "../ferryx-hub" }
+ferryx-mail = { path = "../ferryx-mail" }
+ferryx-paired-host = { path = "../ferryx-paired-host" }
+ferryx-remote-core = { path = "../ferryx-remote-core" }
+ferryx-terminal = { path = "../ferryx-terminal" }
+ferryx-terminal-types = { path = "../ferryx-terminal-types" }
+parking_lot = "0.12"
+base64 = "0.23"
+bytes = "1.12"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.53", features = ["full"] }
+uuid = { version = "1.26", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3.17"
+
+[workspace]

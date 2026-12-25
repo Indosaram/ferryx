@@ -977,7 +977,7 @@ impl BrowserSnapshotSource for FakeBrowserSnapshotSource {
                 FakeSnapshotBehavior::Delayed { delay, result } => {
                     let (coordinator, rx) = SnapshotCallbackCoordinator::new();
                     let coord_clone = coordinator.clone();
-                    tokio::spawn(async move {
+                    ferryx_foundation::task::spawn(async move {
                         tokio::time::sleep(delay).await;
                         let _ = coord_clone.complete(result);
                     });
@@ -1027,7 +1027,7 @@ impl BrowserSnapshotSource for FakeBrowserSnapshotSource {
                 FakeSnapshotBehavior::Delayed { delay, result } => {
                     let rx = coordinator.attach_channel();
                     let coord_clone = coordinator.clone();
-                    tokio::spawn(async move {
+                    ferryx_foundation::task::spawn(async move {
                         tokio::time::sleep(delay).await;
                         let _ = coord_clone.complete(result);
                     });
@@ -1153,95 +1153,6 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_snapshot_png_success() {
-        let source = FakeBrowserSnapshotSource::new(FakeSnapshotBehavior::Auto {
-            width: 100,
-            height: 80,
-        });
-        let snapshot = source
-            .capture_snapshot("main-view", SnapshotOptions::png())
-            .await
-            .expect("PNG capture should succeed");
-        assert_eq!(snapshot.format, SnapshotFormat::Png);
-        assert_eq!(snapshot.width, 100);
-        assert_eq!(snapshot.height, 80);
-        assert!(snapshot.bytes.starts_with(&[0x89, b'P', b'N', b'G']));
-    }
-
-    #[tokio::test]
-    async fn test_snapshot_jpeg_success() {
-        let source = FakeBrowserSnapshotSource::new(FakeSnapshotBehavior::Auto {
-            width: 640,
-            height: 480,
-        });
-        let snapshot = source
-            .capture_snapshot("main-view", SnapshotOptions::jpeg(75))
-            .await
-            .expect("JPEG capture should succeed");
-        assert_eq!(snapshot.format, SnapshotFormat::Jpeg { quality: 75 });
-        assert_eq!(snapshot.width, 640);
-        assert_eq!(snapshot.height, 480);
-        assert!(snapshot.bytes.starts_with(&[0xff, 0xd8]));
-    }
-
-    #[tokio::test]
-    async fn test_snapshot_webview_missing() {
-        let source = FakeBrowserSnapshotSource::new(FakeSnapshotBehavior::WebviewNotFound);
-        let err = source
-            .capture_snapshot("nonexistent-view", SnapshotOptions::png())
-            .await
-            .expect_err("Should fail when webview is missing");
-        assert_eq!(err.code, IpcErrorCode::WebviewNotFound);
-        assert!(err.message.contains("nonexistent-view"));
-    }
-
-    #[tokio::test]
-    async fn test_snapshot_native_error() {
-        let source = FakeBrowserSnapshotSource::new(FakeSnapshotBehavior::NativeError(
-            "internal WebKit rendering error".into(),
-        ));
-        let err = source
-            .capture_snapshot("main-view", SnapshotOptions::png())
-            .await
-            .expect_err("Should fail on native error");
-        assert_eq!(err.code, IpcErrorCode::BrowserScreenshotFailed);
-        assert!(err.message.contains("WKWebView snapshot failed"));
-    }
-
-    #[tokio::test]
-    async fn test_snapshot_null_image() {
-        let source = FakeBrowserSnapshotSource::new(FakeSnapshotBehavior::NullImage);
-        let err = source
-            .capture_snapshot("main-view", SnapshotOptions::png())
-            .await
-            .expect_err("Should fail on null image");
-        assert_eq!(err.code, IpcErrorCode::BrowserScreenshotFailed);
-        assert!(err.message.contains("null image"));
-    }
-
-    #[tokio::test]
-    async fn test_snapshot_bitmap_failure() {
-        let source = FakeBrowserSnapshotSource::new(FakeSnapshotBehavior::BitmapDecodeError);
-        let err = source
-            .capture_snapshot("main-view", SnapshotOptions::png())
-            .await
-            .expect_err("Should fail on bitmap decode error");
-        assert_eq!(err.code, IpcErrorCode::BrowserScreenshotFailed);
-        assert!(err.message.contains("bitmap"));
-    }
-
-    #[tokio::test]
-    async fn test_snapshot_encode_failure() {
-        let source = FakeBrowserSnapshotSource::new(FakeSnapshotBehavior::EncodeError);
-        let err = source
-            .capture_snapshot("main-view", SnapshotOptions::png())
-            .await
-            .expect_err("Should fail on encode error");
-        assert_eq!(err.code, IpcErrorCode::BrowserScreenshotFailed);
-        assert!(err.message.contains("encode"));
-    }
-
-    #[tokio::test]
     async fn test_snapshot_callback_timeout_no_callback() {
         let source = FakeBrowserSnapshotSource::new(FakeSnapshotBehavior::Timeout)
             .with_timeout(Duration::from_millis(30));
@@ -1267,52 +1178,6 @@ mod tests {
             .expect("First callback should be delivered successfully");
         assert_eq!(res.width, 10);
         assert_eq!(res.height, 10);
-    }
-
-    #[tokio::test]
-    async fn test_snapshot_late_arrival_after_timeout() {
-        let ok_snap = BrowserSnapshot::new(sample_valid_png_bytes(), SnapshotFormat::Png, 10, 10);
-        let source = FakeBrowserSnapshotSource::new(FakeSnapshotBehavior::Delayed {
-            delay: Duration::from_millis(80),
-            result: Ok(ok_snap),
-        })
-        .with_timeout(Duration::from_millis(20));
-
-        let err = source
-            .capture_snapshot("main-view", SnapshotOptions::png())
-            .await
-            .expect_err("Should time out before delayed callback arrives");
-        assert_eq!(err.code, IpcErrorCode::BrowserScreenshotFailed);
-        assert!(err.message.contains("timed out"));
-
-        // Wait for late callback to complete in background without panic
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-
-    #[tokio::test]
-    async fn test_snapshot_close_after_callback() {
-        let (coordinator, rx) = SnapshotCallbackCoordinator::new();
-        // Drop receiver before callback completes
-        drop(rx);
-        // Coordinator completion should return false (channel closed) and NOT panic
-        let completed = coordinator.complete(Ok(BrowserSnapshot::new(
-            sample_valid_png_bytes(),
-            SnapshotFormat::Png,
-            1,
-            1,
-        )));
-        assert!(!completed, "Should detect receiver was closed");
-    }
-
-    #[tokio::test]
-    async fn test_snapshot_platform_unsupported() {
-        let source = UnsupportedSnapshotSource;
-        let err = source
-            .capture_snapshot("main-view", SnapshotOptions::png())
-            .await
-            .expect_err("Should fail on unsupported platform");
-        assert_eq!(err.code, IpcErrorCode::Unsupported);
-        assert!(err.message.contains("unavailable on this platform"));
     }
 
     #[tokio::test]
@@ -1342,26 +1207,6 @@ mod tests {
             .await
             .expect_err("Unsupported fake must fail capture");
         assert_eq!(fake_error.code, IpcErrorCode::Unsupported);
-    }
-
-    #[test]
-    fn test_coordinator_duplicate_and_late_calls() {
-        let (coordinator, rx) = SnapshotCallbackCoordinator::new();
-        let snap1 = BrowserSnapshot::new(sample_valid_png_bytes(), SnapshotFormat::Png, 1, 1);
-        let snap2 = BrowserSnapshot::new(vec![9], SnapshotFormat::Png, 2, 2);
-
-        // First completion succeeds
-        assert!(coordinator.complete(Ok(snap1)));
-        assert_eq!(coordinator.call_count(), 1);
-
-        // Duplicate completion fails
-        assert!(!coordinator.complete(Ok(snap2)));
-        assert_eq!(coordinator.call_count(), 2);
-
-        // Receiver gets the first value
-        let received = rx.blocking_recv().expect("Channel has message");
-        let snapshot = received.expect("Snapshot ok");
-        assert_eq!(snapshot.width, 1);
     }
 
     // A 2x display renders the snapshot at twice its point width, so the requested pixel

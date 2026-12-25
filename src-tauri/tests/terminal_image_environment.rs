@@ -1,5 +1,7 @@
 #![cfg(feature = "native-terminal")]
 
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use ferryx_lib::terminal::PtyManager;
 use portable_pty::CommandBuilder;
 use std::time::Duration;

@@ -190,7 +190,7 @@ static ENSURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// `ferryx hub setup` and the daemon never install over each other.
 pub async fn ensure() -> Result<Ensured, MhcInstallError> {
     let _one = ENSURE.lock().await;
-    let present = tokio::task::spawn_blocking(|| {
+    let present = ferryx_foundation::task::spawn_blocking(|| {
         ferryx_hub::meta::supervisor::find_mhc_bin(
             ferryx_hub::hub_env::var("FERRYX_HUB_MHC_BIN").ok(),
             std::env::current_exe().ok().as_deref(),
@@ -221,7 +221,7 @@ pub async fn ensure() -> Result<Ensured, MhcInstallError> {
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, MhcInstallError> + Send + 'static,
 ) -> Result<T, MhcInstallError> {
-    tokio::task::spawn_blocking(work)
+    ferryx_foundation::task::spawn_blocking(work)
         .await
         .map_err(|error| MhcInstallError::Io(format!("blocking task failed: {error}")))?
 }
@@ -306,7 +306,7 @@ impl Drop for Staging {
         };
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
-                runtime.spawn_blocking(cleanup);
+                runtime.spawn_blocking(ferryx_foundation::task::boxed_job(cleanup));
             }
             Err(_) => cleanup(),
         }

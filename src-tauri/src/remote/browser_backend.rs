@@ -1277,7 +1277,7 @@ impl RemoteBrowserBackend for LocalIpcBrowserBackend {
                 ));
             };
             let (tx, rx) = tokio::sync::broadcast::channel(16);
-            tokio::spawn(async move {
+            ferryx_foundation::task::spawn(async move {
                 loop {
                     match shared_rx.recv().await {
                         Ok(frame) => {
@@ -1514,7 +1514,7 @@ impl RemoteBrowserBackend for LocalIpcBrowserBackend {
             // GUI would read EOF, unsubscribe and stop forwarding.
             let b_id = browser_id.to_string();
             let senders = Arc::clone(&self.frame_senders);
-            let task = tokio::spawn(async move {
+            let task = ferryx_foundation::task::spawn(async move {
                 let _writer = writer;
                 loop {
                     let Ok((c_type, p_buf)) = read_ipc_frame(&mut reader).await else {

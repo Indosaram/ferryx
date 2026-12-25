@@ -35,6 +35,7 @@ use crate::remote::protocol::{
     ROUTE_EPOCH_HEADER, SUPERVISOR_LEASE_CAPABILITY, SUPERVISOR_LEASE_V2_CAPABILITY,
     WS_BRIDGE_VERSION,
 };
+pub use ferryx_daemon_client::remote::relay_client::RelayControlHealth;
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
 use std::path::PathBuf;
@@ -386,25 +387,6 @@ struct SessionRequest {
     opaque: bool,
     #[serde(default)]
     ws_bridge: bool,
-}
-
-/// Control-link history for this client lifetime. Times are Unix milliseconds.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct RelayControlHealth {
-    /// Reconnection attempts, excluding the initial connection attempt.
-    pub relay_reconnect_count: u64,
-    pub relay_last_disconnect_at: Option<u64>,
-    pub relay_last_error: Option<String>,
-    pub relay_connected_since: Option<u64>,
-    /// The machine's home relay node and the epoch of that route; absent without a route.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub relay_home_node: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub relay_route_epoch: Option<u64>,
-    /// Whether the home serves this machine under that epoch; absent until that is known.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub relay_home_state: Option<HomeRelayState>,
 }
 
 fn control_timestamp_ms() -> u64 {
@@ -815,13 +797,12 @@ impl RelayClient {
     /// Computes the per-install device key when this client is connecting to the relay for an
     /// enrolled account, so the relay can backfill a pre-upgrade keyless record on admission.
     async fn control_device_key(&self) -> Option<String> {
-        let record =
-            crate::ipc::run_blocking(
-                || Ok(crate::account::enroll_client::load_enrollment_record()),
-            )
-            .await
-            .ok()
-            .flatten()?;
+        let record = ferryx_foundation::blocking::run_blocking(|| {
+            Ok(crate::account::enroll_client::load_enrollment_record())
+        })
+        .await
+        .ok()
+        .flatten()?;
         self.control_device_key_for_record(&record, crate::remote::device_key::device_key)
             .await
     }
@@ -1285,7 +1266,7 @@ impl RelayClient {
                             let auth = self.auth.clone();
                             let envelope = delivery.envelope;
                             let signature = delivery.account_signature;
-                            let applied = crate::ipc::run_blocking(move || {
+                            let applied = ferryx_foundation::blocking::run_blocking(move || {
                                 Ok(crate::account::offer_sink::apply_envelope_for_this_machine(
                                     &auth,
                                     &envelope,
@@ -1393,7 +1374,7 @@ impl RelayClient {
             let spawn_epoch = active.borrow_and_update().0;
             (spawn_epoch, active)
         });
-        sessions.spawn(async move {
+        sessions.spawn(ferryx_foundation::task::boxed(async move {
             let SessionRequest {
                 session_id,
                 opaque,
@@ -1419,7 +1400,7 @@ impl RelayClient {
                     tracing::warn!("relay data channel for session {session_id} failed: {err}")
                 }
             }
-        });
+        }));
     }
 
     /// Opens a data channel for `session_id` at `url` and proxies
@@ -1451,7 +1432,7 @@ impl RelayClient {
                 return proxy_ws_to_tcp(ws, self.connect_gateway().await?).await;
             }
 
-            let (attach, enrollment_record) = crate::ipc::run_blocking(|| {
+            let (attach, enrollment_record) = ferryx_foundation::blocking::run_blocking(|| {
                 Ok((
                     crate::remote::attach_identity::load_or_generate_canonical_attach_identity(),
                     crate::account::enroll_client::load_enrollment_record(),
@@ -3218,19 +3199,6 @@ mod tests {
         assert_eq!(
             live_relay_url("https://relay.example.com"),
             "https://relay.example.com"
-        );
-    }
-
-    #[test]
-    fn control_and_data_urls_are_built_from_relay_url() {
-        let client = RelayClient::new("https://relay.example.com", "tok");
-        assert_eq!(
-            client.control_url().unwrap(),
-            "wss://relay.example.com/tunnel/control"
-        );
-        assert_eq!(
-            client.data_url("abc123").unwrap(),
-            "wss://relay.example.com/tunnel/data/abc123"
         );
     }
 

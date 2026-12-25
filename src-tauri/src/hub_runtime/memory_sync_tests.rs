@@ -972,7 +972,7 @@ async fn driver_refuses_answer_from_another_bot_and_never_merges_it() {
 async fn driver_skips_holder_that_refuses_peer_too_old() {
     let too_old = || {
         Err(RequestFailure::new(
-            crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD,
+            ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD,
             "the holder predates supervisorBotsV1",
         ))
     };

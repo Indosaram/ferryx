@@ -8,5 +8,6 @@ pub mod private_file;
 pub mod remote_paths;
 pub mod runtime_paths;
 pub mod scoped_contracts;
+pub mod task;
 pub mod util;
 pub mod worktree_naming;

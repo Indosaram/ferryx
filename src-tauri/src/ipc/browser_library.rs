@@ -92,7 +92,7 @@ pub fn observe_browser_state<R: tauri::Runtime>(app: &AppHandle<R>, state: &Brow
     };
     let Ok(library) = library(app) else { return };
     let app = app.clone();
-    tauri::async_runtime::spawn(async move {
+    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
         let result = crate::ipc::run_blocking(move || {
             library
                 .with_history(|history| match action {
@@ -108,7 +108,7 @@ pub fn observe_browser_state<R: tauri::Runtime>(app: &AppHandle<R>, state: &Brow
             Ok(()) => notify(&app, LibraryChange::History),
             Err(error) => tracing::warn!(?error, "could not record a history visit"),
         }
-    });
+    }));
 }
 
 fn now_ms() -> i64 {

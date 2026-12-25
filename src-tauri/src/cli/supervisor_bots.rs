@@ -9,13 +9,13 @@ use ferryx_hub::supervisor_home::SupervisorId;
 use serde_json::Value;
 
 use super::supervisor_goal::{exchange_once, GOAL_CLI_TIMEOUT};
-use crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY;
 use crate::agent_control::{failure, UsageError, EXIT_INVALID, EXIT_OK};
 use crate::daemon::protocol::{
     DaemonRequest, DaemonResponse, SupervisorBotsAction, SupervisorDispatchAction,
 };
 use crate::paired_host::client::Operation;
 use crate::remote::server::supervisor_api::peer::SupervisorPeerControl;
+use ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY;
 
 pub const BOTS_USAGE: &str = "usage: ferryx-cli supervisor bots list [--json]\n       ferryx-cli supervisor bots create <name> [--json]\n       ferryx-cli supervisor bots rename <id> <name> [--json]\n       ferryx-cli supervisor bots host <id> [--json]\n       ferryx-cli supervisor bots unhost [--json]\n       ferryx-cli supervisor bots move <id> --to <machine> [--json]\n       ferryx-cli supervisor bots delete <id> [--json]\n       ferryx-cli supervisor bots sync-group <id>|none [--json]\n  move: <machine> is a machine id, a paired host's id or label, or local\n  sync-group: the bot whose agent memory this machine syncs while it hosts none";
 

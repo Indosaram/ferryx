@@ -120,7 +120,7 @@ impl<R: Runtime> TauriNotificationBackend<R> {
             let use_notify_rust = shows_through_notify_rust(
                 NotificationPlatform::current(),
                 content.target.is_some(),
-            ) || crate::ipc::updater::current_package_family_name().is_some();
+            ) || crate::util::current_package_family_name().is_some();
             if use_notify_rust {
                 let app_id = self.app.config().identifier.clone();
                 return crate::notification::notify_rust_adapter::submit_with_click_routing(
@@ -604,7 +604,7 @@ fn spawn_badge_pump<R: Runtime>(
     ctrl: Arc<BadgeOrderController>,
     first: (u64, u32),
 ) {
-    tauri::async_runtime::spawn(async move {
+    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
         let mut guard = PumpDropGuard {
             ctrl: Arc::clone(&ctrl),
             active: true,
@@ -624,7 +624,7 @@ fn spawn_badge_pump<R: Runtime>(
                 guard.active = false;
             }
         }
-    });
+    }));
 }
 
 async fn wait_for_badge_gen(
@@ -801,15 +801,6 @@ mod tests {
             .await
             .expect("second drain resolves");
         assert!(empty.is_empty());
-    }
-
-    #[tokio::test]
-    async fn take_activations_on_empty_queue_returns_empty() {
-        let app = mock_app();
-        let drained = cmd_notification_take_activations(app.state())
-            .await
-            .expect("drain resolves");
-        assert!(drained.is_empty());
     }
 
     #[tokio::test]

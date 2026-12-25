@@ -1922,13 +1922,13 @@ async fn a_blocked_worker_waits_for_the_owner_and_is_reported_once() {
     assert_eq!(goal_state(&pool, &goal).await.0, RunState::AwaitingOwner);
 }
 
-/// The measured agent screens (`src-tauri/src/agent_detect/fixtures/screens`): each ends in its
+/// The measured agent screens (`crates/ferryx-agent-detect/src/fixtures/screens`): each ends in its
 /// agent's chrome (turn summary, composer, footer). With the anchor line their last reply ends
 /// on, and the prefixes of a new reply line and of its continuation rows.
 const AGENT_SCREENS: [(&str, &str, &str, &str, &str); 7] = [
     (
         "claude/done",
-        include_str!("../../../../../src-tauri/src/agent_detect/fixtures/screens/claude/done.screen"),
+        include_str!("../../../../../crates/ferryx-agent-detect/src/fixtures/screens/claude/done.screen"),
         "It doesn't affect this ls command.",
         "⏺ ",
         "  ",
@@ -1936,7 +1936,7 @@ const AGENT_SCREENS: [(&str, &str, &str, &str, &str); 7] = [
     (
         "claude/after-turn-idle",
         include_str!(
-            "../../../../../src-tauri/src/agent_detect/fixtures/screens/claude/after-turn-idle.screen"
+            "../../../../../crates/ferryx-agent-detect/src/fixtures/screens/claude/after-turn-idle.screen"
         ),
         "plain ls.",
         "⏺ ",
@@ -1944,28 +1944,28 @@ const AGENT_SCREENS: [(&str, &str, &str, &str, &str); 7] = [
     ),
     (
         "codex/done",
-        include_str!("../../../../../src-tauri/src/agent_detect/fixtures/screens/codex/done.screen"),
+        include_str!("../../../../../crates/ferryx-agent-detect/src/fixtures/screens/codex/done.screen"),
         "Command completed successfully.",
         "• ",
         "  ",
     ),
     (
         "pi/done",
-        include_str!("../../../../../src-tauri/src/agent_detect/fixtures/screens/pi/done.screen"),
+        include_str!("../../../../../crates/ferryx-agent-detect/src/fixtures/screens/pi/done.screen"),
         "now exists as an empty file",
         " ",
         " ",
     ),
     (
         "claude/resumed",
-        include_str!("../../../../../src-tauri/src/agent_detect/fixtures/screens/claude/resumed.screen"),
+        include_str!("../../../../../crates/ferryx-agent-detect/src/fixtures/screens/claude/resumed.screen"),
         "contains the current date",
         "⏺ ",
         "  ",
     ),
     (
         "pi/resumed",
-        include_str!("../../../../../src-tauri/src/agent_detect/fixtures/screens/pi/resumed.screen"),
+        include_str!("../../../../../crates/ferryx-agent-detect/src/fixtures/screens/pi/resumed.screen"),
         "now exists as an empty file",
         " ",
         " ",
@@ -1973,7 +1973,7 @@ const AGENT_SCREENS: [(&str, &str, &str, &str, &str); 7] = [
     (
         "omp/idle-after-turn",
         include_str!(
-            "../../../../../src-tauri/src/agent_detect/fixtures/screens/omp/idle-after-turn.screen"
+            "../../../../../crates/ferryx-agent-detect/src/fixtures/screens/omp/idle-after-turn.screen"
         ),
         "Done. The command ran.",
         " ",

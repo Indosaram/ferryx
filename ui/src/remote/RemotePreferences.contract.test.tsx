@@ -1,11 +1,13 @@
 import { openRemoteTerminalView } from "./testOpenTerminal";
+import { RELAY_ATTACH_INFO, stubRelayTunnels } from "../test/relayTunnel";
 import { act, cleanup, render, screen } from "@testing-library/react";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { RemoteApp } from "./RemoteApp";
 import { RemoteTerminal } from "./RemoteTerminal";
 import { withSymbolFontFallback } from "./terminalFonts";
 import { remoteHostKey, remoteHostStore } from "../state/remoteHostStore";
 import { getRemoteAuthToken, setRemoteAuthToken } from "../lib/remoteClient";
+import * as tauriBridge from "../lib/tauri";
 import { FALLBACK_PREFERENCES, resetTerminalPreferencesCache, saveTerminalSettings } from "../lib/terminalSettings";
 
 const runtime = vi.hoisted(() => ({ desktop: false, invoke: vi.fn() }));
@@ -116,25 +118,31 @@ class Socket {
 
 function transport() {
   const requests: Array<{ url: string; authorization: string | null }> = [];
-  const gates = new Map<string, ReturnType<typeof deferred<Response>>>();
-  const arrivals = new Map<string, ReturnType<typeof deferred<void>>>();
+  type Gate = {
+    response: ReturnType<typeof deferred<Response>>;
+    arrived: ReturnType<typeof deferred<void>>;
+    /** The preference read this gate's request belongs to; settles once the client parsed it. */
+    read?: Promise<unknown>;
+  };
+  const gates = new Map<string, Gate>();
+  const reads = vi.spyOn(tauriBridge, "getTerminalPreferences");
   const gate = (base: string) => {
-    const response = deferred<Response>();
-    const arrived = deferred<void>();
-    gates.set(base, response);
-    arrivals.set(base, arrived);
-    return { response, arrived };
+    const pending: Gate = { response: deferred<Response>(), arrived: deferred<void>() };
+    gates.set(base, pending);
+    return pending;
   };
   vi.stubGlobal("WebSocket", Socket);
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = String(input);
+    // The page's own gateway is requested by path, a tunneled host by its full base URL.
+    const url = new URL(String(input), window.location.origin).href;
     if (url.endsWith("/api/v1/terminal/preferences")) {
       const base = url.slice(0, -"/api/v1/terminal/preferences".length);
       requests.push({ url, authorization: new Headers(init?.headers).get("Authorization") });
       const pending = gates.get(base);
       if (!pending) throw new Error(`Unexpected preferences request: ${url}`);
-      arrivals.get(base)!.resolve();
-      return (await pending.promise).clone();
+      pending.read = reads.mock.results[reads.mock.results.length - 1]!.value;
+      pending.arrived.resolve();
+      return (await pending.response.promise).clone();
     }
     if (url.endsWith("/socket-ticket")) return Response.json({ ticket: "preference-contract-ticket" });
     if (url.endsWith("/workspace/state")) return Response.json({
@@ -149,7 +157,7 @@ function transport() {
 async function release(gate: ReturnType<ReturnType<typeof transport>["gate"]>, fontSize: number, background: string) {
   await act(async () => {
     gate.response.resolve(Response.json(appearance(fontSize, background)));
-    await gate.response.promise;
+    await gate.read;
   });
 }
 
@@ -177,8 +185,10 @@ it("migrates real scoped auth and loads only the selected host's preferences acr
   const a = gate(baseA);
   const b = gate(baseB);
   setRemoteAuthToken("legacy-device");
+  const tunnels = stubRelayTunnels();
   for (const machineId of ["machine-a", "machine-b"]) remoteHostStore.upsertHost({
     machineId, relayOrigin: relay, displayName: machineId, deviceToken: `${machineId}-device`, lastSeenAt: 1, directHints: [],
+    ...RELAY_ATTACH_INFO,
   });
   await act(async () => { render(<RemoteApp />); });
   // The terminal (and its preferences request) is only mounted once the terminal mode is chosen.
@@ -216,6 +226,11 @@ it("migrates real scoped auth and loads only the selected host's preferences acr
   await release(returnedA, 19, "#778899");
   expectAppearance(19, "rgb(119, 136, 153)");
   expect(requests.length).toBeGreaterThanOrEqual(4);
+  // A relay host's preferences only ever travel inside that host's tunnel.
+  for (const [machineId, base] of [["machine-a", baseA], ["machine-b", baseB]]) {
+    const carried = tunnels.of(machineId).fetchLike.mock.calls.filter(([path]) => path === "/api/v1/terminal/preferences");
+    expect(carried).toHaveLength(requests.filter((request) => request.url.startsWith(base)).length);
+  }
   for (const request of requests) {
     const expected = request.url.startsWith(baseA) ? "machine-a-device"
       : request.url.startsWith(baseB) ? "machine-b-device" : "legacy-device";
@@ -227,6 +242,9 @@ it("migrates real scoped auth and loads only the selected host's preferences acr
 it("rejects late preferences after an in-place credential change and retains local override precedence", async () => {
   const { gate, requests } = transport();
   const base = "https://relay.example/host/machine-a";
+  const tunnels = stubRelayTunnels();
+  const unregister = tunnels.register("https://relay.example", "machine-a");
+  onTestFinished(unregister);
   const old = gate(base);
   const view = render(<RemoteTerminal sessionId="terminal" token="old-device" transportUrl={base} />);
   await bounded(old.arrived.promise);
@@ -242,6 +260,8 @@ it("rejects late preferences after an in-place credential change and retains loc
   expect(screen.getByTestId("remote-terminal-grid").style.fontFamily).toBe(withSymbolFontFallback("LocalFont"));
   expect(requests.some((r) => r.authorization === "Bearer old-device")).toBe(true);
   expect(requests.at(-1)?.authorization).toBe("Bearer new-device");
+  expect(tunnels.of("machine-a").fetchLike.mock.calls.filter(([path]) => path === "/api/v1/terminal/preferences"))
+    .toHaveLength(requests.length);
 });
 
 it("keeps desktop-embedded appearance local even with remote transport credentials", async () => {

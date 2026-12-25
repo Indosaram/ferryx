@@ -5,6 +5,8 @@
 //! history from whole VT units, so image traffic can never evict older text and a snapshot
 //! can never begin inside a graphics payload.
 
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use ferryx_lib::terminal::TerminalOutputHub;
 
 const OLDEST_TEXT: &[u8] = b"OLDEST-TEXT-MUST-SURVIVE";

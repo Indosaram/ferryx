@@ -333,7 +333,9 @@ impl ReferenceScreenCache {
         if !slots.sweeper_running {
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 slots.sweeper_running = true;
-                runtime.spawn(sweep_until_empty(Arc::downgrade(self)));
+                runtime.spawn(ferryx_foundation::task::boxed(sweep_until_empty(
+                    Arc::downgrade(self),
+                )));
             }
         }
         reconstruction
@@ -444,8 +446,8 @@ async fn replay(
     let whole = history.gap.is_none() && !history.history_incomplete;
     let end_sequence = history.history_end_sequence;
     let segments = history.history_segments;
-    crate::ipc::run_blocking(move || {
-        Ok::<_, crate::ipc::error::IpcError>(
+    ferryx_foundation::blocking::run_blocking(move || {
+        Ok::<_, ferryx_foundation::ipc_error::IpcError>(
             (|| -> Result<Reconstruction, ReferenceScreenReadError> {
                 let reusable = whole && replay_ends_at(&segments, geometry) == geometry;
                 let snapshot = snapshot_reference_screen_segments(

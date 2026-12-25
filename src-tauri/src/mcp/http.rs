@@ -80,7 +80,7 @@ impl McpHttpServer {
 
         let cancel = CancellationToken::new();
         let shutdown_signal = cancel.clone();
-        let task = tokio::spawn(async move {
+        let task = ferryx_foundation::task::spawn(async move {
             let server = axum::serve(listener, app).with_graceful_shutdown(async move {
                 shutdown_signal.cancelled().await;
             });

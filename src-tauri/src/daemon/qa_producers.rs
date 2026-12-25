@@ -72,7 +72,11 @@ pub async fn channel() -> Option<Arc<QaBarrierChannel>> {
     if let Some(channel) = qa_barrier::active_channel() {
         return Some(channel);
     }
-    let channel = match crate::ipc::run_blocking(|| Ok(QaBarrierChannel::from_env())).await {
+    let channel = match ferryx_foundation::blocking::run_blocking(|| {
+        Ok(QaBarrierChannel::from_env())
+    })
+    .await
+    {
         Ok(channel) => channel.ok()?,
         // A blocking hop that cannot complete leaves no channel installed,
         // exactly like an env that names no runner.
@@ -159,14 +163,16 @@ pub async fn install_and_start(server: &Arc<super::server::DaemonServer>) {
     };
     let _ = BOOT_FAULT_REQUEST.set(requested_handover_fault(&channel).await);
     let server = Arc::clone(server);
-    tokio::spawn(run_write_ack_hold_watcher(Arc::clone(&channel)));
+    ferryx_foundation::task::spawn(run_write_ack_hold_watcher(Arc::clone(&channel)));
     let channel_for_held = Arc::clone(&channel);
-    tokio::spawn(async move { run_held_rpc_watcher(server, channel_for_held).await });
-    tokio::spawn(async move { run_daemon_owner_audit_watcher(channel).await });
+    ferryx_foundation::task::spawn(
+        async move { run_held_rpc_watcher(server, channel_for_held).await },
+    );
+    ferryx_foundation::task::spawn(async move { run_daemon_owner_audit_watcher(channel).await });
 }
 
 /// Process-local daemon owner audit watcher managing commandSeq acks and physical audit packets.
-/// All disk I/O runs via crate::ipc::run_blocking off the Tokio reactor.
+/// All disk I/O runs via ferryx_foundation::blocking::run_blocking off the Tokio reactor.
 async fn run_daemon_owner_audit_watcher(channel: Arc<QaBarrierChannel>) {
     let Some(dir) = barrier_dir() else {
         return;
@@ -183,7 +189,7 @@ async fn run_daemon_owner_audit_watcher(channel: Arc<QaBarrierChannel>) {
         // Process daemon-owner-open command via run_blocking
         let dir_clone = dir.clone();
         let open_req_path = dir_clone.join("daemon-owner-open.request.json");
-        let open_req = crate::ipc::run_blocking(move || {
+        let open_req = ferryx_foundation::blocking::run_blocking(move || {
             if open_req_path.exists() {
                 Ok(std::fs::read_to_string(&open_req_path).ok())
             } else {
@@ -210,13 +216,15 @@ async fn run_daemon_owner_audit_watcher(channel: Arc<QaBarrierChannel>) {
                             "commandSeq": cmd_seq
                         });
                         let dir_clone = dir.clone();
-                        let _ = crate::ipc::run_blocking(move || {
+                        let _ = ferryx_foundation::blocking::run_blocking(move || {
                             crate::ipc::qa_barrier::write_json_atomic(
                                 &dir_clone,
                                 &format!("daemon-owner-open.ack.{cmd_seq}.json"),
                                 &ack,
                             )
-                            .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))
+                            .map_err(|e| {
+                                ferryx_foundation::ipc_error::IpcError::internal(e.to_string())
+                            })
                         })
                         .await;
                     }
@@ -227,7 +235,7 @@ async fn run_daemon_owner_audit_watcher(channel: Arc<QaBarrierChannel>) {
         // Process daemon-owner-read command via run_blocking
         let dir_clone = dir.clone();
         let read_req_path = dir_clone.join("daemon-owner-read.request.json");
-        let read_req = crate::ipc::run_blocking(move || {
+        let read_req = ferryx_foundation::blocking::run_blocking(move || {
             if read_req_path.exists() {
                 Ok(std::fs::read_to_string(&read_req_path).ok())
             } else {
@@ -282,13 +290,15 @@ async fn run_daemon_owner_audit_watcher(channel: Arc<QaBarrierChannel>) {
                             "commandSeq": cmd_seq
                         });
                         let dir_clone = dir.clone();
-                        let _ = crate::ipc::run_blocking(move || {
+                        let _ = ferryx_foundation::blocking::run_blocking(move || {
                             crate::ipc::qa_barrier::write_json_atomic(
                                 &dir_clone,
                                 &format!("daemon-owner-read.ack.{cmd_seq}.json"),
                                 &ack,
                             )
-                            .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))
+                            .map_err(|e| {
+                                ferryx_foundation::ipc_error::IpcError::internal(e.to_string())
+                            })
                         })
                         .await;
                     }
@@ -299,7 +309,7 @@ async fn run_daemon_owner_audit_watcher(channel: Arc<QaBarrierChannel>) {
         // Process daemon-owner-close command via run_blocking
         let dir_clone = dir.clone();
         let close_req_path = dir_clone.join("daemon-owner-close.request.json");
-        let close_req = crate::ipc::run_blocking(move || {
+        let close_req = ferryx_foundation::blocking::run_blocking(move || {
             if close_req_path.exists() {
                 Ok(std::fs::read_to_string(&close_req_path).ok())
             } else {
@@ -354,13 +364,15 @@ async fn run_daemon_owner_audit_watcher(channel: Arc<QaBarrierChannel>) {
                             "commandSeq": cmd_seq
                         });
                         let dir_clone = dir.clone();
-                        let _ = crate::ipc::run_blocking(move || {
+                        let _ = ferryx_foundation::blocking::run_blocking(move || {
                             crate::ipc::qa_barrier::write_json_atomic(
                                 &dir_clone,
                                 &format!("daemon-owner-close.ack.{cmd_seq}.json"),
                                 &ack,
                             )
-                            .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))
+                            .map_err(|e| {
+                                ferryx_foundation::ipc_error::IpcError::internal(e.to_string())
+                            })
                         })
                         .await;
                     }
@@ -413,13 +425,13 @@ pub async fn write_daemon_audit_packet(
     });
     let dir_clone = dir.clone();
     let packet_clone = packet.clone();
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         crate::ipc::qa_barrier::write_json_atomic(
             &dir_clone,
             "daemon-owner-audit.json",
             &packet_clone,
         )
-        .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))
+        .map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -512,7 +524,7 @@ async fn run_write_ack_hold_watcher(channel: Arc<QaBarrierChannel>) {
             _ = ticker.tick() => {
                 let dir = channel.dir().to_path_buf();
                 let run_id = channel.run_id().to_string();
-                let polled = crate::ipc::run_blocking(move || {
+                let polled = ferryx_foundation::blocking::run_blocking(move || {
                     let changes = poll_write_ack_hold(&dir, &run_id, qa_barrier::write_ack_hold(), &mut state);
                     Ok((state, changes))
                 })
@@ -775,10 +787,12 @@ fn read_handover_fault_request(dir: &Path, run_id: &str) -> Option<String> {
 async fn requested_handover_fault(channel: &Arc<QaBarrierChannel>) -> Option<String> {
     let dir = channel.dir().to_path_buf();
     let run_id = channel.run_id().to_string();
-    crate::ipc::run_blocking(move || Ok(read_handover_fault_request(&dir, &run_id)))
-        .await
-        .ok()
-        .flatten()
+    ferryx_foundation::blocking::run_blocking(move || {
+        Ok(read_handover_fault_request(&dir, &run_id))
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// The request this process saw when its QA channel was installed (the candidate's view).
@@ -933,7 +947,7 @@ pub async fn note_authority_stage(stage: &str, manager: &crate::daemon::handover
     });
     let stage = stage.to_string();
     // The flock probes and the socket stat are filesystem work: keep them off the Tokio workers.
-    let settlement = match tokio::task::spawn_blocking(move || {
+    let settlement = match ferryx_foundation::task::spawn_blocking(move || {
         let legacy = crate::daemon::server::get_lock_path();
         let persistent = crate::daemon::server::get_persistent_lock_path();
         let probe = |path: &Path| match crate::daemon::handover_socket::lock_is_held_elsewhere(path)
@@ -1023,7 +1037,7 @@ pub async fn emit_handover_transfer_off_runtime(
     let transfer_id = transfer_id.to_string();
     let legacy_path = legacy_path.to_path_buf();
     let records = records.to_vec();
-    match crate::ipc::run_blocking(move || {
+    match ferryx_foundation::blocking::run_blocking(move || {
         Ok(emit_handover_transfer(
             &channel,
             &transfer_id,
@@ -1055,7 +1069,7 @@ pub async fn emit_rollback_relinquishment_off_runtime(
     let legacy_path = legacy_path.to_path_buf();
     let records = records.to_vec();
     let abort_reason = abort_reason.to_string();
-    match crate::ipc::run_blocking(move || {
+    match ferryx_foundation::blocking::run_blocking(move || {
         Ok(emit_rollback_relinquishment(
             &channel,
             &transfer_id,
@@ -1079,7 +1093,7 @@ pub async fn note_predecessor_export_off_runtime(
 ) {
     let channel = channel.map(Arc::clone);
     let session_id = session_id.to_string();
-    let _ = crate::ipc::run_blocking(move || {
+    let _ = ferryx_foundation::blocking::run_blocking(move || {
         note_predecessor_export(channel.as_deref(), &session_id);
         Ok(())
     })
@@ -1089,7 +1103,7 @@ pub async fn note_predecessor_export_off_runtime(
 pub async fn note_successor_adopt_off_runtime(channel: &Arc<QaBarrierChannel>, session_id: &str) {
     let channel = Arc::clone(channel);
     let session_id = session_id.to_string();
-    let _ = crate::ipc::run_blocking(move || {
+    let _ = ferryx_foundation::blocking::run_blocking(move || {
         note_successor_adopt(&channel, &session_id);
         Ok(())
     })
@@ -1192,7 +1206,7 @@ async fn run_held_rpc_watcher(
         let Some(request) = ({
             let polled_dir = dir.clone();
             let polled_channel = Arc::clone(&channel);
-            match crate::ipc::run_blocking(move || {
+            match ferryx_foundation::blocking::run_blocking(move || {
                 Ok(read_command_file(
                     &polled_dir,
                     TRIGGER_REMOTE_RPC,
@@ -1303,7 +1317,7 @@ async fn hold_unrelated_remote_rpc(
         .local_addr()
         .map_err(|error| format!("remote gateway address unknown: {error}"))?;
     let router = crate::remote::create_remote_router(Arc::clone(&state));
-    let serve = tokio::spawn(async move {
+    let serve = ferryx_foundation::task::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
 
@@ -1355,14 +1369,15 @@ async fn hold_unrelated_remote_rpc(
         // pool so this poll cadence never stalls a worker of the runtime serving it.
         let polled_dir = dir.to_path_buf();
         let polled_spec = spec.clone();
-        let present =
-            match crate::ipc::run_blocking(move || Ok(release_present(&polled_dir, &polled_spec)))
-                .await
-            {
-                Ok(present) => present,
-                // A blocking read that cannot complete is "no evidence observed yet", never a pass.
-                Err(_) => false,
-            };
+        let present = match ferryx_foundation::blocking::run_blocking(move || {
+            Ok(release_present(&polled_dir, &polled_spec))
+        })
+        .await
+        {
+            Ok(present) => present,
+            // A blocking read that cannot complete is "no evidence observed yet", never a pass.
+            Err(_) => false,
+        };
         if present {
             released = true;
             break;
@@ -1375,12 +1390,15 @@ async fn hold_unrelated_remote_rpc(
     // The split-settlement read is synchronous filesystem I/O; it runs on the
     // blocking pool like every other read in this producer.
     let polled_dir = dir.to_path_buf();
-    let split_settled_while_held =
-        match crate::ipc::run_blocking(move || Ok(local_split_settled(&polled_dir))).await {
-            Ok(settled) => settled,
-            // A blocking read that cannot complete is "no evidence observed yet", never a pass.
-            Err(_) => false,
-        };
+    let split_settled_while_held = match ferryx_foundation::blocking::run_blocking(move || {
+        Ok(local_split_settled(&polled_dir))
+    })
+    .await
+    {
+        Ok(settled) => settled,
+        // A blocking read that cannot complete is "no evidence observed yet", never a pass.
+        Err(_) => false,
+    };
 
     let mut response = Vec::new();
     let mut buffer = [0u8; 4096];

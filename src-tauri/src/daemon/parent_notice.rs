@@ -132,7 +132,7 @@ pub fn spawn(state: &Arc<RemoteGatewayState>) -> Option<tokio::task::JoinHandle<
         }),
     );
     let state = Arc::downgrade(state);
-    Some(tokio::spawn(async move {
+    Some(ferryx_foundation::task::spawn(async move {
         let mut driver = driver;
         let mut ticker = tokio::time::interval(PARENT_WATCH_TICK);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

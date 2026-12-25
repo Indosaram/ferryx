@@ -240,7 +240,7 @@ pub fn submit_with_click_routing(
     {
         let exe = std::env::current_exe().map_err(|error| error.to_string())?;
         let dev_output = exe.parent().is_some_and(is_dev_output_dir);
-        let pfn = crate::ipc::updater::current_package_family_name();
+        let pfn = crate::util::current_package_family_name();
         if let Some(app_id) = resolve_windows_app_id(_app_id, pfn.as_deref(), dev_output) {
             builder.app_id(&app_id);
         }

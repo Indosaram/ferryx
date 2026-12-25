@@ -569,6 +569,43 @@ pub fn detach_launched_child(command: &mut std::process::Command) -> &mut std::p
     command
 }
 
+/// Returns the running MSIX package family name on Windows (e.g. `ProjectMaho.Ferryx_<hash>`),
+/// or `None` for unpackaged / NSIS / dev runs and on every other OS, which has no package identity.
+pub fn current_package_family_name() -> Option<String> {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentPackageFamilyName(
+                packageFamilyNameLength: *mut u32,
+                packageFamilyName: *mut u16,
+            ) -> i32;
+        }
+        const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+        let mut len: u32 = 0;
+        // SAFETY: a null buffer with a zero length only writes the required length to `len`.
+        let rc = unsafe { GetCurrentPackageFamilyName(&mut len, std::ptr::null_mut()) };
+        if rc != ERROR_INSUFFICIENT_BUFFER || len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; len as usize];
+        // SAFETY: `buf` holds exactly the `len` UTF-16 units the call above asked for.
+        let rc = unsafe { GetCurrentPackageFamilyName(&mut len, buf.as_mut_ptr()) };
+        if rc != 0 {
+            return None;
+        }
+        let trimmed_len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let name = String::from_utf16_lossy(&buf[..trimmed_len])
+            .trim()
+            .to_string();
+        (!name.is_empty()).then_some(name)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

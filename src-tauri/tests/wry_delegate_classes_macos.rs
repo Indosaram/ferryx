@@ -1,3 +1,6 @@
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
+
 #[cfg(target_os = "macos")]
 fn main() {
     use ferryx_lib::browser::site_permissions::macos::ui_delegate_class;

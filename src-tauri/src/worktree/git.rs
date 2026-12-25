@@ -232,7 +232,7 @@ fn bounded_output(
             }
         };
         let exit = owner.exit_observer();
-        let mut exited = tokio::task::spawn_blocking(move || exit.wait());
+        let mut exited = ferryx_foundation::task::spawn_blocking(move || exit.wait());
         let mut exit_observed = false;
         #[cfg(all(test, unix))]
         CHILD_STARTED.with(|signal| {
@@ -271,7 +271,7 @@ fn bounded_output(
         let cleanup_receipt = EXCEPTIONAL_CLEANUP.with(|slot| slot.borrow_mut().take());
         #[cfg(test)]
         let inject_panic = cleanup_receipt.is_some();
-        let cleanup = tokio::task::spawn_blocking(move || {
+        let cleanup = ferryx_foundation::task::spawn_blocking(move || {
             #[cfg(test)]
             if inject_panic { panic!("A08_DRAIN_WORKER_FAILURE"); }
             owner.terminate()
@@ -851,7 +851,7 @@ elif action == b'f':
 
     #[tokio::test]
     async fn local_budget_runs_existing_manager_create_delete() {
-        crate::ipc::run_blocking(|| {
+        ferryx_foundation::blocking::run_blocking(|| {
             let root = tempfile::tempdir().unwrap();
             run_git(root.path(), &["init", "--quiet"]).unwrap();
             run_git(
@@ -893,7 +893,7 @@ elif action == b'f':
 
     #[tokio::test]
     async fn bounded_git_rejects_large_output_and_expired_or_revoked_admission() {
-        crate::ipc::run_blocking(|| {
+        ferryx_foundation::blocking::run_blocking(|| {
             let root = tempfile::tempdir().unwrap();
             run_git(root.path(), &["init", "--quiet"]).unwrap();
             std::fs::write(root.path().join("large"), vec![b'x'; 262145]).unwrap();

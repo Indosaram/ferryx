@@ -3,7 +3,7 @@ use super::*;
 /// A bridge whose gateway is a test daemon's state, with machine services over a catalog
 /// in `root`.
 async fn machine_bridge() -> (tempfile::TempDir, DaemonBridge) {
-    crate::ipc::run_blocking(|| {
+    ferryx_foundation::blocking::run_blocking(|| {
         let root = tempfile::tempdir().expect("temporary daemon root");
         let server = crate::daemon::server::DaemonServer::new_with_paths(
             Some(root.path().join("config")),

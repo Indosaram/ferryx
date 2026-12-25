@@ -1,4 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { deferred } from "../mail/app/test/deferred";
+import type { TunnelWebSocket } from "../remote/attachTunnel";
+import { registerRelayE2E } from "../remote/relayE2E";
 import {
   clearRemoteAuthToken,
   getRemoteAuthToken,
@@ -35,6 +38,52 @@ describe("remoteClient storage helpers", () => {
     expect(localStorage.getItem("ferryx_remote_token")).toBeNull();
     expect(localStorage.getItem("rorca_remote_token")).toBeNull();
     expect(getRemoteAuthToken()).toBeNull();
+  });
+});
+
+describe("RemoteClient on a relay host", () => {
+  const base = "https://relay.example.com/host/machine-a";
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("sends nothing outside the tunnel when the host has none", async () => {
+    const plainFetch = vi.fn();
+    vi.stubGlobal("fetch", plainFetch);
+
+    await expect(new RemoteClient(base, "device-token").fetchJson("/api/v1/terminal/preferences"))
+      .rejects.toMatchObject({ code: "REPAIR_REQUIRED" });
+    expect(plainFetch).not.toHaveBeenCalled();
+  });
+
+  it("carries requests and the event stream inside the host's tunnel", async () => {
+    const plainFetch = vi.fn();
+    vi.stubGlobal("fetch", plainFetch);
+    const opened = deferred<void>();
+    const socket: TunnelWebSocket = { readyState: 1, binaryType: "arraybuffer", send: vi.fn(), close: vi.fn(),
+      onopen: null, onmessage: null, onerror: null, onclose: null };
+    const transport = {
+      fetchLike: vi.fn(async () => ({ status: 200, headers: {}, body: new TextEncoder().encode('{"ok":true}') })),
+      openWebSocket: vi.fn(async () => {
+        opened.resolve(undefined);
+        return socket;
+      }),
+    };
+    const unregister = registerRelayE2E(base, transport);
+    onTestFinished(unregister);
+    const client = new RemoteClient(base, "device-token");
+    onTestFinished(() => client.dispose());
+
+    await expect(client.fetchJson("/api/v1/terminal/preferences")).resolves.toEqual({ ok: true });
+    client.listen("session-update", vi.fn());
+    await opened.promise;
+
+    expect(transport.fetchLike).toHaveBeenCalledWith("/api/v1/terminal/preferences", expect.objectContaining({
+      headers: { "Content-Type": "application/json", Authorization: "Bearer device-token" },
+    }));
+    expect(transport.openWebSocket).toHaveBeenCalledWith("/api/v1/events", { Authorization: "Bearer device-token" });
+    expect(plainFetch).not.toHaveBeenCalled();
   });
 });
 
@@ -163,8 +212,7 @@ describe("RemoteClient event stream lifecycle & mobile foreground recovery", () 
     const unsubA = client.listen("session-update", vi.fn());
     const unsubB = client.listen("workspace-update", vi.fn());
 
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
 
     expect(global.fetch).toHaveBeenCalledTimes(1);
     expect(MockSocket.instances).toHaveLength(1);
@@ -191,8 +239,7 @@ describe("RemoteClient event stream lifecycle & mobile foreground recovery", () 
     const client = new RemoteClient("https://relay.example.com", "test-token");
     const unsub = client.listen("session-update", vi.fn());
 
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
     expect(MockSocket.instances).toHaveLength(0);
 
     // Network recovers and page returns to foreground before backoff fires -> connects at once.
@@ -202,8 +249,7 @@ describe("RemoteClient event stream lifecycle & mobile foreground recovery", () 
     visibility = "visible";
     document.dispatchEvent(new Event("visibilitychange"));
 
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
     expect(MockSocket.instances).toHaveLength(1);
     const firstSocket = MockSocket.instances[0];
 
@@ -214,8 +260,7 @@ describe("RemoteClient event stream lifecycle & mobile foreground recovery", () 
     visibility = "visible";
     document.dispatchEvent(new Event("visibilitychange"));
 
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
     expect(firstSocket.close).toHaveBeenCalledTimes(1);
     expect(MockSocket.instances).toHaveLength(2);
 
@@ -223,8 +268,7 @@ describe("RemoteClient event stream lifecycle & mobile foreground recovery", () 
     const secondSocket = MockSocket.instances[1];
     secondSocket.onopen?.();
     window.dispatchEvent(new Event("online"));
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
     expect(secondSocket.close).not.toHaveBeenCalled();
     expect(MockSocket.instances).toHaveLength(2);
 

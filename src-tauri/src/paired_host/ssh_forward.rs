@@ -13,9 +13,9 @@ use super::inventory::{
 use super::path_select::{AttachPath, CandidatePath};
 use super::secure_http::{HttpResponse, SecureHttpSession};
 use super::service::{read_capabilities, read_exchange, PairedHostService, Secret, ServiceError};
-use crate::ipc::IpcError;
 use crate::ssh::runtime::RemoteExecutor;
 use crate::ssh::SshHost;
+use ferryx_foundation::ipc_error::IpcError;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -463,7 +463,7 @@ pub fn forward_args_reusing(
 
 async fn load_hosts_snapshot() -> Vec<SshHost> {
     let path: PathBuf = crate::daemon::server::daemon_ssh_store_path();
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         if let Some(cache) = STATE
             .lock()
@@ -592,7 +592,7 @@ pub async fn ensure_forward_origin(host: &SshHost, remote_port: u16) -> Option<S
     }
     // Spawned under the lock, so the record below exists before the accept loop can end and
     // forget it.
-    let task = tokio::spawn(serve_forward(
+    let task = ferryx_foundation::task::spawn(serve_forward(
         listener,
         host.clone(),
         remote_port,
@@ -630,7 +630,7 @@ async fn serve_forward(
         move || async move { bound.accept().await.map(|(tcp, _)| tcp) },
         move |tcp: tokio::net::TcpStream| {
             let _ = tcp.set_nodelay(true);
-            tokio::spawn(pump_stdio_forward(
+            ferryx_foundation::task::spawn(pump_stdio_forward(
                 tcp,
                 served.clone(),
                 remote_port,
@@ -932,13 +932,14 @@ where
         return Ok(view);
     }
 
-    let client_key =
-        crate::ipc::run_blocking(|| Ok(super::secure_http::client_attach_public_key()))
-            .await
-            .map_err(|error| {
-                ServiceError::new(error.code.to_string(), error.message).with_details(error.details)
-            })?
-            .map_err(|error| ServiceError::new(error.code, "client attach identity unavailable"))?;
+    let client_key = ferryx_foundation::blocking::run_blocking(|| {
+        Ok(super::secure_http::client_attach_public_key())
+    })
+    .await
+    .map_err(|error| {
+        ServiceError::new(error.code.to_string(), error.message).with_details(error.details)
+    })?
+    .map_err(|error| ServiceError::new(error.code, "client attach identity unavailable"))?;
     let mut input = client_key.into_bytes();
     input.push(b'\n');
     let output = exec(
@@ -1117,10 +1118,10 @@ where
         .unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let connector = Arc::new(connector);
-    let handle = tokio::spawn(async move {
+    let handle = ferryx_foundation::task::spawn(async move {
         while let Ok((mut tcp, _)) = listener.accept().await {
             let connector = Arc::clone(&connector);
-            tokio::spawn(async move {
+            ferryx_foundation::task::spawn(async move {
                 if let Ok(mut remote) = connector().await {
                     let _ = tokio::io::copy_bidirectional(&mut tcp, &mut remote).await;
                 }

@@ -1,4 +1,6 @@
 #![cfg(unix)]
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use ferryx_lib::ipc::{CreateWorktreeRequest, SpawnTerminalRequest};
 use ferryx_lib::worktree::{
     run_git, CreateWorktreeOptions, DirtyState, WorktreeError, WorktreeManager,

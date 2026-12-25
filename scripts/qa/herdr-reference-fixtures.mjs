@@ -276,6 +276,7 @@ const REFERENCE_CHAT_READ_FIELDS = [
   "cursor",
   "cursorStream",
   "after",
+  "q",
 ];
 
 export const REFERENCE_READ_QUERY_FIELDS = {
@@ -1280,7 +1281,7 @@ export async function registerWorkspaceOnDaemon(client, registration, meta) {
 /** The daemon's own headless readiness line (src-tauri/src/cli.rs). */
 export const DAEMON_READY_LINE = "FERRYX_DAEMON_READY";
 
-/** The daemon control protocol this harness speaks (src-tauri/src/daemon/protocol.rs). */
+/** The daemon control protocol this harness speaks (crates/ferryx-daemon-client/src/daemon/protocol.rs). */
 export const DAEMON_CONTROL_PROTOCOL_VERSION = 5;
 
 /**

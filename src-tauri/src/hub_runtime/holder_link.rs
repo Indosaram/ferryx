@@ -15,6 +15,7 @@ use crate::paired_host::client::{
 };
 use crate::paired_host::inventory::{AuthStatus, GrantScope, HostView};
 use crate::paired_host::service::{PairedHostService, RedeemGrantRequest, Secret};
+pub(crate) use ferryx_daemon_client::hub_runtime::holder_link::holder_writes;
 
 /// How long a failed pairing attempt is not repeated.
 pub(crate) const PAIRING_RETRY: Duration = Duration::from_secs(300);
@@ -330,38 +331,18 @@ impl HolderLink {
     }
 }
 
-/// Whether the holder changes stored state or types into a pane when it accepts `operation`,
-/// so a request that sent it stays answered even if this machine's bot is switched away.
-pub(crate) fn holder_writes(operation: &Operation) -> bool {
-    use crate::remote::server::supervisor_api::peer::SupervisorPeerControl;
-    use ferryx_hub::supervisor_chat::ops::ChatOp;
-    match operation {
-        Operation::SupervisorConverse { .. } | Operation::SupervisorObserve { .. } => true,
-        Operation::SupervisorRequest { envelope } => super::request_writes(envelope),
-        Operation::LaneLifecycle { operation, .. } => super::lifecycle_writes(operation),
-        Operation::SupervisorControl { action, .. } => {
-            serde_json::from_value::<SupervisorPeerControl>(action.clone())
-                .is_ok_and(|control| control.mutates())
-        }
-        Operation::SupervisorPeerChat { op, .. } => {
-            serde_json::from_value::<ChatOp>(op.clone()).is_ok_and(|op| op.mutates())
-        }
-        _ => false,
-    }
-}
-
 /// The pairing reason a standby reports when it cannot pair for want of an account session.
 pub(crate) const NEEDS_LOGIN_REASON: &str =
     "no account session on this machine: run `ferryx account login` once";
 
 /// The holder refused this machine's device with the agent-control access refusal (403
-/// FORBIDDEN marked by [`crate::agent_control::policy::is_agent_control_refusal`]): its grant
+/// FORBIDDEN marked by [`ferryx_agent_control_proto::policy::is_agent_control_refusal`]): its grant
 /// lacks the account's same-machine mark. Any other FORBIDDEN, such as a goal of another owner,
 /// is the supervisor's answer and is reported as it is.
 fn is_forbidden(error: &ClientError) -> bool {
     error.machine_error.as_ref().is_some_and(|machine| {
         machine.code == "FORBIDDEN"
-            && crate::agent_control::policy::is_agent_control_refusal(&machine.details)
+            && ferryx_agent_control_proto::policy::is_agent_control_refusal(&machine.details)
     })
 }
 
@@ -547,7 +528,7 @@ impl AccountGrants for AccountService {
             AccountGrantRequest, AccountGrantResponse, AccountGrantScope,
         };
         // Reads the enrollment record and the saved session: off the async threads.
-        let (origin, token) = crate::ipc::run_blocking(|| {
+        let (origin, token) = ferryx_foundation::blocking::run_blocking(|| {
             Ok(crate::remote::auth::canonical_remote_dir()
                 .ok_or_else(|| "cannot resolve the identity directory".to_owned())
                 .and_then(|dir| grant_bearer_in(&dir, |key| std::env::var(key).ok())))
@@ -555,7 +536,7 @@ impl AccountGrants for AccountService {
         .await
         .map_err(|error| error.to_string())??;
         // Both read (or create) files: off the async threads.
-        let (identity, attach_public_key) = crate::ipc::run_blocking(|| {
+        let (identity, attach_public_key) = ferryx_foundation::blocking::run_blocking(|| {
             Ok((
                 crate::remote::auth::canonical_identity_dir()
                     .and_then(|dir| crate::remote::auth::load_or_generate_machine_identity(&dir)),
@@ -700,8 +681,8 @@ pub(crate) mod tests {
     pub(crate) fn forbidden_error() -> ClientError {
         let mut details = serde_json::Map::new();
         details.insert(
-            crate::agent_control::policy::REFUSAL_DETAIL.into(),
-            crate::agent_control::policy::AGENT_CONTROL_REFUSAL.into(),
+            ferryx_agent_control_proto::policy::REFUSAL_DETAIL.into(),
+            ferryx_agent_control_proto::policy::AGENT_CONTROL_REFUSAL.into(),
         );
         service_forbidden(details)
     }

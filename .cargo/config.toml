@@ -1,3 +1,6 @@
+# CI and fleet builds only; scripts/sccache/ci-profile.sh creates the file.
+include = [{ path = "ci-profile.toml", optional = true }]
+
 # Repository-wide cargo settings. [env] values never override a variable already set in the
 # environment, so release hosts and custom setups keep their own values.
 [env]

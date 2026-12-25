@@ -1,4 +1,9 @@
 use crate::worktree::WorktreeIdentity;
+pub use ferryx_daemon_client::remote::protocol::{
+    RemoteActiveDesktopSelection, RemoteGridCursor, RemoteGridCursorVisualStyle, RemoteGridFrame,
+    RemoteGridLine, RemoteGridRun, RemoteSessionAttention, RemoteTerminalTabInfo,
+    RemoteWorktreeAttention,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -156,22 +161,7 @@ pub struct HomeRoute {
     pub route_epoch: u64,
 }
 
-/// What a client learns about a machine's home. Responses flatten an `Option` of it, so both
-/// fields are absent for a machine on the canonical relay.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HomeRelay {
-    pub home_origin: String,
-    pub route_epoch: u64,
-}
-
-/// Whether new sessions may go to a machine's home node or only over its directory channel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum HomeRelayState {
-    Home,
-    Fallback,
-}
+pub use ferryx_remote_core::home_relay::{HomeRelay, HomeRelayState};
 
 /// The home route frames on the canonical relay's control channel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -249,7 +239,7 @@ pub struct SupervisorLeaseAcquire {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+        deserialize_with = "ferryx_agent_control_proto::fence::deserialize_optional_supervisor_id"
     )]
     pub supervisor_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -266,7 +256,7 @@ pub struct SupervisorLeaseRenew {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+        deserialize_with = "ferryx_agent_control_proto::fence::deserialize_optional_supervisor_id"
     )]
     pub supervisor_id: Option<String>,
     pub fence: u64,
@@ -284,7 +274,7 @@ pub struct SupervisorLeaseRelease {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+        deserialize_with = "ferryx_agent_control_proto::fence::deserialize_optional_supervisor_id"
     )]
     pub supervisor_id: Option<String>,
     pub fence: u64,
@@ -302,7 +292,7 @@ pub struct SupervisorLeaseQuery {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+        deserialize_with = "ferryx_agent_control_proto::fence::deserialize_optional_supervisor_id"
     )]
     pub supervisor_id: Option<String>,
     /// The asking machine told the owner that no machine holds the lease, for the free span
@@ -374,7 +364,7 @@ pub struct SupervisorBotCreate {
 #[serde(rename_all = "camelCase")]
 pub struct SupervisorBotRename {
     pub request_id: String,
-    #[serde(deserialize_with = "crate::agent_control::fence::deserialize_supervisor_id")]
+    #[serde(deserialize_with = "ferryx_agent_control_proto::fence::deserialize_supervisor_id")]
     pub supervisor_id: String,
     pub name: String,
 }
@@ -384,7 +374,7 @@ pub struct SupervisorBotRename {
 #[serde(rename_all = "camelCase")]
 pub struct SupervisorBotDelete {
     pub request_id: String,
-    #[serde(deserialize_with = "crate::agent_control::fence::deserialize_supervisor_id")]
+    #[serde(deserialize_with = "ferryx_agent_control_proto::fence::deserialize_supervisor_id")]
     pub supervisor_id: String,
 }
 
@@ -393,7 +383,7 @@ pub struct SupervisorBotDelete {
 #[serde(rename_all = "camelCase")]
 pub struct SupervisorHolderLookup {
     pub request_id: String,
-    #[serde(deserialize_with = "crate::agent_control::fence::deserialize_supervisor_id")]
+    #[serde(deserialize_with = "ferryx_agent_control_proto::fence::deserialize_supervisor_id")]
     pub supervisor_id: String,
 }
 
@@ -412,7 +402,7 @@ pub struct SupervisorTokenFingerprint {
 #[serde(rename_all = "camelCase")]
 pub struct SupervisorTokenClaim {
     pub request_id: String,
-    #[serde(deserialize_with = "crate::agent_control::fence::deserialize_supervisor_id")]
+    #[serde(deserialize_with = "ferryx_agent_control_proto::fence::deserialize_supervisor_id")]
     pub supervisor_id: String,
     #[serde(default)]
     pub fingerprints: Vec<SupervisorTokenFingerprint>,
@@ -468,7 +458,7 @@ pub struct SupervisorBotHolder {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SupervisorBotEntry {
-    #[serde(deserialize_with = "crate::agent_control::fence::deserialize_supervisor_id")]
+    #[serde(deserialize_with = "ferryx_agent_control_proto::fence::deserialize_supervisor_id")]
     pub supervisor_id: String,
     pub name: String,
     /// `None` for [`DEFAULT_SUPERVISOR_ID`] until it is renamed.
@@ -485,7 +475,7 @@ pub struct SupervisorBotEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SupervisorTokenConflict {
-    #[serde(deserialize_with = "crate::agent_control::fence::deserialize_supervisor_id")]
+    #[serde(deserialize_with = "ferryx_agent_control_proto::fence::deserialize_supervisor_id")]
     pub supervisor_id: String,
     pub name: String,
     pub platform: String,
@@ -663,87 +653,6 @@ pub struct SocketTicketRequest {
 pub struct SocketTicketResponse {
     pub ticket: String,
     pub expires_at: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteTerminalTabInfo {
-    #[serde(alias = "tabId")]
-    pub id: String,
-    #[serde(alias = "tabLabel", alias = "title")]
-    pub label: String,
-    #[serde(
-        default,
-        alias = "activity_state",
-        alias = "state",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub activity_state: Option<String>,
-    #[serde(default, alias = "agent_type", skip_serializing_if = "Option::is_none")]
-    pub agent_type: Option<String>,
-    #[serde(
-        default,
-        alias = "worktree_slug",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub worktree_slug: Option<String>,
-    #[serde(
-        default,
-        alias = "worktree_label",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub worktree_label: Option<String>,
-    #[serde(default, alias = "session_id", skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    /// Absent means the desktop did not say. A live registry session is never served as exited.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub running: Option<bool>,
-    /// Provider session of an exited agent pane. Same wire shape as a sessions-list row.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_session: Option<crate::daemon::protocol::AgentProviderSession>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteWorktreeAttention {
-    pub workspace_id: String,
-    pub worktree_slug: Option<String>,
-    pub worktree_label: Option<String>,
-    pub state: Option<String>,
-}
-
-/// One desktop session that waits on the user or finished unseen, in any project.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteSessionAttention {
-    pub backend_session_id: String,
-    pub workspace_id: String,
-    #[serde(default)]
-    pub worktree_slug: Option<String>,
-    pub state: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_type: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteActiveDesktopSelection {
-    #[serde(default)]
-    pub attention_inventory: Vec<RemoteWorktreeAttention>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub session_attention: Vec<RemoteSessionAttention>,
-    #[serde(default)]
-    pub workspace_id: Option<String>,
-    #[serde(default)]
-    pub worktree_slug: Option<String>,
-    #[serde(default)]
-    pub worktree_label: Option<String>,
-    #[serde(default)]
-    pub session_id: Option<String>,
-    #[serde(default, alias = "activeTabId")]
-    pub tab_id: Option<String>,
-    #[serde(default, alias = "tabs")]
-    pub terminal_tabs: Vec<RemoteTerminalTabInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -924,65 +833,6 @@ pub enum ServerControlMessage {
 pub struct RemoteEventMessage {
     pub event: String,
     pub payload: serde_json::Value,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum RemoteGridCursorVisualStyle {
-    Bar,
-    Block,
-    Underline,
-    BlockHollow,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteGridCursor {
-    pub x: u16,
-    pub y: u16,
-    pub visible: bool,
-    pub blinking: bool,
-    pub wide_tail: bool,
-    pub visual_style: RemoteGridCursorVisualStyle,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteGridRun {
-    pub text: String,
-    pub fg: Option<[u8; 3]>,
-    pub bg: Option<[u8; 3]>,
-    pub attrs: u8,
-    /// Grid columns this run occupies (wide cells count 2). Lets DOM renderers
-    /// snap run boundaries to the terminal grid so the cursor overlay aligns
-    /// with CJK/Hangul text.
-    pub cells: u16,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteGridLine {
-    pub index: u16,
-    pub runs: Vec<RemoteGridRun>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum RemoteGridFrame {
-    #[serde(rename = "grid")]
-    Grid {
-        cols: u16,
-        rows: u16,
-        cursor: RemoteGridCursor,
-        lines: Vec<RemoteGridLine>,
-    },
-    #[serde(rename = "gridDiff")]
-    GridDiff {
-        cols: u16,
-        rows: u16,
-        cursor: RemoteGridCursor,
-        lines: Vec<RemoteGridLine>,
-    },
 }
 
 #[cfg(test)]

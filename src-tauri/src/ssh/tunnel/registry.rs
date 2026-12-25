@@ -12,6 +12,7 @@ use super::{
 };
 use crate::ssh::tunnel_store::Clock;
 use crate::ssh::{password, SshHost};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use serde::Serialize;
 use std::{
     collections::{HashMap, VecDeque},
@@ -624,9 +625,9 @@ impl TunnelRegistry {
         let host = host.clone();
         tokio::runtime::Handle::try_current()
             .map_err(|_| IpcError::internal("Tunnel start requires a runtime"))?
-            .spawn(async move {
+            .spawn(ferryx_foundation::task::boxed(async move {
                 run_entry(weak, task_id, host, cancel).await;
-            });
+            }));
         let outcome = timeout(START_DEADLINE, async {
             loop {
                 {
@@ -980,7 +981,7 @@ fn register_child(
     let reaped_id = id.clone();
     // Reaper is the ONLY owner of Child and the ONLY issuer of group kills.
     // Dropping all senders (recv=None) is intentionally a kill request too.
-    handle.spawn(async move {
+    handle.spawn(ferryx_foundation::task::boxed(async move {
         let result = tokio::select! {
             biased;
             result = child.wait() => result,
@@ -1008,10 +1009,10 @@ fn register_child(
                 tracing::error!("Tunnel child wait failed: {e}");
             }
         }
-    });
+    }));
     // Drain continuously, bounded per line even without a newline. No raw
     // diagnostics survive this task/attempt, and the pipe cannot fill and stall.
-    handle.spawn(async move {
+    handle.spawn(ferryx_foundation::task::boxed(async move {
         let mut buf = [0u8; 4096];
         let mut line = Vec::new();
         loop {
@@ -1041,7 +1042,7 @@ fn register_child(
                 }
             }
         }
-    });
+    }));
     let g = Generation {
         generation,
         local_port: entry.view.local_port,

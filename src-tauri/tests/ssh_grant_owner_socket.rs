@@ -3,6 +3,8 @@
 //! socket planted by another user can never be handed the caller's attach key.
 #![cfg(unix)]
 
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 

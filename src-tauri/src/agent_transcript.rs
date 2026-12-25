@@ -1,3 +1,4 @@
+pub use ferryx_daemon_client::agent_transcript::is_valid_session_id;
 use serde::Deserialize;
 use std::collections::VecDeque;
 use std::fs::File;
@@ -95,18 +96,6 @@ fn tool_call_input(arguments: &serde_json::Value) -> Option<String> {
         return None;
     }
     Some(truncate_chars(&raw, TOOL_INPUT_LIMIT))
-}
-
-pub fn is_valid_session_id(session_id: &str) -> bool {
-    if session_id.is_empty() || session_id.len() > 128 {
-        return false;
-    }
-    if session_id.contains('/') || session_id.contains('\\') || session_id.contains("..") {
-        return false;
-    }
-    session_id
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 pub fn transcript_path_for_session(home: &Path, session_id: &str) -> Option<PathBuf> {

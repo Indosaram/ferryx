@@ -61,7 +61,7 @@ async fn attach_ws(
 }
 
 async fn serve_direct_attach(socket: axum::extract::ws::WebSocket, deps: Arc<AttachRouterDeps>) {
-    let loaded = crate::ipc::run_blocking(|| {
+    let loaded = ferryx_foundation::blocking::run_blocking(|| {
         let attach = crate::remote::attach_identity::load_or_generate_canonical_attach_identity();
         let machine_id = crate::remote::auth::canonical_identity_dir()
             .ok()

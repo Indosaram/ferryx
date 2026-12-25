@@ -585,7 +585,7 @@ pub struct SupervisorLeaseTransfer {
     /// ignores the transfer.
     #[serde(
         default = "default_supervisor_id",
-        deserialize_with = "crate::agent_control::fence::deserialize_supervisor_id"
+        deserialize_with = "ferryx_agent_control_proto::fence::deserialize_supervisor_id"
     )]
     pub supervisor_id: String,
 }

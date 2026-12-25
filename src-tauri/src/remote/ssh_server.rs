@@ -37,9 +37,8 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use super::auth::{DeviceAccessScope, DevicePermission};
 use super::state::RemoteGatewayState;
+pub use ferryx_daemon_client::remote::ssh_server::{SSH_CAPABILITY, SSH_TARGET};
 
-pub const SSH_CAPABILITY: &str = "ssh_v1";
-pub const SSH_TARGET: &str = "/api/v1/tunnel/ssh";
 /// File name of the persistent host key inside the remote data directory.
 pub const SSH_HOST_KEY_FILE: &str = "ssh_host_ed25519";
 /// The user name every paired client may always log in as; it maps to the daemon's account.
@@ -117,13 +116,14 @@ static SERVER_CONFIG: tokio::sync::OnceCell<Arc<russh::server::Config>> =
 async fn server_config() -> Result<Arc<russh::server::Config>, String> {
     SERVER_CONFIG
         .get_or_try_init(|| async {
-            let key = crate::ipc::run_blocking(|| {
+            let key = ferryx_foundation::blocking::run_blocking(|| {
                 let path = host_key_path().ok_or_else(|| {
-                    crate::ipc::error::IpcError::internal(
+                    ferryx_foundation::ipc_error::IpcError::internal(
                         "no per-user data directory for the SSH host key",
                     )
                 })?;
-                load_or_create_host_key(&path).map_err(crate::ipc::error::IpcError::internal)
+                load_or_create_host_key(&path)
+                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -380,7 +380,7 @@ impl SshSession {
                     let master: SharedMaster = Arc::new(Mutex::new(master));
                     self.ptys.insert(id, Arc::clone(&master));
                     session.channel_success(id)?;
-                    tokio::spawn(drive_pty(channel, master, child));
+                    ferryx_foundation::task::spawn(drive_pty(channel, master, child));
                 }
                 Err(error) => {
                     tracing::warn!(%error, "ssh_v1 could not start a PTY process");
@@ -390,7 +390,7 @@ impl SshSession {
             None => match spawn_piped(&spec) {
                 Ok(child) => {
                     session.channel_success(id)?;
-                    tokio::spawn(drive_piped(channel, child));
+                    ferryx_foundation::task::spawn(drive_piped(channel, child));
                 }
                 Err(error) => {
                     tracing::warn!(%error, "ssh_v1 could not start a process");
@@ -541,7 +541,7 @@ impl russh::server::Handler for SshSession {
             return Ok(());
         };
         session.channel_success(channel)?;
-        tokio::spawn(drive_sftp(handle, self.account.home.clone()));
+        ferryx_foundation::task::spawn(drive_sftp(handle, self.account.home.clone()));
         Ok(())
     }
 
@@ -585,7 +585,7 @@ impl russh::server::Handler for SshSession {
             return Ok(());
         };
         // Connecting can take seconds; the session keeps serving other channels meanwhile.
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             let connect = tokio::net::TcpStream::connect((host.as_str(), port));
             match tokio::time::timeout(DIRECT_TCPIP_CONNECT_TIMEOUT, connect).await {
                 Ok(Ok(mut tcp)) => {
@@ -625,14 +625,14 @@ impl russh::server::Handler for SshSession {
         *port = bound;
         let handle = session.handle();
         let forward_address = address.to_owned();
-        let task = tokio::spawn(async move {
+        let task = ferryx_foundation::task::spawn(async move {
             loop {
                 let Ok((mut tcp, peer)) = listener.accept().await else {
                     break;
                 };
                 let handle = handle.clone();
                 let forward_address = forward_address.clone();
-                tokio::spawn(async move {
+                ferryx_foundation::task::spawn(async move {
                     let Ok(channel) = handle
                         .channel_open_forwarded_tcpip(
                             forward_address,
@@ -941,7 +941,7 @@ async fn drive_pty(
             }
         }
     });
-    let mut exit = tokio::task::spawn_blocking(move || child.wait());
+    let mut exit = ferryx_foundation::task::spawn_blocking(move || child.wait());
 
     let input = async {
         while let Some(message) = reader.wait().await {
@@ -1151,7 +1151,7 @@ pub(crate) fn sftp_wire_path(path: &Path) -> String {
 }
 
 async fn apply_attrs(path: PathBuf, attrs: FileAttributes) -> Result<(), SftpStatus> {
-    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+    ferryx_foundation::task::spawn_blocking(move || -> std::io::Result<()> {
         if let Some(size) = attrs.size {
             std::fs::OpenOptions::new()
                 .write(true)
@@ -1441,7 +1441,7 @@ impl russh_sftp::server::Handler for SftpFs {
     ) -> Result<Status, Self::Error> {
         let target = PathBuf::from(&linkpath);
         let link = self.path(&targetpath);
-        tokio::task::spawn_blocking(move || {
+        ferryx_foundation::task::spawn_blocking(move || {
             #[cfg(unix)]
             {
                 std::os::unix::fs::symlink(&target, &link)

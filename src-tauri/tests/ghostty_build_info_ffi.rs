@@ -1,5 +1,8 @@
 //! Private raw ABI definitions and safe query helpers for libghostty-vt build info.
 
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
+
 extern crate ferryx_lib as _;
 
 use std::ffi::{c_int, c_void};

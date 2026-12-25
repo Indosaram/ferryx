@@ -122,7 +122,7 @@ fn release_current<R: Runtime>(plugin: &GlobalShortcut<R>, current: &mut Option<
 /// clears it. Idempotent for an accelerator that is already held.
 ///
 /// Blocking: the plugin registers on the main thread and waits for it, so async callers go
-/// through `crate::ipc::run_blocking` (see `cmd_global_hotkey_set`).
+/// through `ferryx_foundation::blocking::run_blocking` (see `cmd_global_hotkey_set`).
 pub fn apply_summon_hotkey<R: Runtime>(
     app: &AppHandle<R>,
     shortcut: Option<&str>,

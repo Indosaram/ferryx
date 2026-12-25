@@ -21,7 +21,7 @@ pub(crate) struct TempIndex {
 }
 
 impl TempIndex {
-    pub(crate) fn new() -> Result<Self, crate::ipc::IpcError> {
+    pub(crate) fn new() -> Result<Self, ferryx_foundation::ipc_error::IpcError> {
         let unique = format!(
             "ferryx-temp-index-{}-{}.index",
             std::process::id(),
@@ -32,7 +32,11 @@ impl TempIndex {
         Ok(Self { path })
     }
 
-    pub(crate) fn run(&self, cwd: &Path, args: &[&str]) -> Result<String, crate::ipc::IpcError> {
+    pub(crate) fn run(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+    ) -> Result<String, ferryx_foundation::ipc_error::IpcError> {
         let output = std::process::Command::new("git")
             .arg("-C")
             .arg(cwd)
@@ -45,14 +49,14 @@ impl TempIndex {
             .env("GIT_TERMINAL_PROMPT", "0")
             .output()
             .map_err(|error| {
-                crate::ipc::IpcError::internal(format!(
+                ferryx_foundation::ipc_error::IpcError::internal(format!(
                     "git {} could not start: {error}",
                     args.join(" ")
                 ))
             })?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(crate::ipc::IpcError::internal(format!(
+            return Err(ferryx_foundation::ipc_error::IpcError::internal(format!(
                 "git {} exited {}: {}",
                 args.join(" "),
                 output.status.code().unwrap_or(-1),

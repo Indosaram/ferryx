@@ -36,7 +36,7 @@ fn refusal_wire(code: &str) -> (StatusCode, &'static str) {
     }
 }
 
-fn refusal(error: crate::ipc::error::IpcError) -> Response {
+fn refusal(error: ferryx_foundation::ipc_error::IpcError) -> Response {
     let (status, wire) = refusal_wire(&error.code.to_string());
     machine_error_with_details(status, wire, &error.message, serde_json::Map::new())
 }
@@ -110,7 +110,7 @@ pub(crate) async fn http_speak(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ipc::error::{IpcError, IpcErrorCode};
+    use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 
     #[test]
     fn each_voice_code_keeps_its_own_wire_name() {

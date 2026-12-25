@@ -9,6 +9,7 @@ use crate::remote::companion_state::{
     CompanionState, CompanionStateError, CompanionStateStore, InboxRecord,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+pub use ferryx_agent_control_proto::inbox::SealedSecretEnvelope;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -22,16 +23,6 @@ pub enum InboxKind {
         ephemeral_pubkey_b64: String,
         machine_attach_pubkey_b64: String,
     },
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SealedSecretEnvelope {
-    pub version: u8,
-    pub sender_ephemeral_pubkey_b64: String,
-    pub nonce_b64: String,
-    pub ciphertext_b64: String,
-    pub aad_sha256: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -539,7 +530,7 @@ impl InboxStore {
             loop {
                 let inbox = self.clone();
                 let id = item_id.to_owned();
-                let item = crate::ipc::run_blocking(move || Ok(inbox.get(&id)))
+                let item = ferryx_foundation::blocking::run_blocking(move || Ok(inbox.get(&id)))
                     .await
                     .map_err(|_| InboxError::WorkerFailed)??;
                 match item.status {

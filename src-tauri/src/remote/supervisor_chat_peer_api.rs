@@ -11,9 +11,9 @@
 //!
 //! End-to-end transport is enforced on both sides: the standby's paired client sends
 //! `Operation::SupervisorPeerChat` only over the attach channel (`e2e_only`), and the relay
-//! never proxies the route in plaintext (`relay_server::E2E_ONLY_ROUTES`). A `sendTurn` answers
-//! once the harness turn ends (up to 600 s); the standby's request budget is that plus a margin,
-//! and nothing here cuts a running turn short.
+//! refuses every plaintext `/host/*` request (`E2E_REQUIRED`). A `sendTurn` answers once the
+//! harness turn ends (up to 600 s); the standby's request budget is that plus a margin, and
+//! nothing here cuts a running turn short.
 use super::*;
 
 use crate::hub_runtime::chat_dispatch::GenerationChatBackend;

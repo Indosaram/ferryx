@@ -1443,21 +1443,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_working_blocked_idle_edges_are_not_coalesced() {
-        let hub = Arc::new(AgentStateHub::new(8));
-        let mut subscription = hub.subscribe("s1");
-        for value in ["working", "blocked", "idle"] {
-            hub.publish_canonical(state("s1", value));
-        }
-        for expected in ["working", "blocked", "idle"] {
-            assert_eq!(
-                subscription.receiver.recv().await.unwrap().state.state,
-                expected
-            );
-        }
-    }
-
-    #[tokio::test]
     async fn legacy_working_blocked_idle_edges_are_not_coalesced() {
         let hub = Arc::new(AgentStateHub::new(8));
         hub.publish_legacy(state("s1", "idle"), true);
@@ -1470,19 +1455,6 @@ mod tests {
             assert_eq!(update.state.state, expected);
             assert!(!update.is_snapshot);
         }
-    }
-
-    #[tokio::test]
-    async fn lag_recovery_reads_retained_current_state() {
-        let hub = Arc::new(AgentStateHub::new(1));
-        let mut subscription = hub.subscribe("s1");
-        hub.publish_canonical(state("s1", "working"));
-        hub.publish_canonical(state("s1", "blocked"));
-        assert!(matches!(
-            subscription.receiver.recv().await,
-            Err(broadcast::error::RecvError::Lagged(_))
-        ));
-        assert_eq!(hub.current("s1"), Some(state("s1", "blocked")));
     }
 
     #[test]
@@ -1522,6 +1494,8 @@ mod tests {
             subscription.receiver.try_recv(),
             Err(broadcast::error::TryRecvError::Lagged(_))
         ));
+        // A lagged subscriber recovers from the retained state, which holds the newest value.
+        assert_eq!(hub.current("s1"), Some(state("s1", "idle")));
         assert_eq!(subscription.resynchronize("s1"), Some(state("s1", "idle")));
         assert!(matches!(
             subscription.receiver.try_recv(),

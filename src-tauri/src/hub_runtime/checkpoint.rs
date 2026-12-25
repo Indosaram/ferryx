@@ -28,7 +28,7 @@ pub async fn operator_hub_pool() -> Result<ferryx_hub::goals::SqlitePool, String
     if let Some(launch) = supervisor_launch() {
         return Ok(launch.hub.pool.clone());
     }
-    let path = tokio::task::spawn_blocking(hub_database_path)
+    let path = ferryx_foundation::task::spawn_blocking(hub_database_path)
         .await
         .map_err(|error| format!("hub database path: {error}"))?;
     ferryx_hub::storage::connect_existing(&path)
@@ -386,7 +386,7 @@ pub(super) async fn publish_checkpoint_naming(
             let id = exported.checkpoint_id.clone();
             let archive = store.path_of(&id);
             let named = exported.manifest.supervisor_id.is_some();
-            let saved = tokio::task::spawn_blocking(move || {
+            let saved = ferryx_foundation::task::spawn_blocking(move || {
                 let bytes = std::fs::read(&exported.path)?;
                 store.save(&exported.checkpoint_id, &bytes, unix_now(), false)
             })
@@ -424,7 +424,7 @@ pub(crate) async fn lease_machine_id() -> String {
 
 /// This machine's account machine id ([`lease_machine_id`]), `None` without an enrollment.
 pub(crate) async fn account_machine_id() -> Option<String> {
-    crate::ipc::run_blocking(|| {
+    ferryx_foundation::blocking::run_blocking(|| {
         if crate::account::enroll_client::load_enrollment_record().is_none() {
             return Ok(None);
         }
@@ -587,7 +587,7 @@ pub(super) async fn generation_running() -> bool {
 /// again ([`first_publish_retry`]) until one names its supervisor identity, so a standby can
 /// learn it without waiting out the publish interval.
 pub(super) fn spawn_checkpoint_publisher() -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         let mut ticks = tokio::time::interval(crate::supervisor_checkpoint::PUBLISH_EVERY);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticks.tick().await;

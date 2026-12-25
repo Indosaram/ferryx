@@ -116,3 +116,5 @@ runs:
           for k in $KEYS; do printf '%s=%s\n' "$k" "${!k}"; done
         } >> "$GITHUB_ENV"
         "$BIN" --show-stats | grep -E 'Cache location|Base directories' || true
+        # CI builds skip debug info for the ferryx package, like the fleet (scripts/sccache/ci-profile.toml).
+        if [ -f scripts/sccache/ci-profile.sh ]; then sh scripts/sccache/ci-profile.sh; fi

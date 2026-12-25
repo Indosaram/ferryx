@@ -186,10 +186,18 @@ pub fn env_file_path_for(id: &SupervisorId) -> Option<PathBuf> {
     if id.is_default() {
         return env_file_path_from(std::env::var_os("FERRYX_HUB_ENV_FILE"), home_dir());
     }
+    bot_files_home().map(|home| env_file_path_for_in(&home, id))
+}
+
+/// The home a non-default bot's files resolve under. Under tests or `test-env-isolation` only a
+/// home named in `FERRYX_HUB_ISOLATED_HOME` counts, never the machine's own.
+pub(crate) fn bot_files_home() -> Option<PathBuf> {
     if cfg!(any(test, feature = "test-env-isolation")) {
-        return None;
+        return std::env::var_os("FERRYX_HUB_ISOLATED_HOME")
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from);
     }
-    home_dir().map(|home| env_file_path_for_in(&home, id))
+    home_dir()
 }
 
 /// `env` in the active bot's home (`default` also honors `FERRYX_HUB_ENV_FILE`). The home is

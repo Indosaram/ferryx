@@ -5,6 +5,9 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib/build-host-claims.sh" || { echo "build-remote: claim library missing: $HERE/lib/build-host-claims.sh" >&2; exit 2; }
 prune_target=$(cat "$HERE/lib/prune-shared-target.sh") || { echo "build-remote: target pruning missing: $HERE/lib/prune-shared-target.sh" >&2; exit 2; }
 scc_build_env=$(cat "$HERE/sccache/build-env.sh") || { echo "build-remote: sccache build env missing: $HERE/sccache/build-env.sh" >&2; exit 2; }
+# Names the copy of this checkout's wrapper that ensure-host.sh keeps on the host.
+scc_build_env="fx_scc_sum=$(cksum <"$HERE/sccache/sccache-wrap" | tr ' ' -)
+$scc_build_env"
 # The revision the local daemon's handshake must name: DAEMON_PROTOCOL_VERSION in
 # src-tauri/src/daemon/protocol.rs. Change both together.
 FX_DAEMON_PROTOCOL_VERSION=6
@@ -123,7 +126,7 @@ PICK=$HERE/pick-build-host.sh
 # moment the picker exits. The picker has always honoured this variable.
 owner=$$
 export FERRYX_BUILD_OWNER_PID=$owner
-# FERRYX_BUILD_OS / FERRYX_BUILD_NO_CLOUD reach the picker through the inherited environment.
+# FERRYX_BUILD_OS / FERRYX_BUILD_NO_CLOUD / FERRYX_BUILD_NO_METERED reach the picker through the inherited environment.
 if [ -n "$pick_os" ]; then host=$("$PICK" --os "$pick_os"); else host=$("$PICK"); fi
 rc=$?
 case "$rc" in
@@ -405,7 +408,10 @@ esac
 # The ssh-style transports (ssh-unix, ssh-darwin, codespace) share one remote-shell command;
 # a codespace sets it in codespace_ready. `rsh_shell` is the shell a command-less run asks for:
 # ssh gives the login shell itself, `gh codespace ssh` needs it named.
-rsh=(ssh -o BatchMode=yes -o ClearAllForwardings=yes "$target")
+# The keepalives end the session with a machine that died (5 minutes without an answer), so a
+# run on it fails instead of waiting for ever.
+fx_keepalive=(-o ServerAliveInterval=30 -o ServerAliveCountMax=10)
+rsh=(ssh -o BatchMode=yes -o ClearAllForwardings=yes "${fx_keepalive[@]}" "$target")
 rsh_shell=""
 
 # codespace_ready: finds the line's codespace (display name = host name) or creates it, and on
@@ -519,7 +525,7 @@ case "$transport" in
       printf 'bash -c %s\n' "$(fx_shquote "$run")"
       printf 's=$?\n'
       printf 'echo "__FERRYX_EXIT__$s"\n'
-    } | ssh -o BatchMode=yes -o ClearAllForwardings=yes -T "$target" '"C:/Program Files/Git/bin/bash.exe" -s' 2>&1 | tr -d '\r' >"$out"
+    } | ssh -o BatchMode=yes -o ClearAllForwardings=yes "${fx_keepalive[@]}" -T "$target" '"C:/Program Files/Git/bin/bash.exe" -s' 2>&1 | tr -d '\r' >"$out"
     marker=$(fx_marker_status "$out")
     LC_ALL=C sed '/^__FERRYX_EXIT__[0-9][0-9]*$/d' "$out"
     rm -f "$out"

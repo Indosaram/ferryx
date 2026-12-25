@@ -30,13 +30,12 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::Response,
 };
+pub use ferryx_daemon_client::remote::cloud_socket::{
+    SOCKET_FORWARD_CAPABILITY, SOCKET_FORWARD_TARGET,
+};
 use serde::Deserialize;
 use std::sync::Arc;
 
-/// Socket route a socket-forward ticket may be minted against.
-pub const SOCKET_FORWARD_TARGET: &str = "/api/v1/cloud/socket";
-/// Capability a host advertises once it can forward its RPC socket.
-pub const SOCKET_FORWARD_CAPABILITY: &str = "socket_forward_v1";
 /// The box-side socket, relative to the host's home directory.
 ///
 /// Fixed on purpose: the path the spike proved is the path `omo host ensure` creates, and a

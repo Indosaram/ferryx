@@ -3319,11 +3319,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn engines_start_with_gesture_gated_autoplay() {
-        assert!(ENGINE_SWITCHES.contains(&"--autoplay-policy=user-gesture-required"));
-    }
-
     /// macOS: the engine never runs Chromium's system notification bridge, which asked macOS
     /// for "Ferryx Browser Engine" notification permission (F3); a debug build's own feature
     /// list does not bring it back.

@@ -14,7 +14,7 @@
 pub mod account;
 pub mod agent_accounts;
 pub mod agent_control;
-pub mod agent_detect;
+pub use ferryx_agent_detect as agent_detect;
 pub mod agent_history;
 pub mod agent_transcript;
 pub mod attribution;
@@ -646,7 +646,7 @@ fn cmd_window_reveal<R: tauri::Runtime>(window: tauri::Window<R>) -> bool {
 /// Shows the main window at [`MAIN_WINDOW_REVEAL_DEADLINE`] unless a paint revealed it first.
 #[cfg(feature = "desktop")]
 fn spawn_main_window_reveal_deadline<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
-    tauri::async_runtime::spawn(async move {
+    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
         tokio::time::sleep(MAIN_WINDOW_REVEAL_DEADLINE).await;
         let handle = app.clone();
         if let Err(error) = app.run_on_main_thread(move || {
@@ -654,7 +654,7 @@ fn spawn_main_window_reveal_deadline<R: tauri::Runtime>(app: tauri::AppHandle<R>
         }) {
             tracing::error!("main window reveal deadline could not reach the main thread: {error}");
         }
-    });
+    }));
 }
 
 /// The chords one AppKit key event can stand for, in the legacy predicates' terms: the
@@ -1913,14 +1913,14 @@ fn install_macos_terminal_scroll_monitor<R: tauri::Runtime>(
                                             // write is refused and the wheel report is lost.
                                             let generation =
                                                 surface_host.session_remote_generation(&session_id);
-                                            tauri::async_runtime::spawn(async move {
+                                            tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
                                                 if let Err(error) = daemon
                                                     .write_terminal_at_generation(&sid, generation, bytes)
                                                     .await
                                                 {
                                                     tracing::warn!(session_id = %sid, %error, "Native wheel input rejected");
                                                 }
-                                            });
+                                            }));
                                         }
                                         Ok(crate::native_terminal::TerminalWheelOutcome::ScrollViewport(behavior))
                                             if ipc::native_terminal::scroll_attached_native_terminal(
@@ -2021,7 +2021,7 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     daemon_client: Arc<DaemonClient>,
 ) {
-    tauri::async_runtime::spawn(async move {
+    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
         // Retry quickly after a daemon restart or handover, backing off to 3s while it stays down.
         const INITIAL_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
         const MAX_RETRY: std::time::Duration = std::time::Duration::from_secs(3);
@@ -2031,13 +2031,13 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
         let guests_tx = {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let app = app.clone();
-            tauri::async_runtime::spawn(async move {
+            tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
                 let mut talking: Vec<String> = Vec::new();
                 while let Some(current) = rx.recv().await {
                     crate::ipc::remote_desktop_host::follow_mic_guests(&app, &mut talking, current)
                         .await;
                 }
-            });
+            }));
             tx
         };
         loop {
@@ -2081,7 +2081,7 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
             tokio::time::sleep(retry).await;
             retry = (retry * 2).min(MAX_RETRY);
         }
-    });
+    }));
 }
 
 #[cfg(feature = "desktop")]
@@ -2581,7 +2581,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
             // the daemon's lifetime to the supervisor before a terminal can ask for one. An alive
             // or unidentifiable owner is never reloaded or replaced (owner admission). A failure
             // is not fatal: the client falls back to spawning a detached daemon.
-            tauri::async_runtime::spawn_blocking(|| {
+            tauri::async_runtime::spawn_blocking(ferryx_foundation::task::boxed_job(|| {
                 match crate::daemon::supervisor::ensure_if_absent() {
                     Ok(started) => tracing::info!(
                         started,
@@ -2593,7 +2593,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
                         "Could not arm the daemon supervisor; the daemon will be spawned detached"
                     ),
                 }
-            });
+            }));
             #[cfg(not(target_os = "linux"))]
             {
                 // A menu the platform refuses must not stop the app: the palette and the
@@ -2624,7 +2624,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
             tracing::info!(?tray_status, "Tray initialized");
             if !demo_mode && crate::ipc::window::multi_window_enabled() {
                 let restore_app = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
+                tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
                     match crate::ipc::window::restore_saved_windows(&restore_app).await {
                         Ok(restored) if !restored.is_empty() => {
                             tracing::info!(?restored, "Restored secondary windows");
@@ -2632,7 +2632,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
                         Ok(_) => {}
                         Err(error) => tracing::warn!(?error, "Could not restore secondary windows"),
                     }
-                });
+                }));
             }
             #[cfg(target_os = "macos")]
             install_macos_engine_raise_monitor(app);
@@ -2658,12 +2658,12 @@ pub fn create_app_with_options<R: tauri::Runtime>(
                 // P10/P11: schedule the ambiguous-close and pending-create reapers
                 // for the whole app lifetime. Both run their first pass immediately
                 // so restart-time leftovers are resolved without waiting a tick.
-                tauri::async_runtime::spawn(async move {
+                tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
                     ipc::terminal::start_cleanup_reaper(cleanup_reaper_client).await;
-                });
-                tauri::async_runtime::spawn(async move {
+                }));
+                tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
                     ipc::terminal::start_pending_create_reaper(pending_create_reaper_client).await;
-                });
+                }));
             } else {
                 let _ = (
                     bridge_daemon_client,
@@ -4337,7 +4337,7 @@ mod tests {
 #[cfg(feature = "desktop")]
 fn requery_display_refresh<R: tauri::Runtime>(window: &tauri::Window<R>) {
     let window = window.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(ferryx_foundation::task::boxed_job(move || {
         let info = crate::ipc::display_refresh::query_window_refresh_rate(&window);
         if let Some(change) =
             crate::ipc::display_refresh::global_refresh_hub().observe(window.label(), info)
@@ -4346,7 +4346,7 @@ fn requery_display_refresh<R: tauri::Runtime>(window: &tauri::Window<R>) {
                 tracing::debug!(%error, "display refresh event failed");
             }
         }
-    });
+    }));
 }
 
 /// Ends the JavaScript dialog sheets on `window`, answering their pages with Cancel. A user

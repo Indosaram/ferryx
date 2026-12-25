@@ -465,7 +465,7 @@ pub(crate) fn handle_form_submitted<R: tauri::Runtime>(
     };
     let app = app.clone();
     let browser_id = browser_id.to_string();
-    tauri::async_runtime::spawn(async move {
+    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
         let id = browser_id.clone();
         let offered: Result<Option<VaultSavePrompt>, IpcError> =
             with_store(&app, move |store, prompts| {
@@ -482,7 +482,7 @@ pub(crate) fn handle_form_submitted<R: tauri::Runtime>(
                 tracing::warn!(browser_id = %browser_id, code = %error.code, "could not offer to save a password")
             }
         }
-    });
+    }));
 }
 
 /// Drops a closed tab's open save prompt. Never waits on a keystore open.

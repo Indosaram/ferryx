@@ -86,6 +86,7 @@ use super::types::{
     ReferenceSubmitPayload, ReferenceTargetRef, REFERENCE_OUTCOME_UNKNOWN_CODE,
     REFERENCE_SUBMIT_MAX_CHARS,
 };
+pub use ferryx_daemon_client::remote::reference_chat::input::REFERENCE_SUBMIT_DEADLINE_MS;
 
 /// The bracketed-paste introducer the pane's program reads (compose.ts PASTE_START).
 pub const REFERENCE_PASTE_START: &str = "\u{1b}[200~";
@@ -133,10 +134,6 @@ pub const REFERENCE_SUBMIT_MAX_BYTES: usize =
 /// It is a real gap on purpose: arriving in one chunk, a TUI still busy with the paste can take
 /// the Enter for a newline and leave the message unsent in its input box.
 pub const REFERENCE_SUBMIT_DELAY_MS: u64 = 120;
-
-/// How long a submit may wait behind earlier input before it types nothing
-/// (index.ts SUBMIT_DEADLINE_MS).
-pub const REFERENCE_SUBMIT_DEADLINE_MS: u64 = 45_000;
 
 /// How long a paste waits after raw keystrokes reached the pane (index.ts TYPED_SETTLE_MS).
 pub const REFERENCE_TYPED_SETTLE_MS: u64 = 300;

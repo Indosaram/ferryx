@@ -458,8 +458,8 @@ prunable reason gitdir gone
         );
         assert!(!target.exists());
         assert_eq!(
-            crate::ipc::error::IpcError::from(err).code,
-            crate::ipc::error::IpcErrorCode::WorktreeAlreadyExists
+            ferryx_foundation::ipc_error::IpcError::from(err).code,
+            ferryx_foundation::ipc_error::IpcErrorCode::WorktreeAlreadyExists
         );
     }
 

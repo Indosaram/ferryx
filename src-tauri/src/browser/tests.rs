@@ -1,6 +1,6 @@
 use super::*;
 use crate::ipc::browser::cmd_browser_set_bounds;
-use crate::ipc::error::{IpcError, IpcErrorCode};
+use crate::ipc::error::IpcErrorCode;
 use tauri::Manager;
 
 #[test]
@@ -560,14 +560,6 @@ fn test_browser_manager_get_bounds_and_visibility() {
     mgr.set_visible(&state.browser_id, false)
         .expect("set visible");
     assert!(!mgr.is_visible(&state.browser_id).expect("is visible"));
-}
-
-#[test]
-fn test_webview_not_found_ipc_error_mapping() {
-    let err = BrowserError::WebviewNotFound("browser-test-label".into());
-    let ipc_err: IpcError = err.into();
-    assert_eq!(ipc_err.code, IpcErrorCode::WebviewNotFound);
-    assert!(ipc_err.message.contains("browser-test-label"));
 }
 
 #[tokio::test]

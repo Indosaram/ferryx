@@ -18,7 +18,7 @@ use std::{
 #[tokio::test]
 async fn machine_event_snapshot_recovers_when_commit_overlaps_inventory() {
     // Given: a real inventory build paused after observing the catalog revision.
-    let (root, owner, token) = crate::ipc::run_blocking(|| {
+    let (root, owner, token) = ferryx_foundation::blocking::run_blocking(|| {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("project")).unwrap();
         let owner = DaemonServer::new_with_paths(
@@ -90,10 +90,10 @@ async fn machine_event_snapshot_recovers_when_commit_overlaps_inventory() {
         // When: a real catalog commit completes before the paused snapshot commits.
         let writer = service.clone();
         let path = root.path().join("project");
-        let workspace = crate::ipc::run_blocking(move || {
+        let workspace = ferryx_foundation::blocking::run_blocking(move || {
             writer
                 .register_machine(path.to_str().unwrap())
-                .map_err(crate::ipc::IpcError::internal)
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
         .unwrap();
@@ -131,7 +131,7 @@ async fn machine_event_snapshot_recovers_when_commit_overlaps_inventory() {
     while tasks.join_next().await.is_some() {}
     owner.tunnel_dispatch.stop_background_tasks().await;
     drop((service, state, owner));
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         root.close().unwrap();
         Ok(())
     })
@@ -145,7 +145,7 @@ async fn machine_event_snapshot_recovers_when_commit_overlaps_inventory() {
 
 #[tokio::test]
 async fn stale_snapshot_retry_does_not_discard_worktree_commit_event() {
-    let (root, owner, token, workspace) = crate::ipc::run_blocking(|| {
+    let (root, owner, token, workspace) = ferryx_foundation::blocking::run_blocking(|| {
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("project");
         std::fs::create_dir(&repo).unwrap();
@@ -306,7 +306,7 @@ async fn stale_snapshot_retry_does_not_discard_worktree_commit_event() {
         .unwrap();
     owner.tunnel_dispatch.stop_background_tasks().await;
     drop((service, state, owner));
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         root.close().unwrap();
         Ok(())
     })
@@ -320,7 +320,7 @@ async fn stale_snapshot_retry_does_not_discard_worktree_commit_event() {
 #[tokio::test]
 async fn desktop_focus_change_is_published_to_machine_subscribers_once() {
     // Given: a machine-scoped gateway and a subscriber on its own event domain.
-    let (root, owner) = crate::ipc::run_blocking(|| {
+    let (root, owner) = ferryx_foundation::blocking::run_blocking(|| {
         let root = tempfile::tempdir().unwrap();
         let owner = DaemonServer::new_with_paths(
             Some(root.path().join("config")),
@@ -360,7 +360,7 @@ async fn desktop_focus_change_is_published_to_machine_subscribers_once() {
     assert_eq!(seen, ["s1", "s2"]);
     owner.tunnel_dispatch.stop_background_tasks().await;
     drop((state, owner));
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         root.close().unwrap();
         Ok(())
     })

@@ -155,8 +155,8 @@ test('a full passing harness is accepted and reports its counts', () => {
 test('cargo log parsing records real test rows and suite totals', () => {
   const log = [
     'running 2 tests',
-    'test terminal::scrollback_budget_tests::inactive_evicted_before_active ... ok',
-    'test terminal::scrollback_budget_tests::floor_exhaustion_refuses_typed ... FAILED',
+    'test scrollback_budget_tests::inactive_evicted_before_active ... ok',
+    'test scrollback_budget_tests::floor_exhaustion_refuses_typed ... FAILED',
     '',
     'test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;',
   ].join('\n');
@@ -169,7 +169,7 @@ test('cargo log parsing records real test rows and suite totals', () => {
 test('a required test that never ran is a failure, not an assumed pass', () => {
   const log = [
     'running 1 test',
-    'test terminal::scrollback_budget_tests::inactive_evicted_before_active ... ok',
+    'test scrollback_budget_tests::inactive_evicted_before_active ... ok',
     '',
     'test result: ok. 1 passed; 0 failed; 0 ignored;',
   ].join('\n');
@@ -211,7 +211,7 @@ test('a fully passing cargo run satisfies every required name', () => {
 
 test('cargoTestNamed matches a plain name and a module path, never a prefix', () => {
   assert.equal(cargoTestNamed('exit_zero_never_restarts', 'exit_zero_never_restarts'), true);
-  assert.equal(cargoTestNamed('terminal::scrollback_budget_tests::exit_zero_never_restarts', 'exit_zero_never_restarts'), true);
+  assert.equal(cargoTestNamed('scrollback_budget_tests::exit_zero_never_restarts', 'exit_zero_never_restarts'), true);
   assert.equal(cargoTestNamed('exit_zero_never_restarts_extra', 'exit_zero_never_restarts'), false);
 });
 

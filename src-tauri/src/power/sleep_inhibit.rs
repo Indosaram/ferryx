@@ -16,7 +16,7 @@
 //! [`InhibitRefusal::AuthorizationRequired`].
 //!
 //! Acquiring, dropping and [`on_battery_below`] can block on an OS round trip (D-Bus, sysfs);
-//! call them from a blocking context such as `crate::ipc::run_blocking`.
+//! call them from a blocking context such as `ferryx_foundation::blocking::run_blocking`.
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};

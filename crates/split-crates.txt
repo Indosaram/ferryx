@@ -3,3 +3,13 @@ crates/ferryx-foundation/Cargo.toml
 crates/ferryx-remote-chat/Cargo.toml
 crates/ferryx-cloud-host/Cargo.toml
 crates/ferryx-vault/Cargo.toml
+crates/ferryx-agent-control-proto/Cargo.toml
+crates/ferryx-agent-detect/Cargo.toml
+crates/ferryx-terminal-types/Cargo.toml
+crates/ferryx-native-vt/Cargo.toml
+crates/ferryx-daemon-protocol/Cargo.toml
+crates/ferryx-daemon-client/Cargo.toml
+crates/ferryx-terminal/Cargo.toml
+crates/ferryx-paired-host/Cargo.toml
+crates/ferryx-remote-core/Cargo.toml
+crates/ferryx-native-terminal/Cargo.toml

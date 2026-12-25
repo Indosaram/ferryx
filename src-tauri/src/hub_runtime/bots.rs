@@ -341,7 +341,7 @@ fn switching_daemon() -> Result<Arc<DaemonServer>, RequestFailure> {
 async fn detached<T: Send + 'static>(
     work: impl std::future::Future<Output = Result<T, RequestFailure>> + Send + 'static,
 ) -> Result<T, RequestFailure> {
-    match tokio::spawn(work).await {
+    match ferryx_foundation::task::spawn(work).await {
         Ok(done) => done,
         Err(error) => Err(RequestFailure::new(
             "INTERNAL",
@@ -429,7 +429,7 @@ async fn list(state: &Arc<RemoteGatewayState>) -> Result<Value, RequestFailure> 
         }
     }
     let home = home()?;
-    let settings = crate::ipc::run_blocking(move || {
+    let settings = ferryx_foundation::blocking::run_blocking(move || {
         Ok(ferryx_hub::supervisor_home::load_supervisors_in(&home))
     })
     .await

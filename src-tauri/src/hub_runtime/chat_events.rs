@@ -149,7 +149,7 @@ pub(crate) fn spawn(state: Arc<RemoteGatewayState>) -> tokio::task::JoinHandle<(
     let mut live = ferryx_hub::supervisor_chat::cancel::live_bus().subscribe();
     let mut tracker = LiveStreamTracker::default();
     super::chat_outbox::wake();
-    tokio::spawn(ferryx_hub::running_bot::carry(async move {
+    ferryx_foundation::task::spawn(ferryx_hub::running_bot::carry(async move {
         let mut bus_open = true;
         let mut live_open = true;
         while bus_open || live_open {
