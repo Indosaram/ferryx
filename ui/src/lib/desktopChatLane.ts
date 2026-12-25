@@ -49,6 +49,7 @@ import {
   DESKTOP_CHAT_NO_TARGET,
   DESKTOP_CHAT_OUTCOME_UNKNOWN,
   DESKTOP_CHAT_PROMPT_CHANGED,
+  DESKTOP_CHAT_QUEUE_BUSY,
   DESKTOP_CHAT_REFRESH_FAILED,
   DESKTOP_CHAT_SEND_FAILED,
   DESKTOP_CHAT_STOP_FAILED,
@@ -279,7 +280,12 @@ function sameHistoryPage(previous: ReferenceHistoryPage | null, next: ReferenceH
   );
 }
 
-const SEND_WARNINGS = [DESKTOP_CHAT_SEND_FAILED, DESKTOP_CHAT_OUTCOME_UNKNOWN, DESKTOP_CHAT_VIEW_ONLY];
+const SEND_WARNINGS = [
+  DESKTOP_CHAT_SEND_FAILED,
+  DESKTOP_CHAT_OUTCOME_UNKNOWN,
+  DESKTOP_CHAT_VIEW_ONLY,
+  DESKTOP_CHAT_QUEUE_BUSY,
+];
 const QUEUED_OUTCOME_UNKNOWN =
   "A queued message may have reached the session, but it was not confirmed. It will not be sent again on its own.";
 const WORKSPACE_FILES_LIMIT = 40;
@@ -995,13 +1001,14 @@ export function useDesktopChat({
     if (t === null) return;
     const row = referenceFollowUps.read(t).find((item) => item.id === id);
     if (row?.phase !== "queued") return;
+    const key = referenceTargetKey(t);
+    const refuse = (warning: string): void =>
+      patch(key, (prev) => ({ ...prev, warnings: withWarning(prev.warnings, warning) }));
     // Queued text was not written for the open question, so it never answers one.
-    if (stateRef.current.prompt !== null) {
-      patch(referenceTargetKey(t), (prev) => ({
-        ...prev,
-        warnings: withWarning(prev.warnings, DESKTOP_CHAT_HELD),
-      }));
-      return;
+    if (stateRef.current.prompt !== null) return refuse(DESKTOP_CHAT_HELD);
+    // The composer shows these states on its own button; the queue row has nothing to show them.
+    if (attachingKeys.current.has(key) || referenceDrafts.read(t).sending || referenceDrafts.isUnknownHeld(t)) {
+      return refuse(DESKTOP_CHAT_QUEUE_BUSY);
     }
     // Send first: a refused send keeps the row and its place. An accepted one holds the draft
     // lock, so the drain cannot deliver the row before it is cancelled here.

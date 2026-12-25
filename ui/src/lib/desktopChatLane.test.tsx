@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, renderHook } from "@testing-library/react";
-import { desktopChatTransportFrom, type DesktopChatHandlers } from "./desktopChat";
+import { DESKTOP_CHAT_QUEUE_BUSY, desktopChatTransportFrom, type DesktopChatHandlers } from "./desktopChat";
 import {
   DESKTOP_CHAT_FILE_CAPABILITY,
   useDesktopChat,
@@ -369,6 +369,51 @@ describe("desktopChatLane follow-up queue, controls, and workspace files", () =>
     expect(result.current.attachError).not.toBeNull();
     act(() => result.current.sendQueuedNow(rows[1]!.id));
     expect(result.current.queuedMessages).toEqual([rows[1]]);
+    expect(submitted).toEqual(["first"]);
+  });
+
+  it("says why Send now waits while another message is on its way, until that one lands", async () => {
+    sequence += 1;
+    const session: TerminalSession = {
+      id: `send-busy-pane-${sequence}`, cwd: "/repo", workspaceId: "ws", worktree: null,
+      backendSessionId: `send-busy-backend-${sequence}`, lifecycle: "running",
+      ownerId: "owner", daemonEpoch: "1", agentType: "claude",
+    };
+    const submitted: string[] = [];
+    let land!: () => void;
+    const transport = desktopChatTransportFrom({
+      history: async () => ({ ok: true, data: {
+        source: "claude-transcript", availability: "native", turns: [], hasMore: false, generation: "g1",
+        composer: { models: null, options: [], slashCommands: [], followUp: { queue: true, steer: false } },
+      } }),
+      prompt: async () => ({ ok: true, data: { prompt: null, screenRevision: null } }),
+      submit: (request) => {
+        submitted.push(request.params.text);
+        return new Promise((resolve) => { land = () => resolve({ ok: true, data: null }); });
+      },
+      stop: async () => ({ ok: true, data: null }),
+      answer: async () => ({ ok: true, data: null }),
+      resolvePrompt: async () => ({ ok: true, data: null }),
+    });
+    const { result } = renderHook(() => useDesktopChat({
+      session, activityState: "working", identity: { hostId: "local" }, transport, visible: true, pollMs: 0,
+    }));
+    await vi.waitFor(() => expect(result.current.composerCapabilities?.followUp.queue).toBe(true));
+    act(() => {
+      result.current.queueMessage("first");
+      result.current.queueMessage("second");
+    });
+    const rows = result.current.queuedMessages;
+    act(() => result.current.sendQueuedNow(rows[0]!.id));
+    await vi.waitFor(() => expect(submitted).toEqual(["first"]));
+    expect(result.current.warnings).not.toContain(DESKTOP_CHAT_QUEUE_BUSY);
+
+    act(() => result.current.sendQueuedNow(rows[1]!.id));
+    expect(result.current.warnings).toContain(DESKTOP_CHAT_QUEUE_BUSY);
+    expect(result.current.queuedMessages).toEqual([rows[1]]);
+
+    await act(async () => { land(); });
+    await vi.waitFor(() => expect(result.current.warnings).not.toContain(DESKTOP_CHAT_QUEUE_BUSY));
     expect(submitted).toEqual(["first"]);
   });
 
