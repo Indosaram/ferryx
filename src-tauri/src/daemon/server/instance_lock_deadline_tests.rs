@@ -352,7 +352,11 @@ async fn pty_size_follows_the_side_that_typed_last() {
     assert!(service.desktop_drives_size(&session_id));
     assert!(service.remote_may_resume_size(&session_id, "air"));
     assert!(!service.remote_may_resume_size(&session_id, "phone"));
+
+    // A viewer replaced by another device leaves its size behind; desktop typing restores it.
+    service.resize(&session_id, 50, 67).await.unwrap();
     service.take_desktop_size(&session_id, b"x").await;
+    assert_eq!(session.get_size(), (82, 61));
     assert!(!service.remote_may_resume_size(&session_id, "air"));
 
     server.handle_close(&session_id).await.unwrap();

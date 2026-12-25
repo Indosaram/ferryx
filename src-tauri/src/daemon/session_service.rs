@@ -1927,13 +1927,18 @@ impl DaemonSessionService {
         )
     }
 
-    /// Desktop input takes the size back. Returns the desktop geometry to restore when a remote held it.
+    /// Desktop input takes the size back. Returns the desktop geometry to restore when a
+    /// remote held it, or had it last: a viewer whose socket another device replaced leaves the
+    /// PTY at its own size.
     pub fn claim_desktop_size(&self, session_id: &str) -> Option<(u16, u16)> {
         let previous = self
             .size_drivers
             .lock()
             .insert(session_id.to_string(), SizeDriver::Desktop);
-        if matches!(previous, Some(SizeDriver::Remote { .. })) {
+        if matches!(
+            previous,
+            Some(SizeDriver::Remote { .. } | SizeDriver::Released { .. })
+        ) {
             self.desktop_geometry(session_id)
         } else {
             None
