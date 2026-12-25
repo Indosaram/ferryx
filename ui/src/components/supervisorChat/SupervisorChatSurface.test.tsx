@@ -919,6 +919,75 @@ describe("SupervisorChatSurface", () => {
     expect(screen.queryByTestId("chat-outbox-full-banner")).toBeNull();
   });
 
+  it("drops the CHAT_OUTBOX_FULL banner when a message leaves an outbox that was empty here before the refusal", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Release plan");
+    render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" threadId="thr-a" />);
+    await waitFor(() => expect(fake.calls).toContainEqual({ op: "outboxList" }));
+    await screen.findByTestId("chat-turns-empty");
+    // The send went to another computer, whose outbox is the full one.
+    fake.state.outbox = [outboxEntry("req-1", "queued"), outboxEntry("req-2", "queued")];
+    fake.failNext("sendTurn", { code: "CHAT_OUTBOX_FULL", message: "outbox full" });
+    typeAndSend("overflow message");
+    await waitFor(() => expect(screen.getAllByTestId("chat-queued-turn")).toHaveLength(2));
+    expect(screen.getByTestId("chat-outbox-full-banner")).toBeInTheDocument();
+
+    fake.state.outbox = [outboxEntry("req-2", "queued")];
+    await act(async () => fake.emit({ kind: "outboxChanged", machineId: "mach-fake", queued: 0, failed: 0 }));
+    await waitFor(() => expect(screen.queryByTestId("chat-outbox-full-banner")).toBeNull());
+  });
+
+  describe("when another computer takes over the bot and the view is drawn anew", () => {
+    const row = (threadId: string) => screen.getAllByTestId("chat-thread-row").find((item) => item.dataset.threadId === threadId)!;
+
+    async function openOlder() {
+      const fake = createFakeChatTransport();
+      await seedThread(fake, "thr-latest", "Latest");
+      await seedThread(fake, "thr-older", "Older");
+      const client = createSupervisorChatClient(fake);
+      const onThreadChange = vi.fn();
+      const surface = (hostId: string) => (
+        <SupervisorChatSurface key={hostId} client={client} variant="desktop" hostId={hostId} onThreadChange={onThreadChange} />
+      );
+      const view = render(surface("mac-a"));
+      await waitFor(() => expect(row("thr-latest")).toHaveAttribute("aria-current", "true"));
+      fireEvent.click(row("thr-older"));
+      return { fake, onThreadChange, move: () => view.rerender(surface("mac-b")) };
+    }
+
+    it("keeps the older thread open with what is being written in it", async () => {
+      const { onThreadChange, move } = await openOlder();
+      fireEvent.change(screen.getByTestId("chat-composer-input"), { target: { value: "half a sentence" } });
+      onThreadChange.mockClear();
+      move();
+      await waitFor(() => expect(row("thr-older")).toHaveAttribute("aria-current", "true"));
+      expect(screen.getByTestId("chat-composer-input")).toHaveValue("half a sentence");
+      expect(onThreadChange.mock.calls).toEqual([["thr-older"]]);
+    });
+
+    it("opens the latest thread when the new computer does not have the older one", async () => {
+      const { fake, move } = await openOlder();
+      fake.state.threads = fake.state.threads.filter((thread) => thread.threadId !== "thr-older");
+      move();
+      await waitFor(() => expect(row("thr-latest")).toHaveAttribute("aria-current", "true"));
+      expect(screen.queryByTestId("chat-detail-error")).toBeNull();
+    });
+
+    it("keeps a new chat open that is being written", async () => {
+      const fake = createFakeChatTransport();
+      const client = createSupervisorChatClient(fake);
+      const surface = (hostId: string) => <SupervisorChatSurface key={hostId} client={client} variant="desktop" hostId={hostId} />;
+      const view = render(surface("mac-a"));
+      await waitFor(() => expect(screen.getByTestId("chat-composer-input")).toBeEnabled());
+      fireEvent.change(screen.getByTestId("chat-composer-input"), { target: { value: "a new idea" } });
+      await seedThread(fake, "thr-latest", "Latest");
+      view.rerender(surface("mac-b"));
+      await screen.findByTestId("chat-thread-row");
+      expect(row("thr-latest")).not.toHaveAttribute("aria-current");
+      expect(screen.getByTestId("chat-composer-input")).toHaveValue("a new idea");
+    });
+  });
+
   it("explains 0 threads + holder unreachable while keeping synced memory accessible", async () => {
     const fake = createFakeChatTransport();
     fake.state.memories = [memory("mem-1", "Keep memory usable")];
@@ -1479,7 +1548,7 @@ describe("a send that was not confirmed", () => {
     keepUnconfirmed(
       window.localStorage,
       { hostId: "local", supervisorId: "default", threadId: "thr-a" },
-      { requestId: sent!.input.requestId, prompt: "deploy it", modelOverride: null, effortOverride: null, permissionOverride: null, hadImages: true, sentAt: AT },
+      { requestId: sent!.input.requestId!, prompt: "deploy it", modelOverride: null, effortOverride: null, permissionOverride: null, hadImages: true, sentAt: AT },
     );
     remount();
     expect(await screen.findByTestId("chat-unconfirmed-turn")).toHaveTextContent("Add the images again");

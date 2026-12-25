@@ -69,6 +69,9 @@ import { SupervisorAvatar } from "../supervisorPanel/SupervisorAvatar";
 import { SupervisorMark } from "../supervisorPanel/StatusLine";
 import { Button } from "../ui/button";
 import {
+  forgetOpenConversation,
+  keepOpenConversation,
+  movedConversation,
   moveStagedImages,
   onStagedImages,
   ownSends,
@@ -341,7 +344,10 @@ export function SupervisorChatSurface({
   const dc = chatDensityClasses(variant);
   const chatPreferences = usePaneChatPreferences();
   const imageActions = useMemo(() => imageActionHandlers(), []);
-  const initialSelected = threadId ?? null;
+  const supervisorKey = client.botId ?? DEFAULT_BOT_ID;
+  // Another computer took over the bot and this view was drawn anew: the same conversation stays open.
+  const [movedThread] = useState(() => (threadId === undefined ? movedConversation(supervisorKey, hostId) : null));
+  const initialSelected = threadId ?? (movedThread || null);
   const [selectedId, setSelectedId] = useState<string | null>(initialSelected);
   const selectedRef = useRef<string | null>(initialSelected);
   const lastThreadIdProp = useRef<string | null | undefined>(threadId);
@@ -360,7 +366,6 @@ export function SupervisorChatSurface({
   const [outbox, setOutbox] = useState<OutboxList | null>(null);
   const [outboxError, setOutboxError] = useState<string | null>(null);
   const [discardingId, setDiscardingId] = useState<string | null>(null);
-  const supervisorKey = client.botId ?? DEFAULT_BOT_ID;
   // Choosing a bot mounts a new surface for it, so what was typed for that bot comes back here.
   const [draft, setDraft] = useState(() =>
     typeof window === "undefined"
@@ -396,7 +401,7 @@ export function SupervisorChatSurface({
   const detailTicket = useRef(0);
   const threadsTicket = useRef(0);
   const outboxTicket = useRef(0);
-  /** Set while the outbox refuses sends: the entries known at the refusal, or else at the first read after it. */
+  /** Set while the outbox refuses sends: the entries known at the refusal, then those of the latest read. */
   const outboxFullSince = useRef<{ entries: readonly string[] | null } | null>(null);
   const outboxRef = useRef(outbox);
   outboxRef.current = outbox;
@@ -475,6 +480,9 @@ export function SupervisorChatSurface({
   const applySelection = useCallback((id: string | null) => {
     selectedRef.current = id;
     setSelectedId(id);
+    const target = draftTargetRef.current;
+    if (id === null) forgetOpenConversation(target.supervisorId);
+    else keepOpenConversation({ ...target, threadId: id });
   }, []);
 
   const selectThread = useCallback(
@@ -501,8 +509,12 @@ export function SupervisorChatSurface({
   threadIdProp.current = threadId;
   const onThreadChangeRef = useRef(onThreadChange);
   onThreadChangeRef.current = onThreadChange;
-  // The first list lands in the latest conversation once; after that, going back stays back.
-  const autoOpened = useRef(false);
+  // The first list lands in the latest conversation once; after that, going back stays back. A new
+  // chat that was being written on the previous computer stays open too.
+  const autoOpened = useRef(movedThread === NEW_THREAD_KEY);
+  useEffect(() => {
+    if (movedThread) onThreadChangeRef.current?.(movedThread);
+  }, [movedThread]);
 
   const reloadThreads = useCallback(async () => {
     const ticket = ++threadsTicket.current;
@@ -556,11 +568,21 @@ export function SupervisorChatSurface({
         if (!sendingRef.current && !result.value.turns.some((turn) => turn.status === "running")) {
           setRunningTurn((turn) => (turn?.threadId === id ? null : turn));
         }
+      } else if (
+        id === movedThread &&
+        result.error.code === "NOT_FOUND" &&
+        !draftRef.current &&
+        stagedImages(supervisorKey, id).length === 0
+      ) {
+        // This computer does not have it and nothing is being written there: open the latest instead.
+        applySelection(null);
+        onThreadChangeRef.current?.(null);
+        void reloadThreads();
       } else {
         setDetailError(result.error.message);
       }
     },
-    [bringUnconfirmed, client],
+    [applySelection, bringUnconfirmed, client, movedThread, reloadThreads, supervisorKey],
   );
 
   const clearOutboxFull = useCallback(() => {
@@ -580,7 +602,7 @@ export function SupervisorChatSurface({
       if (full) {
         const ids = result.value.entries.map((entry) => entry.requestId);
         if (ids.length === 0 || full.entries?.some((id) => !ids.includes(id))) clearOutboxFull();
-        else full.entries ??= ids;
+        else full.entries = ids;
       }
       // A queued answer means the send was already in the outbox, so a later read without it
       // means it was delivered or discarded: the stand-in row has nothing left to stand in for.
@@ -745,6 +767,7 @@ export function SupervisorChatSurface({
   const handleDraftChange = useCallback(
     (next: string) => {
       setDraft(next);
+      keepOpenConversation(draftTargetRef.current);
       if (typeof window === "undefined") return;
       saveDraft(window.localStorage, draftTargetRef.current, { text: next, attachments: [] });
     },

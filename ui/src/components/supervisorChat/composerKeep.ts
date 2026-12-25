@@ -8,6 +8,7 @@ import type { StagedImage } from "./SupervisorModelPicker";
 const NO_IMAGES: readonly StagedImage[] = [];
 const staged = new Map<string, { readonly hostId: string; readonly images: readonly StagedImage[] }>();
 const listeners = new Set<() => void>();
+const openConversations = new Map<string, SupervisorDraftTarget>();
 
 /** The sends whose outcome is not known, by request id. */
 export const ownSends = new Map<
@@ -64,7 +65,23 @@ export function moveStagedImages(from: SupervisorDraftTarget, to: SupervisorDraf
   setStagedImages(to, images);
 }
 
+/** The conversation a bot has open: the one chosen, or the new chat being written. */
+export function keepOpenConversation(target: SupervisorDraftTarget): void {
+  openConversations.set(target.supervisorId, target);
+}
+
+export function forgetOpenConversation(supervisorId: string): void {
+  openConversations.delete(supervisorId);
+}
+
+/** The thread a bot had open while a computer other than `hostId` served it. */
+export function movedConversation(supervisorId: string, hostId: string): string | null {
+  const open = openConversations.get(supervisorId);
+  return open && open.hostId !== hostId ? open.threadId : null;
+}
+
 onDraftsRevoked((revokes) => {
+  for (const [supervisorId, { hostId }] of openConversations) if (revokes(hostId)) openConversations.delete(supervisorId);
   for (const [key, { hostId, images }] of staged) {
     if (!revokes(hostId)) continue;
     staged.delete(key);
