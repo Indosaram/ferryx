@@ -9,7 +9,7 @@ use crate::ipc::{run_blocking, IpcError};
 use crate::mcp::audit::McpAuditEntry;
 use crate::mcp::config::mcp_config_path_in_dir;
 use crate::mcp::protocol::McpToolCallResult;
-use crate::mcp::tools::{McpBackend, McpToolError, McpToolFuture};
+use crate::mcp::tools::{require_generation, McpBackend, McpToolError, McpToolFuture};
 use crate::mcp::{McpClientSnippetsDto, McpManager, McpRotateTokenDto, McpStatusDto};
 use crate::notification::model::{
     DispatchNotificationRequest, NotificationSource, NotificationTarget,
@@ -534,7 +534,7 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                                 format!("bad postcondition: {e}"),
                             )
                         })?;
-                    let generation = args.get("generation").and_then(Value::as_u64).unwrap_or(0);
+                    let generation = require_generation(&args)?;
                     let outcome = crate::ipc::browser::browser_automation_act(
                         app,
                         &browser_manager,
