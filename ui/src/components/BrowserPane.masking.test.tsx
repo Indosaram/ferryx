@@ -119,10 +119,10 @@ describe("BrowserPane global surface masking", () => {
   });
 
   it("makes room for a toast that stays until dismissed instead of masking the page", async () => {
-    const { getByTestId, queryByTestId } = render(<BrowserPane tab={tab} onNavigate={() => undefined} onReload={() => undefined} />);
+    const { getByTestId } = render(<BrowserPane tab={tab} onNavigate={() => undefined} onReload={() => undefined} />);
     await waitFor(() => expect(lastVisibleCall()).toBe(true));
     const page = getByTestId("browser-viewport");
-    const gutterHeight = () => Number.parseInt(queryByTestId("browser-toast-gutter")?.style.height ?? "0", 10);
+    const gutterHeight = () => Number.parseInt(page.parentElement!.style.paddingBottom, 10);
     vi.spyOn(page.parentElement!, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 1000, 800));
     vi.spyOn(page, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, 0, 1000, 800 - gutterHeight()));
 
@@ -158,6 +158,40 @@ describe("BrowserPane global surface masking", () => {
       toaster.remove();
     });
     expect(gutterHeight()).toBe(0);
+  });
+
+  it.each([
+    // The lower half of a top/bottom split in a window at its 600 px minimum height.
+    { name: "above the toast", pane: new DOMRect(250, 340, 550, 260), page: { x: 250, y: 340, width: 550, height: 112 } },
+    { name: "beside the toast when too little is left above", pane: new DOMRect(0, 400, 1000, 200), page: { x: 0, y: 400, width: 352, height: 200 } },
+  ])("keeps the page of a short pane live $name", async ({ pane, page: expected }) => {
+    const { getByTestId } = render(<BrowserPane tab={tab} onNavigate={() => undefined} onReload={() => undefined} />);
+    await waitFor(() => expect(lastVisibleCall()).toBe(true));
+    const page = getByTestId("browser-viewport");
+    const paneElement = page.parentElement!;
+    vi.spyOn(paneElement, "getBoundingClientRect").mockReturnValue(pane);
+    vi.spyOn(page, "getBoundingClientRect").mockImplementation(() => new DOMRect(
+      pane.x,
+      pane.y,
+      pane.width - Number.parseInt(paneElement.style.paddingRight, 10),
+      pane.height - Number.parseInt(paneElement.style.paddingBottom, 10),
+    ));
+
+    const toaster = document.createElement("div");
+    toaster.setAttribute("data-persistent-toasts", "true");
+    const toast = document.createElement("li");
+    toast.setAttribute("data-sonner-toast", "");
+    toast.getBoundingClientRect = () => new DOMRect(360, 460, 416, 80);
+    toaster.appendChild(toast);
+    await act(async () => {
+      document.body.appendChild(toaster);
+    });
+
+    await waitFor(() => {
+      expect(lastVisibleCall()).toBe(true);
+      expect(browserMocks.setBrowserBounds).toHaveBeenLastCalledWith("browser-1", expected);
+    });
+    toaster.remove();
   });
 
   it("keeps a role=search surface masking the child webview", async () => {

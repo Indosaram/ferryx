@@ -56,7 +56,7 @@ import {
   useNativeSurfaceOwnerOccluded,
   useNativeSurfaceOwnerVisible,
   useNativeSurfaceUnobstructed,
-  usePersistentToastInset,
+  usePersistentToastPadding,
 } from "../lib/nativeTerminalVisibility";
 import { BrowserToolbar } from "./BrowserToolbar";
 import { BrowserEngineChromeTools } from "./browser/BrowserEngineChromeTools";
@@ -343,7 +343,7 @@ export function BrowserPane({
   // pane is mounted, then be restored only if this owner is itself visible. A popover elsewhere
   // on screen leaves it alone.
   const surfaceVisible = useNativeSurfaceUnobstructed(containerRef);
-  const toastInset = usePersistentToastInset(paneRef);
+  const toastPadding = usePersistentToastPadding(paneRef);
   // A tab restored at launch has no webview until it is first shown; the surface waits for it.
   const [sessionPending, setSessionPending] = useState(() => browserSessionPendingOnShow(tab.browserId));
   // The store can unload this tab (or record a failed restore) after the pane mounted, so the
@@ -1284,7 +1284,11 @@ export function BrowserPane({
   };
 
   return (
-    <div ref={paneRef} className="flex flex-col w-full h-full bg-background overflow-hidden">
+    <div
+      ref={paneRef}
+      className="box-border flex flex-col w-full h-full bg-background overflow-hidden"
+      style={{ padding: toastPadding }}
+    >
       <div ref={toolbarRef} className="relative">
         {liveTab.loading && !chromiumDrawsChrome ? (
           <div
@@ -1678,9 +1682,6 @@ export function BrowserPane({
           </div>
         ) : null}
       </div>
-      {toastInset > 0 ? (
-        <div aria-hidden="true" data-testid="browser-toast-gutter" className="shrink-0" style={{ height: toastInset }} />
-      ) : null}
     </div>
   );
 }

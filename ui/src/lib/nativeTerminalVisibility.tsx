@@ -61,8 +61,9 @@ const BROWSER_ONLY_RECT_OCCLUDER_SELECTOR = [
 const PERSISTENT_TOASTS_SELECTOR = '[data-persistent-toasts="true"]';
 /** Space between the page and the toast stack below it. */
 const TOAST_GUTTER_GAP_PX = 8;
-/** A pane left shorter than this gets no strip; the toast masks its page. */
-const MIN_PANE_HEIGHT_ABOVE_TOASTS_PX = 160;
+/** The least pane worth keeping above the stack, or else beside it. With neither, the toast masks the page. */
+const MIN_PANE_HEIGHT_ABOVE_TOASTS_PX = 96;
+const MIN_PANE_WIDTH_BESIDE_TOASTS_PX = 240;
 
 // Entering toasts mask from first overlap and re-measure on transition events (child transitions
 // only cause a harmless re-measure).
@@ -201,11 +202,12 @@ function boxOf(element: Element): OcclusionRect {
   return { left, top, right, bottom, element };
 }
 
-/** Height at the bottom of `target` that the toast stack takes while it holds a persistent toast. */
-function persistentToastInset(occluders: readonly Occluder[], target: Element | null): number {
-  if (target === null) return 0;
+/** CSS padding that keeps `target`'s content off the toast stack while it holds a persistent toast. */
+function persistentToastPadding(occluders: readonly Occluder[], target: Element | null): string {
+  if (target === null) return "0px";
   const box = target.getBoundingClientRect();
   let top = box.bottom;
+  let left = box.right;
   for (const occluder of occluders) {
     if (occluder === "viewport" || occluder.element.closest(PERSISTENT_TOASTS_SELECTOR) === null) continue;
     if (
@@ -215,9 +217,14 @@ function persistentToastInset(occluders: readonly Occluder[], target: Element | 
       occluder.bottom > box.top
     ) {
       top = Math.min(top, occluder.top - TOAST_GUTTER_GAP_PX);
+      left = Math.min(left, occluder.left - TOAST_GUTTER_GAP_PX);
     }
   }
-  return top - box.top < MIN_PANE_HEIGHT_ABOVE_TOASTS_PX ? 0 : Math.ceil(box.bottom - top);
+  if (top === box.bottom) return "0px";
+  if (top - box.top >= MIN_PANE_HEIGHT_ABOVE_TOASTS_PX) return `0px 0px ${Math.ceil(box.bottom - top)}px 0px`;
+  // A short pane keeps its page live to the left of the stack.
+  if (left - box.left >= MIN_PANE_WIDTH_BESIDE_TOASTS_PX) return `0px ${Math.ceil(box.right - left)}px 0px 0px`;
+  return "0px";
 }
 
 /** Whether any occluder covers part of `target`. An unmeasured target counts as covered. */
@@ -453,7 +460,7 @@ export function useNativeSurfaceOwnerOccluded(): boolean {
 }
 
 /** `measure` of the current occluders against `target`, kept current as either moves. */
-function useOcclusionMeasure<T extends boolean | number>(
+function useOcclusionMeasure<T extends boolean | string>(
   target: RefObject<Element | null>,
   measure: (occluders: readonly Occluder[], target: Element | null) => T,
 ): T {
@@ -561,11 +568,11 @@ export function useNativeSurfaceUnobstructed(target: RefObject<Element | null>):
 }
 
 /**
- * Height a browser pane keeps free at its bottom so a toast that stays until dismissed sits beside
- * the page instead of masking it. `target` is the whole pane, whose box the strip does not change.
+ * CSS padding a browser pane takes so a toast that stays until dismissed sits next to the page
+ * instead of masking it. `target` is the whole border-box pane, whose box the padding does not change.
  */
-export function usePersistentToastInset(target: RefObject<Element | null>): number {
-  return useOcclusionMeasure(target, persistentToastInset);
+export function usePersistentToastPadding(target: RefObject<Element | null>): string {
+  return useOcclusionMeasure(target, persistentToastPadding);
 }
 
 /**
