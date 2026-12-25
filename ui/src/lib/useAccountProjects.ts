@@ -51,6 +51,7 @@ export const ACCOUNT_PLACEHOLDER_REASONS: Record<AccountProjectUnavailable, stri
 
 const EMPTY_DOCUMENT: AccountSidebarDocument = emptyAccountSidebarDocument();
 const NO_FAILURES: Readonly<Record<string, string>> = {};
+const NO_PROJECTS: readonly RegisteredProject[] = [];
 const noSubscription = () => () => undefined;
 const signedOutSnapshot = (): AccountSidebarSnapshot => ACCOUNT_SIDEBAR_SIGNED_OUT;
 
@@ -311,15 +312,15 @@ export function useAccountProjects(
   }, [accountId, document, identityVersion, imported, localKeyOf, localProjects, remoteState, sshHosts, sync, unkeyed]);
 
   const readyForBackfill = document !== null && imported && !importRefused;
-  const [remoteSshProjects, setRemoteSshProjects] = useState<readonly RegisteredProject[]>([]);
+  const [remoteSshProjects, setRemoteSshProjects] = useState(NO_PROJECTS);
   useEffect(() => {
     if (!accountId || !readyForBackfill) {
-      setRemoteSshProjects([]);
+      setRemoteSshProjects(NO_PROJECTS);
       return;
     }
     let cancelled = false;
     void (identity.remoteSshProjects?.() ?? Promise.resolve([])).then((rows) => {
-      if (!cancelled) setRemoteSshProjects(rows);
+      if (!cancelled) setRemoteSshProjects((previous) => JSON.stringify(previous) === JSON.stringify(rows) ? previous : rows);
     });
     return () => { cancelled = true; };
   }, [accountId, identity, readyForBackfill, sshHosts]);
