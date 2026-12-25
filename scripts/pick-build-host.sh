@@ -287,8 +287,8 @@ while read -r h transport target f4 f5 _rest; do
   # for clarity. `_rest` is never re-split by read, so it stays one field.
   fx_roster_fields ${f4:-} ${f5:-} ${_rest:-}
   md=$MD; mr=$MR; prio=$PRIO; nslots=$SLOTS
-  # With no floor, mr stays exactly as written. MIN_FREE_GB may be 32.5 or 32G, which only
-  # awk can compare.
+  # MIN_FREE_GB may be 32.5 or 32G, so awk compares it, and only after +0: without that a value
+  # with a unit is compared as text, where 9 is more than 32G.
   [ "$RAM_FLOOR" -eq 0 ] || mr=$(awk -v m="$mr" -v f="$RAM_FLOOR" 'BEGIN{print (m+0>f+0)?m+0:f}')
   if [ "$NO_CLOUD" = 1 ] && [ "$transport" = cloud ]; then
     echo "$h: cloud line skipped (FERRYX_BUILD_NO_CLOUD=1)" >&2
@@ -393,7 +393,7 @@ while read -r h transport target f4 f5 _rest; do
   [ "$nslots" -gt 1 ] && slotinfo=" slots=$held/$nslots"
   case "$load" in ''|*[!0-9.]*) known=0 ;; esac
   case "$busy" in ''|*[!0-9]*) known=0 ;; esac
-  ok=$(awk -v c="$cores" -v l="$load" -v r="$ram" -v d="$disk" -v b="$busy" -v mr="$mr" -v md="$md" -v ml="$MAX_LOAD_PER_CORE" -v sh="$sh" -v k="$known" 'BEGIN{print (c>0 && r>=mr && d>=md && (sh==1 || (k==1 && l/c<ml && b==0)))?1:0}')
+  ok=$(awk -v c="$cores" -v l="$load" -v r="$ram" -v d="$disk" -v b="$busy" -v mr="$mr" -v md="$md" -v ml="$MAX_LOAD_PER_CORE" -v sh="$sh" -v k="$known" 'BEGIN{print (c>0 && r+0>=mr+0 && d+0>=md+0 && (sh==1 || (k==1 && l/c<ml && b==0)))?1:0}')
   echo "$h: cores=$cores load=$load freeRAM=${ram}G/min=${mr}G freeDisk=${disk}G/min=${md}G builds=$busy prio=$prio$slotinfo idle=$ok" >&2
   if [ "$ok" = 1 ]; then
     s=$(awk -v c="$cores" -v l="$load" 'BEGIN{printf "%d", l/c*1000}')

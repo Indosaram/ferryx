@@ -329,6 +329,11 @@ test("a MIN_FREE_GB that is not a whole number still holds as the minimum", () =
     expect(pick({ a: ["", 0, 20] }, hostEnv({ MIN_FREE_GB })).code).toBe(3);
   }
   expect(pick({ a: ["", 0, 40] }, { MIN_FREE_GB: "32.5" }).host).toBe("a");
+  // As text, 9 is more than 32G and 128 is less.
+  expect(pick({ a: ["", 0, 9] }, { MIN_FREE_GB: "32G" }).code).toBe(3);
+  expect(pick({ a: ["", 0, 128] }, { MIN_FREE_GB: "32G" }).host).toBe("a");
+  expect(pick({ a: ["", 0, 128] }, { MIN_DISK_GB: "60G" }).host).toBe("a");
+  expect(pick({ a: ["", 0, 128] }, { MIN_DISK_GB: "1000G" }).code).toBe(3);
 });
 
 test("a named test host is the only candidate and is still claimed", () => {
