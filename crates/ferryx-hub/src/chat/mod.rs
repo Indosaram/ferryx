@@ -7,6 +7,7 @@ pub mod debounce;
 pub mod discord;
 pub mod discord_supervisor;
 pub mod fence;
+pub mod intake;
 pub mod mrkdwn;
 pub mod notice_reply;
 #[cfg(all(test, unix, feature = "hub-slack"))]
