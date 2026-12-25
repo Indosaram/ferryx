@@ -22,18 +22,22 @@ const dndHarness = vi.hoisted(() => ({
   props: null as null | { onDragStart?: (event: Omit<DragEvent, "over">) => void; onDragEnd?: (event: DragEvent) => void },
 }));
 
-vi.mock("@dnd-kit/core", () => ({
-  DndContext: (props: { children: ReactNode; onDragStart?: (event: Omit<DragEvent, "over">) => void; onDragEnd?: (event: DragEvent) => void }) => {
-    dndHarness.props = props;
-    return props.children;
-  },
-  DragOverlay: ({ children }: { children: ReactNode }) => children,
-  useDndMonitor: () => undefined,
-  KeyboardSensor: function KeyboardSensor() {},
-  PointerSensor: function PointerSensor() {},
-  useSensor: (sensor: unknown, options?: unknown) => ({ sensor, options }),
-  useSensors: (...sensors: unknown[]) => sensors,
-}));
+vi.mock("@dnd-kit/core", async (importOriginal) => {
+  const original = await importOriginal<typeof import("@dnd-kit/core")>();
+  return {
+    ...original,
+    DndContext: (props: { children: ReactNode; onDragStart?: (event: Omit<DragEvent, "over">) => void; onDragEnd?: (event: DragEvent) => void }) => {
+      dndHarness.props = props;
+      return props.children;
+    },
+    DragOverlay: ({ children }: { children: ReactNode }) => children,
+    useDndMonitor: () => undefined,
+    KeyboardSensor: function KeyboardSensor() {},
+    PointerSensor: function PointerSensor() {},
+    useSensor: (sensor: unknown, options?: unknown) => ({ sensor, options }),
+    useSensors: (...sensors: unknown[]) => sensors,
+  };
+});
 
 vi.mock("@dnd-kit/sortable", async (importOriginal) => {
   const original = await importOriginal<typeof import("@dnd-kit/sortable")>();
@@ -135,8 +139,8 @@ describe("Sidebar drag in a mixed-machine group", () => {
     hub.seed({ worktreeKey: QUALIFIED_KEYS.proRoot, workspaceId: GROUP_SECTION, worktreePath: PRO_ROOT.path, position: 2 });
     hub.seed({ worktreeKey: QUALIFIED_KEYS.airLane, workspaceId: GROUP_SECTION, worktreePath: AIR_LANE.path, position: 3 });
     const lane = sidebarLaneState(await hub.transport.read());
-    // SidebarView groups a multi-machine project into contiguous machine blocks ordered by each
-    // machine's first worktree in the group order (Pro block first, Air block second).
+    // When showWorktrees is on, a mixed-machine project preserves its flat interleaved cross-machine
+    // order (no forced re-clustering by machine), so both rendered rows and Cmd+1..9 match it 1:1.
     for (const viewer of [airViewer(), proViewer()]) {
       const ladder = listShortcutWorktrees({
         projects: viewer.projects, activeProjectId: viewer.activeProjectId, activeWorktrees: viewer.worktrees,
@@ -144,11 +148,11 @@ describe("Sidebar drag in a mixed-machine group", () => {
         laneOwners: laneOwnersOf(viewer.projects, viewer.self, viewer.remoteState),
         showWorktrees: true,
       });
-      expect(ladder.map((row) => row.path)).toEqual([PRO_LANE.path, PRO_ROOT.path, AIR_ROOT.path, AIR_LANE.path]);
+      expect(ladder.map((row) => row.path)).toEqual([PRO_LANE.path, AIR_ROOT.path, PRO_ROOT.path, AIR_LANE.path]);
       expect(visibleRenderedKeys(viewer, lane)).toEqual([
         QUALIFIED_KEYS.proLane,
-        QUALIFIED_KEYS.proRoot,
         QUALIFIED_KEYS.airRoot,
+        QUALIFIED_KEYS.proRoot,
         QUALIFIED_KEYS.airLane,
       ]);
     }

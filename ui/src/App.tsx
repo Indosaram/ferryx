@@ -2583,7 +2583,8 @@ function WorkspaceApp({
 
   const runTabOperation = useCallback((operation: () => Promise<unknown>) => {
     const project = activeProjectRef.current;
-    if (project.target?.kind !== "ssh" || stateRef.current.layout.tabs.length > 0) {
+    const isRemoteTarget = project.target?.kind === "ssh" || project.target?.kind === "pairedDaemon";
+    if (!isRemoteTarget || stateRef.current.layout.tabs.length > 0) {
       void operation().catch(reportRuntimeError);
       return;
     }
@@ -7952,6 +7953,10 @@ function WorkspaceApp({
   const showSshStatus = activeProject.target?.kind === "ssh" &&
     (state.workspaceId !== activeProject.workspaceId || state.layout.tabs.length === 0) &&
     (sshInitializing || activeRegistrationError);
+  const showPairedStatus = activeProject.target?.kind === "pairedDaemon" &&
+    pairedMachineFeaturesEnabled &&
+    (state.workspaceId !== activeProject.workspaceId || state.layout.tabs.length === 0) &&
+    (sshInitializing || Boolean(activeRegistrationError));
 
   // The worktree/terminal workspace stays mounted in every mode: unmounting it would tear down
   // PTY attachments and native surfaces, which is exactly the reload this Activity Bar exists to
@@ -8407,6 +8412,23 @@ function WorkspaceApp({
               : workspaceRestoreStatus === "idle" || workspaceRestoreStatus === "loading" ? "Restoring workspace..."
               : "Opening terminal..."}
             error={activeRegistrationError ?? activeSshTabOperation?.error}
+            onRetry={() => {
+              if (activeSshTabOperation?.error) activeSshTabOperation.retry();
+              else triggerManualRegistrationRetry();
+            }}
+            onOpenSettings={openRemoteMachineSettings}
+          />
+        ) : showPairedStatus && activeProject.target?.kind === "pairedDaemon" ? (
+          <SshWorkspaceStatus
+            testId="paired-workspace-status"
+            hostLabel={activeProjectHostLabel ?? activeProject.target.hostId}
+            message={registeredProjectId !== activeProject.workspaceId
+              ? `Connecting to ${activeProjectHostLabel ?? activeProject.target.hostId}...`
+              : workspaceRestoreStatus === "idle" || workspaceRestoreStatus === "loading" ? "Restoring workspace..."
+              : "Opening terminal..."}
+            error={activeSshTabOperation ? activeSshTabOperation.error : activeRegistrationError}
+            errorTitle={`Could not connect to ${activeProjectHostLabel ?? activeProject.target.hostId}`}
+            settingsLabel="Open Remote Settings"
             onRetry={() => {
               if (activeSshTabOperation?.error) activeSshTabOperation.retry();
               else triggerManualRegistrationRetry();

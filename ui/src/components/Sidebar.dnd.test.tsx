@@ -18,23 +18,40 @@ type DragEnd = (event: {
 }) => void;
 
 const dndHarness = vi.hoisted(() => ({
-  props: null as null | { onDragStart?: DragStart; onDragEnd?: DragEnd; sensors?: unknown },
+  props: null as null | {
+    onDragStart?: DragStart;
+    onDragEnd?: DragEnd;
+    onDragCancel?: () => void;
+    collisionDetection?: unknown;
+    sensors?: unknown;
+  },
   sensors: [] as Array<{ sensor: unknown; options?: unknown }>,
 }));
 
-vi.mock("@dnd-kit/core", () => ({
-  DndContext: (props: { children: ReactNode; sensors: Array<{ sensor: unknown; options?: unknown }>; onDragStart?: DragStart; onDragEnd?: DragEnd }) => {
-    dndHarness.props = props;
-    dndHarness.sensors = props.sensors;
-    return props.children;
-  },
-  DragOverlay: ({ children }: { children: ReactNode }) => children,
-  useDndMonitor: () => undefined,
-  KeyboardSensor: function KeyboardSensor() {},
-  PointerSensor: function PointerSensor() {},
-  useSensor: (sensor: unknown, options?: unknown) => ({ sensor, options }),
-  useSensors: (...sensors: unknown[]) => sensors,
-}));
+vi.mock("@dnd-kit/core", async (importOriginal) => {
+  const original = await importOriginal<typeof import("@dnd-kit/core")>();
+  return {
+    ...original,
+    DndContext: (props: {
+      children: ReactNode;
+      sensors: Array<{ sensor: unknown; options?: unknown }>;
+      collisionDetection?: unknown;
+      onDragStart?: DragStart;
+      onDragEnd?: DragEnd;
+      onDragCancel?: () => void;
+    }) => {
+      dndHarness.props = props;
+      dndHarness.sensors = props.sensors;
+      return props.children;
+    },
+    DragOverlay: ({ children }: { children: ReactNode }) => children,
+    useDndMonitor: () => undefined,
+    KeyboardSensor: function KeyboardSensor() {},
+    PointerSensor: function PointerSensor() {},
+    useSensor: (sensor: unknown, options?: unknown) => ({ sensor, options }),
+    useSensors: (...sensors: unknown[]) => sensors,
+  };
+});
 
 vi.mock("@dnd-kit/sortable", async (importOriginal) => {
   const original = await importOriginal<typeof import("@dnd-kit/sortable")>();
@@ -54,6 +71,7 @@ vi.mock("@dnd-kit/sortable", async (importOriginal) => {
   };
 });
 
+import { sidebarCollisionDetection } from "./sidebar-dnd/sidebarCollision";
 import { Sidebar } from "./Sidebar";
 
 const projects = [
@@ -474,5 +492,29 @@ describe("Sidebar drag reorder", () => {
 
     const projectButton = screen.getByRole("button", { name: "alpha" });
     expect(projectButton).toBeInTheDocument();
+  });
+
+  it("wires scoped collisionDetection, mounts a force-yield mask while dragging, and does not scrub-hijack drags", () => {
+    const onSelectWorktree = vi.fn();
+    const { container } = renderSidebar({ onSelectWorktree });
+
+    expect(dndHarness.props?.collisionDetection).toBe(sidebarCollisionDetection);
+    expect(container.querySelector("[data-sidebar-scrub-row]")).toBeNull();
+    expect(screen.queryByTestId("sidebar-dnd-mask")).not.toBeInTheDocument();
+
+    act(() => {
+      dndHarness.props?.onDragStart?.({
+        active: { data: { current: { type: "sidebar-worktree", workspaceId: "alpha", worktreePath: first.path } } },
+      });
+    });
+    const mask = screen.getByTestId("sidebar-dnd-mask");
+    expect(mask).toHaveAttribute("data-native-terminal-force-yield", "true");
+    expect(mask).toHaveAttribute("aria-hidden", "true");
+
+    act(() => {
+      dndHarness.props?.onDragCancel?.();
+    });
+    expect(screen.queryByTestId("sidebar-dnd-mask")).not.toBeInTheDocument();
+    expect(onSelectWorktree).not.toHaveBeenCalled();
   });
 });
