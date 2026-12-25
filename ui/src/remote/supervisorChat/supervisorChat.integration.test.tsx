@@ -10,6 +10,7 @@ import type { ChatOp, MemoryScope, SupervisorThread, SupervisorTurn } from "../.
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
 import type { VoiceCallPort } from "../../lib/voiceCall";
+import { revokeDrafts } from "../chat/composer/draftStorage";
 import { NATIVE_OPEN_URL_EVENT, useDecisionDeepLink } from "../decisionDeepLink";
 import { SupervisorSessionStrip } from "../home/SupervisorSessionStrip";
 import type { SupervisorFetch, SupervisorHttpResponse } from "../remoteSupervisor";
@@ -180,6 +181,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  revokeDrafts(window.localStorage);
   window.history.replaceState(null, "", "/");
   act(() => publishPhoneChatPresence(null));
 });
@@ -296,6 +298,38 @@ describe("supervisor chat on the phone surfaces (real surface, fake device route
     expect(standby.fake.state.outbox).toHaveLength(1);
     expect(holder.fake.state.turns).toHaveLength(2);
     await waitFor(() => expect(screen.getByTestId("supervisor-strip-chat")).toHaveTextContent("Chat: Release notes · 1 queued on Mac mini"));
+  });
+
+  // RemoteApp keys the panel by the bot and the computer that serves it: none does while the link is down.
+  it("keeps the thread and the message being written while the link to the holder is down, and queues it", async () => {
+    const holder = machine("mach-studio", "Mac Studio");
+    const standby = machine("mach-mini", "Mac mini", { queues: true });
+    seedThread(holder.fake, "thr-latest", "Latest thread");
+    seedThread(holder.fake, "thr-older", "Older thread");
+    const chat = { ...inputs([holder, standby], holder.machineId), botId: "work" };
+    const panel = (servingId: string) => (
+      <WidePanel key={`work@${servingId}`} state={{ kind: "ready", snapshot: panelSnapshotFixture }} now={NOW} actions={actionsMock()} chat={chat} />
+    );
+    const picker = () => screen.getByTestId("chat-thread-picker");
+    const composer = () => screen.getByRole("textbox", { name: "Message Supervisor" });
+    const view = render(panel(holder.machineId));
+    await waitFor(() => expect(picker()).toHaveTextContent("Latest thread"));
+    fireEvent.click(picker());
+    fireEvent.click(within(screen.getByTestId("chat-thread-picker-menu")).getByText("Older thread"));
+    await waitFor(() => expect(picker()).toHaveTextContent("Older thread"));
+    fireEvent.change(composer(), { target: { value: "half a message" } });
+
+    holder.up = false;
+    view.rerender(panel(""));
+    expect(composer()).toHaveValue("half a message");
+    await send("the whole message");
+    await waitFor(() => expect(standby.fake.state.outbox.map((entry) => [entry.threadId, entry.prompt])).toEqual([["thr-older", "the whole message"]]));
+    fireEvent.change(composer(), { target: { value: "one more thing" } });
+
+    holder.up = true;
+    view.rerender(panel(holder.machineId));
+    await waitFor(() => expect(picker()).toHaveTextContent("Older thread"));
+    expect(composer()).toHaveValue("one more thing");
   });
 
   it("opens the thread a chat push cold-launched the page on, and strips the link", async () => {

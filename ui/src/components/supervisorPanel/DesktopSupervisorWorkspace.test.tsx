@@ -8,6 +8,7 @@ import type { PanelSnapshot, WorkItem } from "../../lib/supervisorPanel/contract
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
 import type { SessionTriageApi } from "../../lib/supervisorPanel/usePanelAttention";
 import type { VoiceCallPort } from "../../lib/voiceCall";
+import { revokeDrafts } from "../../remote/chat/composer/draftStorage";
 import { DesktopSupervisorWorkspace } from "./DesktopSupervisorWorkspace";
 import { PanelSurface } from "./PanelSurface";
 
@@ -27,7 +28,10 @@ function actionsMock(overrides: Partial<PanelActions> = {}): PanelActions {
   };
 }
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  revokeDrafts(window.localStorage);
+});
 
 describe("DesktopSupervisorWorkspace", () => {
   it("renders All sessions sidebar with filters, Needs you cards, In progress, Done automatically and Rules", () => {

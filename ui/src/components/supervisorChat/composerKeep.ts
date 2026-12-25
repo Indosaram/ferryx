@@ -74,10 +74,9 @@ export function forgetOpenConversation(supervisorId: string): void {
   openConversations.delete(supervisorId);
 }
 
-/** The thread a bot had open while a computer other than `hostId` served it. */
-export function movedConversation(supervisorId: string, hostId: string): string | null {
-  const open = openConversations.get(supervisorId);
-  return open && open.hostId !== hostId ? open.threadId : null;
+/** The thread a bot has open, for a chat view drawn anew. */
+export function openConversation(supervisorId: string): string | null {
+  return openConversations.get(supervisorId)?.threadId ?? null;
 }
 
 onDraftsRevoked((revokes) => {

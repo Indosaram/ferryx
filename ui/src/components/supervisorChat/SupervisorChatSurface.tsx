@@ -71,9 +71,9 @@ import { Button } from "../ui/button";
 import {
   forgetOpenConversation,
   keepOpenConversation,
-  movedConversation,
   moveStagedImages,
   onStagedImages,
+  openConversation,
   ownSends,
   safeCreateObjectUrl,
   safeRevokeObjectUrl,
@@ -345,9 +345,10 @@ export function SupervisorChatSurface({
   const chatPreferences = usePaneChatPreferences();
   const imageActions = useMemo(() => imageActionHandlers(), []);
   const supervisorKey = client.botId ?? DEFAULT_BOT_ID;
-  // Another computer took over the bot and this view was drawn anew: the same conversation stays open.
-  const [movedThread] = useState(() => (threadId === undefined ? movedConversation(supervisorKey, hostId) : null));
-  const initialSelected = threadId ?? (movedThread || null);
+  // This view was drawn anew (another computer serves the bot, or the link to its computer dropped or
+  // came back): the same conversation stays open.
+  const [keptThread] = useState(() => (threadId === undefined ? openConversation(supervisorKey) : null));
+  const initialSelected = threadId ?? (keptThread || null);
   const [selectedId, setSelectedId] = useState<string | null>(initialSelected);
   const selectedRef = useRef<string | null>(initialSelected);
   const lastThreadIdProp = useRef<string | null | undefined>(threadId);
@@ -510,11 +511,11 @@ export function SupervisorChatSurface({
   const onThreadChangeRef = useRef(onThreadChange);
   onThreadChangeRef.current = onThreadChange;
   // The first list lands in the latest conversation once; after that, going back stays back. A new
-  // chat that was being written on the previous computer stays open too.
-  const autoOpened = useRef(movedThread === NEW_THREAD_KEY);
+  // chat that was being written before the view was drawn anew stays open too.
+  const autoOpened = useRef(keptThread === NEW_THREAD_KEY);
   useEffect(() => {
-    if (movedThread) onThreadChangeRef.current?.(movedThread);
-  }, [movedThread]);
+    if (keptThread) onThreadChangeRef.current?.(keptThread);
+  }, [keptThread]);
 
   const reloadThreads = useCallback(async () => {
     const ticket = ++threadsTicket.current;
@@ -569,7 +570,7 @@ export function SupervisorChatSurface({
           setRunningTurn((turn) => (turn?.threadId === id ? null : turn));
         }
       } else if (
-        id === movedThread &&
+        id === keptThread &&
         result.error.code === "NOT_FOUND" &&
         !draftRef.current &&
         stagedImages(supervisorKey, id).length === 0
@@ -582,7 +583,7 @@ export function SupervisorChatSurface({
         setDetailError(result.error.message);
       }
     },
-    [applySelection, bringUnconfirmed, client, movedThread, reloadThreads, supervisorKey],
+    [applySelection, bringUnconfirmed, client, keptThread, reloadThreads, supervisorKey],
   );
 
   const clearOutboxFull = useCallback(() => {
@@ -2106,13 +2107,13 @@ export function SupervisorChatSurface({
             <button
               type="button"
               data-testid="chat-thread-picker"
-              aria-label={`Thread: ${title || "New chat"}`}
+              aria-label={`Thread: ${title || "Chat"}`}
               aria-haspopup="menu"
               aria-expanded={threadPickerOpen}
               onClick={() => setThreadPickerOpen((open) => !open)}
               className="flex h-7 w-full min-w-0 items-center justify-between gap-1.5 rounded-md border border-chat-border bg-chat-surface px-2 text-left text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
-              <span className="min-w-0 flex-1 truncate">{title || "New chat"}</span>
+              <span className="min-w-0 flex-1 truncate">{title || "Chat"}</span>
               <ChevronDown aria-hidden className="size-3.5 shrink-0 text-chat-foreground-tertiary" />
             </button>
             {threadPickerOpen ? (
