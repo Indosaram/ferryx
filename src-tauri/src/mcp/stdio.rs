@@ -2,9 +2,13 @@ use crate::mcp::config::{load_config, resolve_default_mcp_config_path, McpConfig
 use crate::mcp::protocol::{
     JsonRpcRequest, JsonRpcResponse, PARSE_ERROR, SERVER_DISABLED_ERROR, SERVER_UNAVAILABLE_ERROR,
 };
+use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::io::{BufRead, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
+use std::thread::{Scope, ScopedJoinHandle};
 use std::time::Duration;
 
 const MAX_STDIO_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -13,6 +17,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Outlasts the slowest tools: opening a terminal on an SSH host may take the daemon 420 s, and
 /// a browser act waits up to 300 s for its postcondition.
 const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(600);
+const MCP_DISABLED_MESSAGE: &str = "MCP_DISABLED: Ferryx built-in MCP server is disabled. \
+    Enable it in Settings → MCP Server.";
 
 enum BoundedLine {
     Eof,
@@ -87,28 +93,154 @@ fn outcome_unknown_response(id: Value, err: &reqwest::Error) -> JsonRpcResponse 
     )
 }
 
-fn send_bridge_request(
-    runtime: &tokio::runtime::Runtime,
-    client: &reqwest::Client,
-    endpoint: &str,
-    bearer_token: &str,
-    payload: &str,
-    timeout: Duration,
-) -> Result<reqwest::Response, reqwest::Error> {
-    runtime.block_on(async {
-        client
-            .post(endpoint)
-            .timeout(timeout)
-            .header(
-                reqwest::header::AUTHORIZATION,
-                format!("Bearer {bearer_token}"),
-            )
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header("x-ferryx-mcp-client", "ferryx-mcp-stdio")
-            .body(payload.to_string())
-            .send()
-            .await
-    })
+/// The arguments that name what a tool acts on. Calls with the same target keep their order.
+fn tool_call_target(request: &JsonRpcRequest) -> Option<String> {
+    let arguments = request.params.as_ref()?.get("arguments")?;
+    ["sessionId", "browserId", "workspaceId"]
+        .into_iter()
+        .find_map(|key| arguments.get(key)?.as_str())
+        .map(str::to_string)
+}
+
+struct Bridge<'a> {
+    runtime: tokio::runtime::Runtime,
+    client: reqwest::Client,
+    config: Mutex<McpConfig>,
+    config_path: Option<&'a Path>,
+    writer: Mutex<&'a mut (dyn Write + Send)>,
+}
+
+impl Bridge<'_> {
+    fn respond(&self, response: &JsonRpcResponse) {
+        let _ = write_json_line(&mut **self.writer.lock(), response);
+    }
+
+    fn reload_config(&self) -> Option<McpConfig> {
+        let mut config = self.config.lock();
+        *config = load_config(self.config_path?).ok()?;
+        Some(config.clone())
+    }
+
+    fn send(
+        &self,
+        config: &McpConfig,
+        payload: &str,
+        timeout: Duration,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        self.runtime.block_on(async {
+            self.client
+                .post(mcp_endpoint(config))
+                .timeout(timeout)
+                .bearer_auth(&config.bearer_token)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .header("x-ferryx-mcp-client", "ferryx-mcp-stdio")
+                .body(payload.to_string())
+                .send()
+                .await
+        })
+    }
+
+    /// Forward one stdin line to the MCP server and write its answer.
+    fn forward(&self, line: &str, request: Option<&JsonRpcRequest>) {
+        let is_notification = request.is_some_and(|r| r.id.is_none());
+        let timeout = if request.is_some_and(|r| r.method == "tools/call") {
+            TOOL_CALL_TIMEOUT
+        } else {
+            REQUEST_TIMEOUT
+        };
+        let req_id = request.and_then(|r| r.id.clone()).unwrap_or(Value::Null);
+
+        let mut config = self.config.lock().clone();
+        if !accepts_requests(&config) {
+            // The server may have been enabled in Settings since the config was last read.
+            config = self.reload_config().unwrap_or(config);
+        }
+        if !accepts_requests(&config) {
+            if !is_notification {
+                self.respond(&error_response_for_config(
+                    req_id,
+                    SERVER_DISABLED_ERROR,
+                    MCP_DISABLED_MESSAGE,
+                ));
+            }
+            return;
+        }
+
+        if serde_json::from_str::<Value>(line).is_err() {
+            self.respond(&error_response_for_config(
+                Value::Null,
+                PARSE_ERROR,
+                "malformed JSON-RPC input on stdin",
+            ));
+            return;
+        }
+
+        let mut response = self.send(&config, line, timeout);
+
+        // Only a 401 and a failed connect prove the server did not act on the request. After a
+        // timeout or a lost reply, sending it again could run the same tool twice.
+        let (stale_config, not_executed) = match &response {
+            Ok(resp) => {
+                let unauthorized = resp.status() == reqwest::StatusCode::UNAUTHORIZED;
+                (unauthorized, unauthorized)
+            }
+            // Another program may hold the old port, so any failure rereads the saved one.
+            Err(err) => (true, err.is_connect()),
+        };
+        if stale_config {
+            if let Some(reloaded) = self.reload_config() {
+                config = reloaded;
+                if not_executed && accepts_requests(&config) {
+                    response = self.send(&config, line, timeout);
+                }
+            }
+        }
+
+        if is_notification {
+            return;
+        }
+        let resp = match response {
+            // Notification accepted (no JSON-RPC response line required).
+            Ok(resp) if resp.status() == reqwest::StatusCode::ACCEPTED => return,
+            Ok(resp) => resp,
+            Err(err) if err.is_connect() => {
+                let endpoint = mcp_endpoint(&config);
+                self.respond(&error_response_for_config(
+                    req_id,
+                    SERVER_UNAVAILABLE_ERROR,
+                    &format!(
+                        "MCP_UNAVAILABLE: Ferryx desktop MCP server unreachable at \
+                         {endpoint}: {err}"
+                    ),
+                ));
+                return;
+            }
+            Err(err) => {
+                self.respond(&outcome_unknown_response(req_id, &err));
+                return;
+            }
+        };
+        let status = resp.status();
+        match self.runtime.block_on(resp.text()) {
+            Ok(body) => match serde_json::from_str::<JsonRpcResponse>(&body) {
+                Ok(parsed) => self.respond(&parsed),
+                Err(_) => self.respond(&error_response_for_config(
+                    req_id,
+                    SERVER_UNAVAILABLE_ERROR,
+                    &format!("MCP_HTTP_ERROR ({status}): {body}"),
+                )),
+            },
+            Err(err) => self.respond(&outcome_unknown_response(req_id, &err)),
+        }
+    }
+}
+
+/// A tool call running beside the stdin loop. `cancelled` dies with the call's thread.
+struct ToolCall<'scope> {
+    id: Option<Value>,
+    target: Option<String>,
+    cancelled: Weak<AtomicBool>,
+    handle: Option<ScopedJoinHandle<'scope, ()>>,
 }
 
 /// Process newline-delimited JSON-RPC from `reader` and write responses to `writer`.
@@ -118,7 +250,7 @@ fn send_bridge_request(
 pub fn run_stdio_bridge_with_io(
     config: &McpConfig,
     reader: &mut dyn BufRead,
-    writer: &mut dyn Write,
+    writer: &mut (dyn Write + Send),
 ) -> i32 {
     run_stdio_bridge_with_io_and_path(config, None, reader, writer)
 }
@@ -127,9 +259,10 @@ fn run_stdio_bridge_with_io_and_path(
     config: &McpConfig,
     config_path: Option<&Path>,
     reader: &mut dyn BufRead,
-    writer: &mut dyn Write,
+    writer: &mut (dyn Write + Send),
 ) -> i32 {
-    let runtime = match tokio::runtime::Builder::new_current_thread()
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
         .enable_all()
         .build()
     {
@@ -168,38 +301,48 @@ fn run_stdio_bridge_with_io_and_path(
         }
     };
 
-    let mut current_config = config.clone();
-    let mut endpoint = mcp_endpoint(&current_config);
+    let bridge = Bridge {
+        runtime,
+        client,
+        config: Mutex::new(config.clone()),
+        config_path,
+        writer: Mutex::new(writer),
+    };
+    // Leaving the scope waits for the calls still running, so their answers are written first.
+    std::thread::scope(|scope| run_stdin_loop(scope, &bridge, reader))
+}
+
+fn run_stdin_loop<'scope>(
+    scope: &'scope Scope<'scope, '_>,
+    bridge: &'scope Bridge<'_>,
+    reader: &mut dyn BufRead,
+) -> i32 {
     let mut raw_line = Vec::new();
     let mut saw_any_line = false;
+    let mut calls: Vec<ToolCall<'scope>> = Vec::new();
 
     loop {
         match read_bounded_line(reader, &mut raw_line, MAX_STDIO_LINE_BYTES) {
             Ok(BoundedLine::Eof) => break,
             Ok(BoundedLine::TooLong) => {
                 saw_any_line = true;
-                let _ = write_json_line(
-                    writer,
-                    &error_response_for_config(
-                        Value::Null,
-                        PARSE_ERROR,
-                        &format!(
-                            "JSON-RPC request line exceeds maximum allowed size of {MAX_STDIO_LINE_BYTES} bytes"
-                        ),
+                bridge.respond(&error_response_for_config(
+                    Value::Null,
+                    PARSE_ERROR,
+                    &format!(
+                        "JSON-RPC request line exceeds maximum allowed size of \
+                         {MAX_STDIO_LINE_BYTES} bytes"
                     ),
-                );
+                ));
                 continue;
             }
             Ok(BoundedLine::Line) => {}
             Err(err) => {
-                let _ = write_json_line(
-                    writer,
-                    &error_response_for_config(
-                        Value::Null,
-                        SERVER_UNAVAILABLE_ERROR,
-                        &format!("MCP_BRIDGE_STDIN_ERROR: {err}"),
-                    ),
-                );
+                bridge.respond(&error_response_for_config(
+                    Value::Null,
+                    SERVER_UNAVAILABLE_ERROR,
+                    &format!("MCP_BRIDGE_STDIN_ERROR: {err}"),
+                ));
                 return 1;
             }
         }
@@ -208,14 +351,11 @@ fn run_stdio_bridge_with_io_and_path(
             Ok(s) => s,
             Err(_) => {
                 saw_any_line = true;
-                let _ = write_json_line(
-                    writer,
-                    &error_response_for_config(
-                        Value::Null,
-                        PARSE_ERROR,
-                        "malformed UTF-8 JSON-RPC input on stdin",
-                    ),
-                );
+                bridge.respond(&error_response_for_config(
+                    Value::Null,
+                    PARSE_ERROR,
+                    "malformed UTF-8 JSON-RPC input on stdin",
+                ));
                 continue;
             }
         };
@@ -226,141 +366,58 @@ fn run_stdio_bridge_with_io_and_path(
         }
         saw_any_line = true;
 
-        let parsed_req = serde_json::from_str::<JsonRpcRequest>(trimmed).ok();
-        let is_notification = parsed_req.as_ref().is_some_and(|r| r.id.is_none());
-        let timeout = if parsed_req.as_ref().is_some_and(|r| r.method == "tools/call") {
-            TOOL_CALL_TIMEOUT
-        } else {
-            REQUEST_TIMEOUT
-        };
-        let req_id = parsed_req.and_then(|r| r.id).unwrap_or(Value::Null);
-
-        if !accepts_requests(&current_config) {
-            // The server may have been enabled in Settings since the config was last read.
-            if let Some(Ok(reloaded)) = config_path.map(load_config) {
-                current_config = reloaded;
-                endpoint = mcp_endpoint(&current_config);
+        let request = serde_json::from_str::<JsonRpcRequest>(trimmed).ok();
+        calls.retain(|call| call.cancelled.strong_count() > 0);
+        match request {
+            // A tool may run for minutes, so it must not hold up the lines behind it.
+            Some(request) if request.method == "tools/call" && request.id.is_some() => {
+                let target = tool_call_target(&request);
+                let previous = calls
+                    .iter_mut()
+                    .rev()
+                    .find(|call| target.is_some() && call.target == target)
+                    .and_then(|call| call.handle.take());
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let id = request.id.clone();
+                let weak_cancelled = Arc::downgrade(&cancelled);
+                let line = trimmed.to_string();
+                let handle = scope.spawn(move || {
+                    if let Some(previous) = previous {
+                        let _ = previous.join();
+                    }
+                    if !cancelled.load(Ordering::Acquire) {
+                        bridge.forward(&line, Some(&request));
+                    }
+                });
+                calls.push(ToolCall {
+                    id,
+                    target,
+                    cancelled: weak_cancelled,
+                    handle: Some(handle),
+                });
             }
-        }
-        if !accepts_requests(&current_config) {
-            if is_notification {
-                continue;
-            }
-            let _ = write_json_line(
-                writer,
-                &error_response_for_config(
-                    req_id,
-                    SERVER_DISABLED_ERROR,
-                    "MCP_DISABLED: Ferryx built-in MCP server is disabled. Enable it in Settings → MCP Server.",
-                ),
-            );
-            continue;
-        }
-
-        if serde_json::from_str::<Value>(trimmed).is_err() {
-            let _ = write_json_line(
-                writer,
-                &error_response_for_config(
-                    Value::Null,
-                    PARSE_ERROR,
-                    "malformed JSON-RPC input on stdin",
-                ),
-            );
-            continue;
-        }
-
-        let mut response = send_bridge_request(
-            &runtime,
-            &client,
-            &endpoint,
-            &current_config.bearer_token,
-            trimmed,
-            timeout,
-        );
-
-        // Only these two prove the server did not act on the request. After a timeout or a lost
-        // reply, sending it again could run the same tool twice.
-        let should_retry = match &response {
-            Ok(resp) => resp.status() == reqwest::StatusCode::UNAUTHORIZED,
-            Err(err) => err.is_connect(),
-        };
-        if should_retry {
-            if let Some(path) = config_path {
-                if let Ok(reloaded) = load_config(path) {
-                    current_config = reloaded;
-                    endpoint = mcp_endpoint(&current_config);
-                    if accepts_requests(&current_config) {
-                        response = send_bridge_request(
-                            &runtime,
-                            &client,
-                            &endpoint,
-                            &current_config.bearer_token,
-                            trimmed,
-                            timeout,
-                        );
+            request => {
+                if let Some(request) = &request {
+                    if request.method == "notifications/cancelled" {
+                        let id = request.params.as_ref().and_then(|p| p.get("requestId"));
+                        for call in calls.iter().filter(|call| call.id.as_ref() == id) {
+                            if let Some(cancelled) = call.cancelled.upgrade() {
+                                cancelled.store(true, Ordering::Release);
+                            }
+                        }
                     }
                 }
-            }
-        }
-
-        match response {
-            Ok(resp) if resp.status().as_u16() == 202 => {
-                // Notification accepted (no JSON-RPC response line required).
-            }
-            Ok(resp) => {
-                if is_notification {
-                    continue;
-                }
-                let status = resp.status();
-                let body = match runtime.block_on(resp.text()) {
-                    Ok(body) => body,
-                    Err(err) => {
-                        let _ = write_json_line(writer, &outcome_unknown_response(req_id, &err));
-                        continue;
-                    }
-                };
-                if let Ok(parsed) = serde_json::from_str::<JsonRpcResponse>(&body) {
-                    let _ = write_json_line(writer, &parsed);
-                } else {
-                    let _ = write_json_line(
-                        writer,
-                        &error_response_for_config(
-                            req_id,
-                            SERVER_UNAVAILABLE_ERROR,
-                            &format!("MCP_HTTP_ERROR ({status}): {body}"),
-                        ),
-                    );
-                }
-            }
-            Err(err) => {
-                if is_notification {
-                    continue;
-                }
-                if !err.is_connect() {
-                    let _ = write_json_line(writer, &outcome_unknown_response(req_id, &err));
-                    continue;
-                }
-                let _ = write_json_line(
-                    writer,
-                    &error_response_for_config(
-                        req_id,
-                        SERVER_UNAVAILABLE_ERROR,
-                        &format!("MCP_UNAVAILABLE: Ferryx desktop MCP server unreachable at {endpoint}: {err}"),
-                    ),
-                );
+                bridge.forward(trimmed, request.as_ref());
             }
         }
     }
 
-    if !saw_any_line && !accepts_requests(&current_config) {
-        let _ = write_json_line(
-            writer,
-            &error_response_for_config(
-                Value::Null,
-                SERVER_DISABLED_ERROR,
-                "MCP_DISABLED: Ferryx built-in MCP server is disabled. Enable it in Settings → MCP Server.",
-            ),
-        );
+    if !saw_any_line && !accepts_requests(&bridge.config.lock()) {
+        bridge.respond(&error_response_for_config(
+            Value::Null,
+            SERVER_DISABLED_ERROR,
+            MCP_DISABLED_MESSAGE,
+        ));
         return 2;
     }
 
@@ -384,11 +441,9 @@ pub fn run_mcp_stdio_from_path(config_path: &Path) -> i32 {
             return 1;
         }
     };
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    let mut in_lock = stdin.lock();
-    let mut out_lock = stdout.lock();
-    run_stdio_bridge_with_io_and_path(&config, Some(config_path), &mut in_lock, &mut out_lock)
+    let mut stdin = std::io::stdin().lock();
+    let mut stdout = std::io::stdout();
+    run_stdio_bridge_with_io_and_path(&config, Some(config_path), &mut stdin, &mut stdout)
 }
 
 pub fn run_mcp_stdio_cli(_args: &[String]) -> i32 {
@@ -417,7 +472,8 @@ mod tests {
     use crate::mcp::config::save_config;
     use std::io::BufReader;
     use std::net::{TcpListener, TcpStream};
-    use std::sync::{Arc, Mutex};
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::sync::Mutex;
 
     /// Hands the bridge one line per read and calls `before` with the line's index first, which
     /// is after the bridge has answered the previous line.
@@ -498,6 +554,55 @@ mod tests {
             }
         });
         (port, received)
+    }
+
+    const HOLD_LIMIT: Duration = Duration::from_secs(10);
+
+    struct HoldingServer {
+        port: u16,
+        received: Arc<Mutex<Vec<String>>>,
+        first_arrived: Receiver<()>,
+        release_first: Sender<()>,
+    }
+
+    /// Answers every request at once except the first, which waits for `release_first`.
+    fn holding_server() -> HoldingServer {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind holding server");
+        let port = listener.local_addr().expect("local addr").port();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&received);
+        let (arrived, first_arrived) = channel();
+        let (release_first, released) = channel::<()>();
+        std::thread::spawn(move || {
+            let mut hold = Some(released);
+            for stream in listener.incoming() {
+                let mut stream = stream.expect("accept");
+                let body = read_request(&stream);
+                let id = serde_json::from_str::<Value>(&body).expect("json body")["id"].clone();
+                log.lock().expect("request log").push(body);
+                let reply = if id.is_null() {
+                    http_reply("202 Accepted", "")
+                } else {
+                    let answer = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                    http_reply("200 OK", &answer.to_string())
+                };
+                if let Some(released) = hold.take() {
+                    std::thread::spawn(move || {
+                        let _ = released.recv_timeout(HOLD_LIMIT);
+                        stream.write_all(reply.as_bytes()).expect("write reply");
+                    });
+                    let _ = arrived.send(());
+                } else {
+                    stream.write_all(reply.as_bytes()).expect("write reply");
+                }
+            }
+        });
+        HoldingServer {
+            port,
+            received,
+            first_arrived,
+            release_first,
+        }
     }
 
     fn http_reply(status: &str, body: &str) -> String {
@@ -619,5 +724,94 @@ mod tests {
         assert_eq!(responses.len(), 1);
         assert_eq!(responses[0]["result"], json!({}));
         assert_eq!(received.lock().expect("request log").len(), 1);
+    }
+
+    #[test]
+    fn lost_reply_still_moves_later_requests_to_the_saved_port() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("mcp_config.json");
+        let (old_port, old_received) = scripted_server(vec![String::new()]);
+        let reply = http_reply("200 OK", r#"{"jsonrpc":"2.0","id":2,"result":{}}"#);
+        let (new_port, new_received) = scripted_server(vec![reply]);
+        save_config(&path, &enabled_config(new_port)).expect("save config");
+
+        let responses = run_bridge(
+            &enabled_config(old_port),
+            &path,
+            vec![
+                r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+                r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+            ],
+            |_| {},
+        );
+
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[0]["error"]["code"], SERVER_UNAVAILABLE_ERROR);
+        assert_eq!(responses[1]["result"], json!({}));
+        assert_eq!(old_received.lock().expect("request log").len(), 1);
+        assert_eq!(new_received.lock().expect("request log").len(), 1);
+    }
+
+    #[test]
+    fn slow_tool_call_does_not_hold_up_later_requests() {
+        let server = holding_server();
+        let dir = tempfile::tempdir().expect("temp dir");
+
+        let responses = run_bridge(
+            &enabled_config(server.port),
+            &dir.path().join("mcp_config.json"),
+            vec![
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slow"}}"#,
+                r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+                r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#,
+            ],
+            |line| match line {
+                1 => server
+                    .first_arrived
+                    .recv_timeout(HOLD_LIMIT)
+                    .expect("tool call arrives"),
+                2 => {
+                    let _ = server.release_first.send(());
+                }
+                _ => {}
+            },
+        );
+
+        assert_eq!(responses.len(), 3);
+        assert_eq!(responses[0]["id"], 2);
+        assert!(responses.iter().any(|response| response["id"] == 1));
+    }
+
+    #[test]
+    fn cancelled_tool_call_waiting_for_its_session_is_never_sent() {
+        let server = holding_server();
+        let dir = tempfile::tempdir().expect("temp dir");
+
+        let responses = run_bridge(
+            &enabled_config(server.port),
+            &dir.path().join("mcp_config.json"),
+            vec![
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"arguments":{"sessionId":"s"}}}"#,
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"arguments":{"sessionId":"s"}}}"#,
+                r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}"#,
+                r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#,
+            ],
+            |line| match line {
+                1 => server
+                    .first_arrived
+                    .recv_timeout(HOLD_LIMIT)
+                    .expect("tool call arrives"),
+                3 => {
+                    let _ = server.release_first.send(());
+                }
+                _ => {}
+            },
+        );
+
+        assert_eq!(responses.len(), 2);
+        assert!(responses.iter().all(|response| response["id"] != 2));
+        let received = server.received.lock().expect("request log");
+        assert_eq!(received.len(), 3);
+        assert!(received.iter().all(|body| !body.contains(r#""id":2"#)));
     }
 }
