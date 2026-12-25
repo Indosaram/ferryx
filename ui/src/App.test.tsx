@@ -244,6 +244,7 @@ vi.mock("./lib/tauri", () => ({
   getTerminalPreferences: () => Promise.resolve({}),
   getAccountEnrollmentStatus: vi.fn(async () => ({ enrolled: false, accountOrigin: null, enrolledAt: null })),
   listRemoteDevices: vi.fn(async () => []),
+  getRemoteStatus: vi.fn(async () => ({ enabled: false, mode: "off" as const, port: 43821, boundAddress: null, localIp: null, relayUrl: null })),
   // cc88ddc2 adds account enrollment to the lazily loaded welcome wizard.
   enrollThisMachine: vi.fn(async () => ({ enrolled: true, accountOrigin: "https://account.test", enrolledAt: 1 })),
   createWorktree: native.createWorktree,
