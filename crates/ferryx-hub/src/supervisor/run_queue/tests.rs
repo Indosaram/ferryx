@@ -488,6 +488,46 @@ async fn pane_launches_start_side_by_side() {
     assert_eq!(results.len(), 2, "{results:?}");
 }
 
+#[tokio::test]
+async fn a_review_run_takes_a_slot_but_is_never_recovered() {
+    let f = fixture().await;
+    sqlx::query("INSERT INTO supervisor_harness_limits(harness_id, max_running) VALUES('alpha', 1)")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let goal = admit(&f.pool, "m-1").await;
+    sqlx::query(
+        "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, fap_thread, state, created_at)
+         VALUES('review:g:r1:head:1', ?, 7, 'alpha', 'review-thread', 'running', 'now')",
+    )
+    .bind(&goal)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    f.queue.recover().await.unwrap();
+    let results = f.dispatcher.drain().await;
+    assert!(
+        matches!(results.as_slice(), [DispatchResult::Skipped { code, .. }] if code == RUN_QUEUED),
+        "{results:?}"
+    );
+    assert!(f.host.stopped.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn stopping_everything_never_treats_a_run_thread_as_a_pane() {
+    let mut f = fixture().await;
+    admit(&f.pool, "m-1").await;
+    let _run = start(&mut f, "thread-1").await;
+    // No host and no agent control are installed here, so each thing it tries to stop is named.
+    let outcome = crate::supervisor::owner_commands::stop_all(&f.pool)
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome.failed.as_slice(), [why] if why.starts_with("run ")),
+        "{outcome:?}"
+    );
+}
+
 #[test]
 fn write_scopes_overlap_by_path_prefix() {
     let scope = |entries: &[&str]| entries.iter().map(|e| (*e).to_owned()).collect::<Vec<_>>();
