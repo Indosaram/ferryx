@@ -421,30 +421,6 @@ pub(crate) async fn status_reply(
     Ok(reply)
 }
 
-/// The owner's whole message, besides the goal id, when he asks to stop that goal.
-const STOP_GOAL_PHRASES: [&str; 6] = [
-    "stop goal",
-    "cancel goal",
-    "stop the goal",
-    "cancel the goal",
-    "목표 중단",
-    "목표 취소",
-];
-
-/// Whether the owner's own words are a request to stop `goal_id` and nothing else; a message
-/// that says more is a correction.
-fn asks_to_stop(owner_text: &str, goal_id: &str) -> bool {
-    if !owner_text.contains(goal_id) {
-        return false;
-    }
-    let rest = owner_text.replace(goal_id, " ").to_lowercase();
-    let words: Vec<&str> = rest
-        .split(|c: char| c.is_whitespace() || c.is_ascii_punctuation())
-        .filter(|word| !word.is_empty())
-        .collect();
-    STOP_GOAL_PHRASES.contains(&words.join(" ").as_str())
-}
-
 /// The owner's follow-up to one open goal, for every conversation that has an authenticated
 /// actor (the app, a Telegram chat, a Slack thread): one owner goal correction through the
 /// request service ([`super::request`] `correct`) at the goal's current revision, with the
@@ -452,14 +428,14 @@ fn asks_to_stop(owner_text: &str, goal_id: &str) -> bool {
 /// intents and claimed-send revoke are the request service's own; nothing here widens them. A
 /// goal of another owner is `NOT_FOUND`; a closed one is refused by the request service.
 ///
-/// When the owner's message only asks to stop the goal ([`asks_to_stop`]) the goal is cancelled
-/// instead, and its live worker is stopped through `sessions`.
+/// Without a `text` the goal is cancelled instead, and its live worker is stopped through
+/// `sessions`.
 pub(crate) async fn correct_for_actor(
     pool: &SqlitePool,
     runtime: &Arc<SupervisorRuntime>,
     actor: &ActorContext,
     goal_id: &str,
-    text: &str,
+    text: Option<&str>,
     sessions: Option<&SessionTools>,
 ) -> Result<Value, WorkToolRejection> {
     let goal = goal_of(pool, goal_id)
@@ -475,14 +451,12 @@ pub(crate) async fn correct_for_actor(
         memory: None,
         runtime: Arc::clone(runtime),
     };
-    let stop = asks_to_stop(&actor.source_body, goal_id);
-    let (action, payload) = if stop {
-        ("cancel", json!({}))
-    } else {
-        (
+    let (action, payload) = match text {
+        None => ("cancel", json!({})),
+        Some(text) => (
             "correct",
             json!({ "text": correction_text(text, &actor.source_body) }),
-        )
+        ),
     };
     let request_id: String = format!("{action}:{}:{goal_id}", actor.source_message_id)
         .chars()
@@ -497,11 +471,11 @@ pub(crate) async fn correct_for_actor(
         "payload": payload,
     });
     // Read before the cancel: the binding names the pane to stop.
-    let binding = match stop {
-        true => execution_binding_of(pool, goal_id)
+    let binding = match text {
+        None => execution_binding_of(pool, goal_id)
             .await
             .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?,
-        false => None,
+        Some(_) => None,
     };
     let mut receipt = super::request::handle(pool, &context, envelope)
         .await

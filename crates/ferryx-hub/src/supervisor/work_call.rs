@@ -57,6 +57,10 @@ pub enum WorkToolCall {
         goal_id: String,
         text: String,
     },
+    /// Stops a goal that is still open, with its parts and their live workers.
+    Cancel {
+        goal_id: String,
+    },
     /// Every session of the fleet.
     ListSessions,
     ReadSession {
@@ -206,6 +210,18 @@ pub(crate) fn parse_work_call(data: &Value) -> Result<WorkToolCall, WorkToolReje
             Ok(WorkToolCall::Correct {
                 goal_id: payload.goal_id.trim().to_owned(),
                 text: payload.text,
+            })
+        }
+        Some("cancel") => {
+            let payload: CancelPayload = serde_json::from_value(payload).map_err(invalid)?;
+            if payload.goal_id.trim().is_empty() {
+                return Err(WorkToolRejection::new(
+                    "SUPERVISOR_WORK_INVALID",
+                    "cancel needs a goalId",
+                ));
+            }
+            Ok(WorkToolCall::Cancel {
+                goal_id: payload.goal_id.trim().to_owned(),
             })
         }
         Some("list_sessions") => Ok(WorkToolCall::ListSessions),
@@ -359,6 +375,12 @@ struct StatusPayload {
 struct CorrectPayload {
     goal_id: String,
     text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct CancelPayload {
+    goal_id: String,
 }
 
 #[derive(Deserialize)]

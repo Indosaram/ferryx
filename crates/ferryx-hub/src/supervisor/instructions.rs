@@ -39,8 +39,8 @@ Never use mere file existence, a done marker, anything in a temporary folder, `e
 ### Follow-ups and control
 
 A follow-up to running work, a submit refused `SUPERVISOR_GOAL_LIVE`, or an answer to a worker's
-question goes to that task with `supervisor_correct`; never register the same work twice. So does
-a message that only says to stop a task by its id, which cancels it.
+question goes to that task with `supervisor_correct`; never register the same work twice. When
+he asks to stop or drop a task, call `supervisor_cancel` with its id: it stops the parts too.
 
 A message ending in `[The owner addressed these sessions with @: ...]` that asks you to take over,
 pause or resume that session goes through `supervisor_submit` exactly once: two to five words as

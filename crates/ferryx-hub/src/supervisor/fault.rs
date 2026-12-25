@@ -198,6 +198,11 @@ enum ErrorClass {
     Other,
 }
 
+/// Whether an error text says that nobody is signed in, or that the sign-in was refused.
+pub(super) fn is_sign_in(text: &str) -> bool {
+    classify_error_text(text) == ErrorClass::Auth
+}
+
 fn classify_error_text(text: &str) -> ErrorClass {
     let lower = text.to_ascii_lowercase();
     const QUOTA: [&str; 10] = [

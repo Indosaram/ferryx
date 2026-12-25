@@ -178,8 +178,9 @@ enum Outcome {
 
 #[derive(Debug, Default)]
 struct History {
-    /// Harness of each failed run since the last success or exhaustion, oldest first.
-    failed: Vec<String>,
+    /// Harness of each failed run since the last success or exhaustion, oldest first, and
+    /// whether the harness could not work at all ([`cannot_work`]).
+    failed: Vec<(String, bool)>,
     cause: Option<String>,
     /// Harness and account of the latest run that started.
     last: Option<(String, String)>,
@@ -440,7 +441,8 @@ impl RunQueue {
                 history.failed.clear();
                 history.cause = None;
             } else if state == "failed" {
-                history.failed.push(harness);
+                let unusable = failure.as_deref().is_some_and(cannot_work);
+                history.failed.push((harness, unusable));
                 history.cause = failure;
             }
         }
@@ -475,9 +477,11 @@ impl RunQueue {
                     .map(|harness| (harness, String::new()))
                     .ok_or_else(|| "no harness is available".to_owned())
             }
-            [once] => Ok((once.clone(), same_account(once))),
-            failed => other_harness(harnesses, failed)
-                .map(|harness| (harness, String::new()))
+            failed => next_harness(harnesses, failed)
+                .map(|harness| {
+                    let account = same_account(&harness);
+                    (harness, account)
+                })
                 .ok_or_else(|| "no other harness is available".to_owned()),
         }
     }
@@ -937,16 +941,12 @@ impl RunQueue {
                 .fetch_one(&self.pool)
                 .await?;
         let mut failed = history.failed;
-        failed.push(harness);
-        let retry = match failed.len() {
-            1 => true,
-            2 => self
-                .host
-                .harnesses()
-                .await
-                .is_ok_and(|harnesses| other_harness(&harnesses, &failed).is_some()),
-            _ => false,
-        };
+        failed.push((harness, cannot_work(cause)));
+        let harnesses = self.host.harnesses().await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "no other harness can be named for the next attempt");
+            Vec::new()
+        });
+        let retry = next_harness(&harnesses, &failed).is_some();
         let failure = if retry {
             cause.to_owned()
         } else {
@@ -1121,11 +1121,25 @@ impl RunQueue {
     }
 }
 
-fn other_harness(harnesses: &[HarnessInfo], failed: &[String]) -> Option<String> {
-    harnesses
-        .iter()
-        .find(|harness| harness.available && !failed.contains(&harness.id))
-        .map(|harness| harness.id.clone())
+/// Whether `failure` says the harness itself cannot work here (nobody is signed in, or it lacks
+/// something the run needs), so running it again would only fail again.
+fn cannot_work(failure: &str) -> bool {
+    failure.contains("HARNESS_UNSUPPORTED") || super::fault::is_sign_in(failure)
+}
+
+/// The harness of the attempt after `failed`: the same one after a first real failure, else one
+/// that was not tried. The third real failure ends the retries; a harness that cannot work at all
+/// ([`cannot_work`]) does not count, so every usable harness gets its turn.
+fn next_harness(harnesses: &[HarnessInfo], failed: &[(String, bool)]) -> Option<String> {
+    let real = failed.iter().filter(|(_, unusable)| !unusable).count();
+    match failed.last() {
+        _ if real >= 3 => None,
+        Some((last, false)) if real == 1 => Some(last.clone()),
+        _ => harnesses
+            .iter()
+            .find(|harness| harness.available && failed.iter().all(|(id, _)| *id != harness.id))
+            .map(|harness| harness.id.clone()),
+    }
 }
 
 async fn end_run(

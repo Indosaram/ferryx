@@ -330,6 +330,32 @@ async fn a_failed_goal_is_retried_twice_then_held_for_the_owner() {
 }
 
 #[tokio::test]
+async fn a_harness_nobody_signed_in_to_is_skipped_without_using_up_the_retries() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    for (attempt, (harness, message)) in [
+        ("alpha", "Not logged in"),
+        ("beta", "it broke"),
+        ("beta", "it broke"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        f.dispatcher.drain().await;
+        let (request, events) = next(&mut f.runs).await;
+        assert_eq!(request.harness_id, harness);
+        let failed = RunEnd::Failed {
+            code: "E_RUN".into(),
+            message: message.into(),
+        };
+        end(&events, &format!("thread-{attempt}"), failed).await;
+        next(&mut f.ended).await;
+    }
+    let held = goal_of(&f.pool, &goal).await.unwrap().unwrap();
+    assert_eq!(held.run_state, RunState::AwaitingOwner);
+}
+
+#[tokio::test]
 async fn a_restart_stops_the_live_run_before_queueing_the_goal_again() {
     let mut f = fixture().await;
     let goal = admit(&f.pool, "m-1").await;

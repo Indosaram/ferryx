@@ -102,6 +102,8 @@ pub static TOOLS: &[CoreTool] = &[
     tool!("supervisor_correct", "correct", true, ["goalId", "text"],
         {"goalId": text(), "text": text()},
         "Send the owner's follow-up to a goal that is still open."),
+    tool!("supervisor_cancel", "cancel", true, ["goalId"], {"goalId": text()},
+        "Stop a goal that is still open, with its parts and their workers, when the owner asks."),
     tool!(
         "supervisor_list_sessions",
         "list_sessions",

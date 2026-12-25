@@ -150,6 +150,7 @@ impl SessionTools {
             | WorkToolCall::SubmitPlan { .. }
             | WorkToolCall::Status { .. }
             | WorkToolCall::Correct { .. }
+            | WorkToolCall::Cancel { .. }
             | WorkToolCall::RecommendOption { .. }
             | WorkToolCall::Secretary(_)
             | WorkToolCall::Memory(_)

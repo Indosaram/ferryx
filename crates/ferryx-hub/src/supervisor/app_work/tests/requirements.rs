@@ -493,7 +493,7 @@ async fn a_goal_of_one_channel_is_listed_read_corrected_and_stopped_from_another
         &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &stranger,
         &goal_id,
-        "stop",
+        None,
         None,
     )
     .await
@@ -502,7 +502,10 @@ async fn a_goal_of_one_channel_is_listed_read_corrected_and_stopped_from_another
     let others = status_reply(&pool, "desktop:stranger", &[]).await.unwrap();
     assert!(others.get("openGoals").is_none(), "{others}");
 
-    let stopped = call(format!("stop goal {goal_id}"), correct(&goal_id, "stop")).await;
+    let cancel = WorkToolCall::Cancel {
+        goal_id: goal_id.clone(),
+    };
+    let stopped = call("그 작업은 취소해줘".into(), cancel).await;
     assert_eq!(stopped["action"], "cancel", "{stopped}");
     let listed = call(
         "what is open?".into(),
