@@ -502,7 +502,7 @@ pub(super) async fn install(launch: &HubLaunch) {
 /// by the same rules wherever its pane runs. The whole fleet is read at the start and again
 /// whenever a feed dropped changes, so a prompt that opened while nobody listened is still
 /// answered. Runs until its generation ends.
-pub(super) async fn supervise_sessions(state: Arc<RemoteGatewayState>, autonomy: Arc<Autonomy>) {
+pub(crate) async fn supervise_sessions(state: Arc<RemoteGatewayState>, autonomy: Arc<Autonomy>) {
     let mut local = state.agent_events.subscribe();
     let watcher = state.paired_fleet();
     let mut paired = watcher.as_ref().map(|watcher| watcher.subscribe());

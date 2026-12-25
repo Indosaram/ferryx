@@ -542,7 +542,7 @@ async fn observe_entry(
     });
     if failed {
         entry["health"] = serde_json::json!({ "type": "failed", "reason": "the agent exited in the middle of a turn" });
-    } else if let Some(fault) = turn_fault {
+    } else if let Some(fault) = &turn_fault {
         entry["health"] = serde_json::json!(fault);
     }
     // The newest of the agent's own events this entry reflects. The supervisor acts only on a
@@ -585,10 +585,15 @@ async fn observe_entry(
         entry["lastAssistantLine"] = serde_json::json!(last_assistant_line);
         entry["reason"] = serde_json::json!(reason);
     }
+    // A rejected login, model or request: only the person can clear it.
+    let rejected = matches!(
+        turn_fault,
+        Some(ferryx_hub::supervisor::panel_contract::HealthKind::Failed { .. })
+    );
     let axes = attention_axes(
         status.state,
         pending.as_ref().map(|prompt| prompt.kind),
-        failed,
+        failed || rejected,
         completed,
         if record.read {
             ferryx_hub::supervisor::panel_contract::AttentionRead::Read
@@ -868,7 +873,7 @@ pub(crate) enum InboxDemand {
 
 /// The attention axes of one reading. A pending prompt is the demand (an approval or a plan
 /// asks for approval, anything else is a question), else a blocking inbox ask is a question,
-/// else an agent that died mid-turn is an error. A non-blocking inbox ask demands nothing: it
+/// else an agent that died mid-turn, or whose turn was rejected for good, is an error. A non-blocking inbox ask demands nothing: it
 /// is reported and unread. A turn counts as completed once the agent left working (an
 /// observer edge) or reported an outcome.
 fn attention_axes(
