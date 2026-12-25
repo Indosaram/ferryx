@@ -808,6 +808,12 @@ async fn spawn_records_the_desktop_baseline_so_a_phone_resize_restores_without_a
                 baseline,
                 "teardown must restore the spawn geometry the desktop never resized away from"
             );
+
+            // The spawn size came from a remote device, so any viewer may bring its own back
+            // until the desktop types or sizes the terminal.
+            assert!(services.remote_may_resume_size(id, "another-device"));
+            services.take_desktop_size(id, b" ").await;
+            assert!(!services.remote_may_resume_size(id, "another-device"));
         })
         .catch_unwind()
         .await;

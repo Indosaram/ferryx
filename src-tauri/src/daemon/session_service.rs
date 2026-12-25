@@ -1043,6 +1043,15 @@ pub(crate) struct MachineController {
     pub disconnected: Arc<Mutex<Option<tokio::time::Instant>>>,
 }
 
+/// The size a session returns to when a remote viewer leaves.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DesktopGeometry {
+    cols: u16,
+    rows: u16,
+    /// The size a remote device spawned the session at; no desktop has sized it.
+    remote_spawn: bool,
+}
+
 /// Who sets a session's PTY size when the desktop and a paired remote view it at different sizes.
 /// The side that last typed drives; the other renders at the driver's size.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1229,7 +1238,7 @@ pub struct DaemonSessionService {
     pub(super) paired_hosts: Mutex<Option<crate::paired_host::service::PairedHostService>>,
     pub(super) session_metadata: Arc<RwLock<SessionMetaTable>>,
     pub(super) provider_session_claims: Arc<Mutex<HashMap<ProviderSessionClaimKey, String>>>,
-    pub(super) desktop_geometries: Arc<Mutex<HashMap<String, (u16, u16)>>>,
+    pub(super) desktop_geometries: Arc<Mutex<HashMap<String, DesktopGeometry>>>,
     pub(super) size_drivers: Arc<Mutex<HashMap<String, SizeDriver>>>,
     /// Layout documents per workspace and worktree. Nothing is written to disk: the desktop
     /// republishes on start, so a fresh daemon serves every bucket at revision 0 again. LRU
@@ -1910,13 +1919,21 @@ impl DaemonSessionService {
         if cols == 0 || rows == 0 {
             return;
         }
-        self.desktop_geometries
-            .lock()
-            .insert(session_id.to_string(), (cols, rows));
+        self.desktop_geometries.lock().insert(
+            session_id.to_string(),
+            DesktopGeometry {
+                cols,
+                rows,
+                remote_spawn: false,
+            },
+        );
     }
 
     pub fn desktop_geometry(&self, session_id: &str) -> Option<(u16, u16)> {
-        self.desktop_geometries.lock().get(session_id).copied()
+        self.desktop_geometries
+            .lock()
+            .get(session_id)
+            .map(|geometry| (geometry.cols, geometry.rows))
     }
 
     /// A desktop resize applies unless a paired remote typed into the session more recently.
@@ -1960,14 +1977,17 @@ impl DaemonSessionService {
     }
 
     /// Whether a reconnecting device gets the size it remembered: it typed last, or no desktop
-    /// window sized the session (a headless or remote-only session).
+    /// sized the session or typed into it since a remote device spawned it.
     pub fn remote_may_resume_size(&self, session_id: &str, device: &str) -> bool {
+        let driver = self.size_drivers.lock().get(session_id).cloned();
         let typed_last = matches!(
-            self.size_drivers.lock().get(session_id),
+            &driver,
             Some(SizeDriver::Remote { device: d, .. } | SizeDriver::Released { device: d })
                 if d == device
         );
-        typed_last || self.desktop_geometry(session_id).is_none()
+        let desktop_typed = driver == Some(SizeDriver::Desktop);
+        let geometry = self.desktop_geometries.lock().get(session_id).copied();
+        typed_last || geometry.is_none_or(|size| size.remote_spawn && !desktop_typed)
     }
 
     /// A closing remote socket hands the size back to the desktop until its device returns.
@@ -5621,12 +5641,17 @@ impl DaemonSessionService {
                 let handover_manager = handover_manager.clone();
                 let terminal_service = Arc::clone(&terminal_service);
                 let exited_pty = terminal_service.get_session(&session_id);
+                let (spawn_cols, spawn_rows) = exited_pty
+                    .as_ref()
+                    .map(|pty| pty.get_size())
+                    .unwrap_or((cols, rows));
                 desktop_geometries.lock().insert(
                     session_id.clone(),
-                    exited_pty
-                        .as_ref()
-                        .map(|pty| pty.get_size())
-                        .unwrap_or((cols, rows)),
+                    DesktopGeometry {
+                        cols: spawn_cols,
+                        rows: spawn_rows,
+                        remote_spawn: machine.is_some(),
+                    },
                 );
                 let lifecycle_workspaces = workspace_service.clone();
                 let durable_exit = durable.clone();
