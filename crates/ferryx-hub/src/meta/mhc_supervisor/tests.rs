@@ -86,6 +86,8 @@ pub(crate) struct Peer {
     disposition: Mutex<Option<String>>,
     /// Turns a test scripted: a prompt containing a marker is answered by its script.
     scripts: Mutex<Vec<(String, Script)>>,
+    /// The (provider, model) every opened session is saved on; `set_model` replaces it.
+    saved_model: Mutex<Option<(String, String)>>,
     flags: PeerFlags,
 }
 
@@ -118,6 +120,7 @@ impl Peer {
             late: Mutex::new(HashMap::new()),
             disposition: Mutex::new(None),
             scripts: Mutex::new(Vec::new()),
+            saved_model: Mutex::new(None),
             flags: PeerFlags::default(),
         })
     }
@@ -285,11 +288,21 @@ impl Peer {
                     .lock()
                     .unwrap()
                     .insert(handle.clone(), session_id.clone());
+                let model = self.saved_model.lock().unwrap().clone().map_or(
+                    Value::Null,
+                    |(provider, id)| json!({"provider": provider, "id": id}),
+                );
                 self.emit(ok(json!({"sessionId": handle, "state": {
-                    "sessionId": session_id, "sessionFile": file, "cwd": frame["cwd"]}})));
+                    "sessionId": session_id, "sessionFile": file, "cwd": frame["cwd"],
+                    "model": model}})));
                 if self.flags.disconnect_on_open.swap(false, Ordering::SeqCst) {
                     self.disconnect();
                 }
+            }
+            "set_model" => {
+                let text = |key: &str| frame[key].as_str().unwrap_or_default().to_owned();
+                *self.saved_model.lock().unwrap() = Some((text("provider"), text("modelId")));
+                self.emit(ok(Value::Null));
             }
             "prompt" => {
                 let handle = session.clone().expect("a prompt is routed to a session");
@@ -1252,90 +1265,65 @@ async fn an_acked_unfinished_turn_is_reported_not_resent() {
     assert_eq!(count(&harness.peer.frames(), "prompt", "hello"), 1);
 }
 
-/// A fresh supervisor instance reopened over the persisted state directory reconciles
-/// pending turns left on disk: unwritten turns are classified as recoverable and can be resent,
-/// while written turns are classified as interrupted and never resent.
-#[tokio::test(start_paused = true)]
-async fn fresh_supervisor_over_persisted_state_dir_reconciles_pending_turns() {
-    let harness = Harness::new("reconcile-pending", all_capabilities());
-    let state_dir = harness.dir.path().join("data");
-    let scope = ConversationScope {
-        project_id: None,
-        channel_key: "slack:T1:B1:D1:1700.1".to_owned(),
+/// A resumed session comes back on the model it last ran on, because mhc ignores the default for
+/// a session with history. The hub moves it before the turn, once, and again when the owner
+/// changes the default under a live engine.
+#[tokio::test]
+async fn a_session_saved_on_another_model_answers_on_the_current_default() {
+    let harness = Harness::new("default-model", all_capabilities());
+    let settings = harness.dir.path().join("settings.json");
+    let name_default = |model: &str| {
+        let value = json!({"defaultProvider": "mahoquot", "defaultModel": model});
+        std::fs::write(&settings, value.to_string()).unwrap();
     };
+    name_default("claude-opus-5-5");
+    *harness.peer.saved_model.lock().unwrap() = Some(("dead".into(), "retired".into()));
+    let mut config = config();
+    config.agent_settings = Some(settings.clone());
+    let supervisor =
+        MhcSupervisor::new(harness.profile("/parent", config), harness.launcher.clone());
 
-    // 1. Create one unwritten pending turn (written == false).
-    let unwritten = pending::PendingTurn::create(&state_dir, &scope, "do unwritten work")
-        .await
-        .unwrap();
-    assert!(!unwritten.written());
+    supervisor.decide("first").await.unwrap();
+    supervisor.decide("second").await.unwrap();
+    let moved = harness.peer.of_type("set_model");
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert_eq!(moved[0]["provider"], "mahoquot");
+    assert_eq!(moved[0]["modelId"], "claude-opus-5-5");
+    let kinds: Vec<_> = harness
+        .peer
+        .frames()
+        .iter()
+        .filter_map(|frame| frame["type"].as_str().map(str::to_owned))
+        .filter(|kind| kind == "set_model" || kind == "prompt")
+        .collect();
+    assert_eq!(kinds, ["set_model", "prompt", "prompt"]);
 
-    // 2. Create one written pending turn (written == true).
-    let written = pending::PendingTurn::create(&state_dir, &scope, "do written work")
-        .await
-        .unwrap();
-    written.before_write().await.unwrap();
-    assert!(written.written());
+    name_default("claude-opus-5-6");
+    supervisor.decide("third").await.unwrap();
+    let moved = harness.peer.of_type("set_model");
+    assert_eq!(moved.len(), 2, "{moved:?}");
+    assert_eq!(moved[1]["modelId"], "claude-opus-5-6");
+}
 
-    // 3. Open a fresh MhcSupervisor over the same state dir.
+/// A caller's deadline is a typed timeout, never the cancellation that role health ignores.
+#[tokio::test(start_paused = true)]
+async fn a_callers_deadline_is_a_timeout_not_a_cancellation() {
+    let harness = Harness::new("caller-deadline", all_capabilities());
     let supervisor = harness.supervisor();
-    let reconciled = supervisor
-        .reconcile_pending("engine process crash")
-        .await
-        .unwrap();
-
-    assert_eq!(reconciled.len(), 2);
-    let (recoverable, interrupted): (Vec<_>, Vec<_>) = reconciled
-        .into_iter()
-        .partition(|turn| turn.is_recoverable());
-
-    assert_eq!(recoverable.len(), 1);
-    assert_eq!(recoverable[0].scope(), &scope);
-    assert_eq!(recoverable[0].message(), "do unwritten work");
-
-    assert_eq!(interrupted.len(), 1);
-    assert_eq!(interrupted[0].scope(), &scope);
-    assert_eq!(interrupted[0].message(), "do written work");
-    match &interrupted[0] {
-        pending::ReconciledTurn::Interrupted { notice, .. } => {
-            assert!(
-                notice.contains("엔진이 재시작되어 작업이 중단됐습니다: engine process crash"),
-                "notice: {notice}"
-            );
-        }
-        _ => unreachable!(),
+    for context in [TurnContext::Retained, TurnContext::Fresh] {
+        let fault = supervisor
+            .model()
+            .complete_typed("HANG", context, Some(Duration::from_secs(5)))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                fault,
+                TurnFault::Supervisor(SupervisorFault::Timeout { .. })
+            ),
+            "{context:?}: {fault}"
+        );
     }
-
-    // 4. Attempting to resend the interrupted turn fails without calling the engine.
-    let err = supervisor
-        .resend_recovered(&interrupted[0])
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), "MHC_ENGINE_EXITED");
-    match err {
-        SupervisorFault::EngineExited { detail } => {
-            assert!(detail.contains("엔진이 재시작되어 작업이 중단됐습니다: engine process crash"));
-        }
-        other => panic!("expected EngineExited, got {other:?}"),
-    }
-    // Interrupted turn receipt is cleared:
-    assert!(!interrupted[0].path().exists());
-    assert_eq!(
-        count(&harness.peer.frames(), "prompt", "do written work"),
-        0,
-        "written == true turn was never resent"
-    );
-
-    // 5. Resending the recoverable turn succeeds on the fresh supervisor.
-    let reply = supervisor.resend_recovered(&recoverable[0]).await.unwrap();
-    assert_eq!(reply, "answer:do unwritten work");
-    // Recoverable turn receipt is cleared:
-    assert!(!recoverable[0].path().exists());
-    assert_eq!(
-        count(&harness.peer.frames(), "prompt", "do unwritten work"),
-        1,
-        "recoverable turn was resent once"
-    );
 }
 
 /// Health alone tells the Slack gate (`chat::slack_supervisor::engine_ready`) whether an
@@ -1807,7 +1795,7 @@ async fn convergence_gets_a_fresh_context_every_time() {
     let model = supervisor.model();
     assert_eq!(
         model
-            .complete_typed("contract B", TurnContext::Fresh)
+            .complete_typed("contract B", TurnContext::Fresh, None)
             .await
             .unwrap(),
         "answer:contract B"
@@ -1933,8 +1921,6 @@ async fn the_judge_keeps_a_supervisor_turn_timeout_typed() {
         MhcSupervisor::new(harness.profile("/parent", config), harness.launcher.clone());
     let model = supervisor.model();
     // The judge leaves the deadline to the engine client instead of its 30s omo deadline.
-    assert!(model.owns_deadline());
-    assert!(InstalledModel.owns_deadline());
     assert!(model.is_supervisor_engine() && InstalledModel.is_supervisor_engine());
     let judge = crate::judge::Judge::bare().with_fallback(Arc::new(model));
     let judged = tokio::time::timeout(
@@ -1971,7 +1957,7 @@ async fn a_process_without_the_engine_reports_not_running_instead_of_another_mod
     assert_eq!(fault.code(), "MHC_NOT_RUNNING");
     assert!(configured_model().await.is_none());
     let fault = InstalledModel
-        .complete_typed("question", TurnContext::Retained)
+        .complete_typed("question", TurnContext::Retained, None)
         .await
         .unwrap_err();
     assert!(
@@ -2046,7 +2032,7 @@ async fn whether_the_supervisor_is_mhc_comes_from_shared_sources_only() {
     assert!(model_when(false).is_none());
     let model =
         model_when(configured_in(&on, None)).expect("a configured hub has the engine model");
-    assert!(model.is_supervisor_engine() && model.owns_deadline());
+    assert!(model.is_supervisor_engine());
     let judged = crate::judge::Judge::bare()
         .with_fallback(model)
         .structured(crate::judge::Purpose::GapAssess, "question")

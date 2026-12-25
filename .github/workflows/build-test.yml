@@ -299,6 +299,45 @@ jobs:
           DYLD_FALLBACK_LIBRARY_PATH: ${{ github.workspace }}/src-tauri/resources/ffmpeg/sdk/lib
         run: cargo test --manifest-path crates/ferryx-rd/ferryx-rd-app/Cargo.toml --features agent --lib dispatch_contract
 
+  # The supervisor hub's whole suite, with every chat connector on: owner requests, goals,
+  # completion checks and the delivery ledger, end to end against a scripted engine.
+  hub-tests:
+    name: Supervisor hub tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1 # rust-toolchain.toml
+
+      - name: Configure sccache
+        uses: ./.github/actions/configure-sccache
+        with:
+          access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
+          endpoint: ${{ vars.SCCACHE_S3_ENDPOINT }}
+
+      # The other two features are test seams for the app crate; test-env-isolation hides the hub
+      # env file that the integration tests here write and read.
+      - name: Test the supervisor hub
+        run: >-
+          cargo test --manifest-path crates/ferryx-hub/Cargo.toml --no-fail-fast --lib --tests
+          --features hub-slack,hub-discord,hub-voice,hub-telegram
+
   # =========================================================================
   # LEGACY MATRIX: MANUAL DISPATCH ONLY
   # The ubuntu UI job and the Linux/Windows cargo legs stay available for an explicit

@@ -31,6 +31,7 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use tokio::sync::watch;
 
+use super::obligations::{self, TurnEnd};
 use super::panel_contract::{
     EvidenceRef, RuleKind, RuleScope, RuleStore, SessionRef, StandingRule,
 };
@@ -99,7 +100,7 @@ pub struct TranscriptMessage {
 }
 
 /// The body of one converse request, as the gateway and the desktop send it.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ConverseInput {
     pub text: String,
@@ -604,35 +605,64 @@ pub async fn converse(ctx: &Converse<'_>, input: &ConverseInput) -> Outcome {
         Entry::Lead(lead) => lead,
     };
     let adapter = ctx.adapter.as_str();
-    match crate::supervisor::obligations::open_obligation(
+    let request = obligations::open_and_arm(
         ctx.pool,
-        adapter,
-        APP_CHANNEL,
-        request_id,
-        None,
-        None,
+        &obligations::OwnerRequest {
+            adapter,
+            conversation_id: APP_CHANNEL,
+            source_message_id: request_id,
+            channel_id: None,
+            thread_id: None,
+            text,
+            // A rule change needs the daemon's rule store, which only its caller brings.
+            resume: change
+                .is_none()
+                .then(|| obligations::Resume::App {
+                    adapter: adapter.to_owned(),
+                    input: input.clone(),
+                })
+                .as_ref(),
+        },
     )
-    .await
-    {
-        Ok(id) => {
-            let pool = ctx.pool.clone();
-            crate::running_bot::spawn(async move {
-                let notifier =
-                    std::sync::Arc::new(super::obligations::AppTranscriptNotifier(pool.clone()));
-                if let Err(error) =
-                    super::obligations::run_obligation_timer(pool, id, notifier).await
-                {
-                    tracing::error!(obligation_id = id, %error, "app answer obligation timer failed");
-                }
-            });
-        }
-        Err(error) => {
-            tracing::error!(%error, request_id, "app owner answer obligation was not recorded")
-        }
-    }
+    .await;
+    request.started().await;
     let outcome = run(ctx, request_id, text, &mentions, change.as_ref()).await;
+    // The reply is in the transcript the app reads, so it is delivered as it is stored.
+    let end = match &outcome {
+        Ok(done) if done["reply"].is_null() => TurnEnd::Silence,
+        Ok(_) => TurnEnd::Answer(""),
+        Err(failure) => TurnEnd::Failed {
+            error: &failure.code,
+            notice: "",
+        },
+    };
+    request.settle(None, end).await;
     lead.finish(&outcome);
     outcome
+}
+
+/// Runs an app request again: its earlier turn failed or was cut off. The answer lands in the
+/// transcript, where every panel surface reads it.
+pub(crate) async fn resume(pool: &SqlitePool, adapter: &str, input: &ConverseInput) {
+    let (Some(engine), Some(adapter)) = (
+        crate::meta::mhc_supervisor::installed(),
+        adapter.parse::<ChannelProvider>().ok(),
+    ) else {
+        return;
+    };
+    let ctx = Converse {
+        pool,
+        engine: &engine,
+        adapter,
+        rules: None,
+        flights: &Flights::default(),
+        now: &now_ms,
+        changed: &|| {},
+        learning: None,
+    };
+    if let Err(failure) = converse(&ctx, input).await {
+        tracing::warn!(code = %failure.code, "an app request was not answered again");
+    }
 }
 
 async fn run(
@@ -689,17 +719,11 @@ async fn run(
             (answer, Vec::new())
         }
     };
-    let adapter = ctx.adapter.as_str();
     if evidence.is_empty() && crate::chat::reply::is_explicit_silence(&answer) {
         // The supervisor chose silence: no reply row, nothing shown. The owner was answered by
         // it, and a retry of the same request answers from the marker instead of a new turn.
         mark_silent(pool, request_id).await?;
         (ctx.changed)();
-        if let Err(error) =
-            crate::supervisor::obligations::mark_answered(pool, adapter, request_id).await
-        {
-            tracing::error!(%error, request_id, adapter, "owner answer obligation was not marked answered");
-        }
         let mut done =
             json!({"owner": owner, "reply": Value::Null, "replayed": false, "silent": true});
         if let (Some(learning), Some(fields)) = (learning, done.as_object_mut()) {
@@ -717,11 +741,6 @@ async fn run(
     )
     .await?;
     (ctx.changed)();
-    if let Err(error) =
-        crate::supervisor::obligations::mark_answered(pool, adapter, request_id).await
-    {
-        tracing::error!(%error, request_id, adapter, "owner answer obligation was not marked answered");
-    }
     let mut done = json!({"owner": owner, "reply": reply, "replayed": false});
     if let (Some(learning), Some(fields)) = (learning, done.as_object_mut()) {
         fields.insert("learning".into(), learning);

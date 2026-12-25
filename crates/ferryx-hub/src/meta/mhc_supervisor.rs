@@ -34,7 +34,6 @@
 //!   next generation supervises again. A process that never owned the engine (the MCP server)
 //!   reports [`SupervisorFault::NotRunning`] instead of using another model.
 mod compaction;
-pub mod pending;
 mod work_tools;
 
 pub use work_tools::{WorkScopeKind, WorkToolRouter};
@@ -120,10 +119,16 @@ const DIALOG_METHODS: [&str; 6] = [
     "custom_unsupported",
 ];
 
+/// What can end a turn from outside the engine: the hub's cancellation, its caller going away,
+/// or its deadline.
 struct TurnLink<'a> {
     cancel: &'a mut watch::Receiver<u64>,
     epoch: u64,
+    cancellable: bool,
     caller: &'a mut oneshot::Sender<TurnResult>,
+    /// The caller's deadline over the whole call; once the prompt is accepted, the earlier of
+    /// it and the engine's turn limit.
+    deadline: Option<tokio::time::Instant>,
 }
 
 /// Spawns `mhc` with [`super::mhc_profile::LAUNCH_ARGS`] and the hub child environment, in the
@@ -222,6 +227,9 @@ pub struct SessionTools {
 struct OpenSession {
     handle: String,
     durable_id: String,
+    /// `provider/model` the hub last knows the session to be set to. The engine's own fallback
+    /// inside a turn does not change it.
+    model: Option<String>,
 }
 
 struct Engine {
@@ -866,36 +874,14 @@ impl MhcSupervisor {
         self.inner.engine().await.map(|_| ())
     }
 
-    /// Reconciles persisted pending conversation turns left from an earlier process or exit.
-    pub async fn reconcile_pending(
+    async fn decision_turn(
         &self,
-        reason: &str,
-    ) -> Result<Vec<pending::ReconciledTurn>, SupervisorFault> {
-        let store = pending::PendingStore::new(self.inner.profile.state_dir());
-        store.reconcile_on_start(reason).await
-    }
-
-    /// Resends a recoverable turn on the relaunched supervisor and clears its receipt.
-    /// Interrupted turns are never resent to the engine.
-    pub async fn resend_recovered(
-        &self,
-        turn: &pending::ReconciledTurn,
-    ) -> Result<String, SupervisorFault> {
-        match turn {
-            pending::ReconciledTurn::Recoverable { scope, message, .. } => {
-                let outcome = self.converse(scope, message).await;
-                let _ = turn.clear().await;
-                outcome
-            }
-            pending::ReconciledTurn::Interrupted { notice, .. } => {
-                let _ = turn.clear().await;
-                Err(SupervisorFault::engine_exited(notice))
-            }
-        }
-    }
-
-    async fn decision_turn(&self, prompt: &str, fresh: bool) -> TurnResult {
+        prompt: &str,
+        fresh: bool,
+        deadline: Option<Duration>,
+    ) -> TurnResult {
         let inner = &self.inner;
+        let deadline = deadline.map(|limit| tokio::time::Instant::now() + limit);
         let mut cancel = inner.cancel.subscribe();
         let epoch = *cancel.borrow_and_update();
         let permit = match inner.slots.clone().try_acquire_owned() {
@@ -906,6 +892,7 @@ impl MhcSupervisor {
                     permit = inner.slots.clone().acquire_owned() => permit
                         .map_err(|_| SupervisorFault::engine_exited("decision slots are closed"))?,
                     () = cancel_signal(&mut cancel, epoch, true) => return Err(SupervisorFault::Cancelled),
+                    () = passed(deadline) => return Err(SupervisorFault::timeout("decision slot")),
                 };
                 drop(queued);
                 permit
@@ -924,19 +911,19 @@ impl MhcSupervisor {
         };
         inner
             .clone()
-            .run(role, prompt.to_owned(), lease, cancel, epoch)
+            .run(role, prompt.to_owned(), lease, cancel, epoch, deadline)
             .await
     }
 
     /// One judgment in a retained decision slot: memory writes denied, no effect tools.
     pub async fn decide(&self, prompt: &str) -> TurnResult {
-        self.decision_turn(prompt, false).await
+        self.decision_turn(prompt, false, None).await
     }
 
     /// One judgment in a fresh context that sees only `prompt` (contract and attested evidence),
     /// never earlier assessments. The context is closed afterwards.
     pub async fn converge(&self, prompt: &str) -> TurnResult {
-        self.decision_turn(prompt, true).await
+        self.decision_turn(prompt, true, None).await
     }
 
     /// One turn in the retained conversation of `scope`. The conversation may call the typed
@@ -1014,6 +1001,7 @@ impl MhcSupervisor {
                 Lease::Exclusive { _guard: guard },
                 cancel,
                 epoch,
+                None,
             ),
         )
         .await
@@ -1117,6 +1105,7 @@ impl MhcSupervisor {
                 Lease::Exclusive { _guard: guard },
                 cancel,
                 epoch,
+                None,
             ),
         )
         .await?;

@@ -33,7 +33,7 @@ use serde::Serialize;
 use sqlx::SqlitePool;
 
 use crate::report_gate::Salience;
-use crate::supervisor::obligations::{REMINDER_WINDOW_SECS, STOPPED};
+use crate::supervisor::obligations::{REFUSED, REMINDER_WINDOW_SECS, STOPPED};
 
 /// Roles reported, in this order.
 pub const ROLES: [&str; 4] = ["conversation", "decision", "convergence", "owner_ingest"];
@@ -173,10 +173,11 @@ pub async fn owner_turns(
     let floor = now - chrono::Duration::seconds(OVERDUE_LOOKBACK_SECS);
     let (overdue, since, newest): (i64, Option<String>, Option<String>) = sqlx::query_as(
         "SELECT COUNT(*), MIN(admitted_at), MAX(admitted_at) FROM owner_answer_obligations
-          WHERE answered_at IS NULL AND turn_status <> ? AND delivery_state <> 'uncertain'
+          WHERE answered_at IS NULL AND turn_status NOT IN (?, ?) AND delivery_state <> 'uncertain'
             AND julianday(admitted_at) <= julianday(?) AND julianday(admitted_at) > julianday(?)",
     )
     .bind(STOPPED)
+    .bind(REFUSED)
     .bind(due.to_rfc3339())
     .bind(floor.to_rfc3339())
     .fetch_one(pool)

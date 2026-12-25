@@ -9,6 +9,8 @@ pub enum HubError {
     Message(String),
     #[error("Slack rejected {method}: {code}")]
     SlackRejected { method: String, code: String },
+    #[error("telegram refused the call: {code} {description}")]
+    TelegramRefused { code: u16, description: String },
     #[error("Slack attachment was not shared: {0}")]
     SlackNotShared(String),
     #[error(transparent)]
@@ -40,6 +42,15 @@ pub enum HubError {
 
 pub type Result<T> = std::result::Result<T, HubError>;
 
+/// Why a chat platform will never take a message, however often it is sent again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermanentRefusal {
+    /// The chat it is addressed to cannot be written to.
+    Address,
+    /// The message itself is not acceptable.
+    Content,
+}
+
 impl HubError {
     pub fn config(message: impl Into<String>) -> Self {
         Self::Config(message.into())
@@ -47,6 +58,38 @@ impl HubError {
 
     pub fn message(message: impl Into<String>) -> Self {
         Self::Message(message.into())
+    }
+
+    /// Whether sending the same message again can never succeed. A refusal the operator can lift
+    /// (a revoked token, a missing scope), a rate limit and a transport failure are retried.
+    pub fn permanent_refusal(&self) -> Option<PermanentRefusal> {
+        match self {
+            Self::SlackRejected { code, .. } => match code.as_str() {
+                "channel_not_found"
+                | "not_in_channel"
+                | "is_archived"
+                | "user_not_found"
+                | "user_disabled"
+                | "cannot_dm_bot"
+                | "messages_tab_disabled"
+                | "restricted_action"
+                | "thread_not_found" => Some(PermanentRefusal::Address),
+                "msg_too_long" | "no_text" | "invalid_blocks" | "invalid_blocks_format" => {
+                    Some(PermanentRefusal::Content)
+                }
+                _ => None,
+            },
+            Self::TelegramRefused { code: 403, .. } => Some(PermanentRefusal::Address),
+            Self::TelegramRefused {
+                code: 400,
+                description,
+            } => Some(if description.contains("chat not found") {
+                PermanentRefusal::Address
+            } else {
+                PermanentRefusal::Content
+            }),
+            _ => None,
+        }
     }
 
     /// The stable wire code of a typed refusal; `None` for every other failure.

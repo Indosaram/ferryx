@@ -27,6 +27,9 @@ use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 use tokio::time::{sleep_until, Instant};
 
+mod lifecycle;
+pub use lifecycle::{resume_forever, take_due, Due, OpenRequest, Resume, TurnEnd, FAILED, REFUSED};
+
 const HOLDING_AFTER_SECS: i64 = 60;
 const REMINDER_LIMIT: i64 = 3;
 /// The holding window: a request still unanswered after it is past its SLA
@@ -68,6 +71,15 @@ pub struct Obligation {
     pub request_text: String,
     pub continuations: i64,
     pub last_progress_at: Option<String>,
+}
+
+impl Obligation {
+    /// Whether a turn still owes the owner its answer: not answered, not queued for delivery,
+    /// not failed (he was told), refused or stopped.
+    fn awaits_turn(&self) -> bool {
+        self.answered_at.is_none()
+            && matches!(self.turn_status.as_str(), "queued" | "running" | UNANSWERED)
+    }
 }
 
 /// The language the owner wrote a request in. Holding and progress lines answer in it.
@@ -285,6 +297,8 @@ pub struct OwnerRequest<'a> {
     /// What the owner wrote: the holding lines answer in its language and the continuation
     /// notice quotes its first 500 characters.
     pub text: &'a str,
+    /// What running the turn again needs; `None` when it cannot run again.
+    pub resume: Option<&'a Resume>,
 }
 
 /// [`open_obligation`] that also keeps the owner's words: the language the holding lines use
@@ -308,37 +322,58 @@ pub async fn open_owner_request(
         .chars()
         .take(REQUEST_TEXT_CHARS)
         .collect();
-    sqlx::query("UPDATE owner_answer_obligations SET language = ?, request_text = ? WHERE id = ?")
-        .bind(OwnerLanguage::detect(request.text).code())
-        .bind(text)
-        .bind(id)
-        .execute(pool)
-        .await?;
+    let resume = request
+        .resume
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| crate::HubError::message(error.to_string()))?;
+    sqlx::query(
+        "UPDATE owner_answer_obligations
+            SET language = ?, request_text = ?, resume_json = ?,
+                retry_at = COALESCE(retry_at, admitted_at)
+          WHERE id = ?",
+    )
+    .bind(OwnerLanguage::detect(request.text).code())
+    .bind(text)
+    .bind(resume)
+    .bind(id)
+    .execute(pool)
+    .await?;
     Ok(id)
 }
 
-/// Opens the owner request's obligation and arms its timer with `notifier`. A failure to
-/// record it is logged: the turn still runs.
-pub async fn open_and_arm(
-    pool: &SqlitePool,
-    request: &OwnerRequest<'_>,
-    notifier: Arc<dyn ObligationNotifier>,
-) -> Option<i64> {
-    match open_owner_request(pool, request).await {
-        Ok(id) => {
-            let pool = pool.clone();
-            crate::running_bot::spawn(async move {
-                if let Err(error) = run_obligation_timer(pool, id, notifier).await {
-                    tracing::error!(obligation_id = id, %error, "owner answer obligation timer failed");
-                }
-            });
-            Some(id)
-        }
+/// Opens the owner request and arms its timer, whose lines go where the request came from. The
+/// returned handle settles it. A failure to record it is logged: the turn still runs.
+pub async fn open_and_arm(pool: &SqlitePool, request: &OwnerRequest<'_>) -> OpenRequest {
+    let mut open = OpenRequest::hold(pool, request.adapter, request.source_message_id);
+    match open_armed(pool, request).await {
+        Ok(resumed) => open.set_resumed(resumed),
         Err(error) => {
             tracing::error!(%error, adapter = request.adapter, "owner answer obligation was not recorded");
-            None
         }
     }
+    open
+}
+
+async fn open_armed(pool: &SqlitePool, request: &OwnerRequest<'_>) -> crate::error::Result<bool> {
+    let id = open_owner_request(pool, request).await?;
+    let attempts: i64 =
+        sqlx::query_scalar("SELECT attempts FROM owner_answer_obligations WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
+    // The owner already heard about a request that runs again.
+    if attempts > 0 {
+        return Ok(true);
+    }
+    let pool = pool.clone();
+    crate::running_bot::spawn(async move {
+        let notifier = Arc::new(OwnerChatNotifier(pool.clone()));
+        if let Err(error) = run_obligation_timer(pool, id, notifier).await {
+            tracing::error!(obligation_id = id, %error, "owner answer obligation timer failed");
+        }
+    });
+    Ok(false)
 }
 
 pub async fn update_status(
@@ -374,7 +409,9 @@ async fn load(pool: &SqlitePool, id: i64) -> crate::error::Result<Option<Obligat
     )
 }
 
-pub async fn mark_answered(
+/// Answers a request outright, for tests that need an answered one.
+#[cfg(test)]
+pub(crate) async fn mark_answered(
     pool: &SqlitePool,
     adapter: &str,
     source_message_id: &str,
@@ -384,26 +421,17 @@ pub async fn mark_answered(
     Ok(())
 }
 
-/// [`mark_answered`] that logs instead of failing.
-pub async fn note_answered(pool: &SqlitePool, adapter: &str, source_message_id: &str) {
-    if let Err(error) = mark_answered(pool, adapter, source_message_id).await {
-        tracing::error!(%error, adapter, "delivered owner answer was not marked answered");
-    }
-}
-
-pub async fn mark_delivery_uncertain(
-    pool: &SqlitePool,
-    adapter: &str,
-    source_message_id: &str,
-    error: &str,
-) -> crate::error::Result<()> {
-    sqlx::query("UPDATE owner_answer_obligations SET delivery_state = 'uncertain', last_error = ? WHERE adapter = ? AND source_message_id = ? AND answered_at IS NULL")
-        .bind(error).bind(adapter).bind(source_message_id).execute(pool).await?;
-    Ok(())
-}
-
-pub async fn uncertain_deliveries(pool: &SqlitePool) -> crate::error::Result<Vec<Obligation>> {
-    Ok(sqlx::query_as("SELECT * FROM owner_answer_obligations WHERE delivery_state = 'uncertain' AND answered_at IS NULL ORDER BY admitted_at").fetch_all(pool).await?)
+/// Requests of the last day whose answer may not have reached the owner: the platform never
+/// confirmed it (`uncertain`) or never took it (`failed`).
+pub async fn undelivered_answers(pool: &SqlitePool) -> crate::error::Result<Vec<Obligation>> {
+    Ok(sqlx::query_as(
+        "SELECT * FROM owner_answer_obligations
+          WHERE delivery_state IN ('uncertain', 'failed') AND answered_at IS NULL
+            AND julianday(admitted_at) > julianday(?) ORDER BY admitted_at",
+    )
+    .bind((Utc::now() - chrono::Duration::days(1)).to_rfc3339())
+    .fetch_all(pool)
+    .await?)
 }
 
 /// The goal the obligation's request admitted, when it admitted one. Admission names a request
@@ -479,12 +507,17 @@ async fn run_holding(
         let Some(ob) = load(pool, id).await? else {
             return Ok(());
         };
-        if ob.answered_at.is_some() || ob.reminded_count >= REMINDER_LIMIT {
+        if !ob.awaits_turn() || ob.reminded_count >= REMINDER_LIMIT {
             return Ok(());
         }
         let admitted = parse_time(&ob.admitted_at)?;
-        let deadline =
+        let mut deadline =
             admitted + chrono::Duration::seconds(HOLDING_AFTER_SECS * (ob.reminded_count + 1));
+        if let Some(last) = &ob.last_reminded_at {
+            // A timer re-armed after a restart never posts the lines it missed in one burst.
+            deadline =
+                deadline.max(parse_time(last)? + chrono::Duration::seconds(HOLDING_AFTER_SECS));
+        }
         let cutoff = admitted + chrono::Duration::seconds(REMINDER_WINDOW_SECS);
         if deadline >= cutoff {
             return Ok(());
@@ -499,7 +532,7 @@ async fn run_holding(
         let Some(current) = load(pool, id).await? else {
             return Ok(());
         };
-        if current.answered_at.is_some() {
+        if !current.awaits_turn() {
             return Ok(());
         }
         let now = Utc::now();
@@ -663,14 +696,21 @@ impl ObligationNotifier for AppTranscriptNotifier {
     }
 }
 
-/// The session an obligation's chat lines are queued under: a Telegram private chat, or a
-/// Discord channel or thread (a Discord thread is a channel of its own).
+/// The session an obligation's chat lines are queued under: a Slack thread, a Telegram private
+/// chat, or a Discord channel or thread (a Discord thread is a channel of its own).
 fn chat_session(ob: &Obligation) -> Option<crate::chat::session::SessionKey> {
     let channel = ob
         .channel_id
         .as_deref()
         .filter(|channel| !channel.is_empty())?;
     match ob.adapter.as_str() {
+        "slack" => Some(crate::chat::session::SessionKey::new(
+            "slack",
+            None::<String>,
+            channel,
+            ob.thread_id.clone(),
+            "owner",
+        )),
         "telegram" => Some(crate::chat::telegram::Telegram::session(channel)),
         "discord" => Some(crate::chat::session::SessionKey::new(
             "discord",
@@ -684,8 +724,8 @@ fn chat_session(ob: &Obligation) -> Option<crate::chat::session::SessionKey> {
 }
 
 /// Posts every obligation's holding and progress lines where its request came from: a Slack
-/// thread, a Discord channel or thread, a Telegram chat (both through the outbox, so a failed
-/// post is retried), or the app transcript for every panel surface.
+/// thread, a Discord channel or thread, a Telegram chat (through the outbox, so a failed post is
+/// retried), or the app transcript for every panel surface.
 #[derive(Clone)]
 pub struct OwnerChatNotifier(pub SqlitePool);
 
@@ -693,13 +733,7 @@ pub struct OwnerChatNotifier(pub SqlitePool);
 impl ObligationNotifier for OwnerChatNotifier {
     async fn send_holding(&self, ob: &Obligation, text: &str) -> crate::error::Result<bool> {
         match ob.adapter.as_str() {
-            #[cfg(feature = "hub-slack")]
-            "slack" => {
-                crate::chat::slack_supervisor::SlackObligationNotifier
-                    .send_holding(ob, text)
-                    .await
-            }
-            "telegram" | "discord" => {
+            adapter if is_chat_adapter(adapter) => {
                 let Some(session) = chat_session(ob) else {
                     return Ok(false);
                 };
@@ -707,7 +741,6 @@ impl ObligationNotifier for OwnerChatNotifier {
                     .await?
                     .is_some())
             }
-            adapter if is_chat_adapter(adapter) => Ok(false),
             _ => {
                 AppTranscriptNotifier(self.0.clone())
                     .send_holding(ob, text)
@@ -725,7 +758,7 @@ pub async fn reconstruct_pending_obligations(
     notifier: Arc<dyn ObligationNotifier>,
 ) -> crate::error::Result<tokio::task::JoinSet<()>> {
     let now = Utc::now();
-    let obligations: Vec<Obligation> = sqlx::query_as("SELECT * FROM owner_answer_obligations WHERE answered_at IS NULL AND reminded_count < ? ORDER BY admitted_at")
+    let obligations: Vec<Obligation> = sqlx::query_as("SELECT * FROM owner_answer_obligations WHERE answered_at IS NULL AND turn_status IN ('queued', 'running', 'unanswered') AND reminded_count < ? ORDER BY admitted_at")
         .bind(REMINDER_LIMIT).fetch_all(pool).await?;
     let mut pending: Vec<Obligation> = obligations
         .into_iter()
@@ -767,24 +800,6 @@ pub async fn reconstruct_pending_obligations(
         }));
     }
     Ok(timers)
-}
-
-/// Records that the turn of `source_message_id` settled: a request it did not answer (and the
-/// owner did not stop) becomes [`UNANSWERED`], which the next continuation lists.
-pub async fn settle_turn(pool: &SqlitePool, adapter: &str, source_message_id: &str) {
-    if let Err(error) = sqlx::query(
-        "UPDATE owner_answer_obligations SET turn_status = ?
-          WHERE adapter = ? AND source_message_id = ? AND answered_at IS NULL AND turn_status <> ?",
-    )
-    .bind(UNANSWERED)
-    .bind(adapter)
-    .bind(source_message_id)
-    .bind(STOPPED)
-    .execute(pool)
-    .await
-    {
-        tracing::error!(%error, adapter, "owner answer obligation was not settled");
-    }
 }
 
 /// One continuation of a lead turn that settled with owner requests still open.
@@ -890,13 +905,6 @@ fn continuation_notice(open: &[Obligation]) -> String {
         lines.push(format!("(+{} more)", open.len() - NOTICE_LIMIT));
     }
     lines.join("\n")
-}
-
-/// Marks every request a delivered continuation answered.
-pub async fn answer_continuation(pool: &SqlitePool, continuation: &Continuation) {
-    for (adapter, source) in &continuation.requests {
-        note_answered(pool, adapter, source).await;
-    }
 }
 
 #[cfg(test)]
