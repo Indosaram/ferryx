@@ -8,6 +8,11 @@ use std::path::Path;
 use std::time::Duration;
 
 const MAX_STDIO_LINE_BYTES: usize = 4 * 1024 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Outlasts the slowest tools: opening a terminal on an SSH host may take the daemon 420 s, and
+/// a browser act waits up to 300 s for its postcondition.
+const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(600);
 
 enum BoundedLine {
     Eof,
@@ -71,16 +76,29 @@ fn mcp_endpoint(config: &McpConfig) -> String {
     format!("http://127.0.0.1:{}/mcp", config.port)
 }
 
+fn outcome_unknown_response(id: Value, err: &reqwest::Error) -> JsonRpcResponse {
+    error_response_for_config(
+        id,
+        SERVER_UNAVAILABLE_ERROR,
+        &format!(
+            "MCP_OUTCOME_UNKNOWN: no complete reply from the Ferryx MCP server; the request may \
+             have taken effect, so check before repeating it: {err}"
+        ),
+    )
+}
+
 fn send_bridge_request(
     runtime: &tokio::runtime::Runtime,
     client: &reqwest::Client,
     endpoint: &str,
     bearer_token: &str,
     payload: &str,
+    timeout: Duration,
 ) -> Result<reqwest::Response, reqwest::Error> {
     runtime.block_on(async {
         client
             .post(endpoint)
+            .timeout(timeout)
             .header(
                 reqwest::header::AUTHORIZATION,
                 format!("Bearer {bearer_token}"),
@@ -129,8 +147,11 @@ fn run_stdio_bridge_with_io_and_path(
         }
     };
 
+    // No idle connections are kept: a server restart would break a reused one after the request was
+    // written, while a new connection is refused and the request can safely be sent again.
     let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
+        .connect_timeout(CONNECT_TIMEOUT)
+        .pool_max_idle_per_host(0)
         .build()
     {
         Ok(c) => c,
@@ -207,6 +228,11 @@ fn run_stdio_bridge_with_io_and_path(
 
         let parsed_req = serde_json::from_str::<JsonRpcRequest>(trimmed).ok();
         let is_notification = parsed_req.as_ref().is_some_and(|r| r.id.is_none());
+        let timeout = if parsed_req.as_ref().is_some_and(|r| r.method == "tools/call") {
+            TOOL_CALL_TIMEOUT
+        } else {
+            REQUEST_TIMEOUT
+        };
         let req_id = parsed_req.and_then(|r| r.id).unwrap_or(Value::Null);
 
         if !accepts_requests(&current_config) {
@@ -249,11 +275,14 @@ fn run_stdio_bridge_with_io_and_path(
             &endpoint,
             &current_config.bearer_token,
             trimmed,
+            timeout,
         );
 
+        // Only these two prove the server did not act on the request. After a timeout or a lost
+        // reply, sending it again could run the same tool twice.
         let should_retry = match &response {
             Ok(resp) => resp.status() == reqwest::StatusCode::UNAUTHORIZED,
-            Err(_) => true,
+            Err(err) => err.is_connect(),
         };
         if should_retry {
             if let Some(path) = config_path {
@@ -267,6 +296,7 @@ fn run_stdio_bridge_with_io_and_path(
                             &endpoint,
                             &current_config.bearer_token,
                             trimmed,
+                            timeout,
                         );
                     }
                 }
@@ -282,7 +312,13 @@ fn run_stdio_bridge_with_io_and_path(
                     continue;
                 }
                 let status = resp.status();
-                let body = runtime.block_on(resp.text()).unwrap_or_default();
+                let body = match runtime.block_on(resp.text()) {
+                    Ok(body) => body,
+                    Err(err) => {
+                        let _ = write_json_line(writer, &outcome_unknown_response(req_id, &err));
+                        continue;
+                    }
+                };
                 if let Ok(parsed) = serde_json::from_str::<JsonRpcResponse>(&body) {
                     let _ = write_json_line(writer, &parsed);
                 } else {
@@ -298,6 +334,10 @@ fn run_stdio_bridge_with_io_and_path(
             }
             Err(err) => {
                 if is_notification {
+                    continue;
+                }
+                if !err.is_connect() {
+                    let _ = write_json_line(writer, &outcome_unknown_response(req_id, &err));
                     continue;
                 }
                 let _ = write_json_line(
@@ -535,5 +575,49 @@ mod tests {
         assert_eq!(responses[2]["id"], 3);
         assert_eq!(responses[2]["result"], json!({}));
         assert_eq!(received.lock().expect("request log").len(), 2);
+    }
+
+    #[test]
+    fn tool_call_with_a_lost_reply_is_not_sent_again() {
+        let truncated = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{".to_string();
+        for lost_reply in [String::new(), truncated] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let path = dir.path().join("mcp_config.json");
+            let (port, received) = scripted_server(vec![lost_reply]);
+            save_config(&path, &enabled_config(port)).expect("save config");
+
+            let responses = run_bridge(
+                &enabled_config(port),
+                &path,
+                vec![r#"{"jsonrpc":"2.0","id":1,"method":"tools/call"}"#],
+                |_| {},
+            );
+
+            assert_eq!(responses.len(), 1);
+            assert_eq!(responses[0]["id"], 1);
+            let message = responses[0]["error"]["message"].as_str().expect("error");
+            assert!(message.starts_with("MCP_OUTCOME_UNKNOWN"), "{message}");
+            assert_eq!(received.lock().expect("request log").len(), 1);
+        }
+    }
+
+    #[test]
+    fn tool_call_that_never_reached_the_server_is_sent_to_the_saved_port() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("mcp_config.json");
+        let reply = http_reply("200 OK", r#"{"jsonrpc":"2.0","id":1,"result":{}}"#);
+        let (port, received) = scripted_server(vec![reply]);
+        save_config(&path, &enabled_config(port)).expect("save config");
+
+        let responses = run_bridge(
+            &enabled_config(0),
+            &path,
+            vec![r#"{"jsonrpc":"2.0","id":1,"method":"tools/call"}"#],
+            |_| {},
+        );
+
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0]["result"], json!({}));
+        assert_eq!(received.lock().expect("request log").len(), 1);
     }
 }
