@@ -1089,6 +1089,36 @@ describe("Activity Bar shell integration", () => {
     }
   });
 
+  async function closeBrowserTabFromPalette(browserId: string) {
+    seedStoreTab(browserId);
+    render(<App />);
+    await screen.findByTestId("workspace-surface");
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    const input = await screen.findByRole("combobox", { name: "Search commands" });
+    fireEvent.change(input, { target: { value: `@${browserId}` } });
+    fireEvent.keyDown(input, { key: ".", metaKey: true });
+    fireEvent.click(await screen.findByRole("button", { name: "Close browser tab" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Command palette" })).toBeNull());
+  }
+
+  it("records a browser tab closed from the command palette for reopen closed tab", async () => {
+    const { sharedClosedTabStack } = await import("./lib/closedTabStack");
+    await closeBrowserTabFromPalette("maho-a");
+    expect(browserStore.getState().tabs["maho-a"]).toBeUndefined();
+    expect(workspace.dispatchWorkspaceAction).toHaveBeenCalledWith({ type: "BROWSER_SESSION_GONE", browserId: "maho-a" });
+    await waitFor(() => expect(sharedClosedTabStack().pop()).toMatchObject({ kind: "browser", url: "https://maho-a.test/" }));
+  });
+
+  it("brings back a browser tab whose close from the command palette the host refused", async () => {
+    const { closeBrowser } = await import("./lib/browserTauri");
+    const { sharedClosedTabStack } = await import("./lib/closedTabStack");
+    vi.mocked(closeBrowser).mockRejectedValueOnce({ code: "BROWSER_CLOSE_FAILED", message: "busy" });
+    const recorded = sharedClosedTabStack().size();
+    await closeBrowserTabFromPalette("maho-a");
+    await waitFor(() => expect(browserStore.getState().tabs["maho-a"]).toBeDefined());
+    expect(sharedClosedTabStack().size()).toBe(recorded);
+  });
+
   it("shows unread Mail count on the rail tab and switches to Mail mode from the command palette", async () => {
     const { setMailUnreadCount } = await import("./mail/unreadStore");
     setMailUnreadCount(4);

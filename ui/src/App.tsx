@@ -77,7 +77,6 @@ import { CLI_OPEN_FILE_EVENT, parseCliOpenFilePayload } from "./lib/cliOpenFile"
 import { registerBuiltInBrowserLinkOpener, registerWorktreePathOpener } from "./lib/linkRouting";
 import {
   adoptCliBrowserSession,
-  closeBrowserSessionFromSplit,
   detachBrowserFromWorktreeSplit,
   releaseHostClosedBrowserSession,
   focusAdoptedBrowser,
@@ -97,7 +96,7 @@ import { useBrowserAgentActivity } from "./components/browser/maho/MahoAgentCont
 import { registerBrowserAgentAttachHost } from "./lib/browserAgentAttach";
 import { findBrowserLeaf, planAttachedAgentSplit } from "./state/browserAgentPlacement";
 import { safeRandomUUID } from "./lib/uuid";
-import { activateMahoTab, landOnMahoTab } from "./components/browser/maho/mahoBrowserTabActions";
+import { activateMahoTab, closeMahoTab, landOnMahoTab } from "./components/browser/maho/mahoBrowserTabActions";
 import { loadRevealOnWorktreeCreate, loadSidebarShowWorktrees, useGeneralSettings } from "./lib/generalSettings";
 import { NotificationCoordinator, isWindowForegroundFocused } from "./lib/notificationCoordinator";
 import { startSupervisorFeed } from "./lib/supervisor";
@@ -6323,12 +6322,11 @@ function WorkspaceApp({
   /** Context menu "Close browser session": the only split path that destroys the session. */
   const handleCloseBrowserSession = useCallback(
     (browserId: string) => {
-      closeBrowserSessionFromSplit(browserId, (id) => {
-        browserTabNavigation.forget(id);
-        void closeBrowser(id).catch(reportRuntimeError);
-      }, browserStore);
+      void closeMahoTab(browserStore, browserId, (id) =>
+        dispatchWorkspaceAction({ type: "BROWSER_SESSION_GONE", browserId: id }),
+      )?.catch(reportRuntimeError);
     },
-    [reportRuntimeError],
+    [dispatchWorkspaceAction, reportRuntimeError],
   );
 
 
