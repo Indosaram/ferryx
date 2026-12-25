@@ -316,7 +316,20 @@ async fn worker_lane_cwd(
     .bind(&reporter.session_id)
     .fetch_one(pool)
     .await?;
-    if own_pane || bound {
+    // A worker the run queue started names its run; a resumed harness may still carry the id of
+    // an earlier run of the same thread.
+    let run: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_goal_runs r
+           JOIN supervisor_goals g ON g.goal_id = r.goal_id
+           JOIN supervisor_goal_runs live ON live.goal_id = r.goal_id AND live.state = 'running'
+          WHERE g.lane_key = ? AND r.run_id = ?
+            AND (live.run_id = r.run_id OR live.fap_thread = r.fap_thread))",
+    )
+    .bind(lane_key)
+    .bind(&reporter.session_id)
+    .fetch_one(pool)
+    .await?;
+    if own_pane || bound || (run && reporter.host_id == LOCAL_HOST_ID) {
         return Ok(cwd);
     }
     Err(ReportError::NotLaneWorker {

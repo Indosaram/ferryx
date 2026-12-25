@@ -17,6 +17,7 @@ use sqlx::{SqliteConnection, SqlitePool};
 use tokio::sync::{broadcast, Mutex};
 
 use super::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
+use super::usage_limits::record_usage;
 use super::{
     attach_session, claim_dispatch, confirm_claim_before_transmit, goal_of, record_start,
     require_goal, transition_goal_in, Dispatch, ExecutionBinding, ExecutionKind, Receipt,
@@ -59,13 +60,39 @@ pub async fn request_harness(
     Ok(())
 }
 
+/// The environment variable naming a worker's session to the hub tools.
+const SESSION_ENV: &str = "FERRYX_SESSION_ID";
+
+fn response_key(goal_id: &str) -> String {
+    format!("run_response:{goal_id}")
+}
+
+/// The final response of the goal's latest succeeded run, for its verification and its parent's
+/// report.
+pub async fn final_response(
+    pool: &SqlitePool,
+    goal_id: &str,
+) -> Result<Option<String>, SupervisorError> {
+    Ok(sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+        .bind(response_key(goal_id))
+        .fetch_optional(pool)
+        .await?)
+}
+
+async fn may_start(pool: &SqlitePool, goal_id: &str) -> Result<Option<String>, SupervisorError> {
+    super::usage_limits::may_start(pool, goal_id)
+        .await
+        .map_err(|error| SupervisorError::Storage(error.to_string()))
+}
+
 fn new_run_id() -> String {
     format!("run-{}", uuid::Uuid::new_v4().simple())
 }
 
 /// The goal's waiting row, written when it has none.
 async fn queued_run(conn: &mut SqliteConnection, goal_id: &str) -> Result<String, SupervisorError> {
-    let find = "SELECT run_id FROM supervisor_goal_runs WHERE goal_id = ? AND state = 'queued'";
+    let find = "SELECT run_id FROM supervisor_goal_runs
+                 WHERE goal_id = ? AND state = 'queued' AND instr(run_id, 'review:') <> 1";
     let found: Option<String> = sqlx::query_scalar(find)
         .bind(goal_id)
         .fetch_optional(&mut *conn)
@@ -122,7 +149,8 @@ pub enum RunAdmission {
 }
 
 enum Outcome {
-    Succeeded,
+    /// With the harness's final response.
+    Succeeded(String),
     Failed(String),
     Stopped(String),
 }
@@ -249,13 +277,8 @@ impl RunQueue {
             }
         };
         let _admission = self.admission.lock().await;
-        let stopped: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM supervisor_stop)")
-            .fetch_one(&self.pool)
-            .await?;
-        if stopped {
-            return Ok(RunAdmission::Waiting(format!(
-                "{RUN_QUEUED}: the owner stopped everything"
-            )));
+        if let Some(reason) = may_start(&self.pool, &goal.goal_id).await? {
+            return Ok(RunAdmission::Waiting(format!("{RUN_QUEUED}: {reason}")));
         }
         let history = self.history(&goal.goal_id).await?;
         let (harness_id, account) = match self.choose(&history, &harnesses) {
@@ -338,7 +361,7 @@ impl RunQueue {
     async fn history(&self, goal_id: &str) -> Result<History, SupervisorError> {
         let rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
             "SELECT state, harness_id, account_id, failure FROM supervisor_goal_runs
-              WHERE goal_id = ? ORDER BY attempt",
+              WHERE goal_id = ? AND instr(run_id, 'review:') <> 1 ORDER BY attempt",
         )
         .bind(goal_id)
         .fetch_all(&self.pool)
@@ -494,15 +517,22 @@ impl RunQueue {
                 "\n\nThe previous attempt at this work failed: {cause}\nDeal with that cause; keep what is already done."
             ));
         }
+        // The owner's pin on the lane first, then the hub-wide lane model.
+        let model = crate::spend_guard::pinned_model(&self.pool, &run.goal.lane_key)
+            .await
+            .map_err(|error| SupervisorError::Storage(error.to_string()))?
+            .or_else(super::lane_launch::pinned_model);
         Ok(RunRequest {
             run_id: run.run_id.clone(),
             harness_id: run.harness.id.clone(),
-            model: None,
+            model,
             cwd: tree.unwrap_or(cwd),
             prompt,
             thread: run.thread.clone(),
             image_paths: Vec::new(),
-            env: Vec::new(),
+            // Who the worker is to `lane_report` and `lane_ask`, which also refuse the owner's
+            // own actions to anything that names a session.
+            env: vec![(SESSION_ENV.to_owned(), run.run_id.clone())],
         })
     }
 
@@ -524,6 +554,9 @@ impl RunQueue {
         };
         let mut thread = None;
         let mut stopping = false;
+        // Every driver reports a turn's usage when it ends (one that answers several messages
+        // reports each), so the run's total is their sum.
+        let mut used = 0_u64;
         loop {
             tokio::select! {
                 event = events.recv() => match event {
@@ -541,13 +574,14 @@ impl RunQueue {
                         }
                     }
                     Some(RunEvent::Usage { tokens }) => {
-                        if let Err(error) = self.usage(&run.run_id, tokens).await {
+                        used = used.saturating_add(tokens);
+                        if let Err(error) = record_usage(&self.pool, &run.run_id, used).await {
                             tracing::warn!(%error, run_id = %run.run_id, "run usage was not recorded");
                         }
                     }
                     Some(RunEvent::Text(_) | RunEvent::Tool { .. }) => {}
-                    Some(RunEvent::Ended(RunEnd::Succeeded { .. })) if thread.is_some() => {
-                        return Some(Outcome::Succeeded)
+                    Some(RunEvent::Ended(RunEnd::Succeeded { response })) if thread.is_some() => {
+                        return Some(Outcome::Succeeded(response))
                     }
                     Some(RunEvent::Ended(RunEnd::Succeeded { .. })) => {
                         return Some(Outcome::Failed("the harness ended without starting a thread".into()))
@@ -634,20 +668,6 @@ impl RunQueue {
         Ok(())
     }
 
-    async fn usage(&self, run_id: &str, tokens: u64) -> Result<(), SupervisorError> {
-        sqlx::query(
-            "INSERT INTO supervisor_run_usage(run_id, tokens, updated_at) VALUES(?, ?, ?)
-             ON CONFLICT(run_id) DO UPDATE SET tokens = MAX(tokens, excluded.tokens),
-                    updated_at = excluded.updated_at",
-        )
-        .bind(run_id)
-        .bind(i64::try_from(tokens).unwrap_or(i64::MAX))
-        .bind(now_rfc3339())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
     /// Records a run's end and what follows from it for its goal, in one transaction.
     async fn finish(
         &self,
@@ -657,13 +677,19 @@ impl RunQueue {
         outcome: Outcome,
     ) -> Result<(), SupervisorError> {
         match outcome {
-            Outcome::Succeeded => self.succeed(run_id, dispatch).await,
+            Outcome::Succeeded(response) => self.succeed(run_id, goal_id, dispatch, &response).await,
             Outcome::Failed(cause) => self.fail(run_id, goal_id, &dispatch.request_id, &cause).await,
             Outcome::Stopped(why) => self.interrupt(run_id, goal_id, &dispatch.request_id, &why).await,
         }
     }
 
-    async fn succeed(&self, run_id: &str, dispatch: &Dispatch) -> Result<(), SupervisorError> {
+    async fn succeed(
+        &self,
+        run_id: &str,
+        goal_id: &str,
+        dispatch: &Dispatch,
+        response: &str,
+    ) -> Result<(), SupervisorError> {
         let session: Option<String> =
             sqlx::query_scalar("SELECT fap_thread FROM supervisor_goal_runs WHERE run_id = ?")
                 .bind(run_id)
@@ -671,6 +697,14 @@ impl RunQueue {
                 .await?;
         let mut tx = self.pool.begin_write().await?;
         end_run(&mut tx, run_id, "succeeded", None).await?;
+        sqlx::query(
+            "INSERT INTO hub_meta(key, value) VALUES(?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(response_key(goal_id))
+        .bind(response)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         // Committed first: a succeeded run is never run again, whatever the receipt meets.
         let settled = Receipt::Settled {
@@ -822,7 +856,8 @@ impl RunQueue {
     /// closed, and restart reconciliation holds its claim as an uncertain delivery.
     pub async fn recover(&self) -> Result<(), SupervisorError> {
         let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
-            "SELECT run_id, goal_id, fap_thread FROM supervisor_goal_runs WHERE state = 'running'",
+            "SELECT run_id, goal_id, fap_thread FROM supervisor_goal_runs
+              WHERE state = 'running' AND instr(run_id, 'review:') <> 1",
         )
         .fetch_all(&self.pool)
         .await?;
