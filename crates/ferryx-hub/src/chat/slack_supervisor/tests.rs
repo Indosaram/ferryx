@@ -16,7 +16,7 @@ use crate::supervisor::app_work::{
 };
 use crate::supervisor::{goal_of, RunState};
 
-use crate::chat::owner_turn::{ENGINE_UNAVAILABLE_NOTICE, TEST_CONVERSATION, TEST_ENGINE_HEALTH};
+use crate::chat::owner_turn::{ENGINE_UNAVAILABLE_NOTICE, TEST_CONVERSATION};
 use crate::chat::slack::with_test_api;
 use crate::chat::slack_turn::{admit, handle, AllowBots};
 use crate::chat::slack_web::mock::{serve_scripted, Calls};
@@ -500,26 +500,6 @@ async fn thread_sources(pool: &SqlitePool) -> Vec<String> {
     .fetch_all(pool)
     .await
     .unwrap()
-}
-
-fn engine_health(
-    state: crate::meta::mhc_supervisor::HealthState,
-    drop: Option<&str>,
-) -> crate::meta::mhc_supervisor::SupervisorHealth {
-    crate::meta::mhc_supervisor::SupervisorHealth {
-        state,
-        generation: 1,
-        pid: None,
-        capabilities: crate::meta::mhc_profile::REQUIRED_CAPABILITIES
-            .iter()
-            .filter(|capability| Some(**capability) != drop)
-            .map(|capability| (*capability).to_owned())
-            .collect(),
-        server_version: None,
-        fault: None,
-        detail: None,
-        queued_decisions: 0,
-    }
 }
 
 async fn multi_project_pool() -> (SqlitePool, String, String, String) {

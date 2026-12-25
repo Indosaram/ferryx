@@ -243,25 +243,17 @@ pub(crate) async fn close_core_questions(
 tokio::task_local! {
     /// Test hook: the conversation owner turns in this scope use.
     pub static TEST_CONVERSATION: Arc<dyn Conversation>;
-    /// Test hook: the health of the engine behind [`TEST_CONVERSATION`]; unset means ready.
-    pub static TEST_ENGINE_HEALTH: crate::meta::mhc_supervisor::SupervisorHealth;
 }
 
-/// The process's supervisor conversation when its engine may take a turn
-/// ([`crate::supervisor::cutover::takes_turns`]). An engine that is still starting, degraded or
-/// short of a capability never gets the owner's turn.
+/// The process's supervisor conversation: the running core, which reports its own stop as the
+/// turn's answer. `None` while no core runs.
 pub fn engine() -> Option<Arc<dyn Conversation>> {
     #[cfg(test)]
     {
-        let conversation = TEST_CONVERSATION.try_with(Arc::clone).ok()?;
-        TEST_ENGINE_HEALTH
-            .try_with(|health| crate::supervisor::cutover::takes_turns(Some(health)))
-            .unwrap_or(true)
-            .then_some(conversation)
+        TEST_CONVERSATION.try_with(Arc::clone).ok()
     }
     #[cfg(not(test))]
     {
-        // A configured core reports its own stop as the turn's answer.
         crate::supervisor::core_agent::installed().map(|core| core as Arc<dyn Conversation>)
     }
 }

@@ -17,8 +17,6 @@ use crate::agent_control::{FixedLauncher, RecordingControl};
 use crate::goals::contract::{set_contract, RequirementSpec};
 use crate::goals::types::GoalMode;
 use crate::lanes::state::{insert_lane, set_pane, transition, LaneStatus};
-use crate::meta::mhc_profile::REQUIRED_CAPABILITIES;
-use crate::meta::mhc_supervisor::{HealthState, SupervisorHealth};
 use crate::supervisor::admission::{
     adopt_session, adopt_work, submit_work, ActorContext, AdoptSession, AdoptWork, OperationClass,
     OwnerChoices, SubmitOutcome, SubmitWork,
@@ -159,24 +157,6 @@ fn session_adoption() -> AdoptSession {
             verifier: "cargo test reconcile".into(),
         }],
         operations: OperationClass::BASELINE.to_vec(),
-    }
-}
-
-/// A ready engine advertising every required capability, minus `drop`.
-fn engine(drop: Option<&str>) -> SupervisorHealth {
-    SupervisorHealth {
-        state: HealthState::Ready,
-        generation: 1,
-        pid: None,
-        capabilities: REQUIRED_CAPABILITIES
-            .iter()
-            .filter(|capability| Some(**capability) != drop)
-            .map(|capability| (*capability).to_owned())
-            .collect(),
-        server_version: None,
-        fault: None,
-        detail: None,
-        queued_decisions: 0,
     }
 }
 
@@ -909,25 +889,10 @@ async fn adopting_a_legacy_lane_or_session_happens_once_and_a_retry_is_a_duplica
     );
 }
 
-/// Missing mhc capability: new autonomy is refused with the engine's typed 503-class code,
-/// and old conversations stay readable.
 #[tokio::test]
-async fn without_the_mhc_capability_new_autonomy_is_refused_and_old_conversations_stay_readable() {
+async fn old_conversations_stay_readable_after_the_conversion() {
     let pool = upgraded_pool().await;
     cutover::convert_at_startup(&pool, DEADLINE).await.unwrap();
-    for (health, code) in [
-        (None, "MHC_NOT_RUNNING"),
-        (
-            Some(engine(Some("supervisor_work_tools"))),
-            "MHC_CAPABILITY_MISSING",
-        ),
-    ] {
-        let error = cutover::require_engine(health.as_ref()).unwrap_err();
-        assert_eq!(error.code(), code, "{error}");
-        assert_eq!(request::status_for_code(error.code()), 503);
-        assert!(!cutover::takes_turns(health.as_ref()));
-    }
-    assert!(cutover::require_engine(Some(&engine(None))).is_ok());
     let messages: Vec<String> = sqlx::query_scalar(
         "SELECT content FROM messages WHERE session_key = 'slack:C1:1.0' ORDER BY sequence",
     )

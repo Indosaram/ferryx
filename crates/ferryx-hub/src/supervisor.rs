@@ -197,10 +197,6 @@ pub enum SupervisorError {
     /// was written.
     #[error("SUPERVISOR_STANDBY: goal {goal_id} is held; this machine does not hold the supervisor lease")]
     Standby { goal_id: String },
-    /// New autonomy needs the mhc engine with every required capability; `code` is the engine's
-    /// fault code (`MHC_CAPABILITY_MISSING`, `MHC_NOT_RUNNING`, ...). Nothing was changed.
-    #[error("{code}: {detail}")]
-    EngineUnavailable { code: &'static str, detail: String },
     #[error(transparent)]
     Goal(#[from] GoalError),
     #[error("supervisor storage failed: {0}")]
@@ -237,7 +233,6 @@ impl SupervisorError {
             SupervisorError::SetupConflict(_) => SETUP_CONFLICT,
             SupervisorError::SessionAlreadyBound { .. } => SESSION_ALREADY_BOUND,
             SupervisorError::Standby { .. } => crate::holder::SUPERVISOR_STANDBY,
-            SupervisorError::EngineUnavailable { code, .. } => code,
             SupervisorError::Invalid(_)
             | SupervisorError::Unknown { .. }
             | SupervisorError::Goal(_) => "INVALID_REQUEST",

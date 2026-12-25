@@ -1,5 +1,4 @@
 use super::*;
-use crate::supervisor::cutover::takes_turns;
 
 #[tokio::test]
 async fn a_cron_briefing_rides_on_one_successful_supervisor_turn_and_is_marked() {
@@ -334,54 +333,8 @@ async fn a_local_owner_identity_takes_the_owner_dm_once_it_moved_to_the_slack_ow
     }
 }
 
-#[test]
-fn only_a_ready_engine_with_every_capability_takes_slack_turns() {
-    use crate::meta::mhc_supervisor::HealthState;
-    assert!(takes_turns(Some(&engine_health(HealthState::Ready, None))));
-    assert!(!takes_turns(Some(&engine_health(
-        HealthState::Ready,
-        Some("memory_forget")
-    ))));
-    assert!(!takes_turns(Some(&engine_health(
-        HealthState::Waiting,
-        None
-    ))));
-    assert!(!takes_turns(None));
-}
-
-/// An engine that exited without a fault relaunches on its next use, so the owner's Slack
-/// turn must still reach it; an exit with a fault does not, including an early exit that
-/// waits out its backoff (the owner gets the unavailable notice). A lead the hub slept for
-/// idleness is the same kind of use.
-#[test]
-fn an_exited_engine_without_a_fault_still_takes_slack_turns() {
-    use crate::meta::mhc_supervisor::HealthState;
-    let exited = engine_health(HealthState::Exited, None);
-    assert!(takes_turns(Some(&exited)));
-    let sleeping = engine_health(HealthState::Sleeping, None);
-    assert!(
-        takes_turns(Some(&sleeping)),
-        "a slept lead wakes on this turn"
-    );
-    let early = crate::meta::mhc_supervisor::SupervisorHealth {
-        fault: Some(crate::meta::mhc_fault::SupervisorFault::engine_exited(
-            "exited 2s after its launch",
-        )),
-        ..exited.clone()
-    };
-    assert!(!takes_turns(Some(&early)));
-    let faulted = crate::meta::mhc_supervisor::SupervisorHealth {
-        fault: Some(crate::meta::mhc_fault::SupervisorFault::Protocol {
-            detail: "bad reply".into(),
-        }),
-        ..exited
-    };
-    assert!(!takes_turns(Some(&faulted)));
-}
-
 #[tokio::test]
-async fn an_installed_engine_that_is_not_ready_refuses_the_owner_with_the_notice() {
-    use crate::meta::mhc_supervisor::HealthState;
+async fn a_hub_without_a_running_core_refuses_the_owner_with_the_notice() {
     let (pool, _, _) = owner_pool().await;
     let config = slack_config(false);
     let owner = admit(
@@ -391,32 +344,7 @@ async fn an_installed_engine_that_is_not_ready_refuses_the_owner_with_the_notice
         false,
     )
     .unwrap();
-    let fake: Arc<dyn Conversation> = FakeConversation::new(&pool, true, "On it.");
-    // The installed engine is short of a capability: it does not get the turn.
-    let refused = TEST_CONVERSATION
-        .scope(fake.clone(), async {
-            TEST_ENGINE_HEALTH
-                .scope(
-                    engine_health(HealthState::Ready, Some("memory_forget")),
-                    async { owner_turn::engine().is_none() },
-                )
-                .await
-        })
-        .await;
-    assert!(refused);
-    let ready = TEST_CONVERSATION
-        .scope(fake, async {
-            TEST_ENGINE_HEALTH
-                .scope(engine_health(HealthState::Ready, None), async {
-                    owner_turn::engine().is_some()
-                })
-                .await
-        })
-        .await;
-    assert!(ready, "a ready engine with every capability takes the turn");
-
     let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
-    // While the engine gets ready the owner is told so; no legacy turn answers meanwhile.
     let refused = with_test_api(
         base,
         "xoxb-test".into(),
@@ -425,7 +353,7 @@ async fn an_installed_engine_that_is_not_ready_refuses_the_owner_with_the_notice
     .await;
     assert!(
         refused,
-        "a not-ready engine refuses the owner with the notice"
+        "a hub without a core refuses the owner with the notice"
     );
     let posts = posted(&calls);
     assert_eq!(posts.len(), 1, "{posts:?}");
