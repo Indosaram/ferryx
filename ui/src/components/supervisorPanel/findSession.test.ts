@@ -30,6 +30,23 @@ describe("findSessionByBackendId", () => {
     expect(findSessionByBackendId("mac:owner-1", states)).toEqual({ workspaceId: "w1", sessionId: "a" });
   });
 
+  it("asks again after a failed owner lookup", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      invoke.mockReset().mockRejectedValueOnce(new Error("daemon busy")).mockResolvedValue("owner-2");
+      resolvePairedSessionOwners(["daemon-session:def"]);
+      await vi.runAllTimersAsync();
+      expect(invoke).toHaveBeenCalledTimes(2);
+      expect(findSessionByBackendId("mac:owner-2", [
+        ["w1", state({ a: { id: "a", backendSessionId: "daemon-session:def" } })],
+      ])).toEqual({ workspaceId: "w1", sessionId: "a" });
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+  });
+
   it("matches the backend id after the host prefix across workspaces", () => {
     const found = findSessionByBackendId("mac:b-2", [
       ["w1", state({ a: { id: "a", backendSessionId: "b-1" } })],

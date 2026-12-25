@@ -8,21 +8,37 @@ const LAYOUT_SYNC_SESSION_PREFIX = "layout-sync:";
 const ownerByProxyId = new Map<string, string>();
 const pending = new Set<string>();
 const listeners = new Set<() => void>();
+/** Waits between asks for a proxy the daemon did not answer; a changed pane asks again from the start. */
+const RETRY_DELAYS_MS = [1_000, 5_000, 30_000];
+const retries = new Map<string, ReturnType<typeof setTimeout>>();
 
 /** Asks the daemon which session of the paired host each unknown `daemon-session:*` id stands for. */
 export function resolvePairedSessionOwners(proxyIds: Iterable<string>): void {
   for (const proxyId of proxyIds) {
     if (ownerByProxyId.has(proxyId) || pending.has(proxyId)) continue;
-    pending.add(proxyId);
-    void invoke<string | null>("cmd_paired_session_owner", { sessionId: proxyId })
-      .then((owner) => {
-        if (!owner) return;
+    askOwner(proxyId, 0);
+  }
+}
+
+function askOwner(proxyId: string, attempt: number): void {
+  clearTimeout(retries.get(proxyId));
+  retries.delete(proxyId);
+  pending.add(proxyId);
+  void invoke<string | null>("cmd_paired_session_owner", { sessionId: proxyId })
+    .catch((error: unknown) => {
+      console.warn("Could not resolve a paired session's owner", error);
+      return null;
+    })
+    .then((owner) => {
+      // A test reset the module while this was in flight.
+      if (!pending.delete(proxyId)) return;
+      if (owner) {
         ownerByProxyId.set(proxyId, owner);
         for (const listener of [...listeners]) listener();
-      })
-      .catch((error: unknown) => console.warn("Could not resolve a paired session's owner", error))
-      .finally(() => pending.delete(proxyId));
-  }
+      } else if (attempt < RETRY_DELAYS_MS.length) {
+        retries.set(proxyId, setTimeout(() => askOwner(proxyId, attempt + 1), RETRY_DELAYS_MS[attempt]));
+      }
+    });
 }
 
 /** The session id a pane has on the machine that runs it; a proxy not resolved yet keeps its own id. */
@@ -49,4 +65,6 @@ export function subscribePairedSessionOwners(listener: () => void): () => void {
 export function resetPairedSessionOwnersForTest(): void {
   ownerByProxyId.clear();
   pending.clear();
+  for (const timer of retries.values()) clearTimeout(timer);
+  retries.clear();
 }
