@@ -1,0 +1,4 @@
+{
+  "settings": { "core": { "harness": "omo-compatible" } },
+  "bins": { "omo-compatible": "@bundled" }
+}

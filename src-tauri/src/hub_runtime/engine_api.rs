@@ -303,6 +303,25 @@ pub async fn supervisor_request(
     envelope: Value,
 ) -> Result<Value, ferryx_hub::supervisor::request::RequestFailure> {
     use ferryx_hub::supervisor::request::{self, RequestContext, RequestFailure};
+    // A core turn's tool call: its own credential names the scope and turn, so it goes to the
+    // work handlers the hub generation installed, never to the owner-authority service.
+    if let Some(call) = envelope.get(ferryx_hub::supervisor::core_tools::ENVELOPE_KEY) {
+        if !caller.is_local() {
+            return Err(RequestFailure::new(
+                "FORBIDDEN",
+                "core tool calls are served on this computer only",
+            ));
+        }
+        let answer = ferryx_hub::supervisor::core_tools::hub().dispatch(call).await?;
+        if answer.mutated {
+            mark_committed();
+            crate::remote::server::agent_control_service::publish_supervisor_changed(
+                state,
+                json!({ "supervisorRequest": "workTool" }),
+            );
+        }
+        return Ok(answer.value);
+    }
     // A malformed envelope is refused before the hub is even consulted.
     let orchestration = envelope["action"] == orchestration::ORCHESTRATION_ACTION;
     if orchestration {

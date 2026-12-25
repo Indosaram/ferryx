@@ -13,6 +13,7 @@ use crate::error::Result;
 use crate::lanes::runner::LaneRunner;
 use crate::lanes::state::{self, transition, LaneStatus};
 use crate::supervisor::admission;
+use crate::supervisor::core_tools;
 use crate::supervisor::request;
 use crate::supervisor::ChannelProvider;
 use crate::tracker::Tracker;
@@ -125,15 +126,71 @@ impl From<&str> for RpcError {
     }
 }
 
+/// The stdio server of one core turn: the supervisor tools its `credential` grants and nothing
+/// else. It holds no database; the running hub answers every call over `route`.
+pub async fn serve_core(route: Arc<dyn OwnerRoute>, credential: String) -> Result<()> {
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut stdout = tokio::io::stdout();
+    while let Some(line) = lines.next_line().await? {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let response = match serde_json::from_str::<Value>(&line) {
+            // A JSON-RPC notification (no id) is never answered.
+            Ok(request) if request.get("id").is_none() => continue,
+            Ok(request) => dispatch_core(route.as_ref(), &credential, &request).await,
+            Err(error) => {
+                json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":error.to_string()}})
+            }
+        };
+        stdout.write_all(response.to_string().as_bytes()).await?;
+        stdout.write_all(b"\n").await?;
+        stdout.flush().await?;
+    }
+    Ok(())
+}
+
+/// One request of [`serve_core`].
+pub async fn dispatch_core(route: &dyn OwnerRoute, credential: &str, request: &Value) -> Value {
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    let forward = |tool: Option<&str>, arguments: &Value| {
+        route.forward(core_tools::envelope(credential, tool, arguments))
+    };
+    let result = match request.get("method").and_then(Value::as_str).unwrap_or("") {
+        "initialize" => Ok(initialized()),
+        "tools/list" => forward(None, &Value::Null).await,
+        "tools/call" => {
+            let name = request.pointer("/params/name").and_then(Value::as_str);
+            let arguments = request.pointer("/params/arguments").unwrap_or(&Value::Null);
+            forward(Some(name.unwrap_or("")), arguments)
+                .await
+                .map(|value| json!({"content":[{"type":"text","text": value.to_string()}]}))
+        }
+        method => Err(request::RequestFailure::new(
+            "INVALID_REQUEST",
+            format!("unknown method {method}"),
+        )),
+    };
+    match result {
+        Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
+        Err(failure) => json!({"jsonrpc":"2.0","id":id,"error":
+            {"code": -32000, "message": format!("{}: {}", failure.code, failure.message)}}),
+    }
+}
+
+fn initialized() -> Value {
+    json!({
+        "protocolVersion": "2024-11-05",
+        "serverInfo": {"name": "ferryx-hub", "version": env!("CARGO_PKG_VERSION")},
+        "capabilities": {"tools": {}}
+    })
+}
+
 pub async fn dispatch(context: &McpContext, request: &Value) -> Value {
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
     let result = match method {
-        "initialize" => Ok(json!({
-            "protocolVersion": "2024-11-05",
-            "serverInfo": {"name": "ferryx-hub", "version": env!("CARGO_PKG_VERSION")},
-            "capabilities": {"tools": {}}
-        })),
+        "initialize" => Ok(initialized()),
         "tools/list" => Ok(json!({"tools": tool_list()})),
         "tools/call" => {
             let name = request
