@@ -1,7 +1,7 @@
 //! The project assistant's conversation and wake ledger (supervisor-project-assistant todo 3).
 //!
 //! Project wakes run in their own engine conversation, [`assistant_scope`]: channel
-//! `"assistant"`, adapter [`ChannelProvider::System`], not owner-authored. The scope is separate
+//! `"assistant"`, adapter [`ChannelProvider::SYSTEM`], not owner-authored. The scope is separate
 //! from the hub-event conversation ([`system_scope`]), so a wake never holds that conversation's
 //! lock or mixes into its context, and like it, it is not an owner scope ([`is_owner_scope`]).
 //!
@@ -70,7 +70,7 @@ pub const ASSISTANT_CHANNEL: &str = "assistant";
 
 pub(crate) const ASSISTANT_TURNS: OwnerChannel = OwnerChannel {
     channel_key: Cow::Borrowed(ASSISTANT_CHANNEL),
-    adapter: ChannelProvider::System,
+    adapter: ChannelProvider::SYSTEM,
     owner_authored: false,
 };
 
@@ -1682,7 +1682,7 @@ mod tests {
         .await
         .unwrap();
         crate::supervisor::goal_report::session_of(
-            ChannelProvider::Slack,
+            ChannelProvider::SLACK,
             "C1",
             "111.222",
             "slack:T1:U-owner",

@@ -284,58 +284,8 @@ export function assertIsolatedRoot(path, label, context = {}) {
 // ---------------------------------------------------------------------------
 // Config.
 
-export const CONFIG_REQUIRED = Object.freeze(['ferryxCli', 'ferryxApp', 'mhcBin', 'dataRoot', 'memoryRoot', 'projectRoot', 'ownerPrincipal']);
-export const CONFIG_OPTIONAL = Object.freeze(['pairedHostId', 'slackChannel', 'ferryxRelay', 'ferryxUiDist', 'realEngine', 'realSlack', 'f1Fleet', '$schema', '$comment']);
-// Optional object fields, validated by their own checks instead of the string rule.
-const OBJECT_FIELDS = new Set(['realEngine', 'realSlack', 'f1Fleet']);
-const REAL_ENGINE_FIELDS = Object.freeze({
-  required: ['provider', 'api', 'baseUrl', 'model', 'apiKeyEnv', 'workerCli', 'workerBin', 'workerBaseUrl', 'workerModel'],
-  optional: ['workerApiKeyEnv'],
-});
-const REAL_SLACK_FIELDS = Object.freeze(['botTokenEnv', 'appTokenEnv', 'ownerUserTokenEnv', 'teamId', 'channelId', 'ownerUserId']);
-
-// realSlack (channels, plan todo 17): the approved dedicated QA channel and the QA Slack app.
-// Token fields are env var NAMES that contain TOKEN (so the redactor masks their values).
-function checkRealSlack(value) {
-  if (typeof value !== 'object' || Array.isArray(value)) throw new HarnessError('CONFIG_INVALID', 'realSlack must be an object or null');
-  const unknown = Object.keys(value).filter((key) => !REAL_SLACK_FIELDS.includes(key));
-  if (unknown.length > 0) throw new HarnessError('CONFIG_INVALID', `realSlack has unknown field(s): ${unknown.join(', ')}`);
-  const missing = REAL_SLACK_FIELDS.filter((key) => typeof value[key] !== 'string' || value[key].trim() === '');
-  if (missing.length > 0) throw new HarnessError('CONFIG_INVALID', `realSlack is missing field(s): ${missing.join(', ')}`);
-  for (const key of ['botTokenEnv', 'appTokenEnv', 'ownerUserTokenEnv']) {
-    if (!/^[A-Z][A-Z0-9_]*TOKEN[A-Z0-9_]*$/.test(value[key])) throw new HarnessError('CONFIG_INVALID', `realSlack.${key} must be an env var NAME containing TOKEN, never a token value`);
-  }
-  if (new Set([value.botTokenEnv, value.appTokenEnv, value.ownerUserTokenEnv]).size !== 3) throw new HarnessError('CONFIG_INVALID', 'realSlack token env names must be three different variables');
-  if (!/^T[A-Z0-9]{6,}$/.test(value.teamId)) throw new HarnessError('CONFIG_INVALID', 'realSlack.teamId must be a Slack team id such as T0123456789');
-  if (!/^[CG][A-Z0-9]{6,}$/.test(value.channelId)) throw new HarnessError('CONFIG_INVALID', 'realSlack.channelId must be a Slack channel id such as C0123456789 (the approved QA channel, never a DM)');
-  if (!/^[UW][A-Z0-9]{6,}$/.test(value.ownerUserId)) throw new HarnessError('CONFIG_INVALID', 'realSlack.ownerUserId must be a Slack user id such as U0123456789');
-}
-
-// realEngine (real-autonomy, plan todo 17): a real supervisor provider and a real worker CLI.
-// Only env var NAMES are configured; key values never appear in config or evidence.
-function checkRealEngine(value, context) {
-  if (typeof value !== 'object' || Array.isArray(value)) throw new HarnessError('CONFIG_INVALID', 'realEngine must be an object or null');
-  const all = [...REAL_ENGINE_FIELDS.required, ...REAL_ENGINE_FIELDS.optional];
-  const unknown = Object.keys(value).filter((key) => !all.includes(key));
-  if (unknown.length > 0) throw new HarnessError('CONFIG_INVALID', `realEngine has unknown field(s): ${unknown.join(', ')}`);
-  const missing = REAL_ENGINE_FIELDS.required.filter((key) => typeof value[key] !== 'string' || value[key].trim() === '');
-  if (missing.length > 0) throw new HarnessError('CONFIG_INVALID', `realEngine is missing field(s): ${missing.join(', ')}`);
-  if (!['openai-completions', 'anthropic-messages'].includes(value.api)) throw new HarnessError('CONFIG_INVALID', 'realEngine.api must be openai-completions or anthropic-messages');
-  if (value.workerCli !== 'claude') throw new HarnessError('CONFIG_INVALID', 'realEngine.workerCli must be claude (the hook-integrated worker this scenario drives)');
-  for (const key of ['apiKeyEnv', 'workerApiKeyEnv']) {
-    if (value[key] !== undefined && !/^[A-Z][A-Z0-9_]*$/.test(value[key])) throw new HarnessError('CONFIG_INVALID', `realEngine.${key} must be an env var NAME (A-Z, 0-9, _), never a key value`);
-  }
-  for (const key of ['baseUrl', 'workerBaseUrl']) {
-    let url;
-    try { url = new URL(value[key]); } catch { throw new HarnessError('CONFIG_INVALID', `realEngine.${key} is not a URL`); }
-    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new HarnessError('CONFIG_INVALID', `realEngine.${key} must be an http(s) URL without credentials`);
-  }
-  if (!isAbsolute(value.workerBin) || value.workerBin.startsWith('~')) throw new HarnessError('CONFIG_INVALID', 'realEngine.workerBin must be an absolute path');
-  assertNotProduction(value.workerBin, 'realEngine.workerBin', context);
-  let info;
-  try { info = statSync(value.workerBin); } catch { throw new HarnessError('CONFIG_INVALID', `realEngine.workerBin ${value.workerBin} does not exist`); }
-  if (!info.isFile()) throw new HarnessError('CONFIG_INVALID', `realEngine.workerBin ${value.workerBin} is not a file`);
-}
+export const CONFIG_REQUIRED = Object.freeze(['ferryxCli', 'ferryxApp', 'dataRoot', 'memoryRoot', 'projectRoot', 'ownerPrincipal']);
+export const CONFIG_OPTIONAL = Object.freeze(['pairedHostId', 'ferryxRelay', 'f1Fleet', '$schema', '$comment']);
 // f1Fleet (f1-acceptance, plan F1): the hub computer's agent root and the two ssh target
 // computers. Every host, path and binary is config; nothing names a personal machine.
 const F1_TARGET_FIELDS = Object.freeze({ required: ['label', 'ssh', 'bun', 'repoDir', 'ferryxCli', 'dataRoot'], optional: ['sshOptions', 'relayTunnel'] });
@@ -383,11 +333,9 @@ function checkF1Fleet(value, context, config) {
     if (value[key] !== undefined && value[key] !== null && (!Number.isSafeInteger(value[key]) || value[key] <= 0)) throw new HarnessError('CONFIG_INVALID', `f1Fleet.${key} must be a positive integer`);
   }
 }
-const BINARY_FIELDS = ['ferryxCli', 'ferryxApp', 'mhcBin'];
+const BINARY_FIELDS = ['ferryxCli', 'ferryxApp'];
 // Binaries only some scenarios need; validated like BINARY_FIELDS when present.
 const OPTIONAL_BINARY_FIELDS = ['ferryxRelay'];
-// Built artifact directories only some scenarios need (surfaces serves ui/dist through the relay).
-const OPTIONAL_DIR_FIELDS = ['ferryxUiDist'];
 const ROOT_FIELDS = ['dataRoot', 'memoryRoot', 'projectRoot'];
 const STATE_ROOT_ENTRIES = new Set(['.qa-unified-supervisor', 'runs']);
 
@@ -406,9 +354,7 @@ export function loadConfig(path, context = {}) {
   if (missing.length > 0) throw new HarnessError('CONFIG_INVALID', `missing required field(s): ${missing.join(', ')}`);
   for (const key of CONFIG_OPTIONAL) {
     if (config[key] === undefined || config[key] === null) continue;
-    if (key === 'realSlack') { checkRealSlack(config[key]); continue; }
     if (key === 'f1Fleet') { checkF1Fleet(config[key], context, config); continue; }
-    if (OBJECT_FIELDS.has(key)) { checkRealEngine(config[key], context); continue; }
     if (typeof config[key] !== 'string' || config[key].trim() === '') throw new HarnessError('CONFIG_INVALID', `${key} must be a non-empty string or null`);
   }
   for (const key of [...BINARY_FIELDS, ...ROOT_FIELDS]) {
@@ -427,17 +373,6 @@ export function loadConfig(path, context = {}) {
     let info;
     try { info = statSync(value); } catch { throw new HarnessError('CONFIG_INVALID', `${key} ${value} does not exist`); }
     if (!info.isFile()) throw new HarnessError('CONFIG_INVALID', `${key} ${value} is not a file`);
-  }
-  for (const key of OPTIONAL_DIR_FIELDS) {
-    const value = config[key];
-    if (value === undefined || value === null) continue;
-    if (value.startsWith('~')) throw new HarnessError('CONFIG_INVALID', `${key} must be absolute; ~ is never expanded`);
-    if (!isAbsolute(value)) throw new HarnessError('CONFIG_INVALID', `${key} must be an absolute path, got ${value}`);
-    if (value.split(/[\\/]+/).includes('..')) throw new HarnessError('CONFIG_INVALID', `${key} must not contain .. segments`);
-    assertNotProduction(value, key, context);
-    let info;
-    try { info = statSync(value); } catch { throw new HarnessError('CONFIG_INVALID', `${key} ${value} does not exist`); }
-    if (!info.isDirectory()) throw new HarnessError('CONFIG_INVALID', `${key} ${value} is not a directory`);
   }
   for (const key of BINARY_FIELDS) assertNotProduction(config[key], key, context);
   for (const key of ROOT_FIELDS) assertIsolatedRoot(config[key], key, context);
@@ -474,9 +409,6 @@ export function loadConfig(path, context = {}) {
     }
   }
   if (!/^\S+$/.test(config.ownerPrincipal)) throw new HarnessError('CONFIG_INVALID', 'ownerPrincipal must not contain whitespace');
-  if (config.slackChannel && !/^[CDG][A-Z0-9]{6,}$/.test(config.slackChannel)) {
-    throw new HarnessError('CONFIG_INVALID', 'slackChannel must be a Slack channel id such as C0123456789');
-  }
   return Object.freeze({ config: Object.freeze({ ...config }), path: file, sha256: sha256(raw), bytes: raw.length });
 }
 
@@ -1657,14 +1589,11 @@ export async function collectReceipts({ repoRoot, configInfo = null, scripts = [
     binaries: config ? {
       ferryxCli: await describeArtifact(config.ferryxCli),
       ferryxApp: await describeArtifact(config.ferryxApp),
-      mhcBin: await describeArtifact(config.mhcBin),
       ...(config.ferryxRelay ? { ferryxRelay: await describeArtifact(config.ferryxRelay) } : {}),
-      ...(config.ferryxUiDist ? { ferryxUiDist: await describeArtifact(config.ferryxUiDist) } : {}),
     } : null,
     binaryRepos: config ? {
       ferryxCli: await containingRepo(config.ferryxCli),
       ferryxApp: await containingRepo(config.ferryxApp),
-      mhcBin: await containingRepo(config.mhcBin),
       ...(config.ferryxRelay ? { ferryxRelay: await containingRepo(config.ferryxRelay) } : {}),
     } : null,
     config: configInfo ? { path: configInfo.path, sha256: configInfo.sha256, bytes: configInfo.bytes } : null,

@@ -1,15 +1,26 @@
 //! What differs between messengers, and nothing else. The outbox ([`super::reply`]), notices and
 //! owner replies ask the adapter registered for a platform; a platform with no adapter here has
 //! no messenger.
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use serde_json::Value;
 use sqlx::SqlitePool;
 
 use super::intake::Incoming;
 use super::reply::PostedMessage;
+use super::router::ProfileRouter;
 use super::session::SessionKey;
 use super::slack::SlackSend;
-use crate::error::Result;
+use crate::agent_control::AgentControl;
+use crate::supervisor::scope::ConversationScope;
+use crate::agent_control::AgentControl;
+use crate::config::HubConfig;
+use crate::error::{HubError, Result};
 use crate::sessions::watch::ApprovalCard;
 use crate::supervisor::ChannelProvider;
 
@@ -74,10 +85,339 @@ pub fn split_text(text: &str, max: usize, unit: LengthUnit) -> Vec<String> {
     parts
 }
 
+/// What a messenger offers beyond posting text. Shared code asks before it uses one, so a
+/// messenger that lacks it degrades instead of failing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Capabilities {
+    pub edit: bool,
+    pub upload: bool,
+    pub download: bool,
+    pub typing: bool,
+}
+
+/// A file that came with an inbound message.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Attachment {
+    /// The messenger's id of the file.
+    pub id: String,
+    pub name: String,
+    /// Where it is read from, when the event says; else [`ChannelAdapter::download`] asks by id.
+    pub url: Option<String>,
+}
+
+/// One inbound message in the form every messenger yields: the fields [`super::intake`] reads
+/// (`message`: id, conversation, sender, text), its thread and its files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Received {
+    pub message: Incoming,
+    pub thread: Option<String>,
+    pub attachments: Vec<Attachment>,
+}
+
+/// Why an edit, a file or a typing signal did not go through.
+#[derive(Debug, thiserror::Error)]
+pub enum DeliveryError {
+    /// The same call can never succeed.
+    #[error("{0}")]
+    Permanent(HubError),
+    #[error("{0}")]
+    Retryable(HubError),
+    #[error("this messenger cannot {0}")]
+    Unsupported(&'static str),
+}
+
+impl From<HubError> for DeliveryError {
+    fn from(error: HubError) -> Self {
+        if error.permanent_refusal().is_some() {
+            Self::Permanent(error)
+        } else {
+            Self::Retryable(error)
+        }
+    }
+}
+
+pub type Delivery<T> = std::result::Result<T, DeliveryError>;
+
+/// One chat token of a messenger.
+pub struct Secret {
+    /// The names it is read by, in order; the first that is set decides.
+    pub names: &'static [&'static str],
+    /// Its file under the bot's secrets directory.
+    pub file: &'static str,
+    /// What every valid value starts with; empty for any value.
+    pub prefix: &'static str,
+}
+
+/// Where the channel of a supervisor conversation comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeOwner {
+    /// The scope names the chat itself.
+    Chat,
+    /// The scope names a thread: only its live turn names the channel.
+    LiveTurn,
+}
+
+/// What a messenger's hub status entry is read from.
+pub struct HealthProbe<'a> {
+    pub pool: &'a SqlitePool,
+    /// The hub's tasks are spawned.
+    pub running: bool,
+    pub config: &'a HubConfig,
+}
+
+/// One messenger as hub status reports it, under its id.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChannelHealth {
+    /// This build carries its transport and it has a token.
+    pub configured: bool,
+    /// What its entry carries beside `configured`.
+    pub state: serde_json::Map<String, Value>,
+    /// Each reason the hub is not healthy because of it.
+    pub problems: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Every messenger's status entry, by id.
+pub async fn health_of_all(probe: &HealthProbe<'_>) -> BTreeMap<String, ChannelHealth> {
+    let mut all = BTreeMap::new();
+    for adapter in ADAPTERS {
+        all.insert(adapter.id().to_owned(), adapter.health(probe).await);
+    }
+    all
+}
+
+/// What a messenger needs to connect.
+#[derive(Clone)]
+pub struct ListenContext {
+    pub pool: SqlitePool,
+    pub control: Arc<dyn AgentControl>,
+    pub config: HubConfig,
+    pub profiles: ProfileRouter,
+    pub meta_session_id: String,
+}
+
+/// A configured messenger's connection. The host runs it under the chat token gate
+/// ([`crate::chat_gate::ChatGate::supervise`]).
+pub struct Listener {
+    /// The tokens it connects with, read again whenever the gate looks.
+    pub tokens: Box<dyn Fn() -> Vec<Option<String>> + Send + Sync>,
+    /// Connects and receives until it fails or the future is dropped.
+    pub run: Box<dyn FnMut() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>,
+    /// Work that runs beside the connection for as long as the generation does; what needs a
+    /// token takes the chat token gate itself.
+    pub beside: Vec<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    /// Withdraws what connecting installed for the process when the generation drops it.
+    pub installed: Option<Box<dyn std::any::Any + Send + Sync>>,
+}
+
 /// One messenger's transport.
 #[async_trait]
 pub trait ChannelAdapter: Send + Sync {
+    /// The stored supervisor channel of its conversations.
     fn provider(&self) -> ChannelProvider;
+
+    /// The platform name of its sessions and outbox rows.
+    fn id(&self) -> &'static str {
+        self.provider().as_str()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+
+    /// Its name as the owner reads it: Korean, then English.
+    fn label(&self) -> (&'static str, &'static str);
+
+    /// Its chat tokens, which the token gate checks before any use.
+    fn secrets(&self) -> &'static [Secret] {
+        &[]
+    }
+
+    /// Applies its environment settings (`lookup`) over the hub config file's.
+    fn apply_env(&self, config: &mut HubConfig, lookup: &dyn Fn(&str) -> Option<String>) {
+        let _ = (config, lookup);
+    }
+
+    /// The variable that names the owner's user id here.
+    fn owner_variable(&self) -> &'static str;
+
+    /// What to tell whoever runs the hub when it is the home platform and has no owner.
+    fn owner_hint(&self) -> String {
+        format!(
+            "set {} to the owner's user id on this platform",
+            self.owner_variable()
+        )
+    }
+
+    /// Whether owner notices can go to a channel of its own rather than the owner's DM.
+    fn has_home_channel(&self) -> bool {
+        false
+    }
+
+    /// The channel the config names for owner notices; `None` is the owner DM.
+    fn home_channel(&self, config: &HubConfig) -> Option<String> {
+        let _ = config;
+        None
+    }
+
+    /// Fills the home channel the config leaves unset from what the hub imported.
+    async fn settle_home(&self, config: &mut HubConfig, pool: &SqlitePool) -> Result<()> {
+        let _ = (config, pool);
+        Ok(())
+    }
+
+    /// The home channel an import left in the database, for work that runs without a config.
+    async fn imported_home(&self, pool: &SqlitePool) -> Result<Option<String>> {
+        let _ = pool;
+        Ok(None)
+    }
+
+    /// The conversation a cron `deliver` target `<id>:rest` names, as chat and thread.
+    fn cron_target(&self, rest: &str) -> Option<(String, Option<String>)> {
+        let chat = rest.trim().trim_start_matches('#').to_owned();
+        (!chat.is_empty()).then_some((chat, None))
+    }
+
+    /// Whether a cron target that names no messenger is one of its chats (the legacy payloads).
+    fn takes_bare_targets(&self) -> bool {
+        false
+    }
+
+    /// Whether a cron payload's `home_channel` answers for its name when it has no origin.
+    fn takes_payload_home(&self) -> bool {
+        false
+    }
+
+    /// Whether cron output is queued in the outbox, which holds its receipt and retries it,
+    /// rather than posted at once.
+    fn delivers_through_outbox(&self) -> bool {
+        false
+    }
+
+    /// The owner's user id on this messenger, when the hub config names one.
+    fn configured_owner<'a>(&self, config: &'a HubConfig) -> Option<&'a str> {
+        let _ = config;
+        None
+    }
+
+    /// Its entry in hub status.
+    async fn health(&self, probe: &HealthProbe<'_>) -> ChannelHealth {
+        let _ = probe;
+        ChannelHealth::default()
+    }
+
+    /// Its connection for one hub generation; `None` when it is not configured.
+    async fn connect(&self, context: &ListenContext) -> Option<Listener> {
+        let _ = context;
+        None
+    }
+
+    /// The messages in one raw transport event; empty for anything else.
+    fn receive(&self, event: &Value) -> Vec<Received> {
+        let _ = event;
+        Vec::new()
+    }
+
+    /// Posts one cron or lane delivery. `false` when nothing was sent: a standby, no token, or a
+    /// build without the transport.
+    async fn deliver(&self, chat: &str, thread: Option<&str>, text: &str) -> Result<bool> {
+        let _ = (chat, thread, text);
+        Ok(false)
+    }
+
+    /// Posts one of the hub's own short lines; it counts like any post.
+    async fn post_line(&self, chat: &str, thread: Option<&str>, text: &str) -> Result<bool> {
+        self.deliver(chat, thread, text).await
+    }
+
+    /// Replaces the text of a posted message. `false` when nothing was sent.
+    async fn edit(&self, chat: &str, message_id: &str, text: &str) -> Delivery<bool> {
+        let _ = (chat, message_id, text);
+        Err(DeliveryError::Unsupported("edit a message"))
+    }
+
+    /// Posts a file into a conversation. `false` when nothing was sent.
+    async fn upload(
+        &self,
+        chat: &str,
+        thread: Option<&str>,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> Delivery<bool> {
+        let _ = (chat, thread, name, bytes);
+        Err(DeliveryError::Unsupported("send a file"))
+    }
+
+    /// The bytes of a received file.
+    async fn download(&self, attachment: &Attachment) -> Delivery<Vec<u8>> {
+        let _ = attachment;
+        Err(DeliveryError::Unsupported("read a file"))
+    }
+
+    /// Shows that the bot is writing. `false` when nothing was sent.
+    async fn typing(&self, chat: &str) -> Delivery<bool> {
+        let _ = chat;
+        Err(DeliveryError::Unsupported("show typing"))
+    }
+
+    /// The session of a conversation a supervisor binding names, so a report lands in the same
+    /// lane as the inbound message it answers. `owner_id` is the owner's user id here.
+    fn bound_session(&self, channel: &str, thread: Option<String>, owner_id: &str) -> SessionKey {
+        SessionKey::new(self.id(), None::<String>, channel, thread, owner_id)
+    }
+
+    /// How a supervisor conversation scope of this messenger names its channel; `None` for a
+    /// scope that is not its own.
+    fn scope_owner(&self, scope: &ConversationScope) -> Option<ScopeOwner> {
+        let _ = scope;
+        None
+    }
+
+    /// Runs again an owner turn that failed or was cut off, from the `data` it stored as
+    /// [`crate::supervisor::obligations::Resume::Messenger`].
+    async fn resume(&self, pool: &SqlitePool, control: Arc<dyn AgentControl>, data: Value) {
+        let _ = (pool, control, data);
+    }
+
+    /// Whether the owner's private chat here is the lead itself, with nothing to look up.
+    fn leads_with_owner_chat(&self) -> bool {
+        false
+    }
+
+    /// The owner's DM session as the lead, opened when needed; `None` keeps the configured one.
+    async fn owner_lead(&self, pool: &SqlitePool, owner: &str) -> Option<String> {
+        let _ = (pool, owner);
+        None
+    }
+
+    /// The home channel session a report about `lead`, a session of this messenger, is also
+    /// sent to.
+    async fn report_target(&self, pool: &SqlitePool, lead: &SessionKey) -> Option<SessionKey> {
+        let _ = (pool, lead);
+        None
+    }
+
+    /// The messages of the thread rooted at `thread`, as `(id, text)`; empty when the
+    /// messenger cannot read one back.
+    async fn thread_messages(&self, chat: &str, thread: &str) -> Result<Vec<(String, String)>> {
+        let _ = (chat, thread);
+        Ok(Vec::new())
+    }
+
+    /// Whether its own posting already attaches a reply's rendered tables as images.
+    fn attaches_tables(&self) -> bool {
+        false
+    }
+
+    /// The session the hub's own lines about a request from this conversation are queued under.
+    fn notice_session(&self, channel: &str, thread: Option<String>) -> SessionKey {
+        self.bound_session(channel, thread, "owner")
+    }
+
+    /// Whether owner text arriving here may teach memory.
+    fn owner_words_teach(&self) -> bool {
+        true
+    }
 
     /// Whether this build carries the messenger's transport.
     fn available(&self) -> bool;
@@ -158,10 +498,13 @@ pub trait ChannelAdapter: Send + Sync {
 }
 
 /// Every messenger with an implementation.
-pub(super) static ADAPTERS: &[&dyn ChannelAdapter] = &[
-    &super::slack::SlackAdapter,
-    &super::telegram::TelegramAdapter,
+/// The first entry is the home platform of a hub that names none.
+pub(crate) static ADAPTERS: &[&dyn ChannelAdapter] = &[
+    &super::slack_transport::SlackChannel,
     &super::discord::DiscordAdapter,
+    &super::telegram::TelegramAdapter,
+    #[cfg(test)]
+    &super::memory_adapter::MemoryAdapter,
 ];
 
 /// The adapter of the messenger named `platform`.
@@ -169,7 +512,24 @@ pub fn adapter_for(platform: &str) -> Option<&'static dyn ChannelAdapter> {
     ADAPTERS
         .iter()
         .copied()
-        .find(|adapter| platform.eq_ignore_ascii_case(adapter.provider().as_str()))
+        .find(|adapter| platform.eq_ignore_ascii_case(adapter.id()))
+}
+
+/// The home platform of a hub whose settings name none.
+pub fn default_home() -> &'static dyn ChannelAdapter {
+    ADAPTERS[0]
+}
+
+/// The first home channel an import left, with the messenger it belongs to.
+pub async fn imported_home(
+    pool: &SqlitePool,
+) -> Result<Option<(&'static dyn ChannelAdapter, String)>> {
+    for &adapter in ADAPTERS {
+        if let Some(channel) = adapter.imported_home(pool).await? {
+            return Ok(Some((adapter, channel)));
+        }
+    }
+    Ok(None)
 }
 
 /// The messengers this build can use.

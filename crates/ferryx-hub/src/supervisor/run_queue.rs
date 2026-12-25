@@ -91,10 +91,8 @@ pub(super) async fn is_run_thread(pool: &SqlitePool, session: &str) -> Result<bo
     .await?)
 }
 
-async fn may_start(pool: &SqlitePool, goal_id: &str) -> Result<Option<String>, SupervisorError> {
-    super::usage_limits::may_start(pool, goal_id)
-        .await
-        .map_err(|error| SupervisorError::Storage(error.to_string()))
+fn guard_error(error: crate::error::HubError) -> SupervisorError {
+    SupervisorError::Storage(error.to_string())
 }
 
 fn new_run_id() -> String {
@@ -293,9 +291,6 @@ impl RunQueue {
             }
         };
         let _admission = self.admission.lock().await;
-        if let Some(reason) = may_start(&self.pool, &goal.goal_id).await? {
-            return Ok(RunAdmission::Waiting(format!("{RUN_QUEUED}: {reason}")));
-        }
         let history = self.history(&goal.goal_id).await?;
         let (harness_id, account) = match self.choose(&history, &harnesses) {
             Ok(choice) => choice,
@@ -311,6 +306,23 @@ impl RunQueue {
             return Ok(RunAdmission::Waiting(format!(
                 "{RUN_QUEUED}: harness {harness_id} is unavailable: {why}"
             )));
+        }
+        let goal_id = Some(goal.goal_id.as_str());
+        let held = match crate::spend_guard::hold(&self.pool, &harness_id, goal_id)
+            .await
+            .map_err(guard_error)?
+        {
+            Some(reason) => Some(reason),
+            None => crate::spend_guard::model_for(&self.pool, goal_id, &harness_id, &harness.models)
+                .await
+                .map_err(guard_error)?
+                .err(),
+        };
+        if let Some(reason) = held {
+            crate::spend_guard::tell_held(&self.pool, &harness_id, goal_id, &reason)
+                .await
+                .map_err(guard_error)?;
+            return Ok(RunAdmission::Waiting(format!("{RUN_QUEUED}: {reason}")));
         }
         if let Some(reason) = self.slot_hold(&harness_id, &account).await? {
             return Ok(RunAdmission::Waiting(format!("{RUN_QUEUED}: {reason}")));
@@ -591,6 +603,22 @@ impl RunQueue {
                         stopping = self.apply_changes(run, thread.as_deref()).await;
                     }
                     Some(RunEvent::NeedsAnswer { request_id, prompt }) => {
+                        let offered = crate::spend_guard::observe_question(
+                            &self.pool,
+                            &run.harness.id,
+                            &request_id,
+                            &prompt,
+                        );
+                        let refused = match offered.await {
+                            Ok(refused) => refused.map(|refusal| refusal.message().to_owned()),
+                            Err(error) => Some(format!("a question was not checked for a spend offer: {error}")),
+                        };
+                        if let Some(why) = refused {
+                            if let Some(thread) = thread.as_deref() {
+                                self.stop(thread).await;
+                            }
+                            return Some(Outcome::Failed(why));
+                        }
                         let asked = self.needs_answer(
                             &run.goal.goal_id,
                             &run.run_id,
@@ -617,6 +645,15 @@ impl RunQueue {
                         return Some(Outcome::Failed("the harness ended without starting a thread".into()))
                     }
                     Some(RunEvent::Ended(RunEnd::Failed { code, message })) => {
+                        let observed = crate::spend_guard::observe_failure(
+                            &self.pool,
+                            &run.harness.id,
+                            Some(run.goal.goal_id.as_str()),
+                            &message,
+                        );
+                        if let Err(error) = observed.await {
+                            tracing::warn!(%error, run_id = %run.run_id, "a failed run was not read for a spend signal");
+                        }
                         return Some(Outcome::Failed(format!("{code}: {message}")))
                     }
                     Some(RunEvent::Ended(RunEnd::Stopped)) => {

@@ -32,7 +32,9 @@ use crate::supervisor_chat::ops::{ActivityState, SupervisorToolCall};
 /// Default timeout for a single harness turn.
 pub const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(120);
 
-pub use ferryx_hub_proto::harness::{HarnessKind, PermissionMode};
+pub use ferryx_hub_proto::harness::{
+    tool_args, unattended_preset, HarnessKind, PermissionMode, Unattendee,
+};
 
 /// Redacted BYOK status surfaced over HTTP and runtime stamps.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1135,6 +1137,7 @@ pub async fn execute_turn_with_control(
         kind => {
             let core = core_agent::installed().ok_or_else(core_stopped)?;
             let turn = host_turn::HostTurn {
+                core: &core,
                 host: core.host(),
                 cwd: core.cwd(),
                 idle: host_turn::ANSWER_IDLE,

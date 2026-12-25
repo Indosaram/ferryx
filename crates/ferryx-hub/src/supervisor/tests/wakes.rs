@@ -83,7 +83,7 @@ async fn admit(fixture: &Fixture, message_id: &str) -> String {
     let request = AdmitRequest {
         supervisor_id: fixture.supervisor_id.clone(),
         owner_principal: fixture.owner.clone(),
-        source_adapter: ChannelProvider::Slack,
+        source_adapter: ChannelProvider::SLACK,
         source_message_id: message_id.into(),
         body: format!("Do part {message_id}."),
         project_id: fixture.project_id.clone(),

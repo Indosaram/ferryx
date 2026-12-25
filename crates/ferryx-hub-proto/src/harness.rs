@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use crate::ProtoError;
 
 mod profiles;
-pub use profiles::{Byok, Format, HarnessKind, OneShot, Output};
+pub use profiles::{
+    tool_args, unattended_preset, Byok, Format, HarnessKind, OneShot, Output, Unattendee,
+};
 
 /// Execution permission mode recorded on every runtime stamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

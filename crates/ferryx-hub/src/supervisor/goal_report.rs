@@ -233,27 +233,18 @@ pub(crate) fn session_of(
 ) -> crate::chat::session::SessionKey {
     use crate::chat::session::SessionKey;
     let thread = (!thread_id.is_empty()).then(|| thread_id.to_owned());
-    match provider {
-        ChannelProvider::Discord => {
-            SessionKey::new("discord", Some(channel_id), channel_id, thread, "")
-        }
-        // A Telegram binding is the owner's private chat, whose id is the owner's user id.
-        ChannelProvider::Telegram => SessionKey::new(
-            crate::chat::telegram::PLATFORM,
-            None::<String>,
-            channel_id,
-            None::<String>,
-            channel_id,
-        ),
-        _ => SessionKey::new(
-            "slack",
+    let owner_id = owner_principal
+        .rsplit(':')
+        .next()
+        .unwrap_or(owner_principal);
+    match crate::chat::adapter::adapter_for(provider.as_str()) {
+        Some(adapter) => adapter.bound_session(channel_id, thread, owner_id),
+        None => SessionKey::new(
+            provider.as_str(),
             None::<String>,
             channel_id,
             thread,
-            owner_principal
-                .rsplit(':')
-                .next()
-                .unwrap_or(owner_principal),
+            owner_id,
         ),
     }
 }
@@ -300,20 +291,10 @@ async fn origin_of(pool: &SqlitePool, goal_id: &str) -> Result<Origin, Superviso
         }
     };
     let provider = ChannelProvider::from_str(&adapter)?;
-    let chat_origin = binding.filter(|_| {
-        !matches!(
-            provider,
-            ChannelProvider::Desktop
-                | ChannelProvider::Phone
-                | ChannelProvider::Cli
-                | ChannelProvider::Mcp
-                | ChannelProvider::Import
-                | ChannelProvider::System
-        )
-    });
+    let chat_origin = binding.filter(|_| provider.is_messenger());
     let Some((provider_text, channel_id, thread_id)) = chat_origin else {
         return Ok(Origin::App {
-            phone: provider == ChannelProvider::Phone,
+            phone: provider == ChannelProvider::PHONE,
         });
     };
     Ok(Origin::Chat {
@@ -577,49 +558,17 @@ async fn append_transcript(
     Ok(created)
 }
 
-/// The messages of the Slack thread rooted at `thread`, as `(ts, text)`.
-#[cfg(feature = "hub-slack")]
-async fn thread_messages(
-    channel: &str,
-    thread: &str,
-) -> crate::error::Result<Vec<(String, String)>> {
-    let value = crate::chat::slack_web::post_form(
-        "conversations.replies",
-        &[("channel", channel), ("ts", thread), ("limit", "200")],
-    )
-    .await?;
-    Ok(value
-        .get("messages")
-        .and_then(serde_json::Value::as_array)
-        .map(|messages| {
-            messages
-                .iter()
-                .filter_map(|message| {
-                    let ts = message.get("ts")?.as_str()?.to_owned();
-                    let text = message.get("text")?.as_str()?.to_owned();
-                    Some((ts, text))
-                })
-                .collect()
-        })
-        .unwrap_or_default())
-}
-
-#[cfg(not(feature = "hub-slack"))]
-async fn thread_messages(_: &str, _: &str) -> crate::error::Result<Vec<(String, String)>> {
-    Ok(Vec::new())
-}
-
-/// Settles the Slack reports whose post may have reached Slack without a recorded receipt (the
+/// Settles the reports whose post may have reached the messenger without a recorded receipt (the
 /// outbox row is uncertain, or its sender died mid-post) by reading the thread: when the report's
 /// headline is in it, the receipt is recorded and the row is delivered. A report not found is
 /// left uncertain; it is never posted again. Returns how many reports were found.
 pub async fn reconcile_uncertain(pool: &SqlitePool) -> Result<usize, SupervisorError> {
-    type Row = (String, i64, String, String, String, i64, String);
+    type Row = (String, i64, String, String, String, String, i64, String);
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT r.goal_id, r.revision, r.state, r.channel_id, r.thread_id, o.id, o.text
+        "SELECT r.goal_id, r.revision, r.state, r.provider, r.channel_id, r.thread_id, o.id, o.text
            FROM supervisor_goal_reports r
            JOIN chat_outbox o ON o.id = r.outbox_id
-          WHERE r.reconciled_at IS NULL AND r.provider = 'slack' AND r.thread_id != ''
+          WHERE r.reconciled_at IS NULL AND r.thread_id != ''
             AND o.delivered_at IS NULL AND o.cancelled_at IS NULL
             AND (o.send_uncertain_at IS NOT NULL
                  OR (o.send_inflight IS NOT NULL
@@ -630,9 +579,12 @@ pub async fn reconcile_uncertain(pool: &SqlitePool) -> Result<usize, SupervisorE
     .fetch_all(pool)
     .await?;
     let mut found = 0;
-    for (goal_id, revision, state, channel, thread, outbox_id, text) in rows {
+    for (goal_id, revision, state, provider, channel, thread, outbox_id, text) in rows {
+        let Some(adapter) = crate::chat::adapter::adapter_for(&provider) else {
+            continue;
+        };
         let headline = text.lines().next().unwrap_or_default().trim().to_owned();
-        let messages = match thread_messages(&channel, &thread).await {
+        let messages = match adapter.thread_messages(&channel, &thread).await {
             Ok(messages) => messages,
             Err(error) => {
                 tracing::warn!(goal_id, %error, "the thread of an uncertain goal report was not read");
@@ -812,7 +764,7 @@ mod tests {
     #[tokio::test]
     async fn a_completed_desktop_goal_is_reported_in_the_app_transcript_once() {
         let fx = fixture().await;
-        let goal_id = fx.goal(fx.request(ChannelProvider::Desktop, None)).await;
+        let goal_id = fx.goal(fx.request(ChannelProvider::DESKTOP, None)).await;
         settle(
             &fx.pool,
             &goal_id,
@@ -836,7 +788,7 @@ mod tests {
     #[tokio::test]
     async fn a_degraded_phone_goal_is_reported_in_the_app_transcript() {
         let fx = fixture().await;
-        let goal_id = fx.goal(fx.request(ChannelProvider::Phone, None)).await;
+        let goal_id = fx.goal(fx.request(ChannelProvider::PHONE, None)).await;
         settle(
             &fx.pool,
             &goal_id,
@@ -857,7 +809,7 @@ mod tests {
     async fn an_awaiting_owner_goal_is_queued_into_its_slack_thread() {
         let fx = fixture().await;
         let address = ChannelAddress {
-            provider: ChannelProvider::Slack,
+            provider: ChannelProvider::SLACK,
             workspace_id: "T1".into(),
             account_id: "B1".into(),
             channel_id: "C1".into(),
@@ -868,7 +820,7 @@ mod tests {
             .await
             .unwrap();
         let goal_id = fx
-            .goal(fx.request(ChannelProvider::Slack, Some(binding.binding_id.clone())))
+            .goal(fx.request(ChannelProvider::SLACK, Some(binding.binding_id.clone())))
             .await;
         let goal = super::super::goal_of(&fx.pool, &goal_id)
             .await
@@ -886,7 +838,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let session = session_of(ChannelProvider::Slack, "C1", "111.222", OWNER).storage_key();
+        let session = session_of(ChannelProvider::SLACK, "C1", "111.222", OWNER).storage_key();
         let queued: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox WHERE session_key = ?")
                 .bind(&session)
@@ -930,7 +882,7 @@ mod tests {
         }
         let fx = fixture().await;
         let address = ChannelAddress {
-            provider: ChannelProvider::Telegram,
+            provider: ChannelProvider::TELEGRAM,
             workspace_id: String::new(),
             account_id: String::new(),
             channel_id: "4242".into(),
@@ -941,7 +893,7 @@ mod tests {
             .await
             .unwrap();
         let goal_id = fx
-            .goal(fx.request(ChannelProvider::Telegram, Some(binding.binding_id)))
+            .goal(fx.request(ChannelProvider::TELEGRAM, Some(binding.binding_id)))
             .await;
         settle(
             &fx.pool,
@@ -958,7 +910,7 @@ mod tests {
         .await
         .unwrap();
         assert!(reported);
-        let session = session_of(ChannelProvider::Telegram, "4242", "", OWNER);
+        let session = session_of(ChannelProvider::TELEGRAM, "4242", "", OWNER);
         assert_eq!(
             (
                 session.platform.as_str(),
@@ -994,7 +946,7 @@ mod tests {
     #[tokio::test]
     async fn a_running_goal_reports_nothing() {
         let fx = fixture().await;
-        let goal_id = fx.goal(fx.request(ChannelProvider::Desktop, None)).await;
+        let goal_id = fx.goal(fx.request(ChannelProvider::DESKTOP, None)).await;
         settle(&fx.pool, &goal_id, RunState::Running, Some("working")).await;
         assert!(!report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
         assert_eq!(transcripts(&fx.pool).await, 0);
@@ -1003,7 +955,7 @@ mod tests {
     #[tokio::test]
     async fn a_credential_line_never_reaches_the_report() {
         let fx = fixture().await;
-        let goal_id = fx.goal(fx.request(ChannelProvider::Desktop, None)).await;
+        let goal_id = fx.goal(fx.request(ChannelProvider::DESKTOP, None)).await;
         settle(
             &fx.pool,
             &goal_id,
@@ -1019,7 +971,7 @@ mod tests {
 
     async fn slack_goal(fx: &Fixture) -> (String, String) {
         let address = ChannelAddress {
-            provider: ChannelProvider::Slack,
+            provider: ChannelProvider::SLACK,
             workspace_id: "T1".into(),
             account_id: "B1".into(),
             channel_id: "C1".into(),
@@ -1030,9 +982,9 @@ mod tests {
             .await
             .unwrap();
         let goal_id = fx
-            .goal(fx.request(ChannelProvider::Slack, Some(binding.binding_id)))
+            .goal(fx.request(ChannelProvider::SLACK, Some(binding.binding_id)))
             .await;
-        let session = session_of(ChannelProvider::Slack, "C1", "111.222", OWNER).storage_key();
+        let session = session_of(ChannelProvider::SLACK, "C1", "111.222", OWNER).storage_key();
         (goal_id, session)
     }
 
@@ -1047,7 +999,7 @@ mod tests {
     #[tokio::test]
     async fn the_report_has_five_parts_and_unmet_requirements_are_checks_not_run() {
         let fx = fixture().await;
-        let goal_id = fx.goal(fx.request(ChannelProvider::Desktop, None)).await;
+        let goal_id = fx.goal(fx.request(ChannelProvider::DESKTOP, None)).await;
         settle(&fx.pool, &goal_id, RunState::Completed, Some("wired")).await;
         report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap();
         let text = transcript_text(&fx.pool, &report_key(&goal_id, 1, RunState::Completed)).await;
@@ -1065,7 +1017,7 @@ mod tests {
     #[tokio::test]
     async fn a_phone_goal_reports_in_the_app_transcript_and_raises_one_push_notice() {
         let fx = fixture().await;
-        let goal_id = fx.goal(fx.request(ChannelProvider::Phone, None)).await;
+        let goal_id = fx.goal(fx.request(ChannelProvider::PHONE, None)).await;
         let mut notices = fx.rt.reports().subscribe();
         settle(&fx.pool, &goal_id, RunState::Completed, Some("wired")).await;
         assert!(report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
@@ -1090,7 +1042,7 @@ mod tests {
         let current = crate::supervisor::SupervisorRuntime::new();
         let mut ended_notices = ended.reports().subscribe();
         let mut current_notices = current.reports().subscribe();
-        let goal_id = fx.goal(fx.request(ChannelProvider::Phone, None)).await;
+        let goal_id = fx.goal(fx.request(ChannelProvider::PHONE, None)).await;
         settle(&fx.pool, &goal_id, RunState::Completed, Some("wired")).await;
         assert!(report_settled(&fx.pool, &current, &goal_id).await.unwrap());
         let notice =
@@ -1117,7 +1069,7 @@ mod tests {
         let mut forwarded = crate::supervisor::SupervisorRuntime::fallback()
             .reports()
             .subscribe();
-        let goal_id = fx.goal(fx.request(ChannelProvider::Phone, None)).await;
+        let goal_id = fx.goal(fx.request(ChannelProvider::PHONE, None)).await;
         settle(&fx.pool, &goal_id, RunState::Completed, Some("wired")).await;
         let between = crate::supervisor::SupervisorRuntime::current();
         assert_eq!(
@@ -1140,7 +1092,7 @@ mod tests {
     #[tokio::test]
     async fn a_desktop_goal_raises_no_push_notice() {
         let fx = fixture().await;
-        let goal_id = fx.goal(fx.request(ChannelProvider::Desktop, None)).await;
+        let goal_id = fx.goal(fx.request(ChannelProvider::DESKTOP, None)).await;
         let mut notices = fx.rt.reports().subscribe();
         settle(&fx.pool, &goal_id, RunState::Degraded, Some("failed")).await;
         report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap();
@@ -1297,7 +1249,7 @@ mod tests {
     #[tokio::test]
     async fn an_app_needs_owner_settle_posts_one_five_part_report_and_a_replay_adds_none() {
         let fx = fixture().await;
-        let goal_id = fx.goal(fx.request(ChannelProvider::Desktop, None)).await;
+        let goal_id = fx.goal(fx.request(ChannelProvider::DESKTOP, None)).await;
         settle(
             &fx.pool,
             &goal_id,
@@ -1324,7 +1276,7 @@ mod tests {
     async fn a_phone_needs_owner_settle_posts_one_report_and_one_push_notice_and_a_replay_adds_none(
     ) {
         let fx = fixture().await;
-        let goal_id = fx.goal(fx.request(ChannelProvider::Phone, None)).await;
+        let goal_id = fx.goal(fx.request(ChannelProvider::PHONE, None)).await;
         let mut notices = fx.rt.reports().subscribe();
         settle(
             &fx.pool,

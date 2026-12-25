@@ -1075,7 +1075,10 @@ async fn queue_content_in(
     if decision == Decision::Sent || deferred {
         let now = Utc::now().to_rfc3339();
         let platform = crate::chat::session::SessionKey::from_storage_key(session)
-            .map_or_else(|_| "slack".to_owned(), |key| key.platform);
+            .map_or_else(
+            |_| crate::chat::adapter::default_home().id().to_owned(),
+            |key| key.platform,
+        );
         let inserted = sqlx::query(
             "INSERT INTO chat_outbox(session_key, platform, text, created_at) VALUES(?, ?, ?, ?)",
         )
@@ -1806,7 +1809,10 @@ pub async fn queue_digest(
     let body = digest_text_of(&day, &lines);
     let now = at.to_rfc3339();
     let platform = crate::chat::session::SessionKey::from_storage_key(session)
-        .map_or_else(|_| "slack".to_owned(), |key| key.platform);
+        .map_or_else(
+            |_| crate::chat::adapter::default_home().id().to_owned(),
+            |key| key.platform,
+        );
     let id = sqlx::query(
         "INSERT INTO chat_outbox(session_key, platform, text, created_at) VALUES(?, ?, ?, ?)",
     )

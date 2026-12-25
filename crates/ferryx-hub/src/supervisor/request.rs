@@ -2097,7 +2097,7 @@ mod lesson_and_rule_operations {
     fn context(principal: &str) -> RequestContext {
         RequestContext {
             principal: principal.into(),
-            adapter: ChannelProvider::Desktop,
+            adapter: ChannelProvider::DESKTOP,
             channel_binding_id: None,
             control: None,
             memory: None,

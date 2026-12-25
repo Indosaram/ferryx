@@ -724,7 +724,7 @@ async fn router_keeps_app_calls_with_the_app_handler() {
             crate::supervisor::SupervisorRuntime::of_test_thread(),
         )),
     );
-    tools.register(WorkScopeKind::Slack, other.clone());
+    tools.register(WorkScopeKind::Chat, other.clone());
     let slack = ConversationScope {
         project_id: None,
         channel_key: "slack:T1:UBOT:D1:".into(),
@@ -762,7 +762,7 @@ async fn binding_beats_conflicting_model_hint() {
 
     let actor = ActorContext {
         principal: OWNER.into(),
-        source_adapter: ChannelProvider::Desktop,
+        source_adapter: ChannelProvider::DESKTOP,
         source_message_id: format!("app:{}", turn.token()),
         source_body: WORK.into(),
         original_body: None,

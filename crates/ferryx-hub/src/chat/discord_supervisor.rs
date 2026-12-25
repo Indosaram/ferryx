@@ -25,6 +25,7 @@ use std::borrow::Cow;
 use serde_json::Value;
 use sqlx::SqlitePool;
 
+use super::adapter::Attachment;
 use super::owner_turn::{
     self, bind, existing_binding, owner_principal, Conversation, Ended, Engine,
 };
@@ -93,7 +94,7 @@ impl MessageFacts {
 pub(crate) fn owner_channel(channel_id: &str) -> OwnerChannel {
     OwnerChannel {
         channel_key: Cow::Owned(format!("{CHANNEL_PREFIX}{channel_id}")),
-        adapter: ChannelProvider::Discord,
+        adapter: ChannelProvider::DISCORD,
         owner_authored: true,
     }
 }
@@ -137,7 +138,7 @@ pub enum Route {
 /// The binding address of `inbound`'s channel for `owner`.
 fn address(inbound: &Inbound, owner: String) -> ChannelAddress {
     ChannelAddress {
-        provider: ChannelProvider::Discord,
+        provider: ChannelProvider::DISCORD,
         workspace_id: inbound.guild_id.clone().unwrap_or_default(),
         account_id: String::new(),
         channel_id: inbound.channel_id.clone(),
@@ -203,6 +204,7 @@ fn owner_message<'a>(
     facts: MessageFacts,
     message_id: &'a str,
     prompt: &'a str,
+    files: &'a [Attachment],
 ) -> owner_turn::OwnerMessage<'a> {
     let channel = if facts.forwarded {
         quoted_channel(&inbound.channel_id)
@@ -218,6 +220,7 @@ fn owner_message<'a>(
         &inbound.text,
     )
     .read_as(prompt)
+    .with_files(files)
     .replying_to(inbound.reply_to_message_id.as_deref())
 }
 
@@ -254,6 +257,8 @@ pub struct OwnerMessage<'a> {
     pub profiles: &'a ProfileRouter,
     pub meta_session_id: &'a str,
     pub control: &'a dyn crate::agent_control::AgentControl,
+    /// The files that came with the message.
+    pub files: Vec<Attachment>,
 }
 
 /// Takes the owner's message: acknowledges it, opens its obligation, and answers it through the
@@ -283,14 +288,21 @@ pub async fn handle(
         return Handled::Legacy;
     }
     let prompt = prompt(inbound, message.facts);
-    let turn = owner_message(pool, inbound, message.facts, &message_id, &prompt);
+    let turn = owner_message(
+        pool,
+        inbound,
+        message.facts,
+        &message_id,
+        &prompt,
+        &message.files,
+    );
     // Redelivered after a crash: its stored request is answered or runs again by itself.
     if owner_turn::already_owned(pool, turn.exchange.adapter, &turn.exchange.source_message_id).await {
         return Handled::Silent;
     }
     // A message addressed to a lane pane does not run again.
     let resumable = !matches!(route, Route::Lane { .. });
-    let request = open(&turn, inbound, message.facts, resumable).await;
+    let request = open(&turn, inbound, message.facts, &message.files, resumable).await;
     if let Some(ended) = turn.command(&request, engine).await {
         return match ended {
             Ended::Answered { posted } => Handled::Conversed { posted },
@@ -321,8 +333,10 @@ pub async fn handle(
                 let pool = pool.clone();
                 let inbound = inbound.clone();
                 let facts = message.facts;
+                let files = message.files.clone();
                 crate::running_bot::spawn(async move {
-                    let turn = owner_message(&pool, &inbound, facts, &message_id, &prompt);
+                    let turn =
+                        owner_message(&pool, &inbound, facts, &message_id, &prompt, &files);
                     converse(&turn, &request, conversation.as_ref(), binding).await;
                 });
                 return Handled::Started;
@@ -338,6 +352,7 @@ async fn open(
     turn: &owner_turn::OwnerMessage<'_>,
     inbound: &Inbound,
     facts: MessageFacts,
+    files: &[Attachment],
     resumable: bool,
 ) -> OpenRequest {
     super::discord::react(
@@ -350,12 +365,18 @@ async fn open(
     let resume = resumable.then(|| Resume::Discord {
         inbound: Box::new(inbound.clone()),
         facts,
+        files: files.to_vec(),
     });
     turn.exchange.open(resume.as_ref()).await
 }
 
 /// Runs the owner's message again: its earlier turn failed or was cut off.
-pub(crate) async fn resume(pool: &SqlitePool, inbound: &Inbound, facts: MessageFacts) {
+pub(crate) async fn resume(
+    pool: &SqlitePool,
+    inbound: &Inbound,
+    facts: MessageFacts,
+    files: &[Attachment],
+) {
     let Some(message_id) = inbound.event_id.as_deref() else {
         return;
     };
@@ -364,8 +385,8 @@ pub(crate) async fn resume(pool: &SqlitePool, inbound: &Inbound, facts: MessageF
         None => None,
     };
     let prompt = prompt(inbound, facts);
-    let turn = owner_message(pool, inbound, facts, message_id, &prompt);
-    let request = open(&turn, inbound, facts, true).await;
+    let turn = owner_message(pool, inbound, facts, message_id, &prompt, files);
+    let request = open(&turn, inbound, facts, files, true).await;
     let Some(conversation) = Engine::Installed.resolve() else {
         return turn.unavailable(&request).await;
     };

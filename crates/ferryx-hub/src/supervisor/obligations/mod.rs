@@ -28,6 +28,8 @@ use sqlx::SqlitePool;
 use tokio::time::{sleep_until, Instant};
 
 mod lifecycle;
+#[cfg(test)]
+pub(crate) use lifecycle::run_again;
 pub use lifecycle::{resume_forever, take_due, Due, OpenRequest, Resume, TurnEnd, FAILED, REFUSED};
 
 const HOLDING_AFTER_SECS: i64 = 60;
@@ -677,7 +679,7 @@ pub struct AppTranscriptNotifier(pub SqlitePool);
 
 /// Adapters whose holding lines go to a chat, not to the app transcript.
 fn is_chat_adapter(adapter: &str) -> bool {
-    matches!(adapter, "slack" | "discord" | "telegram")
+    crate::chat::adapter::adapter_for(adapter).is_some()
 }
 
 #[async_trait]
@@ -696,31 +698,14 @@ impl ObligationNotifier for AppTranscriptNotifier {
     }
 }
 
-/// The session an obligation's chat lines are queued under: a Slack thread, a Telegram private
-/// chat, or a Discord channel or thread (a Discord thread is a channel of its own).
+/// The session an obligation's chat lines are queued under, as its messenger names it.
 fn chat_session(ob: &Obligation) -> Option<crate::chat::session::SessionKey> {
     let channel = ob
         .channel_id
         .as_deref()
         .filter(|channel| !channel.is_empty())?;
-    match ob.adapter.as_str() {
-        "slack" => Some(crate::chat::session::SessionKey::new(
-            "slack",
-            None::<String>,
-            channel,
-            ob.thread_id.clone(),
-            "owner",
-        )),
-        "telegram" => Some(crate::chat::telegram::Telegram::session(channel)),
-        "discord" => Some(crate::chat::session::SessionKey::new(
-            "discord",
-            None::<String>,
-            channel,
-            None::<String>,
-            "",
-        )),
-        _ => None,
-    }
+    let adapter = crate::chat::adapter::adapter_for(&ob.adapter)?;
+    Some(adapter.notice_session(channel, ob.thread_id.clone()))
 }
 
 /// Posts every obligation's holding and progress lines where its request came from: a Slack

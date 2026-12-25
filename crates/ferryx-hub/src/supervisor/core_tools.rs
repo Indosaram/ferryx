@@ -132,7 +132,8 @@ pub static TOOLS: &[CoreTool] = &[
         "Read what is remembered about the owner: matches of the query, or the newest."),
     tool!("supervisor_remind", "remind", true, ["text"],
         {"text": text(), "at": text(), "inSeconds": integer()},
-        "Remind the owner once, at a time or after a delay."),
+        "Remind the owner once, in this conversation, at `at` (RFC 3339, or a local wall time such \
+         as 2026-12-10 09:00 in his time zone) or after `inSeconds`."),
     tool!("supervisor_watch", "watch", true, ["title", "kind"],
         {"title": text(),
          "kind": json!({"type": "string",
@@ -141,11 +142,17 @@ pub static TOOLS: &[CoreTool] = &[
          "bodyContains": text(), "path": text(), "argv": texts(), "exitCode": integer(),
          "cwd": text(), "from": text(), "withinMinutes": integer(), "titleContains": text(),
          "everySeconds": integer(), "expiresInHours": integer()},
-        "Tell the owner when a condition becomes true."),
+        "Tell the owner once when a condition becomes true. Fields by kind: pr (repo owner/name, \
+         number, until merged|closed|ci_passed|ci_failed|ci_finished), url (url, status and/or \
+         bodyContains), file (absolute path; fires when it changes), command (argv without a \
+         shell, exitCode, optional absolute cwd), mail (from), calendar (withinMinutes, optional \
+         titleContains). everySeconds is 60 or more."),
     tool!("supervisor_schedule", "schedule", true, ["title", "cron"],
         {"title": text(), "cron": text(), "timezone": text(), "post": text(),
          "goal": json!({"type": "object"})},
-        "Run a recurring job: give either post (a message) or goal (a task)."),
+        "Run a recurring job (cron of five to seven fields): give either post (a message) or goal \
+         (title, requirements each with an inline | check:, optional project), registered for the \
+         owner at each run."),
     tool!("supervisor_jobs", "list_jobs", false, [], {"includeFinished": boolean()},
         "List reminders, watches and scheduled jobs."),
     tool!("supervisor_cancel_job", "cancel_job", true, ["jobId"], {"jobId": text()},
@@ -157,11 +164,13 @@ pub static TOOLS: &[CoreTool] = &[
         ["title", "start", "end"],
         {"title": text(), "start": text(), "end": text(), "allDay": boolean(),
          "location": text(), "description": text(), "connectionId": text()},
-        "Propose a calendar event for the owner to approve."),
+        "Propose a calendar event. Nothing is written: show the owner the event and its proposalId \
+         and ask him to approve it by replying with that id."),
     tool!("supervisor_calendar_decide", "calendar_decide", true, ["proposalId", "decision"],
         {"proposalId": text(),
          "decision": json!({"type": "string", "enum": ["approve", "decline"]})},
-        "Record the owner's decision on a proposed event."),
+        "Record the owner's decision on a proposed event, only after his own later message names \
+         that proposalId; never approve for him."),
 ];
 
 /// Which tools a turn may call.

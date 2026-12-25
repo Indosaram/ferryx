@@ -1773,7 +1773,7 @@ pub(super) async fn retry_self_check_line(
     let settings = &delivery.settings;
     let ready = async {
         if settings.env.contains_key("SLACK_BOT_TOKEN") {
-            let _ = super::chat_tokens::settle(ferryx_hub::chat_gate::SLACK).await;
+            let _ = super::chat_tokens::settle(ferryx_hub::chat::slack::PLATFORM).await;
         }
     };
     let pool = &launch.hub.pool;

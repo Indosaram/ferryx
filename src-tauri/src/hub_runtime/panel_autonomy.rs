@@ -1257,7 +1257,7 @@ pub(crate) mod tests {
 
         let admission = hand_over(
             &installed,
-            ferryx_hub::supervisor::ChannelProvider::Desktop,
+            ferryx_hub::supervisor::ChannelProvider::DESKTOP,
             ("local", "s1"),
             instruction,
         )
@@ -1303,7 +1303,7 @@ pub(crate) mod tests {
 
         let error = hand_over(
             &installed,
-            ferryx_hub::supervisor::ChannelProvider::Desktop,
+            ferryx_hub::supervisor::ChannelProvider::DESKTOP,
             ("local", "s1"),
             "  \n\t ",
         )

@@ -397,24 +397,10 @@ pub async fn serve(pool: SqlitePool) {
 
 /// Posts a collapse line into its conversation. It counts toward the cap like any post.
 async fn post_collapse(conversation: Conversation, text: String) -> Result<bool> {
-    #[cfg(feature = "hub-slack")]
-    if conversation.platform == "slack" {
-        let mut body = serde_json::json!({"channel": conversation.channel, "text": text});
-        if let Some(thread) = conversation.thread {
-            body["thread_ts"] = serde_json::json!(thread);
-        }
-        return keep(crate::chat::slack::call_method("chat.postMessage", body)).await;
-    }
-    #[cfg(feature = "hub-discord")]
-    if conversation.platform == "discord" {
-        return keep(crate::chat::discord::deliver(&conversation.channel, &text)).await;
-    }
-    #[cfg(feature = "hub-telegram")]
-    if conversation.platform == "telegram" {
-        return keep(crate::chat::telegram::deliver(&conversation.channel, &text)).await;
-    }
-    let _ = (conversation, text);
-    Ok(false)
+    let Some(adapter) = crate::chat::adapter::adapter_for(&conversation.platform) else {
+        return Ok(false);
+    };
+    keep(adapter.post_line(&conversation.channel, conversation.thread.as_deref(), &text)).await
 }
 
 #[cfg(feature = "hub-slack")]

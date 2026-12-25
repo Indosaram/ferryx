@@ -4,7 +4,7 @@ use super::*;
 fn a_submit_keeps_the_original_request_and_adds_the_follow_up() {
     let mut actor = ActorContext {
         principal: OWNER.into(),
-        source_adapter: ChannelProvider::Slack,
+        source_adapter: ChannelProvider::SLACK,
         source_message_id: "C1/2".into(),
         source_body: "project 폴더 밑에 있어".into(),
         original_body: Some("yakugaku에서 과거문 수집해줘".into()),

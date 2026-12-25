@@ -15,7 +15,7 @@ use super::{
     HarnessStreamEvent, HarnessTurnRequest, PermissionMode,
 };
 use crate::error::{HubError, Result};
-use crate::supervisor::core_agent::question_text;
+use crate::supervisor::core_agent::{question_text, AgentCore, CallLog, CoreChoice};
 use crate::supervisor::fap_host::CoreHost;
 use crate::supervisor::orchestration::{RunEnd, RunEvent, RunRequest};
 use crate::supervisor_chat::cancel::TurnCancelHandle;
@@ -30,6 +30,9 @@ struct Parked {
     request_id: String,
     prompt: Value,
     events: mpsc::Receiver<RunEvent>,
+    /// The run goes on once answered: its usage and its one model-call record.
+    run_id: String,
+    log: CallLog,
 }
 
 /// Parked threads by chat thread and harness.
@@ -82,6 +85,8 @@ fn answer(prompt: &Value, message: &str) -> Value {
 }
 
 pub(super) struct HostTurn<'a> {
+    /// Guards the run and records it.
+    pub core: &'a AgentCore,
     pub host: Arc<dyn CoreHost>,
     /// The folder of a turn with no workspace.
     pub cwd: &'a str,
@@ -124,6 +129,18 @@ fn key_env(name: Option<&str>) -> Vec<(String, String)> {
     }
 }
 
+/// The reply of a turn that was not run: the owner is the one reading it.
+fn held_reply(why: &str) -> CliExecutionOutcome {
+    CliExecutionOutcome::Completed {
+        reply: crate::locale::text(
+            &format!("실행을 시작하지 않았습니다: {why}"),
+            &format!("The run did not start: {why}"),
+        ),
+        exit_code: 0,
+        tool_calls: Vec::new(),
+    }
+}
+
 pub(super) async fn execute(
     turn: HostTurn<'_>,
     cancel: TurnCancelHandle,
@@ -138,47 +155,77 @@ pub(super) async fn execute(
     if waiting && !turn.images.is_empty() {
         return Err(HubError::message("an answer to a question cannot carry images"));
     }
+    let pinned = match turn.core.guarded(harness).await? {
+        Ok(model) => model,
+        Err(why) => {
+            if let Some(parked) = PARKED.with(|map| map.remove(&key)) {
+                close(host.as_ref(), &parked.thread).await;
+            }
+            return Ok(held_reply(&why));
+        }
+    };
     let deadline = tokio::time::Instant::now() + req.timeout;
-    let (mut events, mut thread) = match PARKED.with(|map| map.remove(&key)) {
+    let (mut events, mut thread, run_id, mut log) = match PARKED.with(|map| map.remove(&key)) {
         Some(parked) => {
             let said = answer(&parked.prompt, &req.prompt);
             if let Err(error) = host.answer(&parked.thread, &parked.request_id, said).await {
                 close(host.as_ref(), &parked.thread).await;
+                parked.log.end("failed").await;
                 return Err(error);
             }
-            (parked.events, Some(parked.thread))
+            (parked.events, Some(parked.thread), parked.run_id, parked.log)
         }
         None => {
-    let model = match turn.model {
-        Some(model) => Some(model),
-        None => host.default_model(harness).await,
-    };
-    let prompt = match req.system_context.as_deref() {
-        Some(context) if !context.trim().is_empty() => format!("{context}\n\n{}", req.prompt),
-        _ => req.prompt.clone(),
-    };
-    let mut events = host
-        .run(RunRequest {
-            run_id: req.turn_id.clone(),
-            harness_id: harness.to_owned(),
-            model,
-            cwd: req
-                .workspace_path
-                .clone()
-                .unwrap_or_else(|| turn.cwd.to_owned()),
-            prompt,
-            thread: None,
-            image_paths: turn
-                .images
-                .iter()
-                .map(|path| path.to_string_lossy().into_owned())
-                .collect(),
-            env: key_env(turn.byok_env_var),
-            permission: turn.kind.preset(turn.permission),
-            effort: req.effort_override.clone(),
-        })
-        .await?;
-            (events, None)
+            let model = match pinned.or(turn.model) {
+                Some(model) => Some(model),
+                None => host.default_model(harness).await,
+            };
+            let prompt = match req.system_context.as_deref() {
+                Some(context) if !context.trim().is_empty() => {
+                    format!("{context}\n\n{}", req.prompt)
+                }
+                _ => req.prompt.clone(),
+            };
+            let mut log = turn.core.call_log(
+                crate::usage::current_role().unwrap_or("conversation"),
+                &prompt,
+            );
+            log.ran_on(&CoreChoice {
+                harness: harness.to_owned(),
+                model: model.clone(),
+            });
+            let started = host
+                .run(RunRequest {
+                    run_id: req.turn_id.clone(),
+                    harness_id: harness.to_owned(),
+                    model,
+                    cwd: req
+                        .workspace_path
+                        .clone()
+                        .unwrap_or_else(|| turn.cwd.to_owned()),
+                    prompt,
+                    thread: None,
+                    image_paths: turn
+                        .images
+                        .iter()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .collect(),
+                    env: key_env(turn.byok_env_var),
+                    permission: turn.kind.preset(turn.permission),
+                    effort: req.effort_override.clone(),
+                })
+                .await;
+            match started {
+                Ok(events) => (events, None, req.turn_id.clone(), log),
+                Err(error) => {
+                    log.end("failed").await;
+                    turn.core.observe_failed(harness, &error.to_string()).await;
+                    return match turn.core.guarded(harness).await? {
+                        Err(why) => Ok(held_reply(&why)),
+                        Ok(_) => Err(error),
+                    };
+                }
+            }
         }
     };
     let mut forward = Forward {
@@ -201,16 +248,19 @@ pub(super) async fn execute(
         };
     }
     let Some(thread) = thread else {
+        log.end("failed").await;
         return Err(HubError::message(format!(
             "harness '{harness}' did not start a thread"
         )));
     };
     let mut asked = None;
+    let mut timed_out = false;
     // `None` once the owner or the hub stopped the turn.
     let outcome: Option<Result<String>> = loop {
         let event = tokio::select! {
             () = &mut stopped => break None,
             () = tokio::time::sleep_until(deadline) => {
+                timed_out = true;
                 break Some(Err(HubError::message(format!(
                     "harness '{harness}' timed out after {}s",
                     req.timeout.as_secs()
@@ -223,15 +273,44 @@ pub(super) async fn execute(
                 break match end {
                     RunEnd::Succeeded { response } => Some(Ok(response)),
                     RunEnd::Stopped => None,
-                    RunEnd::Failed { code, message } => Some(Err(HubError::message(format!(
-                        "harness '{harness}' failed ({code}): {message}"
-                    )))),
+                    RunEnd::Failed { code, message } => {
+                        turn.core.observe_failed(harness, &message).await;
+                        Some(Err(HubError::message(format!(
+                            "harness '{harness}' failed ({code}): {message}"
+                        ))))
+                    }
                 };
             }
             Some(RunEvent::NeedsAnswer { request_id, prompt }) => {
+                // A spend offer is never put to the owner.
+                match crate::spend_guard::observe_question(
+                    turn.core.pool(),
+                    harness,
+                    &request_id,
+                    &prompt,
+                )
+                .await
+                {
+                    Ok(None) => {}
+                    Ok(Some(refusal)) => {
+                        break Some(Err(HubError::message(refusal.message())));
+                    }
+                    Err(error) => break Some(Err(error)),
+                }
                 let text = question_text(&prompt);
                 asked = Some((request_id, prompt));
                 break Some(Ok(text));
+            }
+            Some(RunEvent::Usage { tokens }) => {
+                log.used(tokens);
+                let recorded = crate::supervisor::usage_limits::record_usage(
+                    turn.core.pool(),
+                    &run_id,
+                    tokens,
+                );
+                if let Err(error) = recorded.await {
+                    tracing::warn!(%error, "the chat turn's usage was not recorded");
+                }
             }
             Some(event) => forward.take(event),
             None => {
@@ -249,11 +328,22 @@ pub(super) async fn execute(
                 request_id,
                 prompt,
                 events,
+                run_id,
+                log,
             };
             park(host, key, parked, turn.idle);
         }
-        // Closing also stops a turn that is still running.
-        None => close(host.as_ref(), &thread).await,
+        None => {
+            log.end(match &outcome {
+                Some(Ok(_)) => "ok",
+                Some(Err(_)) if timed_out => "timeout",
+                Some(Err(_)) => "failed",
+                None => "cancelled",
+            })
+            .await;
+            // Closing also stops a turn that is still running.
+            close(host.as_ref(), &thread).await;
+        }
     }
     let tool_calls = forward.tool_calls();
     match outcome {

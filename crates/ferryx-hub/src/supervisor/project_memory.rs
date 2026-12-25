@@ -583,7 +583,7 @@ mod project_items_tests {
             _text: &str,
         ) -> Result<
             crate::supervisor::memory::IngestOutcome,
-            crate::meta::mhc_fault::SupervisorFault,
+            crate::supervisor::fault::SupervisorFault,
         > {
             Ok(crate::supervisor::memory::IngestOutcome::Duplicate)
         }
@@ -595,7 +595,7 @@ mod project_items_tests {
         let fixture = fixture().await;
         let context = RequestContext {
             principal: OWNER.into(),
-            adapter: crate::supervisor::ChannelProvider::Cli,
+            adapter: crate::supervisor::ChannelProvider::CLI,
             channel_binding_id: None,
             control: None,
             memory: Some(std::sync::Arc::new(PersistingMemory)

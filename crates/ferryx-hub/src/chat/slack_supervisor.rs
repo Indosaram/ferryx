@@ -15,7 +15,7 @@
 //!   supervisor identity (`slack:<team>:<user>`). A non-owner or an unbound channel returns
 //!   `None`: no goal, no learned fact.
 //! - The conversation may call the typed work tools. The shared chat tools
-//!   ([`super::telegram::ChatWorkTools`]) answer them with the actor of the Slack turn in
+//!   ([`super::work_tools::ChatWorkTools`]) answer them with the actor of the Slack turn in
 //!   flight for that scope, never with anything the model supplied.
 //! - Owner learning is recorded separately: only the owner's own text (no forwarded block,
 //!   no quoted thread root, no attachment contents) is appended to the owner-message log, once

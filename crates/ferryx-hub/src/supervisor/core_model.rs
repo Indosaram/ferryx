@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use super::core_agent::{self, SupervisorCore, TURN_TIMED_OUT};
 use crate::error::{HubError, Result};
 use crate::lanes::kibitzer::ModelTurn;
-use crate::meta::mhc_fault::{TurnContext, TurnFault};
+use crate::supervisor::fault::{TurnContext, TurnFault};
 
 /// How long the judge's model turn may run when its caller names no deadline.
 pub const JUDGE_DEADLINE: Duration = Duration::from_secs(10 * 60);
@@ -36,11 +36,15 @@ impl ModelTurn for CoreModel {
     async fn complete_typed(
         &self,
         prompt: &str,
-        _context: TurnContext,
+        context: TurnContext,
         deadline: Option<Duration>,
     ) -> std::result::Result<String, TurnFault> {
-        self.core
-            .decide(prompt, deadline.unwrap_or(self.deadline))
+        let role = match context {
+            TurnContext::Fresh => "convergence",
+            TurnContext::Retained => "decision",
+        };
+        let judgment = self.core.decide(prompt, deadline.unwrap_or(self.deadline));
+        crate::usage::with_role(role, judgment)
             .await
             .map_err(|error| match error {
                 HubError::Agent {
@@ -53,6 +57,20 @@ impl ModelTurn for CoreModel {
 
     fn is_supervisor_engine(&self) -> bool {
         true
+    }
+}
+
+/// The core as it is at the time of each call, for a holder built before the core starts.
+pub struct InstalledModel;
+
+#[async_trait]
+impl ModelTurn for InstalledModel {
+    async fn complete(&self, prompt: &str) -> Result<String> {
+        let model = configured_model().ok_or_else(|| HubError::Agent {
+            code: core_agent::CORE_STOPPED,
+            message: "the supervisor core is not running".to_owned(),
+        })?;
+        model.complete(prompt).await
     }
 }
 

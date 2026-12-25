@@ -296,7 +296,6 @@ pub struct Dispatcher {
     /// Terminal agents on this machine and paired hosts.
     pty: Arc<dyn WorkerTransport>,
     /// Native mhc worker sessions, when an engine for them is wired.
-    mhc: Option<Arc<dyn WorkerTransport>>,
     launcher: Arc<dyn TaskLauncher>,
     /// The host id this dispatcher can launch panes on (`launch_pane` has no host argument).
     local_host_id: String,
@@ -341,7 +340,6 @@ impl Dispatcher {
             runtime,
             control,
             settle_watch: SettleWatch::default(),
-            mhc: None,
             launcher,
             local_host_id: local_host_id.into(),
             rescan: DISPATCH_RESCAN,
@@ -392,13 +390,6 @@ impl Dispatcher {
     /// Delivers to terminal agents through `worker` instead of the default [`PtyWorker`].
     pub fn with_pty_worker(mut self, worker: Arc<dyn WorkerTransport>) -> Self {
         self.pty = worker;
-        self
-    }
-
-    /// Delivers to native mhc worker sessions through `worker`. Without one, an mhc binding is
-    /// held [`MHC_WORKER_UNAVAILABLE`].
-    pub fn with_mhc_worker(mut self, worker: Arc<dyn WorkerTransport>) -> Self {
-        self.mhc = Some(worker);
         self
     }
 
@@ -924,9 +915,6 @@ impl Dispatcher {
     ///   that is not a live session of this daemon holds a `running` goal degraded with
     ///   [`PTY_RUN_LOST`]. A census whose session list cannot be read holds nothing: the
     ///   observer still covers a live pane.
-    ///
-    /// Native mhc worker runs are not reattached here: no daemon wires an mhc worker yet
-    /// (`with_mhc_worker` is test-only), and that wiring must add its own census.
     pub async fn census_started_runs(&self) -> usize {
         let sql = format!(
             "SELECT {} FROM supervisor_dispatches d
@@ -1242,16 +1230,8 @@ impl Dispatcher {
         if let Some((to, detail)) = self.grant_hold(goal, &binding).await? {
             return self.hold_claimed(claimed, to, detail).await;
         }
-        let transport = match binding.kind {
-            ExecutionKind::Pty => Arc::clone(&self.pty),
-            ExecutionKind::Mhc => match &self.mhc {
-                Some(mhc) => Arc::clone(mhc),
-                None => {
-                    let detail = format!("{MHC_WORKER_UNAVAILABLE}: no native mhc worker is wired to this dispatcher");
-                    return self.hold_claimed(claimed, RunState::Degraded, detail).await;
-                }
-            },
-        };
+        // [`Self::grant_hold`] holds every binding that is not a terminal agent.
+        let transport = Arc::clone(&self.pty);
         // The last check; the transmit follows with no other await in between.
         let host = (binding.host_id != self.local_host_id).then_some(binding.host_id.as_str());
         let send = WorkerSend {
@@ -1305,13 +1285,11 @@ impl Dispatcher {
         goal: &SupervisorGoal,
         binding: &ExecutionBinding,
     ) -> Result<Option<(RunState, String)>, SupervisorError> {
-        if binding.kind == ExecutionKind::Mhc
-            && (self.mhc.is_none() || binding.provider_session_id.is_none())
-        {
+        if binding.kind == ExecutionKind::Mhc {
             return Ok(Some((
                 RunState::Degraded,
                 format!(
-                    "{MHC_WORKER_UNAVAILABLE}: no native mhc worker session is wired to this dispatcher"
+                    "{MHC_WORKER_UNAVAILABLE}: no transport serves a native worker session"
                 ),
             )));
         }

@@ -704,18 +704,16 @@ mod slack {
     use crate::chat::owner_turn::{Conversation, TEST_CONVERSATION};
     use crate::chat::slack::with_test_api;
     use crate::chat::slack_supervisor::route;
-    use crate::chat::telegram::ChatWorkTools;
+    use crate::chat::work_tools::ChatWorkTools;
     use crate::chat::slack_turn::{admit, handle, known_thread, AllowBots, SlackTurnConfig};
     use crate::chat::slack_web::mock::{serve_scripted, Calls};
     use crate::supervisor::scope::ConversationScope;
     use crate::supervisor::work_call::{WorkToolCall, WorkToolHandler, WorkToolRequest, WorkerPreference};
-    use crate::meta::omo_client::OmoClientConfig;
     use crate::supervisor::admission::SUPERVISOR_GOAL_LIVE;
     use crate::supervisor::{bind_project_host, create_project, ensure_identity};
 
     pub(super) fn config() -> SlackTurnConfig {
         SlackTurnConfig {
-            omo: OmoClientConfig::new("ws://127.0.0.1:9"),
             allowed_users: vec!["UOWNER".into()],
             free_channels: Vec::new(),
             allowed_channels: Vec::new(),
@@ -1032,9 +1030,9 @@ mod slack {
             status_ts: Some(ts.into()),
             text: "deploy it".into(),
         };
-        let never_acknowledged = || -> crate::Result<crate::meta::omo_client::TurnOutcome> {
+        let never_acknowledged = || -> crate::Result<crate::chat::turn_outcome::TurnOutcome> {
             Err(crate::HubError::message(
-                crate::meta::omo_client::TURN_START_ACK_TIMEOUT,
+                crate::chat::turn_outcome::TURN_START_ACK_TIMEOUT,
             ))
         };
         assert!(matches!(
@@ -1073,14 +1071,14 @@ async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
     let app_turn = CoreAppTurn {
         core,
         pool: pool.clone(),
-        adapter: ChannelProvider::Desktop,
+        adapter: ChannelProvider::DESKTOP,
         input: input.clone(),
     };
     let done = converse(
         &Converse {
             pool: &pool,
             engine: &app_turn,
-            adapter: ChannelProvider::Desktop,
+            adapter: ChannelProvider::DESKTOP,
             rules: None,
             flights: &flights,
             now: &now,

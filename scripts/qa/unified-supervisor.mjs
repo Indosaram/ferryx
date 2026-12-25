@@ -14,7 +14,7 @@
 //
 // Contracts: assertions decide PASS, never log text; a scenario that is only
 // registered reports NOT_IMPLEMENTED; production paths (~/.ferryx, any
-// hub.sqlite, Ferryx/mhc app-data, XDG and daemon runtime roots, symlinked or
+// hub.sqlite, Ferryx app-data, XDG and daemon runtime roots, symlinked or
 // not) and missing config fields are refused before anything is written; a
 // dataRoot/memoryRoot holding foreign state is refused; an evidence directory
 // from a prior run is refused unless --force-evidence moves it aside; a run is
@@ -39,7 +39,7 @@ import { NONCE_ENV, NONCE_FILE, selfTest } from './unified-supervisor/self-test.
 const SCRIPT = fileURLToPath(import.meta.url);
 const QA_DIR = join(dirname(SCRIPT), 'unified-supervisor');
 const REPO_ROOT = resolve(dirname(SCRIPT), '..', '..');
-const SCRIPTS = [SCRIPT, ...['harness.mjs', 'scenarios.mjs', 'mhc.mjs', 'memory-usage.mjs', 'surfaces.mjs', 'self-test.mjs', 'self-test-units.mjs', 'fixture-sleeper.mjs', 'fixture-worker.mjs', 'fixture-mhc-filter.mjs', 'real-autonomy.mjs', 'f1-acceptance.mjs', 'f1-host-agent.mjs', 'f1-host-helper.mjs', 'f1-isolation-check.mjs', 'f1-agent-link.mjs', 'f1-link-units.mjs', 'f1-pane.mjs', 'f1-process-identity.mjs', 'f1-exit-watch.mjs', 'f1-namespace-units.mjs', 'f1-pid-isolate.sh', 'config.schema.json'].map((name) => join(QA_DIR, name))];
+const SCRIPTS = [SCRIPT, ...['harness.mjs', 'scenarios.mjs', 'lane-oversight.mjs', 'self-test.mjs', 'self-test-units.mjs', 'fixture-sleeper.mjs', 'fixture-worker.mjs', 'f1-acceptance.mjs', 'f1-host-agent.mjs', 'f1-host-helper.mjs', 'f1-isolation-check.mjs', 'f1-agent-link.mjs', 'f1-link-units.mjs', 'f1-pane.mjs', 'f1-process-identity.mjs', 'f1-exit-watch.mjs', 'f1-namespace-units.mjs', 'f1-pid-isolate.sh', 'config.schema.json'].map((name) => join(QA_DIR, name))];
 const USAGE = 'usage: bun scripts/qa/unified-supervisor.mjs (--scenario NAME | --all | --self-test | --cleanup) [--config <json>] --evidence <dir> [--force-evidence] [--force-owner]';
 
 export function writeOut(stream, text) {

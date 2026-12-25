@@ -154,7 +154,7 @@ impl Split {
         let request = AdmitRequest {
             supervisor_id: self.supervisor_id.clone(),
             owner_principal: OWNER.into(),
-            source_adapter: ChannelProvider::Desktop,
+            source_adapter: ChannelProvider::DESKTOP,
             source_message_id: message.into(),
             body: "Add both halves".into(),
             project_id: self.project_id.clone(),

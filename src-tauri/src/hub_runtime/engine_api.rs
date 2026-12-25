@@ -12,7 +12,7 @@ pub const SUPERVISOR_ENGINE_CAPABILITY: &str = "supervisorEngineV1";
 #[derive(Debug, thiserror::Error)]
 pub enum SupervisorEngineError {
     #[error("{0}")]
-    Fault(ferryx_hub::meta::mhc_fault::SupervisorFault),
+    Fault(ferryx_hub::supervisor::fault::SupervisorFault),
     /// The hub database is not open yet, so an assessment could not be recorded.
     #[error("the supervisor hub is not open in this daemon")]
     Unavailable,
@@ -54,10 +54,10 @@ impl SupervisorCaller {
         use ferryx_hub::supervisor::ChannelProvider;
         match self {
             // A standby's owner works at that machine's desktop app.
-            Self::Desktop | Self::Peer { .. } => ChannelProvider::Desktop,
-            Self::Cli => ChannelProvider::Cli,
-            Self::Mcp => ChannelProvider::Mcp,
-            Self::Remote { .. } => ChannelProvider::Phone,
+            Self::Desktop | Self::Peer { .. } => ChannelProvider::DESKTOP,
+            Self::Cli => ChannelProvider::CLI,
+            Self::Mcp => ChannelProvider::MCP,
+            Self::Remote { .. } => ChannelProvider::PHONE,
         }
     }
 
@@ -109,7 +109,7 @@ pub(super) async fn engine_view(
     use ferryx_hub::supervisor::core_model::{CoreModel, JUDGE_DEADLINE};
     let Some(core) = installed else {
         return Err(SupervisorEngineError::Fault(
-            ferryx_hub::meta::mhc_fault::SupervisorFault::not_running(
+            ferryx_hub::supervisor::fault::SupervisorFault::not_running(
                 "the supervisor core is not running in this daemon",
             ),
         ));

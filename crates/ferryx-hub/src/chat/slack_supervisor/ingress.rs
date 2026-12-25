@@ -91,7 +91,7 @@ pub async fn try_handle(
         &routed.principal,
         &OwnerChannel {
             channel_key: format!("slack:{}", admitted.channel).into(),
-            adapter: ChannelProvider::Slack,
+            adapter: ChannelProvider::SLACK,
             owner_authored: true,
         },
         &admitted.key,
@@ -102,7 +102,7 @@ pub async fn try_handle(
     .await;
     let channel = OwnerChannel {
         channel_key: routed.scope.channel_key.clone().into(),
-        adapter: ChannelProvider::Slack,
+        adapter: ChannelProvider::SLACK,
         owner_authored: true,
     };
     let origin = TurnOrigin {
@@ -180,7 +180,7 @@ pub async fn try_handle(
         crate::supervisor::memory::queue_owner_text(
             pool,
             &routed.principal,
-            ChannelProvider::Slack,
+            ChannelProvider::SLACK,
             &routed.source_message_id,
             routed.project_id.as_deref(),
             &owner_text,
@@ -207,6 +207,8 @@ pub async fn try_handle(
             Ok(_) = cancel.wait_for(|stop| *stop) => Err(STOPPED.to_owned()),
         }
     });
+    // In the session's scope, so the core names its thread for `/omo-steer`.
+    let converse = super::turns::scope(storage_key.clone(), converse);
     let (reply, ()) = tokio::join!(converse, learn);
     drop(registration);
     let record = guard.record();
@@ -242,7 +244,7 @@ pub async fn try_handle(
         Ok(text) => super::slack_turn::outgoing_text(text),
         Err(error) => {
             tracing::warn!(%error, "supervisor conversation turn failed");
-            crate::meta::omo_client::owner_failure_text(error)
+            crate::chat::turn_outcome::owner_failure_text(error)
         }
     };
     let (model, claims) = super::report_claims::strip_reply(&model);
@@ -251,7 +253,7 @@ pub async fn try_handle(
         &routed.principal,
         &model,
         record,
-        ChannelProvider::Slack,
+        ChannelProvider::SLACK,
         admitted
             .reply_thread
             .as_deref()
@@ -319,7 +321,7 @@ fn slack_reply(answer: Result<String, String>) -> Result<Reply, Failure> {
             Ok(Reply { text, silent })
         }
         Err(error) => {
-            let notice = crate::meta::omo_client::owner_failure_text(&error);
+            let notice = crate::chat::turn_outcome::owner_failure_text(&error);
             Err(Failure { error, notice })
         }
     }
@@ -335,7 +337,7 @@ fn exchange<'a>(
     let thread_id = admitted.reply_thread.as_deref();
     Exchange {
         pool,
-        adapter: ChannelProvider::Slack,
+        adapter: ChannelProvider::SLACK,
         conversation_id: admitted.channel.clone(),
         source_message_id: source_message_id.to_owned(),
         channel_id: Some(&admitted.channel),
@@ -489,7 +491,7 @@ pub(crate) async fn run_dashboard(
     let storage_key = key.storage_key();
     let exchange = Exchange {
         pool,
-        adapter: ChannelProvider::Desktop,
+        adapter: ChannelProvider::DESKTOP,
         conversation_id: crate::supervisor::app_work::APP_CHANNEL.to_owned(),
         source_message_id: request_id.to_owned(),
         channel_id: None,
@@ -563,7 +565,7 @@ async fn dashboard_turn(
         &owner,
         &answer.text,
         guard.record(),
-        ChannelProvider::Desktop,
+        ChannelProvider::DESKTOP,
         None,
     )
     .await;
@@ -589,21 +591,15 @@ pub async fn refuse_without_engine(pool: &SqlitePool, admitted: &Admitted) -> bo
     true
 }
 
-/// The owner's message the supervisor cannot take on this path: a slash-command turn.
-pub const OWNER_SLASH_NOTICE: &str = "SUPERVISOR_OWNER_ROUTE: your messages are answered by your supervisor, and a slash-command turn does not reach it, so nothing was started. Send it as a DM, or mention the bot in a thread.";
-
 /// The owner's message on a hub that has no supervisor owner for him.
 pub const OWNER_NOT_SET_UP_NOTICE: &str = "SUPERVISOR_NOT_SET_UP: your messages are answered by your supervisor, but this hub has no supervisor owner for you yet, so nothing was started. Run `ferryx hub setup` (or the desktop Supervisor setup) first.";
 
 /// Answers the owner's message that no supervisor route took ([`route_owner`] read it as not
-/// the supervisor's: a slash-command turn has no event, or no supervisor owner principal
-/// matches him) with a typed notice in its thread. omo never answers the owner.
+/// the supervisor's: no supervisor owner principal matches him) with the setup notice in its
+/// thread. The owner's slash-command turns do not come here: they start in his supervisor
+/// conversation.
 pub async fn refuse_owner_route(pool: &SqlitePool, admitted: &Admitted) {
-    let team = team_of(admitted);
-    let notice = match owner_principal(pool, team.as_deref(), &admitted.user).await {
-        Some(_) => OWNER_SLASH_NOTICE,
-        None => OWNER_NOT_SET_UP_NOTICE,
-    };
+    let notice = OWNER_NOT_SET_UP_NOTICE;
     let storage_key = admitted.key.storage_key();
     persist_session(pool, &admitted.key).await;
     if let Err(error) = super::transcript::record(pool, &storage_key, "assistant", notice).await {

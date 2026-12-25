@@ -269,9 +269,8 @@ pub fn is_ordinary_question(body: &str) -> bool {
 }
 
 /// A conversational message never launches anything. With a `submit_work` call attached, the
-/// message is admitted like [`submit_work`]. When `engine_corrects` (the engine advertised
-/// [`crate::meta::mhc_profile::WORK_CORRECT_CAPABILITY`], so it can send the follow-up to the
-/// running goal as `correct`), a submit in a thread whose goal still runs is refused
+/// message is admitted like [`submit_work`]. When `engine_corrects` (the turn can send the follow-up
+/// to the running goal as `correct`), a submit in a thread whose goal still runs is refused
 /// [`SUPERVISOR_GOAL_LIVE`]; without it the follow-up is admitted as new work.
 pub async fn handle_message(
     pool: &SqlitePool,

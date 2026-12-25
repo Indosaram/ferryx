@@ -65,7 +65,7 @@ async fn file_pool() -> SqlitePool {
 async fn admit(pool: &SqlitePool, message_id: &str) -> String {
     let actor = ActorContext {
         principal: OWNER.into(),
-        source_adapter: ChannelProvider::Slack,
+        source_adapter: ChannelProvider::SLACK,
         source_message_id: message_id.into(),
         source_body: "Create result.txt containing READY. Run the verifier.".into(),
         original_body: None,

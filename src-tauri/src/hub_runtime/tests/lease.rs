@@ -534,7 +534,7 @@ async fn a_forwarded_worker_report_matches_the_binding_under_the_senders_host_ke
     let request = sv::AdmitRequest {
         supervisor_id: identity.supervisor_id.clone(),
         owner_principal: owner.into(),
-        source_adapter: sv::ChannelProvider::Desktop,
+        source_adapter: sv::ChannelProvider::DESKTOP,
         source_message_id: "qa-remote-1".into(),
         body: "Create result.txt containing READY.".into(),
         project_id: project.project_id.clone(),

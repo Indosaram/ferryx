@@ -1,5 +1,5 @@
 //! A watchdog that does not use the supervisor's core: it tells the owner once when the core
-//! stops and once when it is back, and sends the usage warnings. What the owner was told is kept
+//! stops and once when it is back, and sends the usage warnings and the spend guard's lines. What the owner was told is kept
 //! in `hub_meta`, so a restart neither repeats nor loses a line.
 
 use std::time::Duration;
@@ -119,6 +119,9 @@ pub async fn serve(pool: SqlitePool, owner_session: String) {
             super::usage_limits::warn_near_limits(&pool, &owner_session, now).await
         {
             tracing::warn!(%error, "usage limits were not checked");
+        }
+        if let Err(error) = crate::spend_guard::send_notices(&pool, &owner_session).await {
+            tracing::warn!(%error, "the reasons runs did not start were not sent");
         }
     }
 }

@@ -9,7 +9,7 @@
 //!   refused where the hub dispatches them (`app_work::hub_event_tool`), and a submit is admitted
 //!   held in `awaiting_owner` whatever its scope (`app_work::HUB_EVENT_NEEDS_OWNER`).
 //! - The actor of a system turn is the installation's owner ([`admission::installation_owner`]),
-//!   with adapter [`ChannelProvider::System`], source id `system:<turn request id>` and the event
+//!   with adapter [`ChannelProvider::SYSTEM`], source id `system:<turn request id>` and the event
 //!   text as its body.
 //! - The event text is the hub's, not the owner's, so it never hands over, pauses or resumes a
 //!   session and never answers or asks a project question.
@@ -48,7 +48,7 @@ pub const SYSTEM_TURN_SOURCE: &str = "system_turn";
 
 pub(crate) const SYSTEM_TURNS: OwnerChannel = OwnerChannel {
     channel_key: std::borrow::Cow::Borrowed(SYSTEM_CHANNEL),
-    adapter: ChannelProvider::System,
+    adapter: ChannelProvider::SYSTEM,
     owner_authored: false,
 };
 
@@ -883,7 +883,7 @@ pub(crate) mod tests {
                 crate::supervisor::SupervisorRuntime::of_test_thread(),
             )),
         );
-        tools.register(WorkScopeKind::Slack, other_handler.clone());
+        tools.register(WorkScopeKind::Chat, other_handler.clone());
         let submit = WorkToolCall::Submit {
             title: "ship it".into(),
             requirements: vec!["tests pass | check: command [\"cargo\",\"test\"]".into()],

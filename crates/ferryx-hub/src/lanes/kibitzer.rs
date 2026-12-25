@@ -173,7 +173,8 @@ pub async fn ensure_lead(pool: &SqlitePool, lead: &str) -> Result<()> {
     Ok(())
 }
 
-/// One mhc RPC turn. The production backend is `meta::backend::RpcModel`.
+/// One model turn. The production backends are in `supervisor::core_model` and
+/// `supervisor::restricted`.
 #[async_trait]
 pub trait ModelTurn: Send + Sync {
     async fn complete(&self, prompt: &str) -> Result<String>;
@@ -191,7 +192,7 @@ pub trait ModelTurn: Send + Sync {
     }
 
     /// Typed turn for the supervisor judge. A backend that can name its failure (the retained
-    /// mhc supervisor) returns [`TurnFault::Supervisor`](crate::meta::mhc_fault::TurnFault) and
+    /// mhc supervisor) returns [`TurnFault::Supervisor`](crate::supervisor::fault::TurnFault) and
     /// honors `context`; the default runs [`Self::complete`] and reports a legacy error.
     ///
     /// `deadline` bounds the whole call. It is the callee's to enforce: a caller that drops the
@@ -199,10 +200,10 @@ pub trait ModelTurn: Send + Sync {
     async fn complete_typed(
         &self,
         prompt: &str,
-        context: crate::meta::mhc_fault::TurnContext,
+        context: crate::supervisor::fault::TurnContext,
         deadline: Option<std::time::Duration>,
-    ) -> std::result::Result<String, crate::meta::mhc_fault::TurnFault> {
-        use crate::meta::mhc_fault::TurnFault;
+    ) -> std::result::Result<String, crate::supervisor::fault::TurnFault> {
+        use crate::supervisor::fault::TurnFault;
         let _ = context;
         let turn = self.complete(prompt);
         match deadline {

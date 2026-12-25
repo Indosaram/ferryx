@@ -398,24 +398,90 @@ impl RunState {
     }
 }
 
-supervisor_enum!(
-    /// Channel provider of a binding, and the source adapter of an admitted request. `import`
-    /// is only an owner-memory provenance adapter (owner turns imported from earlier agent
-    /// sessions, migration 0045); no binding or request carries it. `system` is the adapter of
-    /// work the hub admits itself (migration 0074); a request or memory source may carry it,
-    /// a binding or clarification never does.
-    ChannelProvider, "channel provider", {
-        Slack => "slack",
-        Discord => "discord",
-        Desktop => "desktop",
-        Phone => "phone",
-        Cli => "cli",
-        Mcp => "mcp",
-        Import => "import",
-        Telegram => "telegram",
-        System => "system",
+/// Channel provider of a binding, and the source adapter of an admitted request: the stored id
+/// of a messenger in the adapter table ([`crate::chat::adapter`]), or one of the internal
+/// sources below. Serde uses the same string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(into = "&'static str", try_from = "String")]
+pub struct ChannelProvider(&'static str);
+
+impl ChannelProvider {
+    pub const DESKTOP: Self = Self("desktop");
+    pub const PHONE: Self = Self("phone");
+    pub const CLI: Self = Self("cli");
+    pub const MCP: Self = Self("mcp");
+    /// Only an owner-memory provenance adapter (owner turns imported from earlier agent
+    /// sessions, migration 0045); no binding or request carries it.
+    pub const IMPORT: Self = Self("import");
+    /// Work the hub admits itself (migration 0074); a request or memory source may carry it, a
+    /// binding or clarification never does.
+    pub const SYSTEM: Self = Self("system");
+
+    const INTERNAL: [Self; 6] = [
+        Self::DESKTOP,
+        Self::PHONE,
+        Self::CLI,
+        Self::MCP,
+        Self::IMPORT,
+        Self::SYSTEM,
+    ];
+
+    /// The id a messenger adapter declares; it is known once the adapter is in the table.
+    pub(crate) const fn messenger(id: &'static str) -> Self {
+        Self(id)
     }
-);
+
+    /// Every known provider.
+    pub fn all() -> impl Iterator<Item = Self> {
+        Self::INTERNAL.into_iter().chain(
+            crate::chat::adapter::ADAPTERS
+                .iter()
+                .map(|adapter| adapter.provider()),
+        )
+    }
+
+    /// Whether this is a messenger's conversation rather than an internal source.
+    pub fn is_messenger(self) -> bool {
+        !Self::INTERNAL.contains(&self)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        self.0
+    }
+}
+
+impl std::fmt::Display for ChannelProvider {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl FromStr for ChannelProvider {
+    type Err = SupervisorError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::all()
+            .find(|provider| provider.0 == text)
+            .ok_or_else(|| SupervisorError::Unknown {
+                kind: "channel provider",
+                value: text.to_owned(),
+            })
+    }
+}
+
+impl TryFrom<String> for ChannelProvider {
+    type Error = SupervisorError;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        text.parse()
+    }
+}
+
+impl From<ChannelProvider> for &'static str {
+    fn from(provider: ChannelProvider) -> Self {
+        provider.0
+    }
+}
 
 // `ExecutionKind` is defined in `ferryx_hub_proto::supervisor` and re-exported above.
 
@@ -965,6 +1031,7 @@ pub mod handover;
 pub mod health;
 pub mod hold;
 pub mod lane_admission;
+pub mod fault;
 pub mod instructions;
 pub mod lane_launch;
 pub mod legacy_profile;
@@ -992,6 +1059,7 @@ pub mod receipts;
 pub mod recovery;
 pub mod reference_docs;
 pub mod request;
+pub mod restricted;
 pub mod role_health;
 pub mod rules;
 pub mod run_queue;

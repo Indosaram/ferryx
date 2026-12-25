@@ -10,7 +10,8 @@ use tokio::sync::watch;
 struct Entry {
     channel: String,
     thread_id: Option<String>,
-    turn_id: Option<String>,
+    /// Set for a turn with the owner's rights.
+    owners: bool,
     cancel: watch::Sender<bool>,
     generation: u64,
     /// Tests share this registry; [`stop_all`] of one test must not end another's turn.
@@ -57,7 +58,7 @@ pub fn begin(key: &str, channel: &str) -> TurnGuard {
         Entry {
             channel: channel.to_owned(),
             thread_id: None,
-            turn_id: None,
+            owners: false,
             cancel,
             generation,
             #[cfg(test)]
@@ -79,11 +80,11 @@ pub fn current_key() -> Option<String> {
     CURRENT.try_with(Clone::clone).ok()
 }
 
-/// The engine accepted the turn: these ids are what `turn/interrupt` and `turn/steer` name.
-pub fn started(key: &str, thread_id: &str, turn_id: &str) {
+/// The harness accepted the turn: its thread is what `/omo-steer` names.
+pub fn started(key: &str, thread_id: &str, owners: bool) {
     if let Some(entry) = turns().lock().expect("turn registry").1.get_mut(key) {
         entry.thread_id = Some(thread_id.to_owned());
-        entry.turn_id = Some(turn_id.to_owned()).filter(|id| !id.is_empty());
+        entry.owners = owners;
     }
     #[cfg(test)]
     registry_changes().send_modify(|version| *version += 1);
@@ -133,11 +134,12 @@ pub fn is_active(key: &str) -> bool {
     turns().lock().expect("turn registry").1.contains_key(key)
 }
 
-/// `(thread_id, turn_id)` of the running turn, once the engine named them.
-pub fn ids(key: &str) -> Option<(String, String)> {
+/// The thread of the running turn, once the harness named it, and whether the turn has the
+/// owner's rights.
+pub fn thread(key: &str) -> Option<(String, bool)> {
     let guard = turns().lock().expect("turn registry");
     let entry = guard.1.get(key)?;
-    Some((entry.thread_id.clone()?, entry.turn_id.clone()?))
+    Some((entry.thread_id.clone()?, entry.owners))
 }
 
 /// Sessions with a running turn in `channel`, for a slash command typed at the channel's top level.
@@ -163,9 +165,9 @@ mod tests {
         let guard = begin("k-test-1", "C-test-1");
         assert!(is_active("k-test-1"));
         assert_eq!(active_in_channel("C-test-1"), vec!["k-test-1".to_owned()]);
-        assert_eq!(ids("k-test-1"), None);
-        started("k-test-1", "th", "tu");
-        assert_eq!(ids("k-test-1"), Some(("th".into(), "tu".into())));
+        assert_eq!(thread("k-test-1"), None);
+        started("k-test-1", "th", false);
+        assert_eq!(thread("k-test-1"), Some(("th".to_owned(), false)));
         let mut rx = cancelled("k-test-1").unwrap();
         assert!(stop("k-test-1"));
         rx.changed().await.unwrap();
@@ -186,68 +188,5 @@ mod tests {
         assert!(is_active("k-test-3"));
         drop(new);
         assert!(!is_active("k-test-3"));
-    }
-
-    /// The executable mhc peer acknowledges prompt but leaves the turn running.
-    #[cfg(all(unix, feature = "hub-slack"))]
-    #[tokio::test]
-    async fn e2e_a_live_omo_turn_is_steered_then_stopped() {
-        use crate::meta::omo_client::{run_turn, steer, OmoClientConfig, TurnRequest, STOPPED};
-        use crate::meta::rpc_mock::{serve, Script};
-
-        let (binary, log) = serve(Script {
-            messages: Vec::new(),
-            approval: false,
-            live: true,
-            silent_prompt: false,
-        })
-        .await;
-        let config = OmoClientConfig::new(binary);
-        let turn_config = config.clone();
-        let guard = begin("k-e2e", "C-e2e");
-        let mut ready = registry_changes().subscribe();
-        let turn = tokio::spawn(scope("k-e2e".into(), async move {
-            run_turn(
-                &turn_config,
-                &TurnRequest {
-                    text: "long job".into(),
-                    ..TurnRequest::default()
-                },
-                None,
-            )
-            .await
-        }));
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while ids("k-e2e").is_none() {
-                ready.changed().await.unwrap();
-            }
-        })
-        .await
-        .expect("turn ready");
-        let (thread_id, turn_id) = ids("k-e2e").expect("engine ids registered");
-        assert_eq!(thread_id, log.session_file.to_string_lossy());
-        assert!(!turn_id.is_empty());
-        assert!(
-            steer(&config, &thread_id, &turn_id, "[Steering] use staging")
-                .await
-                .unwrap()
-        );
-        assert!(stop("k-e2e"));
-        let result = tokio::time::timeout(std::time::Duration::from_secs(5), turn)
-            .await
-            .expect("stopped turn ends")
-            .unwrap();
-        assert!(result.unwrap_err().to_string().contains(STOPPED));
-        drop(guard);
-        log.wait_for(|frames| frames.iter().any(|f| f["type"] == "steer"))
-            .await;
-        let frames = log.frames.lock().unwrap();
-        let steer = frames
-            .iter()
-            .find(|f| f["type"] == "steer")
-            .expect("steer sent");
-        assert_eq!(steer["message"], "[Steering] use staging");
-        // Each turn owns a single-session mhc RPC child, so steer frames carry no session id.
-        assert!(steer.get("sessionId").is_none());
     }
 }

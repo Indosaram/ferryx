@@ -253,6 +253,7 @@ async fn resumable(pool: &SqlitePool, source: &str) -> OpenRequest {
         message_id: 1,
         text: "빌드 고쳐줘".into(),
         owner_authored: true,
+        files: Vec::new(),
     });
     open_owner_request(
         pool,
@@ -613,7 +614,7 @@ async fn admit_goal(pool: &SqlitePool, source_message_id: &str, run_state: &str)
     };
     let actor = crate::supervisor::admission::ActorContext {
         principal: "desktop:owner".into(),
-        source_adapter: crate::supervisor::ChannelProvider::Desktop,
+        source_adapter: crate::supervisor::ChannelProvider::DESKTOP,
         source_message_id: source_message_id.into(),
         source_body: "Fix the release build".into(),
         original_body: None,

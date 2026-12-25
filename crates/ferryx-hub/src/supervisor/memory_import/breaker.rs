@@ -97,8 +97,8 @@ pub async fn daily_tokens(
         }
     }
     let (input_tokens, unknown_calls): (i64, i64) = sqlx::query_as(
-        "SELECT COALESCE(SUM(input_tokens), 0),
-                COALESCE(SUM(CASE WHEN input_tokens IS NULL AND outcome != 'MHC_PROTOCOL' THEN 1 ELSE 0 END), 0)
+        "SELECT COALESCE(SUM(COALESCE(input_tokens, total_tokens)), 0),
+                COALESCE(SUM(CASE WHEN COALESCE(input_tokens, total_tokens) IS NULL AND outcome != 'MHC_PROTOCOL' THEN 1 ELSE 0 END), 0)
          FROM supervisor_model_calls WHERE cause = ? AND date(created_at) = ?",
     ).bind(OMO_MEMORY_CAUSE).bind(&day).fetch_one(pool).await?;
     let status = DailyTokens {

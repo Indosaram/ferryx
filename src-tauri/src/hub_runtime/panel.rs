@@ -49,9 +49,10 @@ async fn read_snapshot(state: &RemoteGatewayState) -> Value {
         .or(watched.as_ref().err())
         .map(ToString::to_string);
     let lease = live_lease(Some(&hub.pool)).await;
-    let config_owner =
-        supervisor_launch().and_then(|launch| launch.config.owner_telegram_id.clone());
-    let telegram = snapshot_telegram(&hub.pool, &telegram_setup(config_owner).await).await;
+    let config = supervisor_launch()
+        .map(|launch| launch.config.clone())
+        .unwrap_or_default();
+    let telegram = snapshot_telegram(&hub.pool, &config).await;
     json!({
         "hub": snapshot_hub(json!({ "available": true, "running": running, "error": error, "telegram": telegram }), &lease, memory_sync),
         "lanes": lanes.unwrap_or_default(),
@@ -62,32 +63,33 @@ async fn read_snapshot(state: &RemoteGatewayState) -> Value {
     })
 }
 
-/// The snapshot's `hub.telegram` object (camelCase), null when no Telegram bot token is set:
-/// whether the owner id is set, whether the connector runs and polls, the HTTP 409 hint and
-/// how many Telegram messages are held as uncertain. No token and no message text.
+/// The snapshot's `hub.telegram` object (camelCase), which apps older than `hub.messengers` read:
+/// null when no Telegram bot token is set. No token and no message text.
 pub(super) async fn snapshot_telegram(
     pool: &ferryx_hub::goals::SqlitePool,
-    setup: &TelegramSetup,
+    config: &HubConfig,
 ) -> Value {
-    if !setup.token {
+    let probe = ferryx_hub::chat::adapter::HealthProbe {
+        pool,
+        running: false,
+        config,
+    };
+    let health = match ferryx_hub::chat::adapter::adapter_for(ferryx_hub::chat::telegram::PLATFORM) {
+        Some(adapter) => adapter.health(&probe).await,
+        None => return Value::Null,
+    };
+    if !health.configured {
         return Value::Null;
     }
-    let owner = setup.owner.is_some();
-    #[cfg(feature = "hub-telegram")]
-    let status = ferryx_hub::chat::telegram::connector_status();
-    #[cfg(not(feature = "hub-telegram"))]
-    let status = ferryx_hub::chat::telegram::ConnectorStatus::default();
-    let held = ferryx_hub::chat::telegram::uncertain_rows(pool)
-        .await
-        .unwrap_or(0);
+    let state = |key: &str| health.state.get(key).cloned().unwrap_or(Value::Null);
     json!({
         "configured": true,
-        "owner": owner,
-        "running": status.running,
-        "polling": status.polling,
-        "conflict": status.conflict,
-        "lastError": status.last_error,
-        "uncertainOutbox": held,
+        "owner": state("owner"),
+        "running": state("running"),
+        "polling": state("polling"),
+        "conflict": state("conflict"),
+        "lastError": state("last_error"),
+        "uncertainOutbox": state("uncertain_outbox"),
     })
 }
 

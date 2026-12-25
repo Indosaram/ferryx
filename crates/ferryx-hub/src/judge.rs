@@ -475,15 +475,13 @@ pub async fn purpose_breaker_states(pool: &SqlitePool) -> Result<Vec<PurposeBrea
     Ok(states)
 }
 
-/// The hub's mhc RPC backend. Tests get none, so a failed jev call there
-/// answers conservatively without reaching for a daemon.
+/// The supervisor core. Tests get none, so a failed jev call there
+/// answers conservatively without reaching for a harness.
 fn default_fallback() -> Option<Arc<dyn crate::lanes::kibitzer::ModelTurn>> {
     if cfg!(test) {
         return None;
     }
-    Some(Arc::new(crate::meta::backend::RpcModel::new(
-        crate::meta::supervisor::mhc_bin(),
-    )))
+    Some(Arc::new(crate::supervisor::core_model::InstalledModel))
 }
 
 /// Today in the owner's time zone: daily caps and the breaker log reset at the owner's midnight.
@@ -779,7 +777,7 @@ impl Judge {
     /// failed or timed-out model turn. The retained mhc supervisor engine is neither
     /// typesafe-judge nor the omo fallback: the breaker and the cap do not apply to it and its
     /// calls are not counted toward the cap; only an explicitly configured supervisor budget
-    /// applies, as [`SupervisorFault::Budget`](crate::meta::mhc_fault::SupervisorFault). A
+    /// applies, as [`SupervisorFault::Budget`](crate::supervisor::fault::SupervisorFault). A
     /// typed supervisor engine fault stays typed as
     /// [`GoalError::SupervisorFault`](crate::goals::GoalError::SupervisorFault). A convergence
     /// check asks the model for a fresh context. typesafe-judge is never used for free text.
@@ -829,9 +827,9 @@ impl Judge {
         }
         let start = Instant::now();
         let context = if purpose == Purpose::ConvergenceCheck {
-            crate::meta::mhc_fault::TurnContext::Fresh
+            crate::supervisor::fault::TurnContext::Fresh
         } else {
-            crate::meta::mhc_fault::TurnContext::Retained
+            crate::supervisor::fault::TurnContext::Retained
         };
         // A decision on the mhc supervisor may take the engine's whole turn limit; the 30s omo
         // deadline would cut it short.
@@ -843,21 +841,21 @@ impl Judge {
         .await;
         let (outcome, result) = match answer {
             Ok(text) => (std::borrow::Cow::Borrowed("ok"), Ok(text)),
-            Err(crate::meta::mhc_fault::TurnFault::Supervisor(fault)) => {
+            Err(crate::supervisor::fault::TurnFault::Supervisor(fault)) => {
                 tracing::warn!(%fault, purpose = purpose.as_str(), "structured judge turn hit a supervisor engine fault");
                 (
                     std::borrow::Cow::Owned(format!("fault:{}", fault.code())),
                     Err(GoalError::SupervisorFault(fault)),
                 )
             }
-            Err(crate::meta::mhc_fault::TurnFault::Other(error)) => {
+            Err(crate::supervisor::fault::TurnFault::Other(error)) => {
                 tracing::warn!(%error, purpose = purpose.as_str(), "structured judge turn failed");
                 (
                     std::borrow::Cow::Borrowed("failed"),
                     Err(GoalError::JudgeUnavailable),
                 )
             }
-            Err(crate::meta::mhc_fault::TurnFault::TimedOut) => {
+            Err(crate::supervisor::fault::TurnFault::TimedOut) => {
                 tracing::warn!(
                     purpose = purpose.as_str(),
                     "structured judge turn timed out"
@@ -874,13 +872,13 @@ impl Judge {
         result
     }
 
-    /// [`SupervisorFault::Budget`](crate::meta::mhc_fault::SupervisorFault) once today's
+    /// [`SupervisorFault::Budget`](crate::supervisor::fault::SupervisorFault) once today's
     /// supervisor engine turns reached the configured budget; never without a budget.
-    async fn supervisor_budget_fault(&self) -> Option<crate::meta::mhc_fault::SupervisorFault> {
+    async fn supervisor_budget_fault(&self) -> Option<crate::supervisor::fault::SupervisorFault> {
         let budget = self.supervisor_budget?;
         let used = self.supervisor_turns_today().await;
         (used >= budget).then(|| {
-            crate::meta::mhc_fault::SupervisorFault::budget(&format!(
+            crate::supervisor::fault::SupervisorFault::budget(&format!(
                 "{used} of the {budget} supervisor turns configured for today ({SUPERVISOR_BUDGET_KEY}) were used"
             ))
         })
@@ -1168,7 +1166,7 @@ impl Judge {
                 purpose.as_str(),
                 model.complete_typed(
                     &prompt,
-                    crate::meta::mhc_fault::TurnContext::Fresh,
+                    crate::supervisor::fault::TurnContext::Fresh,
                     Some(FALLBACK_TIMEOUT),
                 ),
             )
@@ -1177,8 +1175,8 @@ impl Judge {
             // The fallback turn names no model: mhc's default model runs it.
             tokio::time::timeout(FALLBACK_TIMEOUT, model.complete_with(&prompt, None, &[]))
                 .await
-                .map_err(|_| crate::meta::mhc_fault::TurnFault::TimedOut)
-                .and_then(|answer| answer.map_err(crate::meta::mhc_fault::TurnFault::Other))
+                .map_err(|_| crate::supervisor::fault::TurnFault::TimedOut)
+                .and_then(|answer| answer.map_err(crate::supervisor::fault::TurnFault::Other))
         };
         let selected = match answer {
             Ok(text) => parse_json_loose(&text).and_then(|value| {
@@ -2006,7 +2004,7 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
     /// The retained mhc supervisor engine, scripted: records each typed turn's context.
     struct EngineTurn(
         &'static str,
-        std::sync::Arc<std::sync::Mutex<Vec<crate::meta::mhc_fault::TurnContext>>>,
+        std::sync::Arc<std::sync::Mutex<Vec<crate::supervisor::fault::TurnContext>>>,
     );
 
     #[async_trait::async_trait]
@@ -2018,9 +2016,9 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
         async fn complete_typed(
             &self,
             _prompt: &str,
-            context: crate::meta::mhc_fault::TurnContext,
+            context: crate::supervisor::fault::TurnContext,
             _deadline: Option<Duration>,
-        ) -> std::result::Result<String, crate::meta::mhc_fault::TurnFault> {
+        ) -> std::result::Result<String, crate::supervisor::fault::TurnFault> {
             self.1.lock().unwrap().push(context);
             Ok(self.0.to_owned())
         }
@@ -2098,8 +2096,8 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
         assert_eq!(
             *contexts.lock().unwrap(),
             [
-                crate::meta::mhc_fault::TurnContext::Retained,
-                crate::meta::mhc_fault::TurnContext::Fresh
+                crate::supervisor::fault::TurnContext::Retained,
+                crate::supervisor::fault::TurnContext::Fresh
             ]
         );
         // The engine's rows are its own kind and do not count toward the omo fallback cap.
@@ -2170,7 +2168,7 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
         assert_eq!(choice, Choice::fallback("fyi"));
         assert_eq!(
             *contexts.lock().unwrap(),
-            [crate::meta::mhc_fault::TurnContext::Fresh]
+            [crate::supervisor::fault::TurnContext::Fresh]
         );
         assert_eq!(judge.counts_today().await, (0, FALLBACK_DAILY_CAP));
     }

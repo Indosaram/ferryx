@@ -227,56 +227,22 @@ async fn without_an_engine_the_owner_gets_the_notice_on_every_hub_and_a_stranger
     assert!(!refuse_without_engine(&pool, &stranger).await);
 }
 
-/// A slash-command turn (`/omo-thread` with a starter, `/omo-steer`) has no Slack event, so
-/// no supervisor route takes it. For the owner it never becomes an omo turn, engine or not:
-/// he gets the typed route notice, and with no supervisor owner set up for him the setup
-/// notice. A stranger's slash turn is not refused (it keeps its omo turn).
+/// The owner's slash-command turn (`/omo-thread` with a starter, `/omo-steer`) has no Slack
+/// event; it starts in his supervisor conversation and the core answers it.
 #[tokio::test]
-async fn an_owner_slash_turn_never_runs_omo_and_gets_a_typed_notice() {
-    let config = slack_config(false);
-    let slash = |user: &str, channel: &str, ts: &str| crate::chat::slack_turn::Admitted {
-        key: crate::chat::session::SessionKey::new("slack", Some("T1"), channel, Some(ts), user),
-        channel: channel.into(),
-        reply_thread: Some(ts.into()),
-        message_ts: ts.into(),
-        user: user.into(),
-        text: WORK.into(),
-        files: Vec::new(),
-        event: Value::Null,
-        dm: false,
-        bot_user: String::new(),
-    };
-    for (set_up, with_engine, channel, notice) in [
-        (true, false, "C-slash-1", OWNER_SLASH_NOTICE),
-        (true, true, "C-slash-2", OWNER_SLASH_NOTICE),
-        (false, false, "C-slash-3", OWNER_NOT_SET_UP_NOTICE),
-    ] {
-        let pool = if set_up {
-            owner_pool().await.0
-        } else {
-            crate::storage::memory().await.unwrap()
-        };
-        let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
-        let fake: Arc<dyn Conversation> = FakeConversation::new(&pool, false, "should not run");
-        let turn = handle(&config, &pool, slash("UOWNER", channel, "8101.000001"));
-        let handled = with_test_api(base, "xoxb-test".into(), async {
-            if with_engine {
-                TEST_CONVERSATION.scope(fake, turn).await
-            } else {
-                turn.await
-            }
-        })
-        .await;
-        assert!(handled, "{channel}");
-        let posts = posted(&calls);
-        assert_eq!(
-            posts.len(),
-            1,
-            "only the notice, no omo turn or status: {posts:?}"
-        );
-        assert_eq!(posts[0]["text"], notice, "{channel}");
-        assert_eq!(goals(&pool).await, 0);
-    }
+async fn an_owner_slash_turn_is_answered_by_the_core() {
+    let (pool, _, _) = owner_pool().await;
+    let fake: Arc<dyn Conversation> = FakeConversation::new(&pool, false, "the core's answer");
+    let key = crate::chat::session::SessionKey::new(
+        "slack",
+        Some("T1"),
+        "C-slash",
+        Some("8101.000001"),
+        "UOWNER",
+    );
+    let turn = crate::chat::slack_turn::run_dashboard_turn(&pool, key, WORK.into());
+    let answer = TEST_CONVERSATION.scope(fake, turn).await;
+    assert_eq!(answer, "the core's answer");
 }
 
 /// An installation set up before the hub knew its Slack owner has a `local:<account>` owner
@@ -606,7 +572,7 @@ async fn slack_two_open_questions_select_nothing() {
     };
     let actor = ActorContext {
         principal: OWNER.into(),
-        source_adapter: ChannelProvider::Slack,
+        source_adapter: ChannelProvider::SLACK,
         source_message_id: "slack:D8/7".into(),
         source_body: "1".into(),
         original_body: None,
@@ -624,7 +590,7 @@ async fn slack_two_open_questions_select_nothing() {
         .unwrap(),
         supervisor_id,
         owner_principal: OWNER.into(),
-        adapter: ChannelProvider::Slack,
+        adapter: ChannelProvider::SLACK,
         conversation_id: scope.key(),
         channel_id: "D8".into(),
         thread_id: "".into(),
@@ -644,7 +610,7 @@ async fn slack_two_open_questions_select_nothing() {
         &actor.principal,
         &crate::supervisor::app_work::OwnerChannel {
             channel_key: "slack:D8".into(),
-            adapter: ChannelProvider::Slack,
+            adapter: ChannelProvider::SLACK,
             owner_authored: true,
         },
         &crate::chat::session::SessionKey::new("slack", None::<String>, "D8", None::<String>, "UOWNER"),
@@ -788,7 +754,7 @@ async fn only_the_models_validated_recommendation_marks_a_question_option() {
     let (pool, supervisor_id, _, _) = multi_project_pool().await;
     let actor = ActorContext {
         principal: OWNER.into(),
-        source_adapter: ChannelProvider::Slack,
+        source_adapter: ChannelProvider::SLACK,
         source_message_id: "slack:D9/1".into(),
         source_body: WORK.into(),
         original_body: None,
@@ -806,7 +772,7 @@ async fn only_the_models_validated_recommendation_marks_a_question_option() {
         .unwrap(),
         supervisor_id,
         owner_principal: OWNER.into(),
-        adapter: ChannelProvider::Slack,
+        adapter: ChannelProvider::SLACK,
         conversation_id: "slack:T1:UBOT:D9:".into(),
         channel_id: "D9".into(),
         thread_id: "".into(),
@@ -882,7 +848,7 @@ async fn written_turn_engine_exit_fault_posts_interruption_notice_to_slack_threa
         &pool,
         &supervisor_id,
         &ChannelAddress {
-            provider: ChannelProvider::Slack,
+            provider: ChannelProvider::SLACK,
             workspace_id: "T1".into(),
             account_id: "UBOT".into(),
             channel_id: "C_WORK".into(),
@@ -896,7 +862,7 @@ async fn written_turn_engine_exit_fault_posts_interruption_notice_to_slack_threa
     .unwrap();
 
     let config = slack_config(false);
-    let fault = crate::meta::mhc_fault::SupervisorFault::engine_exited(
+    let fault = crate::supervisor::fault::SupervisorFault::engine_exited(
         "엔진이 재시작되어 작업이 중단됐습니다: process terminated by SIGKILL",
     );
     let fake = FakeConversation::with_error(&pool, &format!("{}: {fault}", fault.code()));
@@ -1008,7 +974,7 @@ async fn a_slack_follow_up_corrects_the_running_goal() {
     };
     let actor = |id: &str, body: &str| ActorContext {
         principal: OWNER.into(),
-        source_adapter: ChannelProvider::Slack,
+        source_adapter: ChannelProvider::SLACK,
         source_message_id: id.into(),
         source_body: body.into(),
         original_body: None,
@@ -1293,7 +1259,7 @@ async fn the_dashboard_chat_is_a_supervisor_turn() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(adapter, ChannelProvider::Desktop.as_str());
+    assert_eq!(adapter, ChannelProvider::DESKTOP.as_str());
 }
 
 /// The dashboard chat is the owner's own words: naming a record item with a dismiss word

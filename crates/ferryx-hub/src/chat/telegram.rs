@@ -52,7 +52,11 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
-use super::adapter::{Abilities, ChannelAdapter, LengthUnit};
+use super::adapter::{
+    Abilities, Attachment, Capabilities, ChannelAdapter, Delivery, DeliveryError, LengthUnit,
+    ListenContext, Listener, Received,
+    Secret, ChannelHealth, HealthProbe, ScopeOwner,
+};
 use super::approval::{answer_op, ApprovalClick};
 use super::intake::{intake, Incoming, Intake};
 use super::owner_turn::{self, Ended, Engine, OwnerMessage};
@@ -60,18 +64,63 @@ use super::reply::PostedMessage;
 use super::session::SessionKey;
 use super::slack::SlackSend;
 use crate::agent_control::AgentControl;
+use crate::config::{telegram_owner_from, HubConfig};
 use crate::error::{HubError, Result};
 use crate::sessions::watch::ApprovalCard;
 use crate::supervisor::scope::ConversationScope;
-use crate::supervisor::session_tools::SessionTools;
-use crate::supervisor::work_call::{WorkToolCall, WorkToolHandler, WorkToolRejection, WorkToolRequest};
-use crate::supervisor::app_work::{AppWorkTools, OwnerChannel};
+use crate::supervisor::app_work::OwnerChannel;
 use crate::supervisor::obligations::{OpenRequest, Resume};
 use crate::supervisor::ChannelProvider;
 
 pub const PLATFORM: &str = "telegram";
+
+/// The owner's key in the hub config file.
+const CONFIG_OWNER_KEY: &str = "ownerTelegramId";
+
+fn telegram_health(
+    running: bool,
+    token: bool,
+    owner: bool,
+    status: ConnectorStatus,
+    held: i64,
+) -> ChannelHealth {
+    let mut health = ChannelHealth {
+        configured: token,
+        ..ChannelHealth::default()
+    };
+    if running && token && !owner {
+        health.problems.push(format!(
+            "telegram has a bot token but no owner: set {OWNER_KEY} (ferryx hub telegram set-owner <id>)"
+        ));
+    }
+    if running && token {
+        if let Some(hint) = &status.conflict {
+            health.problems.push(format!("telegram: {hint}"));
+        }
+    }
+    if held > 0 {
+        health.warnings.push(format!(
+            "{held} Telegram message(s) may not have been delivered: Telegram did not confirm them, so they are held and never resent"
+        ));
+    }
+    health.state = serde_json::Map::from_iter([
+        ("owner".to_owned(), owner.into()),
+        ("running".to_owned(), status.running.into()),
+        ("polling".to_owned(), status.polling.into()),
+        ("conflict".to_owned(), status.conflict.into()),
+        ("last_error".to_owned(), status.last_error.into()),
+        ("uncertain_outbox".to_owned(), held.into()),
+    ]);
+    health
+}
+
+impl ChannelProvider {
+    pub const TELEGRAM: Self = Self::messenger(PLATFORM);
+}
 /// The secret name of the bot token.
 pub const TOKEN_KEY: &str = "FERRYX_HUB_TELEGRAM_TOKEN";
+/// The setting name of the owner's numeric user id.
+pub const OWNER_KEY: &str = "FERRYX_HUB_TELEGRAM_OWNER";
 /// `hub_meta` key of the next `getUpdates` offset.
 pub const OFFSET_KEY: &str = "telegram_update_offset";
 /// `hub_meta` key of when the offset was last stored.
@@ -280,6 +329,23 @@ pub fn bot_token() -> Option<String> {
     crate::config::secret_from_env(TOKEN_KEY)
 }
 
+/// The owner id in the order the hub config reads it: the daemon environment, then the hub env
+/// file as it is on disk now, then the config the daemon opened with. Only a numeric id counts.
+pub fn owner_now(
+    process: Option<String>,
+    file: &std::collections::BTreeMap<String, String>,
+    config: Option<&str>,
+) -> Option<String> {
+    process
+        .as_deref()
+        .and_then(crate::config::telegram_owner_from)
+        .or_else(|| {
+            file.get(OWNER_KEY)
+                .and_then(|id| crate::config::telegram_owner_from(id))
+        })
+        .or_else(|| config.and_then(crate::config::telegram_owner_from))
+}
+
 /// Whether `token` has a bot token's shape, `<bot id>:<secret>` (as @BotFather issues it), so
 /// a pasted chat id, user id or URL is refused before it is stored. The value is not checked
 /// with Telegram.
@@ -323,27 +389,18 @@ pub async fn with_test_api<F: std::future::Future>(
 pub(crate) fn owner_channel(chat_id: &str) -> OwnerChannel {
     OwnerChannel {
         channel_key: Cow::Owned(format!("{CHANNEL_PREFIX}{chat_id}")),
-        adapter: ChannelProvider::Telegram,
+        adapter: ChannelProvider::TELEGRAM,
         owner_authored: true,
     }
 }
 
 /// The same chat for a message its owner forwarded: someone else's words, so the turn reads
-/// and reports status only ([`forwarded_allows`]).
+/// and reports status only ([`super::work_tools`]).
 pub(crate) fn quoted_channel(chat_id: &str) -> OwnerChannel {
     OwnerChannel {
         owner_authored: false,
         ..owner_channel(chat_id)
     }
-}
-
-/// What a forwarded (quoted) turn may call: reading and status. Starting work, answering a
-/// prompt, typing into or stopping a session are the owner's own decisions.
-fn forwarded_allows(call: &WorkToolCall) -> bool {
-    matches!(
-        call,
-        WorkToolCall::Status { .. } | WorkToolCall::ListSessions | WorkToolCall::ReadSession { .. }
-    )
 }
 
 /// The conversation scope of the private chat `chat_id`: no project, `telegram:<chat id>`.
@@ -356,87 +413,6 @@ pub(crate) fn channel_of_scope(scope: &ConversationScope) -> Option<OwnerChannel
     let chat = scope.channel_key.strip_prefix(CHANNEL_PREFIX)?;
     let numeric = !chat.is_empty() && chat.bytes().all(|byte| byte.is_ascii_digit());
     (scope.project_id.is_none() && numeric).then(|| owner_channel(chat))
-}
-
-/// The typed work tools of Telegram, Discord and Slack owner conversations. A request of a
-/// `telegram:<chat id>`, `discord:<channel id>` or `slack:...` scope is
-/// answered by the app's handler on that chat's channel ([`AppWorkTools`]): the same
-/// scope-to-actor path as the app and the hub's own events, acting only for the live Telegram
-/// turn the request carries. Every other scope is refused.
-pub struct ChatWorkTools {
-    pool: SqlitePool,
-    /// The hub generation the tools act in (its turns and its admissions).
-    runtime: Arc<crate::supervisor::SupervisorRuntime>,
-    sessions: Option<Arc<SessionTools>>,
-}
-
-impl ChatWorkTools {
-    pub fn new(pool: SqlitePool, runtime: Arc<crate::supervisor::SupervisorRuntime>) -> Self {
-        Self {
-            pool,
-            runtime,
-            sessions: None,
-        }
-    }
-
-    /// Serves the session tools (list, read, answer, send, stop) too.
-    pub fn with_sessions(mut self, sessions: Arc<SessionTools>) -> Self {
-        self.sessions = Some(sessions);
-        self
-    }
-}
-
-#[async_trait]
-impl WorkToolHandler for ChatWorkTools {
-    async fn handle(
-        &self,
-        request: WorkToolRequest,
-    ) -> std::result::Result<Value, WorkToolRejection> {
-        // A Slack conversation has a thread identity, so only its live turn names its channel.
-        if request.scope.channel_key.starts_with("slack:") {
-            let Some(live) =
-                crate::supervisor::app_work::live_turn_channel(self.runtime.turns(), request.turn)
-                    .filter(|live| live.channel_key == request.scope.channel_key)
-            else {
-                return Err(WorkToolRejection::new(
-                    "SUPERVISOR_WORK_SCOPE",
-                    "no authenticated owner message is in flight for this conversation turn",
-                ));
-            };
-            let mut tools = AppWorkTools::on(self.pool.clone(), Arc::clone(&self.runtime), live);
-            if let Some(sessions) = &self.sessions {
-                tools = tools.with_sessions(sessions.clone());
-            }
-            return tools.handle(request).await;
-        }
-        // A Discord owner channel (`discord:<channel id>`) takes the same path: the owner chats
-        // share one scope-to-actor handler, registered separately for both kinds by the router.
-        let Some(channel) = channel_of_scope(&request.scope)
-            .or_else(|| super::discord_supervisor::channel_of_scope(&request.scope))
-        else {
-            return Err(WorkToolRejection::new(
-                "SUPERVISOR_WORK_SCOPE",
-                "no authenticated owner message is in flight for this conversation turn",
-            ));
-        };
-        // The live turn says whether this is the owner's own message or one he forwarded.
-        let channel =
-            crate::supervisor::app_work::live_turn_channel(self.runtime.turns(), request.turn)
-                .filter(|live| live.channel_key == channel.channel_key)
-                .unwrap_or(channel);
-        if !channel.owner_authored && !forwarded_allows(&request.call) {
-            return Err(WorkToolRejection::new(
-                "SUPERVISOR_WORK_SCOPE",
-                "a forwarded message is quoted text from someone else: it can read and report \
-                 status, not start, hand over, pause, resume or answer anything",
-            ));
-        }
-        let mut tools = AppWorkTools::on(self.pool.clone(), Arc::clone(&self.runtime), channel);
-        if let Some(sessions) = &self.sessions {
-            tools = tools.with_sessions(sessions.clone());
-        }
-        tools.handle(request).await
-    }
 }
 
 /// `ap:<prompt_id>:<index>`, refused when it would exceed Telegram's 64-byte `callback_data`
@@ -640,6 +616,7 @@ pub enum Update {
         /// Who wrote it, when the sender forwarded it (or Telegram forwarded it automatically):
         /// the text is then someone else's words, never the sender's instruction.
         forwarded_from: Option<String>,
+        files: Vec<Attachment>,
     },
     Callback {
         update_id: i64,
@@ -738,6 +715,7 @@ pub fn parse_update(value: &Value) -> Option<Update> {
                 .pointer("/reply_to_message/message_id")
                 .and_then(Value::as_i64),
             forwarded_from: forward_origin(message),
+            files: attachments_of(message),
         });
     }
     if let Some(query) = value.get("callback_query") {
@@ -788,6 +766,9 @@ pub struct OwnerText {
     pub message_id: i64,
     pub text: String,
     pub owner_authored: bool,
+    /// The files that came with it.
+    #[serde(default)]
+    pub files: Vec<Attachment>,
 }
 
 /// An owner message whose request is stored and whose turn has not run yet.
@@ -854,19 +835,20 @@ impl Telegram {
                 text,
                 reply_to,
                 forwarded_from,
+                files,
                 ..
             } => {
                 let chat = chat_id.to_string();
-                let message = Incoming {
-                    chat: chat.clone(),
-                    message_id: message_id.to_string(),
-                    sender: from_id.map(|id| id.to_string()).unwrap_or_default(),
-                    sender_is_bot: from_bot,
+                let message = incoming(
+                    chat_id,
                     private,
+                    from_id,
+                    from_bot,
+                    message_id,
                     text,
-                    reply_to: reply_to.map(|id| id.to_string()),
+                    reply_to,
                     forwarded_from,
-                };
+                );
                 let (prompt, owner_authored) = match intake(
                     &self.pool,
                     Some(self.control.as_ref()),
@@ -892,10 +874,11 @@ impl Telegram {
                     message_id,
                     text: prompt,
                     owner_authored,
+                    files,
                 };
                 let id = message.message_id.to_string();
                 let turn = self.owner_message(&message, &id);
-                if owner_turn::already_owned(&self.pool, ChannelProvider::Telegram, &turn.exchange.source_message_id)
+                if owner_turn::already_owned(&self.pool, ChannelProvider::TELEGRAM, &turn.exchange.source_message_id)
                     .await {
                     super::intake::keep(&self.pool, PLATFORM, &message.chat, &id).await;
                     return done(Handled::Ignored);
@@ -946,6 +929,7 @@ impl Telegram {
             &message.chat,
             &message.text,
         )
+        .with_files(&message.files)
     }
 
     /// Opens the message's request; once stored, a redelivery is not taken again.
@@ -968,7 +952,7 @@ impl Telegram {
     /// The chat's binding to the owner's supervisor, created on first contact.
     async fn binding(&self, chat: &str) -> Option<String> {
         let address = crate::supervisor::ChannelAddress {
-            provider: ChannelProvider::Telegram,
+            provider: ChannelProvider::TELEGRAM,
             workspace_id: String::new(),
             account_id: String::new(),
             channel_id: chat.to_owned(),
@@ -1041,6 +1025,54 @@ impl Telegram {
             }
         }
     }
+}
+
+/// A parsed message update in the neutral inbound form.
+#[allow(clippy::too_many_arguments)]
+fn incoming(
+    chat_id: i64,
+    private: bool,
+    from_id: Option<i64>,
+    from_bot: bool,
+    message_id: i64,
+    text: String,
+    reply_to: Option<i64>,
+    forwarded_from: Option<String>,
+) -> Incoming {
+    Incoming {
+        chat: chat_id.to_string(),
+        message_id: message_id.to_string(),
+        sender: from_id.map(|id| id.to_string()).unwrap_or_default(),
+        sender_is_bot: from_bot,
+        private,
+        text,
+        reply_to: reply_to.map(|id| id.to_string()),
+        forwarded_from,
+    }
+}
+
+/// The files of a `message`: a document, audio, video, voice note or the largest photo size.
+fn attachments_of(message: &Value) -> Vec<Attachment> {
+    let largest_photo = message
+        .get("photo")
+        .and_then(Value::as_array)
+        .and_then(|sizes| sizes.last());
+    ["document", "audio", "video", "voice"]
+        .iter()
+        .filter_map(|kind| message.get(*kind).map(|file| (*kind, file)))
+        .chain(largest_photo.map(|file| ("photo", file)))
+        .filter_map(|(kind, file)| {
+            Some(Attachment {
+                id: file.get("file_id")?.as_str()?.to_owned(),
+                name: file
+                    .get("file_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(kind)
+                    .to_owned(),
+                url: None,
+            })
+        })
+        .collect()
 }
 
 /// Runs the owner's message again: its earlier turn failed or was cut off.
@@ -1286,15 +1318,75 @@ impl Api {
             .timeout(timeout)
             .send()
             .await
-            .map_err(|error| {
-                let definite = error.is_connect() || error.is_builder();
-                let error = error.without_url().to_string();
-                if definite {
-                    ApiError::Unsent(error)
-                } else {
-                    ApiError::Transport(error)
-                }
-            })?;
+            .map_err(Self::unsent_or_transport)?;
+        Self::answer(response).await
+    }
+
+    fn unsent_or_transport(error: reqwest::Error) -> ApiError {
+        let definite = error.is_connect() || error.is_builder();
+        let error = error.without_url().to_string();
+        if definite {
+            ApiError::Unsent(error)
+        } else {
+            ApiError::Transport(error)
+        }
+    }
+
+    /// Posts `bytes` as a document into `chat`.
+    async fn send_document(
+        &self,
+        chat: &str,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> std::result::Result<Value, ApiError> {
+        super::slack::refuse_live_endpoint(&self.base)
+            .map_err(|error| ApiError::Unsent(error.to_string()))?;
+        let form = reqwest::multipart::Form::new()
+            .text("chat_id", chat.to_owned())
+            .part(
+                "document",
+                reqwest::multipart::Part::bytes(bytes).file_name(name.to_owned()),
+            );
+        let response = Self::client()
+            .post(format!("{}/bot{}/sendDocument", self.base, self.token))
+            .multipart(form)
+            .timeout(SEND_TIMEOUT)
+            .send()
+            .await
+            .map_err(Self::unsent_or_transport)?;
+        Self::answer(response).await
+    }
+
+    /// The bytes of the file `file_id`.
+    async fn file(&self, file_id: &str) -> std::result::Result<Vec<u8>, ApiError> {
+        let file = self
+            .call("getFile", &json!({ "file_id": file_id }), SEND_TIMEOUT)
+            .await?;
+        let path = file
+            .get("file_path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ApiError::Transport("getFile returned no file_path".to_owned()))?;
+        let response = Self::client()
+            .get(format!("{}/file/bot{}/{path}", self.base, self.token))
+            .timeout(SEND_TIMEOUT)
+            .send()
+            .await
+            .map_err(Self::unsent_or_transport)?;
+        if !response.status().is_success() {
+            return Err(ApiError::Transport(format!(
+                "file download failed: {}",
+                response.status()
+            )));
+        }
+        response
+            .bytes()
+            .await
+            .map(|bytes| bytes.to_vec())
+            .map_err(|error| ApiError::Transport(error.without_url().to_string()))
+    }
+
+    /// The `result` of an `ok` answer.
+    async fn answer(response: reqwest::Response) -> std::result::Result<Value, ApiError> {
         let status = response.status();
         let text = response
             .text()
@@ -1376,7 +1468,17 @@ pub struct TelegramAdapter;
 #[async_trait]
 impl ChannelAdapter for TelegramAdapter {
     fn provider(&self) -> ChannelProvider {
-        ChannelProvider::Telegram
+        ChannelProvider::TELEGRAM
+    }
+
+    /// A binding is the owner's private chat, whose id is the owner's user id; it has no
+    /// threads.
+    fn bound_session(&self, channel: &str, _: Option<String>, _: &str) -> SessionKey {
+        SessionKey::new(PLATFORM, None::<String>, channel, None::<String>, channel)
+    }
+
+    fn owner_words_teach(&self) -> bool {
+        false
     }
 
     fn available(&self) -> bool {
@@ -1470,6 +1572,256 @@ impl ChannelAdapter for TelegramAdapter {
             let _ = (channel, message_id, text);
         }
         Ok(())
+    }
+
+    async fn health(&self, probe: &HealthProbe<'_>) -> ChannelHealth {
+        // Counted whatever the build: held rows stay in the database across a rebuild.
+        let held = uncertain_rows(probe.pool).await.unwrap_or(0);
+        #[cfg(feature = "hub-telegram")]
+        let (token, owner, status) = {
+            let config_owner = self.configured_owner(probe.config).map(str::to_owned);
+            // Read fresh, so `ferryx hub telegram set-token` and `set-owner` show at once.
+            let (token, owner) = crate::running_bot::spawn_blocking(move || {
+                // A withheld token is still configured: the connector waits for the gate.
+                let token =
+                    bot_token().is_some() || crate::config::configured_secret(TOKEN_KEY).is_some();
+                let owner = owner_now(
+                    // The daemon environment names the owner of `default` alone.
+                    crate::hub_env::process_setting(OWNER_KEY),
+                    &crate::hub_env::read_file_env(),
+                    config_owner.as_deref(),
+                );
+                (token, owner.is_some())
+            })
+            .await
+            .unwrap_or_default();
+            (token, owner, connector_status())
+        };
+        #[cfg(not(feature = "hub-telegram"))]
+        let (token, owner, status) = (false, false, ConnectorStatus::default());
+        telegram_health(probe.running, token, owner, status, held)
+    }
+
+    fn leads_with_owner_chat(&self) -> bool {
+        true
+    }
+
+    fn scope_owner(&self, scope: &ConversationScope) -> Option<ScopeOwner> {
+        channel_of_scope(scope).map(|_| ScopeOwner::Chat)
+    }
+
+    fn configured_owner<'a>(&self, config: &'a HubConfig) -> Option<&'a str> {
+        config.setting(CONFIG_OWNER_KEY)
+    }
+
+    fn label(&self) -> (&'static str, &'static str) {
+        ("텔레그램", "Telegram")
+    }
+
+    fn secrets(&self) -> &'static [Secret] {
+        &[Secret {
+            names: &[TOKEN_KEY],
+            file: "telegram-bot-token",
+            prefix: "",
+        }]
+    }
+
+    fn apply_env(&self, config: &mut HubConfig, lookup: &dyn Fn(&str) -> Option<String>) {
+        if let Some(id) = lookup(OWNER_KEY) {
+            config.set_setting(CONFIG_OWNER_KEY, Some(id));
+        }
+        let owner = config
+            .setting(CONFIG_OWNER_KEY)
+            .and_then(telegram_owner_from);
+        config.set_setting(CONFIG_OWNER_KEY, owner);
+    }
+
+    fn owner_variable(&self) -> &'static str {
+        OWNER_KEY
+    }
+
+    fn owner_hint(&self) -> String {
+        format!("set {OWNER_KEY} (or ownerTelegramId in the hub config file) to the owner's numeric Telegram user id")
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        let built = self.available();
+        Capabilities {
+            edit: built,
+            upload: built,
+            download: built,
+            typing: built,
+        }
+    }
+
+    /// Long polling and the outbox drain, only with a bot token and the owner's numeric id.
+    async fn connect(&self, context: &ListenContext) -> Option<Listener> {
+        #[cfg(feature = "hub-telegram")]
+        {
+            let configured = context.config.setting(CONFIG_OWNER_KEY).map(str::to_owned);
+            // A test's stand-in is task-local: the blocking thread below does not see it.
+            #[cfg(any(test, feature = "telegram-stub-api"))]
+            let stubbed = test_api().is_some();
+            #[cfg(not(any(test, feature = "telegram-stub-api")))]
+            let stubbed = false;
+            let (token, owner) = crate::running_bot::spawn_blocking(move || {
+                // A withheld token is still configured: the connector waits for the gate.
+                let token = stubbed
+                    || bot_token().is_some()
+                    || crate::config::configured_secret(TOKEN_KEY).is_some();
+                let owner = owner_now(
+                    // The daemon environment names the owner of `default` alone.
+                    crate::hub_env::process_setting(OWNER_KEY),
+                    &crate::hub_env::read_file_env(),
+                    configured.as_deref(),
+                );
+                (token, owner)
+            })
+            .await
+            .unwrap_or_default();
+            if !token {
+                return None;
+            }
+            let Some(owner) = owner else {
+                tracing::warn!(
+                    "a Telegram bot token is set but FERRYX_HUB_TELEGRAM_OWNER is not; the Telegram connector stays off"
+                );
+                return None;
+            };
+            let telegram = Telegram::new(
+                context.pool.clone(),
+                Arc::clone(&context.control),
+                &owner,
+                Engine::Installed,
+            );
+            Some(Listener {
+                tokens: Box::new(|| vec![bot_token()]),
+                run: Box::new(move || Box::pin(telegram.clone().serve())),
+                beside: Vec::new(),
+                installed: None,
+            })
+        }
+        #[cfg(not(feature = "hub-telegram"))]
+        {
+            let _ = context;
+            None
+        }
+    }
+
+    /// One `getUpdates` entry.
+    fn receive(&self, event: &Value) -> Vec<Received> {
+        let Some(Update::Message {
+            chat_id,
+            private,
+            from_id,
+            from_bot,
+            message_id,
+            text,
+            reply_to,
+            forwarded_from,
+            files,
+            ..
+        }) = parse_update(event)
+        else {
+            return Vec::new();
+        };
+        vec![Received {
+            message: incoming(
+                chat_id,
+                private,
+                from_id,
+                from_bot,
+                message_id,
+                text,
+                reply_to,
+                forwarded_from,
+            ),
+            thread: None,
+            attachments: files,
+        }]
+    }
+
+    async fn deliver(&self, chat: &str, _thread: Option<&str>, text: &str) -> Result<bool> {
+        deliver(chat, text).await
+    }
+
+    async fn edit(&self, chat: &str, message_id: &str, text: &str) -> Delivery<bool> {
+        #[cfg(feature = "hub-telegram")]
+        {
+            let Some(api) = Api::current().filter(|_| crate::holder::is_holder_now()) else {
+                return Ok(false);
+            };
+            let id: i64 = message_id.parse().map_err(|_| {
+                DeliveryError::Permanent(HubError::message("a telegram message id is a number"))
+            })?;
+            let body = json!({ "chat_id": chat, "message_id": id, "text": text });
+            api.call("editMessageText", &body, SEND_TIMEOUT)
+                .await
+                .map_err(HubError::from)?;
+            Ok(true)
+        }
+        #[cfg(not(feature = "hub-telegram"))]
+        {
+            let _ = (chat, message_id, text);
+            Err(DeliveryError::Unsupported("edit a message"))
+        }
+    }
+
+    async fn upload(
+        &self,
+        chat: &str,
+        _thread: Option<&str>,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> Delivery<bool> {
+        #[cfg(feature = "hub-telegram")]
+        {
+            let Some(api) = Api::current().filter(|_| crate::holder::is_holder_now()) else {
+                return Ok(false);
+            };
+            api.send_document(chat, name, bytes)
+                .await
+                .map_err(HubError::from)?;
+            Ok(true)
+        }
+        #[cfg(not(feature = "hub-telegram"))]
+        {
+            let _ = (chat, name, bytes);
+            Err(DeliveryError::Unsupported("send a file"))
+        }
+    }
+
+    async fn download(&self, attachment: &Attachment) -> Delivery<Vec<u8>> {
+        #[cfg(feature = "hub-telegram")]
+        {
+            let api = Api::current()
+                .ok_or_else(|| HubError::config("the Telegram bot token is not set"))?;
+            Ok(api.file(&attachment.id).await.map_err(HubError::from)?)
+        }
+        #[cfg(not(feature = "hub-telegram"))]
+        {
+            let _ = attachment;
+            Err(DeliveryError::Unsupported("read a file"))
+        }
+    }
+
+    async fn typing(&self, chat: &str) -> Delivery<bool> {
+        #[cfg(feature = "hub-telegram")]
+        {
+            let Some(api) = Api::current().filter(|_| crate::holder::is_holder_now()) else {
+                return Ok(false);
+            };
+            let body = json!({ "chat_id": chat, "action": "typing" });
+            api.call("sendChatAction", &body, SEND_TIMEOUT)
+                .await
+                .map_err(HubError::from)?;
+            Ok(true)
+        }
+        #[cfg(not(feature = "hub-telegram"))]
+        {
+            let _ = chat;
+            Err(DeliveryError::Unsupported("show typing"))
+        }
     }
 
     fn buttons(&self, _text: &str, card: &ApprovalCard) -> Option<Value> {
@@ -1647,6 +1999,21 @@ mod tests {
         }
     }
 
+    /// `set-owner` writes the hub env file; the next generation reads it from disk, after the
+    /// daemon environment and before the config the daemon opened with.
+    #[test]
+    fn the_owner_is_read_fresh_in_the_hub_config_order() {
+        let file = std::collections::BTreeMap::from([(OWNER_KEY.to_owned(), "7".to_owned())]);
+        let empty = std::collections::BTreeMap::new();
+        let owner = |process: Option<&str>, file, config| {
+            owner_now(process.map(str::to_owned), file, config)
+        };
+        assert_eq!(owner(Some("5"), &file, Some("9")).as_deref(), Some("5"));
+        assert_eq!(owner(None, &file, Some("9")).as_deref(), Some("7"));
+        assert_eq!(owner(Some("@me"), &empty, Some("9")).as_deref(), Some("9"));
+        assert_eq!(owner(None, &empty, None), None);
+    }
+
     #[test]
     fn an_over_long_callback_data_is_refused() {
         let tag = revision_tag("rev-1");
@@ -1704,6 +2071,7 @@ mod tests {
                 text: "hi".into(),
                 reply_to: Some(3),
                 forwarded_from: None,
+                files: Vec::new(),
             })
         );
         // Every form of forward marks the message as someone else's words.
@@ -1932,6 +2300,10 @@ pub(crate) mod stub_tests {
 
     use super::super::owner_turn::{Conversation, ENGINE_UNAVAILABLE_NOTICE};
     use super::*;
+    use crate::chat::work_tools::ChatWorkTools;
+    use crate::supervisor::work_call::{
+        WorkToolCall, WorkToolHandler, WorkToolRejection, WorkToolRequest,
+    };
     use crate::agent_control::{AgentOp, RecordingControl};
     use crate::supervisor::fake_core_host;
     use crate::supervisor::system_work::tests::{owner_pool, owner_pool_on, OWNER};
@@ -3318,5 +3690,32 @@ pub(crate) mod stub_tests {
         let text = posted[0]["text"].as_str().unwrap();
         assert!(text.contains("done"), "{text}");
         assert!(!text.contains("sk-ant-api03-secret"), "{text}");
+    }
+
+    #[test]
+    fn health_reports_a_missing_owner_and_the_409_hint_only_for_a_configured_running_bot() {
+        let off = telegram_health(true, false, true, ConnectorStatus::default(), 0);
+        assert!(!off.configured && off.problems.is_empty() && off.warnings.is_empty());
+        let no_owner = telegram_health(true, true, false, ConnectorStatus::default(), 0);
+        assert_eq!(no_owner.problems.len(), 1);
+        assert!(no_owner.problems[0].contains(OWNER_KEY));
+        let conflict = ConnectorStatus {
+            running: true,
+            polling: false,
+            conflict: Some(CONFLICT_HINT.to_owned()),
+            last_error: None,
+        };
+        let refused = telegram_health(true, true, true, conflict.clone(), 0);
+        assert!(refused.problems[0].contains(CONFLICT_HINT));
+        assert_eq!(refused.state["conflict"], CONFLICT_HINT);
+        assert!(telegram_health(false, true, false, conflict, 0).problems.is_empty());
+    }
+
+    #[test]
+    fn held_rows_are_a_warning_not_a_problem() {
+        let held = telegram_health(true, true, true, ConnectorStatus::default(), 1);
+        assert!(held.problems.is_empty());
+        assert_eq!(held.warnings.len(), 1);
+        assert_eq!(held.state["uncertain_outbox"], 1);
     }
 }

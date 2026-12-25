@@ -61,7 +61,7 @@ pub async fn intake(
     if text.is_empty() {
         return Intake::Ignored;
     }
-    let platform = adapter.provider().as_str();
+    let platform = adapter.id();
     if !take(pool, platform, &message.chat, &message.message_id).await {
         return Intake::Duplicate;
     }

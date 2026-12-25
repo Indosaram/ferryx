@@ -131,8 +131,11 @@ async fn turn(
             stop.send_replace(true);
         }
     });
+    let pool = crate::storage::memory().await.expect("pool");
+    let (core, _, _data) = crate::supervisor::fake_core_host::core(&pool).await;
     let outcome = execute(
         HostTurn {
+            core: &core,
             host: host.clone(),
             cwd: "work",
             idle,

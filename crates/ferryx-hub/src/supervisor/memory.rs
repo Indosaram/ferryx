@@ -32,7 +32,7 @@ use super::memory_import::looks_like_secret;
 use super::owner_memory::{self, MemoryKind, NewMemory, SOURCE_OWNER};
 use super::request::{RequestContext, RequestFailure};
 use super::{identity_of, ChannelProvider, SupervisorError, SupervisorIdentity};
-use crate::meta::mhc_fault::SupervisorFault;
+use crate::supervisor::fault::SupervisorFault;
 
 /// How long one learning turn on the core may take.
 const LEARN_DEADLINE: Duration = Duration::from_secs(120);
@@ -208,8 +208,7 @@ impl OwnerMemory for HubMemory {
         let core = super::core_agent::installed().ok_or_else(|| {
             SupervisorFault::not_running("no supervisor core is running in this process")
         })?;
-        let reply = core
-            .decide(text, LEARN_DEADLINE)
+        let reply = crate::usage::with_role("owner_ingest", core.decide(text, LEARN_DEADLINE))
             .await
             .map_err(|error| SupervisorFault::provider(&error.to_string()))?;
         Ok(IngestOutcome::Learned { reply })
@@ -957,18 +956,14 @@ pub async fn queued_owner_text(pool: &SqlitePool) -> Result<Vec<(String, String)
 }
 
 /// Whether text that arrived through `adapter` may teach. Only adapters that authenticate the
-/// owner outside every worker pane learn: the desktop app, a paired phone, and the Slack and
-/// Discord owner bindings. MCP and the CLI are reachable from inside a worker's terminal, so
+/// owner outside every worker pane learn: the desktop app, a paired phone, and the owner bindings
+/// of messengers that declare it. MCP and the CLI are reachable from inside a worker's terminal, so
 /// text arriving through them is never learned implicitly (an explicit `teach` still works
 /// there, behind the daemon's pane gate).
 pub fn learns_from(adapter: ChannelProvider) -> bool {
-    matches!(
-        adapter,
-        ChannelProvider::Desktop
-            | ChannelProvider::Phone
-            | ChannelProvider::Slack
-            | ChannelProvider::Discord
-    )
+    matches!(adapter, ChannelProvider::DESKTOP | ChannelProvider::PHONE)
+        || crate::chat::adapter::adapter_for(adapter.as_str())
+            .is_some_and(|messenger| messenger.owner_words_teach())
 }
 
 /// Queues owner learning of one accepted request's owner text (a message, a submitted
