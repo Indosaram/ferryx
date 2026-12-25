@@ -1091,6 +1091,12 @@ mod tests {
             .await
             .unwrap();
         set_pinned_model(pool, "ledger", Some(model)).await.unwrap();
+        sqlx::query(
+            "INSERT INTO lane_goal(lane_key, updated_at) VALUES('ledger', '2026-01-01T00:00:00Z')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
         let goal = uuid::Uuid::new_v4().to_string();
         sqlx::query(
             "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key, owner_principal, run_state, created_at, updated_at)

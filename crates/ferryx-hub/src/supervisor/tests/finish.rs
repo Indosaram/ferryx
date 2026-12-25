@@ -248,7 +248,7 @@ impl Split {
     async fn settle_parent(&self, run_id: &str) {
         sqlx::query(
             "UPDATE supervisor_dispatches SET state = 'settled', run_id = ?,
-                    provider_session_id = 'thread'
+                    provider_session_id = 'thread', claimed_at = updated_at
               WHERE goal_id = ? AND state = 'ready'",
         )
         .bind(run_id)

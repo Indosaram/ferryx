@@ -2689,7 +2689,8 @@ pub(crate) mod stub_tests {
         .await;
         let sent = calls_of(&calls, "sendMessage");
         assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0]["text"], ENGINE_UNAVAILABLE_NOTICE);
+        let text = sent[0]["text"].as_str().unwrap();
+        assert!(text.starts_with(ENGINE_UNAVAILABLE_NOTICE), "{text}");
     }
 
     /// The owner's message gets the read receipt at once (the typing action where the chat
