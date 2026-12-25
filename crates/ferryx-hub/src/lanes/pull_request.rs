@@ -55,6 +55,13 @@ pub struct LanePullRequest {
     /// When the read that first observed this state ran (RFC 3339). Unchanged while the state is
     /// unchanged, so it reads as "unchanged since" rather than "last polled".
     pub observed_at: String,
+    /// Commit SHA of the PR head (`headRefOid`), as last observed. Shown, never a settle rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    /// Rolled-up CI check state (`passing`, `pending`, or `failing`), as last observed; `None` when
+    /// the PR has no checks. Shown, never a settle rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_state: Option<String>,
 }
 
 impl LanePullRequest {
@@ -110,6 +117,9 @@ pub trait PrSource: Send + Sync {
 /// stored one (same repo, number, state, url, title and branch) leaves the row untouched and
 /// answers `false`, which keeps `observed_at` meaning "unchanged since" and keeps a five-minute
 /// sweep from churning the table and every revision a client compares.
+///
+/// The head SHA and check state move on every push and CI run, so a change in only those is stored
+/// and answers `true` but keeps `observed_at` and wakes no digest.
 pub async fn record(pool: &SqlitePool, pr: &LanePullRequest) -> Result<bool> {
     if !valid_key(&pr.lane_key) {
         return Err(HubError::message(format!(
@@ -166,22 +176,53 @@ pub async fn record(pool: &SqlitePool, pr: &LanePullRequest) -> Result<bool> {
         // A lane's PR is part of its project's digest.
         crate::supervisor::assistant::nudge();
     }
-    Ok(changed)
+    let ci = sqlx::query(
+        "UPDATE lane_pull_requests SET head_sha = ?1, checks_state = ?2
+          WHERE lane_key = ?3 AND (head_sha IS NOT ?1 OR checks_state IS NOT ?2)",
+    )
+    .bind(&pr.head_sha)
+    .bind(&pr.checks_state)
+    .bind(&pr.lane_key)
+    .execute(pool)
+    .await?;
+    Ok(changed || ci.rows_affected() > 0)
 }
 
-/// The eight columns [`LanePullRequest`] is built from, in select order.
-type LanePullRequestRow = (String, String, i64, String, String, String, String, String);
+/// The ten columns [`LanePullRequest`] is built from, in select order.
+type LanePullRequestRow = (
+    String,
+    String,
+    i64,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+);
 
 const ONE_SQL: &str =
-    "SELECT lane_key, repo, pr_number, state, url, title, head_branch, observed_at
+    "SELECT lane_key, repo, pr_number, state, url, title, head_branch, observed_at, head_sha, checks_state
    FROM lane_pull_requests WHERE lane_key = ?";
 
 const ALL_SQL: &str =
-    "SELECT lane_key, repo, pr_number, state, url, title, head_branch, observed_at
+    "SELECT lane_key, repo, pr_number, state, url, title, head_branch, observed_at, head_sha, checks_state
    FROM lane_pull_requests ORDER BY lane_key";
 
 fn from_row(
-    (lane_key, repo, pr_number, state, url, title, head_branch, observed_at): LanePullRequestRow,
+    (
+        lane_key,
+        repo,
+        pr_number,
+        state,
+        url,
+        title,
+        head_branch,
+        observed_at,
+        head_sha,
+        checks_state,
+    ): LanePullRequestRow,
 ) -> LanePullRequest {
     LanePullRequest {
         lane_key,
@@ -192,6 +233,8 @@ fn from_row(
         title,
         head_branch,
         observed_at,
+        head_sha,
+        checks_state,
     }
 }
 
@@ -351,6 +394,8 @@ mod tests {
             title: "Fix the parser".to_string(),
             head_branch: "lane/ledger".to_string(),
             observed_at: "2026-11-15T00:00:00+00:00".to_string(),
+            head_sha: None,
+            checks_state: None,
         }
     }
 
@@ -434,6 +479,28 @@ mod tests {
         let stored = for_lane(&pool, "ledger").await.unwrap().unwrap();
         assert!(stored.is_merged());
         assert_eq!(stored.observed_at, "2026-11-15T07:00:00+00:00");
+    }
+
+    /// A push or a CI result is stored and reported as a change, but is not a new PR state.
+    #[tokio::test]
+    async fn a_new_head_or_check_state_is_stored_without_restamping_the_state() {
+        let pool = crate::storage::memory().await.unwrap();
+        lane(&pool, "ledger").await;
+        let first = pr("ledger", "open");
+        record(&pool, &first).await.unwrap();
+        let mut pushed = pr("ledger", "open");
+        pushed.observed_at = "2026-11-15T06:00:00+00:00".to_string();
+        pushed.head_sha = Some("abcdef1234567890".to_string());
+        pushed.checks_state = Some("pending".to_string());
+        assert!(record(&pool, &pushed).await.unwrap());
+        assert!(
+            !record(&pool, &pushed).await.unwrap(),
+            "a repeat writes nothing"
+        );
+        let stored = for_lane(&pool, "ledger").await.unwrap().unwrap();
+        assert_eq!(stored.head_sha, pushed.head_sha);
+        assert_eq!(stored.checks_state, pushed.checks_state);
+        assert_eq!(stored.observed_at, first.observed_at);
     }
 
     /// The join rule: a `w:` row finds the PR through its slug, a `p:` row through its path, and a

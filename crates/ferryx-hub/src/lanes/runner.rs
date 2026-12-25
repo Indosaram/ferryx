@@ -99,28 +99,33 @@ impl LaneRunner {
         if status == "queued" {
             // A build lane waits while this machine already runs its limit of build lanes:
             // concurrent cargo builds starve every pane on the host. The slot is held until the
-            // lane is `working`, so a concurrent drive counts it.
-            let cap = self.thresholds.build_lanes_max;
-            let _build_slot =
-                if cap > 0 && super::guard::lane_mentions_build(&title, &brief_path).await {
-                    let slot = super::guard::build_launch_slot().await;
-                    let working = super::guard::working_build_lanes(&self.pool, None).await?;
-                    if working >= cap {
-                        tracing::info!(
-                            lane = key,
-                            working,
-                            cap,
-                            "build lane stays queued at the build lane limit"
-                        );
-                        let reason = super::guard::build_lanes_full(key, working, cap);
-                        super::guard::set_queued_reason(&self.pool, key, Some(&reason)).await?;
-                        return Err(HubError::message(reason));
-                    }
-                    Some(slot)
-                } else {
-                    None
-                };
-            if self.load.admit(&self.thresholds) {
+            // lane is `working`, so a concurrent drive counts it. A lane this machine does not admit
+            // goes to a paired host below, where this limit does not apply.
+            let admitted = self.load.admit(&self.thresholds);
+            let configured = self.thresholds.build_lanes_max;
+            let _build_slot = if admitted
+                && configured > 0
+                && super::guard::lane_mentions_build(&title, &brief_path).await
+            {
+                let cap = super::guard::build_lanes_cap(configured).await;
+                let slot = super::guard::build_launch_slot().await;
+                let working = super::guard::working_build_lanes(&self.pool, None).await?;
+                if working >= cap {
+                    tracing::info!(
+                        lane = key,
+                        working,
+                        cap,
+                        "build lane stays queued at the build lane limit"
+                    );
+                    let reason = super::guard::build_lanes_full(key, working, cap, configured);
+                    super::guard::set_queued_reason(&self.pool, key, Some(&reason)).await?;
+                    return Err(HubError::message(reason));
+                }
+                Some(slot)
+            } else {
+                None
+            };
+            if admitted {
                 // omo's auto worktree: a lane at a repository root gets its own checkout.
                 if let Some(tree) = super::worktree::create(&self.pool, key, &cwd).await? {
                     cwd = tree;
