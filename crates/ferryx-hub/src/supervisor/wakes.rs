@@ -1813,6 +1813,28 @@ impl StateHandler {
             // A wait added after the scheduler checked: the result waits for it.
             return Ok(WakeAck::NotApplicable);
         }
+        // A goal that waited before its first send (a plan's parent or a dependent part) starts
+        // its own worker now; there is no run of its own to verify yet.
+        if turn.has(WakeCause::DependencyReady)
+            && matches!(
+                goal.run_state,
+                RunState::WaitingChildren | RunState::WaitingEvent
+            )
+            && has_unsent_intent(&self.pool, &goal.goal_id, goal.revision).await?
+        {
+            transition_goal(
+                &self.pool,
+                &self.runtime,
+                &goal.goal_id,
+                goal.revision,
+                goal.run_state,
+                RunState::Ready,
+                Some(DEPENDENCIES_MET),
+            )
+            .await?;
+            self.runtime.poke_dispatcher();
+            return Ok(WakeAck::Done);
+        }
         let detail = if turn.has(WakeCause::DependencyReady) {
             DEPENDENCIES_MET.to_owned()
         } else {
@@ -1830,6 +1852,21 @@ impl StateHandler {
         .await?;
         Ok(WakeAck::Done)
     }
+}
+
+async fn has_unsent_intent(
+    pool: &SqlitePool,
+    goal_id: &str,
+    revision: i64,
+) -> Result<bool, SupervisorError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_dispatches
+          WHERE goal_id = ? AND state = 'ready' AND goal_revision = ?)",
+    )
+    .bind(goal_id)
+    .bind(revision)
+    .fetch_one(pool)
+    .await?)
 }
 
 /// [`TURN_SETTLED`], or [`STALE_SETTLE`] when every settled run in the turn was dispatched at

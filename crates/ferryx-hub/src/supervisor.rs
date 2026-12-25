@@ -706,6 +706,9 @@ pub struct AdmitTerms {
     /// goal's verifier records `verifier:<goal_id>`). `None` draws a fresh one. A replay keeps
     /// the goal it already admitted.
     pub goal_id: Option<Uuid>,
+    /// The digest of one work item of the source message. With it, the message may admit
+    /// several distinct items, each once; without it the message admits one goal.
+    pub work_item: Option<String>,
 }
 
 /// `(revision, turns_used)` of a legacy lane's `lane_goal`, or `None` when it has none: what
@@ -975,6 +978,7 @@ pub mod obligations;
 pub mod owner_memory;
 pub mod ownership;
 pub mod panel_contract;
+pub mod plan_parts;
 pub mod pr_lane;
 pub mod project_digest;
 pub mod project_memory;

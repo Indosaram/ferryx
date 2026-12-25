@@ -207,6 +207,9 @@ struct SubmitPayload {
     /// Optional, so an engine that sends only `title`/`requirements`/`worker` still parses.
     #[serde(default)]
     checks: Vec<Value>,
+    /// The parts of a `submit_plan`.
+    #[serde(default)]
+    parts: Vec<Value>,
 }
 
 #[derive(Deserialize)]

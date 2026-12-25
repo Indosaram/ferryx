@@ -250,17 +250,36 @@ pub fn engine_corrects(advertised: &[String]) -> bool {
         .iter()
         .any(|name| name == WORK_CORRECT_CAPABILITY)
 }
+/// Engine capability saying it has a tool that sends the work action `submit_plan`.
+pub const WORK_PLAN_CAPABILITY: &str = "supervisor_work_plan";
+/// The rule [`profile_instructions`] adds for an engine with [`WORK_PLAN_CAPABILITY`].
+pub const PLAN_INSTRUCTIONS: &str = "\
+### Splitting a command
+
+Split one command with `supervisor_submit_plan` only when it holds two or more pieces that separate
+workers can finish on their own, such as fixes in unrelated files or research plus an unrelated
+change. Do not split a single change, steps that each need the previous one's edits in the same
+files, or a question. Unrelated commands in one message are separate submits, not a plan.
+
+`title`, `requirements` and `checks` describe the whole command: its own worker starts after every
+part ended and checks the combined result. Each part has a unique `key`, a `title` and
+`requirements` with a runnable check; `after` names the parts that must finish first; `writeScope`
+lists the repository paths it changes, so overlapping parts never run together. Parts have no
+parts of their own. A refused plan stored nothing: fix what the refusal names and send it again.
+
+";
 /// The contract for an engine advertising `advertised`: [`PROFILE_INSTRUCTIONS`], plus
-/// [`FOLLOW_UP_INSTRUCTIONS`] when the engine can send `correct`.
+/// [`FOLLOW_UP_INSTRUCTIONS`] when the engine can send `correct` and [`PLAN_INSTRUCTIONS`] when
+/// it can send `submit_plan`.
 pub fn profile_instructions(advertised: &[String]) -> String {
-    if !engine_corrects(advertised) {
-        return PROFILE_INSTRUCTIONS.to_owned();
+    let mut added = String::new();
+    if engine_corrects(advertised) {
+        added.push_str(FOLLOW_UP_INSTRUCTIONS);
     }
-    PROFILE_INSTRUCTIONS.replacen(
-        "### Nothing to say",
-        &format!("{FOLLOW_UP_INSTRUCTIONS}### Nothing to say"),
-        1,
-    )
+    if advertised.iter().any(|name| name == WORK_PLAN_CAPABILITY) {
+        added.push_str(PLAN_INSTRUCTIONS);
+    }
+    PROFILE_INSTRUCTIONS.replacen("### Nothing to say", &format!("{added}### Nothing to say"), 1)
 }
 /// Everything the profile's instructions file holds for an engine advertising `advertised`:
 /// [`profile_instructions`] plus the secretary section that engine's tools allow.

@@ -34,6 +34,7 @@ use super::admission::{
 };
 use super::dispatcher::{GRANT_REVOKED, TURN_LIMIT};
 use super::memory::{ForgetPayload, TeachPayload};
+use super::plan_parts::{self, PlanError};
 use super::wakes::{self, DependencyError};
 use super::{
     execution_binding_of, goal_of, identity_of, waits_of, ChannelProvider, Receipt, RunState,
@@ -386,6 +387,10 @@ struct SubmitPayload {
     /// (`crate::adoption`): the holder files the goal under its own project for it.
     #[serde(default, rename = "repoIdentity")]
     repo_identity: Option<String>,
+    /// Splits the work into parts done by separate workers ([`super::plan_parts`]); the work
+    /// itself becomes the parent that checks the combined result.
+    #[serde(default)]
+    parts: Vec<Value>,
 }
 
 #[derive(Deserialize)]
@@ -415,6 +420,9 @@ struct CorrectPayload {
     /// Replaces the goal's requirements when given.
     #[serde(default)]
     requirements: Option<Vec<RequirementSpec>>,
+    /// Keys of a plan's parts. The correction then reaches only those, not the goal itself.
+    #[serde(default)]
+    parts: Vec<String>,
 }
 
 /// The owner's answer to an uncertain delivery.
@@ -812,8 +820,22 @@ async fn admit(
                 .fetch_optional(pool)
                 .await?;
             }
-            admission::submit_work(pool, &context.runtime, &actor(submit.request), &submit.work)
+            let actor = actor(submit.request);
+            if submit.parts.is_empty() {
+                admission::submit_work(pool, &context.runtime, &actor, &submit.work).await?
+            } else {
+                let parts = plan_parts::parse_parts(&submit.parts)
+                    .map_err(|refusal| AdmissionError::from(PlanError::from(refusal)))?;
+                admission::submit_turn_plan(
+                    pool,
+                    &context.runtime,
+                    &actor,
+                    &submit.work,
+                    &parts,
+                    admission::TurnSubmit::default(),
+                )
                 .await?
+            }
         }
         Action::Message => {
             let mut message: MessagePayload = payload(&envelope.payload)?;
@@ -989,6 +1011,14 @@ async fn goal_action(
             };
             super::hold::confirm(pool, context, &goal).await?;
             extra.insert("hold".into(), json!({"confirmed": true, "detail": detail}));
+            let mut parts = Vec::new();
+            for part in plan_parts::open_parts(pool, goal_id).await? {
+                if part.run_state != RunState::Paused {
+                    let held = super::hold::confirm(pool, context, &part).await;
+                    parts.push(part_result(&part.goal_id, held));
+                }
+            }
+            insert_parts(&mut extra, parts);
         }
         GoalPayload::Reason(reason) => {
             let detail = match reason {
@@ -1016,12 +1046,39 @@ async fn goal_action(
             )
             .await?;
             extra.insert("restored".into(), json!(restored));
+            let mut parts = Vec::new();
+            for part in plan_parts::open_parts(pool, goal_id).await? {
+                if part.run_state == RunState::Paused {
+                    let resumed = resume(
+                        pool,
+                        &context.runtime,
+                        &part,
+                        part.revision,
+                        &format!("resumed by {by}"),
+                    )
+                    .await;
+                    parts.push(part_result(&part.goal_id, resumed.map(drop)));
+                }
+            }
+            insert_parts(&mut extra, parts);
         }
         GoalPayload::Empty => {
             let mode_changed = approve(pool, &context.runtime, &goal, expected, by).await?;
             let grant = admission::goal_grant(pool, goal_id).await?;
             extra.insert("grant".into(), json!(grant));
             extra.insert("modeChanged".into(), json!(mode_changed));
+            // A plan held as a whole carries one hold; approving the parent releases it for
+            // the parts too.
+            let mut parts = Vec::new();
+            for part in plan_parts::open_parts(pool, goal_id).await? {
+                if part.run_state == RunState::AwaitingOwner && part.state_detail == goal.state_detail
+                {
+                    let approved =
+                        approve(pool, &context.runtime, &part, part.revision, by).await;
+                    parts.push(part_result(&part.goal_id, approved.map(drop)));
+                }
+            }
+            insert_parts(&mut extra, parts);
         }
         GoalPayload::Resolve(outcome) => {
             let resolved =
@@ -1029,6 +1086,10 @@ async fn goal_action(
             extra.insert("outcome".into(), json!(outcome.as_str()));
             extra.insert("resolvedRequestId".into(), json!(resolved.uncertain));
             extra.insert("dispatchRequestId".into(), json!(resolved.resend));
+        }
+        GoalPayload::Correct(correct) if !correct.parts.is_empty() => {
+            let parts = correct_parts(pool, &context.runtime, goal_id, &correct).await?;
+            extra.insert("parts".into(), json!(parts));
         }
         GoalPayload::Correct(correct) => {
             let dispatch = correct_goal(pool, &context.runtime, &goal, expected, &correct).await?;
@@ -1050,11 +1111,86 @@ async fn goal_action(
     Ok(receipt)
 }
 
+fn part_result(goal_id: &str, result: Result<(), RequestFailure>) -> Value {
+    match result {
+        Ok(()) => json!({"goalId": goal_id, "applied": true}),
+        Err(failure) => {
+            json!({"goalId": goal_id, "applied": false, "error": failure.to_json()})
+        }
+    }
+}
+
+fn insert_parts(extra: &mut serde_json::Map<String, Value>, parts: Vec<Value>) {
+    if !parts.is_empty() {
+        extra.insert("parts".into(), Value::Array(parts));
+    }
+}
+
+/// Corrects only the named parts of a plan. Every key is resolved before anything is written.
+async fn correct_parts(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+    parent_goal_id: &str,
+    correct: &CorrectPayload,
+) -> Result<Vec<Value>, RequestFailure> {
+    let parts = plan_parts::parts_of(pool, parent_goal_id).await?;
+    let mut named = Vec::with_capacity(correct.parts.len());
+    for key in &correct.parts {
+        let part = parts.iter().find(|part| part.key == *key).ok_or_else(|| {
+            RequestFailure::new("PLAN_UNKNOWN_PART", format!("no part has the key {key:?}"))
+        })?;
+        let goal = goal_of(pool, &part.goal_id)
+            .await?
+            .ok_or_else(|| RequestFailure::new("NOT_FOUND", "the part's goal is gone"))?;
+        if goal.run_state.is_terminal() {
+            return Err(SupervisorError::GoalClosed {
+                goal_id: goal.goal_id,
+                state: goal.run_state,
+            }
+            .into());
+        }
+        named.push((key, goal));
+    }
+    let mut corrected = Vec::with_capacity(named.len());
+    for (key, goal) in named {
+        let dispatch = correct_goal(pool, rt, &goal, goal.revision, correct).await?;
+        corrected.push(json!({"key": key, "goalId": goal.goal_id,
+            "dispatchRequestId": dispatch.request_id}));
+    }
+    Ok(corrected)
+}
+
 /// Cancels `goal` at revision `expected` with `detail`, then stops its live run once through
 /// `control` (`None` reports `not_available`). The goal-control `cancel` action and the hub's
 /// own cancels (a cron goal whose job recovered by itself, `CRON_RECOVERED`) share this one
 /// path. Returns the worker stop's receipt.
 pub async fn cancel_goal(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+    goal: &SupervisorGoal,
+    expected: i64,
+    detail: &str,
+    control: Option<&Arc<dyn AgentControl>>,
+) -> Result<Value, RequestFailure> {
+    // The parent first: cancelling its parts while it waits would hold it for a failed
+    // dependency.
+    let mut stop = cancel_one(pool, rt, goal, expected, detail, control).await?;
+    let mut parts = Vec::new();
+    for part in plan_parts::open_parts(pool, &goal.goal_id).await? {
+        parts.push(
+            match cancel_one(pool, rt, &part, part.revision, detail, control).await {
+                Ok(stop) => json!({"goalId": part.goal_id, "workerStop": stop}),
+                Err(failure) => part_result(&part.goal_id, Err(failure)),
+            },
+        );
+    }
+    if let (false, Some(fields)) = (parts.is_empty(), stop.as_object_mut()) {
+        fields.insert("parts".into(), Value::Array(parts));
+    }
+    Ok(stop)
+}
+
+async fn cancel_one(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,
     goal: &SupervisorGoal,
@@ -1245,6 +1381,17 @@ async fn release_target(
         detail,
         requeue,
     };
+    // A plan's parent or a dependent part that never started keeps waiting, with its
+    // instruction queued again.
+    let waiting_plan: bool = !pending.is_empty()
+        && matches!(latest.as_deref(), Some("ready" | "superseded" | "released"))
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM supervisor_goal_parts
+              WHERE child_goal_id = ?1 OR parent_goal_id = ?1)",
+        )
+        .bind(goal_id)
+        .fetch_one(&mut *conn)
+        .await?;
     Ok(if super::has_live_run(&mut *conn, goal_id).await? {
         to(RunState::Running, detail.to_owned(), false)
     } else if uncertain {
@@ -1257,6 +1404,16 @@ async fn release_target(
         .into());
     } else if let Some(hold) = restore_hold {
         Release::Hold(hold)
+    } else if waiting_plan {
+        to(
+            RunState::WaitingChildren,
+            format!(
+                "{}: {} pending dependencies ({detail})",
+                wakes::WAITING_ON,
+                pending.len()
+            ),
+            true,
+        )
     } else if matches!(latest.as_deref(), Some("ready" | "superseded" | "released")) {
         to(RunState::Ready, detail.to_owned(), true)
     } else if !pending.is_empty() {
@@ -1934,7 +2091,11 @@ pub async fn goal_receipt(pool: &SqlitePool, goal_id: &str) -> Result<Value, Req
     .await?;
     let (title, mode, turn_limit, turns_used) = lane.unwrap_or((String::new(), None, None, None));
     let grant = admission::goal_grant(pool, goal_id).await.ok();
+    let parts = plan_parts::parts_of(pool, goal_id).await?;
+    let parent = plan_parts::parent_of(pool, goal_id).await?;
     Ok(json!({
+        "parentGoalId": parent,
+        "parts": parts,
         "goalId": goal.goal_id,
         "supervisorId": goal.supervisor_id,
         "projectId": goal.project_id,

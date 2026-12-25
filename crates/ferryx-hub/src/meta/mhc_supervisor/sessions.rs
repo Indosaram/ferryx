@@ -130,6 +130,7 @@ impl SessionTools {
                 Ok(json!({ "ok": true, "sessionRef": session_ref }))
             }
             WorkToolCall::Submit { .. }
+            | WorkToolCall::SubmitPlan { .. }
             | WorkToolCall::Status { .. }
             | WorkToolCall::Correct { .. }
             | WorkToolCall::RecommendOption { .. }

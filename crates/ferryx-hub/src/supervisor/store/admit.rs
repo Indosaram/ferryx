@@ -298,52 +298,117 @@ pub async fn admit_request_bound(
             "a handed-over goal needs the session it observes".into(),
         ));
     }
-    let body_sha256 = sha256_hex(&request.body);
-    let operation_grant = serde_json::to_string(&request.operation_grant)
-        .map_err(|error| SupervisorError::Invalid(format!("operation grant: {error}")))?;
     let mut tx = pool.begin_write().await?;
+    let admission = admit_in_tx(&mut tx, request, terms, session).await?;
+    if admission.duplicate {
+        return Ok(admission);
+    }
+    tx.commit().await?;
+    let goal_id = &admission.receipt.goal_id;
+    rt.changes().announce(goal_id);
+    if terms.owner_hold.is_some() {
+        // A goal admitted already held is a settle the owner must hear about, where he asked.
+        after_settle(pool, rt, goal_id, RunState::AwaitingOwner).await;
+    }
+    Ok(admission)
+}
+
+/// The stored source message id under which work item `item` of `message_id` was admitted.
+pub(in crate::supervisor) async fn work_item_request(
+    conn: &mut SqliteConnection,
+    source_adapter: ChannelProvider,
+    message_id: &str,
+    item: &str,
+) -> Result<Option<String>, SupervisorError> {
+    Ok(sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+        .bind(work_item_key(source_adapter, message_id, item))
+        .fetch_optional(&mut *conn)
+        .await?)
+}
+
+fn work_item_key(source_adapter: ChannelProvider, message_id: &str, item: &str) -> String {
+    format!(
+        "supervisor_work_item:{}:{message_id}#{item}",
+        source_adapter.as_str()
+    )
+}
+
+/// Checks and writes one admission inside the caller's write transaction. A replay writes
+/// nothing and is marked `duplicate`. The caller commits, then announces.
+pub(in crate::supervisor) async fn admit_in_tx(
+    tx: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
+    request: &AdmitRequest,
+    terms: &AdmitTerms,
+    session: Option<&BoundSession>,
+) -> Result<Admission, SupervisorError> {
+    let body_sha256 = sha256_hex(&request.body);
+    let operation_grant = grant_json(request)?;
     // A lane is adopted once, whichever adapter asks: the dedupe key is (adapter, message id),
     // so under the write lock an adoption first looks for `adopt:<lane>` from any adapter and
     // replays that admission (same owner and body) or refuses, never admitting a second goal.
     let adopts_once =
         terms.adopts_lane.is_some() || request.source_message_id.starts_with(ADOPT_SESSION_PREFIX);
     let replay_adapter = if adopts_once {
-        adoption_adapter(&mut tx, &request.source_message_id)
+        adoption_adapter(tx, &request.source_message_id)
             .await?
             .unwrap_or(request.source_adapter)
     } else {
         request.source_adapter
     };
-    if let Some(admitted) =
-        admitted_request(&mut tx, replay_adapter, &request.source_message_id).await?
-    {
+    // Several work items of one message are separate requests: the first keeps the message id,
+    // every further one gets `<message id>#<item>`. Decided under the write lock.
+    let mut source_message_id = request.source_message_id.clone();
+    if let Some(item) = &terms.work_item {
+        let known = work_item_request(tx, replay_adapter, &request.source_message_id, item).await?;
+        if let Some(known) = known {
+            source_message_id = known;
+        } else if let Some(first) =
+            admitted_request(tx, replay_adapter, &request.source_message_id).await?
+        {
+            // The message's body never changes between its work items.
+            replayed_receipt(
+                first,
+                &request.supervisor_id,
+                &request.owner_principal,
+                replay_adapter,
+                &request.source_message_id,
+                &body_sha256,
+            )?;
+            source_message_id = format!(
+                "{}#{}",
+                request.source_message_id,
+                item.get(..16).unwrap_or(item)
+            );
+        }
+    }
+    if let Some(admitted) = admitted_request(tx, replay_adapter, &source_message_id).await? {
         return Ok(Admission {
             receipt: replayed_receipt(
                 admitted,
                 &request.supervisor_id,
                 &request.owner_principal,
                 replay_adapter,
-                &request.source_message_id,
+                &source_message_id,
                 &body_sha256,
             )?,
             duplicate: true,
         });
     }
 
-    let owner = owner_of_supervisor(&mut tx, &request.supervisor_id).await?;
+    let owner = owner_of_supervisor(tx, &request.supervisor_id).await?;
     if owner != request.owner_principal {
         return Err(SupervisorError::CrossOwner(format!(
             "supervisor {}",
             request.supervisor_id
         )));
     }
-    require_project_of(&mut tx, &request.supervisor_id, &request.project_id).await?;
+    require_project_of(tx, &request.supervisor_id, &request.project_id).await?;
     let mapped: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM supervisor_project_hosts WHERE project_id = ? AND host_id = ?)",
     )
     .bind(&request.project_id)
     .bind(&request.target.host_id)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
     if !mapped {
         return Err(SupervisorError::NotFound {
@@ -357,7 +422,7 @@ pub async fn admit_request_bound(
              WHERE binding_id = ?",
         )
         .bind(binding_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
         match binding {
             None => {
@@ -388,7 +453,7 @@ pub async fn admit_request_bound(
         )
         .bind(&session.host_id)
         .bind(&session.session_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
         if let Some(goal_id) = holder {
             return Err(SupervisorError::SessionAlreadyBound {
@@ -402,12 +467,12 @@ pub async fn admit_request_bound(
     // [`attach_legacy_pane`], which refuses a lane this admission adopted, so SQLite's write
     // serialization lets exactly one of the two commit.
     if let Some(legacy) = &terms.adopts_lane {
-        legacy_lane_live(&mut tx, legacy, request.mode).await?;
+        legacy_lane_live(tx, legacy, request.mode).await?;
         if let Some(read) = terms.legacy_goal_read {
             let now: Option<(i64, i64)> =
                 sqlx::query_as("SELECT revision, turns_used FROM lane_goal WHERE lane_key = ?")
                     .bind(legacy)
-                    .fetch_optional(&mut *tx)
+                    .fetch_optional(&mut **tx)
                     .await?;
             if now != read.map(|(revision, used)| (revision, i64::from(used))) {
                 return Err(SupervisorError::LegacyTermsChanged {
@@ -422,69 +487,16 @@ pub async fn admit_request_bound(
     let goal_id = goal_uuid.to_string();
     let lane_key = lane_key_for(&goal_uuid);
     let now = now_rfc3339();
-    let lead = format!("supervisor:{}", request.supervisor_id);
-    sqlx::query(
-        "INSERT INTO lanes(key, title, lead_session_key, cwd, session_key, status, done_signals,
-                last_activity_at)
-         VALUES(?,?,?,?,?,'queued',?,?)",
+    let provider_session_id = session.map(|session| session.session_id.as_str());
+    let dispatch = insert_goal(
+        tx,
+        request,
+        &goal_id,
+        &lane_key,
+        &operation_grant,
+        provider_session_id,
+        &now,
     )
-    .bind(&lane_key)
-    .bind(&request.title)
-    .bind(&lead)
-    .bind(&request.cwd)
-    .bind(&lead)
-    .bind(lane_done_signals(&request.requirements))
-    .bind(&now)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query("INSERT INTO lane_goal(lane_key, mode, turn_limit, updated_at) VALUES(?,?,?,?)")
-        .bind(&lane_key)
-        .bind(request.mode.as_str())
-        .bind(i64::from(request.turn_limit))
-        .bind(&now)
-        .execute(&mut *tx)
-        .await?;
-    for requirement in &request.requirements {
-        sqlx::query(
-            "INSERT INTO lane_goal_requirements(lane_key, req_id, text, verifier, status,
-                    evidence_json, updated_at)
-             VALUES(?,?,?,?,'pending','[]',?)",
-        )
-        .bind(&lane_key)
-        .bind(requirement.id.trim())
-        .bind(&requirement.text)
-        .bind(&requirement.verifier)
-        .bind(&now)
-        .execute(&mut *tx)
-        .await?;
-    }
-    sqlx::query(
-        "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key,
-                owner_principal, run_state, revision, operation_grant, created_at, updated_at)
-         VALUES(?,?,?,?,?,?,1,?,?,?)",
-    )
-    .bind(&goal_id)
-    .bind(&request.supervisor_id)
-    .bind(&request.project_id)
-    .bind(&lane_key)
-    .bind(&request.owner_principal)
-    .bind(RunState::Ready.as_str())
-    .bind(&operation_grant)
-    .bind(&now)
-    .bind(&now)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        "INSERT INTO supervisor_execution_bindings(goal_id, kind, host_id, provider_session_id,
-                generation, updated_at)
-         VALUES(?,?,?,?,1,?)",
-    )
-    .bind(&goal_id)
-    .bind(request.target.kind.as_str())
-    .bind(&request.target.host_id)
-    .bind(session.map(|session| session.session_id.as_str()))
-    .bind(&now)
-    .execute(&mut *tx)
     .await?;
     sqlx::query(
         "INSERT INTO supervisor_requests(source_adapter, source_message_id, body, body_sha256,
@@ -493,7 +505,7 @@ pub async fn admit_request_bound(
          VALUES(?,?,?,?,?,?,?,?,1,?)",
     )
     .bind(request.source_adapter.as_str())
-    .bind(&request.source_message_id)
+    .bind(&source_message_id)
     .bind(&request.body)
     .bind(&body_sha256)
     .bind(&request.supervisor_id)
@@ -501,9 +513,19 @@ pub async fn admit_request_bound(
     .bind(&request.owner_principal)
     .bind(request.channel_binding_id.as_deref())
     .bind(&now)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    let dispatch = insert_dispatch(&mut tx, &goal_id, 1, 1, &request.instruction, &now).await?;
+    if let Some(item) = &terms.work_item {
+        sqlx::query("INSERT INTO hub_meta(key, value) VALUES(?, ?)")
+            .bind(work_item_key(
+                request.source_adapter,
+                &request.source_message_id,
+                item,
+            ))
+            .bind(&source_message_id)
+            .execute(&mut **tx)
+            .await?;
+    }
     if let Some(detail) = &terms.owner_hold {
         // The same end state as an owner hold right after admission, without the window.
         sqlx::query(
@@ -514,7 +536,7 @@ pub async fn admit_request_bound(
         .bind(detail)
         .bind(&now)
         .bind(&goal_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         sqlx::query(
             "UPDATE supervisor_dispatches SET state = 'superseded', updated_at = ?
@@ -522,7 +544,7 @@ pub async fn admit_request_bound(
         )
         .bind(&now)
         .bind(&goal_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     }
     if terms.observed {
@@ -536,9 +558,9 @@ pub async fn admit_request_bound(
         .bind(RunState::Running.as_str())
         .bind(&now)
         .bind(&goal_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-        crate::lanes::state::project_working_in(&mut tx, &lane_key, "handed over")
+        crate::lanes::state::project_working_in(tx, &lane_key, "handed over")
             .await
             .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
         sqlx::query(
@@ -547,14 +569,8 @@ pub async fn admit_request_bound(
         )
         .bind(&now)
         .bind(&goal_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-    }
-    tx.commit().await?;
-    rt.changes().announce(&goal_id);
-    if terms.owner_hold.is_some() {
-        // A goal admitted already held is a settle the owner must hear about, where he asked.
-        after_settle(pool, rt, &goal_id, RunState::AwaitingOwner).await;
     }
     Ok(Admission {
         receipt: AdmissionReceipt {
@@ -562,11 +578,94 @@ pub async fn admit_request_bound(
             goal_id,
             lane_key,
             source_adapter: request.source_adapter,
-            source_message_id: request.source_message_id.clone(),
+            source_message_id,
             revision: 1,
             dispatch_request_id: dispatch.request_id,
             admitted_at: now,
         },
         duplicate: false,
     })
+}
+
+pub(in crate::supervisor) fn grant_json(request: &AdmitRequest) -> Result<String, SupervisorError> {
+    serde_json::to_string(&request.operation_grant)
+        .map_err(|error| SupervisorError::Invalid(format!("operation grant: {error}")))
+}
+
+/// The rows of one new goal at revision 1, `ready`, with its first intent: the lane, its
+/// contract, the supervisor goal and the execution binding.
+pub(in crate::supervisor) async fn insert_goal(
+    conn: &mut SqliteConnection,
+    request: &AdmitRequest,
+    goal_id: &str,
+    lane_key: &str,
+    operation_grant: &str,
+    provider_session_id: Option<&str>,
+    now: &str,
+) -> Result<Dispatch, SupervisorError> {
+    let lead = format!("supervisor:{}", request.supervisor_id);
+    sqlx::query(
+        "INSERT INTO lanes(key, title, lead_session_key, cwd, session_key, status, done_signals,
+                last_activity_at)
+         VALUES(?,?,?,?,?,'queued',?,?)",
+    )
+    .bind(lane_key)
+    .bind(&request.title)
+    .bind(&lead)
+    .bind(&request.cwd)
+    .bind(&lead)
+    .bind(lane_done_signals(&request.requirements))
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("INSERT INTO lane_goal(lane_key, mode, turn_limit, updated_at) VALUES(?,?,?,?)")
+        .bind(lane_key)
+        .bind(request.mode.as_str())
+        .bind(i64::from(request.turn_limit))
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+    for requirement in &request.requirements {
+        sqlx::query(
+            "INSERT INTO lane_goal_requirements(lane_key, req_id, text, verifier, status,
+                    evidence_json, updated_at)
+             VALUES(?,?,?,?,'pending','[]',?)",
+        )
+        .bind(lane_key)
+        .bind(requirement.id.trim())
+        .bind(&requirement.text)
+        .bind(&requirement.verifier)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+    }
+    sqlx::query(
+        "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key,
+                owner_principal, run_state, revision, operation_grant, created_at, updated_at)
+         VALUES(?,?,?,?,?,?,1,?,?,?)",
+    )
+    .bind(goal_id)
+    .bind(&request.supervisor_id)
+    .bind(&request.project_id)
+    .bind(lane_key)
+    .bind(&request.owner_principal)
+    .bind(RunState::Ready.as_str())
+    .bind(operation_grant)
+    .bind(now)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO supervisor_execution_bindings(goal_id, kind, host_id, provider_session_id,
+                generation, updated_at)
+         VALUES(?,?,?,?,1,?)",
+    )
+    .bind(goal_id)
+    .bind(request.target.kind.as_str())
+    .bind(&request.target.host_id)
+    .bind(provider_session_id)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    insert_dispatch(conn, goal_id, 1, 1, &request.instruction, now).await
 }

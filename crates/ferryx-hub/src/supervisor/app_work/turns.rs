@@ -43,6 +43,17 @@ impl TurnRegistry {
     }
 
     /// Records one submit's outcome on the live turn `turn`.
+    /// The goals the turn registered so far.
+    pub(super) fn admitted(&self, turn: Option<u64>) -> Vec<String> {
+        turn.and_then(|token| {
+            self.lock()
+                .live
+                .get(&token)
+                .map(|live| admission::admitted_goals(&live.outcomes))
+        })
+        .unwrap_or_default()
+    }
+
     pub(super) fn push_outcome(&self, turn: Option<u64>, outcome: &SubmitOutcome) {
         let Some(token) = turn else { return };
         if let Some(live) = self.lock().live.get_mut(&token) {

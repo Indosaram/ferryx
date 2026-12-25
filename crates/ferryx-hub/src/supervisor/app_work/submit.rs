@@ -198,3 +198,64 @@ pub(super) async fn resolve_for_turn(
     }
     Ok((work, inferred))
 }
+
+/// The fields of a `submit_plan` work call.
+pub(crate) struct PlanCall {
+    pub(crate) title: String,
+    pub(crate) requirements: Vec<String>,
+    pub(crate) worker: WorkerPreference,
+    pub(crate) project: Option<String>,
+    pub(crate) cwd: Option<String>,
+    pub(crate) checks: Vec<Value>,
+    pub(crate) parts: Vec<Value>,
+}
+
+/// The parent proposal and the parts of a plan call, with the model's project hint and the
+/// owner's authenticated project and host applied as for a single submit.
+pub(crate) async fn plan_from_call(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+    call: PlanCall,
+) -> Result<(SubmitWork, Vec<PlanPart>), WorkToolRejection> {
+    let mut work = submit_from_call(
+        &call.title,
+        &call.requirements,
+        &call.checks,
+        call.worker,
+        actor,
+    )?;
+    let parts = plan_parts::parse_parts(&call.parts)
+        .map_err(|refusal| refused(&PlanError::from(refusal).into()))?;
+    if let Some(identity) = identity_of(pool, &actor.principal)
+        .await
+        .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?
+    {
+        if let Some(hinted) = project_of_hints(
+            pool,
+            &identity.supervisor_id,
+            call.project.as_deref(),
+            call.cwd.as_deref(),
+        )
+        .await
+        .map_err(|error| refused(&error))?
+        {
+            work.project_id = Some(hinted);
+            work.cwd = call.cwd;
+        }
+    }
+    if let Some(project_id) = &actor.choices.project_id {
+        work.project_id = Some(project_id.clone());
+    }
+    if let Some(project_id) = work.project_id.clone() {
+        work.host_id = match &actor.choices.host_id {
+            Some(host_id) => Some(host_id.clone()),
+            None => single_host(pool, &project_id)
+                .await
+                .map_err(|error| refused(&error))?,
+        };
+        if let Some(cwd) = work.cwd.take() {
+            work.cwd = validate_cwd_hint(pool, &project_id, &cwd).await;
+        }
+    }
+    Ok((work, parts))
+}
