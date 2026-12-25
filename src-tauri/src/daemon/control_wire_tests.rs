@@ -1148,7 +1148,7 @@ async fn unix_exchange(server: &Arc<DaemonServer>, request: DaemonRequest) -> Da
 
 /// A recovery card answered over the owner socket for a session on another computer
 /// (`host_id: Some`): the scheduler answers it here, nothing is forwarded to the host.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "hub"))]
 #[tokio::test]
 async fn a_recovery_card_tap_for_a_paired_host_session_is_answered_locally() {
     let server = Arc::new(DaemonServer::new());
@@ -1202,10 +1202,17 @@ async fn a_hand_over_reaches_the_service_and_names_its_goal_over_the_wire() {
         instruction: "carry on with the cache".into(),
         supervisor_id: None,
     };
-    // Outside the panes the request is admitted to the hub layer, which is not open here.
+    // Outside the panes the request is admitted to the hub layer (not open, or not compiled in
+    // thin headless builds).
     match unix_exchange(&server, request.clone()).await {
         DaemonResponse::Error { code, details, .. } => {
+            #[cfg(feature = "hub")]
             assert_eq!(code.as_deref(), Some("SUPERVISOR_UNAVAILABLE"));
+            #[cfg(not(feature = "hub"))]
+            assert_eq!(
+                code.as_deref(),
+                Some(crate::hub_runtime::HUB_FEATURE_NOT_COMPILED)
+            );
             assert_eq!(
                 details, None,
                 "the same answer the pause arm gives with no hub"
@@ -1397,15 +1404,23 @@ async fn a_supervisor_mutation_from_inside_a_worker_pane_is_forbidden() {
             "settings read from a pane"
         );
     }
+    let snapshot_reply = unix_exchange(
+        &server,
+        DaemonRequest::SupervisorSnapshot {
+            supervisor_id: None,
+        },
+    )
+    .await;
+    #[cfg(feature = "hub")]
     assert!(matches!(
-        unix_exchange(
-            &server,
-            DaemonRequest::SupervisorSnapshot {
-                supervisor_id: None
-            }
-        )
-        .await,
+        snapshot_reply,
         DaemonResponse::SupervisorSnapshotOk { .. }
+    ));
+    #[cfg(not(feature = "hub"))]
+    assert!(matches!(
+        snapshot_reply,
+        DaemonResponse::Error { code: Some(ref code), .. }
+            if code == crate::hub_runtime::HUB_FEATURE_NOT_COMPILED
     ));
     // The read-only dispatch status is not an owner decision: never FORBIDDEN from a pane.
     if let DaemonResponse::Error { code, .. } = unix_exchange(&server, dispatch_status()).await {
@@ -1487,17 +1502,25 @@ async fn a_supervisor_mutation_from_outside_the_panes_reaches_the_service() {
             "a dispatch submit from outside the panes is not gated"
         );
     }
-    // The owner's own MCP client outside the panes reaches the service (no hub: 503).
+    // The owner's own MCP client outside the panes reaches the service (no hub: 503, or
+    // HUB_FEATURE_NOT_COMPILED on thin builds).
+    #[cfg(feature = "hub")]
+    let expected_uncompiled_or_unavailable = "SUPERVISOR_UNAVAILABLE";
+    #[cfg(not(feature = "hub"))]
+    let expected_uncompiled_or_unavailable = crate::hub_runtime::HUB_FEATURE_NOT_COMPILED;
     match unix_exchange(&server, mcp_submit()).await {
         DaemonResponse::Error { code, .. } => {
-            assert_eq!(code.as_deref(), Some("SUPERVISOR_UNAVAILABLE"))
+            assert_eq!(code.as_deref(), Some(expected_uncompiled_or_unavailable))
         }
         other => panic!("mcp submit answered {other:?}"),
     }
     match unix_exchange(&server, pause_request()).await {
         DaemonResponse::Error { code, details, .. } => {
-            assert_eq!(code.as_deref(), Some("SUPERVISOR_UNAVAILABLE"));
+            assert_eq!(code.as_deref(), Some(expected_uncompiled_or_unavailable));
+            #[cfg(feature = "hub")]
             assert_eq!(details.unwrap()["status"], 503);
+            #[cfg(not(feature = "hub"))]
+            let _ = details;
         }
         other => panic!("answered {other:?}"),
     }
@@ -1508,7 +1531,13 @@ async fn a_supervisor_mutation_from_outside_the_panes_reaches_the_service() {
         supervisor_id: None,
     };
     match unix_exchange(&server, malformed).await {
+        #[cfg(feature = "hub")]
         DaemonResponse::Error { code, .. } => assert_eq!(code.as_deref(), Some("INVALID_REQUEST")),
+        #[cfg(not(feature = "hub"))]
+        DaemonResponse::Error { code, .. } => assert_eq!(
+            code.as_deref(),
+            Some(crate::hub_runtime::HUB_FEATURE_NOT_COMPILED)
+        ),
         other => panic!("answered {other:?}"),
     }
 }
@@ -1806,7 +1835,7 @@ async fn peer_exchange(
     serde_json::from_str(line.trim()).unwrap()
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "hub"))]
 #[tokio::test]
 async fn daemon_advertises_supervisor_bots_v1_and_refuses_foreign_bot_with_holder_details() {
     let _guard = crate::hub_runtime::HOSTED_TEST_LOCK.lock().await;
@@ -1927,15 +1956,23 @@ async fn daemon_advertises_supervisor_bots_v1_and_refuses_foreign_bot_with_holde
     }
 
     // Omitted supervisorId on local daemon targets the hosted bot ("work") and succeeds.
+    let snapshot_reply = unix_exchange(
+        &server,
+        DaemonRequest::SupervisorSnapshot {
+            supervisor_id: None,
+        },
+    )
+    .await;
+    #[cfg(feature = "hub")]
     assert!(matches!(
-        unix_exchange(
-            &server,
-            DaemonRequest::SupervisorSnapshot {
-                supervisor_id: None
-            }
-        )
-        .await,
+        snapshot_reply,
         DaemonResponse::SupervisorSnapshotOk { .. }
+    ));
+    #[cfg(not(feature = "hub"))]
+    assert!(matches!(
+        snapshot_reply,
+        DaemonResponse::Error { code: Some(ref code), .. }
+            if code == crate::hub_runtime::HUB_FEATURE_NOT_COMPILED
     ));
 
     // The owner's own pane operation naming a bot held elsewhere belongs to that bot's machine.
@@ -1967,7 +2004,7 @@ async fn daemon_advertises_supervisor_bots_v1_and_refuses_foreign_bot_with_holde
     crate::hub_runtime::set_hosted_state_for_test(prev);
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "hub"))]
 #[tokio::test]
 async fn a_request_that_loses_its_bot_is_answered_not_hosted_on_the_wire() {
     let _guard = crate::hub_runtime::HOSTED_TEST_LOCK.lock().await;
@@ -2010,7 +2047,7 @@ fn a_daemon_request_refuses_an_explicit_null_supervisor_id() {
     assert!(serde_json::from_value::<DaemonRequest>(wire).is_err());
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "hub"))]
 #[tokio::test]
 async fn a_snapshot_or_panel_that_loses_its_bot_is_refused_on_the_wire() {
     use crate::daemon::protocol::SupervisorReadAction;
@@ -2055,6 +2092,7 @@ async fn a_snapshot_or_panel_that_loses_its_bot_is_refused_on_the_wire() {
 /// The supervisor panel is the deepest read. Polled in one piece on top of the connection loop it
 /// overflowed the 2 MB stack of a runtime thread, which ends the daemon and every session in it.
 /// The read alone fits half of that.
+#[cfg(feature = "hub")]
 #[test]
 fn the_deepest_supervisor_read_fits_a_small_stack() {
     use crate::daemon::protocol::SupervisorReadAction;

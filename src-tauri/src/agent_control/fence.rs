@@ -74,7 +74,7 @@ impl PersistedFences {
     fn from_keys(max: &BTreeMap<FenceKey, u64>) -> Self {
         let mut saved = Self::default();
         for ((account, bot), fence) in max {
-            if *bot == ferryx_hub::supervisor_home::DEFAULT_SUPERVISOR_ID {
+            if *bot == ferryx_hub_proto::supervisor_home::DEFAULT_SUPERVISOR_ID {
                 saved.max_fence.insert(account.clone(), *fence);
             } else {
                 saved
@@ -146,7 +146,7 @@ impl FenceRatchet {
 
     /// The stored maximum of the `default` bot for `account` (0 when none was seen).
     pub async fn max_for(&self, account: &str) -> u64 {
-        self.max_for_bot(account, ferryx_hub::supervisor_home::DEFAULT_SUPERVISOR_ID)
+        self.max_for_bot(account, ferryx_hub_proto::supervisor_home::DEFAULT_SUPERVISOR_ID)
             .await
     }
 
@@ -374,11 +374,13 @@ pub async fn admit_stamped(
 /// Pushes the holder's fence to this machine's daemon (in process) and to paired hosts
 /// (`POST supervisor/fence` over the paired channel), so a machine reached later cannot accept
 /// the previous holder's lower fence.
+#[cfg(feature = "hub")]
 pub struct DaemonFencePush {
     client: crate::daemon::client::DaemonClient,
     gateway: Option<Arc<crate::remote::state::RemoteGatewayState>>,
 }
 
+#[cfg(feature = "hub")]
 #[async_trait::async_trait]
 impl ferryx_hub::supervisor::fence_gate::FencePush for DaemonFencePush {
     async fn hosts(&self) -> Vec<String> {
@@ -464,6 +466,7 @@ impl ferryx_hub::supervisor::fence_gate::FencePush for DaemonFencePush {
 
 /// The dispatcher's fence gate for one holder term (one hub generation). The hub runtime
 /// passes it to `Dispatcher::with_fence_gate` when it spawns the dispatcher.
+#[cfg(feature = "hub")]
 pub fn dispatcher_fence_gate(
     client: crate::daemon::client::DaemonClient,
     gateway: Option<Arc<crate::remote::state::RemoteGatewayState>>,

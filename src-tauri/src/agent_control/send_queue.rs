@@ -635,7 +635,7 @@ impl SendQueueStore {
                 match row.status {
                     SendStatus::Dispatching { .. } => {
                         row.status = SendStatus::Unknown {
-                            code: ferryx_hub::agent_control::OPERATION_OUTCOME_UNKNOWN.into(),
+                            code: ferryx_hub_proto::agent_control::OPERATION_OUTCOME_UNKNOWN.into(),
                             message: "the daemon stopped while this send was being typed".into(),
                         };
                         save(state, &row, now_ms)?;
@@ -1528,7 +1528,7 @@ mod tests {
         let mut fx = Fixture::at(&clock());
         fx.read(AgentControlState::Idle);
         fx.fake.outcomes.lock().push_back(DispatchOutcome::Unknown {
-            code: ferryx_hub::agent_control::OPERATION_OUTCOME_UNKNOWN.into(),
+            code: ferryx_hub_proto::agent_control::OPERATION_OUTCOME_UNKNOWN.into(),
             message: "writer deadline".into(),
         });
         let row = fx

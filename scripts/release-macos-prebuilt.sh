@@ -111,11 +111,11 @@ done
 bun scripts/drivers/stage-mic-drivers.mjs --target "$triple"
 rm -rf "$rel/bundle/macos/Ferryx.app"
 bun tauri build --target "$triple" --bundles app -c "$bundle_overlay"
-cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --features remote-desktop --target "$triple" --bin ferryx-cli
+cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --features cli-full,remote-desktop --target "$triple" --bin ferryx-cli
 # ferryx-cli for Intel Macs reached over SSH: the one x86_64 macOS artifact (AGENTS.md "macOS Is
-# arm64 Only"). It leaves out remote-desktop, which would need an x86_64 FFmpeg build that the same
-# rule forbids.
-cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --target x86_64-apple-darwin --bin ferryx-cli
+# arm64 Only"). It keeps cli-full while leaving out remote-desktop, which would need an x86_64
+# FFmpeg build that the same rule forbids.
+cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --features cli-full --target x86_64-apple-darwin --bin ferryx-cli
 cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --features server --target "$triple" --bin ferryx-account --bin ferryx-relay
 # crates/ferryx-rd resolves openssl-src to a different build-script hash than src-tauri, so keep
 # its target directory separate from CARGO_TARGET_DIR (matching Windows and Linux).

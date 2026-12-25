@@ -15,7 +15,7 @@ pub mod macos_delegate;
 #[cfg(target_os = "macos")]
 mod macos_submission;
 pub mod model;
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "linux")))]
 pub mod notify_rust_adapter;
 pub mod permission;
 pub mod service;

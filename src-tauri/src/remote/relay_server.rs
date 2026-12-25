@@ -3881,6 +3881,7 @@ fn is_downloadable_artifact(artifact: &str) -> bool {
         "ferryx-cli"
             | "ferryx-cli-linux-amd64"
             | "ferryx-cli-linux-amd64.tar.gz"
+            | "ferryx-cli-linux-amd64-headless"
             | "ferryx-cli-linux-arm64"
             | "ferryx-cli-darwin-arm64"
             | "ferryx-cli-darwin-arm64.tar.gz"
@@ -7635,12 +7636,14 @@ pub(crate) mod tests {
         raw.len() >= split + 4 + length
     }
 
+    #[cfg(feature = "hub")]
     #[tokio::test]
     async fn a_chat_turn_of_the_largest_size_crosses_the_relay_multiplexed() {
         send_largest_chat_turn(true).await;
     }
 
     /// The tunnel of one request, which stands in for the shared stream when that is unavailable.
+    #[cfg(feature = "hub")]
     #[tokio::test]
     async fn a_chat_turn_of_the_largest_size_crosses_the_relay_in_a_legacy_tunnel() {
         send_largest_chat_turn(false).await;
@@ -7649,6 +7652,7 @@ pub(crate) mod tests {
     /// Sends a supervisor chat turn of the largest size through a real relay inside the end-to-end
     /// session, with the code a paired client sends it with, and has the holder's real route
     /// answer it.
+    #[cfg(feature = "hub")]
     async fn send_largest_chat_turn(multiplexed: bool) {
         use crate::remote::auth::{DeviceAccessScope, DevicePermission};
         const MACHINE: &str = "e2e-machine";
@@ -10422,6 +10426,8 @@ pub(crate) mod tests {
         assert!(is_downloadable_artifact("ferryx-cli-linux-amd64.tar.gz"));
         assert!(is_downloadable_artifact("ferryx-cli-darwin-arm64.tar.gz"));
         assert!(is_downloadable_artifact("ferryx-cli-linux-amd64"));
+        assert!(is_downloadable_artifact("ferryx-cli-linux-amd64-headless"));
+        assert!(is_downloadable_artifact("ferryx-cli-linux-arm64"));
         assert!(is_downloadable_artifact("ferryx-cli-darwin-arm64"));
         assert!(is_downloadable_artifact("ferryx-cli-darwin-amd64"));
         assert!(is_downloadable_artifact("ferryx-cli-darwin-amd64.tar.gz"));
@@ -13077,6 +13083,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(feature = "hub")]
     #[async_trait::async_trait]
     impl crate::daemon::supervisor_lease_client::LeaseTransport for RelayMachine {
         fn subscribe_capability(&self) -> tokio::sync::watch::Receiver<Option<bool>> {

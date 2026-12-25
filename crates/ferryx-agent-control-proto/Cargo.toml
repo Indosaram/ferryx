@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 # Same versions and features src-tauri already resolves.
-ferryx-hub = { path = "../ferryx-hub" }
+ferryx-hub-proto = { path = "../ferryx-hub-proto" }
 ferryx-remote-chat = { path = "../ferryx-remote-chat" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }

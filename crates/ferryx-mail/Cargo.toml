@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 ferryx-mail-core = { path = "../ferryx-mail-core" }
+ferryx-mail-proto = { path = "../ferryx-mail-proto" }
 
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 tokio-util = "0.7"

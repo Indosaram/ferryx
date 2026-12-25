@@ -28,7 +28,7 @@ use crate::remote::machine_protocol::GitWriteStatus;
 use crate::worktree::git::run_git;
 use crate::worktree::land::{land, LandRequest, LandResult, SilentLandIo};
 use crate::worktree::{WorkspaceRegistry, WorktreeIdentity, WorktreeManager};
-use ferryx_hub::effect::Effect;
+use ferryx_hub_proto::effect::Effect;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Write;
@@ -556,7 +556,7 @@ fn gh_effect(args: &[String]) -> Effect {
     let mut argv = Vec::with_capacity(args.len() + 1);
     argv.push("gh".to_string());
     argv.extend_from_slice(args);
-    ferryx_hub::effect::classify_argv(&argv, None).effect
+    ferryx_hub_proto::effect::classify_argv(&argv, None).effect
 }
 
 fn require_effect(args: &[String], expected: Effect) -> Result<(), IpcError> {
@@ -1040,7 +1040,7 @@ pub(crate) async fn worktree_land_for_remote(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferryx_hub::effect::requires_always_ask;
+    use ferryx_hub_proto::effect::requires_always_ask;
 
     const HEAD_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 

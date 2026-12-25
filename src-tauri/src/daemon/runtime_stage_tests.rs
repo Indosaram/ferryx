@@ -734,6 +734,7 @@ fn only_the_apps_own_team_may_be_staged() {
     assert!(check_same_team(None, Some("5DUM8WPB4C")).is_err());
 }
 
+#[cfg(feature = "hub")]
 fn write_bundled_mhc(mhc: &Path, marker: &[u8]) -> PathBuf {
     let triple = mhc.join(ferryx_hub::meta::supervisor::host_triple());
     let binary = triple
@@ -750,6 +751,7 @@ fn write_bundled_mhc(mhc: &Path, marker: &[u8]) -> PathBuf {
     binary
 }
 
+#[cfg(feature = "hub")]
 #[test]
 fn bundled_mhc_is_staged_into_a_generation_and_never_overwritten() {
     let temp = tempfile::tempdir().unwrap();
@@ -782,6 +784,7 @@ fn bundled_mhc_is_staged_into_a_generation_and_never_overwritten() {
     assert_eq!(fs::read(&staged).unwrap(), b"mhc v1");
 }
 
+#[cfg(feature = "hub")]
 #[test]
 fn a_missing_mhc_payload_leaves_no_partial_copy() {
     let temp = tempfile::tempdir().unwrap();

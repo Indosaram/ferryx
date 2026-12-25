@@ -207,7 +207,7 @@ pub const FOREIGN_INPUT: &str = "FOREIGN_INPUT";
 )]
 pub enum DeliveryReport {
     /// The pane started a turn that only this request can have caused. `run_id` names the
-    /// observer reading that started it ([`ferryx_hub::agent_control::pty_run_id`]).
+    /// observer reading that started it ([`ferryx_hub_proto::agent_control::pty_run_id`]).
     Started {
         request_id: String,
         session_id: String,
@@ -292,7 +292,7 @@ fn not_ready(bus: &AgentEventBus, request_id: String, session_id: &str) -> Deliv
     DeliveryReport::NotReady {
         request_id,
         session_id: session_id.to_string(),
-        code: ferryx_hub::agent_control::PANE_NOT_READY.to_string(),
+        code: ferryx_hub_proto::agent_control::PANE_NOT_READY.to_string(),
         message: Some(not_ready_message(bus.latest(session_id).as_ref())),
     }
 }
@@ -428,7 +428,7 @@ pub async fn deliver(
             DeliveryReport::Started {
                 request_id: request_id.clone(),
                 session_id: session_id.to_string(),
-                run_id: ferryx_hub::agent_control::pty_run_id(
+                run_id: ferryx_hub_proto::agent_control::pty_run_id(
                     session_id,
                     bus.instance(),
                     observation.sequence,
@@ -479,11 +479,11 @@ pub const START_RECEIPT_MISSING: &str = "START_RECEIPT_MISSING";
 /// The hub's view of one delivery on this machine: a start receipt, a typed send without one,
 /// a pane that was not ready (nothing typed), or the send's own failure. A failure is a
 /// refusal only for a code that proves nothing was typed
-/// ([`ferryx_hub::agent_control::Delivery::from_error_code`]); any other is uncertain.
+/// ([`ferryx_hub_proto::agent_control::Delivery::from_error_code`]); any other is uncertain.
 pub fn hub_delivery(
     result: Result<DeliveryReport, ScopeError>,
-) -> ferryx_hub::agent_control::Delivery {
-    use ferryx_hub::agent_control::{Delivery, StartReceipt};
+) -> ferryx_hub_proto::agent_control::Delivery {
+    use ferryx_hub_proto::agent_control::{Delivery, StartReceipt};
     match result {
         Ok(DeliveryReport::Started {
             request_id,
@@ -510,14 +510,14 @@ pub fn hub_delivery(
 
 /// The hub's view of a successful `Deliver` reply (`{delivery}`) from a paired host. The send
 /// was typed, so a reply without a readable report is accepted without a start, never a start.
-pub fn hub_delivery_from_reply(result: &serde_json::Value) -> ferryx_hub::agent_control::Delivery {
+pub fn hub_delivery_from_reply(result: &serde_json::Value) -> ferryx_hub_proto::agent_control::Delivery {
     match result
         .get("delivery")
         .cloned()
         .map(serde_json::from_value::<DeliveryReport>)
     {
         Some(Ok(report)) => hub_delivery(Ok(report)),
-        _ => ferryx_hub::agent_control::Delivery::Uncertain {
+        _ => ferryx_hub_proto::agent_control::Delivery::Uncertain {
             accepted: true,
             code: START_RECEIPT_MISSING.to_string(),
         },
@@ -529,6 +529,7 @@ pub fn hub_delivery_from_reply(result: &serde_json::Value) -> ferryx_hub::agent_
 /// generation that owns `revocations` revoked the request before its first byte; once the
 /// first byte is allowed, every later ask (the one before Enter) passes
 /// ([`ferryx_hub::supervisor::delivery::Revocations::one_shot_fence`]).
+#[cfg(feature = "hub")]
 pub fn supervisor_fence(
     revocations: &Arc<ferryx_hub::supervisor::delivery::Revocations>,
     request_id: &str,
@@ -964,7 +965,7 @@ mod tests {
     }
 
     fn run_id(state: &Arc<RemoteGatewayState>, session_id: &str, sequence: u64) -> String {
-        ferryx_hub::agent_control::pty_run_id(session_id, state.agent_events.instance(), sequence)
+        ferryx_hub_proto::agent_control::pty_run_id(session_id, state.agent_events.instance(), sequence)
     }
 
     #[tokio::test(start_paused = true)]
@@ -994,7 +995,7 @@ mod tests {
             }
         );
         assert_eq!(
-            ferryx_hub::agent_control::pty_run_start(
+            ferryx_hub_proto::agent_control::pty_run_start(
                 &run_id(&state, session_id, start.sequence),
                 session_id
             ),
@@ -1081,7 +1082,7 @@ mod tests {
         DeliveryReport::NotReady {
             request_id: request_id.into(),
             session_id: session_id.into(),
-            code: ferryx_hub::agent_control::PANE_NOT_READY.into(),
+            code: ferryx_hub_proto::agent_control::PANE_NOT_READY.into(),
             message: message.map(str::to_string),
         }
     }
@@ -1089,6 +1090,7 @@ mod tests {
     /// An owner hold revoked the supervisor request after its claim: the daemon's delivery
     /// path (the fence `DaemonBridge::deliver` passes) types nothing and the hub reads it as a
     /// refusal, never an uncertain send.
+    #[cfg(feature = "hub")]
     #[tokio::test(start_paused = true)]
     async fn a_revoked_supervisor_request_types_nothing() {
         let session_id = "deliver-revoked";
@@ -1118,7 +1120,7 @@ mod tests {
         assert!(
             matches!(
                 hub_delivery(result),
-                ferryx_hub::agent_control::Delivery::Refused { .. }
+                ferryx_hub_proto::agent_control::Delivery::Refused { .. }
             ),
             "a pre-write refusal"
         );
@@ -1126,6 +1128,7 @@ mod tests {
 
     /// The fence refuses only before the first byte: once it passed, the ask before Enter
     /// passes too, even if a revoke landed in between.
+    #[cfg(feature = "hub")]
     #[test]
     fn the_supervisor_fence_refuses_only_before_the_first_byte() {
         let request_id = "sv-goal-one-shot-r1-d1";
@@ -1456,7 +1459,7 @@ mod tests {
 
     #[test]
     fn delivery_reports_map_to_hub_stages() {
-        use ferryx_hub::agent_control::{Delivery, StartReceipt};
+        use ferryx_hub_proto::agent_control::{Delivery, StartReceipt};
         let started = DeliveryReport::Started {
             request_id: "sv-1".into(),
             session_id: "pane".into(),
@@ -1521,7 +1524,7 @@ mod tests {
         assert_eq!(
             hub_delivery_from_reply(&serde_json::json!({ "delivery": not_ready })),
             Delivery::Refused {
-                code: ferryx_hub::agent_control::PANE_NOT_READY.into()
+                code: ferryx_hub_proto::agent_control::PANE_NOT_READY.into()
             }
         );
         // A failure that can follow a write is never a refusal.
@@ -1538,7 +1541,7 @@ mod tests {
     // (a trust menu, a busy pane), where it used to store only CONTROL_CONFLICT.
     #[test]
     fn a_refusal_keeps_its_message_across_the_reply() {
-        use ferryx_hub::agent_control::Delivery;
+        use ferryx_hub_proto::agent_control::Delivery;
         let mut refusal = scope(ScopeErrorCode::ControlConflict);
         refusal.message = "the pane holds a blocked prompt: Accessing workspace".into();
         let refused = hub_delivery(Err(refusal));
@@ -1549,7 +1552,7 @@ mod tests {
         let report = DeliveryReport::NotReady {
             request_id: "sv-1".into(),
             session_id: "pane".into(),
-            code: ferryx_hub::agent_control::PANE_NOT_READY.into(),
+            code: ferryx_hub_proto::agent_control::PANE_NOT_READY.into(),
             message: Some("the pane is blocked on an open menu prompt (p-1)".into()),
         };
         let wire = serde_json::to_value(&report).unwrap();
@@ -1561,7 +1564,7 @@ mod tests {
         assert_eq!(
             delivery,
             Delivery::Refused {
-                code: ferryx_hub::agent_control::PANE_NOT_READY.into()
+                code: ferryx_hub_proto::agent_control::PANE_NOT_READY.into()
             }
         );
         assert_eq!(

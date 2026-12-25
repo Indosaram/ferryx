@@ -45,6 +45,7 @@ fn memory_block_request(
     }
 }
 
+#[cfg(feature = "hub")]
 fn daemon_memory_block(request: crate::daemon::protocol::DaemonRequest) -> Option<String> {
     use crate::daemon::protocol::{DaemonResponse, AGENT_MEMORY_BLOCK_CAPABILITY};
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -62,6 +63,11 @@ fn daemon_memory_block(request: crate::daemon::protocol::DaemonRequest) -> Optio
             _ => None,
         }
     })
+}
+
+#[cfg(not(feature = "hub"))]
+fn daemon_memory_block(_request: crate::daemon::protocol::DaemonRequest) -> Option<String> {
+    None
 }
 
 #[cfg(test)]

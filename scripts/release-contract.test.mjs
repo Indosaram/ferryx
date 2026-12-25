@@ -281,7 +281,7 @@ test("parsePlan validates sourceDateEpoch and createdAt", () => {
 
 // ------------------- requiredKinds tests -------------------
 
-test("requiredKinds returns the standard sixteen kinds without NSIS migration", () => {
+test("requiredKinds returns the standard seventeen kinds without NSIS migration", () => {
   const plan = makeValidPlan();
   const kinds = requiredKinds(plan);
   assert.deepEqual(kinds, [
@@ -292,6 +292,7 @@ test("requiredKinds returns the standard sixteen kinds without NSIS migration", 
     "msix",
     "cli-linux-amd64",
     "cli-bundle-linux-amd64",
+    "cli-linux-amd64-headless",
     "cli-darwin-arm64",
     "cli-bundle-darwin-arm64",
     "cli-linux-arm64",
@@ -304,7 +305,7 @@ test("requiredKinds returns the standard sixteen kinds without NSIS migration", 
   ]);
 });
 
-test("requiredKinds returns seventeen kinds when nsisMigration is true", () => {
+test("requiredKinds returns eighteen kinds when nsisMigration is true", () => {
   const plan = makeValidPlan({
     channels: { store: true, nsisMigration: true },
     requiredTargets: [
@@ -322,6 +323,7 @@ test("requiredKinds returns seventeen kinds when nsisMigration is true", () => {
     "msix",
     "cli-linux-amd64",
     "cli-bundle-linux-amd64",
+    "cli-linux-amd64-headless",
     "cli-darwin-arm64",
     "cli-bundle-darwin-arm64",
     "cli-linux-arm64",
@@ -356,17 +358,28 @@ test("parseReceipt accepts host receipts containing standalone ferryx-cli artifa
   const plan = makeValidPlan();
 
   const linuxReceiptWithCli = makeValidReceipt("omaki", plan);
-  linuxReceiptWithCli.artifacts.push({
-    kind: "cli-linux-amd64",
-    name: "ferryx-cli-linux-amd64",
-    relPath: "linux/ferryx-cli-linux-amd64",
-    signatureRelPath: null,
-    sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    bytes: 1048576,
-    targets: [],
-  });
+  linuxReceiptWithCli.artifacts.push(
+    {
+      kind: "cli-linux-amd64",
+      name: "ferryx-cli-linux-amd64",
+      relPath: "linux/ferryx-cli-linux-amd64",
+      signatureRelPath: null,
+      sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      bytes: 1048576,
+      targets: [],
+    },
+    {
+      kind: "cli-linux-amd64-headless",
+      name: "ferryx-cli-linux-amd64-headless",
+      relPath: "linux/ferryx-cli-linux-amd64-headless",
+      signatureRelPath: null,
+      sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      bytes: 524288,
+      targets: [],
+    },
+  );
   const parsedLinux = parseReceipt(linuxReceiptWithCli, plan);
-  assert.equal(parsedLinux.artifacts.length, 3);
+  assert.equal(parsedLinux.artifacts.length, 4);
 
   const macReceiptWithCli = makeValidReceipt("macbook", plan);
   macReceiptWithCli.artifacts.push({

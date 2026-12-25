@@ -2,11 +2,11 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ferryx_hub::supervisor::panel_contract::{
+use ferryx_hub_proto::supervisor::panel_contract::{
     Attention, AttentionActivity, AttentionAxes, AttentionCompletion, AttentionDemand,
     AttentionGroup, AttentionOwnership, AttentionRead,
 };
-use ferryx_hub::supervisor::push_policy::{
+use ferryx_hub_proto::supervisor::push_policy::{
     classify_frame, Admission, DecisionGate, PanelFrame, DECISION_BATCH_WINDOW,
 };
 

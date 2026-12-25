@@ -104,7 +104,7 @@ fn panel_session_frame(
     host_id: &str,
     observation: &crate::agent_control::events::AgentObservation,
     signs: &TurnSigns,
-    session: Option<&ferryx_hub::supervisor::panel_contract::FleetSession>,
+    session: Option<&ferryx_hub_proto::supervisor::panel_contract::FleetSession>,
 ) -> String {
     let mut frame = observation.slim();
     frame["agentReportedAtMs"] = json!(signs.agent_reported_at_ms);
@@ -112,7 +112,7 @@ fn panel_session_frame(
     frame["screenWorking"] = json!(signs.screen_working);
     frame["type"] = json!(PANEL_SESSION_EVENT);
     frame["sequence"] = json!(observation.sequence);
-    frame["sessionRef"] = json!(ferryx_hub::supervisor::panel_contract::SessionRef::new(
+    frame["sessionRef"] = json!(ferryx_hub_proto::supervisor::panel_contract::SessionRef::new(
         host_id,
         &observation.session_id
     ));
@@ -130,7 +130,7 @@ pub(crate) const PANEL_SESSION_REMOVED_EVENT: &str = "panel.sessionRemoved";
 pub(crate) fn panel_session_removed_frame(host_id: &str, session_id: &str) -> String {
     json!({
         "type": PANEL_SESSION_REMOVED_EVENT,
-        "sessionRef": ferryx_hub::supervisor::panel_contract::SessionRef::new(host_id, session_id),
+        "sessionRef": ferryx_hub_proto::supervisor::panel_contract::SessionRef::new(host_id, session_id),
     })
     .to_string()
 }
@@ -177,7 +177,7 @@ pub(crate) const PANEL_RESYNC_EVENT: &str = "panel.resync";
 pub(crate) fn panel_resync_frame(
     reason: &str,
     skipped: Option<u64>,
-    session_ref: Option<&ferryx_hub::supervisor::panel_contract::SessionRef>,
+    session_ref: Option<&ferryx_hub_proto::supervisor::panel_contract::SessionRef>,
 ) -> String {
     json!({
         "type": PANEL_RESYNC_EVENT,
@@ -208,7 +208,7 @@ pub(crate) const PANEL_SESSION_READ: std::time::Duration = std::time::Duration::
 struct PanelWork {
     observation: crate::agent_control::events::AgentObservation,
     signs: TurnSigns,
-    session: Option<ferryx_hub::supervisor::panel_contract::FleetSession>,
+    session: Option<ferryx_hub_proto::supervisor::panel_contract::FleetSession>,
     failed: bool,
 }
 
@@ -219,7 +219,7 @@ fn panel_work_frame(host_id: &str, work: &PanelWork, owner: bool) -> String {
         return panel_resync_frame(
             "sessionUnavailable",
             None,
-            Some(&ferryx_hub::supervisor::panel_contract::SessionRef::new(
+            Some(&ferryx_hub_proto::supervisor::panel_contract::SessionRef::new(
                 host_id,
                 &work.observation.session_id,
             )),
@@ -856,7 +856,7 @@ mod panel_frame_tests {
     use crate::agent_control::{
         events::AgentObservation, AgentControlState, AgentStateSource, AgentTier,
     };
-    use ferryx_hub::supervisor::panel_contract::{FleetSession, PendingPrompt, SessionRef};
+    use ferryx_hub_proto::supervisor::panel_contract::{FleetSession, PendingPrompt, SessionRef};
 
     #[test]
     fn mutation_failed_frame_names_its_type_and_omits_an_absent_rollback() {
@@ -973,7 +973,7 @@ mod panel_frame_tests {
             state_since_ms: None,
             screen_changed_at_ms: None,
             pending_prompt: Some(PendingPrompt {
-                origin: ferryx_hub::supervisor::panel_contract::PromptOrigin::Screen,
+                origin: ferryx_hub_proto::supervisor::panel_contract::PromptOrigin::Screen,
                 replace_key: None,
                 blocking: false,
                 secret_meta: None,

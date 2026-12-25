@@ -100,8 +100,8 @@ impl CaptureGuard {
     }
 
     /// The hub presence flags this guard reports.
-    pub fn presence_flags(self) -> ferryx_hub::supervisor::push_policy::PresenceFlags {
-        ferryx_hub::supervisor::push_policy::PresenceFlags {
+    pub fn presence_flags(self) -> ferryx_hub_proto::supervisor::push_policy::PresenceFlags {
+        ferryx_hub_proto::supervisor::push_policy::PresenceFlags {
             screen_captured: self.screen_captured,
             privacy_silence: self.privacy_silence,
         }

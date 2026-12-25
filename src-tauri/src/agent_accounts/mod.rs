@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod probe_claude;
 pub mod probe_codex;
+#[cfg(feature = "hub")]
 pub mod routing;
 pub mod store;
 

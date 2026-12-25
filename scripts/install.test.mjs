@@ -93,13 +93,14 @@ function sandbox({ arch, binary, sums, os = "Linux", artifact = ARTIFACT }) {
   return { root, bin, installDir };
 }
 
-async function runInstaller({ bin, installDir, version }) {
-  const proc = Bun.spawn(["sh", INSTALL_SH, "--no-up"], {
+async function runInstaller({ bin, installDir, version, args = [], extraEnv = {} }) {
+  const proc = Bun.spawn(["sh", INSTALL_SH, "--no-up", ...args], {
     env: {
       PATH: `${bin}:/usr/bin:/bin:/usr/sbin:/sbin`,
       HOME: installDir,
       FERRYX_INSTALL_DIR: installDir,
       ...(version ? { FERRYX_VERSION: version } : {}),
+      ...extraEnv,
     },
     stdin: "ignore",
     stdout: "pipe",
@@ -394,4 +395,50 @@ test("installer falls back to $HOME/.ferryx when default mktemp fails", async ()
   expect(stderr).toBe("");
   expect(stdout).toContain(`SHA256 verified: ${sha256(binary)}`);
   expect(existsSync(join(box.installDir, "ferryx-cli"))).toBe(true);
+});
+
+for (const { label, args, extraEnv } of [
+  { label: "--headless flag", args: ["--headless"], extraEnv: {} },
+  { label: "FERRYX_HEADLESS=1 env", args: [], extraEnv: { FERRYX_HEADLESS: "1" } },
+]) {
+  test(`Linux x86_64 ${label} installs ferryx-cli-linux-amd64-headless without bundle or generic fallback`, async () => {
+    const binary = fakeLinuxAmd64Binary();
+    const headlessArtifact = "ferryx-cli-linux-amd64-headless";
+    const box = sandbox({
+      arch: "x86_64",
+      artifact: headlessArtifact,
+      binary,
+      sums: `${sha256(Buffer.from("rd-bundle"))}  ${ARTIFACT}.tar.gz\n${sha256(binary)}  ${headlessArtifact}\n`,
+    });
+    const result = await runInstaller({ ...box, args, extraEnv });
+    expect(result.stderr).toBe("");
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain(`SHA256 verified: ${sha256(binary)}`);
+    expect(existsSync(join(box.installDir, "ferryx-cli"))).toBe(true);
+    const requests = readFileSync(join(box.root, "requests"), "utf8").trim().split("\n");
+    expect(requests).toContain(`https://relay.ferryx.dev/download/${headlessArtifact}`);
+    expect(requests.some((url) => url.endsWith("/ferryx-cli"))).toBe(false);
+    expect(requests.some((url) => url.includes(".tar.gz"))).toBe(false);
+  });
+}
+
+test("Linux x86_64 --headless refuses to fall back to /download/ferryx-cli when headless asset is missing", async () => {
+  const binary = fakeLinuxAmd64Binary();
+  const headlessArtifact = "ferryx-cli-linux-amd64-headless";
+  const box = sandbox({
+    arch: "x86_64",
+    artifact: "ferryx-cli",
+    binary,
+    sums: `${sha256(binary)}  ${headlessArtifact}\n`,
+  });
+  const result = await runInstaller({ ...box, args: ["--headless"] });
+  expect(result.code).toBe(1);
+  expect(existsSync(join(box.installDir, "ferryx-cli"))).toBe(false);
+  const requests = readFileSync(join(box.root, "requests"), "utf8").trim().split("\n");
+  expect(requests.some((url) => url.endsWith("/ferryx-cli"))).toBe(false);
+});
+
+test("install.sh auto-selects ferryx-cli-linux-amd64-headless only on musl-only Linux x86_64", () => {
+  const script = readFileSync(INSTALL_SH, "utf8");
+  expect(script).toContain("elif [ -e /lib/ld-musl-x86_64.so.1 ] && [ ! -e /lib64/ld-linux-x86-64.so.2 ]; then");
 });

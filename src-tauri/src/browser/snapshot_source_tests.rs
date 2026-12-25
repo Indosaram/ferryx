@@ -375,6 +375,7 @@ async fn test_default_coordinated_snapshot_completes_coordinator_with_error() {
 /// moment `set_visible(true)` notifies - never on a fixed sleep. Without the tab named
 /// (`with_reshow_tab`, the wiring the mutant drops) the wait returns at once and the hidden tab
 /// is refused `tab_hidden` again.
+#[cfg(feature = "desktop")]
 #[tokio::test]
 async fn a_screenshot_right_after_an_approval_waits_for_a_hidden_webview_tab() {
     use std::future::Future;
@@ -415,6 +416,7 @@ async fn a_screenshot_right_after_an_approval_waits_for_a_hidden_webview_tab() {
 }
 
 /// A visible tab is never parked by the post-approval grace: the wait returns at once.
+#[cfg(feature = "desktop")]
 #[tokio::test]
 async fn a_visible_tab_is_not_parked_by_the_post_approval_grace() {
     let app = tauri::test::mock_app();

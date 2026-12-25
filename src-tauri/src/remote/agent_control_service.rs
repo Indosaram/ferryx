@@ -608,7 +608,7 @@ async fn observe_entry(
     // A rejected login, model or request: only the person can clear it.
     let rejected = matches!(
         turn_fault.map(|fault| fault.health),
-        Some(ferryx_hub::supervisor::panel_contract::HealthKind::Failed { .. })
+        Some(ferryx_hub_proto::supervisor::panel_contract::HealthKind::Failed { .. })
     );
     let axes = attention_axes(
         status.state,
@@ -616,15 +616,15 @@ async fn observe_entry(
         failed || rejected,
         completed,
         if record.read {
-            ferryx_hub::supervisor::panel_contract::AttentionRead::Read
+            ferryx_hub_proto::supervisor::panel_contract::AttentionRead::Read
         } else {
-            ferryx_hub::supervisor::panel_contract::AttentionRead::Unread
+            ferryx_hub_proto::supervisor::panel_contract::AttentionRead::Unread
         },
         ownership_for(lineage.is_some()),
         inbox,
     );
     entry["attention"] =
-        serde_json::json!(ferryx_hub::supervisor::panel_contract::Attention::of(axes));
+        serde_json::json!(ferryx_hub_proto::supervisor::panel_contract::Attention::of(axes));
     Ok(Observed {
         entry,
         screen,
@@ -873,8 +873,8 @@ fn stop_cause(state: AgentControlState, failed: bool, completed: bool) -> Option
 
 /// Who acts on the session next, as this daemon knows it: a pane spawned as another pane's
 /// child is `delegated`, every other pane the owner's; the hub alone sets `supervisor`.
-fn ownership_for(spawned: bool) -> ferryx_hub::supervisor::panel_contract::AttentionOwnership {
-    use ferryx_hub::supervisor::panel_contract::AttentionOwnership;
+fn ownership_for(spawned: bool) -> ferryx_hub_proto::supervisor::panel_contract::AttentionOwnership {
+    use ferryx_hub_proto::supervisor::panel_contract::AttentionOwnership;
     if spawned {
         AttentionOwnership::Delegated
     } else {
@@ -901,11 +901,11 @@ fn attention_axes(
     pending: Option<reference_types::ReferencePromptKind>,
     failed: bool,
     completed: bool,
-    read: ferryx_hub::supervisor::panel_contract::AttentionRead,
-    ownership: ferryx_hub::supervisor::panel_contract::AttentionOwnership,
+    read: ferryx_hub_proto::supervisor::panel_contract::AttentionRead,
+    ownership: ferryx_hub_proto::supervisor::panel_contract::AttentionOwnership,
     inbox: Option<InboxDemand>,
-) -> ferryx_hub::supervisor::panel_contract::AttentionAxes {
-    use ferryx_hub::supervisor::panel_contract::{
+) -> ferryx_hub_proto::supervisor::panel_contract::AttentionAxes {
+    use ferryx_hub_proto::supervisor::panel_contract::{
         AttentionActivity, AttentionAxes, AttentionCompletion, AttentionDemand, AttentionRead,
     };
     use reference_types::ReferencePromptKind;
@@ -1239,7 +1239,7 @@ async fn handle_as_async(
 /// so it needs the hosted-bot check.
 pub(crate) fn is_recovery_card_answer(op: &AgentControlOp) -> bool {
     matches!(op, AgentControlOp::Answer { prompt_id, .. }
-        if prompt_id.starts_with(ferryx_hub::supervisor::recovery::CARD_PREFIX))
+        if prompt_id.starts_with(ferryx_hub_proto::supervisor::recovery::CARD_PREFIX))
 }
 
 /// An owner's tap on a recovery card, answered by the recovery scheduler instead of the pane.
@@ -1264,13 +1264,13 @@ pub(crate) async fn recovery_card_answer(
             .map(|()| serde_json::json!({ "recovery": "answered" }))
             .map_err(|error| {
                 let code = match &error {
-                    ferryx_hub::supervisor::recovery::CardError::NotOpen => {
+                    ferryx_hub_proto::supervisor::recovery::CardError::NotOpen => {
                         ScopeErrorCode::NotFound
                     }
-                    ferryx_hub::supervisor::recovery::CardError::BadOption => {
+                    ferryx_hub_proto::supervisor::recovery::CardError::BadOption => {
                         ScopeErrorCode::InvalidRequest
                     }
-                    ferryx_hub::supervisor::recovery::CardError::Failed(_) => {
+                    ferryx_hub_proto::supervisor::recovery::CardError::Failed(_) => {
                         ScopeErrorCode::ControlConflict
                     }
                 };
@@ -5079,10 +5079,10 @@ pub(crate) fn agent_target(
     session_ref: &str,
     local_host_id: &str,
 ) -> Result<(Option<String>, String), ScopeError> {
-    let parsed = ferryx_hub::supervisor::panel_contract::SessionRef::parse(session_ref)
+    let parsed = ferryx_hub_proto::supervisor::panel_contract::SessionRef::parse(session_ref)
         .map_err(|error| reference_chat_scope(ScopeErrorCode::InvalidRequest, error.to_string()))?;
     let host = parsed.host_id();
-    let host_id = (host != ferryx_hub::agent_control::LOCAL_HOST_ID && host != local_host_id)
+    let host_id = (host != ferryx_hub_proto::agent_control::LOCAL_HOST_ID && host != local_host_id)
         .then(|| host.to_owned());
     Ok((host_id, parsed.backend_session_id().to_owned()))
 }
@@ -5160,26 +5160,31 @@ pub(crate) async fn http_decision_answer(
     };
     let card = body
         .prompt_id
-        .starts_with(ferryx_hub::supervisor::recovery::CARD_PREFIX);
-    let supervisor_id = match crate::remote::supervisor_api::merge_bot_ids(
-        query.get("supervisorId").cloned(),
-        body.supervisor_id.clone(),
-    ) {
-        Ok(supervisor_id) => supervisor_id,
-        Err(response) => return response,
-    };
-    let supervisor_id = supervisor_id.as_deref();
-    if card || supervisor_id.is_some() {
-        if let Err(response) = crate::remote::supervisor_api::require_hosted_bot_http(
-            &state,
-            supervisor_id,
-            crate::hub_runtime::AbsentBot::Hosted,
-        )
-        .await
-        {
-            return response;
+        .starts_with(ferryx_hub_proto::supervisor::recovery::CARD_PREFIX);
+    #[cfg(feature = "hub")]
+    {
+        let supervisor_id = match crate::remote::supervisor_api::merge_bot_ids(
+            query.get("supervisorId").cloned(),
+            body.supervisor_id.clone(),
+        ) {
+            Ok(supervisor_id) => supervisor_id,
+            Err(response) => return response,
+        };
+        let supervisor_id = supervisor_id.as_deref();
+        if card || supervisor_id.is_some() {
+            if let Err(response) = crate::remote::supervisor_api::require_hosted_bot_http(
+                &state,
+                supervisor_id,
+                crate::hub_runtime::AbsentBot::Hosted,
+            )
+            .await
+            {
+                return response;
+            }
         }
     }
+    #[cfg(not(feature = "hub"))]
+    let _ = &query;
     // A recovery card belongs to the scheduler, whichever computer its session is on, so it
     // is answered before the session ref is required to be local.
     if card {
@@ -5224,7 +5229,11 @@ pub(crate) async fn http_decision_answer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    include!("agent_control_service_durable_tests.rs");
+    #[cfg(feature = "hub")]
+    mod durable_tests {
+        use super::*;
+        include!("agent_control_service_durable_tests.rs");
+    }
     include!("agent_control_service_order_tests.rs");
     use crate::remote::backend::RemoteSessionBackend as _;
     use crate::remote::reference_chat::types::ReferencePromptAnswer;
@@ -5501,8 +5510,10 @@ mod tests {
         close_fake_host(root, relay).await;
     }
 
+    #[cfg(feature = "hub")]
     struct SilentControl;
 
+    #[cfg(feature = "hub")]
     #[async_trait::async_trait]
     impl ferryx_hub::supervisor::panel_contract::SessionControl for SilentControl {
         async fn stop(
@@ -5537,8 +5548,10 @@ mod tests {
     }
 
     /// Sends the summary of every action-log write to the test, in order.
+    #[cfg(feature = "hub")]
     struct ActionTap(tokio::sync::mpsc::UnboundedSender<String>);
 
+    #[cfg(feature = "hub")]
     impl ferryx_hub::supervisor::autonomy::PanelPublisher for ActionTap {
         fn decision(
             &self,
@@ -5552,6 +5565,7 @@ mod tests {
         fn rules(&self, _: &[ferryx_hub::supervisor::panel_contract::StandingRule]) {}
     }
 
+    #[cfg(feature = "hub")]
     fn omarchy_blocked() -> ferryx_hub::supervisor::panel_contract::FleetSession {
         use ferryx_hub::supervisor::panel_contract::{FleetSession, PendingPrompt, SessionRef};
         FleetSession {
@@ -5613,6 +5627,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "hub")]
     fn forwarded_tap() -> AgentControlOp {
         AgentControlOp::Answer {
             session_id: "s-1".into(),
@@ -5628,6 +5643,7 @@ mod tests {
 
     /// A forwarded owner tap joins the answer history exactly when the paired host accepted it:
     /// recorded once on success, left unsettled on a stale screen and on a lost reply.
+    #[cfg(feature = "hub")]
     #[tokio::test]
     async fn a_forwarded_owner_tap_is_recorded_only_when_the_paired_host_accepted_it() {
         use axum::routing::post;
@@ -6029,9 +6045,9 @@ mod tests {
         let after = observe(&state, id).await.unwrap();
         assert_eq!(after.entry["leaseExpiresAtMs"], expires);
         assert_eq!(state.agent_events.verified_lease(id), Some(expires));
-        let fleet = ferryx_hub::fleet::merge_sessions(
+        let fleet = ferryx_hub_proto::fleet::merge_sessions(
             &std::collections::HashMap::new(),
-            &[ferryx_hub::fleet::InventoryEntry {
+            &[ferryx_hub_proto::fleet::InventoryEntry {
                 host_id: "h".into(),
                 sessions: vec![after.entry],
                 error: None,
@@ -6091,9 +6107,9 @@ mod tests {
             serde_json::json!(seen.state_since_ms)
         );
         assert_eq!(observed.entry["attention"]["group"], "needsYou");
-        let fleet = ferryx_hub::fleet::merge_sessions(
+        let fleet = ferryx_hub_proto::fleet::merge_sessions(
             &std::collections::HashMap::new(),
-            &[ferryx_hub::fleet::InventoryEntry {
+            &[ferryx_hub_proto::fleet::InventoryEntry {
                 host_id: "h".into(),
                 sessions: vec![observed.entry],
                 error: None,
@@ -6144,9 +6160,9 @@ mod tests {
             serde_json::json!(state.agent_events.last_seen_at_ms(id))
         );
         assert!(acknowledged.entry["lastSeenAtMs"].is_i64());
-        let fleet = ferryx_hub::fleet::merge_sessions(
+        let fleet = ferryx_hub_proto::fleet::merge_sessions(
             &std::collections::HashMap::new(),
-            &[ferryx_hub::fleet::InventoryEntry {
+            &[ferryx_hub_proto::fleet::InventoryEntry {
                 host_id: "h".into(),
                 sessions: vec![acknowledged.entry.clone()],
                 error: None,
@@ -6410,7 +6426,7 @@ mod tests {
 
     #[test]
     fn attention_axes_map_prompt_kinds_failure_and_state() {
-        use ferryx_hub::supervisor::panel_contract::{
+        use ferryx_hub_proto::supervisor::panel_contract::{
             AttentionActivity, AttentionCompletion, AttentionDemand, AttentionOwnership,
             AttentionRead,
         };
@@ -6466,7 +6482,7 @@ mod tests {
 
     #[test]
     fn inbox_asks_map_to_a_question_or_an_unread_report() {
-        use ferryx_hub::supervisor::panel_contract::{
+        use ferryx_hub_proto::supervisor::panel_contract::{
             AttentionCompletion, AttentionDemand, AttentionOwnership, AttentionRead,
         };
         let axes = |inbox| {
@@ -6643,8 +6659,10 @@ mod tests {
         assert_eq!(after["session"]["attention"]["group"], "unread", "{after}");
     }
 
+    #[cfg(feature = "hub")]
     struct InertControl;
 
+    #[cfg(feature = "hub")]
     #[async_trait::async_trait]
     impl ferryx_hub::supervisor::panel_contract::SessionControl for InertControl {
         async fn stop(
@@ -6681,6 +6699,7 @@ mod tests {
     }
 
     /// Autonomy over an in-memory hub whose owner channel refreshes this computer's panes.
+    #[cfg(feature = "hub")]
     async fn refreshing_autonomy(
         state: &Arc<RemoteGatewayState>,
     ) -> Arc<ferryx_hub::supervisor::autonomy::Autonomy> {
@@ -6719,6 +6738,7 @@ mod tests {
     }
 
     /// The next `panel.session` frame for `session_ref` on the process-wide owner channel.
+    #[cfg(feature = "hub")]
     async fn next_panel_session(
         frames: &mut tokio::sync::broadcast::Receiver<serde_json::Value>,
         session_ref: &str,
@@ -6743,6 +6763,7 @@ mod tests {
         .unwrap_or_else(|_| panic!("no panel.session for {session_ref}"))
     }
 
+    #[cfg(feature = "hub")]
     fn local_ref(session_id: &str) -> ferryx_hub::supervisor::panel_contract::SessionRef {
         ferryx_hub::supervisor::panel_contract::SessionRef::new(
             &reference_files::reference_host_id(),
@@ -6750,6 +6771,7 @@ mod tests {
         )
     }
 
+    #[cfg(feature = "hub")]
     #[tokio::test]
     async fn a_decision_opened_or_resolved_emits_an_overlaid_panel_session() {
         let session_id = format!("attention-decision-{}", uuid::Uuid::new_v4().simple());
@@ -6790,6 +6812,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "hub")]
     #[tokio::test]
     async fn a_handling_entry_ending_emits_an_overlaid_panel_session() {
         use ferryx_hub::supervisor::panel_contract::{ActionEntry, ActionKind};
@@ -7201,9 +7224,9 @@ mod tests {
             entry.get("reason").is_some_and(serde_json::Value::is_null),
             "{listed}"
         );
-        let fleet = ferryx_hub::fleet::merge_sessions(
+        let fleet = ferryx_hub_proto::fleet::merge_sessions(
             &std::collections::HashMap::new(),
-            &[ferryx_hub::fleet::InventoryEntry {
+            &[ferryx_hub_proto::fleet::InventoryEntry {
                 host_id: "h".into(),
                 sessions: vec![entry.clone()],
                 error: None,
@@ -8779,6 +8802,7 @@ mod tests {
     /// A Slack approval click answers the card that is on the pane. The click carries the
     /// prompt id and the screen revision the owner saw, and the answer goes through the
     /// same handler as every other agent-control answer.
+    #[cfg(feature = "hub")]
     #[tokio::test]
     async fn a_slack_approval_answers_a_claude_card_and_a_codex_card() {
         for (session_id, screen) in [

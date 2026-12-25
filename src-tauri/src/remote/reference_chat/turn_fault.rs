@@ -15,7 +15,7 @@
 //! the turn again cannot help, so it is the owner's.
 use std::path::Path;
 
-use ferryx_hub::supervisor::panel_contract::HealthKind;
+use ferryx_hub_proto::supervisor::panel_contract::HealthKind;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 

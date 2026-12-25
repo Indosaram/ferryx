@@ -79,6 +79,7 @@ export const NOT_RUN_ON_LINUX = {
   ssh_project_identity_live: "needs a remote checkout over SSH (FERRYX_IDENTITY_HOST)",
   daemon_update_pending_contract: "needs a daemon built with --features qa-protocol-bump (FERRYX_QA_BUMPED_DAEMON)",
   relay_mixed_versions: "needs a full build of an earlier revision (scripts/relay-base-programs.sh, FERRYX_BASE_BIN_DIR), and its OLD-only combination fails with MACHINE_OFFLINE since before the crate split",
+  relay_resume_matrix: "every case is #[ignore]d: the version matrix takes tens of minutes and needs the programs of an earlier revision (FERRYX_BASE_BIN_DIR), the other waits out the 45 s detach limit",
 };
 
 // Failures that are known and accepted for now. The test still runs: its failure is printed and does

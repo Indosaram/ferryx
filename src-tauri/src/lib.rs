@@ -21,10 +21,15 @@ pub mod attribution;
 pub mod browser;
 pub mod cli;
 pub mod clipboard_image;
+#[cfg(feature = "cloud-host")]
 pub mod cloud_host;
 pub mod daemon;
 pub mod dag;
 pub mod host_boot;
+#[cfg(feature = "hub")]
+pub mod hub_runtime;
+#[cfg(not(feature = "hub"))]
+#[path = "hub_runtime/disabled.rs"]
 pub mod hub_runtime;
 pub mod ipc;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
@@ -32,6 +37,7 @@ pub mod linux_file_drop;
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 pub mod macos_file_drop;
 pub mod mcp;
+#[cfg(feature = "hub")]
 pub mod mhc_install;
 pub mod native_terminal;
 pub mod notification;
@@ -50,9 +56,13 @@ pub mod session;
 #[cfg(all(feature = "desktop", any(target_os = "macos", test)))]
 mod shortcut_dispatch;
 pub mod ssh;
+#[cfg(feature = "hub")]
 pub mod supervisor_checkpoint;
+#[cfg(feature = "hub")]
 pub mod supervisor_final_release;
+#[cfg(feature = "hub")]
 pub mod supervisor_move;
+#[cfg(feature = "hub")]
 pub mod supervisor_takeover;
 #[cfg(feature = "desktop")]
 pub mod system_file_drop;

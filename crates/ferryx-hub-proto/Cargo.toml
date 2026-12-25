@@ -1,0 +1,16 @@
+[package]
+name = "ferryx-hub-proto"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Wire DTOs, constants, panel contract and push policy for the Ferryx hub, without sqlx, usvg/resvg or calendar"
+license = "MIT"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+url = "2"
+
+[workspace]

@@ -151,11 +151,11 @@ impl DaemonServer {
                 return;
             };
             for bootstrap in [
-                ferryx_mail::host::MailEvent::Lifecycle {
+                ferryx_mail_proto::MailEvent::Lifecycle {
                     state: "ready".into(),
                     generation: 1,
                 },
-                ferryx_mail::host::MailEvent::AccountsChanged {
+                ferryx_mail_proto::MailEvent::AccountsChanged {
                     account_id: String::new(),
                 },
             ] {
@@ -183,7 +183,7 @@ impl DaemonServer {
         &self,
         reader: &mut R,
         write_half: &mut W,
-        mut events: tokio::sync::broadcast::Receiver<ferryx_mail::host::MailEvent>,
+        mut events: tokio::sync::broadcast::Receiver<ferryx_mail_proto::MailEvent>,
     ) where
         R: tokio::io::AsyncBufReadExt + Unpin,
         W: tokio::io::AsyncWriteExt + Unpin,
@@ -196,7 +196,7 @@ impl DaemonServer {
                         Ok(event) => event,
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                             tracing::warn!(skipped, "mail subscriber fell behind; emitting refresh");
-                            ferryx_mail::host::MailEvent::AccountsChanged {
+                            ferryx_mail_proto::MailEvent::AccountsChanged {
                                 account_id: String::new(),
                             }
                         }

@@ -56,10 +56,11 @@ pub(super) async fn bot_admission_middleware(
 ) -> Response {
     crate::hub_runtime::with_admission(async move {
         let response = next.run(request).await;
-        match crate::hub_runtime::admission_override() {
-            Some(failure) => supervisor_api::service_refusal(&failure),
-            None => response,
+        #[cfg(feature = "hub")]
+        if let Some(failure) = crate::hub_runtime::admission_override() {
+            return supervisor_api::service_refusal(&failure);
         }
+        response
     })
     .await
 }
