@@ -56,12 +56,17 @@ export function VaultMcpSection() {
     setError(null);
     setNotice(null);
     void setVaultMcpRegistration(agent as VaultMcpAgent, enabled)
-      .then((next) =>
+      .then(async (next) => {
         setRegistrations((prev) => {
           const rest = prev.filter((item) => item.agent !== next.agent);
           return [...rest, next].sort((a, b) => a.agent.localeCompare(b.agent));
-        }),
-      )
+        });
+        // The answer does not say whether an older Ferryx's entry is still there; the list does.
+        const listed = await getVaultMcpRegistrations();
+        setRegistrations(listed);
+        const left = enabled ? null : listed.find((item) => item.agent === agent)?.legacyConfigPath;
+        if (left) setError(`Couldn't remove the old entry from ${left}. Check that the file can be written.`);
+      })
       .catch((failure: unknown) => setError(describe(failure)))
       .finally(() => setPending(null));
   };

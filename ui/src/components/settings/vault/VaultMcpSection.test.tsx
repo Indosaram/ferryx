@@ -19,16 +19,16 @@ vi.mock("../../../lib/vault", async (importOriginal) => ({
 describe("VaultMcpSection", () => {
   beforeEach(() => {
     vi.resetAllMocks();
-    vault.getVaultMcpRegistrations.mockResolvedValue([
+    let rows = [
       { agent: "claude", enabled: false, supported: true },
       { agent: "codex", enabled: true, supported: true },
       { agent: "cursor", enabled: false, supported: false },
-    ]);
-    vault.setVaultMcpRegistration.mockImplementation(async (agent: string, enabled: boolean) => ({
-      agent,
-      enabled,
-      supported: true,
-    }));
+    ];
+    vault.getVaultMcpRegistrations.mockImplementation(async () => rows);
+    vault.setVaultMcpRegistration.mockImplementation(async (agent: string, enabled: boolean) => {
+      rows = rows.map((row) => (row.agent === agent ? { ...row, enabled } : row));
+      return { agent, enabled, supported: true };
+    });
   });
   afterEach(cleanup);
 
@@ -63,9 +63,9 @@ describe("VaultMcpSection", () => {
   });
 
   it("offers to remove an entry an older build left while the switch stays off", async () => {
-    vault.getVaultMcpRegistrations.mockResolvedValue([
-      { agent: "mhc", enabled: false, supported: true, legacyConfigPath: "/home/u/.maho/agent/mcp.json" },
-    ]);
+    vault.getVaultMcpRegistrations
+      .mockResolvedValueOnce([{ agent: "mhc", enabled: false, supported: true, legacyConfigPath: "/home/u/.maho/agent/mcp.json" }])
+      .mockResolvedValue([{ agent: "mhc", enabled: false, supported: true }]);
     render(<VaultMcpSection />);
     const remove = await screen.findByRole("button", { name: "Remove the old mhc entry" });
     expect(screen.getByTestId("vault-mcp-switch-mhc")).toHaveAttribute("data-state", "unchecked");
@@ -73,6 +73,17 @@ describe("VaultMcpSection", () => {
     fireEvent.click(remove);
     await vi.waitFor(() => expect(vault.setVaultMcpRegistration).toHaveBeenCalledWith("mhc", false));
     await vi.waitFor(() => expect(screen.queryByRole("button", { name: "Remove the old mhc entry" })).toBeNull());
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("keeps the old entry on screen and says so when it could not be removed", async () => {
+    vault.getVaultMcpRegistrations.mockResolvedValue([
+      { agent: "mhc", enabled: false, supported: true, legacyConfigPath: "/home/u/.maho/agent/mcp.json" },
+    ]);
+    render(<VaultMcpSection />);
+    fireEvent.click(await screen.findByRole("button", { name: "Remove the old mhc entry" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("/home/u/.maho/agent/mcp.json");
+    expect(screen.getByRole("button", { name: "Remove the old mhc entry" })).toBeInTheDocument();
   });
 
   it("reports a registration failure by its structured code and keeps the old state", async () => {

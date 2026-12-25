@@ -31,7 +31,13 @@ export function BrowserMcpRegistrationSection() {
     setPending(agent);
     setError(null);
     void setBrowserMcpRegistration(agent, enabled)
-      .then(load, (failure: unknown) => setError(extractBrowserErrorCode(failure)))
+      .then(getBrowserMcpRegistrations)
+      .then((next) => {
+        setRows(next);
+        const left = enabled ? null : next.find((row) => row.agent === agent)?.legacyConfigPath;
+        if (left) setError(`Couldn't remove the old entry from ${left}. Check that the file can be written.`);
+      })
+      .catch((failure: unknown) => setError(extractBrowserErrorCode(failure)))
       .finally(() => setPending(null));
   };
 
