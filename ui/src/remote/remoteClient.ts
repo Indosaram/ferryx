@@ -91,26 +91,22 @@ export class RemoteRequestTimeoutError extends Error {
 }
 
 /**
- * `fetch` bounded by `timeoutMs` and the caller's signal (combined by hand: AbortSignal.any is
+ * `fetch` bounded by REMOTE_REQUEST_TIMEOUT_MS and the caller's signal (combined by hand: AbortSignal.any is
  * missing on older Safari and some test environments). A caller abort rejects as fetch does;
  * the deadline rejects with RemoteRequestTimeoutError.
  *
- * `timeoutMs` bounds the head as a whole. A relay streams a large response, answering with the
+ * The deadline bounds the head as a whole. A relay streams a large response, answering with the
  * head before the body has arrived, so the body is bounded too, but by progress: a read that gets
- * no chunk for `timeoutMs` rejects with RemoteRequestTimeoutError, while a slow body that keeps
+ * no chunk for as long rejects with RemoteRequestTimeoutError, while a slow body that keeps
  * arriving is never cut. A caller abort errors the body at once.
  */
-export async function fetchWithDeadline(
-  input: string,
-  init: RequestInit = {},
-  timeoutMs: number = REMOTE_REQUEST_TIMEOUT_MS,
-): Promise<Response> {
+export async function fetchWithDeadline(input: string, init: RequestInit = {}): Promise<Response> {
   const controller = new AbortController();
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
     controller.abort();
-  }, timeoutMs);
+  }, REMOTE_REQUEST_TIMEOUT_MS);
   const callerSignal = init.signal ?? null;
   // The caller's own abort ends the deadline too: a fetch that ignores its signal must not keep
   // the timer alive after the caller is gone.
@@ -129,12 +125,12 @@ export async function fetchWithDeadline(
     response = await fetch(input, { ...init, signal: controller.signal });
   } catch (error) {
     release();
-    if (timedOut) throw new RemoteRequestTimeoutError(timeoutMs);
+    if (timedOut) throw new RemoteRequestTimeoutError(REMOTE_REQUEST_TIMEOUT_MS);
     throw error;
   }
   // The head arrived in time; from here on only the caller's abort and body progress bound it.
   clearTimeout(timer);
-  return boundedBody(response, controller.signal, timeoutMs, release);
+  return boundedBody(response, controller.signal, REMOTE_REQUEST_TIMEOUT_MS, release);
 }
 
 /**
