@@ -116,7 +116,7 @@ pub fn tool_definitions() -> Vec<McpToolDefinition> {
         ),
         tool_def(
             "ferryx_worktree_create",
-            "Create a new Git worktree in a workspace. Ferryx chooses its directory and returns it.",
+            "Create a new Git worktree in a workspace. Ferryx picks its directory and returns it.",
             json!({
                 "type": "object",
                 "properties": {
