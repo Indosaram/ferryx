@@ -162,5 +162,22 @@ describe("MobileOverflowSheet", () => {
     expect(onOpenChatPreferences).toHaveBeenCalledTimes(1);
     expect(onOpenChange).toHaveBeenCalledWith(false);
   });
+
+  it("offers Find in thread only when wired and closes the sheet on selection", () => {
+    const onOpenFindInThread = vi.fn();
+    const onOpenChange = vi.fn();
+    const { rerender } = render(<MobileOverflowSheet open onOpenChange={onOpenChange} />);
+    expect(screen.queryByTestId("overflow-action-find-in-thread")).not.toBeInTheDocument();
+
+    rerender(
+      <MobileOverflowSheet open onOpenChange={onOpenChange} onOpenFindInThread={onOpenFindInThread} />,
+    );
+    const findItem = screen.getByTestId("overflow-action-find-in-thread");
+    expect(findItem).toHaveTextContent("Find in thread");
+    expect(findItem).toHaveClass("min-h-12");
+    fireEvent.click(findItem);
+    expect(onOpenFindInThread).toHaveBeenCalledTimes(1);
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
 });
 

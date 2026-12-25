@@ -113,13 +113,14 @@ describe("RemoteSection review fixes", () => {
       calls += 1;
       return calls === 1 ? jsonResponse([]) : late.promise;
     }));
-    vi.spyOn(await import("../../remote/accountSession"), "logoutAccountSession").mockResolvedValue(undefined);
+    const accountSession = await import("../../remote/accountSession");
+    accountSession.storeAccountSessionToken("tok", DEFAULT_RELAY_ORIGIN);
 
     await act(async () => {
       render(<RemoteSection store={store} inventory={inventory} accountOrigin={DEFAULT_RELAY_ORIGIN} accountSessionToken="tok" />);
     });
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Refresh machines" })); });
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Sign Out" })); });
+    await act(async () => { accountSession.clearStoredAccountSessionToken(); });
     await act(async () => { late.resolve(jsonResponse([accountMachine])); });
 
     expect(screen.queryByText("Account Box")).toBeNull();

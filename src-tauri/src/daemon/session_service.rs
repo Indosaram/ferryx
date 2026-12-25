@@ -4300,7 +4300,12 @@ impl DaemonSessionService {
             .await
             .map_err(SpawnError::Structured)?;
         let relative = Self::remote_spawn_relative_path(&project.repo_root, &root);
-        let startup = crate::ipc::terminal::paired_resume_startup(fingerprint.startup.as_ref());
+        let startup = crate::ipc::terminal::paired_remote_startup(fingerprint.startup.as_ref())
+            .map_err(SpawnError::Structured)?;
+        let is_agent_launch = matches!(
+            startup,
+            crate::remote::machine_protocol::Startup::AgentLaunch { .. }
+        );
         // The machine's shell setting means what the target platform says it means; an agent
         // startup names its own program, so only a shell pane carries it.
         let shell = matches!(startup, crate::remote::machine_protocol::Startup::Shell)
@@ -4320,7 +4325,12 @@ impl DaemonSessionService {
             },
         )
         .await
-        .map_err(SpawnError::Structured)?;
+        .map_err(|error| {
+            SpawnError::Structured(crate::ipc::terminal::map_remote_agent_launch_error(
+                error,
+                is_agent_launch,
+            ))
+        })?;
         self.ensure_agent_sink();
         let id = match self.terminal_service.paired().get_or_rearm(
             crate::terminal::paired_daemon::Descriptor {
@@ -4619,7 +4629,8 @@ impl DaemonSessionService {
                 Some(
                     TerminalStartup::RemoteSsh { .. }
                     | TerminalStartup::AgentResume { .. }
-                    | TerminalStartup::AgentContinue { .. },
+                    | TerminalStartup::AgentContinue { .. }
+                    | TerminalStartup::AgentLaunch { .. },
                 ),
             ) => {
                 if shell.is_some() {

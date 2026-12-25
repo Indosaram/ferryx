@@ -440,6 +440,67 @@ impl DaemonServer {
                 Ok(DaemonRequest::DirectPathStatus) => DaemonResponse::DirectPathStatusOk {
                     status: crate::paired_host::direct_metrics::GLOBAL_DIRECT_METRICS.snapshot(),
                 },
+                Ok(DaemonRequest::PermissionsStatus) => {
+                    if !is_local {
+                        DaemonResponse::Error {
+                            code: Some("PERMISSION_DENIED".into()),
+                            message: "Permissions inspection over daemon socket is local-only".into(),
+                            details: None,
+                        }
+                    } else {
+                        match crate::ipc::run_blocking(|| {
+                            Ok(crate::permissions::daemon_permissions_snapshot())
+                        })
+                        .await
+                        {
+                            Ok(snapshot) => DaemonResponse::PermissionsStatusOk { snapshot },
+                            Err(error) => {
+                                daemon_error(format!("Permissions sampling failed: {error}"))
+                            }
+                        }
+                    }
+                }
+                Ok(DaemonRequest::RequestPermission { target }) => {
+                    if !is_local {
+                        DaemonResponse::Error {
+                            code: Some("PERMISSION_DENIED".into()),
+                            message: "Permission requests over daemon socket are local-only".into(),
+                            details: None,
+                        }
+                    } else {
+                        match target.as_str() {
+                            "accessibility" => {
+                                match crate::ipc::run_blocking(|| {
+                                    Ok(crate::permissions::request_accessibility())
+                                })
+                                .await
+                                {
+                                    Ok(granted) => DaemonResponse::RequestPermissionOk { granted },
+                                    Err(error) => daemon_error(format!(
+                                        "Accessibility request failed: {error}"
+                                    )),
+                                }
+                            }
+                            "screen_recording" | "screenRecording" => {
+                                match crate::ipc::run_blocking(|| {
+                                    Ok(crate::permissions::request_screen_recording())
+                                })
+                                .await
+                                {
+                                    Ok(granted) => DaemonResponse::RequestPermissionOk { granted },
+                                    Err(error) => daemon_error(format!(
+                                        "Screen recording request failed: {error}"
+                                    )),
+                                }
+                            }
+                            _ => DaemonResponse::Error {
+                                code: Some("INVALID_ARGUMENT".into()),
+                                message: format!("Unknown permission request target: {target}"),
+                                details: None,
+                            },
+                        }
+                    }
+                }
                 Ok(DaemonRequest::ResourceUsage) => {
                     let probes = self.resource_probes();
                     let sampler = Arc::clone(&self.resource_sampler);
@@ -571,15 +632,25 @@ impl DaemonServer {
                 }
                 Ok(DaemonRequest::ReferenceChatFile { session_id, op }) => {
                     let descriptor = self.terminal_service.paired().descriptor(&session_id);
-                    DaemonResponse::ReferenceChatFileOk {
-                        reply: crate::remote::reference_chat::paired_forward::forward_file(
+                    let reply = if crate::terminal::paired_runtime::Runtime::owns(&session_id) {
+                        crate::remote::reference_chat::paired_forward::forward_file(
                             self.paired_hosts(),
                             descriptor,
                             &session_id,
                             &op,
                         )
-                        .await,
-                    }
+                        .await
+                    } else {
+                        Some(
+                            crate::remote::server::desktop_reference_chat_file(
+                                &self.remote_state,
+                                &session_id,
+                                op,
+                            )
+                            .await,
+                        )
+                    };
+                    DaemonResponse::ReferenceChatFileOk { reply }
                 }
                 Ok(DaemonRequest::AgentGuardRulesGet { request }) => team_machine::agent_guard_rules_get(request).await,
                 Ok(DaemonRequest::AgentGuardRulesSet { request }) => team_machine::agent_guard_rules_set(request).await,

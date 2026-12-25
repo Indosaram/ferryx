@@ -1,7 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { ReferencePartList } from "./MobileChatComponents";
+import { ReferencePartList, ToolCallCard } from "./MobileChatComponents";
 
 afterEach(cleanup);
 
@@ -65,5 +65,24 @@ describe("ReferencePartList linked markdown images", () => {
     expect(anchors.map((a) => a.getAttribute("href"))).toEqual(["https://ci.example/run/1"]);
     expect(anchors[0]).toContainElement(screen.getByTestId("markdown-remote-image"));
     expect(screen.getByTestId("markdown-remote-image").tagName).toBe("SPAN");
+  });
+});
+
+describe("ToolCallCard error auto-open, accordion, and capped output", () => {
+  it("auto-opens when status starts or transitions to error, still lets the user collapse, and marks capped output", () => {
+    const longOutput = Array.from({ length: 20 }, (_, i) => `error line ${i + 1}`).join("\n");
+    const { container, rerender } = render(
+      <ToolCallCard toolName="bash" command="cargo test" output={longOutput} status="running" />,
+    );
+    expect(screen.queryByTestId("work-row-output")).not.toBeInTheDocument();
+    expect(container.querySelector(".chat-accordion-body")).toHaveAttribute("data-open", "false");
+
+    rerender(<ToolCallCard toolName="bash" command="cargo test" output={longOutput} status="error" />);
+    expect(screen.getByTestId("work-row-output")).toBeInTheDocument();
+    expect(container.querySelector(".chat-accordion-body")).toHaveAttribute("data-open", "true");
+    expect(screen.getByTestId("work-row-output").parentElement).toHaveClass("chat-code-capped");
+
+    fireEvent.click(screen.getByTestId("work-row"));
+    expect(screen.queryByTestId("work-row-output")).not.toBeInTheDocument();
   });
 });

@@ -136,7 +136,7 @@ export function BrowserPasswordsGroup() {
   };
 
   const unavailableNotice = noKeyring ? (
-    <div role="status" data-testid="vault-unavailable" className="text-[12px] text-muted-foreground">
+    <div role="status" data-testid="vault-unavailable" className="text-[13px] text-muted-foreground">
       {VAULT_UNAVAILABLE_TEXT}
     </div>
   ) : (
@@ -156,11 +156,11 @@ export function BrowserPasswordsGroup() {
           placeholder="Search saved passwords"
           aria-label="Search saved passwords"
           data-testid="vault-search"
-          className="h-8 text-[12px]"
+          className="h-8 text-[13px]"
         />
 
         {items.length === 0 ? (
-          <div data-testid="vault-empty" className="py-3 text-center text-[12px] text-muted-foreground">
+          <div data-testid="vault-empty" className="py-3 text-center text-[13px] text-muted-foreground">
             No saved passwords.
           </div>
         ) : (
@@ -172,10 +172,10 @@ export function BrowserPasswordsGroup() {
                   <div className="flex items-center gap-3">
                     <KeyRound className="size-4 shrink-0 text-muted-foreground" />
                     <div className="min-w-0 flex-1">
-                      <div className="truncate text-[13px] font-medium">{item.origin}</div>
-                      <div className="truncate text-[12px] text-muted-foreground">{item.username}</div>
+                      <div className="truncate text-[14px] font-medium">{item.origin}</div>
+                      <div className="truncate text-[13px] text-muted-foreground">{item.username}</div>
                       {item.id in revealed ? (
-                        <div data-testid="vault-password" className="truncate font-mono text-[12px]">
+                        <div data-testid="vault-password" className="truncate font-mono text-[13px]">
                           {revealed[item.id]}
                         </div>
                       ) : null}
@@ -210,7 +210,7 @@ export function BrowserPasswordsGroup() {
                     </MicroButton>
                     {confirmingDeleteId === item.id ? (
                       <div className="flex items-center gap-1">
-                        <span className="text-[12px] text-muted-foreground">Delete?</span>
+                        <span className="text-[13px] text-muted-foreground">Delete?</span>
                         <MicroButton
                           type="button"
                           variant="destructive"
@@ -252,7 +252,7 @@ export function BrowserPasswordsGroup() {
                         aria-label="Username"
                         placeholder="Username"
                         data-testid="vault-edit-username"
-                        className="h-7 min-w-0 flex-1 text-[12px]"
+                        className="h-7 min-w-0 flex-1 text-[13px]"
                       />
                       <Input
                         type="password"
@@ -262,7 +262,7 @@ export function BrowserPasswordsGroup() {
                         placeholder="New password (blank keeps current)"
                         autoComplete="new-password"
                         data-testid="vault-edit-password"
-                        className="h-7 min-w-0 flex-1 text-[12px]"
+                        className="h-7 min-w-0 flex-1 text-[13px]"
                       />
                       <MicroButton
                         type="button"
@@ -297,7 +297,7 @@ export function BrowserPasswordsGroup() {
             onChange={(event) => setLength(event.target.value)}
             aria-label="Generated password length"
             data-testid="vault-generate-length"
-            className="h-7 w-20 text-[12px]"
+            className="h-7 w-20 text-[13px]"
           />
           <MicroButton
             type="button"
@@ -309,7 +309,7 @@ export function BrowserPasswordsGroup() {
           </MicroButton>
           {generated ? (
             <>
-              <span data-testid="vault-generated" className="min-w-0 flex-1 truncate font-mono text-[12px]">
+              <span data-testid="vault-generated" className="min-w-0 flex-1 truncate font-mono text-[13px]">
                 {generated.password}
               </span>
               <MicroButton

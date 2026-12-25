@@ -46,7 +46,11 @@ export type OnboardingState = {
   dismissed: boolean;
 };
 
-export type PermissionKey = "fullDiskAccess" | "accessibility" | "notifications";
+export type PermissionKey =
+  | "fullDiskAccess"
+  | "accessibility"
+  | "screenRecording"
+  | "notifications";
 
 export type OnboardingContext = {
   permissions: SystemPermissionsStatus | null;
@@ -59,6 +63,8 @@ export type OnboardingContext = {
   pairedDeviceCount?: number | null;
   /** True once supervisor setup is finished; null or absent (unknown, older daemon) never nags. */
   supervisorReady?: boolean | null;
+  /** When explicitly false (newcomers with hidden advanced entry points), omit supervisor onboarding. */
+  advancedFeatures?: boolean;
 };
 
 function browserStorage(): Storage | null {
@@ -73,6 +79,7 @@ function browserStorage(): Storage | null {
 const PERMISSION_KEYS_IN_ORDER: readonly PermissionKey[] = [
   "fullDiskAccess",
   "accessibility",
+  "screenRecording",
   "notifications",
 ];
 
@@ -220,10 +227,9 @@ export function visiblePermissionKeys(
   for (const key of PERMISSION_KEYS_IN_ORDER) {
     const item = status[key];
     if (!item) continue;
-    if (
-      item.status !== "unsupported" &&
-      (item.granted || item.canRequest || item.canOpenSettings || item.status !== "unknown")
-    ) {
+    // Exclude unsupported and non-authoritative ("unknown") OS-managed items so Windows/Linux
+    // never show a permanently impossible "0 of 1 permissions granted" counter.
+    if (item.status !== "unsupported" && item.status !== "unknown") {
       result.push(key);
     }
   }
@@ -263,6 +269,11 @@ export function wizardSteps(ctx: OnboardingContext): OnboardingStepId[] {
   return ONBOARDING_STEP_ORDER.filter((step) => {
     // Unknown CLI status (null) keeps the step so it can load its own status.
     if (step === "cli" && ctx.cli !== null && !ctx.cli.isSupported) {
+      return false;
+    }
+    // Newcomers with `advancedFeatures === false` have the Supervisor panel hidden, so omit the
+    // supervisor onboarding step instead of pointing them at a hidden surface.
+    if (step === "supervisor" && ctx.advancedFeatures === false) {
       return false;
     }
     return true;

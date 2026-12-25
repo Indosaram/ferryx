@@ -244,6 +244,7 @@ vi.mock("./lib/tauri", () => ({
   getTerminalPreferences: () => Promise.resolve({}),
   getAccountEnrollmentStatus: vi.fn(async () => ({ enrolled: false, accountOrigin: null, enrolledAt: null })),
   listRemoteDevices: vi.fn(async () => []),
+  getRemoteStatus: vi.fn(async () => ({ enabled: false, mode: "off" as const, port: 43821, boundAddress: null, localIp: null, relayUrl: null })),
   // cc88ddc2 adds account enrollment to the lazily loaded welcome wizard.
   enrollThisMachine: vi.fn(async () => ({ enrolled: true, accountOrigin: "https://account.test", enrolledAt: 1 })),
   createWorktree: native.createWorktree,
@@ -2534,6 +2535,12 @@ describe("App project workspace flow", () => {
       daemonEpoch: "epoch-try",
       incarnation: "inc-try",
     });
+    // The try step is not the last one: the wizard moves on to pairing a phone and closes from there.
+    expect(await screen.findByRole("heading", { name: "Connect your phone" })).toBeInTheDocument();
+    while (!screen.queryByTestId("onboarding-finish")) {
+      fireEvent.click(screen.getByTestId("onboarding-next"));
+    }
+    fireEvent.click(screen.getByTestId("onboarding-finish"));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Welcome to Ferryx" })).toBeNull());
   }, 15000);
 

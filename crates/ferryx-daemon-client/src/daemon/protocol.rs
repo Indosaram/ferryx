@@ -1286,6 +1286,13 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         started_at: Option<u64>,
     },
+    /// Sample daemon-owned OS TCC permissions (`Ferryx Daemon.app`). Gated by `daemonPermissionsV1`.
+    PermissionsStatus,
+    /// Trigger an OS TCC prompt inside the daemon process (`accessibility` or `screen_recording`). Gated by `daemonPermissionsV1`.
+    #[serde(rename_all = "camelCase")]
+    RequestPermission {
+        target: String,
+    },
     /// Compat for GUIs before mobile-standalone-diff-removal: terminal turns are no longer
     /// snapshotted, so the daemon always answers an empty `TurnSourcesOk`. Remove at the next
     /// DAEMON_PROTOCOL_VERSION bump.
@@ -2127,6 +2134,14 @@ pub enum DaemonResponse {
         snapshot: crate::daemon::resource_usage::ProcessListSnapshot,
     },
     KillProcessOk,
+    #[serde(rename_all = "camelCase")]
+    PermissionsStatusOk {
+        snapshot: DaemonPermissionsSnapshot,
+    },
+    #[serde(rename_all = "camelCase")]
+    RequestPermissionOk {
+        granted: bool,
+    },
     #[serde(rename_all = "camelCase")]
     /// Always empty; see `DaemonRequest::TurnSources`.
     TurnSourcesOk {
@@ -6065,5 +6080,77 @@ mod tests {
                 "DaemonRequest::AgentControl must refuse supervisorId {bad}"
             );
         }
+    }
+
+    #[test]
+    fn daemon_permissions_rpc_round_trips() {
+        let status_req = serde_json::to_string(&DaemonRequest::PermissionsStatus).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<DaemonRequest>(&status_req).unwrap(),
+            DaemonRequest::PermissionsStatus
+        ));
+
+        let prompt_req = serde_json::to_string(&DaemonRequest::RequestPermission {
+            target: "screen_recording".into(),
+        })
+        .unwrap();
+        assert!(matches!(
+            serde_json::from_str::<DaemonRequest>(&prompt_req).unwrap(),
+            DaemonRequest::RequestPermission { target } if target == "screen_recording"
+        ));
+
+        let ok = DaemonResponse::PermissionsStatusOk {
+            snapshot: DaemonPermissionsSnapshot {
+                full_disk_access: PermissionStatus::Granted,
+                accessibility: PermissionStatus::Denied,
+                screen_recording: PermissionStatus::Denied,
+                bundle_id: Some("com.ferryx.app.daemon".into()),
+                bundle_name: Some("Ferryx Daemon".into()),
+            },
+        };
+        let encoded = serde_json::to_string(&ok).unwrap();
+        let decoded: DaemonResponse = serde_json::from_str(&encoded).unwrap();
+        assert!(matches!(
+            decoded,
+            DaemonResponse::PermissionsStatusOk { snapshot }
+                if snapshot.bundle_id.as_deref() == Some("com.ferryx.app.daemon")
+        ));
+    }
+
+    #[test]
+    fn desktop_reference_chat_kind_v2_serde_and_read_classification() {
+        let cases = [
+            (DesktopReferenceChatKind::History, "history", true),
+            (DesktopReferenceChatKind::Prompt, "prompt", true),
+            (DesktopReferenceChatKind::Submit, "submit", false),
+            (DesktopReferenceChatKind::Stop, "stop", false),
+            (DesktopReferenceChatKind::Answer, "answer", false),
+            (DesktopReferenceChatKind::Control, "control", false),
+            (
+                DesktopReferenceChatKind::ResolvePrompt,
+                "resolvePrompt",
+                false,
+            ),
+            (DesktopReferenceChatKind::Payload, "payload", true),
+            (DesktopReferenceChatKind::Image, "image", true),
+            (
+                DesktopReferenceChatKind::WorkspaceFiles,
+                "workspaceFiles",
+                true,
+            ),
+        ];
+        for (kind, wire, expected_read) in cases {
+            assert_eq!(serde_json::to_value(kind).unwrap(), serde_json::json!(wire));
+            assert_eq!(
+                serde_json::from_value::<DesktopReferenceChatKind>(serde_json::json!(wire))
+                    .unwrap(),
+                kind
+            );
+            assert_eq!(kind.is_read(), expected_read, "{kind:?}");
+        }
+        assert_eq!(
+            DESKTOP_REFERENCE_CHAT_V2_CAPABILITY,
+            "desktopReferenceChatV2"
+        );
     }
 }

@@ -80,7 +80,13 @@ function page(texts: readonly string[] = []): ReferenceHistoryPage {
 const ok = <T,>(data: T): DesktopChatResult<T> => ({ ok: true, data });
 const noPrompt: DesktopChatPromptRead = { prompt: null, screenRevision: null };
 
-type MockHandlers = { [K in keyof DesktopChatHandlers]: Mock<DesktopChatHandlers[K]> };
+type CoreHandlerKind = "history" | "prompt" | "submit" | "stop" | "answer" | "resolvePrompt";
+type ExtendedHandlerKind = Exclude<keyof DesktopChatHandlers, CoreHandlerKind>;
+type MockHandlers = {
+  [K in CoreHandlerKind]: Mock<DesktopChatHandlers[K]>;
+} & {
+  [K in ExtendedHandlerKind]?: Mock<NonNullable<DesktopChatHandlers[K]>>;
+};
 
 function handlers(overrides: Partial<MockHandlers> = {}): MockHandlers {
   return {
@@ -539,6 +545,160 @@ describe("DesktopChatPane", () => {
     // No prompt on the pane: the thread moved past the question, so its files go with it.
     await waitFor(() =>
       expect(referenceAnswerAttachmentStore.get(`${scope}\u0000p-clear`)).toHaveLength(0),
+    );
+  });
+
+  it("wires capabilities controls, applyControl, controlNotice, and @file workspace search", async () => {
+    const historyPage: ReferenceHistoryPage = {
+      source: "claude-transcript",
+      availability: "native",
+      turns: [],
+      hasMore: false,
+      generation: "g1",
+      composer: {
+        models: {
+          current: "claude-opus-4",
+          choices: [{ id: "claude-opus-4", label: "Opus 4", efforts: ["medium", "high"] }],
+          apply: "command",
+        },
+        options: [
+          {
+            id: "permission",
+            label: "Permission",
+            values: ["supervised", "auto"],
+            current: "supervised",
+            apply: "command",
+          },
+          {
+            id: "execution_mode",
+            label: "Execution mode",
+            values: ["build", "plan"],
+            current: "build",
+            apply: "command",
+          },
+        ],
+        slashCommands: [],
+        followUp: { queue: true, steer: true },
+      },
+    };
+    const control = vi.fn<NonNullable<DesktopChatHandlers["control"]>>(async () =>
+      ok({ status: "applied" }),
+    );
+    const workspaceFiles = vi.fn<NonNullable<DesktopChatHandlers["workspaceFiles"]>>(async () =>
+      ok({ files: ["src/App.tsx"] }),
+    );
+    const h = handlers({
+      history: vi.fn<DesktopChatHandlers["history"]>(async () => ok(historyPage)),
+      control,
+      workspaceFiles,
+    });
+    mount(session(), h);
+    await waitFor(() => expect(capturedWorkspaceProps.calls.at(-1)?.permissionControl).toBeDefined());
+    const latest = capturedWorkspaceProps.calls.at(-1) ?? {};
+    expect(latest.executionModeControl).toBeDefined();
+    expect(latest.thinkingControl).toBeDefined();
+
+    const permission = latest.permissionControl as { onChange: (mode: string) => void };
+    await act(async () => {
+      permission.onChange("auto");
+    });
+    await waitFor(() => expect(control).toHaveBeenCalledTimes(1));
+    expect(control.mock.calls[0]?.[0].params).toEqual({
+      controlId: "permission",
+      valueId: "auto",
+      apply: "command",
+    });
+    await waitFor(() =>
+      expect(capturedWorkspaceProps.calls.at(-1)?.controlNotice).toEqual({
+        status: "applied",
+        message: "Applied.",
+      }),
+    );
+
+    const chipSources = capturedWorkspaceProps.calls.at(-1)?.chipSources as
+      | { files?: (query: string) => Promise<readonly { id: string; kind: string; label: string }[]> }
+      | undefined;
+    expect(chipSources?.files).toBeTypeOf("function");
+    const items = await chipSources!.files!("App");
+    expect(workspaceFiles).toHaveBeenCalledTimes(1);
+    expect(workspaceFiles.mock.calls[0]?.[0].params).toEqual({ q: "App", limit: 40 });
+    expect(items).toEqual([{ id: "src/App.tsx", kind: "file", label: "src/App.tsx" }]);
+  });
+
+  it("wires follow-up queue actions, workspace label fallback, header pills, and reference context", async () => {
+    const payload = vi.fn<NonNullable<DesktopChatHandlers["payload"]>>(async () =>
+      ok({
+        status: "loaded" as const,
+        kind: "output" as const,
+        body: "FULL_PAYLOAD_OUTPUT",
+        byteLength: 19,
+        digest: "0".repeat(64),
+        cap: 65_536,
+        truncated: false as const,
+      }),
+    );
+    const h = handlers({ payload });
+    const s = session({ cwd: "/Users/dev/ferryx", worktree: null, lifecycle: "working" });
+    capturedWorkspaceProps.calls.length = 0;
+    render(
+      <DesktopChatPane
+        session={s}
+        visible
+        onViewTerminal={vi.fn()}
+        transport={desktopChatTransportFrom(h)}
+        identity={{ hostId: "local" }}
+        pollMs={0}
+        branchName="feat/chat-parity"
+        prBadge={{ number: 42, state: "open", url: "https://github.com/org/repo/pull/42" }}
+      />,
+    );
+    await waitFor(() => expect(h.history).toHaveBeenCalled());
+    const latest = capturedWorkspaceProps.calls.at(-1) ?? {};
+    expect(latest.workspaceLabel).toBe("ferryx");
+    expect(latest.headerBranch).toBe("feat/chat-parity");
+    expect(latest.headerPr).toEqual({ number: 42, state: "open", url: "https://github.com/org/repo/pull/42" });
+    expect(latest.onQueueMessage).toBeTypeOf("function");
+    expect(latest.onCancelQueued).toBeTypeOf("function");
+    expect(latest.onEditQueued).toBeTypeOf("function");
+    expect(latest.onSendQueuedNow).toBeTypeOf("function");
+    expect(latest.onInterruptQueued).toBeTypeOf("function");
+    expect(latest.attachmentPreviewUrl).toBeTypeOf("function");
+
+    const refCtx = latest.referenceContext as {
+      onLoadPayload?: (payloadRef: { ref: string; byteLength: number; digest: string; truncated: boolean }) => void;
+      resolveImageUrl?: (image: { mediaType: string; ref: string }) => string | null;
+      loadedPayloads?: Record<string, { status: string; body?: string }>;
+    };
+    expect(refCtx?.onLoadPayload).toBeTypeOf("function");
+    expect(refCtx?.resolveImageUrl).toBeTypeOf("function");
+    await act(async () => {
+      refCtx.onLoadPayload!({ ref: "pay-1", byteLength: 19, digest: "0".repeat(64), truncated: false });
+    });
+    await waitFor(() => expect(payload).toHaveBeenCalledTimes(1));
+    await waitFor(() => {
+      const nextCtx = capturedWorkspaceProps.calls.at(-1)?.referenceContext as {
+        loadedPayloads?: Record<string, { status: string; body?: string }>;
+      };
+      expect(nextCtx?.loadedPayloads?.["pay-1"]).toMatchObject({
+        status: "loaded",
+        body: "FULL_PAYLOAD_OUTPUT",
+      });
+    });
+  });
+
+  it("surfaces explicit CONTROL_CONFLICT messages instead of the generic refresh warning", async () => {
+    mount(
+      session(),
+      handlers({
+        history: vi.fn<DesktopChatHandlers["history"]>(async () => ({
+          ok: false,
+          code: "CONTROL_CONFLICT",
+          message: "Multiple Claude sessions share this working directory.",
+        })),
+      }),
+    );
+    expect(await screen.findByTestId("chat-history-warning")).toHaveTextContent(
+      "Multiple Claude sessions share this working directory.",
     );
   });
 });

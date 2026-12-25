@@ -10,6 +10,7 @@ const mockTauri = vi.hoisted(() => ({
   getSystemPermissionsStatus: vi.fn(),
   openPermissionsSystemSettings: vi.fn(),
   requestAccessibilityPermission: vi.fn(),
+  requestScreenRecordingPermission: vi.fn(),
   requestNotificationPermission: vi.fn(),
 }));
 
@@ -17,6 +18,7 @@ vi.mock("../../lib/tauri", () => ({
   getSystemPermissionsStatus: () => mockTauri.getSystemPermissionsStatus(),
   openPermissionsSystemSettings: (target: string) => mockTauri.openPermissionsSystemSettings(target),
   requestAccessibilityPermission: () => mockTauri.requestAccessibilityPermission(),
+  requestScreenRecordingPermission: () => mockTauri.requestScreenRecordingPermission(),
   requestNotificationPermission: () => mockTauri.requestNotificationPermission(),
 }));
 
@@ -181,6 +183,7 @@ describe("PermissionsSection", () => {
     mockTauri.getSystemPermissionsStatus.mockReset();
     mockTauri.openPermissionsSystemSettings.mockReset();
     mockTauri.requestAccessibilityPermission.mockReset();
+    mockTauri.requestScreenRecordingPermission.mockReset();
     mockTauri.requestNotificationPermission.mockReset();
     window.localStorage.clear();
   });
@@ -365,5 +368,48 @@ describe("PermissionsSection", () => {
     expect(window.localStorage.getItem(ONBOARDING_STORAGE_KEY)).toBeNull();
     expect(window.localStorage.getItem("ferryx.hints.setupProgress")).toBeNull();
     expect(onEvent).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders macOS Screen Recording row and requests permission when clicked", async () => {
+    const withScreenRecording: SystemPermissionsStatus = {
+      ...mockStatusNotGranted,
+      daemonTccSource: true,
+      daemonBundleName: "Ferryx Daemon",
+      screenRecording: {
+        status: "denied",
+        granted: false,
+        canRequest: true,
+        canOpenSettings: true,
+        description: "Allows Remote Desktop capture.",
+      },
+    };
+    mockTauri.requestScreenRecordingPermission.mockResolvedValue({
+      granted: false,
+      target: "screen_recording",
+    });
+    await renderStatus(withScreenRecording);
+
+    expect(screen.getByText("Screen Recording")).toBeDefined();
+    expect(screen.getAllByText(/Ferryx Daemon/).length).toBeGreaterThanOrEqual(1);
+    const reqBtn = screen.getByTestId("request-screen-recording");
+    await act(async () => {
+      fireEvent.click(reqBtn);
+    });
+    expect(mockTauri.requestScreenRecordingPermission).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps existing permission cards visible when a refresh fails", async () => {
+    await renderStatus(mockStatusAllGranted);
+    mockTauri.getSystemPermissionsStatus.mockRejectedValueOnce({
+      code: "IPC_ERROR",
+      message: "daemon unreachable",
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /refresh/i }));
+    });
+
+    expect(screen.getByText("Desktop Notifications")).toBeDefined();
+    expect(screen.getByText("daemon unreachable")).toBeDefined();
   });
 });

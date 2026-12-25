@@ -164,7 +164,10 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     capabilities.push(crate::daemon::protocol::CONTROL_STREAM_CAPABILITY);
     capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1);
     capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1);
+    capabilities.push(crate::remote::reference_chat::REFERENCE_IMAGE_V1_CAPABILITY);
+    capabilities.push(crate::remote::reference_chat::REFERENCE_WORKSPACE_FILES_V1_CAPABILITY);
     capabilities.push(crate::daemon::protocol::PANE_CHAT_FORWARD_CAPABILITY);
+    capabilities.push(crate::daemon::protocol::DESKTOP_REFERENCE_CHAT_V2_CAPABILITY);
     capabilities.extend([
         crate::daemon::protocol::AGENT_GUARD_V1,
         crate::daemon::protocol::INBOX_ASK_V1,
@@ -187,6 +190,7 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     }
     capabilities.push(crate::daemon::protocol::LIST_SESSION_SUMMARIES_CAPABILITY);
     capabilities.push(crate::daemon::protocol::RESOURCE_PROCESSES_CAPABILITY);
+    capabilities.push(crate::daemon::protocol::DAEMON_PERMISSIONS_CAPABILITY);
     capabilities.push(crate::daemon::protocol::HANDSHAKE_FULL_CAPABILITIES_V1);
     capabilities.push(crate::daemon::protocol::LOCAL_SPLIT_LIFECYCLE_CAPABILITY);
     capabilities.push(crate::daemon::protocol::CLOSE_WORKSPACE_SESSIONS_CAPABILITY);
@@ -304,7 +308,7 @@ async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
             capabilities.push(crate::remote::resources_api::RESOURCE_PROCESSES_CAPABILITY);
             capabilities.push(crate::ipc::worktree::COMMIT_STAGE_ALL_CAPABILITY);
             capabilities.push(crate::remote::server::GIT_ROOT_CHECKOUT_CAPABILITY);
-            if machine_terminal_ready { capabilities.push("terminalCreateV1"); capabilities.push("terminalStreamV1"); capabilities.push(crate::remote::machine_protocol::EXTERNAL_WORKTREE_SPAWN_CAPABILITY); capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY); capabilities.push(crate::remote::machine_protocol::SESSION_AGENT_LAUNCH_CAPABILITY); capabilities.push(crate::remote::machine_protocol::SHELL_PREFERENCE_CAPABILITY); capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1); capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1); capabilities.push(crate::remote::reference_chat::control::REFERENCE_COMPOSER_CONTROL_CAPABILITY); }
+            if machine_terminal_ready { capabilities.push("terminalCreateV1"); capabilities.push("terminalStreamV1"); capabilities.push(crate::remote::machine_protocol::EXTERNAL_WORKTREE_SPAWN_CAPABILITY); capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY); capabilities.push(crate::remote::machine_protocol::SESSION_AGENT_LAUNCH_CAPABILITY); capabilities.push(crate::remote::machine_protocol::SHELL_PREFERENCE_CAPABILITY); capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1); capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1); capabilities.push(crate::remote::reference_chat::REFERENCE_IMAGE_V1_CAPABILITY); capabilities.push(crate::remote::reference_chat::REFERENCE_WORKSPACE_FILES_V1_CAPABILITY); capabilities.push(crate::remote::reference_chat::control::REFERENCE_COMPOSER_CONTROL_CAPABILITY); }
             // DAG streaming is advertised whenever the catalog that resolves remote
             // roots is readable, independent of terminal readiness.
             if server.remote_state.machine_services.as_ref().is_some_and(|services| services.workspaces.catalog().is_ok()) {
@@ -352,6 +356,8 @@ async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
             serde_json::json!([
                 crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1,
                 crate::remote::reference_chat::REFERENCE_PAYLOAD_V1,
+                crate::remote::reference_chat::REFERENCE_IMAGE_V1_CAPABILITY,
+                crate::remote::reference_chat::REFERENCE_WORKSPACE_FILES_V1_CAPABILITY,
                 crate::remote::reference_chat::control::REFERENCE_COMPOSER_CONTROL_CAPABILITY,
             ])
         } else {

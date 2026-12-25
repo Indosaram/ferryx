@@ -301,7 +301,7 @@ export function MobileTopBar({
               </button>
             ) : null}
 
-            {viewMode !== "chat" && !onBack ? (
+            {viewMode !== "chat" ? (
               <button
                 type="button"
                 data-testid="remote-view-mode-chat"

@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import type { SupervisorChatSurfaceProps } from "../../components/supervisorChat/SupervisorChatSurface";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import type { PanelSnapshot } from "../../lib/supervisorPanel/contract";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
@@ -9,13 +10,20 @@ import { chatInputs, fakeMachine, json, THREAD } from "../supervisorChat/phoneCh
 import { PhoneSupervisorHome, type PhoneSupervisorHomeProps } from "./PhoneSupervisorHome";
 import { WidePanel } from "./WidePanel";
 
+const surfaceSpy = vi.hoisted(() => ({ props: [] as SupervisorChatSurfaceProps[] }));
+
 vi.mock("../../components/supervisorChat/SupervisorChatSurface", () => ({
-  SupervisorChatSurface: (props: { threadId?: string | null; variant: string; headerActions?: unknown }) => (
-    <div data-testid="chat-surface" data-thread={props.threadId ?? ""} data-variant={props.variant}>
-      {props.headerActions as never}
-    </div>
-  ),
+  SupervisorChatSurface: (props: SupervisorChatSurfaceProps) => {
+    surfaceSpy.props.push(props);
+    return (
+      <div data-testid="chat-surface" data-thread={props.threadId ?? ""} data-variant={props.variant}>
+        {props.headerActions}
+      </div>
+    );
+  },
 }));
+
+const lastSurface = () => surfaceSpy.props[surfaceSpy.props.length - 1];
 
 const NOW = Date.UTC(2026, 10, 2, 14, 17, 0);
 
@@ -48,7 +56,10 @@ function renderHome(overrides: Partial<PhoneSupervisorHomeProps> = {}) {
   return { props: p, ...render(<PhoneSupervisorHome {...p} />) };
 }
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  surfaceSpy.props.length = 0;
+});
 
 describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
   it("shows one decision card at a time in the prompt's order, with a pager that says where you are", () => {
@@ -293,20 +304,30 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
     expect(onSelectTab).toHaveBeenCalledWith("worktrees");
   });
 
-  it("shows only the supervisor chat on home, opens a deep-linked thread, with no route chip and no move control", async () => {
+  it("shows only the supervisor chat on home, docks decisions in the shelf, hides double header in a thread, and forwards revoked", async () => {
     const holder = fakeMachine("mach-holder", "Studio", {
       "GET /api/v1/supervisor/chat/threads/thr-123": () => json(200, { thread: THREAD, turns: [], children: [] }),
     });
-    renderHome({ chat: chatInputs([holder], "mach-holder"), chatThreadId: "thr-123" });
+    renderHome({ chat: chatInputs([holder], "mach-holder"), chatThreadId: "thr-123", revoked: true });
     const panel = screen.getByTestId("phone-chat-panel");
     expect(panel).toHaveAttribute("data-variant", "phone");
     expect(within(panel).getByTestId("chat-surface")).toHaveAttribute("data-thread", "thr-123");
     expect(within(panel).queryByTestId("phone-chat-route")).toBeNull();
+    // Active mobile thread hides PhoneHomeHeader so only the chat header renders (no double header).
+    expect(screen.queryByTestId("phone-home-header")).toBeNull();
+    // Pending decisions route to DockedDecisionShelf (decisionItems), never into the scrollable feed.
+    expect(lastSurface()?.decisionItems).toHaveLength(2);
+    expect((lastSurface()?.feed ?? []).some((entry) => entry.key.startsWith("decision:"))).toBe(false);
+    expect(lastSurface()?.revoked).toBe(true);
     for (const button of within(panel).getAllByRole("button")) {
       expect(button.className).toMatch(/min-h-11/);
     }
     expect(screen.queryByRole("button", { name: /move/i })).toBeNull();
     await waitFor(() => expect(holder.requests).toContain("GET /api/v1/supervisor/chat/threads/thr-123"));
+
+    // Returning to the thread list restores PhoneHomeHeader cleanly.
+    act(() => lastSurface()?.onThreadChange?.(null));
+    expect(screen.getByTestId("phone-home-header")).toBeInTheDocument();
   });
 
   it("tells a panel read error as a supervisor message with Try again when the chat owns the screen", () => {
@@ -329,7 +350,7 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
     expect(onRefresh).toHaveBeenCalledTimes(1);
   });
 
-  it("shows supervisor chat in the wide panel with the deep-linked thread", () => {
+  it("shows a single desktop-density supervisor chat in the wide panel with decisions docked and no legacy PanelSurface", () => {
     render(
       <WidePanel
         state={{ kind: "ready", snapshot: panelSnapshotFixture }}
@@ -337,11 +358,32 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
         actions={actionsMock()}
         chat={chatInputs([fakeMachine("mach-holder", "Studio", {})], "mach-holder")}
         chatThreadId="thr-9"
+        revoked
       />,
     );
     const panel = screen.getByTestId("phone-chat-panel");
     expect(panel).toHaveAttribute("data-variant", "wide");
     expect(within(panel).getByTestId("chat-surface")).toHaveAttribute("data-thread", "thr-9");
+    expect(within(panel).getByTestId("chat-surface")).toHaveAttribute("data-variant", "desktop");
+    expect(screen.queryByTestId("supervisor-panel-surface")).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "Tell the supervisor anything" })).toBeNull();
+    expect(screen.queryByTestId("phone-chat-open-memory")).toBeNull();
+    expect(lastSurface()?.decisionItems).toHaveLength(2);
+    expect(lastSurface()?.revoked).toBe(true);
+  });
+
+  it("keeps the setup card in WidePanel when setupRequired is true even with chat configured", () => {
+    render(
+      <WidePanel
+        state={{ kind: "ready", snapshot: { ...panelSnapshotFixture, setupRequired: true } }}
+        now={NOW}
+        actions={actionsMock()}
+        computerLabel="Studio"
+        chat={chatInputs([fakeMachine("mach-holder", "Studio", {})], "mach-holder")}
+      />,
+    );
+    expect(screen.getByTestId("setup-card")).toHaveTextContent("Studio");
+    expect(screen.queryByTestId("phone-chat-panel")).toBeNull();
   });
 
   it("never shows a relay's 'unknown host' text, on the phone or the wide panel", () => {

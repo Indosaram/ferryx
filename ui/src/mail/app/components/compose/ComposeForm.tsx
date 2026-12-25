@@ -742,7 +742,8 @@ export function ComposeForm({
 
   async function handleSend(scheduledAt?: string) {
     if (submitRef.current || pendingSend || attach.readingRef.current || loadingAttachments || attachmentLoadError) return;
-    const autocompleteInputs = document.querySelectorAll('input[role="combobox"]');
+    // Only this form's recipient inputs: the browser address bar is a combobox too, and it keeps its value on blur.
+    const autocompleteInputs = composeRootRef.current?.querySelectorAll('input[role="combobox"]') ?? [];
     let blurredAny = false;
     autocompleteInputs.forEach((el) => {
       if (el instanceof HTMLInputElement && el.value.trim()) {

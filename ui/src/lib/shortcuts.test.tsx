@@ -391,6 +391,7 @@ describe("shortcut registry", () => {
       "terminal.search",
       "terminal.copyMode",
       "terminal.restart",
+      "pane.toggleChatView",
       "sidebar.left.toggle",
       "project.add",
       "commandPalette.open",
@@ -442,6 +443,8 @@ describe("shortcut registry", () => {
     // Shares its chord with browser hard reload; only one surface registers at a time.
     expect(shortcutLabel("terminal.restart", true)).toBe("⌘⇧R");
     expect(shortcutLabel("terminal.restart", false)).toBe("Ctrl+Shift+R");
+    expect(shortcutLabel("pane.toggleChatView", true)).toBe("⌘⇧M");
+    expect(shortcutLabel("pane.toggleChatView", false)).toBe("Ctrl+Shift+M");
     expect(shortcutLabel("settings.toggle", true)).toBe("⌘,");
     expect(shortcutLabel("settings.toggle", false)).toBe("Ctrl+,");
     expect(shortcutLabel("workspace.select1", true)).toBe("⌘1");

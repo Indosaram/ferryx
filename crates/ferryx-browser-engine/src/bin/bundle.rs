@@ -80,6 +80,9 @@ fn bundle(
     let text = set_plist_string(&text, "NSCameraUsageDescription", CAMERA_USAGE)
         .and_then(|text| set_plist_string(&text, "NSMicrophoneUsageDescription", MICROPHONE_USAGE))
         .ok_or("the engine Info.plist lacks the camera or microphone usage key")?;
+    let text =
+        set_or_add_plist_string(&text, "NSLocationWhenInUseUsageDescription", LOCATION_USAGE)
+            .ok_or("the engine Info.plist has no top-level dict for location usage key")?;
     let text = set_plist_true(&text, "LSUIElement")
         .ok_or("the engine Info.plist has a non-boolean LSUIElement or no top-level dict")?;
     std::fs::write(&plist, text)?;
@@ -92,6 +95,25 @@ const CAMERA_USAGE: &str =
 #[cfg(any(target_os = "macos", test))]
 const MICROPHONE_USAGE: &str =
     "Websites you open in Ferryx's built-in browser can use the microphone after you allow them.";
+#[cfg(any(target_os = "macos", test))]
+const LOCATION_USAGE: &str =
+    "Websites you open in Ferryx's built-in browser can use your location after you allow them.";
+
+/// Sets `<key>key</key><string>value</string>`, inserting it into the top-level dict if absent.
+#[cfg(any(target_os = "macos", test))]
+fn set_or_add_plist_string(plist: &str, key: &str, value: &str) -> Option<String> {
+    if let Some(replaced) = set_plist_string(plist, key, value) {
+        return Some(replaced);
+    }
+    let escaped = value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let (head, tail) = plist.split_at(plist.rfind("</dict>")?);
+    Some(format!(
+        "{head}\t<key>{key}</key>\n\t<string>{escaped}</string>\n{tail}"
+    ))
+}
 
 /// Replaces the `<string>` value that follows `<key>key</key>` in an XML plist.
 #[cfg(any(target_os = "macos", test))]
@@ -236,6 +258,12 @@ mod tests {
             set_plist_string("<key>A</key><key>B</key><string>x</string>", "A", "y"),
             None
         );
+        let with_loc =
+            set_or_add_plist_string(&both, "NSLocationWhenInUseUsageDescription", LOCATION_USAGE)
+                .expect("location key inserted");
+        assert!(with_loc.contains(&format!(
+            "<key>NSLocationWhenInUseUsageDescription</key>\n\t<string>{LOCATION_USAGE}</string>"
+        )));
     }
 
     #[test]

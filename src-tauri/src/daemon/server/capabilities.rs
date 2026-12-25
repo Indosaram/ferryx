@@ -109,7 +109,11 @@ impl DaemonServer {
         capabilities.push(crate::daemon::protocol::CONTROL_STREAM_CAPABILITY.into());
         capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1.into());
         capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1.into());
+        capabilities.push(crate::remote::reference_chat::REFERENCE_IMAGE_V1_CAPABILITY.into());
+        capabilities
+            .push(crate::remote::reference_chat::REFERENCE_WORKSPACE_FILES_V1_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::PANE_CHAT_FORWARD_CAPABILITY.into());
+        capabilities.push(crate::daemon::protocol::DESKTOP_REFERENCE_CHAT_V2_CAPABILITY.into());
         // Team-machine requests this daemon serves (the arms in `team_machine`, and the
         // inbox/triage/scheduled-send/host-resources agent-control ops).
         for capability in [
@@ -136,6 +140,7 @@ impl DaemonServer {
         }
         capabilities.push(crate::daemon::protocol::LIST_SESSION_SUMMARIES_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::RESOURCE_PROCESSES_CAPABILITY.into());
+        capabilities.push(crate::daemon::protocol::DAEMON_PERMISSIONS_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::HANDSHAKE_FULL_CAPABILITIES_V1.into());
         capabilities.push(crate::daemon::protocol::LOCAL_SPLIT_LIFECYCLE_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::CLOSE_WORKSPACE_SESSIONS_CAPABILITY.into());

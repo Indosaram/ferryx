@@ -113,13 +113,13 @@ mod platform {
                  install Ferryx from the .deb/.rpm package to show saved passwords"
             ));
         }
-        let pid = std::process::id().to_string();
+        let process_spec = pkcheck_process_spec();
         let status = Command::new("pkcheck")
             .args([
                 "--action-id",
                 ACTION,
                 "--process",
-                &pid,
+                &process_spec,
                 "--allow-user-interaction",
             ])
             .stdout(Stdio::null())
@@ -133,6 +133,24 @@ mod platform {
         } else {
             Err("the system did not confirm the user".into())
         }
+    }
+
+    /// Builds `<pid>,<start_time>,<uid>` per `pkcheck(1)` so polkit avoids the deprecated
+    /// PID-only race condition. Falls back to `<pid>` if `/proc/self/stat` cannot be read.
+    fn pkcheck_process_spec() -> String {
+        let pid = std::process::id();
+        let uid = unsafe { libc::geteuid() };
+        if let Ok(stat) = std::fs::read_to_string("/proc/self/stat") {
+            if let Some(after_comm) = stat.rfind(')') {
+                // Fields after `)` start at field 3 (state); starttime is field 22 -> index 19.
+                if let Some(start_time) = stat[after_comm + 1..].split_whitespace().nth(19) {
+                    if start_time.chars().all(|c| c.is_ascii_digit()) && !start_time.is_empty() {
+                        return format!("{pid},{start_time},{uid}");
+                    }
+                }
+            }
+        }
+        pid.to_string()
     }
 }
 

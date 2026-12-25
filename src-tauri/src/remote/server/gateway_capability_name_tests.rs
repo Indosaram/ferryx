@@ -1,6 +1,9 @@
 use super::gateway_capability_names;
 use crate::remote::reference_chat::control::REFERENCE_COMPOSER_CONTROL_CAPABILITY;
-use crate::remote::reference_chat::types::{REFERENCE_HISTORY_DELTA_V1, REFERENCE_PAYLOAD_V1};
+use crate::remote::reference_chat::types::{
+    REFERENCE_HISTORY_DELTA_V1, REFERENCE_IMAGE_V1_CAPABILITY, REFERENCE_PAYLOAD_V1,
+    REFERENCE_WORKSPACE_FILES_V1_CAPABILITY,
+};
 
 #[test]
 fn mirror_control_sees_reference_chat_and_not_machine_powers() {
@@ -10,6 +13,8 @@ fn mirror_control_sees_reference_chat_and_not_machine_powers() {
         vec![
             REFERENCE_HISTORY_DELTA_V1,
             REFERENCE_PAYLOAD_V1,
+            REFERENCE_IMAGE_V1_CAPABILITY,
+            REFERENCE_WORKSPACE_FILES_V1_CAPABILITY,
             REFERENCE_COMPOSER_CONTROL_CAPABILITY,
         ]
     );
@@ -22,7 +27,12 @@ fn mirror_without_a_ready_terminal_sees_nothing() {
 
 #[test]
 fn a_view_device_sees_the_two_read_caps_when_the_terminal_is_ready() {
-    let expected = vec![REFERENCE_HISTORY_DELTA_V1, REFERENCE_PAYLOAD_V1];
+    let expected = vec![
+        REFERENCE_HISTORY_DELTA_V1,
+        REFERENCE_PAYLOAD_V1,
+        REFERENCE_IMAGE_V1_CAPABILITY,
+        REFERENCE_WORKSPACE_FILES_V1_CAPABILITY,
+    ];
     assert_eq!(
         gateway_capability_names(true, false, false, true, true, true),
         expected,

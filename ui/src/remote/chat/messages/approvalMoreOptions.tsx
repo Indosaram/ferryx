@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import { Ellipsis, TriangleAlert } from "lucide-react";
 import { cn } from "../../../lib/cn";
+import { chatDensityClasses, useChatDensity } from "../ChatDensityContext";
 
 /**
  * "More approval options" (t3code ComposerPendingApprovalActions). Approve and
@@ -33,6 +34,7 @@ export const ApprovalMoreOptionsMenu: React.FC<{
   onChoose: (decision: string, event: React.MouseEvent<HTMLButtonElement>) => void;
   className?: string;
 }> = ({ options = DEFAULT_APPROVAL_EXTRA_OPTIONS, disabled = false, onChoose, className }) => {
+  const dc = chatDensityClasses(useChatDensity());
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const menuId = useId();
@@ -72,7 +74,10 @@ export const ApprovalMoreOptionsMenu: React.FC<{
         aria-controls={open ? menuId : undefined}
         disabled={disabled}
         onClick={() => setOpen((prev) => !prev)}
-        className="flex min-h-11 w-full items-center justify-center gap-1.5 rounded-lg px-4 text-sm text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        className={cn(
+          "flex w-full items-center justify-center gap-1.5 rounded-lg text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+          dc.promptAction,
+        )}
       >
         <Ellipsis aria-hidden="true" className="size-4 shrink-0" />
         <span>More approval options</span>
@@ -82,6 +87,7 @@ export const ApprovalMoreOptionsMenu: React.FC<{
           id={menuId}
           role="menu"
           data-testid="approval-more-options-menu"
+          data-native-terminal-yield="off"
           className="absolute inset-x-0 bottom-full z-30 mb-1 flex flex-col overflow-hidden rounded-lg border border-chat-border bg-chat-surface shadow-xl"
         >
           {options.map((option) => (
@@ -98,7 +104,10 @@ export const ApprovalMoreOptionsMenu: React.FC<{
                 setOpen(false);
                 onChoose(option.decision, event);
               }}
-              className="flex min-h-11 items-center gap-2 px-4 text-left text-sm text-chat-foreground transition-colors hover:bg-chat-surface-hover disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className={cn(
+                "flex items-center gap-2 px-3 text-left text-chat-foreground transition-colors hover:bg-chat-surface-hover disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                dc.suggestionRow,
+              )}
             >
               {option.warning && (
                 <TriangleAlert aria-hidden="true" className="size-3 shrink-0 text-status-warning" />

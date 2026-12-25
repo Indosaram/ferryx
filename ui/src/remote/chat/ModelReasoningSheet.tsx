@@ -4,25 +4,28 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../../lib/agentIcon";
 import { cn } from "../../lib/cn";
 import { LINE_WINDOW_ROW_ATTRIBUTE, useLineWindow } from "../../lib/useLineWindow";
-import { useOverlayHistory } from "../home/usePhoneNavigation";
 import {
-  CHAT_LAUNCH_HARNESS_SPECS,
+  CHAT_AGENT_LAUNCH_CAPABILITIES,
   normalizeLaunchAgentId,
   supportedLaunchPermissionModes,
   supportsLaunchEffort,
-  type ChatLaunchHarnessId,
+  supportsLaunchModel,
   type ChatModelInfo,
   type ChatPermissionMode,
+  type LaunchableChatAgentId,
 } from "../../lib/chatLaunchTypes";
+import { MobileSheet } from "./MobileSheet";
 
-export type HarnessId = ChatLaunchHarnessId;
+export type HarnessId = LaunchableChatAgentId;
 
 export type HarnessDescriptor = {
   readonly id: HarnessId;
   readonly label: string;
 };
 
-export const HARNESS_CATALOG: readonly HarnessDescriptor[] = CHAT_LAUNCH_HARNESS_SPECS.map((spec) => ({
+export const HARNESS_CATALOG: readonly HarnessDescriptor[] = Object.values(
+  CHAT_AGENT_LAUNCH_CAPABILITIES,
+).map((spec) => ({
   id: spec.id,
   label: spec.label,
 }));
@@ -149,26 +152,9 @@ export function ModelReasoningSheet({
 
   const activeHarness = harnessDescriptor(selectedHarness);
 
-  useOverlayHistory(open, () => {
-    if (permissionMenuOpen) setPermissionMenuOpen(false);
-    else onClose();
-  });
-
   useEffect(() => {
-    if (!open) {
-      setPermissionMenuOpen(false);
-      return;
-    }
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.stopPropagation();
-        if (permissionMenuOpen) setPermissionMenuOpen(false);
-        else onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [open, onClose, permissionMenuOpen]);
+    if (!open) setPermissionMenuOpen(false);
+  }, [open]);
 
   const toggleFavorite = (key: string) => {
     setFavorites((current) => {
@@ -252,40 +238,109 @@ export function ModelReasoningSheet({
     if (permissionOptions.length === 0) setPermissionMenuOpen(false);
   }, [permissionOptions.length]);
 
-  if (!open) return null;
+  const modelSelectionSupported = supportsLaunchModel(activeHarness.id);
 
-  return (
-    <div className="fixed inset-0 z-50 flex flex-col justify-end" data-testid="model-reasoning-sheet">
-      <button
-        type="button"
-        aria-label="Close Model & reasoning"
-        onClick={onClose}
-        className="absolute inset-0 bg-black/55"
-      />
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="Model & reasoning"
-        className="relative z-10 flex max-h-[84dvh] w-full flex-col rounded-t-[24px] border-t border-chat-border/70 bg-chat-surface-raised shadow-2xl"
-      >
-        <div className="flex justify-center pt-2.5">
-          <span aria-hidden="true" className="h-1 w-9 rounded-full bg-chat-border/80" />
+  const footer = (
+    <div className="space-y-2.5">
+      {effortSupported ? (
+        <div>
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="truncate text-chat-foreground-secondary">{selectedModelLabel}</span>
+            <span className="shrink-0 font-semibold text-chat-foreground">{currentEffort.label}</span>
+          </div>
+          <div className="mt-2.5 flex min-h-11 items-center rounded-full border border-chat-border/50 bg-chat-screen px-3 py-2">
+            <input
+              type="range"
+              min={0}
+              max={REASONING_EFFORTS.length - 1}
+              step={1}
+              value={effortIndex}
+              aria-label="Reasoning effort"
+              onChange={(event) => {
+                const next = REASONING_EFFORTS[Number(event.target.value)];
+                if (next) onSelectEffort(next.id);
+              }}
+              className="h-7 w-full cursor-pointer accent-chat-foreground"
+            />
+          </div>
         </div>
+      ) : (
+        <div className="flex items-center justify-between gap-2 text-xs">
+          <span className="truncate text-chat-foreground-secondary">{selectedModelLabel}</span>
+        </div>
+      )}
 
-        <div className="flex items-center justify-between py-1 pl-4 pr-2">
-          <h2 className="text-[0.9375rem] font-semibold text-chat-foreground">
-            Model &amp; reasoning
-          </h2>
+      {currentPermission ? (
+        <div className="relative flex items-center justify-end border-t border-chat-border/50 pt-2">
+          {permissionMenuOpen ? (
+            <>
+              <button
+                type="button"
+                aria-label="Close permission menu"
+                onClick={() => setPermissionMenuOpen(false)}
+                className="fixed inset-0 z-10 bg-transparent"
+              />
+              <div
+                role="menu"
+                aria-label="Permission mode"
+                className="absolute bottom-12 right-0 z-20 w-52 rounded-2xl border border-chat-border bg-chat-surface-raised p-1.5 shadow-2xl"
+              >
+                {permissionOptions.map((option) => (
+                  <button
+                    key={option.id}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={option.id === currentPermission.id}
+                    onClick={() => {
+                      onSelectPermissionMode(option.id);
+                      setPermissionMenuOpen(false);
+                    }}
+                    className="flex min-h-10 w-full items-center justify-between gap-2 rounded-xl px-3 text-left text-sm text-chat-foreground hover:bg-chat-row-hover"
+                  >
+                    <span>{option.label}</span>
+                    {option.id === currentPermission.id ? (
+                      <Check aria-hidden="true" className="size-4 text-status-working" />
+                    ) : null}
+                  </button>
+                ))}
+              </div>
+            </>
+          ) : null}
           <button
             type="button"
-            aria-label="Close"
-            onClick={onClose}
-            className="grid size-11 place-items-center rounded-full text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-foreground"
+            data-testid="model-sheet-permission-button"
+            onClick={() => setPermissionMenuOpen((v) => !v)}
+            className="inline-flex min-h-11 items-center gap-1.5 rounded-xl px-3 text-xs font-medium text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-foreground"
           >
-            <X aria-hidden="true" className="size-4" />
+            <ShieldCheck aria-hidden="true" className="size-4" />
+            <span>{currentPermission.label}</span>
+            <ChevronDown aria-hidden="true" className="size-3.5 opacity-80" />
           </button>
         </div>
+      ) : null}
+    </div>
+  );
 
+  return (
+    <MobileSheet
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) {
+          if (permissionMenuOpen) {
+            setPermissionMenuOpen(false);
+            return;
+          }
+          onClose();
+        }
+      }}
+      title="Model & reasoning"
+      ariaLabel="Model & reasoning"
+      closeAriaLabel="Close"
+      bodyPadding={false}
+      footer={footer}
+      testId="model-reasoning-sheet"
+    >
+      <div className="flex min-h-0 flex-col pb-3">
         <div
           role="tablist"
           aria-label="Harnesses"
@@ -333,7 +388,7 @@ export function ModelReasoningSheet({
           })}
         </div>
 
-        <div className="mx-4 flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-chat-border/60 bg-chat-screen">
+        <div className="mx-4 flex max-h-[44dvh] min-h-0 flex-col overflow-hidden rounded-2xl border border-chat-border/60 bg-chat-screen">
           <div className="flex items-center gap-2 border-b border-chat-border/40 px-3.5 py-2.5">
             <Search aria-hidden="true" className="size-4 shrink-0 text-chat-foreground-tertiary" />
             <input
@@ -444,101 +499,14 @@ export function ModelReasoningSheet({
                   ? `Loading ${activeHarness.label} models from host…`
                   : liveHarnessId === activeHarness.id
                     ? "The computer did not return a model list."
-                    : `Models appear once ${activeHarness.label} is running on your computer.`}
+                    : !modelSelectionSupported
+                      ? `${activeHarness.label} starts with its configured default model.`
+                      : `Models appear once ${activeHarness.label} is running on your computer.`}
               </div>
             ) : null}
           </div>
         </div>
-
-        {effortSupported ? (
-          <div
-            className={cn(
-              "mt-3 border-t border-chat-border/50 px-4 pt-3",
-              currentPermission ? "pb-2" : "pb-[calc(env(safe-area-inset-bottom,0px)+12px)]",
-            )}
-          >
-            <div className="flex items-center justify-between gap-2 text-xs">
-              <span className="truncate text-chat-foreground-secondary">{selectedModelLabel}</span>
-              <span className="shrink-0 font-semibold text-chat-foreground">{currentEffort.label}</span>
-            </div>
-            <div className="mt-2.5 flex min-h-11 items-center rounded-full border border-chat-border/50 bg-chat-screen px-3 py-2">
-              <input
-                type="range"
-                min={0}
-                max={REASONING_EFFORTS.length - 1}
-                step={1}
-                value={effortIndex}
-                aria-label="Reasoning effort"
-                onChange={(event) => {
-                  const next = REASONING_EFFORTS[Number(event.target.value)];
-                  if (next) onSelectEffort(next.id);
-                }}
-                className="h-7 w-full cursor-pointer accent-chat-foreground"
-              />
-            </div>
-          </div>
-        ) : (
-          <div
-            className={cn(
-              "mt-3 border-t border-chat-border/50 px-4 pt-3",
-              currentPermission ? "pb-2" : "pb-[calc(env(safe-area-inset-bottom,0px)+12px)]",
-            )}
-          >
-            <div className="flex items-center justify-between gap-2 text-xs">
-              <span className="truncate text-chat-foreground-secondary">{selectedModelLabel}</span>
-            </div>
-          </div>
-        )}
-
-        {currentPermission ? (
-          <div className="relative mt-1 flex items-center justify-end border-t border-chat-border/50 px-4 pt-2.5 pb-[calc(env(safe-area-inset-bottom,0px)+12px)]">
-            {permissionMenuOpen ? (
-              <>
-                <button
-                  type="button"
-                  aria-label="Close permission menu"
-                  onClick={() => setPermissionMenuOpen(false)}
-                  className="fixed inset-0 z-10 bg-transparent"
-                />
-                <div
-                  role="menu"
-                  aria-label="Permission mode"
-                  className="absolute bottom-14 right-4 z-20 w-52 rounded-2xl border border-chat-border bg-chat-surface-raised p-1.5 shadow-2xl"
-                >
-                  {permissionOptions.map((option) => (
-                    <button
-                      key={option.id}
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={option.id === currentPermission.id}
-                      onClick={() => {
-                        onSelectPermissionMode(option.id);
-                        setPermissionMenuOpen(false);
-                      }}
-                      className="flex min-h-10 w-full items-center justify-between gap-2 rounded-xl px-3 text-left text-sm text-chat-foreground hover:bg-chat-row-hover"
-                    >
-                      <span>{option.label}</span>
-                      {option.id === currentPermission.id ? (
-                        <Check aria-hidden="true" className="size-4 text-status-working" />
-                      ) : null}
-                    </button>
-                  ))}
-                </div>
-              </>
-            ) : null}
-            <button
-              type="button"
-              data-testid="model-sheet-permission-button"
-              onClick={() => setPermissionMenuOpen((v) => !v)}
-              className="inline-flex min-h-11 items-center gap-1.5 rounded-xl px-3 text-xs font-medium text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-foreground"
-            >
-              <ShieldCheck aria-hidden="true" className="size-4" />
-              <span>{currentPermission.label}</span>
-              <ChevronDown aria-hidden="true" className="size-3.5 opacity-80" />
-            </button>
-          </div>
-        ) : null}
       </div>
-    </div>
+    </MobileSheet>
   );
 }
