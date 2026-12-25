@@ -290,9 +290,9 @@ impl CredentialProxy {
                 (StatusCode::BAD_GATEWAY, detail)
             })?;
             if reply.status() == StatusCode::UNAUTHORIZED && rejected.is_empty() {
-                for (index, generation) in used {
-                    if self.credentials[index].refreshable() {
-                        rejected.insert(index, generation);
+                for injected in &used {
+                    if self.credentials[injected.index].refreshable() {
+                        rejected.insert(injected.index, injected.generation);
                     }
                 }
                 if !rejected.is_empty() && replayable {
@@ -303,7 +303,7 @@ impl CredentialProxy {
                     let _ = self.credentials[*index].value(Some(*generation)).await;
                 }
             }
-            return self.reply(target, &parts.method, reply);
+            return self.reply(target, &parts.method, reply, &used);
         }
     }
 
@@ -314,14 +314,14 @@ impl CredentialProxy {
         target: &Target,
         (path, headers): &mut (String, HeaderMap),
         rejected: &HashMap<usize, u64>,
-    ) -> Result<Vec<(usize, u64)>, String> {
-        let mut used = Vec::new();
+    ) -> Result<Vec<Injected>, String> {
+        let mut used: Vec<Injected> = Vec::new();
         for fill in [false, true] {
             for (index, credential) in self.credentials.iter().enumerate() {
                 let Some((_, how)) = credential.rule_for(&target.host, target.port) else {
                     continue;
                 };
-                let done = used.iter().any(|(seen, _)| *seen == index);
+                let done = used.iter().any(|injected| injected.index == index);
                 let wanted = match current_value(how, path, headers) {
                     Some(value) => !fill && value.contains(&credential.placeholder),
                     None => fill,
@@ -330,8 +330,12 @@ impl CredentialProxy {
                     continue;
                 }
                 let (secret, generation) = credential.value(rejected.get(&index).copied()).await?;
-                place(how, &credential.placeholder, &secret, path, headers)?;
-                used.push((index, generation));
+                let basic = place(how, &credential.placeholder, &secret, path, headers)?;
+                used.push(Injected {
+                    index,
+                    generation,
+                    basic,
+                });
             }
         }
         Ok(used)
@@ -342,6 +346,7 @@ impl CredentialProxy {
         target: &Target,
         method: &Method,
         reply: reqwest::Response,
+        sent: &[Injected],
     ) -> Result<Response<Body>, (StatusCode, String)> {
         let encoded = reply
             .headers()
@@ -353,7 +358,7 @@ impl CredentialProxy {
                 format!("{} sent a compressed reply although identity was requested; it cannot be checked for credentials", target.host),
             ));
         }
-        let mut redactor = Redactor::new(&self.credentials);
+        let mut redactor = Redactor::new(&self.credentials, sent);
         let mut response = Response::new(Body::empty());
         *response.status_mut() = reply.status();
         let mut headers = reply.headers().clone();
@@ -396,6 +401,14 @@ impl CredentialProxy {
         }
         Ok(response)
     }
+}
+
+/// One credential put on a request.
+struct Injected {
+    index: usize,
+    generation: u64,
+    /// The Basic pair as sent. The client chooses the user in it, so no binding predicts it.
+    basic: Option<String>,
 }
 
 struct Target {
@@ -463,14 +476,16 @@ fn current_value(how: &Injection, path: &str, headers: &HeaderMap) -> Option<Str
     }
 }
 
+/// Put `secret` where `how` says. Returns the encoded pair when that was a Basic one.
 fn place(
     how: &Injection,
     placeholder: &str,
     secret: &str,
     path: &mut String,
     headers: &mut HeaderMap,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let present = current_value(how, path, headers);
+    let mut basic = None;
     let (name, value) = match how {
         Injection::Header { name, prefix } => {
             let value = match present {
@@ -484,7 +499,8 @@ fn place(
                 Some(pair) => pair.replace(placeholder, secret),
                 None => format!("{user}:{secret}"),
             };
-            ("authorization", format!("Basic {}", BASE64.encode(pair)))
+            let encoded = basic.insert(BASE64.encode(pair));
+            ("authorization", format!("Basic {encoded}"))
         }
         Injection::Query { name } => {
             let encode = |text: &str| -> String {
@@ -496,7 +512,7 @@ fn place(
                 let separator = if path.contains('?') { '&' } else { '?' };
                 path.push_str(&format!("{separator}{}={}", encode(name), encode(secret)));
             }
-            return Ok(());
+            return Ok(None);
         }
     };
     let mut value = HeaderValue::from_str(&value)
@@ -506,10 +522,11 @@ fn place(
         .parse()
         .map_err(|_| format!("invalid header name {name}"))?;
     headers.insert(name, value);
-    Ok(())
+    Ok(basic)
 }
 
-/// Replaces every known form of the run's credentials, across chunk boundaries.
+/// Replaces every known form of the run's credentials, and the pairs sent with the request being
+/// answered, across chunk boundaries.
 ///
 /// Only a tail that could still become a match is held back, so a server-sent event is passed on
 /// as soon as it arrives.
@@ -521,8 +538,14 @@ struct Redactor {
 }
 
 impl Redactor {
-    fn new(credentials: &[Arc<Credential>]) -> Self {
+    fn new(credentials: &[Arc<Credential>], sent: &[Injected]) -> Self {
         let mut patterns = Vec::new();
+        for injected in sent {
+            if let Some(pair) = &injected.basic {
+                let placeholder = &credentials[injected.index].placeholder;
+                patterns.push((pair.clone().into_bytes(), placeholder.clone().into_bytes()));
+            }
+        }
         for credential in credentials {
             for secret in credential.seen() {
                 let mut forms = vec![
@@ -698,6 +721,33 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn an_echoed_basic_pair_is_replaced_whatever_user_the_client_chose() {
+        let basic = credential("T@h.example:basic:me");
+        let proxy = CredentialProxy::new(vec![basic.clone()], Default::default()).unwrap();
+        // `git:` is not a multiple of three bytes, so its pair holds no other known form.
+        let pair = BASE64.encode(format!("git:{}", basic.placeholder));
+        let mut request = ("/".to_string(), HeaderMap::new());
+        request.1.insert(
+            header::AUTHORIZATION,
+            format!("Basic {pair}").parse().unwrap(),
+        );
+        let sent = proxy
+            .inject(&target("h.example"), &mut request, &HashMap::new())
+            .await
+            .unwrap();
+        let echoed = request.1[header::AUTHORIZATION].as_bytes();
+        assert_eq!(
+            decode_basic(std::str::from_utf8(echoed).unwrap()).unwrap(),
+            format!("git:{SECRET}")
+        );
+        let clean = Redactor::new(&proxy.credentials, &sent).whole(echoed);
+        assert_eq!(
+            String::from_utf8(clean).unwrap(),
+            format!("Basic {}", basic.placeholder)
+        );
+    }
+
     #[test]
     fn only_the_named_host_and_port_are_bound() {
         let spec = parse_inject("T@api.example.com").unwrap();
@@ -728,13 +778,13 @@ mod tests {
         );
         let wanted = format!("a {0} b {0} c {0} d", credential.placeholder);
         for cut in 0..=text.len() {
-            let mut redactor = Redactor::new(&credentials);
+            let mut redactor = Redactor::new(&credentials, &[]);
             let mut out = redactor.push(&text.as_bytes()[..cut]);
             out.extend(redactor.push(&text.as_bytes()[cut..]));
             out.extend(redactor.finish());
             assert_eq!(String::from_utf8(out).unwrap(), wanted, "cut at {cut}");
         }
-        let mut redactor = Redactor::new(&credentials);
+        let mut redactor = Redactor::new(&credentials, &[]);
         assert_eq!(redactor.push(b"data: hello\n\n"), b"data: hello\n\n");
     }
 }
