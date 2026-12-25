@@ -21,7 +21,7 @@
     "ownerPrincipal": { "type": "string", "pattern": "^\\S+$", "description": "Authenticated owner principal used by fixtures, e.g. qa-owner. The admission scenario sets up the isolated installation's supervisor identity for it." },
     "f1Fleet": {
       "type": ["object", "null"],
-      "description": "Opt-in fixture fleet for the f1-acceptance scenario (plan F1). Without it that scenario refuses with PREREQUISITE_MISSING and --all leaves it out. The runner's computer is the hub computer; the two targets are reached with `sshBin -T <ssh> <bun> <repoDir>/scripts/qa/unified-supervisor/f1-host-agent.mjs`, so each target needs this same revision checked out at repoDir and a ferryx-cli built from it. ferryxCli/ferryxRelay of the top level must be debug builds (loopback relay and loopback push endpoint are honoured only there).",
+      "description": "Opt-in fixture fleet for the f1-acceptance scenario (plan F1). Without it that scenario refuses with PREREQUISITE_MISSING and --all leaves it out. The runner's computer is the hub computer; the two targets are reached with `sshBin -T <ssh> <bun> <repoDir>/scripts/qa/unified-supervisor/f1-host-agent.mjs`, so each target needs this same revision checked out at repoDir and a ferryx-cli built from it. ferryxCli/ferryxRelay of the top level must be debug builds (the loopback relay is honoured only there).",
       "additionalProperties": false,
       "required": ["hub", "targets", "relayHost", "sshBin"],
       "properties": {

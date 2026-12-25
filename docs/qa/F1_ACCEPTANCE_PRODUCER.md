@@ -25,7 +25,7 @@ If ssh merely drops, the remote agent's stdin closes and it tears down its own d
 
 These are the standard unified-supervisor fields (see `config.schema.json`):
 
-- `ferryxCli`, `ferryxRelay`: debug builds from this revision. The loopback relay and the loopback push endpoint are honoured only in debug builds.
+- `ferryxCli`, `ferryxRelay`: debug builds from this revision. The loopback relay is honoured only in debug builds.
 - `ferryxApp`, `mhcBin`: required by the schema.
 - `dataRoot`, `memoryRoot`, `projectRoot`: task-owned roots on the hub computer.
 - `ownerPrincipal`.
@@ -65,7 +65,8 @@ Prerequisites:
 | targets[1] | same | 1 session behind a proxy that answers 429 with a 3 min reset |
 
 Fixture sessions report `agentState` as `claude` on the daemon's agent-state socket, so the daemon records them as provider-sourced. Every turn makes a real HTTP call to the proxy on its own computer.
-The supervisor, health classifier, recovery scheduler, action log, panel snapshot, owner event socket, push policy and push sender are all the product's own code.
+The supervisor, health classifier, recovery scheduler, action log, panel snapshot and owner event socket are all the product's own code.
+Phone pushes are not covered: the daemon sends them only to Apple's fixed APNs hosts, so no stand-in can count them.
 
 ## Verdict sources
 
@@ -73,7 +74,6 @@ The supervisor, health classifier, recovery scheduler, action log, panel snapsho
   - `GET /api/v1/supervisor/panel` and `GET /api/v1/fleet/sessions`, snapshotted at every phase.
   - The owner `/api/v1/events` socket. `panel.decision` and `panel.action` frames are stored raw.
 - `supervisor_actions` rows, read from the hub database opened read-only.
-- Pushes: the owner device subscribes a loopback Web Push endpoint through `POST /api/v1/push/subscribe`. Each encrypted POST that the product sender makes to it counts as one push.
 - Recovery actions: what each fixture session received (Escape from a Stop, `continue` from a Send) and each turn's proxy status, with timestamps.
 
 ## Clauses (each is a required assertion)
@@ -86,9 +86,8 @@ The supervisor, health classifier, recovery scheduler, action log, panel snapsho
 | provider-Working session stops drawing | `stall-session-provider-working`, `stall-cancelled-and-resumed` |
 | all sessions finish | `all-recovery-sessions-finished` |
 | exactly one log row per incident | `one-log-row-per-incident`, `recovery-rows-closed` |
-| zero cards and zero pushes during recovery | `zero-cards-during-recovery` (also fails if the owner socket closed, errored or got a `panel.resync` during recovery, or was not open at the end of recovery), `zero-pushes-during-recovery` |
+| zero cards during recovery | `zero-cards-during-recovery` (also fails if the owner socket closed, errored or got a `panel.resync` during recovery, or was not open at the end of recovery) |
 | non-local `sqlx migrate run`: one card with a recommendation | `approval-one-card-with-recommendation`, `approval-not-answered-by-supervisor` (requires the approval session ref to be resolved) |
-| exactly one push | `approval-exactly-one-push` (observed across the full 30 s decision batch window) |
 | owned teardown | `fleet-teardown-clean` |
 
 ## Evidence
@@ -101,10 +100,10 @@ The full record is in `<evidence>/f1/f1-evidence.json`. It contains:
 - Every panel and fleet snapshot.
 - Owner frames.
 - Action rows (ids, incident keys, kinds, live flags).
-- Decision-card and push counts.
+- Decision-card counts.
 - `clauses[]`, which gives pass/fail per clause.
 
-Raw streams go in `f1/rpc.jsonl`, `f1/http.jsonl`, `f1/owner-frames.jsonl`, `f1/push-received.jsonl` and `f1/hub-socket.jsonl`.
+Raw streams go in `f1/rpc.jsonl`, `f1/http.jsonl`, `f1/owner-frames.jsonl` and `f1/hub-socket.jsonl`.
 Harness files: `assertions.json`, `cleanup.json`, `owned.jsonl`.
 
 ## Ownership and teardown

@@ -2843,12 +2843,12 @@ export const SCENARIOS = Object.freeze({
     // Opt-in: needs config.f1Fleet (three computers); --all skips it without that, and a direct
     // run refuses with PREREQUISITE_MISSING. Real 20 min outage + 3 min reset: about 45 min.
     optIn: 'f1Fleet',
-    summary: 'Three computers, four sessions in a real 20 minute proxy outage, a 429 with a 3 minute reset and a provider-Working session that stops drawing: all finish with no owner input, one panel log row per incident, zero decision cards and zero pushes; then a non-local sqlx migrate run approval yields exactly one recommended card and exactly one push',
+    summary: 'Three computers, four sessions in a real 20 minute proxy outage, a 429 with a 3 minute reset and a provider-Working session that stops drawing: all finish with no owner input, one panel log row per incident, zero decision cards; then a non-local sqlx migrate run approval yields exactly one recommended card the supervisor leaves to the owner',
     deadlineMs: 75 * 60_000,
     requiredAssertions: F1_REQUIRED_ASSERTIONS,
     notCovered: [
-      { clause: 'real-provider-and-agent-binary', reason: 'sessions are fixture panes reporting as claude through the agent-state socket and calling a per-computer fixture proxy; the supervisor, recovery, panel, event socket, push sender, relay and pairing are the real product', coveredBy: 'real-autonomy (real Claude Code worker, one host)' },
-      { clause: 'push-delivery-to-a-real-push-service', reason: 'the owner subscription is a loopback endpoint (debug builds only); every encrypted POST the product push sender makes is counted', coveredBy: null },
+      { clause: 'real-provider-and-agent-binary', reason: 'sessions are fixture panes reporting as claude through the agent-state socket and calling a per-computer fixture proxy; the supervisor, recovery, panel, event socket, relay and pairing are the real product', coveredBy: 'real-autonomy (real Claude Code worker, one host)' },
+      { clause: 'phone-push-delivery', reason: 'the daemon sends phone pushes only to the fixed APNs hosts, so no stand-in can receive and count them', coveredBy: null },
     ],
     run: (ctx) => loadF1().then((module) => module.runF1Acceptance(ctx, f1Deps)),
   }),
