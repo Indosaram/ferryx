@@ -8,6 +8,7 @@ import {
   saveDraft,
   keepUnconfirmed,
   loadUnconfirmed,
+  UNKNOWN_DRAFT_HOST,
   type ChatDraftTarget,
   type DraftAttachment,
 } from "./draftStorage";
@@ -84,8 +85,12 @@ describe("draftStorage", () => {
       keepUnconfirmed(localStorage, target, send);
     }
 
-    revokeDrafts(localStorage, ["host-1"]);
+    const unknown: ChatDraftTarget = { ...other, hostId: UNKNOWN_DRAFT_HOST };
+    saveDraft(localStorage, unknown, { text: "private", attachments: [] });
 
+    revokeDrafts(localStorage, "host-1");
+
+    expect(loadDraft(localStorage, unknown).text).toBe("");
     expect(loadDraft(localStorage, scopedSupervisor).text).toBe("");
     expect(loadUnconfirmed(localStorage, scopedSupervisor)).toEqual([]);
     expect(loadDraft(localStorage, other).text).toBe("private");

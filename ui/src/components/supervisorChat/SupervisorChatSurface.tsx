@@ -6,8 +6,8 @@
 // effort, and images for models that read them.
 // Desktop draws the threads as a fixed left column beside the chat; the phone shows the list, then
 // one thread. The desktop workspace and the phone panel both render it.
-import { Brain, ChevronDown, Gauge, Infinity as InfinityIcon, Plus, Shield, ShieldAlert, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Brain, ChevronDown, CornerLeftUp, Gauge, Infinity as InfinityIcon, Plus, Shield, ShieldAlert, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
 import { cn } from "../../lib/cn";
@@ -21,7 +21,19 @@ import { type DecisionShelfItem } from "../../remote/chat/DockedDecisionShelf";
 import { type ChatAttachment, type ChatWorkItem, type ToolStatus } from "../../remote/chat/MobileChatComponents";
 import { MobileSheet } from "../../remote/chat/MobileSheet";
 import { imageActionHandlers } from "../../remote/chat/messages/imageActions";
-import { draftRevocation, dropUnconfirmed, keepUnconfirmed, loadDraft, loadUnconfirmed, saveDraft, type UnconfirmedSend } from "../../remote/chat/composer/draftStorage";
+import {
+  adoptDraft,
+  draftRevocation,
+  dropUnconfirmed,
+  keepUnconfirmed,
+  loadDraft,
+  loadUnconfirmed,
+  onDraftsRevoked,
+  otherHostTargets,
+  saveDraft,
+  type SupervisorDraftTarget as DraftTarget,
+  type UnconfirmedSend,
+} from "../../remote/chat/composer/draftStorage";
 import { formatDurationCompact } from "../../remote/chat/useLiveStopwatch";
 import { useStreamingTurn } from "../../remote/chat/useStreamingTurn";
 import { encodeTurnAttachment, newRequestId, type SupervisorChatClient } from "../../lib/supervisorChat";
@@ -56,6 +68,15 @@ import { StatusGlyph } from "../supervisorPanel/StatusGlyph";
 import { SupervisorAvatar } from "../supervisorPanel/SupervisorAvatar";
 import { SupervisorMark } from "../supervisorPanel/StatusLine";
 import { Button } from "../ui/button";
+import {
+  moveStagedImages,
+  onStagedImages,
+  ownSends,
+  safeCreateObjectUrl,
+  safeRevokeObjectUrl,
+  setStagedImages,
+  stagedImages,
+} from "./composerKeep";
 import { FoldedChildrenSection } from "./FoldedChildrenSection";
 import { RuntimeStampPill } from "./RuntimeStampPill";
 import { effortLabel, harnessModels, resolveEffort, SupervisorModelPicker, type StagedImage } from "./SupervisorModelPicker";
@@ -155,9 +176,6 @@ const POPOVER_FALLBACK: Record<"access" | "model", PopoverPosition> = {
 };
 const POPOVER_MARGIN = 8;
 
-/** The holder, bot and thread a draft or an unconfirmed send is stored under. */
-type DraftTarget = { readonly hostId: string; readonly supervisorId: string; readonly threadId: string };
-
 type DeferredQueuedRow = {
   readonly requestId: string;
   readonly threadId: string;
@@ -172,25 +190,6 @@ type SentTurnImageRecord = {
   readonly prompt: string;
   readonly attachments: readonly ChatAttachment[];
 };
-
-function safeCreateObjectUrl(file: File): string | null {
-  if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return null;
-  try {
-    return URL.createObjectURL(file);
-  } catch {
-    return null;
-  }
-}
-
-function safeRevokeObjectUrl(url: string | null | undefined): void {
-  if (!url) return;
-  if (typeof URL === "undefined" || typeof URL.revokeObjectURL !== "function") return;
-  try {
-    URL.revokeObjectURL(url);
-  } catch {
-    // ignore in non-browser environments
-  }
-}
 
 /** Refusals decided before a turn could start. Any other error leaves open whether the send ran. */
 const REFUSED_BEFORE_THE_TURN: ReadonlySet<string> = new Set([
@@ -366,19 +365,14 @@ export function SupervisorChatSurface({
   const [draft, setDraft] = useState(() =>
     typeof window === "undefined"
       ? ""
-      : loadDraft(window.localStorage, { hostId, supervisorId: supervisorKey, threadId: initialSelected ?? NEW_THREAD_KEY }).text,
+      : adoptDraft(window.localStorage, { hostId, supervisorId: supervisorKey, threadId: initialSelected ?? NEW_THREAD_KEY }).text,
   );
-  const [images, setImages] = useState<readonly StagedImage[]>([]);
+  const images = useSyncExternalStore(onStagedImages, () => stagedImages(supervisorKey, selectedId ?? NEW_THREAD_KEY));
   // The send in flight is not yet "unconfirmed"; the stored ones are read again on every change.
   const [sendingId, setSendingId] = useState<string | null>(null);
   const [unconfirmedRevision, setUnconfirmedRevision] = useState(0);
-  /**
-   * The unconfirmed sends this view made, with their images: storage may be full or blocked, and
-   * the message must not leave the screen with it.
-   */
-  const ownSends = useRef(new Map<string, { readonly target: DraftTarget; readonly send: UnconfirmedSend; readonly images: Pick<PendingSend, "attachments" | "imageIds"> }>());
   const [runningTurn, setRunningTurn] = useState<{ readonly threadId: string; readonly requestId: string } | null>(null);
-  const [stopError, setStopError] = useState<string | null>(null);
+  const [stopError, setStopError] = useState<{ readonly threadId: string; readonly message: string } | null>(null);
   const [sending, setSending] = useState(false);
   /** What happened to the last send, and the thread it was for: another thread does not show it. */
   const [sendError, setSendError] = useState<SendError | null>(null);
@@ -402,8 +396,10 @@ export function SupervisorChatSurface({
   const detailTicket = useRef(0);
   const threadsTicket = useRef(0);
   const outboxTicket = useRef(0);
-  /** Set while the outbox refuses sends: the entries the first read after the refusal showed. */
+  /** Set while the outbox refuses sends: the entries known at the refusal, or else at the first read after it. */
   const outboxFullSince = useRef<{ entries: readonly string[] | null } | null>(null);
+  const outboxRef = useRef(outbox);
+  outboxRef.current = outbox;
   const sendingRef = useRef(false);
 
   useEffect(() => {
@@ -485,7 +481,6 @@ export function SupervisorChatSurface({
     (id: string | null) => {
       applySelection(id);
       setThreadPickerOpen(false);
-      setStopError(null);
       setDeferredQueued((row) => (row && row.threadId === id ? row : null));
       onThreadChange?.(id);
     },
@@ -532,19 +527,20 @@ export function SupervisorChatSurface({
   // The supervisor moved to another computer, which has this thread too: the unconfirmed sends follow.
   const bringUnconfirmed = useCallback((id: string) => {
     const to: DraftTarget = { ...draftTargetRef.current, threadId: id };
-    const left = leftTargets.current.filter((from) => from.supervisorId === to.supervisorId && from.threadId === id);
-    if (left.length === 0) return;
-    leftTargets.current = leftTargets.current.filter((from) => !left.includes(from));
-    for (const from of left) {
-      if (from.hostId === to.hostId) continue;
+    let moved = false;
+    for (const from of otherHostTargets(window.localStorage, to)) {
       const stored = loadUnconfirmed(window.localStorage, from);
+      if (stored.length === 0) continue;
       for (const send of stored) keepUnconfirmed(window.localStorage, to, send);
       dropUnconfirmed(window.localStorage, from, stored.map((send) => send.requestId));
-      for (const [requestId, own] of ownSends.current) {
-        if (sameTarget(own.target, from)) ownSends.current.set(requestId, { ...own, target: to });
-      }
+      moved = true;
     }
-    setUnconfirmedRevision((revision) => revision + 1);
+    for (const [requestId, own] of ownSends) {
+      if (own.target.supervisorId !== to.supervisorId || own.target.threadId !== id || own.target.hostId === to.hostId) continue;
+      ownSends.set(requestId, { ...own, target: to });
+      moved = true;
+    }
+    if (moved) setUnconfirmedRevision((revision) => revision + 1);
   }, []);
 
   const reloadDetail = useCallback(
@@ -687,8 +683,6 @@ export function SupervisorChatSurface({
   const draftTargetRef = useRef(draftTarget);
   draftTargetRef.current = draftTarget;
   const lastDraftTarget = useRef(draftTarget);
-  /** Where unconfirmed sends may still be stored after the supervisor moved to another computer. */
-  const leftTargets = useRef<readonly DraftTarget[]>([]);
   useEffect(() => {
     const storage = typeof window !== "undefined" ? window.localStorage : null;
     const previous = lastDraftTarget.current;
@@ -703,21 +697,28 @@ export function SupervisorChatSurface({
         saveDraft(storage, draftTarget, { text, attachments: [] });
         saveDraft(storage, previous, { text: "", attachments: [] });
         setDraft(text);
-        if (draftTarget.threadId) {
-          leftTargets.current = [...leftTargets.current, previous];
-          void reloadDetail(draftTarget.threadId);
-        }
+        if (draftTarget.threadId) void reloadDetail(draftTarget.threadId);
         return;
       }
       if (storage) {
-        const loaded = loadDraft(storage, draftTarget);
-        setDraft(loaded.text);
+        setDraft(adoptDraft(storage, draftTarget).text);
       } else {
         setDraft("");
       }
-      setImages([]);
     }
   }, [draftTarget, reloadDetail]);
+  // The computer refused this device or the account signed out: nothing written here is stored again.
+  useEffect(
+    () =>
+      onDraftsRevoked((revokes) => {
+        const target = draftTargetRef.current;
+        if (!revokes(target.hostId)) return;
+        setDraft("");
+        setStagedImages(target, []);
+        setUnconfirmedRevision((revision) => revision + 1);
+      }),
+    [],
+  );
 
   const draftRef = useRef(draft);
   draftRef.current = draft;
@@ -731,15 +732,13 @@ export function SupervisorChatSurface({
     if (typeof window !== "undefined") saveDraft(window.localStorage, storedTarget(threadId), { text: "", attachments: [] });
   };
   // Read at the render a send starts from: once the drafts were wiped (sign-out), its text is not stored again.
-  const revocation = draftRevocation();
+  const revocation = draftRevocation(hostId);
   /** Puts a refused message back under the bot and thread it was sent from, above anything typed since. */
   const restoreDraft = (threadId: string, text: string) => {
-    if (typeof window === "undefined") return;
+    if (typeof window === "undefined" || revocation !== draftRevocation(hostId)) return;
     const withNewer = (newer: string) => (newer ? `${text}\n${newer}` : text);
     const target = storedTarget(threadId);
-    if (revocation === draftRevocation()) {
-      saveDraft(window.localStorage, target, { text: withNewer(loadDraft(window.localStorage, target).text), attachments: [] });
-    }
+    saveDraft(window.localStorage, target, { text: withNewer(loadDraft(window.localStorage, target).text), attachments: [] });
     const shown = draftTargetRef.current;
     if (shown.supervisorId === supervisorKey && shown.threadId === threadId) setDraft(withNewer);
   };
@@ -775,9 +774,9 @@ export function SupervisorChatSurface({
     const result = await stream.cancelTurn(selectedId, stoppable);
     if (!result) return;
     if (!result.ok) {
-      setStopError(result.error.status === 404 ? STOP_UNSUPPORTED : result.error.message);
+      setStopError({ threadId: selectedId, message: result.error.status === 404 ? STOP_UNSUPPORTED : result.error.message });
     } else if (result.value.status === "not_running") {
-      setStopError("There is no running reply to stop. It may have just finished.");
+      setStopError({ threadId: selectedId, message: "There is no running reply to stop. It may have just finished." });
     } else {
       forget(selectedId, [stoppable]);
     }
@@ -798,15 +797,6 @@ export function SupervisorChatSurface({
   const modelId = modelByThread[threadKey] ?? threadModel;
   const composerModel = harnessModels(threadHarness).find((model) => model.id === modelId) ?? null;
   const nextModelOverride = (key: string) => modelByThread[key] ?? (hubModel === null ? modelId : null);
-
-  // A staged image's preview URL is released once the image leaves the composer, and on unmount.
-  const stagedRef = useRef(images);
-  useEffect(() => {
-    const kept = new Set(images.map((image) => image.url));
-    for (const old of stagedRef.current) if (old.url && !kept.has(old.url)) safeRevokeObjectUrl(old.url);
-    stagedRef.current = images;
-  }, [images]);
-  useEffect(() => () => stagedRef.current.forEach((image) => safeRevokeObjectUrl(image.url)), []);
 
   // Sent-turn preview URLs live while viewing the thread they were sent in, and are revoked on thread switch or unmount.
   useEffect(() => {
@@ -855,8 +845,9 @@ export function SupervisorChatSurface({
       return null;
     }
     const thread = result.value;
-    // A send opened this thread: text typed while it opened follows it there.
+    // A send opened this thread: its images, and text typed while it opened, follow it there.
     if (title && typeof window !== "undefined") {
+      moveStagedImages(storedTarget(NEW_THREAD_KEY), storedTarget(thread.threadId));
       const typed = loadDraft(window.localStorage, storedTarget(NEW_THREAD_KEY));
       if (typed.text) {
         saveDraft(window.localStorage, storedTarget(thread.threadId), typed);
@@ -871,9 +862,9 @@ export function SupervisorChatSurface({
   const forget = (threadId: string, requestIds: readonly string[]) => {
     if (typeof window === "undefined") return;
     for (const id of requestIds) {
-      const own = ownSends.current.get(id);
+      const own = ownSends.get(id);
       if (own) dropUnconfirmed(window.localStorage, own.target, [id]);
-      ownSends.current.delete(id);
+      ownSends.delete(id);
     }
     dropUnconfirmed(window.localStorage, storedTarget(threadId), requestIds);
     setUnconfirmedRevision((revision) => revision + 1);
@@ -898,7 +889,7 @@ export function SupervisorChatSurface({
     sendingRef.current = true;
     if (typeof window !== "undefined") {
       const earlier =
-        ownSends.current.get(send.requestId)?.send ??
+        ownSends.get(send.requestId)?.send ??
         loadUnconfirmed(window.localStorage, storedTarget(send.threadId)).find((item) => item.requestId === send.requestId);
       const kept: UnconfirmedSend = {
         requestId: send.requestId,
@@ -909,8 +900,10 @@ export function SupervisorChatSurface({
         hadImages: earlier?.hadImages ?? send.attachments.length > 0,
         sentAt: earlier?.sentAt ?? new Date().toISOString(),
       };
-      ownSends.current.set(send.requestId, { target: storedTarget(send.threadId), send: kept, images: send });
-      if (revocation === draftRevocation()) keepUnconfirmed(window.localStorage, storedTarget(send.threadId), kept);
+      if (revocation === draftRevocation(hostId)) {
+        ownSends.set(send.requestId, { target: storedTarget(send.threadId), send: kept, images: send });
+        keepUnconfirmed(window.localStorage, storedTarget(send.threadId), kept);
+      }
     }
     setSendingId(send.requestId);
     setSending(true);
@@ -935,7 +928,9 @@ export function SupervisorChatSurface({
     if (!stillRunning) setRunningTurn(null);
     // The sent images leave the composer; the text left it when it was sent.
     const releaseComposer = () => {
-      if (send.imageIds.length > 0) setImages((current) => current.filter((image) => !send.imageIds.includes(image.id)));
+      if (send.imageIds.length === 0) return;
+      const staged = stagedImages(supervisorKey, send.threadId);
+      setStagedImages(storedTarget(send.threadId), staged.filter((image) => !send.imageIds.includes(image.id)));
     };
     if (!result.ok) {
       if (!retry && REFUSED_BEFORE_THE_TURN.has(result.error.code)) {
@@ -956,7 +951,7 @@ export function SupervisorChatSurface({
         action: result.error.action ?? null,
       });
       if (result.error.code === CHAT_OUTBOX_FULL) {
-        outboxFullSince.current = { entries: null };
+        outboxFullSince.current = { entries: outboxRef.current?.entries.map((entry) => entry.requestId) ?? null };
         void reloadOutbox();
       }
       return "";
@@ -1131,8 +1126,8 @@ export function SupervisorChatSurface({
             : null,
       );
       if (staged.length === 0) return;
-      setImages((current) => [
-        ...current,
+      setStagedImages(draftTargetRef.current, [
+        ...images,
         ...staged.map((file, index) => ({
           id: `${Date.now()}-${index}-${file.name}`,
           file,
@@ -1140,12 +1135,13 @@ export function SupervisorChatSurface({
         })),
       ]);
     },
-    [readOnly, handleDraftChange, images.length],
+    [readOnly, handleDraftChange, images],
   );
 
   const removeImage = useCallback((id: string) => {
     setAttachNote(null);
-    setImages((current) => current.filter((image) => image.id !== id));
+    const target = draftTargetRef.current;
+    setStagedImages(target, stagedImages(target.supervisorId, target.threadId).filter((image) => image.id !== id));
   }, []);
 
   const toggleFavorite = useCallback((key: string) => {
@@ -1200,7 +1196,7 @@ export function SupervisorChatSurface({
     if (selectedId === null || typeof window === "undefined") return [];
     const target: DraftTarget = { hostId, supervisorId: supervisorKey, threadId: selectedId };
     const stored = loadUnconfirmed(window.localStorage, target);
-    const unsaved = [...ownSends.current.values()]
+    const unsaved = [...ownSends.values()]
       .filter((own) => sameTarget(own.target, target) && !stored.some((item) => item.requestId === own.send.requestId))
       .map((own) => own.send);
     return [...stored, ...unsaved];
@@ -1215,10 +1211,10 @@ export function SupervisorChatSurface({
   useEffect(() => {
     if (selectedId && confirmedKey) forget(selectedId, confirmedKey.split("\n"));
   }, [confirmedKey, selectedId]);
-  const openSends = unconfirmed.filter((send) => send.requestId !== sendingId && !confirmed.includes(send.requestId));
+  const openSends = unconfirmed.filter((send) => !confirmed.includes(send.requestId));
 
   const retry = (send: UnconfirmedSend, threadId: string) => {
-    const images = ownSends.current.get(send.requestId)?.images ?? { attachments: [], imageIds: [] };
+    const images = ownSends.get(send.requestId)?.images ?? { attachments: [], imageIds: [] };
     void runSend({ ...send, ...images, threadId }, { retry: true });
   };
 
@@ -1395,7 +1391,7 @@ export function SupervisorChatSurface({
       )}
     >
       <Brain aria-hidden className="size-4" />
-      <span className={mobile ? "sr-only" : ""}>Memory</span>
+      <span className={mobile || compact ? "sr-only" : ""}>Memory</span>
     </Button>
   );
 
@@ -1588,17 +1584,19 @@ export function SupervisorChatSurface({
       role: "user" as const,
       content: send.prompt,
       customContent: (
-        <div data-testid="chat-unconfirmed-turn" data-request-id={send.requestId} className={cn("ml-auto flex flex-col items-end gap-1", dc.userRow)}>
+        <div data-testid={send.requestId === sendingId ? "chat-sending-turn" : "chat-unconfirmed-turn"} data-request-id={send.requestId} className={cn("ml-auto flex flex-col items-end gap-1", dc.userRow)}>
           <p className={cn("max-w-full whitespace-pre-wrap break-words rounded-2xl bg-chat-user-bubble/60 px-3.5 leading-[1.6] text-chat-foreground", mobile ? "py-2.5 text-base" : "py-2 text-sm")}>
             {send.prompt}
           </p>
           <span role="status" className="px-1 text-[11px] text-chat-foreground-secondary">
-            {send.hadImages && !ownSends.current.get(send.requestId)?.images.attachments.length
-              ? "Not confirmed: it may have run. Add the images again to send it anew."
-              : "Not confirmed: it may have run."}
+            {send.requestId === sendingId
+              ? "Sending…"
+              : send.hadImages && !ownSends.get(send.requestId)?.images.attachments.length
+                ? "Not confirmed: it may have run. Add the images again to send it anew."
+                : "Not confirmed: it may have run."}
           </span>
-          <span className="flex gap-2">
-            {readOnly || (send.hadImages && !ownSends.current.get(send.requestId)?.images.attachments.length) ? null : (
+          {send.requestId === sendingId ? null : <span className="flex gap-2">
+            {readOnly || (send.hadImages && !ownSends.get(send.requestId)?.images.attachments.length) ? null : (
               <Button type="button" size="sm" variant="outline" data-testid="chat-retry" disabled={sending} onClick={() => retry(send, selectedId!)} className={cn(mobile && "min-h-11 text-phone-body")}>
                 Retry
               </Button>
@@ -1606,7 +1604,7 @@ export function SupervisorChatSurface({
             <Button type="button" size="sm" variant="ghost" data-testid="chat-unconfirmed-dismiss" onClick={() => forget(selectedId!, [send.requestId])} className={cn(mobile && "min-h-11 text-phone-body")}>
               Dismiss
             </Button>
-          </span>
+          </span>}
         </div>
       ),
     })),
@@ -1792,13 +1790,14 @@ export function SupervisorChatSurface({
 
   const shownSendError = sendError?.threadId === threadKey ? sendError : null;
   const sendErrorAction = shownSendError?.action ?? null;
+  const shownStopError = stopError?.threadId === selectedId ? stopError : null;
   const composerToolbar =
-    outboxFullBanner || shownSendError || stopError || (harnessError && !threadsError && !holderUnavailable) ? (
+    outboxFullBanner || shownSendError || shownStopError || (harnessError && !threadsError && !holderUnavailable) ? (
       <div className={cn("mx-auto flex w-full flex-col gap-1.5 pb-1.5", dc.columnWidth, mobile && "px-4")}>
         {outboxFullBanner}
-        {stopError ? (
+        {shownStopError ? (
           <p role="alert" data-testid="chat-stop-error" className={cn("px-1 text-chat-danger", textSm)}>
-            {stopError}
+            {shownStopError.message}
           </p>
         ) : null}
         {shownSendError ? (
@@ -1884,12 +1883,12 @@ export function SupervisorChatSurface({
       className={cn(
         "flex shrink-0 items-center justify-center gap-1.5 rounded-lg text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40",
         controlClass,
-        mobile ? "px-0" : "px-2",
+        mobile || compact ? "px-0" : "px-2",
         accessMode === "full_access" && "text-chat-foreground",
       )}
     >
       <AccessIcon aria-hidden className="size-4" />
-      {mobile ? null : <span className="whitespace-nowrap text-xs">{access.label}</span>}
+      {mobile || compact ? null : <span className="whitespace-nowrap text-xs">{access.label}</span>}
     </button>
   );
 
@@ -2056,13 +2055,15 @@ export function SupervisorChatSurface({
         <button
           type="button"
           data-testid="chat-open-parent"
+          aria-label="Parent thread"
+          title="Parent thread"
           onClick={() => selectThread(parentThreadId)}
           className={cn(
             "shrink-0 rounded-md px-2 text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
             mobile ? "min-h-11 text-phone-label" : "h-7 text-xs",
           )}
         >
-          Parent thread
+          {compact && !mobile ? <CornerLeftUp aria-hidden className="size-4" /> : "Parent thread"}
         </button>
       ) : null}
       {memoryButton}

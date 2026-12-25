@@ -8,7 +8,7 @@ import type { ChatOp, HarnessView, MemorySync, MemorySyncHarness, MemorySyncIden
 import type { VoiceCallPort } from "../../lib/voiceCall";
 import { SUPERVISOR_HARNESS_STORAGE_KEY } from "../../lib/storageKeys";
 import { assertChatThemeHooks } from "../../remote/chat/chatThemeHookAudit";
-import { revokeDrafts } from "../../remote/chat/composer/draftStorage";
+import { keepUnconfirmed, revokeDrafts } from "../../remote/chat/composer/draftStorage";
 import { RuntimeStampPill } from "./RuntimeStampPill";
 import { SupervisorChatSurface } from "./SupervisorChatSurface";
 
@@ -28,6 +28,7 @@ const AT = "2026-12-16T00:00:00Z";
 
 afterEach(() => {
   cleanup();
+  revokeDrafts(window.localStorage);
   window.localStorage.clear();
 });
 
@@ -755,6 +756,35 @@ describe("SupervisorChatSurface", () => {
     expect(screen.getByTestId("chat-stop")).toBeInTheDocument();
   });
 
+  it("shows a failed stop only in the thread it was for", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Release plan");
+    await seedThread(fake, "thr-b", "Other");
+    let refuse!: (value: unknown) => void;
+    const run = (op: ChatOp) =>
+      op.op === "sendTurn" ? new Promise(() => undefined) : op.op === "cancelTurn" ? new Promise((resolve) => (refuse = resolve)) : fake.run(op);
+    render(<SupervisorChatSurface client={createSupervisorChatClient({ ...fake, run: run as FakeChatTransport["run"] })} variant="desktop" threadId="thr-a" />);
+    await waitFor(() => expect(screen.getAllByTestId("chat-thread-row")).toHaveLength(2));
+    const open = (id: string) => fireEvent.click(screen.getAllByTestId("chat-thread-row").find((row) => row.dataset.threadId === id)!);
+    typeAndSend("a long job");
+    fireEvent.click(await screen.findByTestId("chat-stop"));
+    open("thr-b");
+    await act(async () => refuse({ ok: false, error: { code: "INTERNAL", message: "could not stop", status: 500, holderMachineId: null, holderLabel: null } }));
+    expect(screen.queryByTestId("chat-stop-error")).toBeNull();
+    open("thr-a");
+    expect(screen.getByTestId("chat-stop-error")).toHaveTextContent("could not stop");
+  });
+
+  it("draws the controls of a compact panel as icons", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-parent", "Release plan");
+    await seedThread(fake, "thr-a", "Changelog", "thr-parent");
+    render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" compact threadId="thr-a" />);
+    expect((await screen.findByRole("button", { name: "Parent thread" })).textContent).toBe("");
+    expect(screen.getByTestId("chat-access-mode").textContent).toBe("");
+    expect(within(screen.getByTestId("chat-memory-button")).getByText("Memory")).toHaveClass("sr-only");
+  });
+
   // The hosts mount one surface per bot: a draft for one bot must not be sent to another.
   it("keeps a draft with the bot it was typed for", async () => {
     const open = (botId: string) => (
@@ -857,6 +887,20 @@ describe("SupervisorChatSurface", () => {
     await outboxChanged();
     await waitFor(() => expect(screen.queryByTestId("chat-outbox-full-banner")).toBeNull());
     expect(screen.queryByTestId("chat-send-error")).toBeNull();
+  });
+
+  it("drops the CHAT_OUTBOX_FULL banner when a message left between the refusal and the first read", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Release plan");
+    fake.state.outbox = [outboxEntry("req-1", "queued"), outboxEntry("req-2", "queued")];
+    fake.failNext("sendTurn", { code: "CHAT_OUTBOX_FULL", message: "outbox full" });
+    render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" threadId="thr-a" />);
+    await waitFor(() => expect(screen.getAllByTestId("chat-queued-turn")).toHaveLength(2));
+    fake.state.outbox = [outboxEntry("req-2", "queued")];
+    typeAndSend("overflow message");
+    await waitFor(() => expect(screen.getByTestId("chat-composer-input")).toHaveValue("overflow message"));
+    await waitFor(() => expect(screen.getAllByTestId("chat-queued-turn")).toHaveLength(1));
+    expect(screen.queryByTestId("chat-outbox-full-banner")).toBeNull();
   });
 
   it("explains 0 threads + holder unreachable while keeping synced memory accessible", async () => {
@@ -1175,11 +1219,14 @@ describe("a sent message and the stored draft", () => {
     typeAndSend("deploy it");
     await waitFor(() => expect(input).toHaveValue(""));
     await screen.findByTestId("chat-stop");
+    expect(screen.getByTestId("chat-sending-turn")).toHaveTextContent("deploy it");
+    expect(screen.queryByTestId("chat-retry")).toBeNull();
     fireEvent.change(input, { target: { value: "then run the tests" } });
 
     await act(async () => answer(refuse));
 
     await waitFor(() => expect(screen.queryByTestId("chat-stop")).toBeNull());
+    expect(screen.queryByTestId("chat-sending-turn")).toBeNull();
     expect(input).toHaveValue(expected);
     expect(stored()).toContain(JSON.stringify(expected));
   });
@@ -1342,6 +1389,36 @@ describe("a send that was not confirmed", () => {
     expect(keys.filter((key) => !key.endsWith(".sent")).map((key) => key.includes("mac-b"))).toEqual([true]);
   });
 
+  // The hosts draw the chat anew when another computer serves the bot.
+  it("follows into the chat another computer serves, with the draft and its images", async () => {
+    const { client, view } = await lose();
+    fireEvent.change(input(), { target: { value: "and then this" } });
+    fireEvent.change(screen.getByTestId("chat-composer-file-input"), { target: { files: [new File(["png"], "shot.png", { type: "image/png" })] } });
+    await screen.findByTestId("chat-composer-attachment");
+    view.rerender(<SupervisorChatSurface key="mac-b" client={client} variant="desktop" threadId="thr-a" hostId="mac-b" />);
+    expect(input()).toHaveValue("and then this");
+    expect(screen.getByTestId("chat-composer-attachment")).toHaveTextContent("shot.png");
+    await waitFor(() => expect(unconfirmed()).toHaveTextContent("deploy it"));
+    view.rerender(<SupervisorChatSurface key="work" client={{ ...client, botId: "work" }} variant="desktop" threadId="thr-a" hostId="mac-b" />);
+    await waitFor(() => expect(input()).toHaveValue(""));
+    expect(screen.queryByTestId("chat-composer-attachment")).toBeNull();
+    expect(unconfirmed()).toBeNull();
+  });
+
+  it("leaves an open chat with the draft and images when its computer refuses the device", async () => {
+    await lose();
+    fireEvent.change(input(), { target: { value: "private words" } });
+    fireEvent.change(screen.getByTestId("chat-composer-file-input"), { target: { files: [new File(["png"], "shot.png", { type: "image/png" })] } });
+    await screen.findByTestId("chat-composer-attachment");
+    act(() => revokeDrafts(window.localStorage, "another"));
+    expect(input()).toHaveValue("private words");
+    act(() => revokeDrafts(window.localStorage, "local"));
+    expect(input()).toHaveValue("");
+    expect(screen.queryByTestId("chat-composer-attachment")).toBeNull();
+    expect(unconfirmed()).toBeNull();
+    expect(Object.keys(window.localStorage).filter((key) => key.startsWith("ferryx.chatDraft."))).toEqual([]);
+  });
+
   it("stays on screen when storage takes nothing", async () => {
     const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
       throw new DOMException("full", "QuotaExceededError");
@@ -1376,10 +1453,18 @@ describe("a send that was not confirmed", () => {
 
   it("offers no retry once its images are gone", async () => {
     Object.assign(URL, { createObjectURL: vi.fn((file: File) => `blob:${file.name}`), revokeObjectURL: vi.fn() });
-    const { remount } = await lose("OFFLINE", undefined, () => {
+    const { fake, remount } = await lose("OFFLINE", undefined, () => {
       fireEvent.change(screen.getByTestId("chat-composer-file-input"), { target: { files: [new File(["PNG"], "shot.png", { type: "image/png" })] } });
     });
     expect(screen.getByTestId("chat-retry")).toBeInTheDocument();
+    // After a restart only what storage holds is left.
+    const [sent] = sends(fake);
+    act(() => revokeDrafts(window.localStorage));
+    keepUnconfirmed(
+      window.localStorage,
+      { hostId: "local", supervisorId: "default", threadId: "thr-a" },
+      { requestId: sent!.input.requestId, prompt: "deploy it", modelOverride: null, effortOverride: null, permissionOverride: null, hadImages: true, sentAt: AT },
+    );
     remount();
     expect(await screen.findByTestId("chat-unconfirmed-turn")).toHaveTextContent("Add the images again");
     expect(screen.queryByTestId("chat-retry")).toBeNull();

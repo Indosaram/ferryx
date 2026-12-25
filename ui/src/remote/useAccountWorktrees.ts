@@ -19,6 +19,7 @@ import { HOST_UNKNOWN, isHostUnknownError, userFacingCode, userFacingError } fro
 import { getOrCreateInstallationId } from "../lib/storageKeys";
 import { accountHomeRelayRoute, dialRelay } from "../lib/homeRelay";
 import { isOpaqueMachineId, machineDisplayLabel } from "../lib/machineLabel";
+import { revokeDrafts } from "./chat/composer/draftStorage";
 import { type RemoteContextOption } from "./RemoteSessionList";
 import {
   applySessionActivity,
@@ -337,6 +338,11 @@ function isDeviceAuthFailure(res: { status: number; body: Uint8Array }): boolean
   }
 }
 
+/** A refusal to pair this device, as opposed to a computer that did not answer. */
+function isPairingRefusal(err: unknown): boolean {
+  return err instanceof AccountSessionError && (err.status === 401 || err.status === 403 || err.code === "MACHINE_NOT_FOUND") && !planLimitStateFromError(err);
+}
+
 export function useAccountWorktrees(
   relayUrl: string,
   accountSessionToken: string | null,
@@ -479,6 +485,19 @@ export function useAccountWorktrees(
     [accountSessionToken, relayUrl],
   );
 
+  /** `linkMachine`; when pairing is refused, access is gone and so is what was written for that computer. */
+  const pairMachine = useCallback(
+    async (...[machine, attachKey, isAlive, forceRepair]: Parameters<typeof linkMachine>) => {
+      try {
+        return await linkMachine(machine, attachKey, isAlive, forceRepair);
+      } catch (err) {
+        if (isPairingRefusal(err)) revokeDrafts(window.localStorage, machine.machineId);
+        throw err;
+      }
+    },
+    [linkMachine],
+  );
+
   const probeMachine = useCallback(
     async (
       machine: AccountMachineView,
@@ -514,7 +533,7 @@ export function useAccountWorktrees(
       let tunnelRetained = false;
 
       try {
-        let link = await linkMachine(machine, attachKey, isGenerationAlive, false);
+        let link = await pairMachine(machine, attachKey, isGenerationAlive, false);
         if (!link) return;
         localTunnel = link.tunnel;
 
@@ -527,7 +546,7 @@ export function useAccountWorktrees(
             localTunnel.close();
           } catch {}
           localTunnel = null;
-          link = await linkMachine(machine, attachKey, isGenerationAlive, true);
+          link = await pairMachine(machine, attachKey, isGenerationAlive, true);
           if (!link) return;
           localTunnel = link.tunnel;
           ({ response: projRes, autoScoped } = await fetchWorkspaceProjects(localTunnel.transport, {
@@ -545,6 +564,8 @@ export function useAccountWorktrees(
           }));
         }
         if (!isGenerationAlive()) return;
+        // The token of a pairing made just now is refused as well: this device has lost the computer.
+        if (isDeviceAuthFailure(projRes)) revokeDrafts(window.localStorage, machine.machineId);
         const pair = { token: link.deviceToken };
 
         const state: StoredTunnelState = {
@@ -831,7 +852,7 @@ export function useAccountWorktrees(
         }
       }
     },
-    [linkMachine, noteSessionsPayload],
+    [noteSessionsPayload, pairMachine],
   );
 
   useEffect(() => {
@@ -1091,7 +1112,7 @@ export function useAccountWorktrees(
       try {
         const attachKey = await getOrCreateAttachKey();
         const alwaysAlive = () => true;
-        let link = await linkMachine(machine, attachKey, alwaysAlive, false);
+        let link = await pairMachine(machine, attachKey, alwaysAlive, false);
         if (!link) {
           return { ok: false, code: "TRANSPORT_ERROR", message: userFacingError(null, { action: "connect to this computer" }) };
         }
@@ -1111,7 +1132,7 @@ export function useAccountWorktrees(
             try {
               reusedTunnel.close();
             } catch {}
-            link = await linkMachine(machine, attachKey, alwaysAlive, true);
+            link = await pairMachine(machine, attachKey, alwaysAlive, true);
             if (!link) {
               return { ok: false, code: "TRANSPORT_ERROR", message: userFacingError(null, { action: "connect to this computer" }) };
             }
@@ -1163,7 +1184,7 @@ export function useAccountWorktrees(
         }
       }
     },
-    [accountSessionToken, linkMachine],
+    [accountSessionToken, pairMachine],
   );
 
   const acquireConnection = useCallback(

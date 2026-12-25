@@ -1,12 +1,14 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 
 import { createSupervisorStore } from "../../lib/supervisor";
+import { createSupervisorChatClient } from "../../lib/supervisorChat";
+import { createFakeChatTransport } from "../../lib/supervisorChatFake";
 import { resetSelectedBotForTest, selectBot } from "../../lib/supervisorBots";
 import type { DesktopBotSources } from "../../lib/supervisorDesktopBot";
 import type { PanelSnapshot } from "../../lib/supervisorPanel/contract";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
-import { fakeDirectory, twoBots } from "./botFixtures";
+import { botFixture, fakeDirectory, twoBots } from "./botFixtures";
 import { SupervisorBotHost } from "./SupervisorBotHost";
 
 afterEach(() => {
@@ -101,4 +103,34 @@ it("does not carry a draft from one bot to another", async () => {
   fireEvent.change(box(), { target: { value: "only for the default bot" } });
   await act(async () => selectBot("work"));
   expect(box().value).toBe("");
+});
+
+// The panel is drawn anew for the other computer; what is being written belongs to the bot.
+it("keeps the message being written when a bot moves between two other computers", async () => {
+  const transport = createFakeChatTransport();
+  const chat = createSupervisorChatClient(transport);
+  const { sourcesFor } = sources(() => Promise.resolve(quiet));
+  const withChat = (botId: string, _name: string, heldBy: string | null) =>
+    ({ ...sourcesFor(botId), chatClient: { ...chat, botId, ...(heldBy ? { computer: heldBy } : {}) } }) as DesktopBotSources;
+  const heldBy = (machineId: string) => {
+    const view = twoBots();
+    const work = botFixture({ id: "work", name: "Work", holder: { machineId, label: machineId }, hostedBy: [machineId] });
+    return fakeDirectory({ ...view, bots: [view.bots[0]!, work] }).directory;
+  };
+  const host = (machineId: string) => <SupervisorBotHost onFocusSession={vi.fn()} directory={directories[machineId]!} sourcesFor={withChat} />;
+  const directories: Record<string, ReturnType<typeof heldBy>> = { box: heldBy("box"), nas: heldBy("nas") };
+  const view = render(host("box"));
+  await act(async () => selectBot("work"));
+  const input = await screen.findByTestId<HTMLTextAreaElement>("chat-composer-input");
+  fireEvent.change(input, { target: { value: "half a message" } });
+  fireEvent.change(screen.getByTestId("chat-composer-file-input"), { target: { files: [new File(["png"], "shot.png", { type: "image/png" })] } });
+  await screen.findByTestId("chat-composer-attachment");
+
+  view.rerender(host("nas"));
+
+  await waitFor(() => {
+    expect(screen.getByTestId("chat-composer-input")).not.toBe(input);
+    expect(screen.getByTestId("chat-composer-input")).toHaveValue("half a message");
+  });
+  expect(screen.getByTestId("chat-composer-attachment")).toHaveTextContent("shot.png");
 });

@@ -120,29 +120,47 @@ export function loadDraft(storage: Storage, target: ChatDraftTarget): StoredChat
   return { text: EMPTY_DRAFT.text, attachments: [] };
 }
 
-let revocations = 0;
+/** Stands in for the computer of a draft written before the one serving the chat was known. */
+export const UNKNOWN_DRAFT_HOST = "direct";
 
-/** Changes with every `revokeDrafts`: a send that began before one must not store its text after it. */
-export function draftRevocation(): number {
-  return revocations;
-}
-
-/** The host a stored key belongs to; the unconfirmed sends' suffix follows the encoded target. */
-function hostOfKey(key: string): unknown {
+/** `[hostId, scope, threadId]` of a stored key; the unconfirmed sends' suffix follows the encoded target. */
+function targetOfKey(key: string | null): readonly unknown[] | null {
+  if (!key?.startsWith(DRAFT_KEY_PREFIX)) return null;
   try {
     const target: unknown = JSON.parse(decodeURIComponent(key.slice(DRAFT_KEY_PREFIX.length).replace(/\.sent$/, "")));
-    return Array.isArray(target) ? target[0] : undefined;
+    return Array.isArray(target) ? target : null;
   } catch {
-    return undefined;
+    return null;
   }
 }
 
-/** Removes every stored draft and unconfirmed send, or only those of `hostIds`. */
-export function revokeDrafts(storage: Storage, hostIds?: readonly string[]): void {
-  revocations += 1;
-  const keys = Array.from({ length: storage.length }, (_, i) => storage.key(i));
-  for (const key of keys) {
-    if (key?.startsWith(DRAFT_KEY_PREFIX) && (!hostIds || hostIds.some((hostId) => hostId === hostOfKey(key)))) {
+const storedKeys = (storage: Storage) => Array.from({ length: storage.length }, (_, i) => storage.key(i));
+
+let fullRevocations = 0;
+const hostRevocations = new Map<string, number>();
+const revocationListeners = new Set<(revokes: (hostId: string) => boolean) => void>();
+
+/** Changes when `hostId`'s drafts are revoked: a send that began before must not store its text after. */
+export function draftRevocation(hostId: string): number {
+  return fullRevocations + (hostRevocations.get(hostId) ?? 0);
+}
+
+/** Tells an open composer that drafts were revoked: its text must not be stored again. */
+export function onDraftsRevoked(listener: (revokes: (hostId: string) => boolean) => void): () => void {
+  revocationListeners.add(listener);
+  return () => void revocationListeners.delete(listener);
+}
+
+/**
+ * Removes every stored draft and unconfirmed send, or those of `hostId` and those whose computer was
+ * not known: they may be its own.
+ */
+export function revokeDrafts(storage: Storage, hostId?: string): void {
+  const revokes = (host: unknown) => hostId === undefined || host === hostId || host === UNKNOWN_DRAFT_HOST;
+  if (hostId === undefined) fullRevocations += 1;
+  else for (const host of new Set([hostId, UNKNOWN_DRAFT_HOST])) hostRevocations.set(host, (hostRevocations.get(host) ?? 0) + 1);
+  for (const key of storedKeys(storage)) {
+    if (key?.startsWith(DRAFT_KEY_PREFIX) && revokes(targetOfKey(key)?.[0])) {
       try {
         storage.removeItem(key);
       } catch {
@@ -150,6 +168,40 @@ export function revokeDrafts(storage: Storage, hostIds?: readonly string[]): voi
       }
     }
   }
+  for (const listener of revocationListeners) listener(revokes);
+}
+
+/** A supervisor bot's conversation, on the computer that serves it. */
+export type SupervisorDraftTarget = { readonly hostId: string; readonly supervisorId: string; readonly threadId: string };
+
+/** Where the same conversation is stored under other computers: they served the bot before. */
+export function otherHostTargets(storage: Storage, target: SupervisorDraftTarget): readonly SupervisorDraftTarget[] {
+  const hosts = new Set<string>();
+  for (const key of storedKeys(storage)) {
+    const [hostId, scope, threadId] = targetOfKey(key) ?? [];
+    if (typeof hostId === "string" && hostId !== target.hostId && scope === `supervisor:${target.supervisorId}` && threadId === target.threadId) {
+      hosts.add(hostId);
+    }
+  }
+  return [...hosts].map((hostId) => ({ ...target, hostId }));
+}
+
+/** The draft of `target`, joined by what was being written while another computer served the bot. */
+export function adoptDraft(storage: Storage, target: SupervisorDraftTarget): StoredChatDraft {
+  const own = loadDraft(storage, target);
+  const moved = otherHostTargets(storage, target)
+    .map((from) => ({ from, draft: loadDraft(storage, from) }))
+    .filter(({ draft }) => draft.text !== "" || draft.attachments.length > 0);
+  if (moved.length === 0) return own;
+  const drafts = [own, ...moved.map(({ draft }) => draft)];
+  const adopted: StoredChatDraft = {
+    text: [...new Set(drafts.map((draft) => draft.text).filter(Boolean))].join("\n"),
+    attachments: drafts.flatMap((draft) => draft.attachments),
+  };
+  if (saveDraft(storage, target, adopted).ok) {
+    for (const { from } of moved) saveDraft(storage, from, EMPTY_DRAFT);
+  }
+  return adopted;
 }
 
 /** A send whose outcome is not known: kept whole, so that a retry is that very send. */

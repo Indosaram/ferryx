@@ -5,7 +5,11 @@ import { SupervisorChatSurface } from "../../components/supervisorChat/Superviso
 import { createSupervisorChatClient } from "../../lib/supervisorChat";
 import { createFakeChatTransport } from "../../lib/supervisorChatFake";
 import { CHAT_ATTACHMENTS_NOT_QUEUEABLE } from "../../lib/supervisorChatTypes";
+import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
+import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import type { DecisionShelfItem } from "../chat/DockedDecisionShelf";
+import { WidePanel } from "../supervisorPanel/WidePanel";
+import { chatInputs, fakeMachine } from "./phoneChatTestUtils";
 import { PhoneChatPanel } from "./PhoneChatPanel";
 
 function seedTransport(kind: "desktop" | "phone") {
@@ -211,4 +215,30 @@ describe.each(["desktop", "mobile"] as const)("PSL chat unification integration 
       expect(cancelCalls).toHaveLength(1);
     });
   });
+});
+
+// RemoteApp keys the panel by the bot and the computer that serves it.
+it("keeps the message being written when a routed bot moves to another computer", async () => {
+  window.localStorage.clear();
+  const machines = [fakeMachine("mach-a", "Studio", {}), fakeMachine("mach-b", "Laptop", {})];
+  const panel = (holder: string) => (
+    <WidePanel
+      key={"work@" + holder}
+      state={{ kind: "ready", snapshot: { ...panelSnapshotFixture, decisions: [], handling: [] } }}
+      now={0}
+      actions={{} as PanelActions}
+      chat={{ ...chatInputs(machines, holder), botId: "work" }}
+    />
+  );
+  const view = render(panel("mach-a"));
+  const input = await screen.findByTestId("chat-composer-input");
+  fireEvent.change(input, { target: { value: "half a message" } });
+  fireEvent.change(screen.getByTestId("chat-composer-file-input"), { target: { files: [new File(["png"], "shot.png", { type: "image/png" })] } });
+  await screen.findByTestId("chat-composer-attachment");
+
+  view.rerender(panel("mach-b"));
+
+  expect(screen.getByTestId("chat-composer-input")).not.toBe(input);
+  expect(screen.getByTestId("chat-composer-input")).toHaveValue("half a message");
+  expect(screen.getByTestId("chat-composer-attachment")).toHaveTextContent("shot.png");
 });

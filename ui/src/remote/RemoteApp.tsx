@@ -3169,6 +3169,11 @@ export const RemoteHostConnection: React.FC<{
     };
   }, []);
 
+  // This computer refused the device for good: what was written for its supervisor goes with the access.
+  const revokeHostDrafts = useCallback(() => {
+    revokeDrafts(window.localStorage, remoteHostStore.getState().hosts[hostId]?.machineId ?? hostId);
+  }, [hostId]);
+
   const loadWorkspace = useCallback(async (): Promise<RemoteWorkspaceModel | null> => {
     if (!token) return null;
     try {
@@ -3364,9 +3369,7 @@ export const RemoteHostConnection: React.FC<{
       if (!response.ok) {
         if (response.status === 401 || response.status === 403) {
           setSignedOutNotice("This phone was signed out of your computer. Sign in to continue.");
-          // Without an account the supervisor chat runs on this very computer and stores under "direct".
-          const machineId = remoteHostStore.getState().hosts[hostId]?.machineId ?? hostId;
-          revokeDrafts(window.localStorage, accountSessionTokenRef.current === null ? [machineId, "direct"] : [machineId]);
+          revokeHostDrafts();
           disconnect();
         }
         return null;
@@ -3375,7 +3378,7 @@ export const RemoteHostConnection: React.FC<{
     } catch {
       return null;
     }
-  }, [activeTunnelConnection, disconnect, hostId, relayUrl, token, transportBaseUrl]);
+  }, [activeTunnelConnection, disconnect, relayUrl, revokeHostDrafts, token, transportBaseUrl]);
 
   const refreshWorkspace = useCallback(async (): Promise<RemoteWorkspaceModel | null> => {
     const refreshVersion = workspaceRefreshVersionRef.current;
@@ -3867,6 +3870,7 @@ export const RemoteHostConnection: React.FC<{
           // A revoked device or a relay too old to carry ciphertext: retrying cannot succeed, so
           // stop and say why instead of re-dialing forever.
           console.warn("Event socket connection refused", error);
+          if (error.code === "UNAUTHORIZED") revokeHostDrafts();
           setRelayE2EStop({ base: transportBaseUrl, code: error.code });
           return;
         }
@@ -3956,7 +3960,7 @@ export const RemoteHostConnection: React.FC<{
       window.removeEventListener("online", recover);
       document.removeEventListener("visibilitychange", recover);
     };
-  }, [activeTunnelConnection, clearPendingSelection, confirmSelection, refreshWorkspace, token, transport.url, transport.type, transportBaseUrl, relayUrl, rollbackTransport, handlePlanLimit, planLimitNotice, schemaBlocked]);
+  }, [activeTunnelConnection, clearPendingSelection, confirmSelection, refreshWorkspace, revokeHostDrafts, token, transport.url, transport.type, transportBaseUrl, relayUrl, rollbackTransport, handlePlanLimit, planLimitNotice, schemaBlocked]);
 
   clearPendingSelectionRef.current = clearPendingSelection;
 
