@@ -19,10 +19,10 @@ import { ContextMenuHost } from "../components/ui/ContextMenuHost";
 import {
   dismissActiveDomContextMenu,
   markContextMenuKeyHandled,
-  normalizeMenuEntries,
   openContextMenu,
   type NativeMenuEntry,
 } from "./contextMenu";
+import { normalizeMenuEntries } from "./menuEntries";
 
 beforeEach(() => {
   tauriMocks.isTauri.mockReturnValue(false);
