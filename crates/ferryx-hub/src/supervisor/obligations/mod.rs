@@ -724,8 +724,9 @@ fn chat_session(ob: &Obligation) -> Option<crate::chat::session::SessionKey> {
 }
 
 /// Posts every obligation's holding and progress lines where its request came from: a Slack
-/// thread, a Discord channel or thread, a Telegram chat (through the outbox, so a failed post is
-/// retried), or the app transcript for every panel surface.
+/// thread, a Discord channel or thread, a Telegram chat, or the app transcript for every panel
+/// surface. A chat line that is not posted at once is dropped, never retried: a later "still
+/// thinking" could follow the answer it stood in for. The next slot posts a current line.
 #[derive(Clone)]
 pub struct OwnerChatNotifier(pub SqlitePool);
 
@@ -737,9 +738,24 @@ impl ObligationNotifier for OwnerChatNotifier {
                 let Some(session) = chat_session(ob) else {
                     return Ok(false);
                 };
-                Ok(crate::chat::reply::queue_and_post(&self.0, &session, text)
-                    .await?
-                    .is_some())
+                let mut conn = self.0.acquire().await?;
+                let id = crate::chat::reply::enqueue(&mut conn, &session, text, true).await?;
+                drop(conn);
+                if crate::chat::reply::post_queued(&self.0, id, &session)
+                    .await
+                    .is_none()
+                {
+                    sqlx::query(
+                        "UPDATE chat_outbox SET cancelled_at = ?
+                          WHERE id = ? AND delivered_at IS NULL AND cancelled_at IS NULL
+                            AND send_uncertain_at IS NULL AND send_claim IS NULL",
+                    )
+                    .bind(Utc::now().to_rfc3339())
+                    .bind(id)
+                    .execute(&self.0)
+                    .await?;
+                }
+                Ok(true)
             }
             _ => {
                 AppTranscriptNotifier(self.0.clone())
