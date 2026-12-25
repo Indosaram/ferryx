@@ -97,9 +97,15 @@ export function ThemeImportDialog({
       docs.push(res.doc);
     }
     const paired = pairVsCodeThemes(docs);
-    setPairedDoc(paired[0] ?? null);
-    setFileName(jsonFiles.map((f) => f.name).join(" + "));
     setText("");
+    if (paired.length > 1) {
+      setPairedDoc(null);
+      setFileName(undefined);
+      setFileError("Choose one theme, or one matching light and dark pair.");
+      return;
+    }
+    setPairedDoc(paired[0]);
+    setFileName(jsonFiles.map((f) => f.name).join(" + "));
   }
 
   function handleConfirm(mode: "replace" | "keep-both") {
@@ -216,6 +222,7 @@ export function ThemeImportDialog({
             value={text}
             onChange={(event) => {
               setPairedDoc(null);
+              setFileError(null);
               setText(event.target.value);
             }}
             placeholder={'{\n  "name": "Nightfall",\n  "appearance": "dark",\n  "canvas": "rgb(26 27 38)",\n  "accent": "rgb(122 162 247)"\n}'}

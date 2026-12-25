@@ -87,6 +87,27 @@ describe("ThemeImportDialog canonical import", () => {
     expect(onImport.mock.calls[0][0].id).toBe("pasted");
   });
 
+  it("refuses several unrelated theme files instead of importing only the first", async () => {
+    const onImport = vi.fn();
+    render(<ThemeImportDialog open onOpenChange={vi.fn()} existingIds={new Set()} onImport={onImport} />);
+    const themeFile = (name: string, appearance: string) => {
+      const text = JSON.stringify({ name, appearance, canvas: appearance === "dark" ? "#121212" : "#fafafa", accent: "#5555ee" });
+      const file = new File([text], `${name}.json`, { type: "application/json" });
+      Object.defineProperty(file, "text", { value: async () => text });
+      return file;
+    };
+    const input = screen.getByLabelText("Choose theme JSON or VS Code theme file");
+    fireEvent.change(input, { target: { files: [themeFile("Dusk", "dark"), themeFile("Moss", "dark"), themeFile("Reef", "light")] } });
+    await screen.findByRole("alert");
+    expect(screen.queryByRole("button", { name: "Import & activate" })).toBeNull();
+    expect(screen.queryByText(/^Loaded /)).toBeNull();
+
+    fireEvent.change(input, { target: { files: [themeFile("Dusk Light", "light"), themeFile("Dusk Dark", "dark")] } });
+    fireEvent.click(await screen.findByRole("button", { name: "Import & activate" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(onImport).toHaveBeenCalledWith(expect.objectContaining({ name: "Dusk", variants: { light: expect.anything() } }));
+  });
+
   it("reports a wallpaper that could not be saved after the dialog closed", async () => {
     vi.stubGlobal("indexedDB", { open: () => { throw new Error("storage denied"); } });
     const reported = new Promise<unknown>((resolve) => {
