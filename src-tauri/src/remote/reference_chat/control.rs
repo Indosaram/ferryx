@@ -586,16 +586,14 @@ pub fn composer_from_models(
                 });
             }
         }
-        "kimi" => {
-            if !options.iter().any(|o| o.id == CONTROL_EFFORT_ID) {
-                options.push(ReferenceComposerOption {
-                    id: CONTROL_EFFORT_ID.to_string(),
-                    label: "Thinking".to_string(),
-                    values: vec!["off".into(), "on".into()],
-                    current: None,
-                    apply: ReferenceComposerOptionApply::Command,
-                });
-            }
+        "kimi" if !options.iter().any(|o| o.id == CONTROL_EFFORT_ID) => {
+            options.push(ReferenceComposerOption {
+                id: CONTROL_EFFORT_ID.to_string(),
+                label: "Thinking".to_string(),
+                values: vec!["off".into(), "on".into()],
+                current: None,
+                apply: ReferenceComposerOptionApply::Command,
+            });
         }
         _ => {}
     }

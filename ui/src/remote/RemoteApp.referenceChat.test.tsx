@@ -26,6 +26,8 @@ import { referenceDrafts } from "./chat/referenceDraft";
 import { referenceQueues } from "./chat/referenceQueue";
 import type { ReferenceTargetRef } from "./chat/referenceTypes";
 import { bindReferencePayloadRoute } from "./chat/referencePayload";
+import { registerRelayE2E } from "./relayE2E";
+import type { TunnelWebSocket } from "./attachTunnel";
 
 vi.mock("./RemoteTerminal", () => ({
   RemoteTerminal: ({
@@ -1554,6 +1556,12 @@ function promptBody(id: string, multiSelect: boolean): Record<string, unknown> {
 }
 
 describe("reference chat lane review fixes", () => {
+  let unregisterMovedRelayE2E: (() => void) | null = null;
+  function clearMovedRelayE2E(): void {
+    unregisterMovedRelayE2E?.();
+    unregisterMovedRelayE2E = null;
+  }
+
   beforeEach(() => {
     StubWebSocket.instances = [];
     localStorage.clear();
@@ -1563,6 +1571,7 @@ describe("reference chat lane review fixes", () => {
   });
 
   afterEach(() => {
+    clearMovedRelayE2E();
     vi.useRealTimers();
     cleanup();
     localStorage.clear();
@@ -1866,6 +1875,7 @@ describe("reference chat lane review fixes", () => {
 
   /** The connection is a saved machine record that does not yet name its relay origin. */
   function seedSavedHost(): void {
+    clearMovedRelayE2E();
     remoteHostStore.reset();
     remoteHostStore.upsertHost({
       hostId: MOVED_HOST_ID,
@@ -1883,6 +1893,25 @@ describe("reference chat lane review fixes", () => {
    * gateway answer is scoped to the old base, so the chat target is null until it re-answers.
    */
   function moveTransportBase(): void {
+    clearMovedRelayE2E();
+    unregisterMovedRelayE2E = registerRelayE2E(MOVED_HOST_ID, {
+      fetchLike: async (pathAndQuery, init) => {
+        const response = await fetch(`${MOVED_HOST_ID}${pathAndQuery}`, {
+          method: init?.method,
+          headers: init?.headers,
+          body: init?.body as BodyInit | undefined,
+          signal: init?.signal,
+        });
+        const text = await response.text();
+        return {
+          status: response.status,
+          headers: { "Content-Type": "application/json" },
+          body: new TextEncoder().encode(text),
+        };
+      },
+      openWebSocket: async (pathAndQuery) =>
+        new StubWebSocket(`${MOVED_HOST_ID}${pathAndQuery}`) as unknown as TunnelWebSocket,
+    });
     act(() => {
       remoteHostStore.upsertHost({
         hostId: MOVED_HOST_ID,
