@@ -57,9 +57,11 @@ pub async fn tick(
             return Ok(false);
         }
         (false, Some(("down", since))) => {
-            let due = DateTime::parse_from_rfc3339(since).map_or(true, |since| {
-                now.signed_duration_since(since).num_seconds() >= DOWN_GRACE_SECS
-            });
+            let due = DateTime::parse_from_rfc3339(since)
+                .ok()
+                .is_none_or(|since| {
+                    now.signed_duration_since(since).num_seconds() >= DOWN_GRACE_SECS
+                });
             if !due {
                 return Ok(false);
             }
