@@ -1200,6 +1200,7 @@ async fn a_corrupt_ssh_pane_record_does_not_break_paired_pane_closes() {
 
 /// G1. One list across the loopback host, a host that fails, and a host that hangs.
 /// The hung host returns the seeded cache and is marked stale. The failure stays an entry.
+#[cfg(feature = "hub")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn loopback_fleet_lists_a_live_host_a_failure_and_a_stale_cache() {
     let root = tempfile::tempdir().unwrap();
@@ -1512,6 +1513,7 @@ async fn paired_machine_input_is_fenced_by_the_admitted_host_controller() {
     }
 }
 
+#[cfg(feature = "hub")]
 struct LiveAndFakeHosts<'a> {
     live_host: String,
     generation: crate::scoped_contracts::Epoch,
@@ -1519,6 +1521,7 @@ struct LiveAndFakeHosts<'a> {
     service: &'a crate::paired_host::service::PairedHostService,
 }
 
+#[cfg(feature = "hub")]
 #[async_trait::async_trait]
 impl ferryx_hub::agent_control::AgentControl for LiveAndFakeHosts<'_> {
     async fn execute(

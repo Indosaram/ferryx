@@ -1192,6 +1192,7 @@ mod tests {
             .contains(&json!({ "name": "--route", "takesValue": true, "required": true })));
     }
 
+    #[cfg(feature = "cloud-host")]
     #[test]
     fn cloud_documents_every_exit_code_it_returns() {
         use crate::cloud_host::cli as cloud;

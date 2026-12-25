@@ -35,6 +35,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 chrono-tz = "0.10"
 cron = "0.15"
 ferryx-calendar = { path = "../ferryx-calendar" }
+ferryx-hub-proto = { path = "../ferryx-hub-proto" }
 hmac = "=0.12.1"
 regex = "1"
 serde = { version = "1", features = ["derive"] }

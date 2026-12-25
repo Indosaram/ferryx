@@ -69,14 +69,28 @@ required-features = ["server"]
 tauri-build = { version = "2", features = ["codegen"] }
 
 [features]
-default = ["desktop", "hub-slack", "hub-discord", "hub-voice", "hub-telegram", "hub-mcp-client", "remote-desktop"]
+default = ["desktop", "hub", "mail", "calendar", "cloud-host", "hub-slack", "hub-discord", "hub-voice", "hub-telegram", "hub-mcp-client", "remote-desktop"]
+# Full CLI feature bundle: supervisor hub, mail, calendar, and cloud-host orchestrator.
+# Full desktop/workstation CLIs (`ferryx-cli-linux-amd64`, `ferryx-cli-darwin-*`,
+# `ferryx-cli-windows-amd64.exe`) enable `cli-full`; thin headless server CLIs
+# (`ferryx-cli-linux-amd64-headless`, `ferryx-cli-linux-arm64`) build with `--no-default-features`.
+cli-full = ["hub", "mail", "calendar", "cloud-host"]
+# Supervisor hub daemon, MCP server, chat, memory sync, and checkpoint move.
+hub = ["dep:ferryx-hub", "calendar"]
+# Local encrypted mail store, IMAP/SMTP sync, and mail CLI/API.
+mail = ["dep:ferryx-mail"]
+# Calendar registry and CLI.
+calendar = ["dep:ferryx-calendar"]
+# Cloud sandbox orchestrator (`ferryx-cli cloud`).
+cloud-host = ["dep:ferryx-cloud-host"]
 # The Tauri GUI stack: tauri and its plugins, rodio playback, and on Linux GTK, WebKitGTK and
 # JavaScriptCore. `ferryx-cli`, `ferryx-relay` and `ferryx-account` build without it
 # (`--no-default-features`), so the Linux CLI links none of the desktop libraries.
-# `desktop` implies `native-terminal`. The native surface host is a Tauri module, so enable
-# `desktop` rather than `native-terminal` alone. The reverse edge must not exist: tauri-cli
-# resolves features recursively and overflows its stack on a cycle.
+# `desktop` implies `native-terminal` and `cli-full`. The native surface host is a Tauri module,
+# so enable `desktop` rather than `native-terminal` alone. The reverse edge must not exist:
+# tauri-cli resolves features recursively and overflows its stack on a cycle.
 desktop = [
+    "cli-full",
     "native-terminal",
     "ferryx-browser/desktop",
     "dep:tauri",
@@ -89,6 +103,7 @@ desktop = [
     "dep:tauri-plugin-window-state",
     "dep:tauri-plugin-updater",
     "dep:rodio",
+    "dep:notify-rust",
     "dep:ferryx-rd-render",
     # Viewer microphone echo cancellation (WebRTC AEC3) and Opus voice. Builds
     # libwebrtc-audio-processing with meson >= 0.63 + ninja (off MSVC also the `llvm-tools`
@@ -138,13 +153,13 @@ native-terminal = [
 ]
 # Hub connectors. Cargo cannot scope default features to macOS, so every OS build
 # includes them. They stay idle until a token or speech key is present.
-hub-slack = ["ferryx-hub/hub-slack"]
-hub-discord = ["ferryx-hub/hub-discord"]
-hub-voice = ["ferryx-hub/hub-voice"]
+hub-slack = ["hub", "ferryx-hub/hub-slack"]
+hub-discord = ["hub", "ferryx-hub/hub-discord"]
+hub-voice = ["hub", "ferryx-hub/hub-voice"]
 # Telegram long polling: idle until a bot token and the owner's numeric user id are set.
-hub-telegram = ["ferryx-hub/hub-telegram"]
+hub-telegram = ["hub", "ferryx-hub/hub-telegram"]
 # External MCP HTTP client (SSRF-pinned discovery and tool execution).
-hub-mcp-client = ["ferryx-hub/hub-mcp-client"]
+hub-mcp-client = ["hub", "ferryx-hub/hub-mcp-client"]
 # Remote desktop (ferryx-rd engine): the daemon-owned host, the gateway RD routes and the GUI
 # client. Enabled by default in both desktop `ferryx` and `ferryx-cli` daemon builds. Only the
 # relay/account server binaries (`ferryx-relay`, `ferryx-account`) leave it out. Viewer audio
@@ -175,9 +190,11 @@ ferryx-paired-host = { path = "../crates/ferryx-paired-host" }
 ferryx-remote-core = { path = "../crates/ferryx-remote-core" }
 ferryx-foundation = { path = "../crates/ferryx-foundation" }
 ferryx-remote-chat = { path = "../crates/ferryx-remote-chat" }
-ferryx-cloud-host = { path = "../crates/ferryx-cloud-host" }
+ferryx-cloud-host = { path = "../crates/ferryx-cloud-host", optional = true }
 ferryx-vault = { path = "../crates/ferryx-vault" }
-ferryx-hub = { path = "../crates/ferryx-hub" }
+ferryx-hub-proto = { path = "../crates/ferryx-hub-proto" }
+ferryx-hub = { path = "../crates/ferryx-hub", optional = true }
+ferryx-mail-proto = { path = "../crates/ferryx-mail-proto" }
 # Portable Noise IK attach transport shared with the mobile companion (mobile/src-tauri).
 ferryx-attach-core = { path = "../crates/ferryx-attach-core" }
 ferryx-agent-control-proto = { path = "../crates/ferryx-agent-control-proto" }
@@ -187,7 +204,7 @@ ferryx-native-vt = { path = "../crates/ferryx-native-vt" }
 ferryx-native-terminal = { path = "../crates/ferryx-native-terminal", optional = true }
 ferryx-terminal-types = { path = "../crates/ferryx-terminal-types" }
 ferryx-terminal = { path = "../crates/ferryx-terminal" }
-ferryx-calendar = { path = "../crates/ferryx-calendar" }
+ferryx-calendar = { path = "../crates/ferryx-calendar", optional = true }
 keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74" }
 keyferryx = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74" }
 postcard = { version = "1", features = ["alloc"] }
@@ -198,7 +215,7 @@ ferryx-rd-decode = { path = "../crates/ferryx-rd/ferryx-rd-decode", optional = t
 ferryx-rd-render = { path = "../crates/ferryx-rd/ferryx-rd-render", optional = true }
 ferryx-rd-voice = { path = "../crates/ferryx-rd/ferryx-rd-voice", optional = true }
 ferryx-rd-app = { path = "../crates/ferryx-rd/ferryx-rd-app", optional = true, features = ["ffmpeg"] }
-ferryx-mail = { path = "../crates/ferryx-mail" }
+ferryx-mail = { path = "../crates/ferryx-mail", optional = true }
 ferryx-ptykeeper = { path = "../crates/ferryx-ptykeeper" }
 ferryx-browser-engine-protocol = { path = "../crates/browser-engine-protocol" }
 async-trait = "0.1"
@@ -416,7 +433,7 @@ block2 = "0.6"
 # tauri-plugin-notification desktop path drops, so the originating pane can be
 # re-selected on click. Already pinned transitively at 4.18.0.
 [target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
-notify-rust = "4.18.0"
+notify-rust = { version = "4.18.0", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 ferryx-rd-decode = { path = "../crates/ferryx-rd/ferryx-rd-decode", optional = true, features = ["ffmpeg", "d3d11va"] }
@@ -505,6 +522,19 @@ strip = "symbols"
 # corrupts libsqlx_macros ("mis-aligned LINKEDIT") and the notarized app
 # build fails. Build scripts and proc-macros stay unstripped.
 [profile.release.build-override]
+strip = "none"
+
+# Thin static-musl headless Linux CLI (`ferryx-cli-linux-amd64-headless`, `ferryx-cli-linux-arm64`).
+# Keeps `panic = "unwind"` because `crates/ferryx-native-vt` relies on `std::panic::catch_unwind`
+# across `libghostty-vt` C callbacks so malformed Kitty PNG input cannot crash the daemon.
+[profile.release-headless]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
+[profile.release-headless.build-override]
 strip = "none"
 
 # Xcode 27.1 applies the same strip to proc-macro dylibs in dev and test

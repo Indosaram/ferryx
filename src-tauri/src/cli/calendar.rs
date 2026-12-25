@@ -5,13 +5,18 @@
 //! and password goes to the OS keystore the browser vault and mail already use (Keychain,
 //! DPAPI, Secret Service). The hub daemon opens the same registry ([`open_registry`]) for the
 //! secretary's calendar reads.
+#[cfg(feature = "calendar")]
 use std::path::PathBuf;
+#[cfg(feature = "calendar")]
 use std::sync::Arc;
 
+#[cfg(feature = "calendar")]
 use ferryx_calendar::{CalendarError, Registry};
 
+#[cfg(feature = "calendar")]
 use crate::browser::vault::keystore::{self, KeyStore, KeystoreError};
 
+#[cfg(feature = "calendar")]
 fn calendar_dir() -> Option<PathBuf> {
     crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
         .map(|dir| dir.join("calendar"))
@@ -19,12 +24,15 @@ fn calendar_dir() -> Option<PathBuf> {
 
 /// The calendar crate's secret store over the OS keystore. The keystore names a DPAPI key
 /// file after the account on Windows, so the account's `:` becomes `-`.
+#[cfg(feature = "calendar")]
 struct KeystoreSecrets(Box<dyn KeyStore>);
 
+#[cfg(feature = "calendar")]
 fn slot(account: &str) -> String {
     account.replace(':', "-")
 }
 
+#[cfg(feature = "calendar")]
 fn keystore_error(error: KeystoreError) -> CalendarError {
     match error {
         KeystoreError::Unavailable(reason) => CalendarError::Unavailable(reason),
@@ -32,6 +40,7 @@ fn keystore_error(error: KeystoreError) -> CalendarError {
     }
 }
 
+#[cfg(feature = "calendar")]
 impl ferryx_calendar::SecretStore for KeystoreSecrets {
     fn load(&self, account: &str) -> ferryx_calendar::Result<Option<Vec<u8>>> {
         self.0.load(&slot(account)).map_err(keystore_error)
@@ -48,6 +57,7 @@ impl ferryx_calendar::SecretStore for KeystoreSecrets {
 
 /// The owner's calendar registry. Blocking (reads the registry file): call it off the async
 /// runtime threads.
+#[cfg(feature = "calendar")]
 pub fn open_registry() -> Result<Registry, String> {
     let dir = calendar_dir().ok_or("no Ferryx data directory")?;
     let secrets = KeystoreSecrets(keystore::platform(&dir));
@@ -59,6 +69,7 @@ pub fn open_registry() -> Result<Registry, String> {
     ))
 }
 
+#[cfg(feature = "calendar")]
 fn runtime() -> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -66,6 +77,7 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
         .map_err(|error| format!("runtime: {error}"))
 }
 
+#[cfg(feature = "calendar")]
 pub fn run_calendar_cli(args: &[String]) -> i32 {
     let command = match ferryx_calendar::cli::parse(args.get(2..).unwrap_or_default()) {
         Ok(command) => command,
@@ -104,6 +116,13 @@ pub fn run_calendar_cli(args: &[String]) -> i32 {
     }
 }
 
+#[cfg(not(feature = "calendar"))]
+pub fn run_calendar_cli(_args: &[String]) -> i32 {
+    eprintln!("CALENDAR_FEATURE_NOT_COMPILED: calendar requires the calendar feature");
+    2
+}
+
+#[cfg(all(feature = "hub", feature = "calendar"))]
 pub fn run_secretary_cli(args: &[String]) -> i32 {
     // It reads the hub database of the bot this machine hosts.
     let args = match super::supervisor_bots::take_hosted_bot(args) {
@@ -153,7 +172,13 @@ pub fn run_secretary_cli(args: &[String]) -> i32 {
     })
 }
 
-#[cfg(test)]
+#[cfg(not(all(feature = "hub", feature = "calendar")))]
+pub fn run_secretary_cli(_args: &[String]) -> i32 {
+    eprintln!("HUB_FEATURE_NOT_COMPILED: secretary requires the hub and calendar features");
+    2
+}
+
+#[cfg(all(test, feature = "calendar"))]
 mod tests {
     use super::*;
 

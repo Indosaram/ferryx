@@ -1064,6 +1064,7 @@ pub(super) async fn spawn_generation(
     }
     if ferryx_hub::inbox_watch::inbox_enabled() {
         // The inbox reads mail from this daemon's mail backend.
+        #[cfg(feature = "mail")]
         ferryx_hub::inbox_mail::install(Box::new(crate::daemon::mail_service::HubMailSource));
         let inbox_pool = launch.hub.pool.clone();
         tasks.push(ferryx_foundation::task::spawn(

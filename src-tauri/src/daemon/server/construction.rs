@@ -294,6 +294,7 @@ impl DaemonServer {
         // Reports written through no generation's runtime (between generations) are pushed
         // for the daemon's whole life; each generation forwards its own. Built outside a Tokio
         // runtime (sync tests), nothing is started.
+        #[cfg(feature = "hub")]
         if tokio::runtime::Handle::try_current().is_ok() {
             let fallback = ferryx_hub::supervisor::SupervisorRuntime::fallback();
             drop(remote_state.spawn_goal_report_push(&fallback));
@@ -402,7 +403,7 @@ impl DaemonServer {
                 removed_panel.lock().remove(id);
                 let payload = serde_json::json!({
                     "type": "panel.sessionRemoved",
-                    "sessionRef": ferryx_hub::supervisor::panel_contract::SessionRef::new(
+                    "sessionRef": ferryx_hub_proto::supervisor::panel_contract::SessionRef::new(
                         &crate::remote::reference_chat::files::reference_host_id(), id),
                 });
                 let _ = removed_tx.send(DaemonRemoteEvent {

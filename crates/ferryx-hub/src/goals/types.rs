@@ -57,6 +57,19 @@ impl From<GoalError> for HubError {
     }
 }
 
+impl From<ferryx_hub_proto::ProtoError> for GoalError {
+    fn from(error: ferryx_hub_proto::ProtoError) -> Self {
+        match error {
+            ferryx_hub_proto::ProtoError::Unknown { kind, value } => {
+                GoalError::Unknown { kind, value }
+            }
+            ferryx_hub_proto::ProtoError::Message(msg) => GoalError::InvalidContract(msg),
+        }
+    }
+}
+
+pub use ferryx_hub_proto::goals::{GoalMode, SendOutcome};
+
 /// A snake_case enum with `ALL`, `as_str`, `Display` and a `FromStr` that names the
 /// vocabulary in its typed error. Serde uses the same strings.
 macro_rules! goal_enum {
@@ -147,14 +160,7 @@ goal_enum!(
     }
 );
 
-goal_enum!(
-    /// How the loop treats a lane's proposals.
-    GoalMode, "goal mode", {
-        Off => "off",
-        Supervised => "supervised",
-        Full => "full",
-    }
-);
+// `GoalMode` is defined in `ferryx_hub_proto::goals` and re-exported above.
 
 goal_enum!(
     /// Status of one contract requirement.
@@ -242,17 +248,7 @@ pub fn parse_model_decision(text: &str) -> Result<Decision, GoalError> {
     Ok(decision)
 }
 
-/// What a confirmed send observed after the pane accepted the bytes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
-pub enum SendOutcome {
-    /// The pane went Working or Blocked after the send.
-    Started,
-    /// Delivery cannot be confirmed. The instruction is never resent.
-    Uncertain { code: String },
-    /// Nothing was typed, e.g. CONTROL_CONFLICT while a person typed.
-    Refused { code: String },
-}
+// `SendOutcome` is defined in `ferryx_hub_proto::goals` and re-exported above.
 
 #[cfg(test)]
 mod tests {

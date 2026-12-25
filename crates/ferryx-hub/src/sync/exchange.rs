@@ -25,7 +25,7 @@ pub const EXCHANGE_PAGE_ROWS: usize = 500;
 pub const EXCHANGE_PAGE_BYTES: usize = 1024 * 1024;
 /// Body limit of the peer exchange route: one full page plus the envelope around it, well under
 /// the relay's 8 MiB request cap even after end-to-end encoding.
-pub const EXCHANGE_BODY_MAX: usize = 2 * 1024 * 1024;
+pub use ferryx_hub_proto::sync::EXCHANGE_BODY_MAX;
 
 fn serialized_len(memory: &SyncedMemory) -> Result<usize> {
     serde_json::to_vec(memory)

@@ -2,14 +2,19 @@
 pub(crate) mod agent_control_service;
 #[path = "machine_owner_socket.rs"]
 mod machine_owner_socket;
+#[cfg(feature = "hub")]
 #[path = "supervisor_api.rs"]
 pub(crate) mod supervisor_api;
+#[cfg(feature = "hub")]
 #[path = "supervisor_chat_api.rs"]
 pub(crate) mod supervisor_chat_api;
+#[cfg(feature = "hub")]
 #[path = "supervisor_chat_peer_api.rs"]
 pub(crate) mod supervisor_chat_peer_api;
+#[cfg(feature = "hub")]
 #[path = "supervisor_memory_peer_api.rs"]
 pub(crate) mod supervisor_memory_peer_api;
+#[cfg(feature = "hub")]
 #[path = "voice_api.rs"]
 pub(crate) mod voice_api;
 use crate::remote::auth::{AuthError, DeviceAccessScope, DeviceInfo, DevicePermission};
@@ -320,31 +325,6 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             "/api/v1/agent-control/sessions",
             get(agent_control_service::http_sessions),
         )
-        .route("/api/v1/voice/status", get(voice_api::http_status))
-        .route(
-            "/api/v1/mail/call",
-            post(super::mail_api::http_call).layer(axum::extract::DefaultBodyLimit::max(
-                super::mail_api::MAIL_CALL_BODY_MAX,
-            )),
-        )
-        .route("/api/v1/mail/status", get(super::mail_api::http_status))
-        .route("/api/v1/mail/events", get(super::mail_api::ws_events))
-        .route(
-            "/api/v1/mail/attachments/download",
-            get(super::mail_api::http_download_attachment),
-        )
-        .route(
-            "/api/v1/voice/transcribe",
-            post(voice_api::http_transcribe).layer(axum::extract::DefaultBodyLimit::max(
-                voice_api::VOICE_TRANSCRIBE_BODY_MAX,
-            )),
-        )
-        .route(
-            "/api/v1/voice/speak",
-            post(voice_api::http_speak).layer(axum::extract::DefaultBodyLimit::max(
-                voice_api::VOICE_TRANSCRIBE_BODY_MAX,
-            )),
-        )
         .route(
             "/api/v1/agent-control/events",
             get(agent_control_service::http_events),
@@ -385,48 +365,6 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
                 crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
             )),
         )
-        .route("/api/v1/supervisor", get(supervisor_api::http_snapshot))
-        .route("/api/v1/supervisor/panel", get(supervisor_api::http_panel))
-        .route("/api/v1/supervisor/prs", get(supervisor_api::http_prs))
-        .route(
-            "/api/v1/fleet/sessions",
-            get(supervisor_api::http_fleet_sessions),
-        )
-        .route("/api/v1/supervisor/start", post(supervisor_api::http_start))
-        .route(
-            "/api/v1/supervisor/bots",
-            get(supervisor_api::bots::http_list)
-                .post(supervisor_api::bots::http_create)
-                .layer(axum::extract::DefaultBodyLimit::max(
-                    crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
-                )),
-        )
-        .route(
-            "/api/v1/supervisor/bots/unhost",
-            post(supervisor_api::bots::http_unhost),
-        )
-        .route(
-            "/api/v1/supervisor/bots/{id}/{verb}",
-            post(supervisor_api::bots::http_change).layer(axum::extract::DefaultBodyLimit::max(
-                crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
-            )),
-        )
-        .route(
-            "/api/v1/supervisor/release-to",
-            post(supervisor_api::http_release_to).layer(axum::extract::DefaultBodyLimit::max(
-                crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
-            )),
-        )
-        .route(
-            "/api/v1/supervisor/checkpoint",
-            get(supervisor_api::http_checkpoint),
-        )
-        .route(
-            "/api/v1/supervisor/adopt-archived",
-            post(supervisor_api::http_adopt_archived).layer(axum::extract::DefaultBodyLimit::max(
-                crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
-            )),
-        )
         .route(
             "/api/v1/supervisor/fence",
             post(agent_control_service::http_supervisor_fence).layer(
@@ -434,50 +372,6 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
                     crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
                 ),
             ),
-        )
-        .route(
-            "/api/v1/supervisor/setup",
-            get(supervisor_api::http_setup_status)
-                .post(supervisor_api::http_setup_run)
-                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
-        )
-        .route(
-            "/api/v1/supervisor/adopt-all",
-            post(supervisor_api::http_adopt_all),
-        )
-        .route(
-            "/api/v1/supervisor/request",
-            post(supervisor_api::http_request).layer(axum::extract::DefaultBodyLimit::max(
-                crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
-            )),
-        )
-        .route(
-            "/api/v1/supervisor/conversation",
-            get(supervisor_api::http_conversation),
-        )
-        .route(
-            "/api/v1/supervisor/converse",
-            post(supervisor_api::http_converse).layer(axum::extract::DefaultBodyLimit::max(
-                crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
-            )),
-        )
-        .route(
-            "/api/v1/supervisor/transcript",
-            get(supervisor_api::http_transcript),
-        )
-        .route(
-            "/api/v1/supervisor/memory",
-            get(supervisor_api::http_memory)
-                .post(supervisor_api::http_memory_post)
-                .layer(axum::extract::DefaultBodyLimit::max(
-                    crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
-                )),
-        )
-        .route(
-            "/api/v1/supervisor/pause",
-            post(supervisor_api::http_pause).layer(axum::extract::DefaultBodyLimit::max(
-                crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
-            )),
         )
         // T9 direct controls. The stop shares the `{sessionId}` parameter name with
         // `/api/v1/sessions/{sessionId}` (the router refuses two names at one position); the
@@ -500,144 +394,6 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             ),
         )
         .route(
-            "/api/v1/supervisor/actions/{id}/undo",
-            post(supervisor_api::http_action_undo),
-        )
-        .route(
-            "/api/v1/supervisor/observe",
-            post(supervisor_api::http_observe).layer(axum::extract::DefaultBodyLimit::max(
-                crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
-            )),
-        )
-        .route(
-            "/api/v1/supervisor/lane-lifecycle",
-            post(supervisor_api::http_lane_lifecycle).layer(axum::extract::DefaultBodyLimit::max(
-                crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
-            )),
-        )
-        // A standby desktop of the same account. End-to-end transport is enforced by the
-        // standby's client (`e2e_only`) and by the relay, which refuses every plaintext
-        // `/host/*` request (`E2E_REQUIRED`); this gateway does not check the transport.
-        .route(
-            "/api/v1/supervisor/peer/read",
-            post(supervisor_api::peer::http_peer_read).layer(axum::extract::DefaultBodyLimit::max(
-                crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
-            )),
-        )
-        .route(
-            "/api/v1/supervisor/peer/converse",
-            post(supervisor_api::peer::http_peer_converse).layer(
-                axum::extract::DefaultBodyLimit::max(
-                    crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
-                ),
-            ),
-        )
-        .route(
-            "/api/v1/supervisor/peer/control",
-            post(supervisor_api::peer::http_peer_control).layer(
-                axum::extract::DefaultBodyLimit::max(
-                    crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
-                ),
-            ),
-        )
-        // Supervisor chat (plan goat-supervisor-lease-chat-ui). The two peer routes are another
-        // machine's (the relay carries them only end to end); the device routes below them are
-        // the phone's and CarPlay's.
-        .route(
-            "/api/v1/supervisor/peer/chat",
-            post(supervisor_chat_peer_api::http_peer_chat).layer(
-                axum::extract::DefaultBodyLimit::max(
-                    ferryx_hub::supervisor_chat::SEND_TURN_BODY_MAX,
-                ),
-            ),
-        )
-        .route(
-            "/api/v1/supervisor/peer/memory-sync",
-            post(supervisor_memory_peer_api::http_peer_memory_sync).layer(
-                axum::extract::DefaultBodyLimit::max(ferryx_hub::sync::EXCHANGE_BODY_MAX),
-            ),
-        )
-        .route(
-            "/api/v1/supervisor/peer/chat-attachment",
-            post(supervisor_chat_peer_api::http_peer_chat_attachment).layer(
-                axum::extract::DefaultBodyLimit::max(
-                    crate::hub_runtime::chat_attachments::STAGE_ATTACHMENT_BODY_MAX,
-                ),
-            ),
-        )
-        .route(
-            "/api/v1/supervisor/chat/attachments",
-            post(supervisor_chat_api::http_stage_attachment).layer(
-                axum::extract::DefaultBodyLimit::max(
-                    crate::hub_runtime::chat_attachments::STAGE_ATTACHMENT_BODY_MAX,
-                ),
-            ),
-        )
-        .route(
-            "/api/v1/supervisor/chat/threads",
-            get(supervisor_chat_api::http_list_threads)
-                .post(supervisor_chat_api::http_create_thread),
-        )
-        .route(
-            "/api/v1/supervisor/chat/threads/{id}",
-            get(supervisor_chat_api::http_thread_detail),
-        )
-        .route(
-            "/api/v1/supervisor/chat/threads/{id}/children",
-            post(supervisor_chat_api::http_create_child_thread),
-        )
-        .route(
-            "/api/v1/supervisor/chat/threads/{id}/events",
-            get(supervisor_chat_api::http_thread_events),
-        )
-        .route(
-            "/api/v1/supervisor/chat/threads/{id}/stream",
-            get(supervisor_chat_api::http_resume_stream),
-        )
-        .route(
-            "/api/v1/supervisor/chat/threads/{id}/turns",
-            post(supervisor_chat_api::http_send_turn).layer(axum::extract::DefaultBodyLimit::max(
-                ferryx_hub::supervisor_chat::SEND_TURN_BODY_MAX,
-            )),
-        )
-        .route(
-            "/api/v1/supervisor/chat/threads/{id}/turns/{requestId}/cancel",
-            post(supervisor_chat_api::http_cancel_turn),
-        )
-        .route(
-            "/api/v1/supervisor/chat/outbox",
-            get(supervisor_chat_api::http_outbox_list),
-        )
-        .route(
-            "/api/v1/supervisor/chat/outbox/{requestId}",
-            delete(supervisor_chat_api::http_outbox_discard),
-        )
-        .route(
-            "/api/v1/supervisor/harnesses",
-            get(supervisor_chat_api::http_list_harnesses),
-        )
-        .route(
-            "/api/v1/supervisor/harnesses/discover",
-            get(supervisor_chat_api::http_discover_harnesses),
-        )
-        .route(
-            "/api/v1/supervisor/mcp-servers",
-            get(supervisor_chat_api::http_list_mcp_servers),
-        )
-        .route(
-            "/api/v1/supervisor/runtime-stamps",
-            get(supervisor_chat_api::http_runtime_stamps),
-        )
-        .route(
-            "/api/v1/supervisor/memories",
-            get(supervisor_chat_api::http_query_memories)
-                .post(supervisor_chat_api::http_put_memory),
-        )
-        .route(
-            "/api/v1/supervisor/memories/{id}",
-            delete(supervisor_chat_api::http_forget_memory),
-        )
-        .route(
             "/api/v1/workspace/projects",
             get(super::workspace_api::list_scoped)
                 .post(register_project_boundary)
@@ -652,7 +408,275 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
                     super::machine_protocol::MACHINE_JSON_MAX_BYTES,
                 ),
             ),
-        )
+        );
+    #[cfg(feature = "mail")]
+    {
+        router = router
+            .route(
+                "/api/v1/mail/call",
+                post(super::mail_api::http_call).layer(axum::extract::DefaultBodyLimit::max(
+                    super::mail_api::MAIL_CALL_BODY_MAX,
+                )),
+            )
+            .route("/api/v1/mail/status", get(super::mail_api::http_status))
+            .route("/api/v1/mail/events", get(super::mail_api::ws_events))
+            .route(
+                "/api/v1/mail/attachments/download",
+                get(super::mail_api::http_download_attachment),
+            );
+    }
+    #[cfg(feature = "hub")]
+    {
+        router = router
+            .route("/api/v1/voice/status", get(voice_api::http_status))
+            .route(
+                "/api/v1/voice/transcribe",
+                post(voice_api::http_transcribe).layer(axum::extract::DefaultBodyLimit::max(
+                    voice_api::VOICE_TRANSCRIBE_BODY_MAX,
+                )),
+            )
+            .route(
+                "/api/v1/voice/speak",
+                post(voice_api::http_speak).layer(axum::extract::DefaultBodyLimit::max(
+                    voice_api::VOICE_TRANSCRIBE_BODY_MAX,
+                )),
+            )
+            .route("/api/v1/supervisor", get(supervisor_api::http_snapshot))
+            .route("/api/v1/supervisor/panel", get(supervisor_api::http_panel))
+            .route("/api/v1/supervisor/prs", get(supervisor_api::http_prs))
+            .route(
+                "/api/v1/fleet/sessions",
+                get(supervisor_api::http_fleet_sessions),
+            )
+            .route("/api/v1/supervisor/start", post(supervisor_api::http_start))
+            .route(
+                "/api/v1/supervisor/bots",
+                get(supervisor_api::bots::http_list)
+                    .post(supervisor_api::bots::http_create)
+                    .layer(axum::extract::DefaultBodyLimit::max(
+                        crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+                    )),
+            )
+            .route(
+                "/api/v1/supervisor/bots/unhost",
+                post(supervisor_api::bots::http_unhost),
+            )
+            .route(
+                "/api/v1/supervisor/bots/{id}/{verb}",
+                post(supervisor_api::bots::http_change).layer(axum::extract::DefaultBodyLimit::max(
+                    crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+                )),
+            )
+            .route(
+                "/api/v1/supervisor/release-to",
+                post(supervisor_api::http_release_to).layer(axum::extract::DefaultBodyLimit::max(
+                    crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+                )),
+            )
+            .route(
+                "/api/v1/supervisor/checkpoint",
+                get(supervisor_api::http_checkpoint),
+            )
+            .route(
+                "/api/v1/supervisor/adopt-archived",
+                post(supervisor_api::http_adopt_archived).layer(
+                    axum::extract::DefaultBodyLimit::max(
+                        crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+                    ),
+                ),
+            )
+            .route(
+                "/api/v1/supervisor/setup",
+                get(supervisor_api::http_setup_status)
+                    .post(supervisor_api::http_setup_run)
+                    .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+            )
+            .route(
+                "/api/v1/supervisor/adopt-all",
+                post(supervisor_api::http_adopt_all),
+            )
+            .route(
+                "/api/v1/supervisor/request",
+                post(supervisor_api::http_request).layer(axum::extract::DefaultBodyLimit::max(
+                    crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+                )),
+            )
+            .route(
+                "/api/v1/supervisor/conversation",
+                get(supervisor_api::http_conversation),
+            )
+            .route(
+                "/api/v1/supervisor/converse",
+                post(supervisor_api::http_converse).layer(axum::extract::DefaultBodyLimit::max(
+                    crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+                )),
+            )
+            .route(
+                "/api/v1/supervisor/transcript",
+                get(supervisor_api::http_transcript),
+            )
+            .route(
+                "/api/v1/supervisor/memory",
+                get(supervisor_api::http_memory)
+                    .post(supervisor_api::http_memory_post)
+                    .layer(axum::extract::DefaultBodyLimit::max(
+                        crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+                    )),
+            )
+            .route(
+                "/api/v1/supervisor/pause",
+                post(supervisor_api::http_pause).layer(axum::extract::DefaultBodyLimit::max(
+                    crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+                )),
+            )
+            .route(
+                "/api/v1/supervisor/actions/{id}/undo",
+                post(supervisor_api::http_action_undo),
+            )
+            .route(
+                "/api/v1/supervisor/observe",
+                post(supervisor_api::http_observe).layer(axum::extract::DefaultBodyLimit::max(
+                    crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+                )),
+            )
+            .route(
+                "/api/v1/supervisor/lane-lifecycle",
+                post(supervisor_api::http_lane_lifecycle).layer(
+                    axum::extract::DefaultBodyLimit::max(
+                        crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+                    ),
+                ),
+            )
+            // A standby desktop of the same account. End-to-end transport is enforced by the
+            // standby's client (`e2e_only`) and by the relay, which refuses every plaintext
+            // `/host/*` request (`E2E_REQUIRED`); this gateway does not check the transport.
+            .route(
+                "/api/v1/supervisor/peer/read",
+                post(supervisor_api::peer::http_peer_read).layer(
+                    axum::extract::DefaultBodyLimit::max(
+                        crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+                    ),
+                ),
+            )
+            .route(
+                "/api/v1/supervisor/peer/converse",
+                post(supervisor_api::peer::http_peer_converse).layer(
+                    axum::extract::DefaultBodyLimit::max(
+                        crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+                    ),
+                ),
+            )
+            .route(
+                "/api/v1/supervisor/peer/control",
+                post(supervisor_api::peer::http_peer_control).layer(
+                    axum::extract::DefaultBodyLimit::max(
+                        crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+                    ),
+                ),
+            )
+            // Supervisor chat (plan goat-supervisor-lease-chat-ui). The two peer routes are another
+            // machine's (the relay carries them only end to end); the device routes below them are
+            // the phone's and CarPlay's.
+            .route(
+                "/api/v1/supervisor/peer/chat",
+                post(supervisor_chat_peer_api::http_peer_chat).layer(
+                    axum::extract::DefaultBodyLimit::max(
+                        ferryx_hub_proto::supervisor_chat::SEND_TURN_BODY_MAX,
+                    ),
+                ),
+            )
+            .route(
+                "/api/v1/supervisor/peer/memory-sync",
+                post(supervisor_memory_peer_api::http_peer_memory_sync).layer(
+                    axum::extract::DefaultBodyLimit::max(
+                        ferryx_hub_proto::sync::EXCHANGE_BODY_MAX,
+                    ),
+                ),
+            )
+            .route(
+                "/api/v1/supervisor/peer/chat-attachment",
+                post(supervisor_chat_peer_api::http_peer_chat_attachment).layer(
+                    axum::extract::DefaultBodyLimit::max(
+                        crate::hub_runtime::chat_attachments::STAGE_ATTACHMENT_BODY_MAX,
+                    ),
+                ),
+            )
+            .route(
+                "/api/v1/supervisor/chat/attachments",
+                post(supervisor_chat_api::http_stage_attachment).layer(
+                    axum::extract::DefaultBodyLimit::max(
+                        crate::hub_runtime::chat_attachments::STAGE_ATTACHMENT_BODY_MAX,
+                    ),
+                ),
+            )
+            .route(
+                "/api/v1/supervisor/chat/threads",
+                get(supervisor_chat_api::http_list_threads)
+                    .post(supervisor_chat_api::http_create_thread),
+            )
+            .route(
+                "/api/v1/supervisor/chat/threads/{id}",
+                get(supervisor_chat_api::http_thread_detail),
+            )
+            .route(
+                "/api/v1/supervisor/chat/threads/{id}/children",
+                post(supervisor_chat_api::http_create_child_thread),
+            )
+            .route(
+                "/api/v1/supervisor/chat/threads/{id}/events",
+                get(supervisor_chat_api::http_thread_events),
+            )
+            .route(
+                "/api/v1/supervisor/chat/threads/{id}/stream",
+                get(supervisor_chat_api::http_resume_stream),
+            )
+            .route(
+                "/api/v1/supervisor/chat/threads/{id}/turns",
+                post(supervisor_chat_api::http_send_turn).layer(
+                    axum::extract::DefaultBodyLimit::max(
+                        ferryx_hub_proto::supervisor_chat::SEND_TURN_BODY_MAX,
+                    ),
+                ),
+            )
+            .route(
+                "/api/v1/supervisor/chat/threads/{id}/turns/{requestId}/cancel",
+                post(supervisor_chat_api::http_cancel_turn),
+            )
+            .route(
+                "/api/v1/supervisor/chat/outbox",
+                get(supervisor_chat_api::http_outbox_list),
+            )
+            .route(
+                "/api/v1/supervisor/chat/outbox/{requestId}",
+                delete(supervisor_chat_api::http_outbox_discard),
+            )
+            .route(
+                "/api/v1/supervisor/harnesses",
+                get(supervisor_chat_api::http_list_harnesses),
+            )
+            .route(
+                "/api/v1/supervisor/harnesses/discover",
+                get(supervisor_chat_api::http_discover_harnesses),
+            )
+            .route(
+                "/api/v1/supervisor/mcp-servers",
+                get(supervisor_chat_api::http_list_mcp_servers),
+            )
+            .route(
+                "/api/v1/supervisor/runtime-stamps",
+                get(supervisor_chat_api::http_runtime_stamps),
+            )
+            .route(
+                "/api/v1/supervisor/memories",
+                get(supervisor_chat_api::http_query_memories)
+                    .post(supervisor_chat_api::http_put_memory),
+            )
+            .route(
+                "/api/v1/supervisor/memories/{id}",
+                delete(supervisor_chat_api::http_forget_memory),
+            );
+    }
+    router = router
         .route(
             "/api/v1/workspace/sidebar",
             get(super::workspace_api::sidebar),

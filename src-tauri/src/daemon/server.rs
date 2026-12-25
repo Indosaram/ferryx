@@ -234,7 +234,7 @@ mod paired_host_process_tests;
 #[path = "../paired_host/native_operation_tests.rs"]
 mod paired_host_operation_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "hub"))]
 #[path = "paired_fleet_standby_tests.rs"]
 mod paired_fleet_standby_tests;
 

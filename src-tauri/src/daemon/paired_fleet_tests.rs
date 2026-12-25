@@ -287,7 +287,7 @@ async fn a_lagging_desktop_subscriber_is_told_to_resync() {
 
 #[test]
 fn diff_remote_fleet_sessions_publishes_only_new_or_changed_paired_sessions() {
-    use ferryx_hub::supervisor::panel_contract::{
+    use ferryx_hub_proto::supervisor::panel_contract::{
         Attention, AttentionActivity, AttentionAxes, AttentionCompletion, AttentionDemand,
         AttentionOwnership, AttentionRead,
     };

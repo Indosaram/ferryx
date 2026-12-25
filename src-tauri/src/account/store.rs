@@ -526,6 +526,20 @@ pub fn lock_account_dir(dir: &Path) -> Result<File, String> {
     Ok(file)
 }
 
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
 /// Writes `value` owner-only (0600) through a synced temporary file and a rename. The temporary
 /// file is this write's own, so overlapping writes of one path never take each other's; the last
 /// rename wins. A caller that changes what it read holds a lock of its own across both.
@@ -536,8 +550,7 @@ pub(crate) fn write_private_json<T: Serialize>(path: &Path, value: &T) -> std::i
     let bytes = serde_json::to_vec_pretty(value)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     let temp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4().simple()));
-    let written = ferryx_hub::checkpoint_import::write_private_file(&temp, &bytes)
-        .and_then(|()| std::fs::rename(&temp, path));
+    let written = write_private_file(&temp, &bytes).and_then(|()| std::fs::rename(&temp, path));
     if written.is_err() {
         if let Err(error) = std::fs::remove_file(&temp) {
             if error.kind() != std::io::ErrorKind::NotFound {

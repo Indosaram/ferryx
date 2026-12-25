@@ -8285,12 +8285,14 @@ pub(crate) mod tests {
         raw.len() >= split + 4 + length
     }
 
+    #[cfg(feature = "hub")]
     #[tokio::test]
     async fn a_chat_turn_of_the_largest_size_crosses_the_relay_multiplexed() {
         send_largest_chat_turn(true).await;
     }
 
     /// The tunnel of one request, which stands in for the shared stream when that is unavailable.
+    #[cfg(feature = "hub")]
     #[tokio::test]
     async fn a_chat_turn_of_the_largest_size_crosses_the_relay_in_a_legacy_tunnel() {
         send_largest_chat_turn(false).await;
@@ -8299,6 +8301,7 @@ pub(crate) mod tests {
     /// Sends a supervisor chat turn of the largest size through a real relay inside the end-to-end
     /// session, with the code a paired client sends it with, and has the holder's real route
     /// answer it.
+    #[cfg(feature = "hub")]
     async fn send_largest_chat_turn(multiplexed: bool) {
         use crate::remote::auth::{DeviceAccessScope, DevicePermission};
         const MACHINE: &str = "e2e-machine";

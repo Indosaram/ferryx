@@ -84,29 +84,10 @@ pub struct SupervisorThread {
 /// Input to create a supervisor chat thread (or delegated child thread).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CreateThreadInput {
-    pub thread_id: Option<String>,
-    pub parent_thread_id: Option<String>,
-    pub title: Option<String>,
-    pub project_binding: Option<String>,
-    pub workspace_path: Option<String>,
-    /// Ignored: a thread is bound to its parent's host, else to this hub's installed machine id.
-    pub host_id: Option<String>,
-    pub harness_id: Option<String>,
-    pub model_override: Option<String>,
-    pub permission_mode: Option<PermissionMode>,
-}
-
-/// Query filter for listing supervisor chat threads.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ThreadListQuery {
-    pub project_binding: Option<String>,
-    pub parent_thread_id: Option<String>,
-    #[serde(default)]
-    pub top_level_only: bool,
-    pub limit: Option<usize>,
-}
+pub use ferryx_hub_proto::supervisor_chat::{
+    AttachmentRef, CreateThreadInput, SendTurnInput, ThreadListQuery, TurnAttachment,
+    MAX_TURN_IMAGES, MAX_TURN_IMAGE_BYTES, SEND_TURN_BODY_MAX,
+};
 
 /// One persisted turn in a supervisor chat thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,69 +141,7 @@ pub struct ThreadDetail {
 /// Input to send a user prompt turn to a supervisor chat thread.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SendTurnInput {
-    pub prompt: String,
-    /// The caller's idempotency key: the holder runs one `requestId` at most once and answers a
-    /// repeat with the stored result (`replayed: true`). An HTTP caller without one gets a
-    /// server-generated id.
-    #[serde(default)]
-    pub request_id: Option<String>,
-    pub harness_id: Option<String>,
-    pub model_override: Option<String>,
-    /// Reasoning effort for this reply, spelled as the model's `HarnessModel.efforts` lists it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effort_override: Option<String>,
-    pub permission_override: Option<PermissionMode>,
-    pub system_context: Option<String>,
-    pub host_id: Option<String>,
-    pub timeout_secs: Option<u64>,
-    #[serde(default = "default_recall_memories")]
-    pub recall_memories: bool,
-    /// Images for this reply: at most [`MAX_TURN_IMAGES`], each `image/*` and at most
-    /// [`MAX_TURN_IMAGE_BYTES`] decoded. The thread keeps only the prompt.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<TurnAttachment>,
-}
-
-/// Metadata reference to a staged chat attachment (contract frozen in Wave 0; disk staging in Wave 1).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AttachmentRef {
-    pub attachment_id: String,
-    pub media_type: String,
-    pub name: String,
-    pub size_bytes: u64,
-    pub sha256: String,
-}
-
-/// One image sent with a turn.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TurnAttachment {
-    /// The file name the sender picked it as; shown only, never used as a path.
-    pub name: String,
-    pub mime: String,
-    /// The image bytes, standard base64 without a `data:` prefix.
-    pub data: String,
-}
-
-impl std::fmt::Debug for TurnAttachment {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TurnAttachment")
-            .field("name", &self.name)
-            .field("mime", &self.mime)
-            .field("data_len", &self.data.len())
-            .finish()
-    }
-}
-
-/// Most images one turn carries.
-pub const MAX_TURN_IMAGES: usize = 8;
-/// Largest one image may be, decoded.
-pub const MAX_TURN_IMAGE_BYTES: usize = 10 * 1024 * 1024;
-/// Room a send-turn body needs: every image at its base64 size, plus the prompt and context.
-pub const SEND_TURN_BODY_MAX: usize =
-    MAX_TURN_IMAGES * MAX_TURN_IMAGE_BYTES.div_ceil(3) * 4 + 4 * 1024 * 1024;
+// `SendTurnInput`, `AttachmentRef`, `TurnAttachment`, and body-size constants are re-exported above.
 
 fn invalid(message: String) -> RequestFailure {
     RequestFailure::new("INVALID_REQUEST", message)

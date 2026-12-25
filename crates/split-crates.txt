@@ -13,3 +13,5 @@ crates/ferryx-terminal/Cargo.toml
 crates/ferryx-paired-host/Cargo.toml
 crates/ferryx-remote-core/Cargo.toml
 crates/ferryx-native-terminal/Cargo.toml
+crates/ferryx-hub-proto/Cargo.toml
+crates/ferryx-mail-proto/Cargo.toml

@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
-use ferryx_hub::supervisor::panel_contract::{
+use ferryx_hub_proto::supervisor::panel_contract::{
     AttentionGroup, FleetSession, HealthKind, SessionRef,
 };
 use tokio::sync::broadcast;

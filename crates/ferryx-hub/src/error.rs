@@ -46,6 +46,12 @@ pub enum HubError {
 
 pub type Result<T> = std::result::Result<T, HubError>;
 
+impl From<ferryx_hub_proto::ProtoError> for HubError {
+    fn from(error: ferryx_hub_proto::ProtoError) -> Self {
+        Self::Message(error.to_string())
+    }
+}
+
 /// Why a chat platform will never take a message, however often it is sent again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermanentRefusal {

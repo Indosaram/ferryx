@@ -144,8 +144,10 @@ pub async fn cmd_github_pr_view(
 /// A read that genuinely broke (a timeout, an oversized response, a rate limit, an unparseable
 /// answer) stays an `Err`: [`ferryx_hub::lane_pr_sync::sync`] counts it against the lane and the
 /// pass carries on to the next lane.
+#[cfg(feature = "hub")]
 pub struct GhPrSource;
 
+#[cfg(feature = "hub")]
 #[async_trait::async_trait]
 impl ferryx_hub::lanes::pull_request::PrSource for GhPrSource {
     async fn read(
@@ -201,6 +203,7 @@ impl ferryx_hub::lanes::pull_request::PrSource for GhPrSource {
 /// gone (`NotFound`). Everything else -- a timeout, an oversized response, a rate limit, a response
 /// that does not describe this branch -- stays a failure, because it may be true again in five
 /// minutes and should be visible while it is not.
+#[cfg(any(feature = "hub", test))]
 fn is_absent(error: &IpcError) -> bool {
     matches!(
         &error.code,
@@ -854,8 +857,8 @@ pub(crate) mod tests {
         let mut argv = vec!["gh".to_string()];
         argv.extend(gh_pr_view_args(&target("lane/ledger")));
         assert_eq!(
-            ferryx_hub::effect::classify_argv(&argv, None).effect,
-            ferryx_hub::effect::Effect::Read,
+            ferryx_hub_proto::effect::classify_argv(&argv, None).effect,
+            ferryx_hub_proto::effect::Effect::Read,
             "{argv:?}"
         );
         // The gate it must not reach: `pr merge` is VcsProtected, so this also proves the
@@ -867,8 +870,8 @@ pub(crate) mod tests {
             "12".to_string(),
         ];
         assert_eq!(
-            ferryx_hub::effect::classify_argv(&merging, None).effect,
-            ferryx_hub::effect::Effect::VcsProtected
+            ferryx_hub_proto::effect::classify_argv(&merging, None).effect,
+            ferryx_hub_proto::effect::Effect::VcsProtected
         );
     }
 

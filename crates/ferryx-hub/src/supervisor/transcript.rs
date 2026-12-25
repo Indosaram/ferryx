@@ -102,15 +102,7 @@ pub struct TranscriptMessage {
 /// The body of one converse request, as the gateway and the desktop send it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct ConverseInput {
-    pub text: String,
-    /// `@session` mentions: SessionRefs the owner's text addresses.
-    #[serde(default)]
-    pub mentions: Vec<String>,
-    pub request_id: String,
-    #[serde(default)]
-    pub question_id: Option<String>,
-}
+pub use ferryx_hub_proto::supervisor::ConverseInput;
 
 /// One turn of the supervisor's conversation for the app channel.
 #[async_trait]

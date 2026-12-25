@@ -1148,7 +1148,7 @@ async fn unix_exchange(server: &Arc<DaemonServer>, request: DaemonRequest) -> Da
 
 /// A recovery card answered over the owner socket for a session on another computer
 /// (`host_id: Some`): the scheduler answers it here, nothing is forwarded to the host.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "hub"))]
 #[tokio::test]
 async fn a_recovery_card_tap_for_a_paired_host_session_is_answered_locally() {
     let server = Arc::new(DaemonServer::new());
@@ -1806,7 +1806,7 @@ async fn peer_exchange(
     serde_json::from_str(line.trim()).unwrap()
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "hub"))]
 #[tokio::test]
 async fn daemon_advertises_supervisor_bots_v1_and_refuses_foreign_bot_with_holder_details() {
     let _guard = crate::hub_runtime::HOSTED_TEST_LOCK.lock().await;
@@ -1967,7 +1967,7 @@ async fn daemon_advertises_supervisor_bots_v1_and_refuses_foreign_bot_with_holde
     crate::hub_runtime::set_hosted_state_for_test(prev);
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "hub"))]
 #[tokio::test]
 async fn a_request_that_loses_its_bot_is_answered_not_hosted_on_the_wire() {
     let _guard = crate::hub_runtime::HOSTED_TEST_LOCK.lock().await;
@@ -2010,7 +2010,7 @@ fn a_daemon_request_refuses_an_explicit_null_supervisor_id() {
     assert!(serde_json::from_value::<DaemonRequest>(wire).is_err());
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "hub"))]
 #[tokio::test]
 async fn a_snapshot_or_panel_that_loses_its_bot_is_refused_on_the_wire() {
     use crate::daemon::protocol::SupervisorReadAction;
@@ -2055,6 +2055,7 @@ async fn a_snapshot_or_panel_that_loses_its_bot_is_refused_on_the_wire() {
 /// The supervisor panel is the deepest read. Polled in one piece on top of the connection loop it
 /// overflowed the 2 MB stack of a runtime thread, which ends the daemon and every session in it.
 /// The read alone fits half of that.
+#[cfg(feature = "hub")]
 #[test]
 fn the_deepest_supervisor_read_fits_a_small_stack() {
     use crate::daemon::protocol::SupervisorReadAction;

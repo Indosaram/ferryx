@@ -15,7 +15,7 @@
 //! the turn again cannot help, so it is the owner's.
 use std::path::Path;
 
-use ferryx_hub::supervisor::panel_contract::HealthKind;
+use ferryx_hub_proto::supervisor::panel_contract::HealthKind;
 use serde_json::Value;
 
 use super::history::read_reference_history_tail_file;

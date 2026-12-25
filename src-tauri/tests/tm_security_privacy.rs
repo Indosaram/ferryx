@@ -1110,6 +1110,7 @@ mod guard {
     }
 }
 
+#[cfg(feature = "hub")]
 #[test]
 fn spend_guard_refuses_account_switch_outside_chain_and_enforces_model_pins() {
     use ferryx_hub::spend_guard::{

@@ -21,14 +21,7 @@ const LIST_TIMEOUT: Duration = Duration::from_secs(5);
 static CONTROL: BotSlot<Arc<dyn AgentControl>> = BotSlot::new();
 static PAIRED: BotSlot<Arc<dyn PairedHosts>> = BotSlot::new();
 
-/// A paired host the daemon's fleet watcher follows, with its sessions.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct PairedHost {
-    pub host_id: String,
-    /// Contact with the host is lost: its sessions are the last ones heard from it.
-    pub stale: bool,
-    pub sessions: Vec<FleetSession>,
-}
+pub use ferryx_hub_proto::sessions::PairedHost;
 
 /// The paired hosts the daemon's fleet watcher follows, sessions or not, in host id order.
 pub trait PairedHosts: Send + Sync {

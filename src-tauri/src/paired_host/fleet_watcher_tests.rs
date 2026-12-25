@@ -1,5 +1,5 @@
 use super::*;
-use ferryx_hub::supervisor::panel_contract::{
+use ferryx_hub_proto::supervisor::panel_contract::{
     Attention, AttentionAxes, AttentionGroup, AttentionOwnership,
 };
 use serde_json::json;

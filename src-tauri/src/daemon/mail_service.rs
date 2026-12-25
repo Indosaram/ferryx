@@ -19,22 +19,26 @@
 //! talks to. The pane check and the store encryption narrow what a pane agent and an offline
 //! copy of the disk can do; they do not make same-user shell access safe.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
-
-use crate::browser::vault::keystore::{self, KeyStore};
 pub use ferryx_daemon_client::daemon::mail_service::{
     send_dedupe_key, MailStatus, MAIL_CAPABILITY,
 };
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 
-/// The keystore account of the mail store key.
-const KEY_ACCOUNT: &str = "ferryx-mail-store-key";
-
 /// Wire code of a mail method refused to a process inside a Ferryx pane.
 pub const MAIL_OWNER_ONLY: &str = "MAIL_OWNER_ONLY";
+
+#[cfg(feature = "mail")]
+mod enabled {
+    use super::*;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    use crate::browser::vault::keystore::{self, KeyStore};
+
+    /// The keystore account of the mail store key.
+    const KEY_ACCOUNT: &str = "ferryx-mail-store-key";
 
 /// Set once the backend opened; never set by a failure, so a later call retries.
 static OPENED: OnceLock<ferryx_mail::host::EventSender> = OnceLock::new();
@@ -355,17 +359,21 @@ pub fn owner_only_refusal(method: &str, reason: &str, peer: String) -> IpcError 
 /// Once the store exists, the hub's open is what brings sync and scheduled sends back after a
 /// daemon restart; a failed open (a keyring still locked at boot) is retried with
 /// [`ensure_open`]'s backoff.
+#[cfg(feature = "hub")]
 pub struct HubMailSource;
 
 /// Whether the store is open for the hub (see [`HubMailSource`]), opening an existing store.
+#[cfg(feature = "hub")]
 async fn hub_store_open() -> bool {
     open_if_configured().await
 }
 
+#[cfg(feature = "hub")]
 fn hub_error(error: impl std::fmt::Display) -> ferryx_hub::error::HubError {
     ferryx_hub::error::HubError::message(format!("mail backend: {error}"))
 }
 
+#[cfg(feature = "hub")]
 #[async_trait::async_trait]
 impl ferryx_hub::inbox_mail::MailSource for HubMailSource {
     async fn inbox_since(
@@ -750,3 +758,80 @@ mod tests {
         assert_eq!(retried["status"], "sent");
     }
 }
+} // mod enabled
+
+#[cfg(feature = "mail")]
+pub use enabled::*;
+
+#[cfg(not(feature = "mail"))]
+mod disabled {
+    use super::*;
+    use std::path::PathBuf;
+
+    pub const MAIL_FEATURE_NOT_COMPILED: &str = "MAIL_FEATURE_NOT_COMPILED";
+
+    fn not_compiled() -> IpcError {
+        IpcError::new(
+            IpcErrorCode::Custom(MAIL_FEATURE_NOT_COMPILED.into()),
+            "mail is not compiled in this build",
+        )
+    }
+
+    pub fn cached_attachment(_path: &str) -> Result<PathBuf, IpcError> {
+        Err(not_compiled())
+    }
+
+    pub async fn status() -> MailStatus {
+        MailStatus {
+            configured: false,
+            opened: false,
+        }
+    }
+
+    pub fn current_events() -> Option<tokio::sync::broadcast::Sender<ferryx_mail_proto::MailEvent>> {
+        None
+    }
+
+    pub async fn open_if_configured() -> bool {
+        false
+    }
+
+    pub async fn wait_until_opened() -> tokio::sync::broadcast::Sender<ferryx_mail_proto::MailEvent>
+    {
+        std::future::pending().await
+    }
+
+    pub async fn ensure_open(
+    ) -> Result<tokio::sync::broadcast::Sender<ferryx_mail_proto::MailEvent>, IpcError> {
+        Err(not_compiled())
+    }
+
+    pub async fn import_legacy(
+        _plain_copy: PathBuf,
+        _legacy_key: Vec<u8>,
+    ) -> Result<serde_json::Value, IpcError> {
+        Err(not_compiled())
+    }
+
+    pub fn owner_only_reason(_method: &str, _args: &serde_json::Value) -> Option<&'static str> {
+        None
+    }
+
+    pub fn owner_only_refusal(method: &str, reason: &str, peer: String) -> IpcError {
+        IpcError::new(
+            IpcErrorCode::Custom(MAIL_OWNER_ONLY.into()),
+            format!("{method} {reason}, which only the Ferryx app may do: {peer}"),
+        )
+        .with_details(serde_json::json!({ "method": method, "reason": reason }))
+    }
+
+    pub async fn call(
+        _method: &str,
+        _args: serde_json::Value,
+    ) -> Result<serde_json::Value, IpcError> {
+        Err(not_compiled())
+    }
+}
+
+#[cfg(not(feature = "mail"))]
+pub use disabled::*;

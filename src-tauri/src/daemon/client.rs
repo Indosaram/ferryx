@@ -6975,7 +6975,7 @@ mod turn_connection_tests {
                         _ if elsewhere && !forwarded && line.contains("\"work\"") => {
                             serde_json::to_value(DaemonResponse::Error {
                                 message: "hosted elsewhere".into(),
-                                code: Some(ferryx_hub::holder::SUPERVISOR_NOT_HOSTED.into()),
+                                code: Some(ferryx_hub_proto::holder::SUPERVISOR_NOT_HOSTED.into()),
                                 details: None,
                             })
                         }
@@ -7008,7 +7008,7 @@ mod turn_connection_tests {
     }
 
     async fn others_are_answered_during_a_send(elsewhere: bool) {
-        use ferryx_hub::supervisor_chat::ops::ChatOp;
+        use ferryx_hub_proto::supervisor_chat::ops::ChatOp;
         let root = tempfile::tempdir().unwrap();
         let socket = root.path().join("turn.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();

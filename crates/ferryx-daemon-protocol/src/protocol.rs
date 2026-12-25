@@ -501,9 +501,9 @@ pub enum SupervisorGoalAction {
     /// (or the defaults for a new contract) when omitted.
     Set {
         lane_key: String,
-        requirements: Vec<ferryx_hub::goals::contract::RequirementSpec>,
+        requirements: Vec<ferryx_hub_proto::goals::RequirementSpec>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        mode: Option<ferryx_hub::goals::GoalMode>,
+        mode: Option<ferryx_hub_proto::goals::GoalMode>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn_limit: Option<u32>,
     },
@@ -512,7 +512,7 @@ pub enum SupervisorGoalAction {
     },
     Mode {
         lane_key: String,
-        mode: ferryx_hub::goals::GoalMode,
+        mode: ferryx_hub_proto::goals::GoalMode,
     },
     /// Send the lane's proposal awaiting approval, once. Nothing awaiting is REQUEST_CONFLICT.
     Approve {
@@ -566,7 +566,7 @@ pub enum SupervisorDispatchAction {
         body: String,
         host_id: Option<String>,
         session_id: Option<String>,
-        work: Box<ferryx_hub::supervisor::admission::SubmitWork>,
+        work: Box<ferryx_hub_proto::supervisor::SubmitWork>,
     },
     /// The goal's state, binding and every dispatch with its receipts.
     Status { goal_id: String },

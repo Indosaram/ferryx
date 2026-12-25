@@ -33,12 +33,22 @@ fn main() -> std::process::ExitCode {
     // read as `<host=cloud> exec`. It is still a catalogued group, so `api describe cloud` and
     // the refusal of `ferryx <host> cloud` both know it.
     if args.get(1).map(String::as_str) == Some("cloud") {
-        match ferryx_lib::cloud_host::cli::parse_cloud_cli(&args) {
-            Ok(command) => std::process::exit(ferryx_lib::cloud_host::cli::run_cloud_cli(command)),
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(ferryx_lib::cloud_host::cli::EXIT_USAGE);
+        #[cfg(feature = "cloud-host")]
+        {
+            match ferryx_lib::cloud_host::cli::parse_cloud_cli(&args) {
+                Ok(command) => {
+                    std::process::exit(ferryx_lib::cloud_host::cli::run_cloud_cli(command))
+                }
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(ferryx_lib::cloud_host::cli::EXIT_USAGE);
+                }
             }
+        }
+        #[cfg(not(feature = "cloud-host"))]
+        {
+            eprintln!("CLOUD_HOST_FEATURE_NOT_COMPILED: cloud requires the cloud-host feature");
+            std::process::exit(2);
         }
     }
     // `vault` also dispatches by name and must run before the host prefix: `vault` is not a
@@ -80,16 +90,34 @@ fn main() -> std::process::ExitCode {
     }
     // Before the generic `supervisor` dispatch: `supervisor engine` has its own parser.
     if group == Some("supervisor") && args.get(2).is_some_and(|arg| arg == "engine") {
+        #[cfg(feature = "hub")]
         std::process::exit(ferryx_lib::cli::supervisor_engine::run_supervisor_engine_cli(&args));
+        #[cfg(not(feature = "hub"))]
+        {
+            eprintln!("HUB_FEATURE_NOT_COMPILED: supervisor requires the hub feature");
+            std::process::exit(2);
+        }
     }
     if group == Some("agents") {
         std::process::exit(ferryx_lib::agent_control::run_agents_cli(&args));
     }
     if group == Some("supervisor") {
+        #[cfg(feature = "hub")]
         std::process::exit(ferryx_lib::cli::supervisor_goal::run_supervisor_cli(&args));
+        #[cfg(not(feature = "hub"))]
+        {
+            eprintln!("HUB_FEATURE_NOT_COMPILED: supervisor requires the hub feature");
+            std::process::exit(2);
+        }
     }
     if group == Some("mail") {
+        #[cfg(feature = "mail")]
         std::process::exit(ferryx_lib::cli::mail::run_mail_cli(&args));
+        #[cfg(not(feature = "mail"))]
+        {
+            eprintln!("MAIL_FEATURE_NOT_COMPILED: mail requires the mail feature");
+            std::process::exit(2);
+        }
     }
     if group == Some("calendar") {
         std::process::exit(ferryx_lib::cli::calendar::run_calendar_cli(&args));

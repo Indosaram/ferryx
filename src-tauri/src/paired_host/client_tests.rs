@@ -583,7 +583,7 @@ async fn another_bots_memory_sync_to_a_host_without_bots_is_refused_peer_too_old
             access_scope: m::AccessScope::Machine,
             permission: m::Permission::Control,
             capabilities: vec![
-                crate::remote::server::supervisor_api::SUPERVISOR_MEMORY_SYNC_CAPABILITY.into(),
+                ferryx_daemon_client::remote::server::supervisor_api::SUPERVISOR_MEMORY_SYNC_CAPABILITY.into(),
             ],
             limits: m::Limits {
                 directory_entries: 1000,
@@ -633,7 +633,7 @@ async fn peer_memory_sync_route_refuses_bad_ids_and_default_runs_without_bots() 
         Arc,
     };
 
-    let overlong = "a".repeat(ferryx_hub::supervisor_home::MAX_SUPERVISOR_ID_LEN + 1);
+    let overlong = "a".repeat(ferryx_hub_proto::supervisor_home::MAX_SUPERVISOR_ID_LEN + 1);
     for bad in [
         json!(null),
         json!(123),
@@ -709,7 +709,7 @@ async fn peer_memory_sync_route_refuses_bad_ids_and_default_runs_without_bots() 
             access_scope: m::AccessScope::Machine,
             permission: m::Permission::Control,
             capabilities: vec![
-                crate::remote::server::supervisor_api::SUPERVISOR_MEMORY_SYNC_CAPABILITY.into(),
+                ferryx_daemon_client::remote::server::supervisor_api::SUPERVISOR_MEMORY_SYNC_CAPABILITY.into(),
             ],
             limits: m::Limits {
                 directory_entries: 1000,
@@ -2459,8 +2459,8 @@ async fn a_delivery_to_a_host_without_receipts_reaches_nothing_and_is_a_capabili
         "nothing was sent to the host, so nothing was typed"
     );
     assert_eq!(
-        ferryx_hub::agent_control::Delivery::from_error_code(Some(error.code.as_str())),
-        ferryx_hub::agent_control::Delivery::Unsupported {
+        ferryx_hub_proto::agent_control::Delivery::from_error_code(Some(error.code.as_str())),
+        ferryx_hub_proto::agent_control::Delivery::Unsupported {
             code: "PAIRED_HOST_CAPABILITY_UNAVAILABLE".into()
         }
     );
@@ -2926,7 +2926,7 @@ fn agent_control_codes_survive_remote_error_projection_without_leaking_prose() {
 #[test]
 fn supervisor_peer_operations_ride_end_to_end_only_peer_routes() {
     use crate::daemon::protocol::SupervisorReadAction;
-    let peer = crate::remote::server::supervisor_api::SUPERVISOR_PEER_CAPABILITY;
+    let peer = ferryx_daemon_client::remote::server::supervisor_api::SUPERVISOR_PEER_CAPABILITY;
     let read = Operation::SupervisorRead {
         request: SupervisorReadAction::Snapshot,
         supervisor_id: None,
@@ -3012,7 +3012,7 @@ fn every_supervisor_read_view_accepts_a_real_holder_panel() {
 /// memories of `MEMORY_CONTENT_MAX_BYTES` each.
 #[test]
 fn peer_memory_sync_and_chat_carry_a_full_page_and_a_full_recall() {
-    use ferryx_hub::sync::{EXCHANGE_BODY_MAX, EXCHANGE_PAGE_BYTES, MEMORY_CONTENT_MAX_BYTES};
+    use ferryx_hub_proto::sync::{EXCHANGE_BODY_MAX, EXCHANGE_PAGE_BYTES, MEMORY_CONTENT_MAX_BYTES};
     let pushed = "m".repeat(EXCHANGE_PAGE_BYTES);
     let sync = Operation::SupervisorPeerMemorySync {
         exchange: json!({ "fromMachineId": "mach-a", "pushed": [pushed], "pullSince": null }),
@@ -3037,7 +3037,7 @@ fn peer_memory_sync_and_chat_carry_a_full_page_and_a_full_recall() {
 /// and refused one byte past it before anything is sent.
 #[test]
 fn a_chat_turn_is_sent_up_to_the_holders_limit() {
-    let limit = ferryx_hub::supervisor_chat::SEND_TURN_BODY_MAX;
+    let limit = ferryx_hub_proto::supervisor_chat::SEND_TURN_BODY_MAX;
     let stamped = |image: usize| {
         let mut route = Operation::SupervisorPeerChat {
             op: json!({ "op": "sendTurn", "image": "x".repeat(image) }),

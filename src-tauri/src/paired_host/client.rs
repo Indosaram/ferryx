@@ -157,12 +157,12 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         // A supervisor wire code (the hub contract maps it to a status other than 500): a
         // standby's forwarded call reports the holder's typed refusal, not a generic one. Only
         // a code of the wire shape passes; the contract's prefix rules accept any suffix.
-        code if is_wire_code(code) && ferryx_hub::supervisor::request::status_for_code(code) != 500 => code,
+        code if is_wire_code(code) && ferryx_hub_proto::supervisor::status_for_code(code) != 500 => code,
         _ => "PAIRED_HOST_REMOTE_ERROR",
     };
     let mut details = serde_json::Map::new();
     // A standby refusal names the holder to switch to (machine id and label only).
-    if code == ferryx_hub::holder::SUPERVISOR_STANDBY {
+    if code == ferryx_hub_proto::holder::SUPERVISOR_STANDBY {
         for key in ["holderMachineId", "holderLabel"] {
             if let Some(value) = error.details.get(key).and_then(serde_json::Value::as_str) {
                 details.insert(key.into(), value.into());
@@ -2352,7 +2352,7 @@ impl MachineClient {
             &mut route,
             &request.operation,
             satisfies_capability(
-                crate::remote::server::supervisor_api::SUPERVISOR_AGENT_MEMORY_SYNC_CAPABILITY,
+                ferryx_daemon_client::remote::server::supervisor_api::SUPERVISOR_AGENT_MEMORY_SYNC_CAPABILITY,
             ),
         )?;
         // The stamped bot id made the body longer.

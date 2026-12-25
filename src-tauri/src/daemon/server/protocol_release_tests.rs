@@ -441,7 +441,7 @@ async fn unified_status_inbox_badge_e2e_body() {
     use crate::remote::machine_operation_journal::MachineOperationJournal;
     use crate::remote::reference_chat::types::ReferencePromptAnswer;
     use crate::remote::server::agent_control_service::handle;
-    use ferryx_hub::supervisor::panel_contract::{AttentionGroup, FleetSession, SessionRef};
+    use ferryx_hub_proto::supervisor::panel_contract::{AttentionGroup, FleetSession, SessionRef};
     use std::os::unix::fs::PermissionsExt;
 
     const APPROVAL_SCREEN: &str = include_str!(

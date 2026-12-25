@@ -39,9 +39,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use ferryx_hub::fleet::{merge_sessions, InventoryEntry};
-use ferryx_hub::sessions::live::PairedHost;
-use ferryx_hub::supervisor::panel_contract::{
+use ferryx_hub_proto::fleet::{merge_sessions, InventoryEntry};
+use ferryx_hub_proto::sessions::PairedHost;
+use ferryx_hub_proto::supervisor::panel_contract::{
     attention_group, AttentionActivity, AttentionCompletion, AttentionDemand, AttentionRead,
     FleetSession, SessionRef,
 };

@@ -243,7 +243,7 @@ async fn serve_mail_events(mut socket: WebSocket, passive: bool) {
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let resync = ferryx_mail::host::MailEvent::AccountsChanged {
+                        let resync = ferryx_mail_proto::MailEvent::AccountsChanged {
                             account_id: String::new(),
                         };
                         if let Ok(json) = serde_json::to_string(&resync) {

@@ -1247,12 +1247,12 @@ pub enum DaemonRequest {
         )]
         supervisor_id: Option<String>,
     },
-    /// One supervisor chat op (`ferryx_hub::supervisor_chat::ops::ChatOp`), run on the holder,
+    /// One supervisor chat op (`ferryx_hub_proto::supervisor_chat::ChatOp`), run on the holder,
     /// forwarded there from a standby, or queued in a standby's outbox. Gated by
     /// [`SUPERVISOR_CHAT_CAPABILITY`]; additive, so no protocol version bump.
     #[serde(rename = "supervisorChatV1", rename_all = "camelCase")]
     SupervisorChatV1 {
-        op: ferryx_hub::supervisor_chat::ops::ChatOp,
+        op: ferryx_hub_proto::supervisor_chat::ChatOp,
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -2746,7 +2746,7 @@ pub enum DaemonStreamMessage<'a> {
         incarnation: Option<Cow<'a, str>>,
     },
     /// One mail backend event, on a `SubscribeMail` stream.
-    Mail { event: ferryx_mail::host::MailEvent },
+    Mail { event: ferryx_mail_proto::MailEvent },
     #[serde(rename_all = "camelCase")]
     DagRunUpdated {
         workspace_id: Cow<'a, str>,
@@ -3555,8 +3555,7 @@ mod tests {
 
     #[test]
     fn every_supervisor_goal_action_round_trips_on_the_daemon_wire() {
-        use ferryx_hub::goals::contract::RequirementSpec;
-        use ferryx_hub::goals::GoalMode;
+        use ferryx_hub_proto::goals::{GoalMode, RequirementSpec};
         let requirement = RequirementSpec {
             id: "r1".into(),
             text: "tests pass".into(),
@@ -3909,7 +3908,7 @@ mod tests {
             serde_json::json!({"type": "mailOk", "value": []})
         );
         let frame = DaemonStreamMessage::Mail {
-            event: ferryx_mail::host::MailEvent::AccountsChanged {
+            event: ferryx_mail_proto::MailEvent::AccountsChanged {
                 account_id: "a".into(),
             },
         };
@@ -3931,7 +3930,7 @@ mod tests {
     #[test]
     fn newer_mail_event_kinds_ride_the_mail_frame_and_unknown_kinds_are_skippable() {
         let frame = DaemonStreamMessage::Mail {
-            event: ferryx_mail::host::MailEvent::Scheduler {
+            event: ferryx_mail_proto::MailEvent::Scheduler {
                 event: "sendLaterSent".into(),
                 item_id: "s1".into(),
                 account_id: Some("a".into()),
@@ -3952,7 +3951,7 @@ mod tests {
             frame
         );
         let sync = DaemonStreamMessage::Mail {
-            event: ferryx_mail::host::MailEvent::Sync {
+            event: ferryx_mail_proto::MailEvent::Sync {
                 account_id: "a".into(),
                 state: "started".into(),
                 error: None,
@@ -3964,7 +3963,7 @@ mod tests {
             sync
         );
         let failed = DaemonStreamMessage::Mail {
-            event: ferryx_mail::host::MailEvent::MutationFailed {
+            event: ferryx_mail_proto::MailEvent::MutationFailed {
                 account_id: "a".into(),
                 email_ids: vec!["e1".into()],
                 op: "move".into(),
@@ -4081,7 +4080,7 @@ mod tests {
         assert!(matches!(
             chat,
             DaemonRequest::SupervisorChatV1 {
-                op: ferryx_hub::supervisor_chat::ops::ChatOp::ThreadDetail { ref thread_id },
+                op: ferryx_hub_proto::supervisor_chat::ChatOp::ThreadDetail { ref thread_id },
                 ..
             } if thread_id == "thr-1"
         ));

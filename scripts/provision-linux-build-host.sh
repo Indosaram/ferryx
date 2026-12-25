@@ -172,6 +172,8 @@ fi
 "$HOME/.cargo/bin/rustup" default 1.100.1 >/dev/null
 # rust-objcopy for the bundled webrtc-audio-processing build (rust-toolchain.toml lists it too).
 "$HOME/.cargo/bin/rustup" component add --toolchain 1.100.1 llvm-tools >/dev/null
+# Static musl Linux targets for thin headless CLI artifacts (ferryx-cli-linux-amd64-headless, ferryx-cli-linux-arm64).
+"$HOME/.cargo/bin/rustup" target add --toolchain 1.100.1 x86_64-unknown-linux-musl aarch64-unknown-linux-musl >/dev/null
 # The installers only edit shell rc files, which a non-interactive SSH session never
 # sources; put the toolchains on this script's PATH explicitly.
 export PATH="$HOME/.cargo/bin:$PATH"

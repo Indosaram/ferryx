@@ -38,66 +38,10 @@ use super::{
 use crate::goals::contract::{contract_of, RequirementSpec};
 use crate::goals::types::{GoalError, GoalMode};
 
-/// `state_detail` prefix of a goal admitted on hold because its scope needs the owner.
-pub const SCOPE_NEEDS_OWNER: &str = "SCOPE_NEEDS_OWNER";
-/// Adoption refused at commit: the legacy lane still has a worker attached, a legacy turn
-/// pending or in flight, or a lane close removing its worktree. The legacy lane must stop
-/// first.
-pub const LEGACY_LANE_LIVE: &str = "LEGACY_LANE_LIVE";
-/// Adoption refused at commit: the legacy goal became stricter or changed its requirements,
-/// turn limit or turns used after the adoption read it. Adopting again takes the current terms.
-pub const LEGACY_TERMS_CHANGED: &str = "LEGACY_TERMS_CHANGED";
-/// Adoption refused: the legacy lane's goal loop is off, so it carries no autonomy to keep.
-pub const LEGACY_GOAL_OFF: &str = "LEGACY_GOAL_OFF";
-/// Submit refused: the owner's thread already has a goal that is not completed or cancelled.
-/// The follow-up belongs to that goal as a correction; the message names its id.
-pub const SUPERVISOR_GOAL_LIVE: &str = "SUPERVISOR_GOAL_LIVE";
-
-/// What a worker may do under a grant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OperationClass {
-    Edit,
-    Test,
-    /// A local commit. Pushing is [`OperationClass::Push`].
-    Commit,
-    Push,
-    Publish,
-    Spend,
-    Destructive,
-}
-
-impl OperationClass {
-    pub const ALL: &[OperationClass] = &[
-        OperationClass::Edit,
-        OperationClass::Test,
-        OperationClass::Commit,
-        OperationClass::Push,
-        OperationClass::Publish,
-        OperationClass::Spend,
-        OperationClass::Destructive,
-    ];
-
-    /// What an owner's natural-language execution request grants by itself. Push, publication,
-    /// spending and destructive changes always need an explicit owner choice.
-    pub const BASELINE: &[OperationClass] = &[
-        OperationClass::Edit,
-        OperationClass::Test,
-        OperationClass::Commit,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            OperationClass::Edit => "edit",
-            OperationClass::Test => "test",
-            OperationClass::Commit => "commit",
-            OperationClass::Push => "push",
-            OperationClass::Publish => "publish",
-            OperationClass::Spend => "spend",
-            OperationClass::Destructive => "destructive",
-        }
-    }
-}
+pub use ferryx_hub_proto::supervisor::{
+    AdoptSession, AdoptWork, OperationClass, SubmitWork, LEGACY_GOAL_OFF, LEGACY_LANE_LIVE,
+    LEGACY_TERMS_CHANGED, SCOPE_NEEDS_OWNER, SUPERVISOR_GOAL_LIVE,
+};
 
 /// Choices the owner made explicitly in the adapter (a picker, a button, a flag) for this one
 /// request. They are the only way to widen a grant beyond the baseline.
@@ -133,66 +77,7 @@ pub struct ActorContext {
     pub choices: OwnerChoices,
 }
 
-/// The model's `submit_work` arguments. Untrusted: they can narrow the work, never widen it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct SubmitWork {
-    #[serde(default)]
-    pub project_id: Option<String>,
-    #[serde(default)]
-    pub host_id: Option<String>,
-    #[serde(default)]
-    pub kind: Option<ExecutionKind>,
-    pub title: String,
-    /// The first worker instruction. The owner's verbatim request and the grant are appended.
-    pub instruction: String,
-    pub requirements: Vec<RequirementSpec>,
-    #[serde(default)]
-    pub cwd: Option<String>,
-    /// Operations the work needs. Only these can be granted, so an empty list is a read-only
-    /// request (no edit, test or commit). One outside the baseline and the owner's choices
-    /// holds the goal for the owner.
-    #[serde(default)]
-    pub operations: Vec<OperationClass>,
-    /// May lower the continuation budget, never raise it.
-    #[serde(default)]
-    pub turn_limit: Option<u32>,
-}
-
-/// An explicit adoption of one legacy lane. Nothing is revived without it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct AdoptWork {
-    pub lane_key: String,
-    #[serde(default)]
-    pub project_id: Option<String>,
-    #[serde(default)]
-    pub host_id: Option<String>,
-    /// Used only when the legacy lane has no goal contract of its own. Empty there means the
-    /// lane's own done check is the one requirement ([`adopt_work`]).
-    #[serde(default)]
-    pub requirements: Vec<RequirementSpec>,
-}
-
-/// An explicit adoption of one old channel session (a legacy Slack or Discord conversation) as
-/// one new goal contract. The session has no contract of its own, so the owner states the
-/// work; its transcript stays read-only and reaches the worker only as fenced untrusted
-/// context, never as an instruction and never as owner learning.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct AdoptSession {
-    pub session_key: String,
-    #[serde(default)]
-    pub project_id: Option<String>,
-    #[serde(default)]
-    pub host_id: Option<String>,
-    pub title: String,
-    pub instruction: String,
-    pub requirements: Vec<RequirementSpec>,
-    /// Operations the work needs; only the baseline is granted without an owner choice.
-    #[serde(default)]
-    pub operations: Vec<OperationClass>,
-}
+// `SubmitWork`, `AdoptWork`, `AdoptSession` are re-exported from `ferryx_hub_proto::supervisor`.
 
 /// Most recent messages of an adopted session the worker may read as context.
 pub const ADOPTED_HISTORY_MESSAGES: i64 = 20;

@@ -94,7 +94,7 @@ pub struct ParentWatchConfig {
 
 impl Default for ParentWatchConfig {
     fn default() -> Self {
-        let secs = ferryx_hub::supervisor::health::DEFAULT_STALL_SECS;
+        let secs = ferryx_hub_proto::supervisor::DEFAULT_STALL_SECS;
         Self {
             stall_after_ms: secs.saturating_mul(1000),
         }

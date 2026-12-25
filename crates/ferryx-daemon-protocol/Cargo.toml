@@ -11,7 +11,7 @@ publish = false
 # Same versions and features src-tauri already resolves.
 ferryx-agent-control-proto = { path = "../ferryx-agent-control-proto" }
 ferryx-foundation = { path = "../ferryx-foundation" }
-ferryx-hub = { path = "../ferryx-hub" }
+ferryx-hub-proto = { path = "../ferryx-hub-proto" }
 ferryx-remote-chat = { path = "../ferryx-remote-chat" }
 base64 = "0.23"
 bytes = "1.12"

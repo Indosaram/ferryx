@@ -13,13 +13,7 @@ use super::types::{GoalError, GoalMode, ProposalState, RequirementStatus, StopRe
 use crate::storage::now_rfc3339;
 use crate::storage::WriteTx;
 
-/// A requirement as the owner writes it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RequirementSpec {
-    pub id: String,
-    pub text: String,
-    pub verifier: String,
-}
+pub use ferryx_hub_proto::goals::RequirementSpec;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Requirement {

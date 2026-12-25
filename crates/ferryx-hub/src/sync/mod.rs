@@ -72,32 +72,7 @@ use crate::supervisor::memory_import::looks_like_secret;
 /// Visibility scope of a synced memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum MemoryScope {
-    AllProjects,
-    Project,
-    Thread,
-}
-
-impl MemoryScope {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::AllProjects => "all_projects",
-            Self::Project => "project",
-            Self::Thread => "thread",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Result<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "all_projects" | "all-projects" | "global" => Ok(Self::AllProjects),
-            "project" => Ok(Self::Project),
-            "thread" => Ok(Self::Thread),
-            other => Err(HubError::message(format!(
-                "unsupported memory scope: {other}"
-            ))),
-        }
-    }
-}
+pub use ferryx_hub_proto::sync::MemoryScope;
 
 /// One synced memory record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,16 +108,7 @@ pub struct MemoryWriteInput {
 /// Query filter for listing or FTS5-searching synced memories.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct MemoryQuery {
-    pub scope: Option<String>,
-    pub project_binding: Option<String>,
-    pub thread_id: Option<String>,
-    pub q: Option<String>,
-    pub since_revision: Option<i64>,
-    #[serde(default)]
-    pub include_deleted: bool,
-    pub limit: Option<usize>,
-}
+pub use ferryx_hub_proto::sync::MemoryQuery;
 
 /// Summary returned after merging remote memory deltas from a paired machine.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

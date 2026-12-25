@@ -83,27 +83,38 @@ impl DaemonServer {
         capabilities.push(crate::agent_control::AGENT_CONTROL_ACK_CAPABILITY.into());
         capabilities.push(crate::agent_control::AGENT_CONTROL_EPISODE_ACK_CAPABILITY.into());
         capabilities.push(crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY.into());
-        capabilities.push(crate::hub_runtime::SUPERVISOR_DISPATCH_CAPABILITY.into());
-        capabilities.push(crate::hub_runtime::SUPERVISOR_GOAL_CAPABILITY.into());
-        capabilities.push(crate::hub_runtime::SUPERVISOR_REQUEST_CAPABILITY.into());
-        capabilities.push(crate::hub_runtime::SUPERVISOR_READ_CAPABILITY.into());
+        #[cfg(feature = "hub")]
+        {
+            capabilities.push(crate::hub_runtime::SUPERVISOR_DISPATCH_CAPABILITY.into());
+            capabilities.push(crate::hub_runtime::SUPERVISOR_GOAL_CAPABILITY.into());
+            capabilities.push(crate::hub_runtime::SUPERVISOR_REQUEST_CAPABILITY.into());
+            capabilities.push(crate::hub_runtime::SUPERVISOR_READ_CAPABILITY.into());
+        }
         if is_local {
+            #[cfg(feature = "mail")]
             capabilities.push(crate::daemon::mail_service::MAIL_CAPABILITY.into());
             capabilities.push(crate::daemon::protocol::GRID_FRAMES_CAPABILITY.into());
         }
-        capabilities.push(crate::daemon::protocol::LANE_LIFECYCLE_CAPABILITY.into());
-        capabilities.push(crate::hub_runtime::SUPERVISOR_CONVERSE_CAPABILITY.into());
-        capabilities.push(crate::daemon::protocol::SUPERVISOR_CHAT_CAPABILITY.into());
-        capabilities.push(crate::hub_runtime::SUPERVISOR_SETUP_CAPABILITY.into());
+        #[cfg(feature = "hub")]
+        {
+            capabilities.push(crate::daemon::protocol::LANE_LIFECYCLE_CAPABILITY.into());
+            capabilities.push(crate::hub_runtime::SUPERVISOR_CONVERSE_CAPABILITY.into());
+            capabilities.push(crate::daemon::protocol::SUPERVISOR_CHAT_CAPABILITY.into());
+            capabilities.push(crate::hub_runtime::SUPERVISOR_SETUP_CAPABILITY.into());
+        }
         capabilities.push(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::PASTE_CANCEL_CAPABILITY.into());
-        capabilities.push(crate::hub_runtime::SUPERVISOR_ENGINE_CAPABILITY.into());
-        capabilities.push(crate::hub_runtime::SUPERVISOR_CONTROL_CAPABILITY.into());
+        #[cfg(feature = "hub")]
+        {
+            capabilities.push(crate::hub_runtime::SUPERVISOR_ENGINE_CAPABILITY.into());
+            capabilities.push(crate::hub_runtime::SUPERVISOR_CONTROL_CAPABILITY.into());
+        }
         capabilities.push(crate::daemon::protocol::AGENT_PROMPT_CAPABILITY.into());
         capabilities
             .push(crate::daemon::protocol::AGENT_PROMPT_RESOLVE_AMBIGUOUS_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::AGENT_LAUNCH_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::SETUP_COMMAND_CAPABILITY.into());
+        #[cfg(feature = "hub")]
         capabilities.push(crate::daemon::protocol::AGENT_MEMORY_BLOCK_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::CONTROL_STREAM_CAPABILITY.into());
