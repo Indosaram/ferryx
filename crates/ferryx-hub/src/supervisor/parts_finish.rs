@@ -20,6 +20,7 @@ use sqlx::SqlitePool;
 
 use super::autonomy_rules::{self, Action, Decision};
 use super::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
+use super::plan_parts::{parts_of, PartStatus};
 use super::{RunState, SupervisorError, SupervisorGoal, SupervisorRuntime};
 use crate::lanes::worktree::{git, git_raw};
 use crate::storage::now_rfc3339;
@@ -35,67 +36,6 @@ const REVIEW_ATTEMPTS: usize = 2;
 /// Stored failure prefix of a review that answered with defects.
 const DEFECTS: &str = "defects:";
 
-/// One part of a split goal.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Part {
-    pub goal_id: String,
-    pub key: String,
-    pub title: String,
-    pub state: RunState,
-    pub write_scope: Vec<String>,
-}
-
-/// The work parts of `parent_goal_id`, in plan order.
-pub async fn parts_of(
-    pool: &SqlitePool,
-    parent_goal_id: &str,
-) -> Result<Vec<Part>, SupervisorError> {
-    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
-        "SELECT p.child_goal_id, p.part_key, l.title, p.write_scope
-           FROM supervisor_goal_parts p
-           JOIN supervisor_goals g ON g.goal_id = p.child_goal_id
-           JOIN lanes l ON l.key = g.lane_key
-          WHERE p.parent_goal_id = ? AND p.role = 'work'
-          ORDER BY p.position, p.part_key",
-    )
-    .bind(parent_goal_id)
-    .fetch_all(pool)
-    .await?;
-    let mut parts = Vec::with_capacity(rows.len());
-    for (goal_id, key, title, write_scope) in rows {
-        let state = super::goal_of(pool, &goal_id)
-            .await?
-            .ok_or_else(|| SupervisorError::NotFound {
-                kind: "goal",
-                id: goal_id.clone(),
-            })?
-            .run_state;
-        let write_scope = serde_json::from_str(&write_scope)
-            .map_err(|error| SupervisorError::Invalid(format!("write scope of {key}: {error}")))?;
-        parts.push(Part {
-            goal_id,
-            key,
-            title,
-            state,
-            write_scope,
-        });
-    }
-    Ok(parts)
-}
-
-/// The parent of `goal_id`, when it is a part of a split goal.
-pub async fn parent_of(
-    pool: &SqlitePool,
-    goal_id: &str,
-) -> Result<Option<String>, SupervisorError> {
-    Ok(sqlx::query_scalar(
-        "SELECT parent_goal_id FROM supervisor_goal_parts WHERE child_goal_id = ?",
-    )
-    .bind(goal_id)
-    .fetch_optional(pool)
-    .await?)
-}
-
 /// The line a parent's report carries about its parts; `None` for a goal that was not split.
 pub async fn parts_summary(
     pool: &SqlitePool,
@@ -108,10 +48,10 @@ pub async fn parts_summary(
     let mut finished = Vec::new();
     let mut unfinished = Vec::new();
     for part in parts {
-        if part.state == RunState::Completed {
+        if part.run_state == RunState::Completed {
             finished.push(format!("{} ({})", part.key, part.title));
         } else {
-            unfinished.push(format!("{} ({}, {})", part.key, part.title, part.state));
+            unfinished.push(format!("{} ({}, {})", part.key, part.title, part.run_state));
         }
     }
     let list = |lines: Vec<String>| {
@@ -262,8 +202,8 @@ fn storage(error: impl std::fmt::Display) -> SupervisorError {
 /// The work parts ordered so each comes after the parts it waited on, otherwise in plan order.
 async fn dependency_order(
     pool: &SqlitePool,
-    parts: Vec<Part>,
-) -> Result<Vec<Part>, SupervisorError> {
+    parts: Vec<PartStatus>,
+) -> Result<Vec<PartStatus>, SupervisorError> {
     let ids: HashSet<String> = parts.iter().map(|part| part.goal_id.clone()).collect();
     let mut after: HashMap<String, Vec<String>> = HashMap::new();
     for part in &parts {
@@ -299,7 +239,7 @@ async fn dependency_order(
 /// change files but has no branch.
 async fn part_branches(
     pool: &SqlitePool,
-    parts: Vec<Part>,
+    parts: Vec<PartStatus>,
 ) -> Result<Result<Vec<String>, String>, SupervisorError> {
     let mut branches = Vec::new();
     for part in dependency_order(pool, parts).await? {
@@ -360,7 +300,7 @@ pub async fn integrate(
     }
     let failed: Vec<&str> = parts
         .iter()
-        .filter(|part| part.state == RunState::Cancelled)
+        .filter(|part| part.run_state == RunState::Cancelled)
         .map(|part| part.key.as_str())
         .collect();
     if !failed.is_empty() {
@@ -369,7 +309,7 @@ pub async fn integrate(
             failed.join(", ")
         )));
     }
-    if parts.iter().any(|part| part.state != RunState::Completed) {
+    if parts.iter().any(|part| part.run_state != RunState::Completed) {
         return Ok(Integration::Waiting);
     }
     let blocked = |why: String| Ok(Integration::Blocked(format!("INTEGRATION_BLOCKED: {why}")));
@@ -447,7 +387,7 @@ pub async fn completion_block(
     if parts.is_empty() {
         return Ok(None);
     }
-    if parts.iter().any(|part| part.state != RunState::Completed) {
+    if parts.iter().any(|part| part.run_state != RunState::Completed) {
         return Ok(Some("not every part is completed".into()));
     }
     let Some((tree, _)) = parent_tree(pool, &goal.lane_key).await? else {

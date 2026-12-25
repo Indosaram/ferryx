@@ -275,7 +275,7 @@ enum Origin {
 /// whose binding is gone, reports in the app transcript, which is always the owner's.
 async fn origin_of(pool: &SqlitePool, goal_id: &str) -> Result<Origin, SupervisorError> {
     // A part answers where the owner gave the whole command.
-    let parent = super::parts_finish::parent_of(pool, goal_id).await?;
+    let parent = super::plan_parts::parent_of(pool, goal_id).await?;
     let goal_id = parent.as_deref().unwrap_or(goal_id);
     let origin: Option<(String, String, Option<String>)> = sqlx::query_as(
         "SELECT source_adapter, source_message_id, channel_binding_id
@@ -339,7 +339,7 @@ pub async fn report_retry(
     attempt: u32,
 ) -> Result<bool, SupervisorError> {
     // A part's retries are progress, not something the owner asked to hear about.
-    if super::parts_finish::parent_of(pool, goal_id).await?.is_some() {
+    if super::plan_parts::parent_of(pool, goal_id).await?.is_some() {
         return Ok(false);
     }
     let key = retry_key(goal_id, attempt);
@@ -434,7 +434,7 @@ pub async fn report_settled(
     }
     // A finished part is reported by its parent; a part that needs the owner still asks him.
     if goal.run_state == RunState::Completed
-        && super::parts_finish::parent_of(pool, goal_id).await?.is_some()
+        && super::plan_parts::parent_of(pool, goal_id).await?.is_some()
     {
         return Ok(false);
     }

@@ -786,7 +786,7 @@ impl CompletionDriver {
         &self,
         goal: &SupervisorGoal,
     ) -> Result<Option<Verification>, SupervisorError> {
-        if parts_finish::parts_of(&self.pool, &goal.goal_id)
+        if super::plan_parts::parts_of(&self.pool, &goal.goal_id)
             .await?
             .is_empty()
         {

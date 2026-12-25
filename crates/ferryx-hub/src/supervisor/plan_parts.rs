@@ -16,6 +16,7 @@ use uuid::Uuid;
 use super::admission::{worker_instruction, AdmissionError, OperationClass};
 use super::app_work::{requirements_from_call, MissingCheck};
 use super::orchestration::PlanPart;
+use super::run_queue::request_harness;
 use super::{
     admit_in_tx, after_settle, goal_of, grant_json, insert_goal, insert_wait, lane_key_for,
     Admission, AdmitRequest, AdmitTerms, RunState, SupervisorError, SupervisorGoal,
@@ -23,9 +24,6 @@ use super::{
 };
 use crate::goals::contract::RequirementSpec;
 use crate::storage::{now_rfc3339, WriteTx};
-
-/// `hub_meta` key prefix of the harness a part asked for.
-const HARNESS_KEY: &str = "supervisor_part_harness:";
 
 /// Why a plan was refused. Nothing was stored.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -311,12 +309,7 @@ pub async fn submit_plan(
         .await
         .map_err(SupervisorError::Sql)?;
         if let Some(harness) = &child.part.harness {
-            sqlx::query("INSERT INTO hub_meta(key, value) VALUES(?, ?)")
-                .bind(format!("{HARNESS_KEY}{goal_id}"))
-                .bind(harness)
-                .execute(&mut *tx)
-                .await
-                .map_err(SupervisorError::Sql)?;
+            request_harness(&mut tx, &goal_id, harness, "").await?;
         }
     }
     let supervisor_id = &parent.supervisor_id;
@@ -428,7 +421,8 @@ pub struct PartStatus {
     pub after: Vec<String>,
     pub write_scope: Vec<String>,
     pub role: String,
-    /// The harness the plan asked for; the hub's default when absent.
+    /// The harness of the part's latest run, or the one the plan asked for; absent until the hub
+    /// picks its default.
     pub harness: Option<String>,
 }
 
@@ -450,15 +444,16 @@ pub async fn parts_of(
 ) -> Result<Vec<PartStatus>, SupervisorError> {
     let rows: Vec<PartRow> = sqlx::query_as(
         "SELECT p.child_goal_id, p.part_key, l.title, g.run_state, g.state_detail, p.write_scope,
-                p.role, m.value
+                p.role,
+                (SELECT r.harness_id FROM supervisor_goal_runs r
+                  WHERE r.goal_id = p.child_goal_id AND r.harness_id <> ''
+                  ORDER BY r.attempt DESC LIMIT 1)
            FROM supervisor_goal_parts p
            JOIN supervisor_goals g ON g.goal_id = p.child_goal_id
            JOIN lanes l ON l.key = g.lane_key
-           LEFT JOIN hub_meta m ON m.key = ?2 || p.child_goal_id
-          WHERE p.parent_goal_id = ?1 ORDER BY p.position",
+          WHERE p.parent_goal_id = ? ORDER BY p.position",
     )
     .bind(parent_goal_id)
-    .bind(HARNESS_KEY)
     .fetch_all(pool)
     .await?;
     let waits: Vec<(String, String)> = sqlx::query_as(
@@ -495,17 +490,6 @@ pub async fn parts_of(
             },
         )
         .collect()
-}
-
-/// The harness a part asked for, for whoever starts its run.
-pub async fn part_harness(
-    pool: &SqlitePool,
-    goal_id: &str,
-) -> Result<Option<String>, SupervisorError> {
-    Ok(sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
-        .bind(format!("{HARNESS_KEY}{goal_id}"))
-        .fetch_optional(pool)
-        .await?)
 }
 
 /// The parts of `parent_goal_id` that have not ended, as goals.

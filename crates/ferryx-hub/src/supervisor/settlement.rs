@@ -399,7 +399,7 @@ pub async fn reject_claim(
     let line =
         format!("{SETTLE_REFUSED}: the done claim was refused: {detail}. Sent back to the worker.");
     // A part's refusals are progress; its parent reports once.
-    if super::parts_finish::parent_of(pool, &goal.goal_id)
+    if super::plan_parts::parent_of(pool, &goal.goal_id)
         .await?
         .is_none()
     {
