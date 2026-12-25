@@ -67,6 +67,8 @@ export const FCM_EXTENSION_FILE = {
   template: "android-templates/FerryxMessagingService.kt",
   target: "app/src/main/java/com/ferryx/mobile/FerryxMessagingService.kt",
 };
+// Newest release of the 4.4 line; the plugin the app/build.gradle.kts guard applies.
+export const GOOGLE_SERVICES_CLASSPATH = "com.google.gms:google-services:4.4.4";
 export const FIREBASE_MESSAGING_DEPENDENCY = "com.google.firebase:firebase-messaging:24.1.0";
 export const POST_PROMOTED_NOTIFICATIONS_PERMISSION = "android.permission.POST_PROMOTED_NOTIFICATIONS";
 // Release builds allow cleartext only to the loopback preview listener; debug builds keep the
@@ -83,6 +85,19 @@ function replaceRequired(source, pattern, replacement, label) {
 
 export function patchAgp(source) {
   return replaceRequired(source, /com\.android\.tools\.build:gradle:[^"\s]+/, `com.android.tools.build:gradle:${AGP_VERSION}`, "AGP classpath");
+}
+
+/**
+ * Root build.gradle.kts: put the Google Services plugin on the build script classpath, where the
+ * app/build.gradle.kts guard's `apply(plugin = "com.google.gms.google-services")` finds it. Idempotent.
+ */
+export function patchGoogleServicesClasspath(source) {
+  return replaceRequired(
+    source,
+    /^([ \t]*)(classpath\("com\.android\.tools\.build:gradle:[^"\s]+"\))(?:\s*classpath\("com\.google\.gms:google-services:[^"\s]+"\))?/m,
+    `$1$2\n$1classpath("${GOOGLE_SERVICES_CLASSPATH}")`,
+    "AGP classpath",
+  );
 }
 
 export function patchGradleWrapper(source) {
