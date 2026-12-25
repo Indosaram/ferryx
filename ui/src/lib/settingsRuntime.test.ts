@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { StrictMode, createElement } from "react";
 
-import { act, render } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const terminalIpc = vi.hoisted(() => ({
@@ -29,6 +29,7 @@ vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({ onThemeChanged: async () => () => undefined }),
 }));
 
+import { AppearanceSection } from "../components/settings/AppearanceSection";
 import {
   APPEARANCE_SETTINGS_EVENT,
   _resetNativeOsThemeForTest,
@@ -813,6 +814,27 @@ describe("OS system accent color sync", () => {
     for (const prop of accentProps) {
       expect(style.getPropertyValue(prop)).toBe("");
     }
+  });
+
+  it("shows the refreshed accent in open appearance settings", async () => {
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    terminalIpc.getPlatformAccent.mockResolvedValue({ hex: "#2563eb", source: "macos-control-accent" });
+    saveAppearanceSettings({ syncSystemAccent: true });
+    installSettingsRuntimeBridge();
+    render(createElement(AppearanceSection));
+    await flushMicrotasks();
+    expect(screen.getByText("#2563eb")).toBeTruthy();
+
+    terminalIpc.getPlatformAccent.mockResolvedValue({ hex: "#facc15", source: "kdeglobals" });
+    act(() => { window.dispatchEvent(new Event("focus")); });
+    await flushMicrotasks();
+    expect(screen.getByText("#facc15")).toBeTruthy();
+    expect(screen.getByText("kdeglobals")).toBeTruthy();
+    expect(screen.queryByText("#2563eb")).toBeNull();
+
+    act(() => { saveAppearanceSettings({ syncSystemAccent: false }); });
+    expect(screen.queryByText("#facc15")).toBeNull();
+    cleanup();
   });
 
   it.each(["missing", "unreadable"])("gives the custom theme its own accent back when the OS accent becomes %s", async (outcome) => {

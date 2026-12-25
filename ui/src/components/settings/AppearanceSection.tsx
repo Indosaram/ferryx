@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState, useSyncExternalStore } from "react";
 import { Copy, FileUp, Image as ImageIcon, Palette, Pencil, Plus, RotateCcw, Sparkles } from "lucide-react";
 
 import {
@@ -35,7 +35,8 @@ import {
   loadThemeBackgroundRecord,
   useThemeBackgroundStoreVersion,
 } from "../../lib/themeBackgroundStore";
-import { getPlatformAccent, isTauriRuntime, saveSupervisorTranscriptFile, type PlatformAccent } from "../../lib/tauri";
+import { getSystemAccent, subscribeSystemAccent } from "../../lib/settingsRuntimeBridge";
+import { isTauriRuntime, saveSupervisorTranscriptFile } from "../../lib/tauri";
 import {
   Select,
   SelectContent,
@@ -60,26 +61,7 @@ export function AppearanceSection() {
   const { settings, invalidThemes, updateSettings, resetSettings } = useAppearanceSettings();
   const resolvedTheme = useResolvedTheme(settings.theme);
   const tauriRuntime = isTauriRuntime();
-  const [systemAccent, setSystemAccent] = useState<PlatformAccent | null>(null);
-
-  useEffect(() => {
-    if (!settings.syncSystemAccent || !tauriRuntime) {
-      setSystemAccent(null);
-      return;
-    }
-    let cancelled = false;
-    void Promise.resolve(getPlatformAccent()).then(
-      (accent) => {
-        if (!cancelled) setSystemAccent(accent);
-      },
-      () => {
-        if (!cancelled) setSystemAccent({ hex: null, source: "none" });
-      },
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [settings.syncSystemAccent, tauriRuntime]);
+  const systemAccent = useSyncExternalStore(subscribeSystemAccent, getSystemAccent, getSystemAccent);
 
   const accentDescription = !tauriRuntime
     ? "Available in the Ferryx desktop app to match your OS accent color."
