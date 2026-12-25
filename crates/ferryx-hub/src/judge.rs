@@ -568,9 +568,9 @@ pub type ScriptedAnswer = Arc<dyn Fn(Purpose, &str, &[&str]) -> String + Send + 
 enum FallbackModel {
     /// Given explicitly ([`Judge::with_fallback`]), or none.
     Set(Option<Arc<dyn crate::lanes::kibitzer::ModelTurn>>),
-    /// The hub's configured model ([`crate::meta::mhc_supervisor::configured_model`], else
-    /// [`default_fallback`]), resolved on first use: the decision reads the hub env file, which
-    /// happens on the blocking pool rather than where the judge is built.
+    /// The hub's configured model: the supervisor core of this process when one runs
+    /// ([`crate::supervisor::core_model::configured_model`]), else [`default_fallback`], which
+    /// is resolved on first use because it reads the hub env file.
     Configured(Arc<tokio::sync::OnceCell<Option<Arc<dyn crate::lanes::kibitzer::ModelTurn>>>>),
 }
 
@@ -750,18 +750,19 @@ impl Judge {
         }
     }
 
-    /// The fallback model; a configured one is resolved once, on first use.
+    /// The fallback model. A core that started after this judge was built is used from then on.
     async fn fallback_model(&self) -> Option<Arc<dyn crate::lanes::kibitzer::ModelTurn>> {
         match &self.fallback {
             FallbackModel::Set(model) => model.clone(),
-            FallbackModel::Configured(cell) => cell
-                .get_or_init(|| async {
-                    crate::meta::mhc_supervisor::configured_model()
+            FallbackModel::Configured(cell) => {
+                match crate::supervisor::core_model::configured_model() {
+                    Some(core) => Some(core),
+                    None => cell
+                        .get_or_init(|| async { default_fallback() })
                         .await
-                        .or_else(default_fallback)
-                })
-                .await
-                .clone(),
+                        .clone(),
+                }
+            }
         }
     }
 

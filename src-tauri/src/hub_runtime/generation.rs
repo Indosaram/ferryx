@@ -60,6 +60,8 @@ pub(super) fn telegram_owner_to_serve(token_present: bool, owner: Option<&str>) 
 
 #[cfg(any(feature = "hub-telegram", test))]
 pub(super) const TELEGRAM_OWNER_KEY: &str = "FERRYX_HUB_TELEGRAM_OWNER";
+const KIBITZER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+const BRIEF_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2 * 60);
 
 /// `config_owner` is the hub config's owner as the daemon opened it.
 pub(super) async fn telegram_setup(config_owner: Option<String>) -> TelegramSetup {
@@ -1151,28 +1153,33 @@ pub(super) async fn spawn_generation(
     {
         let pool = launch.hub.pool.clone();
         let (owner, fallback) = (lead_owner.clone(), lead_fallback.clone());
-        let binary = ferryx_hub::meta::supervisor::mhc_bin();
-        let kibitzer_mhc = mhc_supervisor.clone();
         tasks.push(ferryx_foundation::task::spawn(
             ferryx_hub::running_bot::carry(async move {
                 let lead = ferryx_hub::lanes::lead::resolve(&pool, &owner, &fallback).await;
                 if let Err(error) = ferryx_hub::lanes::kibitzer::ensure_lead(&pool, &lead).await {
                     tracing::warn!(%error, %lead, "kibitzer lead was not registered");
                 }
-                // With the mhc supervisor configured it is the only model; there is no fallback.
-                let model: std::sync::Arc<dyn ferryx_hub::lanes::kibitzer::ModelTurn> =
-                    match kibitzer_mhc {
-                        Some(runtime) => std::sync::Arc::new(runtime.model()),
-                        None => {
-                            std::sync::Arc::new(ferryx_hub::meta::backend::RpcModel::new(binary))
-                        }
-                    };
                 loop {
-                    match ferryx_hub::lanes::kibitzer::evaluate(&pool, &lead, model.as_ref()).await
-                    {
-                        Ok(true) => tracing::info!(%lead, "kibitzer filed a digest topic"),
-                        Ok(false) => {}
-                        Err(error) => tracing::warn!(%error, %lead, "kibitzer evaluation failed"),
+                    // The supervisor core is the only model; there is no fallback.
+                    match ferryx_hub::supervisor::core_agent::installed() {
+                        Some(core) => {
+                            let model = ferryx_hub::supervisor::core_model::CoreModel::new(
+                                core,
+                                KIBITZER_DEADLINE,
+                            );
+                            match ferryx_hub::lanes::kibitzer::evaluate(&pool, &lead, &model).await
+                            {
+                                Ok(true) => tracing::info!(%lead, "kibitzer filed a digest topic"),
+                                Ok(false) => {}
+                                Err(error) => {
+                                    tracing::warn!(%error, %lead, "kibitzer evaluation failed")
+                                }
+                            }
+                        }
+                        None => tracing::warn!(
+                            %lead,
+                            "kibitzer evaluation skipped: the supervisor core is not running"
+                        ),
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(5 * 60)).await;
                 }
@@ -1274,9 +1281,9 @@ pub(super) async fn spawn_generation(
         let pool = launch.hub.pool.clone();
         let secretary_supervisor = Arc::clone(&supervisor);
         let home = launch.hub.owner_session().storage_key();
-        let phraser = mhc_supervisor.as_ref().map(|runtime| {
+        let phraser = ferryx_hub::supervisor::core_agent::installed().map(|core| {
             Arc::new(ferryx_hub::secretary::brief::ModelPhraser(Arc::new(
-                runtime.model(),
+                ferryx_hub::supervisor::core_model::CoreModel::new(core, BRIEF_DEADLINE),
             ))) as Arc<dyn ferryx_hub::secretary::brief::BriefPhraser>
         });
         let brief_engine = core_conversation();

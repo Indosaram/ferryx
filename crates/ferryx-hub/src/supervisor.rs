@@ -952,6 +952,7 @@ pub mod autonomy_rules;
 pub mod changes;
 pub mod completion;
 pub mod core_agent;
+pub mod core_model;
 pub mod core_tools;
 pub mod core_watch;
 pub mod cutover;
