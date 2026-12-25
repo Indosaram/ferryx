@@ -9,12 +9,13 @@ pub use cancel::CancelTurnResult;
 pub use ops::CHAT_ATTACHMENTS_NOT_QUEUEABLE;
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Notify};
 
 use crate::error::{HubError, Result};
 use crate::harness::{
@@ -39,7 +40,7 @@ pub fn chat_bus() -> &'static broadcast::Sender<ChatStreamEvent> {
 }
 
 /// Real-time event broadcast to SSE subscribers of a supervisor chat thread. `event_type` is
-/// `thread_created`, `turn_user`, `turn_assistant` or `turn_error`.
+/// `thread_created`, `turn_user`, `turn_assistant`, `turn_cancelled`, or `turn_error`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatStreamEvent {
@@ -47,6 +48,8 @@ pub struct ChatStreamEvent {
     pub thread_id: String,
     pub parent_thread_id: Option<String>,
     pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_turn_id: Option<String>,
     pub role: Option<String>,
     pub content: Option<String>,
     pub stamp_id: Option<String>,
@@ -124,6 +127,12 @@ pub struct SupervisorTurn {
     /// answer was lost finds it here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// Tool calls observed while this turn executed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ops::SupervisorToolCall>,
+    /// True when this turn failed or was cancelled and should be excluded from future prompt history.
+    #[serde(default)]
+    pub failure_note: bool,
 }
 
 /// Compact summary of a delegated child thread folded under its parent thread.
@@ -329,6 +338,82 @@ fn row_to_thread(row: ThreadRow) -> Result<SupervisorThread> {
     })
 }
 
+/// Grace period added on top of a turn's `timeout_secs` before a `running` turn is projected or
+/// reaped as stale.
+pub const STALE_TURN_GRACE_SECS: i64 = 60;
+/// Default timeout budget when a legacy `running` row has `timeout_secs IS NULL`.
+pub const STALE_TURN_DEFAULT_TIMEOUT_SECS: i64 = 600;
+/// Error recorded when a stale `running` turn is reaped or projected as failed.
+pub const STALE_TURN_ERROR: &str = "turn timed out without settling";
+
+/// Pure read-time stale projection for a persisted turn row.
+///
+/// A `running` turn older than `timeout_secs.unwrap_or(600) + 60` seconds at `now` is projected as
+/// `"error"` so dead turns never appear stuck running forever.
+pub fn effective_turn_status(
+    status: &str,
+    created_at: &str,
+    timeout_secs: Option<i64>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> &'static str {
+    match status {
+        "completed" => "completed",
+        "cancelled" => "cancelled",
+        "error" => "error",
+        "running" => {
+            let budget = timeout_secs
+                .filter(|&secs| secs > 0)
+                .unwrap_or(STALE_TURN_DEFAULT_TIMEOUT_SECS)
+                .saturating_add(STALE_TURN_GRACE_SECS);
+            if let Ok(started) = chrono::DateTime::parse_from_rfc3339(created_at) {
+                let elapsed = now
+                    .signed_duration_since(started.with_timezone(&chrono::Utc))
+                    .num_seconds();
+                if elapsed > budget {
+                    return "error";
+                }
+            }
+            "running"
+        }
+        _ => "error",
+    }
+}
+
+/// Sweeps orphaned `running` turns whose age exceeds `COALESCE(timeout_secs, 600) + 60` seconds
+/// and that are not actively in flight in this process.
+pub async fn reap_stale_turns(pool: &SqlitePool) -> std::result::Result<u64, RequestFailure> {
+    let now = now_rfc3339();
+    let sweep = async {
+        let mut tx = pool.begin_write().await?;
+        let live =
+            serde_json::to_string(&in_flight_request_ids()).unwrap_or_else(|_| "[]".to_owned());
+        let reaped = sqlx::query(
+            "UPDATE supervisor_chat_turns
+                SET status = 'error',
+                    error = COALESCE(error, ?),
+                    failure_note = 1
+              WHERE status = 'running'
+                AND (julianday(?) - julianday(created_at)) * 86400.0
+                    > COALESCE(timeout_secs, ?) + ?
+                AND (request_id IS NULL
+                     OR request_id NOT IN (SELECT value FROM json_each(?)))",
+        )
+        .bind(STALE_TURN_ERROR)
+        .bind(&now)
+        .bind(STALE_TURN_DEFAULT_TIMEOUT_SECS)
+        .bind(STALE_TURN_GRACE_SECS)
+        .bind(live)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok::<u64, sqlx::Error>(reaped)
+    };
+    sweep
+        .await
+        .map_err(|error| hub_failure(HubError::from(error)))
+}
+
 type TurnRow = (
     String,
     String,
@@ -340,23 +425,56 @@ type TurnRow = (
     Option<i64>,
     Option<String>,
     String,
+    i64,
+    Option<String>,
+    Option<i64>,
 );
 
-fn row_to_turn(row: TurnRow, stamp: Option<RuntimeStamp>) -> SupervisorTurn {
+fn row_to_turn_at(
+    row: TurnRow,
+    stamp: Option<RuntimeStamp>,
+    project: Option<(chrono::DateTime<chrono::Utc>, bool)>,
+) -> SupervisorTurn {
+    let tool_calls: Vec<ops::SupervisorToolCall> = row
+        .11
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default();
+    let mut status = row.4;
+    let mut error = row.8;
+    let mut failure_note = row.10 != 0;
+    if let Some((now, is_live)) = project {
+        if !is_live && status == "running" {
+            let projected = effective_turn_status(&status, &row.9, row.12, now);
+            if projected != "running" {
+                status = projected.to_owned();
+                if error.is_none() {
+                    error = Some(STALE_TURN_ERROR.to_owned());
+                }
+                failure_note = true;
+            }
+        }
+    }
     SupervisorTurn {
         turn_id: row.0,
         thread_id: row.1,
         role: row.2,
         content: row.3,
-        status: row.4,
+        status,
         stamp_id: row.5,
         stamp,
         recalled_memory_ids: serde_json::from_str(&row.6).unwrap_or_default(),
         duration_ms: row.7.map(|v| v.max(0) as u64),
-        error: row.8,
+        error,
         created_at: row.9,
         request_id: None,
+        tool_calls,
+        failure_note,
     }
+}
+
+fn row_to_turn(row: TurnRow, stamp: Option<RuntimeStamp>) -> SupervisorTurn {
+    row_to_turn_at(row, stamp, None)
 }
 
 /// Creates a new supervisor chat thread (or delegated child thread when `parent_thread_id` is set).
@@ -577,20 +695,38 @@ pub async fn get_thread_detail(pool: &SqlitePool, thread_id: &str) -> Result<Opt
 
     let turn_rows: Vec<TurnRow> = sqlx::query_as(
         "SELECT turn_id, thread_id, role, content, status, stamp_id,
-                recalled_memory_ids_json, duration_ms, error, created_at
+                recalled_memory_ids_json, duration_ms, error, created_at,
+                failure_note, tool_calls_json, timeout_secs
            FROM supervisor_chat_turns
           WHERE thread_id = ?
-          ORDER BY created_at ASC",
+          ORDER BY created_at ASC, rowid ASC",
     )
     .bind(thread_id)
     .fetch_all(pool)
     .await?;
 
+    let sent: Vec<(String, String)> = sqlx::query_as(
+        "SELECT turn_id, request_id FROM supervisor_chat_turns
+          WHERE thread_id = ? AND request_id IS NOT NULL",
+    )
+    .bind(thread_id)
+    .fetch_all(pool)
+    .await?;
+    let mut sent: std::collections::HashMap<String, String> = sent.into_iter().collect();
+    let live_ids: std::collections::HashSet<String> = in_flight_request_ids().into_iter().collect();
+    let now = chrono::Utc::now();
+
     let turns: Vec<SupervisorTurn> = turn_rows
         .into_iter()
         .map(|row| {
             let stamp = row.5.as_deref().and_then(|sid| stamp_map.get(sid)).cloned();
-            row_to_turn(row, stamp)
+            let request_id = sent.remove(&row.0);
+            let is_live = request_id
+                .as_deref()
+                .is_some_and(|rid| live_ids.contains(rid));
+            let mut turn = row_to_turn_at(row, stamp, Some((now, is_live)));
+            turn.request_id = request_id;
+            turn
         })
         .collect();
 
@@ -622,22 +758,6 @@ pub async fn get_thread_detail(pool: &SqlitePool, thread_id: &str) -> Result<Opt
         })
         .collect();
 
-    let sent: Vec<(String, String)> = sqlx::query_as(
-        "SELECT turn_id, request_id FROM supervisor_chat_turns
-          WHERE thread_id = ? AND request_id IS NOT NULL",
-    )
-    .bind(thread_id)
-    .fetch_all(pool)
-    .await?;
-    let mut sent: std::collections::HashMap<String, String> = sent.into_iter().collect();
-    let turns = turns
-        .into_iter()
-        .map(|turn| SupervisorTurn {
-            request_id: sent.remove(&turn.turn_id),
-            ..turn
-        })
-        .collect();
-
     Ok(Some(ThreadDetail {
         thread,
         turns,
@@ -645,7 +765,112 @@ pub async fn get_thread_detail(pool: &SqlitePool, thread_id: &str) -> Result<Opt
     }))
 }
 
-fn format_memory_context(memories: &[SyncedMemory], extra: Option<&str>) -> Option<String> {
+/// Maximum number of sanitized prior turns injected into stateless/switched/post-cancel turns.
+pub const MAX_PRIOR_HISTORY_TURNS: usize = 24;
+
+/// One persisted prior turn loaded for conversation history reconstruction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PriorTurnRow {
+    pub role: String,
+    pub content: String,
+    pub status: String,
+    pub failure_note: bool,
+    pub harness_id: Option<String>,
+}
+
+/// One sanitized `(role, content)` message ready to inject as prior conversation history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SanitizedTurn {
+    pub role: String,
+    pub content: String,
+}
+
+/// Pure prior-turn sanitizer:
+/// 1. Drops rows marked `failure_note = true`, running rows, and empty failed/cancelled rows.
+/// 2. Slices to the last `max_turns` rows.
+/// 3. Drops leading non-`user` rows so history starts on a `user` boundary.
+/// 4. Coalesces adjacent `user` turns with `"\n\n"`.
+pub fn sanitize_turn_history(rows: &[PriorTurnRow], max_turns: usize) -> Vec<SanitizedTurn> {
+    if max_turns == 0 {
+        return Vec::new();
+    }
+    let filtered: Vec<SanitizedTurn> = rows
+        .iter()
+        .filter(|row| {
+            if row.failure_note || row.status == "running" {
+                return false;
+            }
+            let trimmed = row.content.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            matches!(row.role.as_str(), "user" | "assistant")
+        })
+        .map(|row| SanitizedTurn {
+            role: row.role.clone(),
+            content: row.content.trim().to_owned(),
+        })
+        .collect();
+
+    let start = filtered.len().saturating_sub(max_turns);
+    let slice = &filtered[start..];
+    let Some(first_user) = slice.iter().position(|turn| turn.role == "user") else {
+        return Vec::new();
+    };
+    let mut out: Vec<SanitizedTurn> = Vec::with_capacity(slice.len() - first_user);
+    for turn in &slice[first_user..] {
+        if turn.role == "user" {
+            if let Some(prev) = out.last_mut().filter(|prev| prev.role == "user") {
+                prev.content.push_str("\n\n");
+                prev.content.push_str(&turn.content);
+                continue;
+            }
+        }
+        out.push(turn.clone());
+    }
+    out
+}
+
+async fn load_prior_turns(
+    pool: &SqlitePool,
+    thread_id: &str,
+    exclude_turn_id: &str,
+) -> std::result::Result<Vec<PriorTurnRow>, RequestFailure> {
+    type PriorRow = (String, String, String, i64, Option<String>);
+    let rows: Vec<PriorRow> = sqlx::query_as(
+        "SELECT t.role, t.content, t.status, t.failure_note,
+                COALESCE(s.harness_id, t.harness_id)
+           FROM supervisor_chat_turns t
+           LEFT JOIN supervisor_runtime_stamps s ON s.stamp_id = t.stamp_id
+          WHERE t.thread_id = ?
+            AND t.turn_id != ?
+          ORDER BY t.created_at ASC, t.rowid ASC",
+    )
+    .bind(thread_id)
+    .bind(exclude_turn_id)
+    .fetch_all(pool)
+    .await
+    .map_err(storage_failure)?;
+
+    Ok(rows
+        .into_iter()
+        .map(
+            |(role, content, status, failure_note, harness_id)| PriorTurnRow {
+                role,
+                content,
+                status,
+                failure_note: failure_note != 0,
+                harness_id,
+            },
+        )
+        .collect())
+}
+
+fn format_turn_context(
+    memories: &[SyncedMemory],
+    prior_history: &[SanitizedTurn],
+    extra: Option<&str>,
+) -> Option<String> {
     let mut sections = Vec::new();
     if !memories.is_empty() {
         let mut buf = String::from("[SUPERVISOR_MEMORY_CONTEXT]\n");
@@ -653,6 +878,14 @@ fn format_memory_context(memories: &[SyncedMemory], extra: Option<&str>) -> Opti
             buf.push_str(&format!("- ({}) {}\n", mem.scope.as_str(), mem.content));
         }
         buf.push_str("[/SUPERVISOR_MEMORY_CONTEXT]");
+        sections.push(buf);
+    }
+    if !prior_history.is_empty() {
+        let mut buf = String::from("[PRIOR_CONVERSATION_HISTORY]\n");
+        for turn in prior_history {
+            buf.push_str(&format!("{}: {}\n", turn.role, turn.content));
+        }
+        buf.push_str("[/PRIOR_CONVERSATION_HISTORY]");
         sections.push(buf);
     }
     if let Some(ctx) = extra.map(str::trim).filter(|s| !s.is_empty()) {
@@ -671,7 +904,7 @@ fn format_memory_context(memories: &[SyncedMemory], extra: Option<&str>) -> Opti
 ///    is answered from the stored turn (`replayed: true`), or TURN_IN_PROGRESS while it runs.
 /// 3. Persists the user turn as `running`, appends a synced session event, recalls memories.
 /// 4. Re-checks the lease, runs the harness, then stores the assistant turn and marks the user
-///    turn `completed` (or `error` with the harness failure). A turn is never run twice.
+///    turn `completed`, `cancelled`, or `error`. A turn is never run twice.
 ///
 /// `RuntimeStamp.hostId` and every session event's `originHostId` are the installed machine id
 /// ([`ops::installed_machine_id`]); `SendTurnInput.host_id` does not decide them.
@@ -680,8 +913,22 @@ pub async fn send_turn(
     pool: &SqlitePool,
     memory: &MemoryStore,
     thread_id: &str,
+    input: SendTurnInput,
+    origin_machine_id: &str,
+) -> std::result::Result<SendTurnResult, RequestFailure> {
+    send_turn_for_caller(pool, memory, thread_id, input, origin_machine_id, false).await
+}
+
+/// Internal entry point used by [`ops::run_op`] so [`ops::ChatCaller::Webhook`] enforces
+/// `PermissionMode::Supervised`, sets `tainted = true`, and is the sole caller permitted to use
+/// the reserved `"webhook:"` `requestId` prefix.
+pub(super) async fn send_turn_for_caller(
+    pool: &SqlitePool,
+    memory: &MemoryStore,
+    thread_id: &str,
     mut input: SendTurnInput,
     origin_machine_id: &str,
+    is_webhook: bool,
 ) -> std::result::Result<SendTurnResult, RequestFailure> {
     ops::require_holder()?;
     let request_id = input
@@ -691,6 +938,15 @@ pub async fn send_turn(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| format!("req-{}", uuid::Uuid::new_v4()));
+    if !is_webhook && request_id.starts_with("webhook:") {
+        return Err(RequestFailure::new(
+            "INVALID_REQUEST",
+            "requestId prefix 'webhook:' is reserved for inbound webhooks",
+        ));
+    }
+    if is_webhook {
+        input.permission_override = Some(PermissionMode::Supervised);
+    }
     let prompt = input.prompt.trim().to_owned();
     if prompt.is_empty() {
         return Err(RequestFailure::new(
@@ -713,12 +969,34 @@ pub async fn send_turn(
             RequestFailure::new("NOT_FOUND", format!("thread not found: {thread_id}"))
         })?;
 
+    let effective_harness_id = input
+        .harness_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&thread.harness_id)
+        .to_owned();
+    let timeout = input
+        .timeout_secs
+        .map(|s| Duration::from_secs(s.clamp(1, 600)))
+        .unwrap_or(DEFAULT_TURN_TIMEOUT);
+    let timeout_secs = timeout.as_secs() as i64;
+
     let in_flight = InFlight::enter(&request_id);
-    let user_turn =
-        match claim_request(pool, &thread, &request_id, &prompt, origin_machine_id).await? {
-            Claim::Inserted(turn) => *turn,
-            Claim::Existing(row) => return replay(pool, thread_id, &request_id, *row).await,
-        };
+    let user_turn = match claim_request(
+        pool,
+        &thread,
+        &request_id,
+        &prompt,
+        origin_machine_id,
+        &effective_harness_id,
+        timeout_secs,
+    )
+    .await?
+    {
+        Claim::Inserted(turn) => *turn,
+        Claim::Existing(row) => return replay(pool, thread_id, &request_id, *row).await,
+    };
     // The claimed turn runs in its own task, so a caller that goes away (a dropped HTTP
     // connection, a cancelled IPC call) detaches from it instead of stranding it `running`.
     let pool = pool.clone();
@@ -735,7 +1013,13 @@ pub async fn send_turn(
             &thread,
             &request_id,
             user_turn,
-            ClaimedSend { input, images },
+            ClaimedSend {
+                input,
+                images,
+                effective_harness_id,
+                timeout,
+                tainted: is_webhook,
+            },
             &origin_machine_id,
         )
         .await;
@@ -786,30 +1070,95 @@ async fn settle_turn_task(
     }
 }
 
+/// Per-bot barrier tracking in-flight supervisor chat turns so generation teardown can await
+/// graceful cancellation and SQLite commit before aborting event forwarders or closing SQLite.
+#[derive(Default)]
+struct ChatTurnDrain {
+    active: AtomicUsize,
+    zero: Notify,
+}
+
+impl ChatTurnDrain {
+    fn enter(&self) {
+        self.active.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn leave(&self) {
+        let prev = self.active.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 {
+            self.zero.notify_waiters();
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    async fn wait_until_empty(&self, timeout: Duration) -> bool {
+        if self.count() == 0 {
+            return true;
+        }
+        tokio::time::timeout(timeout, async {
+            loop {
+                let notified = self.zero.notified();
+                if self.count() == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+}
+
+static CHAT_TURN_DRAIN: crate::running_bot::BotSlot<Arc<ChatTurnDrain>> =
+    crate::running_bot::BotSlot::new();
+
+fn current_drain() -> Arc<ChatTurnDrain> {
+    CHAT_TURN_DRAIN.with(Arc::clone)
+}
+
+/// Waits up to `timeout` for every in-flight supervisor chat turn of the active bot to finish
+/// settling and persisting. Returns `true` when all turns drained, `false` on timeout.
+pub async fn drain_in_flight_turns(timeout: Duration) -> bool {
+    current_drain().wait_until_empty(timeout).await
+}
+
 /// `requestId`s whose turn a task of this process claimed and has not settled yet. A generation
 /// opening in the same process leaves these turns alone ([`ops::fail_interrupted_turns`]).
 static IN_FLIGHT: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
 
 /// Marks one `requestId` in flight until dropped. Entered before the claim's write transaction,
 /// so a sweep that holds the write lock sees every claimed turn that is still being run.
-struct InFlight(String);
+struct InFlight {
+    request_id: String,
+    drain: Arc<ChatTurnDrain>,
+}
 
 impl InFlight {
     fn enter(request_id: &str) -> Self {
+        let drain = current_drain();
+        drain.enter();
         *in_flight_ids().entry(request_id.to_owned()).or_default() += 1;
-        Self(request_id.to_owned())
+        Self {
+            request_id: request_id.to_owned(),
+            drain,
+        }
     }
 }
 
 impl Drop for InFlight {
     fn drop(&mut self) {
         let mut ids = in_flight_ids();
-        if let Some(count) = ids.get_mut(&self.0) {
+        if let Some(count) = ids.get_mut(&self.request_id) {
             *count -= 1;
             if *count == 0 {
-                ids.remove(&self.0);
+                ids.remove(&self.request_id);
             }
         }
+        drop(ids);
+        self.drain.leave();
     }
 }
 
@@ -835,11 +1184,14 @@ async fn claim_request(
     request_id: &str,
     prompt: &str,
     origin_machine_id: &str,
+    harness_id: &str,
+    timeout_secs: i64,
 ) -> std::result::Result<Claim, RequestFailure> {
     let mut tx = pool.begin_write().await.map_err(storage_failure)?;
     let existing: Option<TurnRow> = sqlx::query_as(
         "SELECT turn_id, thread_id, role, content, status, stamp_id,
-                recalled_memory_ids_json, duration_ms, error, created_at
+                recalled_memory_ids_json, duration_ms, error, created_at,
+                failure_note, tool_calls_json, timeout_secs
            FROM supervisor_chat_turns
           WHERE request_id = ? AND role = 'user'",
     )
@@ -856,8 +1208,9 @@ async fn claim_request(
     sqlx::query(
         "INSERT INTO supervisor_chat_turns
             (turn_id, thread_id, role, content, status, stamp_id, recalled_memory_ids_json,
-             duration_ms, error, created_at, request_id, origin_machine_id)
-         VALUES (?, ?, 'user', ?, 'running', NULL, '[]', NULL, NULL, ?, ?, ?)",
+             duration_ms, error, created_at, request_id, origin_machine_id,
+             harness_id, timeout_secs)
+         VALUES (?, ?, 'user', ?, 'running', NULL, '[]', NULL, NULL, ?, ?, ?, ?, ?)",
     )
     .bind(&turn_id)
     .bind(&thread.thread_id)
@@ -865,6 +1218,8 @@ async fn claim_request(
     .bind(&created_at)
     .bind(request_id)
     .bind(origin_machine_id)
+    .bind(harness_id)
+    .bind(timeout_secs)
     .execute(&mut *tx)
     .await
     .map_err(storage_failure)?;
@@ -889,6 +1244,8 @@ async fn claim_request(
         error: None,
         created_at,
         request_id: None,
+        tool_calls: Vec::new(),
+        failure_note: false,
     })))
 }
 
@@ -912,6 +1269,7 @@ async fn replay(
     let status = match user_turn.status.as_str() {
         "completed" => TurnStatus::Completed,
         "error" => TurnStatus::Error,
+        "cancelled" => TurnStatus::Cancelled,
         _ => {
             return Err(RequestFailure::new(
                 ops::TURN_IN_PROGRESS,
@@ -921,7 +1279,8 @@ async fn replay(
     };
     let assistant_row: Option<TurnRow> = sqlx::query_as(
         "SELECT turn_id, thread_id, role, content, status, stamp_id,
-                recalled_memory_ids_json, duration_ms, error, created_at
+                recalled_memory_ids_json, duration_ms, error, created_at,
+                failure_note, tool_calls_json, timeout_secs
            FROM supervisor_chat_turns
           WHERE request_id = ? AND role = 'assistant'
           ORDER BY created_at DESC, rowid DESC
@@ -960,14 +1319,17 @@ async fn replay(
 /// The stored error of a turn its owner stopped (`cancelTurn`).
 pub const TURN_STOPPED: &str = "Stopped before it finished.";
 
-/// A claimed send: its input and the images decoded from its attachments.
+/// A claimed send: its input, decoded images, and hoisted execution parameters.
 struct ClaimedSend {
     input: SendTurnInput,
     images: Vec<TurnImage>,
+    effective_harness_id: String,
+    timeout: Duration,
+    tainted: bool,
 }
 
-/// Everything after the claim: session event, memory recall, the lease re-check, the harness and
-/// the stored outcome.
+/// Everything after the claim: session event, memory recall, history sanitization, the lease
+/// re-check, streaming harness execution with cooperative cancellation, and persisted outcome.
 async fn run_claimed_turn(
     pool: &SqlitePool,
     memory: &MemoryStore,
@@ -977,9 +1339,17 @@ async fn run_claimed_turn(
     send: ClaimedSend,
     origin_machine_id: &str,
 ) -> std::result::Result<SendTurnResult, RequestFailure> {
-    let ClaimedSend { input, images } = send;
+    let ClaimedSend {
+        input,
+        images,
+        effective_harness_id,
+        timeout,
+        tainted,
+    } = send;
     let thread_id = thread.thread_id.as_str();
     let running = cancel::RunningTurn::enter(thread_id, request_id);
+    let assistant_turn_id = format!("turn-{}", uuid::Uuid::new_v4());
+    cancel::stream_replay_store().begin_setting_up(thread_id, request_id, &assistant_turn_id);
     let machine_id = ops::installed_machine_id();
     let prompt = user_turn.content.clone();
 
@@ -1025,24 +1395,49 @@ async fn run_claimed_turn(
     let recalled_ids_json =
         serde_json::to_string(&recalled_ids).unwrap_or_else(|_| "[]".to_owned());
 
-    let effective_harness_id = input
-        .harness_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&thread.harness_id)
-        .to_owned();
     let effective_model = input
         .model_override
         .clone()
         .or_else(|| thread.model_override.clone());
     let effective_permission = input.permission_override.unwrap_or(thread.permission_mode);
-    let system_context = format_memory_context(&recalled_memories, input.system_context.as_deref());
-    let assistant_turn_id = format!("turn-{}", uuid::Uuid::new_v4());
-    let timeout = input
-        .timeout_secs
-        .map(|s| Duration::from_secs(s.clamp(1, 600)))
-        .unwrap_or(DEFAULT_TURN_TIMEOUT);
+    let timeout_secs = timeout.as_secs() as i64;
+
+    let prior_rows = load_prior_turns(pool, thread_id, &user_turn.turn_id).await?;
+    let prior_history = if prior_rows.is_empty() {
+        Vec::new()
+    } else {
+        let profile = harness::get_harness(pool, &effective_harness_id)
+            .await
+            .map_err(hub_failure)?;
+        let retained_mhc = profile.as_ref().is_some_and(|p| {
+            harness::will_use_retained_mhc(
+                p,
+                effective_model.as_deref(),
+                thread.workspace_path.as_deref(),
+                effective_permission,
+                !images.is_empty(),
+            )
+        });
+        let harness_switched = prior_rows
+            .iter()
+            .rev()
+            .find(|row| row.role == "assistant" && row.harness_id.is_some())
+            .and_then(|row| row.harness_id.as_deref())
+            .is_some_and(|prev_hid| prev_hid != effective_harness_id);
+        let prev_cancelled = prior_rows
+            .last()
+            .is_some_and(|row| row.status == "cancelled");
+        if !retained_mhc || harness_switched || prev_cancelled {
+            sanitize_turn_history(&prior_rows, MAX_PRIOR_HISTORY_TURNS)
+        } else {
+            Vec::new()
+        }
+    };
+    let system_context = format_turn_context(
+        &recalled_memories,
+        &prior_history,
+        input.system_context.as_deref(),
+    );
 
     if let Err(standby) = ops::require_holder() {
         finish_with_error(
@@ -1051,17 +1446,84 @@ async fn run_claimed_turn(
             request_id,
             user_turn,
             LEASE_LOST_BEFORE_EXECUTION,
+            Some(&assistant_turn_id),
         )
         .await?;
         return Err(standby);
     }
 
-    let turn = harness::execute_turn(
+    let cancel_handle = running.handle();
+    if !cancel_handle.is_cancelled() {
+        cancel::emit_activity_changed(
+            thread_id,
+            &assistant_turn_id,
+            ops::ActivityState::Thinking,
+            None,
+        );
+    }
+
+    let next_seq = Arc::new(AtomicU64::new(1));
+    let on_event: Arc<dyn Fn(harness::HarnessStreamEvent) + Send + Sync> = {
+        let tid = thread_id.to_owned();
+        let aid = assistant_turn_id.clone();
+        let rid = request_id.to_owned();
+        let seq_counter = Arc::clone(&next_seq);
+        Arc::new(move |ev| match ev {
+            harness::HarnessStreamEvent::TextDelta(delta) => {
+                if !delta.is_empty() {
+                    let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+                    cancel::emit_turn_delta(&tid, &aid, &rid, delta, seq);
+                }
+            }
+            harness::HarnessStreamEvent::Activity { state, label } => {
+                cancel::emit_activity_changed(&tid, &aid, state, label);
+            }
+            harness::HarnessStreamEvent::ToolStart {
+                call_id,
+                name,
+                summary,
+            } => {
+                let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+                cancel::emit_activity_changed(
+                    &tid,
+                    &aid,
+                    ops::ActivityState::RunningTool,
+                    Some(name.clone()),
+                );
+                cancel::emit_tool_call_updated(
+                    &tid, &aid, &rid, call_id, name, "running", summary, None, seq,
+                );
+            }
+            harness::HarnessStreamEvent::ToolEnd {
+                call_id,
+                name,
+                ok,
+                summary,
+            } => {
+                let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+                let status = if ok { "completed" } else { "error" };
+                cancel::emit_tool_call_updated(
+                    &tid,
+                    &aid,
+                    &rid,
+                    call_id,
+                    name,
+                    status,
+                    summary,
+                    Some(ok),
+                    seq,
+                );
+            }
+        })
+    };
+
+    let outcome = harness::execute_turn_with_control(
         pool,
         &effective_harness_id,
         HarnessTurnRequest {
             thread_id: thread_id.to_owned(),
             turn_id: assistant_turn_id.clone(),
+            request_id: Some(request_id.to_owned()),
             prompt: prompt.clone(),
             system_context,
             model_override: effective_model,
@@ -1071,23 +1533,298 @@ async fn run_claimed_turn(
             host_id: machine_id.clone(),
             timeout,
             images,
+            tainted,
         },
-    );
-    // A stop drops the harness turn, which ends its whole process tree.
-    let outcome = tokio::select! {
-        biased;
-        () = running.stopped() => Err(HubError::message(TURN_STOPPED)),
-        outcome = turn => outcome,
-    };
-    // From here the reply is stored: a later stop answers that the turn is finished.
-    drop(running);
-    let output = match outcome {
-        Ok(output) => output,
+        cancel_handle,
+        crate::supervisor::SupervisorRuntime::current().generation_cancel_rx(),
+        on_event,
+    )
+    .await;
+
+    match outcome {
+        Ok(harness::TurnExecutionOutcome::Completed(output)) => {
+            // From here the reply is stored: a later stop answers that the turn is finished.
+            drop(running);
+            let assistant_created_at = now_rfc3339();
+            let tool_calls_json = if output.tool_calls.is_empty() {
+                None
+            } else {
+                serde_json::to_string(&output.tool_calls).ok()
+            };
+            {
+                let mut tx = pool.begin_write().await.map_err(storage_failure)?;
+                sqlx::query(
+                    "INSERT INTO supervisor_chat_turns
+                        (turn_id, thread_id, role, content, status, stamp_id,
+                         recalled_memory_ids_json, duration_ms, error, created_at,
+                         request_id, origin_machine_id, harness_id, failure_note,
+                         timeout_secs, tool_calls_json)
+                     VALUES (?, ?, 'assistant', ?, 'completed', ?, ?, ?, NULL, ?, ?, ?, ?, 0, ?, ?)",
+                )
+                .bind(&assistant_turn_id)
+                .bind(thread_id)
+                .bind(&output.reply)
+                .bind(&output.stamp.stamp_id)
+                .bind(&recalled_ids_json)
+                .bind(output.duration_ms as i64)
+                .bind(&assistant_created_at)
+                .bind(request_id)
+                .bind(&machine_id)
+                .bind(&effective_harness_id)
+                .bind(timeout_secs)
+                .bind(&tool_calls_json)
+                .execute(&mut *tx)
+                .await
+                .map_err(storage_failure)?;
+                sqlx::query(
+                    "UPDATE supervisor_chat_turns SET status = 'completed'
+                      WHERE turn_id = ? AND status = 'running'",
+                )
+                .bind(&user_turn.turn_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(storage_failure)?;
+                sqlx::query(
+                    "UPDATE supervisor_chat_threads SET updated_at = ? WHERE thread_id = ?",
+                )
+                .bind(&assistant_created_at)
+                .bind(thread_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(storage_failure)?;
+                tx.commit().await.map_err(storage_failure)?;
+            }
+
+            let stamp_value = serde_json::to_value(&output.stamp).ok();
+            let session_evt = sync::append_session_event(
+                pool,
+                SessionEventInput {
+                    event_id: None,
+                    thread_id: thread_id.to_owned(),
+                    parent_thread_id: thread.parent_thread_id.clone(),
+                    origin_host_id: machine_id,
+                    role: "assistant".to_owned(),
+                    content: output.reply.clone(),
+                    runtime_stamp: stamp_value,
+                },
+            )
+            .await
+            .map_err(hub_failure)?;
+
+            // Persist-Before-Clear: emit Idle and clear replay stream phase ONLY after DB commit.
+            cancel::emit_activity_changed(
+                thread_id,
+                &assistant_turn_id,
+                ops::ActivityState::Idle,
+                None,
+            );
+            cancel::stream_replay_store().finish_after_persist(
+                thread_id,
+                Some(ops::ChatEvent::TurnAssistant {
+                    thread_id: thread_id.to_owned(),
+                    parent_thread_id: thread.parent_thread_id.clone(),
+                    turn_id: assistant_turn_id.clone(),
+                    request_id: Some(request_id.to_owned()),
+                    content: Some(output.reply.clone()),
+                    stamp_id: Some(output.stamp.stamp_id.clone()),
+                    created_at: assistant_created_at.clone(),
+                }),
+            );
+
+            let _ = chat_bus().send(ChatStreamEvent {
+                event_type: "turn_assistant".to_owned(),
+                thread_id: thread_id.to_owned(),
+                parent_thread_id: thread.parent_thread_id.clone(),
+                turn_id: Some(assistant_turn_id.clone()),
+                assistant_turn_id: Some(assistant_turn_id.clone()),
+                role: Some("assistant".to_owned()),
+                content: Some(output.reply.clone()),
+                stamp_id: Some(output.stamp.stamp_id.clone()),
+                created_at: assistant_created_at.clone(),
+                request_id: Some(request_id.to_owned()),
+                ..ChatStreamEvent::default()
+            });
+
+            let user_turn = SupervisorTurn {
+                status: TurnStatus::Completed.as_str().to_owned(),
+                ..user_turn
+            };
+            let assistant_turn = SupervisorTurn {
+                turn_id: assistant_turn_id,
+                thread_id: thread_id.to_owned(),
+                role: "assistant".to_owned(),
+                content: output.reply,
+                status: TurnStatus::Completed.as_str().to_owned(),
+                stamp_id: Some(output.stamp.stamp_id.clone()),
+                stamp: Some(output.stamp.clone()),
+                recalled_memory_ids: recalled_ids,
+                duration_ms: Some(output.duration_ms),
+                error: None,
+                created_at: assistant_created_at,
+                request_id: None,
+                tool_calls: output.tool_calls,
+                failure_note: false,
+            };
+
+            Ok(SendTurnResult {
+                thread_id: thread_id.to_owned(),
+                request_id: request_id.to_owned(),
+                status: TurnStatus::Completed,
+                replayed: false,
+                user_turn,
+                assistant_turn: Some(assistant_turn),
+                stamp: Some(output.stamp),
+                error: None,
+                recalled_memories,
+                session_event_id: Some(session_evt.event_id),
+            })
+        }
+        Ok(harness::TurnExecutionOutcome::Cancelled {
+            partial_reply,
+            tool_calls,
+            duration_ms,
+        }) => {
+            running.handle().mark_cancelled();
+            drop(running);
+            let assistant_created_at = now_rfc3339();
+            let non_empty_partial = (!partial_reply.trim().is_empty()).then_some(partial_reply);
+            let has_assistant = non_empty_partial.is_some() || !tool_calls.is_empty();
+            let tool_calls_json = if tool_calls.is_empty() {
+                None
+            } else {
+                serde_json::to_string(&tool_calls).ok()
+            };
+            {
+                let mut tx = pool.begin_write().await.map_err(storage_failure)?;
+                sqlx::query(
+                    "UPDATE supervisor_chat_turns
+                        SET status = 'cancelled', error = ?, failure_note = 1
+                      WHERE turn_id = ? AND status = 'running'",
+                )
+                .bind(TURN_STOPPED)
+                .bind(&user_turn.turn_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(storage_failure)?;
+                if has_assistant {
+                    sqlx::query(
+                        "INSERT INTO supervisor_chat_turns
+                            (turn_id, thread_id, role, content, status, stamp_id,
+                             recalled_memory_ids_json, duration_ms, error, created_at,
+                             request_id, origin_machine_id, harness_id, failure_note,
+                             timeout_secs, tool_calls_json)
+                         VALUES (?, ?, 'assistant', ?, 'cancelled', NULL, ?, ?, NULL, ?, ?, ?, ?, 1, ?, ?)",
+                    )
+                    .bind(&assistant_turn_id)
+                    .bind(thread_id)
+                    .bind(non_empty_partial.as_deref().unwrap_or(""))
+                    .bind(&recalled_ids_json)
+                    .bind(duration_ms as i64)
+                    .bind(&assistant_created_at)
+                    .bind(request_id)
+                    .bind(&machine_id)
+                    .bind(&effective_harness_id)
+                    .bind(timeout_secs)
+                    .bind(&tool_calls_json)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(storage_failure)?;
+                }
+                sqlx::query(
+                    "UPDATE supervisor_chat_threads SET updated_at = ? WHERE thread_id = ?",
+                )
+                .bind(&assistant_created_at)
+                .bind(thread_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(storage_failure)?;
+                tx.commit().await.map_err(storage_failure)?;
+            }
+
+            // Mixed-version safety: older clients clear streamingText & unlock composer when
+            // ActivityChanged(Idle) carries a distinct turn_id (`{assistant_turn_id}:cancelled`).
+            cancel::emit_activity_changed(
+                thread_id,
+                format!("{assistant_turn_id}:cancelled"),
+                ops::ActivityState::Idle,
+                None,
+            );
+            cancel::stream_replay_store().finish_after_persist(
+                thread_id,
+                Some(ops::ChatEvent::TurnCancelled {
+                    thread_id: thread_id.to_owned(),
+                    parent_thread_id: thread.parent_thread_id.clone(),
+                    turn_id: Some(user_turn.turn_id.clone()),
+                    assistant_turn_id: Some(assistant_turn_id.clone()),
+                    request_id: Some(request_id.to_owned()),
+                    partial_content: non_empty_partial.clone(),
+                    created_at: assistant_created_at.clone(),
+                }),
+            );
+            let _ = chat_bus().send(ChatStreamEvent {
+                event_type: "turn_cancelled".to_owned(),
+                thread_id: thread_id.to_owned(),
+                parent_thread_id: thread.parent_thread_id.clone(),
+                turn_id: Some(user_turn.turn_id.clone()),
+                assistant_turn_id: Some(assistant_turn_id.clone()),
+                role: Some("assistant".to_owned()),
+                content: non_empty_partial.clone(),
+                stamp_id: None,
+                created_at: assistant_created_at.clone(),
+                request_id: Some(request_id.to_owned()),
+                origin_machine_id: None,
+                error: Some(TURN_STOPPED.to_owned()),
+            });
+
+            let user_turn = SupervisorTurn {
+                status: TurnStatus::Cancelled.as_str().to_owned(),
+                error: Some(TURN_STOPPED.to_owned()),
+                failure_note: true,
+                ..user_turn
+            };
+            let assistant_turn = has_assistant.then(|| SupervisorTurn {
+                turn_id: assistant_turn_id,
+                thread_id: thread_id.to_owned(),
+                role: "assistant".to_owned(),
+                content: non_empty_partial.unwrap_or_default(),
+                status: TurnStatus::Cancelled.as_str().to_owned(),
+                stamp_id: None,
+                stamp: None,
+                recalled_memory_ids: recalled_ids,
+                duration_ms: Some(duration_ms),
+                error: None,
+                created_at: assistant_created_at,
+                request_id: None,
+                tool_calls,
+                failure_note: true,
+            });
+
+            Ok(SendTurnResult {
+                thread_id: thread_id.to_owned(),
+                request_id: request_id.to_owned(),
+                status: TurnStatus::Cancelled,
+                replayed: false,
+                user_turn,
+                assistant_turn,
+                stamp: None,
+                error: Some(TURN_STOPPED.to_owned()),
+                recalled_memories,
+                session_event_id: None,
+            })
+        }
         Err(error) => {
+            drop(running);
             let message = error.to_string();
-            let user_turn =
-                finish_with_error(pool, thread, request_id, user_turn, &message).await?;
-            return Ok(SendTurnResult {
+            let user_turn = finish_with_error(
+                pool,
+                thread,
+                request_id,
+                user_turn,
+                &message,
+                Some(&assistant_turn_id),
+            )
+            .await?;
+            Ok(SendTurnResult {
                 thread_id: thread_id.to_owned(),
                 request_id: request_id.to_owned(),
                 status: TurnStatus::Error,
@@ -1098,108 +1835,9 @@ async fn run_claimed_turn(
                 error: Some(message),
                 recalled_memories,
                 session_event_id: None,
-            });
+            })
         }
-    };
-
-    let assistant_created_at = now_rfc3339();
-    {
-        let mut tx = pool.begin_write().await.map_err(storage_failure)?;
-        sqlx::query(
-            "INSERT INTO supervisor_chat_turns
-                (turn_id, thread_id, role, content, status, stamp_id, recalled_memory_ids_json,
-                 duration_ms, error, created_at, request_id, origin_machine_id)
-             VALUES (?, ?, 'assistant', ?, 'completed', ?, ?, ?, NULL, ?, ?, ?)",
-        )
-        .bind(&assistant_turn_id)
-        .bind(thread_id)
-        .bind(&output.reply)
-        .bind(&output.stamp.stamp_id)
-        .bind(&recalled_ids_json)
-        .bind(output.duration_ms as i64)
-        .bind(&assistant_created_at)
-        .bind(request_id)
-        .bind(&machine_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(storage_failure)?;
-        sqlx::query(
-            "UPDATE supervisor_chat_turns SET status = 'completed'
-              WHERE turn_id = ? AND status = 'running'",
-        )
-        .bind(&user_turn.turn_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(storage_failure)?;
-        sqlx::query("UPDATE supervisor_chat_threads SET updated_at = ? WHERE thread_id = ?")
-            .bind(&assistant_created_at)
-            .bind(thread_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(storage_failure)?;
-        tx.commit().await.map_err(storage_failure)?;
     }
-
-    let stamp_value = serde_json::to_value(&output.stamp).ok();
-    let session_evt = sync::append_session_event(
-        pool,
-        SessionEventInput {
-            event_id: None,
-            thread_id: thread_id.to_owned(),
-            parent_thread_id: thread.parent_thread_id.clone(),
-            origin_host_id: machine_id,
-            role: "assistant".to_owned(),
-            content: output.reply.clone(),
-            runtime_stamp: stamp_value,
-        },
-    )
-    .await
-    .map_err(hub_failure)?;
-
-    let _ = chat_bus().send(ChatStreamEvent {
-        event_type: "turn_assistant".to_owned(),
-        thread_id: thread_id.to_owned(),
-        parent_thread_id: thread.parent_thread_id.clone(),
-        turn_id: Some(assistant_turn_id.clone()),
-        role: Some("assistant".to_owned()),
-        content: Some(output.reply.clone()),
-        stamp_id: Some(output.stamp.stamp_id.clone()),
-        created_at: assistant_created_at.clone(),
-        request_id: Some(request_id.to_owned()),
-        ..ChatStreamEvent::default()
-    });
-
-    let user_turn = SupervisorTurn {
-        status: TurnStatus::Completed.as_str().to_owned(),
-        ..user_turn
-    };
-    let assistant_turn = SupervisorTurn {
-        turn_id: assistant_turn_id,
-        thread_id: thread_id.to_owned(),
-        role: "assistant".to_owned(),
-        content: output.reply,
-        status: TurnStatus::Completed.as_str().to_owned(),
-        stamp_id: Some(output.stamp.stamp_id.clone()),
-        stamp: Some(output.stamp.clone()),
-        recalled_memory_ids: recalled_ids,
-        duration_ms: Some(output.duration_ms),
-        error: None,
-        created_at: assistant_created_at,
-        request_id: None,
-    };
-
-    Ok(SendTurnResult {
-        thread_id: thread_id.to_owned(),
-        request_id: request_id.to_owned(),
-        status: TurnStatus::Completed,
-        replayed: false,
-        user_turn,
-        assistant_turn: Some(assistant_turn),
-        stamp: Some(output.stamp),
-        error: None,
-        recalled_memories,
-        session_event_id: Some(session_evt.event_id),
-    })
 }
 
 /// Stores `error` on a running user turn, announces it, and returns the turn as stored.
@@ -1209,17 +1847,34 @@ async fn finish_with_error(
     request_id: &str,
     user_turn: SupervisorTurn,
     error: &str,
+    assistant_turn_id: Option<&str>,
 ) -> std::result::Result<SupervisorTurn, RequestFailure> {
     mark_turn_error(pool, &user_turn.turn_id, error)
         .await
         .map_err(storage_failure)?;
+    let created_at = now_rfc3339();
+    if let Some(aid) = assistant_turn_id {
+        cancel::emit_activity_changed(&thread.thread_id, aid, ops::ActivityState::Idle, None);
+    }
+    cancel::stream_replay_store().finish_after_persist(
+        &thread.thread_id,
+        Some(ops::ChatEvent::TurnError {
+            thread_id: thread.thread_id.clone(),
+            parent_thread_id: thread.parent_thread_id.clone(),
+            turn_id: Some(user_turn.turn_id.clone()),
+            request_id: Some(request_id.to_owned()),
+            error: error.to_owned(),
+            created_at: created_at.clone(),
+        }),
+    );
     let _ = chat_bus().send(ChatStreamEvent {
         event_type: "turn_error".to_owned(),
         thread_id: thread.thread_id.clone(),
         parent_thread_id: thread.parent_thread_id.clone(),
         turn_id: Some(user_turn.turn_id.clone()),
+        assistant_turn_id: assistant_turn_id.map(str::to_owned),
         role: Some("user".to_owned()),
-        created_at: now_rfc3339(),
+        created_at,
         request_id: Some(request_id.to_owned()),
         error: Some(error.to_owned()),
         ..ChatStreamEvent::default()
@@ -1227,15 +1882,17 @@ async fn finish_with_error(
     Ok(SupervisorTurn {
         status: TurnStatus::Error.as_str().to_owned(),
         error: Some(error.to_owned()),
+        failure_note: true,
         ..user_turn
     })
 }
 
-/// Marks a turn that is still `running` as `error`; a settled turn is left as it is.
+/// Marks a turn that is still `running` as `error` with `failure_note = 1`; a settled turn is
+/// left as it is.
 async fn mark_turn_error(pool: &SqlitePool, turn_id: &str, error: &str) -> sqlx::Result<()> {
     let mut tx = pool.begin_write().await?;
     sqlx::query(
-        "UPDATE supervisor_chat_turns SET status = 'error', error = ?
+        "UPDATE supervisor_chat_turns SET status = 'error', error = ?, failure_note = 1
           WHERE turn_id = ? AND status = 'running'",
     )
     .bind(error)
@@ -1869,13 +2526,26 @@ mod tests {
                 .expect("the stop ends the send")
                 .unwrap()
                 .unwrap();
-            assert_eq!(stopped.status, TurnStatus::Error);
+            assert_eq!(stopped.status, TurnStatus::Cancelled);
             assert_eq!(stopped.error.as_deref(), Some(TURN_STOPPED));
             assert!(stopped.assistant_turn.is_none());
-            assert_eq!(user_status(&pool, &request_id).await, "error");
+            assert_eq!(user_status(&pool, &request_id).await, "cancelled");
             let again = cancel::cancel_turn(&thread_id, &request_id);
             assert!(!again.cancelled);
             assert_eq!(again.status, "cancelled");
+
+            // Replaying the stopped requestId returns TurnStatus::Cancelled without re-running.
+            let replayed = as_holder(send_turn(
+                &pool,
+                &memory,
+                &thread_id,
+                send_input(&request_id),
+                "mach-holder",
+            ))
+            .await
+            .unwrap();
+            assert!(replayed.replayed);
+            assert_eq!(replayed.status, TurnStatus::Cancelled);
         }
 
         #[cfg(unix)]
@@ -1889,11 +2559,17 @@ mod tests {
             let thread = get_thread(&pool, &thread_id).await.unwrap().unwrap();
             let request_id = format!("req-{}", uuid::Uuid::new_v4());
             let in_flight = InFlight::enter(&request_id);
-            let Claim::Inserted(turn) =
-                claim_request(&pool, &thread, &request_id, "hello", "mach-holder")
-                    .await
-                    .unwrap()
-            else {
+            let Claim::Inserted(turn) = claim_request(
+                &pool,
+                &thread,
+                &request_id,
+                "hello",
+                "mach-holder",
+                &thread.harness_id,
+                DEFAULT_TURN_TIMEOUT.as_secs() as i64,
+            )
+            .await
+            .unwrap() else {
                 panic!("a fresh requestId inserts its turn");
             };
             let run = tokio::spawn(async move {
@@ -2061,5 +2737,309 @@ mod tests {
             assert_eq!(replayed.stamp, Some(old.clone()));
             assert_eq!(replayed.assistant_turn.unwrap().stamp, Some(old));
         }
+
+        #[tokio::test]
+        async fn hold_latch_streams_cancels_persists_partial_and_resumes_stream() {
+            let pool = test_pool().await;
+            let memory = test_memory().await;
+            let hid = format!("hold-stream-{}", uuid::Uuid::new_v4());
+            as_holder(async {
+                harness::upsert_harness(
+                    &pool,
+                    HarnessUpsert {
+                        id: Some(hid.clone()),
+                        name: "Hold Stream".to_owned(),
+                        kind: HarnessKind::Custom,
+                        command: "/bin/sh".to_owned(),
+                        args: vec!["-c".to_owned(), "cat".to_owned()],
+                        default_model: None,
+                        byok_provider: None,
+                        byok_env_var: None,
+                        permission_mode: PermissionMode::Supervised,
+                        enabled: true,
+                    },
+                )
+                .await
+                .unwrap();
+            })
+            .await;
+            let thread_id = as_holder(create_thread(
+                &pool,
+                CreateThreadInput {
+                    title: Some("Stream Thread".to_owned()),
+                    harness_id: Some(hid.clone()),
+                    ..CreateThreadInput::default()
+                },
+            ))
+            .await
+            .unwrap()
+            .thread_id;
+
+            let latch = harness::test_support::HoldLatch::install(
+                &hid,
+                vec!["hel".to_owned(), "lo ".to_owned(), "world".to_owned()],
+            );
+            latch.with_tool_call("tc-1", "read_file");
+
+            let request_id = format!("req-hold-{}", uuid::Uuid::new_v4());
+            let mut live_rx = cancel::live_bus().subscribe();
+            let mut bus_rx = chat_bus().subscribe();
+
+            let send = tokio::spawn({
+                let (pool, memory) = (pool.clone(), memory.clone());
+                let (thread_id, request_id) = (thread_id.clone(), request_id.clone());
+                async move {
+                    as_holder(send_turn(
+                        &pool,
+                        &memory,
+                        &thread_id,
+                        send_input(&request_id),
+                        "mach-holder",
+                    ))
+                    .await
+                }
+            });
+
+            latch.wait_entered().await;
+            let mid_snapshot = cancel::resume_stream(&thread_id, None);
+            assert_eq!(mid_snapshot.state, "streaming");
+            assert!(mid_snapshot.frames.len() >= 4);
+
+            assert!(cancel::cancel_turn(&thread_id, &request_id).cancelled);
+            let stopped = tokio::time::timeout(BUS_WAIT, send)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(latch.was_cancelled());
+            latch.remove();
+
+            assert_eq!(stopped.status, TurnStatus::Cancelled);
+            let assistant = stopped
+                .assistant_turn
+                .expect("partial content persists an assistant row");
+            assert_eq!(assistant.status, "cancelled");
+            assert_eq!(assistant.content, "hello world");
+            assert!(assistant.failure_note);
+            assert_eq!(assistant.tool_calls.len(), 1);
+            assert_eq!(assistant.tool_calls[0].call_id, "tc-1");
+
+            // Companion ActivityChanged(Idle) with `{assistant_turn_id}:cancelled` unlocks older clients.
+            let expected_idle_id = format!("{}:cancelled", assistant.turn_id);
+            let mut saw_idle_unlock = false;
+            while let Ok(ev) = live_rx.try_recv() {
+                if let ops::ChatEvent::ActivityChanged {
+                    thread_id: tid,
+                    turn_id,
+                    state: ops::ActivityState::Idle,
+                    ..
+                } = ev
+                {
+                    if tid == thread_id && turn_id == expected_idle_id {
+                        saw_idle_unlock = true;
+                    }
+                }
+            }
+            assert!(saw_idle_unlock, "expected companion ActivityChanged(Idle)");
+
+            bus_event(&mut bus_rx, "turn_cancelled", &request_id).await;
+
+            // StreamReplayStore settled to Idle after commit and retains frames for resume.
+            let after_done = cancel::resume_stream(&thread_id, Some(1));
+            assert_eq!(after_done.state, "idle");
+            assert!(after_done
+                .frames
+                .iter()
+                .any(|f| matches!(f.event, ops::ChatEvent::TurnCancelled { .. })));
+        }
+    }
+
+    #[test]
+    fn sanitize_turn_history_filters_slices_starts_on_user_and_coalesces() {
+        let row = |role: &str, content: &str, status: &str, failure_note: bool| PriorTurnRow {
+            role: role.to_owned(),
+            content: content.to_owned(),
+            status: status.to_owned(),
+            failure_note,
+            harness_id: None,
+        };
+        let rows = vec![
+            row("assistant", "orphan leading assistant", "completed", false),
+            row("user", "first", "completed", false),
+            row("assistant", "failed reply", "error", true),
+            row("assistant", "   ", "cancelled", false),
+            row("user", "second", "completed", false),
+            row("assistant", "answer", "completed", false),
+            row("user", "in progress", "running", false),
+        ];
+        let sanitized = sanitize_turn_history(&rows, 24);
+        assert_eq!(
+            sanitized,
+            vec![
+                SanitizedTurn {
+                    role: "user".into(),
+                    content: "first\n\nsecond".into(),
+                },
+                SanitizedTurn {
+                    role: "assistant".into(),
+                    content: "answer".into(),
+                },
+            ]
+        );
+
+        // Slicing to max_turns = 2 drops leading assistant after slice if needed.
+        let many: Vec<PriorTurnRow> = (0..30)
+            .map(|i| {
+                if i % 2 == 0 {
+                    row("user", &format!("u{i}"), "completed", false)
+                } else {
+                    row("assistant", &format!("a{i}"), "completed", false)
+                }
+            })
+            .collect();
+        let sliced = sanitize_turn_history(&many, 24);
+        assert_eq!(sliced.len(), 24);
+        assert_eq!(sliced[0].role, "user");
+        assert_eq!(sliced[0].content, "u6");
+    }
+
+    #[test]
+    fn effective_turn_status_projects_only_past_timeout_plus_grace() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-25T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        // 181s elapsed with 600s timeout (budget 660s): still running.
+        assert_eq!(
+            effective_turn_status("running", "2026-12-25T11:56:59Z", Some(600), now),
+            "running"
+        );
+        // 660s exact elapsed with NULL timeout (budget 660s): still running.
+        assert_eq!(
+            effective_turn_status("running", "2026-12-25T11:49:00Z", None, now),
+            "running"
+        );
+        // 661s elapsed with NULL timeout (budget 660s): projected error.
+        assert_eq!(
+            effective_turn_status("running", "2026-12-25T11:48:59Z", None, now),
+            "error"
+        );
+        // Custom 120s timeout (budget 180s): 181s -> projected error.
+        assert_eq!(
+            effective_turn_status("running", "2026-12-25T11:56:59Z", Some(120), now),
+            "error"
+        );
+        // Terminal states remain untouched.
+        assert_eq!(
+            effective_turn_status("cancelled", "2020-01-01T00:00:00Z", Some(10), now),
+            "cancelled"
+        );
+        assert_eq!(
+            effective_turn_status("completed", "2020-01-01T00:00:00Z", Some(10), now),
+            "completed"
+        );
+    }
+
+    #[tokio::test]
+    async fn reap_stale_turns_sweeps_expired_and_spares_live_and_within_budget() {
+        let pool = test_pool().await;
+        let now = chrono::Utc::now();
+        let old = (now - chrono::Duration::seconds(700)).to_rfc3339();
+        let recent = (now - chrono::Duration::seconds(200)).to_rfc3339();
+
+        // 1. Stale orphaned turn (700s old, timeout_secs NULL -> budget 660s) -> reaped.
+        sqlx::query(
+            "INSERT INTO supervisor_chat_turns
+                (turn_id, thread_id, role, content, status, created_at, request_id, timeout_secs)
+             VALUES ('t-stale', 'thr-r', 'user', 'old', 'running', ?, 'req-stale', NULL)",
+        )
+        .bind(&old)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 2. Active in-flight turn even if old timestamp -> spared by in_flight_request_ids.
+        let _guard = InFlight::enter("req-live-guard");
+        sqlx::query(
+            "INSERT INTO supervisor_chat_turns
+                (turn_id, thread_id, role, content, status, created_at, request_id, timeout_secs)
+             VALUES ('t-live', 'thr-r', 'user', 'live', 'running', ?, 'req-live-guard', 60)",
+        )
+        .bind(&old)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 3. Turn at 200s with 600s timeout -> spared.
+        sqlx::query(
+            "INSERT INTO supervisor_chat_turns
+                (turn_id, thread_id, role, content, status, created_at, request_id, timeout_secs)
+             VALUES ('t-fresh', 'thr-r', 'user', 'fresh', 'running', ?, 'req-fresh', 600)",
+        )
+        .bind(&recent)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(reap_stale_turns(&pool).await.unwrap(), 1);
+        let statuses: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT turn_id, status, failure_note FROM supervisor_chat_turns ORDER BY turn_id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            statuses,
+            vec![
+                ("t-fresh".into(), "running".into(), 0),
+                ("t-live".into(), "running".into(), 0),
+                ("t-stale".into(), "error".into(), 1),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn non_webhook_caller_cannot_use_webhook_request_id_prefix() {
+        let pool = test_pool().await;
+        let memory = test_memory().await;
+        let err = send_turn(
+            &pool,
+            &memory,
+            "thr-any",
+            SendTurnInput {
+                request_id: Some("webhook:spoofed:1".into()),
+                prompt: "hi".into(),
+                harness_id: None,
+                model_override: None,
+                effort_override: None,
+                permission_override: None,
+                system_context: None,
+                host_id: None,
+                timeout_secs: None,
+                recall_memories: false,
+                attachments: vec![],
+            },
+            "mach-holder",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "INVALID_REQUEST");
+        assert!(err.message.contains("webhook:"));
+    }
+
+    #[tokio::test]
+    async fn chat_turn_drain_waits_for_in_flight_guards() {
+        let drain = Arc::new(ChatTurnDrain::default());
+        assert!(drain.wait_until_empty(Duration::from_millis(20)).await);
+
+        drain.enter();
+        assert!(!drain.wait_until_empty(Duration::from_millis(30)).await);
+
+        let waiter = tokio::spawn({
+            let drain = Arc::clone(&drain);
+            async move { drain.wait_until_empty(Duration::from_secs(5)).await }
+        });
+        tokio::task::yield_now().await;
+        drain.leave();
+        assert!(waiter.await.unwrap());
     }
 }

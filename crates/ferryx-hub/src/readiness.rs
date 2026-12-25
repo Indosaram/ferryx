@@ -859,6 +859,386 @@ pub async fn deliver_self_check_line(
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// Structured single-pass preflight checks (zero stdout output)
+// ---------------------------------------------------------------------------------------
+
+/// Outcome severity for a single [`PreflightCheck`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreflightStatus {
+    Ok,
+    Warn,
+    Fail,
+}
+
+/// One structured diagnostic produced by [`preflight`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreflightCheck {
+    pub id: String,
+    pub status: PreflightStatus,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub then_run: Option<String>,
+}
+
+/// Aggregated result of running every [`preflight`] check in a single pass.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreflightReport {
+    pub checks: Vec<PreflightCheck>,
+    pub ok: bool,
+}
+
+/// Runs every hub preflight check in a single pass without stopping at the first failure and
+/// without writing to stdout. Environment diagnostics report **key names only**, never values.
+pub async fn preflight(pool: &sqlx::SqlitePool) -> PreflightReport {
+    let checks = vec![
+        preflight_sqlite_integrity(pool).await,
+        preflight_local_harnesses().await,
+        preflight_harness_byok_env(pool).await,
+        preflight_channel_tokens(),
+        preflight_disk_pressure().await,
+    ];
+    let ok = checks
+        .iter()
+        .all(|check| check.status != PreflightStatus::Fail);
+    PreflightReport { checks, ok }
+}
+
+async fn preflight_sqlite_integrity(pool: &sqlx::SqlitePool) -> PreflightCheck {
+    let id = "sqlite_integrity".to_owned();
+    match sqlx::query_scalar::<_, String>("PRAGMA quick_check")
+        .fetch_all(pool)
+        .await
+    {
+        Ok(rows) if rows.len() == 1 && rows[0].eq_ignore_ascii_case("ok") => PreflightCheck {
+            id,
+            status: PreflightStatus::Ok,
+            summary: "SQLite database integrity check passed".to_owned(),
+            why: None,
+            fix: None,
+            then_run: None,
+        },
+        Ok(rows) => PreflightCheck {
+            id,
+            status: PreflightStatus::Fail,
+            summary: "SQLite database integrity check reported issues".to_owned(),
+            why: Some(format!(
+                "PRAGMA quick_check returned: {}",
+                rows.join("; ")
+            )),
+            fix: Some(
+                "Back up the hub SQLite database and recover or reinitialize it before starting the hub"
+                    .to_owned(),
+            ),
+            then_run: Some("ferryx hub doctor".to_owned()),
+        },
+        Err(error) => PreflightCheck {
+            id,
+            status: PreflightStatus::Fail,
+            summary: "SQLite database integrity check failed to execute".to_owned(),
+            why: Some(error.to_string()),
+            fix: Some("Verify the hub database file is readable and not locked exclusively".to_owned()),
+            then_run: Some("ferryx hub doctor".to_owned()),
+        },
+    }
+}
+
+async fn preflight_local_harnesses() -> PreflightCheck {
+    let id = "local_harnesses".to_owned();
+    match crate::running_bot::spawn_blocking(crate::harness::discover_local_harnesses).await {
+        Ok(candidates) => {
+            let available: Vec<String> = candidates
+                .into_iter()
+                .filter(|candidate| candidate.available)
+                .map(|candidate| candidate.command)
+                .collect();
+            if available.is_empty() {
+                PreflightCheck {
+                    id,
+                    status: PreflightStatus::Warn,
+                    summary: "No local harness CLIs discovered on PATH".to_owned(),
+                    why: Some(
+                        "None of claude, codex, opencode, cursor-agent, or mhc were found on PATH"
+                            .to_owned(),
+                    ),
+                    fix: Some(
+                        "Install at least one supported harness CLI and ensure it is on PATH"
+                            .to_owned(),
+                    ),
+                    then_run: Some("ferryx hub doctor".to_owned()),
+                }
+            } else {
+                PreflightCheck {
+                    id,
+                    status: PreflightStatus::Ok,
+                    summary: format!(
+                        "Discovered {} local harness CLI(s): {}",
+                        available.len(),
+                        available.join(", ")
+                    ),
+                    why: None,
+                    fix: None,
+                    then_run: None,
+                }
+            }
+        }
+        Err(error) => PreflightCheck {
+            id,
+            status: PreflightStatus::Warn,
+            summary: "Local harness discovery task did not complete".to_owned(),
+            why: Some(error.to_string()),
+            fix: Some("Retry preflight or verify PATH is accessible".to_owned()),
+            then_run: Some("ferryx hub doctor".to_owned()),
+        },
+    }
+}
+
+async fn preflight_harness_byok_env(pool: &sqlx::SqlitePool) -> PreflightCheck {
+    let id = "harness_byok_env".to_owned();
+    let profiles = match crate::harness::list_harnesses(pool).await {
+        Ok(profiles) => profiles,
+        Err(error) => {
+            return PreflightCheck {
+                id,
+                status: PreflightStatus::Warn,
+                summary: "Could not inspect registered harness BYOK environment variables".to_owned(),
+                why: Some(error.to_string()),
+                fix: Some("Run database migrations and verify supervisor_harnesses exists".to_owned()),
+                then_run: Some("ferryx hub doctor".to_owned()),
+            };
+        }
+    };
+
+    let mut configured = std::collections::BTreeSet::new();
+    let mut missing = std::collections::BTreeSet::new();
+    for profile in profiles.into_iter().filter(|profile| profile.enabled) {
+        let env_var = profile
+            .byok_env_var
+            .or_else(|| profile.kind.default_byok_env_var().map(str::to_owned));
+        let Some(var_name) = env_var else {
+            continue;
+        };
+        let present = crate::hub_env::var(&var_name)
+            .ok()
+            .is_some_and(|value| !value.trim().is_empty());
+        if present {
+            configured.insert(var_name);
+        } else {
+            missing.insert(var_name);
+        }
+    }
+
+    if configured.is_empty() && missing.is_empty() {
+        PreflightCheck {
+            id,
+            status: PreflightStatus::Ok,
+            summary: "No enabled harnesses require a BYOK environment variable".to_owned(),
+            why: None,
+            fix: None,
+            then_run: None,
+        }
+    } else if missing.is_empty() {
+        let keys: Vec<String> = configured.into_iter().collect();
+        PreflightCheck {
+            id,
+            status: PreflightStatus::Ok,
+            summary: format!("Configured harness BYOK key(s): {}", keys.join(", ")),
+            why: None,
+            fix: None,
+            then_run: None,
+        }
+    } else {
+        let missing_keys: Vec<String> = missing.into_iter().collect();
+        PreflightCheck {
+            id,
+            status: PreflightStatus::Warn,
+            summary: format!(
+                "Missing {} harness BYOK environment variable(s): {}",
+                missing_keys.len(),
+                missing_keys.join(", ")
+            ),
+            why: Some(format!(
+                "Enabled harness profile(s) reference unset BYOK key(s): {}",
+                missing_keys.join(", ")
+            )),
+            fix: Some(format!(
+                "Set {} in the bot env file (mode 0600) or daemon environment",
+                missing_keys.join(", ")
+            )),
+            then_run: Some("ferryx hub doctor".to_owned()),
+        }
+    }
+}
+
+fn preflight_channel_tokens() -> PreflightCheck {
+    let id = "channel_tokens".to_owned();
+    let has_slack_app = crate::config::configured_secret("SLACK_APP_TOKEN").is_some();
+    let has_slack_bot = crate::config::configured_secret("SLACK_BOT_TOKEN").is_some();
+    let has_discord = crate::config::configured_secret("DISCORD_BOT_TOKEN").is_some();
+    let has_telegram = crate::config::configured_secret("FERRYX_HUB_TELEGRAM_TOKEN").is_some();
+
+    let mut present_keys = Vec::new();
+    if has_slack_app {
+        present_keys.push("SLACK_APP_TOKEN");
+    }
+    if has_slack_bot {
+        present_keys.push("SLACK_BOT_TOKEN");
+    }
+    if has_discord {
+        present_keys.push("DISCORD_BOT_TOKEN");
+    }
+    if has_telegram {
+        present_keys.push("FERRYX_HUB_TELEGRAM_TOKEN");
+    }
+
+    let slack_partial = has_slack_app ^ has_slack_bot;
+    let any_complete = (has_slack_app && has_slack_bot) || has_discord || has_telegram;
+
+    if slack_partial {
+        let missing_key = if has_slack_app {
+            "SLACK_BOT_TOKEN"
+        } else {
+            "SLACK_APP_TOKEN"
+        };
+        return PreflightCheck {
+            id,
+            status: PreflightStatus::Warn,
+            summary: format!(
+                "Slack token configuration is incomplete (missing {missing_key}; present: {})",
+                present_keys.join(", ")
+            ),
+            why: Some(format!(
+                "Slack Socket Mode requires both SLACK_APP_TOKEN and SLACK_BOT_TOKEN, but {missing_key} is unset"
+            )),
+            fix: Some(format!(
+                "Configure {missing_key} in the bot env file (mode 0600) or secrets directory"
+            )),
+            then_run: Some("ferryx hub doctor".to_owned()),
+        };
+    }
+
+    if any_complete {
+        PreflightCheck {
+            id,
+            status: PreflightStatus::Ok,
+            summary: format!(
+                "Configured channel token key(s): {}",
+                present_keys.join(", ")
+            ),
+            why: None,
+            fix: None,
+            then_run: None,
+        }
+    } else {
+        PreflightCheck {
+            id,
+            status: PreflightStatus::Warn,
+            summary: "No chat channel tokens are configured".to_owned(),
+            why: Some(
+                "None of SLACK_APP_TOKEN/SLACK_BOT_TOKEN, DISCORD_BOT_TOKEN, or FERRYX_HUB_TELEGRAM_TOKEN are set"
+                    .to_owned(),
+            ),
+            fix: Some(
+                "Configure at least one channel token in the bot env file (mode 0600) or run hub setup"
+                    .to_owned(),
+            ),
+            then_run: Some("ferryx hub setup".to_owned()),
+        }
+    }
+}
+
+async fn preflight_disk_pressure() -> PreflightCheck {
+    let id = "disk_pressure".to_owned();
+    let database = crate::hub::database_path_for(&crate::hub_env::active_bot());
+    let mut probe_dir = database
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."))
+        .to_path_buf();
+    while !probe_dir.exists() {
+        match probe_dir.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => probe_dir = parent.to_path_buf(),
+            _ => {
+                probe_dir = std::path::PathBuf::from(".");
+                break;
+            }
+        }
+    }
+
+    let sample = match probe_dir
+        .to_str()
+        .and_then(|path| std::ffi::CString::new(path).ok())
+    {
+        Some(cpath) => crate::running_bot::spawn_blocking(move || disk_sample(&cpath))
+            .await
+            .ok()
+            .flatten(),
+        None => None,
+    };
+
+    let (total, free) = match sample {
+        Some((t, f)) => (Some(t), Some(f)),
+        None => (None, None),
+    };
+    match classify_disk_pressure(total, free) {
+        "ok" => {
+            let free_mb = free.unwrap_or(0) / DISK_BYTES_PER_MB;
+            PreflightCheck {
+                id,
+                status: PreflightStatus::Ok,
+                summary: format!("Disk free space is healthy ({free_mb} MiB available)"),
+                why: None,
+                fix: None,
+                then_run: None,
+            }
+        }
+        "elevated" => {
+            let free_mb = free.unwrap_or(0) / DISK_BYTES_PER_MB;
+            PreflightCheck {
+                id,
+                status: PreflightStatus::Warn,
+                summary: format!("Disk pressure is elevated ({free_mb} MiB available)"),
+                why: Some(format!(
+                    "Hub data volume has only {free_mb} MiB free"
+                )),
+                fix: Some("Free disk space on the hub data volume to avoid WAL/checkpoint failures".to_owned()),
+                then_run: Some("ferryx hub doctor".to_owned()),
+            }
+        }
+        "critical" => {
+            let free_mb = free.unwrap_or(0) / DISK_BYTES_PER_MB;
+            PreflightCheck {
+                id,
+                status: PreflightStatus::Fail,
+                summary: format!("Disk pressure is critical ({free_mb} MiB available)"),
+                why: Some(format!(
+                    "Hub data volume has critically low free space ({free_mb} MiB free)"
+                )),
+                fix: Some("Free disk space immediately before running the hub".to_owned()),
+                then_run: Some("ferryx hub doctor".to_owned()),
+            }
+        }
+        _ => PreflightCheck {
+            id,
+            status: PreflightStatus::Warn,
+            summary: "Disk pressure could not be sampled on this platform/path".to_owned(),
+            why: Some(format!(
+                "Could not sample free space for {}",
+                probe_dir.display()
+            )),
+            fix: Some("Verify the hub data directory exists and is accessible".to_owned()),
+            then_run: Some("ferryx hub doctor".to_owned()),
+        },
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1742,5 +2122,110 @@ mod tests {
             lines[0].contains("🔁"),
             "the first alert carries the flap line: {lines:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn preflight_collects_all_checks_and_never_leaks_secret_values() {
+        let pool = crate::storage::memory().await.unwrap();
+        crate::harness::upsert_harness(
+            &pool,
+            crate::harness::HarnessUpsert {
+                id: Some("preflight-test-harness".to_owned()),
+                name: "Preflight Test Harness".to_owned(),
+                kind: crate::harness::HarnessKind::Custom,
+                command: "echo".to_owned(),
+                args: vec![],
+                default_model: None,
+                byok_provider: Some("test".to_owned()),
+                byok_env_var: Some("FERRYX_TEST_BYOK_KEY".to_owned()),
+                permission_mode: crate::harness::PermissionMode::Supervised,
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        let byok_secret = "sk-super-secret-byok-value-9999";
+        let tg_secret = "999999:telegram-super-secret-token";
+        let env = std::collections::BTreeMap::from([
+            ("FERRYX_TEST_BYOK_KEY".to_owned(), byok_secret.to_owned()),
+            (
+                "FERRYX_HUB_TELEGRAM_TOKEN".to_owned(),
+                tg_secret.to_owned(),
+            ),
+        ]);
+
+        let report = crate::hub_env::with_fallback(env, preflight(&pool)).await;
+        let ids: Vec<&str> = report.checks.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "sqlite_integrity",
+                "local_harnesses",
+                "harness_byok_env",
+                "channel_tokens",
+                "disk_pressure",
+            ]
+        );
+
+        let check = |name: &str| {
+            report
+                .checks
+                .iter()
+                .find(|c| c.id == name)
+                .unwrap_or_else(|| panic!("missing check {name}"))
+        };
+        assert_eq!(check("sqlite_integrity").status, PreflightStatus::Ok);
+        assert_eq!(check("harness_byok_env").status, PreflightStatus::Ok);
+        assert_eq!(check("channel_tokens").status, PreflightStatus::Ok);
+
+        let serialized = serde_json::to_string(&report).unwrap();
+        assert!(serialized.contains("FERRYX_TEST_BYOK_KEY"));
+        assert!(serialized.contains("FERRYX_HUB_TELEGRAM_TOKEN"));
+        assert!(
+            !serialized.contains(byok_secret),
+            "preflight must never leak BYOK secret values"
+        );
+        assert!(
+            !serialized.contains(tg_secret),
+            "preflight must never leak channel token values"
+        );
+    }
+
+    #[tokio::test]
+    async fn preflight_warns_on_missing_byok_key_without_short_circuiting() {
+        let pool = crate::storage::memory().await.unwrap();
+        crate::harness::upsert_harness(
+            &pool,
+            crate::harness::HarnessUpsert {
+                id: Some("preflight-missing-key".to_owned()),
+                name: "Missing Key Harness".to_owned(),
+                kind: crate::harness::HarnessKind::Custom,
+                command: "echo".to_owned(),
+                args: vec![],
+                default_model: None,
+                byok_provider: Some("test".to_owned()),
+                byok_env_var: Some("FERRYX_MISSING_PREFLIGHT_TEST_KEY".to_owned()),
+                permission_mode: crate::harness::PermissionMode::Supervised,
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        let report = preflight(&pool).await;
+        assert_eq!(report.checks.len(), 5);
+        let byok = report
+            .checks
+            .iter()
+            .find(|c| c.id == "harness_byok_env")
+            .unwrap();
+        assert_eq!(byok.status, PreflightStatus::Warn);
+        assert!(byok
+            .summary
+            .contains("FERRYX_MISSING_PREFLIGHT_TEST_KEY"));
+        assert!(byok.why.is_some());
+        assert!(byok.fix.is_some());
+        assert!(byok.then_run.is_some());
     }
 }

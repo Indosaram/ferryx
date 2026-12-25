@@ -11,15 +11,18 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { createPortal } from "react-dom";
 
 import { cn } from "../../lib/cn";
+import { safeExternalUrl } from "../../lib/externalLinks";
 import { DEFAULT_BOT_ID } from "../../lib/supervisorBots";
+import { observeSupervisorChatEvent, setSupervisorDecisions } from "../../lib/supervisorMoodStore";
 import { usePaneChatPreferences } from "../../lib/usePaneChatPreferences";
 import { useVoiceConversation } from "../../lib/useVoiceConversation";
 import type { VoiceCallPort } from "../../lib/voiceCall";
 import { type DecisionShelfItem } from "../../remote/chat/DockedDecisionShelf";
-import { type ChatAttachment } from "../../remote/chat/MobileChatComponents";
+import { type ChatAttachment, type ChatWorkItem, type ToolStatus } from "../../remote/chat/MobileChatComponents";
 import { MobileSheet } from "../../remote/chat/MobileSheet";
 import { imageActionHandlers } from "../../remote/chat/messages/imageActions";
 import { dropUnconfirmed, keepUnconfirmed, loadDraft, loadUnconfirmed, revokeDrafts, saveDraft, type UnconfirmedSend } from "../../remote/chat/composer/draftStorage";
+import { formatDurationCompact } from "../../remote/chat/useLiveStopwatch";
 import { useStreamingTurn } from "../../remote/chat/useStreamingTurn";
 import { encodeTurnAttachment, newRequestId, type SupervisorChatClient } from "../../lib/supervisorChat";
 import {
@@ -33,10 +36,12 @@ import {
   SUPERVISOR_STANDBY,
   TURN_IN_PROGRESS,
   type ChatError,
+  type ErrorAction,
   type HarnessView,
   type OutboxList,
   type PermissionMode,
   type SupervisorThread,
+  type SupervisorToolCall,
   type ThreadDetail,
   type TurnAttachment,
 } from "../../lib/supervisorChatTypes";
@@ -48,6 +53,7 @@ import type { MobileChatMessageProps } from "../../remote/chat/MobileChatMessage
 import { MobileChatWorkspace } from "../../remote/chat/MobileChatWorkspace";
 import { VoiceConversationButton } from "../supervisor/VoiceConversationButton";
 import { StatusGlyph } from "../supervisorPanel/StatusGlyph";
+import { SupervisorAvatar } from "../supervisorPanel/SupervisorAvatar";
 import { SupervisorMark } from "../supervisorPanel/StatusLine";
 import { Button } from "../ui/button";
 import { FoldedChildrenSection } from "./FoldedChildrenSection";
@@ -103,6 +109,10 @@ export type SupervisorChatSurfaceProps = {
   readonly onOpenFile?: (path: string, line?: number) => void;
   /** Route external markdown links in the transcript. */
   readonly onOpenExternal?: (url: string) => void;
+  /** Optional handler for `ErrorAction` `openSettings` recovery buttons. */
+  readonly onOpenSettings?: (section: string) => void;
+  /** Optional handler for `ErrorAction` `reconnect` recovery buttons. */
+  readonly onReconnect?: (target: string) => void;
   /** The clock thread ages and turn times are read against; defaults to now. */
   readonly nowMs?: number;
   readonly className?: string;
@@ -236,8 +246,28 @@ function renderQueuedBubble(requestId: string, prompt: string, mobile: boolean, 
 const STOP_UNSUPPORTED =
   "The computer running this bot has an older Ferryx that can't stop a reply. The reply goes on there; update Ferryx on it to stop replies from here.";
 
+/** Map hub `SupervisorToolCall` records onto `MobileChatMessage`'s segmented tool-call strips. */
+function toChatWorkItems(toolCalls: readonly SupervisorToolCall[]): ChatWorkItem[] {
+  return toolCalls.map((call) => {
+    const failed = call.ok === false || call.status === "error" || call.status === "failed";
+    const running = !failed && (call.status === "running" || call.status === "pending" || call.status === "in_progress");
+    const status: ToolStatus = failed ? "error" : running ? "running" : "success";
+    const verb = running ? "Running" : failed ? "Couldn't run" : "Ran";
+    const label = call.summary ? `${verb} ${call.name} · ${call.summary}` : `${verb} ${call.name}`;
+    return {
+      kind: "tool",
+      toolName: call.name,
+      summary: label,
+      command: call.summary ?? undefined,
+      status,
+      workKey: call.callId,
+    };
+  });
+}
+
 /** What a refused send tells the person, chosen by the refusal's code. */
 function sendErrorCopy(error: ChatError): string {
+  if (error.userMessage) return error.userMessage;
   switch (error.code) {
     case TURN_IN_PROGRESS:
       return "The supervisor is still answering in this thread. Try again when it finishes.";
@@ -282,6 +312,8 @@ export function SupervisorChatSurface({
   hideEmptyThreadHeader = false,
   onOpenFile,
   onOpenExternal,
+  onOpenSettings,
+  onReconnect,
   nowMs,
   className,
 }: SupervisorChatSurfaceProps) {
@@ -329,6 +361,7 @@ export function SupervisorChatSurface({
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [sendErrorCode, setSendErrorCode] = useState<string | null>(null);
+  const [sendErrorAction, setSendErrorAction] = useState<ErrorAction | null>(null);
   const [deferredQueued, setDeferredQueued] = useState<DeferredQueuedRow | null>(null);
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [composerMenu, setComposerMenu] = useState<"access" | "model" | null>(null);
@@ -432,6 +465,7 @@ export function SupervisorChatSurface({
       setThreadPickerOpen(false);
       setSendError(null);
       setSendErrorCode(null);
+      setSendErrorAction(null);
       setStopError(null);
       setDeferredQueued((row) => (row && row.threadId === id ? row : null));
       onThreadChange?.(id);
@@ -448,6 +482,7 @@ export function SupervisorChatSurface({
     applySelection(next);
     setSendError(null);
     setSendErrorCode(null);
+    setSendErrorAction(null);
   }, [applySelection, threadId]);
 
   // Read through refs so a thread switch does not re-create the loader and refetch everything.
@@ -567,7 +602,15 @@ export function SupervisorChatSurface({
 
   useEffect(() => {
     return client.subscribe((event) => {
-      if (event.kind === "memoryChanged" || event.kind === "turnDelta" || event.kind === "activityChanged") return;
+      observeSupervisorChatEvent(supervisorKey, event);
+      if (
+        event.kind === "memoryChanged" ||
+        event.kind === "turnDelta" ||
+        event.kind === "activityChanged" ||
+        event.kind === "toolCallUpdated"
+      ) {
+        return;
+      }
       if (event.kind === "outboxChanged") {
         void reloadOutbox();
         const current = selectedRef.current;
@@ -580,7 +623,12 @@ export function SupervisorChatSurface({
         void reloadThreads();
       }
     });
-  }, [client, reloadDetail, reloadOutbox, reloadThreads]);
+  }, [client, reloadDetail, reloadOutbox, reloadThreads, supervisorKey]);
+
+  useEffect(() => {
+    if (decisionItems === undefined) return;
+    setSupervisorDecisions(supervisorKey, decisionItems.length);
+  }, [decisionItems, supervisorKey]);
 
   const threadKey = selectedId ?? NEW_THREAD_KEY;
   const effectiveReadOnly = readOnly || revoked;
@@ -792,6 +840,7 @@ export function SupervisorChatSurface({
     setStopError(null);
     setSendError(null);
     setSendErrorCode(null);
+    setSendErrorAction(null);
     const result = await client.sendTurn(send.threadId, {
       prompt: send.prompt,
       requestId: send.requestId,
@@ -826,6 +875,7 @@ export function SupervisorChatSurface({
       }
       setSendError(sendErrorCopy(result.error));
       setSendErrorCode(result.error.code);
+      setSendErrorAction(result.error.action ?? null);
       return "";
     }
     const answer = result.value;
@@ -1326,11 +1376,22 @@ export function SupervisorChatSurface({
             turnStatus: turn.status,
           });
         } else {
+          const turnToolCalls = turn.toolCalls && turn.toolCalls.length > 0 ? toChatWorkItems(turn.toolCalls) : undefined;
+          const hasFailedTool = turnToolCalls?.some((item) => item.kind === "tool" && item.status === "error") ?? false;
+          const settledWorkDuration =
+            turnToolCalls && !hasFailedTool
+              ? (turn.durationMs != null
+                  ? formatDurationCompact(turn.durationMs, false)
+                  : `${turnToolCalls.length} ${turnToolCalls.length === 1 ? "tool" : "tools"}`)
+              : undefined;
+          const cancelledEmpty = turn.status === "cancelled" && !turn.content.trim();
           items.push({
             id: turn.turnId,
             role: "assistant",
             content: turn.content,
             timestamp: at > 0 ? at : undefined,
+            toolCalls: turnToolCalls,
+            durationLabel: settledWorkDuration,
             turnTestId: "chat-turn",
             turnStatus: turn.status,
             headerSlot: (
@@ -1343,6 +1404,12 @@ export function SupervisorChatSurface({
                     <span role="status" data-testid="chat-turn-status">Running…</span>
                   </span>
                 ) : null}
+                {turn.status === "cancelled" ? (
+                  <span className="inline-flex items-center gap-1">
+                    <StatusGlyph state="idle" className="size-3.5" />
+                    <span data-testid="chat-turn-status" className="text-chat-foreground-secondary">Stopped</span>
+                  </span>
+                ) : null}
                 {turn.status === "error" ? (
                   <span className="inline-flex items-center gap-1">
                     <StatusGlyph state="failed" className="size-3.5" />
@@ -1352,11 +1419,16 @@ export function SupervisorChatSurface({
               </div>
             ),
             footerSlot:
-              (turn.status === "error" && turn.error) || turn.stamp ? (
+              (turn.status === "error" && turn.error) || cancelledEmpty || turn.stamp ? (
                 <div className="flex flex-col gap-1">
                   {turn.status === "error" && turn.error ? (
                     <p role="alert" className={cn("text-chat-danger", textSm)}>
                       {turn.error}
+                    </p>
+                  ) : null}
+                  {cancelledEmpty ? (
+                    <p role="status" className={cn("text-chat-foreground-secondary", textSm)}>
+                      Stopped before it finished.
                     </p>
                   ) : null}
                   {turn.stamp ? (
@@ -1397,12 +1469,18 @@ export function SupervisorChatSurface({
     return items;
   }, [dc.userRow, localQueued, mobile, queuedEntries, queueLabel, selectedId, sentTurnImages, textSm, timeline]);
 
+  const streamingToolCalls = useMemo(
+    () => (stream.streamingToolCalls.length > 0 ? toChatWorkItems(stream.streamingToolCalls) : undefined),
+    [stream.streamingToolCalls],
+  );
+
   const streamingMessage: MobileChatMessageProps | null =
-    stream.isStreaming || stream.streamingText
+    stream.isStreaming || stream.streamingText || streamingToolCalls
       ? {
           id: "streaming-turn",
           role: "assistant",
           content: stream.streamingText,
+          toolCalls: streamingToolCalls,
           isStreaming: true,
           activityState: stream.activityState,
           activityLabel: stream.activityLabel,
@@ -1410,7 +1488,7 @@ export function SupervisorChatSurface({
           turnStatus: "running",
           headerSlot: (
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-chat-foreground-secondary">
-              <SupervisorMark className="size-5 rounded-md" />
+              <SupervisorAvatar supervisorId={supervisorKey} size={20} className="size-5 rounded-md" />
               <span className="font-semibold text-chat-foreground">Supervisor</span>
             </div>
           ),
@@ -1600,6 +1678,32 @@ export function SupervisorChatSurface({
     </div>
   ) : null;
 
+  const handleErrorAction = (action: ErrorAction) => {
+    if (action.kind === "link") {
+      const safeUrl = safeExternalUrl(action.url);
+      if (!safeUrl) return;
+      if (onOpenExternal) onOpenExternal(safeUrl);
+      else if (typeof window !== "undefined") window.open(safeUrl, "_blank", "noopener,noreferrer");
+      return;
+    }
+    if (action.kind === "reconnect") {
+      if (onReconnect) {
+        onReconnect(action.target);
+      } else {
+        void reloadThreads();
+        if (selectedRef.current) void reloadDetail(selectedRef.current);
+      }
+      return;
+    }
+    if (action.kind === "openSettings") {
+      if (onOpenSettings) {
+        onOpenSettings(action.section);
+      } else if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("ferryx:open-settings", { detail: { section: action.section } }));
+      }
+    }
+  };
+
   const composerToolbar =
     outboxFullBanner || sendError || stopError || (harnessError && !threadsError && !holderUnavailable) ? (
       <div className={cn("mx-auto flex w-full flex-col gap-1.5 pb-1.5", dc.columnWidth, mobile && "px-4")}>
@@ -1614,6 +1718,22 @@ export function SupervisorChatSurface({
             <p role="alert" data-testid="chat-send-error" className={cn("min-w-0 flex-1 text-chat-danger", textSm)}>
               {sendError}
             </p>
+            {sendErrorAction ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                data-testid="chat-error-action"
+                data-action-kind={sendErrorAction.kind}
+                onClick={() => handleErrorAction(sendErrorAction)}
+                className={cn(
+                  "shrink-0 border-chat-border bg-chat-surface-raised text-chat-foreground hover:bg-chat-row-hover",
+                  mobile ? "min-h-11 text-phone-body" : "h-7 text-xs",
+                )}
+              >
+                {sendErrorAction.label}
+              </Button>
+            ) : null}
           </div>
         ) : null}
         {harnessError && !threadsError && !holderUnavailable ? (

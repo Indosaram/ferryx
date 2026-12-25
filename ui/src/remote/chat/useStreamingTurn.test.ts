@@ -327,4 +327,162 @@ describe("useStreamingTurn", () => {
 
     expect(threadEvents).toHaveBeenCalledTimes(2);
   });
+
+  it("tracks toolCallUpdated live, clears turnId on activityChanged(idle), and settles cleanly on turnCancelled", () => {
+    const { client, emit } = makeMockClient();
+    const onReconcile = vi.fn();
+
+    const { result } = renderHook(() =>
+      useStreamingTurn({
+        client,
+        supervisorId: "sup-1",
+        threadId: "thr-1",
+        onReconcile,
+      }),
+    );
+
+    act(() => {
+      emit({
+        kind: "toolCallUpdated",
+        threadId: "thr-1",
+        turnId: "turn-1",
+        requestId: "req-1",
+        callId: "call-1",
+        name: "bash",
+        status: "running",
+        summary: "ls -la",
+        seq: 1,
+      });
+      emit({
+        kind: "turnDelta",
+        threadId: "thr-1",
+        turnId: "turn-1",
+        requestId: "req-1",
+        delta: "Partial ",
+        seq: 2,
+      });
+    });
+
+    expect(result.current.isStreaming).toBe(true);
+    expect(result.current.streamingToolCalls).toEqual([
+      { callId: "call-1", name: "bash", status: "running", summary: "ls -la", ok: null },
+    ]);
+    expect(result.current.activityState).toBe("running_tool");
+
+    // Trailing synthetic ActivityChanged(Idle) leaves activeTurnId === null.
+    act(() => {
+      emit({
+        kind: "activityChanged",
+        threadId: "thr-1",
+        turnId: "turn-1:cancelled",
+        state: "idle",
+      });
+    });
+    expect(result.current.activeTurnId).toBeNull();
+    expect(result.current.activityState).toBe("idle");
+
+    // Terminal turnCancelled clears deltas, toolCalls, stopping flags and triggers reconcile.
+    act(() => {
+      emit({
+        kind: "turnCancelled",
+        threadId: "thr-1",
+        turnId: "turn-1",
+        assistantTurnId: "asst-1",
+        requestId: "req-1",
+        partialContent: "Partial ",
+        createdAt: "2026-12-25T00:00:00Z",
+      });
+    });
+
+    expect(result.current.isStreaming).toBe(false);
+    expect(result.current.streamingText).toBe("");
+    expect(result.current.streamingToolCalls).toEqual([]);
+    expect(result.current.activeTurnId).toBeNull();
+    expect(result.current.isStopping).toBe(false);
+    expect(onReconcile).toHaveBeenCalledTimes(1);
+  });
+
+  it("resumes missed frames via resumeStream(afterSeq) on reconnect and falls back silently on 400/404", async () => {
+    const resumeStream = vi.fn().mockResolvedValueOnce({
+      ok: true as const,
+      value: {
+        state: "streaming" as const,
+        streamId: "s1",
+        requestId: "req-1",
+        turnId: "turn-1",
+        lastSeq: 2,
+        gap: false,
+        frames: [
+          {
+            seq: 2,
+            event: {
+              kind: "turnDelta" as const,
+              threadId: "thr-1",
+              turnId: "turn-1",
+              requestId: "req-1",
+              delta: "world",
+              seq: 2,
+            },
+          },
+        ],
+      },
+    });
+
+    const { client, emit } = makeMockClient();
+    (client as unknown as { resumeStream: typeof resumeStream }).resumeStream = resumeStream;
+    const onReconcile = vi.fn();
+
+    const { result } = renderHook(() =>
+      useStreamingTurn({
+        client,
+        supervisorId: "sup-1",
+        threadId: "thr-1",
+        onReconcile,
+      }),
+    );
+
+    act(() => {
+      emit({
+        kind: "turnDelta",
+        threadId: "thr-1",
+        turnId: "turn-1",
+        requestId: "req-1",
+        delta: "Hello ",
+        seq: 1,
+      });
+    });
+
+    await act(async () => {
+      result.current.setSocketConnected(false);
+    });
+    await act(async () => {
+      result.current.setSocketConnected(true);
+    });
+
+    expect(resumeStream).toHaveBeenCalledWith("thr-1", 1);
+    expect(result.current.streamingText).toBe("Hello world");
+    expect(result.current.lastError).toBeNull();
+
+    // Older holder returning 404 NOT_FOUND falls back silently to onReconcile without setting lastError.
+    resumeStream.mockResolvedValueOnce({
+      ok: false as const,
+      error: {
+        code: "NOT_FOUND",
+        message: "not found",
+        status: 404,
+        holderMachineId: null,
+        holderLabel: null,
+      },
+    });
+    const before = onReconcile.mock.calls.length;
+    await act(async () => {
+      result.current.setSocketConnected(false);
+    });
+    await act(async () => {
+      result.current.setSocketConnected(true);
+    });
+
+    expect(onReconcile.mock.calls.length).toBeGreaterThan(before);
+    expect(result.current.lastError).toBeNull();
+  });
 });

@@ -628,13 +628,55 @@ pub async fn list_sync_peers(store: &MemoryStore) -> Result<Vec<MemorySyncPeer>>
         .collect())
 }
 
+/// `hub_meta` completion marker written once legacy `hub.sqlite` `synced_memories` rows have been
+/// drained into the standalone [`MemoryStore`].
+pub const HUB_SYNCED_MEMORIES_MIGRATED_KEY: &str = "hub_synced_memories_migrated_v1";
+
+async fn mark_hub_memories_migrated(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO hub_meta(key, value) VALUES(?, '1')
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(HUB_SYNCED_MEMORIES_MIGRATED_KEY)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 /// Moves any rows left in `hub.sqlite`'s `synced_memories` into `store`: merged first (as this
 /// machine's own rows, so they are pushed to the holder), then deleted from the hub database, so
 /// a crash between the two steps only repeats an idempotent merge.
+///
+/// Guarded with an idempotent `hub_meta` completion marker (`hub_synced_memories_migrated_v1`)
+/// and a `sqlite_master` table-existence check so a future release that drops `synced_memories`
+/// returns cleanly with an empty [`MemoryMergeResult`].
 pub async fn import_from_hub(
     hub_pool: &SqlitePool,
     store: &MemoryStore,
 ) -> Result<MemoryMergeResult> {
+    let migrated: Option<String> =
+        sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+            .bind(HUB_SYNCED_MEMORIES_MIGRATED_KEY)
+            .fetch_optional(hub_pool)
+            .await?;
+    if migrated.as_deref() == Some("1") {
+        return Ok(MemoryMergeResult::default());
+    }
+
+    let has_table: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'synced_memories'",
+    )
+    .fetch_optional(hub_pool)
+    .await?;
+    if has_table.is_none() {
+        let mut hub_tx = hub_pool.begin_write().await?;
+        mark_hub_memories_migrated(&mut hub_tx).await?;
+        hub_tx.commit().await?;
+        return Ok(MemoryMergeResult::default());
+    }
+
     let rows: Vec<MemoryRow> = sqlx::query_as(
         "SELECT memory_id, scope, project_binding, thread_id, content, origin_host_id,
                 edited_by_user, deleted, revision, content_sha256, updated_at
@@ -644,7 +686,10 @@ pub async fn import_from_hub(
     .fetch_all(hub_pool)
     .await?;
     if rows.is_empty() {
-        return Ok(MergeCounts::default().into());
+        let mut hub_tx = hub_pool.begin_write().await?;
+        mark_hub_memories_migrated(&mut hub_tx).await?;
+        hub_tx.commit().await?;
+        return Ok(MemoryMergeResult::default());
     }
     let memories = rows
         .into_iter()
@@ -654,6 +699,11 @@ pub async fn import_from_hub(
     let counts = merge_in(&mut tx, None, &memories).await?;
     tx.commit().await?;
 
+    let has_fts: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'synced_memories_fts'",
+    )
+    .fetch_optional(hub_pool)
+    .await?;
     let ids: HashSet<&str> = memories.iter().map(|m| m.memory_id.as_str()).collect();
     let mut hub_tx = hub_pool.begin_write().await?;
     for id in ids {
@@ -661,11 +711,56 @@ pub async fn import_from_hub(
             .bind(id)
             .execute(&mut *hub_tx)
             .await?;
-        sqlx::query("DELETE FROM synced_memories_fts WHERE memory_id = ?")
-            .bind(id)
-            .execute(&mut *hub_tx)
-            .await?;
+        if has_fts.is_some() {
+            sqlx::query("DELETE FROM synced_memories_fts WHERE memory_id = ?")
+                .bind(id)
+                .execute(&mut *hub_tx)
+                .await?;
+        }
+    }
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM synced_memories")
+        .fetch_one(&mut *hub_tx)
+        .await?;
+    if remaining == 0 {
+        mark_hub_memories_migrated(&mut hub_tx).await?;
     }
     hub_tx.commit().await?;
     Ok(counts.into())
+}
+
+#[cfg(test)]
+mod import_guard_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn import_from_hub_handles_dropped_table_and_sets_completion_marker() {
+        let hub = crate::storage::memory().await.unwrap();
+        let store = MemoryStore::in_memory().await.unwrap();
+
+        sqlx::query("DROP TABLE synced_memories_fts")
+            .execute(&hub)
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE synced_memories")
+            .execute(&hub)
+            .await
+            .unwrap();
+
+        let res = import_from_hub(&hub, &store).await.unwrap();
+        assert_eq!(res, MemoryMergeResult::default());
+
+        let marker: Option<String> =
+            sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+                .bind(HUB_SYNCED_MEMORIES_MIGRATED_KEY)
+                .fetch_optional(&hub)
+                .await
+                .unwrap();
+        assert_eq!(marker.as_deref(), Some("1"));
+
+        // Second call short-circuits cleanly on the completion marker.
+        assert_eq!(
+            import_from_hub(&hub, &store).await.unwrap(),
+            MemoryMergeResult::default()
+        );
+    }
 }

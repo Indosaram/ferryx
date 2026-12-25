@@ -37,7 +37,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 
 use super::app_work::TurnRegistry;
 use super::changes::Changes;
@@ -56,6 +56,7 @@ pub struct SupervisorRuntime {
     revocations: Arc<Revocations>,
     turns: Arc<TurnRegistry>,
     roles: RoleObservations,
+    generation_cancel: watch::Sender<bool>,
 }
 
 impl SupervisorRuntime {
@@ -64,6 +65,7 @@ impl SupervisorRuntime {
     pub fn new() -> Arc<Self> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let (generation_cancel, _) = watch::channel(false);
         Arc::new(Self {
             id,
             dispatch_wake: Arc::new(Notify::new()),
@@ -74,6 +76,7 @@ impl SupervisorRuntime {
             revocations: Arc::new(Revocations::default()),
             turns: Arc::new(TurnRegistry::new(id)),
             roles: RoleObservations::default(),
+            generation_cancel,
         })
     }
 
@@ -133,6 +136,21 @@ impl SupervisorRuntime {
     /// The per-role model health last observed.
     pub fn roles(&self) -> &RoleObservations {
         &self.roles
+    }
+
+    /// Signals every task observing this generation that the generation is ending.
+    pub fn cancel_generation(&self) {
+        self.generation_cancel.send_replace(true);
+    }
+
+    /// Returns a receiver that observes `true` once [`Self::cancel_generation`] is called.
+    pub fn generation_cancel_rx(&self) -> watch::Receiver<bool> {
+        self.generation_cancel.subscribe()
+    }
+
+    /// Returns `true` once [`Self::cancel_generation`] has been called on this runtime.
+    pub fn is_generation_cancelled(&self) -> bool {
+        *self.generation_cancel.borrow()
     }
 
     /// The running generation's runtime, else [`Self::fallback`]. See the module documentation.
@@ -290,5 +308,23 @@ mod tests {
             ["goal-g1", "goal-g1-late"],
             "and generation 1 heard none of generation 2"
         );
+    }
+
+    #[tokio::test]
+    async fn generation_cancel_notifies_receivers_and_persists_without_waiters() {
+        let runtime = SupervisorRuntime::new();
+        assert!(!runtime.is_generation_cancelled());
+        let mut rx = runtime.generation_cancel_rx();
+        assert!(!*rx.borrow());
+
+        runtime.cancel_generation();
+        assert!(runtime.is_generation_cancelled());
+        rx.changed().await.expect("cancel signal arrives");
+        assert!(*rx.borrow());
+
+        let late = SupervisorRuntime::new();
+        late.cancel_generation();
+        assert!(late.is_generation_cancelled());
+        assert!(*late.generation_cancel_rx().borrow());
     }
 }

@@ -120,10 +120,37 @@ const DIALOG_METHODS: [&str; 6] = [
     "custom_unsupported",
 ];
 
+/// Live streaming event emitted while an [`MhcSupervisor`] turn runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MhcStreamEvent {
+    TextDelta(String),
+    ToolStart {
+        call_id: String,
+        name: String,
+        summary: Option<String>,
+    },
+    ToolEnd {
+        call_id: String,
+        name: String,
+        ok: bool,
+        summary: Option<String>,
+    },
+}
+
+/// Outcome of [`MhcSupervisor::converse_stream`]: either a completed reply or a graceful
+/// cancellation carrying any partial text streamed before abort.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MhcStreamOutcome {
+    Completed(String),
+    Cancelled { partial_reply: String },
+}
+
+type StreamTurnResult = Result<MhcStreamOutcome, SupervisorFault>;
+
 struct TurnLink<'a> {
     cancel: &'a mut watch::Receiver<u64>,
     epoch: u64,
-    caller: &'a mut oneshot::Sender<TurnResult>,
+    caller: &'a mut oneshot::Sender<StreamTurnResult>,
 }
 
 /// Spawns `mhc` with [`super::mhc_profile::LAUNCH_ARGS`] and the hub child environment, in the
@@ -293,6 +320,12 @@ struct TurnCollector {
     model: Option<String>,
     /// Owner-pinned `provider/model` of the lane, checked against the engine's report.
     pinned: Option<String>,
+    /// Optional callback invoked for live text deltas and tool execution boundaries.
+    on_event: Option<Arc<dyn Fn(MhcStreamEvent) + Send + Sync>>,
+    /// Cumulative streamed text retained across the turn so cancellation can return partial output.
+    partial_text: String,
+    /// Text already emitted via incremental deltas for the assistant message currently in flight.
+    message_streamed: String,
 }
 
 /// [`LeadActivity`] over the hub's SQLite pool: open lanes, open owner questions, pending
@@ -397,7 +430,15 @@ type TurnResult = Result<String, SupervisorFault>;
 /// What a caller gets from its turn's task. A task that ended without sending (it panicked, or
 /// was dropped) is [`SupervisorFault::TaskLost`]: a failed call that its caller backs off from,
 /// never the hub's cancellation.
+#[cfg_attr(not(test), allow(dead_code))]
 fn turn_outcome(received: Result<TurnResult, oneshot::error::RecvError>) -> TurnResult {
+    const LOST: &str = "the turn's task ended without an outcome";
+    received.unwrap_or_else(|_| Err(SupervisorFault::task_lost(LOST)))
+}
+
+fn stream_turn_outcome(
+    received: Result<StreamTurnResult, oneshot::error::RecvError>,
+) -> StreamTurnResult {
     const LOST: &str = "the turn's task ended without an outcome";
     received.unwrap_or_else(|_| Err(SupervisorFault::task_lost(LOST)))
 }
@@ -1003,7 +1044,7 @@ impl MhcSupervisor {
         };
         let cancel = self.inner.cancel.subscribe();
         let epoch = *cancel.borrow();
-        let message = self.with_owner_memory(scope, message).await;
+        let message = self.with_owner_memory(scope, message, false).await;
         let cause = crate::usage::current_cause()
             .unwrap_or_else(|| crate::usage::CallCause::new("conversation"));
         crate::usage::with_cause(
@@ -1019,14 +1060,114 @@ impl MhcSupervisor {
         .await
     }
 
+    /// Streaming variant of [`Self::converse_in_turn`]: emits incremental deltas and tool
+    /// execution events via `on_event`, aborts cleanly on `cancel` or `generation_cancel` while
+    /// returning any partial text streamed so far, and optionally skips `owner_memory` injection
+    /// while preserving live Project pictures. Strips `ferryx-record` blocks on completion.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn converse_stream(
+        &self,
+        scope: &ConversationScope,
+        turn: Option<u64>,
+        message: &str,
+        skip_owner_memory: bool,
+        on_event: Arc<dyn Fn(MhcStreamEvent) + Send + Sync>,
+        cancel: crate::supervisor_chat::cancel::TurnCancelHandle,
+        generation_cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<MhcStreamOutcome, SupervisorFault> {
+        if cancel.is_cancelled() || *generation_cancel.borrow() {
+            return Ok(MhcStreamOutcome::Cancelled {
+                partial_reply: String::new(),
+            });
+        }
+        let key = self
+            .inner
+            .profile
+            .role_spec(&SessionRole::Conversation(scope.clone()))
+            .key;
+        let lock = {
+            let mut conversations = self.inner.conversations();
+            let entry = conversations
+                .entry(key.clone())
+                .or_insert_with(|| (scope.clone(), Arc::new(tokio::sync::Mutex::new(()))));
+            if entry.0 != *scope {
+                return Err(SupervisorFault::protocol(
+                    "two conversation scopes share one key; the conversation was refused",
+                ));
+            }
+            entry.1.clone()
+        };
+        let mut gen_wait = Some(generation_cancel.clone());
+        let guard = tokio::select! {
+            guard = lock.lock_owned() => guard,
+            () = cancel.cancelled() => {
+                return Ok(MhcStreamOutcome::Cancelled {
+                    partial_reply: String::new(),
+                });
+            }
+            () = generation_cancel_signal(&mut gen_wait) => {
+                return Ok(MhcStreamOutcome::Cancelled {
+                    partial_reply: String::new(),
+                });
+            }
+        };
+        let serial = self.inner.turn_serial.fetch_add(1, Ordering::SeqCst) + 1;
+        self.inner.live().insert(
+            key.clone(),
+            LiveTurn {
+                serial,
+                token: turn,
+                since: None,
+            },
+        );
+        let _live = LiveGuard {
+            inner: self.inner.clone(),
+            key,
+            serial,
+        };
+        let hub_cancel = self.inner.cancel.subscribe();
+        let epoch = *hub_cancel.borrow();
+        let message = self
+            .with_owner_memory(scope, message, skip_owner_memory)
+            .await;
+        let cause = crate::usage::current_cause()
+            .unwrap_or_else(|| crate::usage::CallCause::new("conversation"));
+        let outcome = crate::usage::with_cause(
+            cause,
+            self.inner.clone().run_stream(
+                SessionRole::Conversation(scope.clone()),
+                message,
+                Lease::Exclusive { _guard: guard },
+                hub_cancel,
+                epoch,
+                Some(cancel),
+                Some(generation_cancel),
+                Some(on_event),
+            ),
+        )
+        .await?;
+        Ok(match outcome {
+            MhcStreamOutcome::Completed(reply) => MhcStreamOutcome::Completed(
+                crate::supervisor::project_record::strip_record_blocks(&reply),
+            ),
+            cancelled @ MhcStreamOutcome::Cancelled { .. } => cancelled,
+        })
+    }
+
     /// `message` with the hub-side owner memory relevant to it in front
-    /// ([`crate::supervisor::owner_memory::conversation_message`]), then a Project picture
+    /// ([`crate::supervisor::owner_memory::conversation_message`]), unless `skip_owner_memory`
+    /// is set, then a Project picture
     /// ([`crate::supervisor::project_record::project_picture`]) of each registered project it
     /// names. Text the hub wrote (the hub-event and assistant scopes, not
     /// [`crate::supervisor::assistant::is_owner_scope`]) carries neither; without the hub's
     /// pool the message is sent as it is. Owner closes are never parsed here: an owner scope
     /// also carries forwarded and continuation text.
-    async fn with_owner_memory(&self, scope: &ConversationScope, message: &str) -> String {
+    async fn with_owner_memory(
+        &self,
+        scope: &ConversationScope,
+        message: &str,
+        skip_owner_memory: bool,
+    ) -> String {
         let pool = self
             .inner
             .usage
@@ -1038,8 +1179,11 @@ impl MhcSupervisor {
         else {
             return message.to_owned();
         };
-        let remembered =
-            crate::supervisor::owner_memory::conversation_message(&pool, message).await;
+        let remembered = if skip_owner_memory {
+            message.to_owned()
+        } else {
+            crate::supervisor::owner_memory::conversation_message(&pool, message).await
+        };
         let pictures = self.project_pictures(&pool, message).await;
         if pictures.is_empty() {
             return remembered;
@@ -1310,3 +1454,223 @@ pub struct MhcModel {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use crate::supervisor::owner_memory::{self, MemoryKind, NewMemory, SOURCE_OWNER};
+    use crate::supervisor::project_record::{self, NewEntry, Origin};
+    use crate::supervisor_chat::cancel::TurnCancellationRegistry;
+
+    #[tokio::test]
+    async fn skip_owner_memory_preserves_project_pictures_and_skips_owner_memory() {
+        let harness = tests::Harness::new("skip-owner-mem", tests::all_capabilities());
+        let supervisor = harness.supervisor();
+        let pool = crate::supervisor::system_work::tests::owner_pool().await;
+        supervisor
+            .set_usage_sink(
+                pool.clone(),
+                crate::supervisor::SupervisorRuntime::of_test_thread(),
+            )
+            .await;
+        owner_memory::remember(
+            &pool,
+            NewMemory {
+                kind: MemoryKind::Preference,
+                text: "Always answer concisely about ferryx.",
+                source: SOURCE_OWNER,
+                source_ref: "test-skip",
+                project_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        let project: String =
+            sqlx::query_scalar("SELECT project_id FROM supervisor_projects WHERE name = 'ferryx'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        project_record::add(
+            &pool,
+            &NewEntry {
+                project_id: &project,
+                kind: "risk",
+                text: "Disk filling",
+                source: "observed",
+                evidence: &[],
+                follow_up_at: None,
+            },
+            Origin::Hub,
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+        let scope = ConversationScope {
+            project_id: None,
+            channel_key: "chat:thr-mem".to_owned(),
+        };
+
+        let with_mem = supervisor
+            .with_owner_memory(&scope, "where is ferryx at?", false)
+            .await;
+        assert!(with_mem.contains(owner_memory::INJECTION_HEADER), "{with_mem}");
+        assert!(
+            with_mem.contains("Always answer concisely about ferryx."),
+            "{with_mem}"
+        );
+        assert!(with_mem.contains("Project picture: ferryx"), "{with_mem}");
+        assert!(with_mem.contains("Disk filling"), "{with_mem}");
+
+        let without_mem = supervisor
+            .with_owner_memory(&scope, "where is ferryx at?", true)
+            .await;
+        assert!(
+            !without_mem.contains(owner_memory::INJECTION_HEADER),
+            "{without_mem}"
+        );
+        assert!(
+            !without_mem.contains("Always answer concisely about ferryx."),
+            "{without_mem}"
+        );
+        assert!(
+            without_mem.contains("Project picture: ferryx"),
+            "{without_mem}"
+        );
+        assert!(without_mem.contains("Disk filling"), "{without_mem}");
+        assert!(
+            without_mem.ends_with("\n\nwhere is ferryx at?"),
+            "{without_mem}"
+        );
+    }
+
+    #[tokio::test]
+    async fn converse_stream_completes_strips_record_blocks_and_emits_deltas() {
+        let harness = tests::Harness::new("stream-complete", tests::all_capabilities());
+        let supervisor = harness.supervisor();
+        let scope = ConversationScope {
+            project_id: None,
+            channel_key: "chat:thr-stream".to_owned(),
+        };
+        let reg = TurnCancellationRegistry::new();
+        let cancel = reg.register("thr-stream", "req-1");
+        let (_gen_tx, gen_rx) = watch::channel(false);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let outcome = supervisor
+            .converse_stream(
+                &scope,
+                None,
+                "RECORD_BLOCK",
+                true,
+                Arc::new(move |ev| sink.lock().unwrap().push(ev)),
+                cancel,
+                gen_rx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, MhcStreamOutcome::Completed("seen".to_owned()));
+        let collected = events.lock().unwrap().clone();
+        assert!(
+            collected
+                .iter()
+                .any(|ev| matches!(ev, MhcStreamEvent::TextDelta(text) if text.contains("seen"))),
+            "{collected:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn converse_stream_cancels_on_turn_handle_and_aborts_engine() {
+        let harness = tests::Harness::new("stream-cancel", tests::all_capabilities());
+        let supervisor = harness.supervisor();
+        let scope = ConversationScope {
+            project_id: None,
+            channel_key: "chat:thr-cancel".to_owned(),
+        };
+        let reg = TurnCancellationRegistry::new();
+        let cancel = reg.register("thr-cancel", "req-cancel");
+        let (_gen_tx, gen_rx) = watch::channel(false);
+        let sup_task = supervisor.clone();
+        let scope_task = scope.clone();
+        let handle = crate::running_bot::spawn(async move {
+            sup_task
+                .converse_stream(
+                    &scope_task,
+                    None,
+                    "HANG stream",
+                    true,
+                    Arc::new(|_| {}),
+                    cancel,
+                    gen_rx,
+                )
+                .await
+        });
+        harness
+            .peer
+            .wait_for("prompt sent", |frames| {
+                frames.iter().any(|frame| frame["type"] == "prompt")
+            })
+            .await;
+        reg.cancel_turn("thr-cancel", "req-cancel");
+        let outcome = handle.await.unwrap().unwrap();
+        assert_eq!(
+            outcome,
+            MhcStreamOutcome::Cancelled {
+                partial_reply: String::new(),
+            }
+        );
+        harness
+            .peer
+            .wait_for("abort sent", |frames| {
+                frames.iter().any(|frame| frame["type"] == "abort")
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn converse_stream_cancels_on_generation_cancel_and_aborts_engine() {
+        let harness = tests::Harness::new("stream-gen-cancel", tests::all_capabilities());
+        let supervisor = harness.supervisor();
+        let scope = ConversationScope {
+            project_id: None,
+            channel_key: "chat:thr-gen-cancel".to_owned(),
+        };
+        let reg = TurnCancellationRegistry::new();
+        let cancel = reg.register("thr-gen-cancel", "req-gen");
+        let (gen_tx, gen_rx) = watch::channel(false);
+        let sup_task = supervisor.clone();
+        let scope_task = scope.clone();
+        let handle = crate::running_bot::spawn(async move {
+            sup_task
+                .converse_stream(
+                    &scope_task,
+                    None,
+                    "HANG gen",
+                    true,
+                    Arc::new(|_| {}),
+                    cancel,
+                    gen_rx,
+                )
+                .await
+        });
+        harness
+            .peer
+            .wait_for("prompt sent", |frames| {
+                frames.iter().any(|frame| frame["type"] == "prompt")
+            })
+            .await;
+        gen_tx.send(true).unwrap();
+        let outcome = handle.await.unwrap().unwrap();
+        assert_eq!(
+            outcome,
+            MhcStreamOutcome::Cancelled {
+                partial_reply: String::new(),
+            }
+        );
+        harness
+            .peer
+            .wait_for("abort sent", |frames| {
+                frames.iter().any(|frame| frame["type"] == "abort")
+            })
+            .await;
+    }
+}

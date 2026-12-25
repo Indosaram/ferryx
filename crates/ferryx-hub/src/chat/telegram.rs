@@ -1756,6 +1756,30 @@ pub async fn publish(session: &SessionKey, text: &str) -> Result<bool> {
     Ok(publish_posted(session, text).await?.is_some())
 }
 
+/// Posts one cron or lane delivery into a Telegram chat.
+///
+/// Returns `Ok(false)` when this process is not the lease holder, no bot token is configured,
+/// the text is empty after redaction, or the crate was built without `hub-telegram`.
+pub async fn deliver(chat_id: &str, text: &str) -> crate::Result<bool> {
+    if !crate::holder::is_holder_now() {
+        return Ok(false);
+    }
+    let redacted = crate::outbound_redact::redact(text);
+    if redacted.trim().is_empty() {
+        return Ok(false);
+    }
+    #[cfg(feature = "hub-telegram")]
+    {
+        let session = SessionKey::new(PLATFORM, None::<String>, chat_id, None::<String>, "cron");
+        publish(&session, &redacted).await
+    }
+    #[cfg(not(feature = "hub-telegram"))]
+    {
+        let _ = chat_id;
+        Ok(false)
+    }
+}
+
 /// Posts `text` into `chat` as a reply to `message_id`.
 pub async fn reply(chat: &str, message_id: &str, text: &str) -> Result<bool> {
     #[cfg(feature = "hub-telegram")]
@@ -3548,5 +3572,39 @@ pub(crate) mod stub_tests {
         let refused = api.call("sendMessage", &body, SEND_TIMEOUT).await;
         let expected = "live endpoint in test: api.telegram.org".to_owned();
         assert_eq!(refused, Err(ApiError::Unsent(expected)));
+    }
+
+    #[tokio::test]
+    async fn deliver_posts_redacted_cron_output_and_respects_holder_and_config() {
+        // Without a configured test API, deliver returns Ok(false).
+        assert!(!deliver("4242", "daily report").await.unwrap());
+
+        let (base, calls) = serve_stub(Vec::new()).await;
+        with_test_api(base.clone(), TOKEN.into(), async {
+            // Standby holder refuses to post.
+            let standby: crate::holder::HolderGate = Arc::new(|| false);
+            let sent = crate::holder::scope(standby, deliver("4242", "standby report"))
+                .await
+                .unwrap();
+            assert!(!sent);
+
+            // Holder posts redacted output.
+            let holder: crate::holder::HolderGate = Arc::new(|| true);
+            let sent = crate::holder::scope(
+                holder,
+                deliver("4242", "done token=sk-ant-api03-secretsecretsecret123456"),
+            )
+            .await
+            .unwrap();
+            assert!(sent);
+        })
+        .await;
+
+        let posted = calls_of(&calls, "sendMessage");
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0]["chat_id"], json!("4242"));
+        let text = posted[0]["text"].as_str().unwrap();
+        assert!(text.contains("done"), "{text}");
+        assert!(!text.contains("sk-ant-api03-secret"), "{text}");
     }
 }

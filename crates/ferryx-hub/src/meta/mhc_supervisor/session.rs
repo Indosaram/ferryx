@@ -110,6 +110,37 @@ impl Inner {
         cancel: watch::Receiver<u64>,
         epoch: u64,
     ) -> TurnResult {
+        match self
+            .run_stream(role, message, lease, cancel, epoch, None, None, None)
+            .await
+        {
+            Ok(MhcStreamOutcome::Completed(reply)) => Ok(reply),
+            Ok(MhcStreamOutcome::Cancelled { .. }) => Err(SupervisorFault::Cancelled),
+            Err(fault) => Err(fault),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn run_stream(
+        self: Arc<Self>,
+        role: SessionRole,
+        message: String,
+        lease: Lease,
+        cancel: watch::Receiver<u64>,
+        epoch: u64,
+        turn_cancel: Option<crate::supervisor_chat::cancel::TurnCancelHandle>,
+        generation_cancel: Option<watch::Receiver<bool>>,
+        on_event: Option<Arc<dyn Fn(MhcStreamEvent) + Send + Sync>>,
+    ) -> StreamTurnResult {
+        if turn_cancel
+            .as_ref()
+            .is_some_and(crate::supervisor_chat::cancel::TurnCancelHandle::is_cancelled)
+            || generation_cancel.as_ref().is_some_and(|rx| *rx.borrow())
+        {
+            return Ok(MhcStreamOutcome::Cancelled {
+                partial_reply: String::new(),
+            });
+        }
         // The lead never sleeps while a turn (or a dialog inside one) runs, and the idle clock
         // restarts when it ends. The guard lives in the turn's task, so it covers the abort
         // drain too: the engine's stdin is never closed under a turn being drained.
@@ -145,6 +176,9 @@ impl Inner {
                         },
                         &mut call,
                         pending.as_ref(),
+                        turn_cancel.clone(),
+                        generation_cancel.clone(),
+                        on_event.clone(),
                     )
                     .await;
                 let retry = !retried
@@ -186,7 +220,8 @@ impl Inner {
             }
             call.ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             call.outcome = match &outcome {
-                Ok(_) => "ok".to_owned(),
+                Ok(MhcStreamOutcome::Completed(_)) => "ok".to_owned(),
+                Ok(MhcStreamOutcome::Cancelled { .. }) => SupervisorFault::Cancelled.code().to_owned(),
                 Err(fault) => fault.code().to_owned(),
             };
             if call.cause.cause == crate::supervisor::memory_import::OMO_MEMORY_CAUSE {
@@ -212,9 +247,10 @@ impl Inner {
                 }
             }
         });
-        turn_outcome(receiver.await)
+        stream_turn_outcome(receiver.await)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn execute(
         self: &Arc<Self>,
         spec: &RoleSpec,
@@ -222,7 +258,10 @@ impl Inner {
         link: TurnLink<'_>,
         call: &mut crate::usage::ModelCall,
         pending: Option<&Arc<pending::PendingTurn>>,
-    ) -> (TurnResult, Option<Cleanup>) {
+        turn_cancel: Option<crate::supervisor_chat::cancel::TurnCancelHandle>,
+        mut generation_cancel: Option<watch::Receiver<bool>>,
+        on_event: Option<Arc<dyn Fn(MhcStreamEvent) + Send + Sync>>,
+    ) -> (StreamTurnResult, Option<Cleanup>) {
         let TurnLink {
             cancel,
             epoch,
@@ -230,6 +269,18 @@ impl Inner {
         } = link;
         if spec.cancellable && *cancel.borrow() != epoch {
             return (Err(SupervisorFault::Cancelled), None);
+        }
+        if turn_cancel
+            .as_ref()
+            .is_some_and(crate::supervisor_chat::cancel::TurnCancelHandle::is_cancelled)
+            || generation_cancel.as_ref().is_some_and(|rx| *rx.borrow())
+        {
+            return (
+                Ok(MhcStreamOutcome::Cancelled {
+                    partial_reply: String::new(),
+                }),
+                None,
+            );
         }
         // A fenced session gets no provider request at all: check before the engine is
         // acquired, so an overage signal in the previous turn cannot buy another turn.
@@ -245,6 +296,12 @@ impl Inner {
             engine = self.engine() => engine,
             () = cancel_signal(cancel, epoch, spec.cancellable) => return (Err(SupervisorFault::Cancelled), None),
             () = caller.closed() => return (Err(SupervisorFault::Cancelled), None),
+            () = turn_cancel_signal(turn_cancel.as_ref()) => {
+                return (Ok(MhcStreamOutcome::Cancelled { partial_reply: String::new() }), None);
+            }
+            () = generation_cancel_signal(&mut generation_cancel) => {
+                return (Ok(MhcStreamOutcome::Cancelled { partial_reply: String::new() }), None);
+            }
         };
         // An engine that just exited is relaunched after its backoff; an owner's conversation
         // turn arriving inside that window waits for the relaunch once instead of answering
@@ -260,8 +317,25 @@ impl Inner {
                     () = tokio::time::sleep(delay) => {}
                     () = cancel_signal(cancel, epoch, spec.cancellable) => return (Err(SupervisorFault::Cancelled), None),
                     () = caller.closed() => return (Err(SupervisorFault::Cancelled), None),
+                    () = turn_cancel_signal(turn_cancel.as_ref()) => {
+                        return (Ok(MhcStreamOutcome::Cancelled { partial_reply: String::new() }), None);
+                    }
+                    () = generation_cancel_signal(&mut generation_cancel) => {
+                        return (Ok(MhcStreamOutcome::Cancelled { partial_reply: String::new() }), None);
+                    }
                 }
-                match self.engine().await {
+                let relaunched = tokio::select! {
+                    engine = self.engine() => engine,
+                    () = cancel_signal(cancel, epoch, spec.cancellable) => return (Err(SupervisorFault::Cancelled), None),
+                    () = caller.closed() => return (Err(SupervisorFault::Cancelled), None),
+                    () = turn_cancel_signal(turn_cancel.as_ref()) => {
+                        return (Ok(MhcStreamOutcome::Cancelled { partial_reply: String::new() }), None);
+                    }
+                    () = generation_cancel_signal(&mut generation_cancel) => {
+                        return (Ok(MhcStreamOutcome::Cancelled { partial_reply: String::new() }), None);
+                    }
+                };
+                match relaunched {
                     Ok(engine) => engine,
                     Err(fault) => return (Err(fault), None),
                 }
@@ -297,6 +371,18 @@ impl Inner {
             }
             () = caller.closed() => {
                 return (Err(SupervisorFault::Cancelled), cleanup(engine, handle, events, true, close, reset));
+            }
+            () = turn_cancel_signal(turn_cancel.as_ref()) => {
+                return (
+                    Ok(MhcStreamOutcome::Cancelled { partial_reply: String::new() }),
+                    cleanup(engine, handle, events, true, close, reset),
+                );
+            }
+            () = generation_cancel_signal(&mut generation_cancel) => {
+                return (
+                    Ok(MhcStreamOutcome::Cancelled { partial_reply: String::new() }),
+                    cleanup(engine, handle, events, true, close, reset),
+                );
             }
         };
         let (data, accepted_at) = match accepted {
@@ -399,6 +485,7 @@ impl Inner {
             call,
             collector: TurnCollector {
                 pinned,
+                on_event,
                 ..TurnCollector::default()
             },
         };
@@ -410,6 +497,20 @@ impl Inner {
                 }
                 () = caller.closed() => {
                     return (Err(SupervisorFault::Cancelled), cleanup(engine, handle, events, true, close, false));
+                }
+                () = turn_cancel_signal(turn_cancel.as_ref()) => {
+                    let partial_reply = std::mem::take(&mut collector.partial_text);
+                    return (
+                        Ok(MhcStreamOutcome::Cancelled { partial_reply }),
+                        cleanup(engine, handle, events, true, close, false),
+                    );
+                }
+                () = generation_cancel_signal(&mut generation_cancel) => {
+                    let partial_reply = std::mem::take(&mut collector.partial_text);
+                    return (
+                        Ok(MhcStreamOutcome::Cancelled { partial_reply }),
+                        cleanup(engine, handle, events, true, close, false),
+                    );
                 }
                 () = tokio::time::sleep_until(deadline) => {
                     return (Err(SupervisorFault::timeout("supervisor turn")), cleanup(engine, handle, events, true, close, false));
@@ -453,7 +554,10 @@ impl Inner {
                         Step::More => {}
                         Step::Settled(result) => {
                             engine.client.unsubscribe(&handle);
-                            return (result, cleanup(engine, handle, events, false, close, false));
+                            return (
+                                result.map(MhcStreamOutcome::Completed),
+                                cleanup(engine, handle, events, false, close, false),
+                            );
                         }
                         Step::Closed(reason) => {
                             engine.forget(&spec.key);

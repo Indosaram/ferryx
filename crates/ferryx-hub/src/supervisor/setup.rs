@@ -11,7 +11,13 @@
 //! The engine state also reads the calls the engine actually made
 //! ([`recorded_call_fault`]): an engine that reports itself ready while its turns keep failing
 //! is `degraded`, and `supervisorHealthy` says so.
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
 use chrono::{Duration, Utc};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
@@ -710,4 +716,435 @@ pub fn default_owner_principal(
             principal_part(Some(local_account)).unwrap_or_else(|| "owner".to_owned())
         ))
     })
+}
+
+// ---------------------------------------------------------------------------------------
+// Resumable file-backed setup state (`<bot_home>/setup-state.json`)
+// ---------------------------------------------------------------------------------------
+
+/// Per-bot resumable setup state filename inside `<bot_home>`.
+pub const SETUP_STATE_FILE: &str = "setup-state.json";
+
+/// Environment variable that deterministically halts setup after the named step (E2E resume hook).
+pub const STOP_AFTER_ENV_KEY: &str = "FERRYX_SETUP_STOP_AFTER";
+
+const SETUP_STATE_SCHEMA_VERSION: u32 = 1;
+
+fn setup_state_version() -> u32 {
+    SETUP_STATE_SCHEMA_VERSION
+}
+
+static SECRET_FIELD_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(secret|token|passw|passphrase|api[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|credential|authorization)",
+    )
+    .expect("secret field key regex compiles")
+});
+
+/// Recursively inspects `value` for any JSON object key matching secret/token/password/api_key/
+/// private_key patterns and returns the dotted path of the first offending key, if any.
+pub fn find_secret_field(value: &serde_json::Value) -> Option<String> {
+    find_secret_field_at(value, "")
+}
+
+fn find_secret_field_at(value: &serde_json::Value, prefix: &str) -> Option<String> {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map {
+                let path = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                if SECRET_FIELD_KEY.is_match(key) {
+                    return Some(path);
+                }
+                if let Some(found) = find_secret_field_at(child, &path) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        serde_json::Value::Array(items) => {
+            for (idx, child) in items.iter().enumerate() {
+                let path = format!("{prefix}[{idx}]");
+                if let Some(found) = find_secret_field_at(child, &path) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Resumable per-bot setup state persisted atomically to `<bot_home>/setup-state.json`.
+///
+/// Never stores credentials or tokens; [`Self::save_atomic_in`] refuses to write if
+/// [`find_secret_field`] detects any secret-like JSON key or credential-shaped value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupState {
+    #[serde(default = "setup_state_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub completed_steps: BTreeSet<String>,
+    /// Phase-1 intents recorded before creating external/persistent resources (`step -> resource_id`).
+    #[serde(default)]
+    pub intents: BTreeMap<String, String>,
+    /// Phase-2 confirmed created resources (`step -> resource_id`).
+    #[serde(default)]
+    pub created_resources: BTreeMap<String, String>,
+    #[serde(default)]
+    pub redeploy_needed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+impl Default for SetupState {
+    fn default() -> Self {
+        Self {
+            version: SETUP_STATE_SCHEMA_VERSION,
+            completed_steps: BTreeSet::new(),
+            intents: BTreeMap::new(),
+            created_resources: BTreeMap::new(),
+            redeploy_needed: false,
+            updated_at: None,
+        }
+    }
+}
+
+impl SetupState {
+    /// Returns `<bot_home>/setup-state.json`.
+    pub fn path_in(bot_home: &Path) -> PathBuf {
+        bot_home.join(SETUP_STATE_FILE)
+    }
+
+    /// Loads `<bot_home>/setup-state.json`, returning [`Self::default`] when absent.
+    pub fn load_in(bot_home: &Path) -> crate::Result<Self> {
+        let path = Self::path_in(bot_home);
+        match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
+                crate::HubError::message(format!(
+                    "failed to parse setup state {}: {error}",
+                    path.display()
+                ))
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(crate::HubError::Io(error)),
+        }
+    }
+
+    /// Atomically persists this setup state to `<bot_home>/setup-state.json` via a temp file
+    /// (`0600` on Unix) + rename, refusing to write if any secret field or raw secret is present.
+    pub fn save_atomic_in(&self, bot_home: &Path) -> crate::Result<()> {
+        let value = serde_json::to_value(self).map_err(|error| {
+            crate::HubError::message(format!("failed to serialize setup state: {error}"))
+        })?;
+        if let Some(secret_field) = find_secret_field(&value) {
+            return Err(crate::HubError::message(format!(
+                "refusing to persist setup state containing secret field `{secret_field}`"
+            )));
+        }
+        let bytes = serde_json::to_vec_pretty(&value).map_err(|error| {
+            crate::HubError::message(format!("failed to encode setup state: {error}"))
+        })?;
+        if std::str::from_utf8(&bytes)
+            .is_ok_and(crate::supervisor::memory_import::looks_like_secret)
+        {
+            return Err(crate::HubError::message(
+                "refusing to persist setup state containing credential-like data",
+            ));
+        }
+
+        std::fs::create_dir_all(bot_home)?;
+        let tmp_path = bot_home.join(format!(
+            "{SETUP_STATE_FILE}.tmp-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = options.open(&tmp_path)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(crate::HubError::Io(error));
+        }
+        let target = Self::path_in(bot_home);
+        if let Err(error) = std::fs::rename(&tmp_path, &target) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(crate::HubError::Io(error));
+        }
+        Ok(())
+    }
+
+    /// Phase 1 of 2-phase ownership: records intent to create `resource_id` before external side
+    /// effects occur.
+    pub fn record_intent(&mut self, step: impl Into<String>, resource_id: impl Into<String>) {
+        self.intents.insert(step.into(), resource_id.into());
+        self.updated_at = Some(crate::storage::now_rfc3339());
+    }
+
+    /// Phase 2 of 2-phase ownership: confirms `resource_id` was created and clears any pending
+    /// intent for `step`.
+    pub fn record_created(&mut self, step: impl Into<String>, resource_id: impl Into<String>) {
+        let step = step.into();
+        self.intents.remove(&step);
+        self.created_resources.insert(step, resource_id.into());
+        self.updated_at = Some(crate::storage::now_rfc3339());
+    }
+
+    /// Marks `step` as completed.
+    pub fn mark_completed(&mut self, step: impl Into<String>) {
+        self.completed_steps.insert(step.into());
+        self.updated_at = Some(crate::storage::now_rfc3339());
+    }
+
+    /// Returns whether `step` has already completed.
+    pub fn is_completed(&self, step: &str) -> bool {
+        self.completed_steps.contains(step)
+    }
+
+    /// Sets or clears the `redeploy_needed` flag.
+    pub fn mark_redeploy_needed(&mut self, needed: bool) {
+        self.redeploy_needed = needed;
+        self.updated_at = Some(crate::storage::now_rfc3339());
+    }
+}
+
+/// Declaration of one resumable setup step and the downstream steps consuming its unpersisted
+/// in-memory outputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupStepSpec {
+    pub id: String,
+    /// Downstream step IDs that consume this step's in-memory/unpersisted output. When any
+    /// consumer (directly or transitively) must run on resume, this producer is scheduled to
+    /// re-run idempotently even if previously marked completed.
+    pub consumers: Vec<String>,
+}
+
+impl SetupStepSpec {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            consumers: Vec::new(),
+        }
+    }
+
+    pub fn with_consumers<I, S>(mut self, consumers: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.consumers = consumers.into_iter().map(Into::into).collect();
+        self
+    }
+}
+
+/// Computes the ordered list of setup steps to execute when resuming from `state`.
+///
+/// Any uncompleted step must run. Additionally, any completed producer step whose `consumers`
+/// include a step that must run (directly or transitively) is scheduled to re-run idempotently
+/// so its in-memory output is available without ever persisting secrets to disk.
+pub fn steps_to_run(steps: &[SetupStepSpec], state: &SetupState) -> Vec<String> {
+    let mut needed: HashSet<&str> = steps
+        .iter()
+        .filter(|step| !state.is_completed(&step.id))
+        .map(|step| step.id.as_str())
+        .collect();
+
+    loop {
+        let mut added = false;
+        for step in steps {
+            if !needed.contains(step.id.as_str())
+                && step
+                    .consumers
+                    .iter()
+                    .any(|consumer| needed.contains(consumer.as_str()))
+            {
+                needed.insert(step.id.as_str());
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
+    steps
+        .iter()
+        .filter(|step| needed.contains(step.id.as_str()))
+        .map(|step| step.id.clone())
+        .collect()
+}
+
+/// Returns `true` when `FERRYX_SETUP_STOP_AFTER` is set to `step` (deterministic crash/resume
+/// test hook).
+pub fn stop_after_hook_matches(step: &str) -> bool {
+    let wanted = step.trim();
+    if wanted.is_empty() {
+        return false;
+    }
+    crate::hub_env::var(STOP_AFTER_ENV_KEY)
+        .ok()
+        .is_some_and(|configured| configured.trim() == wanted)
+}
+
+#[cfg(test)]
+mod setup_state_tests {
+    use super::*;
+
+    #[test]
+    fn find_secret_field_rejects_secret_keys_and_allows_clean_state() {
+        let clean = serde_json::json!({
+            "version": 1,
+            "completedSteps": ["preflight", "provision_owner"],
+            "intents": {},
+            "createdResources": { "provision_owner": "sup-123" },
+            "redeployNeeded": false
+        });
+        assert_eq!(find_secret_field(&clean), None);
+
+        for (payload, expected_path) in [
+            (serde_json::json!({"botToken": "x"}), "botToken"),
+            (
+                serde_json::json!({"nested": {"clientSecret": "x"}}),
+                "nested.clientSecret",
+            ),
+            (
+                serde_json::json!({"items": [{"api_key": "x"}]}),
+                "items[0].api_key",
+            ),
+            (
+                serde_json::json!({"db": {"password": "x"}}),
+                "db.password",
+            ),
+            (
+                serde_json::json!({"ssh": {"private_key": "x"}}),
+                "ssh.private_key",
+            ),
+        ] {
+            assert_eq!(
+                find_secret_field(&payload).as_deref(),
+                Some(expected_path),
+                "expected secret detection for {payload}"
+            );
+        }
+    }
+
+    #[test]
+    fn setup_state_atomic_round_trip_and_secret_rejection() {
+        let dir = crate::test_dirs::ShortDir::new("setup-st");
+        let bot_home = dir.join("bot");
+
+        // Missing file loads as default empty state.
+        let initial = SetupState::load_in(&bot_home).unwrap();
+        assert_eq!(initial, SetupState::default());
+
+        let mut state = initial;
+        state.record_intent("provision_owner", "owner-pending-1");
+        assert_eq!(
+            state.intents.get("provision_owner").map(String::as_str),
+            Some("owner-pending-1")
+        );
+        state.save_atomic_in(&bot_home).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(SetupState::path_in(&bot_home))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "setup-state.json must be mode 0600");
+        }
+
+        let loaded = SetupState::load_in(&bot_home).unwrap();
+        assert_eq!(loaded, state);
+
+        // Phase-2 confirmation clears pending intent and records created resource.
+        let mut confirmed = loaded;
+        confirmed.record_created("provision_owner", "owner-confirmed-1");
+        confirmed.mark_completed("provision_owner");
+        confirmed.mark_redeploy_needed(true);
+        confirmed.save_atomic_in(&bot_home).unwrap();
+
+        let reloaded = SetupState::load_in(&bot_home).unwrap();
+        assert!(!reloaded.intents.contains_key("provision_owner"));
+        assert_eq!(
+            reloaded
+                .created_resources
+                .get("provision_owner")
+                .map(String::as_str),
+            Some("owner-confirmed-1")
+        );
+        assert!(reloaded.is_completed("provision_owner"));
+        assert!(reloaded.redeploy_needed);
+
+        // Secret-named step key is rejected before writing to disk.
+        let mut tainted_key = reloaded.clone();
+        tainted_key.record_intent("slack_bot_token", "placeholder");
+        assert!(tainted_key.save_atomic_in(&bot_home).is_err());
+
+        // Raw secret value is also rejected before writing to disk.
+        let mut tainted_value = reloaded.clone();
+        tainted_value.record_intent("channel_bind", "xoxb-1234567890-abcdef");
+        assert!(tainted_value.save_atomic_in(&bot_home).is_err());
+
+        // Rejected saves leave the prior committed file untouched.
+        assert_eq!(SetupState::load_in(&bot_home).unwrap(), reloaded);
+    }
+
+    #[test]
+    fn consumers_reverse_dependency_resume_reruns_required_producers_only() {
+        let steps = vec![
+            SetupStepSpec::new("auth").with_consumers(["configure_channel"]),
+            SetupStepSpec::new("provision_db"),
+            SetupStepSpec::new("configure_channel").with_consumers(["start_daemon"]),
+            SetupStepSpec::new("start_daemon"),
+        ];
+
+        // Fresh state runs all steps in order.
+        let mut state = SetupState::default();
+        assert_eq!(
+            steps_to_run(&steps, &state),
+            vec!["auth", "provision_db", "configure_channel", "start_daemon"]
+        );
+
+        // First 3 completed, `start_daemon` interrupted: `configure_channel` and its upstream
+        // producer `auth` must re-run transitively, while independent `provision_db` stays skipped.
+        state.mark_completed("auth");
+        state.mark_completed("provision_db");
+        state.mark_completed("configure_channel");
+        assert_eq!(
+            steps_to_run(&steps, &state),
+            vec!["auth", "configure_channel", "start_daemon"]
+        );
+
+        // Once all steps complete, nothing needs to run.
+        state.mark_completed("start_daemon");
+        assert!(steps_to_run(&steps, &state).is_empty());
+    }
+
+    #[tokio::test]
+    async fn stop_after_hook_matches_configured_step() {
+        let env = BTreeMap::from([(STOP_AFTER_ENV_KEY.to_owned(), "configure_channel".to_owned())]);
+        crate::hub_env::with_fallback(env, async {
+            assert!(stop_after_hook_matches("configure_channel"));
+            assert!(!stop_after_hook_matches("provision_db"));
+            assert!(!stop_after_hook_matches(""));
+        })
+        .await;
+    }
 }

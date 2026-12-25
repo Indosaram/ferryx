@@ -19,8 +19,58 @@ export const CHAT_OP_UNAVAILABLE = "OP_UNAVAILABLE";
 export type PermissionMode = "supervised" | "auto" | "plan" | "full_access";
 export type HarnessKind = "mhc" | "claude_code" | "codex" | "opencode" | "cursor" | "acp" | "custom";
 export type MemoryScope = "all_projects" | "project" | "thread";
-export type TurnStatus = "running" | "completed" | "error";
+export type TurnStatus = "running" | "completed" | "error" | "cancelled";
 export type ActivityState = "thinking" | "running_tool" | "waiting_for_input" | "idle";
+
+/** Structured recovery action attached to a refusal or tool failure (`ErrorAction`). */
+export type ErrorAction =
+  | { readonly kind: "link"; readonly url: string; readonly label: string }
+  | { readonly kind: "reconnect"; readonly target: string; readonly label: string }
+  | { readonly kind: "openSettings"; readonly section: string; readonly label: string };
+
+/** One tool call executed during a supervisor chat turn. */
+export type SupervisorToolCall = {
+  readonly callId: string;
+  readonly name: string;
+  readonly status: string;
+  readonly summary?: string | null;
+  readonly ok?: boolean | null;
+};
+
+export type McpAuthScheme = "no_auth" | "api_key" | "dcr_oauth";
+
+export type McpServerView = {
+  readonly id: string;
+  readonly name: string;
+  readonly url: string;
+  readonly authScheme: McpAuthScheme;
+  readonly byokEnvVar: string | null;
+  readonly discoveryUrl: string | null;
+  readonly oauthState?: string | null;
+  readonly enabled: boolean;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+};
+
+export type UpsertMcpServerInput = {
+  readonly id?: string;
+  readonly name: string;
+  readonly url: string;
+  readonly authScheme: McpAuthScheme;
+  readonly byokEnvVar?: string | null;
+  readonly discoveryUrl?: string | null;
+  readonly enabled?: boolean;
+};
+
+export type ResumeStreamSnapshot = {
+  readonly state: "idle" | "setting_up" | "streaming";
+  readonly streamId?: string | null;
+  readonly requestId?: string | null;
+  readonly turnId?: string | null;
+  readonly lastSeq: number;
+  readonly frames: readonly { readonly seq: number; readonly event: ChatEvent }[];
+  readonly gap: boolean;
+};
 
 export type ByokStatus = {
   readonly provider: string | null;
@@ -83,6 +133,10 @@ export type SupervisorTurn = {
   readonly requestId?: string;
   /** Optional attachments associated with this turn (e.g. sent images). */
   readonly attachments?: readonly SupervisorTurnAttachment[];
+  /** Tool calls recorded during this turn. */
+  readonly toolCalls?: readonly SupervisorToolCall[];
+  /** True when the turn failed or was cancelled and should be omitted from future model context. */
+  readonly failureNote?: boolean;
 };
 
 export type FoldedChildSummary = {
@@ -277,7 +331,7 @@ export type PutMemoryInput = {
 export type SendTurnResult = {
   readonly threadId: string;
   readonly requestId: string;
-  readonly status: "completed" | "error";
+  readonly status: "completed" | "error" | "cancelled";
   /** A repeated requestId answered from the stored turn; the harness did not run again. */
   readonly replayed: boolean;
   readonly userTurn: SupervisorTurn;
@@ -366,7 +420,11 @@ export type ChatOp =
   | { readonly op: "forgetMemory"; readonly memoryId: string }
   | { readonly op: "outboxList" }
   | { readonly op: "outboxDiscard"; readonly requestId: string }
-  | { readonly op: "cancelTurn"; readonly threadId: string; readonly requestId: string };
+  | { readonly op: "cancelTurn"; readonly threadId: string; readonly requestId: string }
+  | { readonly op: "resumeStream"; readonly threadId: string; readonly afterSeq?: number; readonly supervisorId?: string }
+  | { readonly op: "listMcpServers"; readonly supervisorId?: string }
+  | { readonly op: "upsertMcpServer"; readonly input: UpsertMcpServerInput }
+  | { readonly op: "deleteMcpServer"; readonly id: string };
 
 export type ChatOpName = ChatOp["op"];
 
@@ -391,6 +449,10 @@ export type ChatAnswers = {
   readonly outboxList: OutboxList;
   readonly outboxDiscard: { readonly discarded: boolean; readonly requestId: string };
   readonly cancelTurn: CancelTurnResult;
+  readonly resumeStream: ResumeStreamSnapshot;
+  readonly listMcpServers: { readonly servers: readonly McpServerView[] };
+  readonly upsertMcpServer: { readonly server: McpServerView };
+  readonly deleteMcpServer: { readonly deleted: boolean; readonly id: string };
 };
 
 export type ChatAnswer<O extends ChatOp> = ChatAnswers[O["op"]];
@@ -412,6 +474,32 @@ export type ActivityChanged = {
   readonly turnId: string;
   readonly state: ActivityState;
   readonly label?: string;
+};
+
+/** Terminal cancellation event for a stopped supervisor chat turn. */
+export type TurnCancelled = {
+  readonly kind: "turnCancelled";
+  readonly threadId: string;
+  readonly parentThreadId?: string;
+  readonly turnId?: string;
+  readonly assistantTurnId?: string;
+  readonly requestId?: string;
+  readonly partialContent?: string;
+  readonly createdAt: string;
+};
+
+/** Live tool-call lifecycle update for an in-flight supervisor chat turn. */
+export type ToolCallUpdated = {
+  readonly kind: "toolCallUpdated";
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly requestId: string;
+  readonly callId: string;
+  readonly name: string;
+  readonly status: string;
+  readonly summary?: string | null;
+  readonly ok?: boolean | null;
+  readonly seq: number;
 };
 
 /** One chat change (`supervisor_chat_event` / the `supervisorChat` frame payload). */
@@ -448,7 +536,9 @@ export type ChatEvent =
   | { readonly kind: "outboxChanged"; readonly machineId: string; readonly queued: number; readonly failed: number }
   | { readonly kind: "memoryChanged"; readonly applied: number }
   | TurnDelta
-  | ActivityChanged;
+  | ActivityChanged
+  | TurnCancelled
+  | ToolCallUpdated;
 
 /** A refusal with its stable code (never matched on message text). */
 export type ChatError = {
@@ -459,6 +549,10 @@ export type ChatError = {
   /** SUPERVISOR_STANDBY names the holder. */
   readonly holderMachineId: string | null;
   readonly holderLabel: string | null;
+  /** Optional user-friendly error message supplied by the supervisor. */
+  readonly userMessage?: string;
+  /** Optional structured recovery action button for the UI. */
+  readonly action?: ErrorAction;
 };
 
 export type ChatResult<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: ChatError };
@@ -480,10 +574,12 @@ const CHAT_EVENT_KINDS = new Set([
   "turnUser",
   "turnAssistant",
   "turnError",
+  "turnCancelled",
   "outboxChanged",
   "memoryChanged",
   "turnDelta",
   "activityChanged",
+  "toolCallUpdated",
 ]);
 
 /** A chat event payload, or null for anything else. */
@@ -503,6 +599,7 @@ export function chatEventTouchesThread(event: ChatEvent, threadId: string): bool
       return false;
     case "turnDelta":
     case "activityChanged":
+    case "toolCallUpdated":
       return event.threadId === threadId;
     default:
       return event.threadId === threadId || event.parentThreadId === threadId;

@@ -1,7 +1,9 @@
 //! Gateway tools the agent and the action loop call.
 //! Browser drives Camofox through the Chrome CDP port, the same client omo uses.
+use std::collections::HashSet;
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
@@ -18,11 +20,99 @@ pub const NAMES: &[&str] = &[
     "cron",
     "file",
     "mcp",
+    "memory",
     "message_context",
     "skills",
     "terminal",
     "web",
 ];
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("duplicate tool name: {0}")]
+pub struct DuplicateToolError(pub String);
+
+/// Validates that all tool names in `names` are unique, returning them in order or rejecting the
+/// first duplicate.
+pub fn validate_unique_tool_names<I, S>(
+    names: I,
+) -> std::result::Result<Vec<String>, DuplicateToolError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut seen = HashSet::new();
+    let mut unique = Vec::new();
+    for name in names {
+        let name = name.as_ref().to_owned();
+        if !seen.insert(name.clone()) {
+            return Err(DuplicateToolError(name));
+        }
+        unique.push(name);
+    }
+    Ok(unique)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolErrorResult {
+    pub ok: bool,
+    pub code: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<crate::supervisor::request::ErrorAction>,
+}
+
+impl ToolErrorResult {
+    pub fn from_hub_error(err: &HubError) -> Self {
+        let code = if let Some(code) = err.code() {
+            code.to_owned()
+        } else {
+            match err {
+                HubError::BrowserRejected { code, .. } | HubError::SlackRejected { code, .. } => {
+                    code.clone()
+                }
+                HubError::Config(_) => "CONFIG_ERROR".to_owned(),
+                HubError::Sql(_) | HubError::Migrate(_) => "STORAGE".to_owned(),
+                HubError::Io(_) => "IO_ERROR".to_owned(),
+                _ => "TOOL_ERROR".to_owned(),
+            }
+        };
+        Self {
+            ok: false,
+            code,
+            message: err.to_string(),
+            user_message: None,
+            action: None,
+        }
+    }
+}
+
+/// Formats a [`HubError`] as a uniform [`ToolErrorResult`] JSON object.
+pub fn tool_error_json(err: &crate::error::HubError) -> Value {
+    serde_json::to_value(ToolErrorResult::from_hub_error(err)).unwrap_or_else(|_| {
+        json!({
+            "ok": false,
+            "code": "TOOL_ERROR",
+            "message": err.to_string(),
+        })
+    })
+}
+
+/// Runs [`dispatch`] and normalizes any tool failure into a uniform [`ToolErrorResult`] JSON
+/// envelope.
+pub async fn dispatch_safe(
+    pool: &SqlitePool,
+    name: &str,
+    args: &Value,
+    approved: bool,
+) -> Value {
+    match dispatch(pool, name, args, approved).await {
+        Ok(value) => value,
+        Err(err) => tool_error_json(&err),
+    }
+}
 
 /// Runs one tool. `approved` is the owner's ledger decision for a side effect.
 pub async fn dispatch(
@@ -133,26 +223,42 @@ async fn file_op(args: &Value, approved: bool) -> Result<Value> {
 
 async fn web_get(args: &Value) -> Result<Value> {
     let url = required_str(args, "url")?;
-    #[cfg(any(feature = "hub-slack", feature = "hub-discord", feature = "hub-voice"))]
+    #[cfg(any(
+        feature = "hub-slack",
+        feature = "hub-discord",
+        feature = "hub-voice",
+        feature = "hub-telegram",
+        feature = "hub-mcp-client"
+    ))]
     {
-        let response = reqwest::Client::new()
+        let client = crate::ssrf::build_ssrf_safe_client(std::time::Duration::from_secs(15))
+            .map_err(|error| HubError::message(error.to_string()))?;
+        let req = client
             .get(url)
-            .send()
+            .build()
+            .map_err(|error| HubError::message(error.to_string()))?;
+        let response = crate::ssrf::fetch_with_ssrf_redirects(&client, req, 1_048_576)
             .await
             .map_err(|error| HubError::message(error.to_string()))?;
-        let status = response.status().as_u16();
-        let body = response
-            .text()
-            .await
-            .map_err(|error| HubError::message(error.to_string()))?;
+        let body = String::from_utf8_lossy(&response.body);
         let clipped: String = body.chars().take(4000).collect();
-        Ok(json!({"status": status, "body": clipped}))
+        Ok(json!({
+            "status": response.status,
+            "body": clipped,
+            "finalUrl": response.final_url,
+        }))
     }
-    #[cfg(not(any(feature = "hub-slack", feature = "hub-discord", feature = "hub-voice")))]
+    #[cfg(not(any(
+        feature = "hub-slack",
+        feature = "hub-discord",
+        feature = "hub-voice",
+        feature = "hub-telegram",
+        feature = "hub-mcp-client"
+    )))]
     {
         let _ = url;
         Err(HubError::message(
-            "web tool needs hub-slack, hub-discord, or hub-voice",
+            "web tool needs hub-slack, hub-discord, hub-voice, hub-telegram, or hub-mcp-client",
         ))
     }
 }
@@ -342,5 +448,64 @@ mod tests {
                 "{tool} missing from mcp tools list"
             );
         }
+    }
+
+    #[test]
+    fn names_includes_memory_and_validates_unique_tool_names() {
+        assert!(NAMES.contains(&"memory"));
+        let validated = validate_unique_tool_names(NAMES).unwrap();
+        assert_eq!(validated.len(), NAMES.len());
+        let dup = validate_unique_tool_names(["alpha", "beta", "alpha"]).unwrap_err();
+        assert_eq!(dup, DuplicateToolError("alpha".to_owned()));
+        assert_eq!(dup.to_string(), "duplicate tool name: alpha");
+    }
+
+    #[tokio::test]
+    async fn tool_error_result_and_dispatch_safe_normalize_failures() {
+        let err = ToolErrorResult {
+            ok: false,
+            code: "INVALID_REQUEST".into(),
+            message: "bad args".into(),
+            user_message: Some("Please check your input.".into()),
+            action: Some(crate::supervisor::request::ErrorAction::OpenSettings {
+                section: "mcp".into(),
+                label: "Open settings".into(),
+            }),
+        };
+        let encoded = serde_json::to_value(&err).unwrap();
+        assert_eq!(
+            encoded,
+            json!({
+                "ok": false,
+                "code": "INVALID_REQUEST",
+                "message": "bad args",
+                "userMessage": "Please check your input.",
+                "action": {
+                    "kind": "openSettings",
+                    "section": "mcp",
+                    "label": "Open settings",
+                },
+            })
+        );
+        let decoded: ToolErrorResult = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, err);
+
+        let typed = tool_error_json(&HubError::MemoryTooLarge("exceeds limit".into()));
+        assert_eq!(typed["ok"], false);
+        assert_eq!(typed["code"], "MEMORY_TOO_LARGE");
+        assert!(typed.get("userMessage").is_none());
+        assert!(typed.get("action").is_none());
+
+        let pool = crate::storage::memory().await.unwrap();
+        let failed = dispatch_safe(&pool, "no_such_tool", &json!({}), false).await;
+        assert_eq!(failed["ok"], false);
+        assert_eq!(failed["code"], "TOOL_ERROR");
+        assert!(failed["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown gateway tool"));
+
+        let ok = dispatch_safe(&pool, "terminal", &json!({"command": "printf ok"}), false).await;
+        assert_eq!(ok["output"], "ok");
     }
 }

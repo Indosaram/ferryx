@@ -67,10 +67,14 @@ struct OwnerMessage {
 static OWNER_MESSAGES: BotSlot<Vec<OwnerMessage>> = BotSlot::new();
 const OWNER_MESSAGES_KEPT: usize = 64;
 
-/// Records an owner message (Slack `ts`, epoch seconds) so the bot's replies to it within
-/// [`OWNER_REPLY_GRACE`] are never held.
+const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
+
+/// Records an owner message (Slack `<secs>.<micros>`, RFC3339, Discord snowflake, or Telegram
+/// Unix epoch seconds) so the bot's replies to it within [`OWNER_REPLY_GRACE`] are never held.
 pub fn note_owner_message(platform: &str, channel: &str, thread: Option<&str>, ts: &str) {
-    let Some(at) = slack_ts_time(ts) else { return };
+    let Some(at) = message_ts_time(ts) else {
+        return;
+    };
     OWNER_MESSAGES.with(|messages| {
         messages.retain(|message| at - message.at <= WINDOW);
         if messages.len() >= OWNER_MESSAGES_KEPT {
@@ -86,9 +90,49 @@ pub fn note_owner_message(platform: &str, channel: &str, thread: Option<&str>, t
     });
 }
 
-fn slack_ts_time(ts: &str) -> Option<DateTime<Utc>> {
-    let seconds = ts.split('.').next()?.parse::<i64>().ok()?;
-    DateTime::from_timestamp(seconds, 0)
+fn message_ts_time(ts: &str) -> Option<DateTime<Utc>> {
+    let trimmed = ts.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    if let Some((secs_str, micros_str)) = trimmed.split_once('.') {
+        if !secs_str.is_empty()
+            && secs_str.bytes().all(|byte| byte.is_ascii_digit())
+            && !micros_str.is_empty()
+            && micros_str.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            let secs = secs_str.parse::<i64>().ok()?;
+            let frac_len = micros_str.len().min(6);
+            let nanos = micros_str[..frac_len]
+                .parse::<u32>()
+                .ok()
+                .map(|value| {
+                    let scale = 10_u32.pow(6_u32.saturating_sub(frac_len as u32));
+                    value.saturating_mul(scale).saturating_mul(1_000)
+                })
+                .filter(|&nanos| nanos < 1_000_000_000)
+                .unwrap_or(0);
+            return DateTime::from_timestamp(secs, nanos);
+        }
+        return None;
+    }
+    if trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        let len = trimmed.len();
+        if (17..=20).contains(&len) {
+            let snowflake = trimmed.parse::<u64>().ok()?;
+            let millis = (snowflake >> 22).checked_add(DISCORD_EPOCH_MS)?;
+            let millis_i64 = i64::try_from(millis).ok()?;
+            return DateTime::from_timestamp_millis(millis_i64);
+        }
+        if (9..=11).contains(&len) {
+            let secs = trimmed.parse::<i64>().ok()?;
+            return DateTime::from_timestamp(secs, 0);
+        }
+    }
+    None
 }
 
 fn replies_to_owner(conversation: &Conversation, now: DateTime<Utc>) -> bool {
@@ -352,6 +396,14 @@ async fn post_collapse(conversation: Conversation, text: String) -> Result<bool>
         }
         return keep(crate::chat::slack::call_method("chat.postMessage", body)).await;
     }
+    #[cfg(feature = "hub-discord")]
+    if conversation.platform == "discord" {
+        return keep(crate::chat::discord::deliver(&conversation.channel, &text)).await;
+    }
+    #[cfg(feature = "hub-telegram")]
+    if conversation.platform == "telegram" {
+        return keep(crate::chat::telegram::deliver(&conversation.channel, &text)).await;
+    }
     let _ = (conversation, text);
     Ok(false)
 }
@@ -483,6 +535,92 @@ mod tests {
             .admit(&other, "waits behind the held post", false)
             .await
             .unwrap());
+    }
+
+    #[test]
+    fn message_ts_time_parses_slack_discord_telegram_and_rfc3339() {
+        // Slack "<secs>.<micros>"
+        assert_eq!(
+            message_ts_time("1800000060.000200"),
+            DateTime::from_timestamp(1_800_000_060, 200_000)
+        );
+        // RFC3339 (UTC and offset)
+        let expected_rfc = DateTime::from_timestamp(1_798_165_800, 0).unwrap();
+        assert_eq!(message_ts_time("2026-12-25T02:30:00Z"), Some(expected_rfc));
+        assert_eq!(
+            message_ts_time("2026-12-25T11:30:00+09:00"),
+            Some(expected_rfc)
+        );
+        // Discord snowflake (17..=20 ASCII digits)
+        let target_ms: u64 = 1_798_156_800_000;
+        let snowflake = (target_ms - DISCORD_EPOCH_MS) << 22;
+        let snowflake_str = snowflake.to_string();
+        assert!((17..=20).contains(&snowflake_str.len()));
+        assert_eq!(
+            message_ts_time(&snowflake_str),
+            DateTime::from_timestamp_millis(target_ms as i64)
+        );
+        // Telegram Unix epoch seconds (9..=11 ASCII digits)
+        assert_eq!(
+            message_ts_time("1798156800"),
+            DateTime::from_timestamp(1_798_156_800, 0)
+        );
+        assert_eq!(
+            message_ts_time("999999999"),
+            DateTime::from_timestamp(999_999_999, 0)
+        );
+        // Invalid or non-timestamp numbers are rejected
+        assert_eq!(message_ts_time(""), None);
+        assert_eq!(message_ts_time("12345"), None);
+        assert_eq!(message_ts_time("1234567890123"), None);
+        assert_eq!(message_ts_time("not-a-timestamp"), None);
+    }
+
+    #[tokio::test]
+    async fn note_owner_message_honors_multi_platform_timestamps_for_reply_grace() {
+        let base = DateTime::from_timestamp(1_798_156_800, 0).unwrap();
+        let clock = Arc::new(Mutex::new(base + Duration::seconds(10)));
+        let cap = RateCap {
+            pool: crate::storage::memory().await.unwrap(),
+            clock: Clock::Manual(clock.clone()),
+        };
+
+        let target_ms = u64::try_from(base.timestamp_millis()).unwrap();
+        let discord_snowflake = ((target_ms - DISCORD_EPOCH_MS) << 22).to_string();
+        let telegram_unix = base.timestamp().to_string();
+        let rfc3339 = base.to_rfc3339();
+        let slack_ts = format!("{}.000100", base.timestamp());
+
+        let cases = [
+            ("slack", "C-MP-SLACK", slack_ts),
+            ("discord", "C-MP-DISCORD", discord_snowflake),
+            ("telegram", "C-MP-TELEGRAM", telegram_unix),
+            ("discord", "C-MP-RFC3339", rfc3339),
+        ];
+
+        for (platform, channel, ts) in cases {
+            let conv = Conversation {
+                platform: platform.into(),
+                channel: channel.into(),
+                thread: None,
+            };
+            for _ in 0..CAP {
+                assert!(!cap.admit(&conv, "fill", false).await.unwrap());
+            }
+            assert!(
+                cap.admit(&conv, "held before owner msg", false)
+                    .await
+                    .unwrap(),
+                "{platform}/{channel} should hold once cap is full"
+            );
+            note_owner_message(platform, channel, None, &ts);
+            assert!(
+                !cap.admit(&conv, "reply within grace", false)
+                    .await
+                    .unwrap(),
+                "{platform}/{channel} reply within grace must bypass hold"
+            );
+        }
     }
 
     #[cfg(feature = "hub-slack")]

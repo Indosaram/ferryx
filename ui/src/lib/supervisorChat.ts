@@ -22,6 +22,7 @@ import {
   type ChatOp,
   type ChatResult,
   type CreateThreadInput,
+  type ErrorAction,
   type HarnessUpsert,
   type MemoryQuery,
   type PutMemoryInput,
@@ -29,6 +30,7 @@ import {
   type SupervisorChatTransport,
   type ThreadListQuery,
   type TurnAttachment,
+  type UpsertMcpServerInput,
 } from "./supervisorChatTypes";
 
 export * from "./supervisorChatTypes";
@@ -50,13 +52,49 @@ function text(value: unknown): string | null {
 
 const CHAT_UNREACHABLE_COPY = "Could not reach the supervisor.";
 
-function chatError(code: string, message: string, status: number | null, details: Json | null): ChatError {
+function parseErrorAction(raw: unknown): ErrorAction | undefined {
+  const obj = objectOf(raw);
+  if (!obj) return undefined;
+  const kind = text(obj.kind);
+  const label = text(obj.label);
+  if (!kind || !label) return undefined;
+  if (kind === "link") {
+    const url = text(obj.url);
+    return url ? { kind: "link", url, label } : undefined;
+  }
+  if (kind === "reconnect") {
+    const target = text(obj.target);
+    return target ? { kind: "reconnect", target, label } : undefined;
+  }
+  if (kind === "openSettings") {
+    const section = text(obj.section);
+    return section ? { kind: "openSettings", section, label } : undefined;
+  }
+  return undefined;
+}
+
+function chatError(
+  code: string,
+  message: string,
+  status: number | null,
+  details: Json | null,
+  envelope?: Json | null,
+): ChatError {
+  const userMessage =
+    text(details?.userMessage) ??
+    text(details?.user_message) ??
+    text(envelope?.userMessage) ??
+    text(envelope?.user_message) ??
+    undefined;
+  const action = parseErrorAction(details?.action ?? envelope?.action);
   return {
     code,
     message,
     status,
     holderMachineId: text(details?.holderMachineId),
     holderLabel: text(details?.holderLabel),
+    ...(userMessage ? { userMessage } : {}),
+    ...(action ? { action } : {}),
   };
 }
 
@@ -73,7 +111,7 @@ export function ipcChatError(error: unknown): ChatError {
     error instanceof Error
       ? CHAT_UNREACHABLE_COPY
       : (text(details?.message) ?? text(envelope?.message) ?? text(error) ?? CHAT_UNREACHABLE_COPY);
-  return chatError(code, message, null, details);
+  return chatError(code, message, null, details, envelope);
 }
 
 export type ChatInvoke = (command: string, args: Record<string, unknown>) => Promise<unknown>;
@@ -193,6 +231,24 @@ export function phoneChatRoute(op: ChatOp): PhoneRoute | null {
       return { method: "DELETE", path: `${BASE}/chat/outbox/${id(op.requestId)}` };
     case "cancelTurn":
       return { method: "POST", path: `${BASE}/chat/threads/${id(op.threadId)}/turns/${id(op.requestId)}/cancel` };
+    case "resumeStream":
+      return {
+        method: "GET",
+        path: withQuery(`${BASE}/chat/threads/${id(op.threadId)}/stream`, {
+          afterSeq: op.afterSeq,
+          supervisorId: op.supervisorId,
+        }),
+      };
+    case "listMcpServers":
+      return {
+        method: "GET",
+        path: withQuery(`${BASE}/mcp-servers`, {
+          supervisorId: op.supervisorId,
+        }),
+      };
+    case "upsertMcpServer":
+    case "deleteMcpServer":
+      return null;
   }
 }
 
@@ -214,7 +270,7 @@ export function httpChatError(response: SupervisorHttpResponse): ChatError {
   // A route that is missing answers its code as the message; a code is not a sentence to show.
   const sent = text(envelope?.message);
   const message = sent && !/^[A-Z][A-Z0-9_]*$/.test(sent) ? sent : "The supervisor couldn't answer that. Try again.";
-  return chatError(code, message, response.status, details);
+  return chatError(code, message, response.status, details, envelope);
 }
 
 export type PhoneChatTransportOptions = {
@@ -338,6 +394,10 @@ export type SupervisorChatClient = {
   outboxList(): Promise<ChatResult<ChatAnswers["outboxList"]>>;
   outboxDiscard(requestId: string): Promise<ChatResult<ChatAnswers["outboxDiscard"]>>;
   cancelTurn(threadId: string, requestId: string): Promise<ChatResult<ChatAnswers["cancelTurn"]>>;
+  resumeStream(threadId: string, afterSeq?: number, supervisorId?: string): Promise<ChatResult<ChatAnswers["resumeStream"]>>;
+  listMcpServers(supervisorId?: string): Promise<ChatResult<ChatAnswers["listMcpServers"]>>;
+  upsertMcpServer(input: UpsertMcpServerInput): Promise<ChatResult<ChatAnswers["upsertMcpServer"]>>;
+  deleteMcpServer(id: string): Promise<ChatResult<ChatAnswers["deleteMcpServer"]>>;
   subscribe(handler: (event: ChatEvent) => void): () => void;
   watchThread(threadId: string, onChange: () => void): () => void;
 };
@@ -362,6 +422,12 @@ export function createSupervisorChatClient(transport: SupervisorChatTransport): 
     outboxList: () => transport.run({ op: "outboxList" }),
     outboxDiscard: (requestId) => transport.run({ op: "outboxDiscard", requestId }),
     cancelTurn: (threadId, requestId) => transport.run({ op: "cancelTurn", threadId, requestId }),
+    resumeStream: (threadId, afterSeq, supervisorId) =>
+      transport.run({ op: "resumeStream", threadId, ...(afterSeq !== undefined ? { afterSeq } : {}), ...(supervisorId !== undefined ? { supervisorId } : {}) }),
+    listMcpServers: (supervisorId) =>
+      transport.run({ op: "listMcpServers", ...(supervisorId !== undefined ? { supervisorId } : {}) }),
+    upsertMcpServer: (input) => transport.run({ op: "upsertMcpServer", input }),
+    deleteMcpServer: (serverId) => transport.run({ op: "deleteMcpServer", id: serverId }),
     subscribe: (handler) => transport.subscribe(handler),
     watchThread: (threadId, onChange) => transport.watchThread(threadId, onChange),
   };
