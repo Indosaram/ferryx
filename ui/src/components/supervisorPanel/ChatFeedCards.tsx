@@ -1,5 +1,6 @@
 // The supervisor's cards in a desktop-density chat (the sidebar and the wide remote): a session that
-// waits, holds a draft or carries a goal, live handling with its Stop, and the paused notice.
+// waits, holds a draft or carries a goal, live handling with its Stop, and the paused and
+// unsupervised-computers notices.
 import { Ellipsis, Pause } from "lucide-react";
 
 import { cn } from "../../lib/cn";
@@ -87,6 +88,15 @@ export function HandlingFeedCard({
       <span className="min-w-0 flex-1 text-[13px] text-chat-foreground">{entry.summary}</span>
       {onStop ? <StopControl title={title ?? entry.summary} onStop={onStop} feedback={feedback} /> : null}
     </div>
+  );
+}
+
+/** The computers the supervisor cannot act on, with what to do about it. */
+export function UnsupervisedNotice({ text }: { readonly text: string }) {
+  return (
+    <p data-testid="unsupervised-notice" className={cn("px-3 py-2 text-xs text-chat-foreground-secondary", CARD)}>
+      {text}
+    </p>
   );
 }
 

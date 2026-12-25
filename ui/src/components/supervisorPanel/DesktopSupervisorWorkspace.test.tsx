@@ -512,6 +512,13 @@ describe("DesktopSupervisorWorkspace chat", () => {
     expect(fake.calls.some((op) => op.op === "createThread")).toBe(false);
   });
 
+  it("names the computers it does not supervise in the chat layout", async () => {
+    const { chat } = await chatFixture();
+    const snapshot = { ...panelSnapshotFixture, unsupervisedHosts: ["Lab"] };
+    render(<DesktopSupervisorWorkspace snapshot={snapshot} actions={actionsMock()} nowMs={NOW} chat={chat} />);
+    expect(await screen.findByTestId("unsupervised-notice")).toHaveTextContent("Lab");
+  });
+
   it("names the host's own reason for blocking new threads", async () => {
     const { chat } = await chatFixture();
     render(

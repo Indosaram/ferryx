@@ -170,7 +170,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
       keys.push("panel-error:" + panelErrorText(state));
     }
     if (snap && !props.suppressSetupCard) keys.push("setup");
-    if (snap) keys.push("paused");
+    if (snap) keys.push("paused", "unsupervised");
     return keys.join("\n");
   }, [props.notices, props.suppressSetupCard, state]);
   useEffect(() => {
@@ -882,6 +882,9 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
           </>,
         ),
       );
+    }
+    if (view?.unsupervisedHosts && !view.setupRequired) {
+      notices.push(notice("unsupervised", <p className={noticeText}>{view.unsupervisedHosts}</p>));
     }
     if (feedback.error) {
       notices.push(notice("feedback-error:" + feedback.error, <p role="alert" className={noticeText}>{feedback.error}</p>, "warning"));

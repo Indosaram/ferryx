@@ -333,6 +333,16 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
     expect(screen.getByTestId("phone-home-header")).toBeInTheDocument();
   });
 
+  it("names the computers it does not supervise as a supervisor message", () => {
+    renderHome({
+      state: { kind: "ready", snapshot: { ...panelSnapshotFixture, unsupervisedHosts: ["Lab"] } },
+      chat: chatInputs([fakeMachine("mach-holder", "Studio", {})], "mach-holder"),
+    });
+    const entry = lastSurface()?.feed?.find((item) => item.key === "notice:unsupervised");
+    render(<>{entry?.node}</>);
+    expect(screen.getByTestId("supervisor-notice")).toHaveTextContent("Lab");
+  });
+
   it("tells a panel read error as a supervisor message with Try again when the chat owns the screen", () => {
     const onRefresh = vi.fn();
     renderHome({
