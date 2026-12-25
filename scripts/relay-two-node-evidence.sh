@@ -15,6 +15,10 @@
 #
 # Exit codes: 0 every run passed, 1 a build or a run failed, 2 usage error.
 set -euo pipefail
+# The relay and daemons started here must not see this machine's own Ferryx settings.
+fx_lib=$(cd "$(dirname "$0")/lib" && pwd)
+. "$fx_lib/test-env.sh"
+eval "$(fx_scrub_script "$fx_lib/test-inputs.txt")"
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"

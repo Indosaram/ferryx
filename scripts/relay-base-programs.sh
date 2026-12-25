@@ -6,6 +6,10 @@
 #
 # The caller removes the worktree; a build that fails removes it here.
 set -euo pipefail
+# The relay and daemons started here must not see this machine's own Ferryx settings.
+fx_lib=$(cd "$(dirname "$0")/lib" && pwd)
+. "$fx_lib/test-env.sh"
+eval "$(fx_scrub_script "$fx_lib/test-inputs.txt")"
 
 BASE_REVISION=b0ef0fb3aab55ca621ca56196a0b3c40141e5061
 
