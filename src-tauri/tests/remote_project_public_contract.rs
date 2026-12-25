@@ -1,4 +1,6 @@
 //! This integration target is an external crate, like the standalone QA harness.
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use ferryx_lib::ipc::project_remote::{register_remote_project, RegisterRemoteProjectRequest};
 use ferryx_lib::ipc::IpcErrorCode;
 

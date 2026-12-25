@@ -1,4 +1,6 @@
 #![cfg(unix)]
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use ferryx_lib::terminal::{PtyManager, PtySessionState};
 use futures_util::FutureExt;
 use std::{

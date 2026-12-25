@@ -12,6 +12,8 @@
 
 #![cfg(target_os = "macos")]
 
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;

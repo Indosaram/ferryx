@@ -1,3 +1,5 @@
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use ferryx_lib::session::{
     clear_session_from_path, load_session_from_path, save_session_to_path, PersistedLayout,
     PersistedTab, PersistedWorkspace, PersistedWorkspaceSession, PersistedWorktree,

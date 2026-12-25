@@ -1,3 +1,5 @@
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use bytes::Bytes;
 use ferryx_lib::daemon::{DaemonAttachment, DaemonStreamMessage};
 use ferryx_lib::native_terminal::composition::{
