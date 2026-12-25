@@ -254,7 +254,7 @@ pub async fn try_handle(
             crate::chat::turn_outcome::owner_failure_text(error)
         }
     };
-    let (model, claims) = super::report_claims::strip_reply(&model);
+    let (model, claims) = crate::chat::report_claims::strip_reply(&model);
     let text = finish_reply(
         pool,
         &routed.principal,
@@ -270,7 +270,7 @@ pub async fn try_handle(
     let turn = match reply {
         Ok(_) => Ok(Reply {
             text,
-            silent: super::reply::is_explicit_silence(&model),
+            silent: crate::chat::reply::is_explicit_silence(&model),
         }),
         Err(error) => Err(Failure {
             error,
@@ -279,7 +279,7 @@ pub async fn try_handle(
     };
     let ended = exchange.settle(&request, &turn).await;
     if matches!(ended, Ended::Answered { .. } | Ended::Failed { .. }) {
-        let target = super::report_claims::Target {
+        let target = crate::chat::report_claims::Target {
             session_key: storage_key,
             channel: admitted.channel.clone(),
             thread: admitted.reply_thread.clone(),
@@ -287,8 +287,8 @@ pub async fn try_handle(
                 .map(std::path::PathBuf::from)
                 .unwrap_or_default(),
         };
-        let delay = super::report_claims::delay();
-        super::report_claims::record_and_schedule(pool, &target, claims, delay).await;
+        let delay = crate::chat::report_claims::delay();
+        crate::chat::report_claims::record_and_schedule(pool, &target, claims, delay).await;
     }
     match ended {
         // The request stays open and keeps its read receipt; the lead continues once.
@@ -320,7 +320,7 @@ pub async fn try_handle(
 fn slack_reply(answer: Result<String, String>) -> Result<Reply, Failure> {
     match answer {
         Ok(text) => {
-            let silent = super::reply::is_explicit_silence(&text);
+            let silent = crate::chat::reply::is_explicit_silence(&text);
             let text = match silent {
                 true => String::new(),
                 false => super::slack_turn::outgoing_text(&text),

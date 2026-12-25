@@ -362,7 +362,7 @@ export function orchestrationEnvelope(surface: SupervisorSurface, operation: Orc
 }
 
 function records(value: unknown): Record<string, unknown>[] {
-  return Array.isArray(value) ? value.flatMap((item) => record(item) ?? []) : [];
+  return Array.isArray(value) ? value.map(record).filter((item) => item !== null) : [];
 }
 
 function strings(value: unknown): string[] {

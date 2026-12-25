@@ -2795,7 +2795,7 @@ pub(crate) mod stub_tests {
     #[tokio::test]
     async fn an_approval_click_answers_the_prompt_and_is_acknowledged() {
         let pool = owner_pool().await;
-        let (base, _) = serve_stub(Vec::new()).await;
+        let (base, calls) = serve_stub(Vec::new()).await;
         let (telegram, control) = connector(&pool, Engine::Fixed(scripted(&pool, "unused")));
         // What the notice with the buttons remembered about them.
         with_test_api(base, TOKEN.into(), async {

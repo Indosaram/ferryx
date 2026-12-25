@@ -6,7 +6,7 @@ use sqlx::SqlitePool;
 
 use super::adapter::{
     Abilities, Attachment, Capabilities, ChannelAdapter, ChannelHealth, Delivery, DeliveryError,
-    HealthProbe, ListenContext, Listener, Received, ScopeOwner, Secret,
+    HealthProbe, LengthUnit, ListenContext, Listener, Received, ScopeOwner, Secret,
 };
 use super::intake::Incoming;
 use super::reply::PostedMessage;

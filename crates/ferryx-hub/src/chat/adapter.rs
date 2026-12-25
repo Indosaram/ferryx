@@ -17,7 +17,6 @@ use super::router::ProfileRouter;
 use super::session::SessionKey;
 use super::slack::SlackSend;
 use crate::agent_control::AgentControl;
-use crate::agent_control::AgentControl;
 use crate::config::HubConfig;
 use crate::error::{HubError, Result};
 use crate::sessions::watch::ApprovalCard;
