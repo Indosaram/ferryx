@@ -330,6 +330,12 @@ test("macOS: the committed signed driver passes the gate, installer requirement 
   defaultVerifiers.macos(join(REPO_ROOT, "src-tauri/resources/drivers/macos/signed/FerryxMic.driver"));
 });
 
+test("the runbook's macOS signing script is committed executable", () => {
+  const listed = spawnSync("git", ["-C", REPO_ROOT, "ls-files", "-s", "scripts/drivers/build-macos-mic.sh"], { encoding: "utf8" });
+  assert.equal(listed.status, 0, listed.stderr);
+  assert.match(listed.stdout, /^100755 /);
+});
+
 test("tauri config bundles each driver payload only on its own platform", () => {
   const read = (name) => JSON.parse(readFileSync(join(REPO_ROOT, "src-tauri", name), "utf8"));
   assert.equal(read("tauri.windows.conf.json").bundle.resources["resources/drivers/windows/payload"], "drivers/windows");
