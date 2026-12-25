@@ -300,8 +300,8 @@ fn words(line: &str) -> Result<Vec<String>, IpcError> {
         // As OpenSSH's argv_split: a backslash escapes only a quote, a backslash or an
         // unquoted space. Anywhere else it is literal, as in every Windows path.
         if c == '\\' {
-            let escaped = chars
-                .next_if(|n| matches!(n, '\'' | '"' | '\\') || (*n == ' ' && quote.is_none()));
+            let escaped =
+                chars.next_if(|n| matches!(n, '\'' | '"' | '\\') || (*n == ' ' && quote.is_none()));
             word.push(escaped.unwrap_or(c));
             continue;
         }
@@ -1804,7 +1804,10 @@ mod tests {
     fn backslashes_split_as_openssh_splits_them() {
         for (line, expected) in [
             (r"Include C:\Users\me\extra.conf", r"C:\Users\me\extra.conf"),
-            (r#"Include "C:\Program Files\x.conf""#, r"C:\Program Files\x.conf"),
+            (
+                r#"Include "C:\Program Files\x.conf""#,
+                r"C:\Program Files\x.conf",
+            ),
             (r"Include a\ b", "a b"),
             (r"Include a\\b", r"a\b"),
             (r#"Include a\"b"#, r#"a"b"#),

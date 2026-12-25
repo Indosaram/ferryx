@@ -39,14 +39,15 @@ test("crate jobs come from the split list, so a new crate needs no fleet change"
     expect(found).toHaveLength(1);
     expect(found[0].cmd).toContain(`--manifest-path crates/${crate}/Cargo.toml`);
   }
-  expect(ids(list({ os: "darwin" }))).toEqual(["itest-0", "itest-1", "itest-2", "itest-3", "lib-build", "lib-0", "lib-1", "lib-2", "lib-3", "lib-4", "lib-5"]);
+  expect(ids(list({ os: "darwin" }))).toEqual(["lib-build", "lib-0", "lib-1", "lib-2", "lib-3", "lib-4", "lib-5"]);
+  expect(ids(list({ os: "windows", integration: 2 })).slice(0, 3)).toEqual(["itest-0", "itest-1", "lib-build"]);
   expect(ids(list({ gha: false }))).not.toContain("lib-build");
 });
 
 test("--only keeps the named jobs, and the whole library suite or none of it", () => {
   expect(ids(select(list(), "fmt,ui"))).toEqual(["fmt", "ui"]);
   expect(ids(select(list(), "crates"))).toEqual(["ferryx-browser", "ferryx-new", "ferryx-hub", "ferryx-rd", "ferryx-core"]);
-  expect(ids(select(list(), "lib"))).toEqual(ids(list({ os: "darwin" })).filter(id => id.startsWith("lib")));
+  expect(ids(select(list(), "lib"))).toEqual(ids(list({ os: "darwin" })));
   expect(() => select(list(), "fmt,nothing")).toThrow("nothing");
 });
 

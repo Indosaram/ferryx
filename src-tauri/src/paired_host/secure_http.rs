@@ -1027,7 +1027,11 @@ async fn establish_stream_with_path_and_epoch(
                                 {
                                     if !super::relay_mux::is_direct_live(hid) {
                                         super::direct_route::GLOBAL_DIRECT_ROUTES
-                                            .mark_disconnected(hid, epoch, std::time::Instant::now());
+                                            .mark_disconnected(
+                                                hid,
+                                                epoch,
+                                                std::time::Instant::now(),
+                                            );
                                     }
                                 }
                             }

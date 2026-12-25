@@ -1954,7 +1954,7 @@ fn http_504_relay_stage_allowlist_and_forgery_rejection() {
     }
 }
 
-use super::super::direct_route::{DirectGuard, GLOBAL_DIRECT_ROUTES};
+use super::super::direct_route::{DirectGuard, RouteState, GLOBAL_DIRECT_ROUTES};
 
 /// Publishes `origin` as the direct adapter for `host`, as a completed negotiation would.
 fn publish_direct(host: &HostView, origin: String) -> u64 {
