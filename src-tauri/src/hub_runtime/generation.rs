@@ -638,9 +638,11 @@ pub(super) async fn spawn_generation(
     ));
     tasks.push(spawn_claim_due_driver(launch, &supervisor));
     if let Some(autonomy) = panel_autonomy::installed_for(&launch.hub) {
-        tasks.push(tokio::spawn(panel_autonomy::supervise_sessions(
-            Arc::clone(launch.server.remote_state()),
-            autonomy,
+        tasks.push(tokio::spawn(ferryx_hub::running_bot::carry(
+            panel_autonomy::supervise_sessions(
+                Arc::clone(launch.server.remote_state()),
+                autonomy,
+            ),
         )));
     }
     tasks.push(spawn_supervisor_recovery(launch));

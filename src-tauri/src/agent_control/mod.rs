@@ -672,8 +672,8 @@ pub fn derive_status(
     use crate::agent_detect::AgentActivity;
     let native = provider.filter(|report| report.self_reported);
     if let Some(state) = native.and_then(|report| provider_state(&report.state)) {
-        // The provider never said it is blocked: the prompt on the screen did, so that is the source.
-        if pending_prompt {
+        // Unless the provider itself said it is blocked, the prompt on the screen is the source.
+        if pending_prompt && state != AgentControlState::Blocked {
             return DerivedStatus {
                 tier: AgentTier::Native,
                 state: AgentControlState::Blocked,
@@ -1587,6 +1587,15 @@ mod tests {
                 source: AgentStateSource::Screen
             },
             "the block was read from the screen, not reported by the provider"
+        );
+        assert_eq!(
+            derive_status(Some(&report("waiting", true)), None, true),
+            DerivedStatus {
+                tier: AgentTier::Native,
+                state: AgentControlState::Blocked,
+                source: AgentStateSource::Provider
+            },
+            "the provider said it waits; the screen only shows what for"
         );
         let screen_only = derive_status(None, Some(AgentActivity::Idle), true);
         assert_eq!(

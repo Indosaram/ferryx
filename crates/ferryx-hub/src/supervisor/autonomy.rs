@@ -810,7 +810,16 @@ impl Autonomy {
         let replaced = {
             let mut tracked = self.tracked();
             match tracked.get(&session.session_ref) {
-                Some(known) if known.prompt.prompt_id == prompt.prompt_id => return,
+                // The screen can show a prompt before the agent reports it. That report makes
+                // the prompt one the supervisor may answer, so it is decided once more.
+                Some(known)
+                    if known.prompt.prompt_id == prompt.prompt_id
+                        && (known.settled
+                            || super::health::typed_provenance(&known.session)
+                            || !super::health::typed_provenance(session)) =>
+                {
+                    return
+                }
                 other => {
                     let replaced = other.is_some();
                     tracked.insert(

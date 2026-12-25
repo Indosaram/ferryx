@@ -288,10 +288,20 @@ async fn slim_heartbeat_updates_the_row_in_place_without_a_read() {
     assert_eq!(row.lease_expires_at_ms, Some(50_000));
     assert_eq!(row.state, "working");
 
-    // The same heartbeat again changes nothing, so the next change is the idle edge.
+    // The same heartbeat again changes nothing, so the next change is the longer lease.
+    fake.send(heartbeat.clone());
+    heartbeat["leaseExpiresAtMs"] = json!(55_000);
     fake.send(heartbeat);
+    let row = upserted(&mut changes).await;
+    assert_eq!(row.lease_expires_at_ms, Some(55_000));
+    assert!(
+        fake.read_ids().is_empty(),
+        "a heartbeat is never read: {:?}",
+        fake.read_ids()
+    );
+
     let mut idle = slim("local", "s1", "idle", None);
-    idle["leaseExpiresAtMs"] = json!(50_000);
+    idle["leaseExpiresAtMs"] = json!(55_000);
     idle["completedAtMs"] = json!(60_000);
     fake.send(idle);
     let row = upserted(&mut changes).await;
@@ -300,11 +310,6 @@ async fn slim_heartbeat_updates_the_row_in_place_without_a_read() {
     assert_eq!(
         row.attention.expect("attention").group,
         AttentionGroup::Unread
-    );
-    assert!(
-        fake.read_ids().is_empty(),
-        "a heartbeat is never read: {:?}",
-        fake.read_ids()
     );
     assert_eq!(fake.lists(), 1);
 }

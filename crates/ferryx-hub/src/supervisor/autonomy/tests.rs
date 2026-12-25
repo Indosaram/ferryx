@@ -1316,6 +1316,41 @@ async fn a_screen_sourced_approval_never_reaches_the_engine_and_types_nothing() 
 }
 
 #[tokio::test]
+async fn an_approval_the_screen_showed_first_is_answered_once_the_agent_reports_it() {
+    let judge = FakeJudge::answers(0, 0.99, "approve it");
+    let fixture = judged(judge.clone(), Health::healthy()).await;
+    owner(&fixture.pool).await;
+
+    let mut approval = question(
+        "j6",
+        "Do you want to proceed?",
+        Some("cargo test -p ferryx-hub"),
+    );
+    approval.kind = "approval".into();
+    let mut reported = session(Some(approval));
+    reported.event_sequence = Some(1);
+    let mut screen = reported.clone();
+    screen.state_source = "screen".into();
+    screen.event_sequence = None;
+
+    fixture.autonomy.observe(&screen).await;
+    assert!(fixture.control.calls().is_empty(), "the owner has it");
+    fixture.autonomy.observe(&reported).await;
+    assert_eq!(fixture.control.calls().len(), 1);
+    fixture.autonomy.observe(&screen).await;
+    fixture.autonomy.observe(&reported).await;
+
+    assert_eq!(fixture.control.calls().len(), 1, "answered once");
+    let open = fixture
+        .autonomy
+        .escalation_source()
+        .pending()
+        .await
+        .unwrap();
+    assert!(open.is_empty(), "the owner's card is withdrawn");
+}
+
+#[tokio::test]
 async fn an_unreadable_screen_is_held_and_types_nothing_even_with_a_confident_verdict() {
     let judge = FakeJudge::answers(1, 0.99, "bun");
     let fixture = judged(judge, Health::healthy()).await;
