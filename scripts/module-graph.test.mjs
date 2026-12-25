@@ -47,3 +47,16 @@ test("production code after a test field or item is still counted", () => {
   expect(out).toContain("  src-tauri/src/alpha.rs:4\n  src-tauri/src/alpha.rs:8\n");
   expect(code).toBe(1);
 });
+
+for (const [name, field] of [
+  ["a map", "probe: Map<u8, Vec<crate::beta::B>>,"],
+  ["a map over several lines", "probe: Map<\n        u8,\n        crate::beta::B,\n    >,"],
+  ["a function returning a pair", "probe: Box<dyn Fn(u8) -> Pair<u8, crate::beta::B>>,"],
+  ["a comparison", "probe: 1 < 2,"],
+  ["a shift", "probe: 1 << 2,"],
+]) {
+  test(`a test field holding ${name} ends at its own comma`, () => {
+    const { out } = between(`pub struct A {\n    #[cfg(test)]\n    ${field}\n    b: crate::beta::B,\n}\n`);
+    expect(out).toContain(`alpha -> beta: 1 reference(s)\n  src-tauri/src/alpha.rs:${3 + field.split("\n").length}\n`);
+  });
+}
