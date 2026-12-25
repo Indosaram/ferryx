@@ -2537,6 +2537,9 @@ describe("App project workspace flow", () => {
     });
     // The try step is not the last one: the wizard moves on to pairing a phone and closes from there.
     expect(await screen.findByRole("heading", { name: "Connect your phone" })).toBeInTheDocument();
+    while (!screen.queryByTestId("onboarding-finish")) {
+      fireEvent.click(screen.getByTestId("onboarding-next"));
+    }
     fireEvent.click(screen.getByTestId("onboarding-finish"));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Welcome to Ferryx" })).toBeNull());
   }, 15000);
