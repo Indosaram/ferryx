@@ -245,16 +245,16 @@ export interface AttentionAskRange {
 }
 
 export const ATTENTION_ASK_RANGES: AttentionAskRange[] = [
-  { id: "15m", label: "15분", ms: 15 * 60 * 1000 },
-  { id: "30m", label: "30분", ms: 30 * 60 * 1000 },
-  { id: "1h", label: "1시간", ms: 60 * 60 * 1000 },
-  { id: "3h", label: "3시간", ms: 3 * 60 * 60 * 1000 },
-  { id: "6h", label: "6시간", ms: 6 * 60 * 60 * 1000 },
-  { id: "12h", label: "12시간", ms: 12 * 60 * 60 * 1000 },
-  { id: "24h", label: "24시간", ms: 24 * 60 * 60 * 1000 },
-  { id: "3d", label: "3일", ms: 3 * 24 * 60 * 60 * 1000 },
-  { id: "7d", label: "7일", ms: 7 * 24 * 60 * 60 * 1000 },
-  { id: "all", label: "전체", ms: null },
+  { id: "15m", label: "15m", ms: 15 * 60 * 1000 },
+  { id: "30m", label: "30m", ms: 30 * 60 * 1000 },
+  { id: "1h", label: "1h", ms: 60 * 60 * 1000 },
+  { id: "3h", label: "3h", ms: 3 * 60 * 60 * 1000 },
+  { id: "6h", label: "6h", ms: 6 * 60 * 60 * 1000 },
+  { id: "12h", label: "12h", ms: 12 * 60 * 60 * 1000 },
+  { id: "24h", label: "24h", ms: 24 * 60 * 60 * 1000 },
+  { id: "3d", label: "3d", ms: 3 * 24 * 60 * 60 * 1000 },
+  { id: "7d", label: "7d", ms: 7 * 24 * 60 * 60 * 1000 },
+  { id: "all", label: "All", ms: null },
 ];
 
 export const DEFAULT_ASK_RANGE_ID = "3h";
@@ -412,7 +412,7 @@ export function AttentionAskPanel({
   };
 
   const formatTime = (ms: number | null | undefined) =>
-    typeof ms === "number" ? new Date(ms).toLocaleString() : "시간 정보 없음";
+    typeof ms === "number" ? new Date(ms).toLocaleString() : "No time information";
 
   return (
     <div className={className} data-testid="attention-ask">
@@ -458,7 +458,7 @@ export function AttentionAskPanel({
           value={question}
           onChange={(event) => setQuestion(event.target.value)}
           aria-label="Ask past conversations"
-          placeholder="무엇을 찾을까요?"
+          placeholder="What are you looking for?"
           className="min-w-0 flex-1 rounded border border-input bg-background px-2 py-1 text-xs outline-none focus:border-ring"
         />
         <button
@@ -466,7 +466,7 @@ export function AttentionAskPanel({
           disabled={busy || question.trim().length === 0}
           className="rounded bg-primary px-2.5 py-1 text-[11px] font-medium text-primary-foreground disabled:opacity-40"
         >
-          {busy ? "찾는 중…" : "질문"}
+          {busy ? "Searching…" : "Ask"}
         </button>
       </form>
 
@@ -478,15 +478,19 @@ export function AttentionAskPanel({
 
       {result && result.evidence.length === 0 ? (
         <p role="status" className="px-3 pb-3 text-[11px] text-muted-foreground">
-          {range.label} 범위에서 “{asked}”에 해당하는 메시지를 찾지 못해 답변할 근거가 없습니다.
+          {range.ms === null
+            ? `No messages matching “${asked}” were found across all conversations, so there is nothing to base an answer on.`
+            : `No messages matching “${asked}” were found in the last ${range.label}, so there is nothing to base an answer on.`}
         </p>
       ) : null}
 
       {result && result.evidence.length > 0 ? (
         <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3">
           <p className="pb-1.5 text-[11px] text-muted-foreground">
-            {range.label} 범위 · 대화 {result.scanned}건에서 근거 {result.evidence.length}건
-            {result.partial ? " · 일부만 검색됨" : ""}
+            {range.ms === null ? "All" : `Last ${range.label}`} · {result.evidence.length}{" "}
+            {result.evidence.length === 1 ? "match" : "matches"} from {result.scanned}{" "}
+            {result.scanned === 1 ? "conversation" : "conversations"}
+            {result.partial ? " · Partial search" : ""}
           </p>
           <ul className="flex flex-col gap-2">
             {result.evidence.map((item) => (
@@ -516,7 +520,7 @@ export function AttentionAskPanel({
           </ul>
           {result.warnings.length > 0 ? (
             <p className="pt-2 text-[10px] text-muted-foreground">
-              경고 {result.warnings.length}건
+              {result.warnings.length} {result.warnings.length === 1 ? "warning" : "warnings"}
             </p>
           ) : null}
         </div>
@@ -524,7 +528,7 @@ export function AttentionAskPanel({
 
       {!result && !error ? (
         <p className="px-3 pb-3 text-[11px] text-muted-foreground">
-          기간을 고르고 물어보면 그 범위의 대화에서 근거를 찾아 보여줍니다. 요약은 하지 않습니다.
+          Pick a time range and ask a question to find supporting messages from conversations in that range. Results are not summarized.
         </p>
       ) : null}
     </div>
