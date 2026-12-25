@@ -537,7 +537,7 @@ async fn scenario_03_pty_history_snapshot_and_gap_replay_emit_zero_alerts() {
     let (tx, rx) = tokio::sync::mpsc::channel(16);
     let session_id = "term-replay-mute";
     host_state
-        .attach_daemon_attachment::<tauri::Wry>(
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(
             session_id,
             DaemonAttachment {
                 session_id: session_id.into(),

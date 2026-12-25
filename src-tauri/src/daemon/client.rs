@@ -2150,12 +2150,13 @@ mod paired_host_compatibility_tests {
             };
             let mut windows = ferryx_notify::DesktopPresenceMap::new();
             windows.set_focus("main", true, 100);
-            let action = client.update_desktop_presence(DesktopPresenceUpdate {
-                any_focused: true,
-                active_recently: true,
-                observed_session: Some("local:s1".into()),
-                windows,
-            });
+            let action =
+                client.update_desktop_presence(crate::daemon::protocol::DesktopPresenceUpdate {
+                    any_focused: true,
+                    active_recently: true,
+                    observed_session: Some("local:s1".into()),
+                    windows,
+                });
             let (_, res) =
                 tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(peer, action) })
                     .await
