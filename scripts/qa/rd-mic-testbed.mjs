@@ -25,6 +25,8 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 
+import { cleanupStack } from "./rd-mic-cleanup.mjs";
+
 const HOST_IP = "10.77.0.1";
 const VIEWER_IP = "10.77.0.2";
 const GATEWAY_PORT = 43817;
@@ -69,25 +71,26 @@ async function main() {
   const out = path.resolve(args.out);
   await mkdir(out, { recursive: true });
   await mkdir(path.join(homedir(), ".cache/vtmp"), { recursive: true });
+  // Undone last to first: the daemons stop, their own log files are kept, then the tree goes.
+  const cleanups = cleanupStack((error) => console.error(`cleanup: ${error.message}`));
   const root = await mkdtemp(path.join(homedir(), ".cache/vtmp/rdmic-"));
-  // Removed last to first: the daemons stop, their own log files are kept, then the tree goes.
-  const cleanups = [
-    () => rm(root, { recursive: true, force: true }),
-    async () => {
-      for (const file of await readdir(root, { recursive: true })) {
-        if (/\.log(\.\d+)?$/.test(file)) await copyFile(path.join(root, file), path.join(out, file.replaceAll(path.sep, "-")));
-      }
-    },
-  ];
   const id = process.pid % 100000;
   const hostNs = `rdm-h${id}`;
   const viewerNs = `rdm-v${id}`;
-  const sudo = (...argv) => done(spawn("sudo", ["-n", ...argv], { stdio: ["ignore", "inherit", "inherit"] }), argv.join(" "));
+  // Detached: Ctrl-C reaches this script, never a command that is half done.
+  const sudo = (...argv) => done(spawn("sudo", ["-n", ...argv], { stdio: ["ignore", "inherit", "inherit"], detached: true }), argv.join(" "));
 
   try {
+    cleanups.add(() => rm(root, { recursive: true, force: true }));
+    cleanups.add(async () => {
+      for (const file of await readdir(root, { recursive: true })) {
+        if (/\.log(\.\d+)?$/.test(file)) await copyFile(path.join(root, file), path.join(out, file.replaceAll(path.sep, "-")));
+      }
+    });
     for (const ns of [hostNs, viewerNs]) {
-      await sudo("ip", "netns", "add", ns);
-      cleanups.push(() => sudo("ip", "netns", "del", ns));
+      const added = sudo("ip", "netns", "add", ns);
+      cleanups.add(() => added.then(() => sudo("ip", "netns", "del", ns), () => {}));
+      await added;
       await sudo("ip", "-n", ns, "link", "set", "lo", "up");
     }
     await sudo("ip", "link", "add", `rdmh${id}`, "netns", hostNs, "type", "veth", "peer", "name", `rdmv${id}`, "netns", viewerNs);
@@ -139,6 +142,7 @@ async function main() {
     ];
     const start = (name, ns, env, argv, ready) => {
       const child = spawn("sudo", inNs(ns, env, argv), { stdio: ["ignore", "pipe", "pipe"], detached: true });
+      cleanups.add(() => stopped(child, name));
       const logFile = createWriteStream(path.join(out, `${name}.log`));
       let seen = "";
       let resolve;
@@ -154,13 +158,6 @@ async function main() {
         });
       }
       if (ready) child.on("close", (code) => reject(new Error(`${name} exited ${code}; see ${name}.log`)));
-      cleanups.push(async () => {
-        if (child.exitCode !== null) return;
-        const closed = new Promise((ok) => child.on("close", ok));
-        // sudo forwards the signal to the command it runs.
-        child.kill("SIGTERM");
-        await bounded(closed, `${name} to exit`);
-      });
       if (!ready) return undefined;
       return bounded(isReady, `${name} to be ready`);
     };
@@ -206,6 +203,7 @@ async function main() {
     const signIn = async (name, ns, env) => {
       const before = new Set(await readdir(mailDir));
       const login = spawn("sudo", inNs(ns, env, [args.cli, "account", "login", "--email", "rd-mic@testbed.invalid", "--origin", RELAY_ORIGIN]), { stdio: ["ignore", "ignore", "pipe"] });
+      cleanups.add(() => stopped(login, `${name} login`));
       let output = "";
       login.stderr.on("data", (chunk) => (output += chunk));
       const signedIn = bounded(done(login, `${name} login`), `the ${name} to sign in`, 60_000).catch((error) => {
@@ -268,13 +266,13 @@ async function main() {
       ]),
       { stdio: "inherit" },
     );
+    // It undoes its own audio devices, so the services it needs for that stop after it.
+    cleanups.add(() => stopped(harness, "the harness"));
     const exit = await new Promise((resolve) => harness.on("close", resolve));
     console.log(`harness exit=${exit}`);
     return exit;
   } finally {
-    for (const cleanup of cleanups.reverse()) {
-      await cleanup().catch((error) => console.error(`cleanup: ${error.message}`));
-    }
+    await cleanups.run();
   }
 }
 
@@ -284,6 +282,14 @@ function bounded(promise, what, ms = 30_000) {
     timer = setTimeout(() => reject(new Error(`timed out waiting for ${what}`)), ms);
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+async function stopped(child, name) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const closed = new Promise((ok) => child.on("close", ok));
+  // sudo forwards the signal to the command it runs.
+  child.kill("SIGTERM");
+  await bounded(closed, `${name} to exit`);
 }
 
 function done(child, what) {

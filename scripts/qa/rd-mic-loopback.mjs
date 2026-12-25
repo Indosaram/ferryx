@@ -26,6 +26,7 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 
 import { babble, chirpHoles, chirpSnrDb, chirpTrain, db, delaysMs, envelopeMatch, chirpStarts, impairedAudio, percentile, readFloats, readWav, rms, roundTripUplinkMs, sentFault, verdict, wav } from "./rd-mic-signal.mjs";
+import { cleanupStack } from "./rd-mic-cleanup.mjs";
 import { netem } from "./rd-mic-netem.mjs";
 import { measureOffset, oneWay } from "./rd-mic-clock.mjs";
 import { CLOCK_ECHO, LINUX_HOST_RECORD, LINUX_WAIT_MIC, STAMPER, clockWindows } from "./rd-mic-host.mjs";
@@ -53,8 +54,8 @@ const STEP_TIMEOUT_MS = 30_000;
 const SPEECH = "The quick brown fox jumps over the lazy dog. Please confirm that you can hear me clearly. One, two, three, four, five.";
 const NETEM = ["loss", "5%", "delay", "15ms", "30ms"];
 const SPIKE = ["delay", "200ms", "100ms"];
-const cleanups = [];
 const log = (message) => console.error(`[rd-mic] ${message}`);
+const cleanups = cleanupStack((error) => log(`cleanup: ${error.message}`));
 const round = (value) => (value === null || value === undefined ? null : Math.round(value * 10) / 10);
 
 function bounded(promise, what, ms = STEP_TIMEOUT_MS) {
@@ -66,9 +67,9 @@ function bounded(promise, what, ms = STEP_TIMEOUT_MS) {
 }
 
 /** Runs a command to completion and returns its stdout; a failure carries its stderr. */
-function run(command, argv, { env, allowFailure = false } = {}) {
+function run(command, argv, { env, allowFailure = false, detached = false } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, argv, { env: env ?? process.env, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(command, argv, { env: env ?? process.env, stdio: ["ignore", "pipe", "pipe"], detached });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk) => (stdout += chunk));
@@ -117,16 +118,18 @@ async function graphReaches(what, check) {
 const ports = async (flag) => (await run("pw-link", [flag])).split("\n").map((line) => line.trim());
 
 async function loadModule(...argv) {
-  const id = (await run("pactl", ["load-module", ...argv])).trim();
-  cleanups.push(() => run("pactl", ["unload-module", id], { allowFailure: true }));
-  return id;
+  // Out of Ctrl-C's reach and undone from its start: an interrupted load would leave a module
+  // whose id nobody has.
+  const loading = run("pactl", ["load-module", ...argv], { detached: true }).then((id) => id.trim());
+  cleanups.add(() => loading.then((id) => run("pactl", ["unload-module", id], { allowFailure: true }), () => {}));
+  return loading;
 }
 
 /** (a) the viewer's virtual input and (b) the acoustic coupling of its playback into it. */
 async function setUpViewerAudio(work) {
   const defaults = async () => [await run("pactl", ["get-default-sink"]), await run("pactl", ["get-default-source"])];
   const before = await defaults();
-  cleanups.push(async () => {
+  cleanups.add(async () => {
     const after = await defaults();
     if (after[0] !== before[0]) await run("pactl", ["set-default-sink", before[0].trim()]);
     if (after[1] !== before[1]) await run("pactl", ["set-default-source", before[1].trim()]);
@@ -167,7 +170,7 @@ async function record(work, name, sources) {
   let clock = "";
   child.stdout.on("data", (chunk) => (clock += chunk));
   const exited = new Promise((resolve) => child.on("close", resolve));
-  cleanups.push(async () => child.kill("SIGINT"));
+  cleanups.add(async () => child.kill("SIGINT"));
   let complaint = "";
   child.stderr.on("data", (chunk) => (complaint += chunk));
   let inputs = [];
@@ -272,7 +275,7 @@ function hostShell() {
         if (child.exitCode === null) child.kill("SIGINT");
         await bounded(exited, `${argv[0]} to stop`);
       };
-      cleanups.push(stop);
+      cleanups.add(stop);
       return stop;
     };
     const fetch = async (file) => {
@@ -295,7 +298,7 @@ function hostShell() {
         if (child.exitCode === null) child.kill("SIGINT");
         await bounded(exited, `the host recorder ${name} to stop`);
       };
-      cleanups.push(halt);
+      cleanups.add(halt);
       await bounded(
         new Promise((resolve, reject) => {
           child.stdout.on("data", (chunk) => {
@@ -327,6 +330,7 @@ function startViewer(env) {
     env,
     stdio: ["pipe", "pipe", "pipe"],
   });
+  cleanups.add(async () => child.kill());
   let stdout = "";
   let stderr = "";
   let live;
@@ -348,7 +352,6 @@ function startViewer(env) {
       }
     });
   });
-  cleanups.push(async () => child.kill());
   return {
     live: bounded(
       Promise.race([
@@ -371,7 +374,7 @@ function startViewer(env) {
 
 async function main() {
   const work = await mkdtemp(path.join(process.env.TMPDIR ?? tmpdir(), "rdmic-"));
-  cleanups.push(() => rm(work, { recursive: true, force: true }));
+  cleanups.add(() => rm(work, { recursive: true, force: true }));
   const viewerEnv = await setUpViewerAudio(work);
   const viewer = startViewer(viewerEnv);
   await viewer.live;
@@ -391,7 +394,7 @@ async function main() {
   if (args["same-graph"]) {
     const bypass = spawn("pw-loopback", ["--capture-props={ node.name=rdmic_bypass_in node.target=rdmic_mic node.dont-fallback=true }",
       "--playback-props={ node.name=rdmic_bypass media.class=Audio/Source }"], { stdio: "ignore" });
-    cleanups.push(async () => bypass.kill("SIGINT"));
+    cleanups.add(async () => bypass.kill("SIGINT"));
     await graphReaches("the bypass source", async () => (await ports("-o")).some((port) => /^rdmic_bypass:/.test(port)));
   }
   const sources = args["same-graph"] ? [...viewerPorts, micPort, /^rdmic_bypass:/, new RegExp(`^${hostSink}:monitor_FL`)] : viewerPorts;
@@ -499,7 +502,7 @@ async function main() {
   const hostLoopback = args["netem-dev"] ? await startLoopback() : null;
   const lossy = !args["netem-dev"] ? null : await pass("impaired", async () => {
     const link = netem(args["netem-dev"]);
-    cleanups.push(link.clear);
+    cleanups.add(link.clear);
     await link.apply(NETEM);
     const chirps = await chirpPass("impaired", IMPAIRED_CHIRPS);
     const loss = await hear("impaired-gaps", babble(20));
@@ -635,8 +638,6 @@ try {
   await writeFile(args.json, `${JSON.stringify({ error: error.message })}\n`);
   console.error(`[rd-mic] ${error.message}`);
 } finally {
-  for (const cleanup of cleanups.reverse()) {
-    await cleanup().catch((error) => log(`cleanup: ${error.message}`));
-  }
+  await cleanups.run();
 }
 process.exit(exit);
