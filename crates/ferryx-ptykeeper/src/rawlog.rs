@@ -224,9 +224,10 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn run_test_hook(
-    hook: &'static std::thread::LocalKey<std::cell::RefCell<Option<Box<dyn FnMut()>>>>,
-) {
+type TestHookCell = std::cell::RefCell<Option<Box<dyn FnMut()>>>;
+
+#[cfg(test)]
+fn run_test_hook(hook: &'static std::thread::LocalKey<TestHookCell>) {
     hook.with(|hook| {
         if let Some(hook) = hook.borrow_mut().as_mut() {
             hook();

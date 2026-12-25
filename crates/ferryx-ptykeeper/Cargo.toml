@@ -28,4 +28,12 @@ libc = "0.2"
 [dev-dependencies]
 tempfile = "3"
 
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+mem_forget = "deny"
+rc_mutex = "deny"
+
 [workspace]

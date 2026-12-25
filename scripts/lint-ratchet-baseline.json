@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "counts": {
+    "rust_allow_clippy": 102,
+    "ts_eslint_disable": 37,
+    "ts_ignore": 0,
+    "ts_expect_error": 0
+  }
+}
