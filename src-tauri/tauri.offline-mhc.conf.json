@@ -5,7 +5,9 @@
   "bundle": {
     "resources": {
       "resources/mhc/payload": "mhc",
-      "resources/browser-engine/payload": "browser-engine"
+      "resources/browser-engine/payload": "browser-engine",
+      "../THIRD_PARTY_NOTICES.md": "legal/THIRD_PARTY_NOTICES.md",
+      "../docs/legal/third-party/abseil-cpp-20240722.0-LICENSE.txt": "legal/abseil-cpp-20240722.0-LICENSE.txt"
     }
   }
 }
