@@ -430,7 +430,7 @@ impl FapHost {
                 params.insert("requests".into(), json!("wait"));
                 if let Some(model) = &request.model {
                     params.insert("model".into(), json!(model));
-                } else if crate::harness::profiles::runs_configured_model(&request.harness_id) {
+                } else if crate::harness::runs_configured_model(&request.harness_id) {
                     params.insert("model".into(), json!(""));
                 }
                 if let Some(level) = &request.effort {
