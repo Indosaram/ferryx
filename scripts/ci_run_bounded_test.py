@@ -60,6 +60,14 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertIn(b"finished exit_code=124", self.log.read_bytes())
         self.assertNotIn(b"Traceback", result.stderr)
 
+    def test_timeout_names_the_phase_that_expired(self):
+        command = self.command("import time; time.sleep(60)", 0.3)
+        command[2:2] = ["--phase", "relay-compile"]
+        result = subprocess.run(command, capture_output=True, timeout=8)
+        self.assertEqual(result.returncode, 124)
+        self.assertIn(b"shutdown reason=timeout phase=relay-compile timeout_seconds=0.3\n", result.stdout)
+        self.assertEqual(result.stdout, self.log.read_bytes())
+
     def test_denied_cleanup_cannot_mask_as_success(self):
         result = subprocess.run(self.permission_denied_command(
             "print('leader-done')", 5), capture_output=True, timeout=8)

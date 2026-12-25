@@ -136,6 +136,77 @@ pub const DAEMON_WS_BRIDGE_BATCHED_CAPABILITY: &str = "wsBridgeV2";
 /// `wsBridgeV1` so a relay that predates `wsBridgeV2` still splices for it.
 pub const DAEMON_WS_BRIDGE_CAPABILITIES: &str = "wsBridgeV1, wsBridgeV2";
 
+/// Capability a daemon advertises in [`DAEMON_CAPABILITIES_HEADER`] when it can move its data
+/// traffic to a home relay node. Only such a machine may be routed to a node.
+/// The relay lists it in [`ControlChallenge::capabilities`] for such a daemon, and neither side
+/// sends a [`HomeRelayFrame`] to a peer that did not offer it.
+pub const HOME_RELAY_CAPABILITY: &str = "homeRelayV1";
+
+/// Request header on a daemon's control upgrade to a data node: the decimal route epoch it
+/// arrives under, which the node presents when it asks control to admit the machine.
+pub const ROUTE_EPOCH_HEADER: &str = "x-ferryx-route-epoch";
+
+/// The relay node that serves a machine's data traffic, under one route epoch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HomeRoute {
+    pub node_id: String,
+    pub origin: String,
+    /// From 1 to 2^53 - 1; a higher one is newer.
+    pub route_epoch: u64,
+}
+
+/// What a client learns about a machine's home. Responses flatten an `Option` of it, so both
+/// fields are absent for a machine on the canonical relay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HomeRelay {
+    pub home_origin: String,
+    pub route_epoch: u64,
+}
+
+/// Whether new sessions may go to a machine's home node or only over its directory channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HomeRelayState {
+    Home,
+    Fallback,
+}
+
+/// The home route frames on the canonical relay's control channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum HomeRelayFrame {
+    /// Relay to daemon: the machine's home is this node.
+    #[serde(rename = "homeRelayV1")]
+    Announce(HomeRoute),
+    /// Daemon to relay, once per connection: the route the daemon saved, if any.
+    #[serde(rename = "homeRelayRouteV1")]
+    SavedRoute {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        route: Option<HomeRoute>,
+    },
+    /// Daemon to relay: whether its home serves it under this epoch.
+    #[serde(rename = "homeRelayStateV1", rename_all = "camelCase")]
+    State {
+        route_epoch: u64,
+        state: HomeRelayState,
+    },
+}
+
+impl HomeRelayFrame {
+    /// Reads a control frame by its `type` alone. `None` is another frame; `Some(Err(_))` is a
+    /// malformed home relay frame, which must not be tried as anything else.
+    pub fn parse(text: &str) -> Option<Result<Self, serde_json::Error>> {
+        let value: serde_json::Value = serde_json::from_str(text).ok()?;
+        matches!(
+            value.get("type")?.as_str()?,
+            "homeRelayV1" | "homeRelayRouteV1" | "homeRelayStateV1"
+        )
+        .then(|| serde_json::from_value(value))
+    }
+}
+
 /// Version carried by every ws-bridge handshake frame.
 pub const WS_BRIDGE_VERSION: u8 = 1;
 

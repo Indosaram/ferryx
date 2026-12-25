@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use super::service::{PairedHostService, RedeemGrantRequest, Secret};
+use crate::remote::protocol::HomeRelay;
 
 const RECONCILE_CONCURRENCY: usize = 4;
 
@@ -41,9 +42,23 @@ pub struct AccountMachine {
     /// an account service that predates the field, where every listed machine is tried.
     #[serde(default)]
     pub owned_by_caller: Option<bool>,
+    /// The published home as sent; [`AccountMachine::home_relay`] checks it. A pair that does not
+    /// decode is no route and never drops the machine from the list.
+    #[serde(flatten)]
+    pub home: Option<HomeRelay>,
 }
 
 impl AccountMachine {
+    /// The machine's home relay, once its origin passed the check against the enrolled relay.
+    pub fn home_relay(&self) -> Option<HomeRelay> {
+        let relay_origin = self.relay_origin.as_deref()?;
+        crate::remote::relay_client::check_home_relay(relay_origin, self.home.as_ref()?)
+            .inspect_err(|refusal| {
+                tracing::warn!(machine_id = %self.machine_id, "ignored a listed home relay: {refusal}");
+            })
+            .ok()
+    }
+
     pub(crate) fn parsed_platform(&self) -> Option<crate::remote::machine_protocol::Platform> {
         use crate::remote::machine_protocol::Platform;
         match self.platform.as_deref()? {
@@ -407,6 +422,9 @@ impl PairedHostService {
             .await
             .ok()
             .flatten();
+        if let Some(listed) = &list.listed {
+            self.learn_listed_homes(&credential, listed).await;
+        }
         let mut report = self
             .reconcile_machine_batch(&credential, list.machines, &paired, local.as_deref(), &env)
             .await;
@@ -424,6 +442,30 @@ impl PairedHostService {
             tracing::debug!("account machine list was not an authoritative array; prune skipped");
         }
         report
+    }
+
+    /// Takes the home relay of every listed machine over into its inventory row. A machine that is
+    /// listed without one is dialed on the canonical relay again.
+    async fn learn_listed_homes(&self, credential: &Credential, listed: &[AccountMachine]) {
+        let Ok(hosts) = self.list().await else {
+            return;
+        };
+        let homes = hosts
+            .into_iter()
+            .filter_map(|host| {
+                let origin = normalize_relay_origin(&host.relay_origin)?;
+                let machine = listed.iter().find(|machine| {
+                    let enrolled = machine
+                        .relay_origin
+                        .as_deref()
+                        .unwrap_or(&credential.origin);
+                    machine.machine_id == host.machine_id
+                        && normalize_relay_origin(enrolled).as_ref() == Some(&origin)
+                })?;
+                Some((host.host_id, machine.home_relay()))
+            })
+            .collect();
+        self.learn_homes(homes).await;
     }
 
     /// Forgets every account-sourced inventory row of this account's origins whose machine the
@@ -948,6 +990,8 @@ impl PairedHostService {
             })
             .await
             .map_err(|error| error.code)?;
+        self.learn_homes(vec![(host.host_id.clone(), grant.home)])
+            .await;
         Ok(host.host_id)
     }
 }
@@ -1008,6 +1052,59 @@ mod tests {
         for machine_id in ["missing-a", "missing-b", "missing-c"] {
             assert!(service.reconcile_state.is_parked(machine_id).await);
         }
+    }
+
+    /// The list speaks for the rows of its own relay only, and a machine listed without a home goes
+    /// back to the canonical relay.
+    #[tokio::test]
+    async fn the_account_list_sets_and_clears_the_home_of_its_own_rows() {
+        use super::super::{
+            home_route::dial_origin,
+            inventory::{GrantScope, Pairing},
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let service = PairedHostService::open(directory.path().to_owned());
+        let mut hosts = Vec::new();
+        for origin in ["https://listed.example", "https://other.example"] {
+            let pairing = Pairing {
+                relay_origin: origin.into(),
+                machine_id: "homed".into(),
+                display_label: "homed".into(),
+                grant_scope: GrantScope::Machine,
+                device_token: "token".into(),
+            };
+            hosts.push(service.test_pair(pairing).await.unwrap());
+        }
+        let credential = Credential {
+            origin: "https://listed.example".into(),
+            token: String::new(),
+        };
+        let dialed = || -> Vec<String> {
+            hosts
+                .iter()
+                .map(|host| dial_origin(Some(&host.host_id), &host.relay_origin).origin)
+                .collect()
+        };
+        let mut row = serde_json::json!({
+            "machineId": "homed",
+            "relayOrigin": "https://listed.example/",
+            "homeOrigin": "https://node-1.listed.example",
+            "routeEpoch": 3
+        });
+        let listed = machines_of(&serde_json::json!([row]));
+        service.learn_listed_homes(&credential, &listed).await;
+        assert_eq!(
+            dialed(),
+            ["https://node-1.listed.example", "https://other.example"]
+        );
+
+        row.as_object_mut().unwrap().remove("homeOrigin");
+        let listed = machines_of(&serde_json::json!([row]));
+        service.learn_listed_homes(&credential, &listed).await;
+        assert_eq!(
+            dialed(),
+            ["https://listed.example", "https://other.example"]
+        );
     }
 
     /// A team admin's list carries teammates' machines (`ownedByCaller: false`). Grants refuse
@@ -1267,6 +1364,41 @@ mod tests {
         crate::paired_host::inventory::HostAttach {
             machine_attach_public_key: base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
             enrollment_epoch: "1".into(),
+        }
+    }
+
+    #[test]
+    fn home_relay_contract_reads_a_listed_home_and_drops_only_a_bad_one() {
+        let row = |home: serde_json::Value| {
+            let mut row = serde_json::json!({
+                "machineId": "m1", "relayOrigin": "https://relay.test", "enrollmentEpoch": 1,
+            });
+            for (name, value) in home.as_object().unwrap() {
+                row[name] = value.clone();
+            }
+            let machines = machines_of(&serde_json::json!([row]));
+            assert_eq!(machines.len(), 1, "{row}");
+            machines[0].home_relay()
+        };
+        let epoch = (3u64 << 32) | 5;
+        assert_eq!(
+            row(serde_json::json!({
+                "homeOrigin": "https://node-1.relay.test", "routeEpoch": epoch,
+            })),
+            Some(HomeRelay {
+                home_origin: "https://node-1.relay.test".into(),
+                route_epoch: epoch,
+            })
+        );
+        for none in [
+            serde_json::json!({}),
+            serde_json::json!({ "homeOrigin": "https://node-1.relay.test" }),
+            serde_json::json!({ "homeOrigin": "https://node-1.relay.test", "routeEpoch": "7" }),
+            serde_json::json!({ "homeOrigin": "https://node-1.relay.test", "routeEpoch": 0 }),
+            serde_json::json!({ "homeOrigin": "http://127.0.0.1:9", "routeEpoch": 7 }),
+            serde_json::json!({ "homeOrigin": "https://relay.test", "routeEpoch": 7 }),
+        ] {
+            assert_eq!(row(none.clone()), None, "{none}");
         }
     }
 

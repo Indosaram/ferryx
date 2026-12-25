@@ -55,6 +55,15 @@ name = "native_terminal_macos_background"
 harness = false
 required-features = ["desktop"]
 
+[[test]]
+name = "relay_two_node"
+required-features = ["server"]
+
+# Needs the base revision's programs in FERRYX_BASE_BIN_DIR, see scripts/relay-two-node-evidence.sh.
+[[test]]
+name = "relay_mixed_versions"
+required-features = ["server"]
+
 [build-dependencies]
 # `codegen` generates the app context in build.rs (see build.rs) instead of in generate_context!.
 tauri-build = { version = "2", features = ["codegen"] }

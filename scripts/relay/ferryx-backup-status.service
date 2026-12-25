@@ -1,0 +1,10 @@
+[Unit]
+Description=Check Ferryx Litestream backup freshness (backup-status)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@USER@
+EnvironmentFile=/etc/ferryx/litestream.env
+ExecStart=/usr/local/bin/ferryx-backup-status.sh @DATA_DIR@/account-store.sqlite3 120

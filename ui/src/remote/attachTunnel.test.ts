@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from "vitest";
+import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import { readFileSync } from "fs";
 import { resolve } from "path";
 import {
@@ -13,6 +13,9 @@ import {
   DEFAULT_TUNNEL_REQUEST_TIMEOUT_MS,
   MAX_TUNNEL_RESPONSE_HEADER_BYTES,
   MAX_TUNNEL_RESPONSE_BODY_BYTES,
+  SOCKET_ANSWER_MS,
+  SOCKET_QUIET_MS,
+  SOCKET_TIMER_SLACK_MS,
   MAX_ATTACH_REFUSAL_DETAIL_CHARS,
   sanitizeAttachRefusalDetail,
   type TunnelByteStream,
@@ -768,6 +771,127 @@ describe("attachTunnel RFC 6455 WebSocket transport", () => {
   });
 });
 
+describe("attachTunnel watched WebSocket", () => {
+  const PING = 0x9;
+  const PONG = new Uint8Array([0x8a, 0x00]);
+  const TEXT_HI = new Uint8Array([0x81, 0x02, 0x68, 0x69]);
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** An open socket that is watched for silence; `events` keeps the order of what its owner is told. */
+  async function openWatched() {
+    const stream = new ScriptedByteStream();
+    const events: string[] = [];
+    const ws = await establishTestWebSocket(createTunnelTransport(stream, () => events.push("silent")), stream);
+    ws.onmessage = ({ data }) => events.push(`message ${String(data)}`);
+    ws.onclose = ({ code, wasClean }) => events.push(`close ${code} ${wasClean}`);
+    const upgrade = stream.written.length;
+    const sent = (opcode: number) => stream.written.slice(upgrade).filter((frame) => (frame[0] & 0x0f) === opcode);
+    const receive = async (bytes: Uint8Array) => {
+      stream.pushIncoming(bytes);
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    return { stream, ws, events, sent, receive };
+  }
+
+  /** Lets the page sleep: the clock moves on while no timer runs. */
+  const suspend = (ms: number) => vi.setSystemTime(Date.now() + ms);
+
+  it("pings a quiet peer and closes when the ping stays unanswered, without repeating input", async () => {
+    const { stream, ws, events, sent } = await openWatched();
+    ws.send("ls\r");
+    await vi.advanceTimersByTimeAsync(SOCKET_QUIET_MS - 1);
+    expect(sent(PING)).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sent(PING)).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(SOCKET_ANSWER_MS - 1);
+    expect(events).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(events).toEqual(["silent", "close 1006 false"]);
+    expect(ws.readyState).toBe(WS_CLOSED);
+    expect(stream.closed).toBe(true);
+    expect(sent(0x1)).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("never closes a peer that has nothing to say but answers", async () => {
+    const { ws, events, sent, receive } = await openWatched();
+    for (let round = 1; round <= 200; round += 1) {
+      await vi.advanceTimersByTimeAsync(SOCKET_QUIET_MS);
+      expect(sent(PING)).toHaveLength(round);
+      // The slowest answer that is still in time.
+      await vi.advanceTimersByTimeAsync(SOCKET_ANSWER_MS - 1);
+      await receive(PONG);
+    }
+    expect(ws.readyState).toBe(WS_OPEN);
+    expect(events).toEqual([]);
+  });
+
+  it("takes any byte as a sign of life, half a frame included", async () => {
+    const { ws, events, sent, receive } = await openWatched();
+    await vi.advanceTimersByTimeAsync(SOCKET_QUIET_MS - 1);
+    await receive(TEXT_HI);
+    await vi.advanceTimersByTimeAsync(SOCKET_QUIET_MS - 1);
+    expect(sent(PING)).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sent(PING)).toHaveLength(1);
+
+    // A large frame on a slow link holds the answer back, but its bytes keep arriving.
+    await vi.advanceTimersByTimeAsync(SOCKET_ANSWER_MS - 1);
+    await receive(TEXT_HI.subarray(0, 3));
+    await vi.advanceTimersByTimeAsync(SOCKET_QUIET_MS - 1);
+    expect(ws.readyState).toBe(WS_OPEN);
+    await receive(TEXT_HI.subarray(3));
+    expect(events).toEqual(["message hi", "message hi"]);
+  });
+
+  it("asks again instead of closing when the page was throttled or suspended", async () => {
+    const { ws, events, sent, receive } = await openWatched();
+    await vi.advanceTimersByTimeAsync(SOCKET_QUIET_MS);
+    // Every wait of a throttled page ends late: none of them says anything about the peer.
+    for (let round = 1; round <= 5; round += 1) {
+      expect(sent(PING)).toHaveLength(round);
+      suspend(SOCKET_TIMER_SLACK_MS + 1);
+      await vi.advanceTimersByTimeAsync(SOCKET_ANSWER_MS);
+    }
+    expect(ws.readyState).toBe(WS_OPEN);
+    // The answer that was queued behind the late timer counts.
+    await receive(PONG);
+    await vi.advanceTimersByTimeAsync(SOCKET_QUIET_MS - 1);
+    expect(sent(PING)).toHaveLength(6);
+    expect(events).toEqual([]);
+
+    // Back in the foreground, a peer that is really gone is still found.
+    await vi.advanceTimersByTimeAsync(1 + SOCKET_ANSWER_MS);
+    expect(events).toEqual(["silent", "close 1006 false"]);
+  });
+
+  it("stops watching a socket that its owner closed", async () => {
+    const { ws, events, sent } = await openWatched();
+    ws.close();
+    await vi.advanceTimersByTimeAsync(SOCKET_QUIET_MS + SOCKET_ANSWER_MS);
+    expect(sent(PING)).toHaveLength(0);
+    expect(events).toEqual(["close 1000 true"]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("leaves a socket alone that nobody asked to watch", async () => {
+    const stream = new ScriptedByteStream();
+    const ws = await establishTestWebSocket(createTunnelTransport(stream), stream);
+    const written = stream.written.length;
+    await vi.advanceTimersByTimeAsync(10 * (SOCKET_QUIET_MS + SOCKET_ANSWER_MS));
+    expect(stream.written).toHaveLength(written);
+    expect(ws.readyState).toBe(WS_OPEN);
+  });
+});
+
 describe("attachTunnel HTTP shim deadlines and caps", () => {
   it("rejects a hung request at the deadline and releases the queue", async () => {
     vi.useFakeTimers();
@@ -987,6 +1111,24 @@ describe("attachTunnel security & validation constraints", () => {
         sessionId: "",
       }),
     ).rejects.toThrow(/MISSING_SESSION_ID/);
+  });
+
+  it("closes the carrier when the caller gives up the handshake", async () => {
+    const key = btoa(String.fromCharCode(...new Array(32).fill(1)));
+    const close = vi.fn();
+    const attempt = new AbortController();
+    const opening = openAccountTunnel({
+      carrier: () => ({ listen: () => {}, send: () => {}, close }),
+      machineId: "m1",
+      enrollmentEpoch: "1",
+      machineAttachPublicKey: key,
+      localKeyPair: { publicKey: key, privateKey: key },
+      sessionId: "sess-123",
+      signal: attempt.signal,
+    });
+    attempt.abort();
+    await expect(opening).rejects.toMatchObject({ code: "HANDSHAKE_ABORTED" });
+    expect(close).toHaveBeenCalledTimes(1);
   });
 });
 

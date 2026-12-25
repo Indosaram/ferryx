@@ -13,6 +13,9 @@
 #
 #   scripts/relay-perf/run.sh --label before --relay-bin /home/ferryx/perf/relay-perf-wave2/ferryx-relay-before
 #
+# With --topology or --write-doc as its first argument it runs topology.sh instead, which compares
+# one relay with a data node on a single host and has its own options.
+#
 # Options:
 #   --label NAME            result name; writes <out>/<label>/<label>.json (required)
 #   --relay-bin PATH        relay binary on the relay host (required)
@@ -47,7 +50,9 @@ MACHINE_ID=relay-perf-harness
 # Evaluated on the relay host: run as the relay's service user against its user manager.
 AS_FERRYX='sudo -n -u ferryx env XDG_RUNTIME_DIR=/run/user/$(id -u ferryx)'
 
-usage() { sed -n '2,36p' "$0" >&2; exit 2; }
+usage() { sed -n '2,39p' "$0" >&2; exit 2; }
+
+case "${1:-}" in --topology|--write-doc) exec bash "$HERE/topology.sh" "$@" ;; esac
 
 label='' relay_bin='' port=18443 connect_port='' runs_m1=20 runs_m2=20 m2_secs=60
 rev=relay-perf-wave2 harness_host='' out_root=$REPO/.omo/evidence/relay-perf-wave2/relay-perf advertise=0 truncated=0 split=0

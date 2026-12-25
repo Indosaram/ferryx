@@ -7,6 +7,9 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).with_name('ci-native-tests.sh').resolve()
+REPO = SCRIPT.parents[1]
+SPLIT_MANIFESTS = [line.split('#')[0].strip() for line in
+                   (REPO / 'crates/split-crates.txt').read_text().splitlines() if line.split('#')[0].strip()]
 TARGETS = '''backend_hardening daemon_handover_contract daemon_handover_transfer_contract
  daemon_persistence_contract e2e_agent_workflow ghostty_build_contract ghostty_build_info_ffi
  ipc_hardening_contract native_terminal_capability_contract native_terminal_child_surface_contract
@@ -35,13 +38,22 @@ class NativeSuiteTests(unittest.TestCase):
                     expected += ['--test', target]
                 expected += ['--', '--test-threads=1', '--skip', 'native_terminal::renderer::',
                              '--skip', 'terminal::tests::test_spawn_startup_command_omo']
+                calls = [expected]
+                for manifest in SPLIT_MANIFESTS:
+                    split = ['test', '--manifest-path', manifest, '--target', 'aarch64-apple-darwin', '--no-fail-fast']
+                    if suite == 'full':
+                        calls.append(split)
+                    elif (REPO / manifest).with_name('tests').is_dir():
+                        calls.append(split + ['--test', '*'])
+                self.assertGreater(len(calls), 1, 'no split crate is tested')
                 for mode in ('compile', 'run'):
                     result = self.invoke(mode, suite)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    args = json.loads(result.stdout.splitlines()[-1])
+                    made = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('[')]
                     if mode == 'compile':
-                        self.assertEqual(args.pop(1), '--no-run')
-                    self.assertEqual(args, expected)
+                        for args in made:
+                            self.assertEqual(args.pop(1), '--no-run')
+                    self.assertEqual(made, calls)
 
     def test_invalid_mode_or_scope_fails_instead_of_selecting_less_coverage(self):
         self.assertNotEqual(self.invoke('invalid', 'full').returncode, 0)

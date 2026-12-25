@@ -12,6 +12,7 @@ import {
   type PublishedOriginRecord,
   type TransportPreference,
 } from "../lib/directPathUpgrade";
+import { homeRelayOf, nextHomeRelay, type HomeRelay, type HomeRelayFields, type HomeRelayRoute } from "../lib/homeRelay";
 import {
   readRemoteDirectCandidatesItem,
   remoteDirectCandidatesStorageKey,
@@ -20,7 +21,8 @@ import {
 export type TransportType = "tailscale" | "mdns" | "sshTunnel" | "relay";
 export type HostAuthStatus = "paired" | "unpaired" | "needsMachineGrant" | "revoked" | "unknown";
 
-export interface HostEndpoint {
+/** The home fields change only through {@link setHostHomeRelay}. */
+export interface HostEndpoint extends HomeRelayFields {
   hostId: string;
   name: string;
   address: string;
@@ -74,6 +76,7 @@ function normalizeHost(input: HostEndpoint | PairedRemoteHost, storage?: Storage
   // identify which machine on a shared relay it belongs to.
   const tokenKey = `ferryx_remote_token_${legacy?.hostId ?? hostId}`;
   const deviceToken = input.deviceToken !== undefined ? input.deviceToken : storage?.getItem(tokenKey) ?? null;
+  const home = relayOrigin && legacy ? homeRelayOf(legacy, relayOrigin) : null;
   return {
     ...input,
     hostId,
@@ -90,6 +93,8 @@ function normalizeHost(input: HostEndpoint | PairedRemoteHost, storage?: Storage
     directHints: input.directHints ?? [],
     attachPublicKey: input.attachPublicKey || undefined,
     enrollmentEpoch: input.enrollmentEpoch || undefined,
+    homeOrigin: home?.homeOrigin,
+    routeEpoch: home?.routeEpoch,
   };
 }
 
@@ -246,6 +251,8 @@ export function createRemoteHostStore(
       directHints: input.directHints ?? existing?.directHints ?? host.directHints,
       attachPublicKey: host.attachPublicKey ?? existing?.attachPublicKey,
       enrollmentEpoch: host.enrollmentEpoch ?? existing?.enrollmentEpoch,
+      homeOrigin: existing?.homeOrigin,
+      routeEpoch: existing?.routeEpoch,
     });
   }
 
@@ -316,6 +323,31 @@ export function createRemoteHostStore(
 }
 
 export const remoteHostStore = createRemoteHostStore();
+
+/** Applies the home a canonical answer named for a stored host, or its absence (see nextHomeRelay). */
+export function setHostHomeRelay(hostId: string, answered: HomeRelay | null): void {
+  remoteHostStore.setState((prev) => {
+    const host = prev.hosts[hostId];
+    if (!host?.relayOrigin) return prev;
+    const home = nextHomeRelay(homeRelayOf(host, host.relayOrigin), answered);
+    if (host.homeOrigin === home?.homeOrigin && host.routeEpoch === home?.routeEpoch) return prev;
+    return {
+      ...prev,
+      hosts: { ...prev.hosts, [hostId]: { ...host, homeOrigin: home?.homeOrigin, routeEpoch: home?.routeEpoch } },
+    };
+  });
+}
+
+/** The saved home route of a stored host, read at every dial. */
+export function hostHomeRelayRoute(hostId: string): HomeRelayRoute {
+  return {
+    current: () => {
+      const host = remoteHostStore.getState().hosts[hostId];
+      return host?.relayOrigin ? homeRelayOf(host, host.relayOrigin) : null;
+    },
+    answered: (home) => setHostHomeRelay(hostId, home),
+  };
+}
 
 // ---------------------------------------------------------------------------------------------
 // Per-host direct route record: candidates, transport preference and cached winner

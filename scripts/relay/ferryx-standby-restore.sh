@@ -5,7 +5,8 @@
 # promoted host has no marker, so a stray timer run can never overwrite a writable database.
 # The restore lands in a temporary file in the same directory and replaces the live file with
 # an atomic rename; the relay opens a fresh SQLite connection per request, so the next read
-# sees the new copy.
+# sees the new copy. A missing replica is an error: the current copy stays, and the caller must not
+# take it for a fresh one.
 #
 # Usage: ferryx-standby-restore.sh <account data dir> [litestream config]
 set -euo pipefail
@@ -23,12 +24,10 @@ fi
 tmp="$(mktemp "$DATA_DIR/.restore.XXXXXXXX")"
 rm -f "$tmp"
 trap 'rm -f "$tmp" "$tmp-wal" "$tmp-shm"' EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
 
-litestream restore -config "$CONFIG" -if-replica-exists -o "$tmp" "$DB"
-if [[ ! -f "$tmp" ]]; then
-  echo "ferryx-standby-restore: no replica yet; keeping the current copy" >&2
-  exit 0
-fi
+litestream restore -config "$CONFIG" -o "$tmp" "$DB"
 
 chmod 600 "$tmp"
 mv -f "$tmp" "$DB"
