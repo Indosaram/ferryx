@@ -10,17 +10,15 @@
 //!   check), an 8 MiB-class `GET /api/v1/capabilities` body (identity or chunked framing, chosen
 //!   per request by the `x-relay-perf-framing` header) and a terminal WebSocket that echoes probe
 //!   messages, discards client data and streams paced output on request. Prints `READY` once the
-//!   relay accepted the control channel. Without `--advertise-ws-bridge` it sets
-//!   `FERRYX_RELAY_WS_BRIDGE=0`, so the daemon omits the ws-bridge capability and the relay keeps
-//!   the duplex bridge. `--gateway-thread` runs the synthetic gateway on its own OS thread named
-//!   [`GATEWAY_THREAD`], so `run.sh --split-gateway` can tell its CPU from the relay client's.
+//!   relay accepted the control channel. `--gateway-thread` runs the synthetic gateway on its own
+//!   OS thread named [`GATEWAY_THREAD`], so `run.sh --split-gateway` can tell its CPU from the
+//!   relay client's.
 //!   `--identity` signs in with a fresh machine key, enrolled with the token, and follows the home
 //!   relay that control assigns.
 //! - `probe`: waits (bounded) for the relay's `/healthz`; exits 3 with `relay not reachable`.
-//! - `m1`: timed GETs of the capabilities body through the relay; one JSON line per run.
-//! - `truncated`: one identity GET, one GET whose gateway connection fails after 1 MiB of a
-//!   chunked body, then one more identity GET; one JSON line saying whether the client saw the
-//!   body abort and whether the next request ran on a fresh data channel.
+//! - `m1`: timed GETs of the capabilities body on one connection inside an end-to-end session; one
+//!   JSON line per run. The relay only splices the session's encrypted frames, so these numbers do
+//!   not compare with those of a harness that still used the plaintext `/host/{machine}` proxy.
 //! - `m2`: paced terminal streams inside end-to-end sessions with a 10 Hz echo RTT probe; one JSON
 //!   line per run.
 //! - `topology`: paired samples of one relay, a data node dialed directly and the same node behind
@@ -29,6 +27,7 @@
 //!   JSON document with per-run rows, medians and p95.
 
 use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 use std::io::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
@@ -37,9 +36,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message as GatewayMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, State};
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::State;
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
+use axum::http::{HeaderMap, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -53,6 +52,8 @@ use ferryx_lib::remote::auth::{AuthManager, DeviceAccessScope, DevicePermission,
 use ferryx_lib::remote::relay_client::RelayClient;
 use ferryx_lib::remote::session_transport::proxy_secure_to_gateway;
 use futures_util::{SinkExt, StreamExt};
+use hyper::client::conn::http1::SendRequest;
+use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::DuplexStream;
@@ -65,16 +66,9 @@ use tokio_tungstenite::WebSocketStream;
 #[path = "relay_perf/topology.rs"]
 mod topology;
 
-/// The relay caps one proxied response at 8 MiB including the head and any chunk framing
-/// (`MAX_HTTP_SIZE` in `relay_server.rs`), so the body leaves room for both.
 const BODY_BYTES: usize = 8 * 1024 * 1024 - 64 * 1024;
 const CHUNK_BYTES: usize = 64 * 1024;
 const FRAMING_HEADER: &str = "x-relay-perf-framing";
-/// Names the gateway TCP connection (its peer port) that served a request: one per relay data
-/// channel, so two requests on one pooled channel share it.
-const CONN_HEADER: &str = "x-relay-perf-conn";
-/// The `truncated` framing sends this much of a chunked body, then fails the connection.
-const TRUNCATE_AFTER_BYTES: usize = 1024 * 1024;
 const TERMINAL_ID: &str = "relay-perf";
 /// Name of the synthetic gateway's thread under `--gateway-thread`; `run.sh` sums the CPU of the
 /// daemon's threads with this name (at most 15 bytes, the kernel's `comm` limit).
@@ -180,9 +174,7 @@ impl Args {
 async fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let Some((mode, rest)) = raw.split_first() else {
-        eprintln!(
-            "usage: relay_perf <daemon|probe|m1|truncated|m2|topology|summarize> [--flag value]"
-        );
+        eprintln!("usage: relay_perf <daemon|probe|m1|m2|topology|summarize> [--flag value]");
         std::process::exit(2);
     };
     let outcome = match Args::parse(rest) {
@@ -191,7 +183,6 @@ async fn main() {
             "daemon" => daemon(&args).await,
             "probe" => probe(&args).await,
             "m1" => m1(&args).await,
-            "truncated" => truncated(&args).await,
             "m2" => m2(&args).await,
             "topology" => topology::run(&args).await,
             "summarize" => summarize(&args),
@@ -239,36 +230,23 @@ async fn devices(State(gateway): State<Gateway>, headers: HeaderMap) -> Response
     Json(json!([])).into_response()
 }
 
-async fn capabilities(
-    State(gateway): State<Gateway>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-) -> Response {
+async fn capabilities(State(gateway): State<Gateway>, headers: HeaderMap) -> Response {
     if !authorized(&headers, &gateway.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let framing = headers
+    let head = [(CONTENT_TYPE, "application/octet-stream")];
+    let body = gateway.body;
+    if headers
         .get(FRAMING_HEADER)
-        .map(|value| value.as_bytes())
-        .unwrap_or_default();
-    let head = [
-        (CONTENT_TYPE.as_str(), "application/octet-stream".to_owned()),
-        (CONN_HEADER, peer.port().to_string()),
-    ];
-    let body = gateway.body.clone();
-    let len = match framing {
-        b"chunked" => body.len(),
-        b"truncated" => TRUNCATE_AFTER_BYTES,
-        _ => return (head, body).into_response(),
-    };
-    // A stream without a size hint goes out with `Transfer-Encoding: chunked`; a failed stream
-    // makes the gateway drop the connection mid-body, as a host lost mid-response would.
+        .is_none_or(|value| value != "chunked")
+    {
+        return (head, body).into_response();
+    }
+    // A stream without a size hint goes out with `Transfer-Encoding: chunked`.
+    let len = body.len();
     let chunks = (0..len)
         .step_by(CHUNK_BYTES)
-        .map(move |start| Ok(body.slice(start..(start + CHUNK_BYTES).min(len))))
-        .chain(
-            (len < BODY_BYTES).then(|| Err(std::io::Error::other("harness: host lost mid-body"))),
-        );
+        .map(move |start| Ok::<_, Infallible>(body.slice(start..(start + CHUNK_BYTES).min(len))));
     (head, Body::from_stream(futures_util::stream::iter(chunks))).into_response()
 }
 
@@ -388,7 +366,7 @@ fn fresh_identity(machine_id: String) -> MachineIdentity {
     }
 }
 
-/// Knows one paired device: the client of `open_terminal`, which attaches with the key that this
+/// Knows one paired device: the client of `open_tunnel`, which attaches with the key that this
 /// home directory keeps for the daemon.
 fn auth_manager() -> Result<AuthManager, String> {
     let identity = load_or_generate_canonical_attach_identity()?;
@@ -412,10 +390,6 @@ async fn daemon(args: &Args) -> Outcome {
     let machine_id = args.text("machine-id")?.to_owned();
     let token = args.token()?;
     let ready_secs: u64 = args.number("ready-timeout-secs", 20)?;
-    if !args.flag("advertise-ws-bridge") {
-        // Read by the relay client at every control connect; set before the client starts.
-        std::env::set_var("FERRYX_RELAY_WS_BRIDGE", "0");
-    }
 
     let listener = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .and_then(|listener| listener.set_nonblocking(true).map(|()| listener))
@@ -436,11 +410,7 @@ async fn daemon(args: &Args) -> Outcome {
             ),
         });
     let serve = async move {
-        axum::serve(
-            tokio::net::TcpListener::from_std(listener)?,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
+        axum::serve(tokio::net::TcpListener::from_std(listener)?, router).await
     };
     let server = if args.flag("gateway-thread") {
         // A current-thread runtime on one named thread: all gateway work is charged to it.
@@ -567,34 +537,38 @@ impl JsonLines {
 }
 
 async fn fetch_capabilities(
-    client: &reqwest::Client,
-    url: &str,
+    gateway: &mut SendRequest<Body>,
     token: &str,
     framing: &str,
 ) -> Result<(Duration, Duration, usize), String> {
-    let started = Instant::now();
-    let mut response = client
-        .get(url)
-        .bearer_auth(token)
+    let request = Request::get("/api/v1/capabilities")
+        .header(HOST, "localhost")
+        .header(AUTHORIZATION, format!("Bearer {token}"))
         .header(FRAMING_HEADER, framing)
-        .send()
+        .body(Body::empty())
+        .map_err(|err| format!("capabilities request: {err}"))?;
+    gateway
+        .ready()
         .await
-        .map_err(|err| format!("GET {url}: {err}"))?;
+        .map_err(|err| format!("the session ended before the request: {err}"))?;
+    let started = Instant::now();
+    let response = gateway
+        .send_request(request)
+        .await
+        .map_err(|err| format!("GET capabilities: {err}"))?;
     let status = response.status().as_u16();
+    let mut body = Body::new(response.into_body()).into_data_stream();
     let mut ttfb = None;
     let mut bytes = 0usize;
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|err| format!("GET {url} body: {err}"))?
-    {
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|err| format!("GET capabilities body: {err}"))?;
         ttfb.get_or_insert_with(|| started.elapsed());
         bytes += chunk.len();
     }
     let total = started.elapsed();
     if status != 200 || bytes != BODY_BYTES {
         return Err(format!(
-            "GET {url}: status {status} with {bytes} body bytes, expected 200 with {BODY_BYTES}"
+            "GET capabilities: status {status} with {bytes} body bytes, expected 200 with {BODY_BYTES}"
         ));
     }
     Ok((ttfb.unwrap_or(total), total, bytes))
@@ -611,17 +585,21 @@ async fn m1(args: &Args) -> Outcome {
         return Err(format!("--framing must be identity or chunked, not {framing:?}").into());
     }
     let mut out = JsonLines::open(args.text("out")?)?;
-    let url = format!("{relay}/host/{machine}/api/v1/capabilities");
-    let client = http_client()?;
+    let tunnel = open_tunnel(&http_client()?, &relay, machine, &token).await?;
+    let (mut gateway, connection) =
+        hyper::client::conn::http1::handshake::<_, Body>(TokioIo::new(tunnel))
+            .await
+            .map_err(|err| format!("connect to {machine} through {relay}: {err}"))?;
+    // Ends with the session, or once `gateway` is dropped.
+    tokio::spawn(connection);
 
-    // The relay validates the device token once and caches it; this unrecorded request keeps
-    // that extra round trip out of the first measured run.
-    fetch_capabilities(&client, &url, &token, &framing).await?;
+    // This unrecorded request keeps the start of the new connections out of the first measured run.
+    fetch_capabilities(&mut gateway, &token, &framing).await?;
     for run in 0..runs {
         // Idle gap: the summary takes the relay's idle RSS from the second before each run.
         tokio::time::sleep(Duration::from_millis(gap_ms)).await;
         let start_ms = now_ms();
-        let (ttfb, total, bytes) = fetch_capabilities(&client, &url, &token, &framing).await?;
+        let (ttfb, total, bytes) = fetch_capabilities(&mut gateway, &token, &framing).await?;
         out.write(&json!({
             "metric": "m1",
             "framing": framing,
@@ -636,82 +614,17 @@ async fn m1(args: &Args) -> Outcome {
     Ok(())
 }
 
-/// One GET as the `truncated` mode sees it: status, serving connection, body bytes and how the
-/// body ended (`None` when it ended cleanly).
-async fn fetch_outcome(
-    client: &reqwest::Client,
-    url: &str,
-    token: &str,
-    framing: &str,
-) -> Result<(u16, String, usize, Option<String>), String> {
-    let mut response = client
-        .get(url)
-        .bearer_auth(token)
-        .header(FRAMING_HEADER, framing)
-        .send()
-        .await
-        .map_err(|err| format!("GET {url}: {err}"))?;
-    let status = response.status().as_u16();
-    let conn = response
-        .headers()
-        .get(CONN_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .to_owned();
-    let mut bytes = 0usize;
-    loop {
-        match response.chunk().await {
-            Ok(Some(chunk)) => bytes += chunk.len(),
-            Ok(None) => return Ok((status, conn, bytes, None)),
-            Err(err) => return Ok((status, conn, bytes, Some(err.to_string()))),
-        }
-    }
-}
-
-async fn truncated(args: &Args) -> Outcome {
-    let relay = args.relay()?;
-    let machine = args.text("machine-id")?;
-    let token = args.token()?;
-    let mut out = JsonLines::open(args.text("out")?)?;
-    let url = format!("{relay}/host/{machine}/api/v1/capabilities");
-    let client = http_client()?;
-    let warm = fetch_outcome(&client, &url, &token, "identity").await?;
-    let cut = fetch_outcome(&client, &url, &token, "truncated").await?;
-    let next = fetch_outcome(&client, &url, &token, "identity").await?;
-    let aborted = cut.0 == 200 && cut.3.is_some() && cut.2 < BODY_BYTES;
-    let fresh = !next.1.is_empty() && next.1 != cut.1;
-    let whole = |outcome: &(u16, String, usize, Option<String>)| {
-        outcome.0 == 200 && outcome.2 == BODY_BYTES && outcome.3.is_none()
-    };
-    out.write(&json!({
-        "metric": "truncated",
-        "warm": {"status": warm.0, "conn": warm.1, "bytes": warm.2, "error": warm.3},
-        "truncated": {"status": cut.0, "conn": cut.1, "bytes": cut.2, "error": cut.3},
-        "next": {"status": next.0, "conn": next.1, "bytes": next.2, "error": next.3},
-        "truncatedReusedPooledChannel": cut.1 == warm.1,
-        "bodyAborted": aborted,
-        "nextOnFreshChannel": fresh,
-    }))?;
-    if !(whole(&warm) && aborted && fresh && whole(&next)) {
-        return Err(format!(
-            "truncated: expected a whole warm body, an aborted 200 and a whole next body on a fresh channel; got warm={warm:?} truncated={cut:?} next={next:?}"
-        )
-        .into());
-    }
-    Ok(())
-}
-
 type TerminalSocket = WebSocketStream<DuplexStream>;
 
-/// Opens the machine's terminal through `relay` as a paired client does: an end-to-end session,
-/// then the socket inside it. The harness daemon must run with the same home directory, whose
-/// attach key stands for both ends.
-async fn open_terminal(
+/// Opens a connection to the machine's gateway through `relay` as a paired client does: inside an
+/// end-to-end session. The harness daemon must run with the same home directory, whose attach key
+/// stands for both ends.
+async fn open_tunnel(
     client: &reqwest::Client,
     relay: &str,
     machine: &str,
     token: &str,
-) -> Result<TerminalSocket, String> {
+) -> Result<DuplexStream, String> {
     let session: Value = client
         .post(format!("{relay}/api/v1/attach/session?e2e=1"))
         .bearer_auth(token)
@@ -733,8 +646,19 @@ async fn open_terminal(
         .await
         .map_err(|err| format!("attach to {machine} through {relay}: {err:#}"))?;
     let (local, tunnel) = tokio::io::duplex(256 * 1024);
-    // Ends with the socket: either side closing ends the other.
+    // Ends with the connection: either side closing ends the other.
     tokio::spawn(proxy_secure_to_gateway(secure, tunnel));
+    Ok(local)
+}
+
+/// Opens the machine's terminal through `relay`, on its own end-to-end session.
+async fn open_terminal(
+    client: &reqwest::Client,
+    relay: &str,
+    machine: &str,
+    token: &str,
+) -> Result<TerminalSocket, String> {
+    let tunnel = open_tunnel(client, relay, machine, token).await?;
     let mut request = format!("ws://localhost/api/v1/terminal/{TERMINAL_ID}")
         .into_client_request()
         .map_err(|err| format!("terminal request: {err}"))?;
@@ -742,7 +666,7 @@ async fn open_terminal(
         .parse()
         .map_err(|_| "the token does not fit a header".to_owned())?;
     request.headers_mut().insert(AUTHORIZATION, bearer);
-    let (socket, _) = tokio_tungstenite::client_async(request, local)
+    let (socket, _) = tokio_tungstenite::client_async(request, tunnel)
         .await
         .map_err(|err| format!("open the terminal of {machine} through {relay}: {err}"))?;
     Ok(socket)

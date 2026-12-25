@@ -181,7 +181,7 @@ start_daemon() {
   local machine=$1 pid
   mkdir -p "$state/$machine"
   taskset -c "$load_cpus" env -i HOME="$harness_home" "$harness" daemon --relay "$2" \
-    --machine-id "$machine" --token-file "$token_file" --identity --advertise-ws-bridge \
+    --machine-id "$machine" --token-file "$token_file" --identity \
     >"$state/$machine/ready" 2>"$out/$machine.log" &
   pid=$!
   pids+=("$pid")
