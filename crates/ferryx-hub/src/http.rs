@@ -715,11 +715,7 @@ async fn ingest_webhook(
                         "blocked_pinned",
                     )
                     .await;
-                    return (
-                        StatusCode::CONFLICT,
-                        Json(json!({"error": reason})),
-                    )
-                        .into_response();
+                    return (StatusCode::CONFLICT, Json(json!({"error": reason}))).into_response();
                 }
                 Err(error) => {
                     let _ = crate::webhooks::update_delivery_status(

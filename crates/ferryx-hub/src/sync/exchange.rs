@@ -632,9 +632,7 @@ pub async fn list_sync_peers(store: &MemoryStore) -> Result<Vec<MemorySyncPeer>>
 /// drained into the standalone [`MemoryStore`].
 pub const HUB_SYNCED_MEMORIES_MIGRATED_KEY: &str = "hub_synced_memories_migrated_v1";
 
-async fn mark_hub_memories_migrated(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-) -> Result<()> {
+async fn mark_hub_memories_migrated(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<()> {
     sqlx::query(
         "INSERT INTO hub_meta(key, value) VALUES(?, '1')
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -656,11 +654,10 @@ pub async fn import_from_hub(
     hub_pool: &SqlitePool,
     store: &MemoryStore,
 ) -> Result<MemoryMergeResult> {
-    let migrated: Option<String> =
-        sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
-            .bind(HUB_SYNCED_MEMORIES_MIGRATED_KEY)
-            .fetch_optional(hub_pool)
-            .await?;
+    let migrated: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+        .bind(HUB_SYNCED_MEMORIES_MIGRATED_KEY)
+        .fetch_optional(hub_pool)
+        .await?;
     if migrated.as_deref() == Some("1") {
         return Ok(MemoryMergeResult::default());
     }
@@ -749,12 +746,11 @@ mod import_guard_tests {
         let res = import_from_hub(&hub, &store).await.unwrap();
         assert_eq!(res, MemoryMergeResult::default());
 
-        let marker: Option<String> =
-            sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
-                .bind(HUB_SYNCED_MEMORIES_MIGRATED_KEY)
-                .fetch_optional(&hub)
-                .await
-                .unwrap();
+        let marker: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+            .bind(HUB_SYNCED_MEMORIES_MIGRATED_KEY)
+            .fetch_optional(&hub)
+            .await
+            .unwrap();
         assert_eq!(marker.as_deref(), Some("1"));
 
         // Second call short-circuits cleanly on the completion marker.

@@ -205,7 +205,9 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
   const applyTriage = triage.apply;
   const snapshot = useMemo(() => (rawSnapshot ? applyTriage(rawSnapshot) : null), [rawSnapshot, applyTriage]);
   const view = useMemo(() => (snapshot ? buildPanelView(snapshot, { nowMs: judgedNow }) : null), [snapshot, judgedNow]);
-  const phoneMoodId = props.botScope ?? DEFAULT_BOT_ID;
+  const phoneMoodId = props.chat
+    ? ("direct" in props.chat ? props.chat.direct.client.botId : props.chat.botId) ?? DEFAULT_BOT_ID
+    : DEFAULT_BOT_ID;
   useEffect(() => {
     setSupervisorDecisions(phoneMoodId, view?.decisions.length ?? 0, view?.handling.length ?? 0);
   }, [phoneMoodId, view?.decisions.length, view?.handling.length]);

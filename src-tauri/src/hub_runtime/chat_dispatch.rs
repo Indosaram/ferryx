@@ -100,7 +100,7 @@ async fn handle_admitted(
 ) -> Result<Value, RequestFailure> {
     let bot = super::require_hosted_bot_async(Some(state), supervisor_id, absent).await?;
     let hosted = super::hosted_state();
-    if !super::is_bot_hosted(&bot) {
+    if !super::is_bot_served(&bot) {
         return Err(super::not_hosted_failure(&bot, &hosted));
     }
     let Some(outbox) = chat_outbox::daemon_outbox_for(&bot) else {

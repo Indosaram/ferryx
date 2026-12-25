@@ -688,7 +688,8 @@ impl WorkToolHandler for SupervisorChatWorkTools {
         else {
             return Err(no_turn());
         };
-        let mut tools = AppWorkTools::on(self.pool.clone(), Arc::clone(&self.runtime), live_channel);
+        let mut tools =
+            AppWorkTools::on(self.pool.clone(), Arc::clone(&self.runtime), live_channel);
         if let Some(sessions) = &self.sessions {
             tools = tools.with_sessions(Arc::clone(sessions));
         }
@@ -793,7 +794,10 @@ mod supervisor_chat_work_tools_tests {
             .await
             .unwrap();
         assert_eq!(submitted["outcome"], "admitted", "{submitted}");
-        assert!(submitted["receipt"]["goal_id"].as_str().is_some(), "{submitted}");
+        assert!(
+            submitted["receipt"]["goal_id"].as_str().is_some(),
+            "{submitted}"
+        );
         assert_eq!(guard.outcomes().len(), 1);
     }
 

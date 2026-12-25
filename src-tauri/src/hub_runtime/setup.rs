@@ -498,6 +498,9 @@ pub(crate) async fn run_setup_on(
     // When every step already finished in a prior run, a new invocation is a fresh idempotent
     // reconfiguration (e.g. adding new projects or toggling memory import), not a partial resume.
     let resuming_partial = !resume_state.completed_steps.is_empty() && !pending.is_empty();
+    if !resuming_partial && !resume_state.completed_steps.is_empty() {
+        resume_state.completed_steps.clear();
+    }
     let should_run = |step: &str| !resuming_partial || pending.iter().any(|s| s == step);
 
     let identity = ensure_owner(pool, slack, account).await?;
@@ -571,9 +574,7 @@ pub(crate) async fn run_setup_on(
     if should_run("restart_generation") {
         match &engine {
             None if may_restart => restarted = restart_generation().await?,
-            Some(health) if health.state == HealthState::Ready => {
-                seed_due = request.import_memory
-            }
+            Some(health) if health.state == HealthState::Ready => seed_due = request.import_memory,
             _ => {}
         }
         resume_state.mark_completed("restart_generation");
@@ -2657,11 +2658,23 @@ mod tests {
         assert!(!logged.contains(&fake_token), "{logged}");
 
         let rendered = format_preflight_report(&report, Some(&log_path));
-        assert!(rendered.contains("✔ [sqlite_integrity] SQLite ok"), "{rendered}");
-        assert!(rendered.contains("✖ [channel_tokens] Token missing"), "{rendered}");
-        assert!(rendered.contains("Why: SLACK_BOT_TOKEN is unset"), "{rendered}");
+        assert!(
+            rendered.contains("✔ [sqlite_integrity] SQLite ok"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("✖ [channel_tokens] Token missing"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Why: SLACK_BOT_TOKEN is unset"),
+            "{rendered}"
+        );
         assert!(rendered.contains("Fix: Run ferryx hub setup"), "{rendered}");
-        assert!(rendered.contains("Then run: ferryx hub doctor"), "{rendered}");
+        assert!(
+            rendered.contains("Then run: ferryx hub doctor"),
+            "{rendered}"
+        );
         assert!(
             rendered.contains(&format!("Log: {}", log_path.display())),
             "{rendered}"

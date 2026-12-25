@@ -2262,7 +2262,10 @@ pub async fn settle_busy_skipped_run(
         let expression = job_expression(&expression, &payload);
         let tz = payload_timezone(&payload).map(str::to_owned);
         if let Some(obj) = payload.as_object_mut() {
-            obj.insert("last_status".to_owned(), Value::String("skipped".to_owned()));
+            obj.insert(
+                "last_status".to_owned(),
+                Value::String("skipped".to_owned()),
+            );
             obj.insert("last_run_at".to_owned(), Value::String(now_text.clone()));
             obj.insert("last_error".to_owned(), Value::String(reason.to_owned()));
             obj.remove(BUSY_RETRY_CLAIMED_AT_KEY);
@@ -6794,12 +6797,11 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(restored.as_deref(), Some(occ.to_rfc3339().as_str()));
-        let run_status: String =
-            sqlx::query_scalar("SELECT status FROM cron_runs WHERE id = ?")
-                .bind(&run_id)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let run_status: String = sqlx::query_scalar("SELECT status FROM cron_runs WHERE id = ?")
+            .bind(&run_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(run_status, "rolled_back");
 
         // Second rollback on already rolled-back run is a no-op (returns false).
@@ -6842,9 +6844,15 @@ mod tests {
         let run_id = claimed[0].run_id.clone();
 
         let settle_at = now + TimeDelta::seconds(BUSY_RETRY_WINDOW_SECS);
-        settle_busy_skipped_run(&pool, "busy-job", &run_id, "lane remained busy for 600s", settle_at)
-            .await
-            .unwrap();
+        settle_busy_skipped_run(
+            &pool,
+            "busy-job",
+            &run_id,
+            "lane remained busy for 600s",
+            settle_at,
+        )
+        .await
+        .unwrap();
 
         let (run_status, run_error): (String, Option<String>) =
             sqlx::query_as("SELECT status, error FROM cron_runs WHERE id = ?")
@@ -6865,7 +6873,10 @@ mod tests {
             .unwrap();
         assert_eq!(failures, 0, "busy skip must not increment failure counter");
         let next = parse_instant(next_run_at.as_deref().unwrap()).unwrap();
-        assert!(next > settle_at, "rescheduled occurrence must be in the future");
+        assert!(
+            next > settle_at,
+            "rescheduled occurrence must be in the future"
+        );
         let parsed: Value = serde_json::from_str(&updated_payload).unwrap();
         assert_eq!(parsed["last_status"], serde_json::json!("skipped"));
         assert!(parsed.get(BUSY_RETRY_CLAIMED_AT_KEY).is_none());

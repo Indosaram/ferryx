@@ -166,7 +166,8 @@ fn validate_upsert_input(
             "MCP server name must not contain credential-like data",
         ));
     }
-    let normalized_url = crate::ssrf::validate_public_http_url_syntax(input.url.trim())?.to_string();
+    let normalized_url =
+        crate::ssrf::validate_public_http_url_syntax(input.url.trim())?.to_string();
     let byok_env_var = match input.byok_env_var.as_deref().map(str::trim) {
         Some(raw) if !raw.is_empty() => {
             validate_mcp_env_var(raw)?;
@@ -441,7 +442,9 @@ mod remote_client {
             .get(target_url)
             .header(reqwest::header::ACCEPT, "application/json")
             .build()
-            .map_err(|error| HubError::message(format!("build OAuth discovery request: {error}")))?;
+            .map_err(|error| {
+                HubError::message(format!("build OAuth discovery request: {error}"))
+            })?;
         let resp = fetch_with_ssrf_redirects(&client, req, MAX_MCP_DISCOVERY_BYTES).await?;
         if !(200..300).contains(&resp.status) {
             return Err(HubError::message(format!(
@@ -449,9 +452,10 @@ mod remote_client {
                 resp.status, resp.final_url
             )));
         }
-        let metadata: OAuthServerMetadata = serde_json::from_slice(&resp.body).map_err(|error| {
-            HubError::message(format!("invalid OAuth server metadata JSON: {error}"))
-        })?;
+        let metadata: OAuthServerMetadata =
+            serde_json::from_slice(&resp.body).map_err(|error| {
+                HubError::message(format!("invalid OAuth server metadata JSON: {error}"))
+            })?;
         // Validate discovered endpoints to prevent metadata-redirected SSRF.
         validate_public_http_url_syntax(&metadata.authorization_endpoint)?;
         validate_public_http_url_syntax(&metadata.token_endpoint)?;
@@ -461,7 +465,17 @@ mod remote_client {
         Ok(metadata)
     }
 
-    async fn send_mcp_jsonrpc(server: &McpServerView, method: &str, params: Value) -> Result<Value> {
+    async fn send_mcp_jsonrpc(
+        server: &McpServerView,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
+        if !server.enabled {
+            return Err(HubError::message(format!(
+                "MCP server `{}` is disabled",
+                server.name
+            )));
+        }
         let endpoint = validate_public_http_url_syntax(server.url.trim())?;
         let api_key = resolve_mcp_api_key(server)?;
         let client = build_ssrf_safe_client(MCP_HTTP_TIMEOUT)?;
@@ -540,10 +554,9 @@ mod remote_client {
             })?;
             tools.push(tool);
         }
-        let _ = crate::tools::validate_unique_tool_names(
-            tools.iter().map(|tool| tool.name.as_str()),
-        )
-        .map_err(|error| HubError::message(error.to_string()))?;
+        let _ =
+            crate::tools::validate_unique_tool_names(tools.iter().map(|tool| tool.name.as_str()))
+                .map_err(|error| HubError::message(error.to_string()))?;
         Ok(tools)
     }
 
@@ -820,7 +833,11 @@ mod tests {
         assert!(is_abandoned_oauth(Some("INITIALIZING"), Some(&stale), now));
         assert!(is_abandoned_oauth(Some("pending"), Some(&stale), now));
         assert!(is_abandoned_oauth(Some("initiated"), None, now));
-        assert!(is_abandoned_oauth(Some("initiated"), Some("not-a-date"), now));
+        assert!(is_abandoned_oauth(
+            Some("initiated"),
+            Some("not-a-date"),
+            now
+        ));
     }
 
     #[tokio::test]
@@ -833,10 +850,30 @@ mod tests {
         let fresh_ts = (now - chrono::Duration::seconds(120)).to_rfc3339();
 
         for (id, name, state, ts) in [
-            ("mcp-stale-1", "stale-1", Some("initiated"), Some(stale_ts.as_str())),
-            ("mcp-stale-2", "stale-2", Some("initializing"), Some(stale_ts.as_str())),
-            ("mcp-fresh", "fresh", Some("initiated"), Some(fresh_ts.as_str())),
-            ("mcp-done", "done", Some("connected"), Some(stale_ts.as_str())),
+            (
+                "mcp-stale-1",
+                "stale-1",
+                Some("initiated"),
+                Some(stale_ts.as_str()),
+            ),
+            (
+                "mcp-stale-2",
+                "stale-2",
+                Some("initializing"),
+                Some(stale_ts.as_str()),
+            ),
+            (
+                "mcp-fresh",
+                "fresh",
+                Some("initiated"),
+                Some(fresh_ts.as_str()),
+            ),
+            (
+                "mcp-done",
+                "done",
+                Some("connected"),
+                Some(stale_ts.as_str()),
+            ),
         ] {
             sqlx::query(
                 "INSERT INTO supervisor_mcp_servers
@@ -860,11 +897,19 @@ mod tests {
         assert_eq!(gc_abandoned_oauth(&pool, now).await.unwrap(), 0);
 
         assert_eq!(
-            get_mcp_server(&pool, "mcp-stale-1").await.unwrap().unwrap().oauth_state,
+            get_mcp_server(&pool, "mcp-stale-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .oauth_state,
             None
         );
         assert_eq!(
-            get_mcp_server(&pool, "mcp-stale-2").await.unwrap().unwrap().oauth_state,
+            get_mcp_server(&pool, "mcp-stale-2")
+                .await
+                .unwrap()
+                .unwrap()
+                .oauth_state,
             None
         );
         assert_eq!(
@@ -950,11 +995,13 @@ mod tests {
         .unwrap();
 
         // Failing external delete keeps the local row intact.
-        assert!(delete_mcp_server_external_first(&pool, &saved.id, |_| async {
-            Err(HubError::message("external delete failed"))
-        })
-        .await
-        .is_err());
+        assert!(
+            delete_mcp_server_external_first(&pool, &saved.id, |_| async {
+                Err(HubError::message("external delete failed"))
+            })
+            .await
+            .is_err()
+        );
         assert!(get_mcp_server(&pool, &saved.id).await.unwrap().is_some());
 
         // Succeeding external delete removes the local row.

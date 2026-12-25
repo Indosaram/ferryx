@@ -4,7 +4,7 @@
 // - `<1024px` (or `forceSheet`): `MobileSheet` overlay with `inert`, `Escape`, and focus restore
 // Hosts three tabs: `Activity`, `Memory`, and `Harnesses & MCP`.
 import { Activity, Brain, Cpu, Plus, Trash2, X } from "lucide-react";
-import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
@@ -109,10 +109,13 @@ const AUTH_SCHEME_LABEL: Record<McpAuthScheme, string> = {
 
 function isMcpUnsupported(code: string, status: number | null): boolean {
   return (
+    status === 400 ||
     status === 404 ||
+    code === "INVALID_REQUEST" ||
     code === "NOT_FOUND" ||
     code === "CAPABILITY_UNAVAILABLE" ||
-    code === "OP_UNAVAILABLE"
+    code === "OP_UNAVAILABLE" ||
+    code === "DAEMON_UPGRADE_REQUIRED"
   );
 }
 
@@ -146,13 +149,29 @@ function HarnessesAndMcpTab({
   const [savingMcp, setSavingMcp] = useState(false);
   const [mcpActionError, setMcpActionError] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const mcpTicketRef = useRef(0);
+  const clientRef = useRef(client);
+  clientRef.current = client;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      mcpTicketRef.current += 1;
+    };
+  }, []);
 
   const loadMcp = useCallback(async () => {
-    if (!client || typeof client.listMcpServers !== "function") {
+    const targetClient = client;
+    const ticket = ++mcpTicketRef.current;
+    if (!targetClient || typeof targetClient.listMcpServers !== "function") {
       setMcpServers({ list: [], unsupported: true, error: null });
       return;
     }
-    const result = await client.listMcpServers();
+    const result = await targetClient.listMcpServers();
+    if (!mountedRef.current || ticket !== mcpTicketRef.current || clientRef.current !== targetClient) {
+      return;
+    }
     if (result.ok) {
       setMcpServers({ list: result.value.servers, unsupported: false, error: null });
     } else if (isMcpUnsupported(result.error.code, result.error.status)) {
@@ -167,7 +186,12 @@ function HarnessesAndMcpTab({
   }, [client]);
 
   useEffect(() => {
+    setSavingMcp(false);
+    setDeletingId(null);
+    setMcpActionError(null);
+    setAddingMcp(false);
     if (!client) {
+      mcpTicketRef.current += 1;
       setHarnesses({ list: [], error: null });
       setMcpServers({ list: [], unsupported: true, error: null });
       return;
@@ -189,18 +213,20 @@ function HarnessesAndMcpTab({
     void loadMcp();
     return () => {
       cancelled = true;
+      mcpTicketRef.current += 1;
     };
   }, [client, loadMcp]);
 
   const handleSaveMcp = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!client || !canEditMcp || savingMcp) return;
+    const targetClient = client;
+    if (!targetClient || !canEditMcp || savingMcp) return;
     const name = mcpName.trim();
     const url = mcpUrl.trim();
     if (!name || !url) return;
     setSavingMcp(true);
     setMcpActionError(null);
-    const result = await client.upsertMcpServer({
+    const result = await targetClient.upsertMcpServer({
       name,
       url,
       authScheme: mcpAuth,
@@ -208,6 +234,7 @@ function HarnessesAndMcpTab({
       discoveryUrl: mcpAuth === "dcr_oauth" && mcpDiscoveryUrl.trim() ? mcpDiscoveryUrl.trim() : null,
       enabled: true,
     });
+    if (!mountedRef.current || clientRef.current !== targetClient) return;
     setSavingMcp(false);
     if (!result.ok) {
       setMcpActionError(result.error.userMessage ?? result.error.message);
@@ -223,10 +250,12 @@ function HarnessesAndMcpTab({
   };
 
   const handleDeleteMcp = async (serverId: string) => {
-    if (!client || !canEditMcp || deletingId) return;
+    const targetClient = client;
+    if (!targetClient || !canEditMcp || deletingId) return;
     setDeletingId(serverId);
     setMcpActionError(null);
-    const result = await client.deleteMcpServer(serverId);
+    const result = await targetClient.deleteMcpServer(serverId);
+    if (!mountedRef.current || clientRef.current !== targetClient) return;
     setDeletingId(null);
     if (!result.ok) {
       setMcpActionError(result.error.userMessage ?? result.error.message);

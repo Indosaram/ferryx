@@ -1229,7 +1229,9 @@ async fn a_switch_opens_no_hub_beside_the_successors() {
         "OPERATION_OUTCOME_UNKNOWN"
     );
     assert_eq!(hosted_state(), HostedBot::Bot(bot("work")));
-    let saved = load_supervisors_in(machine.home.path()).unwrap().hosted_bot();
+    let saved = load_supervisors_in(machine.home.path())
+        .unwrap()
+        .hosted_bot();
     assert_eq!(saved, Some(bot("work")), "the successor hosts the new bot");
     assert!(
         slot_get(&SUPERVISOR_VIEW).is_none(),
@@ -1238,7 +1240,9 @@ async fn a_switch_opens_no_hub_beside_the_successors() {
 
     assert_eq!(host("ops").await.unwrap_err().0, "INVALID_STATE");
     assert_eq!(machine.opened(), ["work"]);
-    let saved = load_supervisors_in(machine.home.path()).unwrap().hosted_bot();
+    let saved = load_supervisors_in(machine.home.path())
+        .unwrap()
+        .hosted_bot();
     assert_eq!(saved, Some(bot("work")));
 }
 
@@ -1272,10 +1276,8 @@ impl Machine {
     async fn start(open: impl Fn(String) -> Opened + Send + Sync + 'static) -> Self {
         let hosted = HOSTED_TEST_LOCK.lock().await;
         let home = tempfile::tempdir().unwrap();
-        let settings = ferryx_hub::supervisor_home::MachineSupervisors::single(
-            Some(bot("home")),
-            None,
-        );
+        let settings =
+            ferryx_hub::supervisor_home::MachineSupervisors::single(Some(bot("home")), None);
         save_supervisors_in(home.path(), &settings).unwrap();
         let previous = set_hosted_state_for_test(Some(HostedBot::Bot(bot("home"))));
         let config = HubConfig {

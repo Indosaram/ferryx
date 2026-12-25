@@ -1264,7 +1264,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migration_0937_dual_table_rebuild_preserves_deliveries_rowids_and_fk_integrity() {
+    async fn migration_0938_dual_table_rebuild_preserves_deliveries_rowids_and_fk_integrity() {
         use sqlx::sqlite::SqlitePoolOptions;
 
         let pool = SqlitePoolOptions::new()
@@ -1396,7 +1396,10 @@ mod tests {
         )
         .execute(&pool)
         .await;
-        assert!(bad.is_err(), "CHECK constraint must reject unknown target_kind");
+        assert!(
+            bad.is_err(),
+            "CHECK constraint must reject unknown target_kind"
+        );
 
         // ON DELETE CASCADE continues to function on webhook_deliveries.
         sqlx::query("DELETE FROM inbound_webhooks WHERE id = 'hook-1'")

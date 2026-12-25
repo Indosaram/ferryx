@@ -797,7 +797,7 @@ pub fn sanitize_turn_history(rows: &[PriorTurnRow], max_turns: usize) -> Vec<San
     let filtered: Vec<SanitizedTurn> = rows
         .iter()
         .filter(|row| {
-            if row.failure_note || row.status == "running" {
+            if row.failure_note || row.status == "running" || row.status == "error" {
                 return false;
             }
             let trimmed = row.content.trim();
@@ -1004,6 +1004,9 @@ pub(super) async fn send_turn_for_caller(
     let origin_machine_id = origin_machine_id.to_owned();
     let settle_pool = pool.clone();
     let settle_turn_id = user_turn.turn_id.clone();
+    let settle_thread_id = thread.thread_id.clone();
+    let settle_parent_thread_id = thread.parent_thread_id.clone();
+    let settle_request_id = request_id.clone();
     let turn = ops::scope_machine_id(ops::installed_machine_id(), async move {
         let _in_flight = in_flight;
         let user_turn_id = user_turn.turn_id.clone();
@@ -1031,18 +1034,36 @@ pub(super) async fn send_turn_for_caller(
                     "a failed supervisor chat turn could not be marked error"
                 );
             }
+            cancel::stream_replay_store().finish_after_persist(
+                &thread.thread_id,
+                Some(ops::ChatEvent::TurnError {
+                    thread_id: thread.thread_id.clone(),
+                    parent_thread_id: thread.parent_thread_id.clone(),
+                    turn_id: user_turn_id.clone(),
+                    request_id: Some(request_id.clone()),
+                    error: failure.message.clone(),
+                    created_at: now_rfc3339(),
+                }),
+            );
         }
         outcome
     });
     let run = crate::running_bot::spawn(crate::holder::carry_scope(turn));
-    crate::running_bot::spawn(settle_turn_task(settle_pool, settle_turn_id, run))
-        .await
-        .unwrap_or_else(|join| {
-            Err(RequestFailure::new(
-                "INTERNAL",
-                format!("the supervisor chat turn stopped before it settled: {join}"),
-            ))
-        })
+    crate::running_bot::spawn(settle_turn_task(
+        settle_pool,
+        settle_turn_id,
+        settle_thread_id,
+        settle_parent_thread_id,
+        settle_request_id,
+        run,
+    ))
+    .await
+    .unwrap_or_else(|join| {
+        Err(RequestFailure::new(
+            "INTERNAL",
+            format!("the supervisor chat turn stopped before it settled: {join}"),
+        ))
+    })
 }
 
 /// Awaits the task running the claimed turn `turn_id`, itself in a detached task so a caller that
@@ -1052,6 +1073,9 @@ pub(super) async fn send_turn_for_caller(
 async fn settle_turn_task(
     pool: SqlitePool,
     turn_id: String,
+    thread_id: String,
+    parent_thread_id: Option<String>,
+    request_id: String,
     run: tokio::task::JoinHandle<std::result::Result<SendTurnResult, RequestFailure>>,
 ) -> std::result::Result<SendTurnResult, RequestFailure> {
     match run.await {
@@ -1065,6 +1089,17 @@ async fn settle_turn_task(
                     "a supervisor chat turn that stopped could not be marked error"
                 );
             }
+            cancel::stream_replay_store().finish_after_persist(
+                &thread_id,
+                Some(ops::ChatEvent::TurnError {
+                    thread_id,
+                    parent_thread_id,
+                    turn_id,
+                    request_id: Some(request_id),
+                    error: message.clone(),
+                    created_at: now_rfc3339(),
+                }),
+            );
             Err(RequestFailure::new("INTERNAL", message))
         }
     }
@@ -2866,6 +2901,7 @@ mod tests {
         let rows = vec![
             row("assistant", "orphan leading assistant", "completed", false),
             row("user", "first", "completed", false),
+            row("user", "interrupted legacy error", "error", false),
             row("assistant", "failed reply", "error", true),
             row("assistant", "   ", "cancelled", false),
             row("user", "second", "completed", false),

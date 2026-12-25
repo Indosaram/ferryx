@@ -985,7 +985,10 @@ pub async fn execute_turn(
     req: HarnessTurnRequest,
 ) -> Result<HarnessTurnOutput> {
     let reg = TurnCancellationRegistry::new();
-    let cancel = reg.register(&req.thread_id, req.request_id.as_deref().unwrap_or(&req.turn_id));
+    let cancel = reg.register(
+        &req.thread_id,
+        req.request_id.as_deref().unwrap_or(&req.turn_id),
+    );
     let (_tx, gen_rx) = watch::channel(false);
     let on_event: Arc<dyn Fn(HarnessStreamEvent) + Send + Sync> = Arc::new(|_| {});
     match execute_turn_with_control(pool, harness_id, req, cancel, gen_rx, on_event).await? {
@@ -1550,29 +1553,28 @@ impl CliStreamParser {
         ok: bool,
         summary: Option<String>,
     ) {
-        let resolved_name = if let Some(existing) =
-            self.tool_calls.iter_mut().find(|t| t.call_id == call_id)
-        {
-            if let Some(n) = name.filter(|s| !s.is_empty()) {
-                existing.name = n;
-            }
-            existing.status = if ok { "completed" } else { "error" }.to_owned();
-            existing.ok = Some(ok);
-            if summary.is_some() {
-                existing.summary = summary.clone();
-            }
-            existing.name.clone()
-        } else {
-            let resolved = name.unwrap_or_else(|| "tool".to_owned());
-            self.tool_calls.push(SupervisorToolCall {
-                call_id: call_id.clone(),
-                name: resolved.clone(),
-                status: if ok { "completed" } else { "error" }.to_owned(),
-                summary: summary.clone(),
-                ok: Some(ok),
-            });
-            resolved
-        };
+        let resolved_name =
+            if let Some(existing) = self.tool_calls.iter_mut().find(|t| t.call_id == call_id) {
+                if let Some(n) = name.filter(|s| !s.is_empty()) {
+                    existing.name = n;
+                }
+                existing.status = if ok { "completed" } else { "error" }.to_owned();
+                existing.ok = Some(ok);
+                if summary.is_some() {
+                    existing.summary = summary.clone();
+                }
+                existing.name.clone()
+            } else {
+                let resolved = name.unwrap_or_else(|| "tool".to_owned());
+                self.tool_calls.push(SupervisorToolCall {
+                    call_id: call_id.clone(),
+                    name: resolved.clone(),
+                    status: if ok { "completed" } else { "error" }.to_owned(),
+                    summary: summary.clone(),
+                    ok: Some(ok),
+                });
+                resolved
+            };
         (self.on_event)(HarnessStreamEvent::ToolEnd {
             call_id,
             name: resolved_name,
@@ -1954,9 +1956,8 @@ async fn execute_cli_subprocess(
             }
         })
     });
-    let stderr_task = crate::running_bot::spawn(async move {
-        read_pipe(stderr).await.unwrap_or_default()
-    });
+    let stderr_task =
+        crate::running_bot::spawn(async move { read_pipe(stderr).await.unwrap_or_default() });
 
     let deadline = tokio::time::Instant::now() + req.timeout;
     let mut parser = CliStreamParser::new(profile.kind, stream_turns, on_event);
@@ -3068,7 +3069,10 @@ mod tests {
 
         // ClaudeCode: normalizes --output-format text / =text, injects if missing, adds --verbose once.
         assert_eq!(
-            apply_streaming_args(HarnessKind::ClaudeCode, s(&["-p", "--output-format", "text"])),
+            apply_streaming_args(
+                HarnessKind::ClaudeCode,
+                s(&["-p", "--output-format", "text"])
+            ),
             s(&["-p", "--output-format", "stream-json", "--verbose"])
         );
         assert_eq!(

@@ -1424,8 +1424,11 @@ fn mcp_and_cli_resolve_the_hosted_bots_lease_file_and_fail_closed() {
     let home = tempfile::tempdir().unwrap();
     let remote = tempfile::tempdir().unwrap();
     let work = SupervisorId::parse("work").unwrap();
-    save_supervisors_in(home.path(), &MachineSupervisors::single(Some(work.clone()), None))
-        .unwrap();
+    save_supervisors_in(
+        home.path(),
+        &MachineSupervisors::single(Some(work.clone()), None),
+    )
+    .unwrap();
     let work_path = remote.path().join("supervisor-lease-work.json");
     assert!(mcp_lease_configured_for(
         Some(home.path()),
@@ -1473,7 +1476,11 @@ fn mcp_and_cli_resolve_the_hosted_bots_lease_file_and_fail_closed() {
 
     // Unhosted machine fails closed for MCP and refuses latch reset.
     let unhosted_home = tempfile::tempdir().unwrap();
-    save_supervisors_in(unhosted_home.path(), &MachineSupervisors::single(None, None)).unwrap();
+    save_supervisors_in(
+        unhosted_home.path(),
+        &MachineSupervisors::single(None, None),
+    )
+    .unwrap();
     assert!(mcp_lease_configured_for(
         Some(unhosted_home.path()),
         Some(remote.path())
@@ -1770,8 +1777,11 @@ async fn boot_checkpoint_resolves_hosted_bot_first_and_never_seeds_default_for_o
         .unwrap();
 
     let work = SupervisorId::parse("work").unwrap();
-    save_supervisors_in(home.path(), &MachineSupervisors::single(Some(work.clone()), None))
-        .unwrap();
+    save_supervisors_in(
+        home.path(),
+        &MachineSupervisors::single(Some(work.clone()), None),
+    )
+    .unwrap();
 
     // Restart while hosting `work` with an old `default` checkpoint and no `work` checkpoint:
     // `hosted_bot()` resolves to `work` first, so `default`'s checkpoint is never seeded.

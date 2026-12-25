@@ -615,9 +615,7 @@ mod tests {
             );
             note_owner_message(platform, channel, None, &ts);
             assert!(
-                !cap.admit(&conv, "reply within grace", false)
-                    .await
-                    .unwrap(),
+                !cap.admit(&conv, "reply within grace", false).await.unwrap(),
                 "{platform}/{channel} reply within grace must bypass hold"
             );
         }

@@ -413,12 +413,7 @@ mod tests {
     fn live_tracker_prunes_deques_and_handles_turn_error_cancelled_and_tool_calls() {
         let mut tracker = LiveStreamTracker::default();
         assert!(tracker.accept(&delta("thr-1", "asst-1", 0, "a")));
-        assert!(tracker.accept(&activity(
-            "thr-1",
-            "asst-1",
-            ActivityState::Thinking,
-            None
-        )));
+        assert!(tracker.accept(&activity("thr-1", "asst-1", ActivityState::Thinking, None)));
         assert_eq!(tracker.seq_order.len(), 1);
         assert_eq!(tracker.activity_order.len(), 1);
 

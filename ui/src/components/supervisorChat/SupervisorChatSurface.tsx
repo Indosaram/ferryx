@@ -11,7 +11,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { createPortal } from "react-dom";
 
 import { cn } from "../../lib/cn";
-import { safeExternalUrl } from "../../lib/externalLinks";
+import { openExternal, safeExternalUrl } from "../../lib/externalLinks";
 import { DEFAULT_BOT_ID } from "../../lib/supervisorBots";
 import { observeSupervisorChatEvent, setSupervisorDecisions } from "../../lib/supervisorMoodStore";
 import { usePaneChatPreferences } from "../../lib/usePaneChatPreferences";
@@ -923,6 +923,7 @@ export function SupervisorChatSurface({
     const staged = images;
     if (offline && staged.length > 0) {
       setSendErrorCode(CHAT_ATTACHMENTS_NOT_QUEUEABLE);
+      setSendErrorAction(null);
       setSendError(`${CHAT_ATTACHMENTS_NOT_QUEUEABLE}: Attachments can't be queued while offline. Your draft and attachments are kept.`);
       return;
     }
@@ -935,6 +936,7 @@ export function SupervisorChatSurface({
     try {
       attachments = await Promise.all(staged.map((image) => encodeTurnAttachment(image.file)));
     } catch {
+      setSendErrorAction(null);
       setSendError("Couldn't read an attached image. Remove it and try again.");
       restoreDraft(sentFrom, prompt);
       return;
@@ -1683,7 +1685,7 @@ export function SupervisorChatSurface({
       const safeUrl = safeExternalUrl(action.url);
       if (!safeUrl) return;
       if (onOpenExternal) onOpenExternal(safeUrl);
-      else if (typeof window !== "undefined") window.open(safeUrl, "_blank", "noopener,noreferrer");
+      else void openExternal(safeUrl);
       return;
     }
     if (action.kind === "reconnect") {

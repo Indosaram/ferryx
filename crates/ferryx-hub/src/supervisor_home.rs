@@ -648,10 +648,9 @@ mod tests {
             );
             // Verify an older single-bot binary's consistency check passes: whenever both
             // `hostedBot` and `memorySyncGroup` are non-null, they must be equal!
-            if let (Some(h), Some(g)) = (
-                json["hostedBot"].as_str(),
-                json["memorySyncGroup"].as_str(),
-            ) {
+            if let (Some(h), Some(g)) =
+                (json["hostedBot"].as_str(), json["memorySyncGroup"].as_str())
+            {
                 assert_eq!(
                     h, g,
                     "downgrade to single-bot binary would fail GroupMismatch: {text}"

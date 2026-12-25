@@ -221,7 +221,9 @@ impl Inner {
             call.ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             call.outcome = match &outcome {
                 Ok(MhcStreamOutcome::Completed(_)) => "ok".to_owned(),
-                Ok(MhcStreamOutcome::Cancelled { .. }) => SupervisorFault::Cancelled.code().to_owned(),
+                Ok(MhcStreamOutcome::Cancelled { .. }) => {
+                    SupervisorFault::Cancelled.code().to_owned()
+                }
                 Err(fault) => fault.code().to_owned(),
             };
             if call.cause.cause == crate::supervisor::memory_import::OMO_MEMORY_CAUSE {

@@ -478,9 +478,9 @@ pub(super) fn bound_bot() -> Option<ferryx_hub::supervisor_home::SupervisorId> {
     BOUND_BOT.try_with(Clone::clone).ok()
 }
 
-/// Whether the bound bot (if any) is still hosted on this machine.
+/// Whether the bound bot (if any) is still actively served by this machine.
 pub(super) fn bound_bot_is_hosted() -> bool {
-    bound_bot().is_none_or(|bot| super::is_bot_hosted(&bot))
+    bound_bot().is_none_or(|bot| super::is_bot_served(&bot))
 }
 
 /// [`drain`] of `bot`'s outbox, stopping as soon as `bot` is no longer hosted.
@@ -585,28 +585,28 @@ pub(crate) fn spawn_driver(gateway: Weak<RemoteGatewayState>) -> tokio::task::Jo
             let Some(state) = gateway.upgrade() else {
                 return;
             };
-            let bots = super::hosted_bots();
-            let mut active_outbox = None;
-            for bot in bots {
-                let Some(outbox) = daemon_outbox_for(&bot) else {
-                    continue;
-                };
-                if active_outbox.is_none() {
-                    active_outbox = Some(outbox);
-                }
-                let events = |event: ChatEvent| super::chat_events::publish(&state, &event);
-                let machine_id = super::lease_machine_id().await;
-                let route = super::chat_dispatch::ChatRoute::daemon(outbox, machine_id, &events);
-                match drain_for(&route, bot).await {
-                    Ok(done) if !done.is_empty() => {
-                        tracing::debug!(attempts = done.len(), "supervisor chat outbox pass")
+            let active_outbox = if let Some(bot) = super::hosted_bot() {
+                if let Some(outbox) = daemon_outbox_for(&bot) {
+                    let events = |event: ChatEvent| super::chat_events::publish(&state, &event);
+                    let machine_id = super::lease_machine_id().await;
+                    let route =
+                        super::chat_dispatch::ChatRoute::daemon(outbox, machine_id, &events);
+                    match drain_for(&route, bot).await {
+                        Ok(done) if !done.is_empty() => {
+                            tracing::debug!(attempts = done.len(), "supervisor chat outbox pass")
+                        }
+                        Ok(_) => {}
+                        Err(failure) => {
+                            tracing::warn!(code = %failure.code, "the supervisor chat outbox could not be read")
+                        }
                     }
-                    Ok(_) => {}
-                    Err(failure) => {
-                        tracing::warn!(code = %failure.code, "the supervisor chat outbox could not be read")
-                    }
+                    Some(outbox)
+                } else {
+                    None
                 }
-            }
+            } else {
+                None
+            };
             drop(state);
             let wake_target = active_outbox.unwrap_or(default_outbox);
             tokio::select! {

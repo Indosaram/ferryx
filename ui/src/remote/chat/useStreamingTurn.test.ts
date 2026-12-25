@@ -485,4 +485,93 @@ describe("useStreamingTurn", () => {
     expect(onReconcile.mock.calls.length).toBeGreaterThan(before);
     expect(result.current.lastError).toBeNull();
   });
+
+  it("discards stale in-flight resumeStream responses after a live terminal event or newer turn", async () => {
+    let resolveResume!: (value: unknown) => void;
+    const resumeStream = vi.fn().mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveResume = resolve;
+        }),
+    );
+
+    const { client, emit } = makeMockClient();
+    (client as unknown as { resumeStream: typeof resumeStream }).resumeStream = resumeStream;
+    const onReconcile = vi.fn();
+
+    const { result } = renderHook(() =>
+      useStreamingTurn({
+        client,
+        supervisorId: "sup-1",
+        threadId: "thr-1",
+        onReconcile,
+      }),
+    );
+
+    act(() => {
+      emit({
+        kind: "turnDelta",
+        threadId: "thr-1",
+        turnId: "turn-1",
+        requestId: "req-1",
+        delta: "Part 1",
+        seq: 1,
+      });
+    });
+
+    await act(async () => {
+      result.current.setSocketConnected(false);
+    });
+    await act(async () => {
+      result.current.setSocketConnected(true);
+    });
+    expect(resumeStream).toHaveBeenCalledTimes(1);
+
+    // Live WS delivers turnAssistant for turn-1 BEFORE the HTTP resumeStream resolves.
+    act(() => {
+      emit({
+        kind: "turnAssistant",
+        threadId: "thr-1",
+        turnId: "turn-1",
+        assistantTurnId: "asst-1",
+        requestId: "req-1",
+        content: "Part 1 done",
+        createdAt: "2026-12-25T00:00:00Z",
+      });
+    });
+    expect(result.current.isStreaming).toBe(false);
+
+    // Now the stale resumeStream response arrives still claiming turn-1 is streaming.
+    await act(async () => {
+      resolveResume({
+        ok: true as const,
+        value: {
+          state: "streaming" as const,
+          streamId: "s1",
+          requestId: "req-1",
+          turnId: "turn-1",
+          lastSeq: 2,
+          gap: false,
+          frames: [
+            {
+              seq: 2,
+              event: {
+                kind: "turnDelta" as const,
+                threadId: "thr-1",
+                turnId: "turn-1",
+                requestId: "req-1",
+                delta: " stale ghost",
+                seq: 2,
+              },
+            },
+          ],
+        },
+      });
+    });
+
+    // Ghost stream must NOT be resurrected.
+    expect(result.current.isStreaming).toBe(false);
+    expect(result.current.streamingText).toBe("");
+    expect(result.current.activityState).toBe("idle");
+  });
 });

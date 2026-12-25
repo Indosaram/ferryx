@@ -1513,7 +1513,10 @@ mod stream_tests {
         let with_mem = supervisor
             .with_owner_memory(&scope, "where is ferryx deployment status?", false)
             .await;
-        assert!(with_mem.contains(owner_memory::INJECTION_HEADER), "{with_mem}");
+        assert!(
+            with_mem.contains(owner_memory::INJECTION_HEADER),
+            "{with_mem}"
+        );
         assert!(
             with_mem.contains("Always answer concisely about ferryx deployment status."),
             "{with_mem}"

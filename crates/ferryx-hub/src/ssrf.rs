@@ -121,8 +121,11 @@ pub fn validate_public_http_url_syntax(raw: &str) -> Result<url::Url> {
     let parsed = url::Url::parse(raw)
         .map_err(|error| HubError::message(format!("invalid URL `{raw}`: {error}")))?;
     if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(HubError::message("only http and https URLs are permitted"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(HubError::message(
-            "only http and https URLs are permitted",
+            "URLs with embedded credentials are not permitted",
         ));
     }
     if parsed.port_or_known_default().is_none() {
@@ -214,7 +217,8 @@ mod http_client {
                     return Err(Box::new(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
                         format!("SSRF guard blocked host `{host}`"),
-                    )) as Box<dyn std::error::Error + Send + Sync>);
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
                 }
                 let trimmed = host.trim_start_matches('[').trim_end_matches(']');
                 if let Ok(ip) = trimmed.parse::<IpAddr>() {
@@ -222,7 +226,8 @@ mod http_client {
                         return Err(Box::new(std::io::Error::new(
                             std::io::ErrorKind::PermissionDenied,
                             format!("SSRF guard blocked literal IP `{ip}`"),
-                        )) as Box<dyn std::error::Error + Send + Sync>);
+                        ))
+                            as Box<dyn std::error::Error + Send + Sync>);
                     }
                     let addrs: reqwest::dns::Addrs =
                         Box::new(std::iter::once(SocketAddr::new(ip, 0)));
@@ -251,7 +256,8 @@ mod http_client {
                     return Err(Box::new(std::io::Error::new(
                         std::io::ErrorKind::NotFound,
                         format!("SSRF DNS lookup returned no addresses for `{host}`"),
-                    )) as Box<dyn std::error::Error + Send + Sync>);
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
                 }
                 for addr in &addrs {
                     if is_blocked_ip(addr.ip()) {
@@ -261,7 +267,8 @@ mod http_client {
                                 "SSRF guard blocked `{host}`: resolved to blocked IP `{}`",
                                 addr.ip()
                             ),
-                        )) as Box<dyn std::error::Error + Send + Sync>);
+                        ))
+                            as Box<dyn std::error::Error + Send + Sync>);
                     }
                 }
                 let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
@@ -282,9 +289,7 @@ mod http_client {
         }
         let to_remove: Vec<reqwest::header::HeaderName> = headers
             .keys()
-            .filter(|name| {
-                is_credential_header(name.as_str()) || *name == reqwest::header::HOST
-            })
+            .filter(|name| is_credential_header(name.as_str()) || *name == reqwest::header::HOST)
             .cloned()
             .collect();
         for key in to_remove {
@@ -303,7 +308,9 @@ mod http_client {
             .connect_timeout(timeout.min(Duration::from_secs(10)))
             .timeout(timeout)
             .build()
-            .map_err(|error| HubError::message(format!("failed to build SSRF-safe HTTP client: {error}")))
+            .map_err(|error| {
+                HubError::message(format!("failed to build SSRF-safe HTTP client: {error}"))
+            })
     }
 
     /// Bounded response returned by [`fetch_with_ssrf_redirects`].
@@ -326,8 +333,10 @@ mod http_client {
         let mut current_url = validate_public_http_url_syntax(initial.url().as_str())?;
         let mut method = initial.method().clone();
         let mut headers = initial.headers().clone();
-        let mut body_bytes: Option<Vec<u8>> =
-            initial.body().and_then(|body| body.as_bytes()).map(|b| b.to_vec());
+        let mut body_bytes: Option<Vec<u8>> = initial
+            .body()
+            .and_then(|body| body.as_bytes())
+            .map(|b| b.to_vec());
         let had_streaming_body = initial.body().is_some() && body_bytes.is_none();
         let timeout = initial.timeout().copied();
         let mut first_request = Some(initial);
@@ -355,7 +364,7 @@ mod http_client {
             })?;
 
             let status = response.status();
-            if status.is_redirection() {
+            if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
                 if hop == MAX_REDIRECT_HOPS {
                     return Err(HubError::message(format!(
                         "SSRF guard aborted request: exceeded maximum of {MAX_REDIRECT_HOPS} redirects"
@@ -374,9 +383,7 @@ mod http_client {
                         ))
                     })?;
                 let next_url = current_url.join(location).map_err(|error| {
-                    HubError::message(format!(
-                        "invalid redirect Location `{location}`: {error}"
-                    ))
+                    HubError::message(format!("invalid redirect Location `{location}`: {error}"))
                 })?;
                 let validated_next = validate_public_http_url_syntax(next_url.as_str())?;
 
@@ -484,7 +491,13 @@ mod tests {
             assert!(is_blocked_ip(IpAddr::V4(ip)), "{raw} must be blocked");
         }
 
-        for public in ["93.184.216.34", "1.1.1.1", "8.8.8.8", "100.63.255.255", "100.128.0.1"] {
+        for public in [
+            "93.184.216.34",
+            "1.1.1.1",
+            "8.8.8.8",
+            "100.63.255.255",
+            "100.128.0.1",
+        ] {
             let ip: Ipv4Addr = public.parse().unwrap();
             assert!(!is_blocked_ipv4(ip), "{public} must be allowed");
             assert!(!is_blocked_ip(IpAddr::V4(ip)), "{public} must be allowed");
@@ -693,6 +706,8 @@ mod tests {
             .get("http://169.254.169.254/latest/meta-data/")
             .build()
             .unwrap();
-        assert!(fetch_with_ssrf_redirects(&client, bad_req, 1024).await.is_err());
+        assert!(fetch_with_ssrf_redirects(&client, bad_req, 1024)
+            .await
+            .is_err());
     }
 }

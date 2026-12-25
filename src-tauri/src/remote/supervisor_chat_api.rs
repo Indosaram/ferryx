@@ -929,7 +929,10 @@ mod stream_and_mcp_tests {
             )
             .await;
         assert_eq!(status, 409, "{body}");
-        assert_eq!(body["error"]["code"], ferryx_hub::holder::SUPERVISOR_STANDBY);
+        assert_eq!(
+            body["error"]["code"],
+            ferryx_hub::holder::SUPERVISOR_STANDBY
+        );
         assert_eq!(recorder.ops().len(), 2);
 
         crate::hub_runtime::set_hosted_state_for_test(prev);
@@ -993,9 +996,7 @@ mod stream_and_mcp_tests {
                 None,
             ),
         ] {
-            let (status, body) = gateway
-                .call(method.clone(), path, &token, payload)
-                .await;
+            let (status, body) = gateway.call(method.clone(), path, &token, payload).await;
             assert!(
                 matches!(status, 404 | 405),
                 "{method} {path} must not be routed: {status} {body}"
@@ -1008,7 +1009,10 @@ mod stream_and_mcp_tests {
             .call(get, "/api/v1/supervisor/mcp-servers", &token, None)
             .await;
         assert_eq!(status, 409, "{body}");
-        assert_eq!(body["error"]["code"], ferryx_hub::holder::SUPERVISOR_STANDBY);
+        assert_eq!(
+            body["error"]["code"],
+            ferryx_hub::holder::SUPERVISOR_STANDBY
+        );
         assert_eq!(recorder.ops().len(), 1);
 
         crate::hub_runtime::set_hosted_state_for_test(prev);

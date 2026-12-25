@@ -448,10 +448,7 @@ struct DaemonCronDeliverer;
 
 #[async_trait]
 impl ferryx_hub::http::CronDeliverer for DaemonCronDeliverer {
-    async fn deliver(
-        &self,
-        mut item: ferryx_hub::schedule::DueDelivery,
-    ) -> ferryx_hub::Result<()> {
+    async fn deliver(&self, mut item: ferryx_hub::schedule::DueDelivery) -> ferryx_hub::Result<()> {
         item.ack = None;
         match post_cron_delivery(&item).await {
             None => Ok(()),
@@ -654,7 +651,7 @@ pub(super) async fn spawn_generation(
     registry.set_http_router(&bot, bot_router.clone());
     let primary_scope = registry
         .scope_of(&bot)
-        .unwrap_or_else(|| ferryx_hub::running_bot::BotScope::open(bot.clone(), None));
+        .unwrap_or_else(ferryx_hub::running_bot::BotScope::current);
     let router = build_multiplexed_http_router(&bot, primary_scope, bot_router, registry);
     tasks.push(tokio::spawn(ferryx_hub::running_bot::carry(async move {
         // A draining predecessor may still hold the port; keep trying until it lets go.

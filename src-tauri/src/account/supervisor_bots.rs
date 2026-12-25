@@ -444,6 +444,9 @@ pub fn record_hosting_bots(
     supervisor_ids: &[String],
 ) -> Result<(), BotError> {
     ensure_registry(conn)?;
+    if supervisor_ids.len() > MAX_BOTS_PER_ACCOUNT {
+        return Err(BotError::LimitReached);
+    }
     let mut live_ids: Vec<&str> = Vec::with_capacity(supervisor_ids.len());
     for raw in supervisor_ids {
         let id = raw.as_str();
@@ -1568,9 +1571,14 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            tx(dir.path(), |c| holder_lookup(c, USER, DEFAULT_SUPERVISOR_ID, T0))
-                .unwrap()
-                .hosted_by,
+            tx(dir.path(), |c| holder_lookup(
+                c,
+                USER,
+                DEFAULT_SUPERVISOR_ID,
+                T0
+            ))
+            .unwrap()
+            .hosted_by,
             Vec::<String>::new()
         );
         assert_eq!(
@@ -1601,9 +1609,14 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            tx(dir.path(), |c| holder_lookup(c, USER, DEFAULT_SUPERVISOR_ID, T0))
-                .unwrap()
-                .hosted_by,
+            tx(dir.path(), |c| holder_lookup(
+                c,
+                USER,
+                DEFAULT_SUPERVISOR_ID,
+                T0
+            ))
+            .unwrap()
+            .hosted_by,
             vec![A.to_string()]
         );
         assert_eq!(
@@ -1616,9 +1629,14 @@ mod tests {
         // Single-bot `record_hosting` replaces the multi-bot set cleanly (backward compat).
         tx(dir.path(), |c| record_hosting(c, USER, A, Some("lab"))).unwrap();
         assert_eq!(
-            tx(dir.path(), |c| holder_lookup(c, USER, DEFAULT_SUPERVISOR_ID, T0))
-                .unwrap()
-                .hosted_by,
+            tx(dir.path(), |c| holder_lookup(
+                c,
+                USER,
+                DEFAULT_SUPERVISOR_ID,
+                T0
+            ))
+            .unwrap()
+            .hosted_by,
             Vec::<String>::new()
         );
         assert_eq!(
@@ -1663,9 +1681,14 @@ mod tests {
         // Opening through the store migrates v10 -> v11 while preserving `(u1, mach-a, default)`.
         tx(dir.path(), |c| create(c, USER, "work", T0)).unwrap();
         assert_eq!(
-            tx(dir.path(), |c| holder_lookup(c, USER, DEFAULT_SUPERVISOR_ID, T0))
-                .unwrap()
-                .hosted_by,
+            tx(dir.path(), |c| holder_lookup(
+                c,
+                USER,
+                DEFAULT_SUPERVISOR_ID,
+                T0
+            ))
+            .unwrap()
+            .hosted_by,
             vec![A.to_string()]
         );
         tx(dir.path(), |c| {
@@ -1678,9 +1701,14 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            tx(dir.path(), |c| holder_lookup(c, USER, DEFAULT_SUPERVISOR_ID, T0))
-                .unwrap()
-                .hosted_by,
+            tx(dir.path(), |c| holder_lookup(
+                c,
+                USER,
+                DEFAULT_SUPERVISOR_ID,
+                T0
+            ))
+            .unwrap()
+            .hosted_by,
             vec![A.to_string()]
         );
         assert_eq!(

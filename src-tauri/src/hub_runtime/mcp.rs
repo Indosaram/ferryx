@@ -256,8 +256,9 @@ pub(super) async fn deliver_cron_run_http_with_client(
     channels: Option<Vec<String>>,
 ) -> Result<Value, String> {
     let base = normalize_tracker_base_url(tracker_addr);
-    let mut endpoint = url::Url::parse(&base)
-        .map_err(|error| format!("INVALID_REQUEST: invalid tracker_addr `{tracker_addr}`: {error}"))?;
+    let mut endpoint = url::Url::parse(&base).map_err(|error| {
+        format!("INVALID_REQUEST: invalid tracker_addr `{tracker_addr}`: {error}")
+    })?;
     {
         let mut segments = endpoint.path_segments_mut().map_err(|()| {
             format!("INVALID_REQUEST: tracker_addr `{tracker_addr}` cannot be a base URL")
@@ -274,7 +275,9 @@ pub(super) async fn deliver_cron_run_http_with_client(
         .json(&payload)
         .send()
         .await
-        .map_err(|error| format!("DAEMON_ROUTE_UNAVAILABLE: failed to reach hub daemon: {error}"))?;
+        .map_err(|error| {
+            format!("DAEMON_ROUTE_UNAVAILABLE: failed to reach hub daemon: {error}")
+        })?;
     let status = response.status();
     let body_text = response
         .text()
@@ -282,7 +285,9 @@ pub(super) async fn deliver_cron_run_http_with_client(
         .map_err(|error| format!("DAEMON_ROUTE_UNAVAILABLE: unreadable hub response: {error}"))?;
     let parsed: Option<Value> = serde_json::from_str(&body_text).ok();
     if status.is_success() {
-        return Ok(parsed.unwrap_or_else(|| json!({ "ok": true, "delivered": true, "runId": run_id })));
+        return Ok(
+            parsed.unwrap_or_else(|| json!({ "ok": true, "delivered": true, "runId": run_id }))
+        );
     }
     if let Some(value) = parsed {
         let code = value["code"].as_str().unwrap_or("DELIVERY_FAILED");

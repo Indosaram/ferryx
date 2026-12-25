@@ -224,7 +224,9 @@ pub enum ChatCaller {
     /// Internal-only caller for inbound webhook dispatches. `#[serde(skip)]` makes it impossible
     /// to deserialize from any external JSON wire boundary.
     #[serde(skip)]
-    Webhook { hook_id: String },
+    Webhook {
+        hook_id: String,
+    },
 }
 
 /// The `originMachineId` a paired device's send is recorded with, so it is never mistaken for a
@@ -510,7 +512,7 @@ pub async fn fail_interrupted_turns(pool: &SqlitePool) -> Result<u64, RequestFai
         let live = serde_json::to_string(&super::in_flight_request_ids())
             .unwrap_or_else(|_| "[]".to_owned());
         let marked = sqlx::query(
-            "UPDATE supervisor_chat_turns SET status = 'error', error = ?
+            "UPDATE supervisor_chat_turns SET status = 'error', error = ?, failure_note = 1
               WHERE status = 'running'
                 AND (request_id IS NULL
                      OR request_id NOT IN (SELECT value FROM json_each(?)))",
@@ -1507,9 +1509,7 @@ mod tests {
         let refused_del = run_op(
             &pool,
             &memory,
-            ChatOp::DeleteMcpServer {
-                id: "mcp-1".into(),
-            },
+            ChatOp::DeleteMcpServer { id: "mcp-1".into() },
             ChatCaller::Device("dev-1".into()),
         )
         .await

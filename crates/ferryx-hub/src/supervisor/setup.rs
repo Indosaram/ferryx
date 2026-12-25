@@ -1025,10 +1025,7 @@ mod setup_state_tests {
                 serde_json::json!({"items": [{"api_key": "x"}]}),
                 "items[0].api_key",
             ),
-            (
-                serde_json::json!({"db": {"password": "x"}}),
-                "db.password",
-            ),
+            (serde_json::json!({"db": {"password": "x"}}), "db.password"),
             (
                 serde_json::json!({"ssh": {"private_key": "x"}}),
                 "ssh.private_key",
@@ -1139,7 +1136,10 @@ mod setup_state_tests {
 
     #[tokio::test]
     async fn stop_after_hook_matches_configured_step() {
-        let env = BTreeMap::from([(STOP_AFTER_ENV_KEY.to_owned(), "configure_channel".to_owned())]);
+        let env = BTreeMap::from([(
+            STOP_AFTER_ENV_KEY.to_owned(),
+            "configure_channel".to_owned(),
+        )]);
         crate::hub_env::with_fallback(env, async {
             assert!(stop_after_hook_matches("configure_channel"));
             assert!(!stop_after_hook_matches("provision_db"));

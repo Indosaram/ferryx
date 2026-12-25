@@ -155,6 +155,16 @@ export function clearSupervisorDone(supervisorId: string): void {
   recomputeAndEmit(supervisorId);
 }
 
+/** Reset stale live streaming/tool activity back to idle (e.g. after a reconnect snapshot confirms idle). */
+export function resetSupervisorStreaming(supervisorId: string): void {
+  const rec = records.get(supervisorId);
+  if (!rec) return;
+  rec.isStreaming = false;
+  rec.activityState = "idle";
+  rec.activeToolCallIds.clear();
+  recomputeAndEmit(supervisorId);
+}
+
 export function getSupervisorMood(supervisorId: string): SupervisorMood {
   return derivedCache.get(supervisorId) ?? deriveMood(records.get(supervisorId));
 }

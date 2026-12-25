@@ -14588,10 +14588,7 @@ pub(crate) mod tests {
         set_standby(&account, true);
         assert_eq!(
             list_hosts(Some(vec!["default".into(), "work".into()])),
-            vec![
-                ("default".into(), Vec::new()),
-                ("work".into(), Vec::new()),
-            ]
+            vec![("default".into(), Vec::new()), ("work".into(), Vec::new()),]
         );
         set_standby(&account, false);
 

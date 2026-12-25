@@ -601,10 +601,9 @@ pub(crate) fn build_multiplexed_http_router(
         primary_scope,
         scope_bot_http_middleware,
     ));
-    let mut app = scoped_primary.clone().nest(
-        &format!("/bots/{}", primary_bot.as_str()),
-        scoped_primary,
-    );
+    let mut app = scoped_primary
+        .clone()
+        .nest(&format!("/bots/{}", primary_bot.as_str()), scoped_primary);
     for (bot_id, scope, router) in registry.http_routers() {
         if &bot_id == primary_bot {
             continue;

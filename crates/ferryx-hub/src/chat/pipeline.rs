@@ -448,7 +448,9 @@ impl InboundPipeline {
             let mut hint_sent = false;
             if let Some(hint) = burn.hint {
                 let redacted = crate::outbound_redact::redact(&hint);
-                adapter.send_text(&message.reply_target(), &redacted).await?;
+                adapter
+                    .send_text(&message.reply_target(), &redacted)
+                    .await?;
                 hint_sent = true;
             }
             return Ok(PipelineOutcome::BurnedPairingCode {
@@ -580,10 +582,7 @@ mod tests {
                     .and_then(Value::as_str)
                     .unwrap_or("C1")
                     .to_owned(),
-                thread_id: raw
-                    .get("thread")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                thread_id: raw.get("thread").and_then(Value::as_str).map(str::to_owned),
                 sender_id: raw
                     .get("sender")
                     .and_then(Value::as_str)
@@ -595,10 +594,7 @@ mod tests {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned(),
-                is_public_channel: raw
-                    .get("public")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
+                is_public_channel: raw.get("public").and_then(Value::as_bool).unwrap_or(false),
                 timestamp: raw.get("ts").and_then(Value::as_str).map(str::to_owned),
             }))
         }
@@ -827,10 +823,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(
-            duplicate,
-            PipelineOutcome::Duplicate { key: expected_key }
-        );
+        assert_eq!(duplicate, PipelineOutcome::Duplicate { key: expected_key });
     }
 
     #[test]

@@ -3791,7 +3791,7 @@ async fn the_completion_judge_streak_upgrades_empty_and_its_writes_wake_nothing(
     );
 }
 
-/// Full-replay SQLite Migration Invariant Guard: applies every hub migration (`0001..0939+`) and
+/// Full-replay SQLite Migration Invariant Guard: applies every hub migration (`0001..0940+`) and
 /// every memory-store migration (`0001..0002+`) in-memory and asserts that critical unique/partial
 /// indexes, FTS5 virtual tables, required columns, tables, and foreign-key integrity survive.
 #[tokio::test]
@@ -3799,14 +3799,13 @@ async fn all_migrations_preserve_critical_invariants() {
     let hub_pool = crate::storage::memory().await.unwrap();
     let memory_store = crate::sync::MemoryStore::in_memory().await.unwrap();
 
-    let indexes: HashSet<String> = sqlx::query_scalar::<_, String>(
-        "SELECT name FROM sqlite_master WHERE type = 'index'",
-    )
-    .fetch_all(&hub_pool)
-    .await
-    .unwrap()
-    .into_iter()
-    .collect();
+    let indexes: HashSet<String> =
+        sqlx::query_scalar::<_, String>("SELECT name FROM sqlite_master WHERE type = 'index'")
+            .fetch_all(&hub_pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
 
     for required_index in [
         "idx_supervisor_chat_turns_request",
@@ -3824,27 +3823,25 @@ async fn all_migrations_preserve_critical_invariants() {
         );
     }
 
-    let tables: HashSet<String> = sqlx::query_scalar::<_, String>(
-        "SELECT name FROM sqlite_master WHERE type = 'table'",
-    )
-    .fetch_all(&hub_pool)
-    .await
-    .unwrap()
-    .into_iter()
-    .collect();
+    let tables: HashSet<String> =
+        sqlx::query_scalar::<_, String>("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .fetch_all(&hub_pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
     assert!(
         tables.contains("supervisor_mcp_servers"),
         "table `supervisor_mcp_servers` missing after full migration replay"
     );
 
-    let cron_runs_cols: HashSet<String> = sqlx::query_scalar::<_, String>(
-        "SELECT name FROM pragma_table_info('cron_runs')",
-    )
-    .fetch_all(&hub_pool)
-    .await
-    .unwrap()
-    .into_iter()
-    .collect();
+    let cron_runs_cols: HashSet<String> =
+        sqlx::query_scalar::<_, String>("SELECT name FROM pragma_table_info('cron_runs')")
+            .fetch_all(&hub_pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
     assert!(
         cron_runs_cols.contains("delivered_at"),
         "column `cron_runs.delivered_at` missing after full migration replay"

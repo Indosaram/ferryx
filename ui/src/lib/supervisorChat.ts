@@ -6,6 +6,7 @@
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen } from "@tauri-apps/api/event";
 
+import { safeExternalUrl } from "./externalLinks";
 import type { SupervisorFrameBus } from "../remote/home/machineSupervisorSources";
 import type { SupervisorFetch, SupervisorHttpResponse } from "../remote/remoteSupervisor";
 import {
@@ -59,8 +60,9 @@ function parseErrorAction(raw: unknown): ErrorAction | undefined {
   const label = text(obj.label);
   if (!kind || !label) return undefined;
   if (kind === "link") {
-    const url = text(obj.url);
-    return url ? { kind: "link", url, label } : undefined;
+    const rawUrl = text(obj.url);
+    const safeUrl = rawUrl ? safeExternalUrl(rawUrl) : null;
+    return safeUrl ? { kind: "link", url: safeUrl, label } : undefined;
   }
   if (kind === "reconnect") {
     const target = text(obj.target);

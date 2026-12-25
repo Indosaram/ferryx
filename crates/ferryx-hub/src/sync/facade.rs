@@ -368,7 +368,9 @@ impl MemoryFacade {
                 let row = super::get_memory(&self.memory_store, id)
                     .await?
                     .filter(|m| !m.deleted)
-                    .ok_or_else(|| HubError::message(format!("memory view not found: {view_id}")))?;
+                    .ok_or_else(|| {
+                        HubError::message(format!("memory view not found: {view_id}"))
+                    })?;
                 row.content
             }
             "supervisor_owner_memory" => {
@@ -383,8 +385,9 @@ impl MemoryFacade {
                 .bind(id)
                 .fetch_optional(&self.hub_pool)
                 .await?;
-                let (kind, text, source, source_ref) = row
-                    .ok_or_else(|| HubError::message(format!("memory view not found: {view_id}")))?;
+                let (kind, text, source, source_ref) = row.ok_or_else(|| {
+                    HubError::message(format!("memory view not found: {view_id}"))
+                })?;
                 format!("[{kind}] {text}\nsource: {source} ({source_ref})")
             }
             "supervisor_project_memory_injection" => {
@@ -404,8 +407,9 @@ impl MemoryFacade {
                 .bind(repo)
                 .fetch_optional(&self.hub_pool)
                 .await?;
-                let (enabled, updated_at) = row
-                    .ok_or_else(|| HubError::message(format!("memory view not found: {view_id}")))?;
+                let (enabled, updated_at) = row.ok_or_else(|| {
+                    HubError::message(format!("memory view not found: {view_id}"))
+                })?;
                 let state = if enabled != 0 { "enabled" } else { "disabled" };
                 format!("repo: {repo}\ninjection: {state}\nupdatedAt: {updated_at}")
             }
@@ -421,8 +425,9 @@ impl MemoryFacade {
                 .bind(id)
                 .fetch_optional(&self.hub_pool)
                 .await?;
-                let (domain, project, state, rule, rationale) = row
-                    .ok_or_else(|| HubError::message(format!("memory view not found: {view_id}")))?;
+                let (domain, project, state, rule, rationale) = row.ok_or_else(|| {
+                    HubError::message(format!("memory view not found: {view_id}"))
+                })?;
                 format!("[{domain}/{state}] {project}: {rule}\n{rationale}")
             }
             "memories" => {
@@ -437,8 +442,9 @@ impl MemoryFacade {
                         .bind(id)
                         .fetch_optional(&self.hub_pool)
                         .await?;
-                let (session_key, body) = row
-                    .ok_or_else(|| HubError::message(format!("memory view not found: {view_id}")))?;
+                let (session_key, body) = row.ok_or_else(|| {
+                    HubError::message(format!("memory view not found: {view_id}"))
+                })?;
                 format!("[session:{session_key}] {body}")
             }
             other => {
@@ -1063,7 +1069,10 @@ mod tests {
         assert!(project_sources.contains("supervisor_project_memory_injection"));
         assert!(project_sources.contains("supervisor_lessons"));
 
-        let lesson_view = facade.read_view(&project_scope, "lesson:les-1").await.unwrap();
+        let lesson_view = facade
+            .read_view(&project_scope, "lesson:les-1")
+            .await
+            .unwrap();
         assert!(lesson_view.content.contains("Run ferryx tests remotely"));
 
         let project_recall = facade.recall(&project_scope, "ferryx", 20).await.unwrap();
@@ -1076,14 +1085,19 @@ mod tests {
 
         // Verify Thread scope recall includes both thread synced memory and read-only legacy memory
         let thread_scope = UnifiedScope::Thread("thr-1".into());
-        let thread_recall = facade.recall(&thread_scope, "deploy checklist", 20).await.unwrap();
+        let thread_recall = facade
+            .recall(&thread_scope, "deploy checklist", 20)
+            .await
+            .unwrap();
         let thread_sources: HashSet<&str> =
             thread_recall.iter().map(|r| r.source.as_str()).collect();
         assert!(thread_sources.contains("synced_memories"));
         assert!(thread_sources.contains("memories"));
 
         // Legacy `memories` MUST NOT be written through into `synced_memories`.
-        let all_synced = query_memories(&store, &MemoryQuery::default()).await.unwrap();
+        let all_synced = query_memories(&store, &MemoryQuery::default())
+            .await
+            .unwrap();
         assert_eq!(all_synced.len(), 3);
         assert!(all_synced
             .iter()

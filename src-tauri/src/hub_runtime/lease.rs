@@ -264,12 +264,21 @@ pub(crate) fn hosted_bots() -> Vec<ferryx_hub::supervisor_home::SupervisorId> {
     hosted_state().bot().cloned().into_iter().collect()
 }
 
-/// True when `bot` is currently hosted on this machine (single- or multi-bot).
+/// True when `bot` is declared in this machine's hosted bot set (`supervisors.json`, used for
+/// relay hosting reports and local delete protection).
 pub(crate) fn is_bot_hosted(bot: &ferryx_hub::supervisor_home::SupervisorId) -> bool {
     match hosted_state() {
         HostedBot::Bot(primary) => primary == *bot || hosted_bots().contains(bot),
         HostedBot::Unhosted | HostedBot::Unreadable(_) => false,
     }
+}
+
+/// True when `bot` is backed by an opened, isolated runtime in this daemon process.
+/// Until per-bot isolated `Hub`/`SqlitePool`/`MemoryStore`/`Generation` lookup is wired for
+/// secondary bots, only the active primary bot is served so secondary bot requests fail closed
+/// instead of reading or mutating the primary bot's database.
+pub(crate) fn is_bot_served(bot: &ferryx_hub::supervisor_home::SupervisorId) -> bool {
+    hosted_state().bot() == Some(bot)
 }
 
 /// Updates the daemon's hosted bot state (and the hub env active bot outside unit tests).
@@ -359,20 +368,7 @@ pub(crate) fn require_hosted_bot(
     ferryx_hub::supervisor::request::RequestFailure,
 > {
     let hosted = hosted_state();
-    match require_hosted_bot_against(&hosted, raw, absent) {
-        Ok(bot) => Ok(bot),
-        Err(err) if err.code == SUPERVISOR_NOT_HOSTED => {
-            if let Some(raw_id) = raw {
-                if let Ok(requested) = ferryx_hub::supervisor_home::SupervisorId::parse(raw_id) {
-                    if is_bot_hosted(&requested) {
-                        return Ok(requested);
-                    }
-                }
-            }
-            Err(err)
-        }
-        Err(err) => Err(err),
-    }
+    require_hosted_bot_against(&hosted, raw, absent)
 }
 
 /// Same check as [`require_hosted_bot`] against an explicit [`HostedBot`] (unit-test seam).
@@ -495,7 +491,7 @@ pub(crate) fn admitted_is_hosted() -> bool {
             let Some(bot) = admission.bot.clone() else {
                 return true;
             };
-            if is_bot_hosted(&bot) {
+            if is_bot_served(&bot) {
                 return true;
             }
             let hosted = hosted_state();
@@ -631,7 +627,10 @@ pub(super) async fn read_hosted_bot_for_home(home: Option<std::path::PathBuf>) -
         Ok(pair) => pair,
         Err(error) => {
             tracing::warn!(%error, "the hosted supervisor bot was not read; no lease is followed");
-            (HostedBot::Unreadable("SUPERVISORS_FILE_UNREADABLE"), Vec::new())
+            (
+                HostedBot::Unreadable("SUPERVISORS_FILE_UNREADABLE"),
+                Vec::new(),
+            )
         }
     };
     // The first read names a process's bot (CLI, MCP). After that only boot and a switch change

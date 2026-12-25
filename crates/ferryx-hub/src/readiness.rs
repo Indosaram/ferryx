@@ -1009,9 +1009,12 @@ async fn preflight_harness_byok_env(pool: &sqlx::SqlitePool) -> PreflightCheck {
             return PreflightCheck {
                 id,
                 status: PreflightStatus::Warn,
-                summary: "Could not inspect registered harness BYOK environment variables".to_owned(),
+                summary: "Could not inspect registered harness BYOK environment variables"
+                    .to_owned(),
                 why: Some(error.to_string()),
-                fix: Some("Run database migrations and verify supervisor_harnesses exists".to_owned()),
+                fix: Some(
+                    "Run database migrations and verify supervisor_harnesses exists".to_owned(),
+                ),
                 then_run: Some("ferryx hub doctor".to_owned()),
             };
         }
@@ -1206,10 +1209,11 @@ async fn preflight_disk_pressure() -> PreflightCheck {
                 id,
                 status: PreflightStatus::Warn,
                 summary: format!("Disk pressure is elevated ({free_mb} MiB available)"),
-                why: Some(format!(
-                    "Hub data volume has only {free_mb} MiB free"
-                )),
-                fix: Some("Free disk space on the hub data volume to avoid WAL/checkpoint failures".to_owned()),
+                why: Some(format!("Hub data volume has only {free_mb} MiB free")),
+                fix: Some(
+                    "Free disk space on the hub data volume to avoid WAL/checkpoint failures"
+                        .to_owned(),
+                ),
                 then_run: Some("ferryx hub doctor".to_owned()),
             }
         }
@@ -2149,10 +2153,7 @@ mod tests {
         let tg_secret = "999999:telegram-super-secret-token";
         let env = std::collections::BTreeMap::from([
             ("FERRYX_TEST_BYOK_KEY".to_owned(), byok_secret.to_owned()),
-            (
-                "FERRYX_HUB_TELEGRAM_TOKEN".to_owned(),
-                tg_secret.to_owned(),
-            ),
+            ("FERRYX_HUB_TELEGRAM_TOKEN".to_owned(), tg_secret.to_owned()),
         ]);
 
         let report = crate::hub_env::with_fallback(env, preflight(&pool)).await;
@@ -2221,9 +2222,7 @@ mod tests {
             .find(|c| c.id == "harness_byok_env")
             .unwrap();
         assert_eq!(byok.status, PreflightStatus::Warn);
-        assert!(byok
-            .summary
-            .contains("FERRYX_MISSING_PREFLIGHT_TEST_KEY"));
+        assert!(byok.summary.contains("FERRYX_MISSING_PREFLIGHT_TEST_KEY"));
         assert!(byok.why.is_some());
         assert!(byok.fix.is_some());
         assert!(byok.then_run.is_some());

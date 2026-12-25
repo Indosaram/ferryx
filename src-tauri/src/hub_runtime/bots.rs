@@ -117,7 +117,7 @@ async fn run_action(
         SupervisorBotsAction::Delete { supervisor_id } => {
             let bot = parse(&supervisor_id)?;
             // Known without the relay, and true even before it heard what this machine hosts.
-            if super::hosted_state().bot() == Some(&bot) {
+            if super::is_bot_hosted(&bot) {
                 return Err(RequestFailure::new(
                     SUPERVISOR_HOSTED,
                     format!("this machine hosts supervisor bot '{bot}'; host another bot or run `ferryx-cli supervisor bots unhost` first"),

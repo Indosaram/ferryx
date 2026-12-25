@@ -102,12 +102,7 @@ pub fn tool_error_json(err: &crate::error::HubError) -> Value {
 
 /// Runs [`dispatch`] and normalizes any tool failure into a uniform [`ToolErrorResult`] JSON
 /// envelope.
-pub async fn dispatch_safe(
-    pool: &SqlitePool,
-    name: &str,
-    args: &Value,
-    approved: bool,
-) -> Value {
+pub async fn dispatch_safe(pool: &SqlitePool, name: &str, args: &Value, approved: bool) -> Value {
     match dispatch(pool, name, args, approved).await {
         Ok(value) => value,
         Err(err) => tool_error_json(&err),

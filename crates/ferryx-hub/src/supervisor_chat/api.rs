@@ -25,10 +25,7 @@ pub fn router() -> Router<HttpState> {
             "/threads/{id}/turns",
             post(send_turn).layer(DefaultBodyLimit::max(supervisor_chat::SEND_TURN_BODY_MAX)),
         )
-        .route(
-            "/threads/{id}/turns/{request_id}/cancel",
-            post(cancel_turn),
-        )
+        .route("/threads/{id}/turns/{request_id}/cancel", post(cancel_turn))
         .route("/threads/{id}/stream", get(resume_stream))
         .route("/threads/{id}/children", post(create_child_thread))
         .route("/threads/{id}/events", get(list_thread_events))
@@ -159,7 +156,12 @@ async fn ws_thread(
     Query(query): Query<StreamResumeQuery>,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| serve_ws_thread(socket, id, query.after_seq))
+    let scope = crate::running_bot::BotScope::current();
+    ws.on_upgrade(move |socket| async move {
+        scope
+            .scope(serve_ws_thread(socket, id, query.after_seq))
+            .await;
+    })
 }
 
 fn live_event_matches_thread(event: &ChatEvent, thread_id: &str) -> bool {
@@ -206,15 +208,77 @@ fn event_seq_key(event: &ChatEvent) -> Option<(&str, u64)> {
     }
 }
 
+fn live_event_turn_id(event: &ChatEvent) -> Option<&str> {
+    match event {
+        ChatEvent::TurnDelta { turn_id, .. }
+        | ChatEvent::ToolCallUpdated { turn_id, .. }
+        | ChatEvent::ActivityChanged { turn_id, .. }
+        | ChatEvent::TurnAssistant { turn_id, .. }
+        | ChatEvent::TurnCancelled { turn_id, .. }
+        | ChatEvent::TurnError { turn_id, .. } => Some(turn_id.as_str()),
+        _ => None,
+    }
+}
+
+fn terminal_event_turn_id(event: &ChatEvent) -> Option<&str> {
+    match event {
+        ChatEvent::TurnAssistant { turn_id, .. }
+        | ChatEvent::TurnCancelled { turn_id, .. }
+        | ChatEvent::TurnError { turn_id, .. } => Some(turn_id.as_str()),
+        _ => None,
+    }
+}
+
+struct WsReplayCursor {
+    last_sent_seq: u64,
+    active_stream_id: Option<String>,
+    active_turn_id: Option<String>,
+    seen_event_seqs: std::collections::HashMap<String, u64>,
+    seen_terminal_turns: std::collections::HashSet<String>,
+}
+
+impl WsReplayCursor {
+    fn new(after_seq: Option<u64>) -> Self {
+        Self {
+            last_sent_seq: after_seq.unwrap_or(0),
+            active_stream_id: None,
+            active_turn_id: None,
+            seen_event_seqs: std::collections::HashMap::new(),
+            seen_terminal_turns: std::collections::HashSet::new(),
+        }
+    }
+
+    fn note_terminal(&mut self, turn_id: &str) {
+        if self.seen_terminal_turns.len() >= 64 {
+            self.seen_terminal_turns.clear();
+        }
+        self.seen_terminal_turns.insert(turn_id.to_owned());
+        self.last_sent_seq = 0;
+        if self.active_turn_id.as_deref() == Some(turn_id) {
+            self.active_turn_id = None;
+        }
+    }
+}
+
 async fn replay_missed_frames(
     socket: &mut WebSocket,
     thread_id: &str,
     after_seq: Option<u64>,
-    last_sent_seq: &mut u64,
-    seen_event_seqs: &mut std::collections::HashMap<String, u64>,
+    cursor: &mut WsReplayCursor,
     emit_setting_up: bool,
 ) -> bool {
     let snapshot = supervisor_chat::cancel::resume_stream(thread_id, after_seq);
+    if snapshot.stream_id.is_some() && cursor.active_stream_id != snapshot.stream_id {
+        if cursor.active_stream_id.is_some() {
+            cursor.last_sent_seq = 0;
+        }
+        cursor.active_stream_id = snapshot.stream_id.clone();
+    }
+    if let Some(turn_id) = snapshot.turn_id.as_deref() {
+        if cursor.active_turn_id.as_deref() != Some(turn_id) {
+            cursor.active_turn_id = Some(turn_id.to_owned());
+        }
+    }
     if emit_setting_up && snapshot.state == "setting_up" && snapshot.frames.is_empty() {
         if let Some(turn_id) = snapshot.turn_id {
             let setting_up = ChatEvent::ActivityChanged {
@@ -229,22 +293,47 @@ async fn replay_missed_frames(
         }
     }
     if snapshot.gap && after_seq.is_some_and(|after| after > snapshot.last_seq) {
-        *last_sent_seq = 0;
+        cursor.last_sent_seq = 0;
     }
     for frame in snapshot.frames {
-        if frame.seq <= *last_sent_seq {
+        if frame.seq <= cursor.last_sent_seq {
             continue;
+        }
+        if let Some((turn_id, seq)) = event_seq_key(&frame.event) {
+            if cursor
+                .seen_event_seqs
+                .get(turn_id)
+                .is_some_and(|seen| seq <= *seen)
+            {
+                cursor.last_sent_seq = cursor.last_sent_seq.max(frame.seq);
+                continue;
+            }
+        }
+        if let Some(turn_id) = terminal_event_turn_id(&frame.event) {
+            if cursor.seen_terminal_turns.contains(turn_id) {
+                cursor.last_sent_seq = cursor.last_sent_seq.max(frame.seq);
+                continue;
+            }
         }
         if !send_chat_event(socket, &frame.event).await {
             return false;
         }
         if let Some((turn_id, seq)) = event_seq_key(&frame.event) {
-            let entry = seen_event_seqs.entry(turn_id.to_owned()).or_insert(0);
+            let entry = cursor
+                .seen_event_seqs
+                .entry(turn_id.to_owned())
+                .or_insert(0);
             *entry = (*entry).max(seq);
         }
-        *last_sent_seq = frame.seq;
+        if let Some(turn_id) = terminal_event_turn_id(&frame.event) {
+            cursor.note_terminal(turn_id);
+        } else {
+            cursor.last_sent_seq = frame.seq;
+        }
     }
-    *last_sent_seq = (*last_sent_seq).max(snapshot.last_seq);
+    if snapshot.state != "idle" {
+        cursor.last_sent_seq = cursor.last_sent_seq.max(snapshot.last_seq);
+    }
     true
 }
 
@@ -253,20 +342,9 @@ async fn serve_ws_thread(mut socket: WebSocket, thread_id: String, after_seq: Op
     // cannot slip between snapshot and live streaming.
     let mut chat_rx = supervisor_chat::chat_bus().subscribe();
     let mut live_rx = supervisor_chat::cancel::live_bus().subscribe();
-    let mut last_sent_seq = after_seq.unwrap_or(0);
-    let mut seen_event_seqs: std::collections::HashMap<String, u64> =
-        std::collections::HashMap::new();
+    let mut cursor = WsReplayCursor::new(after_seq);
 
-    if !replay_missed_frames(
-        &mut socket,
-        &thread_id,
-        after_seq,
-        &mut last_sent_seq,
-        &mut seen_event_seqs,
-        true,
-    )
-    .await
-    {
+    if !replay_missed_frames(&mut socket, &thread_id, after_seq, &mut cursor, true).await {
         return;
     }
 
@@ -281,6 +359,20 @@ async fn serve_ws_thread(mut socket: WebSocket, thread_id: String, after_seq: Op
                     {
                         continue;
                     }
+                    let is_terminal = matches!(
+                        evt.event_type.as_str(),
+                        "turn_assistant" | "turn_cancelled" | "turn_error"
+                    );
+                    if is_terminal {
+                        if let Some(tid) = evt.turn_id.as_deref() {
+                            if cursor.seen_terminal_turns.contains(tid) {
+                                continue;
+                            }
+                            cursor.note_terminal(tid);
+                        } else {
+                            cursor.last_sent_seq = 0;
+                        }
+                    }
                     let Ok(payload) = serde_json::to_string(&evt) else {
                         continue;
                     };
@@ -292,9 +384,8 @@ async fn serve_ws_thread(mut socket: WebSocket, thread_id: String, after_seq: Op
                     if !replay_missed_frames(
                         &mut socket,
                         &thread_id,
-                        Some(last_sent_seq),
-                        &mut last_sent_seq,
-                        &mut seen_event_seqs,
+                        Some(cursor.last_sent_seq),
+                        &mut cursor,
                         false,
                     )
                     .await
@@ -309,25 +400,42 @@ async fn serve_ws_thread(mut socket: WebSocket, thread_id: String, after_seq: Op
                     if !live_event_matches_thread(&evt, &thread_id) {
                         continue;
                     }
+                    if let Some(turn_id) = live_event_turn_id(&evt) {
+                        if cursor.active_turn_id.as_deref() != Some(turn_id) {
+                            cursor.active_turn_id = Some(turn_id.to_owned());
+                            cursor.last_sent_seq = 0;
+                        }
+                    }
                     if let Some((turn_id, seq)) = event_seq_key(&evt) {
-                        let entry = seen_event_seqs.entry(turn_id.to_owned()).or_insert(0);
+                        let entry = cursor
+                            .seen_event_seqs
+                            .entry(turn_id.to_owned())
+                            .or_insert(0);
                         if seq <= *entry {
                             continue;
                         }
                         *entry = seq;
                     }
+                    if let Some(turn_id) = terminal_event_turn_id(&evt) {
+                        if cursor.seen_terminal_turns.contains(turn_id) {
+                            continue;
+                        }
+                    }
                     if !send_chat_event(&mut socket, &evt).await {
                         break;
                     }
-                    last_sent_seq = last_sent_seq.saturating_add(1);
+                    if let Some(turn_id) = terminal_event_turn_id(&evt) {
+                        cursor.note_terminal(turn_id);
+                    } else if event_seq_key(&evt).is_some() {
+                        cursor.last_sent_seq = cursor.last_sent_seq.saturating_add(1);
+                    }
                 }
                 Err(RecvError::Lagged(_)) => {
                     if !replay_missed_frames(
                         &mut socket,
                         &thread_id,
-                        Some(last_sent_seq),
-                        &mut last_sent_seq,
-                        &mut seen_event_seqs,
+                        Some(cursor.last_sent_seq),
+                        &mut cursor,
                         false,
                     )
                     .await

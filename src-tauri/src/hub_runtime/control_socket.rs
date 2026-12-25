@@ -6,7 +6,11 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ControlRequestEnvelope {
-    #[serde(default, alias = "supervisor_id", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "supervisor_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub supervisor_id: Option<ferryx_hub::supervisor_home::SupervisorId>,
 }
 
@@ -116,7 +120,7 @@ fn resolve_control_bot(
     let Some(bot) = requested else {
         return Ok(hosted_bot());
     };
-    if is_bot_hosted(bot) {
+    if is_bot_served(bot) {
         Ok(Some(bot.clone()))
     } else {
         let refusal = not_hosted_failure(bot, &hosted_state());
@@ -296,13 +300,11 @@ mod control_request_tests {
         assert_eq!(op, ControlOp::Status);
         assert_eq!(bot, None);
 
-        let (op, bot) =
-            parse_control_request(r#"{"op":"start","supervisorId":"work"}"#).unwrap();
+        let (op, bot) = parse_control_request(r#"{"op":"start","supervisorId":"work"}"#).unwrap();
         assert_eq!(op, ControlOp::Start);
         assert_eq!(bot, Some(SupervisorId::parse("work").unwrap()));
 
-        let (op, bot) =
-            parse_control_request(r#"{"op":"stop","supervisor_id":"ops"}"#).unwrap();
+        let (op, bot) = parse_control_request(r#"{"op":"stop","supervisor_id":"ops"}"#).unwrap();
         assert_eq!(op, ControlOp::Stop);
         assert_eq!(bot, Some(SupervisorId::parse("ops").unwrap()));
 

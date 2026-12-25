@@ -7,30 +7,86 @@
 //! (executable paths, machine id, sockets) stays a plain static.
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock, Weak};
 
 use crate::supervisor_home::SupervisorId;
 
 /// A non-default bot and the entries of its own env file.
 type OwnEnv = (SupervisorId, Arc<BTreeMap<String, String>>);
 
+trait EvictableSlot: Send + Sync {
+    fn evict(&self, opening: u64);
+}
+
+static REGISTERED_SLOTS: LazyLock<Mutex<Vec<Weak<dyn EvictableSlot>>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn register_slot(slot: Weak<dyn EvictableSlot>) {
+    let mut reg = REGISTERED_SLOTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    reg.retain(|existing| existing.strong_count() > 0);
+    reg.push(slot);
+}
+
+fn evict_opening_globally(opening: u64) {
+    let slots: Vec<Arc<dyn EvictableSlot>> = {
+        let mut reg = REGISTERED_SLOTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut live = Vec::with_capacity(reg.len());
+        reg.retain(|weak| match weak.upgrade() {
+            Some(arc) => {
+                live.push(arc);
+                true
+            }
+            None => false,
+        });
+        live
+    };
+    for slot in slots {
+        slot.evict(opening);
+    }
+}
+
+/// Ref-counted lifetime handle for one bot opening. When `RUNNING`, every [`BotScope`], and every
+/// carried task referencing this opening have dropped, all [`BotSlot`] entries for `id` are
+/// evicted automatically.
+#[derive(Debug)]
+struct OpeningHandle {
+    id: u64,
+}
+
+impl Drop for OpeningHandle {
+    fn drop(&mut self) {
+        evict_opening_globally(self.id);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct RunningBot {
     /// Which opening of a bot's hub this is; monotonically allocated across switches and scopes.
     opening: u64,
+    /// Keeps `opening` alive across `RUNNING`, [`BotScope`]s, and carried tasks; dropping the last
+    /// clone evicts every [`BotSlot`] entry for `opening`.
+    _lease: Arc<OpeningHandle>,
     /// `None` for the `default` bot.
     pub(crate) own: Option<OwnEnv>,
 }
 
 static NEXT_OPENING: AtomicU64 = AtomicU64::new(1);
 
-fn next_opening() -> u64 {
-    NEXT_OPENING.fetch_add(1, Ordering::Relaxed)
+fn allocate_opening() -> (u64, Arc<OpeningHandle>) {
+    let id = NEXT_OPENING.fetch_add(1, Ordering::Relaxed);
+    (id, Arc::new(OpeningHandle { id }))
 }
 
-static RUNNING: RwLock<RunningBot> = RwLock::new(RunningBot {
-    opening: 0,
-    own: None,
+static RUNNING: LazyLock<RwLock<RunningBot>> = LazyLock::new(|| {
+    RwLock::new(RunningBot {
+        opening: 0,
+        _lease: Arc::new(OpeningHandle { id: 0 }),
+        own: None,
+    })
 });
 
 tokio::task_local! {
@@ -43,13 +99,23 @@ tokio::task_local! {
 pub struct BotScope(RunningBot);
 
 impl BotScope {
-    /// Allocates a fresh monotonic opening for `id` (with optional env entries for non-default
-    /// bots).
+    /// Captures the caller's currently active bot scope (either a carried [`BotScope`] or the
+    /// process-wide running bot) without allocating a new opening.
+    pub fn current() -> Self {
+        Self(current())
+    }
+
+    /// Allocates a fresh monotonic opening for `id` (loading `~/.ferryx/hubs/<id>/env` for
+    /// non-default bots when `env` is `None`).
     pub fn open(id: SupervisorId, env: Option<Arc<BTreeMap<String, String>>>) -> Self {
-        let own = (!id.is_default())
-            .then(|| (id, env.unwrap_or_else(|| Arc::new(BTreeMap::new()))));
+        let own = (!id.is_default()).then(|| {
+            let entries = env.unwrap_or_else(|| Arc::new(crate::hub_env::read_file_env_for(&id)));
+            (id, entries)
+        });
+        let (opening, lease) = allocate_opening();
         Self(RunningBot {
-            opening: next_opening(),
+            opening,
+            _lease: lease,
             own,
         })
     }
@@ -105,18 +171,31 @@ pub(crate) fn current() -> RunningBot {
 /// Makes `own` (`None`: `default`) the running bot. The bot already running keeps its state.
 pub(crate) fn enter(own: Option<OwnEnv>) {
     let id = |own: &Option<OwnEnv>| own.as_ref().map(|(id, _)| id.clone());
-    let mut running = RUNNING.write().unwrap_or_else(PoisonError::into_inner);
-    if id(&running.own) != id(&own) {
-        running.opening = next_opening();
-    }
-    running.own = own;
+    let old_lease = {
+        let mut running = RUNNING.write().unwrap_or_else(PoisonError::into_inner);
+        let replaced = if id(&running.own) != id(&own) {
+            let (opening, lease) = allocate_opening();
+            running.opening = opening;
+            Some(std::mem::replace(&mut running._lease, lease))
+        } else {
+            None
+        };
+        running.own = own;
+        replaced
+    };
+    drop(old_lease);
 }
 
 /// Ends the running bot: its hub closed, so every [`BotSlot`] is empty, for the same bot too.
 pub fn leave() {
-    let mut running = RUNNING.write().unwrap_or_else(PoisonError::into_inner);
-    running.opening = next_opening();
-    running.own = None;
+    let old_lease = {
+        let mut running = RUNNING.write().unwrap_or_else(PoisonError::into_inner);
+        let (opening, lease) = allocate_opening();
+        running.opening = opening;
+        running.own = None;
+        std::mem::replace(&mut running._lease, lease)
+    };
+    drop(old_lease);
 }
 
 /// Runs `future` as the bot running now to its end, whatever bot runs later: a turn that outlives
@@ -152,11 +231,24 @@ where
     tokio::task::spawn_blocking(carry_blocking(work))
 }
 
-/// Process-wide state scoped per active bot opening. Concurrent [`BotScope`]s hold independent
-/// entries simultaneously without overwriting one another, and [`BotSlot::evict_opening`] drops
-/// an ended opening's entry.
 #[derive(Debug)]
-pub struct BotSlot<T>(Mutex<Option<HashMap<u64, T>>>);
+struct SlotMap<T>(Mutex<HashMap<u64, T>>);
+
+impl<T: Send + 'static> EvictableSlot for SlotMap<T> {
+    fn evict(&self, opening: u64) {
+        let removed = {
+            let mut map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            map.remove(&opening)
+        };
+        drop(removed);
+    }
+}
+
+/// Process-wide state scoped per active bot opening. Concurrent [`BotScope`]s hold independent
+/// entries simultaneously without overwriting one another, and closed openings are evicted
+/// automatically once their last [`BotScope`] and carried task finish.
+#[derive(Debug)]
+pub struct BotSlot<T>(Mutex<Option<Arc<SlotMap<T>>>>);
 
 impl<T> Default for BotSlot<T> {
     fn default() -> Self {
@@ -169,14 +261,46 @@ impl<T> BotSlot<T> {
         Self(Mutex::new(None))
     }
 
-    fn held(&self) -> MutexGuard<'_, Option<HashMap<u64, T>>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    fn existing_map(&self) -> Option<Arc<SlotMap<T>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(Arc::clone)
     }
 
-    pub fn set(&self, value: T) {
+    fn ensure_map(&self) -> Arc<SlotMap<T>>
+    where
+        T: Send + 'static,
+    {
+        let (arc, created) = {
+            let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(existing) = held.as_ref() {
+                (Arc::clone(existing), false)
+            } else {
+                let arc = Arc::new(SlotMap(Mutex::new(HashMap::new())));
+                *held = Some(Arc::clone(&arc));
+                (arc, true)
+            }
+        };
+        if created {
+            let weak: Weak<dyn EvictableSlot> = Arc::downgrade(&arc);
+            register_slot(weak);
+        }
+        arc
+    }
+
+    pub fn set(&self, value: T)
+    where
+        T: Send + 'static,
+    {
         let opening = current().opening;
-        let mut held = self.held();
-        held.get_or_insert_with(HashMap::new).insert(opening, value);
+        let map_arc = self.ensure_map();
+        let replaced = {
+            let mut map = map_arc.0.lock().unwrap_or_else(PoisonError::into_inner);
+            map.insert(opening, value)
+        };
+        drop(replaced);
     }
 
     pub fn get(&self) -> Option<T>
@@ -184,59 +308,72 @@ impl<T> BotSlot<T> {
         T: Clone,
     {
         let opening = current().opening;
-        self.held()
-            .as_ref()
-            .and_then(|map| map.get(&opening))
-            .cloned()
+        let map_arc = self.existing_map()?;
+        let map = map_arc.0.lock().unwrap_or_else(PoisonError::into_inner);
+        map.get(&opening).cloned()
     }
 
     /// Returns the current opening's value, or stores and returns `value` if empty.
     pub fn get_or_insert(&self, value: T) -> T
     where
-        T: Clone,
+        T: Clone + Send + 'static,
     {
         let opening = current().opening;
-        let mut held = self.held();
-        held.get_or_insert_with(HashMap::new)
-            .entry(opening)
-            .or_insert(value)
-            .clone()
+        let map_arc = self.ensure_map();
+        let mut map = map_arc.0.lock().unwrap_or_else(PoisonError::into_inner);
+        map.entry(opening).or_insert(value).clone()
     }
 
     /// Empties the current opening's slot.
     pub fn clear(&self) {
         let opening = current().opening;
-        if let Some(map) = self.held().as_mut() {
-            map.remove(&opening);
-        }
+        let Some(map_arc) = self.existing_map() else {
+            return;
+        };
+        let removed = {
+            let mut map = map_arc.0.lock().unwrap_or_else(PoisonError::into_inner);
+            map.remove(&opening)
+        };
+        drop(removed);
     }
 
     /// Empties the current opening's slot when it still holds what `mine` recognizes.
     pub fn clear_if(&self, mine: impl FnOnce(&T) -> bool) {
         let opening = current().opening;
-        let mut held = self.held();
-        if let Some(map) = held.as_mut() {
+        let Some(map_arc) = self.existing_map() else {
+            return;
+        };
+        let removed = {
+            let mut map = map_arc.0.lock().unwrap_or_else(PoisonError::into_inner);
             if map.get(&opening).is_some_and(mine) {
-                map.remove(&opening);
+                map.remove(&opening)
+            } else {
+                None
             }
-        }
+        };
+        drop(removed);
     }
 
     /// Removes the entry belonging to `opening` (for example, when a [`BotScope`] closes).
     pub fn evict_opening(&self, opening: u64) {
-        if let Some(map) = self.held().as_mut() {
-            map.remove(&opening);
-        }
+        let Some(map_arc) = self.existing_map() else {
+            return;
+        };
+        let removed = {
+            let mut map = map_arc.0.lock().unwrap_or_else(PoisonError::into_inner);
+            map.remove(&opening)
+        };
+        drop(removed);
     }
 
     /// Runs `use_value` on the current opening's value, a new default one at first.
     pub fn with<R>(&self, use_value: impl FnOnce(&mut T) -> R) -> R
     where
-        T: Default,
+        T: Default + Send + 'static,
     {
         let opening = current().opening;
-        let mut held = self.held();
-        let map = held.get_or_insert_with(HashMap::new);
+        let map_arc = self.ensure_map();
+        let mut map = map_arc.0.lock().unwrap_or_else(PoisonError::into_inner);
         use_value(map.entry(opening).or_default())
     }
 }
@@ -274,9 +411,7 @@ mod tests {
         });
 
         // Both concurrent scopes observe their own values simultaneously via spawned tasks.
-        let t_default = default_scope.spawn(async {
-            (crate::hub_env::active_bot(), SLOT.get())
-        });
+        let t_default = default_scope.spawn(async { (crate::hub_env::active_bot(), SLOT.get()) });
         let t_work = work_scope.spawn(async {
             (
                 crate::hub_env::active_bot(),
@@ -346,5 +481,40 @@ mod tests {
         COUNTER.evict_opening(s2.opening());
         LABEL.evict_opening(s1.opening());
         LABEL.evict_opening(s2.opening());
+    }
+
+    #[tokio::test]
+    async fn bot_scope_current_shares_opening_and_drop_evicts_bot_slots() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        static DROPPABLE: BotSlot<DropFlag> = BotSlot::new();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&dropped);
+
+        let scope = BotScope::open(SupervisorId::parse("ephemeral").unwrap(), None);
+        let captured = scope.scope_sync(|| {
+            DROPPABLE.set(DropFlag(flag));
+            BotScope::current()
+        });
+        assert_eq!(captured.opening(), scope.opening());
+        assert_eq!(captured.bot_id().as_str(), "ephemeral");
+
+        drop(scope);
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "captured BotScope::current clone must keep the opening alive"
+        );
+        drop(captured);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "dropping the last reference to an opening must auto-evict all BotSlot entries"
+        );
     }
 }

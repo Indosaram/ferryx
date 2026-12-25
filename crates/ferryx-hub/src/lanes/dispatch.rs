@@ -88,9 +88,8 @@ pub async fn enqueue_tainted_webhook(
     raw_payload: &[u8],
 ) -> Result<i64> {
     let raw_text = String::from_utf8_lossy(raw_payload);
-    let origin_meta = format!(
-        "provider={provider} hook_id={hook_id} delivery_id={delivery_id} tainted=true"
-    );
+    let origin_meta =
+        format!("provider={provider} hook_id={hook_id} delivery_id={delivery_id} tainted=true");
     let formatted = crate::webhooks::format_untrusted_event_payload(
         "webhook",
         &origin_meta,

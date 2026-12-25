@@ -700,10 +700,7 @@ mod resume_stream_tests {
     async fn resume_stream_invalid_request_from_older_holder_stays_400_invalid_request() {
         let link = HolderLink::new();
         let hosts = FakeHosts::default();
-        hosts
-            .hosts
-            .lock()
-            .push(host("mach-b", AuthStatus::Paired));
+        hosts.hosts.lock().push(host("mach-b", AuthStatus::Paired));
         let holder = holder();
         link.set_seen(HolderSeen {
             holder: holder.machine_id.clone(),

@@ -98,6 +98,7 @@ pub(super) async fn park() {
     panel_autonomy::uninstall();
     slot_set(&SUPERVISOR_VIEW, None);
     slot_set(&SUPERVISOR_LAUNCH, None);
+    bot_runtime_registry().clear();
     HUB_PUBLISHED.send_replace(false);
     ferryx_hub::storage::close_fully(&hub.pool).await;
     tracing::info!("ferryx hub is parked until hub start");
@@ -471,7 +472,7 @@ pub(super) async fn boot_hub(
     let mut slot = running.lock().await;
     publish_hub(launch, &running);
     let active_bot = hosted_bot_or_default();
-    let bot_scope = ferryx_hub::running_bot::BotScope::open(active_bot.clone(), None);
+    let bot_scope = ferryx_hub::running_bot::BotScope::current();
     bot_runtime_registry().register(
         active_bot,
         BotRuntimeEntry {
@@ -1296,14 +1297,13 @@ pub(super) async fn seed_local_checkpoint_for_boot_in(
     // Resolve the hosted bot(s) before reading the checkpoint store so a non-default bot is never
     // seeded with `default`'s checkpoint (and unhosted/unreadable settings clear any local seed).
     let read_home = home.clone();
-    let (hosted, bots) = crate::ipc::run_blocking(move || {
-        Ok(read_hosted_bots_and_primary_in(read_home.as_deref()))
-    })
-    .await
-    .unwrap_or((
-        HostedBot::Unreadable("SUPERVISORS_FILE_UNREADABLE"),
-        Vec::new(),
-    ));
+    let (hosted, bots) =
+        crate::ipc::run_blocking(move || Ok(read_hosted_bots_and_primary_in(read_home.as_deref())))
+            .await
+            .unwrap_or((
+                HostedBot::Unreadable("SUPERVISORS_FILE_UNREADABLE"),
+                Vec::new(),
+            ));
     set_hosted_bots_state(hosted.clone(), bots);
     seed_local_checkpoint(remote_dir.as_deref()).await;
     hosted
