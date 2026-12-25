@@ -3790,3 +3790,112 @@ async fn the_completion_judge_streak_upgrades_empty_and_its_writes_wake_nothing(
         "a streak write is not a state event"
     );
 }
+
+/// Full-replay SQLite Migration Invariant Guard: applies every hub migration (`0001..0944+`) and
+/// every memory-store migration (`0001..0002+`) in-memory and asserts that critical unique/partial
+/// indexes, FTS5 virtual tables, required columns, tables, and foreign-key integrity survive.
+#[tokio::test]
+async fn all_migrations_preserve_critical_invariants() {
+    let hub_pool = crate::storage::memory().await.unwrap();
+    let memory_store = crate::sync::MemoryStore::in_memory().await.unwrap();
+
+    let indexes: HashSet<String> =
+        sqlx::query_scalar::<_, String>("SELECT name FROM sqlite_master WHERE type = 'index'")
+            .fetch_all(&hub_pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+
+    for required_index in [
+        "idx_supervisor_chat_turns_request",
+        "idx_supervisor_chat_turns_running_harness",
+        "uq_supervisor_dispatches_one_ready",
+        "uq_supervisor_dispatches_one_in_flight",
+        "inbound_webhooks_target",
+        "webhook_deliveries_received_at",
+        "webhook_deliveries_hook_received",
+        "idx_supervisor_mcp_servers_enabled",
+    ] {
+        assert!(
+            indexes.contains(required_index),
+            "critical SQLite index `{required_index}` missing after full migration replay"
+        );
+    }
+
+    let tables: HashSet<String> =
+        sqlx::query_scalar::<_, String>("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .fetch_all(&hub_pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+    assert!(
+        tables.contains("supervisor_mcp_servers"),
+        "table `supervisor_mcp_servers` missing after full migration replay"
+    );
+
+    let cron_runs_cols: HashSet<String> =
+        sqlx::query_scalar::<_, String>("SELECT name FROM pragma_table_info('cron_runs')")
+            .fetch_all(&hub_pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+    assert!(
+        cron_runs_cols.contains("delivered_at"),
+        "column `cron_runs.delivered_at` missing after full migration replay"
+    );
+
+    let chat_turns_cols: HashSet<String> = sqlx::query_scalar::<_, String>(
+        "SELECT name FROM pragma_table_info('supervisor_chat_turns')",
+    )
+    .fetch_all(&hub_pool)
+    .await
+    .unwrap()
+    .into_iter()
+    .collect();
+    for col in [
+        "harness_id",
+        "failure_note",
+        "timeout_secs",
+        "tool_calls_json",
+    ] {
+        assert!(
+            chat_turns_cols.contains(col),
+            "column `supervisor_chat_turns.{col}` missing after full migration replay"
+        );
+    }
+
+    let fts_sql: Option<String> = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'synced_memories_fts'",
+    )
+    .fetch_optional(memory_store.pool())
+    .await
+    .unwrap();
+    let fts_sql = fts_sql.expect("virtual table `synced_memories_fts` missing in MemoryStore");
+    assert!(
+        fts_sql.to_ascii_lowercase().contains("fts5"),
+        "`synced_memories_fts` must be an FTS5 virtual table, got: {fts_sql}"
+    );
+
+    let hub_fk_violations: Vec<(String,)> =
+        sqlx::query_as("SELECT \"table\" FROM pragma_foreign_key_check")
+            .fetch_all(&hub_pool)
+            .await
+            .unwrap();
+    assert!(
+        hub_fk_violations.is_empty(),
+        "hub PRAGMA foreign_key_check violations: {hub_fk_violations:?}"
+    );
+
+    let mem_fk_violations: Vec<(String,)> =
+        sqlx::query_as("SELECT \"table\" FROM pragma_foreign_key_check")
+            .fetch_all(memory_store.pool())
+            .await
+            .unwrap();
+    assert!(
+        mem_fk_violations.is_empty(),
+        "memory store PRAGMA foreign_key_check violations: {mem_fk_violations:?}"
+    );
+}

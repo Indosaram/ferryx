@@ -12,12 +12,13 @@
 //! The daemon installs the real transport ([`install`]); a hub without one refuses every step
 //! with [`PAIRED_HOST_CAPABILITY_UNAVAILABLE`] and reports reachability as unknown, so nothing
 //! is held for a host it cannot ask about.
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 
 use crate::agent_control::{LaneLaunch, LaunchedAgent, PAIRED_HOST_CAPABILITY_UNAVAILABLE};
+use crate::running_bot::BotSlot;
 use crate::supervisor::lane_admission::HostReadings;
 
 /// A lane's paired host is offline or not reachable through the relay. Nothing was sent to it.
@@ -204,58 +205,37 @@ impl PairedLaneHost for Unwired {
     }
 }
 
-fn installed() -> &'static RwLock<Option<Arc<dyn PairedLaneHost>>> {
-    static INSTALLED: OnceLock<RwLock<Option<Arc<dyn PairedLaneHost>>>> = OnceLock::new();
-    INSTALLED.get_or_init(|| RwLock::new(None))
-}
+static INSTALLED: BotSlot<Arc<dyn PairedLaneHost>> = BotSlot::new();
 
 tokio::task_local! {
     static SCOPED: Arc<dyn PairedLaneHost>;
 }
 
-/// Installs this process's paired-host transport (the daemon does, once per hub generation).
+/// Installs the active bot's paired-host transport (the daemon does, once per hub generation).
 pub fn install(host: Arc<dyn PairedLaneHost>) {
-    *installed()
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(host);
+    INSTALLED.set(host);
 }
 
 /// Removes the installed transport: the generation that installed it ended, and until the next
 /// one installs its own the hub reaches no paired host ([`Unwired`]).
 pub fn clear() {
-    *installed()
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    INSTALLED.clear();
 }
 
 /// The installed transport, if any.
 pub fn installed_host() -> Option<Arc<dyn PairedLaneHost>> {
-    installed()
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
+    INSTALLED.get()
 }
 
 /// [`clear`] only while `host` is still the installed transport: the generation that installed
 /// it ended, and a later generation's transport is kept.
 pub fn clear_if(host: &Arc<dyn PairedLaneHost>) {
-    let mut slot = installed()
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if slot
-        .as_ref()
-        .is_some_and(|current| std::ptr::addr_eq(Arc::as_ptr(current), Arc::as_ptr(host)))
-    {
-        *slot = None;
-    }
+    INSTALLED.clear_if(|current| std::ptr::addr_eq(Arc::as_ptr(current), Arc::as_ptr(host)));
 }
 
 /// Whether a transport is installed now (a test's scoped one aside).
 pub fn is_installed() -> bool {
-    installed()
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_some()
+    INSTALLED.get().is_some()
 }
 
 /// The transport the hub reaches paired hosts through: a test's scoped one, else the installed
@@ -264,11 +244,7 @@ pub fn current() -> Arc<dyn PairedLaneHost> {
     if let Ok(host) = SCOPED.try_with(Arc::clone) {
         return host;
     }
-    installed()
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
-        .unwrap_or_else(|| Arc::new(Unwired))
+    INSTALLED.get().unwrap_or_else(|| Arc::new(Unwired))
 }
 
 /// Runs `future` with `host` as [`current`], for tests that must not share a process-wide one.

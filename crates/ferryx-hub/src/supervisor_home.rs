@@ -1,6 +1,6 @@
 //! Supervisor bot ids, the single place a bot's hub directory is resolved, and the machine's
-//! `<home>/.ferryx/supervisors.json`, which records the one bot this machine hosts and the bot
-//! group its coding-agent memory syncs with.
+//! `<home>/.ferryx/supervisors.json`, which records the supervisor bots this machine hosts and the
+//! singular bot group its coding-agent memory syncs with.
 //!
 //! Bot `default` keeps the hub directory every earlier build used (`<home>/.ferryx/hub`); any
 //! other bot lives in `<home>/.ferryx/hubs/<id>`. Nothing here moves an existing directory, and
@@ -143,51 +143,153 @@ pub fn hub_workspace_span(path: &str) -> Option<(usize, usize)> {
 }
 
 /// What this machine hosts, from `<home>/.ferryx/supervisors.json`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MachineSupervisors {
-    /// The one bot this machine hosts. A file without the field hosts `default` (today's
-    /// behaviour); `null` is written by `unhost` and hosts none.
-    #[serde(default = "hosted_default")]
-    pub hosted_bot: Option<SupervisorId>,
-    /// The bot group this machine's coding-agent memory syncs with when it hosts no bot. A
-    /// hosting machine always syncs with its hosted bot and may only repeat it here.
-    #[serde(default)]
+    /// The supervisor bots this machine hosts (deduplicated, preserving order). Empty means the
+    /// machine hosts none (`unhost`).
+    pub hosted_bots: Vec<SupervisorId>,
+    /// The singular bot group this machine's coding-agent memory syncs with. When empty
+    /// (`hosted_bots.is_empty()`), may name any bot; when hosting one or more bots, must either
+    /// be `None` or one of `hosted_bots`.
     pub memory_sync_group: Option<SupervisorId>,
 }
 
-fn hosted_default() -> Option<SupervisorId> {
-    Some(SupervisorId::default())
+fn dedup_preserve_order(bots: Vec<SupervisorId>) -> Vec<SupervisorId> {
+    let mut out = Vec::with_capacity(bots.len());
+    for bot in bots {
+        if !out.contains(&bot) {
+            out.push(bot);
+        }
+    }
+    out
 }
 
-/// A missing file: the machine hosts `default` and names no other group.
+/// A missing file: the machine hosts `default` and names no explicit memory sync group.
 impl Default for MachineSupervisors {
     fn default() -> Self {
         Self {
-            hosted_bot: hosted_default(),
+            hosted_bots: vec![SupervisorId::default()],
             memory_sync_group: None,
         }
     }
 }
 
 impl MachineSupervisors {
-    /// The group this machine's memory syncs with: the hosted bot, else the named group, else
-    /// none.
+    /// Settings hosting at most one bot.
+    pub fn single(
+        hosted_bot: Option<SupervisorId>,
+        memory_sync_group: Option<SupervisorId>,
+    ) -> Self {
+        Self {
+            hosted_bots: hosted_bot.into_iter().collect(),
+            memory_sync_group,
+        }
+    }
+
+    /// Settings hosting zero or more bots (deduplicated preserving order).
+    pub fn multi(hosted_bots: Vec<SupervisorId>, memory_sync_group: Option<SupervisorId>) -> Self {
+        Self {
+            hosted_bots: dedup_preserve_order(hosted_bots),
+            memory_sync_group,
+        }
+    }
+
+    /// The primary hosted bot for legacy single-bot callers and downgrade-safe `hostedBot`
+    /// serialization: prefers `memory_sync_group` when it is hosted here so older single-bot
+    /// binaries never hit `SUPERVISORS_GROUP_MISMATCH`, else the first hosted bot.
+    pub fn primary_hosted_bot(&self) -> Option<&SupervisorId> {
+        self.memory_sync_group
+            .as_ref()
+            .filter(|g| self.hosted_bots.contains(g))
+            .or_else(|| self.hosted_bots.first())
+    }
+
+    /// Owned convenience wrapper over [`Self::primary_hosted_bot`].
+    pub fn hosted_bot(&self) -> Option<SupervisorId> {
+        self.primary_hosted_bot().cloned()
+    }
+
+    /// True when this machine hosts `id`.
+    pub fn hosts(&self, id: &SupervisorId) -> bool {
+        self.hosted_bots.contains(id)
+    }
+
+    /// True when this machine hosts no supervisor bots.
+    pub fn is_unhosted(&self) -> bool {
+        self.hosted_bots.is_empty()
+    }
+
+    /// The singular group this machine's coding-agent memory syncs with: the explicit
+    /// `memory_sync_group`, else the first hosted bot, else none.
     pub fn effective_memory_sync_group(&self) -> Option<&SupervisorId> {
-        self.hosted_bot.as_ref().or(self.memory_sync_group.as_ref())
+        self.memory_sync_group
+            .as_ref()
+            .or_else(|| self.hosted_bots.first())
     }
 
     fn check(&self, path: &Path) -> Result<(), SupervisorsFileError> {
-        match (&self.hosted_bot, &self.memory_sync_group) {
-            (Some(hosted), Some(group)) if hosted != group => {
-                Err(SupervisorsFileError::GroupMismatch {
+        if let Some(group) = &self.memory_sync_group {
+            if !self.hosted_bots.is_empty() && !self.hosted_bots.contains(group) {
+                return Err(SupervisorsFileError::GroupMismatch {
                     path: path.to_path_buf(),
-                    hosted: hosted.clone(),
+                    hosted: self.hosted_bots[0].clone(),
                     group: group.clone(),
-                })
+                });
             }
-            _ => Ok(()),
         }
+        Ok(())
+    }
+}
+
+fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawMachineSupervisors {
+    #[serde(default, deserialize_with = "deserialize_present")]
+    hosted_bot: Option<Option<SupervisorId>>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    hosted_bots: Option<Vec<SupervisorId>>,
+    #[serde(default)]
+    memory_sync_group: Option<SupervisorId>,
+}
+
+impl<'de> Deserialize<'de> for MachineSupervisors {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawMachineSupervisors::deserialize(deserializer)?;
+        let hosted_bots = match (raw.hosted_bots, raw.hosted_bot) {
+            (Some(list), _) => dedup_preserve_order(list),
+            (None, Some(Some(bot))) => vec![bot],
+            (None, Some(None)) => Vec::new(),
+            (None, None) => vec![SupervisorId::default()],
+        };
+        Ok(Self {
+            hosted_bots,
+            memory_sync_group: raw.memory_sync_group,
+        })
+    }
+}
+
+impl Serialize for MachineSupervisors {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("MachineSupervisors", 3)?;
+        state.serialize_field("hostedBot", &self.primary_hosted_bot())?;
+        state.serialize_field("hostedBots", &self.hosted_bots)?;
+        state.serialize_field("memorySyncGroup", &self.memory_sync_group)?;
+        state.end()
     }
 }
 
@@ -403,18 +505,12 @@ mod tests {
             Some(&SupervisorId::default())
         );
 
-        let hosting = MachineSupervisors {
-            hosted_bot: Some(id("work")),
-            memory_sync_group: None,
-        };
+        let hosting = MachineSupervisors::single(Some(id("work")), None);
         save_supervisors_in(&home.0, &hosting).unwrap();
         assert_eq!(load_supervisors_in(&home.0).unwrap(), hosting);
         assert_eq!(hosting.effective_memory_sync_group(), Some(&id("work")));
 
-        let unhosted = MachineSupervisors {
-            hosted_bot: None,
-            memory_sync_group: Some(id("home")),
-        };
+        let unhosted = MachineSupervisors::single(None, Some(id("home")));
         save_supervisors_in(&home.0, &unhosted).unwrap();
         let text = std::fs::read_to_string(supervisors_file_in(&home.0)).unwrap();
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -422,6 +518,7 @@ mod tests {
             json["hostedBot"].is_null(),
             "unhost is written as null: {text}"
         );
+        assert_eq!(json["hostedBots"], serde_json::json!([]));
         assert_eq!(json["memorySyncGroup"], "home");
         assert_eq!(load_supervisors_in(&home.0).unwrap(), unhosted);
         assert_eq!(unhosted.effective_memory_sync_group(), Some(&id("home")));
@@ -434,12 +531,134 @@ mod tests {
     }
 
     #[test]
-    fn supervisor_home_supervisors_file_absent_field_hosts_default_and_null_hosts_none() {
+    fn supervisor_home_supervisors_file_deserializes_all_four_shapes() {
+        // 1. Neither `hostedBot` nor `hostedBots` present -> `[default]`.
         let absent: MachineSupervisors = serde_json::from_str("{}").unwrap();
         assert_eq!(absent, MachineSupervisors::default());
+        assert_eq!(absent.hosted_bots, vec![SupervisorId::default()]);
+        assert_eq!(absent.hosted_bot(), Some(SupervisorId::default()));
+        assert!(!absent.is_unhosted());
+        assert!(absent.hosts(&SupervisorId::default()));
+
+        // 2. `"hostedBot": null` (and no `hostedBots`) -> `[]`.
         let null: MachineSupervisors = serde_json::from_str(r#"{"hostedBot":null}"#).unwrap();
-        assert_eq!(null.hosted_bot, None);
+        assert_eq!(null.hosted_bots, Vec::<SupervisorId>::new());
+        assert_eq!(null.hosted_bot(), None);
+        assert!(null.is_unhosted());
         assert_eq!(null.effective_memory_sync_group(), None);
+
+        // 3. `"hostedBot": "id"` (and no `hostedBots`) -> `["id"]`.
+        let single: MachineSupervisors = serde_json::from_str(r#"{"hostedBot":"work"}"#).unwrap();
+        assert_eq!(single.hosted_bots, vec![id("work")]);
+        assert_eq!(single.hosted_bot(), Some(id("work")));
+        assert!(single.hosts(&id("work")));
+        assert!(!single.hosts(&SupervisorId::default()));
+
+        // 4. `"hostedBots": [...]` -> deduped validated list (prioritized when both keys exist).
+        let multi: MachineSupervisors = serde_json::from_str(
+            r#"{"hostedBots":["work","bot2","work"],"memorySyncGroup":"bot2"}"#,
+        )
+        .unwrap();
+        assert_eq!(multi.hosted_bots, vec![id("work"), id("bot2")]);
+        assert_eq!(multi.primary_hosted_bot(), Some(&id("bot2")));
+        assert_eq!(multi.effective_memory_sync_group(), Some(&id("bot2")));
+
+        let both_present: MachineSupervisors = serde_json::from_str(
+            r#"{"hostedBot":"bot2","hostedBots":["work","bot2"],"memorySyncGroup":"bot2"}"#,
+        )
+        .unwrap();
+        assert_eq!(both_present.hosted_bots, vec![id("work"), id("bot2")]);
+        assert_eq!(both_present.primary_hosted_bot(), Some(&id("bot2")));
+
+        let empty_list: MachineSupervisors =
+            serde_json::from_str(r#"{"hostedBot":null,"hostedBots":[]}"#).unwrap();
+        assert!(empty_list.is_unhosted());
+    }
+
+    #[test]
+    fn supervisor_home_supervisors_file_downgrade_safe_serialization_all_six_combinations() {
+        let home = TempHome::new();
+        let cases: Vec<(
+            Vec<SupervisorId>,
+            Option<SupervisorId>,
+            serde_json::Value,
+            Option<SupervisorId>,
+        )> = vec![
+            // 1. Unhosted, no sync group -> hostedBot: null (never hijacks default on downgrade)
+            (vec![], None, serde_json::Value::Null, None),
+            // 2. Unhosted + explicit sync group -> hostedBot: null
+            (
+                vec![],
+                Some(id("home")),
+                serde_json::Value::Null,
+                Some(id("home")),
+            ),
+            // 3. Single hosted, no sync group -> hostedBot: "work"
+            (
+                vec![id("work")],
+                None,
+                serde_json::json!("work"),
+                Some(id("work")),
+            ),
+            // 4. Single hosted + matching sync group -> hostedBot: "work"
+            (
+                vec![id("work")],
+                Some(id("work")),
+                serde_json::json!("work"),
+                Some(id("work")),
+            ),
+            // 5. Multi hosted, no sync group -> hostedBot: first ("work")
+            (
+                vec![id("work"), id("bot2")],
+                None,
+                serde_json::json!("work"),
+                Some(id("work")),
+            ),
+            // 6. Multi hosted + sync group on second bot -> hostedBot: "bot2" (matches sync group!)
+            (
+                vec![id("work"), id("bot2")],
+                Some(id("bot2")),
+                serde_json::json!("bot2"),
+                Some(id("bot2")),
+            ),
+        ];
+
+        for (bots, sync_group, expected_legacy_hosted, expected_effective_sync) in cases {
+            let settings = MachineSupervisors::multi(bots.clone(), sync_group.clone());
+            assert_eq!(
+                settings.effective_memory_sync_group(),
+                expected_effective_sync.as_ref()
+            );
+            save_supervisors_in(&home.0, &settings).unwrap();
+            let text = std::fs::read_to_string(supervisors_file_in(&home.0)).unwrap();
+            let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(
+                json["hostedBot"], expected_legacy_hosted,
+                "legacy hostedBot mismatch for {settings:?}: {text}"
+            );
+            assert_eq!(
+                json["hostedBots"],
+                serde_json::to_value(&bots).unwrap(),
+                "hostedBots mismatch for {settings:?}: {text}"
+            );
+            assert_eq!(
+                json["memorySyncGroup"],
+                serde_json::to_value(&sync_group).unwrap(),
+                "memorySyncGroup mismatch for {settings:?}: {text}"
+            );
+            // Verify an older single-bot binary's consistency check passes: whenever both
+            // `hostedBot` and `memorySyncGroup` are non-null, they must be equal!
+            if let (Some(h), Some(g)) =
+                (json["hostedBot"].as_str(), json["memorySyncGroup"].as_str())
+            {
+                assert_eq!(
+                    h, g,
+                    "downgrade to single-bot binary would fail GroupMismatch: {text}"
+                );
+            }
+            // Lossless round-trip preserves exact hosted_bots ordering and memory_sync_group.
+            assert_eq!(load_supervisors_in(&home.0).unwrap(), settings);
+        }
     }
 
     #[test]
@@ -452,6 +671,9 @@ mod tests {
             "{not json",
             r#"{"hostedBot":"../x"}"#,
             r#"{"hostedBot":"Default"}"#,
+            r#"{"hostedBots":["work","../x"]}"#,
+            r#"{"hostedBots":null}"#,
+            r#"{"hostedBot":"../x","hostedBots":["work"]}"#,
         ] {
             std::fs::write(&path, corrupt).unwrap();
             let error = load_supervisors_in(&home.0).unwrap_err();
@@ -467,10 +689,16 @@ mod tests {
             load_supervisors_in(&home.0).unwrap_err().code(),
             "SUPERVISORS_GROUP_MISMATCH"
         );
-        let mismatch = MachineSupervisors {
-            hosted_bot: Some(id("work")),
-            memory_sync_group: Some(id("home")),
-        };
+        std::fs::write(
+            &path,
+            r#"{"hostedBots":["work","bot2"],"memorySyncGroup":"home"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_supervisors_in(&home.0).unwrap_err().code(),
+            "SUPERVISORS_GROUP_MISMATCH"
+        );
+        let mismatch = MachineSupervisors::single(Some(id("work")), Some(id("home")));
         assert_eq!(
             save_supervisors_in(&home.0, &mismatch).unwrap_err().code(),
             "SUPERVISORS_GROUP_MISMATCH"

@@ -6,7 +6,7 @@
 
 #[cfg(any(feature = "hub-slack", feature = "hub-discord", feature = "hub-voice"))]
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 use std::path::Path;
 #[cfg(any(feature = "hub-slack", feature = "hub-discord", feature = "hub-voice"))]
 use std::sync::Mutex;
@@ -257,7 +257,7 @@ fn validate_url_syntactic(raw: &str, policy: &UrlPolicy) -> Result<SyntacticChec
     match parsed.host() {
         Some(url::Host::Domain(domain)) => {
             let bare = domain.trim_end_matches('.');
-            if is_metadata_domain(bare) {
+            if crate::ssrf::is_metadata_domain(bare) {
                 return Err(HubError::message(
                     "browser navigation refuses cloud metadata hosts",
                 ));
@@ -269,7 +269,7 @@ fn validate_url_syntactic(raw: &str, policy: &UrlPolicy) -> Result<SyntacticChec
                     dns_target: None,
                 });
             }
-            if is_loopback_domain(bare) {
+            if crate::ssrf::is_loopback_domain(bare) {
                 return Err(HubError::message(
                     "browser navigation refuses loopback and private hosts",
                 ));
@@ -286,7 +286,7 @@ fn validate_url_syntactic(raw: &str, policy: &UrlPolicy) -> Result<SyntacticChec
                     dns_target: None,
                 });
             }
-            if is_blocked_ipv4(addr) {
+            if crate::ssrf::is_blocked_ipv4(addr) {
                 return Err(HubError::message(
                     "browser navigation refuses loopback and private hosts",
                 ));
@@ -298,7 +298,7 @@ fn validate_url_syntactic(raw: &str, policy: &UrlPolicy) -> Result<SyntacticChec
         }
         Some(url::Host::Ipv6(addr)) => {
             // Never allow IPv4-mapped or IPv4-compatible IPv6 addresses, even via allowlist.
-            if is_ipv4_embedded_ipv6(addr) {
+            if crate::ssrf::is_ipv4_embedded_ipv6(addr) {
                 return Err(HubError::message(
                     "browser navigation refuses IPv4-mapped IPv6 hosts",
                 ));
@@ -309,7 +309,7 @@ fn validate_url_syntactic(raw: &str, policy: &UrlPolicy) -> Result<SyntacticChec
                     dns_target: None,
                 });
             }
-            if is_blocked_ipv6(addr) {
+            if crate::ssrf::is_blocked_ipv6(addr) {
                 return Err(HubError::message(
                     "browser navigation refuses loopback and private hosts",
                 ));
@@ -370,65 +370,10 @@ fn normalized_exact_host(parsed: &url::Url) -> Option<String> {
     }
 }
 
-fn is_loopback_domain(bare: &str) -> bool {
-    bare == "localhost" || bare.ends_with(".localhost")
-}
-
-fn is_metadata_domain(bare: &str) -> bool {
-    bare == "metadata.google.internal"
-        || bare.ends_with(".metadata.google.internal")
-        || bare == "metadata.goog"
-        || bare.ends_with(".metadata.goog")
-}
-
 /// Returns `true` if `ip` belongs to any blocked range (loopback, RFC1918, CGNAT, link-local,
 /// ULA, unspecified, broadcast, multicast, documentation, reserved, or IPv4-mapped IPv6).
 pub fn is_blocked_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_blocked_ipv4(v4),
-        IpAddr::V6(v6) => is_blocked_ipv6(v6),
-    }
-}
-
-fn is_blocked_ipv4(addr: Ipv4Addr) -> bool {
-    let [a, b, _, _] = addr.octets();
-    let is_cgnat = a == 100 && (b & 0b1100_0000) == 64; // 100.64.0.0/10
-    let is_this_network = a == 0; // 0.0.0.0/8
-    let is_benchmarking = a == 198 && (b & 0xfe) == 18; // 198.18.0.0/15
-    let is_reserved = a >= 240; // 240.0.0.0/4 (includes broadcast)
-    addr.is_loopback()
-        || addr.is_private()
-        || is_cgnat
-        || addr.is_link_local()
-        || addr.is_unspecified()
-        || is_this_network
-        || addr.is_broadcast()
-        || addr.is_multicast()
-        || addr.is_documentation()
-        || is_benchmarking
-        || is_reserved
-}
-
-fn is_ipv4_embedded_ipv6(addr: Ipv6Addr) -> bool {
-    if addr.to_ipv4_mapped().is_some() {
-        return true;
-    }
-    let segs = addr.segments();
-    // IPv4-compatible IPv6 (::a.b.c.d) excluding :: and ::1
-    let is_v4_compat =
-        segs[0..6] == [0, 0, 0, 0, 0, 0] && !addr.is_unspecified() && !addr.is_loopback();
-    // NAT64 well-known prefix 64:ff9b::/96 and local-use 64:ff9b:1::/48
-    let is_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b;
-    is_v4_compat || is_nat64
-}
-
-fn is_blocked_ipv6(addr: Ipv6Addr) -> bool {
-    addr.is_loopback()
-        || addr.is_unspecified()
-        || addr.is_unique_local()
-        || addr.is_unicast_link_local()
-        || addr.is_multicast()
-        || is_ipv4_embedded_ipv6(addr)
+    crate::ssrf::is_blocked_ip(ip)
 }
 
 /// Runs one browser action against the legacy Camofox CDP HTTP endpoint on `port`.
@@ -572,6 +517,8 @@ fn urlencoding_query(url: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
     use super::*;
 
     struct MockResolver {

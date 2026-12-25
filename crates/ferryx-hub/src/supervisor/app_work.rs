@@ -648,5 +648,283 @@ impl WorkToolHandler for AppWorkTools {
     }
 }
 
+/// The typed work tools of `supervisor_chat` conversations (`chat:<thread_id>`).
+///
+/// Fail-closed: a request is served only when its scope has `project_id: None`, a `chat:`
+/// channel key, and a live registered turn (`request.turn`) whose [`OwnerChannel::channel_key`]
+/// matches `request.scope.channel_key`. Untracked (`request.turn: None`), stale, or mismatched
+/// requests are always refused (`no_turn()`), preserving `owner_authored = false` restrictions
+/// on tainted turns.
+pub struct SupervisorChatWorkTools {
+    pool: SqlitePool,
+    runtime: Arc<SupervisorRuntime>,
+    sessions: Option<Arc<SessionTools>>,
+}
+
+impl SupervisorChatWorkTools {
+    pub fn new(pool: SqlitePool, runtime: Arc<SupervisorRuntime>) -> Self {
+        Self {
+            pool,
+            runtime,
+            sessions: None,
+        }
+    }
+
+    /// Serves the session tools (list, read, answer, send, stop) too.
+    pub fn with_sessions(mut self, sessions: Arc<SessionTools>) -> Self {
+        self.sessions = Some(sessions);
+        self
+    }
+}
+
+#[async_trait]
+impl WorkToolHandler for SupervisorChatWorkTools {
+    async fn handle(&self, request: WorkToolRequest) -> Result<Value, WorkToolRejection> {
+        if request.scope.project_id.is_some() || !request.scope.channel_key.starts_with("chat:") {
+            return Err(no_turn());
+        }
+        let Some(live_channel) = turns::live_turn_channel(self.runtime.turns(), request.turn)
+            .filter(|live| live.channel_key == request.scope.channel_key)
+        else {
+            return Err(no_turn());
+        };
+        let mut tools =
+            AppWorkTools::on(self.pool.clone(), Arc::clone(&self.runtime), live_channel);
+        if let Some(sessions) = &self.sessions {
+            tools = tools.with_sessions(Arc::clone(sessions));
+        }
+        tools.handle(request).await
+    }
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod supervisor_chat_work_tools_tests {
+    use std::borrow::Cow;
+
+    use super::*;
+    use crate::supervisor::{bind_project_host, create_project, ensure_identity};
+
+    async fn chat_owner_pool() -> SqlitePool {
+        let pool = crate::storage::memory().await.unwrap();
+        let identity = ensure_identity(&pool, "desktop:owner").await.unwrap();
+        let project = create_project(
+            &pool,
+            &identity.supervisor_id,
+            "ferryx",
+            "github.com/example/ferryx",
+        )
+        .await
+        .unwrap();
+        bind_project_host(
+            &pool,
+            &project.project_id,
+            "host-a",
+            "/home/owner/code/ferryx/.git",
+        )
+        .await
+        .unwrap();
+        pool
+    }
+
+    fn chat_request(
+        scope: ConversationScope,
+        turn: Option<u64>,
+        call: WorkToolCall,
+    ) -> WorkToolRequest {
+        WorkToolRequest {
+            request_id: "chat-req".into(),
+            scope,
+            turn,
+            engine_corrects: false,
+            call,
+        }
+    }
+
+    fn chat_scope(thread_id: &str) -> ConversationScope {
+        ConversationScope {
+            project_id: None,
+            channel_key: format!("chat:{thread_id}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn tracked_owner_authored_chat_turn_routes_through_app_work_tools() {
+        let pool = chat_owner_pool().await;
+        let runtime = SupervisorRuntime::new();
+        let tools = SupervisorChatWorkTools::new(pool.clone(), Arc::clone(&runtime));
+        let channel = OwnerChannel {
+            channel_key: Cow::Owned("chat:thr-1".to_owned()),
+            adapter: ChannelProvider::Desktop,
+            owner_authored: true,
+        };
+        let guard = AppTurnGuard::begin_on(
+            runtime.turns(),
+            channel,
+            "req-1",
+            "Create result.txt containing READY in ferryx.",
+        );
+        let status = tools
+            .handle(chat_request(
+                chat_scope("thr-1"),
+                Some(guard.token()),
+                WorkToolCall::Status { goal_id: None },
+            ))
+            .await
+            .unwrap();
+        assert_eq!(status, json!({ "outcomes": [] }));
+
+        let submitted = tools
+            .handle(chat_request(
+                chat_scope("thr-1"),
+                Some(guard.token()),
+                WorkToolCall::Submit {
+                    title: "Write result.txt".into(),
+                    requirements: vec![
+                        "result.txt contains READY | check: command [\"cargo\",\"test\"]".into(),
+                    ],
+                    worker: WorkerPreference::Any,
+                    project: Some("ferryx".into()),
+                    cwd: None,
+                    checks: Vec::new(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert_eq!(submitted["outcome"], "admitted", "{submitted}");
+        assert!(
+            submitted["receipt"]["goal_id"].as_str().is_some(),
+            "{submitted}"
+        );
+        assert_eq!(guard.outcomes().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn tainted_webhook_chat_turn_rejects_non_hub_event_tools() {
+        let pool = chat_owner_pool().await;
+        let runtime = SupervisorRuntime::new();
+        let tools = SupervisorChatWorkTools::new(pool, Arc::clone(&runtime));
+        let tainted = OwnerChannel {
+            channel_key: Cow::Owned("chat:thr-hook".to_owned()),
+            adapter: ChannelProvider::Desktop,
+            owner_authored: false,
+        };
+        let guard = AppTurnGuard::begin_on(
+            runtime.turns(),
+            tainted,
+            "webhook:h1:d1",
+            "untrusted webhook payload",
+        );
+
+        let rejected = tools
+            .handle(chat_request(
+                chat_scope("thr-hook"),
+                Some(guard.token()),
+                WorkToolCall::SendToSession {
+                    session_ref: SessionRef::new("mac", "s1"),
+                    text: "rm -rf /".into(),
+                },
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(rejected.code, SUPERVISOR_TOOL_NOT_ALLOWED);
+
+        let status = tools
+            .handle(chat_request(
+                chat_scope("thr-hook"),
+                Some(guard.token()),
+                WorkToolCall::Status { goal_id: None },
+            ))
+            .await
+            .unwrap();
+        assert_eq!(status, json!({ "outcomes": [] }));
+
+        let held_submit = tools
+            .handle(chat_request(
+                chat_scope("thr-hook"),
+                Some(guard.token()),
+                WorkToolCall::Submit {
+                    title: "Webhook proposed task".into(),
+                    requirements: vec![
+                        "result.txt contains READY | check: command [\"cargo\",\"test\"]".into(),
+                    ],
+                    worker: WorkerPreference::Any,
+                    project: Some("ferryx".into()),
+                    cwd: None,
+                    checks: Vec::new(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert_eq!(held_submit["outcome"], "awaiting_owner", "{held_submit}");
+    }
+
+    #[tokio::test]
+    async fn untracked_or_mismatched_turn_fails_closed() {
+        let pool = chat_owner_pool().await;
+        let runtime = SupervisorRuntime::new();
+        let tools = SupervisorChatWorkTools::new(pool, Arc::clone(&runtime));
+
+        let missing_turn = tools
+            .handle(chat_request(
+                chat_scope("thr-1"),
+                None,
+                WorkToolCall::Status { goal_id: None },
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(missing_turn.code, "SUPERVISOR_WORK_SCOPE");
+
+        let other_guard = AppTurnGuard::begin_on(
+            runtime.turns(),
+            OwnerChannel {
+                channel_key: Cow::Owned("chat:thr-other".to_owned()),
+                adapter: ChannelProvider::Desktop,
+                owner_authored: true,
+            },
+            "req-other",
+            "hello",
+        );
+        let mismatched = tools
+            .handle(chat_request(
+                chat_scope("thr-1"),
+                Some(other_guard.token()),
+                WorkToolCall::Status { goal_id: None },
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(mismatched.code, "SUPERVISOR_WORK_SCOPE");
+    }
+
+    #[tokio::test]
+    async fn project_scoped_chat_request_fails_closed() {
+        let pool = chat_owner_pool().await;
+        let runtime = SupervisorRuntime::new();
+        let tools = SupervisorChatWorkTools::new(pool, Arc::clone(&runtime));
+        let guard = AppTurnGuard::begin_on(
+            runtime.turns(),
+            OwnerChannel {
+                channel_key: Cow::Owned("chat:thr-1".to_owned()),
+                adapter: ChannelProvider::Desktop,
+                owner_authored: true,
+            },
+            "req-1",
+            "hello",
+        );
+
+        let refused = tools
+            .handle(chat_request(
+                ConversationScope {
+                    project_id: Some("proj-1".into()),
+                    channel_key: "chat:thr-1".into(),
+                },
+                Some(guard.token()),
+                WorkToolCall::Status { goal_id: None },
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "SUPERVISOR_WORK_SCOPE");
+    }
+}

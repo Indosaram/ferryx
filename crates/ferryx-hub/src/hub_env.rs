@@ -20,7 +20,7 @@ use crate::supervisor_home::SupervisorId;
 use crate::{HubError, Result};
 
 /// Keys that describe the process rather than a hub setting. They are not imported.
-const PROCESS_KEYS: &[&str] = &[
+pub(crate) const PROCESS_KEYS: &[&str] = &[
     "PATH",
     "HOME",
     "USER",
@@ -449,7 +449,7 @@ pub fn child_env() -> Vec<(String, String)> {
 /// `GH_TOKEN`) is not among them: it is the machine's, like the login files in the tools' homes
 /// ([`MACHINE_KEYS`]), so the children of every bot inherit it. A model key (`*_API_KEY`) is a
 /// bot's own and is withheld.
-const SETTING_PREFIXES: &[&str] = &[
+pub(crate) const SETTING_PREFIXES: &[&str] = &[
     "SLACK_",
     "DISCORD_",
     "TELEGRAM_",

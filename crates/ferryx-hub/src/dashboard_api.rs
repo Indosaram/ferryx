@@ -1120,13 +1120,15 @@ pub struct CronJobUpdateInput {
 }
 
 /// Payload keys the scheduler maintains while a job runs; an edit must not reset them.
-pub(crate) const SCHEDULER_OWNED_PAYLOAD_KEYS: [&str; 6] = [
+pub(crate) const SCHEDULER_OWNED_PAYLOAD_KEYS: [&str; 8] = [
     "last_status",
     "last_run_at",
     "last_occurrence",
     "last_error",
     "last_delivery_error",
     "retry_at",
+    crate::schedule::BUSY_RETRY_CLAIMED_AT_KEY,
+    crate::schedule::BUSY_RETRY_ATTEMPTS_KEY,
 ];
 
 fn preserve_scheduler_state(existing: &Value, updated: &mut Value) {

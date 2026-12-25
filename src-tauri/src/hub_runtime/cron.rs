@@ -86,7 +86,7 @@ static RELAY_LEASE_FOLLOWER: std::sync::Mutex<Option<tokio::task::AbortHandle>> 
 /// the claim hold, and every reconnect pulls the holder's checkpoint at once.
 pub(super) fn follow_relay_lease(relay: &crate::remote::relay_client::RelayClient) {
     let mut capability = relay.subscribe_lease_capability();
-    let task = tokio::spawn(async move {
+    let task = tokio::spawn(ferryx_hub::running_bot::carry(async move {
         let mut lost_at: Option<std::time::SystemTime> = None;
         loop {
             let advertised = *capability.borrow_and_update();
@@ -116,7 +116,7 @@ pub(super) fn follow_relay_lease(relay: &crate::remote::relay_client::RelayClien
                 return;
             }
         }
-    });
+    }));
     let previous = RELAY_LEASE_FOLLOWER
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -135,7 +135,9 @@ fn refresh_definitions() {
         Some(crate::daemon::supervisor_lease_role::Role::Standby { .. })
     );
     if standby {
-        BOOT_TASKS.track(&tokio::spawn(pull_and_merge_definitions()));
+        BOOT_TASKS.track(&tokio::spawn(ferryx_hub::running_bot::carry(
+            pull_and_merge_definitions(),
+        )));
     }
 }
 
@@ -523,16 +525,18 @@ pub(super) fn start_cron(pool: ferryx_hub::goals::SqlitePool) {
     *CRON_POOL.write().unwrap_or_else(|e| e.into_inner()) = Some(pool.clone());
     #[cfg(unix)]
     for path in ferryx_hub::schedule::native_socket_paths(&home_dir()) {
-        CRON_TASKS.track(&tokio::spawn(
+        CRON_TASKS.track(&tokio::spawn(ferryx_hub::running_bot::carry(
             ferryx_hub::lifecycle::serve_native_socket_with_retry(
                 path,
                 pool.clone(),
                 cron_runs(),
                 Default::default(),
             ),
-        ));
+        )));
     }
-    CRON_TASKS.track(&tokio::spawn(run_scheduler(pool)));
+    CRON_TASKS.track(&tokio::spawn(ferryx_hub::running_bot::carry(
+        run_scheduler(pool),
+    )));
 }
 
 async fn run_scheduler(pool: ferryx_hub::goals::SqlitePool) {
@@ -618,12 +622,40 @@ async fn run_scheduler(pool: ferryx_hub::goals::SqlitePool) {
     }
 }
 
+/// Maximum duration a claimed cron job waits for a busy execution lane before settling as
+/// `'skipped'` (`claimed_at`-anchored 10-minute window).
+const BUSY_RETRY_WINDOW: std::time::Duration =
+    std::time::Duration::from_secs(ferryx_hub::schedule::BUSY_RETRY_WINDOW_SECS as u64);
+
+/// Parses a `ClaimedJob.occurrence` RFC3339 timestamp into `SystemTime`, falling back to
+/// `fallback` when absent or malformed.
+fn claimed_occurrence_time(
+    occurrence: Option<&str>,
+    fallback: std::time::SystemTime,
+) -> std::time::SystemTime {
+    occurrence
+        .and_then(|raw| {
+            time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339).ok()
+        })
+        .map(std::time::SystemTime::from)
+        .unwrap_or(fallback)
+}
+
 /// One scheduler pass: claims the due jobs `pinning` owns and starts each on its lane. Returns
 /// the started runs, `None` when the owner stopped the hub (nothing is claimed).
 pub(super) async fn run_pass(
     pool: &ferryx_hub::goals::SqlitePool,
     pinning: &ferryx_hub::cron_pin::Pinning,
     lanes: &CronLanes,
+) -> Option<Vec<tokio::task::JoinHandle<()>>> {
+    run_pass_with_window(pool, pinning, lanes, BUSY_RETRY_WINDOW).await
+}
+
+pub(super) async fn run_pass_with_window(
+    pool: &ferryx_hub::goals::SqlitePool,
+    pinning: &ferryx_hub::cron_pin::Pinning,
+    lanes: &CronLanes,
+    busy_window: std::time::Duration,
 ) -> Option<Vec<tokio::task::JoinHandle<()>>> {
     let forced_on = std::env::var("FERRYX_HUB").ok().as_deref() == Some("on");
     if !forced_on
@@ -648,36 +680,200 @@ pub(super) async fn run_pass(
             Arc::clone(&lanes.fast)
         };
         let pool = pool.clone();
-        let run = async move {
-            let Ok(_permit) = lane.acquire_owned().await else {
-                return;
-            };
-            let job_id = job.id.clone();
-            match ferryx_hub::schedule::execute_claimed_now(&pool, job).await {
-                Ok(Some(item)) => {
-                    let error = post_cron_delivery(&item).await;
-                    if let Err(error) = ferryx_hub::schedule::remember_delivery(
-                        &pool,
-                        &item.job_id,
-                        error.as_deref(),
-                    )
-                    .await
-                    {
-                        tracing::warn!(%error, job_id = %item.job_id, "cron delivery was not recorded");
+        let claimed_at = tokio::time::Instant::now();
+        let claimed_wall = std::time::SystemTime::now();
+        let original_occurrence = claimed_occurrence_time(job.occurrence.as_deref(), claimed_wall);
+        started.push(cron_runs().start(|ended| {
+            ferryx_hub::running_bot::carry(async move {
+                let ended = ended.wait();
+                tokio::pin!(ended);
+                let deadline = claimed_at + busy_window;
+                let permit = tokio::select! {
+                    biased;
+                    () = &mut ended => return,
+                    acquired = lane.acquire_owned() => match acquired {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            if let Err(error) = ferryx_hub::schedule::rollback_unstarted_claim(
+                                &pool,
+                                &job.id,
+                                &job.run_id,
+                                original_occurrence.into(),
+                            )
+                            .await
+                            {
+                                tracing::warn!(
+                                    %error,
+                                    job_id = %job.id,
+                                    run_id = %job.run_id,
+                                    "failed to roll back unstarted cron claim"
+                                );
+                            }
+                            return;
+                        }
+                    },
+                    () = tokio::time::sleep_until(deadline) => {
+                        let reason = format!(
+                            "cron lane remained busy past {}s retry window",
+                            busy_window.as_secs()
+                        );
+                        if let Err(error) = ferryx_hub::schedule::settle_busy_skipped_run(
+                            &pool,
+                            &job.id,
+                            &job.run_id,
+                            &reason,
+                            std::time::SystemTime::now().into(),
+                        )
+                        .await
+                        {
+                            tracing::warn!(
+                                %error,
+                                job_id = %job.id,
+                                run_id = %job.run_id,
+                                "failed to settle busy-skipped cron run"
+                            );
+                        }
+                        return;
                     }
+                };
+                let _permit = permit;
+                let job_id = job.id.clone();
+                let exec = async move {
+                    match ferryx_hub::schedule::execute_claimed_now(&pool, job).await {
+                        Ok(Some(item)) => {
+                            let error = post_cron_delivery(&item).await;
+                            if let Err(error) = ferryx_hub::schedule::remember_delivery(
+                                &pool,
+                                &item.job_id,
+                                error.as_deref(),
+                            )
+                            .await
+                            {
+                                tracing::warn!(
+                                    %error,
+                                    job_id = %item.job_id,
+                                    "cron delivery was not recorded"
+                                );
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            tracing::warn!(%error, job_id = %job_id, "cron job execution failed");
+                        }
+                    }
+                };
+                tokio::select! {
+                    () = exec => {}
+                    () = &mut ended => {}
                 }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::warn!(%error, job_id = %job_id, "cron job execution failed");
-                }
-            }
-        };
-        started.push(cron_runs().start(|ended| async move {
-            tokio::select! {
-                () = run => {}
-                () = ended.wait() => {}
-            }
+            })
         }));
     }
     Some(started)
+}
+
+#[cfg(test)]
+mod busy_retry_tests {
+    use super::*;
+    use ferryx_hub::cron_pin::Pinning;
+
+    fn insert_due_job(path: &std::path::Path, id: &str, machine: &str) {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.busy_timeout(ferryx_hub::storage::BUSY_TIMEOUT)
+            .unwrap();
+        conn.execute(
+            "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at, delivery_json, machine_id) \
+             VALUES(?1, 'every 1h', '{\"script\":\"exit 0\",\"no_agent\":true}', 1, \
+                    strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 second'), '[]', ?2)",
+            rusqlite::params![id, machine],
+        )
+        .unwrap();
+    }
+
+    fn run_status_of(path: &std::path::Path, job_id: &str) -> String {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.busy_timeout(ferryx_hub::storage::BUSY_TIMEOUT)
+            .unwrap();
+        conn.query_row(
+            "SELECT status FROM cron_runs WHERE job_id = ?1 ORDER BY started_at DESC LIMIT 1",
+            [job_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    fn next_run_of(path: &std::path::Path, job_id: &str) -> Option<String> {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.busy_timeout(ferryx_hub::storage::BUSY_TIMEOUT)
+            .unwrap();
+        conn.query_row(
+            "SELECT next_run_at FROM scheduled_jobs WHERE id = ?1",
+            [job_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn closed_lane_semaphore_rolls_back_unstarted_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.sqlite");
+        let pool = ferryx_hub::storage::connect(&path).await.unwrap();
+        insert_due_job(&path, "rb-lane", "mach-a");
+
+        let lanes = CronLanes::default();
+        lanes.fast.close();
+        cron_runs().open();
+        let started = run_pass_with_window(
+            &pool,
+            &Pinning::of(Some("mach-a")),
+            &lanes,
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.len(), 1);
+        for task in started {
+            task.await.unwrap();
+        }
+
+        assert_eq!(run_status_of(&path, "rb-lane"), "rolled_back");
+        assert!(
+            next_run_of(&path, "rb-lane").is_some(),
+            "occurrence restored on rollback"
+        );
+    }
+
+    #[tokio::test]
+    async fn saturated_lane_settles_busy_skipped_after_claimed_at_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.sqlite");
+        let pool = ferryx_hub::storage::connect(&path).await.unwrap();
+        insert_due_job(&path, "busy-lane", "mach-a");
+
+        let lanes = CronLanes {
+            fast: Arc::new(tokio::sync::Semaphore::new(1)),
+            slow: Arc::new(tokio::sync::Semaphore::new(1)),
+        };
+        let _held = Arc::clone(&lanes.fast).acquire_owned().await.unwrap();
+        cron_runs().open();
+        let started = run_pass_with_window(
+            &pool,
+            &Pinning::of(Some("mach-a")),
+            &lanes,
+            std::time::Duration::from_millis(40),
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.len(), 1);
+        for task in started {
+            task.await.unwrap();
+        }
+
+        assert_eq!(run_status_of(&path, "busy-lane"), "skipped");
+        assert!(
+            next_run_of(&path, "busy-lane").is_some(),
+            "rescheduled to next future occurrence"
+        );
+    }
 }

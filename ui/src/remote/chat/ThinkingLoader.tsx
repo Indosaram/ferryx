@@ -1,8 +1,11 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
 import { cn } from "../../lib/cn";
 import { formatDurationCompact, useLiveStopwatch } from "./useLiveStopwatch";
 
 const RAY_ANGLES = [0, 45, 90, 135, 180, 225, 270, 315] as const;
+
+/** Default look-delay before revealing the shimmer loader so sub-700ms replies avoid flicker. */
+export const DEFAULT_THINKING_DELAY_MS = 700;
 
 /**
  * The transcript's compact working mark: eight rays, brightest at the head, stepping one ray per
@@ -32,16 +35,46 @@ export const ThinkingRays: React.FC<{ className?: string }> = ({ className }) =>
   </svg>
 );
 
+function remainingDelay(delayMs: number, startedAt: number | null): number {
+  if (delayMs <= 0) return 0;
+  if (startedAt === null) return delayMs;
+  const alreadyElapsed = Math.max(0, Date.now() - startedAt);
+  return Math.max(0, delayMs - alreadyElapsed);
+}
+
 /** Rays, a pulsing phase label and the time the agent has been at it. */
 export const ThinkingLoader: React.FC<{
   label: string;
   /** When the work began; absent draws no clock. */
   startedAt?: number | null;
+  /** Delay in ms before visually revealing the shimmer (default 700; 0 shows immediately). */
+  delayMs?: number;
   className?: string;
-}> = ({ label, startedAt = null, className }) => {
+}> = ({ label, startedAt = null, delayMs = DEFAULT_THINKING_DELAY_MS, className }) => {
   const elapsed = useLiveStopwatch(startedAt, true);
+  const [revealed, setRevealed] = useState(() => remainingDelay(delayMs, startedAt) === 0);
+
+  useEffect(() => {
+    const wait = remainingDelay(delayMs, startedAt);
+    if (wait <= 0) {
+      setRevealed(true);
+      return;
+    }
+    setRevealed(false);
+    const timer = window.setTimeout(() => setRevealed(true), wait);
+    return () => window.clearTimeout(timer);
+  }, [delayMs, startedAt]);
+
   return (
-    <span data-testid="thinking-loader" className={cn("inline-flex items-center gap-2", className)}>
+    <span
+      data-testid="thinking-loader"
+      data-shimmer-delayed={revealed ? "false" : "true"}
+      className={cn(
+        "inline-flex items-center gap-2",
+        delayMs > 0 ? (revealed ? "shimmer-delay-visible" : "shimmer-delay-pending") : undefined,
+        className,
+      )}
+    >
       <ThinkingRays />
       <span className="work-shimmer-text whitespace-nowrap">{label}</span>
       {elapsed !== null && (

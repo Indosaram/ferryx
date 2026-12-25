@@ -20,6 +20,14 @@ use crate::webhooks::{
     IncomingWebhookHeaders, WebhookError, WebhookKey, WebhookTargetKind, MAX_WEBHOOK_BODY_BYTES,
 };
 
+/// Daemon-side delivery callback wired into [`HttpState`] so loopback
+/// `POST /api/cron/runs/{run_id}/deliver` routes through the daemon's delivery path
+/// (with `DueDelivery.ack = None`).
+#[async_trait::async_trait]
+pub trait CronDeliverer: Send + Sync {
+    async fn deliver(&self, item: crate::schedule::DueDelivery) -> crate::Result<()>;
+}
+
 #[derive(Clone)]
 pub struct HttpState {
     pub pool: SqlitePool,
@@ -28,6 +36,7 @@ pub struct HttpState {
     pub memory: crate::sync::MemoryStore,
     pub web_root: PathBuf,
     pub webhook_key: Arc<WebhookKey>,
+    pub cron_deliverer: Option<Arc<dyn CronDeliverer>>,
 }
 
 impl HttpState {
@@ -37,6 +46,7 @@ impl HttpState {
             memory,
             web_root,
             webhook_key: Arc::new(crate::webhooks::load_default_key()),
+            cron_deliverer: None,
         }
     }
 }
@@ -44,6 +54,7 @@ impl HttpState {
 #[derive(Clone)]
 struct WebhookIngressState {
     pool: SqlitePool,
+    memory: crate::sync::MemoryStore,
     webhook_key: Arc<WebhookKey>,
 }
 
@@ -56,11 +67,36 @@ pub fn router(pool: SqlitePool, memory: crate::sync::MemoryStore, web_root: Path
     )
 }
 
+pub fn router_with_cron_deliverer(
+    pool: SqlitePool,
+    memory: crate::sync::MemoryStore,
+    web_root: PathBuf,
+    cron_deliverer: Arc<dyn CronDeliverer>,
+) -> Router {
+    router_with_options(
+        pool,
+        memory,
+        web_root,
+        Arc::new(crate::webhooks::load_default_key()),
+        Some(cron_deliverer),
+    )
+}
+
 pub fn router_with_webhook_key(
     pool: SqlitePool,
     memory: crate::sync::MemoryStore,
     web_root: PathBuf,
     webhook_key: Arc<WebhookKey>,
+) -> Router {
+    router_with_options(pool, memory, web_root, webhook_key, None)
+}
+
+fn router_with_options(
+    pool: SqlitePool,
+    memory: crate::sync::MemoryStore,
+    web_root: PathBuf,
+    webhook_key: Arc<WebhookKey>,
+    cron_deliverer: Option<Arc<dyn CronDeliverer>>,
 ) -> Router {
     api::mark_started();
     let protected = Router::new()
@@ -100,6 +136,7 @@ pub fn router_with_webhook_key(
         )
         .route("/api/cron/jobs/{id}/resume", post(api::resume_cron_job))
         .route("/api/cron/runs", get(api::list_cron_runs))
+        .route("/api/cron/runs/{run_id}/deliver", post(deliver_cron_run))
         .route("/api/approvals/pending", get(api::pending_approvals))
         .route("/api/approvals/{id}/resolve", post(resolve_approval))
         .route("/api/approvals/allowlist", get(api::allowlist))
@@ -150,9 +187,10 @@ pub fn router_with_webhook_key(
         .layer(axum::middleware::from_fn(api::validate_host_and_origin))
         .with_state(HttpState {
             pool: pool.clone(),
-            memory,
+            memory: memory.clone(),
             web_root,
             webhook_key: Arc::clone(&webhook_key),
+            cron_deliverer,
         });
 
     // External HMAC-signed webhook ingress: mounted on a disjoint path and merged AFTER
@@ -161,7 +199,11 @@ pub fn router_with_webhook_key(
     let webhook_ingress = Router::new()
         .route("/webhooks/{hook_id}", post(ingest_webhook))
         .layer(DefaultBodyLimit::max(MAX_WEBHOOK_BODY_BYTES))
-        .with_state(WebhookIngressState { pool, webhook_key });
+        .with_state(WebhookIngressState {
+            pool,
+            memory,
+            webhook_key,
+        });
 
     protected.merge(webhook_ingress)
 }
@@ -289,6 +331,172 @@ async fn trigger_cron(State(state): State<HttpState>, UrlPath(id): UrlPath<Strin
     .await;
     crate::schedule::poke_scheduler();
     Json(json!({"id": id, "next_run_at": now})).into_response()
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct DeliverCronRunBody {
+    message: String,
+    #[serde(default)]
+    channels: Option<Vec<String>>,
+}
+
+fn cron_channel_matches(target: &crate::schedule::Delivery, channels: &[String]) -> bool {
+    let full_with_thread = target
+        .thread_id
+        .as_deref()
+        .map(|thread| format!("{}:{}:{}", target.platform, target.chat_id, thread));
+    let platform_chat = format!("{}:{}", target.platform, target.chat_id);
+    channels.iter().any(|raw| {
+        let ch = raw.trim();
+        !ch.is_empty()
+            && (ch.eq_ignore_ascii_case(&target.platform)
+                || ch == target.chat_id
+                || ch.eq_ignore_ascii_case(&platform_chat)
+                || full_with_thread
+                    .as_deref()
+                    .is_some_and(|full| ch.eq_ignore_ascii_case(full)))
+    })
+}
+
+/// Protected loopback endpoint (`POST /api/cron/runs/{run_id}/deliver`) for explicit once-only
+/// cron output delivery backed by SQLite `cron_runs.delivered_at` CAS.
+async fn deliver_cron_run(
+    State(state): State<HttpState>,
+    UrlPath(run_id): UrlPath<String>,
+    Json(body): Json<DeliverCronRunBody>,
+) -> Response {
+    if body.message.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "code": "INVALID_REQUEST",
+                "error": "message must not be empty",
+            })),
+        )
+            .into_response();
+    }
+    let claimed =
+        match crate::schedule::claim_cron_run_delivery(&state.pool, &run_id, chrono::Utc::now())
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"ok": false, "error": error.to_string()})),
+                )
+                    .into_response();
+            }
+        };
+    let (job_id, payload_json) = match claimed {
+        crate::schedule::DeliveryClaimOutcome::Claimed {
+            job_id,
+            payload_json,
+        } => (job_id, payload_json),
+        crate::schedule::DeliveryClaimOutcome::AlreadyDelivered => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "code": "ALREADY_DELIVERED",
+                    "error": "cron run output was already delivered",
+                })),
+            )
+                .into_response();
+        }
+        crate::schedule::DeliveryClaimOutcome::NotRunningOrMissing => {
+            let status: Option<String> =
+                sqlx::query_scalar("SELECT status FROM cron_runs WHERE id = ?")
+                    .bind(&run_id)
+                    .fetch_optional(&state.pool)
+                    .await
+                    .ok()
+                    .flatten();
+            return match status {
+                Some(status) => (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "ok": false,
+                        "code": "RUN_NOT_RUNNING",
+                        "error": format!("cron run is not running (status: {status})"),
+                    })),
+                )
+                    .into_response(),
+                None => (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({
+                        "ok": false,
+                        "code": "NOT_FOUND",
+                        "error": "cron run not found",
+                    })),
+                )
+                    .into_response(),
+            };
+        }
+    };
+
+    let payload: Value = serde_json::from_str(&payload_json).unwrap_or(Value::Null);
+    let mut targets = match crate::schedule::targets_for_job(&state.pool, &job_id, &payload).await {
+        Ok(targets) => targets,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"ok": false, "error": error.to_string()})),
+            )
+                .into_response();
+        }
+    };
+    if let Some(channels) = body.channels.as_ref().filter(|items| !items.is_empty()) {
+        targets.retain(|target| cron_channel_matches(target, channels));
+    }
+
+    let redacted = crate::outbound_redact::redact(&body.message);
+    let delivered = if let Some(deliverer) = &state.cron_deliverer {
+        deliverer
+            .deliver(crate::schedule::DueDelivery {
+                job_id: job_id.clone(),
+                text: redacted.clone(),
+                targets,
+                ack: None,
+            })
+            .await
+    } else {
+        let (error, _sent) = crate::schedule::post_targets(&targets, &redacted).await;
+        match error {
+            Some(err) => Err(crate::error::HubError::message(err)),
+            None => Ok(()),
+        }
+    };
+
+    match delivered {
+        Ok(()) => {
+            let _ = crate::schedule::remember_delivery(&state.pool, &job_id, None).await;
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "delivered": true,
+                    "runId": run_id,
+                    "jobId": job_id,
+                })),
+            )
+                .into_response()
+        }
+        Err(error) => {
+            let msg = error.to_string();
+            let _ = crate::schedule::remember_delivery(&state.pool, &job_id, Some(&msg)).await;
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "ok": false,
+                    "delivered": false,
+                    "error": msg,
+                })),
+            )
+                .into_response()
+        }
+    }
 }
 
 /// External HMAC-SHA256 webhook ingress (`POST /webhooks/{hook_id}`).
@@ -498,6 +706,31 @@ async fn ingest_webhook(
                     .into_response();
             };
             let payload: Value = serde_json::from_str(&payload_json).unwrap_or(Value::Null);
+            match crate::cron_pin::refusal_for(&state.pool, &verified.webhook.target_id).await {
+                Ok(None) => {}
+                Ok(Some(reason)) => {
+                    let _ = crate::webhooks::update_delivery_status(
+                        &state.pool,
+                        &verified.delivery_id,
+                        "blocked_pinned",
+                    )
+                    .await;
+                    return (StatusCode::CONFLICT, Json(json!({"error": reason}))).into_response();
+                }
+                Err(error) => {
+                    let _ = crate::webhooks::update_delivery_status(
+                        &state.pool,
+                        &verified.delivery_id,
+                        "dispatch_failed",
+                    )
+                    .await;
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"error": error.to_string()})),
+                    )
+                        .into_response();
+                }
+            }
             if crate::schedule::publishing(&verified.webhook.target_id, &payload) {
                 let _ = crate::webhooks::update_delivery_status(
                     &state.pool,
@@ -560,6 +793,137 @@ async fn ingest_webhook(
                     "target_kind": "cron",
                     "target_id": verified.webhook.target_id,
                     "next_run_at": now,
+                    "status": "accepted",
+                })),
+            )
+                .into_response()
+        }
+        WebhookTargetKind::SupervisorThread => {
+            if let Some(refusal) = crate::holder::standby_refusal() {
+                let _ = crate::webhooks::update_delivery_status(
+                    &state.pool,
+                    &verified.delivery_id,
+                    "blocked_standby",
+                )
+                .await;
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error": refusal.message, "code": refusal.code})),
+                )
+                    .into_response();
+            }
+            if !crate::holder::is_holder_now() {
+                let refusal = crate::holder::standby_failure(None, None);
+                let _ = crate::webhooks::update_delivery_status(
+                    &state.pool,
+                    &verified.delivery_id,
+                    "blocked_standby",
+                )
+                .await;
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error": refusal.message, "code": refusal.code})),
+                )
+                    .into_response();
+            }
+            let exists: Option<i64> = match sqlx::query_scalar(
+                "SELECT 1 FROM supervisor_chat_threads WHERE thread_id = ?",
+            )
+            .bind(&verified.webhook.target_id)
+            .fetch_optional(&state.pool)
+            .await
+            {
+                Ok(exists) => exists,
+                Err(error) => {
+                    let _ = crate::webhooks::update_delivery_status(
+                        &state.pool,
+                        &verified.delivery_id,
+                        "dispatch_failed",
+                    )
+                    .await;
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"error": error.to_string()})),
+                    )
+                        .into_response();
+                }
+            };
+            if exists.is_none() {
+                let _ = crate::webhooks::update_delivery_status(
+                    &state.pool,
+                    &verified.delivery_id,
+                    "target_not_found",
+                )
+                .await;
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({"error": "target supervisor thread not found"})),
+                )
+                    .into_response();
+            }
+
+            let raw_body_str = String::from_utf8_lossy(&body);
+            let prompt = crate::webhooks::format_untrusted_event_payload(
+                verified.webhook.provider.as_str(),
+                &verified.webhook.name,
+                &raw_body_str,
+                crate::webhooks::DEFAULT_UNTRUSTED_MAX_CHARS,
+            );
+            let pool = state.pool.clone();
+            let memory = state.memory.clone();
+            let hook_id = verified.webhook.id.clone();
+            let delivery_id = verified.delivery_id.clone();
+            let thread_id = verified.webhook.target_id.clone();
+            let request_id = format!("webhook:{hook_id}:{delivery_id}");
+
+            crate::running_bot::spawn(crate::holder::carry_scope(async move {
+                let input = crate::supervisor_chat::SendTurnInput {
+                    prompt,
+                    request_id: Some(request_id),
+                    harness_id: None,
+                    model_override: None,
+                    effort_override: None,
+                    permission_override: Some(crate::harness::PermissionMode::Supervised),
+                    system_context: None,
+                    host_id: None,
+                    timeout_secs: None,
+                    recall_memories: true,
+                    attachments: Vec::new(),
+                };
+                let op = crate::supervisor_chat::ops::ChatOp::SendTurn { thread_id, input };
+                let caller = crate::supervisor_chat::ops::ChatCaller::Webhook { hook_id };
+                match crate::supervisor_chat::ops::run_op(&pool, &memory, op, caller).await {
+                    Ok(val) => {
+                        if val.get("status").and_then(Value::as_str) == Some("error") {
+                            let _ = crate::webhooks::update_delivery_status(
+                                &pool,
+                                &delivery_id,
+                                "dispatch_failed",
+                            )
+                            .await;
+                        }
+                    }
+                    Err(failure) => {
+                        let status = if failure.code == crate::holder::SUPERVISOR_STANDBY {
+                            "blocked_standby"
+                        } else {
+                            "dispatch_failed"
+                        };
+                        let _ =
+                            crate::webhooks::update_delivery_status(&pool, &delivery_id, status)
+                                .await;
+                    }
+                }
+            }));
+
+            (
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "ok": true,
+                    "deliveryId": verified.delivery_id,
+                    "hookId": verified.webhook.id,
+                    "targetKind": "supervisor_thread",
+                    "targetId": verified.webhook.target_id,
                     "status": "accepted",
                 })),
             )
@@ -1399,5 +1763,356 @@ mod tests {
                 .await
                 .unwrap();
         assert!(next_run.as_str() < "2099");
+
+        // Pinned-to-unknown cron job -> 409 Conflict, delivery marked blocked_pinned.
+        sqlx::query(
+            "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at, machine_id) \
+             VALUES('pinned-job', '0 0 * * *', '{\"command\":\"true\"}', 1, '2099-01-01T00:00:00Z', ?)",
+        )
+        .bind(crate::cron_pin::UNKNOWN_MACHINE)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (pinned_hook, pinned_secret) = create_cron_hook("pinned-job").await;
+        let pinned_sig = crate::webhooks::sign_generic_payload(&pinned_secret, now_ts, payload);
+        let pinned_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/webhooks/{pinned_hook}"))
+                    .header("host", "hooks.example.com")
+                    .header("x-ferryx-signature-256", &pinned_sig)
+                    .header("x-ferryx-timestamp", now_ts.to_string())
+                    .header("x-ferryx-delivery", "cron-pinned")
+                    .body(Body::from(payload.to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pinned_resp.status(), StatusCode::CONFLICT);
+        let pinned_status: String = sqlx::query_scalar(
+            "SELECT status FROM webhook_deliveries WHERE delivery_id = 'cron-pinned'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(pinned_status, "blocked_pinned");
+    }
+
+    #[tokio::test]
+    async fn cron_run_deliver_endpoint_enforces_once_only_cas_filtering_and_redaction() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use std::sync::Mutex;
+        use tower::ServiceExt;
+
+        struct RecordingDeliverer {
+            items: Mutex<Vec<crate::schedule::DueDelivery>>,
+        }
+
+        #[async_trait::async_trait]
+        impl CronDeliverer for RecordingDeliverer {
+            async fn deliver(&self, item: crate::schedule::DueDelivery) -> crate::Result<()> {
+                self.items.lock().unwrap().push(item);
+                Ok(())
+            }
+        }
+
+        let pool = crate::storage::memory().await.unwrap();
+        sqlx::query(
+            "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at) \
+             VALUES('report-job', 'every 10m', '{\"deliver\":\"slack:C1, telegram:4242\",\"ack_command\":\"echo ack\"}', 1, '2099-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO cron_runs(id, job_id, status, started_at) \
+             VALUES('run-live', 'report-job', 'running', '2026-12-25T00:00:00Z'), \
+                   ('run-done', 'report-job', 'succeeded', '2026-12-25T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let deliverer = Arc::new(RecordingDeliverer {
+            items: Mutex::new(Vec::new()),
+        });
+        let app = router_with_cron_deliverer(
+            pool.clone(),
+            crate::sync::MemoryStore::from_hub_pool(pool.clone()),
+            std::env::temp_dir(),
+            deliverer.clone(),
+        );
+
+        // Non-loopback host is rejected by validate_host_and_origin.
+        let bad_host = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/cron/runs/run-live/deliver")
+                    .header("host", "evil.example.com")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"message":"hi"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_host.status(), StatusCode::FORBIDDEN);
+
+        // First call delivers redacted text to filtered targets with ack: None.
+        let first = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("http://127.0.0.1/api/cron/runs/run-live/deliver")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "message": "alert key=sk-ant-api03-secretsecretsecret123456",
+                            "channels": ["telegram"]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let first_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(first.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(first_body["ok"], json!(true));
+        assert_eq!(first_body["delivered"], json!(true));
+
+        {
+            let items = deliverer.items.lock().unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].job_id, "report-job");
+            assert!(items[0].ack.is_none());
+            assert!(!items[0].text.contains("sk-ant-api03-secret"));
+            assert_eq!(items[0].targets.len(), 1);
+            assert_eq!(items[0].targets[0].platform, "telegram");
+            assert_eq!(items[0].targets[0].chat_id, "4242");
+        }
+
+        // Second call returns 409 ALREADY_DELIVERED without calling deliverer again.
+        let second = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("http://127.0.0.1/api/cron/runs/run-live/deliver")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"message":"duplicate"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::CONFLICT);
+        let second_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(second.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(second_body["ok"], json!(false));
+        assert_eq!(second_body["code"], json!("ALREADY_DELIVERED"));
+        assert_eq!(deliverer.items.lock().unwrap().len(), 1);
+
+        // Missing run -> 404; non-running run -> 409.
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("http://127.0.0.1/api/cron/runs/no-such/deliver")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"message":"hi"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let finished = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("http://127.0.0.1/api/cron/runs/run-done/deliver")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"message":"hi"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(finished.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn webhook_ingress_supervisor_thread_enforces_standby_missing_and_returns_202() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let pool = crate::storage::memory().await.unwrap();
+        let app = router(
+            pool.clone(),
+            crate::sync::MemoryStore::from_hub_pool(pool.clone()),
+            std::env::temp_dir(),
+        );
+
+        let create_hook = |target_id: &str| {
+            let app = app.clone();
+            let target_id = target_id.to_string();
+            async move {
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("http://127.0.0.1/api/webhooks")
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({
+                                    "name": format!("thr-{target_id}"),
+                                    "provider": "github",
+                                    "target_kind": "supervisor_thread",
+                                    "target_id": target_id
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::CREATED);
+                let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                    .await
+                    .unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                (
+                    body["webhook"]["id"].as_str().unwrap().to_string(),
+                    body["secret"].as_str().unwrap().to_string(),
+                )
+            }
+        };
+
+        let (missing_hook, missing_secret) = create_hook("missing-thread").await;
+        let payload = br#"{"event":"issue_opened"}"#;
+        let missing_sig = crate::webhooks::sign_github_payload(&missing_secret, payload);
+
+        // Standby holder -> 409 Conflict + blocked_standby.
+        let standby: crate::holder::HolderGate = Arc::new(|| false);
+        let standby_resp = crate::holder::scope(
+            standby,
+            app.clone().oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/webhooks/{missing_hook}"))
+                    .header("host", "hooks.example.com")
+                    .header("x-hub-signature-256", &missing_sig)
+                    .header("x-github-delivery", "thr-standby-1")
+                    .body(Body::from(payload.to_vec()))
+                    .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(standby_resp.status(), StatusCode::CONFLICT);
+        let status: String = sqlx::query_scalar(
+            "SELECT status FROM webhook_deliveries WHERE delivery_id = 'thr-standby-1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(status, "blocked_standby");
+
+        // Missing thread while holder -> 404 Not Found + target_not_found.
+        let missing_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/webhooks/{missing_hook}"))
+                    .header("host", "hooks.example.com")
+                    .header("x-hub-signature-256", &missing_sig)
+                    .header("x-github-delivery", "thr-missing-1")
+                    .body(Body::from(payload.to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+        let status: String = sqlx::query_scalar(
+            "SELECT status FROM webhook_deliveries WHERE delivery_id = 'thr-missing-1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(status, "target_not_found");
+
+        // Existing thread -> 202 Accepted with expected camelCase body.
+        crate::harness::upsert_harness(
+            &pool,
+            crate::harness::HarnessUpsert {
+                id: Some("hook-test-harness".to_string()),
+                name: "Webhook Test Harness".to_string(),
+                kind: crate::harness::HarnessKind::Custom,
+                command: "echo".to_string(),
+                args: vec!["ok".to_string()],
+                default_model: None,
+                byok_provider: None,
+                byok_env_var: None,
+                permission_mode: crate::harness::PermissionMode::Supervised,
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+        let thread = crate::supervisor_chat::create_thread(
+            &pool,
+            crate::supervisor_chat::CreateThreadInput {
+                thread_id: Some("thr-hook-ok".to_string()),
+                title: Some("Webhook Target".to_string()),
+                harness_id: Some("hook-test-harness".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let (ok_hook, ok_secret) = create_hook(&thread.thread_id).await;
+        let ok_sig = crate::webhooks::sign_github_payload(&ok_secret, payload);
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/webhooks/{ok_hook}"))
+                    .header("host", "hooks.example.com")
+                    .header("x-hub-signature-256", &ok_sig)
+                    .header("x-github-delivery", "thr-ok-1")
+                    .body(Body::from(payload.to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::ACCEPTED);
+        let ok_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(ok_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ok_body["deliveryId"], json!("thr-ok-1"));
+        assert_eq!(ok_body["hookId"], json!(ok_hook));
+        assert_eq!(ok_body["targetKind"], json!("supervisor_thread"));
+        assert_eq!(ok_body["targetId"], json!("thr-hook-ok"));
+        assert_eq!(ok_body["status"], json!("accepted"));
     }
 }

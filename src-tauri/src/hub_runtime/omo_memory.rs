@@ -400,11 +400,10 @@ async fn resolve_scope(
     .await;
     match settings {
         Ok(Ok(settings)) => {
-            let bot = settings.hosted_bot.filter(|bot| bot == launched)?;
+            let bot = settings.hosts(launched).then(|| launched.clone())?;
             let include_projects = settings
-                .memory_sync_group
-                .as_ref()
-                .is_none_or(|g| g == &bot);
+                .effective_memory_sync_group()
+                .is_some_and(|g| g == &bot);
             Some(OmoMemoryScope::for_bot(bot, include_projects))
         }
         Ok(Err(error)) => {

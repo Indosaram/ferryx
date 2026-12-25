@@ -117,7 +117,7 @@ async fn run_action(
         SupervisorBotsAction::Delete { supervisor_id } => {
             let bot = parse(&supervisor_id)?;
             // Known without the relay, and true even before it heard what this machine hosts.
-            if super::hosted_state().bot() == Some(&bot) {
+            if super::is_bot_hosted(&bot) {
                 return Err(RequestFailure::new(
                     SUPERVISOR_HOSTED,
                     format!("this machine hosts supervisor bot '{bot}'; host another bot or run `ferryx-cli supervisor bots unhost` first"),
@@ -374,7 +374,10 @@ fn changed_entry(
 fn entry_json(bot: &SupervisorBotEntry, hosted: &HostedBot) -> Value {
     let hosted_here = hosted
         .bot()
-        .is_some_and(|here| here.as_str() == bot.supervisor_id);
+        .is_some_and(|here| here.as_str() == bot.supervisor_id)
+        || super::hosted_bots()
+            .iter()
+            .any(|here| here.as_str() == bot.supervisor_id);
     let state = match &bot.holder {
         Some(_) => "held",
         None if hosted_here || !bot.hosted_by.is_empty() => "hosted",
@@ -398,6 +401,7 @@ async fn list(state: &Arc<RemoteGatewayState>) -> Result<Value, RequestFailure> 
         SupervisorBotRequest::SupervisorBotList(SupervisorBotList {
             request_id,
             hosting: None,
+            hosting_bots: None,
         })
     })
     .await;
@@ -450,9 +454,14 @@ async fn list(state: &Arc<RemoteGatewayState>) -> Result<Value, RequestFailure> 
         }
         entry
     });
+    let hosted_bots_strings: Vec<String> = super::hosted_bots()
+        .into_iter()
+        .map(|id| id.to_string())
+        .collect();
     let mut value = json!({
         "machineId": super::lease_machine_id().await,
         "hostedBot": hosted.bot().map(SupervisorId::as_str),
+        "hostedBots": hosted_bots_strings,
         "memorySyncGroup": group,
         "bots": entries.collect::<Vec<_>>(),
     });
@@ -468,21 +477,34 @@ async fn list(state: &Arc<RemoteGatewayState>) -> Result<Value, RequestFailure> 
 /// Orders this machine's hosting reports: the last one sent carries the newest state.
 static HOSTING_REPORT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Tells the relay what bots this machine hosts (`[]`: no bot), so no other machine deletes any
+/// hosted bot (D3), and returns the account's bots. Populates both `hosting` (v2) and
+/// `hosting_bots` (v3).
+async fn send_hosting_bots(
+    state: &Arc<RemoteGatewayState>,
+    bots: &[SupervisorId],
+) -> Result<Vec<SupervisorBotEntry>, RequestFailure> {
+    let hosting = bots.first().map(ToString::to_string).unwrap_or_default();
+    let hosting_bots: Vec<String> = bots.iter().map(ToString::to_string).collect();
+    let ack = registry(state, false, |request_id| {
+        SupervisorBotRequest::SupervisorBotList(SupervisorBotList {
+            request_id,
+            hosting: Some(hosting),
+            hosting_bots: Some(hosting_bots),
+        })
+    })
+    .await?;
+    Ok(ack.bots.unwrap_or_default())
+}
+
 /// Tells the relay what this machine hosts (`None`: no bot), so no other machine deletes the bot
 /// (D3), and returns the account's bots.
 async fn send_hosting(
     state: &Arc<RemoteGatewayState>,
     bot: Option<&SupervisorId>,
 ) -> Result<Vec<SupervisorBotEntry>, RequestFailure> {
-    let hosting = bot.map(ToString::to_string).unwrap_or_default();
-    let ack = registry(state, false, |request_id| {
-        SupervisorBotRequest::SupervisorBotList(SupervisorBotList {
-            request_id,
-            hosting: Some(hosting),
-        })
-    })
-    .await?;
-    Ok(ack.bots.unwrap_or_default())
+    let bots: Vec<SupervisorId> = bot.cloned().into_iter().collect();
+    send_hosting_bots(state, &bots).await
 }
 
 fn find<'a>(bots: &'a [SupervisorBotEntry], id: &SupervisorId) -> Option<&'a SupervisorBotEntry> {
@@ -556,8 +578,9 @@ async fn report_hosting(
     if matches!(hosted, HostedBot::Unreadable(_)) {
         return Ok(None);
     }
-    let bots = send_hosting(state, hosted.bot()).await?;
-    if let Some(bot) = hosted.bot() {
+    let hosted_list = super::hosted_bots();
+    let bots = send_hosting_bots(state, &hosted_list).await?;
+    for bot in &hosted_list {
         if find(&bots, bot).is_none() {
             // Its lease is refused, so its hub does not run; its files stay for the owner.
             tracing::warn!(%bot, "the hosted supervisor bot no longer exists in the account; host another bot or run `ferryx-cli supervisor bots unhost`");

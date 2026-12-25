@@ -184,10 +184,20 @@ impl ConnectorState {
     /// Marks the connector running until the returned guard drops (the task ends or is
     /// aborted with its hub generation).
     pub fn enter(&'static self) -> RunningGuard {
+        self.mark_running();
+        RunningGuard(RunningGuardState::Static(self))
+    }
+
+    #[cfg(feature = "hub-telegram")]
+    fn enter_arc(self: &Arc<Self>) -> RunningGuard {
+        self.mark_running();
+        RunningGuard(RunningGuardState::Shared(Arc::clone(self)))
+    }
+
+    fn mark_running(&self) {
         self.running
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.update(|status| *status = ConnectorStatus::default());
-        RunningGuard(self)
     }
 }
 
@@ -197,23 +207,49 @@ impl Default for ConnectorState {
     }
 }
 
-/// Clears [`ConnectorState`]'s running flag on drop.
-pub struct RunningGuard(&'static ConnectorState);
+enum RunningGuardState {
+    Static(&'static ConnectorState),
+    #[cfg(feature = "hub-telegram")]
+    Shared(Arc<ConnectorState>),
+}
 
-impl Drop for RunningGuard {
-    fn drop(&mut self) {
-        self.0
-            .running
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        self.0.update(|status| status.polling = false);
+impl RunningGuardState {
+    fn state(&self) -> &ConnectorState {
+        match self {
+            Self::Static(state) => state,
+            #[cfg(feature = "hub-telegram")]
+            Self::Shared(state) => state,
+        }
     }
 }
 
-static CONNECTOR: ConnectorState = ConnectorState::new();
+/// Clears [`ConnectorState`]'s running flag on drop.
+pub struct RunningGuard(RunningGuardState);
 
-/// The connector's state in this process.
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        let state = self.0.state();
+        state
+            .running
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        state.update(|status| status.polling = false);
+    }
+}
+
+static CONNECTOR: crate::running_bot::BotSlot<Arc<ConnectorState>> =
+    crate::running_bot::BotSlot::new();
+
+#[cfg(feature = "hub-telegram")]
+fn connector_state() -> Arc<ConnectorState> {
+    CONNECTOR.with(|state| Arc::clone(state))
+}
+
+/// The active bot's connector state.
 pub fn connector_status() -> ConnectorStatus {
-    CONNECTOR.snapshot()
+    CONNECTOR
+        .get()
+        .map(|state| state.snapshot())
+        .unwrap_or_default()
 }
 
 /// Telegram outbox rows whose post may have reached Telegram but was never confirmed
@@ -1728,6 +1764,30 @@ pub async fn publish(session: &SessionKey, text: &str) -> Result<bool> {
     Ok(publish_posted(session, text).await?.is_some())
 }
 
+/// Posts one cron or lane delivery into a Telegram chat.
+///
+/// Returns `Ok(false)` when this process is not the lease holder, no bot token is configured,
+/// the text is empty after redaction, or the crate was built without `hub-telegram`.
+pub async fn deliver(chat_id: &str, text: &str) -> crate::Result<bool> {
+    if !crate::holder::is_holder_now() {
+        return Ok(false);
+    }
+    let redacted = crate::outbound_redact::redact(text);
+    if redacted.trim().is_empty() {
+        return Ok(false);
+    }
+    #[cfg(feature = "hub-telegram")]
+    {
+        let session = SessionKey::new(PLATFORM, None::<String>, chat_id, None::<String>, "cron");
+        publish(&session, &redacted).await
+    }
+    #[cfg(not(feature = "hub-telegram"))]
+    {
+        let _ = chat_id;
+        Ok(false)
+    }
+}
+
 /// Posts `text` into `chat` as a reply to `message_id`.
 pub async fn reply(chat: &str, message_id: &str, text: &str) -> Result<bool> {
     #[cfg(feature = "hub-telegram")]
@@ -1813,10 +1873,11 @@ impl Telegram {
         queue: tokio::sync::mpsc::UnboundedSender<Update>,
         backoff: fn(u32) -> std::time::Duration,
     ) {
+        let connector = connector_state();
         let mut failures = 0u32;
         loop {
             let Some(api) = Api::current() else {
-                CONNECTOR.failed("no bot token resolves");
+                connector.failed("no bot token resolves");
                 tracing::warn!("telegram has no bot token; polling waits for one");
                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                 continue;
@@ -1827,7 +1888,7 @@ impl Telegram {
                         // The receiver lives as long as this loop's caller.
                         let _ = queue.send(update);
                     }
-                    CONNECTOR.polled();
+                    connector.polled();
                     failures = 0;
                     continue;
                 }
@@ -1836,7 +1897,7 @@ impl Telegram {
                     description,
                     ..
                 })) => {
-                    CONNECTOR.conflicted();
+                    connector.conflicted();
                     tracing::warn!(
                         %description,
                         "another Telegram poller or a webhook holds this bot's updates; backing off. \
@@ -1849,12 +1910,12 @@ impl Telegram {
                     retry_after: Some(seconds),
                     ..
                 })) => {
-                    CONNECTOR.failed(&format!("telegram asked the poller to wait {seconds}s"));
+                    connector.failed(&format!("telegram asked the poller to wait {seconds}s"));
                     tracing::warn!(seconds, "telegram asked the poller to wait");
                     std::time::Duration::from_secs(seconds.min(300))
                 }
                 Err(error) => {
-                    CONNECTOR.failed(&error.to_string());
+                    connector.failed(&error.to_string());
                     tracing::warn!(%error, attempt = failures, "telegram poll failed; backing off");
                     backoff(failures)
                 }
@@ -1866,7 +1927,8 @@ impl Telegram {
 
     /// The connector for the life of the hub: the poller and the outbox drain.
     pub async fn serve(self) {
-        let _running = CONNECTOR.enter();
+        let connector = connector_state();
+        let _running = connector.enter_arc();
         let pool = self.pool.clone();
         tokio::join!(self.poll_forever(reconnect_backoff), drain_forever(pool));
     }
@@ -3520,5 +3582,39 @@ pub(crate) mod stub_tests {
         let refused = api.call("sendMessage", &body, SEND_TIMEOUT).await;
         let expected = "live endpoint in test: api.telegram.org".to_owned();
         assert_eq!(refused, Err(ApiError::Unsent(expected)));
+    }
+
+    #[tokio::test]
+    async fn deliver_posts_redacted_cron_output_and_respects_holder_and_config() {
+        // Without a configured test API, deliver returns Ok(false).
+        assert!(!deliver("4242", "daily report").await.unwrap());
+
+        let (base, calls) = serve_stub(Vec::new()).await;
+        with_test_api(base.clone(), TOKEN.into(), async {
+            // Standby holder refuses to post.
+            let standby: crate::holder::HolderGate = Arc::new(|| false);
+            let sent = crate::holder::scope(standby, deliver("4242", "standby report"))
+                .await
+                .unwrap();
+            assert!(!sent);
+
+            // Holder posts redacted output.
+            let holder: crate::holder::HolderGate = Arc::new(|| true);
+            let sent = crate::holder::scope(
+                holder,
+                deliver("4242", "done token=sk-ant-api03-secretsecretsecret123456"),
+            )
+            .await
+            .unwrap();
+            assert!(sent);
+        })
+        .await;
+
+        let posted = calls_of(&calls, "sendMessage");
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0]["chat_id"], json!("4242"));
+        let text = posted[0]["text"].as_str().unwrap();
+        assert!(text.contains("done"), "{text}");
+        assert!(!text.contains("sk-ant-api03-secret"), "{text}");
     }
 }

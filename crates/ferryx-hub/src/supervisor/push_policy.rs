@@ -174,7 +174,7 @@ impl ChatReplyWatch {
                     turn: now.saturating_duration_since(asked.asked_at),
                 })
             }
-            "turn_error" => {
+            "turn_error" | "turn_cancelled" => {
                 self.take(&event.thread_id, event.request_id.as_deref());
                 None
             }
@@ -1787,5 +1787,31 @@ mod tests {
             "/?panel=session&session=mac%3As1"
         );
         assert_eq!(SESSION_PANEL_DEEP_LINK, "/?panel=session");
+    }
+
+    #[test]
+    fn a_cancelled_remote_turn_pops_pending_without_pushing() {
+        let mut watch = ChatReplyWatch::for_machine("mach-holder");
+        let t0 = Instant::now();
+        let device = crate::supervisor_chat::ops::device_origin("dev-1");
+        assert!(watch
+            .observe(&chat_turn("turn_user", "req-cancel", &device), t0, false)
+            .is_none());
+        assert!(watch
+            .observe(
+                &chat_turn("turn_cancelled", "req-cancel", "mach-holder"),
+                t0,
+                false
+            )
+            .is_none());
+        // After cancellation popped the pending turn, a stray assistant event for the same
+        // requestId must not trigger a push.
+        assert!(watch
+            .observe(
+                &chat_turn("turn_assistant", "req-cancel", "mach-holder"),
+                t0,
+                false
+            )
+            .is_none());
     }
 }
