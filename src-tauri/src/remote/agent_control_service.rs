@@ -343,6 +343,9 @@ async fn observe_entry(
         };
         crate::agent_detect::default_engine().detect(&input, None)
     });
+    let screen_working = detection
+        .as_ref()
+        .is_some_and(|found| found.state == crate::agent_detect::AgentActivity::Working);
     let agent = crate::agent_detect::resolve_agent_identity(
         provider.as_ref().and_then(|report| report.agent.as_deref()),
         detection.as_ref().map(|found| found.manifest_id.as_str()),
@@ -559,6 +562,12 @@ async fn observe_entry(
     // not the fact that it reports one.
     if let Some(reported_at) = state.agent_observers.last_report(session_id) {
         entry["agentReportedAtMs"] = serde_json::json!(reported_at);
+    }
+    if let Some(output_at) = state.agent_observers.last_output(session_id) {
+        entry["outputAtMs"] = serde_json::json!(output_at);
+    }
+    if screen.is_some() {
+        entry["screenWorking"] = serde_json::json!(screen_working);
     }
     let has_agent_signal = agent.is_some()
         || provider_outcome.is_some()
@@ -5553,6 +5562,8 @@ mod tests {
             event_sequence: None,
             fault_id: None,
             agent_reported_at_ms: None,
+            output_at_ms: None,
+            screen_working: None,
             state_since_ms: None,
             screen_changed_at_ms: None,
             pending_prompt: Some(PendingPrompt {

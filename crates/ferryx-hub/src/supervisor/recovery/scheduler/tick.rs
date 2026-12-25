@@ -14,7 +14,7 @@ pub(super) struct Obs {
     /// A typed event arrived since the baseline and the fault handled there no longer stands:
     /// evidence a resume produced something (H3).
     pub progress: bool,
-    /// When the hub first saw the session's newest [`Activity`].
+    /// When the hub first saw the session's newest [`Activity`], or this pass without one.
     pub last_activity_ms: i64,
 }
 
@@ -159,16 +159,14 @@ impl RecoveryScheduler {
                 continue;
             };
             let r = session.session_ref.clone();
-            let reported_at_ms = session.agent_reported_at_ms;
-            let activity = Activity {
-                reported_at_ms,
-                unreported_seq: reported_at_ms.is_none().then_some(seq),
-                screen_changed_at_ms: session.screen_changed_at_ms,
-            };
-            let last_activity_ms = match st.activity.get(&r) {
-                Some((known, at)) if *known == activity => *at,
-                _ => {
+            let last_activity_ms = match (Activity::of(&session), st.activity.get(&r)) {
+                (Some(activity), Some((known, at))) if *known == activity => *at,
+                (Some(activity), _) => {
                     st.activity.insert(r.clone(), (activity, now));
+                    now
+                }
+                (None, _) => {
+                    st.activity.remove(&r);
                     now
                 }
             };

@@ -143,14 +143,23 @@ struct Incident {
     choices: Vec<Choice>,
 }
 
-/// What moves while a session is alive: the agent's own report time and its screen. The event
-/// sequence also moves for lease renewals, so it stands in for the report time only for a peer
-/// too old to send one, whose session then never counts as stalled.
+/// What moves while a running turn is alive: the agent's own reports and its terminal's output.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Activity {
-    reported_at_ms: Option<i64>,
-    unreported_seq: Option<u64>,
-    screen_changed_at_ms: Option<i64>,
+    reported_at_ms: i64,
+    output_at_ms: i64,
+}
+
+impl Activity {
+    /// `None` when the session is not known to run a turn, or either time is not known (an older
+    /// peer): such a session never counts as stalled.
+    fn of(session: &FleetSession) -> Option<Self> {
+        Some(Self {
+            reported_at_ms: session.agent_reported_at_ms?,
+            output_at_ms: session.output_at_ms?,
+        })
+        .filter(|_| session.screen_working == Some(true))
+    }
 }
 
 #[derive(Default)]

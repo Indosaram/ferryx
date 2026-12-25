@@ -659,6 +659,10 @@ fn apply_slim(row: &mut FleetSession, frame: &Value) {
     if let Some(value) = millis("screenChangedAt") {
         row.screen_changed_at_ms = value;
     }
+    // What a stall is judged on. A host too old to send them leaves nothing to judge.
+    row.agent_reported_at_ms = millis("agentReportedAtMs").flatten();
+    row.output_at_ms = millis("outputAtMs").flatten();
+    row.screen_working = frame.get("screenWorking").and_then(Value::as_bool);
     if let Some(value) = millis("completedAtMs") {
         row.completed_at_ms = value;
     }

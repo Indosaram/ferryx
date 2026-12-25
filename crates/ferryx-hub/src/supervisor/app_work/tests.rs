@@ -120,6 +120,8 @@ fn fleet_session() -> FleetSession {
         event_sequence: None,
         fault_id: None,
         agent_reported_at_ms: None,
+        output_at_ms: None,
+        screen_working: None,
         state_since_ms: None,
         screen_changed_at_ms: None,
         pending_prompt: Some(PendingPrompt {

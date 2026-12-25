@@ -118,6 +118,8 @@ async fn a_published_panel_session_reaches_the_desktop_event_stream() {
         event_sequence: None,
         fault_id: None,
         agent_reported_at_ms: None,
+        output_at_ms: None,
+        screen_working: None,
         state_since_ms: None,
         screen_changed_at_ms: None,
         pending_prompt: None,

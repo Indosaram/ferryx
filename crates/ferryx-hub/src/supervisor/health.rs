@@ -10,9 +10,10 @@
 //! is observe-only: the recovery scheduler never calls this for it.
 //!
 //! Precedence: a fresh typed fault (quota, then upstream), then stalled, then failed. A stall is
-//! a judgment, not a state (D4): provider-reported `working` while neither the agent's own reports
-//! nor its screen has moved for the `stallRestart` threshold. A long silent tool call repaints the
-//! agent's timer, so an unmoving screen is what tells a hang from a slow build.
+//! a judgment, not a state (D4): provider-reported `working`, with a running turn on the screen,
+//! while neither the agent reported nor its terminal printed anything for the `stallRestart`
+//! threshold. A long silent tool call redraws the agent's timer, and a turn the owner interrupted
+//! leaves the screen, so neither is a stall. Without that evidence there is no quiet clock.
 //!
 //! A quota fault without a reset time yields `Quota { reset_at_ms: None }`; the recovery
 //! scheduler applies the `quotaResume` fallback, not the classifier.
@@ -193,6 +194,8 @@ mod tests {
             event_sequence: typed.then_some(7),
             fault_id: None,
             agent_reported_at_ms: None,
+            output_at_ms: None,
+            screen_working: None,
             state_since_ms: None,
             screen_changed_at_ms: Some(NOW - 3_600_000),
             pending_prompt: None,

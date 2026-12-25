@@ -345,6 +345,8 @@ fn fleet_session(
         // treat such a session as typed.
         event_sequence: value.get("eventSequence").and_then(Value::as_u64),
         agent_reported_at_ms: millis("agentReportedAtMs"),
+        output_at_ms: millis("outputAtMs"),
+        screen_working: value.get("screenWorking").and_then(Value::as_bool),
         state_since_ms: millis("stateSince"),
         screen_changed_at_ms: millis("screenChangedAt"),
         pending_prompt: value

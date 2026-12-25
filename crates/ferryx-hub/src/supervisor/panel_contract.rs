@@ -165,6 +165,14 @@ pub struct FleetSession {
     /// the agent has reported nothing, and from older peers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_reported_at_ms: Option<i64>,
+    /// When the session's terminal last printed anything (epoch ms on the session's host), a
+    /// title or a redrawn spinner included. Absent from older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_at_ms: Option<i64>,
+    /// Whether the session's screen shows a running turn. An agent reports no end for a turn the
+    /// owner interrupts, so its own `working` alone does not prove one. Absent from older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_working: Option<bool>,
     pub state_since_ms: Option<i64>,
     pub screen_changed_at_ms: Option<i64>,
     pub pending_prompt: Option<PendingPrompt>,
@@ -645,8 +653,8 @@ pub struct TypedReading {
     /// A typed fault (the agent's own error/quota/rate-limit report, carried in
     /// [`FleetSession::health`]) that is news: its event arrived after the session's baseline.
     pub fresh_fault: bool,
-    /// When the hub first saw the session's newest agent report or screen change: the quiet clock
-    /// a stall is judged on. `None` before the first typed event.
+    /// Since when the hub has seen the session's turn run without an agent report or any output:
+    /// the quiet clock a stall is judged on. `None` before the first typed event.
     pub quiet_since_ms: Option<i64>,
 }
 
@@ -729,6 +737,8 @@ mod tests {
             event_sequence: None,
             fault_id: None,
             agent_reported_at_ms: None,
+            output_at_ms: None,
+            screen_working: None,
             state_since_ms: Some(1_000),
             screen_changed_at_ms: None,
             pending_prompt: Some(PendingPrompt {

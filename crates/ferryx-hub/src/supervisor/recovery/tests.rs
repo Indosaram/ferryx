@@ -236,6 +236,7 @@ impl World {
             session.event_sequence = Some(stream.seq);
         }
         session.agent_reported_at_ms = stream.reported_at_ms;
+        session.output_at_ms = session.output_at_ms.max(stream.reported_at_ms);
         if session.health.is_none() || stream.fault.is_some() {
             session.health = stream.fault;
             session.fault_id = stream.fault_id;
@@ -313,6 +314,8 @@ fn session(
         event_sequence: None,
         fault_id: None,
         agent_reported_at_ms: None,
+        output_at_ms: Some(changed),
+        screen_working: Some(state == "working"),
         state_since_ms: Some(changed),
         screen_changed_at_ms: Some(changed),
         pending_prompt: None,
@@ -1002,18 +1005,60 @@ async fn lease_renewals_do_not_hide_a_stall() {
 }
 
 #[tokio::test]
-async fn a_long_tool_call_that_still_repaints_the_screen_is_no_stall() {
+async fn a_long_tool_call_that_still_prints_is_no_stall() {
     let rig = rig(vec![provider_working(T0 - 10 * MIN)], "running a build");
     rig.sched.tick().await;
     for _ in 0..40 {
         let now = rig.clock.0.load(Ordering::SeqCst);
-        rig.fleet.0.lock().unwrap()[0].screen_changed_at_ms = Some(now);
+        rig.fleet.0.lock().unwrap()[0].output_at_ms = Some(now);
         rig.step(30_000).await;
     }
     assert!(rig.world.ops().is_empty(), "{:?}", rig.world.ops());
-    // The screen freezes too: now it is a stall.
+    // The output stops too: now it is a stall.
     rig.step(5 * MIN).await;
     assert_eq!(rig.world.ops().len(), 2, "{:?}", rig.world.ops());
+}
+
+/// Claude reports no end for a turn the owner interrupts with Esc: its last report stays
+/// `working` while the screen shows no running turn. An older peer says nothing of either sign.
+#[tokio::test]
+async fn a_quiet_session_not_known_to_run_a_turn_is_never_restarted() {
+    let mut interrupted = provider_working(T0 - 10 * MIN);
+    interrupted.screen_working = Some(false);
+    let mut unread = provider_working(T0 - 10 * MIN);
+    unread.screen_working = None;
+    for quiet in [interrupted, unread] {
+        let rig = rig(vec![quiet], "thinking...");
+        rig.sched.tick().await;
+        for _ in 0..40 {
+            rig.world.republish(&rig.refs[0]);
+            rig.step(30_000).await;
+        }
+        assert!(rig.world.ops().is_empty(), "{:?}", rig.world.ops());
+        assert!(rig.rows().is_empty(), "{:?}", rig.rows());
+        // Once the screen shows the turn, the quiet time counts from then on.
+        rig.fleet.0.lock().unwrap()[0].screen_working = Some(true);
+        rig.step(30_000).await;
+        assert!(rig.world.ops().is_empty(), "{:?}", rig.world.ops());
+        rig.step(5 * MIN).await;
+        assert_eq!(rig.world.ops().len(), 2, "{:?}", rig.world.ops());
+    }
+}
+
+#[tokio::test]
+async fn a_session_whose_output_time_is_unknown_is_never_restarted() {
+    let mut quiet = provider_working(T0 - 10 * MIN);
+    quiet.output_at_ms = None;
+    let rig = rig(vec![quiet], "thinking...");
+    // Its agent never reported through a daemon that keeps the time.
+    let mut streams = rig.world.streams.lock().unwrap();
+    streams.get_mut(&rig.refs[0]).unwrap().reported_at_ms = None;
+    drop(streams);
+    rig.sched.tick().await;
+    for _ in 0..40 {
+        rig.step(30_000).await;
+    }
+    assert!(rig.world.ops().is_empty(), "{:?}", rig.world.ops());
 }
 
 #[tokio::test]
