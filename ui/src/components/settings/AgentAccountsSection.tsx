@@ -46,7 +46,7 @@ const BADGE_TONE: Record<QuotaBadgeKind, string> = {
 };
 
 const SELECT_CLASS =
-  "h-8 rounded-md border border-input bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+  "h-8 rounded-md border border-input bg-background px-2 text-[13px] text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 
 export function QuotaStatusBadge({ quota }: { quota: QuotaSnapshot | null | undefined }) {
   const badge = quotaBadge(quota);
@@ -55,7 +55,7 @@ export function QuotaStatusBadge({ quota }: { quota: QuotaSnapshot | null | unde
       data-testid="quota-badge"
       data-kind={badge.kind}
       title={badge.detail ?? undefined}
-      className={cn("inline-flex shrink-0 items-center rounded-xs px-1.5 py-0.5 text-[10px] font-medium leading-none", BADGE_TONE[badge.kind])}
+      className={cn("inline-flex shrink-0 items-center rounded-xs px-1.5 py-0.5 text-[12px] font-medium leading-none", BADGE_TONE[badge.kind])}
     >
       {badge.kind === "probeBlocked" || badge.kind === "probeError" ? `${badge.label} · ${badge.detail}` : badge.label}
     </span>
@@ -67,7 +67,7 @@ function QuotaBar({ label, quota, pct, testId }: { label: string; quota: QuotaSn
   const fill = text === "—" || pct === null || pct === undefined ? 0 : Math.min(100, Math.max(0, pct));
   return (
     <div className="min-w-[120px] flex-1">
-      <div className="flex items-baseline justify-between gap-2 text-[12px]">
+      <div className="flex items-baseline justify-between gap-2 text-[13px]">
         <span className="text-muted-foreground">{label}</span>
         <span data-testid={testId} className="font-medium tabular-nums text-foreground">{text}</span>
       </div>
@@ -195,7 +195,7 @@ export function AgentAccountsSection({
         return (
           <SettingsGroup key={provider} title={`${PROVIDER_LABEL[provider]} accounts`}>
             {providerProfiles.length === 0 ? (
-              <p className="py-2 text-xs text-muted-foreground">No {PROVIDER_LABEL[provider]} accounts yet.</p>
+              <p className="py-2 text-[13px] text-muted-foreground">No {PROVIDER_LABEL[provider]} accounts yet.</p>
             ) : (
               <ul className="space-y-3">
                 {providerProfiles.map((profile) => {
@@ -208,20 +208,20 @@ export function AgentAccountsSection({
                       className="rounded-lg border border-border bg-panel px-3 py-2.5"
                     >
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="min-w-0 truncate text-[13px] font-medium text-foreground">{profile.label}</span>
-                        <span className="font-mono text-[10px] text-muted-foreground">{profile.id}</span>
+                        <span className="min-w-0 truncate text-[14px] font-medium text-foreground">{profile.label}</span>
+                        <span className="font-mono text-[12px] text-muted-foreground">{profile.id}</span>
                         <QuotaStatusBadge quota={quota} />
                         {isQuotaExhausted(quota) ? (
-                          <span className="inline-flex shrink-0 items-center rounded-xs bg-status-warning-container px-1.5 py-0.5 text-[10px] font-medium leading-none text-status-warning-on">
+                          <span className="inline-flex shrink-0 items-center rounded-xs bg-status-warning-container px-1.5 py-0.5 text-[12px] font-medium leading-none text-status-warning-on">
                             Exhausted
                           </span>
                         ) : null}
                         {isQuotaBlocked(profile, nowMs) ? (
-                          <span className="inline-flex shrink-0 items-center rounded-xs bg-status-warning-container px-1.5 py-0.5 text-[10px] font-medium leading-none text-status-warning-on">
+                          <span className="inline-flex shrink-0 items-center rounded-xs bg-status-warning-container px-1.5 py-0.5 text-[12px] font-medium leading-none text-status-warning-on">
                             Auto-routing paused
                           </span>
                         ) : null}
-                        <span className="ml-auto flex items-center gap-1.5 text-[12px] text-muted-foreground">
+                        <span className="ml-auto flex items-center gap-1.5 text-[13px] text-muted-foreground">
                           Enabled
                           <Switch
                             aria-label={`Enable ${profile.label}`}
@@ -278,7 +278,7 @@ export function AgentAccountsSection({
                       <div className="mt-2 flex items-center justify-end gap-2">
                         {confirmDelete === profile.id ? (
                           <>
-                            <span className="text-[12px] text-muted-foreground">
+                            <span className="text-[13px] text-muted-foreground">
                               Removes the profile; its sign-in folder stays on disk.
                             </span>
                             <Button type="button" variant="ghost" size="sm" onClick={() => setConfirmDelete(null)}>
@@ -344,7 +344,7 @@ export function AgentAccountsSection({
               aria-label="Account id"
               value={draftId}
               onChange={(event) => setDraftId(event.target.value)}
-              className="h-8 w-40 text-xs"
+              className="h-8 w-40 text-[13px]"
               aria-invalid={draftId !== "" && !draftIdValid}
             />
           </FieldLabel>
@@ -354,11 +354,11 @@ export function AgentAccountsSection({
               aria-label="Label"
               value={draftLabel}
               onChange={(event) => setDraftLabel(event.target.value)}
-              className="h-8 w-48 text-xs"
+              className="h-8 w-48 text-[13px]"
             />
           </FieldLabel>
           {draftProvider === "claude" ? (
-            <label className="flex items-center gap-1.5 pb-1.5 text-[12px] text-foreground">
+            <label className="flex items-center gap-1.5 pb-1.5 text-[13px] text-foreground">
               <Switch
                 aria-label={PROBE_OPT_IN_LABEL}
                 checked={draftProbeOptIn}
@@ -371,7 +371,7 @@ export function AgentAccountsSection({
             Add account
           </Button>
           {draftId !== "" && !draftIdValid ? (
-            <p role="status" className="w-full text-[12px] text-destructive">
+            <p role="status" className="w-full text-[13px] text-destructive">
               Use 1-64 letters, digits, - or _, starting with a letter or digit.
             </p>
           ) : null}
@@ -399,13 +399,13 @@ export function AgentAccountsSection({
             <div key={provider} data-testid={`fallback-chain-${provider}`} className="mb-4">
               <SubsectionHeading>{PROVIDER_LABEL[provider]}</SubsectionHeading>
               {chain.length === 0 ? (
-                <p data-testid={`fallback-chain-empty-${provider}`} className="mt-1 text-[12px] text-muted-foreground">
+                <p data-testid={`fallback-chain-empty-${provider}`} className="mt-1 text-[13px] text-muted-foreground">
                   Empty: automatic account switching is off. The hub keeps the account a lane started with, and model pins stay unchanged.
                 </p>
               ) : (
                 <ol className="mt-1 space-y-1">
                   {chain.map((id, index) => (
-                    <li key={id} data-testid="fallback-chain-item" className="flex items-center gap-2 text-xs text-foreground">
+                    <li key={id} data-testid="fallback-chain-item" className="flex items-center gap-2 text-[13px] text-foreground">
                       <span className="w-4 tabular-nums text-muted-foreground">{index + 1}.</span>
                       <span className="min-w-0 flex-1 truncate">{labelOf(id)}</span>
                       <Button type="button" variant="ghost" size="sm" aria-label={`Move ${labelOf(id)} up`} disabled={saving || index === 0} onClick={() => move(index, -1)}>

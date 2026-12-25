@@ -39,6 +39,10 @@ export type WelcomeWizardProps = {
   supervisorProjects?: readonly SetupProject[];
   defaultAgentId?: string | null;
   onTryWorktreeCreated?: (worktree: Worktree, launch?: WorktreeAgentLaunch) => void | Promise<void>;
+  /** Whether advanced entry points (Supervisor, Browser) are enabled for this install. */
+  advancedFeatures?: boolean;
+  /** Notifies the host shell immediately when the CLI launcher is installed during onboarding. */
+  onCliInstalled?: (status: CliLauncherStatus) => void;
 };
 
 const STEP_TITLES: Record<OnboardingStepId, string> = {
@@ -90,6 +94,8 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
     supervisorProjects = [],
     defaultAgentId = null,
     onTryWorktreeCreated,
+    advancedFeatures,
+    onCliInstalled,
   } = props;
 
   const [stepIndex, setStepIndex] = useState(() =>
@@ -98,8 +104,15 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
   const [accountLinked, setAccountLinked] = useState(() =>
     doneSteps.includes("account"),
   );
-  const [phonePaired, setPhonePaired] = useState(false);
-  const [supervisorReady, setSupervisorReady] = useState(false);
+  const [phonePaired, setPhonePaired] = useState(() =>
+    doneSteps.includes("phone"),
+  );
+  const [supervisorReady, setSupervisorReady] = useState(() =>
+    doneSteps.includes("supervisor"),
+  );
+  const [completedInSession, setCompletedInSession] = useState<ReadonlySet<OnboardingStepId>>(
+    () => new Set(doneSteps),
+  );
   // True while the try step creates its worktree; the footer waits for it.
   const [tryBusy, setTryBusy] = useState(false);
 
@@ -122,12 +135,34 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
     headingRef.current?.focus({ preventScroll: true });
   }, [currentStepIndex]);
 
+  useEffect(() => {
+    const onWindowKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        onRemindLater();
+      }
+    };
+    window.addEventListener("keydown", onWindowKeyDown);
+    return () => window.removeEventListener("keydown", onWindowKeyDown);
+  }, [onRemindLater]);
+
   if (steps.length === 0 || !currentStep) {
     return null;
   }
 
+  const recordCompleted = (step: OnboardingStepId) => {
+    setCompletedInSession((prev) => {
+      if (prev.has(step)) return prev;
+      const next = new Set(prev);
+      next.add(step);
+      return next;
+    });
+    onStepCompleted(step);
+  };
+
   const handleNext = () => {
-    if (!skippingOptional) onStepCompleted(currentStep);
+    if (!skippingOptional) recordCompleted(currentStep);
     setStepIndex((prev) => Math.min(steps.length - 1, prev + 1));
   };
 
@@ -138,7 +173,7 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
   const handleFinish = () => {
     // Skipping sign-in must not record the account step as completed.
     if (!finishingWithoutAccount && !skippingOptional) {
-      onStepCompleted(currentStep);
+      recordCompleted(currentStep);
     }
     onFinish();
   };
@@ -164,12 +199,12 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
       const last = focusable[focusable.length - 1];
 
       if (event.shiftKey) {
-        if (document.activeElement === first) {
+        if (document.activeElement === first || !panel.contains(document.activeElement)) {
           event.preventDefault();
           last.focus();
         }
       } else {
-        if (document.activeElement === last) {
+        if (document.activeElement === last || !panel.contains(document.activeElement)) {
           event.preventDefault();
           first.focus();
         }
@@ -190,7 +225,7 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
       case "cli":
         return "Optional. Use ferryx from any terminal. You can also install it later in Settings > General.";
       case "project":
-        return "Start with a folder on this computer, or pair another machine.";
+        return "Start with a folder on this computer. You can also connect SSH or paired machines from the dialog.";
       case "supervisor":
         return "Optional. Turn it on once and it picks up requests, runs them in your projects, and checks in when it needs you.";
       case "try":
@@ -207,7 +242,7 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
           <AccountStep
             onLinked={() => {
               setAccountLinked(true);
-              onStepCompleted("account");
+              recordCompleted("account");
             }}
           />
         );
@@ -218,7 +253,14 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
       case "agents":
         return <AgentsCliStep agents={agents} />;
       case "cli":
-        return <CliStep loadCliStatus={loadCliStatus} installCli={installCli} />;
+        return (
+          <CliStep
+            loadCliStatus={loadCliStatus}
+            installCli={installCli}
+            advancedFeatures={advancedFeatures}
+            onInstalled={onCliInstalled}
+          />
+        );
       case "try":
         return (
           <TryWorktreeStep
@@ -228,8 +270,12 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
             onCreated={(worktree, launch) => onTryWorktreeCreated?.(worktree, launch)}
             onBusyChange={setTryBusy}
             onFinish={() => {
-              onStepCompleted("try");
-              onFinish();
+              recordCompleted("try");
+              if (currentStepIndex < steps.length - 1) {
+                setStepIndex((prev) => Math.min(steps.length - 1, prev + 1));
+              } else {
+                onFinish();
+              }
             }}
           />
         );
@@ -237,7 +283,6 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
         return (
           <FirstProjectStep
             onAddProject={() => {
-              onStepCompleted("project");
               onAddProject();
             }}
           />
@@ -248,7 +293,7 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
             paired={phonePaired}
             onPaired={() => {
               setPhonePaired(true);
-              onStepCompleted("phone");
+              recordCompleted("phone");
             }}
           />
         );
@@ -259,7 +304,7 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
             localAgents={agents}
             onReady={() => {
               setSupervisorReady(true);
-              onStepCompleted("supervisor");
+              recordCompleted("supervisor");
             }}
           />
         );
@@ -269,13 +314,15 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 backdrop-blur-sm p-4">
+    <div
+      onKeyDown={handleKeyDown}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 backdrop-blur-sm p-4"
+    >
       <div
         ref={panelRef}
         role="dialog"
         aria-modal="true"
         aria-label="Welcome to Ferryx"
-        onKeyDown={handleKeyDown}
         className="flex w-full max-w-3xl max-h-[min(40rem,90vh)] overflow-hidden rounded-lg border border-border bg-card shadow-lg sm:grid sm:grid-cols-[13rem_1fr] sm:grid-rows-[minmax(0,1fr)]"
       >
         <div className="hidden sm:flex min-h-0 flex-col border-r border-border bg-background/40 p-4">
@@ -291,7 +338,7 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
               const isCurrent = index === currentStepIndex;
               const isDone =
                 !isCurrent &&
-                (index < currentStepIndex || doneSteps.includes(stepId));
+                (doneSteps.includes(stepId) || completedInSession.has(stepId));
               return (
                 <li
                   key={stepId}

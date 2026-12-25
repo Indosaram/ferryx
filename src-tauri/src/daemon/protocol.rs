@@ -20,6 +20,8 @@ pub const PAIRED_BROWSER_CAPABILITY: &str = "pairedBrowserV1";
 pub const LIST_SESSION_SUMMARIES_CAPABILITY: &str = "listSessionSummariesV1";
 /// On-demand process listing and force-termination in the Resource Viewer.
 pub const RESOURCE_PROCESSES_CAPABILITY: &str = "resourceProcessesV1";
+/// Daemon-side macOS TCC status/prompt RPCs (`PermissionsStatus`, `RequestPermission`).
+pub const DAEMON_PERMISSIONS_CAPABILITY: &str = "daemonPermissionsV1";
 /// Advertised in `HandshakeOk.capabilities` (and `GetCapabilities`) by a daemon whose
 /// handshake already carries its full capability list, so clients skip a follow-up
 /// `GetCapabilities` round trip when a capability is absent.
@@ -92,6 +94,10 @@ pub const AGENT_PROMPT_RESOLVE_AMBIGUOUS_CAPABILITY: &str = "agentPromptResolveA
 /// A daemon older than the GUI cannot decode the request and answers it with a code-less
 /// `Malformed request`, so the GUI negotiates this name first and never sends one to it.
 pub const PANE_CHAT_FORWARD_CAPABILITY: &str = "paneChatForwardV1";
+/// Advertised in `GetCapabilities` by a daemon that serves desktop reference-chat v2 kinds
+/// (`control`, `resolvePrompt`, `payload`, `image`, `workspaceFiles`) and daemon-owned local
+/// `ReferenceChatFile` staging/removal.
+pub const DESKTOP_REFERENCE_CHAT_V2_CAPABILITY: &str = "desktopReferenceChatV2";
 /// Advertised in `GetCapabilities` by a daemon that spawns `TerminalStartup::AgentLaunch`.
 pub const AGENT_LAUNCH_CAPABILITY: &str = "agentLaunchV1";
 /// Advertised in `GetCapabilities` by a daemon that spawns `TerminalStartup::SetupCommand`.
@@ -2050,6 +2056,13 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         started_at: Option<u64>,
     },
+    /// Sample daemon-owned OS TCC permissions (`Ferryx Daemon.app`). Gated by `daemonPermissionsV1`.
+    PermissionsStatus,
+    /// Trigger an OS TCC prompt inside the daemon process (`accessibility` or `screen_recording`). Gated by `daemonPermissionsV1`.
+    #[serde(rename_all = "camelCase")]
+    RequestPermission {
+        target: String,
+    },
     /// Compat for GUIs before mobile-standalone-diff-removal: terminal turns are no longer
     /// snapshotted, so the daemon always answers an empty `TurnSourcesOk`. Remove at the next
     /// DAEMON_PROTOCOL_VERSION bump.
@@ -2627,7 +2640,7 @@ pub enum DaemonRequest {
     },
 }
 
-/// The allowlist: files, control, screen and payload kinds do not deserialize.
+/// The allowlist of desktop chat-lens operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DesktopReferenceChatKind {
@@ -2636,11 +2649,19 @@ pub enum DesktopReferenceChatKind {
     Submit,
     Stop,
     Answer,
+    Control,
+    ResolvePrompt,
+    Payload,
+    Image,
+    WorkspaceFiles,
 }
 
 impl DesktopReferenceChatKind {
     pub fn is_read(self) -> bool {
-        matches!(self, Self::History | Self::Prompt)
+        matches!(
+            self,
+            Self::History | Self::Prompt | Self::Payload | Self::Image | Self::WorkspaceFiles
+        )
     }
 }
 
@@ -3135,6 +3156,14 @@ pub enum DaemonResponse {
         snapshot: crate::daemon::resource_usage::ProcessListSnapshot,
     },
     KillProcessOk,
+    #[serde(rename_all = "camelCase")]
+    PermissionsStatusOk {
+        snapshot: crate::permissions::DaemonPermissionsSnapshot,
+    },
+    #[serde(rename_all = "camelCase")]
+    RequestPermissionOk {
+        granted: bool,
+    },
     #[serde(rename_all = "camelCase")]
     /// Always empty; see `DaemonRequest::TurnSources`.
     TurnSourcesOk {
@@ -5657,6 +5686,43 @@ mod tests {
     }
 
     #[test]
+    fn desktop_reference_chat_kind_v2_serde_and_read_classification() {
+        let cases = [
+            (DesktopReferenceChatKind::History, "history", true),
+            (DesktopReferenceChatKind::Prompt, "prompt", true),
+            (DesktopReferenceChatKind::Submit, "submit", false),
+            (DesktopReferenceChatKind::Stop, "stop", false),
+            (DesktopReferenceChatKind::Answer, "answer", false),
+            (DesktopReferenceChatKind::Control, "control", false),
+            (
+                DesktopReferenceChatKind::ResolvePrompt,
+                "resolvePrompt",
+                false,
+            ),
+            (DesktopReferenceChatKind::Payload, "payload", true),
+            (DesktopReferenceChatKind::Image, "image", true),
+            (
+                DesktopReferenceChatKind::WorkspaceFiles,
+                "workspaceFiles",
+                true,
+            ),
+        ];
+        for (kind, wire, expected_read) in cases {
+            assert_eq!(serde_json::to_value(kind).unwrap(), serde_json::json!(wire));
+            assert_eq!(
+                serde_json::from_value::<DesktopReferenceChatKind>(serde_json::json!(wire))
+                    .unwrap(),
+                kind
+            );
+            assert_eq!(kind.is_read(), expected_read, "{kind:?}");
+        }
+        assert_eq!(
+            DESKTOP_REFERENCE_CHAT_V2_CAPABILITY,
+            "desktopReferenceChatV2"
+        );
+    }
+
+    #[test]
     fn upload_clipboard_image_protocol_round_trip() {
         let req = DaemonRequest::UploadClipboardImage {
             file_name: "screenshot.png".to_string(),
@@ -7557,5 +7623,40 @@ mod tests {
                 "DaemonRequest::AgentControl must refuse supervisorId {bad}"
             );
         }
+    }
+
+    #[test]
+    fn daemon_permissions_rpc_round_trips() {
+        let status_req = serde_json::to_string(&DaemonRequest::PermissionsStatus).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<DaemonRequest>(&status_req).unwrap(),
+            DaemonRequest::PermissionsStatus
+        ));
+
+        let prompt_req = serde_json::to_string(&DaemonRequest::RequestPermission {
+            target: "screen_recording".into(),
+        })
+        .unwrap();
+        assert!(matches!(
+            serde_json::from_str::<DaemonRequest>(&prompt_req).unwrap(),
+            DaemonRequest::RequestPermission { target } if target == "screen_recording"
+        ));
+
+        let ok = DaemonResponse::PermissionsStatusOk {
+            snapshot: crate::permissions::DaemonPermissionsSnapshot {
+                full_disk_access: crate::permissions::PermissionStatus::Granted,
+                accessibility: crate::permissions::PermissionStatus::Denied,
+                screen_recording: crate::permissions::PermissionStatus::Denied,
+                bundle_id: Some("com.ferryx.app.daemon".into()),
+                bundle_name: Some("Ferryx Daemon".into()),
+            },
+        };
+        let encoded = serde_json::to_string(&ok).unwrap();
+        let decoded: DaemonResponse = serde_json::from_str(&encoded).unwrap();
+        assert!(matches!(
+            decoded,
+            DaemonResponse::PermissionsStatusOk { snapshot }
+                if snapshot.bundle_id.as_deref() == Some("com.ferryx.app.daemon")
+        ));
     }
 }

@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'astro/config';
@@ -158,16 +159,20 @@ export default defineConfig({
         },
       ],
     }),
-    sitemap({ lastmod: new Date(), changefreq: 'weekly', priority: 0.7 }),
+    sitemap({ filter: (page) => !page.includes('/demo/'), lastmod: new Date(), changefreq: 'weekly', priority: 0.7 }),
     react(),
     tailwind({ applyBaseStyles: false }),
   ],
   vite: {
     // site/src/data/reliability is written at release time by scripts/release-local.mjs.
     plugins: [uiAtFallback(), reliabilityDataPlugin(path.resolve(__dirname, './src/data/reliability'))],
+    define: {
+      __FERRYX_BUILD__: JSON.stringify(JSON.parse(readFileSync(path.resolve(__dirname, '../src-tauri/tauri.conf.json'), 'utf8')).version),
+    },
     resolve: {
       alias: {
         '@tauri-apps/api/core': path.resolve(__dirname, './src/mock/core.ts'),
+        '@tauri-apps/api/app': path.resolve(__dirname, './src/mock/app.ts'),
         '@tauri-apps/api/event': path.resolve(__dirname, './src/mock/events.ts'),
         '@tauri-apps/plugin-dialog': path.resolve(__dirname, './src/mock/dialog.ts'),
         '@ui': path.resolve(__dirname, '../ui/src'),

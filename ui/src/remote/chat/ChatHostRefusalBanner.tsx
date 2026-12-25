@@ -1,4 +1,6 @@
+import { cn } from "../../lib/cn";
 import { chatHostRefusalRetryable, chatHostRefusalText, type ChatHostRefusal } from "../../lib/chatHostRefusal";
+import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
 
 export interface ChatHostRefusalBannerProps {
   readonly refusal: ChatHostRefusal;
@@ -8,6 +10,7 @@ export interface ChatHostRefusalBannerProps {
 }
 
 export function ChatHostRefusalBanner({ refusal, onRetry, onShowTerminal }: ChatHostRefusalBannerProps) {
+  const dc = chatDensityClasses(useChatDensity());
   const retry = onRetry !== undefined && chatHostRefusalRetryable(refusal);
   return (
     <div
@@ -22,7 +25,10 @@ export function ChatHostRefusalBanner({ refusal, onRetry, onShowTerminal }: Chat
           type="button"
           data-testid="chat-host-refusal-retry"
           onClick={onRetry}
-          className="inline-flex min-h-10 items-center rounded-lg border border-chat-border px-3 text-sm font-medium text-chat-foreground hover:bg-chat-surface-hover"
+          className={cn(
+            "inline-flex items-center rounded-lg border border-chat-border px-3 font-medium text-chat-foreground hover:bg-chat-surface-hover",
+            dc.trayActionButton,
+          )}
         >
           Retry
         </button>
@@ -32,7 +38,10 @@ export function ChatHostRefusalBanner({ refusal, onRetry, onShowTerminal }: Chat
           type="button"
           data-testid="chat-host-refusal-terminal"
           onClick={onShowTerminal}
-          className="inline-flex min-h-10 items-center rounded-lg border border-chat-border px-3 text-sm font-medium text-chat-foreground hover:bg-chat-surface-hover"
+          className={cn(
+            "inline-flex items-center rounded-lg border border-chat-border px-3 font-medium text-chat-foreground hover:bg-chat-surface-hover",
+            dc.trayActionButton,
+          )}
         >
           View terminal
         </button>

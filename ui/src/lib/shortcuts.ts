@@ -64,6 +64,7 @@ export type ShortcutActionId =
   | "terminal.search"
   | "terminal.copyMode"
   | "terminal.restart"
+  | "pane.toggleChatView"
   | "sidebar.left.toggle"
   | "project.add"
   | "commandPalette.open"
@@ -508,6 +509,13 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
     source: "ferryx",
   },
   {
+    id: "pane.toggleChatView",
+    title: "Toggle chat and terminal view",
+    group: "Terminal Panes",
+    binding: { key: "m", mod: true, shift: true },
+    source: "ferryx",
+  },
+  {
     id: "sidebar.left.toggle",
     title: "Toggle sidebar",
     group: "Global",
@@ -648,7 +656,7 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
   },
 ] satisfies ShortcutDefinition[]).map((entry, order): ShortcutDefinition => {
   const shortcut: ShortcutDefinition = entry;
-  const section: MenuSection = shortcut.id.startsWith("terminal.") ? "Session"
+  const section: MenuSection = shortcut.id.startsWith("terminal.") || shortcut.id.startsWith("pane.") ? "Session"
     : shortcut.group === "Workspaces" ? "Worktree"
     : shortcut.id === "window.new" ? "Window"
     : shortcut.group === "View" || shortcut.group === "Appearance" || shortcut.id.startsWith("activity.") ? "View"
@@ -660,7 +668,7 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
     : shortcut.id === "tab.close" ? "hasActiveTab"
     : shortcut.id === "tab.next" || shortcut.id === "tab.previous" ? "hasMultipleTabs"
     : shortcut.id === "terminal.splitRight" || shortcut.id === "terminal.splitDown" ? "canSplitActiveLeaf"
-    : shortcut.id.startsWith("terminal.") ? "hasActiveWorktree" : undefined;
+    : shortcut.id.startsWith("terminal.") || shortcut.id.startsWith("pane.") ? "hasActiveWorktree" : undefined;
   const defaultPaletteInclude = !/^(?:tab|workspace)\.select[1-9]$/.test(shortcut.id);
   return {
     ...shortcut,

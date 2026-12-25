@@ -246,6 +246,12 @@ test("assembleDaemonBundleFromBinary: builds and signs a standalone Ferryx Daemo
     const plist = readFileSync(join(bundlePath, "Contents", "Info.plist"), "utf8");
     assert.match(plist, /<key>CFBundleIdentifier<\/key>\s*<string>com\.ferryx\.app\.daemon<\/string>/);
     assert.match(plist, /<key>CFBundleShortVersionString<\/key>\s*<string>2026\.1216\.2<\/string>/);
+    assert.match(plist, /<key>NSCalendarsFullAccessUsageDescription<\/key>/);
+    assert.match(plist, /<key>NSCalendarsUsageDescription<\/key>/);
+    assert.match(plist, /<key>NSLocalNetworkUsageDescription<\/key>/);
+    assert.match(plist, /<key>NSBonjourServices<\/key>\s*<array>\s*<string>_maho-rd\._tcp<\/string>/);
+    assert.match(plist, /<key>NSAudioCaptureUsageDescription<\/key>/);
+    assert.match(plist, /<key>NSAppleEventsUsageDescription<\/key>/);
     assert.deepEqual(calls, [[
       "codesign",
       "--force",
@@ -265,6 +271,82 @@ test("assembleDaemonBundleFromBinary: builds and signs a standalone Ferryx Daemo
       () => assembleDaemonBundleFromBinary({ executablePath: cliBin, bundlePath, version: "", identity: "-", exec: mockExec }),
       /requires a non-empty version/,
     );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("assembleDaemonHelper + finalizeMacosBundle: explicit sourceEntitlements/daemonEntitlements survive unsigned app and prune accidental ferryx-cli", (t) => {
+  if (skipUnlessMacos(t)) return;
+  const tmp = mkdtempSync(join(tmpdir(), "ferryx-explicit-entitlements-"));
+  try {
+    const appPath = join(tmp, "Ferryx.app");
+    mkdirSync(join(appPath, "Contents", "MacOS"), { recursive: true });
+    copyFileSync("/usr/bin/true", join(appPath, "Contents", "MacOS", "ferryx"));
+    copyFileSync("/usr/bin/true", join(appPath, "Contents", "MacOS", "ferryx-cli"));
+    writeFileSync(join(appPath, "Contents", "Info.plist"), outerInfoPlist("2026.1224.1"));
+
+    const appEnt = join(tmp, "Entitlements.plist");
+    const daemonEnt = join(tmp, "DaemonEntitlements.plist");
+    writeFileSync(
+      appEnt,
+      `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>com.apple.security.device.camera</key><true/>
+  <key>com.apple.security.device.audio-input</key><true/>
+  <key>com.apple.security.personal-information.calendars</key><true/>
+</dict></plist>\n`,
+    );
+    writeFileSync(
+      daemonEnt,
+      `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>com.apple.security.personal-information.calendars</key><true/>
+  <key>com.apple.security.device.audio-input</key><true/>
+  <key>com.apple.security.automation.apple-events</key><true/>
+</dict></plist>\n`,
+    );
+
+    const recorded = join(tmp, "run", "outer-entitlements.plist");
+    const helper = assembleDaemonHelper({
+      appPath,
+      identity: "-",
+      entitlements: recorded,
+      sourceEntitlements: appEnt,
+      daemonEntitlements: daemonEnt,
+    });
+    const workspaceDir = join(tmp, "workspace");
+    mkdirSync(workspaceDir, { recursive: true });
+    finalizeMacosBundle({
+      appPath,
+      dmgPath: null,
+      workspaceDir,
+      signingIdentity: "-",
+      notaryProfile: "FixtureProfile",
+      approveNotarization: true,
+      entitlements: recorded,
+      daemonEntitlements: daemonEnt,
+      requiredAppEntitlements: [
+        "com.apple.security.device.camera",
+        "com.apple.security.device.audio-input",
+        "com.apple.security.personal-information.calendars",
+      ],
+      requiredDaemonEntitlements: [
+        "com.apple.security.personal-information.calendars",
+        "com.apple.security.device.audio-input",
+        "com.apple.security.automation.apple-events",
+      ],
+      exec: fakeNotarizationExec([]),
+    });
+
+    assert.match(readEntitlementsXml(appPath), /com\.apple\.security\.device\.camera/);
+    assert.match(readEntitlementsXml(appPath), /com\.apple\.security\.device\.audio-input/);
+    assert.match(readEntitlementsXml(appPath), /com\.apple\.security\.personal-information\.calendars/);
+    assert.match(readEntitlementsXml(helper.helperPath), /com\.apple\.security\.automation\.apple-events/);
+    assert.match(readEntitlementsXml(helper.helperPath), /com\.apple\.security\.personal-information\.calendars/);
+    assert.throws(() => readFileSync(join(appPath, "Contents", "MacOS", "ferryx-cli")), /ENOENT/);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

@@ -12,7 +12,6 @@ import { usePairedHostReachability } from "../../../lib/pairedHostReachability";
 import { pairedPathLabel, usePairedHostRoute } from "../../../lib/pairedHostRoute";
 import type { SshHost, SshTargetSummary } from "../../../lib/sshHosts";
 import type { HostEndpoint } from "../../../state/remoteHostStore";
-import { Badge } from "../../ui/badge";
 import { Button } from "../../ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "../../ui/dropdown-menu";
 import { MicroButton } from "../primitives";
@@ -79,7 +78,7 @@ export function MachineStatusLabel({ status, title, testId = "machine-status" }:
         data-testid={testId}
         data-code={status.code}
         title={title ?? MACHINE_STATUS_EXPLANATIONS[status.code]}
-        className={`text-[12.5px] font-medium ${LABEL_CLASS[status.state]}`}
+        className={`text-[12px] font-medium ${LABEL_CLASS[status.state]}`}
       >
         {status.label}
       </span>
@@ -116,7 +115,24 @@ interface MachineRowProps {
   menuTriggerRef?: (node: HTMLButtonElement | null) => void;
 }
 
-export function MachineRow({ rowKey, name, actionName, kindLabel, pathChip, status, statusTitle, selected, primary, disabledReason, note, menuItems, onDetails, rowRef, detailsRef, menuTriggerRef }: MachineRowProps) {
+export function MachineRow({
+  rowKey,
+  name,
+  actionName,
+  kindLabel,
+  pathChip,
+  status,
+  statusTitle,
+  selected,
+  primary,
+  disabledReason,
+  note,
+  menuItems,
+  onDetails,
+  rowRef,
+  detailsRef,
+  menuTriggerRef,
+}: MachineRowProps) {
   const reasonId = `machine-reason-${rowKey.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
   const destructive = menuItems.filter(item => item.destructive);
   const regular = menuItems.filter(item => !item.destructive);
@@ -127,29 +143,51 @@ export function MachineRow({ rowKey, name, actionName, kindLabel, pathChip, stat
       ref={rowRef}
       data-machine-id={rowKey}
       data-selected={selected}
-      className={`space-y-1.5 rounded-lg border p-3 transition-colors ${selected ? "border-primary/60 bg-accent/30" : "border-border bg-card/50 hover:bg-card/80"}`}
+      className={`space-y-1.5 px-4 py-3 first:rounded-t-[9px] last:rounded-b-[9px] transition-colors ${
+        selected ? "bg-accent/35" : "hover:bg-accent/15"
+      }`}
     >
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <span className="truncate text-[13px] font-medium text-foreground">{name}</span>
-          <Badge variant="outline" className="h-4 shrink-0 px-1.5 py-0 text-[12px]">{kindLabel}</Badge>
-          <MachineStatusLabel status={status} title={statusTitle} />
-          <span className="shrink-0 rounded border border-border/70 bg-muted/40 px-1.5 text-[12px] text-muted-foreground">{pathChip}</span>
+        <div className="min-w-0 space-y-0.5">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <span className="truncate text-[13px] font-medium text-foreground">{name}</span>
+            <MachineStatusLabel status={status} title={statusTitle} />
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 text-[12px] text-muted-foreground">
+            <span>{kindLabel}</span>
+            <span aria-hidden="true" className="opacity-45">·</span>
+            <span>{pathChip}</span>
+          </div>
         </div>
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1">
           {primary ? (
-            <Button type="button" size="sm" variant={primary.disabled ? "outline" : "default"} aria-label={`${primary.label} on ${actionName}`} disabled={primary.disabled} aria-describedby={primary.disabled && disabledReason ? reasonId : undefined} onClick={primary.onClick}>
+            <MicroButton
+              type="button"
+              variant={primary.disabled ? "outline" : "default"}
+              aria-label={`${primary.label} on ${actionName}`}
+              disabled={primary.disabled}
+              aria-describedby={primary.disabled && disabledReason ? reasonId : undefined}
+              onClick={primary.onClick}
+            >
               {primary.label}
-            </Button>
+            </MicroButton>
           ) : null}
-          <Button type="button" variant="outline" size="sm" ref={detailsRef} aria-label={`Details for ${actionName}`} aria-haspopup="dialog" onClick={onDetails}>
+          <MicroButton
+            type="button"
+            variant="ghost"
+            ref={detailsRef}
+            aria-label={`Details for ${actionName}`}
+            aria-haspopup="dialog"
+            className="text-muted-foreground hover:text-foreground"
+            onClick={onDetails}
+          >
             Details
-          </Button>
+          </MicroButton>
           {/* Non-modal: "Details" opens a Radix Dialog (the drawer) straight from a menu item, and a
               modal menu closing while that Dialog mounts can leave body pointer-events:none. */}
           <DropdownMenu modal={false}>
             <DropdownMenuTrigger asChild>
-              <Button type="button" variant="ghost" size="sm" className="size-8 p-0" ref={menuTriggerRef} aria-label={`More actions for ${actionName}`}>
+              <Button type="button" variant="ghost" size="sm" className="size-7 p-0 text-muted-foreground hover:text-foreground" ref={menuTriggerRef} aria-label={`More actions for ${actionName}`}>
                 <MoreHorizontal className="size-4" aria-hidden="true" />
               </Button>
             </DropdownMenuTrigger>
@@ -166,7 +204,7 @@ export function MachineRow({ rowKey, name, actionName, kindLabel, pathChip, stat
         </div>
       </div>
       {primary?.disabled !== false && disabledReason ? (
-        <p id={reasonId} data-testid="machine-disabled-reason" className="break-words text-[12.5px] text-muted-foreground">{disabledReason}</p>
+        <p id={reasonId} data-testid="machine-disabled-reason" className="break-words text-[12px] text-muted-foreground">{disabledReason}</p>
       ) : null}
       {note}
     </div>
@@ -189,25 +227,35 @@ export interface CloudMachineRowProps {
 
 export function CloudMachineRow({ name, provider, state, sandboxId, transport, onDelete, deleting }: CloudMachineRowProps) {
   const stateClass = state === "ready" ? "text-status-success" : state === "error" ? "text-status-warning" : "text-muted-foreground";
+  const dotClass = state === "ready" ? "bg-status-success" : state === "error" ? "bg-status-warning" : "bg-muted-foreground/50";
   return (
     <div
       role="listitem"
       data-machine-id={`cloud:${name}`}
       data-cloud-provider={provider}
-      className="flex items-start justify-between gap-2 rounded-lg border border-border bg-card/50 p-3"
+      className="flex items-center justify-between gap-3 px-4 py-3 first:rounded-t-[9px] last:rounded-b-[9px]"
     >
-      <div className="min-w-0 space-y-1.5">
+      <div className="min-w-0 space-y-0.5">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <span className="truncate text-[13px] font-medium text-foreground">{name}</span>
-          <Badge variant="outline" className="h-4 shrink-0 px-1.5 py-0 text-[12px]" data-testid="cloud-provider-badge">{`cloud:${provider}`}</Badge>
-          <span role="status" data-code={state} className={`text-[12.5px] font-medium ${stateClass}`}>
-            {state}
+          <span className="flex shrink-0 items-center gap-1.5">
+            <span aria-hidden="true" className={`size-2 shrink-0 rounded-full ${dotClass}`} />
+            <span role="status" data-code={state} className={`text-[12px] font-medium ${stateClass}`}>
+              {state}
+            </span>
           </span>
-          {transport ? (
-            <span className="shrink-0 rounded border border-border/70 bg-muted/40 px-1.5 text-[12px] text-muted-foreground">{transport}</span>
-          ) : null}
         </div>
-        <p className="truncate text-[12px] text-muted-foreground">{sandboxId}</p>
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[12px] text-muted-foreground">
+          <span data-testid="cloud-provider-badge">{`cloud:${provider}`}</span>
+          {transport ? (
+            <>
+              <span aria-hidden="true" className="opacity-45">·</span>
+              <span>{transport}</span>
+            </>
+          ) : null}
+          <span aria-hidden="true" className="opacity-45">·</span>
+          <span className="truncate font-mono">{sandboxId}</span>
+        </div>
       </div>
       {onDelete ? (
         <MicroButton
@@ -215,7 +263,7 @@ export function CloudMachineRow({ name, provider, state, sandboxId, transport, o
           variant="ghost"
           aria-label={`Delete cloud box ${name}`}
           disabled={deleting}
-          className="shrink-0 text-destructive hover:bg-destructive/10 hover:text-destructive"
+          className="shrink-0 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
           onClick={onDelete}
         >
           {deleting ? "Deleting..." : "Delete"}
@@ -270,7 +318,7 @@ export function PairedMachineRow(props: PairedMachineRowProps) {
       note={props.lastSeenAt || props.aliases ? (
         <>
           {props.lastSeenAt ? (
-            <p data-testid="machine-last-seen" className="text-[12.5px] text-muted-foreground">Last seen {formatLastSeen(props.lastSeenAt)}</p>
+            <p data-testid="machine-last-seen" className="text-[12px] text-muted-foreground">Last seen {formatLastSeen(props.lastSeenAt)}</p>
           ) : null}
           {props.aliases}
         </>
@@ -367,7 +415,7 @@ export function SshMachineRow(props: SshMachineRowProps) {
       note={target?.diagnostic || props.aliases ? (
         <>
           {target?.diagnostic ? (
-            <p role="note" className="break-words text-[12.5px] text-muted-foreground">{target.diagnostic.details?.stage ?? target.diagnostic.code}: {target.diagnostic.message}</p>
+            <p role="note" className="break-words text-[12px] text-muted-foreground">{target.diagnostic.details?.stage ?? target.diagnostic.code}: {target.diagnostic.message}</p>
           ) : null}
           {props.aliases}
         </>

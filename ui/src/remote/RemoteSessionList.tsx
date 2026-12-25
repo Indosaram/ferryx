@@ -7,7 +7,7 @@ import { MultiTargetVoiceSheet, type VoiceTargetSession } from "./chat/MultiTarg
 import type { DictationSubmit, HostSttOption } from "./chat/useMultiDictation";
 import { IconButton } from "../components/ui/IconButton";
 import { buildRemoteInventory, declaresOwnProperty, type RemoteInventoryModel } from "./remoteInventoryView";
-import { normalizeRemotePath } from "./remoteSessionInventory";
+import { isPathWithinWorktree, normalizeRemotePath } from "./remoteSessionInventory";
 import { RemoteSidebar, type RemoteSidebarSessionTarget, type RemoteSidebarTarget } from "./RemoteSidebar";
 import { RemoteTerminalTabStrip, stripTabs, type RemoteStripTab } from "./RemoteTerminalTabStrip";
 import type { RemoteSidebarSection } from "./useRemoteSidebarModel";
@@ -831,8 +831,61 @@ export function sidebarSessionOption(
 ): RemoteContextOption {
   const { session, node } = target;
   const owned = sshOwnerTarget(sections, target.machineId, node.workspaceId, node.worktreeSlug, node.path);
+  const baseOption = sidebarRowOption(model, owned ?? target);
+  if (owned && owned.machineId !== target.machineId) {
+    const ownerSection = sections.find((section) => section.machineId === owned.machineId);
+    const ownerNodePath = normalizeRemotePath(owned.node.path);
+    const ownerCandidates = (ownerSection?.sessions ?? []).filter((entry) => {
+      if (entry.running === false) return false;
+      if (
+        entry.workspaceId === owned.node.workspaceId &&
+        (entry.worktreeSlug ?? null) === (owned.node.worktreeSlug ?? null)
+      ) {
+        if (owned.node.worktreeSlug !== null || !ownerNodePath) return true;
+        return !entry.cwd || isPathWithinWorktree(entry.cwd, ownerNodePath);
+      }
+      if (ownerNodePath && entry.cwd) {
+        return isPathWithinWorktree(entry.cwd, ownerNodePath);
+      }
+      return false;
+    });
+    const wantAgent = session.agentType?.trim().toLowerCase() ?? "";
+    const matched =
+      (session.providerSessionId
+        ? ownerCandidates.find((entry) => entry.providerSessionId === session.providerSessionId)
+        : undefined) ??
+      ownerCandidates.find((entry) => entry.sessionId === session.sessionId) ??
+      (wantAgent
+        ? (() => {
+            const sameAgent = ownerCandidates.filter(
+              (entry) => (entry.agentType ?? "").trim().toLowerCase() === wantAgent,
+            );
+            if (sameAgent.length === 1) return sameAgent[0];
+            if (session.title) {
+              const sameTitle = sameAgent.filter((entry) => entry.title === session.title);
+              if (sameTitle.length === 1) return sameTitle[0];
+            }
+            return undefined;
+          })()
+        : ownerCandidates.length === 1 && !ownerCandidates[0]!.agentType?.trim()
+          ? ownerCandidates[0]
+          : undefined);
+    const { sessionId: _dropSid, daemonEpoch: _dropEpoch, ...cleanBase } = baseOption;
+    if (matched) {
+      return {
+        ...cleanBase,
+        sessionId: matched.sessionId,
+        ...(matched.daemonEpoch ? { daemonEpoch: matched.daemonEpoch } : {}),
+        ...(matched.agentType?.trim() ? { agentType: matched.agentType } : { preferTerminal: true }),
+      };
+    }
+    return {
+      ...cleanBase,
+      ...(session.agentType?.trim() ? { agentType: session.agentType } : { preferTerminal: true }),
+    };
+  }
   return {
-    ...sidebarRowOption(model, owned ?? target),
+    ...baseOption,
     sessionId: session.sessionId,
     ...(session.daemonEpoch ? { daemonEpoch: session.daemonEpoch } : {}),
     ...(session.agentType?.trim() ? { agentType: session.agentType } : { preferTerminal: true }),

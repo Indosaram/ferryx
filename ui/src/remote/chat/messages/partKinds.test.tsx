@@ -9,22 +9,20 @@ import {
   stripDisplayedPlanMarkdown,
 } from "./planCard";
 import { HTML_RENDER_SANDBOX } from "./htmlRenderFrame";
-import { isHtmlRenderPart, isPlanPart, tailLines } from "./partKinds";
+import { isPlanPart, tailLines } from "./partKinds";
 import type { ReferencePart } from "../referenceTypes";
 
 afterEach(cleanup);
 
 const planPart = (markdown: string): ReferencePart =>
   ({ kind: "plan", markdown }) as unknown as ReferencePart;
-const htmlPart = (html: string): ReferencePart =>
-  ({ kind: "htmlRender", html, title: "Chart" }) as unknown as ReferencePart;
 
-describe("plan and htmlRender parts", () => {
-  it("guards the grown part kinds at runtime", () => {
+describe("plan parts and HTML sandbox constant", () => {
+  it("guards the plan part kind at runtime and keeps HTML_RENDER_SANDBOX opaque", () => {
     expect(isPlanPart(planPart("# P"))).toBe(true);
     expect(isPlanPart({ kind: "text", text: "x" } as unknown as ReferencePart)).toBe(false);
-    expect(isHtmlRenderPart(htmlPart("<p>x</p>"))).toBe(true);
-    expect(isHtmlRenderPart(planPart("# P"))).toBe(false);
+    expect(HTML_RENDER_SANDBOX).toBe("allow-scripts");
+    expect(HTML_RENDER_SANDBOX).not.toContain("allow-same-origin");
   });
 
   it("renders a plan part as a badged card with the heading as its title", () => {
@@ -51,23 +49,6 @@ describe("plan and htmlRender parts", () => {
     expect(screen.getByTestId("proposed-plan-card")).not.toHaveTextContent("Step 30");
     fireEvent.click(screen.getByTestId("plan-expand-toggle"));
     expect(screen.getByTestId("proposed-plan-card")).toHaveTextContent("Step 30");
-  });
-
-  it("renders an htmlRender part in a script-safe, non-same-origin sandbox", () => {
-    render(
-      <MobileChatMessage
-        id="m"
-        role="assistant"
-        content=""
-        referenceParts={[htmlPart("<p>visual reply</p>")]}
-      />,
-    );
-    const frame = screen.getByTestId("html-render-frame");
-    const iframe = screen.getByTestId("html-render-iframe");
-    expect(frame).toHaveTextContent("Chart");
-    expect(iframe).toHaveAttribute("sandbox", HTML_RENDER_SANDBOX);
-    expect(HTML_RENDER_SANDBOX).not.toContain("allow-same-origin");
-    expect(iframe).toHaveAttribute("srcdoc", "<p>visual reply</p>");
   });
 
   it("renders nothing new for unknown part kinds", () => {

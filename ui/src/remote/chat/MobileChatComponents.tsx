@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { usePaneChatPreferences } from "../../lib/usePaneChatPreferences";
 import type * as ChatMathModule from "./chatMath";
 import { chatMathRehypePlugins, remarkMath } from "./chatMath";
@@ -62,16 +62,13 @@ import { MarkdownLink } from "./messages/markdownLinks";
 import { AGENT_FAILURE_SOURCE, agentFailureLabel } from "./agentFailure";
 import { MarkdownTable } from "./messages/markdownTable";
 import { ProposedPlanCard } from "./messages/planCard";
-import { HtmlRenderFrame } from "./messages/htmlRenderFrame";
+import type { ReferencePayloadResult } from "./referencePayload";
 import {
   ApprovalMoreOptionsMenu,
   DEFAULT_APPROVAL_EXTRA_OPTIONS,
   type ApprovalExtraOption,
 } from "./messages/approvalMoreOptions";
 import {
-  htmlRenderPartHtml,
-  htmlRenderPartTitle,
-  isHtmlRenderPart,
   isPlanPart,
   partExitCode,
   planPartMarkdown,
@@ -296,7 +293,16 @@ export const WorkRow: React.FC<WorkRowProps> = ({
         </div>
       )}
 
-      {canExpand && expanded && expandedContent}
+      {canExpand && (
+        <div
+          className={cn("chat-accordion-body", !expanded && "pointer-events-none")}
+          data-open={expanded ? "true" : "false"}
+          aria-hidden={!expanded || undefined}
+          {...(!expanded ? { inert: "" as unknown as boolean } : {})}
+        >
+          <div className="chat-accordion-clip">{expanded ? expandedContent : null}</div>
+        </div>
+      )}
     </div>
   );
 };
@@ -325,10 +331,15 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
   workKey: _workKey,
 }) => {
   const dc = chatDensityClasses(useChatDensity());
-  const [expanded, setExpanded] = useState(false);
-  const canExpand = Boolean(command || output);
   const isError = status === "error";
   const isRunning = status === "running";
+  const [expanded, setExpanded] = useState(isError);
+  const wasErrorRef = useRef(isError);
+  useEffect(() => {
+    if (isError && !wasErrorRef.current) setExpanded(true);
+    wasErrorRef.current = isError;
+  }, [isError]);
+  const canExpand = Boolean(command || output);
 
   const verb = getToolVerb(toolName);
   const firstLine = command ? command.trim().split("\n")[0] : "";
@@ -347,11 +358,15 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
     </>
   );
 
+  const displayedOutput = output ? (isRunning ? tailLines(output) : output) : "";
+  const isCapped = displayedOutput.length > 800 || displayedOutput.split("\n").length > 14;
+
   const expandedPanel = (
     <div
       className={cn(
         "ml-[1.375rem] mt-1 mb-1.5 max-h-72 space-y-1.5 overflow-y-auto scrollbar-sleek",
         dc.toolCallBody,
+        isCapped && "chat-code-capped",
       )}
     >
       {command && (
@@ -370,7 +385,7 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
           tabIndex={0}
           className="font-mono text-[0.8125rem] leading-relaxed text-chat-foreground whitespace-pre-wrap break-words select-text"
         >
-          {isRunning ? tailLines(output) : output}
+          {displayedOutput}
         </pre>
       )}
     </div>
@@ -496,8 +511,8 @@ export interface ApprovalActionCardProps {
   className?: string;
 }
 
-const APPROVAL_ROW_CLASS =
-  "flex min-h-11 w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left text-[14px] text-chat-foreground transition-colors hover:bg-chat-surface-hover disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+const APPROVAL_ROW_BASE =
+  "flex w-full items-center gap-3 rounded-xl px-2.5 text-left text-chat-foreground transition-colors hover:bg-chat-surface-hover disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 const APPROVAL_KEY_CLASS =
   "flex size-6 shrink-0 items-center justify-center rounded-md bg-chat-surface-hover font-mono text-xs text-chat-foreground-secondary";
 
@@ -516,6 +531,9 @@ export const ApprovalActionCard: React.FC<ApprovalActionCardProps> = ({
   isSubmitting = false,
   className,
 }) => {
+  const density = useChatDensity();
+  const dc = chatDensityClasses(density);
+  const rowClass = cn(APPROVAL_ROW_BASE, dc.promptOption);
   const [feedback, setFeedback] = useState("");
   const [showFeedbackInput, setShowFeedbackInput] = useState(false);
 
@@ -539,7 +557,10 @@ export const ApprovalActionCard: React.FC<ApprovalActionCardProps> = ({
           aria-label="Note for the agent"
           rows={2}
           disabled={isSubmitting}
-          className="w-full rounded-lg border border-chat-border bg-chat-screen px-3 py-2 text-base text-chat-foreground placeholder:text-chat-foreground-tertiary transition-colors resize-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className={cn(
+            "w-full rounded-lg border border-chat-border bg-chat-screen px-3 py-2 text-chat-foreground placeholder:text-chat-foreground-tertiary transition-colors resize-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+            density === "desktop" ? "text-sm" : "text-base",
+          )}
         />
       )}
 
@@ -553,7 +574,7 @@ export const ApprovalActionCard: React.FC<ApprovalActionCardProps> = ({
           disabled={isSubmitting}
           aria-busy={isSubmitting || undefined}
           aria-keyshortcuts="1"
-          className={APPROVAL_ROW_CLASS}
+          className={rowClass}
         >
           <span aria-hidden="true" className={APPROVAL_KEY_CLASS}>
             {isSubmitting ? <Loader2 className="size-3 animate-spin motion-reduce:animate-none" /> : "1"}
@@ -566,7 +587,7 @@ export const ApprovalActionCard: React.FC<ApprovalActionCardProps> = ({
           onClick={handleDecline}
           disabled={isSubmitting}
           aria-keyshortcuts="2"
-          className={APPROVAL_ROW_CLASS}
+          className={rowClass}
         >
           <span aria-hidden="true" className={APPROVAL_KEY_CLASS}>2</span>
           <span className="min-w-0 flex-1 break-words">{declineLabel}</span>
@@ -575,7 +596,10 @@ export const ApprovalActionCard: React.FC<ApprovalActionCardProps> = ({
           <button
             type="button"
             onClick={() => setShowFeedbackInput(true)}
-            className="flex min-h-11 w-full items-center rounded-xl px-2.5 text-left text-[13px] text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className={cn(
+              "flex w-full items-center rounded-xl px-2.5 text-left text-[13px] text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              dc.optionRow,
+            )}
           >
             Add a note
           </button>
@@ -647,11 +671,13 @@ export interface ReferencePartRenderContext {
   loadingOutputRef?: string | null;
   /**
    * Ask the owning host for a rev3 payload. This component does not fetch.
-   * RemoteApp sets this on `chatPartContext`; the workspace already forwards the context.
+   * RemoteApp and DesktopChatPane set this on `referenceContext`; the workspace forwards it.
    */
   onLoadPayload?: (payload: ReferencePayloadRef) => void;
   /** The payload ref a load is in flight for, so its button reads as busy. */
   loadingPayloadRef?: string | null;
+  /** Loaded rev3 payloads keyed by opaque `payload.ref`, rendered in place of the truncated head. */
+  loadedPayloads?: Readonly<Record<string, ReferencePayloadResult>>;
 }
 
 /** A turn's own timestamp, as the chat prints it: ISO string, epoch millis, or as given. */
@@ -1349,7 +1375,15 @@ export const ReferenceToolPartCard: React.FC<{
   partKey?: string;
 }> = ({ part, context, className, partKey }) => {
   const dc = chatDensityClasses(useChatDensity());
-  const [expanded, setExpanded] = useState(false);
+  const status = part.status ?? null;
+  const isError = Boolean(part.error) || status === "failed";
+  const running = status === "running";
+  const [expanded, setExpanded] = useState(isError);
+  const wasErrorRef = useRef(isError);
+  useEffect(() => {
+    if (isError && !wasErrorRef.current) setExpanded(true);
+    wasErrorRef.current = isError;
+  }, [isError]);
   const images = part.images ?? [];
   const outputRef = part.outputRef ?? null;
   const onRequestWholeOutput = context?.onRequestWholeOutput;
@@ -1358,12 +1392,19 @@ export const ReferenceToolPartCard: React.FC<{
   const onLoadPayload = context?.onLoadPayload;
   const canLoadPayload = payloadRef !== null && onLoadPayload !== undefined;
   const loadingPayload = payloadRef !== null && context?.loadingPayloadRef === payloadRef.ref;
-  const status = part.status ?? null;
+  const loadedPayload = payloadRef !== null ? context?.loadedPayloads?.[payloadRef.ref] ?? null : null;
+  const loadedBody =
+    loadedPayload !== null && (loadedPayload.status === "loaded" || loadedPayload.status === "truncated")
+      ? loadedPayload.body
+      : null;
+  const effectiveOutput = loadedBody ?? part.output;
   const exitCode = partExitCode(part);
-  const running = status === "running";
-  const shownOutput = running ? tailLines(part.output) : part.output;
+  const shownOutput = running ? tailLines(effectiveOutput) : effectiveOutput;
+  const isCapped = shownOutput.length > 800 || shownOutput.split("\n").length > 14;
+  const showLoadPayloadButton =
+    canLoadPayload && payloadRef !== null && loadedPayload?.status !== "loaded" && loadedPayload?.status !== "truncated";
   const canExpand = Boolean(
-    part.input || part.output || images.length > 0 || canRequestWholeOutput || canLoadPayload,
+    part.input || effectiveOutput || images.length > 0 || canRequestWholeOutput || canLoadPayload || loadedPayload !== null,
   );
   const loading = outputRef !== null && context?.loadingOutputRef === outputRef;
   const firstLine = part.input.trim().split("\n")[0] ?? "";
@@ -1383,7 +1424,13 @@ export const ReferenceToolPartCard: React.FC<{
   );
 
   const expandedPanel = (
-    <div className="ml-7 rounded-lg bg-chat-surface px-3 py-2 space-y-1.5">
+    <div
+      className={cn(
+        "ml-[1.375rem] mt-1 mb-1.5 max-h-72 space-y-1.5 overflow-y-auto scrollbar-sleek",
+        dc.toolCallBody,
+        isCapped && "chat-code-capped",
+      )}
+    >
       {part.input && (
         <pre
           data-testid="reference-tool-input"
@@ -1393,7 +1440,7 @@ export const ReferenceToolPartCard: React.FC<{
           {part.input}
         </pre>
       )}
-      {part.output && (
+      {effectiveOutput && (
         <pre
           data-testid="reference-tool-output"
           data-live={running || undefined}
@@ -1401,10 +1448,20 @@ export const ReferenceToolPartCard: React.FC<{
           className="font-mono text-[0.8125rem] leading-relaxed text-chat-foreground whitespace-pre-wrap break-words select-text"
         >
           {shownOutput}
-          {running && part.output.length > shownOutput.length && (
+          {running && effectiveOutput.length > shownOutput.length && (
             <span className="block text-xs text-chat-foreground-tertiary">Showing the latest output only; the command is still running.</span>
           )}
         </pre>
+      )}
+      {loadedPayload !== null && loadedPayload.status === "truncated" && (
+        <p data-testid="reference-payload-status" className="text-xs text-chat-foreground-tertiary">
+          Output truncated at host limit ({loadedPayload.byteLength} bytes).
+        </p>
+      )}
+      {loadedPayload !== null && (loadedPayload.status === "expired" || loadedPayload.status === "notFound" || loadedPayload.status === "unavailable") && (
+        <p data-testid="reference-payload-status" className="text-xs text-chat-foreground-secondary">
+          Full output is no longer available on the host.
+        </p>
       )}
       {exitCode !== null && (
         <p
@@ -1441,7 +1498,7 @@ export const ReferenceToolPartCard: React.FC<{
             : `Show the whole output${part.outputSize !== undefined && part.outputSize !== null ? ` (${part.outputSize} characters)` : ""}`}
         </button>
       )}
-      {canLoadPayload && payloadRef !== null && (
+      {showLoadPayloadButton && payloadRef !== null && (
         <button
           type="button"
           data-testid="reference-load-payload"
@@ -1475,12 +1532,19 @@ export const ReferenceToolPartCard: React.FC<{
           )}
         </>
       }
-      trailing={status != null ? <ReferenceStatusBadge status={status} /> : undefined}
+      trailing={
+        running || status != null ? (
+          <span className="inline-flex shrink-0 items-center gap-2">
+            {running && <WorkRowDuration running />}
+            {status != null && <ReferenceStatusBadge status={status} />}
+          </span>
+        ) : undefined
+      }
       canExpand={canExpand}
       expanded={expanded}
       onToggle={() => setExpanded((prev) => !prev)}
-      isError={Boolean(part.error) || status === "failed"}
-      isRunning={status === "running"}
+      isError={isError}
+      isRunning={running}
       className={className}
       partKey={partKey}
       expandedContent={expandedPanel}
@@ -1598,7 +1662,7 @@ export const ReferencePartView: React.FC<{
     case "taskResult":
       return <ReferenceTaskResultsBlock part={part} className={className} />;
     default: {
-      // Kinds the frozen union may grow into: a proposed plan and a visual reply.
+      // Kinds the frozen union may grow into: a proposed plan.
       // Anything else renders nothing new, exactly as before.
       if (isPlanPart(part)) {
         return (
@@ -1606,15 +1670,6 @@ export const ReferencePartView: React.FC<{
             planMarkdown={planPartMarkdown(part)}
             className={className}
             renderMarkdown={(markdown) => <ChatProseMarkdown text={markdown} assistant />}
-          />
-        );
-      }
-      if (isHtmlRenderPart(part)) {
-        return (
-          <HtmlRenderFrame
-            html={htmlRenderPartHtml(part)}
-            title={htmlRenderPartTitle(part)}
-            className={className}
           />
         );
       }

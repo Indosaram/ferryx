@@ -87,18 +87,18 @@ function ExtensionRow({
           </div>
           <div className="min-w-0">
             <div className="flex min-w-0 items-center gap-2">
-              <span className="truncate text-[13px] font-medium text-foreground" title={extension.name}>
+              <span className="truncate text-[14px] font-medium text-foreground" title={extension.name}>
                 {extension.name}
               </span>
-              <span className="shrink-0 text-[12px] text-muted-foreground">{extension.version}</span>
+              <span className="shrink-0 text-[13px] text-muted-foreground">{extension.version}</span>
               {busy ? <Loader2 className="size-3 shrink-0 animate-spin text-muted-foreground" aria-hidden="true" /> : null}
             </div>
             {extension.description ? (
-              <p className="truncate text-[12px] text-muted-foreground" title={extension.description}>
+              <p className="truncate text-[13px] text-muted-foreground" title={extension.description}>
                 {extension.description}
               </p>
             ) : null}
-            <div className="mt-0.5 flex items-center gap-2 text-[12px]">
+            <div className="mt-0.5 flex items-center gap-2 text-[13px]">
               {extension.optionsUrl ? (
                 <button
                   type="button"
@@ -161,7 +161,7 @@ function ExtensionRow({
           className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/40 px-3 py-2"
           data-testid="browser-extension-remove-confirm"
         >
-          <p className="min-w-0 text-[12.5px] text-foreground">
+          <p className="min-w-0 text-[13px] text-foreground">
             Remove {extension.name}? Chrome may ask once more to confirm.
           </p>
           <div className="flex items-center gap-2">
@@ -377,19 +377,19 @@ export function BrowserExtensionsGroup() {
           className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2"
         >
           <AlertCircle className="mt-0.5 size-3.5 shrink-0 text-destructive" aria-hidden="true" />
-          <p className="min-w-0 text-[12.5px] text-foreground" data-testid="browser-extensions-error">{error}</p>
+          <p className="min-w-0 text-[13px] text-foreground" data-testid="browser-extensions-error">{error}</p>
         </div>
       ) : null}
 
       {listing == null && loading ? (
-        <div className="flex items-center gap-2 py-3 text-[12px] text-muted-foreground" data-testid="browser-extensions-loading">
+        <div className="flex items-center gap-2 py-3 text-[13px] text-muted-foreground" data-testid="browser-extensions-loading">
           <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
           Loading extensions...
         </div>
       ) : null}
 
       {listing && !listing.supported ? (
-        <p className="py-3 text-[12.5px] text-muted-foreground" data-testid="browser-extensions-unsupported">
+        <p className="py-3 text-[13px] text-muted-foreground" data-testid="browser-extensions-unsupported">
           Extensions need the Chromium engine, which is not available on this platform yet.
         </p>
       ) : null}
@@ -399,7 +399,7 @@ export function BrowserExtensionsGroup() {
           className="flex items-center justify-between gap-3 py-3"
           data-testid="browser-extensions-not-installed"
         >
-          <p className="min-w-0 text-[12.5px] text-foreground">Extensions need the full browser engine</p>
+          <p className="min-w-0 text-[13px] text-foreground">Extensions need the full browser engine</p>
           <MicroButton
             type="button"
             variant="outline"
@@ -415,7 +415,7 @@ export function BrowserExtensionsGroup() {
 
       {ready ? (
         listing.extensions.length === 0 ? (
-          <p className="py-3 text-[12.5px] text-muted-foreground" data-testid="browser-extensions-empty">
+          <p className="py-3 text-[13px] text-muted-foreground" data-testid="browser-extensions-empty">
             No extensions installed in this profile yet.
           </p>
         ) : (

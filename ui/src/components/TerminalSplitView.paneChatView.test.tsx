@@ -74,12 +74,12 @@ describe("TerminalSplitView pane chat view", () => {
 
     rerender(<TerminalSplitView layout={layout("chat")} {...props} />);
     expect(screen.getByTestId("chat-pane")).toBeInTheDocument();
+    expect(screen.getByTestId("pane-chat-layer")).not.toHaveClass("pt-5");
+    expect(screen.queryByTestId("pane-view-toggle")).toBeNull();
     expect(screen.getByTestId("terminal-pane")).toHaveAttribute("data-active", "true");
     expect(screen.getByTestId("terminal-pane")).toHaveAttribute("data-input-active", "false");
     expect(screen.getByTestId("pane-terminal-layer")).toHaveClass("invisible");
 
-    fireEvent.click(screen.getByTestId("pane-view-toggle"));
-    expect(onSetPaneView).toHaveBeenLastCalledWith("tab-1", "leaf-1", "terminal");
     fireEvent.click(screen.getByRole("button", { name: "back" }));
     expect(onSetPaneView).toHaveBeenLastCalledWith("tab-1", "leaf-1", "terminal");
 
@@ -100,8 +100,41 @@ describe("TerminalSplitView pane chat view", () => {
       />,
     );
     expect(screen.getByTestId("chat-pane")).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("pane-view-toggle"));
+    expect(screen.queryByTestId("pane-view-toggle")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "back" }));
     expect(onSetPaneView).toHaveBeenCalledWith("tab-1", "leaf-1", "terminal");
+  });
+
+  it("forwards workspace/branch/PR metadata and file handlers to renderChatPane", () => {
+    const seenArgs: Parameters<RenderChatPane>[0][] = [];
+    const onOpenChatFile = vi.fn();
+    const onOpenChatExternal = vi.fn();
+    const session = agentSession();
+    render(
+      <TerminalSplitView
+        layout={layout("chat")}
+        sessions={{ "session-1": session }}
+        chatViewAvailable
+        chatWorkspaceLabel="ferryx"
+        chatBranchName="feat/chat-parity"
+        chatPrBadge={{ number: 12, state: "open" }}
+        onOpenChatFile={onOpenChatFile}
+        onOpenChatExternal={onOpenChatExternal}
+        renderChatPane={(args) => {
+          seenArgs.push(args);
+          return <div data-testid="chat-pane" />;
+        }}
+      />,
+    );
+    expect(seenArgs).toHaveLength(1);
+    expect(seenArgs[0]).toMatchObject({
+      workspaceLabel: "ferryx",
+      branchName: "feat/chat-parity",
+      prBadge: { number: 12, state: "open" },
+      onOpenExternal: onOpenChatExternal,
+    });
+    seenArgs[0]?.onOpenFile?.("src/main.rs", 42);
+    expect(onOpenChatFile).toHaveBeenCalledWith(session, "leaf-1", "src/main.rs", 42);
   });
 
   it("does not offer chat for non-agent panes, gated hosts, or without a chat renderer", () => {

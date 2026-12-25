@@ -159,4 +159,26 @@ describe("MobileChatWorkspace seam forwarding", () => {
       expect(turn).not.toHaveProperty(key);
     }
   });
+
+  it("forwards per-message isStreaming and activityLabel to MobileChatMessage", () => {
+    render(
+      <MobileChatWorkspace
+        messages={[
+          {
+            id: "a-stream",
+            role: "assistant",
+            content: "working",
+            timestamp: 3,
+            isStreaming: true,
+            activityState: "running_tool",
+            activityLabel: "Running tests",
+          },
+        ]}
+        onSendMessage={vi.fn()}
+      />,
+    );
+    const turn = seen.message.at(-1) ?? {};
+    expect(turn.isStreaming).toBe(true);
+    expect(turn.activityLabel).toBe("Running tests");
+  });
 });

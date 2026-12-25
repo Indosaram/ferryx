@@ -53,9 +53,9 @@ export function SupervisorEvent({
       <SupervisorMark className="mt-0.5 size-6 rounded-lg" />
       <div className="flex min-w-0 flex-1 flex-col gap-1.5">
         <div className="flex items-center gap-2 text-xs">
-          <span className="font-semibold text-foreground">{SUPERVISOR_COPY.title}</span>
-          {label ? <span className={tone === "warning" ? "font-medium text-status-warning" : "text-muted-foreground"}>{label}</span> : null}
-          {atMs ? <span className="tabular-nums text-muted-foreground">{clockTime(atMs)}</span> : null}
+          <span className="font-semibold text-chat-foreground">{SUPERVISOR_COPY.title}</span>
+          {label ? <span className={tone === "warning" ? "font-medium text-status-warning" : "text-chat-foreground-secondary"}>{label}</span> : null}
+          {atMs ? <span className="tabular-nums text-chat-foreground-secondary">{clockTime(atMs)}</span> : null}
         </div>
         {body}
       </div>

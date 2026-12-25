@@ -207,6 +207,8 @@ describe("SshTunnelsPanel actions", () => {
   it("forwards an ad-hoc port now without inventing a spec id", async () => {
     answerList([list([])]);
     await act(async () => { render(<SshTunnelsPanel hosts={hosts} />); });
+    expect(screen.queryByTestId("ssh-tunnel-adhoc-form")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Forward a port" }));
 
     fireEvent.change(screen.getByLabelText("Tunnel label"), { target: { value: "grafana" } });
     fireEvent.change(screen.getByLabelText("Local port"), { target: { value: "3000" } });
@@ -225,6 +227,7 @@ describe("SshTunnelsPanel actions", () => {
   it("rejects an out-of-range local port inline and sends nothing", async () => {
     answerList([list([])]);
     await act(async () => { render(<SshTunnelsPanel hosts={hosts} />); });
+    fireEvent.click(screen.getByRole("button", { name: "Forward a port" }));
 
     fireEvent.change(screen.getByLabelText("Remote host"), { target: { value: "10.0.0.5" } });
     fireEvent.change(screen.getByLabelText("Remote port"), { target: { value: "3000" } });
@@ -255,6 +258,7 @@ describe("SshTunnelsPanel host selection", () => {
   it("selects the first machine that is not disabled, never hosts[0]", async () => {
     answerList([list([])]);
     await act(async () => { render(<SshTunnelsPanel hosts={[disabledHost, ...hosts]} />); });
+    fireEvent.click(screen.getByRole("button", { name: "Forward a port" }));
 
     // `SshHost` carries `disabled`, not `enabled`: the trigger must hold a usable machine, so
     // it is out of its placeholder state and the submission names that machine.
@@ -270,6 +274,7 @@ describe("SshTunnelsPanel host selection", () => {
     answerList([list([])]);
     let rendered!: ReturnType<typeof render>;
     await act(async () => { rendered = render(<SshTunnelsPanel hosts={[]} />); });
+    fireEvent.click(screen.getByRole("button", { name: "Forward a port" }));
     expect(screen.getByLabelText("Machine")).toHaveAttribute("data-placeholder");
 
     await act(async () => { rendered.rerender(<SshTunnelsPanel hosts={hosts} />); });
@@ -284,6 +289,7 @@ describe("SshTunnelsPanel host selection", () => {
     answerList([list([])]);
     let rendered!: ReturnType<typeof render>;
     await act(async () => { rendered = render(<SshTunnelsPanel hosts={hosts} />); });
+    fireEvent.click(screen.getByRole("button", { name: "Forward a port" }));
 
     await act(async () => {
       rendered.rerender(<SshTunnelsPanel hosts={[{ ...hosts[0], disabled: true }]} />);
@@ -299,6 +305,7 @@ describe("SshTunnelsPanel host selection", () => {
   it("blocks submission with validation feedback when every machine is disabled", async () => {
     answerList([list([])]);
     await act(async () => { render(<SshTunnelsPanel hosts={[{ ...hosts[0], disabled: true }]} />); });
+    fireEvent.click(screen.getByRole("button", { name: "Forward a port" }));
 
     fillForwardForm();
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Forward port" })); });

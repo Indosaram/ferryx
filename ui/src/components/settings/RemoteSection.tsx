@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { isTauri } from "@tauri-apps/api/core";
+import { Radio } from "lucide-react";
 import type { MachineFilter, MachineProjectTarget, RemoteContext } from "../../lib/machineNavigation";
 import { DEFAULT_MACHINE_LABEL, pairedHostInventory, type ReconcileReport } from "../../lib/pairedHostInventory";
 import type { PairedHostContext } from "../../lib/pairedDaemonProject";
@@ -11,13 +12,11 @@ import { hasSshTunnelCapability } from "../../lib/sshTunnels";
 import { isTailscaleProvisioned, syncTailscaleMachines, useTailscaleDiscovery, useTailscaleTargetsByHost } from "../../lib/tailscaleDiscovery";
 import { remoteHostStore, type HostEndpoint, type RemoteHostStore } from "../../state/remoteHostStore";
 import {
+  ACCOUNT_SESSION_CHANGED_EVENT,
   AccountSessionError,
   clearStoredAccountSessionToken,
-  getStoredAccountTokenOrigin,
-  logoutAccountSession,
   getConfiguredAccountOrigin,
   getStoredAccountSessionToken,
-  storeAccountOrigin,
   approveMachineRequest,
   denyMachineRequest,
   issueInstallKey,
@@ -32,9 +31,10 @@ import { adoptAccountSession, adoptAccountSessionWithReport } from "../../lib/ac
 import { getAccountEnrollmentStatus, getAgentIntegration, toIpcError, type AccountEnrollmentStatus } from "../../lib/tauri";
 import { groupMachines, type MachineGroup } from "../../lib/machineGroups";
 import { useRemoteDesktopSupported } from "../../lib/remoteDesktop";
-import { AccountSignIn } from "./AccountSignIn";
+import { SegmentedControl } from "../ui/SegmentedControl";
+import { AUTO_PAIR_KEY, readAutoPairEnabled } from "./AccountSection";
 import { AddMachineModal, type AddMachineMethod } from "./AddMachineModal";
-import { AccountBar } from "./remote/AccountBar";
+import { MicroButton, SettingsHeading } from "./primitives";
 import { AdvancedSection } from "./remote/AdvancedSection";
 import { CloudProvidersSection } from "./remote/CloudProvidersSection";
 import { DiscoveredList } from "./remote/DiscoveredList";
@@ -57,8 +57,7 @@ import {
 import { useSshActions } from "./remote/useSshActions";
 import { useSshTunnels } from "./remote/useSshTunnels";
 
-/** Stop-only setting: "off" disables automatic account pairing. Absent means on. */
-const AUTO_PAIR_KEY = "ferryx.remote.autoPairAccountMachines";
+type RemoteTab = "machines" | "access" | "cloud" | "details";
 
 /** Account-wide failures a reconciliation pass can report, in the user's terms. */
 const REPAIR_BLOCKED_COPY: Record<string, string> = {
@@ -116,6 +115,8 @@ export interface RemoteSectionProps {
   onOpenSshProject?: (hostId: string) => void;
   /** Opens a remote desktop pane for a paired host; the action shows only when RD is supported. */
   onOpenRemoteDesktop?: (hostId: string, label: string) => void;
+  /** Switches Settings to the Account section so the user can sign in or change servers. */
+  onOpenAccount?: () => void;
   store?: RemoteHostStore;
   inventory?: typeof pairedHostInventory;
   negotiate?: (context: PairedHostContext) => Promise<unknown>;
@@ -137,6 +138,7 @@ export function RemoteSection({
   onOpenProject,
   onOpenSshProject,
   onOpenRemoteDesktop,
+  onOpenAccount,
   store = remoteHostStore,
   inventory = pairedHostInventory,
   negotiate = defaultNegotiate,
@@ -148,8 +150,6 @@ export function RemoteSection({
 }: RemoteSectionProps) {
   const [configuredOrigin, setConfiguredOrigin] = useState(() => accountOriginResolver());
   const accountOrigin = accountOriginProp ?? configuredOrigin;
-  const [accountOriginDraft, setAccountOriginDraft] = useState(accountOrigin);
-  const [accountOriginError, setAccountOriginError] = useState<string | null>(null);
   const remoteDesktopSupported = useRemoteDesktopSupported();
   // Declared first: the account-list effect below reports failures through this setter, so it
   // must exist before that effect is created (a later binding would be a TDZ error on render).
@@ -172,20 +172,40 @@ export function RemoteSection({
     }
   }, [accountSessionTokenProp]);
 
+  const [accountMachines, setAccountMachines] = useState<AccountMachineView[]>([]);
+  const [cloudRefreshSignal, setCloudRefreshSignal] = useState(0);
+  const [deletingCloudName, setDeletingCloudName] = useState<string | null>(null);
+  // Monotonic id of the newest account-machine list request. A response is applied only while
+  // it is still the newest, so a sign-out or origin switch mid-request cannot repopulate the list.
+  const machinesRequestRef = useRef(0);
+
+  useEffect(() => {
+    const syncSession = () => {
+      const nextOrigin = accountOriginProp ?? accountOriginResolver();
+      const nextToken = getStoredAccountSessionToken(nextOrigin);
+      if (accountOriginProp === undefined) setConfiguredOrigin(nextOrigin);
+      if (accountSessionTokenProp === undefined || nextToken === null) {
+        if (nextToken === null) {
+          machinesRequestRef.current += 1;
+          setAccountMachines([]);
+        }
+        setAccountToken(nextToken);
+      }
+    };
+    window.addEventListener(ACCOUNT_SESSION_CHANGED_EVENT, syncSession);
+    window.addEventListener("storage", syncSession);
+    return () => {
+      window.removeEventListener(ACCOUNT_SESSION_CHANGED_EVENT, syncSession);
+      window.removeEventListener("storage", syncSession);
+    };
+  }, [accountOriginProp, accountOriginResolver, accountSessionTokenProp]);
+
   const onAccountSessionChangeRef = useRef(onAccountSessionChange);
   onAccountSessionChangeRef.current = onAccountSessionChange;
 
   useEffect(() => {
     onAccountSessionChangeRef.current?.(accountToken, accountOrigin);
   }, [accountToken, accountOrigin]);
-
-  const [accountMachines, setAccountMachines] = useState<AccountMachineView[]>([]);
-  const [accountMachinesLoading, setAccountMachinesLoading] = useState(false);
-  const [cloudRefreshSignal, setCloudRefreshSignal] = useState(0);
-  const [deletingCloudName, setDeletingCloudName] = useState<string | null>(null);
-  // Monotonic id of the newest account-machine list request. A response is applied only while
-  // it is still the newest, so a sign-out or origin switch mid-request cannot repopulate the list.
-  const machinesRequestRef = useRef(0);
 
   useEffect(() => {
     const requestId = ++machinesRequestRef.current;
@@ -194,7 +214,6 @@ export function RemoteSection({
       return;
     }
     let active = true;
-    setAccountMachinesLoading(true);
     listMachines(accountOrigin, accountToken)
       .then((machines) => {
         if (!active || requestId !== machinesRequestRef.current) return;
@@ -211,9 +230,6 @@ export function RemoteSection({
         }
         const message = accountErrorMessage(err);
         if (message !== null) setActionError(message);
-      })
-      .finally(() => {
-        if (active) setAccountMachinesLoading(false);
       });
     return () => {
       active = false;
@@ -268,70 +284,36 @@ export function RemoteSection({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [accountToken, accountOrigin]);
 
-  const forgetAccountSession = () => {
-    void adoptAccountSession(accountOrigin, null);
-  };
-  // Sign-out, an origin switch and a rejected token all end here, so the daemon is always told
-  // to stop using a session that is going away.
+  // A rejected token or session reset ends here, so the daemon is always told to stop using it.
   const endAccountSession = () => {
+    machinesRequestRef.current += 1;
     clearStoredAccountSessionToken();
     setAccountToken(null);
     setAccountMachines([]);
     setPendingRequests([]);
-    forgetAccountSession();
+    void adoptAccountSession(accountOrigin, null);
   };
-  const handleSignOut = () => {
-    if (accountToken) {
-      const issuerOrigin = getStoredAccountTokenOrigin() || accountOrigin;
-      void logoutAccountSession(issuerOrigin, accountToken);
-    }
-    endAccountSession();
-  };
-  // Stop-only setting: absent means on, and only an explicit off stops pairing. The storage
-  // event does not fire in the tab that wrote it, so the setting lives in React state seeded
-  // from storage once; other tabs still converge through the storage listener.
-  const [autoPair, setAutoPairState] = useState(() => window.localStorage.getItem(AUTO_PAIR_KEY) !== "off");
+  const [autoPair, setAutoPairState] = useState(readAutoPairEnabled);
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
-      if (event.key === AUTO_PAIR_KEY) setAutoPairState(window.localStorage.getItem(AUTO_PAIR_KEY) !== "off");
+      if (event.key === AUTO_PAIR_KEY) setAutoPairState(readAutoPairEnabled());
     };
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
   }, []);
-  const setAutoPair = (enabled: boolean) => {
-    if (enabled) window.localStorage.removeItem(AUTO_PAIR_KEY);
-    else window.localStorage.setItem(AUTO_PAIR_KEY, "off");
-    setAutoPairState(enabled);
-  };
   useEffect(() => {
     if (!accountToken || !autoPair) return;
     void adoptAccountSession(accountOrigin, accountToken);
   }, [accountToken, accountOrigin, autoPair]);
 
-  const handleUseAccountOrigin = () => {
-    let next: URL;
-    try {
-      next = new URL(accountOriginDraft.trim());
-    } catch {
-      setAccountOriginError("Enter an HTTPS account server URL.");
-      return;
-    }
-    const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(next.hostname);
-    if ((next.protocol !== "https:" && !(next.protocol === "http:" && loopback)) || next.username || next.password || next.pathname !== "/" || next.search || next.hash) {
-      setAccountOriginError("Use an HTTPS server origin without a path or credentials (HTTP is allowed only on this machine).");
-      return;
-    }
-    const origin = next.origin;
-    setAccountOriginError(null);
-    if (origin === accountOrigin) return;
-    storeAccountOrigin(origin);
-    endAccountSession();
-    setActionError(null);
-    setConfiguredOrigin(origin);
-  };
   const [context] = useState<RemoteContext>(
     initialContext ?? { page: "machines", filter: legacySsh ? "ssh" : "all" },
   );
+  const [activeTab, setActiveTab] = useState<RemoteTab>(() => {
+    if (context.page === "access") return "access";
+    if (context.page === "details") return "details";
+    return "machines";
+  });
   // A deep link may scope the list to SSH machines. The scope is a dismissible view, never a
   // trap: the pill below the header clears it back to every machine.
   const [machineFilter, setMachineFilter] = useState<MachineFilter>(context.filter);
@@ -419,12 +401,13 @@ export function RemoteSection({
   // Details button, or its "More actions" trigger when the drawer was opened from that menu.
   const [drawerKey, setDrawerKey] = useState<string | null>(null);
 
-  // One tunnel read for the whole section. The panel renders this snapshot and the drawer
-  // editor saves into it, so opening a drawer costs no second `cmd_ssh_tunnel_list`.
-  // A known-absent capability leaves the hook disabled, so an older daemon sees no tunnel
-  // command at all; an unknown one reads once, which is what the panel always did on mount.
+  // One tunnel read for the whole section. Only active on the Machines tab or when an SSH drawer
+  // is open, so other tabs never poll tunnel state they are not rendering.
   const tunnelSource = useSshTunnels({
-    enabled: isTauri() && (daemonCapabilities == null || hasSshTunnelCapability(daemonCapabilities)),
+    enabled:
+      isTauri() &&
+      (activeTab === "machines" || drawerKey !== null) &&
+      (daemonCapabilities == null || hasSshTunnelCapability(daemonCapabilities)),
   });
 
   const {
@@ -911,124 +894,151 @@ export function RemoteSection({
   }
 
   return (
-    <section aria-label="Remote" className="space-y-6">
-      <h1 className="text-xl font-semibold">Remote</h1>
+    <section aria-label="Remote">
+      <SettingsHeading
+        icon={<Radio />}
+        title="Remote"
+        description="Connect to remote machines and control which devices can reach this computer."
+      />
 
       {!accountToken ? (
-        <AccountSignIn
-          key={accountOrigin}
-          origin={accountOrigin}
-          onSignIn={(tok) => { if (getConfiguredAccountOrigin() === accountOrigin) setAccountToken(tok); }}
-        />
-      ) : (
-        <AccountBar
-          accountOrigin={accountOrigin}
-          showNoMachinesHint={accountMachines.length === 0 && !accountMachinesLoading}
-          onSignOut={handleSignOut}
-        />
-      )}
-
-      {accountToken && pendingRequests.length > 0 ? (
-        <section aria-label="Machines waiting for approval" className="space-y-2">
-          <h2 className="text-[13px] font-medium text-foreground">Waiting for approval</h2>
-          {pendingRequests.map((request) => (
-            <MachineApprovalCard
-              key={request.requestId}
-              request={request}
-              autoFocus={false}
-              onApprove={() => handleApproveMachineRequest(request.requestId, request.userCode)}
-              onDeny={() => handleDenyMachineRequest(request.requestId, request.userCode)}
-              onDecided={() => {
-                if (accountToken) void refreshPendingRequests(accountToken, accountOrigin);
-              }}
-            />
-          ))}
-        </section>
-      ) : null}
-
-      {machineFilter === "ssh" ? (
-        <div className="flex flex-wrap items-center gap-2">
-          <span
-            data-testid="remote-machine-filter-pill"
-            className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/40 py-0.5 pl-2.5 pr-1 text-[12px] text-muted-foreground"
-          >
-            Showing SSH machines
-            <button
-              type="button"
-              aria-label="Show all machines"
-              className="rounded-full px-1.5 py-0.5 font-medium text-foreground hover:bg-accent"
-              onClick={() => setMachineFilter("all")}
-            >
-              Show all
-            </button>
+        <div
+          data-testid="remote-signed-out-notice"
+          className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-border bg-panel/70 px-4 py-2.5 text-[12px] text-muted-foreground"
+        >
+          <span className="min-w-0 flex-1">
+            Not signed in. SSH machines still work; sign in under{" "}
+            <span className="font-medium text-foreground">Account</span> to auto-pair computers and connect from your phone.
           </span>
+          {onOpenAccount ? (
+            <MicroButton type="button" variant="outline" onClick={onOpenAccount}>
+              Sign in
+            </MicroButton>
+          ) : null}
         </div>
       ) : null}
 
-      <MachineList
-        total={total}
-        shown={shown}
-        searchQuery={searchQuery}
-        actionError={drawerContent ? null : actionError}
-        signedIn={Boolean(accountToken)}
-        onSearchChange={setSearchQuery}
-        onAddMachine={() => openAddMachine()}
-        onRefresh={handleRefreshAll}
-        cloudRefreshSignal={cloudRefreshSignal}
-        onDeleteCloudMachine={handleDeleteCloudMachine}
-        deletingCloudName={deletingCloudName}
-        staleMachines={machineFilter !== "ssh" && staleGroups.length > 0 ? (
-          <StaleMachineGroup
-            count={staleGroups.length}
-            defaultOpen={staleGroups.some((group) => groupItems(group).some((item) => selectedKey === `${item.kind}:${item.id}`))}
-          >
-            {staleGroups.map(renderGroup)}
-          </StaleMachineGroup>
+      <SegmentedControl<RemoteTab>
+        label="Remote sections"
+        value={activeTab}
+        onChange={setActiveTab}
+        options={[
+          {
+            value: "machines",
+            label: "Machines",
+            count: accountToken && pendingRequests.length > 0 ? pendingRequests.length : undefined,
+            countTestId: "remote-pending-count",
+          },
+          { value: "access", label: "This machine" },
+          { value: "cloud", label: "Cloud" },
+          { value: "details", label: "Advanced" },
+        ]}
+      />
+
+      <div className="pt-5">
+        {activeTab === "machines" ? (
+          <div className="space-y-7">
+            {accountToken && pendingRequests.length > 0 ? (
+              <section aria-label="Machines waiting for approval" className="space-y-2">
+                <h2 className="px-1 text-[12.5px] font-semibold text-foreground">Waiting for approval</h2>
+                {pendingRequests.map((request) => (
+                  <MachineApprovalCard
+                    key={request.requestId}
+                    request={request}
+                    autoFocus={false}
+                    onApprove={() => handleApproveMachineRequest(request.requestId, request.userCode)}
+                    onDeny={() => handleDenyMachineRequest(request.requestId, request.userCode)}
+                    onDecided={() => {
+                      if (accountToken) void refreshPendingRequests(accountToken, accountOrigin);
+                    }}
+                  />
+                ))}
+              </section>
+            ) : null}
+
+            {machineFilter === "ssh" ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  data-testid="remote-machine-filter-pill"
+                  className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/40 py-0.5 pl-2.5 pr-1 text-[12px] text-muted-foreground"
+                >
+                  Showing SSH machines
+                  <button
+                    type="button"
+                    aria-label="Show all machines"
+                    className="rounded-full px-1.5 py-0.5 font-medium text-foreground hover:bg-accent"
+                    onClick={() => setMachineFilter("all")}
+                  >
+                    Show all
+                  </button>
+                </span>
+              </div>
+            ) : null}
+
+            <MachineList
+              total={total}
+              shown={shown}
+              searchQuery={searchQuery}
+              actionError={drawerContent ? null : actionError}
+              signedIn={Boolean(accountToken)}
+              onSearchChange={setSearchQuery}
+              onAddMachine={() => openAddMachine()}
+              onRefresh={handleRefreshAll}
+              cloudRefreshSignal={cloudRefreshSignal}
+              onDeleteCloudMachine={handleDeleteCloudMachine}
+              deletingCloudName={deletingCloudName}
+              staleMachines={machineFilter !== "ssh" && staleGroups.length > 0 ? (
+                <StaleMachineGroup
+                  count={staleGroups.length}
+                  defaultOpen={staleGroups.some((group) => groupItems(group).some((item) => selectedKey === `${item.kind}:${item.id}`))}
+                >
+                  {staleGroups.map(renderGroup)}
+                </StaleMachineGroup>
+              ) : null}
+            >
+              {machineFilter === "ssh"
+                ? filteredSshItems.map((item) => item.kind === "ssh" ? renderSshRow(item.host) : null)
+                : activeGroups.map(renderGroup)}
+            </MachineList>
+
+            <DiscoveredList
+              hosts={discovered}
+              banner={discoveryBanner}
+              refreshing={tailscaleState.refreshing}
+              // Setup is per machine: it opens that host's drawer, where the failed step and its own
+              // Retry live. Re-running discovery for the whole tailnet would not help this peer.
+              onSetUp={(host) => openDrawer(`ssh:${host.id}`)}
+              onRetryDiscovery={retryTailscale}
+              onDetails={(hostId) => openDrawer(`ssh:${hostId}`)}
+              detailsRef={(hostId) => bindDetails(`ssh:${hostId}`)}
+            />
+
+            {/* Every tunnel the daemon reports, saved and ad-hoc, in one list. The capability is the
+                section's own input, so an absent one renders nothing and asks the daemon nothing. */}
+            <SshTunnelsPanel
+              hosts={sshHosts}
+              capabilities={daemonCapabilities}
+              enabled={isTauri()}
+              snapshot={tunnelSource}
+            />
+          </div>
         ) : null}
-      >
-        {machineFilter === "ssh"
-          ? filteredSshItems.map((item) => item.kind === "ssh" ? renderSshRow(item.host) : null)
-          : activeGroups.map(renderGroup)}
-      </MachineList>
 
-      <CloudProvidersSection />
+        {activeTab === "access" ? (
+          <ThisMachineSection onOpenAdvanced={() => setActiveTab("details")} />
+        ) : null}
 
-      <DiscoveredList
-        hosts={discovered}
-        banner={discoveryBanner}
-        refreshing={tailscaleState.refreshing}
-        // Setup is per machine: it opens that host's drawer, where the failed step and its own
-        // Retry live. Re-running discovery for the whole tailnet would not help this peer.
-        onSetUp={(host) => openDrawer(`ssh:${host.id}`)}
-        onRetryDiscovery={retryTailscale}
-        onDetails={(hostId) => openDrawer(`ssh:${hostId}`)}
-        detailsRef={(hostId) => bindDetails(`ssh:${hostId}`)}
-      />
+        {activeTab === "cloud" ? (
+          <CloudProvidersSection showEmpty />
+        ) : null}
 
-      {/* Every tunnel the daemon reports, saved and ad-hoc, in one list. The capability is the
-          section's own input, so an absent one renders nothing and asks the daemon nothing. */}
-      <SshTunnelsPanel
-        hosts={sshHosts}
-        capabilities={daemonCapabilities}
-        enabled={isTauri()}
-        snapshot={tunnelSource}
-      />
-
-      <ThisMachineSection />
-
-      <AdvancedSection
-        open={context.page === "details"}
-        showAccountServer={!accountOriginProp}
-        accountOrigin={accountOrigin}
-        accountOriginDraft={accountOriginDraft}
-        accountOriginError={accountOriginError}
-        onAccountOriginDraftChange={setAccountOriginDraft}
-        onUseAccountOrigin={handleUseAccountOrigin}
-        autoPairMachines={autoPair}
-        onAutoPairMachinesChange={setAutoPair}
-        nativeStatus={state.nativeStatus}
-        migrationStatus={state.migrationStatus}
-      />
+        {activeTab === "details" ? (
+          <AdvancedSection
+            nativeStatus={state.nativeStatus}
+            migrationStatus={state.migrationStatus}
+          />
+        ) : null}
+      </div>
 
       <MachineDrawer
         content={drawerContent}
