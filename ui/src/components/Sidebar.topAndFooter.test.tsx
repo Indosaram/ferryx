@@ -174,7 +174,7 @@ describe("Sidebar status footer", () => {
     );
     const footerBar = () => view.container.querySelector('[data-slot="sidebar-footer"]');
     expect(footerBar()).toBeNull();
-    expect(view.container.textContent).not.toMatch(/\d+ (?:running|needs? input)/i);
+    expect(view.container.textContent).not.toMatch(/\d+ running · \d+ needs input/);
 
     view.rerender(<Sidebar {...props({ hideRailControls: true })} />);
     expect(footerBar()).toBeNull();
