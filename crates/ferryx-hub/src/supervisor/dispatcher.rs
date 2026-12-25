@@ -216,7 +216,7 @@ async fn join_bounded<F: std::future::Future + Unpin>(futures: Vec<F>, limit: us
     std::future::poll_fn(|cx| loop {
         live.extend(waiting.by_ref().take(limit - live.len()));
         let before = done.len();
-        live.retain_mut(|future| match std::pin::Pin::new(future).poll(cx) {
+        live.retain_mut(|future| match std::future::Future::poll(std::pin::Pin::new(future), cx) {
             std::task::Poll::Ready(output) => {
                 done.push(output);
                 false
