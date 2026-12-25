@@ -853,26 +853,19 @@ impl Telegram {
                 );
                 // No control: typing a notice reply into its pane can take long, so it waits in
                 // the queue with the turns ([`Self::run`]) and never holds up the poller.
-                let (prompt, owner_authored) = match intake(
-                    &self.pool,
-                    None,
-                    &ADAPTER,
-                    &self.owner_id,
-                    &message,
-                )
-                .await
-                {
-                    Intake::Ignored => {
-                        tracing::debug!(chat_id, private, "telegram message ignored");
-                        return done(Handled::Ignored);
-                    }
-                    Intake::Duplicate => return done(Handled::Ignored),
-                    Intake::NoticeReply => return done(Handled::NoticeReply),
-                    Intake::Turn {
-                        prompt,
-                        owner_authored,
-                    } => (prompt, owner_authored),
-                };
+                let (prompt, owner_authored) =
+                    match intake(&self.pool, None, &ADAPTER, &self.owner_id, &message).await {
+                        Intake::Ignored => {
+                            tracing::debug!(chat_id, private, "telegram message ignored");
+                            return done(Handled::Ignored);
+                        }
+                        Intake::Duplicate => return done(Handled::Ignored),
+                        Intake::NoticeReply => return done(Handled::NoticeReply),
+                        Intake::Turn {
+                            prompt,
+                            owner_authored,
+                        } => (prompt, owner_authored),
+                    };
                 let message = OwnerText {
                     chat,
                     message_id,
@@ -1009,7 +1002,11 @@ impl Telegram {
     /// Whether the message was the owner's reply to a notice and went to that notice's pane.
     async fn answered_notice(&self, message: &OwnerText) -> bool {
         // Someone else's words never reach a pane, even as a reply to a notice.
-        let Some(notice) = message.reply_to.as_deref().filter(|_| message.owner_authored) else {
+        let Some(notice) = message
+            .reply_to
+            .as_deref()
+            .filter(|_| message.owner_authored)
+        else {
             return false;
         };
         super::notice_reply::deliver_watch_reply(
@@ -3255,13 +3252,19 @@ pub(crate) mod stub_tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        let bound: String = sqlx::query_scalar("SELECT binding_id FROM supervisor_channel_bindings")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let bound: String =
+            sqlx::query_scalar("SELECT binding_id FROM supervisor_channel_bindings")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         let expected = ("telegram", "telegram:4242:80", Some(bound), OWNER);
         assert_eq!(
-            (admitted.0.as_str(), admitted.1.as_str(), admitted.2, admitted.3.as_str()),
+            (
+                admitted.0.as_str(),
+                admitted.1.as_str(),
+                admitted.2,
+                admitted.3.as_str()
+            ),
             expected
         );
     }
