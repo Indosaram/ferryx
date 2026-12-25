@@ -866,13 +866,11 @@ pub(super) async fn run_browser_ws_session(
             capture_res = capture_rx.recv() => {
                 // Capture halting for this browser while this socket still believes it
                 // is subscribed means its viewer slot is gone: stop consuming frames.
-                if let Ok((changed_browser, capturing)) = capture_res {
-                    if changed_browser == browser_id {
-                        if !capturing {
-                            frame_rx_opt = None;
-                        } else if session.subscription_id.is_some() && frame_rx_opt.is_none() {
-                            frame_rx_opt = backend.subscribe_shared_frames(&browser_id).await.ok();
-                        }
+                if let Some(capturing) = admission.capture_change(capture_res, &browser_id) {
+                    if !capturing {
+                        frame_rx_opt = None;
+                    } else if session.subscription_id.is_some() && frame_rx_opt.is_none() {
+                        frame_rx_opt = backend.subscribe_shared_frames(&browser_id).await.ok();
                     }
                 }
             }

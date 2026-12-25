@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 // §8.1 Binding overrides
 pub const MAX_VIEWERS_PER_BROWSER: usize = 2;
 pub const MAX_CAPTURED_BROWSERS: usize = 1;
+/// Capture transitions a subscriber may fall behind before it has to re-read the state.
+const CAPTURE_CHANNEL_CAPACITY: usize = 64;
 pub const MAX_GLOBAL_DRIVERS: usize = 1;
 
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
@@ -437,7 +439,7 @@ impl Default for AdmissionController {
 
 impl AdmissionController {
     pub fn new() -> Self {
-        let (capture_tx, _) = tokio::sync::broadcast::channel(64);
+        let (capture_tx, _) = tokio::sync::broadcast::channel(CAPTURE_CHANNEL_CAPACITY);
         let ctrl = Self {
             broker: Arc::new(DriverBroker::new()),
             viewers: Mutex::new(HashMap::new()),
@@ -498,6 +500,25 @@ impl AdmissionController {
     /// Subscribes to capture-lifecycle transitions (R4-6).
     pub fn subscribe_capture(&self) -> tokio::sync::broadcast::Receiver<(String, bool)> {
         self.capture_tx.subscribe()
+    }
+
+    /// The capture state `browser_id` changed to according to one receive on
+    /// [`subscribe_capture`](Self::subscribe_capture), or `None` when it says nothing about it.
+    /// A lagged receiver lost transitions, so it takes the current state instead.
+    pub fn capture_change(
+        &self,
+        received: Result<(String, bool), tokio::sync::broadcast::error::RecvError>,
+        browser_id: &str,
+    ) -> Option<bool> {
+        match received {
+            Ok((changed_browser, capturing)) => {
+                (changed_browser == browser_id).then_some(capturing)
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                Some(self.should_capture(browser_id))
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
+        }
     }
 
     pub fn get_device_limiter(&self, device_id: &str, now: Instant) -> Arc<DeviceRateLimiter> {
@@ -1242,11 +1263,35 @@ pub mod tests {
         let ctrl = Arc::new(AdmissionController::new());
         let mut capture_rx = ctrl.subscribe_capture();
 
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let done_rx = Arc::clone(&done);
-        let receiver = std::thread::spawn(move || {
-            let mut last_state = false;
-            let mut transitions = 0usize;
+        // Each round publishes at most 60 transitions (2 workers x 5 iterations x 6 calls) and is
+        // drained before the next one, so the receiver never depends on keeping pace to not lag.
+        const ROUNDS: usize = 8;
+        const ITERATIONS: usize = 5;
+        const _: () = assert!(2 * ITERATIONS * 6 <= CAPTURE_CHANNEL_CAPACITY);
+        let mut last_state = false;
+        let mut transitions = 0usize;
+        for _ in 0..ROUNDS {
+            let workers: Vec<_> = (0..2)
+                .map(|idx| {
+                    let ctrl = Arc::clone(&ctrl);
+                    let sub_id = format!("sub-{idx}");
+                    let dev_id = format!("dev-{idx}");
+                    let viewer_id = format!("v-{idx}");
+                    std::thread::spawn(move || {
+                        for _ in 0..ITERATIONS {
+                            let _ = ctrl.try_subscribe("b1", &sub_id, &dev_id, &viewer_id);
+                            ctrl.set_viewer_paused("b1", &sub_id, true);
+                            ctrl.set_viewer_paused("b1", &sub_id, false);
+                            ctrl.set_viewer_stalled("b1", &sub_id, true);
+                            ctrl.set_viewer_stalled("b1", &sub_id, false);
+                            ctrl.unsubscribe("b1", &sub_id);
+                        }
+                    })
+                })
+                .collect();
+            for w in workers {
+                w.join().unwrap();
+            }
             loop {
                 match capture_rx.try_recv() {
                     Ok((browser_id, capturing)) => {
@@ -1258,43 +1303,12 @@ pub mod tests {
                         last_state = capturing;
                         transitions += 1;
                     }
-                    Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
-                        if done_rx.load(std::sync::atomic::Ordering::Acquire) {
-                            break;
-                        }
-                        std::thread::yield_now();
-                    }
-                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(skipped)) => {
-                        panic!("test receiver unexpectedly lagged by {skipped} messages");
-                    }
-                    Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                    Err(error) => panic!("capture receiver failed: {error}"),
                 }
             }
-            (last_state, transitions)
-        });
-
-        let workers: Vec<_> = (0..2)
-            .map(|idx| {
-                let ctrl = Arc::clone(&ctrl);
-                let sub_id = format!("sub-{idx}");
-                let dev_id = format!("dev-{idx}");
-                let viewer_id = format!("v-{idx}");
-                std::thread::spawn(move || {
-                    for _ in 0..20 {
-                        let _ = ctrl.try_subscribe("b1", &sub_id, &dev_id, &viewer_id);
-                        ctrl.set_viewer_paused("b1", &sub_id, true);
-                        ctrl.set_viewer_paused("b1", &sub_id, false);
-                        ctrl.set_viewer_stalled("b1", &sub_id, true);
-                        ctrl.set_viewer_stalled("b1", &sub_id, false);
-                        ctrl.unsubscribe("b1", &sub_id);
-                    }
-                })
-            })
-            .collect();
-
-        for w in workers {
-            w.join().unwrap();
         }
+
         // Ensure quiescent state with zero viewers.
         ctrl.unsubscribe("b1", "sub-0");
         ctrl.unsubscribe("b1", "sub-1");
@@ -1302,9 +1316,6 @@ pub mod tests {
             !ctrl.should_capture("b1"),
             "should_capture must be false with zero viewers"
         );
-
-        done.store(true, std::sync::atomic::Ordering::Release);
-        let (last_state, transitions) = receiver.join().unwrap();
         assert!(
             transitions >= 2,
             "expected capture transitions to be observed"
@@ -1313,5 +1324,27 @@ pub mod tests {
             !last_state,
             "last observed capture_tx state must be false when quiescent with zero viewers"
         );
+    }
+
+    /// A socket that fell behind the shared capture channel must still learn that its browser
+    /// stopped, even though that transition is no longer in the channel.
+    #[tokio::test]
+    async fn a_lagged_capture_receiver_takes_the_current_state() {
+        let ctrl = AdmissionController::new();
+        ctrl.try_subscribe("b1", "sub-1", "dev-1", "v-1").unwrap();
+        let mut capture_rx = ctrl.subscribe_capture();
+        ctrl.set_viewer_paused("b1", "sub-1", true);
+        for _ in 0..CAPTURE_CHANNEL_CAPACITY {
+            ctrl.try_subscribe("b2", "sub-2", "dev-2", "v-2").unwrap();
+            ctrl.unsubscribe("b2", "sub-2");
+        }
+
+        let received = capture_rx.recv().await;
+
+        assert!(matches!(
+            received,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
+        ));
+        assert_eq!(ctrl.capture_change(received, "b1"), Some(false));
     }
 }
