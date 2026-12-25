@@ -134,6 +134,7 @@ const split = vi.hoisted(() => ({ props: null as null | {
   sessions: Record<string, import("./lib/types").TerminalSession>;
   onNewChat?: (agent: { name: string; command: string; args: string }) => Promise<void>;
   onSetPaneView?: (tabId: string, leafId: string, view: "terminal" | "chat") => void;
+  onSplitPane?: (tabId: string, leafId: string, direction: "horizontal" | "vertical", options?: { startup?: import("./lib/tauri").SpawnTerminalRequest["startup"]; agentType?: string }) => void;
   chatViewAvailable?: boolean;
   chatRemoteProject?: boolean;
   remoteHostLabel?: string;
@@ -385,6 +386,58 @@ describe("App paired desktop shell", () => {
     );
   });
 
+  it("shows connecting/opening status while a paired terminal spawns and offers Retry on failure", async () => {
+    remoteHostStore.setState(s => ({
+      ...s,
+      nativeStatus: "ready",
+      machineFeaturesEnabled: true,
+      hosts: {
+        "host-a": {
+          hostId: "host-a",
+          name: "Host A",
+          displayName: "Host A",
+          address: "127.0.0.1",
+          transport: "relay",
+          online: true,
+          authStatus: "paired",
+          grantScope: "machine",
+          generation: "1",
+          machineId: "m-1",
+        },
+      },
+    }));
+    seed([paired], paired.workspaceId);
+    await mount();
+
+    let rejectSpawn!: (error: unknown) => void;
+    native.spawnTerminalDetailed.mockImplementationOnce(
+      () => new Promise((_resolve, reject) => { rejectSpawn = reject; }),
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Select paired worktree" }));
+    });
+
+    const pendingStatus = screen.getByTestId("paired-workspace-status");
+    expect(pendingStatus).toHaveAttribute("aria-busy", "true");
+    expect(pendingStatus).toHaveTextContent("Opening terminal...");
+
+    await act(async () => {
+      rejectSpawn({ code: "TIMEOUT", message: "Relay timed out", details: {} });
+      await Promise.resolve();
+    });
+
+    const errorStatus = screen.getByTestId("paired-workspace-status");
+    expect(errorStatus).toHaveAttribute("aria-busy", "false");
+    expect(errorStatus).toHaveTextContent("Could not connect to Host A");
+    expect(errorStatus).toHaveTextContent("TIMEOUT: Relay timed out");
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Retry connection" }));
+    });
+    expect(native.spawnTerminalDetailed).toHaveBeenCalledTimes(2);
+    expect(screen.queryByTestId("paired-workspace-status")).not.toBeInTheDocument();
+  });
+
   describe("chat on paired panes", () => {
     const claude = { name: "claude", command: "claude", args: "" };
     function readyHostA() {
@@ -458,11 +511,17 @@ describe("App paired desktop shell", () => {
       await act(async () => { tips.run!("use-chat-ui"); });
       expect(toastMocks.info).toHaveBeenLastCalledWith("Chat needs Ferryx's daemon on Host A. Reopen this pane to use chat.");
 
-      // A split whose spawn has not answered has no binding yet: it is still connecting.
+      // A split whose spawn has not answered has no binding yet: it is still connecting. It runs an
+      // agent, since a plain shell has no chat to open.
       let bind!: (value: unknown) => void;
       const binding = new Promise((resolve) => { bind = resolve; });
       native.spawnTerminalDetailed.mockReturnValueOnce(binding);
-      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Split remote pane" })); });
+      await act(async () => {
+        split.props!.onSplitPane!(tab, leafOf(tab).leafId, "horizontal", {
+          startup: { kind: "agentLaunch", command: "claude", args: [] },
+          agentType: "claude",
+        });
+      });
       const pending = leafOf(tab);
       expect(pending.session.backendSessionId).toBeNull();
       await act(async () => { tips.run!("use-chat-ui"); });

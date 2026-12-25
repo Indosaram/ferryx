@@ -46,7 +46,7 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated, 
     return (
       <section aria-labelledby="remote-cloud-providers" className="space-y-2.5">
         <header className="px-1">
-          <h2 id="remote-cloud-providers" className="flex items-center gap-1.5 text-[12.5px] font-semibold text-foreground">
+          <h2 id="remote-cloud-providers" className="flex items-center gap-1.5 text-[13px] font-semibold text-foreground">
             <Cloud className="size-3.5 text-muted-foreground" />
             Cloud providers
           </h2>
@@ -54,7 +54,7 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated, 
             Configure once. Cloud tasks pick a ready provider automatically and remove disposable boxes when done.
           </p>
         </header>
-        <div className="rounded-[10px] border border-border bg-panel px-4 py-8 text-center text-[12.5px] text-muted-foreground">
+        <div className="rounded-[10px] border border-border bg-panel px-4 py-8 text-center text-[13px] text-muted-foreground">
           No cloud providers available in this environment.
         </div>
       </section>
@@ -134,7 +134,7 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated, 
     <section aria-labelledby="remote-cloud-providers" className="space-y-2.5">
       <header className="flex flex-wrap items-end justify-between gap-2 px-1">
         <div>
-          <h2 id="remote-cloud-providers" className="flex items-center gap-1.5 text-[12.5px] font-semibold text-foreground">
+          <h2 id="remote-cloud-providers" className="flex items-center gap-1.5 text-[13px] font-semibold text-foreground">
             <Cloud className="size-3.5 text-muted-foreground" />
             Cloud providers
             <span className="ml-1 font-normal tabular-nums text-muted-foreground">
@@ -234,7 +234,7 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated, 
                         onChange={(e) =>
                           setDrafts((prev) => ({ ...prev, [keyName]: e.target.value }))
                         }
-                        className="h-8 text-[12.5px]"
+                        className="h-8 text-[13px]"
                         autoComplete="off"
                       />
                     </label>

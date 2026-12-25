@@ -477,8 +477,10 @@ impl Dispatcher {
         goal: &SupervisorGoal,
         working: u64,
         cap: u64,
+        configured: u64,
     ) -> Result<(), SupervisorError> {
-        let detail = crate::lanes::guard::build_lanes_full(&goal.lane_key, working, cap);
+        let detail =
+            crate::lanes::guard::build_lanes_full(&goal.lane_key, working, cap, configured);
         crate::lanes::guard::set_queued_reason(&self.pool, &goal.lane_key, Some(&detail))
             .await
             .map_err(|error| SupervisorError::Storage(error.to_string()))?;
@@ -952,15 +954,17 @@ impl Dispatcher {
         // slot is held until the claim moves this goal to `dispatching`, where it is counted.
         let mut build_slot = None;
         if binding.provider_session_id.is_none() && binding.host_id == self.local_host_id {
-            let cap = crate::lanes::guard::GuardThresholds::from_env().build_lanes_max;
-            if cap > 0 && self.names_build(&goal, dispatch).await? {
+            let configured = crate::lanes::guard::GuardThresholds::from_env().build_lanes_max;
+            if configured > 0 && self.names_build(&goal, dispatch).await? {
+                let cap = crate::lanes::guard::build_lanes_cap(configured).await;
                 let slot = crate::lanes::guard::build_launch_slot().await;
                 let working =
                     crate::lanes::guard::working_build_lanes(&self.pool, Some(&self.local_host_id))
                         .await
                         .map_err(|error| SupervisorError::Storage(error.to_string()))?;
                 if working >= cap {
-                    self.note_build_wait(&goal, working, cap).await?;
+                    self.note_build_wait(&goal, working, cap, configured)
+                        .await?;
                     return Ok(skipped(request_id, crate::lanes::guard::BUILD_LANES_FULL));
                 }
                 build_slot = Some(slot);

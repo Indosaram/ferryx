@@ -1,5 +1,7 @@
 use super::*;
 use crate::daemon::protocol::AgentLauncher;
+#[cfg(unix)]
+use crate::test_support::{await_mhc_running, mhc_command};
 
 fn report_provider(launcher: Option<AgentLauncher>) -> AgentProviderSession {
     AgentProviderSession {
@@ -169,11 +171,9 @@ async fn server_with_mhc_owned_pane(
         .unwrap();
     // A symlink keeps `argv[0]` spelled `mhc` while the body is a real program that idles.
     let bin = tempfile::tempdir().unwrap();
-    let mhc = bin.path().join("mhc");
-    std::os::unix::fs::symlink("/bin/sleep", &mhc).unwrap();
-    let mut command = portable_pty::CommandBuilder::new(&mhc);
-    command.arg("300");
-    server.session_service().set_test_shell_command(command);
+    server
+        .session_service()
+        .set_test_shell_command(mhc_command(bin.path()));
     let session_id = server
         .handle_spawn(
             request_id,
@@ -189,6 +189,7 @@ async fn server_with_mhc_owned_pane(
         )
         .await
         .unwrap();
+    await_mhc_running(&server, &session_id).await;
     (server, repo, bin, session_id)
 }
 
@@ -495,11 +496,7 @@ async fn machine_owned_mhc_ingress_child() {
         .workspace_service
         .register_machine(project.to_str().unwrap())
         .unwrap();
-    let mhc = root.join("bin/mhc");
-    std::os::unix::fs::symlink("/bin/sleep", &mhc).unwrap();
-    let mut command = portable_pty::CommandBuilder::new(&mhc);
-    command.arg("300");
-    sessions.set_test_shell_command(command);
+    sessions.set_test_shell_command(mhc_command(&root.join("bin")));
     let session_id = sessions
         .spawn_machine(
             crate::remote::machine_protocol::CreateSessionRequest {
@@ -526,6 +523,7 @@ async fn machine_owned_mhc_ingress_child() {
         )
         .await
         .unwrap();
+    await_mhc_running(&server, &session_id).await;
     let provider_id = "01a29b8a-167e-7b31-9eb3-1950adfab473";
     let transcript = root.join(format!(
         ".omo/agent/sessions/project/2026-12-22T02-17-27-934Z_{provider_id}.jsonl"

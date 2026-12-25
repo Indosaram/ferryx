@@ -243,7 +243,7 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
     >
       {embedded ? (
         <div className="flex items-center justify-between gap-3 pb-3.5">
-          <p className="text-[12.5px] text-muted-foreground">
+          <p className="text-[13px] text-muted-foreground">
             {state ? (isRunning ? "Hosting is running." : "Hosting is stopped.") : "Loading…"}
           </p>
           {statusPill}
@@ -254,7 +254,7 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
         <div className={cn(embedded ? "py-3" : "px-4 py-3")}>
           <p
             role="alert"
-            className="break-words rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12.5px] leading-snug text-destructive"
+            className="break-words rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2 text-[13px] leading-snug text-destructive"
           >
             {hostError}
           </p>
@@ -315,7 +315,7 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
       {state && state.pending.length > 0 ? (
         <div className={cn("space-y-2.5 py-3.5", !embedded && "px-4")} data-testid="rd-host-pending-requests">
           <div className="flex items-center justify-between gap-2">
-            <h3 className="flex items-center gap-1.5 text-[12.5px] font-semibold text-status-warning">
+            <h3 className="flex items-center gap-1.5 text-[13px] font-semibold text-status-warning">
               <ShieldCheck aria-hidden="true" className="size-3.5 shrink-0" />
               <span>Pending guest requests</span>
             </h3>
@@ -327,7 +327,7 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
             {state.pending.map((req) => (
               <li
                 key={req.requestId}
-                className="flex items-center justify-between gap-2.5 rounded-lg border border-status-warning-border/30 bg-status-warning-container/40 px-3 py-2 text-[12.5px] text-foreground"
+                className="flex items-center justify-between gap-2.5 rounded-lg border border-status-warning-border/30 bg-status-warning-container/40 px-3 py-2 text-[13px] text-foreground"
               >
                 <div className="min-w-0 flex-1">
                   <span className="block truncate font-medium text-foreground">
@@ -341,7 +341,7 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
                   <MicroButton
                     type="button"
                     variant="default"
-                    className="h-9 px-3 text-[12.5px] md:h-7 md:px-2.5"
+                    className="h-9 px-3 text-[13px] md:h-7 md:px-2.5"
                     disabled={busy}
                     onClick={() => handleRespondPending(req.requestId, true)}
                   >
@@ -350,7 +350,7 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
                   <MicroButton
                     type="button"
                     variant="outline"
-                    className="h-9 border-border/80 bg-panel px-3 text-[12.5px] text-foreground/85 shadow-none transition-colors hover:border-destructive/30 hover:bg-destructive/10 hover:text-destructive md:h-7 md:px-2.5"
+                    className="h-9 border-border/80 bg-panel px-3 text-[13px] text-foreground/85 shadow-none transition-colors hover:border-destructive/30 hover:bg-destructive/10 hover:text-destructive md:h-7 md:px-2.5"
                     disabled={busy}
                     onClick={() => handleRespondPending(req.requestId, false)}
                   >
@@ -366,7 +366,7 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
       {state && state.sessions.length > 0 ? (
         <div className={cn("space-y-2.5 py-3.5", !embedded && "px-4")}>
           <div className="flex items-center justify-between gap-2">
-            <h3 className="flex items-center gap-1.5 text-[12.5px] font-semibold text-foreground">
+            <h3 className="flex items-center gap-1.5 text-[13px] font-semibold text-foreground">
               <Users aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
               <span>Active sessions</span>
             </h3>
@@ -378,7 +378,7 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
             {state.sessions.map((session) => (
               <li
                 key={session.sessionId}
-                className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/60 px-3 py-2 text-[12.5px] text-foreground"
+                className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/60 px-3 py-2 text-[13px] text-foreground"
               >
                 <span className="flex min-w-0 items-center gap-2">
                   <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-status-success" />
@@ -396,7 +396,7 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
       {!hideTrustedDevices ? (
         <div className={cn("space-y-2.5", embedded ? "pt-3.5" : "px-4 py-3.5")} data-testid="rd-host-trusted-devices">
           <div className="flex items-center justify-between gap-2">
-            <h3 className="flex items-center gap-1.5 text-[12.5px] font-semibold text-foreground">
+            <h3 className="flex items-center gap-1.5 text-[13px] font-semibold text-foreground">
               <Laptop aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
               <span>Trusted devices</span>
             </h3>
@@ -411,13 +411,13 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
               {devices.map((device) => (
                 <li
                   key={device.id}
-                  className="flex items-center justify-between gap-2.5 rounded-lg border border-border/60 bg-background/60 px-3 py-2 text-[12.5px] text-foreground transition-colors hover:border-border/80 hover:bg-background/80"
+                  className="flex items-center justify-between gap-2.5 rounded-lg border border-border/60 bg-background/60 px-3 py-2 text-[13px] text-foreground transition-colors hover:border-border/80 hover:bg-background/80"
                 >
                   <span className="truncate font-medium">{device.name}</span>
                   <MicroButton
                     type="button"
                     variant="outline"
-                    className="h-9 shrink-0 border-border/70 bg-panel px-2.5 text-[12.5px] text-foreground/85 shadow-none transition-colors hover:border-destructive/30 hover:bg-destructive/10 hover:text-destructive md:h-7"
+                    className="h-9 shrink-0 border-border/70 bg-panel px-2.5 text-[13px] text-foreground/85 shadow-none transition-colors hover:border-destructive/30 hover:bg-destructive/10 hover:text-destructive md:h-7"
                     disabled={busy}
                     aria-label={`Revoke ${device.name}`}
                     onClick={() => handleRevokeDevice(device.id)}
@@ -428,7 +428,7 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
               ))}
             </ul>
           ) : (
-            <p className="text-[12.5px] text-muted-foreground">No trusted devices yet.</p>
+            <p className="text-[13px] text-muted-foreground">No trusted devices yet.</p>
           )}
         </div>
       ) : null}
@@ -447,7 +447,7 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
     <section aria-labelledby="remote-desktop-host" data-testid="remote-desktop-host-section" className="space-y-2">
       <div className="flex items-end justify-between gap-3 px-1">
         <div className="min-w-0">
-          <h2 id="remote-desktop-host" className="text-[12.5px] font-semibold text-foreground">
+          <h2 id="remote-desktop-host" className="text-[13px] font-semibold text-foreground">
             Remote desktop host
           </h2>
           <p className="mt-0.5 text-[12px] text-muted-foreground">

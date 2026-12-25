@@ -77,6 +77,7 @@ describe("RemoteSection Sign-out & Auth Error Handling", () => {
     });
 
     expect(screen.getByTestId("remote-signed-out-notice")).toBeInTheDocument();
+    expect(screen.getByTestId("remote-signed-out-notice")).not.toHaveAttribute("role", "alert");
     expect(accountSessionModule.getStoredAccountSessionToken(customOrigin)).toBeNull();
   });
 
@@ -146,6 +147,8 @@ describe("RemoteSection Sign-out & Auth Error Handling", () => {
     await waitFor(() => {
       expect(accountSessionModule.getStoredAccountSessionToken(customOrigin)).toBeNull();
     });
+    expect(screen.getByTestId("remote-signed-out-notice")).toHaveAttribute("role", "alert");
+    expect(screen.getByTestId("remote-signed-out-notice")).toHaveTextContent(/session expired/i);
   });
 
   it("tells the daemon to drop a session the account server rejected", async () => {
@@ -195,5 +198,7 @@ describe("RemoteSection Sign-out & Auth Error Handling", () => {
       });
     });
     expect(accountSessionModule.getStoredAccountSessionToken(customOrigin)).toBeNull();
+    expect(screen.getByTestId("remote-signed-out-notice")).toHaveAttribute("role", "alert");
+    expect(screen.getByTestId("remote-signed-out-notice")).toHaveTextContent(/session expired/i);
   });
 });

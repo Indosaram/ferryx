@@ -1302,7 +1302,10 @@ impl FleetTransport for DaemonTransport {
                 own_host_id: events.reference_host_id.clone(),
                 frames: text_frames(events),
             }),
-            Err(error) => Err(attach_error(error.code, &host.relay_origin)),
+            Err(error) => Err(attach_error(
+                error.code,
+                &super::home_route::dial_origin(Some(&host.host_id), &host.relay_origin).origin,
+            )),
         }
     }
 }

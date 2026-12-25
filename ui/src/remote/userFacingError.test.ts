@@ -54,6 +54,7 @@ describe("userFacingError", () => {
   it("blames the relay, not the computer, for allocation failures", () => {
     expect(userFacingCode(new Coded("RELAY_TIMEOUT", "allocation timed out"))).toBe("RELAY_TIMEOUT");
     expect(userFacingCode(new Coded("RELAY_UNREACHABLE", "could not reach the relay"))).toBe("RELAY_UNREACHABLE");
+    expect(userFacingCode(new Coded("ACCOUNT_UNAVAILABLE", "no control relay", 503))).toBe("ACCOUNT_UNAVAILABLE");
   });
 
   it("keeps an occupancy refusal distinguishable from an expired session", () => {

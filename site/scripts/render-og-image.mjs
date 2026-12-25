@@ -16,14 +16,13 @@ const state = await view.evaluate(`(async () => {
     img.complete ? null : new Promise((r) => { img.onload = img.onerror = r; })));
   return {
     inter: document.fonts.check('600 76px "Inter"'),
-    mono: document.fonts.check('18px "JetBrains Mono"'),
     icon: [...document.images].every((img) => img.naturalWidth > 0),
     overflowX: document.documentElement.scrollWidth > 1200,
     overflowY: document.documentElement.scrollHeight > 630,
   };
 })()`);
 
-if (!state.inter || !state.mono || !state.icon) {
+if (!state.inter || !state.icon) {
   throw new Error(`OG render assets not ready: ${JSON.stringify(state)}`);
 }
 if (state.overflowX || state.overflowY) {
@@ -34,7 +33,7 @@ if (state.overflowX || state.overflowY) {
 const shot = await view.screenshot();
 const png = await new Bun.Image(await shot.arrayBuffer())
   .resize(1200, 630, { fit: "fill" })
-  .png({ palette: true, compressionLevel: 9 })
+  .png({ compressionLevel: 9 })
   .bytes();
 await Bun.write(outPath, png);
 console.log(`wrote ${outPath} (${png.byteLength} bytes)`, state);

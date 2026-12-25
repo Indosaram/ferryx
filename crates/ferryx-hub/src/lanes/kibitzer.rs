@@ -193,21 +193,25 @@ pub trait ModelTurn: Send + Sync {
     /// Typed turn for the supervisor judge. A backend that can name its failure (the retained
     /// mhc supervisor) returns [`TurnFault::Supervisor`](crate::meta::mhc_fault::TurnFault) and
     /// honors `context`; the default runs [`Self::complete`] and reports a legacy error.
+    ///
+    /// `deadline` bounds the whole call. It is the callee's to enforce: a caller that drops the
+    /// turn at its own timeout looks like a cancellation to the engine, and the failure is lost.
     async fn complete_typed(
         &self,
         prompt: &str,
         context: crate::meta::mhc_fault::TurnContext,
+        deadline: Option<std::time::Duration>,
     ) -> std::result::Result<String, crate::meta::mhc_fault::TurnFault> {
+        use crate::meta::mhc_fault::TurnFault;
         let _ = context;
-        self.complete(prompt)
-            .await
-            .map_err(crate::meta::mhc_fault::TurnFault::Other)
-    }
-
-    /// True when the backend bounds its own turns and reports a typed timeout, so a caller
-    /// must not cut the turn short with its own deadline (the retained mhc supervisor).
-    fn owns_deadline(&self) -> bool {
-        false
+        let turn = self.complete(prompt);
+        match deadline {
+            Some(limit) => tokio::time::timeout(limit, turn)
+                .await
+                .map_err(|_| TurnFault::TimedOut)?,
+            None => turn.await,
+        }
+        .map_err(TurnFault::Other)
     }
 
     /// True only for the retained mhc supervisor engine. The judge then skips the

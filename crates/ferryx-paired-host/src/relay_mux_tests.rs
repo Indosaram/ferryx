@@ -28,7 +28,7 @@ async fn concurrent_callers_coalesce_into_a_single_dial() {
                 dials.fetch_add(1, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(40)).await;
                 let (mux, _srv) = make_mux_pair().await;
-                Ok((mux, AttachPath::Relay))
+                Ok((mux, AttachPath::Relay.into()))
             })
             .await
             .unwrap();
@@ -119,7 +119,7 @@ async fn transient_legacy_pin_expires_and_the_mux_is_dialed_again() {
 
     let (mux, _srv) = make_mux_pair().await;
     let second = open_channel_in(&registry, key.clone(), true, || async move {
-        Ok((mux, AttachPath::Relay))
+        Ok((mux, AttachPath::Relay.into()))
     })
     .await
     .unwrap();
@@ -165,7 +165,7 @@ async fn unsupported_host_caches_legacy_fallback_without_redialing() {
                 .unwrap();
         let (client_secure, _) = init.connect(client_io).await.unwrap();
         match handshake_stream(client_secure).await {
-            Ok(mux) => Ok((mux, AttachPath::Relay)),
+            Ok(mux) => Ok((mux, AttachPath::Relay.into())),
             Err(err) => Err(Ok(err)),
         }
     })
@@ -196,7 +196,7 @@ async fn dead_mux_is_evicted_and_redialed_on_next_open() {
     let mux1_ref = Arc::clone(&mux1);
     let res1 = open_channel_in(&registry, key.clone(), true, || async {
         dials.fetch_add(1, Ordering::SeqCst);
-        Ok((mux1, AttachPath::SshForward))
+        Ok((mux1, AttachPath::SshForward.into()))
     })
     .await
     .unwrap();
@@ -215,7 +215,7 @@ async fn dead_mux_is_evicted_and_redialed_on_next_open() {
     let (mux2, _srv2) = make_mux_pair().await;
     let res2 = open_channel_in(&registry, key, true, || async {
         dials.fetch_add(1, Ordering::SeqCst);
-        Ok((mux2, AttachPath::Relay))
+        Ok((mux2, AttachPath::Relay.into()))
     })
     .await
     .unwrap();
@@ -241,7 +241,7 @@ async fn relay_mux_promotes_after_cooldown_without_dropping_existing_streams() {
 
     let (relay_mux, _relay_srv) = make_mux_pair().await;
     let first = open_channel_in_at(&registry, key.clone(), true, t0, || async move {
-        Ok((relay_mux, AttachPath::Relay))
+        Ok((relay_mux, AttachPath::Relay.into()))
     })
     .await
     .unwrap();
@@ -310,7 +310,7 @@ async fn concurrent_calls_during_inflight_promotion_launch_only_one_dial_and_ser
 
     let (relay_mux, _relay_srv) = make_mux_pair().await;
     let _ = open_channel_in_at(&registry, key.clone(), true, t0, || async move {
-        Ok((relay_mux, AttachPath::Relay))
+        Ok((relay_mux, AttachPath::Relay.into()))
     })
     .await
     .unwrap();
@@ -398,7 +398,7 @@ async fn failed_promotion_keeps_relay_mux_intact_and_backs_off() {
     let (relay_mux, _relay_srv) = make_mux_pair().await;
     let relay_ref = Arc::clone(&relay_mux);
     let _ = open_channel_in_at(&registry, key.clone(), true, t0, || async move {
-        Ok((relay_mux, AttachPath::Relay))
+        Ok((relay_mux, AttachPath::Relay.into()))
     })
     .await
     .unwrap();
@@ -468,7 +468,7 @@ async fn non_relay_live_mux_never_triggers_promotion() {
         };
         let (mux, _srv) = make_mux_pair().await;
         let _ = open_channel_in_at(&registry, key.clone(), true, t0, || async move {
-            Ok((mux, path))
+            Ok((mux, path.into()))
         })
         .await
         .unwrap();
@@ -491,7 +491,7 @@ async fn eviction_during_inflight_promotion_discards_stale_promoted_mux() {
     // Case 1: evict_generation while promotion is in flight leaves `live` empty.
     let (relay1, _srv1) = make_mux_pair().await;
     let _ = open_channel_in_at(&registry, key.clone(), true, t0, || async move {
-        Ok((relay1, AttachPath::Relay))
+        Ok((relay1, AttachPath::Relay.into()))
     })
     .await
     .unwrap();
@@ -512,7 +512,7 @@ async fn eviction_during_inflight_promotion_discards_stale_promoted_mux() {
     // flight must still reject the stale promotion dial (slot id guard).
     let (relay2, _srv2) = make_mux_pair().await;
     let _ = open_channel_in_at(&registry, key.clone(), true, t1, || async move {
-        Ok((relay2, AttachPath::Relay))
+        Ok((relay2, AttachPath::Relay.into()))
     })
     .await
     .unwrap();
@@ -522,7 +522,7 @@ async fn eviction_during_inflight_promotion_discards_stale_promoted_mux() {
     let (relay3, _srv3) = make_mux_pair().await;
     let relay3_ref = Arc::clone(&relay3);
     let _ = open_channel_in_at(&registry, key.clone(), true, t2, || async move {
-        Ok((relay3, AttachPath::Relay))
+        Ok((relay3, AttachPath::Relay.into()))
     })
     .await
     .unwrap();
@@ -558,7 +558,7 @@ async fn dropped_promotion_permit_clears_inflight_and_backs_off() {
     let (relay_mux, _relay_srv) = make_mux_pair().await;
     let relay_ref = Arc::clone(&relay_mux);
     let _ = open_channel_in_at(&registry, key.clone(), true, t0, || async move {
-        Ok((relay_mux, AttachPath::Relay))
+        Ok((relay_mux, AttachPath::Relay.into()))
     })
     .await
     .unwrap();
@@ -587,7 +587,7 @@ async fn clear_promote_backoff_allows_immediate_retry_after_network_change() {
 
     let (relay_mux, _relay_srv) = make_mux_pair().await;
     let _ = open_channel_in_at(&registry, key.clone(), true, t0, || async move {
-        Ok((relay_mux, AttachPath::Relay))
+        Ok((relay_mux, AttachPath::Relay.into()))
     })
     .await
     .unwrap();
@@ -619,7 +619,7 @@ async fn ssh_forward_mux_promotes_directly_when_direct_route_publishes() {
     let (ssh_mux, _ssh_srv) = make_mux_pair().await;
     let ssh_ref = Arc::clone(&ssh_mux);
     let _ = open_channel_in_at(&registry, key.clone(), true, t0, || async move {
-        Ok((ssh_mux, AttachPath::SshForward))
+        Ok((ssh_mux, AttachPath::SshForward.into()))
     })
     .await
     .unwrap();
@@ -663,7 +663,7 @@ async fn evict_generation_if_dead_preserves_live_mux_and_evicts_dead_mux() {
     let (mux, _srv) = make_mux_pair().await;
     let mux_ref = Arc::clone(&mux);
     let _ = open_channel_in(&registry, key.clone(), true, || async move {
-        Ok((mux, AttachPath::Direct))
+        Ok((mux, AttachPath::Direct.into()))
     })
     .await
     .unwrap();
@@ -698,7 +698,7 @@ async fn evict_direct_for_host_only_drops_direct_mux_leaving_ssh_and_relay() {
     let (direct_mux, _srv1) = make_mux_pair().await;
     let direct_ref = Arc::clone(&direct_mux);
     let _ = open_channel_in(&registry, key_direct.clone(), true, || async move {
-        Ok((direct_mux, AttachPath::Direct))
+        Ok((direct_mux, AttachPath::Direct.into()))
     })
     .await
     .unwrap();
@@ -706,7 +706,7 @@ async fn evict_direct_for_host_only_drops_direct_mux_leaving_ssh_and_relay() {
     let (ssh_mux, _srv2) = make_mux_pair().await;
     let ssh_ref = Arc::clone(&ssh_mux);
     let _ = open_channel_in(&registry, key_ssh.clone(), true, || async move {
-        Ok((ssh_mux, AttachPath::SshForward))
+        Ok((ssh_mux, AttachPath::SshForward.into()))
     })
     .await
     .unwrap();
@@ -728,11 +728,16 @@ async fn evict_dead_slot_requires_exact_slot_id_and_returns_recorded_direct_epoc
         generation: 1,
     };
 
+    let direct_via = |epoch| DialedVia {
+        direct_epoch: Some(epoch),
+        ..AttachPath::Direct.into()
+    };
+
     let (mux1, _srv1) = make_mux_pair().await;
     let mux1_ref = Arc::clone(&mux1);
     let OpenChannelOutcome::Stream { slot_id: slot1, .. } =
-        open_channel_in_inner_epoch(&registry, key.clone(), true, None, || async move {
-            Ok((mux1, AttachPath::Direct, Some(10)))
+        open_channel_in(&registry, key.clone(), true, || async move {
+            Ok((mux1, direct_via(10)))
         })
         .await
         .unwrap()
@@ -762,8 +767,8 @@ async fn evict_dead_slot_requires_exact_slot_id_and_returns_recorded_direct_epoc
     let (mux2, _srv2) = make_mux_pair().await;
     let mux2_ref = Arc::clone(&mux2);
     let OpenChannelOutcome::Stream { slot_id: slot2, .. } =
-        open_channel_in_inner_epoch(&registry, key.clone(), true, None, || async move {
-            Ok((mux2, AttachPath::Direct, Some(20)))
+        open_channel_in(&registry, key.clone(), true, || async move {
+            Ok((mux2, direct_via(20)))
         })
         .await
         .unwrap()
@@ -782,4 +787,157 @@ async fn evict_dead_slot_requires_exact_slot_id_and_returns_recorded_direct_epoc
         evict_dead_slot_in(&registry, &key.host_id, key.generation, slot2),
         Some(Some(20))
     );
+}
+
+#[tokio::test]
+async fn detached_dial_survives_leader_timeout_and_delivers_mux_to_waiter() {
+    let registry = Arc::new(Mutex::new(Registry::new()));
+    let dials = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let key = MuxKey {
+        host_id: "host-detached-dial".into(),
+        generation: 1,
+    };
+
+    // Leader starts the shared single-flight dial but times out after 20 ms.
+    let leader_result = tokio::time::timeout(
+        Duration::from_millis(20),
+        open_channel_detached_in(
+            RegistryRef::Local(Arc::clone(&registry)),
+            key.clone(),
+            true,
+            None,
+            {
+                let dials = Arc::clone(&dials);
+                let started = Arc::clone(&started);
+                let release = Arc::clone(&release);
+                move || async move {
+                    dials.fetch_add(1, Ordering::SeqCst);
+                    started.notify_one();
+                    release.notified().await;
+                    let (mux, _srv) = make_mux_pair().await;
+                    Ok((mux, AttachPath::Relay.into()))
+                }
+            },
+        ),
+    )
+    .await;
+    assert!(
+        leader_result.is_err(),
+        "leader must time out on its own wait"
+    );
+    assert_eq!(dials.load(Ordering::SeqCst), 1);
+
+    // Waiter joins the still-running detached dial, which must not have been aborted.
+    let waiter = tokio::spawn({
+        let registry = Arc::clone(&registry);
+        let key = key.clone();
+        let dials = Arc::clone(&dials);
+        async move {
+            open_channel_detached_in(RegistryRef::Local(registry), key, true, None, move || {
+                dials.fetch_add(1, Ordering::SeqCst);
+                async { unreachable!("waiter must coalesce onto the surviving detached dial") }
+            })
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    release.notify_one();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("waiter completes once detached dial settles")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        OpenChannelOutcome::Stream {
+            path: AttachPath::Relay,
+            reused: false,
+            ..
+        }
+    ));
+    assert_eq!(dials.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn probe_slot_liveness_targets_only_matching_live_slot() {
+    let registry = Arc::new(Mutex::new(Registry::new()));
+    let key = MuxKey {
+        host_id: "host-probe-slot".into(),
+        generation: 1,
+    };
+
+    let machine = random_attach_identity();
+    let dev_secret = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server_task = tokio::spawn({
+        let machine = machine.clone();
+        async move {
+            let SessionTransport::Attached { mut secure, .. } =
+                establish_session(server_io, true, Some(&machine), "m1", "s1", "1", |_| true)
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected attached")
+            };
+            let hello = secure.recv_frame().await.unwrap();
+            assert_eq!(hello.as_slice(), RELAY_MUX_HELLO);
+            secure
+                .send_frame(ferryx_remote_core::relay_mux::RELAY_MUX_HELLO_OK)
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        }
+    });
+    let init =
+        AttachInitiator::new(&dev_secret.to_bytes(), &machine.public_key, "m1", "s1", "1").unwrap();
+    let (client_secure, _) = init.connect(client_io).await.unwrap();
+    let silent_mux = RelayMuxClient::handshake(
+        client_secure,
+        Duration::from_secs(30),
+        Duration::from_millis(240),
+    )
+    .await
+    .unwrap();
+    let mux_ref = Arc::clone(&silent_mux);
+
+    let OpenChannelOutcome::Stream { slot_id, .. } =
+        open_channel_in(&registry, key.clone(), true, || async move {
+            Ok((silent_mux, AttachPath::Relay.into()))
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected stream");
+    };
+
+    assert!(!probe_slot_liveness_in(
+        &registry,
+        &key.host_id,
+        key.generation,
+        slot_id + 1
+    ));
+    assert!(probe_slot_liveness_in(
+        &registry,
+        &key.host_id,
+        key.generation,
+        slot_id
+    ));
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while mux_ref.is_live() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("matching slot probe must mark silent mux dead within reprobe grace");
+    assert!(!probe_slot_liveness_in(
+        &registry,
+        &key.host_id,
+        key.generation,
+        slot_id
+    ));
+    server_task.abort();
 }

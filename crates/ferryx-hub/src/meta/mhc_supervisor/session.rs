@@ -27,7 +27,7 @@ impl Inner {
         }
         if spec.durable {
             if let Some(open) = engine.live_handle(&spec.key) {
-                return Ok(open);
+                return Ok(self.on_default_model(engine, spec, open).await);
             }
         }
         let persisted = if spec.durable {
@@ -78,7 +78,11 @@ impl Inner {
                 actual: redact(&returned),
             });
         }
-        let open = OpenSession { handle, durable_id };
+        let open = OpenSession {
+            handle,
+            durable_id,
+            model: crate::model_policy::model_name(&state["model"]),
+        };
         if spec.durable {
             let session_file = state
                 .get("sessionFile")
@@ -95,7 +99,47 @@ impl Inner {
             }
             engine.handles().insert(spec.key.clone(), open.clone());
         }
-        Ok(open)
+        Ok(self.on_default_model(engine, spec, open).await)
+    }
+
+    /// Moves a role's session onto the default model mhc's settings name now. A resumed
+    /// session keeps the model it last ran on (mhc ignores the default, and any model named in
+    /// `open_session`, for a session with history), so without this a role that once fell back,
+    /// or was opened under an earlier default, stays on that model for good. A refused switch is
+    /// logged and tried again on the next turn; the session answers on its own model meanwhile.
+    async fn on_default_model(
+        &self,
+        engine: &Engine,
+        spec: &RoleSpec,
+        mut open: OpenSession,
+    ) -> OpenSession {
+        let Some(default) = self.profile.default_model().await else {
+            return open;
+        };
+        let (provider, model) = &default;
+        let name = format!("{provider}/{model}");
+        if open.model.as_deref() == Some(name.as_str()) {
+            return open;
+        }
+        let command = json!({"type": "set_model", "sessionId": open.handle, "provider": provider, "modelId": model});
+        match engine
+            .client
+            .request(command, self.profile.config.timeouts.request)
+            .await
+        {
+            Ok(_) => {
+                tracing::info!(role = %spec.key, from = ?open.model, to = %name, "a supervisor session moved to the default model");
+                open.model = Some(name);
+                if spec.durable {
+                    engine.handles().insert(spec.key.clone(), open.clone());
+                }
+            }
+            Err(error) => {
+                let fault = request_fault("set_model", error);
+                tracing::warn!(%fault, role = %spec.key, current = ?open.model, default = %name, "a supervisor session stays off the default model");
+            }
+        }
+        open
     }
 
     /// Runs one turn in its own task, which owns the lease until any abort drain is done.
@@ -109,21 +153,20 @@ impl Inner {
         lease: Lease,
         cancel: watch::Receiver<u64>,
         epoch: u64,
+        deadline: Option<tokio::time::Instant>,
     ) -> TurnResult {
         // The lead never sleeps while a turn (or a dialog inside one) runs, and the idle clock
         // restarts when it ends. The guard lives in the turn's task, so it covers the abort
         // drain too: the engine's stdin is never closed under a turn being drained.
         let awake = Awake::enter(self.clone());
         let spec = self.profile.role_spec(&role);
-        let pending = match &role {
-            SessionRole::Conversation(scope) => {
-                match pending::PendingTurn::create(self.profile.state_dir(), scope, &message).await
-                {
-                    Ok(pending) => Some(pending),
-                    Err(fault) => return Err(fault),
-                }
-            }
-            SessionRole::OwnerIngest | SessionRole::Decision(_) | SessionRole::Convergence => None,
+        // Only a conversation prompt that certainly never reached the engine is sent again here.
+        // What a turn lost to a hub exit is resumed from its request
+        // ([`crate::supervisor::obligations`]), not from the engine's side.
+        let written = matches!(role, SessionRole::Conversation(_))
+            .then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let reached = |flag: &Option<Arc<std::sync::atomic::AtomicBool>>| {
+            flag.as_ref().is_none_or(|flag| flag.load(Ordering::SeqCst))
         };
         let (sender, receiver) = oneshot::channel();
         let cause = crate::usage::current_cause();
@@ -141,15 +184,17 @@ impl Inner {
                         TurnLink {
                             cancel: &mut cancel,
                             epoch,
+                            cancellable: spec.cancellable,
                             caller: &mut sender,
+                            deadline,
                         },
                         &mut call,
-                        pending.as_ref(),
+                        written.as_ref(),
                     )
                     .await;
                 let retry = !retried
                     && matches!(&outcome, Err(SupervisorFault::EngineExited { .. }))
-                    && pending.as_ref().is_some_and(|turn| !turn.written())
+                    && !reached(&written)
                     && !self.is_stopped();
                 if !retry {
                     break (outcome, after);
@@ -166,16 +211,11 @@ impl Inner {
                     }
                 }
             };
-            if let Some(pending) = &pending {
+            if written.is_some() && reached(&written) {
                 if let Err(SupervisorFault::EngineExited { detail }) = &outcome {
-                    if pending.written() {
-                        outcome = Err(SupervisorFault::engine_exited(&format!(
-                            "엔진이 재시작되어 작업이 중단됐습니다: {detail}"
-                        )));
-                    }
-                }
-                if let Err(error) = pending.complete().await {
-                    tracing::warn!(%error, "owner turn delivery receipt was not retired");
+                    outcome = Err(SupervisorFault::engine_exited(&format!(
+                        "엔진이 재시작되어 작업이 중단됐습니다: {detail}"
+                    )));
                 }
             }
             if matches!(&outcome, Err(SupervisorFault::EngineExited { .. })) {
@@ -219,16 +259,11 @@ impl Inner {
         self: &Arc<Self>,
         spec: &RoleSpec,
         message: &str,
-        link: TurnLink<'_>,
+        mut link: TurnLink<'_>,
         call: &mut crate::usage::ModelCall,
-        pending: Option<&Arc<pending::PendingTurn>>,
+        written: Option<&Arc<std::sync::atomic::AtomicBool>>,
     ) -> (TurnResult, Option<Cleanup>) {
-        let TurnLink {
-            cancel,
-            epoch,
-            caller,
-        } = link;
-        if spec.cancellable && *cancel.borrow() != epoch {
+        if spec.cancellable && *link.cancel.borrow() != link.epoch {
             return (Err(SupervisorFault::Cancelled), None);
         }
         // A fenced session gets no provider request at all: check before the engine is
@@ -243,8 +278,7 @@ impl Inner {
         }
         let engine = tokio::select! {
             engine = self.engine() => engine,
-            () = cancel_signal(cancel, epoch, spec.cancellable) => return (Err(SupervisorFault::Cancelled), None),
-            () = caller.closed() => return (Err(SupervisorFault::Cancelled), None),
+            fault = link.interrupted() => return (Err(fault), None),
         };
         // An engine that just exited is relaunched after its backoff; an owner's conversation
         // turn arriving inside that window waits for the relaunch once instead of answering
@@ -258,8 +292,7 @@ impl Inner {
                 let delay = self.retry_delay().await;
                 tokio::select! {
                     () = tokio::time::sleep(delay) => {}
-                    () = cancel_signal(cancel, epoch, spec.cancellable) => return (Err(SupervisorFault::Cancelled), None),
-                    () = caller.closed() => return (Err(SupervisorFault::Cancelled), None),
+                    fault = link.interrupted() => return (Err(fault), None),
                 }
                 match self.engine().await {
                     Ok(engine) => engine,
@@ -288,15 +321,12 @@ impl Inner {
         let prompt = client.request_at_tracked(
             json!({"type": "prompt", "sessionId": handle, "message": escape_command(message)}),
             self.profile.config.timeouts.request,
-            pending.cloned(),
+            written.cloned(),
         );
         let accepted = tokio::select! {
             accepted = prompt => accepted,
-            () = cancel_signal(cancel, epoch, spec.cancellable) => {
-                return (Err(SupervisorFault::Cancelled), cleanup(engine, handle, events, true, close, reset));
-            }
-            () = caller.closed() => {
-                return (Err(SupervisorFault::Cancelled), cleanup(engine, handle, events, true, close, reset));
+            fault = link.interrupted() => {
+                return (Err(fault), cleanup(engine, handle, events, true, close, reset));
             }
         };
         let (data, accepted_at) = match accepted {
@@ -365,7 +395,8 @@ impl Inner {
                 cleanup(engine, handle, events, true, close, reset),
             );
         }
-        let deadline = tokio::time::Instant::now() + self.profile.config.timeouts.turn;
+        let limit = tokio::time::Instant::now() + self.profile.config.timeouts.turn;
+        link.deadline = Some(link.deadline.map_or(limit, |deadline| deadline.min(limit)));
         // Whatever ends the loop, what the engine reported so far is metered.
         struct Meter<'a> {
             call: &'a mut crate::usage::ModelCall,
@@ -405,14 +436,8 @@ impl Inner {
         let collector = &mut meter.collector;
         loop {
             tokio::select! {
-                () = cancel_signal(cancel, epoch, spec.cancellable) => {
-                    return (Err(SupervisorFault::Cancelled), cleanup(engine, handle, events, true, close, false));
-                }
-                () = caller.closed() => {
-                    return (Err(SupervisorFault::Cancelled), cleanup(engine, handle, events, true, close, false));
-                }
-                () = tokio::time::sleep_until(deadline) => {
-                    return (Err(SupervisorFault::timeout("supervisor turn")), cleanup(engine, handle, events, true, close, false));
+                fault = link.interrupted() => {
+                    return (Err(fault), cleanup(engine, handle, events, true, close, false));
                 }
                 event = events.recv() => {
                     let Some(event) = event else {

@@ -25,6 +25,7 @@ import {
   markNativeRendererUnavailable,
   NATIVE_RENDERER_UNAVAILABLE,
   nativeTerminalAttachIpcSettled,
+  nativeTerminalBindingKey,
   nativeBindingRemainingMs,
   registerDurableNativeBinding,
   type NativeTerminalPresentationReceipt,
@@ -779,6 +780,7 @@ export function NativeTerminalPane({
   const lastReportedDropCountRef = useRef(0);
   const retryBoundsRef = useRef<(() => void) | null>(null);
   const retryAttachRef = useRef<(() => void) | null>(null);
+  const wakeUnattachedRef = useRef<(() => void) | null>(null);
   const ensureStreamListenerRef = useRef<() => Promise<unknown>>(async () => undefined);
   const emitNativeObservationRef = useRef<(kind: string, payload?: Record<string, unknown>) => void>(() => {});
 
@@ -888,7 +890,7 @@ export function NativeTerminalPane({
   // Exiting stops input, not the presented surface's attachment lifetime.
   // Keep its exact identity even if the exited session drops epoch/generation metadata.
   const bindingKey = targetSessionId
-    ? `${targetSessionId}:${session?.daemonEpoch ?? ""}:${session?.remoteGeneration ?? 0}:${session?.remoteConnectionState ?? ""}${session?.incarnation != null ? `:${session.incarnation}` : ""}`
+    ? nativeTerminalBindingKey(targetSessionId, session)
     : surfaceSessionId ? retainedPresentation?.bindingKey ?? null : null;
   const lastAttachBindingRef = useRef<{ readonly sessionId: string; readonly bindingKey: string | null } | null>(null);
   // Hoisted to render scope so the input/paste/mouse callbacks can list the two
@@ -901,7 +903,7 @@ export function NativeTerminalPane({
   const wheelPixelRemainderRef = useRef(0);
   useLayoutEffect(() => {
     wheelPixelRemainderRef.current = 0;
-  }, [bindingKey, paneIdentity, visible]);
+  }, [bindingKey, paneIdentity, remoteGeneration, visible]);
   const quarantinedBindingRef = useRef<{ readonly sessionId: string; readonly bindingKey: string } | null>(null);
   useEffect(() => {
     if (quarantinedBindingRef.current && quarantinedBindingRef.current.bindingKey !== bindingKey) {
@@ -3564,6 +3566,10 @@ export function NativeTerminalPane({
     let refreshedIdentityAfterDetach = false;
     let refreshPending: Promise<boolean> | null = null;
     let refreshBlocked = false;
+    let refreshBlockedReason: "blocked" | "exited" | "identity_conflict" | null = null;
+    let refreshAbort: AbortController | null = null;
+    let forceReattachOnWake = false;
+    let pendingConnectedWake = false;
     const recoveryController = new AbortController();
     let attemptDeadline = 0;
     const bounded = async <T,>(operation: Promise<T>): Promise<T> => {
@@ -3586,22 +3592,33 @@ export function NativeTerminalPane({
       if (refreshPending) return refreshPending;
       if (!onRefreshSessionIdentity || !paneIdentity) return Promise.resolve(true);
       const owner = attachmentOwnerRef.current;
+      const abortController = new AbortController();
+      refreshAbort = abortController;
       refreshPending = (async () => {
         try {
           const result = await new Promise<LocalRecoveryAdmissionResult>((resolve) => {
             let unsubscribe = () => {};
             let settled = false;
-            const cancel = () => { unsubscribe(); resolve({ kind: "cancelled" }); };
+            const cancel = () => {
+              if (settled) return;
+              settled = true;
+              recoveryController.signal.removeEventListener("abort", cancel);
+              abortController.signal.removeEventListener("abort", cancel);
+              unsubscribe();
+              resolve({ kind: "cancelled" });
+            };
             recoveryController.signal.addEventListener("abort", cancel, { once: true });
+            abortController.signal.addEventListener("abort", cancel, { once: true });
             const returned = onRefreshSessionIdentity(paneIdentity, result => {
               if (result.kind === "pending" || settled) return;
               settled = true;
               recoveryController.signal.removeEventListener("abort", cancel);
+              abortController.signal.removeEventListener("abort", cancel);
               unsubscribe(); resolve(result);
             });
             unsubscribe = returned;
             if (settled) unsubscribe();
-            if (recoveryController.signal.aborted) cancel();
+            if (recoveryController.signal.aborted || abortController.signal.aborted) cancel();
           });
           if (!isSubscribed || attachmentOwnerRef.current !== owner || !owner?.live) return false;
           if (result.kind !== "ready") {
@@ -3612,6 +3629,10 @@ export function NativeTerminalPane({
             // Blocked and exited are final for this attachment, so the pane must say so with
             // a clickable error instead of sitting blank.
             refreshBlocked = true;
+            refreshBlockedReason =
+              result.kind === "blocked"
+                ? (result.reason === "identity_conflict" ? "identity_conflict" : "blocked")
+                : "exited";
             setError(result.kind === "blocked"
               ? (result.reason === "identity_conflict" ? "Native terminal identity conflict" : result.reason)
               : "Terminal session ended. Click to reconnect.");
@@ -3626,18 +3647,21 @@ export function NativeTerminalPane({
             refreshed.remoteConnectionState === "reconnecting" || refreshed.remoteConnectionState === "expired") return false;
           if (retained.incarnation != null && refreshed.incarnation !== retained.incarnation) {
             refreshBlocked = true;
+            refreshBlockedReason = "identity_conflict";
             setError("Native terminal identity conflict");
             return false;
           }
           sessionRef.current = { ...retained, daemonEpoch: refreshed.daemonEpoch ?? retained.daemonEpoch,
             incarnation: refreshed.incarnation ?? retained.incarnation,
+            remoteGeneration: refreshed.remoteGeneration ?? retained.remoteGeneration,
             attachTuple: refreshed.attachTuple, recoveryKey: refreshed.recoveryKey, recoveryToken: refreshed.recoveryToken };
           attachmentOwnerRef.current = { ...owner,
-            bindingKey: `${targetSessionId}:${sessionRef.current.daemonEpoch ?? ""}:${retained.remoteGeneration ?? 0}:${retained.remoteConnectionState ?? ""}${sessionRef.current.incarnation != null ? `:${sessionRef.current.incarnation}` : ""}` };
+            bindingKey: nativeTerminalBindingKey(targetSessionId, sessionRef.current) };
           return true;
         } catch {
           return false;
         } finally {
+          if (refreshAbort === abortController) refreshAbort = null;
           refreshPending = null;
         }
       })();
@@ -3670,7 +3694,7 @@ export function NativeTerminalPane({
         try {
           const needsAdmission = force || retryCount > 0 || sessionRef.current?.remoteConnectionState === "reconnecting";
           if (needsAdmission && !await refreshIdentity()) {
-            if (!isSubscribed || refreshBlocked) return;
+            if (!isSubscribed || refreshBlocked || pendingConnectedWake) return;
             throw new Error("Native identity refresh is not ready");
           }
           currentOwner = attachmentOwnerRef.current;
@@ -3698,6 +3722,8 @@ export function NativeTerminalPane({
           if (quarantinedBindingRef.current?.sessionId === targetSessionId) return;
 
           isAttached = true;
+          forceReattachOnWake = false;
+          pendingConnectedWake = false;
           setStreamEndCause(null);
           cancelRetry();
           if (capturedAttachTuple) {
@@ -3878,6 +3904,14 @@ export function NativeTerminalPane({
           if (inFlightAttempt === attemptPromise) {
             inFlightAttempt = null;
           }
+          if (pendingConnectedWake) {
+            pendingConnectedWake = false;
+            if (isSubscribed && !isAttached && !refreshBlocked && sessionRef.current?.remoteConnectionState === "connected") {
+              cancelRetry();
+              lastGeometry = null;
+              void attemptAttach(0, forceReattachOnWake);
+            }
+          }
         }
       })();
 
@@ -3890,6 +3924,7 @@ export function NativeTerminalPane({
       cancelRetry();
       // An explicit click is a fresh request for admission, even after a final refusal.
       refreshBlocked = false;
+      refreshBlockedReason = null;
       // A quarantined binding also blocked every retry from inside the effect, so a click
       // could not recover a pane whose attach was refused for a stale tuple. The user asked
       // for admission again, so drop the quarantine for this session and try once more.
@@ -3898,6 +3933,29 @@ export function NativeTerminalPane({
       }
       lastGeometry = null;
       void attemptAttach(0, true);
+    };
+
+    wakeUnattachedRef.current = () => {
+      if (!isSubscribed || isAttached) return;
+      if (refreshBlocked) {
+        if (refreshBlockedReason === "blocked" && sessionRef.current?.recoveryState == null) {
+          refreshBlocked = false;
+          refreshBlockedReason = null;
+          setError(null);
+        } else {
+          return;
+        }
+      }
+      if (inFlightAttempt) {
+        pendingConnectedWake = true;
+        if (refreshPending && !forceReattachOnWake) {
+          refreshAbort?.abort();
+        }
+        return;
+      }
+      cancelRetry();
+      lastGeometry = null;
+      void attemptAttach(0, forceReattachOnWake);
     };
 
     if (typeof ResizeObserver !== "undefined" && !observer) {
@@ -3953,6 +4011,7 @@ export function NativeTerminalPane({
             if (!isSubscribed || attachmentOwnerRef.current?.sessionId !== streamOwner?.sessionId) return;
             streamRecoveryRequested = false;
             isAttached = false;
+            forceReattachOnWake = true;
             if (!isSubscribed || attachmentOwnerRef.current?.sessionId !== streamOwner?.sessionId || !attachmentOwnerRef.current?.live) return;
             cancelRetry();
             await attemptAttach(1, true);
@@ -3978,6 +4037,7 @@ export function NativeTerminalPane({
       unlistenStreamEnded?.();
       retryAttachRef.current = null;
       retryBoundsRef.current = null;
+      wakeUnattachedRef.current = null;
       if (rearmBoundsRef.current === rearmBoundsForAttempt) {
         rearmBoundsRef.current = null;
       }
@@ -4055,6 +4115,16 @@ export function NativeTerminalPane({
         });
     };
   }, [measureGeometry, performAttach, sessionId, paneIdentity, surfaceSessionId, surfaceVisible, bindingKey]);
+
+  // `bindingKey` stays invariant across remote transport state changes so an already-attached
+  // surface is never torn down on a reconnect blip; if this pane mounted during an outage and is
+  // sitting in attach backoff when transport recovers, wake it immediately.
+  const recoveryPhase = session?.recoveryState?.phase ?? null;
+  useEffect(() => {
+    if (remoteConnectionState === "connected") {
+      wakeUnattachedRef.current?.();
+    }
+  }, [recoveryPhase, remoteConnectionState, remoteGeneration]);
 
   const thumb = nativeScrollbarThumb(scrollbar);
   const overlayVisible = Boolean(visible && isScrollbarRevealed && thumb.visible);

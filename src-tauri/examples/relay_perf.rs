@@ -1,5 +1,6 @@
 //! Relay perf harness (plan relay-perf-wave2, todo 1). `scripts/relay-perf/run.sh` drives it on a
-//! Linux build host that reaches a firewalled staging relay through an SSH local forward.
+//! Linux build host that reaches a firewalled staging relay through an SSH local forward, or with
+//! `--topology` against a control relay and a data node on that host.
 //!
 //!   cargo run --release --example relay_perf --no-default-features --features server -- <mode> [--flag value ...]
 //!
@@ -13,19 +14,23 @@
 //!   `FERRYX_RELAY_WS_BRIDGE=0`, so the daemon omits the ws-bridge capability and the relay keeps
 //!   the duplex bridge. `--gateway-thread` runs the synthetic gateway on its own OS thread named
 //!   [`GATEWAY_THREAD`], so `run.sh --split-gateway` can tell its CPU from the relay client's.
+//!   `--identity` signs in with a fresh machine key, enrolled with the token, and follows the home
+//!   relay that control assigns.
 //! - `probe`: waits (bounded) for the relay's `/healthz`; exits 3 with `relay not reachable`.
 //! - `m1`: timed GETs of the capabilities body through the relay; one JSON line per run.
 //! - `truncated`: one identity GET, one GET whose gateway connection fails after 1 MiB of a
 //!   chunked body, then one more identity GET; one JSON line saying whether the client saw the
 //!   body abort and whether the next request ran on a fresh data channel.
-//! - `m2`: paced browser terminal streams through the relay's WebSocket bridge with a 10 Hz echo
-//!   RTT probe; one JSON line per run.
+//! - `m2`: paced terminal streams inside end-to-end sessions with a 10 Hz echo RTT probe; one JSON
+//!   line per run.
+//! - `topology`: paired samples of one relay, a data node dialed directly and the same node behind
+//!   the canonical relay, then a session ramp on the node; see `relay_perf/topology.rs`.
 //! - `summarize`: joins the client JSON lines with the relay, daemon and socket samples into one
 //!   JSON document with per-run rows, medians and p95.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -38,13 +43,27 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use ferryx_foundation::remote_paths::canonical_remote_dir;
+use ferryx_lib::paired_host::attach::attach_relay_session;
+use ferryx_lib::remote::attach_identity::{
+    load_or_generate_attach_identity, load_or_generate_canonical_attach_identity,
+};
+use ferryx_lib::remote::auth::{AuthManager, DeviceAccessScope, DevicePermission, MachineIdentity};
 use ferryx_lib::remote::relay_client::RelayClient;
+use ferryx_lib::remote::session_transport::proxy_secure_to_gateway;
 use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::io::DuplexStream;
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as ClientMessage;
+use tokio_tungstenite::WebSocketStream;
+
+#[path = "relay_perf/topology.rs"]
+mod topology;
 
 /// The relay caps one proxied response at 8 MiB including the head and any chunk framing
 /// (`MAX_HTTP_SIZE` in `relay_server.rs`), so the body leaves room for both.
@@ -161,7 +180,9 @@ impl Args {
 async fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let Some((mode, rest)) = raw.split_first() else {
-        eprintln!("usage: relay_perf <daemon|probe|m1|m2|summarize> [--flag value ...]");
+        eprintln!(
+            "usage: relay_perf <daemon|probe|m1|truncated|m2|topology|summarize> [--flag value]"
+        );
         std::process::exit(2);
     };
     let outcome = match Args::parse(rest) {
@@ -172,6 +193,7 @@ async fn main() {
             "m1" => m1(&args).await,
             "truncated" => truncated(&args).await,
             "m2" => m2(&args).await,
+            "topology" => topology::run(&args).await,
             "summarize" => summarize(&args),
             other => Err(Failure {
                 code: 2,
@@ -261,15 +283,18 @@ async fn terminal(
     ws.on_upgrade(serve_terminal)
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StreamSpec {
     bytes_per_sec: u64,
     msg_bytes: usize,
     secs: u64,
+    /// Sends this many bytes as fast as the socket takes them, instead of the paced stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unpaced_bytes: Option<u64>,
 }
 
-/// Text `start {json}` begins a paced output stream, Text `p <seq>` is echoed at once, Binary is
+/// Text `start {json}` begins an output stream, Text `p <seq>` is echoed at once, Binary is
 /// discarded. Output and echoes share one writer, as a real terminal's do.
 async fn serve_terminal(socket: WebSocket) {
     let (mut sink, mut stream) = socket.split();
@@ -321,15 +346,22 @@ async fn serve_terminal(socket: WebSocket) {
 
 async fn run_source(tx: mpsc::Sender<GatewayMessage>, spec: StreamSpec) {
     let payload = Bytes::from(vec![0x5a; spec.msg_bytes]);
-    let total = spec.bytes_per_sec * spec.secs / spec.msg_bytes as u64;
+    let paced_bytes = spec.bytes_per_sec * spec.secs;
+    let total = spec.unpaced_bytes.unwrap_or(paced_bytes) / spec.msg_bytes as u64;
     let per_sec = spec.bytes_per_sec as f64 / spec.msg_bytes as f64;
     let started = tokio::time::Instant::now();
-    let mut tick = tokio::time::interval(Duration::from_millis(5));
+    // Not more often than messages are due, so that a thousand slow streams stay cheap.
+    let every = (1.0 / per_sec).clamp(0.005, 0.1);
+    let mut tick = tokio::time::interval(Duration::from_secs_f64(every));
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut sent = 0u64;
     while sent < total {
-        tick.tick().await;
-        let due = ((started.elapsed().as_secs_f64() * per_sec) as u64).min(total);
+        let due = if spec.unpaced_bytes.is_some() {
+            total
+        } else {
+            tick.tick().await;
+            ((started.elapsed().as_secs_f64() * per_sec) as u64).min(total)
+        };
         while sent < due {
             if tx
                 .send(GatewayMessage::Binary(payload.clone()))
@@ -343,6 +375,36 @@ async fn run_source(tx: mpsc::Sender<GatewayMessage>, spec: StreamSpec) {
     }
     let done = format!("done {}", sent * spec.msg_bytes as u64);
     let _ = tx.send(GatewayMessage::Text(done.into())).await;
+}
+
+/// A machine key that lives as long as this process.
+fn fresh_identity(machine_id: String) -> MachineIdentity {
+    let key = ed25519_dalek::SigningKey::from_bytes(&rand::random());
+    MachineIdentity {
+        display_name: machine_id.clone(),
+        machine_id,
+        public_key: STANDARD.encode(key.verifying_key().to_bytes()),
+        private_key: STANDARD.encode(key.to_bytes()),
+    }
+}
+
+/// Knows one paired device: the client of `open_terminal`, which attaches with the key that this
+/// home directory keeps for the daemon.
+fn auth_manager() -> Result<AuthManager, String> {
+    let identity = load_or_generate_canonical_attach_identity()?;
+    let auth = AuthManager::new();
+    let grant = uuid::Uuid::new_v4().to_string();
+    auth.register_account_machine_capability(
+        &grant,
+        DevicePermission::Control,
+        DeviceAccessScope::Machine,
+        Some(identity.public_key),
+        None,
+    )
+    .map_err(|err| format!("grant the client access: {err}"))?;
+    auth.exchange_pairing_code_from(&grant, "relay-perf", None, None, None)
+        .map_err(|err| format!("pair the client: {err}"))?;
+    Ok(auth)
 }
 
 async fn daemon(args: &Args) -> Outcome {
@@ -402,8 +464,15 @@ async fn daemon(args: &Args) -> Outcome {
         tokio::spawn(serve)
     };
 
-    let client = RelayClient::with_gateway(relay.clone(), token, gateway_addr.to_string())
-        .with_machine_id(machine_id);
+    let gateway = gateway_addr.to_string();
+    let client = if args.flag("identity") {
+        RelayClient::with_identity(relay.clone(), fresh_identity(machine_id), gateway)
+            .with_enrollment_token(token)
+            .with_home_relay(None)
+    } else {
+        RelayClient::with_gateway(relay.clone(), token, gateway).with_machine_id(machine_id)
+    }
+    .with_auth_manager(auth_manager()?);
     let runner = client.clone();
     let tunnel = tokio::spawn(async move { runner.run().await });
 
@@ -433,17 +502,27 @@ async fn daemon(args: &Args) -> Outcome {
 }
 
 fn http_client() -> Result<reqwest::Client, String> {
+    http_client_on(None)
+}
+
+/// A client whose connections leave from `source`, or from any address.
+fn http_client_on(source: Option<IpAddr>) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .no_proxy()
         .tcp_nodelay(true)
+        .local_address(source)
         .build()
         .map_err(|err| format!("http client: {err}"))
 }
 
 async fn probe(args: &Args) -> Outcome {
-    let url = format!("{}/healthz", args.relay()?);
-    let secs: u64 = args.number("timeout-secs", 15)?;
-    let client = http_client()?;
+    let relay = args.relay()?;
+    wait_reachable(&http_client()?, &relay, args.number("timeout-secs", 15)?).await
+}
+
+/// Waits until `relay` answers its health check.
+async fn wait_reachable(client: &reqwest::Client, relay: &str, secs: u64) -> Outcome {
+    let url = format!("{relay}/healthz");
     let found = tokio::time::timeout(Duration::from_secs(secs), async {
         let mut poll = tokio::time::interval(Duration::from_millis(250));
         loop {
@@ -622,121 +701,181 @@ async fn truncated(args: &Args) -> Outcome {
     Ok(())
 }
 
+type TerminalSocket = WebSocketStream<DuplexStream>;
+
+/// Opens the machine's terminal through `relay` as a paired client does: an end-to-end session,
+/// then the socket inside it. The harness daemon must run with the same home directory, whose
+/// attach key stands for both ends.
+async fn open_terminal(
+    client: &reqwest::Client,
+    relay: &str,
+    machine: &str,
+    token: &str,
+) -> Result<TerminalSocket, String> {
+    let session: Value = client
+        .post(format!("{relay}/api/v1/attach/session?e2e=1"))
+        .bearer_auth(token)
+        .json(&json!({ "machineId": machine }))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|err| format!("attach session: {err}"))?
+        .json()
+        .await
+        .map_err(|err| format!("attach session body: {err}"))?;
+    let session = session["sessionId"]
+        .as_str()
+        .ok_or("attach session response has no session id")?;
+    let keys = canonical_remote_dir().ok_or("there is no home directory for the attach key")?;
+    let machine_key = load_or_generate_attach_identity(&keys)?.public_key;
+    // The harness daemon is not enrolled with an account, so its epoch is empty.
+    let secure = attach_relay_session(relay, session, machine, &machine_key, "", &keys)
+        .await
+        .map_err(|err| format!("attach to {machine} through {relay}: {err:#}"))?;
+    let (local, tunnel) = tokio::io::duplex(256 * 1024);
+    // Ends with the socket: either side closing ends the other.
+    tokio::spawn(proxy_secure_to_gateway(secure, tunnel));
+    let mut request = format!("ws://localhost/api/v1/terminal/{TERMINAL_ID}")
+        .into_client_request()
+        .map_err(|err| format!("terminal request: {err}"))?;
+    let bearer = format!("Bearer {token}")
+        .parse()
+        .map_err(|_| "the token does not fit a header".to_owned())?;
+    request.headers_mut().insert(AUTHORIZATION, bearer);
+    let (socket, _) = tokio_tungstenite::client_async(request, local)
+        .await
+        .map_err(|err| format!("open the terminal of {machine} through {relay}: {err}"))?;
+    Ok(socket)
+}
+
+/// What the client saw of one terminal stream.
+struct StreamRun {
+    start_ms: u64,
+    end_ms: u64,
+    elapsed: Duration,
+    bytes: u64,
+    messages: u64,
+    rtts: Vec<f64>,
+}
+
+/// Runs one stream to its end while a probe is echoed every `probe_every`. Fails after `limit`,
+/// or when a byte is missing.
+async fn stream_terminal(
+    socket: TerminalSocket,
+    spec: StreamSpec,
+    probe_every: Duration,
+    limit: Duration,
+) -> Result<StreamRun, String> {
+    let (mut sink, mut stream) = socket.split();
+    let spec = serde_json::to_string(&spec).map_err(|err| format!("encode the start: {err}"))?;
+    let (start_ms, started) = (now_ms(), Instant::now());
+    sink.send(ClientMessage::Text(format!("start {spec}").into()))
+        .await
+        .map_err(|err| format!("start: {err}"))?;
+    let mut probe = tokio::time::interval(probe_every);
+    probe.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let deadline = tokio::time::sleep(limit);
+    tokio::pin!(deadline);
+    let mut pending: HashMap<u64, Instant> = HashMap::new();
+    let mut seq = 0u64;
+    let mut rtts = Vec::new();
+    let mut bytes = 0u64;
+    let mut messages = 0u64;
+    let announced = loop {
+        tokio::select! {
+            _ = &mut deadline => {
+                return Err(format!("stream did not finish within {}s", limit.as_secs()));
+            }
+            _ = probe.tick() => {
+                seq += 1;
+                pending.insert(seq, Instant::now());
+                sink.send(ClientMessage::Text(format!("p {seq}").into()))
+                    .await
+                    .map_err(|err| format!("probe: {err}"))?;
+            }
+            message = stream.next() => match message {
+                Some(Ok(ClientMessage::Binary(data))) => {
+                    bytes += data.len() as u64;
+                    messages += 1;
+                }
+                Some(Ok(ClientMessage::Text(text))) => {
+                    let text = text.as_str();
+                    if let Some(echo) = text.strip_prefix("p ") {
+                        if let Some(sent) = echo.parse().ok().and_then(|n: u64| pending.remove(&n)) {
+                            rtts.push(millis(sent.elapsed()));
+                        }
+                    } else if let Some(total) = text.strip_prefix("done ") {
+                        break total
+                            .parse::<u64>()
+                            .map_err(|_| format!("malformed done message {text:?}"))?;
+                    }
+                }
+                Some(Ok(ClientMessage::Close(_))) | None => {
+                    return Err("the bridge closed before the stream finished".into());
+                }
+                Some(Err(err)) => return Err(err.to_string()),
+                _ => {}
+            },
+        }
+    };
+    let (end_ms, elapsed) = (now_ms(), started.elapsed());
+    let _ = sink.send(ClientMessage::Close(None)).await;
+    if announced != bytes {
+        return Err(format!(
+            "received {bytes} bytes, the gateway sent {announced}"
+        ));
+    }
+    Ok(StreamRun {
+        start_ms,
+        end_ms,
+        elapsed,
+        bytes,
+        messages,
+        rtts,
+    })
+}
+
 async fn m2(args: &Args) -> Outcome {
     let relay = args.relay()?;
     let machine = args.text("machine-id")?;
     let token = args.token()?;
     let runs: usize = args.number("runs", 20)?;
-    let secs: u64 = args.number("secs", 60)?;
-    let bytes_per_sec: u64 = args.number("bytes-per-sec", 2 * 1024 * 1024)?;
-    let msg_bytes: usize = args.number("msg-bytes", 1024)?;
+    let spec = StreamSpec {
+        bytes_per_sec: args.number("bytes-per-sec", 2 * 1024 * 1024)?,
+        msg_bytes: args.number("msg-bytes", 1024)?,
+        secs: args.number("secs", 60)?,
+        unpaced_bytes: None,
+    };
     let probe_hz: u64 = args.number("probe-hz", 10)?;
     let gap_ms: u64 = args.number("gap-ms", 1500)?;
-    if msg_bytes == 0 || bytes_per_sec == 0 || !(1..=1000).contains(&probe_hz) {
+    if spec.msg_bytes == 0 || spec.bytes_per_sec == 0 || !(1..=1000).contains(&probe_hz) {
         return Err(
             "--msg-bytes and --bytes-per-sec must be positive and --probe-hz 1..=1000"
                 .to_owned()
                 .into(),
         );
     }
+    let probe_every = Duration::from_millis(1000 / probe_hz);
+    let limit = Duration::from_secs(spec.secs + 30);
     let mut out = JsonLines::open(args.text("out")?)?;
     let client = http_client()?;
-    let target = format!("/api/v1/terminal/{TERMINAL_ID}");
-    let ws_base = relay
-        .replacen("https://", "wss://", 1)
-        .replacen("http://", "ws://", 1);
 
     for run in 0..runs {
         tokio::time::sleep(Duration::from_millis(gap_ms)).await;
-        let ticket: Value = client
-            .post(format!("{relay}/host/{machine}/api/v1/socket-ticket"))
-            .bearer_auth(&token)
-            .json(&json!({ "target": target }))
-            .send()
+        let socket = open_terminal(&client, &relay, machine, &token)
             .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|err| format!("m2 run {run}: socket ticket: {err}"))?
-            .json()
+            .map_err(|err| format!("m2 run {run}: {err}"))?;
+        let stream = stream_terminal(socket, spec.clone(), probe_every, limit)
             .await
-            .map_err(|err| format!("m2 run {run}: socket ticket body: {err}"))?;
-        let ticket = ticket["ticket"]
-            .as_str()
-            .ok_or_else(|| format!("m2 run {run}: socket ticket response has no ticket"))?;
-        let url = format!("{ws_base}/host/{machine}{target}?ticket={ticket}");
-        let (socket, _) = tokio_tungstenite::connect_async_with_config(url.as_str(), None, true)
-            .await
-            .map_err(|err| {
-                format!("m2 run {run}: connect {ws_base}/host/{machine}{target}: {err}")
-            })?;
-        let (mut sink, mut stream) = socket.split();
-
-        let start_ms = now_ms();
-        let spec = json!({ "bytesPerSec": bytes_per_sec, "msgBytes": msg_bytes, "secs": secs });
-        sink.send(ClientMessage::Text(format!("start {spec}").into()))
-            .await
-            .map_err(|err| format!("m2 run {run}: start: {err}"))?;
-        let mut probe = tokio::time::interval(Duration::from_millis(1000 / probe_hz));
-        probe.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let deadline = tokio::time::sleep(Duration::from_secs(secs + 30));
-        tokio::pin!(deadline);
-        let mut pending: HashMap<u64, Instant> = HashMap::new();
-        let mut seq = 0u64;
-        let mut rtts = Vec::new();
-        let mut bytes = 0u64;
-        let mut messages = 0u64;
-        let announced = loop {
-            tokio::select! {
-                _ = &mut deadline => {
-                    return Err(format!("m2 run {run}: stream did not finish within {}s", secs + 30).into());
-                }
-                _ = probe.tick() => {
-                    seq += 1;
-                    pending.insert(seq, Instant::now());
-                    sink.send(ClientMessage::Text(format!("p {seq}").into()))
-                        .await
-                        .map_err(|err| format!("m2 run {run}: probe: {err}"))?;
-                }
-                message = stream.next() => match message {
-                    Some(Ok(ClientMessage::Binary(data))) => {
-                        bytes += data.len() as u64;
-                        messages += 1;
-                    }
-                    Some(Ok(ClientMessage::Text(text))) => {
-                        let text = text.as_str();
-                        if let Some(echo) = text.strip_prefix("p ") {
-                            if let Some(sent) = echo.parse().ok().and_then(|n: u64| pending.remove(&n)) {
-                                rtts.push(millis(sent.elapsed()));
-                            }
-                        } else if let Some(total) = text.strip_prefix("done ") {
-                            break total.parse::<u64>().map_err(|_| {
-                                format!("m2 run {run}: malformed done message {text:?}")
-                            })?;
-                        }
-                    }
-                    Some(Ok(ClientMessage::Close(_))) | None => {
-                        return Err(format!("m2 run {run}: the bridge closed before the stream finished").into());
-                    }
-                    Some(Err(err)) => return Err(format!("m2 run {run}: {err}").into()),
-                    _ => {}
-                },
-            }
-        };
-        let end_ms = now_ms();
-        let _ = sink.send(ClientMessage::Close(None)).await;
-        if announced != bytes {
-            return Err(format!(
-                "m2 run {run}: received {bytes} bytes, the gateway sent {announced}"
-            )
-            .into());
-        }
+            .map_err(|err| format!("m2 run {run}: {err}"))?;
         out.write(&json!({
             "metric": "m2",
             "run": run,
-            "startMs": start_ms,
-            "endMs": end_ms,
-            "bytes": bytes,
-            "messages": messages,
-            "rttMs": rtts,
+            "startMs": stream.start_ms,
+            "endMs": stream.end_ms,
+            "bytes": stream.bytes,
+            "messages": stream.messages,
+            "rttMs": stream.rtts,
         }))?;
     }
     Ok(())
@@ -875,6 +1014,13 @@ fn field_f64(row: &Value, key: &str) -> Result<f64, String> {
         .ok_or_else(|| format!("client row without {key}: {row}"))
 }
 
+fn read_meta(args: &Args) -> Result<Value, String> {
+    let path = args.text("meta")?;
+    let text =
+        std::fs::read_to_string(path).map_err(|err| format!("cannot read --meta {path}: {err}"))?;
+    serde_json::from_str(&text).map_err(|err| format!("malformed --meta {path}: {err}"))
+}
+
 fn summarize(args: &Args) -> Outcome {
     let label = args.text("label")?;
     let out = args.text("out")?;
@@ -894,12 +1040,7 @@ fn summarize(args: &Args) -> Outcome {
     let daemon_clk: f64 = args.number("daemon-clk-tck", 100.0)?;
     let m1_runs: usize = args.number("m1-runs", 20)?;
     let m2_runs: usize = args.number("m2-runs", 20)?;
-    let meta_path = args.text("meta")?;
-    let meta: Value = serde_json::from_str(
-        &std::fs::read_to_string(meta_path)
-            .map_err(|err| format!("cannot read --meta {meta_path}: {err}"))?,
-    )
-    .map_err(|err| format!("malformed --meta {meta_path}: {err}"))?;
+    let meta = read_meta(args)?;
 
     let mut m1 = serde_json::Map::new();
     for framing in ["identity", "chunked"] {
@@ -1028,14 +1169,17 @@ fn summarize(args: &Args) -> Outcome {
             "bridgeCpuSPerMib": split_gateway.then(|| stats(&bridge_per_mib)),
         },
     });
-    // Written aside and renamed, so a document at `out` is always a finished one.
-    let partial = format!("{out}.partial");
-    let pretty =
-        serde_json::to_string_pretty(&document).map_err(|err| format!("encode summary: {err}"))?;
-    std::fs::write(&partial, pretty + "\n")
-        .map_err(|err| format!("cannot write {partial}: {err}"))?;
-    std::fs::rename(&partial, out)
-        .map_err(|err| format!("cannot move {partial} to {out}: {err}"))?;
+    write_document(out, &document)?;
     println!("{out}");
     Ok(())
+}
+
+/// Writes aside and renames, so a document at `out` is always a finished one.
+fn write_document(out: &str, document: &Value) -> Result<(), String> {
+    let partial = format!("{out}.partial");
+    let pretty =
+        serde_json::to_string_pretty(document).map_err(|err| format!("encode {out}: {err}"))?;
+    std::fs::write(&partial, pretty + "\n")
+        .map_err(|err| format!("cannot write {partial}: {err}"))?;
+    std::fs::rename(&partial, out).map_err(|err| format!("cannot move {partial} to {out}: {err}"))
 }

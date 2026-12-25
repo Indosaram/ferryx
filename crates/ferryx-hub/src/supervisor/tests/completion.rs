@@ -2435,6 +2435,7 @@ impl ModelTurn for CancelledModel {
         &self,
         _prompt: &str,
         _context: crate::meta::mhc_fault::TurnContext,
+        _deadline: Option<std::time::Duration>,
     ) -> std::result::Result<String, crate::meta::mhc_fault::TurnFault> {
         Err(crate::meta::mhc_fault::TurnFault::Supervisor(
             crate::meta::mhc_fault::SupervisorFault::Cancelled,
@@ -2590,6 +2591,7 @@ impl ModelTurn for LostTaskModel {
         &self,
         _prompt: &str,
         _context: crate::meta::mhc_fault::TurnContext,
+        _deadline: Option<std::time::Duration>,
     ) -> std::result::Result<String, crate::meta::mhc_fault::TurnFault> {
         Err(crate::meta::mhc_fault::TurnFault::Supervisor(
             crate::meta::mhc_fault::SupervisorFault::task_lost("the turn's task ended"),

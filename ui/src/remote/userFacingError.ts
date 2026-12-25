@@ -25,6 +25,7 @@ const CODE_COPY: Record<string, CodeCopy> = {
   TIMEOUT: { message: "Your computer took too long to answer.", hint: "Try again in a moment." },
   RELAY_TIMEOUT: { message: "Couldn't reach the relay.", hint: "Check your connection and try again." },
   RELAY_UNREACHABLE: { message: "Couldn't reach the relay.", hint: "Check your connection and try again." },
+  ACCOUNT_UNAVAILABLE: { message: "Your account can't be checked right now.", hint: "Try again in a few minutes." },
   UNAUTHORIZED: { message: "You were signed out.", hint: "Sign in again to continue." },
   FORBIDDEN: { message: "This account can't open that.", hint: "Check you're signed in with the right account." },
   MAIL_FAILED: { message: "We couldn't send the sign-in email.", hint: "Check the address and try again." },

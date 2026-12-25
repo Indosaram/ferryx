@@ -28,7 +28,7 @@ export function DiscoveredList({ hosts, banner, refreshing, onSetUp, onRetryDisc
     <section aria-labelledby="remote-discovered" className="space-y-2.5">
       <header className="flex flex-wrap items-end justify-between gap-2 px-1">
         <div>
-          <h2 id="remote-discovered" className="text-[12.5px] font-semibold text-foreground">
+          <h2 id="remote-discovered" className="text-[13px] font-semibold text-foreground">
             Discovered
           </h2>
           <p className="mt-0.5 text-[12px] text-muted-foreground">

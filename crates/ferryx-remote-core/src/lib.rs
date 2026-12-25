@@ -3,6 +3,7 @@
 //! re-exports these modules.
 
 pub mod design_mode;
+pub mod home_relay;
 pub mod local_hostname;
 pub mod machine_error;
 pub mod relay_mux;

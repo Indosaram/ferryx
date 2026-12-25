@@ -793,6 +793,21 @@ pub async fn status_report_with(
             role.last_error.as_deref().unwrap_or("-"),
         ));
     }
+    let undeliverable: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM chat_outbox
+          WHERE failed_at IS NOT NULL AND julianday(failed_at) > julianday('now', '-1 day')",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|error| {
+        tracing::warn!(%error, "undeliverable messages unavailable for hub status");
+        0
+    });
+    if undeliverable > 0 {
+        warnings.push(format!(
+            "OUTBOX_UNDELIVERABLE: {undeliverable} message(s) of the last day could not be delivered; the outbox keeps their text and the reason"
+        ));
+    }
     let roles_healthy = !roles
         .iter()
         .any(crate::supervisor::role_health::RoleHealth::failing);

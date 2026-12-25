@@ -43,7 +43,7 @@ jobs:
     # Pin the OS; do not select a paid -xlarge runner or change the aarch64 target.
     runs-on: macos-15
     # Allow sufficient headroom for test compilation, setup, and test execution.
-    timeout-minutes: 130
+    timeout-minutes: 202
     # Keep test compilation within the ephemeral runner's disk/memory budget (no debuginfo)
     # while using 2 jobs on the 3-vCPU macos-15 runner so cold-cache compilation does not time out.
     env:
@@ -204,12 +204,21 @@ jobs:
 
       # The relay end-to-end suites (a real in-process relay and the E2E attach handshake) must
       # all run: an ignored, filtered, empty or missing suite fails this step instead of passing.
-      - name: Relay E2E gate (no skips)
+      # Both steps need the same environment, or the second one compiles again. Measured cold on
+      # macos-15 (run 51600474527): 2355 s to compile, 816 s for the second cargo call.
+      - name: Compile relay E2E gate
         shell: bash
-        timeout-minutes: 22
+        timeout-minutes: 62
         env:
           CARGO_BUILD_TARGET: aarch64-apple-darwin
-        run: python3 scripts/ci-run-bounded.py --timeout-seconds 1200 --log "$RUNNER_TEMP/ferryx-ci-logs/relay-e2e.log" -- python3 scripts/ci-relay-e2e-gate.py
+        run: python3 scripts/ci-run-bounded.py --phase relay-e2e-compile --timeout-seconds 3600 --log "$RUNNER_TEMP/ferryx-ci-logs/relay-e2e-compile.log" -- python3 scripts/ci-relay-e2e-gate.py compile
+
+      - name: Relay E2E gate (no skips)
+        shell: bash
+        timeout-minutes: 32
+        env:
+          CARGO_BUILD_TARGET: aarch64-apple-darwin
+        run: python3 scripts/ci-run-bounded.py --phase relay-e2e-tests --timeout-seconds 1800 --log "$RUNNER_TEMP/ferryx-ci-logs/relay-e2e.log" -- python3 scripts/ci-relay-e2e-gate.py run
 
       # The remote grid mirror spans Rust and TypeScript: this asserts real serialized backend
       # frames parse in the actual frontend parser. It lives here, not in the UI job, because it
@@ -298,6 +307,45 @@ jobs:
         env:
           DYLD_FALLBACK_LIBRARY_PATH: ${{ github.workspace }}/src-tauri/resources/ffmpeg/sdk/lib
         run: cargo test --manifest-path crates/ferryx-rd/ferryx-rd-app/Cargo.toml --features agent --lib dispatch_contract
+
+  # The supervisor hub's whole suite, with every chat connector on: owner requests, goals,
+  # completion checks and the delivery ledger, end to end against a scripted engine.
+  hub-tests:
+    name: Supervisor hub tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1 # rust-toolchain.toml
+
+      - name: Configure sccache
+        uses: ./.github/actions/configure-sccache
+        with:
+          access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
+          endpoint: ${{ vars.SCCACHE_S3_ENDPOINT }}
+
+      # The other two features are test seams for the app crate; test-env-isolation hides the hub
+      # env file that the integration tests here write and read.
+      - name: Test the supervisor hub
+        run: >-
+          cargo test --manifest-path crates/ferryx-hub/Cargo.toml --no-fail-fast --lib --tests
+          --features hub-slack,hub-discord,hub-voice,hub-telegram
 
   # =========================================================================
   # LEGACY MATRIX: MANUAL DISPATCH ONLY

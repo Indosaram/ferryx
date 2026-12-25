@@ -666,7 +666,7 @@ impl RelayMuxClient {
         let reader_handle = tokio::spawn(client_read_task(
             stream_rx,
             Arc::clone(&transport),
-            Arc::downgrade(&client),
+            ReaderGuard(Arc::downgrade(&client)),
         ))
         .abort_handle();
         {
@@ -795,17 +795,30 @@ impl RelayMuxClient {
     }
 }
 
+/// Held by the reader task, so the mux is dead once its reader is gone for any reason, including
+/// the shutdown of the runtime that ran it. A mux left live then would be reused, and its
+/// streams would never receive a byte.
+struct ReaderGuard(std::sync::Weak<RelayMuxClient>);
+
+impl Drop for ReaderGuard {
+    fn drop(&mut self) {
+        if let Some(mux) = self.0.upgrade() {
+            mux.mark_dead();
+        }
+    }
+}
+
 async fn client_read_task<R: AsyncRead + Unpin>(
     mut reader: R,
     transport: Arc<Mutex<snow::TransportState>>,
-    mux: std::sync::Weak<RelayMuxClient>,
+    guard: ReaderGuard,
 ) {
     loop {
         let raw = match read_frame_or_end(&mut reader, MAX_ATTACH_FRAME + 16).await {
             Ok(Some(frame)) => frame,
             Ok(None) | Err(_) => break,
         };
-        let Some(mux) = mux.upgrade() else {
+        let Some(mux) = guard.0.upgrade() else {
             return;
         };
         let plaintext = {
@@ -843,9 +856,6 @@ async fn client_read_task<R: AsyncRead + Unpin>(
                 MuxKind::Pong | MuxKind::Open => {}
             }
         }
-    }
-    if let Some(mux) = mux.upgrade() {
-        mux.mark_dead();
     }
 }
 
@@ -918,6 +928,15 @@ pub struct RelayMuxStream {
     pending_at: usize,
     eof: bool,
     write_closed: AtomicBool,
+}
+
+impl RelayMuxStream {
+    /// Triggers an immediate channel-0 Ping probe on the underlying mux so a half-open
+    /// transport is marked dead within `RELAY_MUX_REPROBE_GRACE` instead of waiting out
+    /// `RELAY_MUX_SILENCE_LIMIT`.
+    pub fn probe_liveness_now(&self) {
+        self.mux.probe_liveness_now();
+    }
 }
 
 impl Drop for RelayMuxStream {

@@ -108,7 +108,7 @@ pub async fn delete_account(
     let request: DeleteAccountBody = parse_json(body).await?;
     let now = now_secs();
     let billing_clock = billing_now();
-    let user_id = state.mutate(|store| {
+    let (user_id, purged_machine_ids) = state.mutate(|store| {
         let user = store
             .user_for_session(&token, now)
             .cloned()
@@ -141,11 +141,27 @@ pub async fn delete_account(
                 "cancel the active subscription in the billing portal before deleting the account",
             ));
         }
+        let purged_machine_ids: Vec<String> = store
+            .machines
+            .values()
+            .filter(|machine| machine.owner_user_id == user.user_id)
+            .map(|machine| machine.machine_id.clone())
+            .collect();
         purge_user(store, &user.user_id, &email);
-        Ok(user.user_id)
+        Ok((user.user_id, purged_machine_ids))
     })?;
     // The sidebar row cascaded with the user; wake its parked long-polls so they end now.
     state.close_sidebar_watch(&user_id);
+    if !purged_machine_ids.is_empty() {
+        let state_for_revoke = Arc::clone(&state);
+        let _ = crate::ipc::run_blocking(move || {
+            for machine_id in &purged_machine_ids {
+                state_for_revoke.notify_machine_revoked(machine_id);
+            }
+            Ok(())
+        })
+        .await;
+    }
     Ok(Json(DeleteAccountResponse { deleted: true }))
 }
 

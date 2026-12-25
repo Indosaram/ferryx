@@ -209,4 +209,11 @@ describe("listPairedProjectWorktrees transport retry", () => {
     await expect(listPairedProjectWorktrees(project)).rejects.toThrow("PAIRED_HOST_INVALID_RESPONSE");
     expect(adapter.capabilities).toHaveBeenCalledTimes(3);
   });
+
+  it("does not retry TIMEOUT after the backend already exhausted its establishment budget", async () => {
+    readyHost();
+    adapter.capabilities.mockRejectedValue(new PairedOperationError("TIMEOUT"));
+    await expect(listPairedProjectWorktrees(project)).rejects.toThrow("TIMEOUT");
+    expect(adapter.capabilities).toHaveBeenCalledTimes(1);
+  });
 });

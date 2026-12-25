@@ -17,11 +17,16 @@ import {
  * Fire-and-forget trigger: resolves with no value. A caller that shows its own outcome (the
  * Re-pair action) uses `adoptAccountSessionWithReport` for the same pass plus its report.
  */
+export interface AdoptAccountSessionOptions {
+  forgetAccountHosts?: boolean;
+}
+
 export async function adoptAccountSession(
   accountOrigin: string,
   sessionToken: string | null,
+  options?: AdoptAccountSessionOptions,
 ): Promise<void> {
-  await adoptAccountSessionWithReport(accountOrigin, sessionToken);
+  await adoptAccountSessionWithReport(accountOrigin, sessionToken, options);
 }
 
 /**
@@ -31,11 +36,16 @@ export async function adoptAccountSession(
 export async function adoptAccountSessionWithReport(
   accountOrigin: string,
   sessionToken: string | null,
+  options?: AdoptAccountSessionOptions,
 ): Promise<ReconcileReport | null> {
   const adopt = nativePairedHostCommands.adoptAccountSession;
   if (!adopt) return null;
   try {
-    const report = await adopt({ accountOrigin, sessionToken });
+    const report = await adopt({
+      accountOrigin,
+      sessionToken,
+      ...(options?.forgetAccountHosts ? { forgetAccountHosts: true } : {}),
+    });
     // The report is the only place a whole-account failure is visible; each code is already a
     // sanitized token from the daemon, so it can be logged as-is.
     if (report?.blocked) recordInventoryDiagnostic("paired.account.blocked", { code: report.blocked });

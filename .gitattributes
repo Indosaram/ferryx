@@ -8,6 +8,11 @@ src-tauri/resources/agent-skills/**/*.md text eol=lf
 # Captured agent screens (include_str!): the parsers and tests read them as the LF screen text the
 # terminal produced, so a CRLF checkout would hand them screens no pane ever shows.
 src-tauri/src/remote/reference_chat/fixtures/** text eol=lf
+# Relay answers of the revision before home relays (include_str!): a test compares them byte for byte.
+src-tauri/src/remote/relay_server/tests/home_relay_base_answers.txt text eol=lf
+# Scripts and units the relay failover plans embed: the plans are compared with fixtures and
+# install this text on Linux hosts.
+scripts/relay/** text eol=lf
 # Signed engine manifest fixtures (current and previous release): the signatures cover these exact
 # bytes, so never convert them.
 crates/ferryx-browser/src/browser/fixtures/engine-release*/** -text

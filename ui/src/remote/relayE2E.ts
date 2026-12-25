@@ -1,4 +1,5 @@
 import type { CandidateEndpoint } from "../lib/directPathUpgrade";
+import { dialRelay, homeRelayOf, hostRouteKind, type HomeRelayFields, type HomeRelayRoute } from "../lib/homeRelay";
 import type { HostEndpoint } from "../state/remoteHostStore";
 import type { AttachKeyPair } from "./accountAttach";
 import type { OpenTunnelParams } from "./accountSession";
@@ -287,7 +288,10 @@ export interface RelayE2EDeps {
 }
 
 export interface OpenRelayE2ETransportParams {
+  /** The canonical relay. */
   relayOrigin: string;
+  /** The machine's home route, read at every dial; absent keeps every dial on `relayOrigin`. */
+  route?: HomeRelayRoute;
   machineId: string;
   enrollmentEpoch: string | number;
   machineAttachPublicKey: string;
@@ -320,15 +324,21 @@ export function isPermanentRelayE2EFailure(error: unknown): error is RelayE2EErr
   return error instanceof RelayE2EError && PERMANENT_CODES.has(error.code);
 }
 
-/** `POST {relay}/api/v1/attach/session?e2e=1`; failures are typed and bounded by a deadline. */
+/**
+ * `POST {relay}/api/v1/attach/session?e2e=1`; failures are typed and bounded by a deadline. The
+ * bearer authorizes the allocation only; everything after it is encrypted to the machine.
+ */
 export async function allocateE2ESession(
   relayOrigin: string,
   bearer: string,
   machineId: string,
   fetchImpl: typeof fetch = fetch,
-): Promise<string> {
+  signal?: AbortSignal,
+): Promise<{ sessionId: string } & HomeRelayFields> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), E2E_ALLOCATION_TIMEOUT_MS);
+  const abort = () => controller.abort();
+  const timer = setTimeout(abort, E2E_ALLOCATION_TIMEOUT_MS);
+  signal?.addEventListener("abort", abort, { once: true });
   const timedOut = () =>
     new RelayE2EError("RELAY_TIMEOUT", `Encrypted session allocation timed out after ${E2E_ALLOCATION_TIMEOUT_MS}ms`);
   let response: Response;
@@ -362,6 +372,7 @@ export async function allocateE2ESession(
     }
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
   }
   if (!response.ok) {
     const code = errorCode(data);
@@ -395,8 +406,10 @@ export async function allocateE2ESession(
   if (typeof sessionId !== "string" || !sessionId) {
     throw new RelayE2EError("INVALID_RESPONSE", "Encrypted session allocation returned no session id", response.status);
   }
-  return sessionId;
+  return { sessionId, ...homeRelayOf(data, relayOrigin) };
 }
+
+const NO_HOME_ROUTE: HomeRelayRoute = { current: () => null, answered: () => {} };
 
 /**
  * Encrypted transport to one relay-paired machine. HTTP shares one attach session, opened lazily
@@ -423,13 +436,35 @@ export function openRelayE2ETransport(params: OpenRelayE2ETransportParams): Rela
     if (closed) throw new RelayE2EError("CONNECTION_CLOSED", "Encrypted relay connection has been closed");
   };
 
-  const allocate = async (): Promise<string> => {
+  const openSession = async (): Promise<OpenedTunnel> => {
+    const localKeyPair = await attachKey;
     if (allocationFailure !== null && Date.now() < allocationBlockedUntil) throw allocationFailure;
     try {
-      const sessionId = await allocateE2ESession(params.relayOrigin, params.bearer, params.machineId, fetchImpl);
-      allocationBackoffMs = 0;
-      allocationFailure = null;
-      return sessionId;
+      return await dialRelay({
+        relayOrigin: params.relayOrigin,
+        machineId: params.machineId,
+        route: params.route ?? NO_HOME_ROUTE,
+        allocate: async (origin, signal) => {
+          assertOpen();
+          return allocateE2ESession(origin, params.bearer, params.machineId, fetchImpl, signal);
+        },
+        open: (origin, sessionId, signal, onSilent) => {
+          allocationBackoffMs = 0;
+          allocationFailure = null;
+          assertOpen();
+          return openTunnelImpl({
+            relayOrigin: origin,
+            machineId: params.machineId,
+            enrollmentEpoch: params.enrollmentEpoch,
+            machineAttachPublicKey: params.machineAttachPublicKey,
+            localKeyPair,
+            sessionId,
+            signal,
+            onSilent,
+          });
+        },
+        close: (tunnel) => tunnel.close(),
+      });
     } catch (error) {
       if (isPermanentRelayE2EFailure(error)) {
         allocationBlockedUntil = Number.POSITIVE_INFINITY;
@@ -443,20 +478,6 @@ export function openRelayE2ETransport(params: OpenRelayE2ETransportParams): Rela
       }
       throw error;
     }
-  };
-
-  const openSession = async (): Promise<OpenedTunnel> => {
-    const localKeyPair = await attachKey;
-    const sessionId = await allocate();
-    assertOpen();
-    return openTunnelImpl({
-      relayOrigin: params.relayOrigin,
-      machineId: params.machineId,
-      enrollmentEpoch: params.enrollmentEpoch,
-      machineAttachPublicKey: params.machineAttachPublicKey,
-      localKeyPair,
-      sessionId,
-    });
   };
 
   /** One HTTP session, opened lazily and reopened once it closes. */
@@ -579,21 +600,17 @@ function isTailscaleAddress(hostname: string): boolean {
 }
 
 /**
- * How traffic to `host` travels: "direct" when not through its relay, "e2e" when the relay only
- * carries ciphertext, REPAIR_REQUIRED for a relay host this client holds no attach info for.
+ * How traffic to `host` travels: "direct" when not through a relay, "e2e" when the relay only
+ * carries ciphertext, REPAIR_REQUIRED for a relay host this client holds no attach info for. A
+ * home node is a relay like the canonical one; an origin that is neither a relay of the host nor
+ * its verified direct route is refused (see hostRouteKind).
  */
 export function relayE2EState(
   host: HostEndpoint | null,
   transportUrl: string,
+  verifiedDirectOrigin: string | null = null,
 ): "direct" | "e2e" | typeof REPAIR_REQUIRED {
-  if (!host?.relayOrigin || !host.machineId) return "direct";
-  let origin: string;
-  try {
-    origin = new URL(transportUrl).origin;
-  } catch {
-    return "direct";
-  }
-  if (origin !== host.relayOrigin) return "direct";
+  if (!host || hostRouteKind(host, transportUrl, verifiedDirectOrigin) === "direct") return "direct";
   if (!host.attachPublicKey || host.enrollmentEpoch === undefined) return REPAIR_REQUIRED;
   return "e2e";
 }
