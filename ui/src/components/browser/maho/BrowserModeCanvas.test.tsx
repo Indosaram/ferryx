@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { PRIVATE_BROWSER_PROFILE, saveBrowserSettings } from "../../../lib/browserSettings";
 import { browserTabNavigation } from "../../../lib/browserTabNavigation";
+import { saveShortcutOverrides } from "../../../lib/shortcutOverrides";
 import { BROWSER_SPLIT_RATIO_STORAGE_KEY } from "../../../lib/storageKeys";
 import { browserViewportCoordinator } from "../../../lib/browserViewportCoordinator";
 import type { BrowserEngine, BrowserTab } from "../../../lib/types";
@@ -442,6 +443,21 @@ describe("BrowserModeCanvas tab ownership", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "New Tab" }));
     expect(onNewTab).toHaveBeenCalledTimes(1);
+  });
+
+  it("hints the rebound shortcuts on the empty state and drops an unbound one", () => {
+    saveShortcutOverrides({ "tab.newTerminal": { key: "j", mod: true } });
+    const { container } = render(canvas(makeStore()));
+    const pillKey = () => container.querySelector(".maho-canvas__empty-pill-kbd")?.textContent;
+    const hintKeys = () => [...container.querySelectorAll(".maho-canvas__empty-hint-kbd")].map((key) => key.textContent);
+
+    expect(hintKeys()).toEqual([expect.stringMatching(/J$/), pillKey(), expect.stringMatching(/Tab$/)]);
+
+    act(() => {
+      saveShortcutOverrides({ "browser.focusAddress": null });
+    });
+    expect(pillKey()).toBeUndefined();
+    expect(hintKeys()).toEqual([expect.stringMatching(/T$/), expect.stringMatching(/Tab$/)]);
   });
 });
 

@@ -43,7 +43,8 @@ import {
 } from "../../../state/browserStore";
 import { browserErrorText } from "../../../lib/browserErrorText";
 import { isPrivateBrowserProfileId, PRIVATE_BROWSER_PROFILE } from "../../../lib/browserSettings";
-import { isMacShortcutPlatform } from "../../../lib/shortcuts";
+import { useShortcutOverrides, useShortcutPreset } from "../../../lib/shortcutOverrides";
+import { isMacShortcutPlatform, shortcutLabel } from "../../../lib/shortcuts";
 import { BROWSER_SPLIT_RATIO_STORAGE_KEY } from "../../../lib/storageKeys";
 import { onBrowserPageFocused, type BrowserReloadOptions } from "../../../lib/browserTauri";
 import type { UnlistenFn } from "@tauri-apps/api/event";
@@ -206,18 +207,15 @@ export function BrowserModeCanvas({
     [scheme, spaceColor, themeBase],
   );
   const isMac = isMacShortcutPlatform();
-  const addressShortcutLabel = isMac ? "⌘L" : "Ctrl+L";
-  const emptyShortcutHints = isMac
-    ? [
-        { keys: "⌘T", label: "New tab" },
-        { keys: "⌘L", label: "Command bar" },
-        { keys: "⌃Tab", label: "Switch tabs" },
-      ]
-    : [
-        { keys: "Ctrl+T", label: "New tab" },
-        { keys: "Ctrl+L", label: "Command bar" },
-        { keys: "Ctrl+Tab", label: "Switch tabs" },
-      ];
+  const { overrides } = useShortcutOverrides();
+  const { preset } = useShortcutPreset(isMac);
+  const addressShortcutLabel = shortcutLabel("browser.focusAddress", isMac, overrides, preset);
+  const emptyShortcutHints = [
+    // Browser mode opens a page tab with the new-terminal binding.
+    { keys: shortcutLabel("tab.newTerminal", isMac, overrides, preset), label: "New tab" },
+    { keys: addressShortcutLabel, label: "Command bar" },
+    { keys: isMac ? "⌃Tab" : "Ctrl+Tab", label: "Switch tabs" },
+  ].filter((hint) => hint.keys !== "");
 
   const [ratio, setRatio] = useState<number>(() => readStoredSplitRatio());
   const splitRowRef = useRef<HTMLDivElement | null>(null);
@@ -400,7 +398,9 @@ export function BrowserModeCanvas({
                 >
                   <Search className="maho-canvas__empty-pill-icon" aria-hidden="true" />
                   <span className="maho-canvas__empty-pill-label">{MAHO_SEARCH_PLACEHOLDER}</span>
-                  <kbd className="maho-canvas__empty-pill-kbd" aria-hidden="true">{addressShortcutLabel}</kbd>
+                  {addressShortcutLabel ? (
+                    <kbd className="maho-canvas__empty-pill-kbd" aria-hidden="true">{addressShortcutLabel}</kbd>
+                  ) : null}
                 </button>
                 <div className="maho-canvas__empty-hints" aria-hidden="true">
                   {emptyShortcutHints.map((hint, index) => (
