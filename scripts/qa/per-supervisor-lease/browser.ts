@@ -102,7 +102,7 @@ async function laterOrRetry(page: Page, shot: (what: string) => Promise<unknown>
 }
 
 /** Opens one chat while a computer is off and stays in it while that computer comes back. */
-async function chatStaysOpen(page: Page, chat: NonNullable<Input["chat"]>, refused: string[], shot: (what: string) => Promise<unknown>) {
+async function chatStaysOpen(page: Page, chat: NonNullable<Input["chat"]>, refused: string[], granted: Set<string>, shot: (what: string) => Promise<unknown>) {
   const surface = page.getByTestId("supervisor-chat-surface");
   const row = surface.locator(`[data-testid="chat-thread-row"][data-thread-id="${chat.thread}"]`);
   if (!(await row.isVisible())) await surface.getByRole("button", { name: /back|chats/i }).first().click({ timeout: WAIT });
@@ -115,8 +115,10 @@ async function chatStaysOpen(page: Page, chat: NonNullable<Input["chat"]>, refus
   await reply.scrollIntoViewIfNeeded();
   await shot("chat-while-off");
   const grant = refused.map((line) => line.split(" ")[2]).find((path) => path.endsWith("/grants"));
-  if (!grant) throw new Error("no grant was refused while the computer was off, so its return cannot be seen");
-  const noticed = page.waitForResponse((response) => response.status() < 400 && new URL(response.url()).pathname === grant, { timeout: 300_000 }).then(() => true, () => false);
+  // The relay lists a stopped computer as offline after some minutes, and no grant is asked for it then: its first grant shows the return.
+  const already = new Set(granted);
+  const returns = (path: string) => (grant ? path === grant : path.endsWith("/grants") && !already.has(path));
+  const noticed = page.waitForResponse((response) => response.status() < 400 && returns(new URL(response.url()).pathname), { timeout: 300_000 }).then(() => true, () => false);
   writeFileSync(chat.opened, "");
   await appears(chat.back, 300_000);
   const seen = await noticed;
@@ -128,7 +130,7 @@ async function chatStaysOpen(page: Page, chat: NonNullable<Input["chat"]>, refus
     replyVisible: await reply.isVisible(),
     draft: await draft.inputValue().catch(() => null),
   };
-  if (!seen) throw new Error(`the browser never got ${grant} after the computer came back: ${JSON.stringify(result)}`);
+  if (!seen) throw new Error(`the browser never got ${grant ?? "a new grant"} after the computer came back: ${JSON.stringify(result)}`);
   if (!result.sameSurface || !result.replyVisible || result.draft !== "PSL draft") throw new Error(`the chat did not stay open: ${JSON.stringify(result)}`);
   return result;
 }
@@ -206,9 +208,11 @@ try {
     page.on("pageerror", (error) => errors.push(String(error).slice(0, 300)));
     const refused: string[] = [];
     const grants: string[] = [];
+    const granted = new Set<string>();
     let computersOf: unknown = null;
     page.on("response", async (response) => {
       const path = new URL(response.url()).pathname;
+      if (path.endsWith("/grants") && response.ok()) granted.add(path);
       if (path.endsWith("/grants")) grants.push(`${response.status()} ${path.split("/").at(-2)}`);
       if (path === "/api/account/v1/machines" && response.ok()) computersOf = JSON.stringify(await response.json().catch(() => null)).match(/"(id|machineId|machineRecordId|label|displayName|name)":"[^"]*"/g);
     });
@@ -264,7 +268,7 @@ try {
       }
       const bar = await sidebar(page);
       if (hidden) await openSupervisor(page, false);
-      const chat = input.chat && !options.isMobile ? await chatStaysOpen(page, input.chat, refused, shot) : undefined;
+      const chat = input.chat && !options.isMobile ? await chatStaysOpen(page, input.chat, refused, granted, shot) : undefined;
       console.log(JSON.stringify({ width: name, chat, sidebar: bar, opened }));
     } catch (error) {
       failed = true;
