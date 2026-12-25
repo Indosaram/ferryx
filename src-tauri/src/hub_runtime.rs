@@ -435,17 +435,14 @@ hub_slot! {
 /// Runtime state owned by one concurrently hosted supervisor bot.
 pub struct BotRuntimeEntry {
     pub scope: ferryx_hub::running_bot::BotScope,
-    pub(crate) generation: Arc<tokio::sync::Mutex<Option<Generation>>>,
     pub http_router: Option<axum::Router>,
-    pub lease_handle: Option<crate::daemon::supervisor_lease_client::SupervisorLeaseHandle>,
-    pub checkpoint: Option<crate::supervisor_checkpoint::StoredCheckpoint>,
 }
 
 /// Registry of concurrently hosted supervisor bots keyed by [`SupervisorId`].
 ///
-/// Allows the daemon to host 1..N bots concurrently with isolated [`BotScope`] handles,
-/// generation slots, loopback HTTP routers, lease handles, and checkpoint snapshots while
-/// preserving all single-bot public helpers (`hosted_bot()`, `require_hosted_bot_against(...)`).
+/// Holds each bot's isolated [`BotScope`] and the loopback HTTP router served in it, so
+/// [`build_multiplexed_http_router`] can mount every hosted bot. A bot's lease, checkpoint and
+/// generation are not kept here.
 #[derive(Default)]
 pub struct BotRuntimeRegistry {
     entries: parking_lot::RwLock<
@@ -466,36 +463,11 @@ impl BotRuntimeRegistry {
         self.entries.write().insert(bot_id, entry);
     }
 
-    pub fn remove(
-        &self,
-        bot_id: &ferryx_hub::supervisor_home::SupervisorId,
-    ) -> Option<BotRuntimeEntry> {
-        self.entries.write().remove(bot_id)
-    }
-
-    pub fn contains(&self, bot_id: &ferryx_hub::supervisor_home::SupervisorId) -> bool {
-        self.entries.read().contains_key(bot_id)
-    }
-
-    pub fn bot_ids(&self) -> Vec<ferryx_hub::supervisor_home::SupervisorId> {
-        self.entries.read().keys().cloned().collect()
-    }
-
     pub fn scope_of(
         &self,
         bot_id: &ferryx_hub::supervisor_home::SupervisorId,
     ) -> Option<ferryx_hub::running_bot::BotScope> {
         self.entries.read().get(bot_id).map(|e| e.scope.clone())
-    }
-
-    pub fn generation_slot(
-        &self,
-        bot_id: &ferryx_hub::supervisor_home::SupervisorId,
-    ) -> Option<Arc<tokio::sync::Mutex<Option<Generation>>>> {
-        self.entries
-            .read()
-            .get(bot_id)
-            .map(|e| Arc::clone(&e.generation))
     }
 
     pub fn set_http_router(
@@ -505,26 +477,6 @@ impl BotRuntimeRegistry {
     ) {
         if let Some(entry) = self.entries.write().get_mut(bot_id) {
             entry.http_router = Some(router);
-        }
-    }
-
-    pub fn set_lease_handle(
-        &self,
-        bot_id: &ferryx_hub::supervisor_home::SupervisorId,
-        handle: Option<crate::daemon::supervisor_lease_client::SupervisorLeaseHandle>,
-    ) {
-        if let Some(entry) = self.entries.write().get_mut(bot_id) {
-            entry.lease_handle = handle;
-        }
-    }
-
-    pub fn set_checkpoint(
-        &self,
-        bot_id: &ferryx_hub::supervisor_home::SupervisorId,
-        checkpoint: Option<crate::supervisor_checkpoint::StoredCheckpoint>,
-    ) {
-        if let Some(entry) = self.entries.write().get_mut(bot_id) {
-            entry.checkpoint = checkpoint;
         }
     }
 
@@ -712,30 +664,23 @@ mod bot_spawn_carry_tests {
             default_id.clone(),
             BotRuntimeEntry {
                 scope: default_scope.clone(),
-                generation: Arc::new(tokio::sync::Mutex::new(None)),
                 http_router: Some(axum::Router::new()),
-                lease_handle: None,
-                checkpoint: None,
             },
         );
         registry.register(
             work_id.clone(),
             BotRuntimeEntry {
                 scope: work_scope.clone(),
-                generation: Arc::new(tokio::sync::Mutex::new(None)),
                 http_router: Some(axum::Router::new()),
-                lease_handle: None,
-                checkpoint: None,
             },
         );
 
-        assert!(registry.contains(&default_id));
-        assert!(registry.contains(&work_id));
-        assert_eq!(registry.bot_ids().len(), 2);
-        assert_eq!(
-            registry.scope_of(&work_id).map(|s| s.opening()),
-            Some(work_scope.opening())
-        );
+        for (id, scope) in [(&default_id, &default_scope), (&work_id, &work_scope)] {
+            assert_eq!(
+                registry.scope_of(id).map(|s| s.opening()),
+                Some(scope.opening())
+            );
+        }
 
         // Building the multiplexed router for multiple hosted bots must not panic.
         let _router = build_multiplexed_http_router(
@@ -745,8 +690,8 @@ mod bot_spawn_carry_tests {
             &registry,
         );
 
-        registry.remove(&work_id);
-        assert!(!registry.contains(&work_id));
-        assert!(registry.contains(&default_id));
+        registry.clear();
+        assert!(registry.scope_of(&default_id).is_none());
+        assert!(registry.scope_of(&work_id).is_none());
     }
 }
