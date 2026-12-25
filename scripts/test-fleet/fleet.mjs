@@ -508,26 +508,33 @@ export async function onGhaShards(batch, ctx, alive, signal) {
   return readResults(out).filter(s => ran || s.complete).map(s => shardResult({ ...s, machine: `${s.machine}#${id}` }, ctx.os));
 }
 
-// Cancels every run of this fleet and waits until GitHub has ended them; returns what it could not
-// do. limit: ms one GitHub answer may take, for a caller that cannot wait out an outage.
+// Cancels every run of this fleet and waits up to two minutes for GitHub to end them; returns the ones
+// it could not cancel. limit: ms one GitHub answer may take, for a caller that cannot wait out an outage.
 export async function cancelRuns(ctx, limit) {
   const answer = p => (limit ? Promise.race([p, Bun.sleep(limit).then(() => { throw new Error(`no answer in ${limit / 1000} s`); })]) : p);
   const cancelled = new Set();
-  let mine = [];
+  const urls = runs => runs.map(r => `https://github.com/${REPO}/actions/runs/${r.id}`).join(" ");
+  let mine = [], why;
   try {
     // A runner can still upload while it is being cancelled, which the cleanup has to see.
-    for (let i = 0; ctx.gh && i < 12; i++) {
+    for (let i = 0; ctx.gh; i++) {
       mine = (await answer(ctx.watcher.list())).filter(r => r.display_title.includes(` ${ctx.tag}-g`) && r.status !== "completed");
       if (!mine.length) break;
+      if (i === 12) {
+        const ending = mine.filter(r => cancelled.has(r.id)), refused = mine.filter(r => !cancelled.has(r.id));
+        if (ending.length) console.log(`fleet: cancelled, but not ended yet: ${urls(ending)}`);
+        return refused.length ? [`GitHub did not cancel (${why}): ${urls(refused)}`] : [];
+      }
       for (const r of mine.filter(r => !cancelled.has(r.id))) {
-        await answer(ctx.gh.request("POST", `/actions/runs/${r.id}/cancel`));
-        cancelled.add(r.id);
+        const res = await answer(ctx.gh.request("POST", `/actions/runs/${r.id}/cancel`));
+        // A run that ended in the meantime is refused too, and gone from the next list.
+        if (res.ok) cancelled.add(r.id);
+        else why = `HTTP ${res.status}`;
       }
       await ctx.gh.sleep(10_000);
     }
   } catch (e) {
-    const left = mine.filter(r => !cancelled.has(r.id)).map(r => `https://github.com/${REPO}/actions/runs/${r.id}`);
-    return [`GitHub runs may still be going (${e.message}): ${left.join(" ") || `those named ${ctx.tag}-g*`}`];
+    return [`GitHub runs may still be going (${e.message}): ${urls(mine.filter(r => !cancelled.has(r.id))) || `those named ${ctx.tag}-g*`}`];
   }
   return [];
 }

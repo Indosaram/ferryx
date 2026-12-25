@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -419,8 +419,20 @@ test("runs that GitHub does not let us cancel are named instead of waited for", 
   expect((await stop(async () => { throw new Error("GitHub run list -> 401"); }, never)).join()).toContain("401");
   const asked = [];
   const list = async () => [{ ...run, status: asked.length ? "completed" : "in_progress" }];
-  expect(await stop(list, async (...a) => asked.push(a.join(" ")))).toEqual([]);
+  const accept = async (...a) => (asked.push(a.join(" ")), new Response(null, { status: 202 }));
+  expect(await stop(list, accept)).toEqual([]);
   expect(asked).toEqual(["POST /actions/runs/7/cancel"]);
+  // Refused every time, and accepted but slow to end.
+  const refused = (await stop(async () => [run], async () => new Response(null, { status: 403 }))).join();
+  expect(refused).toContain("403");
+  expect(refused).toContain("/actions/runs/7");
+  const said = spyOn(console, "log").mockImplementation(() => {});
+  try {
+    expect(await stop(async () => [run], accept)).toEqual([]);
+    expect(said.mock.calls.flat().join()).toContain("/actions/runs/7");
+  } finally {
+    said.mockRestore();
+  }
 });
 
 test("giving up on a host ends the ssh its script waits for, so that the script's trap runs", async () => {
