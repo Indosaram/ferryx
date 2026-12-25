@@ -548,6 +548,11 @@ async fn observe_entry(
     } else if let Some(fault) = &turn_fault {
         entry["health"] = serde_json::json!(fault.health);
         entry["faultId"] = serde_json::json!(fault.id);
+        // A reopened conversation still ends in the failure of an earlier run.
+        let ran_here = |at: &i64| state.agent_observers.ran_turn_at(session_id, *at);
+        if let Some(at) = fault.at_ms.filter(ran_here) {
+            entry["faultAtMs"] = serde_json::json!(at);
+        }
     }
     // The newest of the agent's own events this entry reflects. The supervisor acts only on a
     // session that has one.
@@ -5561,6 +5566,7 @@ mod tests {
             screen_readable: true,
             event_sequence: None,
             fault_id: None,
+            fault_at_ms: None,
             agent_reported_at_ms: None,
             output_at_ms: None,
             screen_working: None,

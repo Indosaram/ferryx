@@ -139,6 +139,7 @@ struct Stream {
     reported_at_ms: Option<i64>,
     fault: Option<HealthKind>,
     fault_id: Option<String>,
+    fault_at_ms: Option<i64>,
 }
 
 /// The typed fault a scripted report stands for. The fixtures name faults the way an agent's
@@ -202,6 +203,7 @@ impl World {
         stream.seq += 1;
         stream.reported_at_ms = Some(now);
         stream.fault_id = fault.is_some().then(|| format!("turn-{}", stream.seq));
+        stream.fault_at_ms = fault.is_some().then_some(now);
         stream.fault = fault;
     }
     /// The daemon publishes `session` again though its agent reported nothing: a lease renewal,
@@ -209,6 +211,13 @@ impl World {
     fn republish(&self, session: &SessionRef) {
         let mut streams = self.streams.lock().unwrap();
         streams.entry(session.clone()).or_default().seq += 1;
+    }
+    /// What the newest report of `session` says of its fault: the id and when it happened.
+    fn name_fault(&self, session: &SessionRef, id: Option<&str>, at_ms: Option<i64>) {
+        let mut streams = self.streams.lock().unwrap();
+        let stream = streams.get_mut(session).unwrap();
+        stream.fault_id = id.map(str::to_owned);
+        stream.fault_at_ms = at_ms;
     }
     fn ops(&self) -> Vec<String> {
         self.ops.lock().unwrap().clone()
@@ -240,7 +249,9 @@ impl World {
         if session.health.is_none() || stream.fault.is_some() {
             session.health = stream.fault;
             session.fault_id = stream.fault_id;
+            session.fault_at_ms = stream.fault_at_ms;
         }
+        session.updated_at_ms = self.now();
         session
     }
 }
@@ -313,6 +324,7 @@ fn session(
         screen_readable: true,
         event_sequence: None,
         fault_id: None,
+        fault_at_ms: None,
         agent_reported_at_ms: None,
         output_at_ms: Some(changed),
         screen_working: Some(state == "working"),
@@ -920,6 +932,54 @@ async fn a_repaint_or_read_mark_never_makes_an_old_fault_news() {
     rig.outbreak(BAD_GATEWAY);
     rig.step(30_000).await;
     assert_eq!(rig.rows().len(), 1, "{:?}", rig.rows());
+}
+
+/// `claude --resume` on a conversation that failed before, in a pane opened while the hub runs.
+/// An older peer cannot say when its turn failed, and its fault is not acted on either.
+#[tokio::test]
+async fn a_failure_from_before_the_session_started_is_never_resumed() {
+    for id in [Some("old-turn"), None] {
+        let rig = rig(Vec::new(), "");
+        rig.sched.tick().await;
+        let reopened = session("naver", "q1", "claude", "idle", "provider", T0 + 5_000);
+        let r = reopened.session_ref.clone();
+        rig.world.push(&r, BAD_GATEWAY);
+        rig.world.name_fault(&r, id, None);
+        rig.fleet.0.lock().unwrap().push(reopened);
+        for _ in 0..10 {
+            rig.step(30_000).await;
+            rig.world.republish(&r);
+        }
+        assert!(rig.world.ops().is_empty(), "{id:?}: {:?}", rig.world.ops());
+        assert!(rig.rows().is_empty(), "{id:?}: {:?}", rig.rows());
+        // A turn it runs itself and that fails is news.
+        rig.world.push(&r, BAD_GATEWAY);
+        rig.step(30_000).await;
+        assert_eq!(rig.rows().len(), 1, "{id:?}: {:?}", rig.rows());
+    }
+}
+
+/// A fault from before the baseline whose id is readable only later: the transcript could not be
+/// read at first, or the session's host was upgraded while the hub ran.
+#[tokio::test]
+async fn an_old_fault_that_gains_its_id_later_is_not_news() {
+    for (report, at_ms) in [("done", Some(T0 - 1)), (BAD_GATEWAY, None)] {
+        let rig = rig(
+            vec![session("mac-2", "s1", "claude", "idle", "provider", T0 - 1)],
+            report,
+        );
+        let r = &rig.refs[0];
+        rig.world.name_fault(r, None, None);
+        rig.sched.tick().await;
+        rig.world.push(r, BAD_GATEWAY);
+        rig.world.name_fault(r, Some("old-turn"), at_ms);
+        for _ in 0..10 {
+            rig.step(30_000).await;
+            rig.world.republish(r);
+        }
+        assert!(rig.world.ops().is_empty(), "{report}: {:?}", rig.world.ops());
+        assert!(rig.rows().is_empty(), "{report}: {:?}", rig.rows());
+    }
 }
 
 #[tokio::test]

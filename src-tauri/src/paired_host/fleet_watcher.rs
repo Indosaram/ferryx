@@ -683,6 +683,7 @@ fn apply_slim(row: &mut FleetSession, frame: &Value) {
     if row.state != "idle" {
         row.health = None;
         row.fault_id = None;
+        row.fault_at_ms = None;
     }
     let read = frame.get("read").and_then(Value::as_bool);
     if let Some(attention) = row.attention.as_mut() {

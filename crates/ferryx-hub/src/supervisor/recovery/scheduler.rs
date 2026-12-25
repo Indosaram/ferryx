@@ -171,6 +171,9 @@ struct State {
     /// handled fault): only a typed fault reported after it is news, and only events after it
     /// are progress.
     base: HashMap<SessionRef, u64>,
+    /// When that baseline was read, on the session's host clock: a fault from before it is old
+    /// even when its id is first readable later.
+    base_read_at: HashMap<SessionRef, i64>,
     /// The id of the newest typed fault each session reported.
     seen_fault: HashMap<SessionRef, String>,
     /// The fault consumed at that baseline or by the owner's choice. A transcript keeps naming

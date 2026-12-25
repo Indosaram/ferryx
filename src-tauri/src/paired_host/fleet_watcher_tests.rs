@@ -1513,12 +1513,14 @@ fn a_rows_fault_id_leaves_with_its_fault() {
     let mut failed = entry("s1", "idle", None);
     failed["health"] = json!({"type": "upstreamError", "status": 503});
     failed["faultId"] = json!("f1");
+    failed["faultAtMs"] = json!(900);
     let mut row = rows_of(&watched, vec![failed]).remove(0);
     assert_eq!(row.fault_id.as_deref(), Some("f1"));
     apply_slim(&mut row, &slim(HOST, "s1", "idle", None));
     assert_eq!(row.fault_id.as_deref(), Some("f1"));
+    assert_eq!(row.fault_at_ms, Some(900));
     apply_slim(&mut row, &slim(HOST, "s1", "working", None));
-    assert_eq!((row.health, row.fault_id), (None, None));
+    assert_eq!((row.health, row.fault_id, row.fault_at_ms), (None, None, None));
 }
 
 #[test]

@@ -187,6 +187,11 @@ pub struct FleetSession {
     /// again keeps its id and a later one has another. Absent without one and from older peers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fault_id: Option<String>,
+    /// When that turn failed (epoch ms on the session's host), if the session itself ran it.
+    /// Absent for a failure that was already in a conversation reopened here, for one from
+    /// before the host's daemon started, and from older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault_at_ms: Option<i64>,
     /// The session's attention axes and the group [`attention_group`] judged from them. Absent
     /// from older peers, which clients map from `state` themselves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -736,6 +741,7 @@ mod tests {
             screen_readable: true,
             event_sequence: None,
             fault_id: None,
+            fault_at_ms: None,
             agent_reported_at_ms: None,
             output_at_ms: None,
             screen_working: None,

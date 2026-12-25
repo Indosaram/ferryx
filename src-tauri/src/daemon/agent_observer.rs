@@ -17,8 +17,7 @@ use tokio::sync::{broadcast, watch};
 
 use crate::agent_control::events::{classify_screen, AgentEventBus, AgentObservation};
 use crate::agent_control::{AgentControlState, ProviderReport};
-use crate::daemon::agent_state::AgentStateHub;
-use crate::daemon::protocol::AgentStateOrigin;
+use crate::daemon::agent_state::{AgentState, AgentStateHub};
 use crate::terminal::screen_mirror::VisibleScreen;
 use crate::terminal::TerminalService;
 
@@ -56,6 +55,8 @@ type Slots = Arc<Mutex<HashMap<String, Slot>>>;
 struct PaneTimes {
     reported_at: Option<i64>,
     output_at: Arc<AtomicI64>,
+    /// When the newest turn the agent reported here began, and when it settled.
+    turn: Option<(i64, Option<i64>)>,
 }
 
 /// The [`PaneTimes`] of each observed session. Kept apart from the bus, whose sequence also moves
@@ -81,17 +82,33 @@ impl ReportTimes {
     }
 
     /// Keeps the time of an agent's own report. A process release or a manual reset ends the
-    /// agent the time belonged to.
-    fn note(&self, session_id: &str, origin: &AgentStateOrigin) {
+    /// agent the times belonged to.
+    fn note(&self, state: &AgentState) {
+        use ferryx_core::protocol_kernels::AgentStateWord;
         let mut panes = self.panes.lock();
-        if origin.is_provider_report() {
-            let pane = panes.entry(session_id.to_string()).or_default();
-            pane.reported_at = Some(self.now());
-        } else if origin.interrupts_turn() {
-            if let Some(pane) = panes.get_mut(session_id) {
+        if state.origin.is_provider_report() {
+            let now = self.now();
+            let pane = panes.entry(state.session_id.clone()).or_default();
+            pane.reported_at = Some(now);
+            match (AgentStateWord::parse(&state.state), pane.turn) {
+                (Some(AgentStateWord::Idle), Some((began, None))) => {
+                    pane.turn = Some((began, Some(now)));
+                }
+                (None | Some(AgentStateWord::Idle), _) | (_, Some((_, None))) => {}
+                (Some(_), _) => pane.turn = Some((now, None)),
+            }
+        } else if state.origin.interrupts_turn() {
+            if let Some(pane) = panes.get_mut(&state.session_id) {
                 pane.reported_at = None;
+                pane.turn = None;
             }
         }
+    }
+
+    fn ran_turn_at(&self, session_id: &str, at: i64) -> bool {
+        let panes = self.panes.lock();
+        let turn = panes.get(session_id).and_then(|pane| pane.turn);
+        turn.is_some_and(|(began, settled)| at >= began && settled.is_none_or(|end| at <= end))
     }
 }
 
@@ -224,6 +241,11 @@ impl AgentObserverHub {
     /// has reported nothing.
     pub fn last_report(&self, session_id: &str) -> Option<i64> {
         self.reports.panes.lock().get(session_id)?.reported_at
+    }
+
+    /// Whether `at` falls in the newest turn the agent of `session_id` reported here.
+    pub fn ran_turn_at(&self, session_id: &str, at: i64) -> bool {
+        self.reports.ran_turn_at(session_id, at)
     }
 
     /// When the terminal of `session_id` last printed anything, or `None` while no observer
@@ -387,7 +409,7 @@ async fn observe_session(
             .as_ref()
             .and_then(|states| states.current(&session_id));
         if let Some(state) = retained {
-            reports.note(&session_id, &state.origin);
+            reports.note(&state);
         }
     };
     note_retained();
@@ -482,7 +504,7 @@ async fn observe_session(
             update = agent_wait => {
                 match update {
                     Ok(update) if update.state.session_id == session_id => {
-                        reports.note(&session_id, &update.state.origin);
+                        reports.note(&update.state);
                         // Each report is an edge of its own, published now from the report
                         // itself. Sampling the retained state when the debounce fires instead
                         // would fold a turn whose Working and Idle both arrive within one
@@ -556,7 +578,7 @@ mod tests {
     use std::time::Instant;
 
     use crate::agent_control::{AgentControlState, AgentStateSource};
-    use crate::daemon::agent_state::AgentState;
+    use crate::daemon::protocol::AgentStateOrigin;
 
     fn timing() -> ObserverTiming {
         ObserverTiming {
@@ -829,6 +851,39 @@ mod tests {
         assert_eq!(bus.latest(session).unwrap().sequence, idle.sequence);
         assert_eq!(bus.verified_lease(session), None);
         observers.unwatch(session);
+    }
+
+    /// A conversation reopened here ends in the failure of a turn another run made.
+    #[test]
+    fn a_time_belongs_to_a_turn_only_when_the_agent_ran_it_here() {
+        let now = Arc::new(AtomicI64::new(1_000));
+        let clock = Arc::clone(&now);
+        let bus = AgentEventBus::with_clock(8, Box::new(move || clock.load(Ordering::SeqCst)));
+        let times = ReportTimes {
+            bus: Arc::new(bus),
+            panes: Mutex::new(HashMap::new()),
+        };
+        let session = "observer-turn";
+        let at = |ms: i64, state: &str| {
+            now.store(ms, Ordering::SeqCst);
+            times.note(&report(session, state));
+        };
+        at(1_000, "idle");
+        assert!(!times.ran_turn_at(session, 900), "a start is no turn");
+        assert!(!times.ran_turn_at(session, 1_000));
+        at(2_000, "working");
+        at(3_000, "blocked");
+        at(4_000, "working");
+        assert!(times.ran_turn_at(session, 2_500));
+        at(5_000, "idle");
+        at(6_000, "idle");
+        assert!(times.ran_turn_at(session, 4_900));
+        assert!(!times.ran_turn_at(session, 1_900));
+        assert!(!times.ran_turn_at(session, 5_500), "another run made it");
+        let mut released = report(session, "idle");
+        released.origin = AgentStateOrigin::ProcessReleased;
+        times.note(&released);
+        assert!(!times.ran_turn_at(session, 4_900));
     }
 
     #[test]

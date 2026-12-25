@@ -40,6 +40,8 @@ pub struct TurnFault {
     /// A hash of the record that names the failure. Transcripts are only appended to and every
     /// agent stamps its rows, so a failure keeps its id on each read and no other one has it.
     pub id: String,
+    /// When the record was written (epoch ms), as the agent stamped it.
+    pub at_ms: Option<i64>,
 }
 
 /// What one transcript row says about the turn it belongs to.
@@ -77,10 +79,16 @@ fn turn_fault(kind: ReferenceNativeHistoryKind, bytes: &[u8]) -> Option<TurnFaul
             Row::Fault(health) => Some(Some(TurnFault {
                 health,
                 id: format!("{:x}", Sha256::digest(line)),
+                at_ms: row["timestamp"].as_str().and_then(epoch_ms),
             })),
             Row::Silent => None,
         })
         .flatten()
+}
+
+fn epoch_ms(stamp: &str) -> Option<i64> {
+    let at = time::OffsetDateTime::parse(stamp, &time::format_description::well_known::Rfc3339);
+    i64::try_from(at.ok()?.unix_timestamp_nanos() / 1_000_000).ok()
 }
 
 fn failed(reason: &str) -> HealthKind {
@@ -354,7 +362,7 @@ mod tests {
         let id = |rows: &[Value]| {
             let lines: Vec<String> = rows.iter().map(Value::to_string).collect();
             turn_fault(ReferenceNativeHistoryKind::Omo, lines.join("\n").as_bytes())
-                .map(|fault| fault.id)
+                .map(|fault| (fault.id, fault.at_ms))
         };
         let mut first = pi("503: down");
         first["timestamp"] = json!("2026-12-25T10:00:00Z");
@@ -362,7 +370,7 @@ mod tests {
         second["timestamp"] = json!("2026-12-25T10:05:00Z");
         let silent = json!({"type": "custom"});
         let known = id(std::slice::from_ref(&first));
-        assert!(known.is_some());
+        assert_eq!(known.as_ref().unwrap().1, Some(1_798_192_800_000));
         assert_eq!(id(&[first.clone(), silent]), known);
         assert_ne!(id(&[first, second]), known);
     }

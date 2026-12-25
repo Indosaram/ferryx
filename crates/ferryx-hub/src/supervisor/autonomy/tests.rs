@@ -261,6 +261,7 @@ fn session(prompt: Option<PendingPrompt>) -> FleetSession {
         screen_readable: true,
         event_sequence: Some(1),
         fault_id: None,
+        fault_at_ms: None,
         agent_reported_at_ms: None,
         output_at_ms: None,
         screen_working: None,
