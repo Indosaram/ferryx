@@ -178,6 +178,11 @@ pub struct Proxy {
     pending_acks: VecDeque<tokio::time::Instant>,
     /// The full history the host is sending after an over-budget replay, if one was offered.
     backfill: Option<Backfill>,
+    /// The host offered a history this pane still lacks. Outlives the socket of the offer: an
+    /// attach that continues from the cursor is not offered it again.
+    history_owed: bool,
+    /// The current socket replays from the start, so its first frame replaces the pane.
+    restart_pending: bool,
 }
 
 /// A host sent only the newest tail of an over-budget replay and holds the whole history back
@@ -251,6 +256,8 @@ impl Proxy {
             exit_code: None,
             pending_acks: VecDeque::new(),
             backfill: None,
+            history_owed: false,
+            restart_pending: false,
         })
     }
     pub(crate) fn set_agent_sink(
@@ -393,7 +400,7 @@ impl Proxy {
         client: &MachineClient,
         service: &PairedHostService,
     ) -> Result<()> {
-        self.attach(client, service, true).await
+        self.attach(client, service, true, false).await
     }
 
     pub(crate) async fn recover(&mut self) -> Result<()> {
@@ -410,7 +417,7 @@ impl Proxy {
             .map(|(_, epoch)| epoch);
         let result = tokio::time::timeout(
             Duration::from_secs(30),
-            self.attach(&MachineClient::new(), &service, false),
+            self.attach(&MachineClient::new(), &service, false, false),
         )
         .await
         .map_err(|_| error("TIMEOUT"))
@@ -429,17 +436,24 @@ impl Proxy {
         result
     }
 
+    /// `restart` asks for the output from the start instead of from the cursor.
     async fn attach(
         &mut self,
         client: &MachineClient,
         service: &PairedHostService,
         explicit: bool,
+        restart: bool,
     ) -> Result<()> {
         if explicit {
             self.detach().await?;
         }
         self.recovery = Some(service.clone());
-        let mut transport = client.attach_terminal(service, &self.descriptor).await?;
+        // The cursor belongs to the installed transport until this attach has succeeded.
+        let mut request = self.descriptor.clone();
+        if restart {
+            request.after_sequence = None;
+        }
+        let mut transport = client.attach_terminal(service, &request).await?;
         let Message::Text(text) = transport.receive().await? else {
             return Err(invalid_response(
                 &self.id,
@@ -506,6 +520,13 @@ impl Proxy {
         self.backfill = None;
         if deferred_history {
             self.backfill = Some(Backfill::default());
+            self.history_owed = true;
+        } else if request.after_sequence.is_none() {
+            self.history_owed = false;
+        }
+        if restart {
+            self.descriptor.after_sequence = None;
+            self.restart_pending = true;
         }
         self.hub.record_initial_size(&self.id, cols, rows);
         self.hub
@@ -525,8 +546,19 @@ impl Proxy {
         Ok(())
     }
     /// Asks the host for the history it held back at attach. Does nothing when there is none or
-    /// it is already on its way.
+    /// it is already on its way. An offer whose socket is gone is renewed first by attaching
+    /// from the start; the current stream stays installed if that fails.
     pub(crate) async fn load_history(&mut self) -> Result<()> {
+        if self.history_owed && self.backfill.is_none() && self.controller.is_some() {
+            if let Some(service) = self.recovery.clone() {
+                tokio::time::timeout(
+                    UPGRADE_TIMEOUT,
+                    self.attach(&MachineClient::new(), &service, false, true),
+                )
+                .await
+                .map_err(|_| error("TIMEOUT"))??;
+            }
+        }
         let (Some(generation), Some(transport), Some(backfill)) = (
             self.controller,
             self.transport.as_mut(),
@@ -606,7 +638,7 @@ impl Proxy {
         };
         let result = tokio::time::timeout(
             UPGRADE_TIMEOUT,
-            self.attach(&MachineClient::new(), &service, false),
+            self.attach(&MachineClient::new(), &service, false, false),
         )
         .await
         .map_err(|_| error("TIMEOUT"))
@@ -920,6 +952,7 @@ impl Proxy {
                     };
                     backfill.append(false, frame.terminal_bytes);
                     if last {
+                        self.history_owed = false;
                         if let Some(backfill) = self.backfill.take().filter(|b| !b.abandoned) {
                             self.rebuild_from_backfill(backfill);
                         }
@@ -948,10 +981,16 @@ impl Proxy {
                 {
                     return Ok(None);
                 }
-                if gap.is_some() {
+                let restart = std::mem::take(&mut self.restart_pending);
+                if gap.is_some() || restart {
                     self.hub.publish_gap(&self.id);
                 }
-                self.hub.publish(&self.id, frame.terminal_bytes.to_vec());
+                let mut bytes = frame.terminal_bytes.to_vec();
+                // Only a frame with a gap carries the reset that keeps old output from repeating.
+                if restart && gap.is_none() {
+                    bytes.splice(0..0, HARD_RESET.iter().copied());
+                }
+                self.hub.publish(&self.id, bytes);
                 if live {
                     if let Some(backfill) = self.backfill.as_mut() {
                         if !backfill.requested
@@ -962,6 +1001,7 @@ impl Proxy {
                                 > UNREQUESTED_LIVE_MAX_BYTES
                         {
                             self.backfill = None;
+                            self.history_owed = false;
                         } else {
                             backfill.append(true, frame.terminal_bytes);
                         }
