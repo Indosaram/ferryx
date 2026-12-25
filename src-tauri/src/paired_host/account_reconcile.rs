@@ -482,22 +482,12 @@ impl PairedHostService {
         // A row is forgettable only for an origin this account can speak for: the credential's
         // own, and every origin the listed machines still enroll through. Another relay's rows
         // are never pruned here, and a previous account's rows return on signing back in.
-        let mut origins: HashSet<String> = HashSet::new();
-        if let Some(origin) = normalize_relay_origin(&credential.origin) {
-            origins.insert(origin);
-        }
-        for machine in listed {
-            if let Some(origin) = machine
-                .relay_origin
-                .as_deref()
-                .and_then(normalize_relay_origin)
-            {
-                origins.insert(origin);
-            }
-        }
-        if origins.is_empty() {
-            return forgotten;
-        }
+        let origins: HashSet<String> = listed
+            .iter()
+            .filter_map(|machine| machine.relay_origin.as_deref())
+            .chain([credential.origin.as_str()])
+            .filter_map(normalize_relay_origin)
+            .collect();
         let listed_ids: HashSet<&str> = listed
             .iter()
             .map(|machine| machine.machine_id.as_str())
@@ -512,27 +502,34 @@ impl PairedHostService {
             if self.reconcile_state.is_claimed(&host.machine_id).await {
                 continue;
             }
-            let Some(origin) = normalize_relay_origin(&host.relay_origin) else {
-                continue;
-            };
-            if !origins.contains(&origin) {
-                continue;
-            }
-            match self.forget(host.host_id.clone(), host.generation).await {
-                Ok(()) => forgotten.push(host.host_id),
-                // A concurrent re-pair bumped the generation between the snapshot and the
-                // forget: the newer pairing wins and the row stays.
-                Err(error) if error.code == "PAIRED_HOST_STALE_GENERATION" => {}
-                Err(error) => {
-                    tracing::debug!(
-                        code = %error.code,
-                        host_id = %host.host_id,
-                        "account prune forget failed"
-                    )
-                }
-            }
+            forgotten.extend(self.forget_account_row(host, &origins).await);
         }
         forgotten
+    }
+
+    /// Forgets `host` when it was paired through one of `origins`, and returns its id if so.
+    async fn forget_account_row(
+        &self,
+        host: super::inventory::HostView,
+        origins: &HashSet<String>,
+    ) -> Option<String> {
+        if !origins.contains(&normalize_relay_origin(&host.relay_origin)?) {
+            return None;
+        }
+        match self.forget(host.host_id.clone(), host.generation).await {
+            Ok(()) => Some(host.host_id),
+            // A concurrent re-pair bumped the generation between the snapshot and the
+            // forget: the newer pairing wins and the row stays.
+            Err(error) if error.code == "PAIRED_HOST_STALE_GENERATION" => None,
+            Err(error) => {
+                tracing::debug!(
+                    code = %error.code,
+                    host_id = %host.host_id,
+                    "account prune forget failed"
+                );
+                None
+            }
+        }
     }
 
     /// Re-enrolls this machine when the account lost its record while it is still signed in:
@@ -761,11 +758,7 @@ impl PairedHostService {
                     tracing::warn!(%error, "the account session was not cleared");
                 }
                 let forgotten = if forget_account_hosts {
-                    let local = crate::ipc::run_blocking(|| Ok(installation_id()))
-                        .await
-                        .ok()
-                        .flatten();
-                    self.forget_account_hosts_for_origin(&origin, local.as_deref())
+                    self.forget_account_hosts_for_origin(&origin, &ReconcileEnv::production())
                         .await
                 } else {
                     Vec::new()
@@ -780,17 +773,50 @@ impl PairedHostService {
         self.reconcile_account_machines().await
     }
 
+    /// Forgets the account-sourced rows of the account at `origin`. Rows name the relay their
+    /// machine enrolled through, which a self-hosted account serves on another origin than its
+    /// own; this machine's enrollment record says which one.
     async fn forget_account_hosts_for_origin(
         &self,
         origin: &str,
-        local: Option<&str>,
+        env: &ReconcileEnv,
     ) -> Vec<String> {
-        let credential = Credential {
-            origin: origin.trim_end_matches('/').to_owned(),
-            token: String::new(),
+        let read_env = env.clone();
+        let (local, enrollment) = ferryx_foundation::blocking::run_blocking(move || {
+            Ok((
+                read_env.installation_id(),
+                read_env.load_enrollment_record(),
+            ))
+        })
+        .await
+        .unwrap_or_default();
+        let origin = origin.trim_end_matches('/');
+        let enrolled_relay = enrollment
+            .filter(|record| record.account_origin.trim_end_matches('/') == origin)
+            .map(|record| record.relay_origin);
+        let origins: HashSet<String> = enrolled_relay
+            .as_deref()
+            .into_iter()
+            .chain([origin])
+            .filter_map(normalize_relay_origin)
+            .collect();
+        let hosts = match self.account_sourced_hosts().await {
+            Ok(hosts) => hosts,
+            Err(error) => {
+                tracing::debug!(code = %error.code, "sign-out inventory unavailable");
+                return Vec::new();
+            }
         };
-        self.forget_unlisted_account_hosts(&credential, &[], local)
-            .await
+        let mut forgotten = Vec::new();
+        for host in hosts {
+            if Some(&host.machine_id) == local.as_ref()
+                || self.reconcile_state.is_claimed(&host.machine_id).await
+            {
+                continue;
+            }
+            forgotten.extend(self.forget_account_row(host, &origins).await);
+        }
+        forgotten
     }
 
     /// Enrolls this machine into `origin` when it holds no local enrollment there. The enrollment
@@ -1468,7 +1494,9 @@ mod tests {
         let other_origin_host =
             pair_attached(&service, "http://127.0.0.1:10", "machine-other").await;
 
-        let forgotten = service.forget_account_hosts_for_origin(origin, None).await;
+        let forgotten = service
+            .forget_account_hosts_for_origin(origin, &env_in(directory.path()))
+            .await;
 
         assert_eq!(forgotten, vec![account_host]);
         let remaining: HashSet<String> = service
@@ -1482,6 +1510,58 @@ mod tests {
             remaining,
             HashSet::from([ssh_row.host_id, other_origin_host])
         );
+    }
+
+    fn env_in(remote_dir: &std::path::Path) -> ReconcileEnv {
+        ReconcileEnv {
+            remote_dir: Some(remote_dir.to_owned()),
+            device_key_reader: fixed_device_key,
+        }
+    }
+
+    /// A self-hosted account and its relay on two origins: rows carry the relay's origin, which
+    /// only the enrollment record connects to the account being signed out.
+    #[tokio::test]
+    async fn sign_out_forgets_the_hosts_of_an_account_whose_relay_has_another_origin() {
+        use crate::account::enroll_client::{AccountEnrollmentRecord, ACCOUNT_ENROLLMENT_FILE};
+        let directory = tempfile::tempdir().unwrap();
+        let service = PairedHostService::open_test_loopback(directory.path().to_owned());
+        let account = "http://127.0.0.1:8";
+        let relay = "http://127.0.0.1:9";
+        let account_host = pair_attached(&service, relay, "machine-account").await;
+        let other_relay_host =
+            pair_attached(&service, "http://127.0.0.1:10", "machine-other").await;
+        crate::remote::auth::write_private_json(
+            &directory.path().join(ACCOUNT_ENROLLMENT_FILE),
+            &AccountEnrollmentRecord {
+                account_id: "user-a".into(),
+                machine_record_id: "record-local".into(),
+                account_origin: format!("{account}/"),
+                relay_origin: relay.into(),
+                enrollment_epoch: "1".into(),
+                enrolled_at: 1,
+                device_key_omitted: false,
+            },
+        )
+        .unwrap();
+        let env = env_in(directory.path());
+
+        let other_account = service
+            .forget_account_hosts_for_origin("http://127.0.0.1:7", &env)
+            .await;
+        assert!(other_account.is_empty(), "{other_account:?}");
+
+        let forgotten = service.forget_account_hosts_for_origin(account, &env).await;
+
+        assert_eq!(forgotten, vec![account_host]);
+        let remaining: Vec<String> = service
+            .list()
+            .await
+            .expect("list")
+            .into_iter()
+            .map(|host| host.host_id)
+            .collect();
+        assert_eq!(remaining, vec![other_relay_host]);
     }
 
     /// A machine still being paired by another pass is never forgotten underneath it, and the
