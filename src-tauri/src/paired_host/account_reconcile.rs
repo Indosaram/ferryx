@@ -418,10 +418,12 @@ impl PairedHostService {
         // the session second, so a pass that still read the old one is fenced off.
         let session = self.reconcile_state.session_fence();
         let Some(credential) =
-            ferryx_foundation::blocking::run_blocking(move || Ok(cred_env.read_credential(session)))
-                .await
-                .ok()
-                .flatten()
+            ferryx_foundation::blocking::run_blocking(
+                move || Ok(cred_env.read_credential(session)),
+            )
+            .await
+            .ok()
+            .flatten()
         else {
             report.blocked = Some("NOT_SIGNED_IN".into());
             return report;
@@ -1697,32 +1699,31 @@ mod tests {
             account_session_token: Secret("fixture-session".into()),
         };
 
-        let pass = service.redeem_account_grant(
-            grant("from-pass"),
-            service.reconcile_state.session_fence(),
-        );
-        let sign_out = async {
-            let release =
-                tokio::time::timeout(std::time::Duration::from_secs(20), arrivals.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
-            service.reconcile_state.end_session();
-            let forgotten = service
-                .forget_account_hosts_for_origin(&relay.origin, &env)
-                .await;
-            release.send(()).unwrap();
-            forgotten
-        };
-        let (paired, forgotten) = tokio::join!(pass, sign_out);
+        // First a machine without a row, then one whose row the sign-out forgets.
+        let mut stored = claimed;
+        for _ in 0..2 {
+            let fence = service.reconcile_state.session_fence();
+            let pass = service.redeem_account_grant(grant("from-pass"), fence);
+            let sign_out = async {
+                let wait = std::time::Duration::from_secs(20);
+                let release = tokio::time::timeout(wait, arrivals.recv()).await;
+                service.reconcile_state.end_session();
+                let forgotten = service
+                    .forget_account_hosts_for_origin(&relay.origin, &env)
+                    .await;
+                release.unwrap().unwrap().send(()).unwrap();
+                forgotten
+            };
+            let (paired, forgotten) = tokio::join!(pass, sign_out);
 
-        assert_eq!(forgotten, vec![claimed]);
-        assert_eq!(paired.unwrap_err().code, "ACCOUNT_SESSION_ENDED");
-        assert!(service.list().await.unwrap().is_empty());
+            assert_eq!(forgotten, vec![stored]);
+            assert_eq!(paired.unwrap_err().code, "ACCOUNT_SESSION_ENDED");
+            assert!(service.list().await.unwrap().is_empty());
 
-        let direct = service.redeem_grant(grant("from-user")).await.unwrap();
-        assert_eq!(service.list().await.unwrap().len(), 1);
-        assert_eq!(direct.machine_id, "a");
+            let direct = service.redeem_grant(grant("from-user")).await.unwrap();
+            assert_eq!(service.list().await.unwrap().len(), 1);
+            stored = direct.host_id;
+        }
         relay.shutdown_graceful().await;
     }
 

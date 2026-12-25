@@ -1160,13 +1160,14 @@ impl PairedHostService {
         let host_id_for_origins = host_id.clone();
         let host = self
             .run(move |store| {
-                if store.generation_snapshot()?.get(&host_id) != snapshot.get(&host_id) {
-                    return Err(InventoryError::StaleGeneration);
-                }
                 // Checked under the store lock: a sign-out ends the session before it takes the
-                // snapshot it prunes, so a row is either in that snapshot or refused here.
+                // snapshot it prunes, so a row is either in that snapshot or refused here. It
+                // comes first because that prune also moves the generation of the row it forgets.
                 if account_session.is_some_and(|session| !session.is_current()) {
                     return Ok(None);
+                }
+                if store.generation_snapshot()?.get(&host_id) != snapshot.get(&host_id) {
+                    return Err(InventoryError::StaleGeneration);
                 }
                 store.pair_attached(&pairing, device_id, attach).map(Some)
             })
