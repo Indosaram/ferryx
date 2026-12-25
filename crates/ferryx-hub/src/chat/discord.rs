@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use super::adapter::{
     split_text, Abilities, Attachment, Capabilities, ChannelAdapter, Delivery, DeliveryError,
-    LengthUnit, ListenContext, Listener, Received, Secret,
+    LengthUnit, ListenContext, Listener, Received, Secret, ChannelHealth, HealthProbe,
 };
 use super::approval::{parse_omon_approval, ApprovalClick};
 use super::intake::{intake, keep, Incoming, Intake};
@@ -1137,6 +1137,18 @@ impl ChannelAdapter for DiscordAdapter {
             return vec![text.to_owned()];
         }
         split_text(text, abilities.max_text, abilities.unit)
+    }
+
+    async fn health(&self, _probe: &HealthProbe<'_>) -> ChannelHealth {
+        #[cfg(feature = "hub-discord")]
+        let configured =
+            enabled() && crate::config::configured_secret("DISCORD_BOT_TOKEN").is_some();
+        #[cfg(not(feature = "hub-discord"))]
+        let configured = false;
+        ChannelHealth {
+            configured,
+            ..ChannelHealth::default()
+        }
     }
 
     fn configured_owner<'a>(&self, config: &'a HubConfig) -> Option<&'a str> {

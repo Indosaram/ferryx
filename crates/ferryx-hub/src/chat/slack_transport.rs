@@ -6,7 +6,7 @@ use sqlx::SqlitePool;
 
 use super::adapter::{
     Abilities, Attachment, Capabilities, ChannelAdapter, Delivery, DeliveryError, ListenContext,
-    Listener, Received, Secret,
+    ChannelHealth, HealthProbe, Listener, Received, Secret,
 };
 use super::intake::Incoming;
 use super::reply::PostedMessage;
@@ -25,6 +25,29 @@ use crate::supervisor::ChannelProvider;
 /// Its keys in the hub config file.
 const OWNER_KEY: &str = "ownerSlackId";
 const HOME_KEY: &str = "slackHomeChannel";
+
+fn slack_health(
+    running: bool,
+    configured: bool,
+    socket: crate::chat::slack::SocketModeStatus,
+) -> ChannelHealth {
+    let mut health = ChannelHealth {
+        configured,
+        ..ChannelHealth::default()
+    };
+    if running && configured && !socket.connected {
+        health
+            .problems
+            .push("slack socket mode is not connected".to_owned());
+    }
+    health.state = serde_json::Map::from_iter([
+        ("running".to_owned(), socket.running.into()),
+        ("connected".to_owned(), socket.connected.into()),
+        ("connects".to_owned(), socket.connects.into()),
+        ("last_error".to_owned(), socket.last_error.into()),
+    ]);
+    health
+}
 
 impl ChannelProvider {
     pub const SLACK: Self = Self::messenger(super::slack::PLATFORM);
@@ -95,6 +118,17 @@ impl ChannelAdapter for SlackChannel {
 
     fn owner_hint(&self) -> String {
         "set FERRYX_HUB_SLACK_OWNER (or SLACK_ALLOWED_USERS, or ownerSlackId in the hub config file) to the owner's Slack user id".to_owned()
+    }
+
+    async fn health(&self, _probe: &HealthProbe<'_>) -> ChannelHealth {
+        #[cfg(feature = "hub-slack")]
+        let (configured, socket) = (
+            crate::config::configured_secret("SLACK_APP_TOKEN").is_some(),
+            crate::chat::slack::socket_mode_status(),
+        );
+        #[cfg(not(feature = "hub-slack"))]
+        let (configured, socket) = (false, crate::chat::slack::SocketModeState::new().snapshot());
+        slack_health(_probe.running, configured, socket)
     }
 
     fn configured_owner<'a>(&self, config: &'a HubConfig) -> Option<&'a str> {
@@ -514,4 +548,25 @@ async fn connection(context: &ListenContext) -> Option<Listener> {
         beside,
         installed,
     })
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+
+    #[test]
+    fn a_configured_app_without_a_socket_is_a_problem_only_while_the_hub_runs() {
+        let socket = |connected| crate::chat::slack::SocketModeStatus {
+            running: true,
+            connected,
+            connects: u64::from(connected),
+            last_error: None,
+        };
+        assert_eq!(slack_health(true, true, socket(false)).problems.len(), 1);
+        assert!(slack_health(true, true, socket(true)).problems.is_empty());
+        assert!(slack_health(false, true, socket(false)).problems.is_empty());
+        let off = slack_health(true, false, socket(false));
+        assert!(off.problems.is_empty() && !off.configured);
+        assert_eq!(off.state["connects"], 0);
+    }
 }

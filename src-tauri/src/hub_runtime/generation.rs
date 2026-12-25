@@ -18,35 +18,6 @@ where
     ))
 }
 
-/// What the hub status and panel read of Telegram's configuration.
-/// `config_owner` is the hub config's owner as the daemon opened it.
-pub(super) async fn telegram_setup(config_owner: Option<String>) -> TelegramSetup {
-    #[cfg(feature = "hub-telegram")]
-    {
-        use ferryx_hub::chat::telegram;
-        ferryx_hub::running_bot::spawn_blocking(ferryx_foundation::task::boxed_job(move || {
-            TelegramSetup {
-                // A withheld token is still configured: the connector waits for the gate.
-                token: telegram::bot_token().is_some()
-                    || ferryx_hub::config::configured_secret(telegram::TOKEN_KEY).is_some(),
-                owner: telegram::owner_now(
-                    // The daemon environment names the owner of `default` alone.
-                    ferryx_hub::hub_env::process_setting(telegram::OWNER_KEY),
-                    &ferryx_hub::hub_env::read_file_env(),
-                    config_owner.as_deref(),
-                ),
-            }
-        }))
-        .await
-        .unwrap_or_default()
-    }
-    #[cfg(not(feature = "hub-telegram"))]
-    {
-        let _ = config_owner;
-        TelegramSetup::default()
-    }
-}
-
 /// The supervisor runtime a request served outside the generation's tasks writes through: the
 /// running generation's, so its writes wake that generation's dispatcher and scheduler and
 /// reach its views. With no generation running, one nothing listens to: the write is durable

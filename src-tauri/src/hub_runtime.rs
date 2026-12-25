@@ -373,16 +373,6 @@ hub_slot! {
     FENCE_GATE: Arc<ferryx_hub::supervisor::fence_gate::FenceGate>
 }
 
-/// What the Telegram connector would run with now: whether a bot token resolves, and the
-/// owner's numeric id. Both are read fresh, off the runtime threads, so `ferryx hub telegram
-/// set-token` and `set-owner` apply at the next `ferryx hub start` without a daemon restart.
-/// Always empty in a build without `hub-telegram`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct TelegramSetup {
-    token: bool,
-    owner: Option<String>,
-}
-
 /// A lease that answers only on `thread`; every other thread sees a holder.
 #[cfg(test)]
 struct ThreadScopedLease {

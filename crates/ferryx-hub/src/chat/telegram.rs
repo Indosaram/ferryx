@@ -55,7 +55,7 @@ use sqlx::SqlitePool;
 use super::adapter::{
     Abilities, Attachment, Capabilities, ChannelAdapter, Delivery, DeliveryError, LengthUnit,
     ListenContext, Listener, Received,
-    Secret,
+    Secret, ChannelHealth, HealthProbe,
 };
 use super::approval::{answer_op, ApprovalClick};
 use super::intake::{intake, Incoming, Intake};
@@ -78,6 +78,43 @@ pub const PLATFORM: &str = "telegram";
 
 /// The owner's key in the hub config file.
 const CONFIG_OWNER_KEY: &str = "ownerTelegramId";
+
+fn telegram_health(
+    running: bool,
+    token: bool,
+    owner: bool,
+    status: ConnectorStatus,
+    held: i64,
+) -> ChannelHealth {
+    let mut health = ChannelHealth {
+        configured: token,
+        ..ChannelHealth::default()
+    };
+    if running && token && !owner {
+        health.problems.push(format!(
+            "telegram has a bot token but no owner: set {OWNER_KEY} (ferryx hub telegram set-owner <id>)"
+        ));
+    }
+    if running && token {
+        if let Some(hint) = &status.conflict {
+            health.problems.push(format!("telegram: {hint}"));
+        }
+    }
+    if held > 0 {
+        health.warnings.push(format!(
+            "{held} Telegram message(s) may not have been delivered: Telegram did not confirm them, so they are held and never resent"
+        ));
+    }
+    health.state = serde_json::Map::from_iter([
+        ("owner".to_owned(), owner.into()),
+        ("running".to_owned(), status.running.into()),
+        ("polling".to_owned(), status.polling.into()),
+        ("conflict".to_owned(), status.conflict.into()),
+        ("last_error".to_owned(), status.last_error.into()),
+        ("uncertain_outbox".to_owned(), held.into()),
+    ]);
+    health
+}
 
 impl ChannelProvider {
     pub const TELEGRAM: Self = Self::messenger(PLATFORM);
@@ -1619,6 +1656,34 @@ impl ChannelAdapter for TelegramAdapter {
             let _ = (channel, message_id, text);
         }
         Ok(())
+    }
+
+    async fn health(&self, probe: &HealthProbe<'_>) -> ChannelHealth {
+        // Counted whatever the build: held rows stay in the database across a rebuild.
+        let held = uncertain_rows(probe.pool).await.unwrap_or(0);
+        #[cfg(feature = "hub-telegram")]
+        let (token, owner, status) = {
+            let config_owner = self.configured_owner(probe.config).map(str::to_owned);
+            // Read fresh, so `ferryx hub telegram set-token` and `set-owner` show at once.
+            let (token, owner) = crate::running_bot::spawn_blocking(move || {
+                // A withheld token is still configured: the connector waits for the gate.
+                let token =
+                    bot_token().is_some() || crate::config::configured_secret(TOKEN_KEY).is_some();
+                let owner = owner_now(
+                    // The daemon environment names the owner of `default` alone.
+                    crate::hub_env::process_setting(OWNER_KEY),
+                    &crate::hub_env::read_file_env(),
+                    config_owner.as_deref(),
+                );
+                (token, owner.is_some())
+            })
+            .await
+            .unwrap_or_default();
+            (token, owner, connector_status())
+        };
+        #[cfg(not(feature = "hub-telegram"))]
+        let (token, owner, status) = (false, false, ConnectorStatus::default());
+        telegram_health(probe.running, token, owner, status, held)
     }
 
     fn configured_owner<'a>(&self, config: &'a HubConfig) -> Option<&'a str> {
@@ -3698,5 +3763,32 @@ pub(crate) mod stub_tests {
         let text = posted[0]["text"].as_str().unwrap();
         assert!(text.contains("done"), "{text}");
         assert!(!text.contains("sk-ant-api03-secret"), "{text}");
+    }
+
+    #[test]
+    fn health_reports_a_missing_owner_and_the_409_hint_only_for_a_configured_running_bot() {
+        let off = telegram_health(true, false, true, ConnectorStatus::default(), 0);
+        assert!(!off.configured && off.problems.is_empty() && off.warnings.is_empty());
+        let no_owner = telegram_health(true, true, false, ConnectorStatus::default(), 0);
+        assert_eq!(no_owner.problems.len(), 1);
+        assert!(no_owner.problems[0].contains(OWNER_KEY));
+        let conflict = ConnectorStatus {
+            running: true,
+            polling: false,
+            conflict: Some(CONFLICT_HINT.to_owned()),
+            last_error: None,
+        };
+        let refused = telegram_health(true, true, true, conflict.clone(), 0);
+        assert!(refused.problems[0].contains(CONFLICT_HINT));
+        assert_eq!(refused.state["conflict"], CONFLICT_HINT);
+        assert!(telegram_health(false, true, false, conflict, 0).problems.is_empty());
+    }
+
+    #[test]
+    fn held_rows_are_a_warning_not_a_problem() {
+        let held = telegram_health(true, true, true, ConnectorStatus::default(), 1);
+        assert!(held.problems.is_empty());
+        assert_eq!(held.warnings.len(), 1);
+        assert_eq!(held.state["uncertain_outbox"], 1);
     }
 }

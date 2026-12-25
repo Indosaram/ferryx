@@ -5,6 +5,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use serde_json::Value;
 use sqlx::SqlitePool;
@@ -144,6 +146,35 @@ pub struct Secret {
     pub prefix: &'static str,
 }
 
+/// What a messenger's hub status entry is read from.
+pub struct HealthProbe<'a> {
+    pub pool: &'a SqlitePool,
+    /// The hub's tasks are spawned.
+    pub running: bool,
+    pub config: &'a HubConfig,
+}
+
+/// One messenger as hub status reports it, under its id.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChannelHealth {
+    /// This build carries its transport and it has a token.
+    pub configured: bool,
+    /// What its entry carries beside `configured`.
+    pub state: serde_json::Map<String, Value>,
+    /// Each reason the hub is not healthy because of it.
+    pub problems: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Every messenger's status entry, by id.
+pub async fn health_of_all(probe: &HealthProbe<'_>) -> BTreeMap<String, ChannelHealth> {
+    let mut all = BTreeMap::new();
+    for adapter in ADAPTERS {
+        all.insert(adapter.id().to_owned(), adapter.health(probe).await);
+    }
+    all
+}
+
 /// What a messenger needs to connect.
 #[derive(Clone)]
 pub struct ListenContext {
@@ -256,6 +287,12 @@ pub trait ChannelAdapter: Send + Sync {
     fn configured_owner<'a>(&self, config: &'a HubConfig) -> Option<&'a str> {
         let _ = config;
         None
+    }
+
+    /// Its entry in hub status.
+    async fn health(&self, probe: &HealthProbe<'_>) -> ChannelHealth {
+        let _ = probe;
+        ChannelHealth::default()
     }
 
     /// Its connection for one hub generation; `None` when it is not configured.
