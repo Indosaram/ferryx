@@ -7,6 +7,7 @@ import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import type { PanelEvent, PanelSnapshot, PrLane } from "../../lib/supervisorPanel/contract";
 import { emptyPanelSnapshot } from "../../lib/supervisorPanel/emptySnapshot";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
+import { EMPTY_SNAPSHOT, resetLastUnifiedSupervisorForTest, setSupervisorSnapshotForTest } from "../../lib/supervisor";
 import * as tauri from "../../lib/tauri";
 import type { VoiceCallPort } from "../../lib/voiceCall";
 import { SupervisorPanelHost, type SupervisorPanelHostProps } from "./SupervisorPanelHost";
@@ -347,5 +348,54 @@ describe("SupervisorPanelHost", () => {
     expect(await screen.findByText("echo: sidebar voice check")).toBeInTheDocument();
     expect(fake.calls.filter((op) => op.op === "sendTurn")).toHaveLength(1);
     expect(actions.converse).not.toHaveBeenCalled();
+  });
+
+  it("lists a held draft and a goal in the sidebar chat, with their controls", async () => {
+    act(() =>
+      setSupervisorSnapshotForTest({
+        ...EMPTY_SNAPSHOT,
+        lanes: [
+          { key: "lane-wt", title: "Worktree list", status: "running", sessionId: "wtlist", cwd: "/work/ferryx", goal: "Get tests green", paused: false, lastActivityAt: "" },
+        ],
+      }),
+    );
+    try {
+      const snapshot: PanelSnapshot = {
+        ...panelSnapshotFixture,
+        sessions: panelSnapshotFixture.sessions.map((session) =>
+          session.sessionRef === "omarchy:notes"
+            ? { ...session, draftHeld: true, deliveryState: JSON.stringify({ state: "queued", reason: "HUMAN_DRAFT_UNKNOWN", draftRequestId: "draft-1" }) }
+            : session,
+        ),
+      };
+      const send = vi.fn(async () => ({ ok: true }) as const);
+      const { actions } = renderHost(snapshot, {}, {
+        layout: "sidebar",
+        chatClient: createSupervisorChatClient(createFakeChatTransport()),
+        voicePort: null,
+        triagePortFor: () => ({ send }),
+      });
+
+      // Neither session waits for the owner, so neither may be hidden or called waiting.
+      const held = await screen.findByRole("article", { name: "Release notes for 11.2" });
+      fireEvent.click(within(held).getByRole("button", { name: "Clear unknown draft & resume" }));
+      await waitFor(() =>
+        expect(send).toHaveBeenCalledWith(expect.objectContaining({ op: "clearUnknownDraft", body: expect.objectContaining({ draftRequestId: "draft-1" }) })),
+      );
+
+      const goal = screen.getByRole("article", { name: "Worktree list refresh" });
+      expect(within(goal).getByTestId("session-goal")).toHaveTextContent("Get tests green");
+      const menu = () => fireEvent.click(within(goal).getByRole("button", { name: "Actions for Worktree list refresh" }));
+      menu();
+      expect(within(goal).getByTestId("session-triage-snooze-1h")).toBeInTheDocument();
+      await act(async () => fireEvent.click(within(goal).getByRole("menuitem", { name: "Pause supervisor" })));
+      expect(actions.setLanePaused).toHaveBeenCalledWith("lane-wt", true);
+      menu();
+      await act(async () => fireEvent.click(within(goal).getByTestId("session-triage-done")));
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({ body: expect.objectContaining({ state: "done" }) }));
+    } finally {
+      act(() => setSupervisorSnapshotForTest(EMPTY_SNAPSHOT));
+      resetLastUnifiedSupervisorForTest();
+    }
   });
 });

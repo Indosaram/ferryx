@@ -15,6 +15,7 @@ import { emptyPanelSnapshot } from '../../lib/supervisorPanel/emptySnapshot';
 import { applyPanelEvent, buildPanelView } from '../../lib/supervisorPanel/model';
 import { legacyGoalsBySession } from '../../lib/supervisorPanel/legacyGoals';
 import { loadDesktopTranscriptPage, type TranscriptPageLoader } from '../../lib/supervisorPanel/transcript';
+import { sessionTriageChips } from '../../lib/supervisorPanel/triageChips';
 import { useTranscript } from '../../lib/supervisorPanel/useTranscript';
 import { desktopSupervisorStore, useSupervisor, type SupervisorStore } from '../../lib/supervisor';
 import { SupervisorCallButton } from '../supervisor/SupervisorCallButton';
@@ -29,8 +30,9 @@ import { SupervisorChatSurface, type ChatFeedEntry } from '../supervisorChat/Sup
 import { Button } from '../ui/button';
 import { LogLine } from './ActionLog';
 import { BlockerSummary } from './BlockerSummary';
+import { HandlingFeedCard, PausedNotice, SessionFeedCard } from './ChatFeedCards';
 import { SUPERVISOR_COPY, undoneNotice } from './copy';
-import { FeedbackLine, OverflowMenu, StopControl, useSupervisorControls } from './controls';
+import { FeedbackLine, OverflowMenu, useLanePause, useSupervisorControls } from './controls';
 import { useDesktopSecretRequest } from './DesktopSecretRequest';
 import { DesktopSupervisorWorkspace } from './DesktopSupervisorWorkspace';
 import { awayBotText, HolderBanner, holderFailureOf, holderFailureText, holderMenuItems, holderName, showsHolderSupervisor, type HolderFailure } from './HolderBanner';
@@ -38,7 +40,7 @@ import { LeaseNotices, StandbyCard, useStandbyLease, type LeaseAdoptResult } fro
 import { LiveDecision } from './LiveDecision';
 import { logLine, PanelSurface } from './PanelSurface';
 import { PrSection } from './PrSection';
-import { StatusGlyph } from './StatusGlyph';
+import { triageControlsFor, triageMenuItems } from './Rows';
 import { SupervisorEvent } from './SupervisorEvent';
 import { activeRuleCount, SupervisorRulesList } from './SupervisorRulesList';
 import { SupervisorSidePanel } from './SupervisorSidePanel';
@@ -554,6 +556,7 @@ export function SupervisorPanelHost({
   );
   const sidebarPrChecks = useMemo(() => (prLane ? prChecksByNumber(prLane) : undefined), [prLane]);
   const sidebarControls = useSupervisorControls(actions, sidebarView?.paused ?? false);
+  const sidebarLanes = useLanePause(actions, sidebarControls.feedback);
   const sidebarSecretRequestFor = useDesktopSecretRequest(shownSnapshot, triagePort);
   const chatHostId = holderMachineId ?? bot?.heldBy ?? chat.client.computer ?? 'local';
 
@@ -629,44 +632,51 @@ export function SupervisorPanelHost({
         </fieldset>
       ),
     }));
-    const waitingRows = sidebarView.sessions.filter((row) => row.waiting);
+    // Beside what waits: a held draft and a goal have no other place in the sidebar to act on them.
+    const listedRows = sidebarView.sessions.filter((row) => row.waiting || row.heldDraft || goals.has(row.sessionRef));
     const undo = (id: number) => {
       const entry = sidebarView.log.all.find((line) => line.id === id);
       void sidebarFeedback.report(actions.undo(id), entry ? undoneNotice(entry.summary) : undefined);
     };
     const sidebarFeed: ChatFeedEntry[] = [
-      ...waitingRows.map((row) => {
-        const atMs = sessionByRef.get(row.sessionRef)?.stateSinceMs ?? tick;
+      ...listedRows.map((row) => {
+        const session = sessionByRef.get(row.sessionRef);
+        const goal = goals.get(row.sessionRef);
+        const atMs = session?.stateSinceMs ?? tick;
+        const draftRequestId = row.heldDraft?.draftRequestId;
+        const label = row.waiting ? (row.glyph === 'failed' ? 'stopped' : 'waiting') : row.heldDraft ? 'holding a draft' : 'goal';
         return {
-          key: 'waiting:' + row.sessionRef,
+          key: 'session:' + row.sessionRef,
           atMs,
           open: true,
           node: (
-            <SupervisorEvent label={row.glyph === 'failed' ? 'stopped' : 'waiting'} tone="warning" atMs={atMs} disabled={readOnlySidebar}>
-              <article
-                data-testid="waiting-row"
-                aria-label={row.title + ' is waiting'}
-                className="flex flex-col gap-2 rounded-xl border border-chat-border bg-chat-surface-raised p-3"
-              >
-                <div className="flex items-center gap-1.5">
-                  <StatusGlyph state={row.glyph === 'failed' ? 'failed' : 'needs'} />
-                  <p className="min-w-0 flex-1 truncate text-[13px] font-medium text-chat-foreground">
-                    {row.title}
-                    {row.hostLabel ? <span className="font-normal text-chat-foreground-secondary">{' · ' + row.hostLabel}</span> : null}
-                  </p>
-                  {row.age ? <span className="shrink-0 text-xs tabular-nums text-chat-foreground-secondary">{row.age}</span> : null}
-                </div>
-                {(row.reason ?? row.why) ? <p className="text-[13px] leading-snug text-chat-foreground">{row.reason ?? row.why}</p> : null}
-                <Button
-                  type="button"
-                  size="sm"
-                  aria-label={'Open ' + row.title + ' terminal'}
-                  onClick={() => actions.openSession(row.sessionRef)}
-                  className="h-7 self-start font-semibold"
-                >
-                  {SUPERVISOR_COPY.openTerminal}
-                </Button>
-              </article>
+            <SupervisorEvent label={label} tone={row.waiting ? 'warning' : undefined} atMs={atMs} disabled={readOnlySidebar}>
+              <SessionFeedCard
+                row={row}
+                goal={goal}
+                snoozedLabel={session ? sessionTriageChips(session, tick).snoozedLabel : null}
+                heldDraft={
+                  row.heldDraft
+                    ? {
+                        unknown: row.heldDraft.unknown,
+                        onClear: draftRequestId ? () => void triage.clearUnknownDraft(row.sessionRef, draftRequestId) : undefined,
+                      }
+                    : null
+                }
+                menuItems={[
+                  ...(session ? triageMenuItems(triageControlsFor(triage, session)) : []),
+                  ...(goal
+                    ? [
+                        {
+                          label: goal.paused ? SUPERVISOR_COPY.resume : SUPERVISOR_COPY.pause,
+                          disabled: sidebarLanes.pausingLanes.has(goal.laneKey),
+                          onSelect: () => void sidebarLanes.toggleLane(goal),
+                        },
+                      ]
+                    : []),
+                ]}
+                onOpen={() => actions.openSession(row.sessionRef)}
+              />
             </SupervisorEvent>
           ),
         };
@@ -680,11 +690,12 @@ export function SupervisorPanelHost({
           open: true,
           node: (
             <SupervisorEvent label="working on it" atMs={entry.createdAtMs} disabled={readOnlySidebar}>
-              <div data-testid="handling-row" className="flex items-center gap-2 rounded-xl border border-chat-border bg-chat-surface-raised px-3 py-2">
-                <StatusGlyph state="working" />
-                <span className="min-w-0 flex-1 text-[13px] text-chat-foreground">{entry.summary}</span>
-                {ref ? <StopControl title={session?.title ?? entry.summary} onStop={() => actions.stop(ref)} feedback={sidebarFeedback} /> : null}
-              </div>
+              <HandlingFeedCard
+                entry={entry}
+                title={session?.title}
+                onStop={ref ? () => actions.stop(ref) : undefined}
+                feedback={sidebarFeedback}
+              />
             </SupervisorEvent>
           ),
         };
@@ -719,16 +730,7 @@ export function SupervisorPanelHost({
         {holderBanner('card')}
         <FeedbackLine feedback={sidebarFeedback} />
         {sidebarView.paused ? (
-          <div className="flex items-center gap-2.5 rounded-xl border border-chat-border bg-chat-surface-raised px-3 py-2">
-            <Pause aria-hidden className="size-4 shrink-0 text-chat-foreground-secondary" />
-            <div className="min-w-0 flex-1">
-              <p className="text-[13px] font-semibold text-chat-foreground">{SUPERVISOR_COPY.paused}</p>
-              <p className="text-xs text-chat-foreground-secondary">{SUPERVISOR_COPY.pausedDetail}</p>
-            </div>
-            <Button type="button" size="sm" disabled={sidebarControls.pausing || readOnlySidebar} onClick={() => void sidebarControls.togglePause()} className="h-7">
-              Resume
-            </Button>
-          </div>
+          <PausedNotice disabled={sidebarControls.pausing || readOnlySidebar} onResume={() => void sidebarControls.togglePause()} />
         ) : null}
         <BlockerSummary blockers={sidebarView.blockers.filter((line) => line.kind === 'stalled')} onOpen={(ref) => actions.openSession(ref)} />
       </>

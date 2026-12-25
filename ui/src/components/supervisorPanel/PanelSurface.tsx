@@ -27,7 +27,7 @@ import { TranscriptSection } from './TranscriptSection';
 import type { TranscriptSource } from '../../lib/supervisorPanel/useTranscript';
 import { toComposerResult } from './composerResult';
 import { SUPERVISOR_COPY, undoneNotice } from './copy';
-import { FeedbackLine, useSupervisorControls } from './controls';
+import { FeedbackLine, useLanePause, useSupervisorControls } from './controls';
 import { clockTime, elapsedLabel } from '../../lib/supervisorPanel/timeFormat';
 import { sessionTriageChips } from '../../lib/supervisorPanel/triageChips';
 import { needsYouCount as countNeedsYou } from '../../lib/supervisorPanel/model';
@@ -70,7 +70,7 @@ export type PanelSurfaceProps = {
   readOnly?: boolean;
 };
 
-const SESSION_GLYPH: Record<SessionGlyph, GlyphState> = {
+export const SESSION_GLYPH: Record<SessionGlyph, GlyphState> = {
   needsYou: 'needs',
   failed: 'failed',
   unread: 'done',
@@ -145,7 +145,7 @@ export function PanelSurface({ snapshot, actions, touch, nowMs, health, goals, c
   const secretRequestFor = useDesktopSecretRequest(snapshot, secretPort);
   const controls = useSupervisorControls(actions, view.paused);
   const { feedback } = controls;
-  const [pausingLanes, setPausingLanes] = useState<ReadonlySet<string>>(() => new Set());
+  const { pausingLanes, toggleLane } = useLanePause(actions, feedback);
   const [seed, setSeed] = useState<{ text: string; nonce: number } | null>(null);
   const titleOf = useMemo(() => new Map(snapshot.sessions.map((s) => [s.sessionRef, s])), [snapshot.sessions]);
   const mentions: MentionOption[] = useMemo(
@@ -159,16 +159,6 @@ export function PanelSurface({ snapshot, actions, touch, nowMs, health, goals, c
 
   const report = (call: Promise<PanelActionResult>, notice?: string) => feedback.report(call, notice);
   const { headline, detail } = splitStatus(view.statusLine);
-  const toggleLane = async (goal: LegacyGoal) => {
-    if (pausingLanes.has(goal.laneKey)) return;
-    setPausingLanes((current) => new Set(current).add(goal.laneKey));
-    await report(actions.setLanePaused(goal.laneKey, !goal.paused));
-    setPausingLanes((current) => {
-      const next = new Set(current);
-      next.delete(goal.laneKey);
-      return next;
-    });
-  };
   // A waiting or failed session is the owner's work: it sits with the decisions under "Needs you",
   // not among the running sessions where the headline's count could not be traced to a row.
   const waitingRows = view.sessions.filter((row) => row.waiting);
