@@ -1,7 +1,7 @@
-#[cfg(any(target_os = "ios", test))]
+#[cfg(test)]
 use std::path::Path;
 
-#[cfg(any(target_os = "ios", test))]
+#[cfg(test)]
 #[derive(serde::Serialize)]
 struct CarPlayCredentialsFile<'a> {
     #[serde(rename = "baseURL")]
@@ -9,12 +9,14 @@ struct CarPlayCredentialsFile<'a> {
     token: &'a str,
 }
 
-#[cfg(any(target_os = "ios", test))]
+#[cfg(test)]
 pub(crate) fn write_credentials_to(path: &Path, base_url: &str, token: &str) -> Result<(), String> {
     let base_url = base_url.trim();
     let token = token.trim();
     if !(base_url.starts_with("https://") || base_url.starts_with("http://"))
-        || base_url.chars().any(|c| c.is_whitespace() || c.is_control())
+        || base_url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
     {
         return Err("invalid CarPlay base URL".into());
     }
@@ -67,7 +69,7 @@ pub(crate) fn write_credentials_to(path: &Path, base_url: &str, token: &str) -> 
     Ok(())
 }
 
-#[cfg(any(target_os = "ios", test))]
+#[cfg(test)]
 pub(crate) fn clear_credentials_at(path: &Path) -> Result<(), String> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -77,39 +79,32 @@ pub(crate) fn clear_credentials_at(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(target_os = "ios")]
-fn credentials_path() -> Result<std::path::PathBuf, String> {
-    use objc2_foundation::{
-        NSSearchPathDirectory, NSSearchPathDomainMask, NSSearchPathForDirectoriesInDomains,
-    };
-    let dirs = NSSearchPathForDirectoriesInDomains(
-        NSSearchPathDirectory::ApplicationSupportDirectory,
-        NSSearchPathDomainMask::UserDomainMask,
-        true,
-    );
-    let support = dirs
-        .firstObject()
-        .ok_or_else(|| "iOS Application Support directory unavailable".to_string())?;
-    Ok(std::path::PathBuf::from(support.to_string())
-        .join("Ferryx")
-        .join("carplay-credentials.json"))
-}
-
-#[cfg(target_os = "ios")]
 #[tauri::command]
 pub async fn write_carplay_credentials(base_url: String, token: String) -> Result<(), String> {
-    let path = credentials_path()?;
-    tauri::async_runtime::spawn_blocking(move || write_credentials_to(&path, &base_url, &token))
-        .await
-        .map_err(|error| format!("CarPlay credentials worker failed: {error}"))?
+    let creds = crate::car_bridge::CarCredentials::Direct {
+        base_url,
+        token,
+        label: None,
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::car_bridge::CarStore::ios()
+            .save_credentials(&creds)
+            .map_err(|err| err.message)
+    })
+    .await
+    .map_err(|error| format!("CarPlay credentials worker failed: {error}"))?
 }
 
 #[cfg(target_os = "ios")]
 #[tauri::command]
 pub async fn clear_carplay_credentials() -> Result<(), String> {
-    let path = credentials_path()?;
-    tauri::async_runtime::spawn_blocking(move || clear_credentials_at(&path))
-        .await
-        .map_err(|error| format!("CarPlay credentials worker failed: {error}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::car_bridge::CarStore::ios()
+            .clear_all()
+            .map_err(|err| err.message)
+    })
+    .await
+    .map_err(|error| format!("CarPlay credentials worker failed: {error}"))?
 }
 
 #[cfg(not(target_os = "ios"))]

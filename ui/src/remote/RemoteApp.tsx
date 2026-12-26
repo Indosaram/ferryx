@@ -314,11 +314,13 @@ import { canRestoreStoredTarget, resolveAccountContinuity, resolveWaitingLastTar
 import { createPhoneContinuityPublisher, type PhoneContinuityPublication } from "./phoneContinuityPublication";
 import { PlanLimitNotice } from "./PlanLimitNotice";
 import {
-  clearCarPlayCredentials,
+  clearCarCredentials,
   clearNativeMachineAttachPin,
   deleteAccount,
-  writeCarPlayCredentials,
+  syncCarCredentials,
+  type CarCredentials,
 } from "./accountSession";
+import { getOrCreateInstallationId } from "../lib/storageKeys";
 import { paneSupervision } from "../lib/supervisorModel";
 import { toast } from "sonner";
 import { AccountSheet, getStoredAccountEmail, storeAccountEmail } from "./home/AccountSheet";
@@ -394,6 +396,11 @@ import {
 import { userFacingError } from "./userFacingError";
 import { collapseAgentFailures, collapseAgentFailureTurns } from "./chat/agentFailure";
 import { remoteVoicePort, type VoiceFetch } from "../lib/voiceCallPort";
+import {
+  attachLiveVoicePort,
+  mobileNativeLiveVoicePort,
+  remoteLiveVoicePort,
+} from "../lib/liveVoiceClient";
 import { useVoiceConversation } from "../lib/useVoiceConversation";
 import { createRemoteMailTransport } from "./remoteMailTransport";
 import { MailUnreadBadge, RemoteMailSurface, remoteMailLabels } from "./RemoteMailSurface";
@@ -2470,14 +2477,7 @@ export const RemoteHostConnection: React.FC<{
   // Only the authenticated route race moves `transport` off the relay (see raceNativeDirectRoute).
   const verifiedDirectOrigin = transport.type === "relay" ? null : new URL(transport.url).origin;
   const transportBaseUrl = accountHostBaseUrl ?? hostTransportUrl(activeHost, transport.url, verifiedDirectOrigin);
-  // CarPlay reads the host it may answer from a file the phone writes. Only a direct-paired
-  // host speaks plain HTTPS to /api/v1/supervisor/*; an account tunnel is Noise IK end to end,
-  // so the car gets no credentials then and says "Sign in to Ferryx on your phone".
-  const carPlayBaseUrl = accountHostBaseUrl === null && activeHost ? transportBaseUrl : null;
-  useEffect(() => {
-    if (carPlayBaseUrl && token) writeCarPlayCredentials(carPlayBaseUrl, token);
-    else clearCarPlayCredentials();
-  }, [carPlayBaseUrl, token]);
+  // CarPlay & Android Auto credential sync runs below once account discovery and supervisor state are available.
   const chatGateway =
     chatGatewayAnswer !== null && token && chatGatewayAnswer.scope === chatGatewayScope(token, transportBaseUrl)
       ? chatGatewayAnswer.identity
@@ -5086,11 +5086,105 @@ export const RemoteHostConnection: React.FC<{
       body: <p className="text-phone-body text-chat-foreground">The decision you opened isn't waiting anymore. It was answered, or its session ended.</p>,
     });
   }
+  // Mirror Direct or Account credentials to the native mobile bridge for CarPlay and Android Auto.
+  const carCredentials: CarCredentials | null = useMemo(() => {
+    if (accountHostBaseUrl === null && activeHost && token) {
+      return {
+        mode: "direct",
+        baseUrl: transportBaseUrl,
+        token,
+        label: activeHost.name,
+      };
+    }
+    if (accountSessionToken && relayUrl) {
+      return {
+        mode: "account",
+        accountOrigin: getStoredAccountTokenOrigin() || relayUrl,
+        relayOrigin: relayUrl,
+        accountSessionToken,
+        installationId: getOrCreateInstallationId(),
+        holderMachineId: phoneBots.chatHolderId ?? phoneSupervisor.host?.machineId ?? null,
+        botId: phoneBots.bot?.id ?? null,
+        machines: accountDiscovery.machines.map((machine) => ({
+          machineId: machine.machineId,
+          machineRecordId: machine.machineRecordId,
+          displayName: machine.displayName,
+          enrollmentEpoch: String(machine.enrollmentEpoch),
+          attachPublicKey: machine.attachPublicKey,
+          relayOrigin: machine.relayOrigin || null,
+          homeRelayOrigin: machine.homeOrigin ?? null,
+          online: machine.online,
+        })),
+      };
+    }
+    return null;
+  }, [
+    accountDiscovery.machines,
+    accountHostBaseUrl,
+    accountSessionToken,
+    activeHost,
+    phoneBots.bot?.id,
+    phoneBots.chatHolderId,
+    phoneSupervisor.host?.machineId,
+    relayUrl,
+    token,
+    transportBaseUrl,
+  ]);
+  const carCredentialsKey = useMemo(
+    () => (carCredentials ? JSON.stringify(carCredentials) : null),
+    [carCredentials],
+  );
+  useEffect(() => {
+    if (carCredentialsKey) {
+      syncCarCredentials(JSON.parse(carCredentialsKey) as CarCredentials);
+    } else {
+      clearCarCredentials();
+    }
+  }, [carCredentialsKey]);
+
   // The phone's call entry: the same overlay as the desktop, carried by the host's own signed
-  // fetch. It exists only while a live host can answer, so a dead computer never offers a call.
+  // fetch and Live Voice V2 audio transport (with native mobile Bluetooth/background audio).
   const phoneCallHost = !phoneBots.routed || phoneSupervisor.host?.machineId === phoneBots.servingId ? phoneSupervisor.host : null;
+  const phoneCallHostId = phoneCallHost?.machineId ?? null;
   const phoneCallFetch = phoneCallHost ? phoneBots.fetchFor(phoneCallHost.machineId) : null;
-  const phoneCallPort = phoneCallFetch ? remoteVoicePort(phoneCallFetch) : null;
+  const openPhoneCallLiveWs = useCallback(
+    async (path: string): Promise<WebSocket | TunnelWebSocket> => {
+      if (!phoneCallHostId) throw new Error("No supervisor host is connected.");
+      const active = resumeConnectionRef.current;
+      const link =
+        active && !active.isClosed && active.machine.machineId === phoneCallHostId
+          ? { transport: active.transport, deviceToken: active.deviceToken }
+          : accountDiscoveryRef.current.peekConnection(phoneCallHostId);
+      if (link && !link.transport.isClosed) {
+        return link.transport.openWebSocket(path, { Authorization: `Bearer ${link.deviceToken}` });
+      }
+      const machine = accountDiscoveryRef.current.machines.find((entry) => entry.machineId === phoneCallHostId);
+      const acctToken = accountSessionTokenRef.current;
+      if (machine && link?.deviceToken && acctToken) {
+        return openAccountWebSocket({
+          relayUrl,
+          accountSessionToken: acctToken,
+          machine,
+          deviceToken: link.deviceToken,
+          pathAndQuery: path,
+        });
+      }
+      throw new Error("Supervisor host tunnel is not open.");
+    },
+    [phoneCallHostId, relayUrl],
+  );
+  const phoneCallLivePort = useMemo(
+    () =>
+      phoneCallFetch
+        ? mobileNativeLiveVoicePort(remoteLiveVoicePort(phoneCallFetch, openPhoneCallLiveWs))
+        : null,
+    [openPhoneCallLiveWs, phoneCallFetch],
+  );
+  const phoneCallPort = useMemo(() => {
+    if (!phoneCallFetch) return null;
+    const voicePort = remoteVoicePort(phoneCallFetch);
+    return phoneCallLivePort ? attachLiveVoicePort(voicePort, phoneCallLivePort) : voicePort;
+  }, [phoneCallFetch, phoneCallLivePort]);
   const phoneCall =
     phoneCallHost && phoneCallHost.client && phoneCallPort
       ? {
@@ -7893,7 +7987,25 @@ export const RemoteHostConnection: React.FC<{
       return { status: response.status, body };
     };
   }, [token, transportBaseUrl]);
-  const chatVoicePort = useMemo(() => (chatVoiceFetch ? remoteVoicePort(chatVoiceFetch) : null), [chatVoiceFetch]);
+  const openChatLiveWs = useCallback(
+    async (path: string): Promise<WebSocket | TunnelWebSocket> => {
+      if (!transportBaseUrl || !token) throw new Error("No chat host connection is open.");
+      return remoteOpenSocket(transportBaseUrl, path, token);
+    },
+    [token, transportBaseUrl],
+  );
+  const chatLiveVoicePort = useMemo(
+    () =>
+      chatVoiceFetch
+        ? mobileNativeLiveVoicePort(remoteLiveVoicePort(chatVoiceFetch, openChatLiveWs))
+        : null,
+    [chatVoiceFetch, openChatLiveWs],
+  );
+  const chatVoicePort = useMemo(() => {
+    if (!chatVoiceFetch) return null;
+    const voicePort = remoteVoicePort(chatVoiceFetch);
+    return chatLiveVoicePort ? attachLiveVoicePort(voicePort, chatLiveVoicePort) : voicePort;
+  }, [chatLiveVoicePort, chatVoiceFetch]);
   const chatVoiceConversation = useVoiceConversation({
     port: chatVoicePort,
     send: handleChatComposerSend,

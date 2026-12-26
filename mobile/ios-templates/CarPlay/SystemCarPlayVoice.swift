@@ -10,6 +10,7 @@ enum CarPlayListenResult: Equatable {
 
 @MainActor
 protocol CarPlayVoice: AnyObject {
+    var localeIdentifier: String { get }
     func prepare() async -> Bool
     func speak(_ text: String) async
     func listen(timeout: TimeInterval) async -> CarPlayListenResult
@@ -18,6 +19,9 @@ protocol CarPlayVoice: AnyObject {
 
 @MainActor
 final class SystemCarPlayVoice: NSObject, CarPlayVoice, AVSpeechSynthesizerDelegate {
+    private static let endOfSpeechSilenceInterval: TimeInterval = 1.5
+    private static let maxListenTimeout: TimeInterval = 12
+
     private let synthesizer = AVSpeechSynthesizer()
     private let recognizer: SFSpeechRecognizer?
     private let activeLocale: Locale
@@ -25,10 +29,15 @@ final class SystemCarPlayVoice: NSObject, CarPlayVoice, AVSpeechSynthesizerDeleg
     private var task: SFSpeechRecognitionTask?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var deadlineWorkItem: DispatchWorkItem?
+    private var endOfSpeechWorkItem: DispatchWorkItem?
     private var speakContinuation: CheckedContinuation<Void, Never>?
     private var listenContinuation: CheckedContinuation<CarPlayListenResult, Never>?
     private var heard = ""
+    private var lastPartialTrimmed = ""
     private var finished = false
+    nonisolated(unsafe) private var interruptionObserver: NSObjectProtocol?
+
+    var localeIdentifier: String { activeLocale.identifier }
 
     override init() {
         let fallback = Locale(identifier: "en-US")
@@ -41,6 +50,28 @@ final class SystemCarPlayVoice: NSObject, CarPlayVoice, AVSpeechSynthesizerDeleg
         }
         super.init()
         synthesizer.delegate = self
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: nil
+        ) { [weak self] notification in
+            let typeRaw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            guard let typeRaw,
+                  let type = AVAudioSession.InterruptionType(rawValue: typeRaw),
+                  type == .began
+            else {
+                return
+            }
+            Task { @MainActor [weak self] in
+                self?.handleAudioInterruptionBegan()
+            }
+        }
+    }
+
+    deinit {
+        if let interruptionObserver {
+            NotificationCenter.default.removeObserver(interruptionObserver)
+        }
     }
 
     func prepare() async -> Bool {
@@ -98,6 +129,7 @@ final class SystemCarPlayVoice: NSObject, CarPlayVoice, AVSpeechSynthesizerDeleg
         let engine = AVAudioEngine()
         self.engine = engine
         heard = ""
+        lastPartialTrimmed = ""
         finished = false
 
         let recognitionRequest = SFSpeechAudioBufferRecognitionRequest()
@@ -125,11 +157,19 @@ final class SystemCarPlayVoice: NSObject, CarPlayVoice, AVSpeechSynthesizerDeleg
             let isFinal = result?.isFinal ?? false
             let hasError = error != nil
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, !self.finished else { return }
                 if let text {
                     self.heard = text
                     if isFinal {
                         self.finishListening(unavailableOnEmpty: false)
+                    } else {
+                        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty,
+                           trimmed != self.lastPartialTrimmed || self.endOfSpeechWorkItem == nil
+                        {
+                            self.lastPartialTrimmed = trimmed
+                            self.scheduleEndOfSpeechFinalize()
+                        }
                     }
                 }
                 if hasError {
@@ -139,13 +179,14 @@ final class SystemCarPlayVoice: NSObject, CarPlayVoice, AVSpeechSynthesizerDeleg
             }
         }
 
+        let effectiveTimeout = min(max(timeout, 1), Self.maxListenTimeout)
         let deadline = DispatchWorkItem { [weak self] in
             Task { @MainActor [weak self] in
                 self?.finishListening(unavailableOnEmpty: false)
             }
         }
         deadlineWorkItem = deadline
-        DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: deadline)
+        DispatchQueue.main.asyncAfter(deadline: .now() + effectiveTimeout, execute: deadline)
 
         return await withCheckedContinuation { continuation in
             listenContinuation = continuation
@@ -159,9 +200,33 @@ final class SystemCarPlayVoice: NSObject, CarPlayVoice, AVSpeechSynthesizerDeleg
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
+    private func handleAudioInterruptionBegan() {
+        synthesizer.stopSpeaking(at: .immediate)
+        finishListening(unavailableOnEmpty: false)
+        resolveSpeech()
+    }
+
+    private func scheduleEndOfSpeechFinalize() {
+        endOfSpeechWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.finishListening(unavailableOnEmpty: false)
+            }
+        }
+        endOfSpeechWorkItem = item
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + Self.endOfSpeechSilenceInterval,
+            execute: item
+        )
+    }
+
     private func activateSession() {
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetoothHFP, .duckOthers])
+        try? session.setCategory(
+            .playAndRecord,
+            mode: .voiceChat,
+            options: [.allowBluetoothHFP, .allowBluetoothA2DP, .duckOthers]
+        )
         try? session.setActive(true, options: [])
     }
 
@@ -185,6 +250,8 @@ final class SystemCarPlayVoice: NSObject, CarPlayVoice, AVSpeechSynthesizerDeleg
     private func teardown() {
         deadlineWorkItem?.cancel()
         deadlineWorkItem = nil
+        endOfSpeechWorkItem?.cancel()
+        endOfSpeechWorkItem = nil
         if let engine {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()

@@ -21,7 +21,8 @@ final class FerryxCarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneD
     ) {
         let conversation = CarPlayConversation(
             interfaceController: interfaceController,
-            voice: SystemCarPlayVoice()
+            voice: SystemCarPlayVoice(),
+            transport: RustCarPlayTransport()
         )
         self.conversation = conversation
         conversation.start()

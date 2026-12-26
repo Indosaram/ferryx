@@ -3,16 +3,26 @@ import { useState } from "react";
 import { createPortal } from "react-dom";
 
 import { cn } from "../../lib/cn";
+import { desktopLiveVoicePort, getAttachedLiveVoicePort, type LiveVoicePort } from "../../lib/liveVoiceClient";
 import type { UnifiedSupervisorClient, UnifiedSupervisorView } from "../../lib/unifiedSupervisor";
 import type { VoiceCallPort } from "../../lib/voiceCall";
 import { desktopVoicePort } from "../../lib/voiceCallPort";
 import { VoiceCallSurface } from "./VoiceCallSurface";
+
+function isDesktopTauriRuntime(): boolean {
+  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return false;
+  const nav = typeof navigator !== "undefined" ? navigator : null;
+  const ua = nav?.userAgent ?? "";
+  const platform = nav?.platform ?? "";
+  return !(/iPhone|iPad|iPod|Android/i.test(ua) || /iPhone|iPad|iPod|Android/i.test(platform));
+}
 
 function CallOverlay({
   view,
   client,
   projectId,
   port,
+  livePort,
   onConverse,
   onClose,
 }: {
@@ -20,6 +30,7 @@ function CallOverlay({
   client: UnifiedSupervisorClient | null;
   projectId: string | null;
   port?: (() => VoiceCallPort) | null;
+  livePort?: (() => LiveVoicePort | null) | LiveVoicePort | null;
   onConverse?: (text: string) => Promise<string>;
   onClose: () => void;
 }) {
@@ -27,12 +38,25 @@ function CallOverlay({
     if (port === null) return null;
     return (port ?? desktopVoicePort)();
   });
+  const [live] = useState<LiveVoicePort | null>(() => {
+    if (livePort === null) return null;
+    if (livePort !== undefined) {
+      return typeof livePort === "function" ? livePort() : livePort;
+    }
+    const attached = getAttachedLiveVoicePort(voice);
+    if (attached) return attached;
+    if (port === undefined && isDesktopTauriRuntime()) {
+      return desktopLiveVoicePort();
+    }
+    return null;
+  });
   return createPortal(
     <VoiceCallSurface
       view={view}
       client={client}
       projectId={projectId}
       port={voice}
+      livePort={live}
       onConverse={onConverse}
       onClose={onClose}
     />,
@@ -45,6 +69,7 @@ export function SupervisorCallButton({
   client,
   projectId,
   port,
+  livePort,
   onConverse,
   variant = "icon",
   className,
@@ -53,6 +78,7 @@ export function SupervisorCallButton({
   client: UnifiedSupervisorClient | null;
   projectId: string | null;
   port?: (() => VoiceCallPort) | null;
+  livePort?: (() => LiveVoicePort | null) | LiveVoicePort | null;
   onConverse?: (text: string) => Promise<string>;
   variant?: "icon" | "pill" | "mobile";
   className?: string;
@@ -90,6 +116,7 @@ export function SupervisorCallButton({
           client={client}
           projectId={projectId}
           port={port}
+          livePort={livePort}
           onConverse={onConverse}
           onClose={() => setOpen(false)}
         />

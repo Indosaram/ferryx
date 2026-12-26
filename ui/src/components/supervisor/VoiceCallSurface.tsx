@@ -1,7 +1,16 @@
-import { Mic, MicOff, Phone, PhoneOff } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { CheckCircle2, Loader2, Mic, MicOff, Phone, PhoneOff, Radio } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { cn } from "../../lib/cn";
+import {
+  desktopLiveVoicePort,
+  getAttachedLiveVoicePort,
+  liveVoiceProviderLabel,
+  type LiveVoiceAudioChannel,
+  type LiveVoicePort,
+  type LiveVoiceProvider,
+  type LiveVoiceServerEvent,
+} from "../../lib/liveVoiceClient";
 import type { UnifiedSupervisorClient, UnifiedSupervisorView } from "../../lib/unifiedSupervisor";
 import { answerVoiceTurn, type VoiceCallPort, type VoiceCallStatus } from "../../lib/voiceCall";
 import { useModalDialog } from "../useModalDialog";
@@ -9,7 +18,9 @@ import { PixelCallCanvas } from "./PixelCallCanvas";
 
 type Phase = "opening" | "unavailable" | "idle" | "listening" | "transcribing" | "thinking" | "speaking" | "error";
 
-type Line = { id: number; who: "owner" | "supervisor"; text: string };
+type Line = { id: number; itemId?: string; who: "owner" | "supervisor"; text: string };
+
+type DecisionNotice = { id: number; sessionRef: string; promptId: string; optionIndex: number };
 
 function formatElapsed(seconds: number): string {
   const mins = Math.floor(seconds / 60);
@@ -17,11 +28,21 @@ function formatElapsed(seconds: number): string {
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
+function isDesktopTauriRuntime(): boolean {
+  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return false;
+  const nav = typeof navigator !== "undefined" ? navigator : null;
+  const ua = nav?.userAgent ?? "";
+  const platform = nav?.platform ?? "";
+  return !(/iPhone|iPad|iPod|Android/i.test(ua) || /iPhone|iPad|iPod|Android/i.test(platform));
+}
+
 export function VoiceCallSurface({
   view,
   client,
   projectId,
   port,
+  livePort,
+  threadId,
   onConverse,
   onClose,
 }: {
@@ -29,25 +50,139 @@ export function VoiceCallSurface({
   client: UnifiedSupervisorClient | null;
   projectId: string | null;
   port: VoiceCallPort | null;
+  livePort?: LiveVoicePort | null;
+  threadId?: string | null;
   onConverse?: (text: string) => Promise<string>;
   onClose: () => void;
 }) {
-  const [phase, setPhase] = useState<Phase>(port ? "opening" : "unavailable");
+  const resolvedLivePort = useMemo<LiveVoicePort | null>(() => {
+    if (livePort === null) return null;
+    if (livePort !== undefined) return livePort;
+    const attached = getAttachedLiveVoicePort(port);
+    if (attached) return attached;
+    if (isDesktopTauriRuntime()) return desktopLiveVoicePort();
+    return null;
+  }, [livePort, port]);
+
+  const hasAnyPort = Boolean(port || resolvedLivePort);
+  const [phase, setPhase] = useState<Phase>(hasAnyPort ? "opening" : "unavailable");
   const [status, setStatus] = useState<VoiceCallStatus | null>(null);
+  const [liveMode, setLiveMode] = useState(false);
+  const [liveProvider, setLiveProvider] = useState<LiveVoiceProvider | null>(null);
+  const [toolStatus, setToolStatus] = useState<string | null>(null);
+  const [decisionNotices, setDecisionNotices] = useState<DecisionNotice[]>([]);
   const [lines, setLines] = useState<Line[]>([]);
-  const [error, setError] = useState<string | null>(port ? null : "Voice is not configured here. Type below instead.");
+  const [error, setError] = useState<string | null>(
+    hasAnyPort ? null : "Voice is not configured here. Type below instead.",
+  );
   const [draft, setDraft] = useState("");
   const [muted, setMuted] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const nextId = useRef(1);
   const alive = useRef(true);
   const busy = useRef(false);
+  const liveChannelRef = useRef<LiveVoiceAudioChannel | null>(null);
+  const liveSessionIdRef = useRef<string | null>(null);
+  const clientRef = useRef(client);
+  clientRef.current = client;
   const { dialogRef } = useModalDialog({ onEscape: onClose });
 
   const say = useCallback((who: Line["who"], text: string) => {
     if (!text.trim()) return;
     setLines((current) => [...current, { id: nextId.current++, who, text }]);
   }, []);
+
+  const applyCaptionDelta = useCallback((who: Line["who"], itemId: string, delta: string) => {
+    if (!delta) return;
+    setLines((current) => {
+      const idx = current.findIndex((line) => line.itemId === itemId);
+      if (idx >= 0) {
+        const next = current.slice();
+        const existing = next[idx]!;
+        next[idx] = { ...existing, text: `${existing.text}${delta}` };
+        return next;
+      }
+      return [...current, { id: nextId.current++, itemId, who, text: delta }];
+    });
+  }, []);
+
+  const applyCaptionDone = useCallback((who: Line["who"], itemId: string, text: string) => {
+    setLines((current) => {
+      const idx = current.findIndex((line) => line.itemId === itemId);
+      if (idx >= 0) {
+        const next = current.slice();
+        next[idx] = { ...next[idx]!, who, text };
+        return next;
+      }
+      if (!text.trim()) return current;
+      return [...current, { id: nextId.current++, itemId, who, text }];
+    });
+  }, []);
+
+  const handleLiveEvent = useCallback(
+    (event: LiveVoiceServerEvent) => {
+      if (!alive.current) return;
+      switch (event.type) {
+        case "ready":
+          setLiveProvider(event.provider);
+          setPhase("listening");
+          setError(null);
+          break;
+        case "state_changed":
+          if (event.state === "listening") {
+            setPhase("listening");
+            setToolStatus(null);
+          } else if (event.state === "thinking") {
+            setPhase("thinking");
+          } else if (event.state === "speaking") {
+            setPhase("speaking");
+            setToolStatus(null);
+          } else {
+            setPhase("idle");
+            setToolStatus(null);
+          }
+          break;
+        case "caption_delta":
+          applyCaptionDelta(event.role === "user" ? "owner" : "supervisor", event.itemId, event.delta);
+          break;
+        case "caption_done":
+          applyCaptionDone(event.role === "user" ? "owner" : "supervisor", event.itemId, event.text);
+          break;
+        case "barge_in_ack":
+          liveChannelRef.current?.cutPlayback();
+          setPhase("listening");
+          setToolStatus(null);
+          break;
+        case "tool_status":
+          setToolStatus(event.summary || event.name);
+          break;
+        case "decision_resolved":
+          setToolStatus(null);
+          setDecisionNotices((current) => [
+            ...current.slice(-3),
+            {
+              id: nextId.current++,
+              sessionRef: event.sessionRef,
+              promptId: event.promptId,
+              optionIndex: event.optionIndex,
+            },
+          ]);
+          clientRef.current?.refresh();
+          break;
+        case "error":
+          setError(event.message || event.code);
+          break;
+        case "closed":
+          setToolStatus(null);
+          if (event.reason && event.reason !== "client_stop" && event.reason !== "normal") {
+            setError(event.reason);
+          }
+          setPhase("idle");
+          break;
+      }
+    },
+    [applyCaptionDelta, applyCaptionDone],
+  );
 
   useEffect(() => {
     const startedAt = Date.now();
@@ -59,31 +194,115 @@ export function VoiceCallSurface({
 
   useEffect(() => {
     alive.current = true;
-    if (!port) {
-      setPhase("unavailable");
+    setLiveMode(false);
+    setLiveProvider(null);
+    setToolStatus(null);
+    setDecisionNotices([]);
+
+    const openTurnByTurn = () => {
+      if (!port) {
+        setPhase("unavailable");
+        setError("Voice is not configured here. Type below instead.");
+        return;
+      }
+      void port
+        .status()
+        .then((next) => {
+          if (!alive.current) return;
+          setStatus(next);
+          setPhase(next.available ? "idle" : "unavailable");
+          if (!next.available) setError(next.reason ?? "Voice is not available on this computer.");
+        })
+        .catch((cause: unknown) => {
+          if (!alive.current) return;
+          setPhase("unavailable");
+          setError(cause instanceof Error ? cause.message : String(cause));
+        });
+    };
+
+    if (!resolvedLivePort) {
+      openTurnByTurn();
       return () => {
         alive.current = false;
+        port?.stopRecording();
+        port?.stopPlayback();
       };
     }
-    void port
-      .status()
-      .then((next) => {
+
+    void (async () => {
+      let capsAvailable = false;
+      try {
+        const caps = await resolvedLivePort.capabilities();
+        capsAvailable = caps.available === true;
+      } catch {
+        capsAvailable = false;
+      }
+      if (!alive.current) return;
+
+      if (!capsAvailable) {
+        openTurnByTurn();
+        return;
+      }
+
+      try {
+        const session = await resolvedLivePort.startSession({
+          includePendingDecisions: true,
+          ...(threadId ? { threadId } : {}),
+        });
+        if (!alive.current) {
+          void resolvedLivePort.stopSession(session.sessionId).catch(() => undefined);
+          return;
+        }
+        liveSessionIdRef.current = session.sessionId;
+        setLiveMode(true);
+        setLiveProvider(session.provider);
+        setError(null);
+        setPhase("listening");
+
+        const channel = await resolvedLivePort.openAudioChannel(session, {
+          onEvent: handleLiveEvent,
+          onError: (message) => {
+            if (!alive.current) return;
+            setError(message);
+          },
+          onClose: (reason) => {
+            if (!alive.current) return;
+            if (reason && reason !== "client_stop" && reason !== "normal") {
+              setError(reason);
+            }
+          },
+        });
+        if (!alive.current) {
+          void channel.close("client_stop").catch(() => undefined);
+          void resolvedLivePort.stopSession(session.sessionId).catch(() => undefined);
+          return;
+        }
+        liveChannelRef.current = channel;
+      } catch (cause: unknown) {
         if (!alive.current) return;
-        setStatus(next);
-        setPhase(next.available ? "idle" : "unavailable");
-        if (!next.available) setError(next.reason ?? "Voice is not available on this computer.");
-      })
-      .catch((cause: unknown) => {
-        if (!alive.current) return;
-        setPhase("unavailable");
-        setError(cause instanceof Error ? cause.message : String(cause));
-      });
+        const message = cause instanceof Error ? cause.message : String(cause);
+        setLiveMode(false);
+        setError(message);
+        setPhase("error");
+      }
+    })();
+
     return () => {
       alive.current = false;
-      port.stopRecording();
-      port.stopPlayback();
+      const channel = liveChannelRef.current;
+      const sessionId = liveSessionIdRef.current;
+      liveChannelRef.current = null;
+      liveSessionIdRef.current = null;
+      if (channel) {
+        void channel.close("client_stop").catch(() => undefined);
+      }
+      if (sessionId) {
+        void resolvedLivePort.stopSession(sessionId).catch(() => undefined);
+      }
+      port?.stopRecording();
+      port?.stopPlayback();
     };
-  }, [port]);
+  }, [handleLiveEvent, port, resolvedLivePort, threadId]);
 
   const askSupervisor = useCallback(
     async (text: string): Promise<string> => {
@@ -143,6 +362,13 @@ export function VoiceCallSurface({
   }, [askSupervisor, muted, port, say, status]);
 
   const tapOrb = () => {
+    if (liveMode) {
+      if (phase === "speaking" || phase === "thinking" || phase === "listening") {
+        void liveChannelRef.current?.bargeIn();
+        setPhase("listening");
+      }
+      return;
+    }
     if (!port) return;
     if (phase === "listening") {
       port.stopRecording();
@@ -159,6 +385,11 @@ export function VoiceCallSurface({
   const toggleMute = () => {
     setMuted((current) => {
       const next = !current;
+      if (liveMode) {
+        void liveChannelRef.current?.setMuted(next);
+        if (next && phase === "speaking") setPhase("listening");
+        return next;
+      }
       if (next && port) {
         port.stopRecording();
         port.stopPlayback();
@@ -172,6 +403,34 @@ export function VoiceCallSurface({
     const text = draft.trim();
     if (!text || busy.current) return;
     setDraft("");
+
+    if (liveMode && liveChannelRef.current) {
+      say("owner", text);
+      try {
+        const delivered = await liveChannelRef.current.sendTypedText(text);
+        if (delivered) return;
+      } catch (cause) {
+        if (!alive.current) return;
+        setError(cause instanceof Error ? cause.message : String(cause));
+        return;
+      }
+      // Fall through to turn-by-turn supervisor text if the active channel does not support typed_text.
+      busy.current = true;
+      setPhase("thinking");
+      try {
+        const replyText = await askSupervisor(text);
+        if (!alive.current) return;
+        say("supervisor", replyText);
+        setPhase("listening");
+      } catch (cause) {
+        if (!alive.current) return;
+        setError(cause instanceof Error ? cause.message : String(cause));
+      } finally {
+        busy.current = false;
+      }
+      return;
+    }
+
     say("owner", text);
     busy.current = true;
     setPhase("thinking");
@@ -189,17 +448,29 @@ export function VoiceCallSurface({
     }
   };
 
-  const orbBusy = phase === "opening" || phase === "transcribing" || phase === "thinking";
-  const orbLabel =
-    phase === "speaking" ? "Stop speaking" : phase === "listening" ? "Stop listening" : "Start talking";
-  const hintText =
-    phase === "listening"
+  const orbBusy = liveMode ? phase === "opening" : phase === "opening" || phase === "transcribing" || phase === "thinking";
+  const orbLabel = liveMode
+    ? phase === "speaking"
+      ? "Interrupt"
+      : "Listening"
+    : phase === "speaking"
+      ? "Stop speaking"
+      : phase === "listening"
+        ? "Stop listening"
+        : "Start talking";
+  const hintText = liveMode
+    ? phase === "speaking"
+      ? "Tap to interrupt."
+      : "Live voice is on. Speak naturally."
+    : phase === "listening"
       ? "Speak. It stops when you pause."
       : phase === "speaking"
         ? "Tap to interrupt."
         : phase === "unavailable"
           ? "Speech is not configured here. Type below instead."
           : 'Tap and speak a task, or say "status".';
+
+  const hasStatusTray = lines.length > 0 || error !== null || toolStatus !== null || decisionNotices.length > 0;
 
   return (
     <div className="fixed inset-0 z-50 flex items-stretch justify-center bg-[#0000009e] md:items-center md:p-4">
@@ -210,11 +481,21 @@ export function VoiceCallSurface({
         aria-label="Supervisor call"
         data-testid="voice-call"
         data-phase={phase}
+        data-mode={liveMode ? "live" : "turn"}
         className="flex h-full w-full flex-col overflow-hidden bg-[#0b0d10] pt-[env(safe-area-inset-top)] text-[#f5f5f5] md:h-auto md:max-h-[720px] md:max-w-[540px] md:rounded-[18px] md:border md:border-[#262a32] md:pt-0 md:shadow-elevation-4"
       >
         <header className="flex shrink-0 items-center gap-2.5 border-b border-[#1b1e24] px-4 py-3">
           <Phone className="size-4 text-status-working" aria-hidden />
           <span className="text-sm font-semibold text-[#fafafa]">Supervisor call</span>
+          {liveMode && liveProvider ? (
+            <span
+              data-testid="voice-call-provider"
+              className="inline-flex items-center gap-1 rounded-full border border-[#2a3140] bg-[#161b24] px-2 py-0.5 text-[11px] font-medium text-[#d8e1f0]"
+            >
+              <Radio className="size-3 text-status-working" aria-hidden />
+              {liveVoiceProviderLabel(liveProvider)}
+            </span>
+          ) : null}
           <span
             data-testid="voice-call-timer"
             className="ml-auto inline-flex items-center gap-1.5 font-mono text-xs tabular-nums text-status-working"
@@ -243,8 +524,31 @@ export function VoiceCallSurface({
           </p>
         </div>
 
-        {lines.length > 0 || error ? (
+        {hasStatusTray ? (
           <div className="flex max-h-48 shrink-0 flex-col gap-1.5 overflow-y-auto border-t border-[#171a20] bg-[#0b0d10] px-5 py-3 scrollbar-sleek">
+            {toolStatus ? (
+              <p
+                role="status"
+                data-testid="voice-call-tool-status"
+                className="inline-flex items-center gap-1.5 text-left text-xs font-medium text-status-working"
+              >
+                <Loader2 className="size-3.5 animate-spin" aria-hidden />
+                <span>{toolStatus}</span>
+              </p>
+            ) : null}
+            {decisionNotices.map((notice) => (
+              <p
+                key={notice.id}
+                role="status"
+                data-testid="voice-call-decision-notice"
+                className="inline-flex items-center gap-1.5 text-left text-xs font-medium text-status-success"
+              >
+                <CheckCircle2 className="size-3.5 shrink-0" aria-hidden />
+                <span>
+                  Resolved approval for {notice.sessionRef} (option #{notice.optionIndex + 1})
+                </span>
+              </p>
+            ))}
             {error ? (
               <p role="alert" data-testid="voice-call-error" className="text-left text-xs leading-snug text-destructive">
                 {error}

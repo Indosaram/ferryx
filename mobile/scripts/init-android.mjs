@@ -3,15 +3,18 @@ import { copyFileSync, cpSync, existsSync, readFileSync, writeFileSync } from "n
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import {
-  MAIN_ACTIVITY, NDK_VERSION, GOOGLE_SERVICES_TARGET, installAndroidExtensions, installBiometricBridge, installHapticsBridge,
-  installNetworkSecurityConfig, installNotificationTapBridge, installTranscriptExportBridge, patchAgp,
-  patchAppGradle, patchAppGradleFirebaseGuard, patchBuildTask, patchColors, patchGoogleServicesClasspath,
-  patchGradleProperties, patchGradleWrapper, patchManifestExtensions, patchManifestNetworkSecurity, patchTheme,
+  MAIN_ACTIVITY, NDK_VERSION, GOOGLE_SERVICES_TARGET, installAndroidAuto, installAndroidExtensions,
+  installBiometricBridge, installHapticsBridge, installNetworkSecurityConfig, installNotificationTapBridge,
+  installTranscriptExportBridge, patchAgp, patchAppGradle, patchAppGradleAndroidAuto,
+  patchAppGradleFirebaseGuard, patchBuildTask, patchColors, patchGoogleServicesClasspath,
+  patchGradleProperties, patchGradleWrapper, patchManifestAndroidAuto, patchManifestExtensions,
+  patchManifestNetworkSecurity, patchTheme,
 } from "./android-patches.mjs";
 
 const mobile = fileURLToPath(new URL("..", import.meta.url));
 const cli = path.join(mobile, "../node_modules/@tauri-apps/cli/tauri.js");
 const gen = path.join(mobile, "src-tauri/gen/android");
+const androidAuto = process.env.FERRYX_ANDROID_AUTO !== "0";
 
 const ndkHome = process.env.NDK_HOME ?? "";
 if (!ndkHome.includes(NDK_VERSION)) {
@@ -38,7 +41,11 @@ function patch(file, transform) {
 patch("build.gradle.kts", s => (fcm ? patchGoogleServicesClasspath(patchAgp(s)) : patchAgp(s)));
 patch("buildSrc/build.gradle.kts", patchAgp);
 patch("gradle/wrapper/gradle-wrapper.properties", patchGradleWrapper);
-patch("app/build.gradle.kts", s => patchAppGradleFirebaseGuard(patchAppGradle(s)));
+patch("app/build.gradle.kts", s => {
+  let out = patchAppGradleFirebaseGuard(patchAppGradle(s));
+  if (androidAuto) out = patchAppGradleAndroidAuto(out);
+  return out;
+});
 patch("gradle.properties", patchGradleProperties);
 patch("app/src/main/res/values/colors.xml", patchColors);
 patch("app/src/main/res/values/themes.xml", patchTheme);
@@ -56,9 +63,17 @@ installTranscriptExportBridge(mobile, gen);
 installHapticsBridge(mobile, gen);
 // Native extensions (FCM E2EE push, Share receive, Android 16 Live Updates).
 installAndroidExtensions(mobile, gen, { fcm });
+// Android Auto Messaging App + Bluetooth Live Voice Audio (enabled unless FERRYX_ANDROID_AUTO=0).
+if (androidAuto) {
+  installAndroidAuto(mobile, gen);
+}
 // Cleartext is allowed only to the loopback preview listener (debug builds also reach the dev server).
 installNetworkSecurityConfig(mobile, gen);
-patch("app/src/main/AndroidManifest.xml", s => patchManifestExtensions(patchManifestNetworkSecurity(s), { fcm }));
+patch("app/src/main/AndroidManifest.xml", s => {
+  let out = patchManifestExtensions(patchManifestNetworkSecurity(s), { fcm });
+  if (androidAuto) out = patchManifestAndroidAuto(out);
+  return out;
+});
 patch("buildSrc/src/main/java/com/ferryx/mobile/kotlin/BuildTask.kt", s => patchBuildTask(s, cli));
 
 // Committed launcher icons (mipmaps + adaptive XML + background colour) from `bun scripts/icons.mjs`.

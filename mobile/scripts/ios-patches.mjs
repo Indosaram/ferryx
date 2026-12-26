@@ -83,7 +83,7 @@ export function patchProjectYml(source, team, profileName, identity) {
 /**
  * Info.plist: export compliance (HTTPS/WSS only uses exempt OS-provided encryption),
  * Live Activities support, `UIBackgroundModes` (`remote-notification` for silent APNs clear
- * pushes), and the `ferryx://` custom URL scheme.
+ * pushes and `audio` for full-duplex CarPlay Live Voice), and the `ferryx://` custom URL scheme.
  */
 export function patchInfoPlist(source) {
   let s = source;
@@ -97,18 +97,24 @@ export function patchInfoPlist(source) {
   } else {
     s = replaceRequired(s, /<\/dict>\s*<\/plist>\s*$/, "\t<key>NSSupportsLiveActivities</key>\n\t<true/>\n</dict>\n</plist>\n", "Info.plist root dict");
   }
+  const requiredBgModes = ["remote-notification", "audio"];
   const bgModesPattern = /(<key>UIBackgroundModes<\/key>\s*)(<array\s*\/>|<array>([\s\S]*?)<\/array>)/;
   if (bgModesPattern.test(s)) {
     s = s.replace(bgModesPattern, (match, keyPart, _arrayPart, inner) => {
-      if (inner !== undefined && /<string>\s*remote-notification\s*<\/string>/.test(inner)) {
-        return match;
-      }
       if (inner === undefined) {
-        return `${keyPart}<array>\n\t\t<string>remote-notification</string>\n\t</array>`;
+        const entries = requiredBgModes.map(mode => `\t\t<string>${mode}</string>`).join("\n");
+        return `${keyPart}<array>\n${entries}\n\t</array>`;
+      }
+      const missing = requiredBgModes.filter(
+        mode => !new RegExp(`<string>\\s*${mode}\\s*</string>`).test(inner),
+      );
+      if (missing.length === 0) {
+        return match;
       }
       const trimmedInner = inner.replace(/[ \t]*$/, "");
       const sep = trimmedInner.endsWith("\n") ? "" : "\n";
-      return `${keyPart}<array>${trimmedInner}${sep}\t\t<string>remote-notification</string>\n\t</array>`;
+      const additions = missing.map(mode => `\t\t<string>${mode}</string>`).join("\n");
+      return `${keyPart}<array>${trimmedInner}${sep}${additions}\n\t</array>`;
     });
   } else if (s.includes("<key>UIBackgroundModes</key>")) {
     throw new Error("ios patch anchor missing: UIBackgroundModes array");
@@ -116,7 +122,7 @@ export function patchInfoPlist(source) {
     const bgModes = [
       "\t<key>UIBackgroundModes</key>",
       "\t<array>",
-      "\t\t<string>remote-notification</string>",
+      ...requiredBgModes.map(mode => `\t\t<string>${mode}</string>`),
       "\t</array>",
     ].join("\n");
     s = replaceRequired(s, /<\/dict>\s*<\/plist>\s*$/, `${bgModes}\n</dict>\n</plist>\n`, "Info.plist root dict");

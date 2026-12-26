@@ -54,6 +54,7 @@ pub mod lane_settle;
 pub mod lanes;
 pub mod ledger;
 pub mod lifecycle;
+pub mod live_voice;
 pub mod locale;
 pub mod mail_brief;
 pub mod mcp;

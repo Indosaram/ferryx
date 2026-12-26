@@ -2,6 +2,8 @@
 
 pub use ferryx_remote_gateway::remote::server::*;
 
+#[path = "live_voice_api.rs"]
+pub mod live_voice_api;
 #[path = "supervisor_api.rs"]
 pub mod supervisor_api;
 #[path = "supervisor_chat_api.rs"]

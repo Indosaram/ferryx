@@ -3368,6 +3368,12 @@ pub fn create_app_with_options<R: tauri::Runtime>(
                 | "cmd_voice_call_speak"
                 | "cmd_voice_call_key_state"
                 | "cmd_voice_call_set_key"
+                | "cmd_voice_live_capabilities"
+                | "cmd_voice_live_key_states"
+                | "cmd_voice_live_set_provider_key"
+                | "cmd_voice_live_set_settings"
+                | "cmd_voice_live_start"
+                | "cmd_voice_live_stop"
         ) {
             let handler: Box<tauri::ipc::InvokeHandler<R>> = Box::new(tauri::generate_handler![
                 crate::ipc::voice_call::cmd_voice_call_status,
@@ -3375,6 +3381,12 @@ pub fn create_app_with_options<R: tauri::Runtime>(
                 crate::ipc::voice_call::cmd_voice_call_set_key,
                 crate::ipc::voice_call::cmd_voice_call_transcribe,
                 crate::ipc::voice_call::cmd_voice_call_speak,
+                crate::ipc::voice_call::cmd_voice_live_capabilities,
+                crate::ipc::voice_call::cmd_voice_live_key_states,
+                crate::ipc::voice_call::cmd_voice_live_set_provider_key,
+                crate::ipc::voice_call::cmd_voice_live_set_settings,
+                crate::ipc::voice_call::cmd_voice_live_start,
+                crate::ipc::voice_call::cmd_voice_live_stop,
             ]);
             return handler(invoke);
         }

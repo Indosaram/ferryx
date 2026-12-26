@@ -20,8 +20,8 @@ use serde_json::Value;
 use tokio::sync::broadcast;
 
 use crate::remote::server::{
-    supervisor_api, supervisor_chat_api, supervisor_chat_peer_api, supervisor_memory_peer_api,
-    voice_api,
+    live_voice_api, supervisor_api, supervisor_chat_api, supervisor_chat_peer_api,
+    supervisor_memory_peer_api, voice_api,
 };
 use crate::remote::state::RemoteGatewayState;
 
@@ -147,6 +147,26 @@ impl SupervisorGatewayBridge for HubSupervisorGatewayBridge {
                 post(voice_api::http_speak).layer(axum::extract::DefaultBodyLimit::max(
                     voice_api::VOICE_TRANSCRIBE_BODY_MAX,
                 )),
+            )
+            .route(
+                "/api/v1/voice/live/capabilities",
+                get(live_voice_api::http_capabilities),
+            )
+            .route(
+                "/api/v1/voice/live/sessions",
+                post(live_voice_api::http_create_session).layer(
+                    axum::extract::DefaultBodyLimit::max(
+                        live_voice_api::LIVE_VOICE_SESSION_BODY_MAX,
+                    ),
+                ),
+            )
+            .route(
+                "/api/v1/voice/live/{sessionId}",
+                get(live_voice_api::ws_session),
+            )
+            .route(
+                "/api/v1/voice/live/{sessionId}/stop",
+                post(live_voice_api::http_stop_session),
             )
             .route("/api/v1/supervisor", get(supervisor_api::http_snapshot))
             .route("/api/v1/supervisor/panel", get(supervisor_api::http_panel))

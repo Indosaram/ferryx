@@ -249,6 +249,10 @@ const ROUTES: &[RouteEntry] = &[
     route("GET", "/api/v1/voice/status", Device, "Whether this computer can speak, and the recording shape it wants."),
     route("POST", "/api/v1/voice/transcribe", Device, "Transcribe one WAV recording."),
     route("POST", "/api/v1/voice/speak", Device, "Synthesize speech as WAV."),
+    route("GET", "/api/v1/voice/live/capabilities", Device, "Available Live Voice V2 realtime providers, voices, and settings."),
+    route("POST", "/api/v1/voice/live/sessions", Device, "Start a Live Voice V2 session (OpenAI Realtime, Gemini Live, or Codex Realtime)."),
+    route("GET", "/api/v1/voice/live/{sessionId}", Device, "WebSocket: bidirectional Live Voice V2 PCM16 audio and control events."),
+    route("POST", "/api/v1/voice/live/{sessionId}/stop", Device, "Stop an active Live Voice V2 session."),
     route("POST", crate::remote::device_logs::DEVICE_LOGS_PATH, Device, "Store the caller's own diagnostic events."),
 ];
 

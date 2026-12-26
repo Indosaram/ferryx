@@ -436,3 +436,169 @@ export function installAndroidExtensions(mobileRoot, genRoot, { fcm }) {
   }
   return installed;
 }
+
+// Android Auto Messaging App + Bluetooth Live Voice Audio (androidx.car.app 1.8.0, Car API 7+).
+export const CAR_APP_DEPENDENCY = "androidx.car.app:app:1.8.0";
+export const CAR_APP_PROJECTED_DEPENDENCY = "androidx.car.app:app-projected:1.8.0";
+export const ANDROID_AUTO_FILES = [
+  { template: "android-templates/auto/CarAutoLogic.kt", target: "app/src/main/java/com/ferryx/mobile/auto/CarAutoLogic.kt" },
+  { template: "android-templates/auto/CarCredentialsStore.kt", target: "app/src/main/java/com/ferryx/mobile/auto/CarCredentialsStore.kt" },
+  { template: "android-templates/auto/CarRustBridge.kt", target: "app/src/main/java/com/ferryx/mobile/auto/CarRustBridge.kt" },
+  { template: "android-templates/auto/FerryxCarAppService.kt", target: "app/src/main/java/com/ferryx/mobile/auto/FerryxCarAppService.kt" },
+  { template: "android-templates/auto/SupervisorConversationScreen.kt", target: "app/src/main/java/com/ferryx/mobile/auto/SupervisorConversationScreen.kt" },
+  { template: "android-templates/auto/AutoReplyReceiver.kt", target: "app/src/main/java/com/ferryx/mobile/auto/AutoReplyReceiver.kt" },
+  { template: "android-templates/auto/AndroidLiveVoiceAudioRouter.kt", target: "app/src/main/java/com/ferryx/mobile/auto/AndroidLiveVoiceAudioRouter.kt" },
+  { template: "android-templates/auto/AndroidLiveVoiceAudioEngine.kt", target: "app/src/main/java/com/ferryx/mobile/auto/AndroidLiveVoiceAudioEngine.kt" },
+  { template: "android-templates/auto/LiveVoiceForegroundService.kt", target: "app/src/main/java/com/ferryx/mobile/auto/LiveVoiceForegroundService.kt" },
+];
+export const AUTOMOTIVE_APP_DESC_TEMPLATE = "android-templates/auto/automotive_app_desc.xml";
+export const AUTOMOTIVE_APP_DESC_TARGET = "app/src/main/res/xml/automotive_app_desc.xml";
+export const CAR_AUTO_PROGUARD = "app/proguard-car-auto-bridge.pro";
+export const CAR_AUTO_KEEP_RULE = `-keep class com.ferryx.mobile.auto.CarCredentialsStore {
+    public static *;
+}
+-keep class com.ferryx.mobile.auto.CarRustBridge {
+    public static *;
+    native <methods>;
+}
+-keep interface com.ferryx.mobile.auto.LiveEventCallback {
+    public *;
+}
+-keep class * implements com.ferryx.mobile.auto.LiveEventCallback {
+    public *;
+}
+-keep class com.ferryx.mobile.auto.LiveVoiceForegroundService {
+    public static *;
+}
+-keep class com.ferryx.mobile.auto.LiveVoiceForegroundService$Companion {
+    public *;
+}
+-keep class com.ferryx.mobile.auto.FerryxCarAppService { *; }
+-keep class com.ferryx.mobile.auto.AutoReplyReceiver { *; }
+`;
+
+/** app/build.gradle.kts: add AndroidX Car App Library dependencies for Android Auto. Idempotent. */
+export function patchAppGradleAndroidAuto(source) {
+  const missing = [CAR_APP_DEPENDENCY, CAR_APP_PROJECTED_DEPENDENCY].filter(dep => !source.includes(dep));
+  if (missing.length === 0) return source;
+  const lines = missing.map(dep => `    implementation("${dep}")`).join("\n");
+  return replaceRequired(
+    source,
+    /^dependencies \{\n/m,
+    `dependencies {\n${lines}\n`,
+    "dependencies block for Android Auto",
+  );
+}
+
+/**
+ * AndroidManifest.xml: idempotently add microphone/audio foreground service permissions,
+ * Android Auto metadata (`com.google.android.gms.car.application`, `minCarApiLevel = 7`),
+ * `FerryxCarAppService`, `AutoReplyReceiver`, and `LiveVoiceForegroundService`.
+ */
+export function patchManifestAndroidAuto(source) {
+  let s = source;
+  const permissions = [
+    "android.permission.RECORD_AUDIO",
+    "android.permission.FOREGROUND_SERVICE",
+    "android.permission.FOREGROUND_SERVICE_MICROPHONE",
+    "android.permission.MODIFY_AUDIO_SETTINGS",
+  ];
+  for (const permission of permissions) {
+    if (!s.includes(permission)) {
+      s = replaceRequired(
+        s,
+        /<manifest\b[^>]*>/,
+        match => `${match}\n    <uses-permission android:name="${permission}"/>`,
+        `AndroidManifest root element for ${permission}`,
+      );
+    }
+  }
+  if (!s.includes('android:name="com.google.android.gms.car.application"')) {
+    const meta = [
+      "        <meta-data",
+      '            android:name="com.google.android.gms.car.application"',
+      '            android:resource="@xml/automotive_app_desc"/>',
+    ].join("\n");
+    s = replaceRequired(s, /<\/application>/, `${meta}\n    </application>`, "AndroidManifest application close for car descriptor");
+  }
+  if (!s.includes('android:name="androidx.car.app.minCarApiLevel"')) {
+    const minApi = [
+      "        <meta-data",
+      '            android:name="androidx.car.app.minCarApiLevel"',
+      '            android:value="7"/>',
+    ].join("\n");
+    s = replaceRequired(s, /<\/application>/, `${minApi}\n    </application>`, "AndroidManifest application close for minCarApiLevel");
+  }
+  if (!s.includes('android:name=".auto.FerryxCarAppService"')) {
+    const carService = [
+      "        <service",
+      '            android:name=".auto.FerryxCarAppService"',
+      '            android:exported="true">',
+      "            <intent-filter>",
+      '                <action android:name="androidx.car.app.CarAppService"/>',
+      '                <category android:name="androidx.car.app.category.MESSAGING"/>',
+      "            </intent-filter>",
+      "        </service>",
+    ].join("\n");
+    s = replaceRequired(s, /<\/application>/, `${carService}\n    </application>`, "AndroidManifest application close for FerryxCarAppService");
+  }
+  if (!s.includes('android:name=".auto.AutoReplyReceiver"')) {
+    const receiver = [
+      "        <receiver",
+      '            android:name=".auto.AutoReplyReceiver"',
+      '            android:exported="false">',
+      "            <intent-filter>",
+      '                <action android:name="com.ferryx.mobile.auto.ACTION_AUTO_REPLY"/>',
+      '                <action android:name="com.ferryx.mobile.auto.ACTION_AUTO_MARK_READ"/>',
+      "            </intent-filter>",
+      "        </receiver>",
+    ].join("\n");
+    s = replaceRequired(s, /<\/application>/, `${receiver}\n    </application>`, "AndroidManifest application close for AutoReplyReceiver");
+  }
+  if (!s.includes('android:name=".auto.LiveVoiceForegroundService"')) {
+    const liveService = [
+      "        <service",
+      '            android:name=".auto.LiveVoiceForegroundService"',
+      '            android:exported="false"',
+      '            android:foregroundServiceType="microphone"/>',
+    ].join("\n");
+    s = replaceRequired(s, /<\/application>/, `${liveService}\n    </application>`, "AndroidManifest application close for LiveVoiceForegroundService");
+  }
+  return s;
+}
+
+/**
+ * Copies the committed Android Auto Kotlin sources (`com.ferryx.mobile.auto`),
+ * `res/xml/automotive_app_desc.xml`, and `app/proguard-car-auto-bridge.pro` into `genRoot`.
+ */
+export function installAndroidAuto(mobileRoot, genRoot) {
+  const installed = [];
+  for (const entry of ANDROID_AUTO_FILES) {
+    const source = readFileSync(path.join(mobileRoot, entry.template), "utf8");
+    if (!/^package com\.ferryx\.mobile\.auto$/m.test(source)) {
+      throw new Error(`android patch anchor missing: ${entry.template} package`);
+    }
+    const targetPath = path.join(genRoot, entry.target);
+    mkdirSync(path.dirname(targetPath), { recursive: true });
+    writeFileSync(targetPath, source);
+    installed.push(targetPath);
+  }
+
+  const descSource = readFileSync(path.join(mobileRoot, AUTOMOTIVE_APP_DESC_TEMPLATE), "utf8");
+  if (
+    !/<automotiveApp>/.test(descSource)
+    || !/<uses\s+name="notification"\s*\/>/.test(descSource)
+    || !/<uses\s+name="template"\s*\/>/.test(descSource)
+  ) {
+    throw new Error("android patch anchor missing: automotive_app_desc.xml template");
+  }
+  const automotiveAppDesc = path.join(genRoot, AUTOMOTIVE_APP_DESC_TARGET);
+  mkdirSync(path.dirname(automotiveAppDesc), { recursive: true });
+  writeFileSync(automotiveAppDesc, descSource);
+
+  const proguard = path.join(genRoot, CAR_AUTO_PROGUARD);
+  mkdirSync(path.dirname(proguard), { recursive: true });
+  writeFileSync(proguard, CAR_AUTO_KEEP_RULE);
+
+  return { files: installed, automotiveAppDesc, proguard };
+}
