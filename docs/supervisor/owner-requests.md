@@ -33,6 +33,12 @@ A turn cut off by a crash, a restart or a dropped connection was never settled, 
 `resume_forever` runs it again from `resume_json`. It claims nothing while no engine is
 installed, so waiting does not use up attempts.
 
+A turn that runs again keeps its source message id and finishes the work once. Admission is keyed
+by that id, and a question records the message that answered it (`answered_by`, `answered_body`,
+`answered_option`; migration 0946), so a run cut off between the two takes the same answer again.
+Any other message's answer to that question is refused as stale. A source id must name one message
+for good: Telegram numbers a chat's messages per bot, so its ids carry the bot's user id.
+
 ## Delivery
 
 Every text the hub says in a chat goes through `chat_outbox` (`reply::queue_and_post`, or

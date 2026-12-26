@@ -72,6 +72,8 @@ pub const TOKEN_KEY: &str = "FERRYX_HUB_TELEGRAM_TOKEN";
 pub const OFFSET_KEY: &str = "telegram_update_offset";
 /// `hub_meta` key of when the offset was last stored.
 pub const OFFSET_AT_KEY: &str = "telegram_update_offset_at";
+/// `hub_meta` key of the user id of the bot whose updates the offset numbers.
+pub const OFFSET_BOT_KEY: &str = "telegram_update_offset_bot";
 /// An offset stored longer ago than this is not sent: Telegram may restart `update_id` from a
 /// random value after a week without updates, so an older offset could confirm away every new
 /// update. Within six days the numbering cannot have restarted, so a hub that was off for a
@@ -603,15 +605,24 @@ pub async fn stored_offset(pool: &SqlitePool) -> Result<Option<i64>> {
     Ok(value.and_then(|value| value.trim().parse().ok()))
 }
 
-/// The stored offset when it was stored within [`OFFSET_FRESH_HOURS`] of `now`; `None` when
-/// there is none or it is too old to send.
+/// The stored offset when it was stored for `bot` within [`OFFSET_FRESH_HOURS`] of `now`; `None`
+/// when there is none, it is too old to send or it numbers another bot's updates. An offset
+/// stored before the bot was recorded is taken as this bot's.
 pub async fn fresh_offset(
     pool: &SqlitePool,
+    bot: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<i64>> {
     let Some(offset) = stored_offset(pool).await? else {
         return Ok(None);
     };
+    let stored_for: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+        .bind(OFFSET_BOT_KEY)
+        .fetch_optional(pool)
+        .await?;
+    if stored_for.is_some_and(|stored_for| stored_for != bot) {
+        return Ok(None);
+    }
     let at: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
         .bind(OFFSET_AT_KEY)
         .fetch_optional(pool)
@@ -624,9 +635,9 @@ pub async fn fresh_offset(
     Ok(fresh.then_some(offset))
 }
 
-/// Records the next offset and when. It only moves forward, unless `reset`: a poll that sent
-/// no offset takes whatever Telegram numbers its updates from now on.
-pub async fn store_offset(pool: &SqlitePool, offset: i64, reset: bool) -> Result<()> {
+/// Records the next offset of `bot` and when. It only moves forward, unless `reset`: a poll that
+/// sent no offset takes whatever Telegram numbers its updates from now on.
+pub async fn store_offset(pool: &SqlitePool, bot: &str, offset: i64, reset: bool) -> Result<()> {
     use crate::storage::WriteTx;
     let mut tx = pool.begin_write().await?;
     sqlx::query(
@@ -639,14 +650,19 @@ pub async fn store_offset(pool: &SqlitePool, offset: i64, reset: bool) -> Result
     .bind(reset)
     .execute(&mut *tx)
     .await?;
-    sqlx::query(
-        "INSERT INTO hub_meta(key, value) VALUES(?, ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-    )
-    .bind(OFFSET_AT_KEY)
-    .bind(crate::storage::now_rfc3339())
-    .execute(&mut *tx)
-    .await?;
+    for (key, value) in [
+        (OFFSET_AT_KEY, crate::storage::now_rfc3339()),
+        (OFFSET_BOT_KEY, bot.to_owned()),
+    ] {
+        sqlx::query(
+            "INSERT INTO hub_meta(key, value) VALUES(?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     Ok(())
 }
@@ -872,6 +888,34 @@ pub struct OwnerText {
     pub message_id: i64,
     pub text: String,
     pub owner_authored: bool,
+    /// The user id of the bot that got the message. Empty without a configured bot and in a
+    /// request stored before the bot was recorded, which keeps the source id it was stored under.
+    #[serde(default)]
+    pub bot: String,
+}
+
+impl OwnerText {
+    /// The message's id among its chat's messages of every bot: each bot numbers a chat's
+    /// messages itself, so the number alone may name an earlier bot's message.
+    fn turn_id(&self) -> String {
+        if self.bot.is_empty() {
+            self.message_id.to_string()
+        } else {
+            format!("{}:{}", self.bot, self.message_id)
+        }
+    }
+}
+
+/// The configured bot's own user id; empty without one.
+fn current_bot() -> String {
+    #[cfg(feature = "hub-telegram")]
+    {
+        Api::current().map_or_else(String::new, |api| api.bot_id().to_owned())
+    }
+    #[cfg(not(feature = "hub-telegram"))]
+    {
+        String::new()
+    }
 }
 
 /// The connector: the hub database, the pane control approvals answer through, the owner's
@@ -945,6 +989,7 @@ impl Telegram {
                             message_id,
                             text: quote_forwarded(&origin, text),
                             owner_authored: false,
+                            bot: current_bot(),
                         })
                         .await);
                 }
@@ -968,6 +1013,7 @@ impl Telegram {
                         message_id,
                         text: text.to_owned(),
                         owner_authored: true,
+                        bot: current_bot(),
                     })
                     .await)
             }
@@ -1049,12 +1095,14 @@ impl Telegram {
             message_id,
             text,
             owner_authored,
+            ..
         } = message;
         let (message_id, owner_authored) = (*message_id, *owner_authored);
         let conversation = format!("{CHANNEL_PREFIX}{chat}");
         // The admission source id of this message ([`OwnerChannel::actor`]), so the obligation
         // finds the goal the message admitted.
-        let source = format!("{conversation}:{message_id}");
+        let turn_id = message.turn_id();
+        let source = format!("{conversation}:{turn_id}");
         let session = Self::session(chat);
         acknowledge_receipt(chat, message_id).await;
         let request = obligations::open_and_arm(
@@ -1092,18 +1140,11 @@ impl Telegram {
         let _turn = turn_lock().lock().await;
         request.started().await;
         let storage_key = session.storage_key();
-        // Each bot numbers a chat's messages itself, so the number alone may name an earlier
-        // bot's message.
-        #[cfg(feature = "hub-telegram")]
-        let bot = Api::current().map_or_else(String::new, |api| api.bot_id().to_owned());
-        #[cfg(not(feature = "hub-telegram"))]
-        let bot = "";
-        let transcript_source = format!("{bot}:{source}");
         if let Err(error) = super::transcript::record_owner_message(
             &self.pool,
             &storage_key,
             PLATFORM,
-            &transcript_source,
+            &source,
             text,
         )
         .await
@@ -1125,7 +1166,7 @@ impl Telegram {
         let guard = AppTurnGuard::begin_bound_for_question(
             &engine.turns(),
             channel,
-            &message_id.to_string(),
+            &turn_id,
             text,
             binding,
             question,
@@ -1188,7 +1229,7 @@ impl Telegram {
                 }
             }
         };
-        self.continue_open_requests(engine.as_ref(), chat, &conversation, message_id)
+        self.continue_open_requests(engine.as_ref(), message, &conversation)
             .await;
         handled
     }
@@ -1208,10 +1249,10 @@ impl Telegram {
     async fn continue_open_requests(
         &self,
         engine: &dyn Conversation,
-        chat: &str,
+        settled: &OwnerText,
         conversation: &str,
-        message_id: i64,
     ) {
+        let chat = settled.chat.as_str();
         let continuation = match obligations::take_continuation(
             &self.pool,
             PLATFORM,
@@ -1229,8 +1270,8 @@ impl Telegram {
             }
         };
         let cause = crate::usage::CallCause::new("owner_continuation:telegram")
-            .events([format!("telegram:{chat}/{message_id}")]);
-        let message = format!("{message_id}:continue");
+            .events([format!("telegram:{chat}/{}", settled.message_id)]);
+        let message = format!("{}:continue", settled.turn_id());
         let turn = continue_as_quoted(engine, quoted_channel(chat), &message, &continuation);
         let end = crate::usage::with_cause(cause, turn).await;
         continuation
@@ -1848,7 +1889,8 @@ impl Telegram {
             "allowed_updates": ALLOWED_UPDATES,
         });
         // An offset older than six days is not sent: Telegram may have restarted its numbering.
-        let fresh = fresh_offset(&self.pool, chrono::Utc::now()).await?;
+        // Nor is one that numbers another bot's updates.
+        let fresh = fresh_offset(&self.pool, api.bot_id(), chrono::Utc::now()).await?;
         if let Some(offset) = fresh {
             body["offset"] = json!(offset);
         }
@@ -1863,7 +1905,7 @@ impl Telegram {
             .unwrap_or_default();
         updates.sort_by_key(Update::update_id);
         if let Some(next) = updates.iter().map(Update::update_id).max() {
-            store_offset(&self.pool, next + 1, fresh.is_none()).await?;
+            store_offset(&self.pool, api.bot_id(), next + 1, fresh.is_none()).await?;
         }
         let mut turns = Vec::new();
         for update in updates {
@@ -2155,22 +2197,24 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         assert_eq!(stored_offset(&pool).await.unwrap(), None);
         let now = chrono::Utc::now();
-        assert_eq!(fresh_offset(&pool, now).await.unwrap(), None);
-        store_offset(&pool, 10, false).await.unwrap();
-        store_offset(&pool, 4, false).await.unwrap();
+        assert_eq!(fresh_offset(&pool, "1", now).await.unwrap(), None);
+        store_offset(&pool, "1", 10, false).await.unwrap();
+        store_offset(&pool, "1", 4, false).await.unwrap();
         assert_eq!(stored_offset(&pool).await.unwrap(), Some(10));
-        assert_eq!(fresh_offset(&pool, now).await.unwrap(), Some(10));
+        assert_eq!(fresh_offset(&pool, "1", now).await.unwrap(), Some(10));
+        // Another bot numbers its own updates.
+        assert_eq!(fresh_offset(&pool, "2", now).await.unwrap(), None);
         // Past the freshness window the offset is not sent; a reset then takes Telegram's new
         // numbering. Inside it (a hub off for a few days) the offset is still sent.
         assert_eq!(
-            fresh_offset(&pool, now + chrono::Duration::hours(5 * 24))
+            fresh_offset(&pool, "1", now + chrono::Duration::hours(5 * 24))
                 .await
                 .unwrap(),
             Some(10)
         );
         let later = now + chrono::Duration::hours(OFFSET_FRESH_HOURS + 1);
-        assert_eq!(fresh_offset(&pool, later).await.unwrap(), None);
-        store_offset(&pool, 3, true).await.unwrap();
+        assert_eq!(fresh_offset(&pool, "1", later).await.unwrap(), None);
+        store_offset(&pool, "1", 3, true).await.unwrap();
         assert_eq!(stored_offset(&pool).await.unwrap(), Some(3));
         let mut conn = pool.acquire().await.unwrap();
         remember_card(&mut conn, &card("fresh")).await.unwrap();
@@ -2584,7 +2628,7 @@ pub(crate) mod stub_tests {
         .unwrap();
         assert_eq!(
             (adapter.as_str(), source.as_str(), principal.as_str()),
-            ("telegram", "telegram:4242:78", OWNER)
+            ("telegram", "telegram:4242:123456:78", OWNER)
         );
         let bound_id: String =
             sqlx::query_scalar("SELECT binding_id FROM supervisor_channel_bindings")
@@ -2636,6 +2680,7 @@ pub(crate) mod stub_tests {
             message_id: 5,
             text: "anything new?".into(),
             owner_authored: true,
+            bot: String::new(),
         };
         with_test_api(base, TOKEN.into(), async {
             assert_eq!(absent.converse(&message).await, Handled::Unavailable);
@@ -2657,9 +2702,10 @@ pub(crate) mod stub_tests {
         assert_eq!(roles, ["user", "assistant", "assistant"]);
     }
 
-    /// Another bot numbers the same chat from the start again: its message is a new one.
+    /// Another bot numbers the same chat from the start again: its message is a new one, with a
+    /// request of its own.
     #[tokio::test]
-    async fn a_new_bot_reusing_a_message_number_still_has_its_message_stored() {
+    async fn a_new_bot_reusing_a_message_number_still_has_its_message_stored_and_answered() {
         let pool = owner_pool().await;
         let (base, _calls) = serve_stub(Vec::new()).await;
         let (telegram, _) = connector(&pool, Engine::Fixed(scripted(&pool, "all quiet")));
@@ -2667,13 +2713,11 @@ pub(crate) mod stub_tests {
             (TOKEN, "to the old bot"),
             ("654321:stub-token", "to the new bot"),
         ] {
-            let message = OwnerText {
-                chat: OWNER_ID.to_string(),
-                message_id: 5,
-                text: text.into(),
-                owner_authored: true,
-            };
-            with_test_api(base.clone(), token.into(), telegram.converse(&message)).await;
+            with_test_api(base.clone(), token.into(), async {
+                let update = parse_update(&private(1, OWNER_ID, 5, text)).unwrap();
+                telegram.handle_update(update).await.unwrap();
+            })
+            .await;
         }
         let stored: Vec<String> = sqlx::query_scalar(
             "SELECT content FROM messages WHERE role = 'user' ORDER BY sequence",
@@ -2682,6 +2726,36 @@ pub(crate) mod stub_tests {
         .await
         .unwrap();
         assert_eq!(stored, ["to the old bot", "to the new bot"]);
+        let requests: Vec<(String, String, bool)> = sqlx::query_as(
+            "SELECT source_message_id, request_text, answered_at IS NOT NULL
+               FROM owner_answer_obligations ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            requests,
+            [
+                (
+                    "telegram:4242:123456:5".to_owned(),
+                    "to the old bot".to_owned(),
+                    true
+                ),
+                (
+                    "telegram:4242:654321:5".to_owned(),
+                    "to the new bot".to_owned(),
+                    true
+                ),
+            ]
+        );
+    }
+
+    /// A request stored before the bot was recorded runs again as the same request.
+    #[test]
+    fn a_stored_message_without_a_bot_keeps_its_source_id() {
+        let stored = json!({"chat": "4242", "message_id": 5, "text": "hi", "owner_authored": true});
+        let message: OwnerText = serde_json::from_value(stored).unwrap();
+        assert_eq!(message.turn_id(), "5");
     }
 
     /// The owner's message gets the read receipt at once (the typing action where the chat
@@ -3497,7 +3571,7 @@ pub(crate) mod stub_tests {
     #[tokio::test]
     async fn an_offset_past_the_freshness_window_is_not_sent_and_the_new_numbering_is_taken() {
         let pool = owner_pool().await;
-        store_offset(&pool, 900, false).await.unwrap();
+        store_offset(&pool, "123456", 900, false).await.unwrap();
         let old =
             (chrono::Utc::now() - chrono::Duration::hours(OFFSET_FRESH_HOURS + 1)).to_rfc3339();
         sqlx::query("UPDATE hub_meta SET value = ? WHERE key = ?")
