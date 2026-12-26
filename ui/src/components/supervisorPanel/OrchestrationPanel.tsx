@@ -4,9 +4,15 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
+import { handleExternalLinkClick, safeExternalUrl } from "../../lib/externalLinks";
 import {
   orchestrationEnvelope,
   parseOrchestration,
+  type BacklogItemState,
+  type DeliveryMode,
+  type OrchestrationBacklog,
+  type OrchestrationBacklogItem,
+  type OrchestrationDelivery,
   type OrchestrationGoal,
   type OrchestrationHarness,
   type OrchestrationOp,
@@ -43,7 +49,67 @@ export const ORCHESTRATION_COPY = {
   noMessengers: "This hub has no messengers built in.",
   tryAgain: "Try again",
   offline: "The supervisor's computer cannot be reached right now.",
+  backlog: "Backlog",
+  backlogEmpty: "Nothing is waiting. To add work, tell the supervisor to do something later.",
+  backlogLimit: "Backlog work at once",
+  backlogPause: "Pause the backlog",
+  backlogResume: "Resume the backlog",
+  priority: "Priority",
+  answer: "Your answer",
+  send: "Send",
+  cancel: "Cancel",
+  cancelRunning: "This is running now. Cancelling also stops its work.",
+  confirmCancel: "Stop and cancel",
+  keep: "Keep it",
+  deliveryModes: "How finished work is delivered",
+  deliveryLater: "A change applies to work finished from now on.",
+  everyProject: "All projects",
+  followCommon: "Same as all projects",
+  unknownMode: "A newer choice (update Ferryx to see it)",
+  deliveries: "Deliveries",
+  deliveriesFinished: "Finished deliveries",
+  yes: "Yes",
+  no: "No",
+  confirmNo: "Do not deliver",
+  declineWarning: "Saying no ends this delivery. The work is kept, but it is not delivered.",
+  back: "Go back",
+  retry: "Try delivering again",
+  pullRequest: "Open the pull request",
 } as const;
+
+const DELIVERY_MODE_LABELS: Record<DeliveryMode, string> = {
+  local: "Merge on this computer only",
+  local_push: "Merge and push",
+  pr: "Pull request, merged once CI is green",
+};
+
+const DELIVERY_STATE_LABELS: Record<string, string> = {
+  pending: "Waiting to be delivered",
+  asking: "Needs your answer",
+  syncing: "Bringing up to date",
+  checking: "Running checks",
+  reviewing: "Being reviewed",
+  landing: "Merging",
+  waiting_ci: "Waiting for CI",
+  repairing: "Fixing a problem",
+  needs_owner: "Needs you",
+  delivered: "Delivered",
+  declined: "Not delivered",
+};
+const DELIVERY_STATE_UNKNOWN = "In a newer step (update Ferryx to see it)";
+
+function modeLabel(mode: string): string {
+  return mode in DELIVERY_MODE_LABELS ? DELIVERY_MODE_LABELS[mode as DeliveryMode] : ORCHESTRATION_COPY.unknownMode;
+}
+
+/** By the hub's priority number: the lowest starts first. */
+const PRIORITY_LABELS = ["Highest", "High", "Normal", "Low"];
+
+const BACKLOG_STATE_LABELS: Record<BacklogItemState, string> = {
+  queued: "Waiting to start",
+  started: "In progress",
+  question: "Needs your answer",
+};
 
 const RULE_LABELS: Record<string, string> = {
   push_branch: "Push a branch",
@@ -62,6 +128,28 @@ function words(value: string): string {
 }
 
 type Save = (operation: OrchestrationOp) => void;
+
+/** The hub's refusal of a change, kept beside what it was about; `id` is null for a section setting. */
+type Refusal = { readonly section: "backlog" | "deliveries" | "modes"; readonly id: string | null; readonly message: string };
+
+function refusalPlace(operation: OrchestrationOp): Omit<Refusal, "message"> | null {
+  switch (operation.op) {
+    case "setBacklogPriority":
+    case "cancelBacklogItem":
+    case "answerBacklogItem":
+      return { section: "backlog", id: operation.itemId };
+    case "setBacklogPaused":
+    case "setBacklogLimit":
+      return { section: "backlog", id: null };
+    case "answerDelivery":
+    case "retryDelivery":
+      return { section: "deliveries", id: operation.goalId };
+    case "setDelivery":
+      return { section: "modes", id: operation.projectId };
+    default:
+      return null;
+  }
+}
 
 export function OrchestrationPanel({
   client,
@@ -83,6 +171,7 @@ export function OrchestrationPanel({
   const [pending, setPending] = useState(false);
   // Kept until the next change, so the refetch that follows a stop does not hide it.
   const [unstopped, setUnstopped] = useState("");
+  const [refusal, setRefusal] = useState<Refusal | null>(null);
   // The phone rebuilds its client on each render; a ref keeps that from refetching forever.
   const clientRef = useRef(client);
   clientRef.current = client;
@@ -92,12 +181,22 @@ export function OrchestrationPanel({
     async (operation: OrchestrationOp) => {
       const sequence = ++latest.current;
       const writes = operation.op !== "view";
-      if (writes) setPending(true);
+      if (writes) {
+        setPending(true);
+        setRefusal(null);
+      }
       const result = await clientRef.current.request(orchestrationEnvelope(surface, operation));
       if (writes) setPending(false);
       // A write's answer is never dropped: its refusal has no later fetch to report it.
       if (!writes && sequence !== latest.current) return;
       if (result.kind === "error") {
+        const place = refusalPlace(operation);
+        if (place) {
+          setRefusal({ ...place, message: result.message });
+          // The refusal may be that the item moved on: show it as it is now.
+          void call({ op: "view" });
+          return;
+        }
         setError(!writes && result.message.startsWith("unknown action") ? ORCHESTRATION_COPY.unsupported : result.message);
         return;
       }
@@ -176,6 +275,32 @@ export function OrchestrationPanel({
               ))}
             </ul>
           )}
+          {view.deliveries ? (
+            <Deliveries
+              deliveries={view.deliveries}
+              projects={view.projects}
+              refusal={refusal?.section === "deliveries" ? refusal : null}
+              save={save}
+              pending={pending}
+              button={button}
+              touch={touch}
+            />
+          ) : null}
+          {view.backlog ? (
+            <Backlog backlog={view.backlog} refusal={refusal?.section === "backlog" ? refusal : null} save={save} pending={pending} control={control} button={button} />
+          ) : null}
+          {view.deliveryModes ? (
+            <Disclosure title={ORCHESTRATION_COPY.deliveryModes} touch={touch}>
+              <DeliveryModes
+                modes={view.deliveryModes}
+                projects={view.projects}
+                refusal={refusal?.section === "modes" ? refusal : null}
+                save={save}
+                pending={pending}
+                control={control}
+              />
+            </Disclosure>
+          ) : null}
           <Disclosure title={ORCHESTRATION_COPY.harnesses} touch={touch}>
             <Harnesses view={view} save={save} pending={pending} control={control} button={button} />
           </Disclosure>
@@ -438,13 +563,14 @@ function TextSetting({
   );
 }
 
-/** A positive whole number, or empty for no limit. Saved on submit. */
+/** A positive whole number, or empty for no limit unless `required`. Saved on submit. */
 function NumberSetting({
   label,
   value,
   disabled,
   control,
   button,
+  required = false,
   onSave,
 }: {
   label: string;
@@ -452,12 +578,13 @@ function NumberSetting({
   disabled: boolean;
   control: string;
   button: string;
+  required?: boolean;
   onSave: (value: number | null) => void;
 }) {
   const [draft, setDraft] = useState(value === null ? "" : String(value));
   useEffect(() => setDraft(value === null ? "" : String(value)), [value]);
   const next = draft.trim() === "" ? null : Number(draft);
-  const valid = next === null || (Number.isSafeInteger(next) && next > 0);
+  const valid = next === null ? !required : Number.isSafeInteger(next) && next > 0;
   return (
     <form
       className="flex flex-wrap items-center gap-2 text-foreground"
@@ -471,7 +598,7 @@ function NumberSetting({
         <input
           className={cn(control, "w-28")}
           inputMode="numeric"
-          placeholder="No limit"
+          placeholder={required ? undefined : "No limit"}
           aria-invalid={!valid}
           value={draft}
           onChange={(event) => setDraft(event.target.value)}
@@ -481,6 +608,431 @@ function NumberSetting({
         Save
       </button>
     </form>
+  );
+}
+
+function Backlog({
+  backlog,
+  refusal,
+  save,
+  pending,
+  control,
+  button,
+}: {
+  backlog: OrchestrationBacklog;
+  refusal: Refusal | null;
+  save: Save;
+  pending: boolean;
+  control: string;
+  button: string;
+}) {
+  // A refusal whose item has left the list still has to be read.
+  const loose = refusal && !backlog.items.some((item) => item.itemId === refusal.id) ? refusal.message : null;
+  return (
+    <section aria-label={ORCHESTRATION_COPY.backlog} data-testid="orchestration-backlog" className="flex min-w-0 flex-col gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className={HEADING}>{ORCHESTRATION_COPY.backlog}</h3>
+        <button type="button" disabled={pending} onClick={() => save({ op: "setBacklogPaused", paused: !backlog.paused })} className={button}>
+          {backlog.paused ? ORCHESTRATION_COPY.backlogResume : ORCHESTRATION_COPY.backlogPause}
+        </button>
+      </div>
+      {backlog.blockedReason ? (
+        <p role="status" data-testid="backlog-blocked" className="break-words text-status-warning">{backlog.blockedReason}</p>
+      ) : null}
+      {loose ? <p role="alert" className="break-words text-status-warning">{loose}</p> : null}
+      {backlog.items.length === 0 ? (
+        <p className="text-muted-foreground">{ORCHESTRATION_COPY.backlogEmpty}</p>
+      ) : (
+        <ol className="flex flex-col gap-2">
+          {backlog.items.map((item) => (
+            <BacklogEntry
+              key={item.itemId}
+              item={item}
+              refused={refusal?.id === item.itemId ? refusal.message : null}
+              save={save}
+              pending={pending}
+              control={control}
+              button={button}
+            />
+          ))}
+        </ol>
+      )}
+      <NumberSetting
+        required
+        label={ORCHESTRATION_COPY.backlogLimit}
+        value={backlog.maxOpen}
+        disabled={pending}
+        control={control}
+        button={button}
+        onSave={(maxOpen) => {
+          if (maxOpen !== null) save({ op: "setBacklogLimit", maxOpen });
+        }}
+      />
+    </section>
+  );
+}
+
+function BacklogEntry({
+  item,
+  refused,
+  save,
+  pending,
+  control,
+  button,
+}: {
+  item: OrchestrationBacklogItem;
+  refused: string | null;
+  save: Save;
+  pending: boolean;
+  control: string;
+  button: string;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  const cancelButton = useRef<HTMLButtonElement>(null);
+  const running = item.state === "started";
+  const cancel = () => save({ op: "cancelBacklogItem", itemId: item.itemId });
+  return (
+    <li data-testid="backlog-item" className="flex min-w-0 flex-col gap-2 rounded-xl border border-border bg-card p-3">
+      <div className="min-w-0">
+        <p className="break-words font-semibold text-foreground">{item.title}</p>
+        <p className="break-words text-muted-foreground">{[item.projectName, BACKLOG_STATE_LABELS[item.state]].filter(Boolean).join(" · ")}</p>
+      </div>
+      {/* A waiting item's reason is history (an earlier failure or the owner's own answer). */}
+      {item.reason && item.state !== "queued" ? <p className="break-words text-status-warning">{item.reason}</p> : null}
+      {item.state === "question" ? (
+        <BacklogAnswer item={item} save={save} pending={pending} control={control} button={button} />
+      ) : null}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <label className="flex items-center gap-2 text-foreground">
+          <span>{ORCHESTRATION_COPY.priority}</span>
+          <select
+            aria-label={`${ORCHESTRATION_COPY.priority} of ${item.title}`}
+            className={control}
+            disabled={pending}
+            value={item.priority}
+            onChange={(event) => save({ op: "setBacklogPriority", itemId: item.itemId, priority: Number(event.target.value) })}
+          >
+            {PRIORITY_LABELS.map((name, priority) => (
+              <option key={name} value={priority}>
+                {name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <button
+          ref={cancelButton}
+          type="button"
+          aria-label={`${ORCHESTRATION_COPY.cancel} ${item.title}`}
+          aria-expanded={running ? confirming : undefined}
+          disabled={pending}
+          onClick={running ? () => setConfirming(true) : cancel}
+          className={button}
+        >
+          {ORCHESTRATION_COPY.cancel}
+        </button>
+      </div>
+      {running && confirming ? (
+        <div role="group" aria-label={`${ORCHESTRATION_COPY.cancel} ${item.title}`} className="flex flex-wrap items-center gap-2">
+          <p className="min-w-0 basis-full text-status-warning">{ORCHESTRATION_COPY.cancelRunning}</p>
+          <button
+            type="button"
+            disabled={pending}
+            onClick={() => {
+              setConfirming(false);
+              cancel();
+            }}
+            className={cn(button, "text-status-warning")}
+          >
+            {ORCHESTRATION_COPY.confirmCancel}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setConfirming(false);
+              cancelButton.current?.focus();
+            }}
+            className={button}
+          >
+            {ORCHESTRATION_COPY.keep}
+          </button>
+        </div>
+      ) : null}
+      {refused ? <p role="alert" className="break-words text-status-warning">{refused}</p> : null}
+    </li>
+  );
+}
+
+/** Mounted only while the item asks, so the typed answer outlives refreshes and ends with the question. */
+function BacklogAnswer({
+  item,
+  save,
+  pending,
+  control,
+  button,
+}: {
+  item: OrchestrationBacklogItem;
+  save: Save;
+  pending: boolean;
+  control: string;
+  button: string;
+}) {
+  const [draft, setDraft] = useState("");
+  const answer = draft.trim();
+  return (
+    <form
+      className="flex flex-wrap items-center gap-2"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (answer && !pending) save({ op: "answerBacklogItem", itemId: item.itemId, text: answer });
+      }}
+    >
+      <input
+        aria-label={`${ORCHESTRATION_COPY.answer} for ${item.title}`}
+        placeholder={ORCHESTRATION_COPY.answer}
+        className={cn(control, "min-w-0 flex-1")}
+        value={draft}
+        onChange={(event) => setDraft(event.target.value)}
+      />
+      <button type="submit" aria-label={`${ORCHESTRATION_COPY.send} answer for ${item.title}`} disabled={pending || !answer} className={button}>
+        {ORCHESTRATION_COPY.send}
+      </button>
+    </form>
+  );
+}
+
+function DeliveryModes({
+  modes,
+  projects,
+  refusal,
+  save,
+  pending,
+  control,
+}: {
+  modes: NonNullable<OrchestrationView["deliveryModes"]>;
+  projects: OrchestrationView["projects"];
+  refusal: Refusal | null;
+  save: Save;
+  pending: boolean;
+  control: string;
+}) {
+  const common = modes.find((rule) => rule.projectId === "")?.mode ?? "local";
+  const row = (projectId: string, name: string, value: string, follow: string | null) => (
+    <div key={projectId} className="flex min-w-0 flex-col gap-1">
+      <label className="flex min-w-0 flex-wrap items-center justify-between gap-2 text-foreground">
+        <span className="min-w-0 break-words">{name}</span>
+        <select
+          aria-label={name}
+          className={cn(control, "min-w-0 max-w-full")}
+          disabled={pending}
+          value={value}
+          onChange={(event) => save({ op: "setDelivery", projectId, mode: (event.target.value || null) as DeliveryMode | null })}
+        >
+          {follow === null ? null : <option value="">{follow}</option>}
+          {Object.entries(DELIVERY_MODE_LABELS).map(([mode, label]) => (
+            <option key={mode} value={mode}>
+              {label}
+            </option>
+          ))}
+          {value && !(value in DELIVERY_MODE_LABELS) ? (
+            <option value={value} disabled>{ORCHESTRATION_COPY.unknownMode}</option>
+          ) : null}
+        </select>
+      </label>
+      {refusal?.id === projectId ? <p role="alert" className="break-words text-status-warning">{refusal.message}</p> : null}
+    </div>
+  );
+  return (
+    <>
+      <p className="text-muted-foreground">{ORCHESTRATION_COPY.deliveryLater}</p>
+      {row("", ORCHESTRATION_COPY.everyProject, common, null)}
+      {projects.map((project) =>
+        row(
+          project.projectId,
+          project.name,
+          project.deliveryModeSet ?? "",
+          project.deliveryModeSet === null && project.deliveryMode
+            ? `${ORCHESTRATION_COPY.followCommon}: ${modeLabel(project.deliveryMode)}`
+            : ORCHESTRATION_COPY.followCommon,
+        ),
+      )}
+      {refusal && refusal.id !== "" && !projects.some((project) => project.projectId === refusal.id) ? (
+        <p role="alert" className="break-words text-status-warning">{refusal.message}</p>
+      ) : null}
+    </>
+  );
+}
+
+const waitsForOwner = (delivery: OrchestrationDelivery) => delivery.canAnswer || delivery.canRetry;
+const isFinished = (delivery: OrchestrationDelivery) =>
+  !waitsForOwner(delivery) && (delivery.state === "delivered" || delivery.state === "declined");
+
+function Deliveries({
+  deliveries,
+  projects,
+  refusal,
+  save,
+  pending,
+  button,
+  touch,
+}: {
+  deliveries: OrchestrationDelivery[];
+  projects: OrchestrationView["projects"];
+  refusal: Refusal | null;
+  save: Save;
+  pending: boolean;
+  button: string;
+  touch: boolean;
+}) {
+  const finished = deliveries.filter(isFinished);
+  // Stable: within each group the hub's newest-first order stays.
+  const open = deliveries
+    .filter((delivery) => !isFinished(delivery))
+    .sort((left, right) => Number(waitsForOwner(right)) - Number(waitsForOwner(left)));
+  // A refusal whose delivery is no longer shown open still has to be read.
+  const loose = refusal && !open.some((delivery) => delivery.goalId === refusal.id) ? refusal.message : null;
+  if (deliveries.length === 0 && !loose) return null;
+  const entry = (delivery: OrchestrationDelivery) => (
+    <DeliveryEntry
+      key={delivery.goalId}
+      delivery={delivery}
+      project={projects.find((project) => project.projectId === delivery.projectId)?.name ?? null}
+      refused={refusal?.id === delivery.goalId ? refusal.message : null}
+      save={save}
+      pending={pending}
+      button={button}
+    />
+  );
+  return (
+    <section aria-label={ORCHESTRATION_COPY.deliveries} data-testid="orchestration-deliveries" className="flex min-w-0 flex-col gap-2">
+      <h3 className={HEADING}>{ORCHESTRATION_COPY.deliveries}</h3>
+      {loose ? <p role="alert" className="break-words text-status-warning">{loose}</p> : null}
+      {open.length > 0 ? <ul className="flex flex-col gap-2">{open.map(entry)}</ul> : null}
+      {finished.length > 0 ? (
+        <Disclosure title={`${ORCHESTRATION_COPY.deliveriesFinished} (${finished.length})`} touch={touch}>
+          <ul className="flex flex-col gap-2 text-muted-foreground">{finished.map(entry)}</ul>
+        </Disclosure>
+      ) : null}
+    </section>
+  );
+}
+
+function DeliveryEntry({
+  delivery,
+  project,
+  refused,
+  save,
+  pending,
+  button,
+}: {
+  delivery: OrchestrationDelivery;
+  project: string | null;
+  refused: string | null;
+  save: Save;
+  pending: boolean;
+  button: string;
+}) {
+  const waiting = waitsForOwner(delivery);
+  const finished = isFinished(delivery);
+  const safe = delivery.prUrl ? safeExternalUrl(delivery.prUrl) : null;
+  // The app opens https and mailto only; a pull request is never a mail address.
+  const link = safe?.startsWith("https:") ? safe : null;
+  const where = delivery.state === "delivered" ? [delivery.target, delivery.mergedCommit?.slice(0, 12)].filter(Boolean).join(" · ") : "";
+  return (
+    <li
+      data-testid="delivery-item"
+      data-waiting={waiting}
+      className={cn("flex min-w-0 flex-col gap-1.5", finished ? null : "rounded-xl border bg-card p-3", waiting ? "border-status-warning" : "border-border")}
+    >
+      <p className={cn("break-words", finished ? null : "font-semibold text-foreground")}>{delivery.title}</p>
+      <p className={cn("break-words", waiting ? "font-semibold text-status-warning" : "text-muted-foreground")}>
+        {[project, DELIVERY_STATE_LABELS[delivery.state] ?? DELIVERY_STATE_UNKNOWN].filter(Boolean).join(" · ")}
+      </p>
+      {delivery.reason ? <p className="break-words text-muted-foreground">{delivery.reason}</p> : null}
+      {where ? <p className="break-all text-muted-foreground">{where}</p> : null}
+      {link ? (
+        <a
+          href={link}
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label={`${ORCHESTRATION_COPY.pullRequest} for ${delivery.title}`}
+          onClick={handleExternalLinkClick}
+          className={cn("self-start underline", FOCUS)}
+        >
+          {ORCHESTRATION_COPY.pullRequest}
+        </a>
+      ) : null}
+      {delivery.canAnswer ? (
+        // A new question (open, then merge) starts unconfirmed.
+        <DeliveryQuestion key={delivery.reason} delivery={delivery} save={save} pending={pending} button={button} />
+      ) : null}
+      {delivery.canRetry ? (
+        <button
+          type="button"
+          aria-label={`${ORCHESTRATION_COPY.retry}: ${delivery.title}`}
+          disabled={pending}
+          onClick={() => save({ op: "retryDelivery", goalId: delivery.goalId })}
+          className={cn(button, "self-start")}
+        >
+          {ORCHESTRATION_COPY.retry}
+        </button>
+      ) : null}
+      {refused ? <p role="alert" className="break-words text-status-warning">{refused}</p> : null}
+    </li>
+  );
+}
+
+/** Yes answers at once; no ends the delivery for good, so it asks first. */
+function DeliveryQuestion({
+  delivery,
+  save,
+  pending,
+  button,
+}: {
+  delivery: OrchestrationDelivery;
+  save: Save;
+  pending: boolean;
+  button: string;
+}) {
+  const [declining, setDeclining] = useState(false);
+  const noButton = useRef<HTMLButtonElement>(null);
+  const answer = (approve: boolean) => save({ op: "answerDelivery", goalId: delivery.goalId, approve });
+  return (
+    <>
+      <div className="flex flex-wrap items-center gap-2">
+        <button type="button" aria-label={`${ORCHESTRATION_COPY.yes}, deliver ${delivery.title}`} disabled={pending} onClick={() => answer(true)} className={button}>
+          {ORCHESTRATION_COPY.yes}
+        </button>
+        <button ref={noButton} type="button" aria-label={`${ORCHESTRATION_COPY.no}, do not deliver ${delivery.title}`} aria-expanded={declining} disabled={pending} onClick={() => setDeclining(true)} className={button}>
+          {ORCHESTRATION_COPY.no}
+        </button>
+      </div>
+      {declining ? (
+        <div role="group" aria-label={`${ORCHESTRATION_COPY.confirmNo}: ${delivery.title}`} className="flex flex-wrap items-center gap-2">
+          <p className="min-w-0 basis-full text-status-warning">{ORCHESTRATION_COPY.declineWarning}</p>
+          <button
+            type="button"
+            disabled={pending}
+            onClick={() => {
+              setDeclining(false);
+              answer(false);
+            }}
+            className={cn(button, "text-status-warning")}
+          >
+            {ORCHESTRATION_COPY.confirmNo}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setDeclining(false);
+              noButton.current?.focus();
+            }}
+            className={button}
+          >
+            {ORCHESTRATION_COPY.back}
+          </button>
+        </div>
+      ) : null}
+    </>
   );
 }
 
