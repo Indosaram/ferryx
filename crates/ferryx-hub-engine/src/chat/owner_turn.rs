@@ -1478,18 +1478,18 @@ mod tests {
             thread_id: "",
             reply_thread: None,
         };
-        record_question(&pool, &place, reply).await.unwrap();
-        let id: String = sqlx::query_scalar(
-            "SELECT question_id FROM supervisor_questions WHERE status = 'open'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        let answer = core_answer(&pool, &id, "2").await.expect("a core question");
-        assert!(answer.ends_with(": b"), "{answer}");
-        let elsewhere = Place {
-            thread_id: "other",
-            ..place
+        use crate::supervisor::transcript::{append, Role};
+        for id in ["reply:m0", "reply:m00"] {
+            let shown = record_question(&pool, &place, reply.clone()).await.unwrap();
+            append(&pool, Role::Supervisor, &shown, &[], id, 1)
+                .await
+                .unwrap();
+        }
+        let conversation = place.conversation(&pool).await.unwrap();
+        let channel = OwnerChannel {
+            channel_key: "app".into(),
+            adapter: app,
+            owner_authored: true,
         };
         let open = || async {
             sqlx::query_scalar::<_, i64>(

@@ -586,14 +586,16 @@ async fn a_discord_reply_in_words_is_refused_only_for_a_done_question() {
     assert_eq!(open_questions(&pool, "host").await, 0);
 }
 
-/// Once the supervisor offered other choices in a Discord channel, or the question is older than 30
-/// minutes, a bare number starts nothing there, while a reply to the question still does.
+/// Once the supervisor offered other choices in a Discord channel, a bare number starts nothing
+/// there, while a reply to the question still does. However old it is, the question takes a bare
+/// number while it is the newest post, but no reply to another message.
 #[tokio::test]
-async fn a_bare_discord_number_answers_only_the_last_recent_question() {
+async fn a_bare_discord_number_answers_only_the_newest_post() {
     let pool = two_host_pool().await;
+    let submitting = Submitting::new(&pool);
     let dm = Dm {
         pool: &pool,
-        engine: Submitting::new(&pool),
+        engine: submitting.clone(),
     };
     let talking = Dm {
         pool: &pool,
@@ -608,13 +610,19 @@ async fn a_bare_discord_number_answers_only_the_last_recent_question() {
     assert_eq!(goal_targets(&pool).await, [other.clone()]);
 
     dm.ask("g5", "q-msg-2").await;
+    let open = open_questions(&pool, "project").await;
+    submitting.quiet.store(true, Ordering::SeqCst);
+    dm.say("g6", "2", Some("q-elsewhere")).await;
+    assert_eq!(goal_targets(&pool).await.len(), 1);
+    assert_eq!(open_questions(&pool, "project").await, open);
+    submitting.quiet.store(false, Ordering::SeqCst);
+
+    dm.ask("g7", "q-msg-3").await;
     sqlx::query("UPDATE supervisor_questions SET created_at = '2000-01-01T00:00:00+00:00'")
         .execute(&pool)
         .await
         .unwrap();
-    dm.say("g6", "2", None).await;
-    assert_eq!(goal_targets(&pool).await.len(), 1);
-    dm.say("g7", "2", Some("q-msg-2")).await;
+    dm.say("g8", "2", None).await;
     assert_eq!(goal_targets(&pool).await, [other.clone(), other]);
 }
 
@@ -646,6 +654,9 @@ async fn the_newer_of_two_questions_asked_together_takes_the_number() {
         .await
         .unwrap();
     }
+    let session = SessionKey::new("discord", None::<String>, "908", None::<String>, OWNER_ID);
+    let both = format!("Question {}\nQuestion {}", ids[0], ids[1]);
+    crate::chat::reply::store_posted(&pool, &session, &both).await;
     let actor = owner_channel("908").actor(OWNER, "m-both", "2");
     let conversation = Conversation::channel(ChannelProvider::DISCORD, "908");
     for reference in [None, Some(Reference::Message("q-both".into()))] {

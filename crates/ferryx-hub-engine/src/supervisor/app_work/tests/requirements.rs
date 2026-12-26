@@ -142,11 +142,12 @@ async fn a_forwarded_telegram_message_can_not_correct_a_goal() {
 
 /// Carried from the todo 13 review: a project question a Telegram turn asks is recorded as
 /// that chat's (adapter `telegram`, the chat as `channel_id`), and the owner answers it in the
-/// chat, by its id plus an option or by a bare option number, also after later messages. The goal
-/// is the chat's. A number in another chat, and one that picks no option, leave the question open
-/// and the turn's submit the model's own.
+/// chat, by its id plus an option also after later messages, or, as the newest post, by an option
+/// alone. The goal is the chat's. A number in another chat, and one that picks no option, leave the
+/// question open and the turn's submit the model's own.
 #[tokio::test]
 async fn a_telegram_question_is_the_chats_and_is_answered_there() {
+    use crate::chat::session::SessionKey;
     let pool = many_project_pool().await;
     let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
     let say = |chat: &'static str, message_id: &'static str, text: String| {
@@ -155,10 +156,14 @@ async fn a_telegram_question_is_the_chats_and_is_answered_there() {
             let channel = crate::chat::telegram::owner_channel(chat);
             let tools = AppWorkTools::on(pool, Arc::clone(&runtime), channel.clone());
             let turn = AppTurnGuard::begin_on(runtime.turns(), channel.clone(), message_id, &text);
-            tools
+            let outcome = tools
                 .handle(request(channel.scope(), Some(turn.token()), submit()))
                 .await
-                .unwrap()
+                .unwrap();
+            let reply = outcome["detail"].as_str().unwrap_or("Done.");
+            let session = SessionKey::new("telegram", None::<String>, chat, None::<String>, chat);
+            crate::chat::reply::store_posted(&tools.pool, &session, reply).await;
+            outcome
         }
     };
     let status = |question_id: String| {
@@ -195,13 +200,14 @@ async fn a_telegram_question_is_the_chats_and_is_answered_there() {
     }
     assert_eq!(goals(&pool).await, 0);
 
-    // The question id picks the older question; an option's own id then answers the one of `m-4`.
-    let admitted = say("4242", "m-5", format!("{question_id} 2")).await;
+    // An option's own id answers the question of `m-4`; the question id then picks the older one.
+    let option_id = projects(&pool).await[0].0.clone();
+    let admitted = say("4242", "m-5", option_id).await;
+    assert_eq!(admitted["outcome"], "admitted", "{admitted}");
+    assert_eq!(status(question_id.clone()).await, "open");
+    let admitted = say("4242", "m-6", format!("{question_id} 2")).await;
     assert_eq!(admitted["outcome"], "admitted", "{admitted}");
     assert_eq!(status(question_id).await, "answered");
-    let option_id = projects(&pool).await[0].0.clone();
-    let admitted = say("4242", "m-6", option_id).await;
-    assert_eq!(admitted["outcome"], "admitted", "{admitted}");
     let sources: Vec<String> = sqlx::query_scalar(
         "SELECT source_message_id FROM supervisor_requests
           WHERE source_adapter = 'telegram' ORDER BY rowid",

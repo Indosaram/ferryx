@@ -223,6 +223,76 @@ async fn an_unanswered_thread_is_closed_after_the_idle_time() {
     assert_eq!(*locked(&host.closed), ["th"]);
 }
 
+/// A panel chat turn that fails after its core started work completes with that work named.
+#[tokio::test]
+async fn a_failed_chat_turn_names_the_work_it_started() {
+    use crate::supervisor::app_work::SupervisorChatWorkTools;
+    use crate::supervisor::scope::ConversationScope;
+    use crate::supervisor::work_call::{
+        WorkToolCall, WorkToolHandler, WorkToolRequest, WorkerPreference,
+    };
+    let pool = crate::supervisor::system_work::tests::owner_pool().await;
+    let (core, host, _data) = crate::supervisor::fake_core_host::core(&pool).await;
+    host.hold("README");
+    let runtime = core.runtime();
+    let bot = crate::running_bot::BotScope::open(Default::default(), None);
+    bot.scope_sync(|| crate::supervisor::core_agent::install(core));
+    let req = HarnessTurnRequest {
+        thread_id: "thr-broken".to_owned(),
+        turn_id: "turn-broken".to_owned(),
+        request_id: Some("req-broken".to_owned()),
+        prompt: "fix the README".to_owned(),
+        system_context: None,
+        model_override: None,
+        effort_override: None,
+        permission_override: None,
+        workspace_path: None,
+        host_id: "local".to_owned(),
+        timeout: Duration::from_secs(30),
+        images: Vec::new(),
+        tainted: false,
+    };
+    let handle = TurnCancellationRegistry::new().register(&req.thread_id, &req.turn_id);
+    let (_stop, generation) = watch::channel(false);
+    let turn = super::super::core_turn::execute(
+        &req,
+        None,
+        &[],
+        handle,
+        generation,
+        Arc::new(|_: HarnessStreamEvent| {}),
+    );
+    let tools = SupervisorChatWorkTools::new(pool, Arc::clone(&runtime));
+    let breaks = async {
+        host.asked().await;
+        let submit = WorkToolRequest {
+            engine_corrects: false,
+            request_id: "chat-submit".to_owned(),
+            scope: ConversationScope {
+                project_id: None,
+                channel_key: "chat:thr-broken".to_owned(),
+            },
+            turn: Some(runtime.turns().only_live()),
+            call: WorkToolCall::Submit {
+                title: "Fix the README".to_owned(),
+                requirements: vec![
+                    "the tests pass | check: command [\"cargo\",\"test\"]".to_owned(),
+                ],
+                worker: WorkerPreference::Any,
+                project: None,
+                cwd: None,
+                checks: Vec::new(),
+            },
+        };
+        let submitted = tools.handle(submit).await.expect("the work is registered");
+        host.fail_held();
+        submitted["receipt"]["goal_id"].as_str().unwrap().to_owned()
+    };
+    let (outcome, goal_id) = bot.scope(async { tokio::join!(turn, breaks) }).await;
+    let shown = reply(outcome);
+    assert!(shown.contains(&goal_id), "{shown}");
+}
+
 #[tokio::test]
 async fn a_refused_permission_or_effort_reaches_the_caller() {
     for code in [PERMISSION_UNSUPPORTED, EFFORT_UNSUPPORTED] {
