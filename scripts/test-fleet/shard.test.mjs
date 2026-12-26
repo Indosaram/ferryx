@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { hostEnv, hostScript } from "./fleet.mjs";
-import { chunk, lastStarted, merge, parseList, parseRun, runNames, shardOf } from "./shard.mjs";
+import { chunk, lastStarted, merge, parseList, parseRun, RELAY_BIN_TARGETS, runNames, shardOf } from "./shard.mjs";
 
 const tests = Array.from({ length: 23 }, (_, i) => `m::t${i}`).sort();
 const result = (index, over = {}) => {
@@ -21,6 +21,13 @@ test("shards cover every test once and chunks keep the order", () => {
 
 test("the list drops benchmarks and the GPU suite", () => {
   expect(parseList("b::two: test\r\na::one: test\nx: bench\nnative_terminal::renderer::g: test\n")).toEqual(["a::one", "b::two"]);
+});
+
+test("relay integration targets request the split ferryx-relay binary", () => {
+  for (const name of ["relay_two_node", "relay_node_processes", "relay_mixed_versions", "relay_resume_matrix"]) {
+    expect(RELAY_BIN_TARGETS.has(name)).toBe(true);
+  }
+  expect(RELAY_BIN_TARGETS.has("backend_hardening")).toBe(false);
 });
 
 test("a run is complete only when the summary accounts for every test", () => {
