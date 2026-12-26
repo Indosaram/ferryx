@@ -600,12 +600,7 @@ fn windows_quote_arg(arg: &str) -> String {
     quoted
 }
 
-/// `-EncodedCommand` takes base64 of the script's UTF-16LE bytes.
-pub fn powershell_encoded_command(script: &str) -> String {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    STANDARD.encode(bytes)
-}
+pub use ferryx_foundation::util::powershell_encoded_command;
 
 /// A PowerShell single-quoted literal. PowerShell also ends a single-quoted string at the
 /// typographic single quotes, so every one of them is doubled too.

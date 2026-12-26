@@ -309,7 +309,7 @@ async fn test_serve_dag_stream_inventory_and_unsubscribe() {
 
     let run_file = runs_dir.join("run-1.json");
     let run_content =
-        include_str!("../../dag/testdata/dag_081e597f-0aa8-4a20-a826-4e3d045aacef.json");
+        include_str!("../../../../crates/ferryx-dag/src/testdata/dag_081e597f-0aa8-4a20-a826-4e3d045aacef.json");
     std::fs::write(&run_file, run_content).expect("write run");
 
     let (mut client_duplex, server_duplex) = tokio::io::duplex(4096);

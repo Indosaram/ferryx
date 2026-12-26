@@ -11,7 +11,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
 static MUTATION: Mutex<()> = Mutex::new(());
-pub const REMOTE_PREFIX: &str = "ssh:";
+pub use ferryx_foundation::ssh_prefix::{is_remote, REMOTE_PREFIX};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,10 +28,6 @@ pub struct RemoteProject {
     pub git_head: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<super::runtime::RemotePlatform>,
-}
-
-pub fn is_remote(id: &str) -> bool {
-    id.starts_with(REMOTE_PREFIX)
 }
 
 pub fn unsupported() -> IpcError {

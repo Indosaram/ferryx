@@ -1,7 +1,9 @@
 use crate::daemon::protocol::DaemonResponse;
 #[cfg(feature = "desktop")]
 use crate::daemon::{protocol::DaemonRequest, DaemonClient};
-use crate::ipc::{run_blocking, IpcError, IpcErrorCode};
+#[cfg(any(feature = "desktop", test))]
+use crate::ipc::IpcErrorCode;
+use crate::ipc::{run_blocking, IpcError};
 use crate::remote::companion_state::CompanionStateStore;
 use crate::remote::machine_protocol::GitWriteReceipt;
 use crate::worktree::changes::{
@@ -18,7 +20,10 @@ use std::sync::Arc;
 #[cfg(feature = "desktop")]
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
-pub const WORKTREE_CHANGED_EVENT: &str = "worktree_changed";
+pub use ferryx_worktree::change_events::{
+    WorktreeChangeKind, WorktreeChangedPayload, GIT_BRANCH_MOVED, GIT_HEAD_MOVED,
+    WORKTREE_CHANGED_EVENT,
+};
 
 #[cfg(feature = "desktop")]
 static DIRTY_SNAPSHOTS: std::sync::LazyLock<
@@ -67,25 +72,11 @@ pub struct WorktreeStatusRequest {
     pub worktree: WorktreeIdentity,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum WorktreeChangeKind {
-    Created,
-    Deleted,
-    DestructivelyDeleted,
-    #[serde(rename = "dirtyChanged")]
-    DirtyChanged,
-    Pruned,
-    Updated,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorktreeChangedPayload {
-    pub workspace_id: String,
-    /// `None` for a checkout addressed by path (the main checkout or an unmanaged worktree).
-    pub worktree: Option<WorktreeIdentity>,
-    pub kind: WorktreeChangeKind,
+#[cfg(feature = "desktop")]
+pub(crate) fn register_desktop_emitter<R: Runtime>(app: AppHandle<R>) {
+    ferryx_worktree::change_events::register_worktree_change_emitter(Arc::new(
+        move |workspace_id, worktree, kind| emit_worktree_changed(&app, workspace_id, worktree, kind),
+    ));
 }
 
 #[cfg(feature = "desktop")]
@@ -721,56 +712,6 @@ pub(crate) async fn push_for_remote(
     })
     .await
 }
-
-impl From<GitChangeError> for IpcError {
-    fn from(error: GitChangeError) -> Self {
-        let message = error.to_string();
-        match error {
-            GitChangeError::NothingToCommit => Self::new(IpcErrorCode::GitNothingToCommit, message),
-            GitChangeError::PushRejected { stderr } => {
-                Self::new(IpcErrorCode::GitPushRejected, message)
-                    .with_details(serde_json::json!({ "stderr": stderr }))
-            }
-            GitChangeError::NoRemote => Self::new(IpcErrorCode::GitNoRemote, message),
-            GitChangeError::EmptyMessage => Self::new(IpcErrorCode::InvalidArgument, message)
-                .with_details(serde_json::json!({ "reason": "empty_message" })),
-            GitChangeError::DetachedHead => Self::new(IpcErrorCode::InvalidArgument, message)
-                .with_details(serde_json::json!({ "reason": "detached_head" })),
-            GitChangeError::InvalidRevision { value } => {
-                Self::new(IpcErrorCode::InvalidArgument, message).with_details(
-                    serde_json::json!({ "reason": "invalid_revision", "value": value }),
-                )
-            }
-            GitChangeError::HeadMoved { expected, actual } => {
-                Self::new(IpcErrorCode::Custom(GIT_HEAD_MOVED.into()), message)
-                    .with_details(serde_json::json!({ "expected": expected, "actual": actual }))
-            }
-            GitChangeError::BranchMoved { expected, actual } => {
-                Self::new(IpcErrorCode::Custom(GIT_BRANCH_MOVED.into()), message)
-                    .with_details(serde_json::json!({ "expected": expected, "actual": actual }))
-            }
-            GitChangeError::InvalidAttribution => Self::new(IpcErrorCode::InvalidArgument, message)
-                .with_details(serde_json::json!({ "reason": "invalid_attribution" })),
-            GitChangeError::InvalidRequestId => Self::new(IpcErrorCode::InvalidArgument, message)
-                .with_details(serde_json::json!({ "reason": "invalid_request_id" })),
-            GitChangeError::RequestConflict { request_id } => {
-                Self::new(IpcErrorCode::RequestConflict, message)
-                    .with_details(serde_json::json!({ "requestId": request_id }))
-            }
-            GitChangeError::OutcomeUnknown { request_id } => {
-                Self::new(IpcErrorCode::OperationOutcomeUnknown, message)
-                    .with_details(serde_json::json!({ "requestId": request_id }))
-            }
-            GitChangeError::ReceiptStore(_) => Self::new(IpcErrorCode::InternalError, message),
-            GitChangeError::Worktree(error) => error.into(),
-        }
-    }
-}
-
-/// Wire code of a git write refused because HEAD is not the expected sha.
-pub const GIT_HEAD_MOVED: &str = "GIT_HEAD_MOVED";
-/// Wire code of a git write refused because the expected branch is not checked out.
-pub const GIT_BRANCH_MOVED: &str = "GIT_BRANCH_MOVED";
 
 #[cfg(test)]
 mod git_change_error_tests {

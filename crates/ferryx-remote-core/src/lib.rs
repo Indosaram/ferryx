@@ -4,11 +4,16 @@
 
 pub mod account_grants;
 pub mod account_protocol;
+pub mod approval_receipts;
+pub mod attach_crypto;
 pub mod attached_via;
 pub mod auth;
 pub mod billing;
+pub mod browser_security;
 pub mod browser_sync;
+pub mod companion_state;
 pub mod design_mode;
+pub mod device_key;
 pub mod home_relay;
 pub mod install_keys;
 pub mod local_hostname;
@@ -16,6 +21,7 @@ pub mod machine_error;
 pub mod machine_http;
 pub mod origin;
 pub mod peer_record;
+pub mod push_seal;
 pub mod relay_forward;
 pub mod relay_mux;
 pub mod relay_protocol;

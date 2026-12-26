@@ -9,6 +9,7 @@ publish = false
 # Same versions and features src-tauri already resolves.
 ferryx-attach-core = { path = "../ferryx-attach-core" }
 ferryx-foundation = { path = "../ferryx-foundation" }
+aes-gcm = "0.10.3"
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.23"
 blake2 = "0.10"
@@ -35,6 +36,12 @@ zeroize = { version = "1.9", features = ["zeroize_derive"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+] }
 
 [features]
 # Loopback attach sessions for tests of this crate and of the crates that depend on it.

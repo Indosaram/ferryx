@@ -1,0 +1,23 @@
+[package]
+name = "ferryx-dag"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+# Same versions and features src-tauri already resolves.
+ferryx-daemon-client = { path = "../ferryx-daemon-client" }
+ferryx-foundation = { path = "../ferryx-foundation" }
+notify = "8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.53", features = ["macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3.17"
+tokio = { version = "1.53", features = ["macros", "rt-multi-thread", "time"] }
+
+[workspace]

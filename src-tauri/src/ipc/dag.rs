@@ -1226,7 +1226,7 @@ mod tests {
     use super::*;
 
     const FIXTURE_F107: &str =
-        include_str!("../dag/testdata/dag_f107f318-ac78-46a2-b8c6-584b4e10eaa7.json");
+        include_str!("../../../crates/ferryx-dag/src/testdata/dag_f107f318-ac78-46a2-b8c6-584b4e10eaa7.json");
 
     #[test]
     fn dag_run_snapshot_forwards_checkpoint_session_ids() {

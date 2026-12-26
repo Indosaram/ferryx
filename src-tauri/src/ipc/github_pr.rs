@@ -35,7 +35,6 @@ pub const PR_MAX_STDERR_BYTES: usize = 32 * 1024;
 /// Ceiling on the PR title handed to the UI.
 pub const PR_TITLE_MAX_CHARS: usize = 300;
 
-const BRANCH_MAX_CHARS: usize = 200;
 const GH_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const GH_DRAIN_GRACE: Duration = Duration::from_secs(5);
 
@@ -258,38 +257,7 @@ fn current_branch(repo_root: &Path) -> Result<String, IpcError> {
 }
 
 /// A branch name that is safe to hand to `gh` as one argument.
-///
-/// The charset git accepts in a ref plus a leading-dash rejection: a value that passes here
-/// cannot become a flag (`--repo evil/repo`) or a second command, and it cannot escape the
-/// `--json` read that follows it.
-pub(crate) fn validate_branch(raw: &str) -> Result<String, IpcError> {
-    let branch = raw.trim();
-    let invalid = || {
-        IpcError::new(
-            IpcErrorCode::InvalidArgument,
-            "The lane branch is not a usable Git branch name.",
-        )
-    };
-    if branch.is_empty()
-        || branch.chars().count() > BRANCH_MAX_CHARS
-        || branch.starts_with('-')
-        || branch.starts_with('/')
-        || branch.ends_with('/')
-        || branch.ends_with(".lock")
-        || branch.contains("..")
-        || branch.contains("//")
-        || branch.contains("@{")
-        || branch
-            .chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace())
-        || !branch
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/' | '+'))
-    {
-        return Err(invalid());
-    }
-    Ok(branch.to_string())
-}
+pub(crate) use ferryx_worktree::write_guard::validate_branch;
 
 /// The exact argument array handed to `gh`. Every element is either a constant or a value that
 /// passed [`validate_branch`] / GitHub's own `owner/repository` charset, so no caller text can

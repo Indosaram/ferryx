@@ -1,8 +1,6 @@
 //! The backend's terminal layer. The local core lives in `ferryx-terminal`; this module keeps the
 //! service, the paired and remote adapters and the agent startup policy, and connects them to it.
 
-use std::path::{Path, PathBuf};
-
 pub(crate) mod continue_startup;
 pub mod launch_startup;
 pub mod manual_ssh;
@@ -63,21 +61,6 @@ impl output_hub::GridFrameSink for crate::remote::mirror::GridSubscriber {
 impl pty::AgentIntegrationSetting for crate::daemon::agent_extension::AgentIntegration {
     fn enabled(&self) -> bool {
         self.enabled()
-    }
-}
-
-impl pty::SpawnWorktrees for crate::worktree::manager::WorktreeManager {
-    fn canonical_allowed_path(&self, path: &Path) -> Result<PathBuf, PtyError> {
-        self.canonical_allowed_path(path)
-            .map_err(|error| PtyError::Other(error.to_string()))
-    }
-
-    fn workspace_id(&self, canonical_worktree: &Path) -> Option<String> {
-        self.find_worktree(canonical_worktree)
-            .ok()
-            .flatten()
-            .and_then(|w| w.orca_info())
-            .map(|info| info.ws_id)
     }
 }
 

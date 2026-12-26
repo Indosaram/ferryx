@@ -187,6 +187,12 @@ ferryx-native-vt = { path = "../crates/ferryx-native-vt" }
 ferryx-native-terminal = { path = "../crates/ferryx-native-terminal", optional = true }
 ferryx-terminal-types = { path = "../crates/ferryx-terminal-types" }
 ferryx-terminal = { path = "../crates/ferryx-terminal" }
+ferryx-dag = { path = "../crates/ferryx-dag" }
+ferryx-power = { path = "../crates/ferryx-power" }
+ferryx-session = { path = "../crates/ferryx-session" }
+ferryx-mcp-server = { path = "../crates/ferryx-mcp-server" }
+ferryx-theme = { path = "../crates/ferryx-theme" }
+ferryx-worktree = { path = "../crates/ferryx-worktree" }
 ferryx-calendar = { path = "../crates/ferryx-calendar", optional = true }
 keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74" }
 keyferryx = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74" }
@@ -470,6 +476,8 @@ ferryx-remote-core = { path = "../crates/ferryx-remote-core", features = ["test-
 ferryx-account = { path = "../crates/ferryx-account", features = ["test-support"] }
 ferryx-relay = { path = "../crates/ferryx-relay", features = ["test-support"] }
 ferryx-daemon-client = { path = "../crates/ferryx-daemon-client", features = ["test-support"] }
+ferryx-power = { path = "../crates/ferryx-power", features = ["test-support"] }
+ferryx-worktree = { path = "../crates/ferryx-worktree", features = ["test-support"] }
 # Tests need the scripted OS-presence implementation without turning it on in production.
 keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74", features = ["scripted-presence"] }
 proptest = "1"
@@ -600,4 +608,22 @@ debug = "line-tables-only"
 debug = "line-tables-only"
 
 [profile.dev.package.ferryx-relay]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-dag]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-power]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-session]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-mcp-server]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-theme]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-worktree]
 debug = "line-tables-only"

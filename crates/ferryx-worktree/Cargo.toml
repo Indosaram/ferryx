@@ -1,0 +1,49 @@
+[package]
+name = "ferryx-worktree"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Git worktree management, custody, checkpoints, hydration, isolated Land, rescan, and commit attribution"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+# Test-only seams for the crates that depend on this one.
+test-support = ["dep:tempfile"]
+
+[dependencies]
+# Same versions and features src-tauri already resolves.
+ferryx-core = { path = "../ferryx-core" }
+ferryx-daemon-client = { path = "../ferryx-daemon-client" }
+ferryx-foundation = { path = "../ferryx-foundation" }
+ferryx-remote-core = { path = "../ferryx-remote-core" }
+ferryx-terminal = { path = "../ferryx-terminal" }
+notify = "8"
+parking_lot = "0.12"
+rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+sha2 = "0.10"
+tempfile = { version = "3.17", optional = true }
+thiserror = "2.0"
+tokio = { version = "1.53", features = ["full"] }
+tracing = "0.1"
+url = "2"
+uuid = { version = "1.26", features = ["v4", "serde"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+] }
+
+[dev-dependencies]
+futures-util = "0.3"
+tempfile = "3.17"
+tokio = { version = "1.53", features = ["test-util"] }
+
+[workspace]

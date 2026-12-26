@@ -24,6 +24,37 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Strips the Windows verbatim prefix from a path handed to a child or shown as text.
+pub fn normalize_process_cwd(path: &std::path::Path) -> std::path::PathBuf {
+    let Some(path_str) = path.to_str() else {
+        return path.to_path_buf();
+    };
+
+    if let Some(rest) = path_str.strip_prefix(r"\\?\") {
+        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+            return std::path::PathBuf::from(format!(r"\\{}", &rest[4..]));
+        }
+
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            return std::path::PathBuf::from(rest);
+        }
+    }
+
+    path.to_path_buf()
+}
+
+/// `-EncodedCommand` takes base64 of the script's UTF-16LE bytes.
+pub fn powershell_encoded_command(script: &str) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    STANDARD.encode(bytes)
+}
+
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// The child gets no console at all (it does not inherit the launcher's).
 pub const DETACHED_PROCESS: u32 = 0x0000_0008;
@@ -981,5 +1012,68 @@ mod tests {
         let long = vec![0u8; 4 + 256];
         assert!(!constant_time_eq(&short, &long));
         assert!(!constant_time_eq(&long, &short));
+    }
+
+    #[test]
+    fn normalize_process_cwd_strips_windows_verbatim_paths() {
+        use std::path::{Path, PathBuf};
+
+        assert_eq!(
+            normalize_process_cwd(Path::new(r"\\?\C:\Windows\System32")),
+            PathBuf::from(r"C:\Windows\System32")
+        );
+        assert_eq!(
+            normalize_process_cwd(Path::new(r"\\?\c:\Users\test\project")),
+            PathBuf::from(r"c:\Users\test\project")
+        );
+        assert_eq!(
+            normalize_process_cwd(Path::new(r"\\?\D:")),
+            PathBuf::from(r"D:")
+        );
+        assert_eq!(
+            normalize_process_cwd(Path::new(r"\\?\UNC\server\share\repo")),
+            PathBuf::from(r"\\server\share\repo")
+        );
+        assert_eq!(
+            normalize_process_cwd(Path::new(r"\\?\unc\server\share")),
+            PathBuf::from(r"\\server\share")
+        );
+        assert_eq!(
+            normalize_process_cwd(Path::new(r"\\server\share\repo")),
+            PathBuf::from(r"\\server\share\repo")
+        );
+        assert_eq!(
+            normalize_process_cwd(Path::new(r"C:\Windows\System32")),
+            PathBuf::from(r"C:\Windows\System32")
+        );
+        assert_eq!(
+            normalize_process_cwd(Path::new("/Users/test/project")),
+            PathBuf::from("/Users/test/project")
+        );
+        assert_eq!(
+            normalize_process_cwd(Path::new("relative/path")),
+            PathBuf::from("relative/path")
+        );
+        assert_eq!(
+            normalize_process_cwd(Path::new(
+                r"\\?\Volume{b75e2c83-0000-0000-0000-602200000000}\"
+            )),
+            PathBuf::from(r"\\?\Volume{b75e2c83-0000-0000-0000-602200000000}\")
+        );
+    }
+
+    #[test]
+    fn powershell_encoded_command_round_trips_utf16le() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+        for script in ["echo hi", "Write-Output '한글 🚀'"] {
+            let encoded = powershell_encoded_command(script);
+            let bytes = STANDARD.decode(&encoded).expect("valid base64");
+            let units: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            assert_eq!(String::from_utf16(&units).expect("valid utf16"), script);
+        }
     }
 }
