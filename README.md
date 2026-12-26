@@ -34,8 +34,9 @@ Linux machines without SSH and see which tab needs you. Native Rust and libghost
 | **Linux** | Portable AppImage (x64) | [`.AppImage`](https://github.com/Indosaram/ferryx/releases/latest/download/Ferryx_amd64.AppImage) |
 | **Linux** | Debian / Ubuntu package (x64) | [`.deb`](https://github.com/Indosaram/ferryx/releases/latest/download/Ferryx_amd64.deb) |
 | **Headless CLI** | Headless daemon and CLI (Linux x64/arm64, macOS, Windows x64; other targets [build from source](CONTRIBUTING.md#build-prerequisites)) | [`install.sh`](https://relay.ferryx.dev/install.sh), see [Connect a remote machine](#connect-a-remote-machine-no-ssh) |
+| **Mobile (iOS & Android)** | Tauri v2 companion (`com.ferryx.mobile`), build from source; App Store & Google Play release pending | [`mobile/README.md`](mobile/README.md) |
 
-Every link resolves to the latest release. The GitHub `.exe` installer (may trigger SmartScreen), `.AppImage`, and `.deb` are unsigned; verify any download against the release's `SHA256SUMS.txt`:
+Desktop and CLI links resolve to the latest release. The GitHub `.exe` installer (may trigger SmartScreen), `.AppImage`, and `.deb` are unsigned; verify any download against the release's `SHA256SUMS.txt`:
 
 ```bash
 sha256sum -c SHA256SUMS.txt
@@ -58,11 +59,11 @@ and points to the source build. It checks the downloaded `ferryx-cli` against th
 ## What you get
 
 - **Agents in parallel.** Run Claude Code, Codex, OpenCode, OmO, or any CLI agent in split panes, each in its own Git worktree, launched from the tab bar.
-- **Who is waiting on you.** Live per-pane status (working, waiting, idle) drives the tab indicator and desktop notifications.
+- **Who is waiting on you.** Live per-pane status (working, waiting, idle) drives the tab indicator, desktop notifications, and the `AttentionInbox` unified waiting and approval queue so blocked agents surface in one place.
 - **Sessions that outlive the window.** A headless Rust PTY daemon owns every terminal and snapshots workspace state automatically. Closing the GUI leaves agents running; reopening it reattaches and replays missed output (stopping the daemon or rebooting the host can still end live PTYs). Session survival, memory footprint, throughput, and upgrade behavior are on the [reliability page](https://ferryx.dev/docs/reliability/).
 - **Channel supervisor (Slack & Discord).** The release ships a supervisor that runs agent work from Slack or Discord and checks it before reporting.
 - **Remote machines without SSH.** Pair Linux servers, VPSs, and cloud boxes over an outbound-only relay tunnel: no inbound SSH, open ports, or public IP.
-- **Your phone as a remote.** Sign in on the mobile app to stream a terminal and steer agents.
+- **Your phone as a remote.** Sign in on `MobileChatWorkspace` for structured agent chat, attachment uploads, interactive `question`/`approval`/`plan`/`menu` cards, voice conversation, and swipe navigation between sessions—with a DOM terminal fallback. The native iOS and Android companion (`com.ferryx.mobile`) adds encrypted push notifications, iOS Live Activities with Lock-Screen answers, CarPlay voice, and Android FCM, Live Updates, haptics, and biometrics.
 - **Native rendering.** libghostty-vt parses output and Ferryx's own wgpu pipeline renders it. Tauri v2 on the platform WebView; no Electron.
 - **Splits that fit the work.** Vertical and horizontal splits, pointer-drag resizing, and tabs you can drag into any pane.
 
@@ -167,7 +168,7 @@ benchmark against Electron-based AI IDEs or terminal emulators.
 | Desktop rendering | WGPU native child surfaces |
 | PTY lifecycle | Headless Rust daemon with ring-buffer output replay |
 | Embedded browser | Native WebView split-tabs |
-| Mobile pairing | Account sign-in gateway with a custom DOM terminal grid |
+| Mobile companion | Tauri v2 iOS/Android companion (`com.ferryx.mobile`) with structured chat, interactive approval cards, DOM terminal fallback, and native push, Live Activities, CarPlay, and biometric bridges |
 | Agent supervision | Manifest-driven status detection, notifications, and Slack/Discord supervisor |
 
 ## Guides and comparisons
