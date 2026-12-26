@@ -5,7 +5,9 @@
 //! [`model_for`] first. A question offering to spend ends the run; three offers on a harness
 //! inside ten minutes fence it. A run that fails with a provider overage fences the harness, and
 //! an exhausted quota blocks the lane (or, without one, fences the harness). The owner's
-//! `resume` releases harness fences.
+//! `resume` releases harness fences, a standby's with the next checkpoint it pulls
+//! ([`release_resumed`]). The lines a standby keeps for the owner go to the holder
+//! ([`take_notice`]).
 //!
 //! Every decision is pure or a small idempotent database write; nothing here calls a model.
 use std::sync::OnceLock;
@@ -679,6 +681,14 @@ pub async fn set_pinned_model(pool: &SqlitePool, lane: &str, model: Option<&str>
 const HARNESS_SESSION: &str = "harness:";
 /// `hub_meta` key prefix of a line for the owner; the value is emptied once it is sent.
 const NOTICE_PREFIX: &str = "spend_notice:";
+/// Notice key prefix of a new fence: `fence:<harness>:<epoch ms>`.
+const FENCE_NOTICE: &str = "fence:";
+/// `hub_meta` key prefix of a fence another machine reported, by its host id; the value is when
+/// that machine set it (epoch ms).
+const REMOTE_FENCE_PREFIX: &str = "spend_remote_fence:";
+/// `hub_meta` key: when the owner last released the fences (epoch ms). A standby reads it from
+/// the holder's checkpoint.
+const RESUMED_AT_KEY: &str = "spend_resumed_at";
 
 fn harness_session(harness: &str) -> String {
     format!("{HARNESS_SESSION}{harness}")
@@ -826,7 +836,7 @@ pub async fn observe_failure(
 async fn tell_fenced(pool: &SqlitePool, harness: &str, reason: &str, now_ms: i64) -> Result<()> {
     tell_owner(
         pool,
-        &format!("fence:{harness}:{now_ms}"),
+        &format!("{FENCE_NOTICE}{harness}:{now_ms}"),
         &crate::locale::text(
             &format!("하네스 {harness}를 차단했습니다 ({reason}). '다시 시작'이라고 하기 전에는 이 하네스로 아무것도 시작하지 않습니다."),
             &format!("Harness {harness} is fenced ({reason}). Nothing starts on it until you say 'resume'."),
@@ -903,45 +913,152 @@ pub async fn tell_job_held(pool: &SqlitePool, job_id: &str, why: &str) -> Result
     tell_owner(pool, &format!("held-job:{job_id}:{day}"), &text).await
 }
 
-/// Sends the lines not yet sent. Returns how many.
-pub async fn send_notices(pool: &SqlitePool, owner_session: &str) -> Result<usize> {
-    let waiting: Vec<(String, String)> =
+/// Tells the owner why run `run_id` of scheduled job `job_id` failed after it may have done part
+/// of its work, so it is not run again.
+pub(crate) async fn tell_job_cut_short(
+    pool: &SqlitePool,
+    job_id: &str,
+    run_id: &str,
+    why: &str,
+) -> Result<()> {
+    tell_owner(
+        pool,
+        &format!("cut-job:{job_id}:{run_id}"),
+        &crate::locale::text(
+            &format!("예약 작업 {job_id}이 실행 도중 실패했습니다: {why}\n이미 일부를 실행했을 수 있어 이번 실행은 다시 하지 않습니다."),
+            &format!("Scheduled job {job_id} failed while it ran: {why}\nIt may have done part of its work, so this run is not repeated."),
+        ),
+    )
+    .await
+}
+
+/// The lines not yet sent, as `(key, text)`.
+pub async fn waiting_notices(pool: &SqlitePool) -> Result<Vec<(String, String)>> {
+    let rows: Vec<(String, String)> =
         sqlx::query_as("SELECT key, value FROM hub_meta WHERE key LIKE ? AND value <> ''")
             .bind(format!("{NOTICE_PREFIX}%"))
             .fetch_all(pool)
             .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(key, text)| Some((key.strip_prefix(NOTICE_PREFIX)?.to_owned(), text)))
+        .collect())
+}
+
+/// Records that the line under `key` was sent.
+pub async fn notice_sent(pool: &SqlitePool, key: &str) -> Result<()> {
+    sqlx::query("UPDATE hub_meta SET value = '' WHERE key = ?")
+        .bind(format!("{NOTICE_PREFIX}{key}"))
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Sends the lines not yet sent. Returns how many. Only the holder's outbox is posted, so a
+/// standby keeps its lines until the holder takes them ([`take_notice`]).
+pub async fn send_notices(pool: &SqlitePool, owner_session: &str) -> Result<usize> {
+    if !crate::holder::is_holder_now() {
+        return Ok(0);
+    }
+    let waiting = waiting_notices(pool).await?;
     for (key, text) in &waiting {
         // Kept in the outbox and retried there when no transport takes it now.
         crate::owner_alert::notify_owner(pool, owner_session, text).await?;
-        sqlx::query("UPDATE hub_meta SET value = '' WHERE key = ?")
-            .bind(key)
-            .execute(pool)
-            .await?;
+        notice_sent(pool, key).await?;
     }
     Ok(waiting.len())
 }
 
-/// Whether any harness is fenced.
+/// Keeps a line standby `host_id` has for the owner under the standby's own `key`: one offered
+/// again is not said again. A fence it tells of is one the owner's "resume" here lifts.
+pub async fn take_notice(pool: &SqlitePool, host_id: &str, key: &str, text: &str) -> Result<()> {
+    let mut tx = pool.begin_write().await?;
+    let new = sqlx::query("INSERT OR IGNORE INTO hub_meta(key, value) VALUES(?, ?)")
+        .bind(format!("{NOTICE_PREFIX}{key}"))
+        .bind(text)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+        > 0;
+    let fenced_at = key
+        .strip_prefix(FENCE_NOTICE)
+        .and_then(|fence| fence.rsplit_once(':'))
+        .and_then(|(_, at)| at.parse::<i64>().ok());
+    if let Some(at) = fenced_at.filter(|_| new) {
+        sqlx::query(
+            "INSERT INTO hub_meta(key, value) VALUES(?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(format!("{REMOTE_FENCE_PREFIX}{host_id}"))
+        .bind(at.to_string())
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Whether any harness is fenced, here or on a standby that reported it.
 pub async fn harness_fenced(pool: &SqlitePool) -> Result<bool> {
     Ok(sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM spend_guard_sessions WHERE fenced = 1 AND session_key LIKE ?)",
+        "SELECT EXISTS(SELECT 1 FROM spend_guard_sessions WHERE fenced = 1 AND session_key LIKE ?)
+             OR EXISTS(SELECT 1 FROM hub_meta WHERE key LIKE ?)",
     )
     .bind(format!("{HARNESS_SESSION}%"))
+    .bind(format!("{REMOTE_FENCE_PREFIX}%"))
     .fetch_one(pool)
     .await?)
 }
 
-/// Lifts every harness fence on the owner's word; returns whether there was one.
+/// Lifts every harness fence on the owner's word, those of the standbys with the next checkpoint
+/// they pull ([`release_resumed`]); returns whether there was one.
 pub async fn release_harness_fences(pool: &SqlitePool) -> Result<bool> {
-    Ok(sqlx::query(
+    let mut tx = pool.begin_write().await?;
+    let local = sqlx::query(
         "UPDATE spend_guard_sessions SET fenced = 0, reason = ''
           WHERE fenced = 1 AND session_key LIKE ?",
     )
     .bind(format!("{HARNESS_SESSION}%"))
-    .execute(pool)
+    .execute(&mut *tx)
     .await?
     .rows_affected()
-        > 0)
+        > 0;
+    let remote: Vec<String> =
+        sqlx::query_scalar("DELETE FROM hub_meta WHERE key LIKE ? RETURNING value")
+            .bind(format!("{REMOTE_FENCE_PREFIX}%"))
+            .fetch_all(&mut *tx)
+            .await?;
+    // A standby whose clock runs ahead set its fence later than now.
+    let resumed_at = remote
+        .iter()
+        .filter_map(|at| at.parse::<i64>().ok())
+        .fold(chrono::Utc::now().timestamp_millis(), i64::max);
+    sqlx::query(
+        "INSERT INTO hub_meta(key, value) VALUES(?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(RESUMED_AT_KEY)
+    .bind(resumed_at.to_string())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(local || !remote.is_empty())
+}
+
+/// Lifts the harness fences of this standby (`main`) that are no newer than the owner's last
+/// resume in the holder's database attached as `other`.
+pub(crate) async fn release_resumed(conn: &mut sqlx::SqliteConnection) -> Result<()> {
+    sqlx::query(
+        "UPDATE main.spend_guard_sessions SET fenced = 0, reason = ''
+          WHERE fenced = 1 AND session_key LIKE ?
+            AND updated_at_ms <=
+                (SELECT CAST(value AS INTEGER) FROM other.hub_meta WHERE key = ?)",
+    )
+    .bind(format!("{HARNESS_SESSION}%"))
+    .bind(RESUMED_AT_KEY)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 static OFFER_RE: OnceLock<Regex> = OnceLock::new();
@@ -1097,6 +1214,39 @@ mod tests {
         assert_eq!(hold(&pool, "other", None).await.unwrap(), None);
         assert!(release_harness_fences(&pool).await.unwrap());
         assert_eq!(hold(&pool, "h", None).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_standby_keeps_its_lines_for_the_holder() {
+        let pool = crate::storage::memory().await.unwrap();
+        tell_job_held(&pool, "digest", "over the limit")
+            .await
+            .unwrap();
+        let standby: crate::holder::HolderGate = std::sync::Arc::new(|| false);
+        let sent = crate::holder::scope(standby, send_notices(&pool, "slack:C:U")).await;
+        assert_eq!(sent.unwrap(), 0);
+        assert_eq!(waiting_notices(&pool).await.unwrap().len(), 1);
+        assert_eq!(send_notices(&pool, "slack:C:U").await.unwrap(), 1);
+        assert!(waiting_notices(&pool).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_line_of_a_standby_is_kept_once_and_its_fence_is_lifted_once() {
+        let pool = crate::storage::memory().await.unwrap();
+        for _ in 0..2 {
+            take_notice(&pool, "host-s", "fence:omo:1000", "fenced")
+                .await
+                .unwrap();
+        }
+        assert_eq!(waiting_notices(&pool).await.unwrap().len(), 1);
+        assert!(harness_fenced(&pool).await.unwrap());
+        assert!(release_harness_fences(&pool).await.unwrap());
+        // The same line offered again is no new fence.
+        take_notice(&pool, "host-s", "fence:omo:1000", "fenced")
+            .await
+            .unwrap();
+        assert!(!harness_fenced(&pool).await.unwrap());
+        assert!(!release_harness_fences(&pool).await.unwrap());
     }
 
     #[tokio::test]

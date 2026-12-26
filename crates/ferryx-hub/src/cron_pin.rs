@@ -437,7 +437,8 @@ pub enum Authority {
 /// the defining copy is newer and the owner set `enabled` after this machine's copy did
 /// (`enabled_at`); a newer definition that changed the schedule or pin, or set `enabled`,
 /// takes the defining side's next run. A row `other` leaves
-/// unpinned gets `other_unpinned`. Returns the jobs added, changed or deleted.
+/// unpinned gets `other_unpinned`. The holder's copy also carries the owner's last resume, which
+/// lifts this machine's older harness fences. Returns the jobs added, changed or deleted.
 ///
 /// The merge holds a pooled connection (never a detached one) and the write lock from before it
 /// reads, so a scheduler claim cannot interleave and closing the pool for a staged swap waits
@@ -626,6 +627,9 @@ async fn merge_attached(
     authority: Authority,
     other_unpinned: Option<&str>,
 ) -> Result<u64> {
+    if authority == Authority::Definitions {
+        crate::spend_guard::release_resumed(conn).await?;
+    }
     let job_columns = shared_columns(conn, "scheduled_jobs").await?;
     if job_columns.is_empty() {
         return Ok(0);
@@ -1056,6 +1060,43 @@ mod tests {
             "the owner's pause applies"
         );
         assert!(claimed(&local, &standby).await.is_empty());
+        crate::storage::close_fully(&local).await;
+    }
+
+    /// The owner says "resume" to the holder; the standby's own fence ends with the next pull, also
+    /// when its clock runs ahead, and one set after the resume stays.
+    #[tokio::test]
+    async fn the_owners_resume_lifts_the_older_fences_of_a_standby() {
+        let dir = ScratchDir::new();
+        let ahead = chrono::Utc::now().timestamp_millis() + 60_000;
+        let (holder, holder_path) = file_db(&dir.0, "holder.sqlite").await;
+        let fence = format!("fence:omo:{ahead}");
+        crate::spend_guard::take_notice(&holder, "host-s", &fence, "fenced")
+            .await
+            .unwrap();
+        assert!(crate::spend_guard::release_harness_fences(&holder)
+            .await
+            .unwrap());
+        crate::storage::close_fully(&holder).await;
+
+        let (local, _) = file_db(&dir.0, "local.sqlite").await;
+        for (session, at) in [("harness:omo", ahead), ("harness:later", ahead + 1)] {
+            crate::spend_guard::fence_overage(&local, session, "overage", at)
+                .await
+                .unwrap();
+        }
+        merge_database(
+            &local,
+            &holder_path,
+            &Pinning::of(Some("m-s")),
+            Authority::Definitions,
+            Some("m-h"),
+        )
+        .await
+        .unwrap();
+        let held = |harness| crate::spend_guard::hold(&local, harness, None);
+        assert_eq!(held("omo").await.unwrap(), None);
+        assert!(held("later").await.unwrap().is_some());
         crate::storage::close_fully(&local).await;
     }
 

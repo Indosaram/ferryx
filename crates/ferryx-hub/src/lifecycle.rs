@@ -112,6 +112,17 @@ struct OpenRuns {
     gone: tokio::sync::mpsc::Receiver<()>,
 }
 
+tokio::task_local! {
+    /// The clone of `OpenRuns::live` of the run this task is.
+    static LIVE: Option<tokio::sync::mpsc::Sender<()>>;
+}
+
+/// Keeps [`Runs::end`] waiting for the run of the calling task until the answer is dropped, for
+/// what is left to do after the run itself was dropped. `None` outside a run.
+pub(crate) fn hold_run() -> Option<tokio::sync::mpsc::Sender<()>> {
+    LIVE.try_with(Clone::clone).ok().flatten()
+}
+
 /// Resolves when the hub of a run ends it.
 pub struct RunEnded(tokio::sync::watch::Receiver<bool>);
 
@@ -156,8 +167,8 @@ impl Runs {
         };
         let run = run(RunEnded(ended));
         crate::running_bot::spawn(async move {
-            let _live = live;
-            run.await;
+            let _live = live.clone();
+            LIVE.scope(live, run).await;
         })
     }
 

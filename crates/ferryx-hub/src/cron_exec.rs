@@ -464,6 +464,16 @@ pub async fn load_skills(root: &Path, names: &[String]) -> Result<String> {
     Ok(body)
 }
 
+/// A held agent turn whose job ran a script before it: trying the job again would run the script
+/// again.
+fn cut_short(error: HubError) -> HubError {
+    use crate::supervisor::restricted::{JOB_CUT, JOB_HELD};
+    match error.to_string().strip_prefix(JOB_HELD) {
+        Some(why) => HubError::message(format!("{JOB_CUT}{why}")),
+        None => error,
+    }
+}
+
 pub async fn run_payload(
     pool: &sqlx::SqlitePool,
     job_id: &str,
@@ -610,9 +620,14 @@ pub async fn run_payload(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    let scripted = script_output.is_some() || payload.get("monitor_script").is_some();
     let output = model
         .complete_with(&task, model_id.as_deref(), &toolsets)
-        .await?;
+        .await
+        .map_err(|error| match scripted {
+            true => cut_short(error),
+            false => error,
+        })?;
     Ok(Executed {
         deliver: should_post(&output),
         output,

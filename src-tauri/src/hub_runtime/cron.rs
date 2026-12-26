@@ -688,8 +688,8 @@ async fn start_job_core(pool: ferryx_hub::goals::SqlitePool) {
     ferryx_hub::schedule::poke_scheduler();
 }
 
-/// Tells the owner why an agent job did not run. The hub generation sends these lines too, but a
-/// standby has none.
+/// Tells the owner why an agent job did not run. The hub generation sends these lines too; those
+/// of a standby go to the holder ([`forward_notices`]).
 async fn send_held_notices(pool: &ferryx_hub::goals::SqlitePool) {
     let Some((hub, _)) = slot_get(&SUPERVISOR_VIEW) else {
         return;
@@ -698,6 +698,59 @@ async fn send_held_notices(pool: &ferryx_hub::goals::SqlitePool) {
     if let Err(error) = ferryx_hub::spend_guard::send_notices(pool, &owner).await {
         tracing::warn!(%error, "the reason a cron job did not run was not sent");
     }
+}
+
+/// Hands the lines this standby keeps for the owner to `holder`, which posts each once however
+/// often it is offered. Returns whether some are left: the holder is out of reach, or older than
+/// this observation.
+async fn forward_notices(
+    pool: &ferryx_hub::goals::SqlitePool,
+    link: &holder_link::HolderLink,
+    holder: &holder_link::Holder,
+    hosts: &dyn holder_link::PairedHosts,
+    account: &dyn holder_link::AccountGrants,
+) -> ferryx_hub::Result<bool> {
+    for (key, text) in ferryx_hub::spend_guard::waiting_notices(pool).await? {
+        let notice = json!({ "kind": "ownerNotice", "key": key, "text": text });
+        match link
+            .forward(holder, hosts, account, holder_observe(notice))
+            .await
+        {
+            Ok(answer) if answer["ok"] == true => {
+                ferryx_hub::spend_guard::notice_sent(pool, &key).await?;
+            }
+            Ok(_) => return Ok(true),
+            Err(error) => {
+                tracing::debug!(code = %error.code, "the holder did not take an owner notice");
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Forwards the waiting lines of a standby until the holder has them all, then never returns.
+async fn keep_forwarding_notices(pool: &ferryx_hub::goals::SqlitePool) {
+    while let Some(holder) = current_holder() {
+        let hosts = holder_link::DaemonPairedHosts(DaemonClient::new());
+        let left = forward_notices(
+            pool,
+            &holder_link::LINK,
+            &holder,
+            &hosts,
+            &holder_link::AccountService,
+        )
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "the owner notices of this standby were not read");
+            true
+        });
+        if !left {
+            break;
+        }
+        tokio::time::sleep(UNSETTLED_RECHECK).await;
+    }
+    std::future::pending().await
 }
 
 async fn run_scheduler(pool: ferryx_hub::goals::SqlitePool) {
@@ -782,6 +835,7 @@ async fn run_scheduler(pool: ferryx_hub::goals::SqlitePool) {
             _ = tokio::time::sleep(wait) => {}
             _ = ferryx_hub::schedule::scheduler_wake().notified() => {}
             () = role_changed => {}
+            () = keep_forwarding_notices(&pool) => {}
         }
     }
 }
@@ -979,6 +1033,43 @@ pub(super) async fn run_pass_with_window(
         }));
     }
     Some(started)
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::holder_link::tests::{holder, host, FakeAccount, FakeHosts};
+    use super::*;
+
+    /// A line stays until the holder took it, and is offered to it no more after that.
+    #[tokio::test]
+    async fn a_standby_offers_its_lines_until_the_holder_has_them() {
+        let pool = ferryx_hub::storage::memory().await.unwrap();
+        ferryx_hub::spend_guard::tell_job_held(&pool, "digest", "over the limit")
+            .await
+            .unwrap();
+        let link = holder_link::HolderLink::new();
+        let hosts = FakeHosts::default();
+        hosts.hosts.lock().push(host(
+            "mach-b",
+            crate::paired_host::inventory::AuthStatus::Paired,
+        ));
+        hosts
+            .refuse_sends
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        let account = FakeAccount {
+            session: false,
+            grants: parking_lot::Mutex::new(Vec::new()),
+        };
+        for left in [true, false, false] {
+            let forwarded = forward_notices(&pool, &link, &holder(), &hosts, &account).await;
+            assert_eq!(forwarded.unwrap(), left);
+            let waiting = ferryx_hub::spend_guard::waiting_notices(&pool)
+                .await
+                .unwrap();
+            assert_eq!(!waiting.is_empty(), left);
+        }
+        assert_eq!(hosts.sent.lock().len(), 1);
+    }
 }
 
 #[cfg(test)]

@@ -2,12 +2,14 @@
 //! the core's harness under the preset [`unattended_preset`] proves, with no MCP server, so they
 //! reach no orchestration tools, no owner memory and no supervisor role.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 use super::core_agent::{self, AgentCore, CoreChoice, TURN_TIMED_OUT};
+use super::fap_host::CoreHost;
 use super::obligations::OwnerLanguage;
 use super::orchestration::{RunEnd, RunEvent, RunRequest};
 use crate::chat::turn_outcome::{
@@ -19,8 +21,12 @@ use crate::harness::{tool_args, unattended_preset, Unattendee};
 
 /// Leads the error of a job that cannot run with the rights it is allowed.
 pub const JOB_REFUSED: &str = "job refused: ";
-/// Leads the error of a job that a stop, a limit or a fence kept from running this time.
+/// Leads the error of a job that a stop, a limit or a fence kept from running this time: it did
+/// nothing, so it is tried again.
 pub const JOB_HELD: &str = "job held: ";
+/// Leads the error of a job that a limit or a fence ended after it may have done part of its
+/// work: it failed and is not tried again.
+pub const JOB_CUT: &str = "job cut short: ";
 /// `TurnOutcome::turn_id` of a guest turn that did not run: its text only says so.
 pub const HELD_TURN: &str = "held";
 /// Cron turns use a tighter whole-turn ceiling (default 600s).
@@ -75,12 +81,92 @@ pub struct RestrictedTurn {
     pub session: Option<String>,
 }
 
+type Events = mpsc::Receiver<RunEvent>;
+
+/// The harness run of one turn. Dropping its events leaves it going in the harness, so a job
+/// whose hub ends before the run does has it stopped there.
+struct ActiveRun {
+    host: Arc<dyn CoreHost>,
+    /// The start of a job, which goes on when the job is dropped meanwhile.
+    start: Option<tokio::task::JoinHandle<Result<Events>>>,
+    events: Option<Events>,
+    thread: String,
+    /// Whether the run is stopped when this is dropped.
+    stops: bool,
+}
+
+impl ActiveRun {
+    async fn start(&mut self, request: RunRequest, args: &[String]) -> Result<()> {
+        let events = if self.stops {
+            let (host, args) = (self.host.clone(), args.to_vec());
+            let start = self.start.insert(crate::running_bot::spawn(async move {
+                host.run_with_args(request, &args).await
+            }));
+            let started = start.await;
+            self.start = None;
+            started.map_err(|error| HubError::message(error.to_string()))?
+        } else {
+            self.host.run_with_args(request, args).await
+        };
+        self.events = Some(events?);
+        Ok(())
+    }
+
+    async fn next(&mut self) -> Option<RunEvent> {
+        match &mut self.events {
+            Some(events) => events.recv().await,
+            None => None,
+        }
+    }
+}
+
+impl Drop for ActiveRun {
+    fn drop(&mut self) {
+        if !self.stops || (self.start.is_none() && self.events.is_none()) {
+            return;
+        }
+        // A runtime that is being torn down takes no new task.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let (host, start, events) = (self.host.clone(), self.start.take(), self.events.take());
+        let mut thread = std::mem::take(&mut self.thread);
+        let held = crate::lifecycle::hold_run();
+        crate::running_bot::spawn(async move {
+            let _held = held;
+            let mut events = match start {
+                Some(start) => start.await.ok().and_then(Result::ok),
+                None => events,
+            };
+            while thread.is_empty() {
+                let event = match &mut events {
+                    Some(events) => events.recv().await,
+                    None => None,
+                };
+                match event {
+                    Some(RunEvent::Started { thread: id }) => thread = id,
+                    Some(RunEvent::Ended(_)) | None => return,
+                    Some(_) => {}
+                }
+            }
+            stop_run(&*host, &thread).await;
+        });
+    }
+}
+
+/// Whether a run that did not start may still have begun in the harness.
+fn may_have_started(error: &str) -> bool {
+    ["HARNESS_TIMEOUT", "HARNESS_HOST_FAILED"]
+        .iter()
+        .any(|code| error.contains(code))
+}
+
 /// Runs `turn` as `plan` allows. The outcome's thread is empty when the harness cannot
 /// continue one.
 pub async fn run(core: &AgentCore, plan: &Plan, turn: RestrictedTurn) -> Result<TurnOutcome> {
     let pinned = match core.guarded(&plan.harness).await? {
         Ok(model) => model,
-        Err(why) => return held(core, plan, &turn, why).await,
+        Err(why) => return held(core, plan, &turn, why, false).await,
     };
     let host = core.host();
     let resumable = host
@@ -112,10 +198,16 @@ pub async fn run(core: &AgentCore, plan: &Plan, turn: RestrictedTurn) -> Result<
         effort: None,
     };
     let mut resumed = request.thread.is_some();
-    let mut started = None;
+    let mut active = ActiveRun {
+        host: host.clone(),
+        start: None,
+        events: None,
+        thread: String::new(),
+        stops: plan.who == Unattendee::Job,
+    };
     if resumed {
         match host.run_with_mcp(request.clone(), &[]).await {
-            Ok(receiver) => started = Some(receiver),
+            Ok(events) => active.events = Some(events),
             Err(error) => {
                 tracing::warn!(%error, "the restricted thread was not continued");
                 resumed = false;
@@ -123,38 +215,34 @@ pub async fn run(core: &AgentCore, plan: &Plan, turn: RestrictedTurn) -> Result<
             }
         }
     }
-    let mut receiver = match started {
-        Some(receiver) => receiver,
-        None => {
-            request.thread = None;
-            if let Some(instructions) = &turn.instructions {
-                request.prompt = format!("{instructions}\n\n{}", turn.prompt);
-            }
-            request.permission = Some(plan.preset.to_owned());
-            match host.run_with_args(request.clone(), &plan.args).await {
-                Ok(receiver) => receiver,
-                Err(error) => {
-                    log.end("failed").await;
-                    core.observe_failed(&plan.harness, &error.to_string()).await;
-                    return match core.guarded(&plan.harness).await? {
-                        Err(why) => held(core, plan, &turn, why).await,
-                        Ok(_) => Err(error),
-                    };
-                }
-            }
+    if active.events.is_none() {
+        request.thread = None;
+        if let Some(instructions) = &turn.instructions {
+            request.prompt = format!("{instructions}\n\n{}", turn.prompt);
         }
-    };
+        request.permission = Some(plan.preset.to_owned());
+        if let Err(error) = active.start(request.clone(), &plan.args).await {
+            log.end("failed").await;
+            let reason = error.to_string();
+            core.observe_failed(&plan.harness, &reason).await;
+            return match core.guarded(&plan.harness).await? {
+                Err(why) => held(core, plan, &turn, why, may_have_started(&reason)).await,
+                Ok(_) => Err(error),
+            };
+        }
+    }
     let mut cancel = turn
         .session
         .as_deref()
         .and_then(crate::chat::turns::cancelled);
     let deadline = tokio::time::Instant::now() + turn.deadline;
-    let mut thread = String::new();
     let mut response = String::new();
     // What was said since the last tool call: the reply, when the turn ends on it.
     let mut said = String::new();
     let mut delivered = 0;
     let mut tool_calls = 0;
+    // Whether the run may have done something: it called a tool, or how it ended is not known.
+    let mut acted = false;
     let mut refused: Vec<String> = Vec::new();
     // The harness asked to spend: the turn ends and nobody is shown the offer.
     let mut offered = None;
@@ -166,17 +254,20 @@ pub async fn run(core: &AgentCore, plan: &Plan, turn: RestrictedTurn) -> Result<
             }
         };
         let event = tokio::select! {
-            event = tokio::time::timeout_at(deadline, receiver.recv()) => event,
+            event = tokio::time::timeout_at(deadline, active.next()) => event,
             true = stop => {
-                interrupt(core, &thread).await;
+                stop_run(&*host, &active.thread).await;
                 break Some(("cancelled", STOPPED.to_owned()));
             }
         };
         let event = match event {
             Ok(Some(event)) => event,
-            Ok(None) => break Some(("failed", TRANSPORT_LOST_MID_TURN.to_owned())),
+            Ok(None) => {
+                acted = true;
+                break Some(("failed", TRANSPORT_LOST_MID_TURN.to_owned()));
+            }
             Err(_) => {
-                interrupt(core, &thread).await;
+                stop_run(&*host, &active.thread).await;
                 break Some(("timeout", TURN_TIMED_OUT_TEXT.to_owned()));
             }
         };
@@ -185,12 +276,13 @@ pub async fn run(core: &AgentCore, plan: &Plan, turn: RestrictedTurn) -> Result<
                 if let Some(session) = &turn.session {
                     crate::chat::turns::started(session, &id, false);
                 }
-                thread = id;
+                active.thread = id;
             }
             RunEvent::Text(chunk) => said.push_str(&chunk),
             RunEvent::Tool {
                 name, done, failed, ..
             } => {
+                acted = true;
                 if !done {
                     tool_calls += 1;
                     let note = std::mem::take(&mut said);
@@ -205,7 +297,7 @@ pub async fn run(core: &AgentCore, plan: &Plan, turn: RestrictedTurn) -> Result<
             }
             RunEvent::NeedsAnswer { request_id, prompt } => {
                 // Nobody here may approve or answer: the turn ends and names what it asked.
-                interrupt(core, &thread).await;
+                stop_run(&*host, &active.thread).await;
                 let offer = crate::spend_guard::observe_question(
                     &core.pool,
                     &plan.harness,
@@ -243,13 +335,15 @@ pub async fn run(core: &AgentCore, plan: &Plan, turn: RestrictedTurn) -> Result<
             RunEvent::Ended(RunEnd::Failed { code, message }) => {
                 core.observe_failed(&plan.harness, &message).await;
                 let error = format!("{code}: {message}");
+                let lost = code == "HARNESS_STREAM_ENDED";
+                acted |= lost;
                 break Some((
                     if code == TURN_TIMED_OUT {
                         "timeout"
                     } else {
                         "failed"
                     },
-                    if code == "HARNESS_STREAM_ENDED" {
+                    if lost {
                         format!("{TRANSPORT_LOST_MID_TURN}: {error}")
                     } else if tool_calls == 0 {
                         format!("{PROVIDER_FAILURE_BEFORE_EFFECTS} {error}")
@@ -261,6 +355,9 @@ pub async fn run(core: &AgentCore, plan: &Plan, turn: RestrictedTurn) -> Result<
             RunEvent::Ended(RunEnd::Stopped) => break Some(("cancelled", STOPPED.to_owned())),
         }
     };
+    // It ended or was stopped above.
+    active.stops = false;
+    let thread = std::mem::take(&mut active.thread);
     log.end(failure.as_ref().map_or("ok", |(outcome, _)| outcome))
         .await;
     if !thread.is_empty() && !resumable {
@@ -270,12 +367,12 @@ pub async fn run(core: &AgentCore, plan: &Plan, turn: RestrictedTurn) -> Result<
     }
     if let Some((outcome, error)) = failure {
         if let Some(refusal) = offered {
-            return held(core, plan, &turn, refusal.message().to_owned()).await;
+            return held(core, plan, &turn, refusal.message().to_owned(), acted).await;
         }
         // A failure that left the harness held is the owner's to read, not the guest's.
         if outcome == "failed" {
             if let Err(why) = core.guarded(&plan.harness).await? {
-                return held(core, plan, &turn, why).await;
+                return held(core, plan, &turn, why, acted).await;
             }
         }
         return Err(HubError::message(error));
@@ -295,16 +392,19 @@ pub async fn run(core: &AgentCore, plan: &Plan, turn: RestrictedTurn) -> Result<
     })
 }
 
-/// A turn that may not run. A job's error carries the reason for the scheduler to report; a guest
-/// only learns that the bot cannot answer now, and the owner is told why.
+/// A turn that may not run, or may not go on after it may have `acted`. A job's error carries the
+/// reason for the scheduler to report; a guest only learns that the bot cannot answer now, and
+/// the owner is told why.
 async fn held(
     core: &AgentCore,
     plan: &Plan,
     turn: &RestrictedTurn,
     why: String,
+    acted: bool,
 ) -> Result<TurnOutcome> {
     if plan.who == Unattendee::Job {
-        return Err(HubError::message(format!("{JOB_HELD}{why}")));
+        let lead = if acted { JOB_CUT } else { JOB_HELD };
+        return Err(HubError::message(format!("{lead}{why}")));
     }
     crate::spend_guard::tell_held(&core.pool, &plan.harness, None, &why).await?;
     let text = match turn.language {
@@ -323,8 +423,8 @@ async fn held(
     })
 }
 
-async fn interrupt(core: &AgentCore, thread: &str) {
-    if let Err(error) = core.host().stop(thread).await {
+async fn stop_run(host: &dyn CoreHost, thread: &str) {
+    if let Err(error) = host.stop(thread).await {
         tracing::warn!(%error, thread, "a restricted turn was not stopped");
     }
 }
@@ -558,6 +658,42 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(notices, 1);
+    }
+
+    #[tokio::test]
+    async fn only_a_job_that_did_nothing_is_held() {
+        for (prompt, lead) in [
+            ("OVER_QUOTA", JOB_HELD),
+            ("DECLINE_ME OVER_QUOTA", JOB_CUT),
+        ] {
+            let pool = crate::storage::memory().await.unwrap();
+            let (core, host, _data) = core_on(&pool, "omo-compatible").await;
+            let error = run_job(&core, prompt, None, &[]).await.unwrap_err();
+            assert_eq!(host.runs().len(), 1);
+            assert!(error.to_string().starts_with(lead), "{prompt}: {error}");
+        }
+        assert!(may_have_started("HARNESS_TIMEOUT: turn_start"));
+        assert!(!may_have_started("RATE_LIMITED: quota exhausted"));
+    }
+
+    /// An update ends the hub while a job's turn runs: the harness is told before the hub is gone.
+    #[tokio::test]
+    async fn a_job_cut_off_by_its_hub_stops_in_the_harness() {
+        let pool = crate::storage::memory().await.unwrap();
+        let (core, host, _data) = core_on(&pool, "omo-compatible").await;
+        host.hold("report");
+        let runs = crate::lifecycle::Runs::default();
+        let task = runs.start(move |ended| async move {
+            tokio::select! {
+                _ = run_job(&core, "report", None, &[]) => {}
+                () = ended.wait() => {}
+            }
+        });
+        host.asked().await;
+        host.start_held();
+        runs.end().await;
+        assert_eq!(host.stopped(), ["held"]);
+        task.await.unwrap();
     }
 
     #[test]

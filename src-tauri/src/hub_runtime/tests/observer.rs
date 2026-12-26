@@ -97,6 +97,27 @@ async fn a_forwarded_keystroke_note_lands_in_the_holders_hub_db_with_the_sender_
     assert_eq!(turn_rows(&pool).await.len(), 1);
 }
 
+/// A standby offers a line again when the answer to it was lost: the owner reads it once.
+#[tokio::test]
+async fn a_forwarded_owner_notice_is_kept_once() {
+    let pool = lane_pool().await;
+    let notice = json!({"kind": "ownerNotice", "key": "fence:omo:1000", "text": "omo is fenced"});
+    for _ in 0..2 {
+        let answer = apply_observation_to(&pool, "mach-a", notice.clone())
+            .await
+            .unwrap();
+        assert_eq!(answer, json!({"ok": true, "hostId": "mach-a"}));
+    }
+    let waiting = ferryx_hub::spend_guard::waiting_notices(&pool)
+        .await
+        .unwrap();
+    let line = ("fence:omo:1000".to_owned(), "omo is fenced".to_owned());
+    assert_eq!(waiting, [line]);
+    assert!(ferryx_hub::spend_guard::harness_fenced(&pool)
+        .await
+        .unwrap());
+}
+
 #[tokio::test]
 async fn a_supervisor_goal_send_records_a_supervisor_proposal() {
     let pool = lane_pool().await;

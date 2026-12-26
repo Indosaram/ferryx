@@ -1409,6 +1409,14 @@ pub(super) async fn apply_observation_to(
                 Err(error) => Err(RequestFailure::new(error.code(), error.to_string())),
             }
         }
+        // A line a standby has for the owner, posted once by this holder's own outbox.
+        Some("ownerNotice") => {
+            let (key, line) = (text("key")?, text("text")?);
+            ferryx_hub::spend_guard::take_notice(pool, host_id, &key, &line)
+                .await
+                .map_err(storage)?;
+            Ok(json!({ "ok": true, "hostId": host_id }))
+        }
         _ => Err(invalid("kind")),
     }
 }

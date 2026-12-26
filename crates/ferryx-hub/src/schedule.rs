@@ -1661,8 +1661,8 @@ pub async fn settle_ended_runs(pool: &SqlitePool) -> Result<()> {
 ///
 /// The occurrence of a started job is not replayed even when the interrupt was clean: the job
 /// gets its next future occurrence, exactly as a lease that ran out does. The script's process
-/// tree was killed with the batch, but it may already have done part of its work; running it
-/// again now could double that side effect.
+/// tree was killed with the batch and an agent's turn is stopped in its harness, but either may
+/// already have done part of its work; running it again now could double that side effect.
 async fn settle_abandoned_runs(pool: &SqlitePool, run_ids: &[String]) -> Result<()> {
     let mut tx = pool.begin_write().await?;
     let now = Utc::now();
@@ -2834,7 +2834,10 @@ pub async fn finish_run(
         .bind(job_id)
         .execute(pool)
         .await?;
-    if let Some((kind, detail)) = incident_kind(status, error, false) {
+    // A run cut short by a limit is told to the owner once by [`note_run_health`], not repaired.
+    let lead = crate::supervisor::restricted::JOB_CUT;
+    let cut = error.is_some_and(|error| error.starts_with(lead));
+    if let Some((kind, detail)) = incident_kind(status, error, false).filter(|_| !cut) {
         if remediation_due(consecutive as u32, false) || !ok {
             let incident = uuid::Uuid::new_v4().to_string();
             sqlx::query("INSERT INTO cron_incidents(id, job_id, kind, detail, status, created_at) VALUES(?,?,?,?, 'open', ?)")
@@ -3409,6 +3412,11 @@ pub(crate) async fn note_run_health(
     if let Some(("failed", detail)) = &problem {
         if detail.starts_with(crate::supervisor::restricted::JOB_HELD) {
             return crate::spend_guard::tell_job_held(pool, job_id, detail).await;
+        }
+        // No rerun or repair either: it may have done part of its work, and the limit that
+        // ended it is the owner's to lift.
+        if let Some(why) = detail.strip_prefix(crate::supervisor::restricted::JOB_CUT) {
+            return crate::spend_guard::tell_job_cut_short(pool, job_id, run_id, why).await;
         }
     }
     // A job refused for lack of a proven limit cannot be remediated: the owner is told once,
@@ -7502,5 +7510,46 @@ mod tests {
                 assert!(at(&next.expect("the job is due again")) > Utc::now());
             })
             .await;
+    }
+
+    /// The quota runs out during the turn. Only a turn that did nothing is tried again; one that
+    /// called a tool, or whose job ran a script before it, failed and the owner reads why.
+    #[tokio::test]
+    async fn a_once_job_cut_short_is_repeated_only_when_it_did_nothing() {
+        for (payload, status) in [
+            (serde_json::json!({"prompt": "OVER_QUOTA"}), "skipped"),
+            (
+                serde_json::json!({"prompt": "DECLINE_ME OVER_QUOTA"}),
+                "failed",
+            ),
+            (
+                serde_json::json!({"command": "echo done", "prompt": "OVER_QUOTA"}),
+                "failed",
+            ),
+        ] {
+            let pool = crate::storage::memory().await.unwrap();
+            let (core, host, _data) =
+                crate::supervisor::fake_core_host::core_on(&pool, "omo-compatible").await;
+            let due = Utc::now() - TimeDelta::minutes(1);
+            insert_payload(&pool, "once", payload, due).await;
+            a_bot()
+                .scope(async {
+                    crate::supervisor::core_agent::install_for_jobs(core);
+                    let job = claim_due_now(&pool).await.unwrap().remove(0);
+                    let run_id = job.run_id.clone();
+                    assert!(start_claim(&pool, &run_id).await.unwrap());
+                    execute_claimed_now(&pool, job).await.unwrap();
+
+                    assert_eq!(host.runs().len(), 1);
+                    assert_eq!(run_row(&pool, &run_id).await.0, status);
+                    let repeats = status == "skipped";
+                    let (enabled, next) = job_row(&pool, "once").await;
+                    assert_eq!((enabled == 1, next.is_some()), (repeats, repeats));
+                    let cut = format!("cut-job:once:{run_id}");
+                    let told = crate::spend_guard::waiting_notices(&pool).await.unwrap();
+                    assert_eq!(told.iter().any(|(key, _)| *key == cut), !repeats);
+                })
+                .await;
+        }
     }
 }
