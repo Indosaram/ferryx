@@ -20,6 +20,7 @@ pub mod cli;
 #[cfg(test)]
 mod device_sync_ipc_tests;
 pub mod owner_ipc;
+pub mod policy_sync;
 #[cfg(any(test, feature = "vault-scripted-presence"))]
 pub mod qa_presence;
 pub mod remote_lease;
@@ -43,6 +44,7 @@ pub use browser_fill_handler::FerryxBrowserFillHandler;
 pub use browser_fill_proxy::GuiBrowserFillProxy;
 pub use device_sync::{VAULT_CAUSAL_CAPABILITY, VAULT_SYNC_CAPABILITY};
 pub use joiner::{HostJoinReply, JoinError, JoinOutcome};
+pub use policy_sync::VaultPolicySyncHook;
 pub use remote_lease::VAULT_REMOTE_LEASE_CAPABILITY;
 
 /// The presence boundary a broker generation must use.

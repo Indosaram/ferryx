@@ -27,9 +27,9 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::Notify;
 
 use super::account_mailbox::{
-    load_account_sync_config, load_account_sync_telemetry, load_removal_state, DirectDeviceStatus,
-    RemovalRotationStep, VaultDeviceSyncStatus, VaultSyncRoute, VaultSyncStatusReport,
-    REMOVE_MACHINE_CONFIRM_TEXT,
+    load_account_sync_config, load_account_sync_telemetry, load_removal_state, plain_sync_error,
+    DirectDeviceStatus, RemovalRotationStep, SealedVaultPolicyRecord, VaultDeviceSyncStatus,
+    VaultSyncRoute, VaultSyncStatusReport, REMOVE_MACHINE_CONFIRM_TEXT,
 };
 use super::broker_host::{VaultBrokerError, VaultBrokerSlot};
 use super::device_sync::{
@@ -37,6 +37,7 @@ use super::device_sync::{
 };
 use super::joiner::{self, SyncTransport};
 use super::owner_ipc::{OwnerError, OwnerResult, PairedHostSyncTransport};
+use super::policy_sync;
 use crate::paired_host::client as paired_host_client;
 use crate::paired_host::inventory::{GrantScope, HostView};
 use crate::paired_host::service::PairedHostService;
@@ -80,6 +81,7 @@ struct HostState {
     failures: u32,
     retry_at: Option<Instant>,
     pushed_digest: Option<[u8; 32]>,
+    pushed_policy_digest: Option<[u8; 32]>,
     introduced_digest: Option<[u8; 32]>,
     pushed_item_versions: BTreeMap<String, (i64, String, bool)>,
 }
@@ -255,18 +257,21 @@ pub(crate) async fn status_report_for_home(
     };
     let links = load_links_async(home).await;
     let home_owned = home.to_path_buf();
-    let (account_cfg, telemetry, removal, enrolled_devices, current_items) =
+    let (account_cfg, telemetry, removal, policy_sync_status, enrolled_devices, current_items) =
         ferryx_foundation::task::spawn_blocking(move || {
             let cfg = load_account_sync_config(&home_owned);
             let telemetry = load_account_sync_telemetry(&home_owned);
             let removal =
                 load_removal_state(&home_owned).filter(|s| s.step != RemovalRotationStep::Done);
+            let policy_status = policy_sync::load_policy_sync_status(&home_owned);
             let mut enrolled: Vec<(String, String)> = Vec::new();
             let mut items_map: BTreeMap<String, (i64, String, bool)> = BTreeMap::new();
+            let mut loaded_from_store = false;
             if let Ok(identity) = super::owner_ipc::load_identity(&home_owned) {
                 let own_id = identity.device_id().to_string();
                 if let Ok(store) = super::device_sync::open_authorized_store(&home_owned, &identity)
                 {
+                    loaded_from_store = true;
                     if let Ok(devices) = store.list_devices() {
                         for device in devices {
                             if device.revoked_at.is_none() {
@@ -289,7 +294,42 @@ pub(crate) async fn status_report_for_home(
                     }
                 }
             }
-            (cfg, telemetry, removal, enrolled, items_map)
+            if !loaded_from_store {
+                let db_path = home_owned.join("vault.db");
+                if let Ok(conn) = rusqlite::Connection::open_with_flags(
+                    &db_path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                ) {
+                    if let Ok(mut stmt) = conn.prepare(
+                        "SELECT device_id, name FROM devices WHERE revoked_at IS NULL \
+                         ORDER BY added_at, device_id",
+                    ) {
+                        if let Ok(rows) = stmt.query_map([], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        }) {
+                            for row in rows.flatten() {
+                                enrolled.push(row);
+                            }
+                        }
+                    }
+                    if let Ok(mut stmt) =
+                        conn.prepare("SELECT id, version, deleted FROM items ORDER BY id")
+                    {
+                        if let Ok(rows) = stmt.query_map([], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, i64>(1)?,
+                                row.get::<_, i64>(2)? != 0,
+                            ))
+                        }) {
+                            for (id, version, deleted) in rows.flatten() {
+                                items_map.insert(id, (version, String::new(), deleted));
+                            }
+                        }
+                    }
+                }
+            }
+            (cfg, telemetry, removal, policy_status, enrolled, items_map)
         })
         .await
         .unwrap_or_else(|_| {
@@ -297,6 +337,7 @@ pub(crate) async fn status_report_for_home(
                 Default::default(),
                 Default::default(),
                 None,
+                policy_sync::PolicySyncStatus::default(),
                 Vec::new(),
                 BTreeMap::new(),
             )
@@ -380,6 +421,8 @@ pub(crate) async fn status_report_for_home(
                 },
             ),
         };
+        let last_error = direct.and_then(|d| d.last_error.clone());
+        let plain_error = last_error.as_deref().map(plain_sync_error);
         devices.push(VaultDeviceSyncStatus {
             device_id,
             name: direct
@@ -390,7 +433,8 @@ pub(crate) async fn status_report_for_home(
             last_sync,
             route,
             pending_count,
-            last_error: direct.and_then(|d| d.last_error.clone()),
+            last_error,
+            plain_error,
         });
     }
 
@@ -402,6 +446,8 @@ pub(crate) async fn status_report_for_home(
         if seen.contains(&key_id) {
             continue;
         }
+        let last_error = direct.last_error;
+        let plain_error = last_error.as_deref().map(plain_sync_error);
         devices.push(VaultDeviceSyncStatus {
             device_id: key_id,
             name: direct.display_label,
@@ -413,7 +459,8 @@ pub(crate) async fn status_report_for_home(
                 VaultSyncRoute::None
             },
             pending_count: direct.pending_count,
-            last_error: direct.last_error,
+            last_error,
+            plain_error,
         });
     }
 
@@ -431,6 +478,7 @@ pub(crate) async fn status_report_for_home(
         } else {
             0
         },
+        policy_sync: Some(policy_sync_status),
         devices,
     }
 }
@@ -451,6 +499,12 @@ async fn status(home: &Path, paired_hosts: Option<&PairedHostService>) -> OwnerR
                 let link = links.hosts.get(&host.host_id);
                 let state = states.get(&host.host_id);
                 let removed = link.is_some_and(|link| link.removed);
+                let last_error = if removed {
+                    Some(DEVICE_REMOVED.to_owned())
+                } else {
+                    state.and_then(|state| state.last_error.clone())
+                };
+                let plain_error = last_error.as_deref().map(plain_sync_error);
                 json!({
                     "hostId": host.host_id,
                     "displayLabel": host.display_label,
@@ -458,11 +512,8 @@ async fn status(home: &Path, paired_hosts: Option<&PairedHostService>) -> OwnerR
                     "enrolled": link.is_some_and(|link| !link.removed),
                     "hostDeviceId": link.map(|link| link.host_device_id.clone()),
                     "lastSyncAt": state.and_then(|state| state.last_sync_at_ms),
-                    "lastError": if removed {
-                        Some(DEVICE_REMOVED.to_owned())
-                    } else {
-                        state.and_then(|state| state.last_error.clone())
-                    },
+                    "lastError": last_error,
+                    "plainError": plain_error,
                 })
             })
             .collect()
@@ -476,6 +527,8 @@ async fn status(home: &Path, paired_hosts: Option<&PairedHostService>) -> OwnerR
         "pendingRotationDeviceId": report.pending_rotation_device_id,
         "accountLastSync": report.account_last_sync,
         "accountPendingCount": report.account_pending_count,
+        "policySync": report.policy_sync,
+        "confirmText": REMOVE_MACHINE_CONFIRM_TEXT,
         "devices": report.devices,
     }))
 }
@@ -742,7 +795,74 @@ async fn exchange(
             state.pushed_item_versions = pushed_versions;
         });
     }
+
+    // Best-effort direct owner policy exchange with peers that support `/api/v1/vault/policy`.
+    // Older hosts answer `HOST_UNSUPPORTED` (HTTP 404) and are skipped quietly.
+    exchange_policy_direct(vault, service, host).await;
     Ok(())
+}
+
+async fn exchange_policy_direct(
+    vault: &VaultBrokerSlot,
+    service: &PairedHostService,
+    host: &HostView,
+) {
+    // 1. Pull peer's sealed policy and apply via `Broker::apply_synced_policy`.
+    match host_call(service, host, "GET", "/api/v1/vault/policy", None).await {
+        Ok(reply) => {
+            if let Some(policy_val) = reply.get("policy").filter(|value| !value.is_null()) {
+                if let Ok(sealed) =
+                    serde_json::from_value::<SealedVaultPolicyRecord>(policy_val.clone())
+                {
+                    if let Err(error) = vault.apply_sealed_policy(sealed).await {
+                        tracing::warn!(
+                            host_id = %host.host_id,
+                            code = error.code(),
+                            "direct vault policy pull was refused or failed"
+                        );
+                    }
+                }
+            }
+        }
+        Err(code) if code == "HOST_UNSUPPORTED" => return,
+        Err(code) => {
+            tracing::debug!(
+                host_id = %host.host_id,
+                %code,
+                "direct vault policy pull skipped"
+            );
+            return;
+        }
+    }
+
+    // 2. Push our signed, age-sealed portable policy if it changed since last push to this host.
+    let Ok(Some(local_policy)) = vault.export_sealed_policy().await else {
+        return;
+    };
+    let Ok(policy_json) = serde_json::to_value(&local_policy) else {
+        return;
+    };
+    let policy_digest = digest(&policy_json);
+    if state_digest(&host.host_id, |state| state.pushed_policy_digest) == Some(policy_digest) {
+        return;
+    }
+    let Ok(body) = serde_json::to_vec(&local_policy) else {
+        return;
+    };
+    match host_call(service, host, "POST", "/api/v1/vault/policy", Some(&body)).await {
+        Ok(_) => {
+            set_state(&host.host_id, |state| {
+                state.pushed_policy_digest = Some(policy_digest);
+            });
+        }
+        Err(code) => {
+            tracing::debug!(
+                host_id = %host.host_id,
+                %code,
+                "direct vault policy push failed"
+            );
+        }
+    }
 }
 
 /// Enrolls this vault on `host` and binds the host's device here.

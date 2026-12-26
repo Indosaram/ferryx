@@ -6,12 +6,14 @@ import { VaultPolicySection } from "./VaultPolicySection";
 const vault = vi.hoisted(() => ({
   getVaultPolicy: vi.fn(),
   applyVaultPolicy: vi.fn(),
+  getVaultPolicySyncStatus: vi.fn(),
 }));
 
 vi.mock("../../../lib/vault", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../../lib/vault")>()),
   getVaultPolicy: vault.getVaultPolicy,
   applyVaultPolicy: vault.applyVaultPolicy,
+  getVaultPolicySyncStatus: vault.getVaultPolicySyncStatus,
 }));
 
 describe("VaultPolicySection", () => {
@@ -19,6 +21,7 @@ describe("VaultPolicySection", () => {
     vi.resetAllMocks();
     vault.getVaultPolicy.mockResolvedValue({ toml: 'default = "ask"', integrityOk: true });
     vault.applyVaultPolicy.mockResolvedValue({ toml: 'default = "ask"', integrityOk: true });
+    vault.getVaultPolicySyncStatus.mockResolvedValue({ status: "synced" });
   });
   afterEach(cleanup);
 
@@ -56,5 +59,42 @@ describe("VaultPolicySection", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("INVALID_POLICY");
     expect(screen.getByTestId("vault-policy-editor")).toHaveValue("broken");
     expect(screen.queryByTestId("vault-policy-saved")).toBeNull();
+  });
+
+  it("shows sync status, concurrent stricter-wins merge notice, and refused-signer alert", async () => {
+    vault.getVaultPolicySyncStatus.mockResolvedValue({
+      status: "refused",
+      rev: "rev-merged-1",
+      lastMerge: {
+        mergedAtMs: Date.now() - 10_000,
+        tightenedRules: [
+          "claude* / * / tag:prod / exec: action allow -> deny",
+          "codex* / * / * / http: ttl 1h -> 5m",
+        ],
+        peerDeviceId: "dev-studio",
+        peerDeviceName: "Studio Mac",
+      },
+      lastRefusal: {
+        code: "POLICY_UNTRUSTED_SIGNER",
+        plainMessage: "Refused a policy update signed by a removed or unrecognized device.",
+        signerDeviceId: "dev-revoked-99",
+        atMs: Date.now() - 2_000,
+      },
+    });
+
+    render(<VaultPolicySection />);
+
+    expect(await screen.findByTestId("vault-policy-sync-status")).toHaveTextContent("refused");
+    const refusal = screen.getByTestId("vault-policy-refusal");
+    expect(refusal).toHaveTextContent("removed or unrecognized device");
+    expect(refusal).toHaveTextContent("dev-revoked-99");
+    expect(refusal).toHaveTextContent("POLICY_UNTRUSTED_SIGNER");
+
+    const merge = screen.getByTestId("vault-policy-merge-notice");
+    expect(merge).toHaveTextContent("stricter rules winning");
+    expect(merge).toHaveTextContent("Studio Mac");
+    const tightened = screen.getByTestId("vault-policy-tightened-rules");
+    expect(tightened).toHaveTextContent("claude* / * / tag:prod / exec: action allow -> deny");
+    expect(tightened).toHaveTextContent("codex* / * / * / http: ttl 1h -> 5m");
   });
 });

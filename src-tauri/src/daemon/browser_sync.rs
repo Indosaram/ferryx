@@ -55,8 +55,10 @@ use crate::daemon::protocol::{
 };
 use crate::ipc::error::{IpcError, IpcErrorCode};
 use crate::vault::account_mailbox::{
-    UnifiedRemovalOutcome, VaultAccountMailbox, VaultAwareSharedBackend, VaultSyncStatusReport,
+    UnifiedRemovalOutcome, VaultAccountMailbox, VaultAwareSharedBackend, VaultPolicyHook,
+    VaultSyncStatusReport,
 };
+use crate::vault::policy_sync::VaultPolicySyncHook;
 use crate::vault::VaultBrokerSlot;
 
 /// Server long-poll wait duration in milliseconds (`GET /changes?waitMs=25000`).
@@ -300,6 +302,9 @@ impl DaemonBrowserSyncService {
         remote_event_tx: broadcast::Sender<DaemonRemoteEvent>,
     ) -> Self {
         let mailbox = Arc::new(VaultAccountMailbox::for_broker_slot(Arc::clone(&vault)));
+        let policy_hook: Arc<dyn VaultPolicyHook> =
+            Arc::new(VaultPolicySyncHook::for_broker_slot(Arc::clone(&vault)));
+        mailbox.set_policy_hook(Some(policy_hook));
         let service = Self::with_providers(
             data_dir,
             registry,

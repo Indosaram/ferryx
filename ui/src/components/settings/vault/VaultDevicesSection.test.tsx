@@ -1,12 +1,14 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { VaultSyncHost } from "../../../lib/vault";
+import { REMOVE_MACHINE_CONFIRM_TEXT, type VaultSyncHost, type VaultSyncStatus } from "../../../lib/vault";
 import { VaultDevicesSection } from "./VaultDevicesSection";
 
 const vault = vi.hoisted(() => ({
   listVaultDevices: vi.fn(),
   removeVaultDevice: vi.fn(),
+  removeSyncedMachine: vi.fn(),
+  setVaultAccountSync: vi.fn(),
   getVaultSyncStatus: vi.fn(),
   syncVaultNow: vi.fn(),
 }));
@@ -15,6 +17,8 @@ vi.mock("../../../lib/vault", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../../lib/vault")>()),
   listVaultDevices: vault.listVaultDevices,
   removeVaultDevice: vault.removeVaultDevice,
+  removeSyncedMachine: vault.removeSyncedMachine,
+  setVaultAccountSync: vault.setVaultAccountSync,
   getVaultSyncStatus: vault.getVaultSyncStatus,
   syncVaultNow: vault.syncVaultNow,
 }));
@@ -35,7 +39,7 @@ function host(overrides: Partial<VaultSyncHost> = {}): VaultSyncHost {
   return { ...studioHost, ...overrides };
 }
 
-function syncStatus(hosts: Array<Partial<VaultSyncHost>>) {
+function syncStatus(hosts: Array<Partial<VaultSyncHost>>): VaultSyncStatus {
   return { hosts: hosts.map(host) };
 }
 
@@ -44,12 +48,23 @@ describe("VaultDevicesSection", () => {
     vi.resetAllMocks();
     vault.listVaultDevices.mockResolvedValue([laptop]);
     vault.removeVaultDevice.mockResolvedValue({ rotatedItems: [] });
+    vault.removeSyncedMachine.mockResolvedValue({
+      targetDeviceId: laptop.deviceId,
+      step: "done",
+      locallyRevoked: true,
+      rotationPending: false,
+      recoverySecretChanged: true,
+      confirmText: REMOVE_MACHINE_CONFIRM_TEXT,
+      rotatedItems: [],
+      revokedPrincipals: [],
+    });
+    vault.setVaultAccountSync.mockResolvedValue({ enabled: true });
     vault.getVaultSyncStatus.mockResolvedValue(syncStatus([{ lastSyncAt: Date.now() - 5_000 }]));
     vault.syncVaultNow.mockResolvedValue({ ok: true });
   });
   afterEach(cleanup);
 
-  it("names the items to rotate when a device is removed", async () => {
+  it("shows the unified confirmation warning and names the items to rotate when a device is removed", async () => {
     vault.removeVaultDevice.mockResolvedValue({
       rotatedItems: [
         { id: "item-1", title: "OpenAI" },
@@ -58,6 +73,12 @@ describe("VaultDevicesSection", () => {
     });
     render(<VaultDevicesSection />);
     fireEvent.click(await screen.findByTestId("vault-device-remove"));
+    expect(screen.getByTestId("vault-device-remove-confirm-text")).toHaveTextContent(
+      REMOVE_MACHINE_CONFIRM_TEXT,
+    );
+    expect(vault.removeVaultDevice).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("vault-device-remove-confirm"));
     const note = await screen.findByTestId("vault-device-note");
     expect(note).toHaveTextContent("Rotate 2 item(s)");
     expect(note).toHaveTextContent("OpenAI, Stripe");
@@ -66,6 +87,7 @@ describe("VaultDevicesSection", () => {
   it("says plainly that removal stops future decryption when nothing needs rotating", async () => {
     render(<VaultDevicesSection />);
     fireEvent.click(await screen.findByTestId("vault-device-remove"));
+    fireEvent.click(screen.getByTestId("vault-device-remove-confirm"));
     expect(await screen.findByTestId("vault-device-note")).toHaveTextContent("cannot decrypt anything written from now on");
   });
 
@@ -82,6 +104,7 @@ describe("VaultDevicesSection", () => {
     vault.removeVaultDevice.mockRejectedValue({ code: "BROKER_BUSY", message: "another broker owns the lock" });
     render(<VaultDevicesSection />);
     fireEvent.click(await screen.findByTestId("vault-device-remove"));
+    fireEvent.click(screen.getByTestId("vault-device-remove-confirm"));
     expect(await screen.findByRole("alert")).toHaveTextContent("BROKER_BUSY");
   });
 
@@ -178,5 +201,140 @@ describe("VaultDevicesSection", () => {
     fireEvent.click(await screen.findByTestId("vault-sync-now"));
     expect(await screen.findByRole("alert")).toHaveTextContent("VAULT_LOCKED: broker is busy");
     await vi.waitFor(() => expect(screen.getByTestId("vault-sync-now")).toBeEnabled());
+  });
+
+  it("renders per-machine sync health with routes, pending items, plain errors, accountSync toggle, rotationPending, and policy notices", async () => {
+    const now = Date.now();
+    vault.getVaultSyncStatus.mockResolvedValue({
+      hosts: [],
+      accountSyncEnabled: true,
+      rotationPending: true,
+      pendingRotationDeviceId: "dev-old-laptop",
+      accountLastSync: now - 10_000,
+      accountPendingCount: 3,
+      confirmText: REMOVE_MACHINE_CONFIRM_TEXT,
+      policySync: {
+        status: "refused",
+        lastMerge: {
+          mergedAtMs: now - 30_000,
+          tightenedRules: ["claude* / * / tag:prod / exec: action allow -> deny"],
+          peerDeviceId: "dev-linux",
+          peerDeviceName: "Linux Workstation",
+        },
+        lastRefusal: {
+          code: "POLICY_UNTRUSTED_SIGNER",
+          plainMessage: "Refused a policy update signed by a removed or unrecognized device.",
+          signerDeviceId: "dev-old-laptop",
+          atMs: now - 5_000,
+        },
+      },
+      devices: [
+        {
+          deviceId: "dev-studio",
+          name: "Studio Mac",
+          hostId: "host-studio",
+          lastSync: now - 4_000,
+          route: "both",
+          pendingCount: 0,
+          lastError: null,
+        },
+        {
+          deviceId: "dev-linux",
+          name: "Linux Workstation",
+          lastSync: now - 120_000,
+          route: "account",
+          pendingCount: 3,
+          lastError: null,
+        },
+        {
+          deviceId: "dev-mini",
+          name: "Mac Mini",
+          hostId: "host-mini",
+          lastSync: null,
+          route: "direct",
+          pendingCount: 2,
+          lastError: "TIMEOUT",
+          plainError: "Sync timed out waiting for that machine to respond.",
+        },
+        {
+          deviceId: "dev-travel",
+          name: "Travel Air",
+          lastSync: null,
+          route: "none",
+          pendingCount: 1,
+          lastError: null,
+        },
+      ],
+    });
+
+    render(<VaultDevicesSection />);
+
+    const rows = await screen.findAllByTestId("vault-sync-host");
+    expect(rows).toHaveLength(4);
+
+    const routes = screen.getAllByTestId("vault-sync-route").map((el) => el.textContent);
+    expect(routes).toEqual(["Direct + Account", "Account", "Direct", "Offline"]);
+
+    const pending = screen.getAllByTestId("vault-sync-pending").map((el) => el.textContent);
+    expect(pending).toEqual(["Up to date", "3 pending", "2 pending", "1 pending"]);
+
+    const states = screen.getAllByTestId("vault-sync-host-state").map((el) => el.textContent);
+    expect(states[0]).toMatch(/^Synced just now$/);
+    expect(states[1]).toMatch(/^Synced 2m ago$/);
+    expect(states[2]).toBe("Sync timed out waiting for that machine to respond.");
+    expect(states[3]).toBe("Offline");
+
+    // rotationPending warning banner
+    expect(screen.getByTestId("vault-rotation-pending")).toHaveTextContent("dev-old-laptop");
+
+    // Policy sync refusal alert & concurrent stricter-merge notice
+    expect(screen.getByTestId("vault-sync-policy-refusal")).toHaveTextContent(
+      "Refused a policy update signed by a removed or unrecognized device.",
+    );
+    expect(screen.getByTestId("vault-sync-policy-merge")).toHaveTextContent("stricter rules winning");
+    expect(screen.getByTestId("vault-sync-policy-merge")).toHaveTextContent("action allow -> deny");
+
+    // vault.accountSync toggle calls setVaultAccountSync
+    const toggle = screen.getByTestId("vault-account-sync-toggle");
+    expect(toggle).toHaveAttribute("data-state", "checked");
+    fireEvent.click(toggle);
+    await vi.waitFor(() => expect(vault.setVaultAccountSync).toHaveBeenCalledWith(false));
+  });
+
+  it("uses unified machine removal when accountSyncEnabled is true and reports pending rotation", async () => {
+    vault.getVaultSyncStatus.mockResolvedValue({
+      hosts: [],
+      accountSyncEnabled: true,
+      rotationPending: false,
+      confirmText: REMOVE_MACHINE_CONFIRM_TEXT,
+      devices: [],
+    });
+    vault.removeSyncedMachine.mockResolvedValueOnce({
+      targetDeviceId: laptop.deviceId,
+      step: "rotateSyncKey",
+      locallyRevoked: true,
+      rotationPending: true,
+      recoverySecretChanged: false,
+      confirmText: REMOVE_MACHINE_CONFIRM_TEXT,
+      rotatedItems: [["item-1", "Stripe"]],
+      revokedPrincipals: [],
+    });
+
+    render(<VaultDevicesSection />);
+    await screen.findByTestId("vault-account-sync-toggle");
+
+    fireEvent.click(await screen.findByTestId("vault-device-remove"));
+    expect(screen.getByTestId("vault-device-remove-confirm-text")).toHaveTextContent(
+      REMOVE_MACHINE_CONFIRM_TEXT,
+    );
+    fireEvent.click(screen.getByTestId("vault-device-remove-confirm"));
+
+    await vi.waitFor(() =>
+      expect(vault.removeSyncedMachine).toHaveBeenCalledWith(laptop.deviceId),
+    );
+    const note = await screen.findByTestId("vault-device-note");
+    expect(note).toHaveTextContent("Rotate 1 item(s)");
+    expect(note).toHaveTextContent("Stripe");
+    expect(note).toHaveTextContent("key rotation is pending");
   });
 });

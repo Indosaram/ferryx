@@ -734,6 +734,14 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             )),
         )
         .route(
+            "/api/v1/vault/policy",
+            get(super::vault_sync_api::policy_get)
+                .post(super::vault_sync_api::policy_apply)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::vault::policy_sync::MAX_SEALED_POLICY_JSON_BYTES,
+                )),
+        )
+        .route(
             "/api/v1/vault/lease",
             post(vault_remote_lease_request).layer(axum::extract::DefaultBodyLimit::max(
                 super::machine_protocol::MACHINE_JSON_MAX_BYTES,

@@ -638,6 +638,15 @@ impl VaultBrokerSlot {
             .and_then(|host| host.broker().cloned())
     }
 
+    /// Non-blocking attempt to clone the live broker handle when the host mutex is uncontended.
+    #[must_use]
+    pub fn try_broker(&self) -> Option<Arc<Broker>> {
+        self.host
+            .try_lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().and_then(|host| host.broker().cloned()))
+    }
+
     /// Whether `vault-agent.sock` is served right now, by the local broker or by remote mode.
     ///
     /// A degraded local start (`BROKER_BUSY`, keystore unavailable) serves nothing, so it answers
@@ -1237,6 +1246,61 @@ impl VaultBrokerSlot {
             super::auto_sync::local_change();
         }
         result
+    }
+
+    /// Exports this vault's portable owner policy as one signed, age-sealed record.
+    ///
+    /// Internal sync surface used by direct paired-host exchange (`GET /api/v1/vault/policy`);
+    /// never exposes local-only rules, internal cloud rules, leases, or audit logs.
+    pub async fn export_sealed_policy(
+        &self,
+    ) -> Result<Option<super::account_mailbox::SealedVaultPolicyRecord>, super::policy_sync::PolicySyncError>
+    {
+        let broker = self
+            .broker()
+            .await
+            .ok_or(super::policy_sync::PolicySyncError::BrokerUnavailable)?;
+        ferryx_foundation::task::spawn_blocking(move || {
+            let home = broker.home();
+            let identity = super::owner_ipc::load_identity(home)
+                .map_err(|_| super::policy_sync::PolicySyncError::BrokerUnavailable)?;
+            let _lock = super::store_lock::acquire(home)
+                .map_err(|e| super::policy_sync::PolicySyncError::Storage(e.to_string()))?;
+            let store = super::device_sync::open_authorized_store(home, &identity)
+                .map_err(|e| super::policy_sync::PolicySyncError::Storage(e.to_string()))?;
+            super::policy_sync::export_sealed_policy(home, &store, &identity)
+        })
+        .await
+        .map_err(|_| super::policy_sync::PolicySyncError::BrokerUnavailable)?
+    }
+
+    /// Verifies, merges, and applies a peer-signed sealed policy record through
+    /// [`Broker::apply_synced_policy`].
+    ///
+    /// Deliberately NOT reachable through `VaultOwnerV1` / `dispatch_owner` or agent sockets:
+    /// only the authenticated paired-host `Control` route and `auto_sync` invoke this.
+    pub async fn apply_sealed_policy(
+        &self,
+        sealed: super::account_mailbox::SealedVaultPolicyRecord,
+    ) -> Result<super::policy_sync::PolicySyncOutcome, super::policy_sync::PolicySyncError> {
+        let broker = self
+            .broker()
+            .await
+            .ok_or(super::policy_sync::PolicySyncError::BrokerUnavailable)?;
+        ferryx_foundation::task::spawn_blocking(move || {
+            let home = broker.home();
+            let identity = super::owner_ipc::load_identity(home)
+                .map_err(|_| super::policy_sync::PolicySyncError::BrokerUnavailable)?;
+            let _lock = super::store_lock::acquire(home)
+                .map_err(|e| super::policy_sync::PolicySyncError::Storage(e.to_string()))?;
+            let store = super::device_sync::open_authorized_store(home, &identity)
+                .map_err(|e| super::policy_sync::PolicySyncError::Storage(e.to_string()))?;
+            super::policy_sync::apply_sealed_policy_with_broker(
+                home, &store, &identity, &broker, &sealed,
+            )
+        })
+        .await
+        .map_err(|_| super::policy_sync::PolicySyncError::BrokerUnavailable)?
     }
 
     /// Runs one presence-gated owner operation with access to the daemon's paired-host service.

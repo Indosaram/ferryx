@@ -302,9 +302,27 @@ pub async fn dispatch_with_presence(
         .await
         .map_err(|_| VaultBrokerError::Unavailable)?;
     }
+    if method == "policy.sync_status" {
+        let home = broker.home().to_path_buf();
+        let status = ferryx_foundation::task::spawn_blocking(move || {
+            super::policy_sync::load_policy_sync_status(&home)
+        })
+        .await
+        .map_err(|_| VaultBrokerError::Unavailable)?;
+        return serde_json::to_value(status)
+            .map_err(IpcError::internal)
+            .map_err(OwnerError::from);
+    }
+    if method == "items.restorable" {
+        let broker = Arc::clone(broker);
+        return ferryx_foundation::task::spawn_blocking(move || list_restorable_items(&broker))
+            .await
+            .map_err(|_| VaultBrokerError::Unavailable)?;
+    }
     if method == "status" {
         let pending_approvals = broker.pending_approvals().map_err(map_broker_error)?;
-        let sync = super::auto_sync::status_report_for_home(broker.home(), paired_hosts.as_ref()).await;
+        let sync =
+            super::auto_sync::status_report_for_home(broker.home(), paired_hosts.as_ref()).await;
         return Ok(json!({
             "ready": true,
             "device_id": broker.device_id().to_string(),
@@ -315,17 +333,73 @@ pub async fn dispatch_with_presence(
             "pendingRotationDeviceId": sync.pending_rotation_device_id,
             "accountLastSync": sync.account_last_sync,
             "accountPendingCount": sync.account_pending_count,
+            "policySync": sync.policy_sync,
+            "confirmText": super::account_mailbox::REMOVE_MACHINE_CONFIRM_TEXT,
             "devices": sync.devices,
         }));
     }
+    let policy_toml_for_sync = if method == "policy.apply" {
+        params
+            .get("toml")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    } else {
+        None
+    };
     let request = Envelope { id, method, params };
     let result = keyferryx_core::service::owner::dispatch_owner(broker, &request).await;
     if result.is_ok() {
+        if let Some(applied_toml) = policy_toml_for_sync {
+            let home = broker.home().to_path_buf();
+            let device_id = broker.device_id();
+            let _ = ferryx_foundation::task::spawn_blocking(move || {
+                super::policy_sync::record_local_policy_edit(&home, device_id, &applied_toml)
+            })
+            .await;
+        }
         // Wakes the paired-machine sync; it pushes only when the local item set really changed,
         // so a read-only op costs one metadata scan.
         super::auto_sync::local_change();
     }
     result.map_err(map_broker_error)
+}
+
+/// Lists deleted items that still have locally restorable metadata heads (never returns secrets).
+fn list_restorable_items(broker: &Broker) -> OwnerResult {
+    let db_path = broker.home().join("vault.db");
+    let conn = match rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) {
+        Ok(conn) => conn,
+        Err(_) => return Ok(Value::Array(Vec::new())),
+    };
+    let mut stmt = conn
+        .prepare("SELECT id FROM items WHERE deleted = 1 ORDER BY id")
+        .map_err(|_| VaultBrokerError::DeviceSync(DeviceSyncError::Store))?;
+    let ids: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|_| VaultBrokerError::DeviceSync(DeviceSyncError::Store))?
+        .filter_map(Result::ok)
+        .collect();
+
+    let mut out = Vec::new();
+    for raw_id in ids {
+        let Ok(item_id) = keyferryx_core::store::ItemId::try_from(raw_id.clone()) else {
+            continue;
+        };
+        let Ok(versions) = broker.owner_item_versions(&item_id) else {
+            continue;
+        };
+        let restorable: Vec<_> = versions.into_iter().filter(|v| v.restorable).collect();
+        if !restorable.is_empty() {
+            out.push(json!({
+                "id": raw_id,
+                "versions": restorable,
+            }));
+        }
+    }
+    Ok(Value::Array(out))
 }
 
 /// Dispatches the local-only joiner verbs. These touch only the parked join file.
@@ -1895,5 +1969,512 @@ mod tests {
         let resolved = resolve_migration_path(None).expect("default");
         let expected = std::fs::canonicalize(&default).unwrap_or(default);
         assert_eq!(resolved, expected);
+    }
+
+    struct OwnerIpcTestNode {
+        _dir: tempfile::TempDir,
+        home: PathBuf,
+        identity: Identity,
+        broker: Arc<Broker>,
+        presence: Arc<dyn Presence>,
+    }
+
+    impl OwnerIpcTestNode {
+        fn new(approvals: usize) -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let home = dir.path().join("vault");
+            std::fs::create_dir_all(&home).expect("mkdir");
+            let device_id = keyferryx_core::identity::DeviceId::new();
+            let id_store = Arc::new(keyferryx_core::identity::MemoryStore::default());
+            let identity =
+                load_for_broker(id_store.as_ref(), device_id).expect("create identity");
+            let presence: Arc<dyn Presence> = Arc::new(ScriptedPresence::new(
+                (0..approvals)
+                    .map(|_| Ok(PresenceMethod::Scripted))
+                    .collect(),
+            ));
+            let config = keyferryx_core::service::BrokerConfig::new(
+                home.clone(),
+                device_id,
+                id_store,
+            );
+            let broker =
+                Broker::start(config, Arc::clone(&presence)).expect("start broker");
+            Self {
+                _dir: dir,
+                home,
+                identity,
+                broker,
+                presence,
+            }
+        }
+
+        fn open_store(&self) -> Store<'_> {
+            open_authorized_store(&self.home, &self.identity).expect("open store")
+        }
+
+        fn enroll_peer(&self, peer: &OwnerIpcTestNode, name: &str) {
+            let mut store = self.open_store();
+            store
+                .add_device(&keyferryx_core::store::Device {
+                    device_id: peer.identity.device_id(),
+                    x25519_recipient: peer.identity.recipient(),
+                    ed25519_pub: peer.identity.verifying_key().to_bytes(),
+                    name: name.to_owned(),
+                    added_at: keyferryx_core::store::UnixSeconds::new(1_700_000_000),
+                    revoked_at: None,
+                })
+                .expect("enroll peer");
+        }
+
+        fn export_record(
+            &self,
+            item_id: &keyferryx_core::store::ItemId,
+        ) -> keyferryx_core::store::SyncRecord {
+            let store = self.open_store();
+            let row = store
+                .sync_row(item_id)
+                .expect("sync_row")
+                .expect("item exists");
+            let mut record = keyferryx_core::store::SyncRecord {
+                id: row.id,
+                version: row.version,
+                updated_at: row.updated_at,
+                deleted: row.deleted,
+                blob: row.blob.unwrap_or_default(),
+                writer_device_id: String::new(),
+                signature: Vec::new(),
+                tombstone_blob: row.tombstone_blob,
+                tombstone_signature: None,
+            };
+            record.seal(&self.identity);
+            record
+        }
+
+        async fn owner(&self, method: &str, params: Value) -> OwnerResult {
+            dispatch_with_presence(
+                &self.broker,
+                Arc::clone(&self.presence),
+                uuid::Uuid::new_v4().to_string(),
+                json!({ "method": method, "params": params }),
+                None,
+            )
+            .await
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_ipc_item_versions_resolve_one_and_both_and_restore_work_without_leaking_secrets()
+    {
+        let node_a = OwnerIpcTestNode::new(20);
+        let node_b = OwnerIpcTestNode::new(20);
+        node_a.enroll_peer(&node_b, "Studio Mac");
+        node_b.enroll_peer(&node_a, "MacBook Pro");
+
+        // 1. Create an item on A and sync v1 to B.
+        let added = node_a
+            .owner(
+                "item.add",
+                json!({
+                    "kind": "api_key",
+                    "title": "Stripe API",
+                    "origin": "https://api.stripe.com",
+                    "tags": ["billing"],
+                    "secret": "sk-alpha-original-secret",
+                }),
+            )
+            .await
+            .expect("add item 1");
+        let item_id_str = added["id"].as_str().expect("item id").to_owned();
+        let item_id = keyferryx_core::store::ItemId::try_from(item_id_str.clone()).unwrap();
+        node_b
+            .broker
+            .merge_apply(&node_a.export_record(&item_id))
+            .expect("sync v1 to B");
+
+        // 2. Concurrent edits on A and B, then merge B into A -> 2 heads.
+        node_a
+            .owner(
+                "item.update",
+                json!({
+                    "id": item_id_str,
+                    "kind": "api_key",
+                    "title": "Stripe Prod (MacBook)",
+                    "origin": "https://api.stripe.com",
+                    "tags": ["billing", "macbook"],
+                    "secret": "sk-secret-macbook-only",
+                }),
+            )
+            .await
+            .expect("update on A");
+        node_b
+            .owner(
+                "item.update",
+                json!({
+                    "id": item_id_str,
+                    "kind": "api_key",
+                    "title": "Stripe Prod (Studio)",
+                    "origin": "https://api.stripe.com",
+                    "tags": ["billing", "studio"],
+                    "secret": "sk-secret-studio-only",
+                }),
+            )
+            .await
+            .expect("update on B");
+        node_a
+            .broker
+            .merge_apply(&node_b.export_record(&item_id))
+            .expect("merge concurrent B into A");
+
+        // 3. `item.versions` returns 2 metadata-only heads with ZERO secret leakage.
+        let versions = node_a
+            .owner("item.versions", json!({ "id": item_id_str }))
+            .await
+            .expect("item.versions");
+        let versions_json = serde_json::to_string(&versions).expect("serialize");
+        for secret in [
+            "sk-alpha-original-secret",
+            "sk-secret-macbook-only",
+            "sk-secret-studio-only",
+        ] {
+            assert!(
+                !versions_json.contains(secret),
+                "item.versions must never leak secret `{secret}`: {versions_json}"
+            );
+        }
+        let heads = versions.as_array().expect("versions array");
+        assert_eq!(heads.len(), 2, "{versions}");
+        let rev_first = heads[0]["rev"].as_str().expect("rev 0").to_owned();
+
+        // 4. Resolve with `mode: "both"` splits the second head into a brand-new item!
+        let both_outcome = node_a
+            .owner(
+                "item.resolve",
+                json!({ "id": item_id_str, "rev": rev_first, "mode": "both" }),
+            )
+            .await
+            .expect("resolve both");
+        assert_eq!(both_outcome["keptId"], item_id_str);
+        assert_eq!(
+            both_outcome["createdIds"].as_array().map(Vec::len),
+            Some(1),
+            "{both_outcome}"
+        );
+        let after_both = node_a
+            .owner("item.versions", json!({ "id": item_id_str }))
+            .await
+            .expect("versions after both");
+        assert_eq!(after_both.as_array().map(Vec::len), Some(1));
+        let listed = node_a
+            .owner("items.list", json!({}))
+            .await
+            .expect("items.list");
+        assert_eq!(listed.as_array().map(Vec::len), Some(2));
+
+        // 5. Create a second conflict and resolve with `mode: "one"` (drops unchosen head into ancestors).
+        let added2 = node_a
+            .owner(
+                "item.add",
+                json!({
+                    "kind": "api_key",
+                    "title": "OpenAI Key",
+                    "secret": "sk-openai-base",
+                }),
+            )
+            .await
+            .expect("add item 2");
+        let item2_str = added2["id"].as_str().expect("item 2 id").to_owned();
+        let item2_id = keyferryx_core::store::ItemId::try_from(item2_str.clone()).unwrap();
+        node_b
+            .broker
+            .merge_apply(&node_a.export_record(&item2_id))
+            .expect("sync item 2 to B");
+        node_a
+            .owner(
+                "item.update",
+                json!({
+                    "id": item2_str,
+                    "kind": "api_key",
+                    "title": "OpenAI A",
+                    "secret": "sk-openai-a",
+                }),
+            )
+            .await
+            .expect("update 2 on A");
+        node_b
+            .owner(
+                "item.update",
+                json!({
+                    "id": item2_str,
+                    "kind": "api_key",
+                    "title": "OpenAI B",
+                    "secret": "sk-openai-b",
+                }),
+            )
+            .await
+            .expect("update 2 on B");
+        node_a
+            .broker
+            .merge_apply(&node_b.export_record(&item2_id))
+            .expect("merge item 2");
+        let heads2 = node_a
+            .owner("item.versions", json!({ "id": item2_str }))
+            .await
+            .expect("versions item 2");
+        assert_eq!(heads2.as_array().map(Vec::len), Some(2));
+        let keep_rev = heads2[1]["rev"].as_str().expect("keep rev").to_owned();
+        let one_outcome = node_a
+            .owner(
+                "item.resolve",
+                json!({ "id": item2_str, "rev": keep_rev, "mode": "one" }),
+            )
+            .await
+            .expect("resolve one");
+        assert_eq!(one_outcome["createdIds"].as_array().map(Vec::len), Some(0));
+        let after_one = node_a
+            .owner("item.versions", json!({ "id": item2_str }))
+            .await
+            .expect("versions after one");
+        assert_eq!(after_one.as_array().map(Vec::len), Some(1));
+        assert_eq!(after_one[0]["rev"], keep_rev);
+
+        // 6. Restorable deleted item (legacy tombstone above local version) + `item.restore`.
+        let mut legacy_tombstone = keyferryx_core::store::SyncRecord {
+            id: item2_id.clone(),
+            version: 99,
+            updated_at: 1_700_000_999,
+            deleted: true,
+            blob: Vec::new(),
+            writer_device_id: String::new(),
+            signature: Vec::new(),
+            tombstone_blob: None,
+            tombstone_signature: None,
+        };
+        legacy_tombstone.seal(&node_b.identity);
+        node_a
+            .broker
+            .merge_apply(&legacy_tombstone)
+            .expect("apply legacy tombstone");
+
+        let restorable_list = node_a
+            .owner("items.restorable", json!({}))
+            .await
+            .expect("items.restorable");
+        let restorable_json = serde_json::to_string(&restorable_list).expect("serialize");
+        assert!(!restorable_json.contains("sk-openai-a"));
+        assert!(!restorable_json.contains("sk-openai-b"));
+        let restorable_rows = restorable_list.as_array().expect("restorable array");
+        assert_eq!(restorable_rows.len(), 1, "{restorable_list}");
+        assert_eq!(restorable_rows[0]["id"], item2_str);
+        let restorable_rev = restorable_rows[0]["versions"][0]["rev"]
+            .as_str()
+            .expect("restorable rev")
+            .to_owned();
+        assert_eq!(restorable_rows[0]["versions"][0]["deleted"], true);
+        assert_eq!(restorable_rows[0]["versions"][0]["restorable"], true);
+
+        let restored = node_a
+            .owner(
+                "item.restore",
+                json!({ "id": item2_str, "rev": restorable_rev }),
+            )
+            .await
+            .expect("item.restore");
+        assert_eq!(restored["ok"], true);
+        let versions_after_restore = node_a
+            .owner("item.versions", json!({ "id": item2_str }))
+            .await
+            .expect("versions after restore");
+        assert_eq!(versions_after_restore[0]["deleted"], false);
+    }
+
+    #[tokio::test]
+    async fn owner_ipc_status_maps_typed_errors_to_plain_words_and_reports_per_device_route_and_pending()
+    {
+        use crate::vault::account_mailbox::{
+            plain_sync_error, save_account_sync_config, save_account_sync_telemetry,
+            VaultAccountSyncConfig, VaultAccountSyncTelemetry, REMOVE_MACHINE_CONFIRM_TEXT,
+        };
+
+        // 1. Plain-word error mapping covers typed codes while keeping unknown codes verbatim.
+        assert!(plain_sync_error("DEVICE_REMOVED").contains("removed"));
+        assert!(plain_sync_error("HOST_VAULT_CHANGED").contains("different vault"));
+        assert!(plain_sync_error("TIMEOUT").contains("timed out"));
+        assert!(plain_sync_error("SYNC_NEEDS_KEY").contains("recovery secret"));
+        assert!(plain_sync_error("POLICY_UNTRUSTED_SIGNER").contains("removed or unrecognized"));
+        assert_eq!(plain_sync_error("RELAY_UNREACHABLE"), "RELAY_UNREACHABLE");
+
+        // 2. Live broker `status` and `sync.status` report per-device route, lastSync, pendingCount,
+        //    accountSyncEnabled, confirmText, and policySync.
+        let node_a = OwnerIpcTestNode::new(4);
+        let node_b = OwnerIpcTestNode::new(2);
+        node_a.enroll_peer(&node_b, "Studio Mac");
+        let peer_id = node_b.identity.device_id().to_string();
+
+        save_account_sync_config(
+            &node_a.home,
+            &VaultAccountSyncConfig {
+                account_sync: Some(true),
+            },
+        )
+        .expect("save account sync config");
+        let mut telemetry = VaultAccountSyncTelemetry {
+            last_sync_at_ms: Some(1_735_200_000_000),
+            pending_count: 3,
+            device_last_sync_ms: Default::default(),
+        };
+        telemetry
+            .device_last_sync_ms
+            .insert(peer_id.clone(), 1_735_200_000_500);
+        save_account_sync_telemetry(&node_a.home, &telemetry).expect("save telemetry");
+
+        let status = node_a
+            .owner("status", json!({}))
+            .await
+            .expect("status ok");
+        assert_eq!(status["ready"], true);
+        assert_eq!(status["accountSyncEnabled"], true);
+        assert_eq!(status["accountPendingCount"], 3);
+        assert_eq!(status["confirmText"], REMOVE_MACHINE_CONFIRM_TEXT);
+        assert!(status["policySync"].is_object());
+        let devices = status["devices"].as_array().expect("devices array");
+        assert_eq!(devices.len(), 1, "{status}");
+        assert_eq!(devices[0]["deviceId"], peer_id);
+        assert_eq!(devices[0]["name"], "Studio Mac");
+        assert_eq!(devices[0]["route"], "account");
+        assert_eq!(devices[0]["pendingCount"], 3);
+        assert_eq!(devices[0]["lastSync"], 1_735_200_000_500_u64);
+
+        let sync_status = node_a
+            .owner("sync.status", json!({}))
+            .await
+            .expect("sync.status ok");
+        assert_eq!(sync_status["accountSyncEnabled"], true);
+        assert_eq!(sync_status["confirmText"], REMOVE_MACHINE_CONFIRM_TEXT);
+        assert_eq!(sync_status["devices"][0]["route"], "account");
+        assert_eq!(sync_status["devices"][0]["pendingCount"], 3);
+    }
+
+    #[tokio::test]
+    async fn owner_ipc_policy_apply_records_causal_state_and_sync_status_reports_merge_and_refusal()
+    {
+        use crate::vault::policy_sync::{apply_sealed_policy_with_broker, export_sealed_policy};
+
+        let node_a = OwnerIpcTestNode::new(6);
+        let node_b = OwnerIpcTestNode::new(6);
+        let rogue = OwnerIpcTestNode::new(4);
+        node_a.enroll_peer(&node_b, "Peer B");
+        node_b.enroll_peer(&node_a, "Node A");
+        rogue.enroll_peer(&node_a, "Node A");
+
+        // `apply_synced_policy` MUST NEVER be reachable through `owner_ipc` / `dispatch_owner`.
+        let blocked = node_a
+            .owner(
+                "apply_synced_policy",
+                json!({ "toml": "", "signer": node_b.identity.device_id().to_string() }),
+            )
+            .await
+            .expect_err("apply_synced_policy must not be reachable via owner_ipc");
+        let (_, blocked_code, _) = blocked.to_daemon_error();
+        assert_eq!(blocked_code.as_deref(), Some("METHOD_NOT_AVAILABLE"));
+
+        // Apply policy through `owner_ipc` `policy.apply` -> updates `policy.sync_status`.
+        let toml_a = r#"
+[[rule]]
+action = "allow"
+ttl = "1h"
+max_uses = 10
+[rule.match]
+principal = "claude*"
+machine = "*"
+item = "tag:prod"
+purpose = "exec"
+"#;
+        node_a
+            .owner("policy.apply", json!({ "toml": toml_a }))
+            .await
+            .expect("policy.apply on A");
+        let status_after_apply = node_a
+            .owner("policy.sync_status", json!({}))
+            .await
+            .expect("policy.sync_status");
+        assert_eq!(status_after_apply["status"], "synced");
+        assert!(status_after_apply["rev"].as_str().is_some());
+
+        // Concurrent stricter edit on B -> merged on A and reported by `policy.sync_status`.
+        let toml_b = r#"
+[[rule]]
+action = "deny"
+[rule.match]
+principal = "claude*"
+machine = "*"
+item = "tag:prod"
+purpose = "exec"
+"#;
+        node_b
+            .owner("policy.apply", json!({ "toml": toml_b }))
+            .await
+            .expect("policy.apply on B");
+        let sealed_b = {
+            let store_b = node_b.open_store();
+            export_sealed_policy(&node_b.home, &store_b, &node_b.identity)
+                .expect("export B")
+                .expect("sealed B")
+        };
+        {
+            let store_a = node_a.open_store();
+            apply_sealed_policy_with_broker(
+                &node_a.home,
+                &store_a,
+                &node_a.identity,
+                &node_a.broker,
+                &sealed_b,
+            )
+            .expect("merge B into A");
+        }
+        let status_after_merge = node_a
+            .owner("policy.sync_status", json!({}))
+            .await
+            .expect("policy.sync_status after merge");
+        assert_eq!(status_after_merge["status"], "merged");
+        assert!(
+            !status_after_merge["lastMerge"]["tightenedRules"]
+                .as_array()
+                .expect("tightenedRules")
+                .is_empty()
+        );
+
+        // Policy signed by an unknown/rogue device is refused and surfaced in `policy.sync_status`.
+        rogue
+            .owner("policy.apply", json!({ "toml": toml_a }))
+            .await
+            .expect("rogue policy");
+        let sealed_rogue = {
+            let store_r = rogue.open_store();
+            export_sealed_policy(&rogue.home, &store_r, &rogue.identity)
+                .expect("export rogue")
+                .expect("sealed rogue")
+        };
+        {
+            let store_a = node_a.open_store();
+            let err = apply_sealed_policy_with_broker(
+                &node_a.home,
+                &store_a,
+                &node_a.identity,
+                &node_a.broker,
+                &sealed_rogue,
+            )
+            .expect_err("rogue policy refused");
+            assert_eq!(err.code(), "POLICY_UNTRUSTED_SIGNER");
+        }
+        let status_after_refusal = node_a
+            .owner("policy.sync_status", json!({}))
+            .await
+            .expect("policy.sync_status after refusal");
+        assert_eq!(status_after_refusal["status"], "refused");
+        assert_eq!(
+            status_after_refusal["lastRefusal"]["code"],
+            "POLICY_UNTRUSTED_SIGNER"
+        );
     }
 }

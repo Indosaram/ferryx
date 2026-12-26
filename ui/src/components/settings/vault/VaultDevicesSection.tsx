@@ -1,26 +1,45 @@
 import { useCallback, useEffect, useState } from "react";
-import { RefreshCw, ShieldAlert } from "lucide-react";
+import { AlertTriangle, RefreshCw, ShieldAlert } from "lucide-react";
 
+import { Badge } from "../../ui/badge";
+import { Switch } from "../../ui/switch";
 import { AlertText, MicroButton, SubsectionHeading } from "../primitives";
 import {
+  describeSyncErrorCode,
   extractVaultError,
   getVaultSyncStatus,
   listVaultDevices,
+  REMOVE_MACHINE_CONFIRM_TEXT,
+  removeSyncedMachine,
   removeVaultDevice,
+  setVaultAccountSync,
   syncVaultNow,
   type VaultDevice,
+  type VaultDeviceSyncStatus,
   type VaultSyncHost,
+  type VaultSyncRoute,
+  type VaultSyncStatus,
 } from "../../../lib/vault";
 
 /** How often the sync block re-reads host state while the section is open. */
 const SYNC_REFRESH_MS = 10_000;
 
-/** Paired devices plus the automatic sync state of each paired machine. */
+const ROUTE_LABEL: Record<VaultSyncRoute, string> = {
+  direct: "Direct",
+  account: "Account",
+  both: "Direct + Account",
+  none: "Offline",
+};
+
+/** Paired devices plus the automatic sync health of each synced machine. */
 export function VaultDevicesSection() {
   const [devices, setDevices] = useState<VaultDevice[]>([]);
+  const [syncStatus, setSyncStatus] = useState<VaultSyncStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
+  const [pendingRemove, setPendingRemove] = useState<VaultDevice | null>(null);
+  const [removing, setRemoving] = useState(false);
 
   const load = () => {
     setError(null);
@@ -51,11 +70,17 @@ export function VaultDevicesSection() {
     };
   }, []);
 
-  const remove = (deviceId: string) => {
+  const confirmText = syncStatus?.confirmText?.trim() || REMOVE_MACHINE_CONFIRM_TEXT;
+
+  const executeRemove = (deviceId: string) => {
+    if (removing) return;
+    setRemoving(true);
     setError(null);
-    void removeVaultDevice(deviceId).then(
-      (result) => {
+
+    const runLegacyRemove = () =>
+      removeVaultDevice(deviceId).then((result) => {
         setDevices((prev) => prev.filter((item) => item.deviceId !== deviceId));
+        setPendingRemove(null);
         setNote(
           result.rotatedItems.length
             ? `Removed the device. Rotate ${result.rotatedItems.length} item(s) it had received: ${result.rotatedItems
@@ -63,14 +88,53 @@ export function VaultDevicesSection() {
                 .join(", ")}.`
             : "Removed the device. It cannot decrypt anything written from now on.",
         );
-      },
-      (failure: unknown) => setError(describe(failure)),
-    );
+      });
+
+    const promise = syncStatus?.accountSyncEnabled
+      ? removeSyncedMachine(deviceId).then(
+          (outcome) => {
+            setDevices((prev) => prev.filter((item) => item.deviceId !== deviceId));
+            setPendingRemove(null);
+            const parts: string[] = [];
+            if (outcome.rotatedItems.length > 0) {
+              parts.push(
+                `Removed the machine. Rotate ${outcome.rotatedItems.length} item(s) it had received: ${outcome.rotatedItems
+                  .map(([, title]) => title)
+                  .join(", ")}.`,
+              );
+            } else {
+              parts.push("Removed the machine. It cannot decrypt anything written from now on.");
+            }
+            if (outcome.rotationPending) {
+              parts.push(
+                "Account sync key rotation is pending until the account server is reachable.",
+              );
+            } else if (outcome.recoverySecretChanged) {
+              parts.push("Your account sync key rotated and your recovery secret changed.");
+            }
+            setNote(parts.join(" "));
+            void getVaultSyncStatus()
+              .then((next) => setSyncStatus(next))
+              .catch(() => undefined);
+          },
+          (failure: unknown) => {
+            const code = extractVaultError(failure).code;
+            if (code === "DAEMON_UPGRADE_REQUIRED" || code === "VAULT_UNAVAILABLE") {
+              return runLegacyRemove();
+            }
+            throw failure;
+          },
+        )
+      : runLegacyRemove();
+
+    void promise
+      .catch((failure: unknown) => setError(describe(failure)))
+      .finally(() => setRemoving(false));
   };
 
   return (
     <div className="space-y-5">
-      <VaultSyncBlock />
+      <VaultSyncBlock onStatusLoaded={setSyncStatus} />
 
       <div className="space-y-3">
         <SubsectionHeading>Paired devices</SubsectionHeading>
@@ -101,22 +165,69 @@ export function VaultDevicesSection() {
                 No other devices paired.
               </p>
             ) : (
-              devices.map((device) => (
-                <div key={device.deviceId} data-testid="vault-device-row" className="flex items-center gap-2 py-2 text-[13px]">
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate font-medium">{device.name ?? device.deviceId}</div>
-                    <div className="truncate font-mono text-muted-foreground">{device.deviceId}</div>
+              devices.map((device) => {
+                const isConfirming = pendingRemove?.deviceId === device.deviceId;
+                return (
+                  <div key={device.deviceId} className="py-2 text-[13px]">
+                    <div
+                      data-testid="vault-device-row"
+                      className="flex flex-wrap items-center gap-2"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate font-medium">{device.name ?? device.deviceId}</div>
+                        <div className="truncate font-mono text-[12px] text-muted-foreground">
+                          {device.deviceId}
+                        </div>
+                      </div>
+                      <MicroButton
+                        type="button"
+                        variant="outline"
+                        disabled={removing}
+                        onClick={() => {
+                          setError(null);
+                          setPendingRemove(device);
+                        }}
+                        data-testid="vault-device-remove"
+                      >
+                        Remove
+                      </MicroButton>
+                    </div>
+                    {isConfirming ? (
+                      <div
+                        data-testid="vault-device-remove-confirm-panel"
+                        className="mt-2 space-y-2 rounded-md border border-destructive/40 bg-destructive/5 p-2.5 text-[12px]"
+                      >
+                        <p
+                          data-testid="vault-device-remove-confirm-text"
+                          className="leading-relaxed text-foreground"
+                        >
+                          {confirmText}
+                        </p>
+                        <div className="flex flex-wrap items-center justify-end gap-2">
+                          <MicroButton
+                            type="button"
+                            variant="outline"
+                            disabled={removing}
+                            onClick={() => setPendingRemove(null)}
+                            data-testid="vault-device-remove-cancel"
+                          >
+                            Cancel
+                          </MicroButton>
+                          <MicroButton
+                            type="button"
+                            variant="destructive"
+                            disabled={removing}
+                            onClick={() => executeRemove(device.deviceId)}
+                            data-testid="vault-device-remove-confirm"
+                          >
+                            {removing ? "Removing..." : "Confirm remove"}
+                          </MicroButton>
+                        </div>
+                      </div>
+                    ) : null}
                   </div>
-                  <MicroButton
-                    type="button"
-                    variant="outline"
-                    onClick={() => remove(device.deviceId)}
-                    data-testid="vault-device-remove"
-                  >
-                    Remove
-                  </MicroButton>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         ) : null}
@@ -137,22 +248,28 @@ export function VaultDevicesSection() {
   );
 }
 
-/** One row per paired machine with its automatic-sync state. */
-function VaultSyncBlock() {
-  const [hosts, setHosts] = useState<VaultSyncHost[] | null>(null);
+/** Per-machine sync health across direct paired-host sync and encrypted account mailbox sync. */
+function VaultSyncBlock({
+  onStatusLoaded,
+}: {
+  onStatusLoaded?: (status: VaultSyncStatus) => void;
+}) {
+  const [status, setStatus] = useState<VaultSyncStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [togglingAccountSync, setTogglingAccountSync] = useState(false);
   const visible = useVisibleDocument();
 
   const read = useCallback(() => {
     void getVaultSyncStatus().then(
-      (status) => {
-        setHosts(status.hosts);
+      (next) => {
+        setStatus(next);
+        onStatusLoaded?.(next);
         setError(null);
       },
       (failure: unknown) => setError(describe(failure)),
     );
-  }, []);
+  }, [onStatusLoaded]);
 
   useEffect(() => {
     read();
@@ -172,9 +289,28 @@ function VaultSyncBlock() {
       .finally(() => setBusy(false));
   };
 
+  const toggleAccountSync = (enabled: boolean) => {
+    if (togglingAccountSync) return;
+    setTogglingAccountSync(true);
+    setError(null);
+    void setVaultAccountSync(enabled)
+      .then(
+        () => {
+          setStatus((prev) => (prev ? { ...prev, accountSyncEnabled: enabled } : prev));
+          read();
+        },
+        (failure: unknown) => setError(describe(failure)),
+      )
+      .finally(() => setTogglingAccountSync(false));
+  };
+
+  const rows = status ? buildSyncRows(status) : null;
+  const policySync = status?.policySync;
+  const showAccountSyncToggle = status?.accountSyncEnabled !== undefined;
+
   return (
-    <div className="space-y-2" data-testid="vault-sync-block">
-      <div className="flex items-center justify-between gap-2">
+    <div className="space-y-3" data-testid="vault-sync-block">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <SubsectionHeading>Sync</SubsectionHeading>
         <MicroButton
           type="button"
@@ -189,35 +325,134 @@ function VaultSyncBlock() {
         </MicroButton>
       </div>
 
-      {hosts === null ? (
+      {showAccountSyncToggle ? (
+        <div
+          data-testid="vault-account-sync-row"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-border/70 bg-panel/40 px-3 py-2.5 text-[13px]"
+        >
+          <div className="min-w-0 flex-1">
+            <div className="font-medium text-foreground">Account mailbox sync</div>
+            <p className="text-[12px] text-muted-foreground">
+              Keep encrypted vault items and agent policy synced through your Ferryx account when machines are not online together.
+            </p>
+          </div>
+          <Switch
+            checked={Boolean(status?.accountSyncEnabled)}
+            disabled={togglingAccountSync}
+            onCheckedChange={toggleAccountSync}
+            aria-label="Account mailbox sync"
+            data-testid="vault-account-sync-toggle"
+          />
+        </div>
+      ) : null}
+
+      {status?.rotationPending ? (
+        <div
+          role="status"
+          data-testid="vault-rotation-pending"
+          className="flex flex-wrap items-start gap-2 rounded-md bg-status-warning-container p-2.5 text-[13px] text-status-warning-on"
+        >
+          <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden />
+          <div className="min-w-0 flex-1">
+            <p className="font-medium">Account sync key rotation pending</p>
+            <p className="mt-0.5 text-[12px]">
+              {status.pendingRotationDeviceId
+                ? `Machine ${status.pendingRotationDeviceId} was revoked locally. Key rotation and re-upload will finish automatically once the account server is reachable.`
+                : "A removed machine was revoked locally. Key rotation and re-upload will finish automatically once the account server is reachable."}
+            </p>
+          </div>
+        </div>
+      ) : null}
+
+      {policySync?.lastRefusal ? (
+        <div
+          role="alert"
+          data-testid="vault-sync-policy-refusal"
+          className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-[13px] text-destructive"
+        >
+          <ShieldAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden />
+          <div className="min-w-0 flex-1">
+            <p className="font-medium">{policySync.lastRefusal.plainMessage}</p>
+            <p className="mt-0.5 font-mono text-[12px] opacity-90">
+              Signer: {policySync.lastRefusal.signerDeviceId} ({policySync.lastRefusal.code})
+            </p>
+          </div>
+        </div>
+      ) : null}
+
+      {policySync?.lastMerge ? (
+        <div
+          role="status"
+          data-testid="vault-sync-policy-merge"
+          className="flex items-start gap-2 rounded-md bg-status-warning-container p-2.5 text-[13px] text-status-warning-on"
+        >
+          <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden />
+          <div className="min-w-0 flex-1">
+            <p className="font-medium">
+              Concurrent policy edits merged with stricter rules winning
+              {policySync.lastMerge.peerDeviceName ? ` (${policySync.lastMerge.peerDeviceName})` : ""}.
+            </p>
+            {policySync.lastMerge.tightenedRules.length > 0 ? (
+              <p className="mt-0.5 text-[12px]">
+                Tightened {policySync.lastMerge.tightenedRules.length} rule(s):{" "}
+                {policySync.lastMerge.tightenedRules.join("; ")}
+              </p>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {rows === null ? (
         <p data-testid="vault-sync-loading" className="py-2 text-[13px] text-muted-foreground">
           Reading sync state...
         </p>
-      ) : hosts.length === 0 ? (
+      ) : rows.length === 0 ? (
         <p data-testid="vault-sync-empty" className="py-2 text-[13px] text-muted-foreground">
           No paired machines. Pair a machine in Settings &gt; Remote and its vault joins automatically.
         </p>
       ) : (
         <div className="divide-y divide-border/40 border-t border-border">
-          {hosts.map((host) => {
-            const state = describeSyncHost(host);
-            return (
-              <div
-                key={host.hostId}
-                data-testid="vault-sync-host"
-                data-state={state.kind}
-                className="flex items-center gap-2 py-2 text-[13px]"
-              >
-                <div className="min-w-0 flex-1 truncate font-medium">{host.displayLabel}</div>
-                <div
-                  data-testid="vault-sync-host-state"
-                  className={`max-w-[55%] shrink-0 text-right ${state.kind === "error" ? "text-destructive" : "text-muted-foreground"}`}
-                >
-                  {state.text}
+          {rows.map((row) => (
+            <div
+              key={row.key}
+              data-testid="vault-sync-host"
+              data-state={row.state.kind}
+              className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-[13px]"
+            >
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="truncate font-medium">{row.name}</span>
+                  {row.route !== null ? (
+                    <Badge
+                      variant="outline"
+                      data-testid="vault-sync-route"
+                      className="px-1.5 py-0 text-[11px] font-normal"
+                    >
+                      {ROUTE_LABEL[row.route]}
+                    </Badge>
+                  ) : null}
+                  {row.pendingCount !== null ? (
+                    <span
+                      data-testid="vault-sync-pending"
+                      className="text-[12px] text-muted-foreground"
+                    >
+                      {row.pendingCount === 0
+                        ? "Up to date"
+                        : `${row.pendingCount} pending`}
+                    </span>
+                  ) : null}
                 </div>
               </div>
-            );
-          })}
+              <div
+                data-testid="vault-sync-host-state"
+                className={`max-w-full shrink-0 text-right sm:max-w-[55%] ${
+                  row.state.kind === "error" ? "text-destructive" : "text-muted-foreground"
+                }`}
+              >
+                {row.state.text}
+              </div>
+            </div>
+          ))}
         </div>
       )}
 
@@ -228,28 +463,77 @@ function VaultSyncBlock() {
 
 type SyncHostState = { kind: "synced" | "enrolling" | "offline" | "pending" | "error"; text: string };
 
+type SyncDisplayRow = {
+  key: string;
+  name: string;
+  route: VaultSyncRoute | null;
+  pendingCount: number | null;
+  state: SyncHostState;
+};
+
+function buildSyncRows(status: VaultSyncStatus): SyncDisplayRow[] {
+  const hostsById = new Map<string, VaultSyncHost>();
+  const hostsByDeviceId = new Map<string, VaultSyncHost>();
+  for (const host of status.hosts ?? []) {
+    hostsById.set(host.hostId, host);
+    if (host.hostDeviceId) hostsByDeviceId.set(host.hostDeviceId, host);
+  }
+
+  if (status.devices && status.devices.length > 0) {
+    return status.devices.map((device) => {
+      const host =
+        (device.hostId ? hostsById.get(device.hostId) : undefined) ??
+        hostsByDeviceId.get(device.deviceId);
+      return {
+        key: device.deviceId,
+        name: device.name,
+        route: device.route,
+        pendingCount: device.pendingCount,
+        state: describeSyncDevice(device, host),
+      };
+    });
+  }
+
+  return (status.hosts ?? []).map((host) => ({
+    key: host.hostId,
+    name: host.displayLabel,
+    route: null,
+    pendingCount: null,
+    state: describeSyncHost(host),
+  }));
+}
+
+function describeSyncDevice(device: VaultDeviceSyncStatus, host?: VaultSyncHost): SyncHostState {
+  if (device.lastError) {
+    return {
+      kind: "error",
+      text: device.plainError?.trim() || describeSyncErrorCode(device.lastError),
+    };
+  }
+  if (host && !host.enrolled && device.route === "direct") {
+    return { kind: "enrolling", text: "Enrolling..." };
+  }
+  if (device.route === "none" && device.lastSync === null) {
+    return { kind: "offline", text: "Offline" };
+  }
+  if (device.lastSync === null) {
+    return { kind: "pending", text: "Waiting for first sync" };
+  }
+  return { kind: "synced", text: `Synced ${relativeTime(device.lastSync)}` };
+}
+
 /** What one host's row says. A recorded failure outranks reachability: it is what the owner has to act on. */
 function describeSyncHost(host: VaultSyncHost): SyncHostState {
-  if (host.lastError) return { kind: "error", text: describeSyncErrorCode(host.lastError) };
+  if (host.lastError) {
+    return {
+      kind: "error",
+      text: host.plainError?.trim() || describeSyncErrorCode(host.lastError),
+    };
+  }
   if (!host.online) return { kind: "offline", text: "Offline" };
   if (!host.enrolled) return { kind: "enrolling", text: "Enrolling..." };
   if (host.lastSyncAt === null) return { kind: "pending", text: "Waiting for first sync" };
   return { kind: "synced", text: `Synced ${relativeTime(host.lastSyncAt)}` };
-}
-
-/**
- * Sync failures are codes, not prose. The two the daemon names itself get plain words; anything
- * else is shown as the code so an unexpected failure stays reportable.
- */
-function describeSyncErrorCode(code: string): string {
-  switch (code) {
-    case "DEVICE_REMOVED":
-      return "Sync stopped: this vault removed that machine's device.";
-    case "HOST_VAULT_CHANGED":
-      return "Sync stopped: that machine has a different vault now.";
-    default:
-      return code;
-  }
 }
 
 /** `just now`, `4m ago`, `2h ago`, `3d ago` for a millisecond timestamp. */

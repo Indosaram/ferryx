@@ -27,11 +27,15 @@ use axum::Json;
 use super::machine_protocol::{decode_json, DecodeError, ErrorEnvelope, MachineError};
 use super::state::RemoteGatewayState;
 use super::workspace_api::{authorize_async, failure, response};
+use crate::vault::account_mailbox::SealedVaultPolicyRecord;
 use crate::vault::device_sync::{
     normalize_sas, DeviceSyncError, VaultDeviceIntroV1, VaultDeviceJoinV1, VaultSyncV1,
     MAX_SYNC_BATCH_BYTES,
 };
 use crate::vault::owner_ipc::OwnerError;
+use crate::vault::policy_sync::{
+    PolicySyncError, PolicySyncOutcome, MAX_SEALED_POLICY_JSON_BYTES,
+};
 use crate::vault::VaultBrokerError;
 
 /// Body cap for a join or device command: keys and a name, nothing bulkier.
@@ -325,6 +329,77 @@ pub async fn device_remove(
         Ok(result) => response(200, result),
         Err(error) => sync_failure(error, &id),
     }
+}
+
+/// `GET /api/v1/vault/policy`: returns this vault's signed, age-sealed portable owner policy.
+pub async fn policy_get(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+) -> Response {
+    let id = uuid::Uuid::new_v4().to_string();
+    if let Err(code) = authorize_async(&state, &headers).await {
+        return failure(&code, &id);
+    }
+    let Some(vault) = state.vault_broker() else {
+        return sync_failure(OwnerError::Broker(VaultBrokerError::Unavailable), &id);
+    };
+    match vault.export_sealed_policy().await {
+        Ok(policy) => response(200, serde_json::json!({ "policy": policy })),
+        Err(error) => policy_sync_failure(error, &id),
+    }
+}
+
+/// `POST /api/v1/vault/policy`: verifies and applies a peer-signed sealed owner policy through
+/// `Broker::apply_synced_policy` (never through `dispatch_owner` or agent sockets).
+pub async fn policy_apply(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let id = uuid::Uuid::new_v4().to_string();
+    if let Err(code) = authorize_async(&state, &headers).await {
+        return failure(&code, &id);
+    }
+    let record: SealedVaultPolicyRecord = match decode_json(&body, MAX_SEALED_POLICY_JSON_BYTES) {
+        Ok(record) => record,
+        Err(DecodeError::PayloadTooLarge) => return failure("PAYLOAD_TOO_LARGE", &id),
+        Err(DecodeError::InvalidRequest(_)) => return failure("INVALID_REQUEST", &id),
+    };
+    let Some(vault) = state.vault_broker() else {
+        return sync_failure(OwnerError::Broker(VaultBrokerError::Unavailable), &id);
+    };
+    match vault.apply_sealed_policy(record).await {
+        Ok(PolicySyncOutcome::Unchanged) => {
+            response(200, serde_json::json!({ "status": "unchanged" }))
+        }
+        Ok(PolicySyncOutcome::Applied) => response(200, serde_json::json!({ "status": "applied" })),
+        Ok(PolicySyncOutcome::Merged(notice)) => response(
+            200,
+            serde_json::json!({ "status": "merged", "merge": notice }),
+        ),
+        Err(error) => policy_sync_failure(error, &id),
+    }
+}
+
+fn policy_sync_failure(error: PolicySyncError, request_id: &str) -> Response {
+    let code = error.code().to_owned();
+    let (status, retryable) = match &error {
+        PolicySyncError::BrokerUnavailable => (axum::http::StatusCode::SERVICE_UNAVAILABLE, true),
+        PolicySyncError::UntrustedSigner { .. } | PolicySyncError::InvalidSignature { .. } => {
+            (axum::http::StatusCode::FORBIDDEN, false)
+        }
+        _ => (axum::http::StatusCode::BAD_REQUEST, false),
+    };
+    let envelope = ErrorEnvelope {
+        error: MachineError {
+            message: error.plain_message().to_owned(),
+            code,
+            retryable,
+            request_id: request_id.to_owned(),
+            details: serde_json::Map::new(),
+        },
+    };
+    (status, Json(envelope)).into_response()
 }
 
 /// Runs one owner operation through the daemon's `VaultOwnerV1` surface.

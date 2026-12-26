@@ -19,6 +19,13 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
  */
 export const VAULT_STATUS_COMMAND = "cmd_vault_status";
 export const VAULT_OWNER_COMMAND = "cmd_vault_owner_op";
+export const BROWSER_SYNC_SET_VAULT_ACCOUNT_SYNC_COMMAND = "cmd_browser_sync_set_vault_account_sync";
+export const BROWSER_SYNC_REMOVE_MACHINE_COMMAND = "cmd_browser_sync_remove_machine";
+export const BROWSER_SYNC_REMOVE_MACHINE_CONFIRM_COMMAND = "cmd_browser_sync_remove_machine_confirm_text";
+
+/** Unified confirmation text displayed before removing a synced machine across browser & vault. */
+export const REMOVE_MACHINE_CONFIRM_TEXT =
+  "Removing this machine revokes its vault and browser sync access, rotates your account sync key, and changes your recovery secret. Any edits the removed machine has not uploaded will be lost.";
 
 /** Emitted whenever the owner's pending approval list changes. */
 export const VAULT_APPROVALS_EVENT = "vault-approvals-changed";
@@ -102,6 +109,70 @@ export type VaultAuditVerification = {
 
 export type VaultDevice = { deviceId: string; name?: string; addedAtMs?: number; lastSeenAtMs?: number };
 
+/** Metadata-only summary of one concurrent or restorable version head; never contains secrets. */
+export type VaultItemVersionSummary = {
+  rev: string;
+  kind?: VaultItemKind;
+  title?: string;
+  origin?: string;
+  tags: string[];
+  /** Unix timestamp in seconds (as returned by `keyferryx-core::store::ItemVersionSummary`). */
+  editedAt: number;
+  writer: string;
+  deleted: boolean;
+  restorable: boolean;
+};
+
+export type VaultResolveMode = "one" | "both";
+
+export type VaultResolveOutcome = {
+  keptId: string;
+  createdIds: string[];
+  version: number;
+};
+
+export type VaultRestorableItem = {
+  id: string;
+  versions: VaultItemVersionSummary[];
+};
+
+export type VaultPolicyMergeNotice = {
+  mergedAtMs: number;
+  tightenedRules: string[];
+  peerDeviceId: string;
+  peerDeviceName?: string;
+};
+
+export type VaultPolicyRefusal = {
+  code: string;
+  plainMessage: string;
+  signerDeviceId: string;
+  atMs: number;
+};
+
+export type VaultPolicySyncStatus = {
+  status: "idle" | "synced" | "merged" | "refused" | string;
+  rev?: string;
+  lastSyncedAtMs?: number;
+  lastWriterDeviceId?: string;
+  lastMerge?: VaultPolicyMergeNotice | null;
+  lastRefusal?: VaultPolicyRefusal | null;
+};
+
+export type VaultSyncRoute = "direct" | "account" | "both" | "none";
+
+export type VaultDeviceSyncStatus = {
+  deviceId: string;
+  name: string;
+  hostId?: string;
+  /** Milliseconds since the epoch, or null when this machine has not synced yet. */
+  lastSync: number | null;
+  route: VaultSyncRoute;
+  pendingCount: number;
+  lastError?: string | null;
+  plainError?: string | null;
+};
+
 /**
  * Sync state of one paired machine, as the daemon reports it (`sync.status`).
  *
@@ -118,13 +189,37 @@ export type VaultSyncHost = {
   /** Milliseconds since the epoch, or null when this host has not synced yet. */
   lastSyncAt: number | null;
   lastError: string | null;
+  plainError?: string | null;
 };
 
-export type VaultSyncStatus = { hosts: VaultSyncHost[] };
+export type VaultSyncStatus = {
+  hosts: VaultSyncHost[];
+  accountSyncEnabled?: boolean;
+  rotationPending?: boolean;
+  pendingRotationDeviceId?: string | null;
+  accountLastSync?: number | null;
+  accountPendingCount?: number;
+  policySync?: VaultPolicySyncStatus | null;
+  confirmText?: string;
+  devices?: VaultDeviceSyncStatus[];
+};
 
 export type VaultRotatedItem = { id: string; title: string };
 
 export type VaultRemovalResult = { rotatedItems: VaultRotatedItem[] };
+
+export type VaultUnifiedRemovalOutcome = {
+  targetDeviceId: string;
+  step: string;
+  locallyRevoked: boolean;
+  rotationPending: boolean;
+  recoverySecretChanged: boolean;
+  newRecoverySecret?: string | null;
+  confirmText: string;
+  rotatedItems: Array<[string, string]>;
+  revokedPrincipals: string[];
+  lastError?: string | null;
+};
 
 /** Agents with an MCP registration path; every other agent is listed as unsupported. */
 export const VAULT_MCP_AGENTS = ["claude", "codex", "opencode", "mhc"] as const;
@@ -357,6 +452,42 @@ export async function revealVaultSecret(id: string): Promise<string> {
   return result?.secret ?? "";
 }
 
+/** Lists metadata-only concurrent (or restorable deleted) version heads for one item. */
+export async function listVaultItemVersions(id: string): Promise<VaultItemVersionSummary[]> {
+  const wire = await ownerOp<VaultItemVersionSummary[]>("item.versions", { id });
+  return (wire ?? []).map((entry) => ({
+    ...entry,
+    tags: entry.tags ?? [],
+  }));
+}
+
+/**
+ * Resolves concurrent versions of a live item after broker-side presence confirmation:
+ * - `"one"`: keeps `rev` and moves unchosen heads into causal ancestors.
+ * - `"both"`: keeps `rev` on this item and splits every other concurrent head into its own item.
+ */
+export function resolveVaultItem(
+  id: string,
+  rev: string,
+  mode: VaultResolveMode,
+): Promise<VaultResolveOutcome> {
+  return ownerOp<VaultResolveOutcome>("item.resolve", { id, rev, mode });
+}
+
+/** Restores a deleted item from a locally restorable head after presence confirmation. */
+export function restoreVaultItem(id: string, rev: string): Promise<{ ok: true; version: number }> {
+  return ownerOp<{ ok: true; version: number }>("item.restore", { id, rev });
+}
+
+/** Lists deleted items that retain locally restorable metadata heads (never returns secrets). */
+export async function listRestorableVaultItems(): Promise<VaultRestorableItem[]> {
+  const wire = await ownerOp<VaultRestorableItem[]>("items.restorable");
+  return (wire ?? []).map((entry) => ({
+    id: entry.id,
+    versions: (entry.versions ?? []).map((v) => ({ ...v, tags: v.tags ?? [] })),
+  }));
+}
+
 export async function getVaultPolicy(): Promise<VaultPolicy> {
   const wire = await ownerOp<{ toml?: string | null; integrity?: string | null }>("policy.show");
   const integrity = wire?.integrity ?? undefined;
@@ -366,6 +497,10 @@ export async function getVaultPolicy(): Promise<VaultPolicy> {
 export async function applyVaultPolicy(toml: string): Promise<VaultPolicy> {
   await ownerOp<{ ok: boolean }>("policy.apply", { toml });
   return getVaultPolicy();
+}
+
+export function getVaultPolicySyncStatus(): Promise<VaultPolicySyncStatus> {
+  return ownerOp<VaultPolicySyncStatus>("policy.sync_status");
 }
 
 /** Audit lines come back as stored JSONL, newest first. A malformed line is skipped, not fatal. */
@@ -419,17 +554,112 @@ export function removeVaultDevice(deviceId: string): Promise<VaultRemovalResult>
 }
 
 /**
- * Per-host state of the automatic vault sync. Paired machines only: a host that is not paired is
- * not this vault's business, so it never appears here.
+ * Translates typed sync/policy error codes into plain, actionable English.
+ * Unknown codes stay verbatim so unexpected errors remain reportable.
+ */
+export function describeSyncErrorCode(code: string): string {
+  switch (code.trim()) {
+    case "DEVICE_REMOVED":
+      return "Sync stopped: this vault removed that machine's device.";
+    case "HOST_VAULT_CHANGED":
+      return "Sync stopped: that machine has a different vault now.";
+    case "HOST_UNAVAILABLE":
+      return "Machine is unreachable right now. Sync will resume when it reconnects.";
+    case "HOST_UNSUPPORTED":
+      return "That machine is running an older Ferryx version that does not support this sync step.";
+    case "REPAIR_REQUIRED":
+      return "This machine needs to be re-paired before vault sync can continue.";
+    case "PAIRED_HOST_STALE_GENERATION":
+      return "Pairing changed on that machine. Re-pair it to resume sync.";
+    case "TIMEOUT":
+      return "Sync timed out waiting for that machine to respond.";
+    case "UNAUTHORIZED":
+    case "POLICY_DENIED":
+      return "Sync was refused: this machine no longer has permission.";
+    case "SYNC_NEEDS_KEY":
+    case "SYNC_KEY_CHANGED":
+      return "Account sync needs your recovery secret to unlock synced data.";
+    case "SYNC_NOT_SIGNED_IN":
+      return "Sign in to your Ferryx account to sync through the account mailbox.";
+    case "SYNC_OFFLINE":
+    case "SYNC_NETWORK":
+      return "Account sync server is temporarily unreachable.";
+    case "SYNC_QUOTA_EXCEEDED":
+      return "Account sync storage is full. Free space or turn off account sync.";
+    case "POLICY_UNTRUSTED_SIGNER":
+      return "Refused a policy update signed by a removed or unrecognized device.";
+    case "POLICY_BAD_SIGNATURE":
+      return "Refused a policy update whose device signature could not be verified.";
+    case "BROKER_BUSY":
+    case "VAULT_LOCKED":
+      return "Vault is busy with another operation. Try syncing again shortly.";
+    case "KEYCHAIN_UNAVAILABLE":
+      return "OS keychain is locked or unavailable on this machine.";
+    case "BATCH_TOO_LARGE":
+      return "A vault item is too large to sync in one batch.";
+    case "DEVICE_NOT_APPROVED":
+    case "SYNC_UNAUTHENTICATED":
+      return "This device is not approved by that machine's vault.";
+    default:
+      return code;
+  }
+}
+
+/**
+ * Per-machine sync health across direct paired-host sync and the encrypted account mailbox.
  */
 export async function getVaultSyncStatus(): Promise<VaultSyncStatus> {
-  const wire = await ownerOp<{ hosts?: VaultSyncHost[] }>("sync.status");
-  return { hosts: wire?.hosts ?? [] };
+  const wire = await ownerOp<Partial<VaultSyncStatus>>("sync.status");
+  return {
+    hosts: wire?.hosts ?? [],
+    accountSyncEnabled: wire?.accountSyncEnabled,
+    rotationPending: wire?.rotationPending,
+    pendingRotationDeviceId: wire?.pendingRotationDeviceId,
+    accountLastSync: wire?.accountLastSync,
+    accountPendingCount: wire?.accountPendingCount,
+    policySync: wire?.policySync,
+    confirmText: wire?.confirmText,
+    devices: wire?.devices,
+  };
 }
 
 /** Runs one sync round now instead of waiting for the daemon's timer. */
 export function syncVaultNow(): Promise<{ ok: true }> {
   return ownerOp<{ ok: true }>("sync.now");
+}
+
+/** Enables or disables `vault.accountSync` (syncing encrypted vault items via the account store). */
+export async function setVaultAccountSync(enabled: boolean): Promise<{ enabled: boolean; deleted?: number }> {
+  if (!hasTauriInternals()) throw { code: "VAULT_UNAVAILABLE", message: "The vault needs the desktop app." };
+  const result = await invoke<{
+    accountSyncEnabled?: boolean;
+    deletedRecords?: number;
+    enabled?: boolean;
+    deleted?: number;
+  } | null>(BROWSER_SYNC_SET_VAULT_ACCOUNT_SYNC_COMMAND, { enabled });
+  return {
+    enabled: result?.accountSyncEnabled ?? result?.enabled ?? enabled,
+    deleted: result?.deletedRecords ?? result?.deleted,
+  };
+}
+
+/** Removes a synced machine across both browser sync and vault (with resumable key rotation). */
+export async function removeSyncedMachine(deviceId: string): Promise<VaultUnifiedRemovalOutcome> {
+  if (!hasTauriInternals()) throw { code: "VAULT_UNAVAILABLE", message: "The vault needs the desktop app." };
+  return invoke<VaultUnifiedRemovalOutcome>(BROWSER_SYNC_REMOVE_MACHINE_COMMAND, {
+    deviceId,
+  });
+}
+
+/** Fetches the unified remove-machine confirmation warning text from the backend (with safe fallback). */
+export async function getRemoveMachineConfirmText(): Promise<string> {
+  if (!hasTauriInternals()) return REMOVE_MACHINE_CONFIRM_TEXT;
+  try {
+    const text = await invoke<string>(BROWSER_SYNC_REMOVE_MACHINE_CONFIRM_COMMAND);
+    return text?.trim() || REMOVE_MACHINE_CONFIRM_TEXT;
+  } catch {
+    return REMOVE_MACHINE_CONFIRM_TEXT;
+  }
 }
 
 export type VaultMcpInstallDetectedResult = {

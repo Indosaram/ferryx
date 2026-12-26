@@ -65,6 +65,7 @@ use super::device_sync::{
     DeviceSyncError, SyncItemRecord, VaultDeviceIntroV1,
 };
 use super::owner_ipc::{self, BrokerAuditSink};
+use super::policy_sync::{self, PolicySyncStatus};
 use super::store_lock::{self, VaultStoreLockGuard};
 
 /// Envelope schema version.
@@ -324,6 +325,67 @@ pub enum VaultSyncRoute {
     None,
 }
 
+/// Translates a typed vault/sync error code into plain, actionable English for the Devices panel.
+///
+/// Unknown codes are preserved verbatim so unexpected errors remain reportable.
+#[must_use]
+pub fn plain_sync_error(code: &str) -> String {
+    match code.trim() {
+        "DEVICE_REMOVED" => {
+            "Sync stopped: this vault removed that machine's device.".to_owned()
+        }
+        "HOST_VAULT_CHANGED" => {
+            "Sync stopped: that machine has a different vault now.".to_owned()
+        }
+        "HOST_UNAVAILABLE" => {
+            "Machine is unreachable right now. Sync will resume when it reconnects.".to_owned()
+        }
+        "HOST_UNSUPPORTED" => {
+            "That machine is running an older Ferryx version that does not support this sync step."
+                .to_owned()
+        }
+        "REPAIR_REQUIRED" => {
+            "This machine needs to be re-paired before vault sync can continue.".to_owned()
+        }
+        "PAIRED_HOST_STALE_GENERATION" => {
+            "Pairing changed on that machine. Re-pair it to resume sync.".to_owned()
+        }
+        "TIMEOUT" => "Sync timed out waiting for that machine to respond.".to_owned(),
+        "UNAUTHORIZED" | "POLICY_DENIED" => {
+            "Sync was refused: this machine no longer has permission.".to_owned()
+        }
+        "SYNC_NEEDS_KEY" | "SYNC_KEY_CHANGED" => {
+            "Account sync needs your recovery secret to unlock synced data.".to_owned()
+        }
+        "SYNC_NOT_SIGNED_IN" => {
+            "Sign in to your Ferryx account to sync through the account mailbox.".to_owned()
+        }
+        "SYNC_OFFLINE" | "SYNC_NETWORK" => {
+            "Account sync server is temporarily unreachable.".to_owned()
+        }
+        "SYNC_QUOTA_EXCEEDED" => {
+            "Account sync storage is full. Free space or turn off account sync.".to_owned()
+        }
+        "POLICY_UNTRUSTED_SIGNER" => {
+            "Refused a policy update signed by a removed or unrecognized device.".to_owned()
+        }
+        "POLICY_BAD_SIGNATURE" => {
+            "Refused a policy update whose device signature could not be verified.".to_owned()
+        }
+        "BROKER_BUSY" | "VAULT_LOCKED" => {
+            "Vault is busy with another operation. Try syncing again shortly.".to_owned()
+        }
+        "KEYCHAIN_UNAVAILABLE" => {
+            "OS keychain is locked or unavailable on this machine.".to_owned()
+        }
+        "BATCH_TOO_LARGE" => "A vault item is too large to sync in one batch.".to_owned(),
+        "DEVICE_NOT_APPROVED" | "SYNC_UNAUTHENTICATED" => {
+            "This device is not approved by that machine's vault.".to_owned()
+        }
+        other => other.to_owned(),
+    }
+}
+
 /// Per-device sync status row reported by `vault status` (`sync.status`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -337,6 +399,8 @@ pub struct VaultDeviceSyncStatus {
     pub pending_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plain_error: Option<String>,
 }
 
 /// Full vault sync status snapshot across direct and account routes.
@@ -350,6 +414,8 @@ pub struct VaultSyncStatusReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_last_sync: Option<u64>,
     pub account_pending_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_sync: Option<PolicySyncStatus>,
     pub devices: Vec<VaultDeviceSyncStatus>,
 }
 
@@ -1601,6 +1667,8 @@ impl VaultAccountMailbox {
                     },
                 ),
             };
+            let last_error = direct.and_then(|d| d.last_error.clone());
+            let plain_error = last_error.as_deref().map(plain_sync_error);
             devices.push(VaultDeviceSyncStatus {
                 device_id,
                 name: direct
@@ -1611,7 +1679,8 @@ impl VaultAccountMailbox {
                 last_sync,
                 route,
                 pending_count,
-                last_error: direct.and_then(|d| d.last_error.clone()),
+                last_error,
+                plain_error,
             });
         }
 
@@ -1624,6 +1693,8 @@ impl VaultAccountMailbox {
             if seen_ids.contains(&key_id) {
                 continue;
             }
+            let last_error = direct.last_error.clone();
+            let plain_error = last_error.as_deref().map(plain_sync_error);
             devices.push(VaultDeviceSyncStatus {
                 device_id: key_id,
                 name: direct.display_label.clone(),
@@ -1635,9 +1706,12 @@ impl VaultAccountMailbox {
                     VaultSyncRoute::None
                 },
                 pending_count: direct.pending_count,
-                last_error: direct.last_error.clone(),
+                last_error,
+                plain_error,
             });
         }
+
+        let policy_sync = Some(policy_sync::load_policy_sync_status(&home));
 
         Ok(VaultSyncStatusReport {
             account_sync_enabled,
@@ -1649,6 +1723,7 @@ impl VaultAccountMailbox {
                 None
             },
             account_pending_count,
+            policy_sync,
             devices,
         })
     }
