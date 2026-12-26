@@ -628,7 +628,6 @@ async fn vault_status_falls_back_to_daemon_when_broker_is_unavailable() {
                 ready: false,
                 code: Some(crate::vault::VaultBrokerErrorCode::BrokerUnavailable),
                 writer_epoch: 9,
-                remote_stop_reason: None,
             },
         };
         let mut bytes = serde_json::to_vec(&response).expect("serialize status response");

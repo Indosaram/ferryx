@@ -1763,7 +1763,7 @@ dependencies = [
 [[package]]
 name = "keyferryx-core"
 version = "0.1.0"
-source = "git+https://github.com/Indosaram/keyferryx?rev=19f74d73bf97a30d6a8bcf85a448d0af0a88ce74#19f74d73bf97a30d6a8bcf85a448d0af0a88ce74"
+source = "git+https://github.com/Indosaram/keyferryx?rev=975542bb29e83101f248e119e417d5364c918373#975542bb29e83101f248e119e417d5364c918373"
 dependencies = [
  "aes",
  "age",

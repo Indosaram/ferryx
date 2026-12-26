@@ -734,18 +734,10 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             )),
         )
         .route(
-            "/api/v1/vault/lease",
-            post(vault_remote_lease_request).layer(axum::extract::DefaultBodyLimit::max(
-                super::machine_protocol::MACHINE_JSON_MAX_BYTES,
+            "/api/v1/vault/use",
+            post(vault_use).layer(axum::extract::DefaultBodyLimit::max(
+                crate::vault::holder::VAULT_USE_MAX_REQUEST_BYTES,
             )),
-        )
-        .route(
-            "/api/v1/vault/revocations",
-            get(vault_remote_revocations_stream),
-        )
-        .route(
-            "/api/v1/vault/revocations/page",
-            get(vault_remote_revocations_page),
         )
         .route(
             "/api/v1/workspace/paste-upload",

@@ -229,16 +229,6 @@ pub(super) async fn get_capabilities(
     // A Control device may open headless tabs on a daemon that serves them.
     let headless = state.headless_browser().is_some();
     capability_names.extend(headless_browser_capability(headless, device.permission));
-    // Sealed remote leases are offered only by a master that holds the vault writer lock, and
-    // only to a machine peer that may control it. A peer that does not see this answers
-    // `VAULT_REMOTE_UNSUPPORTED` before building any lease request.
-    if state.machine_services.is_some()
-        && device.access_scope == DeviceAccessScope::Machine
-        && device.permission == DevicePermission::Control
-        && state.vault_remote_lease_ready()
-    {
-        capability_names.push(crate::vault::VAULT_REMOTE_LEASE_CAPABILITY);
-    }
     #[cfg(feature = "remote-desktop")]
     if device.access_scope == DeviceAccessScope::Machine
         && device.permission == DevicePermission::Control

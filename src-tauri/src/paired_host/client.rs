@@ -2335,13 +2335,6 @@ impl MachineClient {
                     ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD,
                 ));
             }
-            // An old peer without sealed remote leases gets the plan's stable code, before any
-            // lease payload is built or sent.
-            if missing == crate::vault::VAULT_REMOTE_LEASE_CAPABILITY {
-                return Err(ClientError::local(
-                    crate::vault::remote_lease::VAULT_REMOTE_UNSUPPORTED_CODE,
-                ));
-            }
             return Err(ClientError::local("PAIRED_HOST_CAPABILITY_UNAVAILABLE"));
         }
         stamp_bot_id(
@@ -2842,10 +2835,6 @@ fn map_result(
         | Operation::SupervisorControl { .. }
         | Operation::SupervisorPeerChat { .. }
         | Operation::SupervisorPeerMemorySync { .. } => OperationResult::Supervisor(decode(bytes)?),
-        Operation::VaultLeaseRequest { .. } => OperationResult::VaultLeaseGrant(decode(bytes)?),
-        Operation::VaultRevocationPage { .. } => {
-            OperationResult::VaultRevocationPage(decode(bytes)?)
-        }
     })
 }
 

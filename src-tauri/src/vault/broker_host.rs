@@ -15,7 +15,10 @@ use std::time::{Duration, Instant};
 pub use ferryx_daemon_client::vault::broker_host::{
     VaultBrokerErrorCode, VaultBrokerStatus, VAULT_BROKER_CAPABILITY,
 };
+use crate::ipc::{IpcError, IpcErrorCode};
+use crate::paired_host::service::PairedHostService;
 use keyferryx_core::presence::Presence;
+use keyferryx_core::service::holder::Holder;
 use keyferryx_core::service::protocol::{Envelope, Principal};
 use keyferryx_core::service::{device_id, identity_store, Broker, BrokerConfig};
 use tokio::task::JoinSet;
@@ -328,7 +331,6 @@ impl VaultBrokerHost {
             ready: true,
             code: None,
             writer_epoch: broker.writer_epoch(),
-            remote_stop_reason: None,
         };
         match serve_agent_surface(Arc::clone(&broker), target.runtime.clone()).await {
             Ok(tasks) => Self {
@@ -364,8 +366,7 @@ impl VaultBrokerHost {
                 ready: false,
                 code: Some(error.status_code()),
                 writer_epoch: 0,
-                remote_stop_reason: None,
-            },
+                },
             target,
         }
     }
@@ -573,9 +574,6 @@ pub struct VaultBrokerSlot {
     host: tokio::sync::Mutex<Option<VaultBrokerHost>>,
     target: std::sync::Mutex<Option<RestartTarget>>,
     revocations: std::sync::Mutex<JoinSet<()>>,
-    /// Broadcast hub for remote sealed-lease revocations. Separate from `revocations`, which
-    /// tracks close-time session-capability revocation tasks.
-    remote_revocations: super::remote_lease::RemoteLeaseRevocationHub,
     /// Principals whose close-time revocation has not completed yet. A task removes its own entry
     /// on success, so whatever is still listed when the drain gives up is exactly what must be
     /// retried by the next generation.
@@ -590,10 +588,8 @@ pub struct VaultBrokerSlot {
     /// behavior.
     browser_fill_handler:
         std::sync::Mutex<Option<Arc<dyn keyferryx_core::service::BrowserFillHandler>>>,
-    /// Remote-mode service serving `vault-agent.sock` from grants a paired master sealed to this
-    /// machine. Present only when remote mode was asked for by name; it never holds the writer
-    /// lock, so readiness stays false while it serves.
-    remote: tokio::sync::Mutex<Option<super::remote_service::RemoteVaultService>>,
+    /// Paired machine whose vault answers instead of this one, kept across broker restarts.
+    holder: std::sync::Mutex<Option<Arc<dyn Holder>>>,
     /// Where pending-approval changes go (the daemon's desktop event channel). Set once per
     /// daemon generation; without it the approval card only sees what it read at mount.
     approvals_sink: std::sync::OnceLock<ApprovalsSink>,
@@ -620,11 +616,10 @@ impl VaultBrokerSlot {
             host: tokio::sync::Mutex::new(None),
             target: std::sync::Mutex::new(None),
             revocations: std::sync::Mutex::new(JoinSet::new()),
-            remote_revocations: super::remote_lease::RemoteLeaseRevocationHub::new(),
             unflushed: std::sync::Mutex::new(Vec::new()),
             on_ready: std::sync::OnceLock::new(),
             browser_fill_handler: std::sync::Mutex::new(None),
-            remote: tokio::sync::Mutex::new(None),
+            holder: std::sync::Mutex::new(None),
             approvals_sink: std::sync::OnceLock::new(),
         }
     }
@@ -638,49 +633,10 @@ impl VaultBrokerSlot {
             .and_then(|host| host.broker().cloned())
     }
 
-    /// Whether `vault-agent.sock` is served right now, by the local broker or by remote mode.
-    ///
-    /// A degraded local start (`BROKER_BUSY`, keystore unavailable) serves nothing, so it answers
-    /// `false` here; that is not evidence of being a remote and never starts remote mode.
-    pub async fn serves_agent_socket(&self) -> bool {
-        if self.host.lock().await.is_some() {
-            return true;
-        }
-        self.is_remote().await
-    }
-
-    /// Whether a remote-mode service is published and still serving.
-    pub async fn is_remote(&self) -> bool {
-        self.remote
-            .lock()
-            .await
-            .as_ref()
-            .is_some_and(super::remote_service::RemoteVaultService::is_serving)
-    }
-
-    /// Publishes a remote-mode service as this slot's agent surface.
-    ///
-    /// Readiness stays false: the writer lock belongs to the master, and advertising
-    /// `vaultBrokerV1` here would claim ownership of a vault this machine does not hold. A
-    /// previously published remote service is stopped first so only one surface owns the socket.
-    pub async fn publish_remote(&self, service: super::remote_service::RemoteVaultService) {
-        let previous = self.remote.lock().await.replace(service);
-        if let Some(previous) = previous {
-            previous.stop();
-        }
-        let mut status = self
-            .status
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        status.ready = false;
-        status.remote_stop_reason = None;
-    }
-
     /// Records a broker that is not serving, with the reason it is not.
     ///
-    /// Any live local host is drained first so its writer lock is released rather than dropped,
-    /// and any remote surface is stopped: after this call nothing serves the agent socket. The
-    /// recorded status is never ready.
+    /// Any live local host is drained first so its writer lock is released rather than dropped:
+    /// after this call nothing serves the agent socket. The recorded status is never ready.
     pub async fn publish_unavailable(&self, status: VaultBrokerStatus) {
         self.drain_for_handover().await;
         *self
@@ -692,16 +648,25 @@ impl VaultBrokerSlot {
         };
     }
 
-    async fn stop_remote(&self) {
-        if let Some(service) = self.remote.lock().await.take() {
-            service.stop();
+    /// Sets or clears the machine whose vault answers this machine's agents.
+    pub async fn set_holder(&self, holder: Option<Arc<dyn Holder>>) {
+        *self
+            .holder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = holder.clone();
+        if let Some(broker) = self.broker().await {
+            broker.set_holder(holder);
         }
     }
 
-    /// Broadcast hub notified whenever a master owner revoke succeeds.
+    /// Whether this machine uses another machine's vault. Such a machine keeps no copy of the
+    /// owner's items, so it takes no part in vault sync.
     #[must_use]
-    pub fn remote_revocations(&self) -> &super::remote_lease::RemoteLeaseRevocationHub {
-        &self.remote_revocations
+    pub fn has_holder(&self) -> bool {
+        self.holder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
     }
 
     /// Installs the readiness hook. It fires once per ready publish, on the publish path and
@@ -752,14 +717,6 @@ impl VaultBrokerSlot {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
-    }
-
-    /// Records why a remote lease surface stopped itself, so daemon status can surface it.
-    pub fn set_remote_stop_reason(&self, reason: Option<String>) {
-        self.status
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remote_stop_reason = reason;
     }
 
     /// Whether the broker holds its writer lock right now.
@@ -845,10 +802,13 @@ impl VaultBrokerSlot {
             .browser_fill_handler
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = handler;
-        if status.ready {
-            // The local broker owns the vault and has just bound the agent socket itself; a remote
-            // surface left running would answer for a master this machine no longer defers to.
-            self.stop_remote().await;
+        if let Some(broker) = host.broker() {
+            broker.set_holder(
+                self.holder
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
+            );
         }
         *self.host.lock().await = status.ready.then_some(host);
         if let Some(broker) = self.broker().await {
@@ -890,9 +850,6 @@ impl VaultBrokerSlot {
                 tracing::warn!(?error, "Vault broker did not drain cleanly");
             }
         }
-        // A remote surface must not outlive its generation: left running it would keep serving
-        // `exec` after handover with its revocation reader gone.
-        self.stop_remote().await;
     }
 
     /// Records `principal` in the pending list *before* any broker request is made, and publishes
@@ -1232,7 +1189,9 @@ impl VaultBrokerSlot {
         if let Some(result) = super::owner_ipc::try_dispatch_mcp(&op).await {
             return result;
         }
-        let broadcast_revoke = super::remote_lease::revoke_from_owner_op(&op);
+        if let Some(result) = self.holder_op(&op, paired_hosts.as_ref()).await {
+            return result;
+        }
         let guard = self.host.lock().await;
         let host = guard.as_ref().ok_or(VaultBrokerError::Unavailable)?;
         let broker = Arc::clone(host.broker().ok_or(VaultBrokerError::Unavailable)?);
@@ -1246,10 +1205,103 @@ impl VaultBrokerSlot {
             }
         })
         .await;
-        if let (Ok(_), Some(revoke)) = (&result, broadcast_revoke) {
-            self.remote_revocations.broadcast(revoke);
-        }
         result
+    }
+
+    /// Answers `holder.get` and `holder.set`; `None` for every other method.
+    ///
+    /// Changing the holder needs no presence prompt: a headless machine could not show one, it
+    /// can only name a machine the owner already paired, and it never exposes an item.
+    async fn holder_op(
+        &self,
+        op: &serde_json::Value,
+        paired_hosts: Option<&PairedHostService>,
+    ) -> Option<super::owner_ipc::OwnerResult> {
+        let method = op.get("method").and_then(serde_json::Value::as_str)?;
+        if !matches!(method, "holder.get" | "holder.set") {
+            return None;
+        }
+        let home = self
+            .target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or_else(vault_home, |target| target.home.clone());
+        if method == "holder.set" {
+            let host_id = op
+                .pointer("/params/host_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            if let Err(error) = self.choose_holder(&home, host_id, paired_hosts).await {
+                return Some(Err(error.into()));
+            }
+        }
+        Some(
+            super::holder::status(&home, paired_hosts)
+                .await
+                .map_err(|error| IpcError::internal(error).into()),
+        )
+    }
+
+    async fn choose_holder(
+        &self,
+        home: &Path,
+        host_id: Option<String>,
+        paired_hosts: Option<&PairedHostService>,
+    ) -> Result<(), IpcError> {
+        let holder = match &host_id {
+            None => None,
+            Some(host_id) => {
+                let service = paired_hosts.filter(|_| !host_id.is_empty()).ok_or_else(|| {
+                    IpcError::new(IpcErrorCode::InvalidArgument, "choose a paired machine")
+                })?;
+                let hosts = service.list().await.map_err(IpcError::internal)?;
+                if !hosts.iter().any(|host| {
+                    host.host_id == *host_id
+                        && host.grant_scope == crate::paired_host::inventory::GrantScope::Machine
+                }) {
+                    return Err(IpcError::new(
+                        IpcErrorCode::from_code_str("HOST_UNAVAILABLE"),
+                        "this machine is not paired with that machine",
+                    ));
+                }
+                Some(super::holder::PairedHolder::new(service.clone(), host_id.clone()))
+            }
+        };
+        let home = home.to_path_buf();
+        crate::ipc::run_blocking(move || {
+            std::fs::create_dir_all(&home).map_err(IpcError::internal)?;
+            super::holder::save(&home, host_id.as_deref()).map_err(IpcError::internal)
+        })
+        .await?;
+        self.set_holder(holder.map(|holder| Arc::new(holder) as Arc<dyn Holder>))
+            .await;
+        Ok(())
+    }
+
+    /// Applies the stored holder choice before the broker starts.
+    ///
+    /// An unreadable setting is not "no holder": the broker then refuses one-request operations
+    /// instead of quietly using this machine's own vault.
+    pub async fn restore_holder(&self, home: &Path, paired_hosts: &PairedHostService) {
+        let path = home.to_path_buf();
+        let stored = crate::ipc::run_blocking(move || {
+            super::holder::load(&path).map_err(IpcError::internal)
+        })
+        .await;
+        let host_id = match stored {
+            Ok(None) => return,
+            Ok(Some(host_id)) => host_id,
+            Err(error) => {
+                tracing::error!(%error, "The vault holder setting is unreadable");
+                String::new()
+            }
+        };
+        self.set_holder(Some(Arc::new(super::holder::PairedHolder::new(
+            paired_hosts.clone(),
+            host_id,
+        ))))
+        .await;
     }
 
     /// Mints a capability bound to one Ferryx session principal.
@@ -1715,8 +1767,7 @@ mod tests {
                 ready: false,
                 code: Some(VaultBrokerErrorCode::BrokerBusy),
                 writer_epoch: 0,
-                remote_stop_reason: None,
-            }
+                }
         );
         assert!(first.status().ready, "the first host keeps serving");
         assert_eq!(first.status().writer_epoch, epoch);
@@ -2278,7 +2329,6 @@ mod tests {
             ready: false,
             code: Some(VaultBrokerErrorCode::BrokerBusy),
             writer_epoch: 3,
-            remote_stop_reason: None,
         };
         let json = serde_json::to_string(&status).unwrap();
         assert_eq!(

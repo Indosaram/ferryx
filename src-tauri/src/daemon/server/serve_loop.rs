@@ -1097,25 +1097,15 @@ impl DaemonServer {
             // bridge is absent, calls fail closed with DENIED and the broker stays running.
             let browser_fill_handler: Option<Arc<dyn keyferryx_core::service::BrowserFillHandler>> =
                 Some(Arc::new(crate::vault::GuiBrowserFillProxy::for_runtime()));
+            let vault_home = crate::vault::vault_home();
             self.vault
-                .start_with_browser_fill(crate::vault::vault_home(), browser_fill_handler)
+                .restore_holder(&vault_home, &self.paired_hosts)
+                .await;
+            self.vault
+                .start_with_browser_fill(vault_home, browser_fill_handler)
                 .await;
             // Enrolls this vault on paired machines and keeps them in sync from here on.
             crate::vault::auto_sync::spawn(Arc::clone(&self.vault), self.paired_hosts.clone());
-        }
-        // Remote mode is the other half of the same startup question (plan todo 20). A generation
-        // that does not end up serving the agent socket -- no local broker, or a degraded start
-        // while another process owns the vault -- may defer to the master named by
-        // `FERRYX_VAULT_REMOTE_MASTER`. `start_if_remote` returns early while the slot already
-        // serves the socket, so a ready local broker is never displaced, and it stays silent
-        // unless the variable is set: failing the writer lock alone is not evidence of being a
-        // remote.
-        if !self.vault.serves_agent_socket().await {
-            let _ = Box::pin(crate::vault::remote_service::start_if_remote(
-                Arc::clone(&self.vault),
-                &self.paired_hosts,
-            ))
-            .await;
         }
         // Keeper startup runs on a blocking worker because it touches the filesystem, and it is
         // finished before readiness, so every session the keeper still holds from an earlier build

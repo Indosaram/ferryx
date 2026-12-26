@@ -11,6 +11,7 @@ pub mod broker_host;
 pub mod browser_fill_handler;
 pub mod browser_fill_proxy;
 pub mod cli;
+pub mod holder;
 // Test builds and QA builds only. `cfg(test)` keeps the unit tests runnable without turning the
 // feature on; a non-test build without the feature does not compile this module at all, so a
 // release binary has no scripted-presence code path.
@@ -19,10 +20,6 @@ mod device_sync_ipc_tests;
 pub mod owner_ipc;
 #[cfg(any(test, feature = "vault-scripted-presence"))]
 pub mod qa_presence;
-pub mod remote_lease;
-pub mod remote_service;
-#[cfg(test)]
-mod remote_service_tests;
 
 pub use ferryx_vault::{
     browser_sync_keys, cloud_run_secret, cloud_secrets, device_sync, joiner, joiner_cli,
@@ -40,7 +37,6 @@ pub use browser_fill_handler::FerryxBrowserFillHandler;
 pub use browser_fill_proxy::GuiBrowserFillProxy;
 pub use device_sync::VAULT_SYNC_CAPABILITY;
 pub use joiner::{HostJoinReply, JoinError, JoinOutcome};
-pub use remote_lease::VAULT_REMOTE_LEASE_CAPABILITY;
 
 /// The presence boundary a broker generation must use.
 ///

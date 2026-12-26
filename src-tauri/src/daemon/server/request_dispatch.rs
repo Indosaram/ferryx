@@ -3131,17 +3131,6 @@ impl DaemonServer {
                             {
                                 self.vault.restart_after_abort().await;
                             }
-                            // A remote surface died with the drain that preceded the decision. An
-                            // aborted handover returns this generation to serving, so remote mode
-                            // comes back the same way -- and only while nothing else already
-                            // serves the agent socket.
-                            if !self.vault.serves_agent_socket().await {
-                                let _ = Box::pin(crate::vault::remote_service::start_if_remote(
-                                    Arc::clone(&self.vault),
-                                    &self.paired_hosts,
-                                ))
-                                .await;
-                            }
                             #[cfg(all(unix, feature = "local-split-qa", feature = "native-terminal"))]
                             crate::daemon::qa_producers::note_authority_stage("predecessor-aborted", &self.handover_manager).await;
                             let resumed = self

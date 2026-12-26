@@ -353,9 +353,6 @@ async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
             }
             // get_capabilities appends these after the named set, for a machine Control device,
             // on the same predicates.
-            if server.remote_state.machine_services.is_some() && server.remote_state.vault_remote_lease_ready() {
-                capabilities.push(crate::vault::VAULT_REMOTE_LEASE_CAPABILITY);
-            }
             #[cfg(feature = "remote-desktop")]
             if server.remote_state.remote_desktop.is_capable().await {
                 capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY);

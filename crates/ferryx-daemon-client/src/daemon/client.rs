@@ -3191,11 +3191,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
             | Operation::SupervisorRead { .. }
             | Operation::SupervisorControl { .. }
             // An exchange round is idempotent: a merged row is skipped the second time.
-            | Operation::SupervisorPeerMemorySync { .. }
-            // A lease request is never replayed: a lost reply is a refused lease, and the remote
-            // asks again with a fresh request. A revocation page is a read.
-            | Operation::VaultLeaseRequest { .. }
-            | Operation::VaultRevocationPage { .. } => None,
+            | Operation::SupervisorPeerMemorySync { .. } => None,
         };
         let transport_error = |error: crate::paired_host::service::ServiceError| ClientError {
             // A local payload-size rejection happens before writing to the daemon socket, so the

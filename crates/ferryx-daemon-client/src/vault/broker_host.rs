@@ -31,10 +31,6 @@ pub struct VaultBrokerStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<VaultBrokerErrorCode>,
     pub writer_epoch: u64,
-    /// When a remote lease surface stopped itself for a security reason, its stable stop code.
-    /// `None` for normal local-broker status or healthy remote mode.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remote_stop_reason: Option<String>,
 }
 
 impl VaultBrokerStatus {
@@ -45,7 +41,6 @@ impl VaultBrokerStatus {
             ready: false,
             code: Some(VaultBrokerErrorCode::BrokerUnavailable),
             writer_epoch: 0,
-            remote_stop_reason: None,
         }
     }
 }

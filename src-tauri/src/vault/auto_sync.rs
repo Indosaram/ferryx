@@ -177,7 +177,7 @@ async fn status(home: &Path, paired_hosts: Option<&PairedHostService>) -> OwnerR
 }
 
 async fn run_round(vault: &Arc<VaultBrokerSlot>, paired_hosts: &PairedHostService) {
-    if !vault.is_ready() {
+    if !vault.is_ready() || vault.has_holder() {
         return;
     }
     let Some(home) = vault

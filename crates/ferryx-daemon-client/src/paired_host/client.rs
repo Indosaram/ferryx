@@ -250,18 +250,6 @@ pub enum Operation {
     SupervisorPeerMemorySync {
         exchange: serde_json::Value,
     },
-    /// Sealed remote vault lease request (`POST /api/v1/vault/lease`, `vaultRemoteLeaseV1`).
-    VaultLeaseRequest {
-        request: crate::vault::remote_lease::VaultLeaseRequestV1,
-    },
-    /// Revocations a vault-owning master issued after `after`
-    /// (`GET /api/v1/vault/revocations/page`, `vaultRemoteLeaseV1`). `epoch` is the ring identity
-    /// the caller last saw, so a master restart is reported as truncation instead of a silent gap.
-    VaultRevocationPage {
-        after: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        epoch: Option<String>,
-    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -307,10 +295,6 @@ pub enum OperationResult {
     KillProcess(()),
     /// The holder's answer to a supervisor request or observation.
     Supervisor(serde_json::Value),
-    /// Sealed lease grant returned by a vault-owning master (`vaultRemoteLeaseV1`).
-    VaultLeaseGrant(crate::vault::remote_lease::VaultLeaseGrantV1),
-    /// One page of a master's revocation ring (`vaultRemoteLeaseV1`).
-    VaultRevocationPage(crate::vault::remote_lease::RevocationPage),
 }
 
 /// Desktop projection of [m::Repositories]: a registered row carries the desktop
@@ -782,18 +766,6 @@ impl Operation {
                         Some(ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY);
                 }
             }
-            Self::VaultLeaseRequest { .. } => {
-                path = "vault/lease";
-                r.capability = Some(crate::vault::VAULT_REMOTE_LEASE_CAPABILITY);
-            }
-            Self::VaultRevocationPage { after, epoch } => {
-                path = "vault/revocations/page";
-                r.capability = Some(crate::vault::VAULT_REMOTE_LEASE_CAPABILITY);
-                r.query.push(("after".into(), after.to_string()));
-                if let Some(epoch) = epoch {
-                    r.query.push(("epoch".into(), epoch.clone()));
-                }
-            }
             Self::AgentControl { op, .. } => {
                 path = "agent-control/sessions";
                 r.capability = Some(ferryx_agent_control_proto::AGENT_CONTROL_REMOTE_CAPABILITY);
@@ -1207,13 +1179,6 @@ impl Operation {
                     r.bots_capability =
                         Some(ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY);
                 }
-            }
-            Self::VaultLeaseRequest { request } => {
-                r.method = Method::POST;
-                r.body = Some(
-                    serde_json::to_vec(request)
-                        .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
-                );
             }
             Self::SupervisorFence {
                 account,

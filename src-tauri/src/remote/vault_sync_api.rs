@@ -32,6 +32,7 @@ use crate::vault::device_sync::{
     MAX_SYNC_BATCH_BYTES,
 };
 use crate::vault::owner_ipc::OwnerError;
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use crate::vault::VaultBrokerError;
 
 /// Body cap for a join or device command: keys and a name, nothing bulkier.
@@ -148,9 +149,9 @@ pub async fn join_auto(
         Err(DecodeError::PayloadTooLarge) => return failure("PAYLOAD_TOO_LARGE", &id),
         Err(DecodeError::InvalidRequest(_)) => return failure("INVALID_REQUEST", &id),
     };
-    let vault = match state.vault_broker() {
-        Some(vault) => vault,
-        None => return sync_failure(OwnerError::Broker(VaultBrokerError::Unavailable), &id),
+    let vault = match syncing_vault(&state) {
+        Ok(vault) => vault,
+        Err(error) => return sync_failure(error, &id),
     };
     match vault.auto_enroll_paired_device(request).await {
         Ok(result) => response(200, result),
@@ -288,17 +289,27 @@ pub async fn device_remove(
     }
 }
 
+/// The vault slot, unless this machine uses another machine's vault: it must not receive copies.
+fn syncing_vault(
+    state: &RemoteGatewayState,
+) -> Result<Arc<crate::vault::VaultBrokerSlot>, OwnerError> {
+    let vault = state.vault_broker().ok_or(VaultBrokerError::Unavailable)?;
+    if vault.has_holder() {
+        return Err(OwnerError::Ipc(IpcError::new(
+            IpcErrorCode::from_code_str("VAULT_USES_HOLDER"),
+            "this machine uses another machine's vault",
+        )));
+    }
+    Ok(vault)
+}
+
 /// Runs one owner operation through the daemon's `VaultOwnerV1` surface.
 async fn owner_call(
     state: &RemoteGatewayState,
     method: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, OwnerError> {
-    let vault = state
-        .vault_broker()
-        .ok_or(VaultBrokerError::Unavailable)
-        .map_err(OwnerError::from)?;
-    vault
+    syncing_vault(state)?
         .owner(
             uuid::Uuid::new_v4().to_string(),
             serde_json::json!({ "method": method, "params": params }),
