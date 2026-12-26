@@ -10,8 +10,9 @@
 //!   server; each device then uploads its data again under the new key.
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
+use crate::account::browser_sync::SyncMeta;
 use crate::vault::browser_sync_keys::SealedSyncKey;
 
 use super::crypto::SyncKey;
@@ -19,15 +20,124 @@ use super::model::KEYS;
 use super::state::SyncConfig;
 use super::{SyncContext, SyncError};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "camelCase")]
 pub enum EnableOutcome {
     /// This device made the key. Show the recovery secret now; it is not shown again.
+    #[serde(rename_all = "camelCase")]
     Created { recovery_secret: String },
     /// This device got the key from another device's sealed copy, or already had it.
     Joined,
     /// Sync is on but this device has no key yet.
     NeedsKey,
+}
+
+/// Default human-readable name for this machine when enabling sync without an explicit label.
+#[must_use]
+pub fn default_device_name() -> String {
+    let raw = std::env::var("HOSTNAME")
+        .ok()
+        .or_else(|| std::env::var("COMPUTERNAME").ok())
+        .unwrap_or_default();
+    let trimmed: String = raw.trim().chars().take(80).collect();
+    if trimmed.is_empty() {
+        "This device".to_string()
+    } else {
+        trimmed
+    }
+}
+
+/// Attempts silent auto-join ONLY when:
+/// 1. `meta.key_id` is `Some` (the account already has a sync key — never creates one silently),
+/// 2. Either `key_slot` already holds the matching key OR this machine's vault device is approved
+///    and can unseal the server's sealed key copy for `broker.device_id()`.
+///
+/// The caller must already have checked `sync_opt_out == false` and account ownership matching.
+/// Returns `Ok(true)` if sync is now enabled with the matching key, or `Ok(false)` when this
+/// machine must stay in `needsKey`.
+pub fn try_auto_join_key(
+    ctx: &SyncContext,
+    meta: &SyncMeta,
+    account_origin: &str,
+    device_name: &str,
+) -> Result<bool, SyncError> {
+    let Some(current_key_id) = meta.key_id.as_deref() else {
+        return Ok(false);
+    };
+    let state = ctx.state()?;
+    let previous = state.config()?;
+    // Auto-join requires a real vault device identity when unsealing a key copy.
+    let vault_device_id = match ctx.broker.device_id() {
+        Ok(id) if !id.is_empty() => id,
+        _ => {
+            // If we already hold the exact matching key in the local key slot and already have
+            // a device_id, we can still rejoin cleanly; otherwise stay in `needsKey`.
+            let has_local_key = ctx
+                .key_slot
+                .load(&meta.account_id)?
+                .is_some_and(|key| key.key_id() == current_key_id);
+            if !has_local_key || previous.device_id.is_empty() {
+                return Ok(false);
+            }
+            previous.device_id.clone()
+        }
+    };
+
+    let already_has_key = ctx
+        .key_slot
+        .load(&meta.account_id)?
+        .is_some_and(|key| key.key_id() == current_key_id);
+
+    if !already_has_key {
+        let Some(change) = ctx.server.record(KEYS, &vault_device_id)? else {
+            return Ok(false);
+        };
+        let Ok(bytes) = BASE64.decode(change.ciphertext.as_bytes()) else {
+            return Ok(false);
+        };
+        let Ok(sealed) = serde_json::from_slice::<SealedSyncKey>(&bytes) else {
+            return Ok(false);
+        };
+        if sealed.key_id != current_key_id {
+            return Ok(false);
+        }
+        let key = match ctx.broker.unseal(&meta.account_id, &sealed) {
+            Ok(key) => key,
+            Err(_) => return Ok(false),
+        };
+        if key.key_id() != current_key_id {
+            return Ok(false);
+        }
+        ctx.key_slot.store(&meta.account_id, &key)?;
+    }
+
+    if previous.account_id != meta.account_id || previous.key_id != current_key_id {
+        state.forget_server()?;
+    }
+    let cursor = state.config()?.cursor;
+    let name: String = device_name.trim().chars().take(80).collect();
+    let name = if name.is_empty() {
+        default_device_name()
+    } else {
+        name
+    };
+    let config = SyncConfig {
+        enabled: true,
+        account_id: meta.account_id.clone(),
+        account_origin: account_origin.to_string(),
+        key_id: current_key_id.to_string(),
+        cursor,
+        device_id: vault_device_id,
+        device_name: name,
+        last_sync_at: previous.last_sync_at,
+    };
+    state.set_config(&config)?;
+    ctx.server
+        .put_device(&config.device_id, &config.device_name)?;
+    if let Some(shared) = &ctx.shared {
+        let _ = shared.sync_key_id_or_reset(current_key_id)?;
+    }
+    Ok(true)
 }
 
 fn device_id(ctx: &SyncContext, existing: &SyncConfig) -> String {
@@ -89,6 +199,9 @@ pub fn enable(
         ctx.key_slot.store(&meta.account_id, &key)?;
         config.key_id = key.key_id();
         state.set_config(&config)?;
+        if let Some(shared) = &ctx.shared {
+            let _ = shared.sync_key_id_or_reset(&config.key_id)?;
+        }
         ctx.server
             .put_device(&config.device_id, &config.device_name)?;
         return Ok(EnableOutcome::Created {
@@ -99,6 +212,9 @@ pub fn enable(
         if key.key_id() == current {
             config.key_id = current;
             state.set_config(&config)?;
+            if let Some(shared) = &ctx.shared {
+                let _ = shared.sync_key_id_or_reset(&config.key_id)?;
+            }
             ctx.server
                 .put_device(&config.device_id, &config.device_name)?;
             return Ok(EnableOutcome::Joined);
@@ -116,6 +232,9 @@ fn join(
     let current = meta.key_id.clone().ok_or(SyncError::KeyChanged)?;
     config.key_id = current;
     state.set_config(&config)?;
+    if let Some(shared) = &ctx.shared {
+        let _ = shared.sync_key_id_or_reset(&config.key_id)?;
+    }
     ctx.server
         .put_device(&config.device_id, &config.device_name)?;
     Ok(if try_sealed_copy(ctx)? {
@@ -194,6 +313,9 @@ pub fn recover(ctx: &SyncContext, secret: &str) -> Result<(), SyncError> {
         config.key_id = key.key_id();
         state.set_config(&config)?;
     }
+    if let Some(shared) = &ctx.shared {
+        let _ = shared.sync_key_id_or_reset(&key.key_id())?;
+    }
     Ok(())
 }
 
@@ -221,6 +343,9 @@ pub fn reset_key(ctx: &SyncContext) -> Result<String, SyncError> {
         ..state.config()?
     };
     state.set_config(&config)?;
+    if let Some(shared) = &ctx.shared {
+        let _ = shared.sync_key_id_or_reset(&config.key_id)?;
+    }
     Ok(key.recovery_secret())
 }
 
@@ -295,9 +420,12 @@ pub fn follow_key_change(ctx: &SyncContext) -> Result<bool, SyncError> {
         Some(current) if current != config.key_id => {
             state.forget_server()?;
             state.set_config(&SyncConfig {
-                key_id: current,
+                key_id: current.clone(),
                 ..state.config()?
             })?;
+            if let Some(shared) = &ctx.shared {
+                let _ = shared.sync_key_id_or_reset(&current)?;
+            }
             ctx.server
                 .put_device(&config.device_id, &config.device_name)?;
             try_sealed_copy(ctx)

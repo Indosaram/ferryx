@@ -1570,7 +1570,15 @@ pub enum DaemonRequest {
     /// Turns this connection into a one-way stream of desktop-directed remote
     /// events. Without it the gateway (which lives in the daemon) has no way to
     /// reach the GUI, so remote-issued selections are silently dropped.
-    SubscribeRemoteEvents,
+    ///
+    /// `client_capabilities` carries capabilities the attaching desktop app
+    /// supports (such as [`BROWSER_SYNC_CAPABILITY`]). Omitted when empty so
+    /// older daemons still receive `{"type":"subscribeRemoteEvents"}`.
+    #[serde(rename_all = "camelCase")]
+    SubscribeRemoteEvents {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        client_capabilities: Vec<String>,
+    },
     #[serde(rename_all = "camelCase")]
     UpgradeBinary {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1737,6 +1745,18 @@ pub enum DaemonRequest {
     #[serde(rename_all = "camelCase")]
     BrowserProfileHandover {
         profile_id: String,
+    },
+    /// Executes a daemon-owned browser sync operation. Local owner socket only. Gated by
+    /// [`BROWSER_SYNC_CAPABILITY`].
+    #[serde(rename_all = "camelCase")]
+    BrowserSyncCall {
+        op: BrowserSyncOp,
+    },
+    /// Executes a daemon-owned `BrowserLibrary` operation (bookmarks, history, suggestions).
+    /// Local owner socket only. Gated by [`BROWSER_SYNC_CAPABILITY`].
+    #[serde(rename_all = "camelCase")]
+    BrowserLibraryCall {
+        op: BrowserLibraryOp,
     },
     /// Reads a paired host's advertised capabilities (`GET /api/v1/capabilities`).
     ///
@@ -2418,6 +2438,16 @@ pub enum DaemonResponse {
     #[serde(rename_all = "camelCase")]
     BrowserProfileHandoverOk {
         result: ProfileHandoverResult,
+    },
+    /// Answer returned by `BrowserSyncCall`.
+    #[serde(rename_all = "camelCase")]
+    BrowserSyncCallOk {
+        value: serde_json::Value,
+    },
+    /// Answer returned by `BrowserLibraryCall`.
+    #[serde(rename_all = "camelCase")]
+    BrowserLibraryCallOk {
+        value: serde_json::Value,
     },
     #[serde(rename_all = "camelCase")]
     HostCapabilitiesOk {
@@ -6376,6 +6406,95 @@ mod tests {
             DaemonResponse::BrowserProfileHandoverOk {
                 result: ProfileHandoverResult::HandedOver { profile_id, .. }
             } if profile_id == "work"
+        ));
+    }
+
+    #[test]
+    fn browser_sync_v1_requests_responses_and_subscribe_compat_round_trip() {
+        assert_eq!(BROWSER_SYNC_CAPABILITY, "browserSyncV1");
+        assert_ne!(BROWSER_SYNC_CAPABILITY, BROWSER_REGISTRY_CAPABILITY);
+
+        // SubscribeRemoteEvents with empty capabilities matches legacy unit-variant wire bytes.
+        let legacy_sub = DaemonRequest::SubscribeRemoteEvents {
+            client_capabilities: Vec::new(),
+        };
+        let legacy_wire = serde_json::to_string(&legacy_sub).unwrap();
+        assert_eq!(legacy_wire, r#"{"type":"subscribeRemoteEvents"}"#);
+        assert!(matches!(
+            serde_json::from_str::<DaemonRequest>(&legacy_wire).unwrap(),
+            DaemonRequest::SubscribeRemoteEvents {
+                ref client_capabilities
+            } if client_capabilities.is_empty()
+        ));
+
+        // SubscribeRemoteEvents with browserSyncV1 carries clientCapabilities.
+        let aware_sub = DaemonRequest::SubscribeRemoteEvents {
+            client_capabilities: vec![BROWSER_SYNC_CAPABILITY.to_string()],
+        };
+        let aware_wire = serde_json::to_string(&aware_sub).unwrap();
+        assert_eq!(
+            aware_wire,
+            r#"{"type":"subscribeRemoteEvents","clientCapabilities":["browserSyncV1"]}"#
+        );
+        assert!(matches!(
+            serde_json::from_str::<DaemonRequest>(&aware_wire).unwrap(),
+            DaemonRequest::SubscribeRemoteEvents {
+                ref client_capabilities
+            } if client_capabilities == &[BROWSER_SYNC_CAPABILITY.to_string()]
+        ));
+
+        let sync_req = DaemonRequest::BrowserSyncCall {
+            op: BrowserSyncOp::Enable {
+                device_name: "Laptop".into(),
+                show_secret: false,
+                adopt_different_account: false,
+            },
+        };
+        let sync_wire = serde_json::to_string(&sync_req).unwrap();
+        assert!(sync_wire.contains(r#""type":"browserSyncCall""#));
+        assert!(matches!(
+            serde_json::from_str::<DaemonRequest>(&sync_wire).unwrap(),
+            DaemonRequest::BrowserSyncCall {
+                op: BrowserSyncOp::Enable {
+                    ref device_name,
+                    show_secret: false,
+                    adopt_different_account: false,
+                }
+            } if device_name == "Laptop"
+        ));
+
+        let lib_req = DaemonRequest::BrowserLibraryCall {
+            op: BrowserLibraryOp::BookmarkAdd {
+                title: "Docs".into(),
+                url: "https://docs.example/".into(),
+                parent_id: Some("bar".into()),
+            },
+        };
+        let lib_wire = serde_json::to_string(&lib_req).unwrap();
+        assert!(lib_wire.contains(r#""type":"browserLibraryCall""#));
+        assert!(matches!(
+            serde_json::from_str::<DaemonRequest>(&lib_wire).unwrap(),
+            DaemonRequest::BrowserLibraryCall {
+                op: BrowserLibraryOp::BookmarkAdd { ref title, .. }
+            } if title == "Docs"
+        ));
+
+        let sync_ok = DaemonResponse::BrowserSyncCallOk {
+            value: serde_json::json!({ "enabled": true }),
+        };
+        let sync_ok_wire = serde_json::to_string(&sync_ok).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<DaemonResponse>(&sync_ok_wire).unwrap(),
+            DaemonResponse::BrowserSyncCallOk { value } if value["enabled"] == true
+        ));
+
+        let lib_ok = DaemonResponse::BrowserLibraryCallOk {
+            value: serde_json::json!({ "imported": 3 }),
+        };
+        let lib_ok_wire = serde_json::to_string(&lib_ok).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<DaemonResponse>(&lib_ok_wire).unwrap(),
+            DaemonResponse::BrowserLibraryCallOk { value } if value["imported"] == 3
         ));
     }
 }

@@ -10,7 +10,7 @@
 //!
 //! Deletes are explicit tombstones; a record missing locally is never taken as deleted.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::Serialize;
@@ -23,12 +23,18 @@ use crate::vault::browser_sync_keys::SealedSyncKey;
 use super::crypto::{open_record, seal_record, SyncKey};
 use super::merge::{bookmark_records, merge_bookmarks, merge_history_url, merge_setting};
 use super::model::{
-    BookmarkRecord, HistoryRecord, SettingRecord, TabsRecord, BOOKMARKS, HISTORY,
-    HISTORY_RETENTION_MS, HISTORY_UPLOAD_LIMIT, KEYS, SETTINGS, SYNCED_SETTING_KEYS, TABS,
+    sanitize_spaces, BookmarkRecord, HistoryRecord, SettingRecord, SharedBrowserState,
+    SharedFolderRecord, SharedProfileRecord, SharedSpaceRecord, SharedSyncBatch, SharedTabRecord,
+    SharedTabSection, TabEntry, TabSpace, TabsRecord, BOOKMARKS, DEFAULT_SPACE_ID, FOLDERS,
+    HISTORY, HISTORY_RETENTION_MS, HISTORY_UPLOAD_LIMIT, KEYS, OFFLINE_FULL_PULL_THRESHOLD_MS,
+    PRIVATE_PROFILE_ID, PROFILES, SETTINGS, SHARED_TABS, SPACES, SYNCED_SETTING_KEYS, TABS,
 };
+use super::shared_merge::project_shared_browser;
 use super::state::{SyncConfig, SyncState};
 use super::transport::WriteFailure;
-use super::{now_ms, SyncContext, SyncError, SyncReport};
+use super::{
+    now_ms, DaemonSyncMirrorEntry, SharedSyncBackend, SyncContext, SyncError, SyncReport,
+};
 
 const FEED_PAGE: usize = 500;
 const MAX_ATTEMPTS: usize = 4;
@@ -69,6 +75,20 @@ fn unfill(device_id: &str, local: &str) -> String {
     }
 }
 
+/// Whether `collection` is stored in the daemon-only cursor and `sync_mirror` inside
+/// `registry.sqlite` (as opposed to the legacy `state.sqlite` mirror shared with older apps).
+#[must_use]
+pub fn is_daemon_collection(collection: &str) -> bool {
+    !matches!(collection, BOOKMARKS | HISTORY | SETTINGS | TABS | KEYS)
+}
+
+fn is_known_collection(collection: &str, extra_known: &BTreeSet<String>) -> bool {
+    matches!(
+        collection,
+        BOOKMARKS | HISTORY | SETTINGS | TABS | KEYS | PROFILES | SPACES | FOLDERS | SHARED_TABS
+    ) || extra_known.contains(collection)
+}
+
 struct MirrorEntry {
     collection: String,
     id: String,
@@ -83,8 +103,25 @@ struct Pulled {
     ranges: Vec<ClearedRange>,
     settings: Vec<SettingRecord>,
     tabs: Vec<TabsRecord>,
+    shared: SharedSyncBatch,
+    extra_records: Vec<(String, String, i64, Vec<u8>)>,
     mirrors: Vec<MirrorEntry>,
+    daemon_mirrors: Vec<DaemonSyncMirrorEntry>,
+    unseen_collections: BTreeMap<String, i64>,
+    replayed_collections: Vec<String>,
+    stale_offline_last_sync: Option<i64>,
     cursor: i64,
+}
+
+/// Returns the highest feed cursor already committed across `state.sqlite` and `registry.sqlite`
+/// (used by the long-poll loop when parking `GET /changes?since=...&waitMs=...`).
+pub fn current_feed_cursor(ctx: &SyncContext) -> Result<i64, SyncError> {
+    let state_cursor = ctx.state()?.config()?.cursor;
+    let daemon_cursor = match &ctx.shared {
+        Some(shared) => shared.load_daemon_sync_meta()?.daemon_cursor,
+        None => 0,
+    };
+    Ok(state_cursor.max(daemon_cursor))
 }
 
 /// Loads the config and key and checks the account still uses that key.
@@ -117,6 +154,11 @@ fn prepare(ctx: &SyncContext, state: &SyncState) -> Result<(SyncConfig, SyncKey)
 pub fn sync_once(ctx: &SyncContext) -> Result<SyncReport, SyncError> {
     let state = ctx.state()?;
     let (config, key) = prepare(ctx, &state)?;
+    if let Some(shared) = &ctx.shared {
+        // Key rotation / keyId change clears the daemon-only cursor and mirror so every local
+        // shared record re-uploads under the new key.
+        let _ = shared.sync_key_id_or_reset(&config.key_id)?;
+    }
     ctx.server
         .put_device(&config.device_id, &config.device_name)?;
     let mut report = SyncReport::default();
@@ -124,13 +166,40 @@ pub fn sync_once(ctx: &SyncContext) -> Result<SyncReport, SyncError> {
     loop {
         attempt += 1;
         let pulled = pull(ctx, &state, &key, &mut report)?;
-        let (mirrors, cursor) = apply(ctx, &state, &config, pulled, &mut report)?;
-        commit_pulled(&state, mirrors, cursor)?;
-        match push(ctx, &state, &config, &key, &mut report) {
+        let applied = apply(ctx, &state, &config, pulled, &mut report)?;
+        commit_pulled(&state, applied.mirrors, applied.cursor)?;
+        if let Some(shared) = &ctx.shared {
+            shared.commit_daemon_pull(
+                &applied.daemon_mirrors,
+                applied.cursor,
+                &applied.unseen_collections,
+                &applied.replayed_collections,
+            )?;
+        }
+        // Keep writing the per-device `tabs` record for one release so older devices keep seeing
+        // this machine's open spaces and tabs alongside the new shared collections.
+        if let Some(shared) = &ctx.shared {
+            sync_legacy_tabs_from_shared(shared.as_ref(), &state, &config)?;
+        }
+        match push(
+            ctx,
+            &state,
+            &config,
+            &key,
+            applied.stale_outbound.as_ref(),
+            &mut report,
+        ) {
             Ok(()) => break,
             Err(WriteFailure::Conflict(conflicts)) if attempt < MAX_ATTEMPTS => {
                 report.conflicts_retried += 1;
+                let now = now_ms();
                 for (collection, id, version) in conflicts {
+                    if is_daemon_collection(&collection) {
+                        if let Some(shared) = &ctx.shared {
+                            shared.set_mirror(&collection, &id, version, "", now)?;
+                            continue;
+                        }
+                    }
                     state.set_mirror(&collection, &id, version, "")?;
                 }
             }
@@ -140,15 +209,22 @@ pub fn sync_once(ctx: &SyncContext) -> Result<SyncReport, SyncError> {
     }
     share_key(ctx, &state, &config, &key, &mut report);
     // History markers past the upload window can no longer reach another device.
-    let horizon = now_ms().saturating_sub(HISTORY_RETENTION_MS);
+    let now = now_ms();
+    let horizon = now.saturating_sub(HISTORY_RETENTION_MS);
     if let Err(error) = ctx
         .library
         .with_history(|history| history.prune_sync_markers(horizon))
     {
         tracing::warn!(%error, "could not prune old history sync markers");
     }
+    if let Some(shared) = &ctx.shared {
+        if let Err(error) = shared.prune_expired_tombstones(now) {
+            tracing::warn!(%error, "could not prune expired shared browser tombstones");
+        }
+        shared.record_daemon_sync_time(now)?;
+    }
     let mut config = state.config()?;
-    config.last_sync_at = Some(now_ms());
+    config.last_sync_at = Some(now);
     state.set_config(&config)?;
     state.set_last_error(None)?;
     Ok(report)
@@ -162,13 +238,94 @@ fn pull(
 ) -> Result<Pulled, SyncError> {
     let mut pulled = Pulled::default();
     let config = state.config()?;
-    let mut cursor = config.cursor;
+    let state_cursor = config.cursor;
+
+    let (daemon_cursor, extra_known, replayed_set, stale_offline_last_sync, mut cursor) =
+        if let Some(shared) = &ctx.shared {
+            let daemon_meta = shared.load_daemon_sync_meta()?;
+            let extra_known: BTreeSet<String> =
+                shared.extra_known_collections().into_iter().collect();
+            let mut replayed = Vec::new();
+            let mut replayed_set = BTreeSet::new();
+            let mut min_unseen_since: Option<i64> = None;
+            for (collection, first_seq) in &daemon_meta.unseen_collection_seq {
+                if is_known_collection(collection, &extra_known) {
+                    replayed.push(collection.clone());
+                    replayed_set.insert(collection.clone());
+                    let since = first_seq.saturating_sub(1);
+                    min_unseen_since = Some(min_unseen_since.map_or(since, |m| m.min(since)));
+                }
+            }
+            pulled.replayed_collections = replayed;
+            let stale_last = daemon_meta
+                .last_sync_at
+                .filter(|last| now_ms().saturating_sub(*last) > OFFLINE_FULL_PULL_THRESHOLD_MS);
+            pulled.stale_offline_last_sync = stale_last;
+            let effective_daemon_since = if stale_last.is_some() {
+                0
+            } else if let Some(replay_since) = min_unseen_since {
+                daemon_meta.daemon_cursor.min(replay_since)
+            } else {
+                daemon_meta.daemon_cursor
+            };
+            let fetch_since = state_cursor.min(effective_daemon_since);
+            (
+                daemon_meta.daemon_cursor,
+                extra_known,
+                replayed_set,
+                stale_last,
+                fetch_since,
+            )
+        } else {
+            (0, BTreeSet::new(), BTreeSet::new(), None, state_cursor)
+        };
+
     loop {
         let page = ctx.server.changes(cursor, FEED_PAGE)?;
         for change in &page.changes {
+            if !is_known_collection(&change.collection, &extra_known) {
+                // Unknown collection from a newer build: advance the cursor past it so long-poll
+                // does not spin forever, and remember its earliest unseen `seq` for replay once a
+                // future build learns this collection.
+                if ctx.shared.is_some() {
+                    pulled
+                        .unseen_collections
+                        .entry(change.collection.clone())
+                        .and_modify(|existing| *existing = (*existing).min(change.seq))
+                        .or_insert(change.seq);
+                }
+                tracing::debug!(
+                    collection = %change.collection,
+                    seq = change.seq,
+                    "deferring unknown sync collection"
+                );
+                continue;
+            }
+            if is_daemon_collection(&change.collection) {
+                if ctx.shared.is_none() {
+                    continue;
+                }
+                let should_process = stale_offline_last_sync.is_some()
+                    || change.seq > daemon_cursor
+                    || replayed_set.contains(change.collection.as_str());
+                if !should_process {
+                    continue;
+                }
+            } else {
+                let should_process =
+                    change.seq > state_cursor || replayed_set.contains(change.collection.as_str());
+                if !should_process {
+                    continue;
+                }
+            }
             report.pulled += 1;
-            if let Err(error) = take(key, &config, change, &mut pulled) {
-                tracing::warn!(collection = %change.collection, id = %change.id, %error, "skipping an unreadable sync record");
+            if let Err(error) = take(key, &config, change, &extra_known, &mut pulled) {
+                tracing::warn!(
+                    collection = %change.collection,
+                    seq = change.seq,
+                    %error,
+                    "skipping an unreadable sync record"
+                );
                 report.undecryptable += 1;
             }
         }
@@ -177,7 +334,7 @@ fn pull(
             break;
         }
     }
-    pulled.cursor = cursor;
+    pulled.cursor = cursor.max(state_cursor).max(daemon_cursor);
     Ok(pulled)
 }
 
@@ -204,6 +361,7 @@ fn take(
     key: &SyncKey,
     config: &SyncConfig,
     change: &SyncChange,
+    extra_known: &BTreeSet<String>,
     pulled: &mut Pulled,
 ) -> Result<(), SyncError> {
     let blob = BASE64
@@ -221,6 +379,60 @@ fn take(
     }
     let plaintext = open_record(key, &change.collection, &change.id, change.version, &blob)
         .map_err(SyncError::local)?;
+    if is_daemon_collection(&change.collection) {
+        let canonical = match change.collection.as_str() {
+            PROFILES => {
+                let record: SharedProfileRecord =
+                    serde_json::from_slice(&plaintext).map_err(SyncError::local)?;
+                check_id(&record.profile_id, change)?;
+                let canonical = encode(&record)?;
+                pulled.shared.profiles.push(record);
+                canonical
+            }
+            SPACES => {
+                let record: SharedSpaceRecord =
+                    serde_json::from_slice(&plaintext).map_err(SyncError::local)?;
+                check_id(&record.space_id, change)?;
+                let canonical = encode(&record)?;
+                pulled.shared.spaces.push(record);
+                canonical
+            }
+            FOLDERS => {
+                let record: SharedFolderRecord =
+                    serde_json::from_slice(&plaintext).map_err(SyncError::local)?;
+                check_id(&record.folder_id, change)?;
+                let canonical = encode(&record)?;
+                pulled.shared.folders.push(record);
+                canonical
+            }
+            SHARED_TABS => {
+                let record: SharedTabRecord =
+                    serde_json::from_slice(&plaintext).map_err(SyncError::local)?;
+                check_id(&record.tab_id, change)?;
+                let canonical = encode(&record)?;
+                pulled.shared.tabs.push(record);
+                canonical
+            }
+            other if extra_known.contains(other) => {
+                pulled.extra_records.push((
+                    change.collection.clone(),
+                    change.id.clone(),
+                    change.version,
+                    plaintext.clone(),
+                ));
+                plaintext
+            }
+            other => return Err(SyncError::Local(format!("unknown collection {other}"))),
+        };
+        pulled.daemon_mirrors.push(DaemonSyncMirrorEntry {
+            collection: change.collection.clone(),
+            record_id: change.id.clone(),
+            version: change.version,
+            hash: hash(&canonical),
+            updated_at: now_ms(),
+        });
+        return Ok(());
+    }
     let canonical = match change.collection.as_str() {
         BOOKMARKS => {
             let record: BookmarkRecord =
@@ -285,13 +497,22 @@ fn check_id(id: &str, change: &SyncChange) -> Result<(), SyncError> {
     }
 }
 
+struct Applied {
+    mirrors: Vec<MirrorEntry>,
+    daemon_mirrors: Vec<DaemonSyncMirrorEntry>,
+    unseen_collections: BTreeMap<String, i64>,
+    replayed_collections: Vec<String>,
+    stale_outbound: Option<SharedSyncBatch>,
+    cursor: i64,
+}
+
 fn apply(
     ctx: &SyncContext,
     state: &SyncState,
     config: &SyncConfig,
     pulled: Pulled,
     report: &mut SyncReport,
-) -> Result<(Vec<MirrorEntry>, i64), SyncError> {
+) -> Result<Applied, SyncError> {
     let me = config.device_id.as_str();
     let now = now_ms();
     if !pulled.bookmarks.is_empty() {
@@ -361,11 +582,112 @@ fn apply(
     for remote in &pulled.tabs {
         report.tabs_changed |= state.put_remote_tabs(remote)?;
     }
-    Ok((pulled.mirrors, pulled.cursor))
+
+    let mut stale_outbound = None;
+    if let Some(shared) = &ctx.shared {
+        if let Some(last_sync_at) = pulled.stale_offline_last_sync {
+            let mut full_remote = SharedBrowserState::default();
+            for record in pulled.shared.profiles {
+                full_remote
+                    .profiles
+                    .insert(record.profile_id.clone(), record);
+            }
+            for record in pulled.shared.spaces {
+                full_remote.spaces.insert(record.space_id.clone(), record);
+            }
+            for record in pulled.shared.folders {
+                full_remote.folders.insert(record.folder_id.clone(), record);
+            }
+            for record in pulled.shared.tabs {
+                full_remote.tabs.insert(record.tab_id.clone(), record);
+            }
+            let (changed, outbound) =
+                shared.reconcile_stale_offline_pull(&full_remote, last_sync_at, now)?;
+            report.shared_changed |= changed;
+            report.tabs_changed |= changed;
+            stale_outbound = Some(outbound);
+        } else if !pulled.shared.is_empty() {
+            let changed = shared.merge_remote_batch(&pulled.shared, now)?;
+            report.shared_changed |= changed;
+            report.tabs_changed |= changed;
+        }
+        for (collection, id, version, plaintext) in pulled.extra_records {
+            let _ = shared.apply_extra_record(&collection, &id, version, &plaintext)?;
+        }
+    }
+
+    Ok(Applied {
+        mirrors: pulled.mirrors,
+        daemon_mirrors: pulled.daemon_mirrors,
+        unseen_collections: pulled.unseen_collections,
+        replayed_collections: pulled.replayed_collections,
+        stale_outbound,
+        cursor: pulled.cursor,
+    })
 }
 
-/// Every local record as `(collection, id, canonical plaintext)`.
-fn local_records(
+/// Keeps the legacy per-device `tabs` record in `state.sqlite` in sync with `registry.sqlite`
+/// for one release whenever the shared registry contains tabs or custom spaces.
+fn sync_legacy_tabs_from_shared(
+    shared: &dyn SharedSyncBackend,
+    state: &SyncState,
+    config: &SyncConfig,
+) -> Result<(), SyncError> {
+    let shared_state = shared.read_shared_state()?;
+    let has_shared_content = !shared_state.tabs.is_empty()
+        || shared_state
+            .spaces
+            .keys()
+            .any(|space_id| space_id != DEFAULT_SPACE_ID);
+    if !has_shared_content {
+        return Ok(());
+    }
+    let projected = project_shared_browser(&shared_state);
+    let spaces: Vec<TabSpace> = projected
+        .spaces
+        .iter()
+        .map(|space| {
+            let tabs = projected
+                .tabs
+                .iter()
+                .filter(|tab| tab.space_id == space.space_id)
+                .map(|tab| TabEntry {
+                    url: tab.url.clone(),
+                    title: tab.title.clone(),
+                    section: match tab.section {
+                        SharedTabSection::Favorite => "favorite".into(),
+                        SharedTabSection::Pinned => "pinned".into(),
+                        SharedTabSection::Today => "today".into(),
+                    },
+                })
+                .collect();
+            TabSpace {
+                id: space.space_id.clone(),
+                name: space.name.clone(),
+                color: space.color.clone(),
+                icon: space.icon.clone(),
+                tabs,
+            }
+        })
+        .collect();
+    let updated_at = projected
+        .tabs
+        .iter()
+        .map(|tab| tab.placement_stamp.wall_ms.max(tab.content_stamp.wall_ms))
+        .max()
+        .unwrap_or_else(now_ms);
+    let _ = state.publish_own_tabs(&TabsRecord {
+        device_id: config.device_id.clone(),
+        device_name: config.device_name.clone(),
+        updated_at,
+        spaces: sanitize_spaces(spaces),
+        deleted: false,
+    })?;
+    Ok(())
+}
+
+/// Every local legacy record as `(collection, id, canonical plaintext)`.
+fn local_legacy_records(
     ctx: &SyncContext,
     state: &SyncState,
     config: &SyncConfig,
@@ -432,15 +754,93 @@ fn local_records(
     Ok(out)
 }
 
+/// Every local shared browser record (`profiles`, `spaces`, `folders`, `sharedTabs`) from
+/// `registry.sqlite`, skipping private data.
+fn local_shared_records(
+    shared: &dyn SharedSyncBackend,
+    stale_outbound: Option<&SharedSyncBatch>,
+) -> Result<Vec<(String, String, Vec<u8>)>, SyncError> {
+    let mut out = Vec::new();
+    let is_private = |profile_id: &str| profile_id.trim().eq_ignore_ascii_case(PRIVATE_PROFILE_ID);
+
+    if let Some(batch) = stale_outbound {
+        for record in &batch.profiles {
+            if !is_private(&record.profile_id) {
+                out.push((
+                    PROFILES.to_string(),
+                    record.profile_id.clone(),
+                    encode(record)?,
+                ));
+            }
+        }
+        for record in &batch.spaces {
+            if !is_private(&record.profile_id) {
+                out.push((SPACES.to_string(), record.space_id.clone(), encode(record)?));
+            }
+        }
+        for record in &batch.folders {
+            out.push((
+                FOLDERS.to_string(),
+                record.folder_id.clone(),
+                encode(record)?,
+            ));
+        }
+        for record in &batch.tabs {
+            if !is_private(&record.profile_id) {
+                out.push((
+                    SHARED_TABS.to_string(),
+                    record.tab_id.clone(),
+                    encode(record)?,
+                ));
+            }
+        }
+        return Ok(out);
+    }
+
+    let state = shared.read_shared_state()?;
+    for record in state.profiles.values() {
+        if !is_private(&record.profile_id) {
+            out.push((
+                PROFILES.to_string(),
+                record.profile_id.clone(),
+                encode(record)?,
+            ));
+        }
+    }
+    for record in state.spaces.values() {
+        if !is_private(&record.profile_id) {
+            out.push((SPACES.to_string(), record.space_id.clone(), encode(record)?));
+        }
+    }
+    for record in state.folders.values() {
+        out.push((
+            FOLDERS.to_string(),
+            record.folder_id.clone(),
+            encode(record)?,
+        ));
+    }
+    for record in state.tabs.values() {
+        if !is_private(&record.profile_id) {
+            out.push((
+                SHARED_TABS.to_string(),
+                record.tab_id.clone(),
+                encode(record)?,
+            ));
+        }
+    }
+    Ok(out)
+}
+
 fn push(
     ctx: &SyncContext,
     state: &SyncState,
     config: &SyncConfig,
     key: &SyncKey,
+    stale_outbound: Option<&SharedSyncBatch>,
     report: &mut SyncReport,
 ) -> Result<(), WriteFailure> {
     let mut pending: Vec<(SyncWrite, String)> = Vec::new();
-    for (collection, id, plaintext) in local_records(ctx, state, config)? {
+    for (collection, id, plaintext) in local_legacy_records(ctx, state, config)? {
         let digest = hash(&plaintext);
         let (version, known) = state
             .mirror(&collection, &id)?
@@ -458,6 +858,27 @@ fn push(
             },
             digest,
         ));
+    }
+    if let Some(shared) = &ctx.shared {
+        for (collection, id, plaintext) in local_shared_records(shared.as_ref(), stale_outbound)? {
+            let digest = hash(&plaintext);
+            let (version, known) = shared
+                .get_mirror(&collection, &id)?
+                .unwrap_or((0, String::new()));
+            if known == digest {
+                continue;
+            }
+            let ciphertext = seal_record(key, &collection, &id, version + 1, &plaintext);
+            pending.push((
+                SyncWrite {
+                    collection,
+                    id,
+                    expected_version: version,
+                    ciphertext: BASE64.encode(ciphertext),
+                },
+                digest,
+            ));
+        }
     }
     write_all(ctx, state, &config.key_id, pending, report)
 }
@@ -494,11 +915,25 @@ fn write_all(
             records: chunk.into_iter().map(|(write, _)| write).collect(),
         };
         let result = ctx.server.write(key_id, &request)?;
+        let now = now_ms();
         for written in result.written {
             let digest = digests
                 .get(&(written.collection.clone(), written.id.clone()))
                 .cloned()
                 .unwrap_or_default();
+            if is_daemon_collection(&written.collection) {
+                if let Some(shared) = &ctx.shared {
+                    shared.set_mirror(
+                        &written.collection,
+                        &written.id,
+                        written.version,
+                        &digest,
+                        now,
+                    )?;
+                    report.uploaded += 1;
+                    continue;
+                }
+            }
             state.set_mirror(&written.collection, &written.id, written.version, &digest)?;
             report.uploaded += 1;
         }
@@ -730,6 +1165,7 @@ mod tests {
             server,
             broker: Arc::new(NoopBroker),
             key_slot: Arc::new(FixedKeySlot(key)),
+            shared: None,
         };
 
         // Simulate an apply() failure when committing pulled settings into local SQLite state.
@@ -772,5 +1208,208 @@ mod tests {
             state.mirror(SETTINGS, "homePage").unwrap(),
             Some((1, _))
         ));
+    }
+
+    #[test]
+    fn pull_does_not_advance_daemon_cursor_or_mirror_when_shared_merge_fails() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Mutex;
+
+        use super::super::model::{HlcStamp, SharedTabRecord, SharedTabSection};
+        use super::super::DaemonSyncMeta;
+
+        struct FailingSharedBackend {
+            fail_merge: AtomicBool,
+            meta: Mutex<DaemonSyncMeta>,
+            mirrors: Mutex<BTreeMap<(String, String), (i64, String)>>,
+            state: Mutex<SharedBrowserState>,
+        }
+
+        impl SharedSyncBackend for FailingSharedBackend {
+            fn load_daemon_sync_meta(&self) -> Result<DaemonSyncMeta, SyncError> {
+                Ok(self.meta.lock().unwrap().clone())
+            }
+            fn sync_key_id_or_reset(&self, key_id: &str) -> Result<bool, SyncError> {
+                let mut meta = self.meta.lock().unwrap();
+                if meta.daemon_key_id.as_deref() == Some(key_id) {
+                    return Ok(false);
+                }
+                meta.daemon_key_id = Some(key_id.to_string());
+                meta.daemon_cursor = 0;
+                meta.unseen_collection_seq.clear();
+                self.mirrors.lock().unwrap().clear();
+                Ok(true)
+            }
+            fn get_mirror(&self, collection: &str, id: &str) -> Result<Option<(i64, String)>, SyncError> {
+                Ok(self
+                    .mirrors
+                    .lock()
+                    .unwrap()
+                    .get(&(collection.to_string(), id.to_string()))
+                    .cloned())
+            }
+            fn set_mirror(
+                &self,
+                collection: &str,
+                id: &str,
+                version: i64,
+                hash: &str,
+                _updated_at: i64,
+            ) -> Result<(), SyncError> {
+                self.mirrors
+                    .lock()
+                    .unwrap()
+                    .insert((collection.to_string(), id.to_string()), (version, hash.to_string()));
+                Ok(())
+            }
+            fn commit_daemon_pull(
+                &self,
+                mirrors: &[DaemonSyncMirrorEntry],
+                new_cursor: i64,
+                newly_unseen: &BTreeMap<String, i64>,
+                replayed: &[String],
+            ) -> Result<(), SyncError> {
+                let mut m = self.mirrors.lock().unwrap();
+                for entry in mirrors {
+                    m.insert(
+                        (entry.collection.clone(), entry.record_id.clone()),
+                        (entry.version, entry.hash.clone()),
+                    );
+                }
+                let mut meta = self.meta.lock().unwrap();
+                meta.daemon_cursor = meta.daemon_cursor.max(new_cursor);
+                for (col, seq) in newly_unseen {
+                    meta.unseen_collection_seq
+                        .entry(col.clone())
+                        .and_modify(|existing| *existing = (*existing).min(*seq))
+                        .or_insert(*seq);
+                }
+                for col in replayed {
+                    meta.unseen_collection_seq.remove(col);
+                }
+                Ok(())
+            }
+            fn record_daemon_sync_time(&self, synced_at_ms: i64) -> Result<(), SyncError> {
+                self.meta.lock().unwrap().last_sync_at = Some(synced_at_ms);
+                Ok(())
+            }
+            fn read_shared_state(&self) -> Result<SharedBrowserState, SyncError> {
+                Ok(self.state.lock().unwrap().clone())
+            }
+            fn merge_remote_batch(
+                &self,
+                batch: &SharedSyncBatch,
+                _now_ms: i64,
+            ) -> Result<bool, SyncError> {
+                if self.fail_merge.load(Ordering::Acquire) {
+                    return Err(SyncError::Local("simulated shared merge failure".into()));
+                }
+                let mut st = self.state.lock().unwrap();
+                for tab in &batch.tabs {
+                    st.tabs.insert(tab.tab_id.clone(), tab.clone());
+                }
+                Ok(!batch.is_empty())
+            }
+            fn reconcile_stale_offline_pull(
+                &self,
+                _remote: &SharedBrowserState,
+                _last_sync_at: i64,
+                _now_ms: i64,
+            ) -> Result<(bool, SharedSyncBatch), SyncError> {
+                Ok((false, SharedSyncBatch::default()))
+            }
+            fn prune_expired_tombstones(&self, _now_ms: i64) -> Result<usize, SyncError> {
+                Ok(0)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = SyncKey::generate();
+        let key_id = key.key_id();
+        let account_id = "acct-shared-fail".to_string();
+
+        let state = SyncState::open(&SyncState::default_path(dir.path())).unwrap();
+        state
+            .set_config(&SyncConfig {
+                enabled: true,
+                account_id: account_id.clone(),
+                account_origin: "https://account.test".into(),
+                key_id: key_id.clone(),
+                cursor: 0,
+                device_id: "local-dev".into(),
+                device_name: "Local".into(),
+                last_sync_at: None,
+            })
+            .unwrap();
+
+        let stamp = HlcStamp::new(1_000, 0, "remote-dev");
+        let tab = SharedTabRecord {
+            tab_id: "tab-crash-test".into(),
+            space_id: DEFAULT_SPACE_ID.into(),
+            profile_id: "default".into(),
+            section: SharedTabSection::Today,
+            folder_id: None,
+            rank: "V".into(),
+            url: "https://crash-safe.example/".into(),
+            title: "Crash Safe".into(),
+            favicon_url: None,
+            engine_hint: None,
+            origin_machine_id: "remote-dev".into(),
+            origin_workspace_key: None,
+            created_at: 1_000,
+            placement_stamp: stamp.clone(),
+            content_stamp: stamp,
+            closed_stamp: None,
+            page_state: None,
+            extra: BTreeMap::new(),
+        };
+        let plaintext = encode(&tab).unwrap();
+        let ciphertext = BASE64.encode(seal_record(&key, SHARED_TABS, "tab-crash-test", 1, &plaintext));
+        let server = Arc::new(StaticServer {
+            account_id,
+            key_id,
+            changes: vec![SyncChange {
+                collection: SHARED_TABS.into(),
+                id: "tab-crash-test".into(),
+                version: 1,
+                seq: 15,
+                ciphertext,
+            }],
+            cursor: 15,
+        });
+        let backend = Arc::new(FailingSharedBackend {
+            fail_merge: AtomicBool::new(true),
+            meta: Mutex::new(DaemonSyncMeta::default()),
+            mirrors: Mutex::new(BTreeMap::new()),
+            state: Mutex::new(SharedBrowserState::default()),
+        });
+        let ctx = SyncContext {
+            data_dir: dir.path().to_path_buf(),
+            library: Arc::new(BrowserLibrary::new(dir.path())),
+            server,
+            broker: Arc::new(NoopBroker),
+            key_slot: Arc::new(FixedKeySlot(key)),
+            shared: Some(backend.clone()),
+        };
+
+        let err = sync_once(&ctx).unwrap_err();
+        assert!(matches!(err, SyncError::Local(ref msg) if msg.contains("simulated shared merge failure")));
+        assert_eq!(backend.load_daemon_sync_meta().unwrap().daemon_cursor, 0);
+        assert_eq!(backend.get_mirror(SHARED_TABS, "tab-crash-test").unwrap(), None);
+
+        backend.fail_merge.store(false, Ordering::Release);
+        let report = sync_once(&ctx).unwrap();
+        assert!(report.shared_changed);
+        assert!(report.tabs_changed);
+        assert_eq!(backend.load_daemon_sync_meta().unwrap().daemon_cursor, 15);
+        assert!(backend
+            .get_mirror(SHARED_TABS, "tab-crash-test")
+            .unwrap()
+            .is_some());
+        assert!(backend
+            .read_shared_state()
+            .unwrap()
+            .tabs
+            .contains_key("tab-crash-test"));
     }
 }

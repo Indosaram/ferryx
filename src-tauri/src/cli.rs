@@ -4,6 +4,7 @@ use std::sync::Arc;
 pub mod agent_hook;
 pub mod api_catalog;
 pub mod ask;
+pub mod browser_sync;
 pub mod crash_report;
 pub mod dispatch;
 pub mod exec;
@@ -42,6 +43,9 @@ pub fn run_mcp_cli(args: &[String]) -> i32 {
 }
 
 pub use billing::AccountCliError;
+pub use browser_sync::{
+    parse_browser_sync_cli, run_browser_sync_cli, BrowserSyncCliCommand, BROWSER_SYNC_CLI_USAGE,
+};
 pub use direct_trust::{
     parse_direct_trust_cli, run_direct_trust_cli, DirectTrustCliCommand, DIRECT_TRUST_USAGE,
 };
@@ -510,6 +514,9 @@ where
     *CLI_POSTCONDITION.lock() = take_postcondition_options(&mut args)?;
     if args.get(2).is_some_and(|arg| arg == "controllers") {
         return Err(BROWSER_CONTROLLERS_ROUTE.into());
+    }
+    if args.get(2).is_some_and(|arg| arg == "sync") {
+        return Err(browser_sync::BROWSER_SYNC_ROUTE.into());
     }
     if args
         .get(2)

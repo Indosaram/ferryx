@@ -1,15 +1,19 @@
-//! Tauri commands for the browser library: bookmarks, history and omnibox suggestions. The
-//! stores live under the app data dir (`FERRYX_DATA_DIR` when an isolated instance sets it), so
-//! an isolated profile never sees the real history. Every store call runs on a blocking thread.
+//! Tauri commands for the browser library: bookmarks, history and omnibox suggestions.
 //!
-//! Emits `browser_library_changed` with `{ kind: "bookmarks" | "history" }` after a change so
-//! every window refreshes its view.
+//! When the connected daemon advertises `browserSyncV1`, all 15 commands (plus live history visit
+//! recording) forward directly to the daemon-owned `BrowserLibrary` via `BrowserLibraryCall`, and
+//! the daemon emits `browser_library_changed` over `SubscribeRemoteEvents`.
+//!
+//! When talking to an older daemon without `browserSyncV1`, every command falls back cleanly to
+//! the local `BrowserLibrary` under the app data dir (`FERRYX_DATA_DIR` when isolated).
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::browser::library::bookmarks::{
     Bookmark, BookmarkError, BookmarkFolder, BookmarkTree, ImportedBookmark, LoadOutcome, BAR_ROOT,
@@ -18,6 +22,8 @@ use crate::browser::library::history::{HistoryEntry, ImportedVisit};
 use crate::browser::library::recorder::{HistoryRecorder, RecordAction};
 use crate::browser::library::{suggest, BrowserLibrary};
 use crate::browser::BrowserState;
+use crate::daemon::client::DaemonClient;
+use crate::daemon::protocol::BrowserLibraryOp;
 use crate::ipc::error::{IpcError, IpcErrorCode};
 
 pub const BROWSER_LIBRARY_CHANGED_EVENT: &str = "browser_library_changed";
@@ -66,6 +72,30 @@ pub(crate) fn library<R: tauri::Runtime>(
     ))
 }
 
+/// Tries forwarding a library operation to the daemon when it supports `browserSyncV1`.
+/// Returns `None` when no daemon client is managed or the daemon predates `browserSyncV1`.
+async fn try_daemon_library<R: tauri::Runtime, T: DeserializeOwned>(
+    app: &AppHandle<R>,
+    op: BrowserLibraryOp,
+) -> Option<Result<T, IpcError>> {
+    let client = app.try_state::<Arc<DaemonClient>>()?.inner().clone();
+    match client.browser_library_call(op).await {
+        Ok(value) => {
+            crate::ipc::browser_sync::set_daemon_browser_sync_active(true);
+            Some(
+                serde_json::from_value(value).map_err(|error| {
+                    IpcError::internal(format!("unexpected daemon browser library reply: {error}"))
+                }),
+            )
+        }
+        Err(error) if error.code == IpcErrorCode::DaemonUpgradeRequired => {
+            crate::ipc::browser_sync::set_daemon_browser_sync_active(false);
+            None
+        }
+        Err(error) => Some(Err(error)),
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 enum LibraryChange {
@@ -78,21 +108,57 @@ fn notify<R: tauri::Runtime>(app: &AppHandle<R>, change: LibraryChange) {
     crate::ipc::browser_sync::poke();
 }
 
-/// Tells every window that an import changed bookmarks and history.
+/// Tells every window (and the daemon, when it owns `BrowserLibrary`) that an import changed
+/// bookmarks and history.
 pub(crate) fn notify_imported<R: tauri::Runtime>(app: &AppHandle<R>) {
+    if let Some(client) = app.try_state::<Arc<DaemonClient>>().map(|s| s.inner().clone()) {
+        if crate::ipc::browser_sync::daemon_browser_sync_active() {
+            tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
+                let _ = client.browser_library_call(BrowserLibraryOp::Reload).await;
+            }));
+            return;
+        }
+    }
     notify(app, LibraryChange::Bookmarks);
     notify(app, LibraryChange::History);
 }
 
 /// Feeds a browser state change from either engine into history. Called from the places that
-/// publish `browser_state_changed`; the write runs on a blocking thread.
+/// publish `browser_state_changed`; forwards to the daemon when it owns `BrowserLibrary`, or
+/// writes locally on a blocking thread when talking to an older daemon.
 pub fn observe_browser_state<R: tauri::Runtime>(app: &AppHandle<R>, state: &BrowserState) {
     let Some(action) = recorder().observe(state) else {
         return;
     };
-    let Ok(library) = library(app) else { return };
     let app = app.clone();
     tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
+        if let Some(client) = app
+            .try_state::<Arc<DaemonClient>>()
+            .map(|s| s.inner().clone())
+        {
+            let op = match &action {
+                RecordAction::Visit { url, title } => BrowserLibraryOp::HistoryRecordVisit {
+                    url: url.clone(),
+                    title: title.clone(),
+                    visited_at: now_ms(),
+                },
+                RecordAction::Title { url, title } => BrowserLibraryOp::HistoryUpdateTitle {
+                    url: url.clone(),
+                    title: title.clone(),
+                },
+            };
+            match client.browser_library_call(op).await {
+                Ok(_) => return,
+                Err(error) if error.code == IpcErrorCode::DaemonUpgradeRequired => {
+                    crate::ipc::browser_sync::set_daemon_browser_sync_active(false);
+                }
+                Err(error) => {
+                    tracing::warn!(?error, "daemon could not record a history visit");
+                    return;
+                }
+            }
+        }
+        let Ok(library) = library(&app) else { return };
         let result = crate::ipc::run_blocking(move || {
             library
                 .with_history(|history| match action {
@@ -118,25 +184,25 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BookmarksView {
     pub tree: BookmarkTree,
     /// "recoveredFromBackup" or "resetCorrupt" when the store needed recovery at open.
-    pub recovery: Option<&'static str>,
+    pub recovery: Option<String>,
 }
 
 fn bookmarks_view(library: &BrowserLibrary) -> Result<BookmarksView, IpcError> {
     let tree = library.with_bookmarks(|store| Ok(store.tree().clone()))?;
     let recovery = match library.bookmark_recovery() {
-        Some(LoadOutcome::RecoveredFromBackup) => Some("recoveredFromBackup"),
-        Some(LoadOutcome::ResetCorrupt) => Some("resetCorrupt"),
+        Some(LoadOutcome::RecoveredFromBackup) => Some("recoveredFromBackup".to_string()),
+        Some(LoadOutcome::ResetCorrupt) => Some("resetCorrupt".to_string()),
         _ => None,
     };
     Ok(BookmarksView { tree, recovery })
 }
 
-/// Runs a bookmark mutation, saves atomically, and answers the new tree.
+/// Runs a bookmark mutation locally, saves atomically, and answers the new tree.
 async fn mutate_bookmarks<R, T, F>(
     app: &AppHandle<R>,
     change: F,
@@ -166,6 +232,9 @@ where
 pub async fn cmd_browser_bookmarks_get<R: tauri::Runtime>(
     app: AppHandle<R>,
 ) -> Result<BookmarksView, IpcError> {
+    if let Some(result) = try_daemon_library(&app, BrowserLibraryOp::BookmarksGet).await {
+        return result;
+    }
     let library = library(&app)?;
     crate::ipc::run_blocking(move || bookmarks_view(&library)).await
 }
@@ -177,6 +246,18 @@ pub async fn cmd_browser_bookmark_add<R: tauri::Runtime>(
     url: String,
     parent_id: Option<String>,
 ) -> Result<Bookmark, IpcError> {
+    if let Some(result) = try_daemon_library(
+        &app,
+        BrowserLibraryOp::BookmarkAdd {
+            title: title.clone(),
+            url: url.clone(),
+            parent_id: parent_id.clone(),
+        },
+    )
+    .await
+    {
+        return result;
+    }
     let parent = parent_id.unwrap_or_else(|| BAR_ROOT.to_string());
     Ok(
         mutate_bookmarks(&app, move |store| store.add_bookmark(&title, &url, &parent))
@@ -191,6 +272,17 @@ pub async fn cmd_browser_bookmark_folder_create<R: tauri::Runtime>(
     name: String,
     parent_id: Option<String>,
 ) -> Result<BookmarkFolder, IpcError> {
+    if let Some(result) = try_daemon_library(
+        &app,
+        BrowserLibraryOp::BookmarkFolderCreate {
+            name: name.clone(),
+            parent_id: parent_id.clone(),
+        },
+    )
+    .await
+    {
+        return result;
+    }
     let parent = parent_id.unwrap_or_else(|| BAR_ROOT.to_string());
     Ok(
         mutate_bookmarks(&app, move |store| store.create_folder(&name, &parent))
@@ -206,6 +298,18 @@ pub async fn cmd_browser_bookmark_update<R: tauri::Runtime>(
     title: Option<String>,
     url: Option<String>,
 ) -> Result<BookmarksView, IpcError> {
+    if let Some(result) = try_daemon_library(
+        &app,
+        BrowserLibraryOp::BookmarkUpdate {
+            id: id.clone(),
+            title: title.clone(),
+            url: url.clone(),
+        },
+    )
+    .await
+    {
+        return result;
+    }
     Ok(mutate_bookmarks(&app, move |store| {
         store.update(&id, title.as_deref(), url.as_deref())
     })
@@ -220,6 +324,18 @@ pub async fn cmd_browser_bookmark_move<R: tauri::Runtime>(
     parent_id: String,
     index: Option<usize>,
 ) -> Result<BookmarksView, IpcError> {
+    if let Some(result) = try_daemon_library(
+        &app,
+        BrowserLibraryOp::BookmarkMove {
+            id: id.clone(),
+            parent_id: parent_id.clone(),
+            index,
+        },
+    )
+    .await
+    {
+        return result;
+    }
     Ok(
         mutate_bookmarks(&app, move |store| store.move_item(&id, &parent_id, index))
             .await?
@@ -232,6 +348,14 @@ pub async fn cmd_browser_bookmark_delete<R: tauri::Runtime>(
     app: AppHandle<R>,
     id: String,
 ) -> Result<BookmarksView, IpcError> {
+    if let Some(result) = try_daemon_library(
+        &app,
+        BrowserLibraryOp::BookmarkDelete { id: id.clone() },
+    )
+    .await
+    {
+        return result;
+    }
     Ok(mutate_bookmarks(&app, move |store| store.delete(&id))
         .await?
         .1)
@@ -244,6 +368,19 @@ pub async fn cmd_browser_bookmarks_import<R: tauri::Runtime>(
     root: String,
     entries: Vec<ImportedBookmark>,
 ) -> Result<usize, IpcError> {
+    let serialized = serde_json::to_value(&entries)
+        .map_err(|error| IpcError::internal(error.to_string()))?;
+    if let Some(result) = try_daemon_library(
+        &app,
+        BrowserLibraryOp::BookmarksImport {
+            root: root.clone(),
+            entries: serialized,
+        },
+    )
+    .await
+    {
+        return result;
+    }
     Ok(
         mutate_bookmarks(&app, move |store| store.import(&root, &entries))
             .await?
@@ -258,6 +395,18 @@ pub async fn cmd_browser_history_list<R: tauri::Runtime>(
     before: Option<i64>,
     limit: Option<usize>,
 ) -> Result<Vec<HistoryEntry>, IpcError> {
+    if let Some(result) = try_daemon_library(
+        &app,
+        BrowserLibraryOp::HistoryList {
+            query: query.clone(),
+            before,
+            limit,
+        },
+    )
+    .await
+    {
+        return result;
+    }
     let library = library(&app)?;
     crate::ipc::run_blocking(move || {
         Ok(library.with_history(|history| {
@@ -273,6 +422,17 @@ pub async fn cmd_browser_history_suggest<R: tauri::Runtime>(
     query: String,
     limit: Option<usize>,
 ) -> Result<Vec<HistoryEntry>, IpcError> {
+    if let Some(result) = try_daemon_library(
+        &app,
+        BrowserLibraryOp::HistorySuggest {
+            query: query.clone(),
+            limit,
+        },
+    )
+    .await
+    {
+        return result;
+    }
     let library = library(&app)?;
     crate::ipc::run_blocking(move || {
         Ok(library.with_history(|history| history.suggest(&query, limit.unwrap_or(8)))?)
@@ -285,6 +445,14 @@ pub async fn cmd_browser_history_delete<R: tauri::Runtime>(
     app: AppHandle<R>,
     url: String,
 ) -> Result<bool, IpcError> {
+    if let Some(result) = try_daemon_library(
+        &app,
+        BrowserLibraryOp::HistoryDelete { url: url.clone() },
+    )
+    .await
+    {
+        return result;
+    }
     let library = library(&app)?;
     let removed = crate::ipc::run_blocking(move || {
         Ok(library.with_history(|history| history.delete_url(&url))?)
@@ -301,6 +469,11 @@ pub async fn cmd_browser_history_clear<R: tauri::Runtime>(
     from: Option<i64>,
     to: Option<i64>,
 ) -> Result<(), IpcError> {
+    if let Some(result) =
+        try_daemon_library::<_, Value>(&app, BrowserLibraryOp::HistoryClear { from, to }).await
+    {
+        return result.map(|_| ());
+    }
     let library = library(&app)?;
     crate::ipc::run_blocking(move || {
         library.with_history(|history| match (from, to) {
@@ -322,6 +495,16 @@ pub async fn cmd_browser_history_import<R: tauri::Runtime>(
     app: AppHandle<R>,
     visits: Vec<ImportedVisit>,
 ) -> Result<usize, IpcError> {
+    let serialized = serde_json::to_value(&visits)
+        .map_err(|error| IpcError::internal(error.to_string()))?;
+    if let Some(result) = try_daemon_library(
+        &app,
+        BrowserLibraryOp::HistoryImport { visits: serialized },
+    )
+    .await
+    {
+        return result;
+    }
     let library = library(&app)?;
     let inserted = crate::ipc::run_blocking(move || {
         Ok(library.with_history(|history| history.import(&visits))?)
@@ -331,7 +514,7 @@ pub async fn cmd_browser_history_import<R: tauri::Runtime>(
     Ok(inserted)
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LegacyMigration {
     pub imported: usize,
@@ -345,6 +528,16 @@ pub async fn cmd_browser_history_migrate_legacy<R: tauri::Runtime>(
     app: AppHandle<R>,
     visits: Vec<ImportedVisit>,
 ) -> Result<LegacyMigration, IpcError> {
+    let serialized = serde_json::to_value(&visits)
+        .map_err(|error| IpcError::internal(error.to_string()))?;
+    if let Some(result) = try_daemon_library(
+        &app,
+        BrowserLibraryOp::HistoryMigrateLegacy { visits: serialized },
+    )
+    .await
+    {
+        return result;
+    }
     let library = library(&app)?;
     let result = crate::ipc::run_blocking(move || {
         let imported = library.with_history(|history| {
@@ -371,17 +564,34 @@ pub async fn cmd_browser_history_migrate_legacy<R: tauri::Runtime>(
 /// The UI owns the "remember browsing history" setting and reports it here; nothing is
 /// recorded until it does.
 #[tauri::command]
-pub fn cmd_browser_history_set_enabled(enabled: bool) {
+pub async fn cmd_browser_history_set_enabled<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    enabled: bool,
+) {
     recorder().set_enabled(enabled);
+    let _ = try_daemon_library::<_, Value>(&app, BrowserLibraryOp::HistorySetEnabled { enabled })
+        .await;
 }
 
 /// Opt-in search-engine suggestions. Any failure (offline, timeout, unexpected body) is an
 /// error the omnibox answers by showing local suggestions only.
 #[tauri::command]
-pub async fn cmd_browser_search_suggest(
+pub async fn cmd_browser_search_suggest<R: tauri::Runtime>(
+    app: AppHandle<R>,
     engine: String,
     query: String,
 ) -> Result<Vec<String>, IpcError> {
+    if let Some(result) = try_daemon_library(
+        &app,
+        BrowserLibraryOp::SearchSuggest {
+            engine: engine.clone(),
+            query: query.clone(),
+        },
+    )
+    .await
+    {
+        return result;
+    }
     let unavailable = |message: String| IpcError::new(IpcErrorCode::HostUnavailable, message);
     if query.trim().is_empty() {
         return Ok(Vec::new());

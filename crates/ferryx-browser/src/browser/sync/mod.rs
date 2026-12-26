@@ -10,7 +10,7 @@ pub mod shared_merge;
 pub mod state;
 
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 /// Typed sync failures. `code()` is the structured code the UI branches on.
@@ -95,20 +95,31 @@ impl From<SyncError> for IpcError {
 }
 
 /// What one cycle did, for the status line and tests.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncReport {
+    #[serde(default)]
     pub pulled: usize,
+    #[serde(default)]
     pub uploaded: usize,
+    #[serde(default)]
     pub undecryptable: usize,
+    #[serde(default)]
     pub conflicts_retried: usize,
+    #[serde(default)]
     pub bookmarks_changed: bool,
+    #[serde(default)]
     pub history_changed: bool,
+    #[serde(default)]
     pub settings_changed: bool,
+    #[serde(default)]
     pub tabs_changed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_changed: bool,
+    #[serde(default)]
     pub keys_shared: usize,
     /// Why sharing the key with vault devices was skipped, when it was.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_share_error: Option<String>,
 }
 

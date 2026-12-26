@@ -330,7 +330,10 @@ async fn open_desktop_stream(
     BufReader<tokio::io::DuplexStream>,
     tokio::task::JoinHandle<()>,
 ) {
-    let mut frame = serde_json::to_value(&DaemonRequest::SubscribeRemoteEvents).unwrap();
+    let mut frame = serde_json::to_value(&DaemonRequest::SubscribeRemoteEvents {
+        client_capabilities: Vec::new(),
+    })
+    .unwrap();
     if let (Some(token), Value::Object(map)) = (server.transport_token(), &mut frame) {
         map.insert("token".into(), token.into());
     }

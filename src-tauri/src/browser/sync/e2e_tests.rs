@@ -132,8 +132,23 @@ impl SyncServer for RaceServer {
     fn delete_all(&self) -> Result<(), SyncError> {
         self.inner.delete_all()
     }
+    fn delete_collection(
+        &self,
+        key_id: &str,
+        collection: &str,
+    ) -> Result<crate::account::browser_sync::SyncDeleteCollectionResult, SyncError> {
+        self.inner.delete_collection(key_id, collection)
+    }
     fn changes(&self, since: i64, limit: usize) -> Result<SyncChanges, SyncError> {
         self.inner.changes(since, limit)
+    }
+    fn changes_wait(
+        &self,
+        since: i64,
+        limit: usize,
+        wait_ms: Option<u64>,
+    ) -> Result<SyncChanges, SyncError> {
+        self.inner.changes_wait(since, limit, wait_ms)
     }
     fn record(&self, collection: &str, id: &str) -> Result<Option<SyncChange>, SyncError> {
         self.inner.record(collection, id)
@@ -238,6 +253,7 @@ impl Client {
                 vault: Arc::clone(vault),
             }),
             key_slot: Arc::new(MemorySlot::default()),
+            shared: None,
         };
         Self { _dir: dir, ctx }
     }

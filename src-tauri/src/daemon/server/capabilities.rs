@@ -155,6 +155,9 @@ impl DaemonServer {
         if is_local {
             capabilities.push(crate::daemon::protocol::BROWSER_PROFILE_HANDOVER_CAPABILITY.into());
         }
+        if is_local && self.browser_sync.is_available() {
+            capabilities.push(crate::daemon::protocol::BROWSER_SYNC_CAPABILITY.into());
+        }
         capabilities.push(crate::daemon::protocol::LIST_SESSION_SUMMARIES_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::RESOURCE_PROCESSES_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::DAEMON_PERMISSIONS_CAPABILITY.into());

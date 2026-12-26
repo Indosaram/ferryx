@@ -1578,7 +1578,10 @@ async fn test_remote_select_request_reaches_a_subscribed_desktop_client() {
     let mut reader = BufReader::new(read_half);
     let mut line = String::new();
 
-    let mut json = serde_json::to_string(&DaemonRequest::SubscribeRemoteEvents).unwrap();
+    let mut json = serde_json::to_string(&DaemonRequest::SubscribeRemoteEvents {
+        client_capabilities: Vec::new(),
+    })
+    .unwrap();
     json.push('\n');
     write_half.write_all(json.as_bytes()).await.unwrap();
     reader.read_line(&mut line).await.unwrap();
@@ -1645,7 +1648,10 @@ async fn test_subscribe_remote_events_streams_desktop_directed_events() {
     let mut reader = BufReader::new(read_half);
     let mut line = String::new();
 
-    let mut json = serde_json::to_string(&DaemonRequest::SubscribeRemoteEvents).unwrap();
+    let mut json = serde_json::to_string(&DaemonRequest::SubscribeRemoteEvents {
+        client_capabilities: Vec::new(),
+    })
+    .unwrap();
     json.push('\n');
     write_half.write_all(json.as_bytes()).await.unwrap();
     reader.read_line(&mut line).await.unwrap();
@@ -1691,7 +1697,10 @@ async fn test_subscribe_remote_events_emits_terminal_alerts_attention_delta_and_
     let mut reader = BufReader::new(read_half);
     let mut line = String::new();
 
-    let mut json = serde_json::to_string(&DaemonRequest::SubscribeRemoteEvents).unwrap();
+    let mut json = serde_json::to_string(&DaemonRequest::SubscribeRemoteEvents {
+        client_capabilities: Vec::new(),
+    })
+    .unwrap();
     json.push('\n');
     write_half.write_all(json.as_bytes()).await.unwrap();
     reader.read_line(&mut line).await.unwrap();

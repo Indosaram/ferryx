@@ -3,6 +3,7 @@
 //! `ferryx` re-exports these under `daemon` and `ssh`.
 
 pub mod browser_registry;
+pub mod browser_sync;
 pub mod control;
 pub mod manifest;
 pub mod protocol;

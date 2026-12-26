@@ -10,6 +10,7 @@ use ferryx_foundation::agent_session::AgentProviderSession;
 use serde::{Deserialize, Serialize};
 
 pub use crate::browser_registry::*;
+pub use crate::browser_sync::*;
 
 /// Local owner sockets serve `SubscribeGrid` frames from the daemon's shared screen mirror.
 pub const GRID_FRAMES_CAPABILITY: &str = "gridFramesV1";

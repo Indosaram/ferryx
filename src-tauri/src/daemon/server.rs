@@ -221,6 +221,9 @@ pub struct DaemonServer {
     /// Daemon-owned browser tab/space/folder/profile registry (`<data>/browser/registry.sqlite`),
     /// guarded by `<data>/browser/registry.lock` across daemon handovers.
     pub(crate) browser_registry: Arc<crate::daemon::browser_registry::BrowserRegistryService>,
+    /// Daemon-owned browser sync loop and `BrowserLibrary` (`browserSyncV1`), guarded by
+    /// `<data>/browser/sync.lock`.
+    pub(crate) browser_sync: Arc<crate::daemon::browser_sync::DaemonBrowserSyncService>,
 }
 
 #[cfg(test)]

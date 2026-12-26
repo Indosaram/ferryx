@@ -64,6 +64,13 @@ const META_HLC: &str = "hlc";
 const META_APP_SEEN: &str = "app_seen";
 const META_IMPORT_PREFIX: &str = "import_done:";
 
+const SYNC_META_DAEMON_CURSOR: &str = "daemon_cursor";
+const SYNC_META_DAEMON_KEY_ID: &str = "daemon_key_id";
+const SYNC_META_OPT_OUT: &str = "sync_opt_out";
+const SYNC_META_ACCOUNT_ID: &str = "sync_account_id";
+const SYNC_META_ENABLED: &str = "sync_enabled";
+const SYNC_META_LAST_SYNC_AT: &str = "last_sync_at";
+
 type EventSink = Arc<dyn Fn(DaemonRemoteEvent) + Send + Sync>;
 
 /// Typed errors returned by [`BrowserRegistryService`].
@@ -415,6 +422,22 @@ impl RegistryStore {
              CREATE TABLE IF NOT EXISTS profile_dirs (
                  profile_id TEXT PRIMARY KEY,
                  dir_id TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS sync_meta (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS sync_mirror (
+                 collection TEXT NOT NULL,
+                 record_id TEXT NOT NULL,
+                 version INTEGER NOT NULL,
+                 hash TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (collection, record_id)
+             );
+             CREATE TABLE IF NOT EXISTS sync_unseen_collections (
+                 collection TEXT PRIMARY KEY,
+                 first_unseen_seq INTEGER NOT NULL
              );",
         )
         .map_err(|error| BrowserRegistryError::Storage(error.to_string()))?;
@@ -799,6 +822,231 @@ impl RegistryStore {
         tx.commit().map_err(storage_err)?;
         Ok((next_rev, pruned, true))
     }
+
+    fn load_daemon_sync_meta(
+        &self,
+    ) -> Result<crate::browser::sync::DaemonSyncMeta, BrowserRegistryError> {
+        let daemon_cursor = conn_get_sync_meta(&self.conn, SYNC_META_DAEMON_CURSOR)?
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(0)
+            .max(0);
+        let daemon_key_id = conn_get_sync_meta(&self.conn, SYNC_META_DAEMON_KEY_ID)?
+            .filter(|value| !value.is_empty());
+        let sync_opt_out = conn_get_sync_meta(&self.conn, SYNC_META_OPT_OUT)?
+            .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+        let sync_account_id = conn_get_sync_meta(&self.conn, SYNC_META_ACCOUNT_ID)?
+            .filter(|value| !value.is_empty());
+        let sync_enabled = conn_get_sync_meta(&self.conn, SYNC_META_ENABLED)?
+            .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+        let last_sync_at = conn_get_sync_meta(&self.conn, SYNC_META_LAST_SYNC_AT)?
+            .and_then(|value| value.parse::<i64>().ok());
+
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT collection, first_unseen_seq FROM sync_unseen_collections ORDER BY collection",
+            )
+            .map_err(storage_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(storage_err)?;
+        let mut unseen_collection_seq = BTreeMap::new();
+        for row in rows {
+            let (collection, seq) = row.map_err(storage_err)?;
+            unseen_collection_seq.insert(collection, seq);
+        }
+
+        Ok(crate::browser::sync::DaemonSyncMeta {
+            daemon_cursor,
+            daemon_key_id,
+            sync_opt_out,
+            sync_account_id,
+            sync_enabled,
+            last_sync_at,
+            unseen_collection_seq,
+        })
+    }
+
+    fn set_daemon_sync_meta(
+        &mut self,
+        meta: &crate::browser::sync::DaemonSyncMeta,
+    ) -> Result<(), BrowserRegistryError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_err)?;
+        tx_set_sync_meta(&tx, SYNC_META_DAEMON_CURSOR, &meta.daemon_cursor.max(0).to_string())?;
+        match meta.daemon_key_id.as_deref().filter(|s| !s.is_empty()) {
+            Some(key_id) => tx_set_sync_meta(&tx, SYNC_META_DAEMON_KEY_ID, key_id)?,
+            None => tx_delete_sync_meta(&tx, SYNC_META_DAEMON_KEY_ID)?,
+        }
+        tx_set_sync_meta(&tx, SYNC_META_OPT_OUT, if meta.sync_opt_out { "1" } else { "0" })?;
+        match meta.sync_account_id.as_deref().filter(|s| !s.is_empty()) {
+            Some(account_id) => tx_set_sync_meta(&tx, SYNC_META_ACCOUNT_ID, account_id)?,
+            None => tx_delete_sync_meta(&tx, SYNC_META_ACCOUNT_ID)?,
+        }
+        tx_set_sync_meta(&tx, SYNC_META_ENABLED, if meta.sync_enabled { "1" } else { "0" })?;
+        match meta.last_sync_at {
+            Some(at) => tx_set_sync_meta(&tx, SYNC_META_LAST_SYNC_AT, &at.to_string())?,
+            None => tx_delete_sync_meta(&tx, SYNC_META_LAST_SYNC_AT)?,
+        }
+        tx.execute("DELETE FROM sync_unseen_collections", [])
+            .map_err(storage_err)?;
+        for (collection, seq) in &meta.unseen_collection_seq {
+            tx.execute(
+                "INSERT INTO sync_unseen_collections (collection, first_unseen_seq) VALUES (?1, ?2)",
+                params![collection, seq],
+            )
+            .map_err(storage_err)?;
+        }
+        tx.commit().map_err(storage_err)?;
+        Ok(())
+    }
+
+    fn sync_key_id_or_reset(&mut self, key_id: &str) -> Result<bool, BrowserRegistryError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_err)?;
+        let existing = tx_get_sync_meta(&tx, SYNC_META_DAEMON_KEY_ID)?
+            .filter(|value| !value.is_empty());
+        if existing.as_deref() == Some(key_id) {
+            tx.commit().map_err(storage_err)?;
+            return Ok(false);
+        }
+        tx.execute("DELETE FROM sync_mirror", [])
+            .map_err(storage_err)?;
+        tx.execute("DELETE FROM sync_unseen_collections", [])
+            .map_err(storage_err)?;
+        tx_set_sync_meta(&tx, SYNC_META_DAEMON_CURSOR, "0")?;
+        tx_set_sync_meta(&tx, SYNC_META_DAEMON_KEY_ID, key_id)?;
+        tx.commit().map_err(storage_err)?;
+        Ok(true)
+    }
+
+    fn clear_daemon_sync_cursor_and_mirror(&mut self) -> Result<(), BrowserRegistryError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_err)?;
+        tx.execute("DELETE FROM sync_mirror", [])
+            .map_err(storage_err)?;
+        tx.execute("DELETE FROM sync_unseen_collections", [])
+            .map_err(storage_err)?;
+        tx_set_sync_meta(&tx, SYNC_META_DAEMON_CURSOR, "0")?;
+        tx_delete_sync_meta(&tx, SYNC_META_DAEMON_KEY_ID)?;
+        tx.commit().map_err(storage_err)?;
+        Ok(())
+    }
+
+    fn get_sync_mirror(
+        &self,
+        collection: &str,
+        record_id: &str,
+    ) -> Result<Option<(i64, String)>, BrowserRegistryError> {
+        self.conn
+            .query_row(
+                "SELECT version, hash FROM sync_mirror WHERE collection = ?1 AND record_id = ?2",
+                params![collection, record_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(storage_err)
+    }
+
+    fn set_sync_mirror(
+        &self,
+        collection: &str,
+        record_id: &str,
+        version: i64,
+        hash: &str,
+        updated_at: i64,
+    ) -> Result<(), BrowserRegistryError> {
+        self.conn
+            .execute(
+                "INSERT INTO sync_mirror (collection, record_id, version, hash, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(collection, record_id) DO UPDATE SET
+                     version = excluded.version,
+                     hash = excluded.hash,
+                     updated_at = excluded.updated_at",
+                params![collection, record_id, version, hash, updated_at],
+            )
+            .map_err(storage_err)?;
+        Ok(())
+    }
+
+    fn clear_sync_mirror_collection(
+        &self,
+        collection: &str,
+    ) -> Result<usize, BrowserRegistryError> {
+        self.conn
+            .execute(
+                "DELETE FROM sync_mirror WHERE collection = ?1",
+                params![collection],
+            )
+            .map_err(storage_err)
+    }
+
+    fn commit_daemon_pull(
+        &mut self,
+        mirrors: &[crate::browser::sync::DaemonSyncMirrorEntry],
+        new_cursor: i64,
+        newly_unseen: &BTreeMap<String, i64>,
+        replayed_collections: &[String],
+    ) -> Result<(), BrowserRegistryError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_err)?;
+        for entry in mirrors {
+            tx.execute(
+                "INSERT INTO sync_mirror (collection, record_id, version, hash, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(collection, record_id) DO UPDATE SET
+                     version = excluded.version,
+                     hash = excluded.hash,
+                     updated_at = excluded.updated_at",
+                params![
+                    entry.collection,
+                    entry.record_id,
+                    entry.version,
+                    entry.hash,
+                    entry.updated_at
+                ],
+            )
+            .map_err(storage_err)?;
+        }
+        let current_cursor = tx_get_sync_meta(&tx, SYNC_META_DAEMON_CURSOR)?
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(0)
+            .max(0);
+        let next_cursor = new_cursor.max(current_cursor);
+        if next_cursor != current_cursor {
+            tx_set_sync_meta(&tx, SYNC_META_DAEMON_CURSOR, &next_cursor.to_string())?;
+        }
+        for (collection, seq) in newly_unseen {
+            tx.execute(
+                "INSERT INTO sync_unseen_collections (collection, first_unseen_seq)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(collection) DO UPDATE SET
+                     first_unseen_seq = MIN(sync_unseen_collections.first_unseen_seq, excluded.first_unseen_seq)",
+                params![collection, seq],
+            )
+            .map_err(storage_err)?;
+        }
+        for collection in replayed_collections {
+            tx.execute(
+                "DELETE FROM sync_unseen_collections WHERE collection = ?1",
+                params![collection],
+            )
+            .map_err(storage_err)?;
+        }
+        tx.commit().map_err(storage_err)?;
+        Ok(())
+    }
 }
 
 enum RegistrySlot {
@@ -812,6 +1060,7 @@ struct ServiceInner {
     data_dir: PathBuf,
     default_device_id: Option<String>,
     event_sink: EventSink,
+    change_notify: Arc<tokio::sync::Notify>,
     op_gate: tokio::sync::Mutex<()>,
     store: Arc<Mutex<RegistrySlot>>,
     available: AtomicBool,
@@ -840,6 +1089,7 @@ impl BrowserRegistryService {
                 data_dir,
                 default_device_id,
                 event_sink,
+                change_notify: Arc::new(tokio::sync::Notify::new()),
                 op_gate: tokio::sync::Mutex::new(()),
                 store: Arc::new(Mutex::new(RegistrySlot::Unopened)),
                 available: AtomicBool::new(true),
@@ -1134,6 +1384,7 @@ impl BrowserRegistryService {
             .await?;
         if mutated {
             self.emit_changed(result.revision);
+            self.inner.change_notify.notify_one();
         }
         Ok(result)
     }
@@ -1390,6 +1641,368 @@ impl BrowserRegistryService {
             .filter(|inst| inst.is_agent_tab)
             .collect())
     }
+
+    /// Notification triggered whenever a local `apply` commits a mutation to `registry.sqlite`.
+    #[must_use]
+    pub fn change_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.inner.change_notify)
+    }
+
+    /// Runs `operation` synchronously against `RegistryStore` from a blocking worker thread
+    /// (`crate::ipc::run_blocking`). Must NOT be called directly on a Tokio executor thread.
+    fn with_store_blocking<T, F>(&self, operation: F) -> Result<T, BrowserRegistryError>
+    where
+        F: FnOnce(&mut RegistryStore) -> Result<T, BrowserRegistryError>,
+    {
+        let _gate = self.inner.op_gate.blocking_lock();
+        let mut slot = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &mut *slot {
+            RegistrySlot::Open(store) => operation(store),
+            RegistrySlot::ClosedForHandover => Err(BrowserRegistryError::Unavailable(
+                "browser registry is closed for daemon handover".into(),
+            )),
+            RegistrySlot::Failed(reason) => Err(BrowserRegistryError::Unavailable(reason.clone())),
+            RegistrySlot::Unopened => {
+                let mut store = RegistryStore::open(
+                    &self.db_path(),
+                    &self.lock_path(),
+                    self.inner.default_device_id.as_deref(),
+                    Duration::ZERO,
+                )?;
+                let result = operation(&mut store);
+                *slot = RegistrySlot::Open(Box::new(store));
+                result
+            }
+        }
+    }
+
+    /// Reads the daemon-only sync metadata (`daemon_cursor`, `daemon_key_id`, `sync_opt_out`,
+    /// `sync_account_id`, `sync_enabled`, `last_sync_at`, `unseen_collection_seq`) from
+    /// `registry.sqlite`.
+    pub async fn daemon_sync_meta(
+        &self,
+    ) -> Result<crate::browser::sync::DaemonSyncMeta, BrowserRegistryError> {
+        self.with_store(|store| store.load_daemon_sync_meta()).await
+    }
+
+    /// Replaces the daemon-only sync metadata atomically in `registry.sqlite`.
+    pub async fn set_daemon_sync_meta(
+        &self,
+        meta: &crate::browser::sync::DaemonSyncMeta,
+    ) -> Result<(), BrowserRegistryError> {
+        let meta = meta.clone();
+        self.with_store(move |store| store.set_daemon_sync_meta(&meta))
+            .await
+    }
+
+    /// Persists the explicit user opt-out flag (`sync_opt_out`) in `registry.sqlite` so restarts
+    /// never auto-rejoin after `disable`.
+    pub async fn set_sync_opt_out(&self, opt_out: bool) -> Result<(), BrowserRegistryError> {
+        self.with_store(move |store| {
+            conn_set_sync_meta(&store.conn, SYNC_META_OPT_OUT, if opt_out { "1" } else { "0" })
+        })
+        .await
+    }
+
+    /// Persists whether daemon sync is currently enabled in `registry.sqlite`.
+    pub async fn set_sync_enabled(&self, enabled: bool) -> Result<(), BrowserRegistryError> {
+        self.with_store(move |store| {
+            conn_set_sync_meta(&store.conn, SYNC_META_ENABLED, if enabled { "1" } else { "0" })
+        })
+        .await
+    }
+
+    /// Persists the owning account id (`sync_account_id`) in `registry.sqlite`.
+    pub async fn set_sync_account_id(
+        &self,
+        account_id: Option<&str>,
+    ) -> Result<(), BrowserRegistryError> {
+        let account_id = account_id.map(str::to_string);
+        self.with_store(move |store| match account_id.as_deref().filter(|s| !s.is_empty()) {
+            Some(id) => conn_set_sync_meta(&store.conn, SYNC_META_ACCOUNT_ID, id),
+            None => conn_delete_sync_meta(&store.conn, SYNC_META_ACCOUNT_ID),
+        })
+        .await
+    }
+
+    /// Updates `daemon_key_id`; if it differs from stored `daemon_key_id`, clears `daemon_cursor`
+    /// to `0`, clears `sync_mirror` and `sync_unseen_collections`, and stores `key_id`.
+    pub async fn sync_key_id_or_reset(&self, key_id: &str) -> Result<bool, BrowserRegistryError> {
+        let key_id = key_id.to_string();
+        self.with_store(move |store| store.sync_key_id_or_reset(&key_id))
+            .await
+    }
+
+    /// Clears `daemon_cursor`, `daemon_key_id`, `sync_mirror`, and `sync_unseen_collections`
+    /// while preserving `sync_opt_out` and `sync_account_id`.
+    pub async fn clear_daemon_sync_cursor_and_mirror(&self) -> Result<(), BrowserRegistryError> {
+        self.with_store(|store| store.clear_daemon_sync_cursor_and_mirror())
+            .await
+    }
+
+    /// Reads `(version, hash)` for `(collection, record_id)` from daemon-only `sync_mirror`.
+    pub async fn get_sync_mirror(
+        &self,
+        collection: &str,
+        record_id: &str,
+    ) -> Result<Option<(i64, String)>, BrowserRegistryError> {
+        let collection = collection.to_string();
+        let record_id = record_id.to_string();
+        self.with_store(move |store| store.get_sync_mirror(&collection, &record_id))
+            .await
+    }
+
+    /// Upserts one entry in daemon-only `sync_mirror` (reusable by Todo 12 `vault` collection).
+    pub async fn set_sync_mirror(
+        &self,
+        collection: &str,
+        record_id: &str,
+        version: i64,
+        hash: &str,
+        updated_at: i64,
+    ) -> Result<(), BrowserRegistryError> {
+        let collection = collection.to_string();
+        let record_id = record_id.to_string();
+        let hash = hash.to_string();
+        self.with_store(move |store| {
+            store.set_sync_mirror(&collection, &record_id, version, &hash, updated_at)
+        })
+        .await
+    }
+
+    /// Clears every `sync_mirror` row for one collection (for example after `delete_collection`).
+    pub async fn clear_sync_mirror_collection(
+        &self,
+        collection: &str,
+    ) -> Result<usize, BrowserRegistryError> {
+        let collection = collection.to_string();
+        self.with_store(move |store| store.clear_sync_mirror_collection(&collection))
+            .await
+    }
+
+    /// Records the earliest unseen `seq` for an unknown collection without moving the cursor back.
+    pub async fn record_unseen_collection(
+        &self,
+        collection: &str,
+        seq: i64,
+    ) -> Result<(), BrowserRegistryError> {
+        let collection = collection.to_string();
+        self.with_store(move |store| {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO sync_unseen_collections (collection, first_unseen_seq)
+                     VALUES (?1, ?2)
+                     ON CONFLICT(collection) DO UPDATE SET
+                         first_unseen_seq = MIN(sync_unseen_collections.first_unseen_seq, excluded.first_unseen_seq)",
+                    params![collection, seq],
+                )
+                .map_err(storage_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Removes `collection` from `sync_unseen_collections` once replayed.
+    pub async fn clear_unseen_collection(
+        &self,
+        collection: &str,
+    ) -> Result<(), BrowserRegistryError> {
+        let collection = collection.to_string();
+        self.with_store(move |store| {
+            store
+                .conn
+                .execute(
+                    "DELETE FROM sync_unseen_collections WHERE collection = ?1",
+                    params![collection],
+                )
+                .map_err(storage_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Returns this service as a [`crate::browser::sync::SharedSyncBackend`] for `SyncContext`.
+    #[must_use]
+    pub fn sync_backend(self: &Arc<Self>) -> Arc<dyn crate::browser::sync::SharedSyncBackend> {
+        Arc::clone(self) as Arc<dyn crate::browser::sync::SharedSyncBackend>
+    }
+}
+
+impl crate::browser::sync::SharedSyncBackend for BrowserRegistryService {
+    fn load_daemon_sync_meta(
+        &self,
+    ) -> Result<crate::browser::sync::DaemonSyncMeta, crate::browser::sync::SyncError> {
+        self.with_store_blocking(|store| store.load_daemon_sync_meta())
+            .map_err(crate::browser::sync::SyncError::local)
+    }
+
+    fn sync_key_id_or_reset(
+        &self,
+        key_id: &str,
+    ) -> Result<bool, crate::browser::sync::SyncError> {
+        self.with_store_blocking(|store| store.sync_key_id_or_reset(key_id))
+            .map_err(crate::browser::sync::SyncError::local)
+    }
+
+    fn get_mirror(
+        &self,
+        collection: &str,
+        record_id: &str,
+    ) -> Result<Option<(i64, String)>, crate::browser::sync::SyncError> {
+        self.with_store_blocking(|store| store.get_sync_mirror(collection, record_id))
+            .map_err(crate::browser::sync::SyncError::local)
+    }
+
+    fn set_mirror(
+        &self,
+        collection: &str,
+        record_id: &str,
+        version: i64,
+        hash: &str,
+        updated_at: i64,
+    ) -> Result<(), crate::browser::sync::SyncError> {
+        self.with_store_blocking(|store| {
+            store.set_sync_mirror(collection, record_id, version, hash, updated_at)
+        })
+        .map_err(crate::browser::sync::SyncError::local)
+    }
+
+    fn commit_daemon_pull(
+        &self,
+        mirrors: &[crate::browser::sync::DaemonSyncMirrorEntry],
+        new_cursor: i64,
+        newly_unseen: &BTreeMap<String, i64>,
+        replayed_collections: &[String],
+    ) -> Result<(), crate::browser::sync::SyncError> {
+        self.with_store_blocking(|store| {
+            store.commit_daemon_pull(mirrors, new_cursor, newly_unseen, replayed_collections)
+        })
+        .map_err(crate::browser::sync::SyncError::local)
+    }
+
+    fn record_daemon_sync_time(&self, synced_at_ms: i64) -> Result<(), crate::browser::sync::SyncError> {
+        self.with_store_blocking(|store| {
+            conn_set_sync_meta(
+                &store.conn,
+                SYNC_META_LAST_SYNC_AT,
+                &synced_at_ms.to_string(),
+            )
+        })
+        .map_err(crate::browser::sync::SyncError::local)
+    }
+
+    fn read_shared_state(&self) -> Result<SharedBrowserState, crate::browser::sync::SyncError> {
+        self.with_store_blocking(|store| store.read_shared_state().map(|(_, state, _)| state))
+            .map_err(crate::browser::sync::SyncError::local)
+    }
+
+    fn merge_remote_batch(
+        &self,
+        batch: &SharedSyncBatch,
+        now_ms: i64,
+    ) -> Result<bool, crate::browser::sync::SyncError> {
+        let (revision, _stats, mutated) = self
+            .with_store_blocking(|store| store.merge_remote_batch(batch, now_ms))
+            .map_err(crate::browser::sync::SyncError::local)?;
+        if mutated {
+            self.emit_changed(revision);
+        }
+        Ok(mutated)
+    }
+
+    fn reconcile_stale_offline_pull(
+        &self,
+        remote: &SharedBrowserState,
+        last_sync_at: i64,
+        now_ms: i64,
+    ) -> Result<(bool, SharedSyncBatch), crate::browser::sync::SyncError> {
+        let (revision, outbound, _stats, mutated) = self
+            .with_store_blocking(|store| {
+                store.reconcile_stale_offline_pull(remote, last_sync_at, now_ms)
+            })
+            .map_err(crate::browser::sync::SyncError::local)?;
+        if mutated {
+            self.emit_changed(revision);
+        }
+        Ok((mutated, outbound))
+    }
+
+    fn prune_expired_tombstones(
+        &self,
+        now_ms: i64,
+    ) -> Result<usize, crate::browser::sync::SyncError> {
+        let (revision, pruned, mutated) = self
+            .with_store_blocking(|store| store.prune_expired_tombstones(now_ms))
+            .map_err(crate::browser::sync::SyncError::local)?;
+        if mutated {
+            self.emit_changed(revision);
+        }
+        Ok(pruned)
+    }
+}
+
+fn conn_get_sync_meta(conn: &Connection, key: &str) -> Result<Option<String>, BrowserRegistryError> {
+    conn.query_row("SELECT value FROM sync_meta WHERE key = ?1", [key], |row| {
+        row.get(0)
+    })
+    .optional()
+    .map_err(storage_err)
+}
+
+fn conn_set_sync_meta(
+    conn: &Connection,
+    key: &str,
+    value: &str,
+) -> Result<(), BrowserRegistryError> {
+    conn.execute(
+        "INSERT INTO sync_meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )
+    .map_err(storage_err)?;
+    Ok(())
+}
+
+fn conn_delete_sync_meta(conn: &Connection, key: &str) -> Result<(), BrowserRegistryError> {
+    conn.execute("DELETE FROM sync_meta WHERE key = ?1", [key])
+        .map_err(storage_err)?;
+    Ok(())
+}
+
+fn tx_get_sync_meta(
+    tx: &Transaction<'_>,
+    key: &str,
+) -> Result<Option<String>, BrowserRegistryError> {
+    tx.query_row("SELECT value FROM sync_meta WHERE key = ?1", [key], |row| {
+        row.get(0)
+    })
+    .optional()
+    .map_err(storage_err)
+}
+
+fn tx_set_sync_meta(
+    tx: &Transaction<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), BrowserRegistryError> {
+    tx.execute(
+        "INSERT INTO sync_meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )
+    .map_err(storage_err)?;
+    Ok(())
+}
+
+fn tx_delete_sync_meta(tx: &Transaction<'_>, key: &str) -> Result<(), BrowserRegistryError> {
+    tx.execute("DELETE FROM sync_meta WHERE key = ?1", [key])
+        .map_err(storage_err)?;
+    Ok(())
 }
 
 #[derive(Default)]

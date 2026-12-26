@@ -191,7 +191,7 @@ impl DaemonServer {
                             // A layout long-poll parks for up to 25 s; it must not pin a
                             // retiring daemon that long.
                             | Ok(DaemonRequest::LayoutGet { .. })
-                            | Ok(DaemonRequest::SubscribeRemoteEvents)
+                            | Ok(DaemonRequest::SubscribeRemoteEvents { .. })
                             | Ok(DaemonRequest::SubscribeDag { .. })
                             | Ok(DaemonRequest::PairedExecAttach { .. })
                             | Ok(DaemonRequest::PairedBrowserAttach { .. })
@@ -2271,6 +2271,7 @@ impl DaemonServer {
                             ),
                         )
                         .await;
+                    self.browser_sync.notify_account_changed();
                     DaemonResponse::PairedHostReconcileOk { report }
                 }
                 Ok(DaemonRequest::PairedHostClientAttachKey) => match crate::ipc::run_blocking(|| {
@@ -2810,8 +2811,16 @@ impl DaemonServer {
                         Err(error) => daemon_error(error.message),
                     }
                 }
-                Ok(DaemonRequest::SubscribeRemoteEvents) => {
+                Ok(DaemonRequest::SubscribeRemoteEvents {
+                    client_capabilities,
+                }) => {
                     let _inventory_watch = PairedInventoryWatch::begin(&self.paired_inventory_watchers);
+                    let browser_sync_aware = client_capabilities
+                        .iter()
+                        .any(|cap| cap == crate::daemon::protocol::BROWSER_SYNC_CAPABILITY);
+                    let mut browser_sync_attach = Some(
+                        Box::pin(self.browser_sync.on_desktop_attached(browser_sync_aware)).await,
+                    );
                     let mut events = self.remote_event_tx.subscribe();
                     // Watch retains epoch changes even when socket writes are delayed. Subscribe
                     // before open so every remaining desktop reconciles every presence boundary.
@@ -2838,6 +2847,9 @@ impl DaemonServer {
                     if write_half.write_all(resp_json.as_bytes()).await.is_err()
                         || write_half.flush().await.is_err()
                     {
+                        if let Some(guard) = browser_sync_attach.take() {
+                            Box::pin(guard.detach()).await;
+                        }
                         return;
                     }
                     loop {
@@ -2847,7 +2859,12 @@ impl DaemonServer {
                         let received = tokio::select! {
                             read = reader.read_line(&mut line), if desktop_stream.is_some() => Err(read),
                             changed = sidebar_epoch.changed(), if desktop_stream.is_some() => {
-                                if changed.is_err() { return; }
+                                if changed.is_err() {
+                                    if let Some(guard) = browser_sync_attach.take() {
+                                        Box::pin(guard.detach()).await;
+                                    }
+                                    return;
+                                }
                                 Ok(Ok(DaemonRemoteEvent {
                                     event: "desktop_local_projects_resync".into(),
                                     payload: serde_json::Value::Null,
@@ -2863,6 +2880,9 @@ impl DaemonServer {
                                         stream.close().await;
                                     }
                                     drop(desktop_profile_lock_guard.take());
+                                    if let Some(guard) = browser_sync_attach.take() {
+                                        Box::pin(guard.detach()).await;
+                                    }
                                 }
                                 line.clear();
                                 continue;
@@ -2875,7 +2895,12 @@ impl DaemonServer {
                             Err(broadcast::error::RecvError::Lagged(_)) => {
                                 panel_resync_event("desktopEventsLagged")
                             }
-                            Err(broadcast::error::RecvError::Closed) => return,
+                            Err(broadcast::error::RecvError::Closed) => {
+                                if let Some(guard) = browser_sync_attach.take() {
+                                    Box::pin(guard.detach()).await;
+                                }
+                                return;
+                            }
                         };
                         let Ok(mut line) = serde_json::to_string(&event) else {
                             continue;
@@ -2884,6 +2909,9 @@ impl DaemonServer {
                         if write_half.write_all(line.as_bytes()).await.is_err()
                             || write_half.flush().await.is_err()
                         {
+                            if let Some(guard) = browser_sync_attach.take() {
+                                Box::pin(guard.detach()).await;
+                            }
                             return;
                         }
                     }
@@ -3112,6 +3140,9 @@ impl DaemonServer {
                             // successor's, so this generation must let go of the writer lock
                             // before it stops answering.
                             self.vault.drain_for_handover().await;
+                            // Pause daemon browser sync, close `BrowserLibrary`, and release
+                            // `sync.lock` before closing `registry.sqlite`.
+                            Box::pin(self.browser_sync.pause_for_handover()).await;
                             // Flush WAL and release `registry.lock` so the successor can open
                             // `<data>/browser/registry.sqlite` without contention.
                             Box::pin(self.browser_registry.close_for_handover()).await;
@@ -3124,6 +3155,9 @@ impl DaemonServer {
                             // commit landed: it retries the lock for up to ten seconds, and no
                             // two generations may ever write `vault.db` or the audit chain.
                             self.vault.drain_for_handover().await;
+                            // Pause daemon browser sync, close `BrowserLibrary`, and release
+                            // `sync.lock` before closing `registry.sqlite`.
+                            Box::pin(self.browser_sync.pause_for_handover()).await;
                             // Flush WAL and release `registry.lock` before answering
                             // `CommitHandoverOk` so the successor opens `registry.sqlite` cleanly.
                             Box::pin(self.browser_registry.close_for_handover()).await;
@@ -3176,6 +3210,7 @@ impl DaemonServer {
                                     "Could not reopen browser registry after AbortHandover"
                                 );
                             }
+                            Box::pin(self.browser_sync.resume_after_abort()).await;
                             #[cfg(all(unix, feature = "local-split-qa", feature = "native-terminal"))]
                             crate::daemon::qa_producers::note_authority_stage("predecessor-aborted", &self.handover_manager).await;
                             let resumed = self
@@ -3590,10 +3625,16 @@ impl DaemonServer {
                             }
                         )
                     });
+                    let touches_app_seen = ops.iter().any(|op| {
+                        matches!(op, crate::daemon::protocol::BrowserRegistryOp::SetAppSeen { .. })
+                    });
                     match Box::pin(self.browser_registry.apply(ops, base_revision)).await {
                         Ok(result) => {
                             if announces_lock_aware {
                                 announced_profile_lock = true;
+                            }
+                            if touches_app_seen {
+                                Box::pin(self.browser_sync.refresh_old_app_pause()).await;
                             }
                             DaemonResponse::BrowserRegistryApplyOk { result }
                         }
@@ -3630,6 +3671,42 @@ impl DaemonServer {
                                 profile_id,
                                 closed_browser_ids: Vec::new(),
                                 closed_tab_ids: Vec::new(),
+                            },
+                        }
+                    }
+                }
+                Ok(DaemonRequest::BrowserSyncCall { op }) => {
+                    if !is_local {
+                        DaemonResponse::Error {
+                            code: Some("PERMISSION_DENIED".into()),
+                            message: "Browser sync over daemon socket is local-only".into(),
+                            details: None,
+                        }
+                    } else {
+                        match Box::pin(self.browser_sync.handle_sync_op(op)).await {
+                            Ok(value) => DaemonResponse::BrowserSyncCallOk { value },
+                            Err(error) => DaemonResponse::Error {
+                                message: error.message,
+                                code: Some(error.code.to_string()),
+                                details: error.details,
+                            },
+                        }
+                    }
+                }
+                Ok(DaemonRequest::BrowserLibraryCall { op }) => {
+                    if !is_local {
+                        DaemonResponse::Error {
+                            code: Some("PERMISSION_DENIED".into()),
+                            message: "Browser library over daemon socket is local-only".into(),
+                            details: None,
+                        }
+                    } else {
+                        match Box::pin(self.browser_sync.handle_library_op(op)).await {
+                            Ok(value) => DaemonResponse::BrowserLibraryCallOk { value },
+                            Err(error) => DaemonResponse::Error {
+                                message: error.message,
+                                code: Some(error.code.to_string()),
+                                details: error.details,
                             },
                         }
                     }

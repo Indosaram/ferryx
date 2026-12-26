@@ -203,6 +203,9 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
         capabilities.push(crate::daemon::protocol::BROWSER_REGISTRY_CAPABILITY);
     }
     capabilities.push(crate::daemon::protocol::BROWSER_PROFILE_HANDOVER_CAPABILITY);
+    if server.browser_sync.is_available() {
+        capabilities.push(crate::daemon::protocol::BROWSER_SYNC_CAPABILITY);
+    }
     capabilities.push(crate::daemon::protocol::LIST_SESSION_SUMMARIES_CAPABILITY);
     capabilities.push(crate::daemon::protocol::RESOURCE_PROCESSES_CAPABILITY);
     capabilities.push(crate::daemon::protocol::DAEMON_PERMISSIONS_CAPABILITY);

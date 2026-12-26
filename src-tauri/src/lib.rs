@@ -2059,10 +2059,15 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
         };
         loop {
             match daemon_client
-                .subscribe_remote_events_as_lock_aware_desktop()
+                .subscribe_remote_events_as_lock_aware_desktop_with_capabilities(vec![
+                    crate::daemon::protocol::BROWSER_SYNC_CAPABILITY.to_string(),
+                ])
                 .await
             {
-                Ok(events) => {
+                Ok((events, daemon_capabilities)) => {
+                    crate::ipc::browser_sync::set_daemon_browser_sync_active(
+                        !crate::ipc::browser_sync::should_run_app_sync_loop(&daemon_capabilities),
+                    );
                     let _ = app.emit("desktop_local_projects_resync", ());
                     let opened = std::time::Instant::now();
                     let daemon_confirmed_modern =
@@ -2692,7 +2697,10 @@ pub fn create_app_with_options<R: tauri::Runtime>(
             ipc::native_menu::register_menu_event_forwarder(app.handle());
             crate::browser::download::register_download_event_forwarder(app.handle());
             if !demo_mode {
-                ipc::browser_sync::start_sync_loop(app.handle().clone());
+                ipc::browser_sync::start_sync_loop(
+                    app.handle().clone(),
+                    Arc::clone(&bridge_daemon_client),
+                );
                 start_remote_event_bridge(app.handle().clone(), Arc::clone(&bridge_daemon_client));
                 // P10/P11: schedule the ambiguous-close and pending-create reapers
                 // for the whole app lifetime. Both run their first pass immediately

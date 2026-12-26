@@ -44,6 +44,9 @@ impl DaemonServer {
         // The broker drains in-flight requests and flushes leases and audit before its writer
         // lock is dropped, so the next daemon generation starts on a settled vault.
         self.vault.stop().await;
+        // Stop the daemon browser sync loop, close BrowserLibrary, and release `sync.lock`
+        // before closing `registry.sqlite`.
+        self.browser_sync.shutdown().await;
         // Flush the browser registry WAL, close SQLite, and release `registry.lock` before exit.
         self.browser_registry.close_for_handover().await;
         if let Err(message) = self
@@ -1138,6 +1141,10 @@ impl DaemonServer {
             .browser_registry
             .open_for_serving(handover_from.is_some())
             .await;
+        // Start the daemon's browser sync loop now that `registry.sqlite` is open and daemon
+        // locks are held. It holds `<data>/browser/sync.lock` and pauses automatically if an
+        // older desktop app without `browserSyncV1` attaches.
+        self.browser_sync.start_background_loop();
         // Keeper startup runs on a blocking worker because it touches the filesystem, and it is
         // finished before readiness, so every session the keeper still holds from an earlier build
         // has its pump here before a client released by the readiness signal can ask for it. New

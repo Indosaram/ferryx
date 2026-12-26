@@ -673,7 +673,7 @@ impl DaemonServer {
             });
         let browser_registry = Arc::new(
             crate::daemon::browser_registry::BrowserRegistryService::with_broadcast(
-                browser_registry_data_dir,
+                browser_registry_data_dir.clone(),
                 None,
                 remote_event_tx.clone(),
             ),
@@ -694,6 +694,14 @@ impl DaemonServer {
                 }
             })));
         }
+        let browser_sync = Arc::new(
+            crate::daemon::browser_sync::DaemonBrowserSyncService::new(
+                browser_registry_data_dir,
+                Arc::clone(&browser_registry),
+                Arc::clone(&vault),
+                remote_event_tx.clone(),
+            ),
+        );
 
         remote_state.set_paired_hosts(paired_hosts.clone());
         *session_service.paired_hosts.lock() = Some(paired_hosts.clone());
@@ -732,6 +740,7 @@ impl DaemonServer {
             vault,
             browser_agent_server,
             browser_registry,
+            browser_sync,
         }
     }
 
@@ -793,5 +802,17 @@ impl DaemonServer {
         &self,
     ) -> &Arc<crate::daemon::browser_registry::BrowserRegistryService> {
         &self.browser_registry
+    }
+
+    pub fn browser_sync(&self) -> &Arc<crate::daemon::browser_sync::DaemonBrowserSyncService> {
+        &self.browser_sync
+    }
+
+    #[cfg(test)]
+    pub fn set_browser_sync_for_test(
+        &mut self,
+        service: Arc<crate::daemon::browser_sync::DaemonBrowserSyncService>,
+    ) {
+        self.browser_sync = service;
     }
 }

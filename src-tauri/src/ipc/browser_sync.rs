@@ -1,52 +1,90 @@
-//! Tauri commands for browser sync, and the background loop that runs a sync cycle.
+//! Tauri commands for browser sync, and the legacy fallback background loop that runs ONLY when
+//! the connected daemon does not advertise `browserSyncV1`.
 //!
-//! Every store, keystore and HTTP call blocks, so each command and each cycle runs through
-//! `run_blocking`. One lock serializes cycles with the commands that change sync state, so turning
-//! sync off never races a cycle that is uploading. The loop syncs every few minutes, soon after a
-//! local change (`poke`), and backs off exponentially while the server or network fails.
+//! When talking to a daemon with `browserSyncV1`:
+//! * Every sync command forwards directly to the daemon (`DaemonRequest::BrowserSyncCall`).
+//! * The daemon owns `<data>/browser/sync.lock`, `BrowserLibrary`, and the long-poll sync loop,
+//!   and emits `browser_sync_changed` / `browser_library_changed` over `SubscribeRemoteEvents`.
+//! * The desktop app does NOT run a second sync loop.
 //!
-//! Emits `browser_sync_changed` with `{ report?, error? }` after each cycle, and
-//! `browser_library_changed` when a cycle changed bookmarks or history.
+//! When talking to an older daemon without `browserSyncV1`:
+//! * Every command falls back to today's local `SyncState` + `BrowserLibrary`.
+//! * The app runs today's background loop while holding `<data>/browser/sync.lock`.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use tauri::{AppHandle, Emitter};
-use tokio::sync::Notify;
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::sync::{watch, Notify};
 
 use crate::account::browser_sync::SyncMeta;
 use crate::browser::library::BrowserLibrary;
 use crate::browser::sync::keys::{self, EnableOutcome};
+use crate::browser::sync::lock::SyncLockFile;
 use crate::browser::sync::model::{sanitize_spaces, TabSpace, TabsRecord};
 use crate::browser::sync::state::{LastError, SyncState};
 use crate::browser::sync::transport::{HttpSyncServer, KeySlot, OsKeySlot, VaultKeyBroker};
 use crate::browser::sync::{engine, now_ms, SyncContext, SyncError, SyncReport};
 use crate::browser::vault::owner_client::DaemonOwner;
+use crate::daemon::client::DaemonClient;
+use crate::daemon::protocol::{
+    BrowserSyncLifecycleState, BrowserSyncOp, BROWSER_SYNC_CAPABILITY,
+};
 use crate::ipc::browser_library::{library, BROWSER_LIBRARY_CHANGED_EVENT};
-use crate::ipc::error::IpcError;
+use crate::ipc::error::{IpcError, IpcErrorCode};
 
 pub const BROWSER_SYNC_CHANGED_EVENT: &str = "browser_sync_changed";
 
-/// Time between cycles while nothing fails.
+/// Time between cycles while nothing fails (legacy fallback loop only).
 const IDLE_INTERVAL: Duration = Duration::from_secs(5 * 60);
-/// Wait after a local change, so a burst of edits syncs as one cycle.
+/// Wait after a local change, so a burst of edits syncs as one cycle (legacy fallback loop only).
 const CHANGE_DEBOUNCE: Duration = Duration::from_secs(5);
 const FIRST_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
+const LOCK_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
 static WAKE: OnceLock<Notify> = OnceLock::new();
 static CYCLE_LOCK: Mutex<()> = Mutex::new(());
+static DAEMON_OWNED: OnceLock<watch::Sender<bool>> = OnceLock::new();
 
 fn wake() -> &'static Notify {
     WAKE.get_or_init(Notify::new)
 }
 
-/// Asks the background loop for a cycle soon (bookmark edit, new visit, tabs or settings change).
+fn daemon_owned_tx() -> &'static watch::Sender<bool> {
+    DAEMON_OWNED.get_or_init(|| watch::channel(false).0)
+}
+
+/// Pure policy deciding whether the desktop app must run its own sync loop: ONLY when the
+/// daemon lacks `browserSyncV1`.
+#[must_use]
+pub fn should_run_app_sync_loop(daemon_capabilities: &[String]) -> bool {
+    !daemon_capabilities
+        .iter()
+        .any(|cap| cap == BROWSER_SYNC_CAPABILITY)
+}
+
+/// Updates whether the connected daemon currently owns browser sync (`browserSyncV1`).
+/// Called by the remote-event bridge on connect/reconnect and by `start_sync_loop`.
+pub fn set_daemon_browser_sync_active(active: bool) {
+    daemon_owned_tx().send_replace(active);
+}
+
+/// Whether the connected daemon currently owns browser sync and `BrowserLibrary`.
+#[must_use]
+pub(crate) fn daemon_browser_sync_active() -> bool {
+    *daemon_owned_tx().borrow()
+}
+
+/// Asks the legacy fallback background loop for a cycle soon (no-op when the daemon owns sync).
 pub fn poke() {
-    wake().notify_one();
+    if !daemon_browser_sync_active() {
+        wake().notify_one();
+    }
 }
 
 /// The delay before the next attempt after `failures` transient failures in a row.
@@ -59,7 +97,32 @@ fn sync_dir(data_dir: &std::path::Path) -> PathBuf {
     data_dir.join("browser").join("sync")
 }
 
-/// The parts that need no account session: the stores and the state database.
+/// Tries forwarding a browser sync op to the daemon when it supports `browserSyncV1`.
+/// Returns `None` when no daemon client is managed or the daemon predates `browserSyncV1`,
+/// signalling the caller to run the local fallback path.
+async fn try_daemon_sync<R: tauri::Runtime, T: DeserializeOwned>(
+    app: &AppHandle<R>,
+    op: BrowserSyncOp,
+) -> Option<Result<T, IpcError>> {
+    let client = app.try_state::<Arc<DaemonClient>>()?.inner().clone();
+    match client.browser_sync_call(op).await {
+        Ok(value) => {
+            set_daemon_browser_sync_active(true);
+            Some(
+                serde_json::from_value(value).map_err(|error| {
+                    IpcError::internal(format!("unexpected daemon browser sync reply: {error}"))
+                }),
+            )
+        }
+        Err(error) if error.code == IpcErrorCode::DaemonUpgradeRequired => {
+            set_daemon_browser_sync_active(false);
+            None
+        }
+        Err(error) => Some(Err(error)),
+    }
+}
+
+/// The parts that need no account session: the stores and the state database (legacy fallback).
 struct Local {
     data_dir: PathBuf,
     library: Arc<BrowserLibrary>,
@@ -87,6 +150,7 @@ impl Local {
             server: Arc::new(server),
             broker: Arc::new(VaultKeyBroker::new(DaemonOwner::new())),
             key_slot: Arc::new(OsKeySlot::new(&sync_dir(&self.data_dir))),
+            shared: None,
         };
         Ok((ctx, origin))
     }
@@ -126,13 +190,16 @@ fn cycle(ctx: &SyncContext) -> Result<SyncReport, SyncError> {
     }
 }
 
-/// Runs a cycle when sync is on and records its failure. `Ok(None)`: sync is off or this
-/// machine is not signed in, so there was nothing to do.
+/// Runs a cycle when sync is on and records its failure. `Ok(None)`: sync is off, another
+/// process holds `<data>/browser/sync.lock`, or this machine is not signed in.
 fn run_cycle(local: &Local) -> Result<Option<SyncReport>, SyncError> {
     let state = local.state()?;
     if !state.config()?.enabled {
         return Ok(None);
     }
+    let Some(_sync_lock) = SyncLockFile::try_acquire(&local.data_dir)? else {
+        return Ok(None);
+    };
     let ctx = match local.context() {
         Ok((ctx, _)) => ctx,
         Err(SyncError::NotSignedIn) => {
@@ -180,38 +247,117 @@ fn announce<R: tauri::Runtime>(app: &AppHandle<R>, outcome: &Result<Option<SyncR
     }
 }
 
-/// Starts the background sync loop. Call once from app setup.
-pub fn start_sync_loop<R: tauri::Runtime>(app: AppHandle<R>) {
+/// Probes `daemon_client` for `browserSyncV1` and runs the legacy app sync loop ONLY when the
+/// daemon lacks `browserSyncV1`. Holds `<data>/browser/sync.lock` around the legacy loop and
+/// releases it immediately if a newer daemon with `browserSyncV1` takes over.
+pub fn start_sync_loop<R: tauri::Runtime>(app: AppHandle<R>, daemon_client: Arc<DaemonClient>) {
     tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
+        let mut daemon_owned_rx = daemon_owned_tx().subscribe();
+        let initial_daemon_owned = daemon_client.has_browser_sync().await.unwrap_or(false);
+        set_daemon_browser_sync_active(initial_daemon_owned);
+
         let mut failures = 0u32;
         loop {
-            let outcome = locked(&app, run_cycle).await;
-            announce(&app, &outcome);
-            let delay = match &outcome {
-                Err(error)
-                    if error.details.as_ref().and_then(|d| d.get("transient"))
-                        == Some(&Value::Bool(true)) =>
-                {
-                    failures += 1;
-                    backoff(failures)
+            if *daemon_owned_rx.borrow() {
+                // Daemon owns browser sync (`browserSyncV1`): stay completely dormant until
+                // capabilities change (e.g. rollback to an older daemon without `browserSyncV1`).
+                if daemon_owned_rx.changed().await.is_err() {
+                    break;
                 }
-                _ => {
-                    failures = 0;
-                    IDLE_INTERVAL
+                continue;
+            }
+
+            // Hold `<data>/browser/sync.lock` around the active legacy fallback loop.
+            let Ok(data_dir) = library(&app).map(|lib| lib.data_dir().to_path_buf()) else {
+                tokio::select! {
+                    changed = daemon_owned_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    () = tokio::time::sleep(LOCK_RETRY_INTERVAL) => {}
                 }
+                continue;
             };
-            tokio::select! {
-                () = wake().notified() => {
-                    // Let a burst of local changes settle; a failing server still gets its backoff.
-                    tokio::time::sleep(if failures > 0 { delay } else { CHANGE_DEBOUNCE }).await;
+            let lock_dir = data_dir.clone();
+            let lock = crate::ipc::run_blocking(move || {
+                SyncLockFile::try_acquire(&lock_dir).map_err(IpcError::from)
+            })
+            .await;
+            let Ok(Some(_loop_lock)) = lock else {
+                tokio::select! {
+                    changed = daemon_owned_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    () = tokio::time::sleep(LOCK_RETRY_INTERVAL) => {}
                 }
-                () = tokio::time::sleep(delay) => {}
+                continue;
+            };
+
+            // Inner legacy loop while holding `sync.lock`; breaks immediately if daemon acquires
+            // `browserSyncV1`, dropping `_loop_lock` before the daemon takes over.
+            while !*daemon_owned_rx.borrow() {
+                let outcome = locked(&app, |local| {
+                    let state = local.state()?;
+                    if !state.config()?.enabled {
+                        return Ok(None);
+                    }
+                    let ctx = match local.context() {
+                        Ok((ctx, _)) => ctx,
+                        Err(SyncError::NotSignedIn) => {
+                            record_error(&state, &SyncError::NotSignedIn);
+                            return Ok(None);
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    cycle(&ctx).map(Some).inspect_err(|error| {
+                        if *error != SyncError::Disabled {
+                            record_error(&state, error);
+                        }
+                    })
+                })
+                .await;
+                announce(&app, &outcome);
+                let delay = match &outcome {
+                    Err(error)
+                        if error.details.as_ref().and_then(|d| d.get("transient"))
+                            == Some(&Value::Bool(true)) =>
+                    {
+                        failures += 1;
+                        backoff(failures)
+                    }
+                    _ => {
+                        failures = 0;
+                        IDLE_INTERVAL
+                    }
+                };
+                tokio::select! {
+                    changed = daemon_owned_rx.changed() => {
+                        if changed.is_err() || *daemon_owned_rx.borrow() {
+                            break;
+                        }
+                    }
+                    () = wake().notified() => {
+                        let wait = if failures > 0 { delay } else { CHANGE_DEBOUNCE };
+                        tokio::select! {
+                            changed = daemon_owned_rx.changed() => {
+                                if changed.is_err() || *daemon_owned_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            () = tokio::time::sleep(wait) => {}
+                        }
+                    }
+                    () = tokio::time::sleep(delay) => {}
+                }
             }
         }
     }));
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncStatusView {
     pub signed_in: bool,
@@ -222,12 +368,19 @@ pub struct SyncStatusView {
     pub device_name: String,
     pub last_sync_at: Option<i64>,
     pub last_error: Option<LastError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<BrowserSyncLifecycleState>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opted_out: bool,
 }
 
 #[tauri::command]
 pub async fn cmd_browser_sync_status<R: tauri::Runtime>(
     app: AppHandle<R>,
 ) -> Result<SyncStatusView, IpcError> {
+    if let Some(result) = try_daemon_sync(&app, BrowserSyncOp::Status).await {
+        return result;
+    }
     blocking(&app, |local| {
         let state = local.state()?;
         let config = state.config()?;
@@ -245,6 +398,8 @@ pub async fn cmd_browser_sync_status<R: tauri::Runtime>(
             device_name: config.device_name,
             last_sync_at: config.last_sync_at,
             last_error: state.last_error()?,
+            state: None,
+            opted_out: false,
         })
     })
     .await
@@ -255,6 +410,9 @@ pub async fn cmd_browser_sync_status<R: tauri::Runtime>(
 pub async fn cmd_browser_sync_devices<R: tauri::Runtime>(
     app: AppHandle<R>,
 ) -> Result<SyncMeta, IpcError> {
+    if let Some(result) = try_daemon_sync(&app, BrowserSyncOp::Devices).await {
+        return result;
+    }
     locked(&app, |local| local.context()?.0.server.meta()).await
 }
 
@@ -263,6 +421,18 @@ pub async fn cmd_browser_sync_enable<R: tauri::Runtime>(
     app: AppHandle<R>,
     device_name: String,
 ) -> Result<EnableOutcome, IpcError> {
+    if let Some(result) = try_daemon_sync(
+        &app,
+        BrowserSyncOp::Enable {
+            device_name: device_name.clone(),
+            show_secret: true,
+            adopt_different_account: false,
+        },
+    )
+    .await
+    {
+        return result;
+    }
     let outcome = locked(&app, move |local| {
         let (ctx, origin) = local.context()?;
         let outcome = keys::enable(&ctx, &device_name, &origin)?;
@@ -279,6 +449,14 @@ pub async fn cmd_browser_sync_disable<R: tauri::Runtime>(
     app: AppHandle<R>,
     delete_server_data: bool,
 ) -> Result<(), IpcError> {
+    if let Some(result) = try_daemon_sync::<_, Value>(
+        &app,
+        BrowserSyncOp::Disable { delete_server_data },
+    )
+    .await
+    {
+        return result.map(|_| ());
+    }
     locked(&app, move |local| {
         keys::disable(&local.context()?.0, delete_server_data)
     })
@@ -290,6 +468,16 @@ pub async fn cmd_browser_sync_recover<R: tauri::Runtime>(
     app: AppHandle<R>,
     secret: String,
 ) -> Result<(), IpcError> {
+    if let Some(result) = try_daemon_sync::<_, Value>(
+        &app,
+        BrowserSyncOp::Recover {
+            secret: secret.clone(),
+        },
+    )
+    .await
+    {
+        return result.map(|_| ());
+    }
     locked(&app, move |local| {
         keys::recover(&local.context()?.0, &secret)
     })
@@ -303,6 +491,9 @@ pub async fn cmd_browser_sync_recover<R: tauri::Runtime>(
 pub async fn cmd_browser_sync_reset_key<R: tauri::Runtime>(
     app: AppHandle<R>,
 ) -> Result<String, IpcError> {
+    if let Some(result) = try_daemon_sync(&app, BrowserSyncOp::ResetKey).await {
+        return result;
+    }
     let secret = locked(&app, |local| keys::reset_key(&local.context()?.0)).await?;
     poke();
     Ok(secret)
@@ -312,6 +503,9 @@ pub async fn cmd_browser_sync_reset_key<R: tauri::Runtime>(
 pub async fn cmd_browser_sync_recovery_secret<R: tauri::Runtime>(
     app: AppHandle<R>,
 ) -> Result<String, IpcError> {
+    if let Some(result) = try_daemon_sync(&app, BrowserSyncOp::RecoverySecret).await {
+        return result;
+    }
     locked(&app, |local| keys::recovery_secret(&local.context()?.0)).await
 }
 
@@ -320,6 +514,9 @@ pub async fn cmd_browser_sync_recovery_secret<R: tauri::Runtime>(
 pub async fn cmd_browser_sync_now<R: tauri::Runtime>(
     app: AppHandle<R>,
 ) -> Result<Option<SyncReport>, IpcError> {
+    if let Some(result) = try_daemon_sync(&app, BrowserSyncOp::Now).await {
+        return result;
+    }
     let outcome = locked(&app, run_cycle).await;
     announce(&app, &outcome);
     outcome
@@ -330,6 +527,16 @@ pub async fn cmd_browser_sync_remove_device<R: tauri::Runtime>(
     app: AppHandle<R>,
     device_id: String,
 ) -> Result<(), IpcError> {
+    if let Some(result) = try_daemon_sync::<_, Value>(
+        &app,
+        BrowserSyncOp::RemoveDevice {
+            device_id: device_id.clone(),
+        },
+    )
+    .await
+    {
+        return result.map(|_| ());
+    }
     locked(&app, move |local| {
         local.context()?.0.server.delete_device(&device_id)
     })
@@ -342,6 +549,16 @@ pub async fn cmd_browser_sync_publish_tabs<R: tauri::Runtime>(
     app: AppHandle<R>,
     spaces: Vec<TabSpace>,
 ) -> Result<(), IpcError> {
+    let serialized = serde_json::to_value(&spaces)
+        .map_err(|error| IpcError::internal(error.to_string()))?;
+    if let Some(result) = try_daemon_sync::<_, Value>(
+        &app,
+        BrowserSyncOp::PublishTabs { spaces: serialized },
+    )
+    .await
+    {
+        return result.map(|_| ());
+    }
     let changed = blocking(&app, move |local| {
         let state = local.state()?;
         let config = state.config()?;
@@ -370,6 +587,17 @@ pub async fn cmd_browser_sync_publish_settings<R: tauri::Runtime>(
     values: Map<String, Value>,
     defaults: Map<String, Value>,
 ) -> Result<Map<String, Value>, IpcError> {
+    if let Some(result) = try_daemon_sync(
+        &app,
+        BrowserSyncOp::PublishSettings {
+            values: values.clone(),
+            defaults: defaults.clone(),
+        },
+    )
+    .await
+    {
+        return result;
+    }
     let (changed, synced) = blocking(&app, move |local| {
         let state = local.state()?;
         if !state.config()?.enabled {
@@ -390,6 +618,9 @@ pub async fn cmd_browser_sync_publish_settings<R: tauri::Runtime>(
 pub async fn cmd_browser_sync_remote_tabs<R: tauri::Runtime>(
     app: AppHandle<R>,
 ) -> Result<Vec<TabsRecord>, IpcError> {
+    if let Some(result) = try_daemon_sync(&app, BrowserSyncOp::RemoteTabs).await {
+        return result;
+    }
     blocking(&app, |local| {
         let state = local.state()?;
         if !state.config()?.enabled {
@@ -421,5 +652,18 @@ mod tests {
         assert_eq!(error.details, Some(json!({ "transient": false })));
         let error = IpcError::from(SyncError::Network("down".into()));
         assert_eq!(error.details, Some(json!({ "transient": true })));
+    }
+
+    #[test]
+    fn app_sync_loop_starts_only_when_daemon_lacks_browser_sync_v1() {
+        assert!(should_run_app_sync_loop(&[]));
+        assert!(should_run_app_sync_loop(&[
+            "browserRegistryV1".to_string(),
+            "vaultBrokerV1".to_string(),
+        ]));
+        assert!(!should_run_app_sync_loop(&[
+            "browserRegistryV1".to_string(),
+            BROWSER_SYNC_CAPABILITY.to_string(),
+        ]));
     }
 }

@@ -12,21 +12,148 @@
 //! Everything here blocks (SQLite, keystore, HTTP through a runtime handle): call it through
 //! `crate::ipc::run_blocking`.
 
-pub use ferryx_browser::browser::sync::{crypto, merge, model, state};
+pub use ferryx_browser::browser::sync::{crypto, merge, model, shared_merge, state};
 pub use ferryx_browser::browser::sync::{now_ms, SyncError, SyncReport};
 pub mod engine;
 pub mod keys;
+pub mod lock;
 pub mod transport;
 
 #[cfg(test)]
 mod e2e_tests;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::browser::library::BrowserLibrary;
+use serde::{Deserialize, Serialize};
 
-pub use transport::{KeyBroker, KeySlot, SyncServer};
+use crate::browser::library::BrowserLibrary;
+use model::{SharedBrowserState, SharedSyncBatch};
+
+pub use lock::SyncLockFile;
+pub use transport::{InProcessVaultOwner, KeyBroker, KeySlot, SyncServer};
+
+/// Daemon-only sync metadata persisted in `<data>/browser/registry.sqlite` (`sync_meta` +
+/// `sync_unseen_collections`).
+///
+/// Separate from `state.sqlite` so older app builds sharing `state.sqlite` cannot advance this
+/// cursor past collections they do not know (`profiles`, `spaces`, `folders`, `sharedTabs`, and
+/// `vault` in Todo 12).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonSyncMeta {
+    pub daemon_cursor: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_key_id: Option<String>,
+    #[serde(default)]
+    pub sync_opt_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_account_id: Option<String>,
+    #[serde(default)]
+    pub sync_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unseen_collection_seq: BTreeMap<String, i64>,
+}
+
+/// One row of the daemon-only `sync_mirror` table inside `<data>/browser/registry.sqlite`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonSyncMirrorEntry {
+    pub collection: String,
+    pub record_id: String,
+    pub version: i64,
+    pub hash: String,
+    pub updated_at: i64,
+}
+
+/// Daemon-only storage backend for the shared browser collections (`profiles`, `spaces`,
+/// `folders`, `sharedTabs`) and extensible daemon-only collections (such as `vault` in Todo 12).
+///
+/// Implemented by [`crate::daemon::browser_registry::BrowserRegistryService`]. All methods are
+/// synchronous and called from a blocking thread (`crate::ipc::run_blocking`) inside
+/// [`engine::sync_once`].
+pub trait SharedSyncBackend: Send + Sync {
+    /// Reads daemon-only sync metadata (`daemon_cursor`, `daemon_key_id`, `sync_opt_out`,
+    /// `sync_account_id`, `sync_enabled`, `last_sync_at`, `unseen_collection_seq`).
+    fn load_daemon_sync_meta(&self) -> Result<DaemonSyncMeta, SyncError>;
+
+    /// Compares `key_id` against stored `daemon_key_id`. When they differ (including first sync
+    /// under a key or after key rotation), resets `daemon_cursor` to `0`, clears `sync_mirror`
+    /// and `sync_unseen_collections`, and stores `daemon_key_id = Some(key_id)`.
+    /// Returns `true` if a reset occurred.
+    fn sync_key_id_or_reset(&self, key_id: &str) -> Result<bool, SyncError>;
+
+    /// Reads one `(version, hash)` entry from `sync_mirror`.
+    fn get_mirror(
+        &self,
+        collection: &str,
+        record_id: &str,
+    ) -> Result<Option<(i64, String)>, SyncError>;
+
+    /// Upserts one entry into `sync_mirror`.
+    fn set_mirror(
+        &self,
+        collection: &str,
+        record_id: &str,
+        version: i64,
+        hash: &str,
+        updated_at: i64,
+    ) -> Result<(), SyncError>;
+
+    /// Atomically persists pulled daemon-collection mirror entries, advances `daemon_cursor`,
+    /// records `first_unseen_seq` for unknown collections (keeping the minimum seq if already
+    /// recorded), and clears entries for `replayed_collections` that are now known.
+    /// Called ONLY AFTER `merge_remote_batch` / `reconcile_stale_offline_pull` succeeds.
+    fn commit_daemon_pull(
+        &self,
+        mirrors: &[DaemonSyncMirrorEntry],
+        new_cursor: i64,
+        newly_unseen: &BTreeMap<String, i64>,
+        replayed_collections: &[String],
+    ) -> Result<(), SyncError>;
+
+    /// Updates `last_sync_at` in daemon sync metadata after a full cycle succeeds.
+    fn record_daemon_sync_time(&self, synced_at_ms: i64) -> Result<(), SyncError>;
+
+    /// Reads the raw CRDT [`SharedBrowserState`] from `registry.sqlite`.
+    fn read_shared_state(&self) -> Result<SharedBrowserState, SyncError>;
+
+    /// Merges a batch of pulled shared records into `registry.sqlite` and emits
+    /// `browserRegistryChanged` if local state changed. Returns `true` if mutated.
+    fn merge_remote_batch(&self, batch: &SharedSyncBatch, now_ms: i64) -> Result<bool, SyncError>;
+
+    /// Reconciles local shared state after a >180-day offline full pull without resurrecting
+    /// expired tombstones. Returns `(mutated, outbound_batch_to_push)`.
+    fn reconcile_stale_offline_pull(
+        &self,
+        remote: &SharedBrowserState,
+        last_sync_at: i64,
+        now_ms: i64,
+    ) -> Result<(bool, SharedSyncBatch), SyncError>;
+
+    /// Prunes expired shared tombstones (>180 days old) from `registry.sqlite`.
+    fn prune_expired_tombstones(&self, now_ms: i64) -> Result<usize, SyncError>;
+
+    /// Additional daemon-only collection names known by this build (extensible hook for Todo 12
+    /// `vault` collection and replay tests).
+    fn extra_known_collections(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Optional hook to handle a decrypted record belonging to an extra known collection.
+    fn apply_extra_record(
+        &self,
+        _collection: &str,
+        _id: &str,
+        _version: i64,
+        _plaintext: &[u8],
+    ) -> Result<bool, SyncError> {
+        Ok(false)
+    }
+}
 
 /// Every dependency one sync operation needs. Tests build it from in-process fakes and a real
 /// in-process account server.
@@ -37,6 +164,9 @@ pub struct SyncContext {
     pub server: Arc<dyn SyncServer>,
     pub broker: Arc<dyn KeyBroker>,
     pub key_slot: Arc<dyn KeySlot>,
+    /// Daemon-only shared browser registry & sync cursor/mirror store (`registry.sqlite`).
+    /// `None` only in the legacy desktop-app fallback when talking to a daemon without `browserSyncV1`.
+    pub shared: Option<Arc<dyn SharedSyncBackend>>,
 }
 
 impl SyncContext {

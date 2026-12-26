@@ -634,6 +634,11 @@ pub fn tunnel_response_error(response: DaemonResponse) -> IpcError {
 }
 
 pub fn request_is_retry_safe(req: &DaemonRequest) -> bool {
+    match req {
+        DaemonRequest::BrowserSyncCall { op } => return op.is_retry_safe(),
+        DaemonRequest::BrowserLibraryCall { op } => return op.is_retry_safe(),
+        _ => {}
+    }
     matches!(
         req,
         DaemonRequest::Handshake { .. }
@@ -908,7 +913,7 @@ pub fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::UpdateDesktopPresence { .. } => "updateDesktopPresence",
         DaemonRequest::SetSessionVisibility { .. } => "setSessionVisibility",
         DaemonRequest::SessionMute { .. } => "sessionMute",
-        DaemonRequest::SubscribeRemoteEvents => "subscribeRemoteEvents",
+        DaemonRequest::SubscribeRemoteEvents { .. } => "subscribeRemoteEvents",
         DaemonRequest::UpgradeBinary { .. } => "upgradeBinary",
         DaemonRequest::PrepareHandover => "prepareHandover",
         DaemonRequest::TransferSessions { .. } => "transferSessions",
@@ -963,6 +968,8 @@ pub fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::BrowserRegistryGet { .. } => "browserRegistryGet",
         DaemonRequest::BrowserRegistryApply { .. } => "browserRegistryApply",
         DaemonRequest::BrowserProfileHandover { .. } => "browserProfileHandover",
+        DaemonRequest::BrowserSyncCall { .. } => "browserSyncCall",
+        DaemonRequest::BrowserLibraryCall { .. } => "browserLibraryCall",
         DaemonRequest::HostCapabilities { .. } => "hostCapabilities",
         DaemonRequest::AgentGuardRulesGet { .. } => "agentGuardRulesGet",
         DaemonRequest::AgentGuardRulesSet { .. } => "agentGuardRulesSet",
@@ -4871,8 +4878,9 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
     pub async fn subscribe_remote_events(
         &self,
     ) -> Result<mpsc::Receiver<DaemonRemoteEvent>, IpcError> {
-        let conn = self.connect_and_handshake().await?;
-        Self::finish_subscribe_remote_events(conn).await
+        self.subscribe_remote_events_with_capabilities(Vec::new())
+            .await
+            .map(|(rx, _)| rx)
     }
 
     /// Subscribes to desktop-directed remote events while announcing to a supporting daemon
@@ -4882,8 +4890,23 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
     pub async fn subscribe_remote_events_as_lock_aware_desktop(
         &self,
     ) -> Result<mpsc::Receiver<DaemonRemoteEvent>, IpcError> {
+        self.subscribe_remote_events_as_lock_aware_desktop_with_capabilities(Vec::new())
+            .await
+            .map(|(rx, _)| rx)
+    }
+
+    /// Combines profile-lock awareness announcement (`SetAppSeen(Aware)`) with advertising
+    /// `client_capabilities` (such as [`crate::daemon::protocol::BROWSER_SYNC_CAPABILITY`]) on the
+    /// same `SubscribeRemoteEvents` stream, returning both the event receiver and the daemon's
+    /// negotiated capability set.
+    pub async fn subscribe_remote_events_as_lock_aware_desktop_with_capabilities(
+        &self,
+        client_capabilities: Vec<String>,
+    ) -> Result<(mpsc::Receiver<DaemonRemoteEvent>, Vec<String>), IpcError> {
         let mut conn = self.connect_and_handshake().await?;
-        if conn.needs_capability_fallback(crate::daemon::protocol::BROWSER_REGISTRY_CAPABILITY) {
+        if conn.needs_capability_fallback(crate::daemon::protocol::BROWSER_REGISTRY_CAPABILITY)
+            || conn.needs_capability_fallback(crate::daemon::protocol::BROWSER_SYNC_CAPABILITY)
+        {
             if let Ok(DaemonResponse::CapabilitiesOk { capabilities }) =
                 conn.request(&DaemonRequest::GetCapabilities).await
             {
@@ -4903,14 +4926,52 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
                     "could not announce desktop profile-lock awareness before SubscribeRemoteEvents; reconnecting"
                 );
                 conn = self.connect_and_handshake().await?;
+                if conn.needs_capability_fallback(crate::daemon::protocol::BROWSER_SYNC_CAPABILITY)
+                {
+                    if let Ok(DaemonResponse::CapabilitiesOk { capabilities }) =
+                        conn.request(&DaemonRequest::GetCapabilities).await
+                    {
+                        conn.merge_capabilities(capabilities);
+                    }
+                }
             }
         }
-        Self::finish_subscribe_remote_events(conn).await
+        Self::finish_subscribe_remote_events(conn, client_capabilities).await
+    }
+
+    /// Streams desktop-directed remote events while announcing `client_capabilities` (such as
+    /// [`crate::daemon::protocol::BROWSER_SYNC_CAPABILITY`]) when the daemon supports
+    /// `browserSyncV1`. Returns both the event receiver and the daemon's negotiated capability set.
+    ///
+    /// When talking to an older daemon that does not advertise `browserSyncV1`, `client_capabilities`
+    /// is omitted from the wire so the request encodes identically to the legacy unit variant.
+    pub async fn subscribe_remote_events_with_capabilities(
+        &self,
+        client_capabilities: Vec<String>,
+    ) -> Result<(mpsc::Receiver<DaemonRemoteEvent>, Vec<String>), IpcError> {
+        let mut conn = self.connect_and_handshake().await?;
+        if conn.needs_capability_fallback(crate::daemon::protocol::BROWSER_SYNC_CAPABILITY) {
+            if let Ok(DaemonResponse::CapabilitiesOk { capabilities }) =
+                conn.request(&DaemonRequest::GetCapabilities).await
+            {
+                conn.merge_capabilities(capabilities);
+            }
+        }
+        Self::finish_subscribe_remote_events(conn, client_capabilities).await
     }
 
     async fn finish_subscribe_remote_events(
         conn: ActiveConnection,
-    ) -> Result<mpsc::Receiver<DaemonRemoteEvent>, IpcError> {
+        client_capabilities: Vec<String>,
+    ) -> Result<(mpsc::Receiver<DaemonRemoteEvent>, Vec<String>), IpcError> {
+        let daemon_capabilities = conn.capabilities.clone();
+        let advertised_client_caps = if conn
+            .has_capability(crate::daemon::protocol::BROWSER_SYNC_CAPABILITY)
+        {
+            client_capabilities
+        } else {
+            Vec::new()
+        };
         let ActiveConnection {
             mut reader,
             writer: mut write_half,
@@ -4918,7 +4979,9 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         } = conn;
 
         {
-            let req = DaemonRequest::SubscribeRemoteEvents;
+            let req = DaemonRequest::SubscribeRemoteEvents {
+                client_capabilities: advertised_client_caps,
+            };
             let mut json = serde_json::to_string(&req).map_err(|e| {
                 IpcError::new(
                     IpcErrorCode::ParseError,
@@ -4990,7 +5053,14 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
             }
         });
 
-        Ok(rx)
+        Ok((rx, daemon_capabilities))
+    }
+
+    /// Whether the connected daemon advertises `browserSyncV1` (owns browser sync and
+    /// `BrowserLibrary`).
+    pub async fn has_browser_sync(&self) -> Result<bool, IpcError> {
+        self.supports_capability(crate::daemon::protocol::BROWSER_SYNC_CAPABILITY)
+            .await
     }
 
     pub async fn subscribe_dag(
@@ -6781,6 +6851,162 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         *slot = Some(conn);
         match response {
             DaemonResponse::BrowserProfileHandoverOk { result } => Ok(result),
+            DaemonResponse::Error {
+                code,
+                message,
+                details,
+            } => {
+                let mut err = IpcError::new(
+                    code.as_deref()
+                        .map(IpcErrorCode::from_code_str)
+                        .unwrap_or(IpcErrorCode::InternalError),
+                    message,
+                );
+                if let Some(details) = details {
+                    err = err.with_details(details);
+                }
+                Err(err)
+            }
+            _ => Err(IpcError::internal("Unexpected daemon response")),
+        }
+    }
+
+    /// Executes a daemon-owned browser sync operation (`browserSyncV1`).
+    /// Returns [`IpcErrorCode::DaemonUpgradeRequired`] when talking to an older daemon.
+    pub async fn browser_sync_call(
+        &self,
+        op: crate::daemon::protocol::BrowserSyncOp,
+    ) -> Result<serde_json::Value, IpcError> {
+        let retry_safe = op.is_retry_safe();
+        let mut slot = self.connection.lock().await;
+        let cached = slot.take();
+        let from_cache = cached.is_some();
+        let mut conn = match cached {
+            Some(conn) => conn,
+            None => self.connect_and_handshake().await?,
+        };
+        if conn.needs_capability_fallback(crate::daemon::protocol::BROWSER_SYNC_CAPABILITY) {
+            if let Ok(DaemonResponse::CapabilitiesOk { capabilities }) =
+                conn.request(&DaemonRequest::GetCapabilities).await
+            {
+                conn.merge_capabilities(capabilities);
+            }
+        }
+        if !conn.has_capability(crate::daemon::protocol::BROWSER_SYNC_CAPABILITY) {
+            *slot = Some(conn);
+            return Err(IpcError::new(
+                IpcErrorCode::DaemonUpgradeRequired,
+                "Running background service does not support browserSyncV1; restart Ferryx to upgrade.",
+            ));
+        }
+        let request = DaemonRequest::BrowserSyncCall { op };
+        let response = match conn.request(&request).await {
+            Ok(response) => response,
+            Err(error) if from_cache && (retry_safe || !error.may_have_been_delivered) => {
+                drop(conn);
+                conn = self.connect_and_handshake().await?;
+                if conn.needs_capability_fallback(crate::daemon::protocol::BROWSER_SYNC_CAPABILITY)
+                {
+                    if let Ok(DaemonResponse::CapabilitiesOk { capabilities }) =
+                        conn.request(&DaemonRequest::GetCapabilities).await
+                    {
+                        conn.merge_capabilities(capabilities);
+                    }
+                }
+                if !conn.has_capability(crate::daemon::protocol::BROWSER_SYNC_CAPABILITY) {
+                    *slot = Some(conn);
+                    return Err(IpcError::new(
+                        IpcErrorCode::DaemonUpgradeRequired,
+                        "Running background service does not support browserSyncV1; restart Ferryx to upgrade.",
+                    ));
+                }
+                conn.request(&request)
+                    .await
+                    .map_err(|error| error.into_ipc_error(&request, !retry_safe))?
+            }
+            Err(error) => return Err(error.into_ipc_error(&request, !retry_safe)),
+        };
+        *slot = Some(conn);
+        match response {
+            DaemonResponse::BrowserSyncCallOk { value } => Ok(value),
+            DaemonResponse::Error {
+                code,
+                message,
+                details,
+            } => {
+                let mut err = IpcError::new(
+                    code.as_deref()
+                        .map(IpcErrorCode::from_code_str)
+                        .unwrap_or(IpcErrorCode::InternalError),
+                    message,
+                );
+                if let Some(details) = details {
+                    err = err.with_details(details);
+                }
+                Err(err)
+            }
+            _ => Err(IpcError::internal("Unexpected daemon response")),
+        }
+    }
+
+    /// Executes a daemon-owned `BrowserLibrary` operation (`browserSyncV1`).
+    /// Returns [`IpcErrorCode::DaemonUpgradeRequired`] when talking to an older daemon.
+    pub async fn browser_library_call(
+        &self,
+        op: crate::daemon::protocol::BrowserLibraryOp,
+    ) -> Result<serde_json::Value, IpcError> {
+        let retry_safe = op.is_retry_safe();
+        let mut slot = self.connection.lock().await;
+        let cached = slot.take();
+        let from_cache = cached.is_some();
+        let mut conn = match cached {
+            Some(conn) => conn,
+            None => self.connect_and_handshake().await?,
+        };
+        if conn.needs_capability_fallback(crate::daemon::protocol::BROWSER_SYNC_CAPABILITY) {
+            if let Ok(DaemonResponse::CapabilitiesOk { capabilities }) =
+                conn.request(&DaemonRequest::GetCapabilities).await
+            {
+                conn.merge_capabilities(capabilities);
+            }
+        }
+        if !conn.has_capability(crate::daemon::protocol::BROWSER_SYNC_CAPABILITY) {
+            *slot = Some(conn);
+            return Err(IpcError::new(
+                IpcErrorCode::DaemonUpgradeRequired,
+                "Running background service does not support browserSyncV1; restart Ferryx to upgrade.",
+            ));
+        }
+        let request = DaemonRequest::BrowserLibraryCall { op };
+        let response = match conn.request(&request).await {
+            Ok(response) => response,
+            Err(error) if from_cache && (retry_safe || !error.may_have_been_delivered) => {
+                drop(conn);
+                conn = self.connect_and_handshake().await?;
+                if conn.needs_capability_fallback(crate::daemon::protocol::BROWSER_SYNC_CAPABILITY)
+                {
+                    if let Ok(DaemonResponse::CapabilitiesOk { capabilities }) =
+                        conn.request(&DaemonRequest::GetCapabilities).await
+                    {
+                        conn.merge_capabilities(capabilities);
+                    }
+                }
+                if !conn.has_capability(crate::daemon::protocol::BROWSER_SYNC_CAPABILITY) {
+                    *slot = Some(conn);
+                    return Err(IpcError::new(
+                        IpcErrorCode::DaemonUpgradeRequired,
+                        "Running background service does not support browserSyncV1; restart Ferryx to upgrade.",
+                    ));
+                }
+                conn.request(&request)
+                    .await
+                    .map_err(|error| error.into_ipc_error(&request, !retry_safe))?
+            }
+            Err(error) => return Err(error.into_ipc_error(&request, !retry_safe)),
+        };
+        *slot = Some(conn);
+        match response {
+            DaemonResponse::BrowserLibraryCallOk { value } => Ok(value),
             DaemonResponse::Error {
                 code,
                 message,

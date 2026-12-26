@@ -88,4 +88,79 @@ impl BrowserLibrary {
         };
         f(store)
     }
+
+    /// Closes any cached bookmark and history handles so another process (for example an older
+    /// desktop app that does not speak `browserSyncV1`) has uncontended disk access. The next
+    /// `with_bookmarks` or `with_history` call reloads fresh state from disk.
+    pub fn close(&self) {
+        *self
+            .bookmarks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        *self.history.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *self
+            .recovered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Whether either the bookmark store or history store is currently open in memory.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        let bookmarks_open = self
+            .bookmarks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
+        let history_open = self
+            .history
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
+        bookmarks_open || history_open
+    }
+}
+
+#[cfg(test)]
+mod close_reload_tests {
+    use super::*;
+    use bookmarks::{BookmarkStore, BAR_ROOT};
+
+    #[test]
+    fn close_releases_handles_and_reloads_external_bookmark_writes_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = BrowserLibrary::new(dir.path());
+        assert!(!lib.is_open());
+
+        lib.with_bookmarks(|store| {
+            store.add_bookmark("Initial", "https://initial.example/", BAR_ROOT)?;
+            store.save()
+        })
+        .unwrap();
+        assert!(lib.is_open());
+
+        lib.close();
+        assert!(!lib.is_open());
+
+        // Simulate another process (e.g. an older app) editing bookmarks.json while closed.
+        let (mut external, _) = BookmarkStore::open(BookmarkStore::default_path(dir.path()));
+        external
+            .add_bookmark("External", "https://external.example/", BAR_ROOT)
+            .unwrap();
+        external.save().unwrap();
+
+        let titles: Vec<String> = lib
+            .with_bookmarks(|store| {
+                Ok(store
+                    .tree()
+                    .bookmarks
+                    .iter()
+                    .map(|b| b.title.clone())
+                    .collect())
+            })
+            .unwrap();
+        assert!(lib.is_open());
+        assert!(titles.contains(&"Initial".to_string()));
+        assert!(titles.contains(&"External".to_string()));
+    }
 }
