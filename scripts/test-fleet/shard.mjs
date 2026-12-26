@@ -12,11 +12,55 @@
 // shard number has to be agreed on. merge proves it: all shards must report the same list hash.
 import { testEnv } from '../lib/test-env.mjs';
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { totalmem } from "node:os";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { availableParallelism, cpus, tmpdir, totalmem } from "node:os";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 import { metadata, packageOf } from "../lib/crate-features.mjs";
+
+function parseConcurrency(raw, fallback) {
+  if (raw !== undefined && raw !== null && /^\d+$/.test(String(raw))) {
+    const n = Number(raw);
+    if (Number.isSafeInteger(n) && n >= 1) return n;
+  }
+  return Math.max(1, fallback);
+}
+
+const hostCpus = () => (typeof availableParallelism === "function" ? availableParallelism() : cpus().length);
+
+export async function runPool(items, concurrency, fn) {
+  const limit = Math.max(1, Math.min(items.length || 1, concurrency));
+  const out = new Array(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: limit }, async () => {
+    for (;;) {
+      const idx = next++;
+      if (idx >= items.length) return;
+      out[idx] = await fn(items[idx], idx);
+    }
+  }));
+  return out;
+}
+
+// Each concurrent worker process gets its own TMPDIR, GIT_CEILING_DIRECTORIES, and
+// FERRYX_RUNTIME_DIR so parallel shards/targets never collide on sockets or temp repos.
+async function withIsolatedTemp(prefix, baseEnv, fn) {
+  const root = mkdtempSync(join(baseEnv.TMPDIR || tmpdir(), prefix));
+  const runtimeDir = join(root, "rt");
+  mkdirSync(runtimeDir, { recursive: true });
+  try {
+    return await fn({
+      ...baseEnv,
+      TMPDIR: root,
+      TEMP: root,
+      TMP: root,
+      GIT_CEILING_DIRECTORIES: root,
+      FERRYX_RUNTIME_DIR: runtimeDir,
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
 
 // The exclusions scripts/ci-native-tests.sh applies: a real GPU and the omo CLI.
 const SKIP = ["native_terminal::renderer::", "terminal::tests::test_spawn_startup_command_omo"];
@@ -253,20 +297,20 @@ export async function runNames(bin, tests, env, limit = CHUNK_TIMEOUT_MS) {
 
 // One compile per machine and feature set, of this slice's targets only: linked against ferryx_lib
 // they are far too big to ship in the bundle. The unit that merge() counts is the target.
-async function integration({ index, of }) {
+async function integration({ index, of, concurrency }) {
   const all = integrationTargets(metadata(), Bun.TOML.parse(readFileSync("src-tauri/Cargo.toml", "utf8")))
     .filter(t => osOnly(readFileSync(t.source, "utf8"), process.platform));
   const mine = shardOf(all, of, index);
-  // Each target links all of ferryx_lib. Four links at once starved 16 GB GitHub runners until they
-  // stopped answering, so a small machine builds two things at a time.
-  const jobs = totalmem() < 32 * 2 ** 30 ? ["--jobs", "2"] : [];
+  // Each target links all of ferryx_lib. Keep link fan-out bounded on <=24 GB runners so linking
+  // never starves memory; with mold this still completes rapidly.
+  const jobs = totalmem() < 24 * 2 ** 30 ? ["--jobs", "2"] : [];
   const r = { kind: "integration", index, shards: of, commit: await head(), listSha: listHash(all.map(t => t.name)), total: all.length, machine: process.env.FLEET_MACHINE ?? process.platform, tests: mine.map(t => t.name), ran: [], names: [], listed: 0, passed: 0, ignored: 0, failed: [], skipped: [], complete: true };
   const started = Date.now();
   // A build overwrites the programs of the one before it, so each feature set runs before the next.
   for (const features of new Set(mine.map(t => t.features.join(",")))) {
     const group = mine.filter(t => t.features.join(",") === features);
     const exe = await cargo("test", "--manifest-path", "src-tauri/Cargo.toml", "--no-run", ...jobs, ...(features ? ["--features", features] : []), ...group.flatMap(t => ["--test", t.name]));
-    await runTargets(r, group, exe);
+    await runTargets(r, group, exe, concurrency);
   }
   r.seconds = (Date.now() - started) / 1000;
   for (const f of r.failed) console.log(`fleet: FAILED ${f}`);
@@ -275,7 +319,7 @@ async function integration({ index, of }) {
   return !r.complete || r.failed.length ? 1 : 0;
 }
 
-async function runTargets(r, targets, exe) {
+async function runTargets(r, targets, exe, concurrency) {
   const env = { ...cargoStack(), ...testEnv(), CARGO_MANIFEST_DIR: resolve("src-tauri") };
   for (const m of exe.built.filter(m => m.target.kind.includes("bin") && !m.profile.test)) env[`CARGO_BIN_EXE_${m.target.name}`] = m.executable;
   // ps hides the environment of protected system programs, so the macOS provider fixture needs a
@@ -290,39 +334,70 @@ async function runTargets(r, targets, exe) {
   if (targets.some(t => RELAY_BIN_TARGETS.has(t.name))) {
     env.FERRYX_RELAY_BIN = (await cargo("build", "--manifest-path", "crates/ferryx-relay/Cargo.toml", "--bin", "ferryx-relay"))("ferryx-relay", "bin");
   }
-  for (const t of targets) {
+  const defaultWorkers = process.env.GITHUB_ACTIONS ? 2 : Math.min(hostCpus(), 4);
+  const workers = Math.max(1, Math.min(targets.length || 1, parseConcurrency(concurrency ?? process.env.FLEET_TEST_CONCURRENCY, defaultWorkers)));
+
+  const runOne = async t => {
     if (t.name === "relay_mixed_versions" && !env.FERRYX_BASE_BIN_DIR) {
-      r.skipped.push({ name: t.name, reason: "needs the programs of an earlier revision (FERRYX_BASE_BIN_DIR)" });
-      continue;
+      return { skipped: [{ name: t.name, reason: "needs the programs of an earlier revision (FERRYX_BASE_BIN_DIR)" }], names: [], listed: 0, passed: 0, ignored: 0, failed: [], complete: true, ran: false, log: "" };
     }
     const bin = exe(t.name, "test");
-    let done;
-    if (t.harness) {
-      const list = await capture([bin, "--list", "--format", "terse"], { cwd: "src-tauri", env });
-      const names = parseList(list.text);
-      for (const n of listed(list.text).filter(n => !names.includes(n))) r.skipped.push({ name: `${t.name}::${n}`, reason: "needs a real GPU or the omo CLI" });
-      r.listed += names.length;
-      r.names.push(...names.map(n => `${t.name}::${n}`));
-      done = await runNames(bin, names, env);
-      done.complete &&= list.code === 0;
-      for (const m of done.log.matchAll(/^test (\S+)(?: - should panic)? \.\.\. ignored(?:, (.*))?$/gm)) r.skipped.push({ name: `${t.name}::${m[1]}`, reason: m[2] ?? "#[ignore]" });
-    } else {
-      // Its own main: the whole program is one test.
-      const p = Bun.spawn([bin], { cwd: "src-tauri", env, stdout: "inherit", stderr: "inherit", timeout: CHUNK_TIMEOUT_MS, killSignal: "SIGKILL" });
-      const ok = (await p.exited) === 0;
-      r.listed += 1;
-      r.names.push(`${t.name}::main`);
-      done = { passed: ok ? 1 : 0, ignored: 0, failed: ok ? [] : ["main"], complete: true, log: "" };
-    }
-    r.passed += done.passed; r.ignored += done.ignored; r.failed.push(...done.failed.map(f => `${t.name}::${f}`));
-    if (!done.complete) console.log(done.log.slice(-3000));
-    else for (const f of done.failed) console.log(done.log.split(`---- ${f} stdout ----`)[1]?.slice(0, 1500) ?? "");
-    r.complete &&= done.complete;
-    if (done.passed + done.failed.length) r.ran.push(t.name);
+    const execWith = async targetEnv => {
+      const skipped = [];
+      const namesOut = [];
+      let listedCount = 0;
+      let done;
+      if (t.harness) {
+        const list = await capture([bin, "--list", "--format", "terse"], { cwd: "src-tauri", env: targetEnv });
+        const names = parseList(list.text);
+        for (const n of listed(list.text).filter(n => !names.includes(n))) skipped.push({ name: `${t.name}::${n}`, reason: "needs a real GPU or the omo CLI" });
+        listedCount = names.length;
+        namesOut.push(...names.map(n => `${t.name}::${n}`));
+        done = await runNames(bin, names, targetEnv);
+        done.complete &&= list.code === 0;
+        for (const m of done.log.matchAll(/^test (\S+)(?: - should panic)? \.\.\. ignored(?:, (.*))?$/gm)) skipped.push({ name: `${t.name}::${m[1]}`, reason: m[2] ?? "#[ignore]" });
+      } else {
+        // Its own main: the whole program is one test.
+        const p = Bun.spawn([bin], { cwd: "src-tauri", env: targetEnv, stdout: workers > 1 ? "pipe" : "inherit", stderr: workers > 1 ? "pipe" : "inherit", timeout: CHUNK_TIMEOUT_MS, killSignal: "SIGKILL" });
+        const [so, se] = workers > 1 ? await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]) : ["", ""];
+        const ok = (await p.exited) === 0;
+        listedCount = 1;
+        namesOut.push(`${t.name}::main`);
+        done = { passed: ok ? 1 : 0, ignored: 0, failed: ok ? [] : ["main"], complete: true, log: so + se };
+      }
+      return {
+        skipped,
+        names: namesOut,
+        listed: listedCount,
+        passed: done.passed,
+        ignored: done.ignored,
+        failed: done.failed.map(f => `${t.name}::${f}`),
+        rawFailed: done.failed,
+        complete: done.complete,
+        ran: done.passed + done.failed.length > 0,
+        log: done.log,
+      };
+    };
+    return workers > 1 ? withIsolatedTemp(`fx-itest-${t.name}-`, env, execWith) : execWith(env);
+  };
+
+  const outcomes = await runPool(targets, workers, runOne);
+  for (let idx = 0; idx < targets.length; idx++) {
+    const t = targets[idx], o = outcomes[idx];
+    r.skipped.push(...o.skipped);
+    r.listed += o.listed;
+    r.names.push(...o.names);
+    r.passed += o.passed;
+    r.ignored += o.ignored;
+    r.failed.push(...o.failed);
+    if (!o.complete) console.log(o.log.slice(-3000));
+    else for (const f of o.rawFailed ?? []) console.log(o.log.split(`---- ${f} stdout ----`)[1]?.slice(0, 1500) ?? o.log.slice(-1500));
+    r.complete &&= o.complete;
+    if (o.ran) r.ran.push(t.name);
   }
 }
 
-async function run({ from, shards, index, out }) {
+async function run({ from, shards, index, out, concurrency }) {
   const { exe: bin, cli, keeper, ...built } = JSON.parse(readFileSync(join(from, "bins.json"), "utf8"));
   const commit = await head();
   if (built.commit !== commit) throw new Error(`the binaries were built from ${built.commit ?? "an unrecorded revision"}, not the checked out ${commit}`);
@@ -331,12 +406,14 @@ async function run({ from, shards, index, out }) {
   const listSha = listHash(all);
   if (built.listSha !== listSha) throw new Error(`the binary lists other tests than at build time: ${listSha}, not ${built.listSha}`);
   mkdirSync(out, { recursive: true });
-  let bad = false;
-  for (const i of index) {
+  const workers = Math.max(1, Math.min(index.length, parseConcurrency(concurrency ?? process.env.FLEET_TEST_CONCURRENCY, Math.min(hostCpus(), 4))));
+  const runShard = async i => {
     const tests = shardOf(all, shards, i);
     const r = { index: i, shards, commit, listSha, total: all.length, machine: process.env.FLEET_MACHINE ?? process.platform, tests, passed: 0, ignored: 0, failed: [], complete: true };
     const started = Date.now();
-    const { log, ...done } = await runNames(bin, tests, env);
+    const { log, ...done } = workers > 1
+      ? await withIsolatedTemp(`fx-shard-${i}-`, env, shardEnv => runNames(bin, tests, shardEnv))
+      : await runNames(bin, tests, env);
     Object.assign(r, done);
     r.seconds = (Date.now() - started) / 1000;
     writeFileSync(join(out, `shard-${i}.log`), log);
@@ -344,9 +421,10 @@ async function run({ from, shards, index, out }) {
     console.log(`fleet: shard ${i}/${shards} ${tests.length} tests, ${r.passed} passed, ${r.failed.length} failed, complete=${r.complete}, ${r.seconds}s`);
     for (const f of r.failed) console.log(`fleet: FAILED ${f}`);
     if (!r.complete) console.log(log.slice(-3000));
-    bad ||= !r.complete || r.failed.length > 0;
-  }
-  return bad ? 1 : 0;
+    return !r.complete || r.failed.length > 0;
+  };
+  const results = await runPool(index, workers, runShard);
+  return results.some(Boolean) ? 1 : 0;
 }
 
 if (import.meta.main) {
@@ -355,11 +433,11 @@ if (import.meta.main) {
   for (let i = 0; i < rest.length; i++) rest[i].startsWith("--") ? (opt[rest[i].slice(2)] = rest[++i]) : dirs.push(rest[i]);
   const shards = Number(opt.shards);
   if (mode === "build" && opt.out) await build(opt.out, opt.bundle);
-  else if (mode === "integration" && Number(opt.of) > 0 && Number(opt.index) < Number(opt.of)) process.exit(await integration({ index: Number(opt.index), of: Number(opt.of) }));
+  else if (mode === "integration" && Number(opt.of) > 0 && Number(opt.index) < Number(opt.of)) process.exit(await integration({ index: Number(opt.index), of: Number(opt.of), concurrency: opt.concurrency }));
   else if (mode === "run" && opt.from && opt.out && shards > 0 && opt.index) {
     const index = opt.index.split(",").map(Number);
     if (index.some(i => !Number.isInteger(i) || i < 0 || i >= shards)) throw new Error(`--index outside 0..${shards - 1}`);
-    process.exit(await run({ from: opt.from, shards, index, out: opt.out }));
+    process.exit(await run({ from: opt.from, shards, index, out: opt.out, concurrency: opt.concurrency }));
   } else if (mode === "merge" && shards > 0 && dirs.length) {
     const files = dirs.flatMap(d => readdirSync(d, { recursive: true }).filter(f => /shard-\d+\.json$/.test(f)).map(f => join(d, f)));
     const v = merge(files.map(f => JSON.parse(readFileSync(f, "utf8"))), shards);
@@ -367,7 +445,7 @@ if (import.meta.main) {
     console.log(`fleet: ${v.total} tests, ${v.passed} passed, ${v.failed.length} failed, ${v.ignored} ignored over ${shards} shards: ${v.problems.length ? "FAIL" : "PASS"}`);
     process.exit(v.problems.length ? 1 : 0);
   } else {
-    console.error("usage: shard.mjs build --out DIR [--bundle FILE] | run --from DIR --shards N --index A,B --out DIR | merge --shards N DIR...");
+    console.error("usage: shard.mjs build --out DIR [--bundle FILE] | run --from DIR --shards N --index A,B --out DIR [--concurrency C] | integration --index I --of N [--concurrency C] | merge --shards N DIR...");
     process.exit(2);
   }
 }

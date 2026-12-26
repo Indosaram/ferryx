@@ -87,21 +87,24 @@ jobs:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 120
     steps:
-      - name: Checkout repository (submodules recursive)
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
-          submodules: recursive
+          submodules: ${{ (inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) && 'false' || 'recursive' }}
           persist-credentials: false
 
       # configure-sccache asks rustup for the pinned rustc, so it has to be installed first.
+      # Pure JS/UI/policy jobs skip Rust toolchain and sccache completely.
       - name: Install the pinned Rust toolchain
+        if: ${{ !(inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) }}
         shell: bash
         run: |
           rustup toolchain install "$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)" --profile minimal -c rustfmt -c clippy
           rustc --version
 
       - name: Configure sccache
+        if: ${{ !(inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) }}
         uses: ./.github/actions/configure-sccache
         with:
           access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
@@ -110,9 +113,22 @@ jobs:
 
       # The action falls back to a local disk cache, which on a fresh runner is no cache at all.
       - name: Require the shared cache
+        if: ${{ !(inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) }}
         shell: bash
         run: |
           [ -n "${SCCACHE_BUCKET:-}" ] || { echo "::error::farm-test is not on the shared sccache bucket"; exit 1; }
+
+      - name: Cache farm toolchain binaries (Zig, nextest) and Ghostty Zig packages
+        if: ${{ !(inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.build-farm/zig-0.17.0
+            ~/.build-farm/nextest-0.9.154
+            src-tauri/vendor/ghostty/zig-pkg
+          key: farm-tools-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src-tauri/vendor/ghostty/build.zig.zon') }}
+          restore-keys: |
+            farm-tools-v1-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Run farm-test
         shell: bash
@@ -177,8 +193,7 @@ jobs:
           set -euo pipefail
           source scripts/farm-test/lib.sh
           ensure_bun
-          ensure_tauri_linux_deps
-          ensure_ferryx_linux_deps
+          ensure_all_linux_deps
           tar -xzf fleet.tgz
           sdk="$PWD/src-tauri/resources/ffmpeg/sdk"
           export PATH="$sdk/bin:$PATH" DYLD_FALLBACK_LIBRARY_PATH="$sdk/lib"

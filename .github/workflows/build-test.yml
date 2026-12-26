@@ -339,6 +339,15 @@ jobs:
         with:
           toolchain: 1.100.1 # rust-toolchain.toml
 
+      - name: Install fast linker (clang + mold)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends clang mold
+
+      - name: Configure mold linker (Linux)
+        shell: bash
+        run: |
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+
       - name: Configure sccache
         uses: ./.github/actions/configure-sccache
         with:
@@ -521,7 +530,7 @@ jobs:
             patchelf \
             libasound2-dev \
             clang \
-            lld \
+            mold \
             libclang-dev \
             libpipewire-0.3-dev \
             libspa-0.2-dev \
@@ -547,13 +556,14 @@ jobs:
             ninja-build
 
       # GNU ld spikes memory when linking the Linux ferryx test binaries on hosted ubuntu-latest
-      # runners (killing the runner with exit 143). Use clang + lld for x86_64-unknown-linux-gnu.
-      - name: Configure lld linker (Linux)
+      # runners (killing the runner with exit 143). Use clang + mold for x86_64-unknown-linux-gnu,
+      # matching scripts/provision-linux-build-host.sh and farm-test so R2 sccache keys stay unified.
+      - name: Configure mold linker (Linux)
         if: matrix.os_name == 'linux'
         shell: bash
         run: |
           echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2

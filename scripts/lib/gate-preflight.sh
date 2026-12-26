@@ -610,9 +610,16 @@ fx_preflight_cargo_wrapper() {
         check_pkg_args+=("$tok")
         split_common_args+=("$tok")
         i=$((i + 1)) ;;
-      -E|--filterset|--filter-expr|--partition|--retries|--test-threads)
+      -E|--filterset|--filter-expr|--partition|--retries|--test-threads|--config-file|--tool-config-file|--status-level|--final-status-level|--failure-output|--success-output)
         split_test_args+=("$tok" "${args[$((i + 1))]:-}")
         i=$((i + 2)) ;;
+      --no-tests)
+        i=$((i + 2)) ;;
+      --no-tests=*)
+        i=$((i + 1)) ;;
+      --config-file=*|--tool-config-file=*|--status-level=*|--final-status-level=*|--failure-output=*|--success-output=*|--partition=*|--retries=*|--test-threads=*)
+        split_test_args+=("$tok")
+        i=$((i + 1)) ;;
       --workspace|--all|--no-default-features)
         check_pkg_args+=("$tok")
         i=$((i + 1)) ;;
