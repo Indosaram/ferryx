@@ -808,54 +808,6 @@ async fn peer_memory_sync_route_refuses_bad_ids_and_default_runs_without_bots() 
     .unwrap();
 }
 
-/// A peer that does not advertise vaultRemoteLeaseV1 (an older build) is refused with the plan's
-/// stable code before any lease payload is sent: the fixture host lists no vault capability.
-#[tokio::test]
-async fn a_vault_lease_to_a_peer_without_the_capability_answers_unsupported() {
-    let (root, service, host, task) = fixture(Router::new()).await;
-    let error = MachineClient::new()
-        .execute(
-            &service,
-            request(
-                &host,
-                Operation::VaultLeaseRequest {
-                    request: ferryx_daemon_client::vault::remote_lease::VaultLeaseRequestV1 {
-                        item: "00000000-0000-4000-8000-000000000001".into(),
-                        pin: "deploy".into(),
-                        reason: "older peer".into(),
-                        remote_machine_id: "device".into(),
-                        remote_attach_pubkey_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-                            .into(),
-                    },
-                },
-            ),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(
-        error.code,
-        ferryx_foundation::constants::VAULT_REMOTE_UNSUPPORTED_CODE
-    );
-    let error = MachineClient::new()
-        .execute(
-            &service,
-            request(
-                &host,
-                Operation::VaultRevocationPage {
-                    after: 0,
-                    epoch: None,
-                },
-            ),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(
-        error.code,
-        ferryx_foundation::constants::VAULT_REMOTE_UNSUPPORTED_CODE
-    );
-    cleanup(root, task).await;
-}
-
 #[tokio::test]
 async fn response_provenance_is_fenced_over_http() {
     let id = "3941b9de-b16d-4d9a-ae0a-118f90fd91f4";

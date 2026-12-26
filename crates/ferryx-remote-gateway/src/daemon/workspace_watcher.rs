@@ -105,7 +105,7 @@ impl WorkspaceWatch {
     }
     pub async fn refresh(mut self, service: Arc<DaemonWorkspaceService>) -> Result<Self, String> {
         ferryx_foundation::blocking::run_blocking(move || {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             if let Some(probe) = service.transaction_probe.read().clone() {
                 probe("watchRefreshRequested");
             }

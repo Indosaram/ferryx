@@ -227,9 +227,10 @@ const ROUTES: &[RouteEntry] = &[
     route("POST", "/api/v1/vault/sync/apply", Device, "Merge one signed vault batch."),
     route("GET", "/api/v1/vault/sync/snapshot", Device, "Signed batches of every live vault item."),
     route("POST", "/api/v1/vault/device/remove", Device, "Remove a vault device."),
-    route("POST", "/api/v1/vault/lease", Device, "Request a sealed remote vault lease."),
-    route("GET", "/api/v1/vault/revocations", Device, "Stream of vault revocations."),
-    route("GET", "/api/v1/vault/revocations/page", Device, "One page of vault revocations."),
+    route("GET", "/api/v1/vault/approvals", Device, "Pending vault approvals."),
+    route("POST", "/api/v1/vault/approvals/answer", Device, "Answer a pending vault approval with a signed decision."),
+    route("POST", "/api/v1/vault/approver", Device, "Ask the owner to accept this phone as a vault approver."),
+    route("POST", "/api/v1/vault/use", Device, "Use this machine's vault for a paired machine."),
     // Push
     route("POST", "/api/v1/push/test", Device, "Send a test push to the calling device."),
     route("POST", "/api/v1/push/session-mute", Device, "Mute or unmute push for one session."),
@@ -249,6 +250,10 @@ const ROUTES: &[RouteEntry] = &[
     route("GET", "/api/v1/voice/status", Device, "Whether this computer can speak, and the recording shape it wants."),
     route("POST", "/api/v1/voice/transcribe", Device, "Transcribe one WAV recording."),
     route("POST", "/api/v1/voice/speak", Device, "Synthesize speech as WAV."),
+    route("GET", "/api/v1/voice/live/capabilities", Device, "Available Live Voice V2 realtime providers, voices, and settings."),
+    route("POST", "/api/v1/voice/live/sessions", Device, "Start a Live Voice V2 session (OpenAI Realtime, Gemini Live, or Codex Realtime)."),
+    route("GET", "/api/v1/voice/live/{sessionId}", Device, "WebSocket: bidirectional Live Voice V2 PCM16 audio and control events."),
+    route("POST", "/api/v1/voice/live/{sessionId}/stop", Device, "Stop an active Live Voice V2 session."),
     route("POST", crate::remote::device_logs::DEVICE_LOGS_PATH, Device, "Store the caller's own diagnostic events."),
 ];
 

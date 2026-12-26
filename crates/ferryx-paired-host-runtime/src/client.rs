@@ -118,12 +118,7 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         | "NOT_DIRECTORY"
         | "STAGING_LOST"
         | "INVENTORY_INCOMPLETE"
-        // Remote vault lease refusals (vault/remote_lease.rs RemoteLeaseError::code): the remote
-        // broker maps them back, so its agent sees why the master refused instead of a generic
-        // unavailable.
-        | "VAULT_REMOTE_UNSUPPORTED"
-        | "HTTP_EXECUTED_ON_MASTER_ONLY"
-        | "VAULT_REMOTE_UNSUPPORTED_PURPOSE"
+        // Vault refusals of another machine (vault/holder.rs).
         | "INTERPRETER_NOT_APPROVED"
         | "DENIED"
         | "OWNER_APPROVAL_REQUIRED"
@@ -2345,13 +2340,6 @@ impl MachineClient {
                     ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD,
                 ));
             }
-            // An old peer without sealed remote leases gets the plan's stable code, before any
-            // lease payload is built or sent.
-            if missing == ferryx_daemon_client::vault::remote_lease::VAULT_REMOTE_LEASE_CAPABILITY {
-                return Err(ClientError::local(
-                    ferryx_foundation::constants::VAULT_REMOTE_UNSUPPORTED_CODE,
-                ));
-            }
             return Err(ClientError::local("PAIRED_HOST_CAPABILITY_UNAVAILABLE"));
         }
         stamp_bot_id(
@@ -2852,10 +2840,6 @@ fn map_result(
         | Operation::SupervisorControl { .. }
         | Operation::SupervisorPeerChat { .. }
         | Operation::SupervisorPeerMemorySync { .. } => OperationResult::Supervisor(decode(bytes)?),
-        Operation::VaultLeaseRequest { .. } => OperationResult::VaultLeaseGrant(decode(bytes)?),
-        Operation::VaultRevocationPage { .. } => {
-            OperationResult::VaultRevocationPage(decode(bytes)?)
-        }
     })
 }
 

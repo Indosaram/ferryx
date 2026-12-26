@@ -6,15 +6,15 @@
 pub use ferryx_daemon::daemon::{
     agent_extension, agent_hook_install, agent_observer, agent_state, browser_command, control,
     crash_supervisor, dag_service, git_hook_install, git_shim_install, handover,
-    handover_transaction, keeper_client, launchd, logging, mail_service, manifest, owner_admission,
-    parent_notice, perf_counters, pid1_init, proxy, reaper, rescue, resource_usage, rollback,
-    runtime_stage, session_lifecycle, session_service, sidebar_snapshot, split_journal, supervisor,
+    handover_transaction, launchd, logging, mail_service, manifest, owner_admission, parent_notice,
+    perf_counters, pid1_init, proxy, reaper, rescue, resource_usage, rollback, runtime_stage,
+    session_lifecycle, session_service, sidebar_snapshot, split_journal, supervisor,
     supervisor_peer, supervisor_peer_win, supervisor_windows, tunnel_dispatch, update_pending,
     workload_window, workspace_service, MachineServices,
 };
 #[cfg(unix)]
 pub use ferryx_daemon::daemon::{
-    handover_socket, handover_wire, keeper_adopt, keeper_session, supervisor_linux,
+    handover_socket, handover_wire, keeper_adopt, keeper_client, keeper_session, supervisor_linux,
 };
 #[cfg(target_os = "macos")]
 pub use ferryx_daemon::daemon::{keeper_launchd, keeper_startup};

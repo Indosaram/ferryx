@@ -6,6 +6,9 @@ pub use ferryx_remote_gateway::remote::server::*;
 
 #[path = "agent_control_service.rs"]
 pub mod agent_control_service;
+#[cfg(feature = "hub")]
+#[path = "live_voice_api.rs"]
+pub(crate) mod live_voice_api;
 #[path = "machine_output_writer.rs"]
 pub mod machine_output_writer;
 #[path = "machine_owner_socket.rs"]
@@ -245,6 +248,9 @@ mod capability_tests;
 #[cfg(test)]
 #[path = "reference_chat_query_tests.rs"]
 mod reference_chat_query_tests;
+
+#[cfg(test)]
+mod vault_routes_tests;
 
 #[cfg(test)]
 mod tests;

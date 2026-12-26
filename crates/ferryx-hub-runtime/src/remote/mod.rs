@@ -4,8 +4,8 @@
 pub mod server;
 
 pub use server::{
-    supervisor_api, supervisor_chat_api, supervisor_chat_peer_api, supervisor_memory_peer_api,
-    voice_api,
+    live_voice_api, supervisor_api, supervisor_chat_api, supervisor_chat_peer_api,
+    supervisor_memory_peer_api, voice_api,
 };
 
 pub(crate) use ferryx_daemon_client::remote::machine_protocol;

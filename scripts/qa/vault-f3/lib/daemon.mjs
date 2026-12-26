@@ -286,8 +286,9 @@ export async function vaultCli({
   if (verb && !CLI_VERBS.includes(verb)) {
     throw new Error(`unknown vault verb ${verb}`);
   }
+  let child = null;
   return withDeadline(new Promise((resolve, reject) => {
-    const child = spawn(cliPath, args, { env, cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    child = spawn(cliPath, args, { env, cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     let stdout = '';
     let stderr = '';
     // A broker `Ask` parks the CLI on the owner for its whole approval timeout. `killAfterMs`
@@ -307,7 +308,9 @@ export async function vaultCli({
     });
     if (stdin === null) child.stdin.end();
     else child.stdin.end(stdin);
-  }), killAfterMs === null ? deadlineMs : Math.max(deadlineMs, killAfterMs + 10_000), `vault ${verb}`);
+  }), killAfterMs === null ? deadlineMs : Math.max(deadlineMs, killAfterMs + 10_000), `vault ${verb}`)
+    // A command past its deadline would keep this runner's event loop, and the job, alive.
+    .catch((error) => { child?.kill('SIGKILL'); throw error; });
 }
 
 /** Parses `--json` output, returning null instead of throwing so a failure is an assertion. */

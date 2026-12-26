@@ -1,10 +1,11 @@
 //! Ferryx-hosted keyferryx vault: cloud secrets, device sync, join, MCP registration, broker host,
-//! owner IPC, remote sealed leases, remote-mode vault service, CLI/MCP transports, and the
+//! owner IPC, use of a paired machine's vault, phone approvers, CLI/MCP transports, and the
 //! transport-independent browser-fill proxy core.
 //!
 //! Desktop-only Tauri adapters (`browser_fill_handler`, the `ipc::browser_cli`-backed
 //! `GuiBrowserFillProxy`, and the `#[tauri::command]` wrappers) stay in `ferryx`.
 
+pub mod approvers;
 pub mod auto_sync;
 pub mod broker_host;
 pub mod browser_fill_proxy;
@@ -15,6 +16,7 @@ pub mod cloud_secrets;
 pub mod device_sync;
 #[cfg(test)]
 mod device_sync_ipc_tests;
+pub mod holder;
 pub mod joiner;
 pub mod joiner_cli;
 pub mod mcp_register;
@@ -24,10 +26,6 @@ pub mod owner_ipc;
 // scripted-presence code path.
 #[cfg(any(test, feature = "vault-scripted-presence", feature = "test-support"))]
 pub mod qa_presence;
-pub mod remote_lease;
-pub mod remote_service;
-#[cfg(test)]
-mod remote_service_tests;
 pub mod store_lock;
 mod vault_home;
 pub mod vault_mcp;
@@ -37,9 +35,8 @@ pub use broker_host::{
     VaultBrokerStatus, BROKER_ACQUIRE_TIMEOUT, PENDING_REVOCATIONS_FILE, VAULT_AGENT_PORT_FILE,
     VAULT_AGENT_SOCKET_FILE, VAULT_AGENT_TOKEN_FILE, VAULT_BROKER_CAPABILITY,
 };
-pub use device_sync::VAULT_SYNC_CAPABILITY;
+pub use device_sync::{VAULT_CAUSAL_CAPABILITY, VAULT_SYNC_CAPABILITY};
 pub use joiner::{HostJoinReply, JoinError, JoinOutcome};
-pub use remote_lease::VAULT_REMOTE_LEASE_CAPABILITY;
 pub use vault_home::vault_home;
 
 /// Whether this process should start the broker at daemon startup.

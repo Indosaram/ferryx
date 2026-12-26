@@ -970,11 +970,10 @@ mod ios {
         use core_foundation::boolean::CFBoolean;
         use core_foundation::data::{CFData, CFDataRef};
         use core_foundation::dictionary::CFDictionary;
-        use core_foundation::string::CFString;
-        use security_framework_sys::base::{errSecSuccess, CFStringRef};
+        use core_foundation::string::{CFString, CFStringRef};
+        use security_framework_sys::base::errSecSuccess;
         use security_framework_sys::item::{
-            kSecAttrAccount, kSecAttrService, kSecClass, kSecClassGenericPassword, kSecMatchLimit,
-            kSecMatchLimitOne, kSecReturnData,
+            kSecAttrAccount, kSecAttrService, kSecClass, kSecClassGenericPassword, kSecReturnData,
         };
         use security_framework_sys::keychain_item::SecItemCopyMatching;
 
@@ -999,10 +998,6 @@ mod ios {
             (
                 cf_key(unsafe { kSecReturnData }),
                 CFBoolean::true_value().as_CFType(),
-            ),
-            (
-                cf_key(unsafe { kSecMatchLimit }),
-                cf_key(unsafe { kSecMatchLimitOne }).as_CFType(),
             ),
         ];
         let query = CFDictionary::from_CFType_pairs(&pairs);

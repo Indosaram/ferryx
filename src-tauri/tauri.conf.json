@@ -106,6 +106,7 @@
         "priority": "optional",
         "files": {
           "/usr/share/polkit-1/actions/com.ferryx.app.vault-reveal.policy": "packaging/linux/com.ferryx.app.vault-reveal.policy",
+          "/usr/share/polkit-1/actions/org.keyferryx.approve.policy": "packaging/linux/org.keyferryx.approve.policy",
           "/usr/share/polkit-1/rules.d/50-ferryx-sleep-inhibit.rules": "packaging/linux/50-ferryx-sleep-inhibit.rules",
           "/var/lib/polkit-1/localauthority/10-vendor.d/50-ferryx-sleep-inhibit.pkla": "packaging/linux/50-ferryx-sleep-inhibit.pkla",
           "/etc/udev/rules.d/70-ferryx-uinput.rules": "packaging/linux/70-ferryx-uinput.rules"
@@ -115,6 +116,7 @@
       "rpm": {
         "files": {
           "/usr/share/polkit-1/actions/com.ferryx.app.vault-reveal.policy": "packaging/linux/com.ferryx.app.vault-reveal.policy",
+          "/usr/share/polkit-1/actions/org.keyferryx.approve.policy": "packaging/linux/org.keyferryx.approve.policy",
           "/usr/share/polkit-1/rules.d/50-ferryx-sleep-inhibit.rules": "packaging/linux/50-ferryx-sleep-inhibit.rules",
           "/var/lib/polkit-1/localauthority/10-vendor.d/50-ferryx-sleep-inhibit.pkla": "packaging/linux/50-ferryx-sleep-inhibit.pkla",
           "/etc/udev/rules.d/70-ferryx-uinput.rules": "packaging/linux/70-ferryx-uinput.rules"

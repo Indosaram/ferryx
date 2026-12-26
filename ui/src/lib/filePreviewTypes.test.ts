@@ -87,7 +87,7 @@ describe("filePreviewErrorReason", () => {
 });
 
 describe("cross-language parity with the Rust contract", () => {
-  it("declares the same error reasons as file_preview_contract.rs", () => {
+  it("declares the same error reasons as ferryx-file-preview/src/contract.rs", () => {
     for (const reason of FILE_PREVIEW_ERROR_REASONS) {
       expect(rustContract).toContain(`Self::${reason} => "${reason}"`);
     }

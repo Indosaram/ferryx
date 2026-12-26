@@ -47,6 +47,7 @@ pub mod ssh_server;
 pub mod state;
 pub mod tcp_forward;
 pub mod theme_api;
+pub mod vault_approval_push;
 pub mod vault_sync_api;
 pub mod webrtc_direct;
 pub mod workspace_api;

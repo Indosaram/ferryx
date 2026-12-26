@@ -134,6 +134,7 @@ pub(super) async fn execute(
     let mut request = TurnRequest::new(message);
     request.request_id = req.request_id.clone();
     request.model = model;
+    request.vault_access = !req.tainted;
     if req.tainted {
         let harness = core.settings().await?.core.harness;
         let preset = unattended_preset(&harness, Unattendee::Guest).map_err(HubError::message)?;

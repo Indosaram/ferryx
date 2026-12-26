@@ -506,7 +506,8 @@ mod tests {
         std::fs::create_dir_all(folder.join("build")).unwrap();
         // The home stands in for a place outside both the folder and the temporary folder.
         let home = std::env::current_dir().unwrap();
-        let guard = register(pool.clone(), "run", folder.to_str().unwrap());
+        // The token derives from the run id, so tests running at once need their own.
+        let guard = register(pool.clone(), "deleting-run", folder.to_str().unwrap());
         let token = guard.env().1;
         assert_eq!(verdict(&token, "rm -rf build gone/x").await, "allow");
         assert_eq!(verdict(&token, "git clean -fd").await, "allow");

@@ -504,4 +504,66 @@ describe("RemoteApp phone home", () => {
     await waitFor(() => expect(mach2Worktrees).toHaveLength(1));
     expect(mach2Worktrees[0]).toMatchObject({ workspaceId: "ws-2", worktree: { wsId: "ws-2", slug: "feat-linux" } });
   });
+
+  it("syncs account-mode CarCredentials to sync_car_credentials inside the mobile Tauri shell", async () => {
+    const invokeCalls: Array<{ cmd: string; args: unknown }> = [];
+    const origUserAgent = navigator.userAgent;
+    const origPlatform = navigator.platform;
+    const hadInternals = "__TAURI_INTERNALS__" in window;
+    const prevInternals = (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
+      invoke: async (cmd: string, args?: unknown) => {
+        invokeCalls.push({ cmd, args });
+        return undefined;
+      },
+    };
+    Object.defineProperty(navigator, "userAgent", {
+      value: "Mozilla/5.0 (Linux; Android 15; Pixel 9)",
+      configurable: true,
+    });
+    Object.defineProperty(navigator, "platform", { value: "Linux armv81", configurable: true });
+
+    try {
+      render(<RemoteApp />);
+      const inline = await screen.findByTestId("remote-worktrees-inline");
+      await waitFor(() => requireSidebarRow("ws-1", "main", inline), { timeout: 3000 });
+      await waitFor(
+        () => {
+          const synced = invokeCalls.filter((call) => call.cmd === "sync_car_credentials");
+          expect(synced).toContainEqual({
+            cmd: "sync_car_credentials",
+            args: expect.objectContaining({
+              credentials: expect.objectContaining({
+                mode: "account",
+                accountOrigin: window.location.origin,
+                relayOrigin: window.location.origin,
+                accountSessionToken: "session-token-1",
+                machines: [
+                  expect.objectContaining({
+                    machineId: "mach-1",
+                    machineRecordId: "rec-1",
+                    displayName: "Studio",
+                    enrollmentEpoch: "1",
+                    attachPublicKey: "attach-pub",
+                    relayOrigin: window.location.origin,
+                    online: true,
+                  }),
+                ],
+              }),
+            }),
+          });
+        },
+        { timeout: 4000 },
+      );
+    } finally {
+      if (hadInternals) {
+        (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = prevInternals;
+      } else {
+        delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+      }
+      Object.defineProperty(navigator, "userAgent", { value: origUserAgent, configurable: true });
+      Object.defineProperty(navigator, "platform", { value: origPlatform, configurable: true });
+    }
+  });
 });

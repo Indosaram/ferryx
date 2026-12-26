@@ -145,6 +145,7 @@ impl AttentionKey {
                 let prefix = match kind {
                     SystemNoticeKind::RemoteMicrophone => "mic",
                     SystemNoticeKind::Mcp => "mcp",
+                    SystemNoticeKind::VaultApproval => "vault",
                     SystemNoticeKind::TestProbe => "test",
                 };
                 format!("ferryx.sys.{prefix}.{}:{}", id.len(), id)
@@ -158,6 +159,7 @@ impl AttentionKey {
 pub enum SystemNoticeKind {
     RemoteMicrophone,
     Mcp,
+    VaultApproval,
     TestProbe,
 }
 

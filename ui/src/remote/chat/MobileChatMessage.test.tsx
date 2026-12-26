@@ -519,38 +519,6 @@ describe("MobileChatComponents & MobileChatMessage", () => {
     expect(expandedRegion).toHaveTextContent("Second line of thought");
   });
 
-  it("renders approval card after prose body in document order when work fold is collapsed", () => {
-    render(
-      <MobileChatMessage
-        id="msg-approval-order"
-        role="assistant"
-        content="Please review."
-        durationLabel="1m"
-        toolCalls={[
-          {
-            toolName: "bash",
-            status: "running",
-            command: "rm -rf dist",
-          },
-        ]}
-        approvalAction={{
-          title: "Needs your approval",
-          description: "Proceed with running rm -rf dist?",
-          onAccept: vi.fn(),
-          onDecline: vi.fn(),
-        }}
-      />
-    );
-
-    expect(screen.queryByTestId("work-row")).not.toBeInTheDocument();
-    expect(screen.getByText("Proceed with running rm -rf dist?")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Approve" })).toBeInTheDocument();
-
-    const body = screen.getByTestId("assistant-message-body");
-    const approval = screen.getByText("Needs your approval");
-    expect(body.compareDocumentPosition(approval) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-  });
-
   it("renders prose thinking item without a prefix and a settled plain thinking item as a Thought", () => {
     render(
       <MobileChatMessage
@@ -611,12 +579,6 @@ describe("MobileChatComponents & MobileChatMessage", () => {
             text: "Thinking line 1\nThinking line 2",
           },
         ]}
-        approvalAction={{
-          title: "Approve changes",
-          description: "Do you approve?",
-          onAccept: vi.fn(),
-          onDecline: vi.fn(),
-        }}
       />
     );
 

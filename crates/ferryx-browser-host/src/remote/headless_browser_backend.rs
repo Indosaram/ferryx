@@ -193,6 +193,8 @@ pub trait HeadlessEngine: Send + Sync {
         tab: &'a str,
         script: &'a str,
     ) -> BoxFuture<'a, Result<String, RemoteBrowserError>>;
+    /// Runs a login fill script in the isolated world the page cannot read. Blocking.
+    fn fill(&self, tab: &str, script: String) -> Result<(), RemoteBrowserError>;
     /// Downloads, verifies and installs the published engine; `on_progress` hears
     /// (received, total) archive bytes.
     fn install(
@@ -471,6 +473,28 @@ impl HeadlessBrowserBackend {
             url: Some(url),
             visible: true,
         })
+    }
+
+    /// The live address of a headless tab.
+    pub fn page_url(&self, browser_id: &str) -> Option<String> {
+        self.shared.tab_of(browser_id)?;
+        let state = self.shared.manager.get_state(browser_id).ok()?;
+        Some(state.url)
+    }
+
+    /// Enters an approved login into a headless tab.
+    pub async fn fill_login(
+        &self,
+        browser_id: &str,
+        script: zeroize::Zeroizing<String>,
+    ) -> Result<(), RemoteBrowserError> {
+        let tab = self
+            .shared
+            .tab_of(browser_id)
+            .ok_or_else(|| RemoteBrowserError::NotFound(browser_id.to_string()))?;
+        self.shared
+            .on_engine(move |engine| engine.fill(&tab, script.to_string()))
+            .await
     }
 
     /// Closes a headless tab this backend owns and lets go of its awake lease. Any other id,
@@ -871,6 +895,10 @@ pub mod cef {
             })
         }
 
+        fn fill(&self, tab: &str, script: String) -> Result<(), RemoteBrowserError> {
+            cef_engine::fill(tab, script).map_err(manager_error)
+        }
+
         fn install(
             &self,
             mut on_progress: Box<dyn FnMut(u64, u64) + Send>,
@@ -1206,6 +1234,7 @@ pub mod fake_engine {
         pub readiness: Mutex<Result<(), RemoteBrowserError>>,
         pub opened: Mutex<Vec<(String, String, (u32, u32))>>,
         pub closed: Mutex<Vec<String>>,
+        pub fills: Mutex<Vec<String>>,
         pub events: Mutex<Option<TabEvents>>,
         pub frame: Mutex<Option<HeadlessFrame>>,
         /// When set, a tab's frame is read from here instead of `frame`.
@@ -1227,6 +1256,7 @@ pub mod fake_engine {
                 readiness: Mutex::new(readiness),
                 opened: Mutex::new(Vec::new()),
                 closed: Mutex::new(Vec::new()),
+                fills: Mutex::new(Vec::new()),
                 events: Mutex::new(None),
                 frame: Mutex::new(None),
                 frame_source: Mutex::new(None),
@@ -1303,6 +1333,11 @@ pub mod fake_engine {
         ) -> BoxFuture<'a, Result<String, RemoteBrowserError>> {
             let answer = self.eval_answer.lock().clone();
             Box::pin(async move { Ok(answer) })
+        }
+
+        fn fill(&self, _tab: &str, script: String) -> Result<(), RemoteBrowserError> {
+            self.fills.lock().push(script);
+            Ok(())
         }
 
         fn install(

@@ -139,18 +139,32 @@ impl UnifiedStore {
         lease_id: &str,
         origin: &str,
     ) -> Result<VaultCredential, VaultError> {
-        let login = self.login(id)?;
-        let password =
-            owner_client::redeem_browser_fill(self.owner.as_ref(), lease_id, id, origin)?;
-        if login.origin.as_str() != origin {
+        let login = self.login(id);
+        let redeemed =
+            match owner_client::redeem_browser_fill(self.owner.as_ref(), lease_id, id, origin) {
+                Ok(redeemed) => redeemed,
+                Err(error) => return Err(login.err().unwrap_or(error)),
+            };
+        let (login_origin, username) = match redeemed.holder_username {
+            Some(username) => (
+                canonicalize_origin(origin)
+                    .map_err(|error| VaultError::InvalidArgument(error.to_string()))?,
+                username,
+            ),
+            None => {
+                let login = login?;
+                (login.origin, login.username)
+            }
+        };
+        if login_origin.as_str() != origin {
             return Err(VaultError::InvalidArgument(
                 "credential origin mismatch".into(),
             ));
         }
         Ok(VaultCredential {
-            origin: login.origin,
-            username: zeroize::Zeroizing::new(login.username),
-            password,
+            origin: login_origin,
+            username: zeroize::Zeroizing::new(username),
+            password: redeemed.password,
         })
     }
 

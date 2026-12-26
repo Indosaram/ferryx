@@ -26,6 +26,7 @@ use super::command_guard::{self, RunGuard, GUARD_RUN_ENV};
 use super::fap_assets::{fap_assets, FapAssets, FapAssetsError};
 use super::orchestration::{AgentAccounts, AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
 use crate::error::{HubError, Result};
+use crate::vault_pass::{RunPass, ThreadPasses};
 
 /// The `hub_meta` key of the owner's binary per harness id.
 pub const HARNESS_BINS_KEY: &str = "supervisor_harness_bins";
@@ -340,12 +341,14 @@ pub trait CoreHost: AgentHost {
 
 pub struct FapHost {
     config: FapHostConfig,
+    passes: ThreadPasses,
     accounts: Option<Arc<dyn AgentAccounts>>,
 }
 
 impl FapHost {
     pub fn new(config: FapHostConfig) -> Self {
         Self {
+            passes: ThreadPasses::new(&config.state_dir),
             config,
             accounts: None,
         }
@@ -370,6 +373,7 @@ impl FapHost {
     fn command(&self, script: PathBuf) -> Result<Command> {
         let bun = &self.assets()?.bun;
         let mut command = Command::new(bun);
+        crate::vault_pass::withhold(command.as_std_mut());
         command
             .arg(script)
             .env("PATH", child_path(bun, &self.config.search_path)?)
@@ -448,22 +452,31 @@ impl FapHost {
         parse_answer(op, answer)
     }
 
-    /// The call that starts a turn, with the run's token. A harness that takes no environment
-    /// from the hub runs without it, and the gap is recorded.
+    /// The call that starts a turn, with the run's token and vault pass. A harness that takes no
+    /// environment from the hub runs without them, and the gap is recorded.
     async fn call_turn(
         &self,
         op: &str,
         mut params: Map<String, Value>,
         request: &RunRequest,
         guard: &mut Option<RunGuard>,
+        pass: &mut Option<RunPass>,
     ) -> Result<Value> {
-        if let Some(armed) = guard {
+        let added: Vec<_> = guard
+            .as_ref()
+            .map(RunGuard::env)
+            .into_iter()
+            .chain(pass.as_ref().map(RunPass::env))
+            .collect();
+        if !added.is_empty() {
             let mut env = request.env.clone();
-            env.push(armed.env());
+            env.extend(added.iter().cloned());
             match self.call(op, Value::Object(params.clone()), &env).await {
                 Err(error)
                     if error.code() == Some("HARNESS_UNSUPPORTED")
-                        && error.to_string().contains(GUARD_RUN_ENV) =>
+                        && added
+                            .iter()
+                            .any(|(name, _)| error.to_string().contains(name.as_str())) =>
                 {
                     // A runner still working the thread was guarded with an earlier token.
                     if !error.to_string().contains("started with other values") {
@@ -471,6 +484,9 @@ impl FapHost {
                             "harness {} takes no environment from the hub: {error}",
                             request.harness_id
                         ));
+                        if let Some(pass) = pass.take() {
+                            self.passes.discard(pass);
+                        }
                     }
                     *guard = None;
                     params.insert(
@@ -484,10 +500,35 @@ impl FapHost {
         self.call(op, Value::Object(params), &request.env).await
     }
 
-    /// Sends the request and returns `(thread, turn)` with the run's token.
+    /// Starts the run with its token and the agent's vault pass, if it gets one, and returns
+    /// `(thread, turn)` with the token.
     async fn start(
         &self,
         request: &RunRequest,
+        servers: &[McpServer],
+        extra_args: &[String],
+    ) -> Result<(String, String, Option<RunGuard>)> {
+        let mut pass = if request.vault_access {
+            self.passes
+                .take(request.thread.as_deref(), &request.run_id)
+                .await
+        } else {
+            None
+        };
+        let started = self.send(request, &mut pass, servers, extra_args).await;
+        match (&started, pass) {
+            (Ok((thread, ..)), Some(pass)) => self.passes.keep(thread, pass).await,
+            // A thread that goes on keeps its pass for the next try.
+            (Err(_), Some(pass)) if request.thread.is_none() => self.passes.discard(pass),
+            _ => {}
+        }
+        started
+    }
+
+    async fn send(
+        &self,
+        request: &RunRequest,
+        pass: &mut Option<RunPass>,
         servers: &[McpServer],
         extra_args: &[String],
     ) -> Result<(String, String, Option<RunGuard>)> {
@@ -548,7 +589,7 @@ impl FapHost {
                 if !values.is_empty() {
                     params.insert("mcp_values".into(), Value::Array(values));
                 }
-                self.call_turn("thread_send", params, request, &mut guard)
+                self.call_turn("thread_send", params, request, &mut guard, pass)
                     .await?
             }
             None => {
@@ -588,7 +629,7 @@ impl FapHost {
                     params.insert("mcp_servers".into(), Value::Array(servers));
                 }
                 let mut made = self
-                    .call_turn("thread_create", params, request, &mut guard)
+                    .call_turn("thread_create", params, request, &mut guard, pass)
                     .await?;
                 made["prompt"].take()
             }
@@ -809,8 +850,9 @@ impl AgentHost for FapHost {
             json!({"thread": thread, "force": true}),
             &[],
         )
-        .await
-        .map(drop)
+        .await?;
+        self.passes.close(thread).await;
+        Ok(())
     }
 
     async fn account_env(&self, harness: &str, account: &str) -> Result<Vec<(String, String)>> {
@@ -1277,6 +1319,7 @@ mod tests {
                 env: vec![("FERRYX_SESSION_ID".into(), "run-1234".into())],
                 permission: None,
                 effort: None,
+                vault_access: false,
             })
             .await
             .expect("run");
@@ -1351,6 +1394,7 @@ mod tests {
                     env: Vec::new(),
                     permission: None,
                     effort: None,
+                    vault_access: false,
                 })
                 .await
                 .expect("run");

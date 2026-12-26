@@ -14,5 +14,6 @@ pub mod browser_input;
 pub mod daemon_browser_command;
 pub mod ipc_browser_pure;
 pub mod remote;
+pub mod vault_tab_fill;
 
 pub use remote::browser_backend::BoxFuture;

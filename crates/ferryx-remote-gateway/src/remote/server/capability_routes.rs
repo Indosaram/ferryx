@@ -104,6 +104,7 @@ pub fn gateway_capability_names(
         // retrying, while each route already answers `VAULT_BROKER_UNAVAILABLE` and is
         // retryable until the successor generation takes the writer lock.
         capabilities.push(crate::vault::VAULT_SYNC_CAPABILITY);
+        capabilities.push(crate::vault::VAULT_CAUSAL_CAPABILITY);
         capabilities.push(crate::paired_host::file_tree::PAIRED_FILE_LIST_CAPABILITY);
         capabilities.push(crate::paired_host::file_tree::PAIRED_FILE_MKDIR_CAPABILITY);
         capabilities.push(crate::remote::machine_protocol::LAYOUT_SYNC_CAPABILITY);
@@ -222,16 +223,6 @@ pub async fn get_capabilities(
     // A Control device may open headless tabs on a daemon that serves them.
     let headless = state.headless_browser().is_some();
     capability_names.extend(headless_browser_capability(headless, device.permission));
-    // Sealed remote leases are offered only by a master that holds the vault writer lock, and
-    // only to a machine peer that may control it. A peer that does not see this answers
-    // `VAULT_REMOTE_UNSUPPORTED` before building any lease request.
-    if state.machine_services.is_some()
-        && device.access_scope == DeviceAccessScope::Machine
-        && device.permission == DevicePermission::Control
-        && state.vault_remote_lease_ready()
-    {
-        capability_names.push(crate::vault::VAULT_REMOTE_LEASE_CAPABILITY);
-    }
     #[cfg(feature = "remote-desktop")]
     if device.access_scope == DeviceAccessScope::Machine
         && device.permission == DevicePermission::Control

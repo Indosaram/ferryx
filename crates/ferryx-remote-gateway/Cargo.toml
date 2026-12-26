@@ -81,6 +81,7 @@ bytes = "1.12"
 dirs = "6"
 futures-util = "0.3"
 if-addrs = "0.13"
+keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "9d4428601bd3780c7f2f488c4db9388e5058da6c" }
 notify = "8"
 parking_lot = "0.12"
 regex = "1"
@@ -95,6 +96,7 @@ tower-http = { version = "0.7", features = ["cors", "trace"] }
 tracing = "0.1"
 url = "2"
 uuid = { version = "1.26", features = ["v4", "serde"] }
+zeroize = { version = "1.9", features = ["serde", "zeroize_derive"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

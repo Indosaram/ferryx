@@ -189,6 +189,19 @@ impl PushActor {
         self.0.dispatch_chat_reply(&view, push, now).await
     }
 
+    pub async fn dispatch_vault_approval(
+        &self,
+        state: &Arc<RemoteGatewayState>,
+        subject: String,
+        body: String,
+        now: Instant,
+    ) -> usize {
+        let view: Arc<dyn PushGatewayView> = Arc::clone(state) as Arc<dyn PushGatewayView>;
+        self.0
+            .dispatch_vault_approval(&view, subject, body, now)
+            .await
+    }
+
     pub async fn acknowledge_session(
         &self,
         state: &Arc<RemoteGatewayState>,

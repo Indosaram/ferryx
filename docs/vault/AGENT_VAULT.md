@@ -1,27 +1,38 @@
 # Agent vault
 
 Ferryx hosts the `keyferryx` broker inside its own daemon, so coding agents can use secrets
-without ever receiving them. The agent asks for a lease; the broker checks policy, asks you for
-an OS presence confirmation, and uses the value inside its own process. The agent gets a lease
-token, never the secret.
+without ever receiving them. An agent names an item and an operation. The broker checks policy, asks
+you, performs the operation and returns the redacted result.
 
-This page describes the working tree on `feat/agent-vault-v2-20261128`. Some of what follows is
-committed (broker host, owner IPC, MCP registration) and some is not yet committed (`vault/cli.rs`,
-the unified browser store, the per-session export in `pty.rs`, cloud secret migration, device sync,
-and remote leases). Code paths are cited so a reader can check each statement against the tree; a
-fresh checkout of the branch alone will not contain the uncommitted files.
+## Using it
+
+| Who | Where |
+| --- | --- |
+| Agent in a pane or a supervisor task | `ferryx-cli vault http\|exec\|fill\|need`, or the `ferryx-vault` MCP server |
+| You, when asked | the approval card in the app, an OS notification, or your phone |
+| You, any time | Settings > Vault: items, approvals, grants, providers, phones, which machine's vault to use |
+
+- An item's value lives in the Ferryx vault, or in 1Password or Bitwarden and is read when used.
+- You set on each item which hosts may receive it and in which header. An agent cannot change that.
+- `need` opens a form on your side. The agent gets the item id, never what you typed.
+- "Up to N times without asking" and Settings > Vault > Approvals cover a longer task with a limit
+  on time and uses.
+
+The operations and their guarantees are specified in keyferryx `docs/use-layer.md`.
 
 ## What runs where
 
 | Piece | Location |
 | --- | --- |
-| Broker host | `src-tauri/src/vault/broker_host.rs` (`VaultBrokerHost`, `VaultBrokerSlot`) |
-| Owner IPC dispatch | `src-tauri/src/vault/owner_ipc.rs` |
-| MCP registration | `src-tauri/src/vault/mcp_register.rs` |
-| `ferryx-cli vault` family and `vault mcp` server | `src-tauri/src/vault/cli.rs`, `src-tauri/src/vault/cli/` |
-| Cloud provider secret migration | `src-tauri/src/vault/cloud_secrets.rs`, `src-tauri/src/cloud_host/secrets.rs` |
-| Multi-device enrollment and sync | `src-tauri/src/vault/device_sync/`, `src-tauri/src/remote/vault_sync_api.rs` |
-| Remote sealed leases | `src-tauri/src/vault/remote_lease.rs`, `src-tauri/src/vault/remote_service.rs` |
+| Broker host | `crates/ferryx-vault/src/broker_host.rs` (`VaultBrokerHost`, `VaultBrokerSlot`) |
+| Owner IPC dispatch | `crates/ferryx-vault/src/owner_ipc.rs` |
+| MCP registration | `crates/ferryx-vault/src/mcp_register.rs` |
+| `ferryx-cli vault` family and `vault mcp` server | `crates/ferryx-vault/src/cli.rs`, `crates/ferryx-vault/src/cli/` |
+| Cloud provider secret migration | `crates/ferryx-vault/src/cloud_secrets.rs`, `src-tauri/src/cloud_host/secrets.rs` |
+| Multi-device enrollment and sync | `crates/ferryx-vault/src/device_sync/`, `crates/ferryx-remote-gateway/src/remote/vault_sync_api.rs` |
+| Another machine's vault | `crates/ferryx-vault/src/holder.rs`, `crates/ferryx-remote-gateway/src/remote/server/vault_routes.rs` |
+| Phone approvals | `crates/ferryx-vault/src/approvers.rs`, `crates/ferryx-remote-gateway/src/remote/vault_approval_push.rs`, `mobile/src-tauri/src/biometric/approver.rs`, `ui/src/remote/vault/` |
+| Supervisor identity | `crates/ferryx-daemon/src/supervisor_pass.rs`, `crates/ferryx-hub/src/vault_pass.rs` |
 | Session rendezvous export | `src-tauri/src/terminal/pty.rs` (`VaultSessionEnv`, `apply_vault_env`) |
 | Desktop commands | `src-tauri/src/ipc/vault_owner.rs`, `src-tauri/src/ipc/vault_mcp.rs` |
 | Approval card | `ui/src/components/VaultApprovalCard.tsx` |
@@ -70,12 +81,14 @@ the broker resolves the token to a principal through its signed capability map.
 
 Closing the session revokes the capability and every lease issued to that principal
 (`revoke_keeper_vault_capability` on close, `revoke_session_capability` in
-`src-tauri/src/vault/broker_host.rs`). Revocation deliberately bypasses the owner presence prompt,
+`crates/ferryx-vault/src/broker_host.rs`). Revocation deliberately bypasses the owner presence prompt,
 because a normal pane exit must not raise a biometric dialog; it removes only the calling
 principal's grants.
 
 Presence is Touch ID or the login password on macOS (LocalAuthentication), Windows Hello on
-Windows, and polkit on Linux. There is no terminal yes/no fallback.
+Windows, and polkit on Linux (action `org.keyferryx.approve`, installed by the .deb and .rpm). There
+is no terminal yes/no fallback. On a Linux machine without a desktop, an owner command run in a
+terminal asks there for the login password through `pkttyagent`.
 
 ## Owner operations
 
@@ -157,8 +170,11 @@ Safety rules the implementation enforces:
   nor removed on uninstall.
 - An entry counts as Ferryx-owned only when it matches the exact Ferryx shape, with any
   `ferryx-cli` executable path, so staged-generation upgrades stay recognized.
-- `claude` and `codex` registration uses the vendor CLI (`claude mcp add`, `codex mcp add`)
-  when it is available, and falls back to a merged config write otherwise.
+- A first `claude` registration uses `claude mcp add` when it is available, and a merged config
+  write otherwise. `codex` always uses the config write, with `tool_timeout_sec = 360`: Codex ends
+  a tool call after 60 s by default, before the owner had time to answer.
+- While a request waits for the owner, the MCP server reports progress every 15 s to clients that
+  ask for it, so a client that resets its timeout on progress (OpenCode) keeps waiting.
 
 ## Handover and shutdown
 
@@ -177,7 +193,7 @@ status, and restores readiness and `vaultBrokerV1`. It is a no-op while the brok
 - In test builds the broker starts only when `FERRYX_VAULT_HOME` is set, so a test cannot take
   a developer's real vault.
 - `KEYFERRYX_ALLOW_FILE_IDENTITY=1` permits the keyferryx file identity fallback on Linux hosts
-  without a Secret Service. It is a test and CI affordance, not a recommended default.
+  without a Secret Service. See [Keeping the vault on an always-on server](#keeping-the-vault-on-an-always-on-server).
 
 ## Security boundary
 
@@ -205,7 +221,7 @@ Known residuals:
 
 ## Multi-device enrollment and sync
 
-Pairing a machine is the only step. `src-tauri/src/vault/auto_sync.rs` runs in every daemon that
+Pairing a machine is the only step. `crates/ferryx-vault/src/auto_sync.rs` runs in every daemon that
 owns a broker: for each paired host with a machine `Control` grant that is online, it enrolls this
 vault there and keeps the two in sync. Status per host is `sync.status` (the Devices panel);
 `sync.now` runs a round immediately.
@@ -237,14 +253,50 @@ vault there and keeps the two in sync. Status per host is `sync.status` (the Dev
   `SAS_NOT_CONFIRMED`), and a second device cannot replace a pending join (`JOIN_PENDING`).
 - The host cannot remove its own device row.
 
-## Remote sealed leases
+## Using another machine's vault
 
-`vaultRemoteLeaseV1` (`src-tauri/src/vault/remote_lease.rs`) keeps the vault off a remote machine
-entirely. The vault-owning master evaluates policy and obtains broker-side presence, then seals one
-time-bounded lease plus its value to the remote machine's X25519 attach public key over
-`sealed_offer`; the remote holds unsealed grants only in `Zeroizing` memory and honours
-`VaultRevokeV1` immediately. `Purpose::Http` is refused for remote delivery
-(`HTTP_EXECUTED_ON_MASTER_ONLY`), so header injection never leaves the master.
+A machine can use the vault of one machine it is paired with, its holder: Settings > Vault >
+Devices, or `ferryx-cli vault holder use <host id>`. It then keeps no copy of your items and takes no
+part in vault sync.
+
+- The local broker still identifies the pane or supervisor task that asks. The request goes to the
+  holder at `POST /api/v1/vault/use` over the paired end-to-end channel, and you approve there.
+- `http` runs on the holder. `exec` and `fill` finish on the asking machine: the holder seals the
+  value to that machine's attach key, for the exact program, digest and arguments, or the exact site,
+  you approved. A login without a site is never sent to another machine.
+  `fill` works for tabs of the desktop app and for the headless tabs of a machine without the app.
+- On the holder the asker is `machine:<device id>/<its own principal>`. Only the device id is
+  authenticated; the rest is that machine's claim.
+- An unreachable holder is `HOLDER_OFFLINE`. The local vault is never used instead.
+- A Linux server without a Secret Service can use a holder: its broker then keeps its own signing key
+  in `<vault home>/identity.age` (mode 0600). That key opens none of your items.
+
+## Keeping the vault on an always-on server
+
+Agents can only use a holder that is running. To keep them working while your own computer is off,
+make a Linux server the holder:
+
+1. On the server, install Ferryx and run `ferryx-cli up`, then sign in with the same account. If you
+   installed only `ferryx-cli`, add the approval action:
+   `ferryx-cli vault polkit-policy | sudo tee /usr/share/polkit-1/actions/org.keyferryx.approve.policy`.
+2. A server without a Secret Service cannot protect the vault key with an OS keystore. Accept a key
+   file in `<vault home>/identity.age` (mode 0600, not encrypted) by writing
+   `KEYFERRYX_ALLOW_FILE_IDENTITY=1` to `~/.config/environment.d/60-ferryx-vault.conf` and running
+   `systemctl --user daemon-reload` before `ferryx-cli up`. Whoever can read that user's files can then
+   open the vault, so use a server only you administer.
+3. Your items arrive by vault sync from the computers paired with the server. You can also run
+   `ferryx-cli vault add` there over SSH; it asks for the login password of that user.
+4. Accept your phone with `ferryx-cli vault approver requests` and `ferryx-cli vault approver accept
+   <id>`. From then on you approve from the phone.
+5. On each machine that should use the server: `ferryx-cli vault holder use <host id>`.
+
+## Approving from a phone
+
+The phone makes an Ed25519 key in its biometric store and asks to be accepted. You accept it once in
+Settings > Vault > Approvals, after comparing the code on both screens and confirming with the OS.
+From then on the phone signs each answer after its own biometric check. The signature covers the
+exact request, the limits you chose and, for `need`, the item you typed. A phone can always refuse a
+request; it can approve only after it was accepted. Removing it takes effect at once.
 
 ## What this page does not cover
 

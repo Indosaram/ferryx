@@ -1071,7 +1071,8 @@ mod app_shell_tests {
     fn reload_after_a_failed_load_loads_the_failed_address() {
         let browser = include_str!("../../../crates/ferryx-browser-desktop/src/ipc_browser.rs")
             .replace("\r\n", "\n");
-        let cli = include_str!("browser_cli.rs").replace("\r\n", "\n");
+        let cli = include_str!("../../../crates/ferryx-browser-desktop/src/ipc_browser_cli.rs")
+            .replace("\r\n", "\n");
         let remote_reload = &browser[browser
             .find("\"reload\" => {")
             .expect("remote executor reload arm")..];

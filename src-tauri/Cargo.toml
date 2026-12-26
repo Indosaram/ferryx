@@ -246,8 +246,8 @@ ferryx-scope = { path = "../crates/ferryx-scope" }
 ferryx-ssh = { path = "../crates/ferryx-ssh" }
 ferryx-agent-control = { path = "../crates/ferryx-agent-control" }
 ferryx-calendar = { path = "../crates/ferryx-calendar", optional = true }
-keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74" }
-keyferryx = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74" }
+keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "9d4428601bd3780c7f2f488c4db9388e5058da6c" }
+keyferryx = { git = "https://github.com/Indosaram/keyferryx", rev = "9d4428601bd3780c7f2f488c4db9388e5058da6c" }
 postcard = { version = "1", features = ["alloc"] }
 ferryx-rd-proto = { path = "../crates/ferryx-rd/ferryx-rd-proto", optional = true }
 ferryx-rd-net = { path = "../crates/ferryx-rd/ferryx-rd-net", optional = true, default-features = false }
@@ -342,7 +342,7 @@ aes = "0.8.4"
 sha1 = "0.10.7"
 dirs = "6"
 aes-gcm = "0.10.3"
-zeroize = { version = "1.9", features = ["zeroize_derive"] }
+zeroize = { version = "1.9", features = ["serde", "zeroize_derive"] }
 tempfile = "3.17"
 # Direct offer v2 host (LAN) candidates; the same version ferryx-rd-net uses.
 if-addrs = "0.13"
@@ -553,10 +553,11 @@ ferryx-cli = { path = "../crates/ferryx-cli", features = ["test-support"] }
 ferryx-file-preview = { path = "../crates/ferryx-file-preview", features = ["test-support"] }
 ferryx-rd-viewer = { path = "../crates/ferryx-rd-viewer", features = ["test-support"] }
 # Tests need the scripted OS-presence implementation without turning it on in production.
-keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74", features = ["scripted-presence"] }
+keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "9d4428601bd3780c7f2f488c4db9388e5058da6c", features = ["scripted-presence"] }
 proptest = "1"
 tempfile = "3.17"
 tokio-test = "0.4"
+tower = { version = "0.5", default-features = false, features = ["util"] }
 tokio = { version = "1.53", features = ["test-util"] }
 # The remote-desktop loopback contract tests drive a real HostServer over TLS-PSK and
 # encrypted UDP without a physical display. The `testing` feature opens the synthetic

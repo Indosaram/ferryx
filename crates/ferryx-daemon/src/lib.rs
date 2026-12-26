@@ -123,7 +123,13 @@ pub(crate) mod ipc {
     pub use ferryx_foundation::blocking::run_blocking;
 }
 
+#[cfg(feature = "hub")]
+mod supervisor_pass;
+
 pub(crate) mod vault {
+    #[cfg(feature = "hub")]
+    pub use crate::supervisor_pass::SupervisorPasses;
     pub use ferryx_browser_host::browser_cli::GuiBrowserFillProxy;
+    pub use ferryx_browser_host::vault_tab_fill::TabFillHandler;
     pub use ferryx_vault::*;
 }

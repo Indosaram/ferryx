@@ -1,6 +1,6 @@
 # CarPlay surface for Ferryx mobile
 
-Status: **implemented behind `FERRYX_CARPLAY=1`; blocked on Apple's entitlement grant.**
+Status: **implemented behind `FERRYX_CARPLAY=1`; Live Voice V2 full-duplex + hybrid voice approvals.**
 
 ## Why a flag
 
@@ -13,10 +13,13 @@ existed.
 
 | Piece | Path | Role |
 | --- | --- | --- |
-| Entitlement + scene manifest + delegate source | `mobile/scripts/ios-patches.mjs` (`patchCarPlayProjectYml`, `patchCarPlayInfoPlist`, `patchCarPlayEntitlements`) | Applied to the XcodeGen output |
-| Scene delegate | `mobile/ios-templates/CarPlay/` | Swift, copied into the generated project |
+| Entitlement + scene manifest + delegate source | `mobile/scripts/ios-patches.mjs` (`patchCarPlayProjectYml`, `patchCarPlayFrameworks`, `patchCarPlayInfoPlist`, `patchCarPlayEntitlements`, plus `audio` + `remote-notification` in `patchInfoPlist`) | Applied to the XcodeGen output |
+| Scene delegate & conversation controller | `mobile/ios-templates/CarPlay/FerryxCarPlaySceneDelegate.swift`, `CarPlayConversation.swift` | Swift, copied into the generated project |
+| Rust FFI transport | `mobile/ios-templates/CarPlay/CarPlayRustBridge.swift` | Calls `ferryx_car_*` (`mobile/src-tauri/src/car_bridge/ffi_ios.rs`) for Keychain credentials, direct hosts, and Account E2EE Noise IK tunnels |
+| Full-duplex Live Voice audio engine | `mobile/ios-templates/CarPlay/CarPlayAudioEngine.swift` | `AVAudioEngine` with hardware AEC (`setVoiceProcessingEnabled(true)`), 16 kHz PCM16 uplink, 24 kHz PCM16 playback with bounded queue and instant barge-in cutoff |
+| Turn-based speech fallback & grammar | `mobile/ios-templates/CarPlay/SystemCarPlayVoice.swift`, `UtteranceGrammar.swift`, `CarPlayChat.swift` | On-device `SFSpeechRecognizer` (1.5 s end-of-speech auto-finalization, max 12 s) + `AVSpeechSynthesizer` with English & Korean grammar/localization |
 | Scene-configuration hook | `mobile/ios-templates/CarPlay/FerryxCarPlaySceneHook.m` | Keeps tao from replacing the CarPlay delegate (see below) |
-| Wiring | `mobile/scripts/init-ios.mjs` | Runs the patches only when `FERRYX_CARPLAY=1` |
+| Wiring | `mobile/scripts/init-ios.mjs` | Runs the CarPlay patches only when `FERRYX_CARPLAY=1` |
 | Request text | `docs/carplay/ENTITLEMENT_REQUEST.md` | What to send Apple |
 
 The scene delegate is Swift rather than objc2 because there are no Rust bindings for the CarPlay
@@ -48,13 +51,36 @@ Voice only, in Apple's templates. The constraints are not stylistic:
 - **Three templates deep, maximum** including the root. Exceeding it throws at runtime.
 - **No wake word, no vehicle control, no iPhone control, no navigation.**
 
-So the CarPlay screen is: launch → speak the highest-risk pending decision → listen → resolve it
-→ next. CarPlay requires a root template at connect and accepts `CPVoiceControlTemplate` only as a
-modal (`presentTemplate`), so the root is a one-row `CPListTemplate` that restarts the
-conversation, and the voice control template is presented over it while voice is active.
+CarPlay requires a root template at connect and accepts `CPVoiceControlTemplate` only as a
+modal (`presentTemplate`). The root is a `CPListTemplate` ("Ferryx") whose primary row restarts
+the voice session ("Talk to Supervisor" / "수퍼바이저와 대화하기", with connected host label and
+pending count in the subtitle), and `CPVoiceControlTemplate` is presented over it while voice is
+active.
 
-An unanswered decision returns to the desktop after ten minutes, matching the expiry the desktop
-supervisor already enforces, so a driver who ignores the car cannot leave an agent blocked.
+On connect (or restart tap), the controller queries `ferryx_car_status()`:
+
+1. **Primary path — Live Voice V2 (`liveAvailable == true`)**: starts `CarPlayAudioEngine` and
+   `ferryx_car_live_start(...)`. Microphone audio is resampled to 16 kHz mono signed PCM16 LE
+   (~40 ms chunks) with hardware echo cancellation and streamed to the host over direct HTTPS/WSS
+   or the Account E2EE Noise IK tunnel; 24 kHz PCM16 assistant audio plays through
+   `AVAudioPlayerNode` with instant playback cut on `barge_in_ack`. Pending approval prompts are
+   injected into the Live Voice session context on the host, so voice approvals and free-form
+   supervisor conversation happen seamlessly in one continuous session.
+2. **Fallback path (`liveAvailable == false`)**: resolves pending decisions by voice first
+   (ordered by risk, reading the full command, never approving on silence), and then — including
+   when there are zero pending decisions — enters a continuous free-form supervisor conversation
+   loop (`listen → ferryx_car_send_turn → speak → listen`) until the driver says a stop word,
+   two consecutive silences occur, or the 10-minute inactivity deadline elapses.
+
+## Credentials & transport
+
+CarPlay no longer depends on a plaintext file or direct-only hosts. `CarPlayRustBridge.swift`
+bridges directly into the shared mobile Rust `car_bridge` (`ferryx_car_*` C ABI), which loads
+credentials from the iOS Keychain and transparently routes requests over either a direct-paired
+host connection or an Account E2EE Noise IK tunnel.
+
+`patchInfoPlist` ensures `UIBackgroundModes` contains both `remote-notification` and `audio` so
+full-duplex CarPlay audio stays alive when the iPhone screen locks.
 
 ## Design decisions worth keeping
 
@@ -62,20 +88,24 @@ supervisor already enforces, so a driver who ignores the car cannot leave an age
   `question`, because a permission prompt is the one that blocks work and carries a command.
 - **The spoken prompt names the command and its target.** "Run `rm -rf` on `/tmp/build`" is
   answerable; "approve this command?" is not, and a driver cannot scroll back to check.
-- **Answers are a closed vocabulary plus free-form.** "Approve", "reject", "skip", "repeat",
-  "stop" are matched first; anything else is passed through to the agent as a spoken
-  instruction. Closed words keep the common case to one utterance.
+- **Answers are a closed bilingual vocabulary (English + Korean) plus free-form.** Literal
+  option labels beat control words ("repeat"/"다시", "skip"/"건너뛰기", "stop"/"그만"), which beat
+  approval/denial families ("approve"/"승인", "reject"/"거절"); anything else goes to the
+  supervisor as a spoken turn.
 - **Silence is not consent.** No timeout approves anything.
 - **The phone app is untouched.** CarPlay is a second scene in the same bundle; the WKWebView
   surface does not run in the car.
 
 ## Verification
 
+- macOS Swift unit tests (grammar, Korean + English localization, chat helpers, and Rust FFI DTO /
+  Live Voice event codecs):
+  ```sh
+  (cd mobile/ios-templates/CarPlay && swiftc UtteranceGrammar.swift CarPlayChat.swift CarPlayRustBridge.swift tests/grammar_test.swift -o /tmp/carplay-tests && /tmp/carplay-tests)
+  ```
 - `bun run --cwd mobile test` covers every patch transform, including the flag being off.
-- CarPlay Simulator (Additional Tools for Xcode) is the only way to exercise the scene before a
-  grant; it needs the development entitlement, so it runs after the first Apple approval.
-- Before that, the Swift compiles against the iOS 26.4 SDK behind `@available`, and the scene is
-  simply never instantiated on older systems.
+- CarPlay Simulator (Additional Tools for Xcode) exercises the scene with the development
+  entitlement.
 
 ## Grant and profile state (2026-11-28)
 

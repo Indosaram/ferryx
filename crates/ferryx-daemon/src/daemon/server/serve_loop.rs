@@ -1064,6 +1064,10 @@ impl DaemonServer {
         // broker's writer lock is per home, not per runtime dir, so an unisolated test would take
         // the developer's real vault.
         if crate::vault::broker_starts_in_this_process() {
+            #[cfg(feature = "hub")]
+            ferryx_hub::vault_pass::install(Arc::new(crate::vault::SupervisorPasses(Arc::clone(
+                &self.vault,
+            ))));
             let terminal_service = Arc::clone(&self.terminal_service);
             self.vault.set_on_ready(Arc::new(move || {
                 #[cfg(unix)]
@@ -1081,30 +1085,22 @@ impl DaemonServer {
                 // Vault MCP server registration is explicitly user-triggered from Settings
                 // (`mcp.install_detected` / `mcp.set`), never mutated silently on cold boot.
             }));
-            // Install the GUI-forwarding browser fill handler before the broker publishes
-            // readiness/capabilities. The handler is a metadata-only local-socket proxy; if the GUI
-            // bridge is absent, calls fail closed with DENIED and the broker stays running.
-            let browser_fill_handler: Option<Arc<dyn keyferryx_core::service::BrowserFillHandler>> =
-                Some(Arc::new(crate::vault::GuiBrowserFillProxy::for_runtime()));
+            // Install the browser fill handler before the holder and the broker use it. Desktop tabs
+            // go to the app over a metadata-only local socket (DENIED without the app); this
+            // daemon's own headless tabs are filled here.
             self.vault
-                .start_with_browser_fill(crate::vault::vault_home(), browser_fill_handler)
+                .set_browser_fill_handler(Some(Arc::new(crate::vault::TabFillHandler::new(
+                    crate::vault::GuiBrowserFillProxy::for_runtime(),
+                    self.remote_state.headless_browser(),
+                    &self.vault,
+                ))));
+            let vault_home = crate::vault::vault_home();
+            self.vault
+                .restore_holder(&vault_home, &self.paired_hosts)
                 .await;
+            self.vault.start(vault_home).await;
             // Enrolls this vault on paired machines and keeps them in sync from here on.
             crate::vault::auto_sync::spawn(Arc::clone(&self.vault), self.paired_hosts.clone());
-        }
-        // Remote mode is the other half of the same startup question (plan todo 20). A generation
-        // that does not end up serving the agent socket -- no local broker, or a degraded start
-        // while another process owns the vault -- may defer to the master named by
-        // `FERRYX_VAULT_REMOTE_MASTER`. `start_if_remote` returns early while the slot already
-        // serves the socket, so a ready local broker is never displaced, and it stays silent
-        // unless the variable is set: failing the writer lock alone is not evidence of being a
-        // remote.
-        if !self.vault.serves_agent_socket().await {
-            let _ = Box::pin(crate::vault::remote_service::start_if_remote(
-                Arc::clone(&self.vault),
-                &self.paired_hosts,
-            ))
-            .await;
         }
         // Keeper startup runs on a blocking worker because it touches the filesystem, and it is
         // finished before readiness, so every session the keeper still holds from an earlier build

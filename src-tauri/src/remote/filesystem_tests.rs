@@ -654,6 +654,7 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             "pairedFileReadV1",
             "pairedFileWriteV1",
             "vaultSyncV1",
+            "vaultCausalV1",
             "pairedFileListV1",
             "pairedFileMkdirV1",
             "layoutSyncV1",
