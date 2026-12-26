@@ -1,5 +1,6 @@
 //! Supervisor CLI commands (`ferryx supervisor ...`, `ferryx hub ...`) and internal facades.
 
+pub mod core_tools;
 pub mod supervisor_bots;
 pub mod supervisor_dispatch;
 pub mod supervisor_engine;

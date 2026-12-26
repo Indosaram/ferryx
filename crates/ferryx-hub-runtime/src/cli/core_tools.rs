@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 const USAGE: &str = "usage: ferryx-cli core-tools <list|call <tool> <json|->|mcp>";
 
 /// The credential of the core turn this process was started by, if any.
-pub(crate) fn credential() -> Option<String> {
+pub fn credential() -> Option<String> {
     std::env::var(CREDENTIAL_ENV)
         .ok()
         .filter(|value| !value.is_empty())

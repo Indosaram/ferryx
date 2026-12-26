@@ -12,8 +12,6 @@ pub mod ssh;
 pub mod tunnel;
 
 pub mod calendar;
-#[cfg(feature = "hub")]
-pub mod core_tools;
 pub mod host_ref;
 pub mod mail;
 use host_ref::HostRefusal;
@@ -25,7 +23,8 @@ pub mod notify_diag;
 pub mod run_window;
 #[cfg(feature = "hub")]
 pub use ferryx_hub_runtime::cli::{
-    supervisor_bots, supervisor_dispatch, supervisor_engine, supervisor_goal, supervisor_request,
+    core_tools, supervisor_bots, supervisor_dispatch, supervisor_engine, supervisor_goal,
+    supervisor_request,
 };
 pub mod theme;
 pub mod why;
