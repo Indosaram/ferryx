@@ -255,7 +255,7 @@ from the example config.
    databases elsewhere first, because the file is replaced.
 6. Get a Linux binary. Without `--relay-bin` the tool builds one here, which works only on a Linux
    machine of the standby's architecture. Elsewhere, for example on a Mac, build it on such a machine
-   (`cargo build --release --no-default-features --features server --bin ferryx-relay`) and pass the file:
+   (`cargo build --manifest-path crates/ferryx-relay/Cargo.toml --release --bin ferryx-relay`) and pass the file:
 
    ```bash
    bun scripts/relay-failover.mjs deploy-standby --config ~/ferryx-relay-failover.json --relay-bin ./ferryx-relay         # dry run
@@ -299,8 +299,8 @@ standby causes an outage rather than automatic switchover. The readiness checks 
 interrupting the primary.
 
 `scripts/relay-failover-drill.sh --relay-bin <path> [--evidence-dir <dir>]` rehearses the whole
-procedure on a Linux host with `sqlite3` and a real `ferryx-relay` (built with `--no-default-features --features
-server`) and Litestream 0.3.13, pinned by SHA-256. It needs no root and touches no real host. Every
+procedure on a Linux host with `sqlite3` and a real `ferryx-relay` (built from
+`crates/ferryx-relay/Cargo.toml`) and Litestream 0.3.13, pinned by SHA-256. It needs no root and touches no real host. Every
 step goes through the real CLI with `--apply`: deploy, kill the primary under a fixed-rate writer,
 promote with `--confirm-power-off`, boot the old primary again, demote it, let the backup alarm
 fire, and fail back. Before that it loses the standby at three steps of a promotion and once after DNS
