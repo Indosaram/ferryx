@@ -267,24 +267,24 @@ impl DaemonServer {
                 }
             }));
         crate::remote::ensure_gateway_bridges_installed();
-        let remote_state =
-            if isolate_for_unit_test || config_path.is_some() || auth_path.is_some() {
-                Arc::new(RemoteGatewayState::new_with_paths_and_service(
-                    Arc::clone(&session_router)
-                        as Arc<dyn crate::remote::backend::RemoteSessionBackend>,
-                    Arc::clone(&terminal_service),
-                    workspace_registry.clone(),
-                    config_path,
-                    auth_path,
-                ))
-            } else {
-                Arc::new(RemoteGatewayState::new_persistent_with_service(
-                    Arc::clone(&session_router)
-                        as Arc<dyn crate::remote::backend::RemoteSessionBackend>,
-                    Arc::clone(&terminal_service),
-                    workspace_registry.clone(),
-                ))
-            };
+        let remote_state = if isolate_for_unit_test || config_path.is_some() || auth_path.is_some()
+        {
+            Arc::new(RemoteGatewayState::new_with_paths_and_service(
+                Arc::clone(&session_router)
+                    as Arc<dyn crate::remote::backend::RemoteSessionBackend>,
+                Arc::clone(&terminal_service),
+                workspace_registry.clone(),
+                config_path,
+                auth_path,
+            ))
+        } else {
+            Arc::new(RemoteGatewayState::new_persistent_with_service(
+                Arc::clone(&session_router)
+                    as Arc<dyn crate::remote::backend::RemoteSessionBackend>,
+                Arc::clone(&terminal_service),
+                workspace_registry.clone(),
+            ))
+        };
 
         let remote_state = Arc::try_unwrap(remote_state)
             .unwrap_or_else(|_| unreachable!("gateway not published yet"))
