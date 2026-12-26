@@ -534,22 +534,12 @@ pub async fn report_settled(
         .fetch_one(pool)
         .await?;
         if !reviewed {
-            let local_tree: Option<String> = sqlx::query_scalar(
-                "SELECT path FROM lane_owned_worktrees
-                  WHERE lane_key = ? AND branch IS NOT NULL AND host_id IS NULL
-                  ORDER BY rowid DESC LIMIT 1",
-            )
-            .bind(&goal.lane_key)
-            .fetch_optional(pool)
-            .await?;
-            if let Some(tree_path) = local_tree {
-                match crate::lanes::worktree::git(
-                    std::path::Path::new(&tree_path),
-                    &["status", "--porcelain"],
-                )
-                .await
-                {
-                    Ok(status) if !status.trim().is_empty() => {
+            if super::parts_finish::parent_tree(pool, &goal.lane_key)
+                .await?
+                .is_some()
+            {
+                match super::parts_finish::uncommitted_files(pool, &goal.lane_key).await {
+                    Ok(dirty) if !dirty.is_empty() => {
                         not_run.push(crate::locale::text(
                             "리뷰하지 않음 (자체 워크트리에 커밋 없음; 커밋되지 않은 변경)",
                             "not reviewed (its own worktree has no commit; \

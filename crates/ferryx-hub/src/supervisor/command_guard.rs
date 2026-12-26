@@ -6,8 +6,8 @@
 //! the command takes a governed action. Then the hub decides over `control.sock` ([`reply`]):
 //! the rules, then without one what the run was given ([`within_grant`]: deleting in its own
 //! folder, a push the goal was granted), and for a goal's run the owner, asked like any question
-//! of a run. A run with no goal has nobody to wait for, so what is left is refused. A harness that asked
-//! its own permission for the same command makes the owner answer twice.
+//! of a run. A run with no goal has nobody to wait for, so what is left is refused. A harness
+//! that asked its own permission for the same command makes the owner answer twice.
 //!
 //! For a run that belongs to a goal, merges into the target branch (`gh pr merge`, pushes to the
 //! target branch, and `git merge`/`git pull`/`git rebase` when `HEAD` is the target branch,
@@ -20,8 +20,9 @@
 //!   system folders (`git`, `rm`) ahead of the guard, and `npx`/`bun x` prepend their own;
 //! - a harness that takes no environment from the hub (a relay or a terminal agent), which runs
 //!   unguarded and is reported by `hub status`;
-//! - another program or spelling with the same effect (`find -delete`, a git alias, `gh api`,
-//!   or `git update-ref` / `git checkout` + `git reset` on the target branch);
+//! - another program or spelling with the same effect (`find -delete`, a git alias, a `gh api`
+//!   call other than a merge or a write to a branch ref, or `git update-ref` / `git checkout` +
+//!   `git reset` on the target branch);
 //! - every command on Windows, where no guard is installed.
 //!
 //! A process that kept an ended run's token (a shared agent server, or a hub restart) is
@@ -471,22 +472,12 @@ fn git_scope_args(argv: &[String]) -> Vec<String> {
 }
 
 async fn git_in(cwd: &str, scope: &[String], args: &[&str]) -> Result<std::process::Output> {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        crate::child_env::command("git")
-            .current_dir(cwd)
-            .args(scope)
-            .args(args)
-            .env("LC_ALL", "C")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env_remove("LANGUAGE")
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .map_err(|_| HubError::message(format!("git {} timed out", args.join(" "))))?
-    .map_err(|error| HubError::message(error.to_string()))
+    let all: Vec<&str> = scope
+        .iter()
+        .map(String::as_str)
+        .chain(args.iter().copied())
+        .collect();
+    crate::lanes::worktree::git_raw(Path::new(cwd), &all).await
 }
 
 async fn repo_git_dir(cwd: &str, scope: &[String]) -> Result<PathBuf> {
@@ -773,6 +764,7 @@ mod tests {
     }
 
     fn git_sync(repo: &Path, args: &[&str]) {
+        crate::lanes::worktree::isolate_test_env();
         let out = std::process::Command::new("git")
             .arg("-C")
             .arg(repo)
@@ -939,7 +931,7 @@ mod tests {
         let cross = format!("git -C {main_cwd} merge feature");
         assert_eq!(verdict_in(&token, &cross, Some(wt_cwd)).await.0, "deny");
 
-        // Point 1: --git-dir=<main>/.git --work-tree=<wt> still targets main and must be refused.
+        // --git-dir=<main>/.git --work-tree=<wt> still targets main and must be refused.
         let split_opts =
             format!("git --git-dir={main_cwd}/.git --work-tree={wt_cwd} merge feature");
         assert_eq!(
@@ -950,7 +942,7 @@ mod tests {
         let missing = "git -C /nonexistent-guard-dir merge feature";
         assert_eq!(verdict_in(&token, missing, Some(wt_cwd)).await.0, "deny");
 
-        // Point 2: checking out main in own worktree and merging is also refused.
+        // Checking out main in own worktree and merging is also refused.
         git_sync(&main_repo, &["checkout", "--detach"]);
         git_sync(&wt_repo, &["checkout", "main"]);
         assert_eq!(
@@ -960,7 +952,7 @@ mod tests {
             "deny"
         );
 
-        // Point 3: origin/HEAD = develop refuses push to develop (explicit, HEAD, or omitted).
+        // origin/HEAD = develop refuses push to develop (explicit, HEAD, or omitted).
         git_sync(&wt_repo, &["checkout", "-b", "develop"]);
         git_sync(
             &wt_repo,

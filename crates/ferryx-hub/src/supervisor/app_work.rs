@@ -970,7 +970,11 @@ impl AppWorkTools {
                 let work_key = serde_json::to_string(&work).map_err(|error| {
                     WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
                 })?;
-                let source_key = format!("{}:{work_key}", actor.source_message_id);
+                let source_key = format!(
+                    "{}:{}",
+                    actor.source_message_id,
+                    super::sha256_hex(&work_key)
+                );
                 let item = super::backlog::add(&self.pool, &work, priority, Some(&source_key))
                     .await
                     .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?;
@@ -1006,6 +1010,12 @@ impl AppWorkTools {
                 reason,
             } => {
                 let _actor = turn_actor(turns, &self.channel, &owner, turn).ok_or_else(no_turn)?;
+                if priority.is_some() && (cancel || answer) {
+                    return Err(WorkToolRejection::new(
+                        "SUPERVISOR_WORK_INVALID",
+                        "backlog_update changes the priority on its own: nothing was changed; send priority in a separate call from cancel or answer",
+                    ));
+                }
                 let updated = if cancel {
                     let control = super::owner_commands::agent_control();
                     super::backlog::cancel_item_and_goal(

@@ -16,7 +16,9 @@ use tokio::sync::broadcast::error::TryRecvError;
 
 use super::admission::{self, OperationClass, SubmitOutcome, SubmitWork};
 use super::autonomy_rules::{self, Action, Decision};
-use super::delivery_git::{self, LandOutcome, PushOutcome, SyncOutcome};
+use super::delivery_git::{
+    self, is_ancestor, ref_exists, LandOutcome, PushOutcome, SyncOutcome,
+};
 use super::delivery_pr::{self, GreenObservation, PrStatus};
 use super::delivery_report;
 use super::goal_delivery::{self, Approval, DeliveryRecord, Mode, State};
@@ -26,7 +28,7 @@ use super::system_work::SYSTEM_TURNS;
 use super::{settlement, RunState, SupervisorError, SupervisorGoal, SupervisorRuntime};
 use crate::goals::contract::RequirementSpec;
 use crate::lanes::signals;
-use crate::lanes::worktree::{self, git, git_raw};
+use crate::lanes::worktree::{self, git};
 use crate::storage::now_rfc3339;
 
 const MAX_REPAIRS: i64 = 2;
@@ -104,8 +106,9 @@ pub async fn decline(
     rt: &SupervisorRuntime,
     goal_id: &str,
 ) -> Result<bool, SupervisorError> {
-    let asking = state_for_display(pool, goal_id)
-        .await?
+    let asking = goal_delivery::get_delivery(pool, goal_id)
+        .await
+        .map_err(storage)?
         .filter(|row| row.state == State::Asking);
     let changed = match asking {
         Some(row) => close_refused(pool, &row, "owner_declined", "declined by owner").await?,
@@ -143,6 +146,24 @@ pub async fn retry(
     Ok(changed)
 }
 
+/// The commit that reached the target, stored before the row is moved to `delivered`.
+async fn record_merged(
+    pool: &SqlitePool,
+    row: &DeliveryRecord,
+    commit: &str,
+) -> Result<(), SupervisorError> {
+    sqlx::query(
+        "UPDATE supervisor_deliveries SET merged_commit = ?
+          WHERE goal_id = ? AND state = ?",
+    )
+    .bind(commit)
+    .bind(&row.goal_id)
+    .bind(row.state.as_str())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Ends a delivery that may not go on. A change that already landed locally and was only not
 /// pushed is delivered, never declined: the target holds it.
 async fn close_refused(
@@ -165,15 +186,7 @@ async fn close_refused(
     }
     let (next, code, reason) = match landed {
         Some((head, target)) => {
-            sqlx::query(
-                "UPDATE supervisor_deliveries SET merged_commit = ?
-                  WHERE goal_id = ? AND state = ?",
-            )
-            .bind(head)
-            .bind(&row.goal_id)
-            .bind(row.state.as_str())
-            .execute(pool)
-            .await?;
+            record_merged(pool, row, head).await?;
             (
                 State::Delivered,
                 "landed_not_pushed",
@@ -191,16 +204,6 @@ async fn close_refused(
     )
     .await
     .map_err(storage)
-}
-
-/// The delivery row of a goal, for the report and panel.
-pub async fn state_for_display(
-    pool: &SqlitePool,
-    goal_id: &str,
-) -> Result<Option<DeliveryRecord>, SupervisorError> {
-    goal_delivery::get_delivery(pool, goal_id)
-        .await
-        .map_err(storage)
 }
 
 fn holds_repo_slot(state: State) -> bool {
@@ -260,51 +263,12 @@ async fn head_of(tree: &Path) -> Result<String, SupervisorError> {
     git(tree, &["rev-parse", "HEAD"]).await.map_err(storage)
 }
 
-async fn ref_exists(repo: &Path, name: &str) -> Result<bool, SupervisorError> {
-    let output = git_raw(repo, &["show-ref", "--verify", "--quiet", name])
-        .await
-        .map_err(storage)?;
-    match output.status.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        _ => Err(storage(format!(
-            "git show-ref {name}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))),
-    }
-}
-
 /// Whether the ref `name` exists and contains `commit`. An unknown answer is an error.
 async fn contained(repo: &Path, commit: &str, name: &str) -> Result<bool, SupervisorError> {
     if !ref_exists(repo, name).await? {
         return Ok(false);
     }
     is_ancestor(repo, commit, name).await
-}
-
-async fn is_ancestor(
-    repo: &Path,
-    ancestor: &str,
-    descendant: &str,
-) -> Result<bool, SupervisorError> {
-    let output = git_raw(repo, &["merge-base", "--is-ancestor", ancestor, descendant])
-        .await
-        .map_err(storage)?;
-    match output.status.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        _ => Err(storage(format!(
-            "git merge-base --is-ancestor {ancestor} {descendant}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))),
-    }
-}
-
-async fn has_origin(repo: &Path) -> Result<bool, SupervisorError> {
-    let output = git_raw(repo, &["remote", "get-url", "origin"])
-        .await
-        .map_err(storage)?;
-    Ok(output.status.success())
 }
 
 async fn origin_reachable(repo: &Path) -> bool {
@@ -414,11 +378,9 @@ impl Driver {
         if !crate::holder::is_holder_now() {
             return Ok(true);
         }
-        Ok(
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM supervisor_stop)")
-                .fetch_one(&self.pool)
-                .await?,
-        )
+        super::owner_commands::is_stopped(&self.pool)
+            .await
+            .map_err(storage)
     }
 
     /// Advances every open delivery until it waits for something, then removes the trees of
@@ -567,7 +529,9 @@ impl Driver {
         now: DateTime<Utc>,
     ) -> Result<(), SupervisorError> {
         // Re-read: the failed step may already have moved the row or counted.
-        let Some(current) = state_for_display(&self.pool, &row.goal_id).await? else {
+        let Some(current) = goal_delivery::get_delivery(&self.pool, &row.goal_id)
+            .await
+            .map_err(storage)? else {
             return Ok(());
         };
         let count = current.transient_errors + 1;
@@ -667,16 +631,10 @@ impl Driver {
         let push = self.decision(goal, Action::PushBranch).await?;
         let open = self.decision(goal, Action::OpenPr).await?;
         if push == Decision::Deny || open == Decision::Deny {
-            let branch = sqlx::query_scalar::<_, String>(
-                "SELECT branch FROM lane_owned_worktrees
-                  WHERE lane_key = ? AND branch IS NOT NULL ORDER BY rowid DESC LIMIT 1",
-            )
-            .bind(&goal.lane_key)
-            .fetch_optional(&self.pool)
-            .await?
-            .unwrap_or_default();
-            let reason =
-                format!("pushing or opening a PR is denied by the owner's rules; branch {branch}");
+            let place = parts_finish::parent_branch(&self.pool, &goal.goal_id)
+                .await?
+                .map_or_else(String::new, |(_, branch)| format!("; branch {branch}"));
+            let reason = format!("pushing or opening a PR is denied by the owner's rules{place}");
             self.move_to(row, State::Declined, Some(("permission_denied", &reason)))
                 .await?;
             return Ok(false);
@@ -721,7 +679,11 @@ impl Driver {
                 )
                 .await;
         };
-        if row.mode != Mode::Local && !has_origin(tree).await? {
+        if row.mode != Mode::Local
+            && !delivery_git::has_origin_remote(tree)
+                .await
+                .map_err(storage)?
+        {
             return self
                 .needs_owner(row, "no_origin", "no origin remote is configured")
                 .await;
@@ -740,7 +702,7 @@ impl Driver {
         .execute(&self.pool)
         .await?;
 
-        let outcome = delivery_git::sync(&self.pool, &goal.lane_key, tree, &start, row.mode)
+        let outcome = delivery_git::sync(tree, &target, &start, row.mode)
             .await
             .map_err(storage)?;
         let head = match outcome {
@@ -779,16 +741,6 @@ impl Driver {
                     commits.join(", ")
                 );
                 return self.needs_owner(row, "foreign_base", &reason).await;
-            }
-            SyncOutcome::NoTarget => {
-                return self
-                    .needs_owner(row, "no_target", "no target branch was found")
-                    .await;
-            }
-            SyncOutcome::NoOrigin => {
-                return self
-                    .needs_owner(row, "no_origin", "no origin remote is configured")
-                    .await;
             }
         };
         sqlx::query(
@@ -950,21 +902,6 @@ impl Driver {
             return Ok(());
         }
         if land {
-            let before = if ref_exists(tree, &local).await? {
-                Some(git(tree, &["rev-parse", &local]).await.map_err(storage)?)
-            } else {
-                None
-            };
-            sqlx::query(
-                "UPDATE supervisor_deliveries
-                    SET target_before = ?, updated_at = ?
-                  WHERE goal_id = ?",
-            )
-            .bind(before)
-            .bind(now_rfc3339())
-            .bind(&row.goal_id)
-            .execute(&self.pool)
-            .await?;
             if self.halted().await? {
                 return Ok(());
             }
@@ -972,7 +909,7 @@ impl Driver {
                 .await
                 .map_err(storage)?
             {
-                LandOutcome::Landed { .. } => {}
+                LandOutcome::Landed => {}
                 LandOutcome::Overlap { files } => {
                     let reason = format!(
                         "uncommitted files in the {target} checkout overlap: {}",
@@ -1263,7 +1200,7 @@ impl Driver {
         let count = row.moved_count + 1;
         sqlx::query(
             "UPDATE supervisor_deliveries
-                SET moved_count = ?, ci_wait_started_at = NULL, target_before = NULL,
+                SET moved_count = ?, ci_wait_started_at = NULL,
                     updated_at = ?
               WHERE goal_id = ?",
         )
@@ -1293,7 +1230,7 @@ impl Driver {
             "UPDATE supervisor_deliveries
                 SET state = 'repairing', repair_body = ?, repairs = repairs + 1,
                     repair_goal_id = NULL, checked_head = NULL, ci_wait_started_at = NULL,
-                    target_before = NULL, transient_errors = 0, next_retry_at = NULL,
+                    transient_errors = 0, next_retry_at = NULL,
                     reason_code = ?, reason = ?, updated_at = ?
               WHERE goal_id = ? AND state = ?",
         )
@@ -1459,15 +1396,7 @@ impl Driver {
         row: &DeliveryRecord,
         merged_commit: &str,
     ) -> Result<(), SupervisorError> {
-        sqlx::query(
-            "UPDATE supervisor_deliveries SET merged_commit = ?
-              WHERE goal_id = ? AND state = ?",
-        )
-        .bind(merged_commit)
-        .bind(&row.goal_id)
-        .bind(row.state.as_str())
-        .execute(&self.pool)
-        .await?;
+        record_merged(&self.pool, row, merged_commit).await?;
         self.move_to(row, State::Delivered, None).await
     }
 

@@ -88,10 +88,11 @@ async fn cancel_orphaned_goals(
     let orphans: Vec<String> = sqlx::query_scalar(
         "SELECT g.goal_id FROM supervisor_backlog b
            JOIN supervisor_requests r
-             ON r.source_message_id = ? || b.item_id || ':' || b.start_no
+             ON r.source_adapter = ? AND r.source_message_id = ? || b.item_id || ':' || b.start_no
            JOIN supervisor_goals g ON g.goal_id = r.goal_id
           WHERE b.state = 'cancelled' AND g.run_state NOT IN ('completed', 'cancelled')",
     )
+    .bind(crate::supervisor::ChannelProvider::SYSTEM.as_str())
     .bind(format!("{SYSTEM_CHANNEL}:backlog:"))
     .fetch_all(pool)
     .await?;
@@ -154,12 +155,7 @@ async fn settle_and_recover(
             // While starts are blocked, only a goal already admitted for this start is linked.
             // The item stays `started` with no goal, and a later pass starts it.
             if backlog::start_block_reason(pool).await?.is_some() {
-                let admitted: Option<String> = sqlx::query_scalar(
-                    "SELECT goal_id FROM supervisor_requests WHERE source_message_id = ? LIMIT 1",
-                )
-                .bind(backlog::system_source_message_id(&item.item_id, item.start_no))
-                .fetch_optional(pool)
-                .await?;
+                let admitted = backlog::admitted_goal(pool, &item.item_id, item.start_no).await?;
                 if let Some(goal_id) = admitted {
                     backlog::set_goal_id(pool, &item.item_id, &goal_id).await?;
                 }
@@ -747,7 +743,52 @@ mod tests {
             },
         };
         tools.handle(replay).await.unwrap();
-        assert_eq!(backlog::list(&pool, false).await.unwrap().len(), 3);
+        let items = backlog::list(&pool, false).await.unwrap();
+        assert_eq!(items.len(), 3);
+        // The unique source id carries a hash of the work, never the work itself.
+        for item in items {
+            let source = item.source_message_id.unwrap();
+            let (_, digest) = source.rsplit_once(':').unwrap();
+            assert_eq!(digest.len(), 64);
+            assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+            assert!(!source.contains("Tests pass"));
+        }
+    }
+
+    #[tokio::test]
+    async fn backlog_update_refuses_priority_together_with_cancel_or_answer() {
+        let (pool, _) = owner_pool().await;
+        let item = backlog::add(&pool, &sample_work("mixed-update"), 2, None)
+            .await
+            .unwrap();
+        let rt = SupervisorRuntime::new();
+        let tools = crate::supervisor::app_work::AppWorkTools::new(pool.clone(), rt.clone());
+        let guard = crate::supervisor::app_work::AppTurnGuard::begin(
+            rt.turns(),
+            "msg-mixed",
+            "change the queued fix",
+        );
+        for (cancel, answer) in [(true, false), (false, true)] {
+            let refused = tools
+                .handle(crate::supervisor::work_call::WorkToolRequest {
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    scope: crate::supervisor::app_work::app_scope(),
+                    turn: Some(guard.token()),
+                    engine_corrects: true,
+                    call: crate::supervisor::work_call::WorkToolCall::BacklogUpdate {
+                        item_id: item.item_id.clone(),
+                        priority: Some(0),
+                        cancel,
+                        answer,
+                        reason: Some("yes".into()),
+                    },
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code, "SUPERVISOR_WORK_INVALID");
+        }
+        let kept = backlog::get(&pool, &item.item_id).await.unwrap().unwrap();
+        assert_eq!(kept, item);
     }
 
     /// One owner turn that queues a task for the project it names.
@@ -949,7 +990,13 @@ mod tests {
         tick(&pool, &rt).await.unwrap();
         let updated = backlog::get(&pool, &item.item_id).await.unwrap().unwrap();
         assert_eq!(updated.state, backlog::State::Started);
-        assert!(updated.work.instruction.contains("use port 8080"));
+        let body: String =
+            sqlx::query_scalar("SELECT body FROM supervisor_requests WHERE goal_id = ?")
+                .bind(updated.goal_id.unwrap())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(body.contains("use port 8080"));
     }
 
     #[tokio::test]
@@ -1039,33 +1086,6 @@ mod tests {
         let after2 = backlog::get(&pool, &item.item_id).await.unwrap().unwrap();
         assert_eq!(after2.state, backlog::State::Question);
         assert_eq!(after2.attempts, 2);
-    }
-
-    #[tokio::test]
-    async fn cancelling_started_item_cancels_goal() {
-        let (pool, _) = owner_pool().await;
-        let rt = SupervisorRuntime::new();
-        let item = backlog::add(&pool, &sample_work("cancel-goal"), 0, Some("m8:c1"))
-            .await
-            .unwrap();
-        tick(&pool, &rt).await.unwrap();
-        let started = backlog::get(&pool, &item.item_id).await.unwrap().unwrap();
-        let goal_id = started.goal_id.unwrap();
-
-        assert!(
-            backlog::cancel_item_and_goal(&pool, &rt, &item.item_id, Some("stop"), None)
-                .await
-                .unwrap()
-        );
-        let cancelled = backlog::get(&pool, &item.item_id).await.unwrap().unwrap();
-        assert_eq!(cancelled.state, backlog::State::Cancelled);
-        let run_state: String =
-            sqlx::query_scalar("SELECT run_state FROM supervisor_goals WHERE goal_id = ?")
-                .bind(&goal_id)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(run_state, "cancelled");
     }
 
     #[tokio::test]

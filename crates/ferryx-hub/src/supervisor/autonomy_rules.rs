@@ -333,7 +333,6 @@ fn governed_argv(program: &str, argv: &[String]) -> Governed {
     } else {
         found.invocation(program, &rest, true);
     }
-    found.plain &= found.actions.len() == 1;
     found
 }
 

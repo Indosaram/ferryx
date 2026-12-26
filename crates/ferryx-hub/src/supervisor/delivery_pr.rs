@@ -184,6 +184,14 @@ async fn run_cmd(program: &str, worktree: &Path, args: &[String]) -> Result<CmdO
     })
 }
 
+fn gh_failed(command: &str, out: &CmdOutput) -> HubError {
+    HubError::message(redact(&format!(
+        "{command} failed ({}): {}",
+        out.status_code.unwrap_or(-1),
+        out.stderr.trim()
+    )))
+}
+
 /// Builds the English PR body naming requirements and review result.
 pub fn format_pr_body(requirements: &[String], review_summary: &str) -> String {
     let mut body = String::from("## Requirements\n");
@@ -220,11 +228,7 @@ pub async fn ensure_pr(
     ];
     let list_out = run_cmd(gh_program, worktree, &list_args).await?;
     if !list_out.success {
-        return Err(HubError::message(redact(&format!(
-            "gh pr list failed ({}): {}",
-            list_out.status_code.unwrap_or(-1),
-            list_out.stderr.trim()
-        ))));
+        return Err(gh_failed("gh pr list", &list_out));
     }
     let mut matches = parse_pr_list(&list_out.stdout)?;
     if matches.len() > 1 {
@@ -251,11 +255,7 @@ pub async fn ensure_pr(
     ];
     let out = run_cmd(gh_program, worktree, &create_args).await?;
     if !out.success {
-        return Err(HubError::message(redact(&format!(
-            "gh pr create failed ({}): {}",
-            out.status_code.unwrap_or(-1),
-            out.stderr.trim()
-        ))));
+        return Err(gh_failed("gh pr create", &out));
     }
     view_pr(gh_program, worktree, branch).await
 }
@@ -271,11 +271,7 @@ pub async fn view_pr(gh_program: &str, worktree: &Path, selector: &str) -> Resul
     ];
     let out = run_cmd(gh_program, worktree, &args).await?;
     if !out.success {
-        return Err(HubError::message(redact(&format!(
-            "gh pr view failed ({}): {}",
-            out.status_code.unwrap_or(-1),
-            out.stderr.trim()
-        ))));
+        return Err(gh_failed("gh pr view", &out));
     }
     parse_pr_info(&out.stdout)
 }
@@ -581,11 +577,7 @@ async fn choose_merge_method(gh_program: &str, worktree: &Path) -> Result<MergeM
     ];
     let out = run_cmd(gh_program, worktree, &args).await?;
     if !out.success {
-        return Err(HubError::message(redact(&format!(
-            "gh repo view failed ({}): {}",
-            out.status_code.unwrap_or(-1),
-            out.stderr.trim()
-        ))));
+        return Err(gh_failed("gh repo view", &out));
     }
     let v: Value = serde_json::from_slice(&out.stdout)
         .map_err(|e| HubError::message(redact(&format!("unreadable gh repo view JSON: {e}"))))?;
@@ -640,11 +632,7 @@ pub async fn merge_pr(
                 return Ok(evaluate_merged(&after, expected_head));
             }
         }
-        return Err(HubError::message(redact(&format!(
-            "gh pr merge {pr_number} failed ({}): {}",
-            out.status_code.unwrap_or(-1),
-            out.stderr.trim()
-        ))));
+        return Err(gh_failed(&format!("gh pr merge {pr_number}"), &out));
     }
 
     let after = view_pr(gh_program, worktree, &selector).await?;

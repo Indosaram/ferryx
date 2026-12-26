@@ -200,6 +200,33 @@ fn validate_work(work: &SubmitWork) -> Result<(), SupervisorError> {
     Ok(())
 }
 
+/// The goal admitted for one start of an item, whether or not the item records it yet.
+pub async fn admitted_goal(
+    pool: &SqlitePool,
+    item_id: &str,
+    start_no: i64,
+) -> Result<Option<String>, SupervisorError> {
+    Ok(sqlx::query_scalar(
+        "SELECT goal_id FROM supervisor_requests
+         WHERE source_adapter = ? AND source_message_id = ?",
+    )
+    .bind(crate::supervisor::ChannelProvider::SYSTEM.as_str())
+    .bind(system_source_message_id(item_id, start_no))
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// What one more failed start leaves of an item that had `attempts` of them: its new count, and
+/// whether it queues once more or asks the owner.
+fn after_failure(attempts: i64) -> (i64, State) {
+    let state = if attempts == 0 {
+        State::Queued
+    } else {
+        State::Question
+    };
+    (attempts + 1, state)
+}
+
 pub async fn add(
     pool: &SqlitePool,
     work: &SubmitWork,
@@ -393,14 +420,7 @@ pub async fn cancel_item_and_goal(
         let goal_id = match item.goal_id {
             Some(id) => Some(id),
             None => {
-                let source_id = system_source_message_id(&item.item_id, item.start_no);
-                sqlx::query_scalar(
-                    "SELECT goal_id FROM supervisor_requests
-                     WHERE source_message_id = ? LIMIT 1",
-                )
-                .bind(&source_id)
-                .fetch_optional(pool)
-                .await?
+                admitted_goal(pool, &item.item_id, item.start_no).await?
             }
         };
         if let Some(goal_id) = goal_id {
@@ -539,12 +559,7 @@ pub async fn fail_unadmitted(
     let Some(attempts) = attempts else {
         return Ok(false);
     };
-    let next_attempts = attempts + 1;
-    let next_state = if attempts == 0 {
-        State::Queued
-    } else {
-        State::Question
-    };
+    let (next_attempts, next_state) = after_failure(attempts);
     sqlx::query(
         "UPDATE supervisor_backlog
          SET state = ?, attempts = ?, reason = ?, updated_at = ?
@@ -643,12 +658,7 @@ pub async fn settle_from_goal(
         }
         GoalEndState::Failed { reason } => {
             let reason = plain_reason(&reason);
-            let next_attempts = attempts + 1;
-            let next_state = if attempts == 0 {
-                State::Queued
-            } else {
-                State::Question
-            };
+            let (next_attempts, next_state) = after_failure(attempts);
             sqlx::query(
                 "UPDATE supervisor_backlog
                  SET state = ?, attempts = ?, goal_id = NULL, reason = ?, updated_at = ?

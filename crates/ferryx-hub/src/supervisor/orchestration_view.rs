@@ -113,6 +113,22 @@ fn refusal_error(error: SupervisorError) -> HubError {
 }
 
 /// The item a change names, refused when it does not exist or has already ended.
+/// Refuses a setting for a project that does not exist; "" stands for every project.
+async fn require_known_project(pool: &SqlitePool, project_id: &str) -> Result<()> {
+    if project_id.is_empty() {
+        return Ok(());
+    }
+    let known: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM supervisor_projects WHERE project_id = ?")
+            .bind(project_id)
+            .fetch_optional(pool)
+            .await?;
+    match known {
+        Some(_) => Ok(()),
+        None => Err(HubError::config(format!("unknown project {project_id}"))),
+    }
+}
+
 async fn open_item(pool: &SqlitePool, item_id: &str) -> Result<BacklogItem> {
     let item = backlog::get(pool, item_id)
         .await
@@ -260,16 +276,7 @@ pub async fn apply(
             };
             let decision = Decision::parse(&decision)
                 .ok_or_else(|| HubError::config(format!("unknown decision {decision}")))?;
-            if !project_id.is_empty() {
-                let known: Option<i64> =
-                    sqlx::query_scalar("SELECT 1 FROM supervisor_projects WHERE project_id = ?")
-                        .bind(&project_id)
-                        .fetch_optional(pool)
-                        .await?;
-                if known.is_none() {
-                    return Err(HubError::config(format!("unknown project {project_id}")));
-                }
-            }
+            require_known_project(pool, &project_id).await?;
             autonomy_rules::set_rule(pool, &project_id, action, decision).await?;
         }
         OwnerChange::UsageLimit { scope, max_tokens } => {
@@ -294,16 +301,7 @@ pub async fn apply(
                         .ok_or_else(|| HubError::config(format!("unknown delivery mode {mode}")))
                 })
                 .transpose()?;
-            if !project_id.is_empty() {
-                let known: Option<i64> =
-                    sqlx::query_scalar("SELECT 1 FROM supervisor_projects WHERE project_id = ?")
-                        .bind(&project_id)
-                        .fetch_optional(pool)
-                        .await?;
-                if known.is_none() {
-                    return Err(HubError::config(format!("unknown project {project_id}")));
-                }
-            }
+            require_known_project(pool, &project_id).await?;
             match mode {
                 Some(mode) => goal_delivery::set_mode(pool, &project_id, mode).await?,
                 None => {
@@ -451,11 +449,7 @@ async fn goal_entry(pool: &SqlitePool, goal: GoalRow) -> Result<serde_json::Map<
             _ => None,
         })
         .or_else(|| goal.state_detail.clone());
-    let delivery = goal_delivery::get_delivery(pool, &goal.goal_id)
-        .await?
-        .map(|row| delivery_report::view_fields(&row));
     let entry = json!({
-        "delivery": delivery,
         "goalId": goal.goal_id,
         "projectId": goal.project_id,
         "title": goal.title,
@@ -655,13 +649,20 @@ pub async fn view(
             .await?;
     let modes = goal_delivery::list_modes(pool).await?;
     let mut project_entries = Vec::with_capacity(projects.len());
+    // The rule under "" is every project's; one with neither delivers locally.
+    let mode_of = |id: &str| {
+        modes
+            .iter()
+            .find(|rule| rule.project_id == id)
+            .map(|rule| rule.mode)
+    };
     for (id, name) in &projects {
+        let own = mode_of(id);
         project_entries.push(json!({
             "projectId": id,
             "name": name,
-            "deliveryMode": goal_delivery::mode_for(pool, id).await?,
-            "deliveryModeSet": modes.iter().find(|rule| &rule.project_id == id)
-                .map(|rule| rule.mode),
+            "deliveryMode": own.or_else(|| mode_of("")).unwrap_or(Mode::Local),
+            "deliveryModeSet": own,
         }));
     }
     Ok(json!({
@@ -982,6 +983,21 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), wake.notified())
             .await
             .expect("the dispatcher was not woken");
+    }
+
+    #[tokio::test]
+    async fn the_resume_backlog_command_wakes_the_dispatcher() {
+        let _serial = crate::supervisor::runtime::CURRENT_TESTS.lock().await;
+        let (pool, _) = backlog_fixture().await;
+        backlog::set_paused(&pool, true).await.unwrap();
+        let rt = SupervisorRuntime::new();
+        SupervisorRuntime::install_current(&rt);
+
+        owner_commands::handle(&pool, "resume backlog").await.unwrap();
+        woken(&rt).await;
+
+        SupervisorRuntime::clear_current(rt.id());
+        assert!(!backlog::settings(&pool).await.unwrap().paused);
     }
 
     #[tokio::test]

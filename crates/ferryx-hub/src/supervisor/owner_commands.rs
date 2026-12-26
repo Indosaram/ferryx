@@ -530,8 +530,9 @@ async fn run(pool: &SqlitePool, command: Command) -> Result<Option<String>> {
             )
         }
         Command::ResumeBacklog => {
-            // The dispatcher's next rescan starts queued items.
             super::backlog::set_paused(pool, false).await?;
+            // As the panel's resume does: queued items start now.
+            SupervisorRuntime::current().poke_dispatcher();
             crate::locale::text(
                 "백로그 자동 시작을 재개했습니다.",
                 "Backlog automatic start is resumed.",

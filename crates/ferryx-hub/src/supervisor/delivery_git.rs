@@ -6,17 +6,17 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use sqlx::SqlitePool;
-
 use super::fault::redact;
 use super::goal_delivery::Mode;
 use crate::child_env::{command as child_command, ProcessTree};
 use crate::error::{HubError, Result};
-use crate::lanes::worktree::{self, git, git_raw};
+use crate::lanes::worktree::{git, git_raw};
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 const WORKTREE_MERGE_TIMEOUT: Duration = Duration::from_secs(300);
 const PUSH_TIMEOUT: Duration = Duration::from_secs(300);
+/// After this long a command that may not be killed is logged.
+const SLOW_COMMAND: Duration = Duration::from_secs(300);
 const TERMINATE_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,18 +34,15 @@ pub(super) enum SyncOutcome {
     },
     Offline {
         head: String,
-        merged: bool,
     },
     ForeignBase {
         commits: Vec<String>,
     },
-    NoTarget,
-    NoOrigin,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum LandOutcome {
-    Landed { head: String },
+    Landed,
     Overlap { files: Vec<String> },
     Moved,
     Busy,
@@ -73,6 +70,16 @@ fn build_git_cmd(repo: &Path, args: &[&str]) -> tokio::process::Command {
     cmd
 }
 
+async fn read_pipe(
+    pipe: Option<impl tokio::io::AsyncRead + Unpin>,
+) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    if let Some(mut pipe) = pipe {
+        tokio::io::AsyncReadExt::read_to_end(&mut pipe, &mut buf).await?;
+    }
+    Ok(buf)
+}
+
 async fn git_with_timeout(
     repo: &Path,
     args: &[&str],
@@ -92,23 +99,11 @@ async fn git_with_timeout(
     let stderr_pipe = child.stderr.take();
 
     let wait_fut = async {
-        let stdout_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            if let Some(mut out) = stdout_pipe {
-                let _ = tokio::io::AsyncReadExt::read_to_end(&mut out, &mut buf).await;
-            }
-            buf
-        });
-        let stderr_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            if let Some(mut err) = stderr_pipe {
-                let _ = tokio::io::AsyncReadExt::read_to_end(&mut err, &mut buf).await;
-            }
-            buf
-        });
+        let stdout_task = tokio::spawn(read_pipe(stdout_pipe));
+        let stderr_task = tokio::spawn(read_pipe(stderr_pipe));
         let status = child.wait().await?;
-        let stdout = stdout_task.await.unwrap_or_default();
-        let stderr = stderr_task.await.unwrap_or_default();
+        let stdout = stdout_task.await.map_err(std::io::Error::other)??;
+        let stderr = stderr_task.await.map_err(std::io::Error::other)??;
         Ok::<_, std::io::Error>(std::process::Output {
             status,
             stdout,
@@ -142,9 +137,20 @@ async fn git_unbounded_detached(repo: &Path, args: &[String]) -> Result<std::pro
     tokio::spawn(async move {
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let mut cmd = build_git_cmd(&repo, &arg_refs);
-        cmd.output()
-            .await
-            .map_err(|err| HubError::message(format!("git {}: {err}", arg_refs.join(" "))))
+        let output = cmd.output();
+        tokio::pin!(output);
+        let finished = match tokio::time::timeout(SLOW_COMMAND, &mut output).await {
+            Ok(finished) => finished,
+            Err(_) => {
+                tracing::warn!(
+                    repo = %repo.display(),
+                    command = %arg_refs.join(" "),
+                    "a git command is still running; a hook may be hung"
+                );
+                output.await
+            }
+        };
+        finished.map_err(|err| HubError::message(format!("git {}: {err}", arg_refs.join(" "))))
     })
     .await
     .map_err(|err| HubError::message(format!("git task join failed: {err}")))?
@@ -163,21 +169,23 @@ pub(super) async fn target_branch(repo: &Path) -> Result<Option<String>> {
         ],
     )
     .await?;
-    if origin_head.status.success() {
-        let name = String::from_utf8_lossy(&origin_head.stdout)
-            .trim()
-            .to_owned();
-        if let Some(branch) = name.strip_prefix("origin/") {
-            if !branch.is_empty() {
-                return Ok(Some(branch.to_owned()));
+    match origin_head.status.code() {
+        Some(0) => {
+            let name = String::from_utf8_lossy(&origin_head.stdout);
+            if let Some(branch) = name.trim().strip_prefix("origin/") {
+                if !branch.is_empty() {
+                    return Ok(Some(branch.to_owned()));
+                }
             }
         }
+        // `--quiet` exits 1 when `origin/HEAD` is not set.
+        Some(1) => {}
+        _ => return Err(git_failure("symbolic-ref refs/remotes/origin/HEAD", &origin_head)),
     }
 
     for candidate in ["main", "master"] {
         let ref_name = format!("refs/heads/{candidate}");
-        let output = git_raw(repo, &["show-ref", "--verify", "--quiet", &ref_name]).await?;
-        if output.status.success() {
+        if ref_exists(repo, &ref_name).await? {
             return Ok(Some(candidate.to_owned()));
         }
     }
@@ -185,31 +193,40 @@ pub(super) async fn target_branch(repo: &Path) -> Result<Option<String>> {
     Ok(None)
 }
 
-async fn ref_exists(repo: &Path, ref_name: &str) -> Result<bool> {
-    let output = git_raw(repo, &["show-ref", "--verify", "--quiet", ref_name]).await?;
-    Ok(output.status.success())
+fn git_failure(command: &str, output: &std::process::Output) -> HubError {
+    HubError::message(format!(
+        "git {command}: {}",
+        redact(String::from_utf8_lossy(&output.stderr).trim())
+    ))
 }
 
-async fn has_origin_remote(repo: &Path) -> Result<bool> {
-    let output = git_raw(repo, &["remote", "get-url", "origin"]).await?;
-    Ok(output.status.success())
-}
-
-async fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
-    let output = git_raw(repo, &["merge-base", "--is-ancestor", ancestor, descendant]).await?;
+/// `true` for exit 0, `false` for the one exit that means absent, an error for any other: a
+/// git that could not answer never reads as "no".
+async fn answers(repo: &Path, args: &[&str], absent: i32) -> Result<bool> {
+    let output = git_raw(repo, args).await?;
     match output.status.code() {
         Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        _ => Err(HubError::message(format!(
-            "git merge-base --is-ancestor {ancestor} {descendant}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))),
+        Some(code) if code == absent => Ok(false),
+        _ => Err(git_failure(&args.join(" "), &output)),
     }
 }
 
+pub(super) async fn ref_exists(repo: &Path, ref_name: &str) -> Result<bool> {
+    answers(repo, &["show-ref", "--verify", "--quiet", ref_name], 1).await
+}
+
+pub(super) async fn has_origin_remote(repo: &Path) -> Result<bool> {
+    // `config --get` exits 1 for an unset key in every git version; `remote get-url` of a
+    // missing remote exits 2 or, before git 2.30, 128 like any failure.
+    answers(repo, &["config", "--get", "remote.origin.url"], 1).await
+}
+
+pub(super) async fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
+    answers(repo, &["merge-base", "--is-ancestor", ancestor, descendant], 1).await
+}
+
 async fn has_merge_head(repo: &Path) -> Result<bool> {
-    let output = git_raw(repo, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).await?;
-    Ok(output.status.success())
+    answers(repo, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"], 1).await
 }
 
 fn parse_nul_paths(bytes: &[u8]) -> Vec<String> {
@@ -231,36 +248,26 @@ async fn conflict_files(repo: &Path) -> Result<Vec<String>> {
     Ok(parse_nul_paths(&output.stdout))
 }
 
-/// Restores the goal's worktree, fetches `origin/<target>` if `origin` exists, verifies
+/// In the goal's worktree: fetches `origin/<target>` if `origin` exists, verifies
 /// `start_commit` is an ancestor of the target, and merges the target into the goal branch.
 ///
 /// If a previous sync left `MERGE_HEAD` in the worktree, returns `Conflict` immediately with the
 /// unmerged file list (empty if already resolved in the index) so a repeated call is well-defined.
 pub(super) async fn sync(
-    pool: &SqlitePool,
-    lane_key: &str,
     worktree: &Path,
+    target: &str,
     start_commit: &str,
     mode: Mode,
 ) -> Result<SyncOutcome> {
-    worktree::restore(pool, lane_key).await?;
-
-    let Some(target) = target_branch(worktree).await? else {
-        return Ok(SyncOutcome::NoTarget);
-    };
-
     if has_merge_head(worktree).await? {
         let files = conflict_files(worktree).await?;
         return Ok(SyncOutcome::Conflict { files });
     }
 
     let has_origin = has_origin_remote(worktree).await?;
-    if !has_origin && mode == Mode::Pr {
-        return Ok(SyncOutcome::NoOrigin);
-    }
 
     let fetch_ok = if has_origin {
-        match git_with_timeout(worktree, &["fetch", "origin", &target], FETCH_TIMEOUT).await {
+        match git_with_timeout(worktree, &["fetch", "origin", target], FETCH_TIMEOUT).await {
             Ok(output) if output.status.success() => true,
             Ok(output) => {
                 if mode == Mode::Pr {
@@ -346,15 +353,11 @@ pub(super) async fn sync(
     }
 
     let head_after = git(worktree, &["rev-parse", "HEAD"]).await?;
-    let merged = head_after != head_before;
     if !fetch_ok {
-        return Ok(SyncOutcome::Offline {
-            head: head_after,
-            merged,
-        });
+        return Ok(SyncOutcome::Offline { head: head_after });
     }
 
-    if merged {
+    if head_after != head_before {
         Ok(SyncOutcome::Merged { head: head_after })
     } else {
         Ok(SyncOutcome::UpToDate { head: head_after })
@@ -507,9 +510,7 @@ pub(super) async fn land_local(repo: &Path, head: &str, target: &str) -> Result<
         ];
         let merge_out = git_unbounded_detached(&wt_path, &merge_args).await?;
         if merge_out.status.success() {
-            return Ok(LandOutcome::Landed {
-                head: head.to_owned(),
-            });
+            return Ok(LandOutcome::Landed);
         }
         let stderr = String::from_utf8_lossy(&merge_out.stderr);
         if is_lock_error(&stderr) {
@@ -531,9 +532,7 @@ pub(super) async fn land_local(repo: &Path, head: &str, target: &str) -> Result<
     let fetch_args = ["fetch".to_owned(), ".".to_owned(), refspec.clone()];
     let fetch_out = git_unbounded_detached(repo, &fetch_args).await?;
     if fetch_out.status.success() {
-        return Ok(LandOutcome::Landed {
-            head: head.to_owned(),
-        });
+        return Ok(LandOutcome::Landed);
     }
     let stderr = String::from_utf8_lossy(&fetch_out.stderr);
     if is_lock_error(&stderr) {
@@ -608,16 +607,13 @@ mod tests {
     }
 
     fn init_repo(dir: &Path) {
+        crate::lanes::worktree::isolate_test_env();
         run_git(dir, &["init", "-b", "main"]);
         run_git(dir, &["config", "user.email", "test@example.com"]);
         run_git(dir, &["config", "user.name", "Test"]);
         std::fs::write(dir.join("README.md"), "init\n").unwrap();
         run_git(dir, &["add", "README.md"]);
         run_git(dir, &["commit", "-m", "initial"]);
-    }
-
-    async fn test_pool() -> SqlitePool {
-        crate::storage::memory().await.unwrap()
     }
 
     #[tokio::test]
@@ -647,10 +643,10 @@ mod tests {
         run_git(&wt, &["commit", "-m", "goal commit"]);
 
         let other = tmp.path().join("other");
-        Command::new("git")
-            .args(["clone", origin.to_str().unwrap(), other.to_str().unwrap()])
-            .output()
-            .unwrap();
+        run_git(
+            tmp.path(),
+            &["clone", origin.to_str().unwrap(), other.to_str().unwrap()],
+        );
         run_git(&other, &["config", "user.email", "other@example.com"]);
         run_git(&other, &["config", "user.name", "Other"]);
         for i in 1..=3 {
@@ -660,8 +656,7 @@ mod tests {
         }
         run_git(&other, &["push", "origin", "main"]);
 
-        let pool = test_pool().await;
-        let res = sync(&pool, "lane-1", &wt, &start_commit, Mode::Local)
+        let res = sync(&wt, "main", &start_commit, Mode::Local)
             .await
             .unwrap();
         let SyncOutcome::Merged { head } = res else {
@@ -693,8 +688,7 @@ mod tests {
         run_git(&main_repo, &["add", "README.md"]);
         run_git(&main_repo, &["commit", "-m", "main edit"]);
 
-        let pool = test_pool().await;
-        let res1 = sync(&pool, "lane-c", &wt, &start_commit, Mode::Local)
+        let res1 = sync(&wt, "main", &start_commit, Mode::Local)
             .await
             .unwrap();
         assert_eq!(
@@ -704,7 +698,7 @@ mod tests {
             }
         );
 
-        let res2 = sync(&pool, "lane-c", &wt, &start_commit, Mode::Local)
+        let res2 = sync(&wt, "main", &start_commit, Mode::Local)
             .await
             .unwrap();
         assert_eq!(res2, res1);
@@ -746,8 +740,7 @@ mod tests {
         run_git(&wt, &["add", "pr.txt"]);
         run_git(&wt, &["commit", "-m", "pr commit"]);
 
-        let pool = test_pool().await;
-        let res = sync(&pool, "lane-pr", &wt, &origin_head, Mode::Pr)
+        let res = sync(&wt, "main", &origin_head, Mode::Pr)
             .await
             .unwrap();
         assert!(matches!(res, SyncOutcome::UpToDate { .. }));
@@ -770,7 +763,7 @@ mod tests {
                 &foreign_start,
             ],
         );
-        let res_fx = sync(&pool, "lane-fx", &wt_fx, &foreign_start, Mode::Local)
+        let res_fx = sync(&wt_fx, "main", &foreign_start, Mode::Local)
             .await
             .unwrap();
         assert!(matches!(res_fx, SyncOutcome::ForeignBase { commits } if !commits.is_empty()));
@@ -793,16 +786,10 @@ mod tests {
         run_git(&wt, &["add", "a.txt"]);
         run_git(&wt, &["commit", "-m", "a"]);
 
-        let pool = test_pool().await;
-        let res_local = sync(&pool, "lane-no", &wt, &start_commit, Mode::Local)
+        let res_local = sync(&wt, "main", &start_commit, Mode::Local)
             .await
             .unwrap();
         assert!(matches!(res_local, SyncOutcome::UpToDate { .. }));
-
-        let res_pr = sync(&pool, "lane-no", &wt, &start_commit, Mode::Pr)
-            .await
-            .unwrap();
-        assert_eq!(res_pr, SyncOutcome::NoOrigin);
     }
 
     #[tokio::test]
@@ -830,14 +817,13 @@ mod tests {
         run_git(&main_repo, &["add", "m.txt"]);
         run_git(&main_repo, &["commit", "-m", "m"]);
 
-        let pool = test_pool().await;
-        let res = sync(&pool, "lane-off", &wt, &start_commit, Mode::Local)
+        let res = sync(&wt, "main", &start_commit, Mode::Local)
             .await
             .unwrap();
-        let SyncOutcome::Offline { head, merged } = res else {
+        let SyncOutcome::Offline { head } = res else {
             panic!("expected Offline, got {res:?}");
         };
-        assert!(merged);
+        assert!(wt.join("m.txt").exists());
         assert_eq!(head, run_git(&wt, &["rev-parse", "HEAD"]));
     }
 
@@ -862,7 +848,7 @@ mod tests {
         std::fs::write(&dirty_path, b"keep me").unwrap();
 
         let res = land_local(&main_repo, &head, "main").await.unwrap();
-        assert_eq!(res, LandOutcome::Landed { head: head.clone() });
+        assert_eq!(res, LandOutcome::Landed);
         assert_eq!(std::fs::read(&dirty_path).unwrap(), b"keep me");
         assert_eq!(run_git(&main_repo, &["rev-parse", "main"]), head);
 
@@ -976,7 +962,7 @@ mod tests {
 
         let result = land_local(&main_repo, &head, "main").await.unwrap();
 
-        assert_eq!(result, LandOutcome::Landed { head });
+        assert_eq!(result, LandOutcome::Landed);
         assert_eq!(
             run_git(&main_repo, &["diff", "--cached", "--name-only"]),
             "notes.txt"
@@ -1009,7 +995,7 @@ mod tests {
         let head = run_git(&wt, &["rev-parse", "HEAD"]);
 
         let res = land_local(&main_repo, &head, "main").await.unwrap();
-        assert_eq!(res, LandOutcome::Landed { head: head.clone() });
+        assert_eq!(res, LandOutcome::Landed);
         assert_eq!(run_git(&main_repo, &["rev-parse", "main"]), head);
     }
 
@@ -1061,8 +1047,7 @@ mod tests {
         run_git(&wt, &["add", "space file.txt"]);
         run_git(&wt, &["commit", "-m", "space file"]);
 
-        let pool = test_pool().await;
-        let sync_res = sync(&pool, "lane-sp", &wt, &start_commit, Mode::Local)
+        let sync_res = sync(&wt, "main", &start_commit, Mode::Local)
             .await
             .unwrap();
         let SyncOutcome::UpToDate { head } = sync_res else {
@@ -1095,10 +1080,10 @@ mod tests {
         run_git(&main_repo, &["push", "-u", "origin", "main"]);
 
         let other = tmp.path().join("other");
-        Command::new("git")
-            .args(["clone", origin.to_str().unwrap(), other.to_str().unwrap()])
-            .output()
-            .unwrap();
+        run_git(
+            tmp.path(),
+            &["clone", origin.to_str().unwrap(), other.to_str().unwrap()],
+        );
         run_git(&other, &["config", "user.email", "other@example.com"]);
         run_git(&other, &["config", "user.name", "Other"]);
         std::fs::write(other.join("race.txt"), "race\n").unwrap();

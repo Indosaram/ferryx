@@ -27,7 +27,6 @@ CREATE TABLE supervisor_deliveries (
     head TEXT,
     checked_head TEXT,
     target TEXT,
-    target_before TEXT,
     merged_commit TEXT,
     pr_url TEXT,
     approval TEXT CHECK(approval IN ('open','merge')),

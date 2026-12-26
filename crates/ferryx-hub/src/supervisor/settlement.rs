@@ -355,7 +355,7 @@ async fn complete_in_tx(
     .execute(&mut *tx)
     .await?;
     if let Some((mode, head)) = delivery {
-        goal_delivery::insert_delivery_in(&mut tx, &goal.goal_id, mode, Some(&head), None)
+        goal_delivery::insert_delivery_in(&mut tx, &goal.goal_id, mode, &head)
             .await
             .map_err(|error| SupervisorError::Storage(error.to_string()))?;
     }

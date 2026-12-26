@@ -601,51 +601,18 @@ async fn unsplit_goal_without_commits_starts_no_review() {
 async fn paired_host_goal_completes_without_review_and_reports_not_reviewed() {
     let split = Split::new("a.txt").await;
     let goal = goal_of(&split.pool, &split.parent).await.unwrap().unwrap();
-    sqlx::query("UPDATE lane_owned_worktrees SET host_id = 'paired-host' WHERE lane_key = ?")
-        .bind(&goal.lane_key)
-        .execute(&split.pool)
-        .await
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO lane_pull_requests(
-            lane_key, repo, pr_number, state, url, title, head_branch, observed_at
-         ) VALUES(?, 'owner/repo', 1, 'open', 'https://example.com/pr/1', 'PR', 'feat', \
-         '2026-12-26T00:00:00Z')",
-    )
-    .bind(&goal.lane_key)
-    .execute(&split.pool)
-    .await
-    .unwrap();
-    assert!(
-        crate::supervisor::parts_finish::completion_block(&split.pool, &split.parent)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    split.complete(&split.parent).await;
-    assert!(report_settled(&split.pool, &split.rt, &split.parent)
-        .await
-        .unwrap());
-    let report: String = sqlx::query_scalar("SELECT text FROM supervisor_app_transcript LIMIT 1")
-        .fetch_one(&split.pool)
-        .await
-        .unwrap();
-    assert!(
-        report.contains("not reviewed") || report.contains("리뷰하지 않음"),
-        "{report}"
-    );
-}
-
-#[tokio::test]
-async fn a_goal_without_a_local_tree_says_not_reviewed_even_without_a_pull_request() {
-    let split = Split::new("a.txt").await;
-    let goal = goal_of(&split.pool, &split.parent).await.unwrap().unwrap();
     split.parent_tree().await;
     sqlx::query("UPDATE lane_owned_worktrees SET host_id = 'paired-host' WHERE lane_key = ?")
         .bind(&goal.lane_key)
         .execute(&split.pool)
         .await
         .unwrap();
+    assert!(
+        crate::supervisor::parts_finish::completion_block(&split.pool, &split.parent)
+            .await
+            .unwrap()
+            .is_none()
+    );
     split.complete(&split.parent).await;
     assert!(report_settled(&split.pool, &split.rt, &split.parent)
         .await

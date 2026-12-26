@@ -12,7 +12,7 @@ use super::finish::{commit, verify_after_review, PassingReviewer, Split};
 use crate::supervisor::autonomy_rules::{set_rule, Action, Decision};
 use crate::supervisor::completion::Verification;
 use crate::supervisor::delivery_report::status_line;
-use crate::supervisor::delivery_driver::{approve, decline, retry, state_for_display, Driver};
+use crate::supervisor::delivery_driver::{approve, decline, retry, Driver};
 use crate::supervisor::goal_delivery::{self, DeliveryRecord, Mode, State};
 use crate::supervisor::goal_of;
 use crate::supervisor::goal_report::report_settled;
@@ -48,7 +48,7 @@ async fn queue(split: &Split, goal_id: &str, mode: Mode) -> String {
     split.complete(goal_id).await;
     let head = git(&split.tree_of(goal_id).await, &["rev-parse", "HEAD"]);
     let mut conn = split.pool.acquire().await.unwrap();
-    goal_delivery::insert_delivery_in(&mut conn, goal_id, mode, Some(&head), None)
+    goal_delivery::insert_delivery_in(&mut conn, goal_id, mode, &head)
         .await
         .unwrap();
     head
@@ -65,7 +65,7 @@ async fn ready(mode: Mode) -> (Split, PathBuf, String) {
 }
 
 async fn row(split: &Split, goal_id: &str) -> DeliveryRecord {
-    state_for_display(&split.pool, goal_id)
+    goal_delivery::get_delivery(&split.pool, goal_id)
         .await
         .unwrap()
         .unwrap()
@@ -481,7 +481,7 @@ async fn a_dirty_delivered_tree_is_kept_and_named() {
 async fn a_hub_that_loses_the_lease_during_checks_does_not_land() {
     let split = Split::new("a.txt").await;
     let marker = split.repo.parent().unwrap().join("checked");
-    let check = serde_json::json!([{ "kind": "command", "argv": ["touch", marker] }]);
+    let check = serde_json::json!([{ "kind": "command", "argv": ["git", "init", "-q", marker] }]);
     let goal = split.admit("slow checks", &check.to_string()).await;
     let tree = split.tree_of(&goal).await;
     commit(&tree, "c.txt", "goal\n");

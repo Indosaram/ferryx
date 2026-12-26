@@ -70,7 +70,7 @@ pub async fn parts_summary(
 }
 
 /// The parent's lane branch and the repository it belongs to, once it has its own worktree.
-async fn parent_branch(
+pub(super) async fn parent_branch(
     pool: &SqlitePool,
     goal_id: &str,
 ) -> Result<Option<(PathBuf, String)>, SupervisorError> {

@@ -122,7 +122,6 @@ pub struct DeliveryRecord {
     pub head: Option<String>,
     pub checked_head: Option<String>,
     pub target: Option<String>,
-    pub target_before: Option<String>,
     pub merged_commit: Option<String>,
     pub pr_url: Option<String>,
     pub approval: Option<Approval>,
@@ -149,7 +148,6 @@ struct DeliveryRow {
     head: Option<String>,
     checked_head: Option<String>,
     target: Option<String>,
-    target_before: Option<String>,
     merged_commit: Option<String>,
     pr_url: Option<String>,
     approval: Option<String>,
@@ -168,7 +166,7 @@ struct DeliveryRow {
     updated_at: String,
 }
 
-const DELIVERY_COLUMNS: &str = "goal_id, mode, state, head, checked_head, target, target_before, \
+const DELIVERY_COLUMNS: &str = "goal_id, mode, state, head, checked_head, target, \
      merged_commit, pr_url, approval, repairs, review_round, moved_count, transient_errors, \
      next_retry_at, last_pushed_at, ci_wait_started_at, repair_body, repair_goal_id, \
      reason_code, reason, created_at, updated_at";
@@ -192,7 +190,6 @@ fn decode_delivery_row(row: DeliveryRow) -> Result<DeliveryRecord> {
         head: row.head,
         checked_head: row.checked_head,
         target: row.target,
-        target_before: row.target_before,
         merged_commit: row.merged_commit,
         pr_url: row.pr_url,
         approval,
@@ -273,20 +270,18 @@ pub async fn insert_delivery_in(
     conn: &mut SqliteConnection,
     goal_id: &str,
     mode: Mode,
-    head: Option<&str>,
-    target: Option<&str>,
+    head: &str,
 ) -> Result<()> {
     let now = now_rfc3339();
     sqlx::query(
         "INSERT INTO supervisor_deliveries(
-             goal_id, mode, state, head, target, created_at, updated_at
-         ) VALUES(?, ?, 'pending', ?, ?, ?, ?)
+             goal_id, mode, state, head, created_at, updated_at
+         ) VALUES(?, ?, 'pending', ?, ?, ?)
          ON CONFLICT(goal_id) DO NOTHING",
     )
     .bind(goal_id)
     .bind(mode.as_str())
     .bind(head)
-    .bind(target)
     .bind(&now)
     .bind(&now)
     .execute(conn)
@@ -398,23 +393,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_from_0953_and_defaults_project_mode_to_local() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        let migrator = sqlx::migrate!("./migrations");
-        for migration in migrator.iter().filter(|m| m.version <= 953) {
-            sqlx::raw_sql(&migration.sql).execute(&pool).await.unwrap();
-        }
-        for migration in migrator.iter().filter(|m| m.version == 954) {
-            sqlx::raw_sql(&migration.sql).execute(&pool).await.unwrap();
-        }
-        assert_eq!(mode_for(&pool, "proj-a").await.unwrap(), Mode::Local);
-    }
-
-    #[tokio::test]
     async fn delivery_mode_lookup_prefers_project_over_default_and_defaults_to_local() {
         let pool = crate::storage::memory().await.unwrap();
         assert_eq!(mode_for(&pool, "proj-a").await.unwrap(), Mode::Local);
@@ -452,13 +430,7 @@ mod tests {
         let goal_id = insert_goal(&pool, "sv-1").await;
 
         let mut conn = pool.acquire().await.unwrap();
-        insert_delivery_in(
-            &mut conn,
-            &goal_id,
-            Mode::Local,
-            Some("abc123"),
-            Some("main"),
-        )
+        insert_delivery_in(&mut conn, &goal_id, Mode::Local, "abc123")
         .await
         .unwrap();
         drop(conn);

@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
 use super::delivery_driver;
-use super::goal_delivery::{DeliveryRecord, Mode, State};
+use super::goal_delivery::{self, DeliveryRecord, Mode, State};
 use super::goal_report::{plain_reason, report_line};
 use super::memory_import::looks_like_secret;
 use super::{SupervisorError, SupervisorRuntime};
@@ -508,8 +508,9 @@ async fn refusal(pool: &SqlitePool, goal_id: &str) -> Result<String, SupervisorE
             &format!("There is no goal {goal_id}, so nothing was changed."),
         ));
     };
-    let state = delivery_driver::state_for_display(pool, goal_id)
-        .await?
+    let state = goal_delivery::get_delivery(pool, goal_id)
+        .await
+        .map_err(|error| SupervisorError::Storage(error.to_string()))?
         .map(|row| row.state);
     let (korean, english) = match state {
         None => ("전달할 것이 없는 작업입니다", "has nothing to deliver"),
@@ -594,7 +595,10 @@ pub(crate) async fn post_ends(pool: &SqlitePool) -> Result<(), SupervisorError> 
     .fetch_all(pool)
     .await?;
     for goal_id in due {
-        let Some(row) = delivery_driver::state_for_display(pool, &goal_id).await? else {
+        let Some(row) = goal_delivery::get_delivery(pool, &goal_id)
+            .await
+            .map_err(|error| SupervisorError::Storage(error.to_string()))?
+        else {
             continue;
         };
         let title = title_of(pool, &goal_id).await?.unwrap_or_default();
