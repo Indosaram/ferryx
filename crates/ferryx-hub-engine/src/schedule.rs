@@ -7774,4 +7774,67 @@ mod tests {
                 .await;
         }
     }
+
+    /// A one-time job that a limit, a stop or a busy lane kept from starting is not lost: it is
+    /// tried again, and only a run that started ends it.
+    #[tokio::test]
+    async fn a_held_one_time_job_is_tried_again_until_it_expires() {
+        let pool = crate::storage::memory().await.unwrap();
+        let held = format!("{}limit", crate::supervisor::restricted::JOB_HELD);
+        let soon = (Utc::now() + TimeDelta::minutes(1)).to_rfc3339();
+        for (id, expression, payload) in [
+            ("once", "once:2026-12-08T00:00:00Z", serde_json::json!({})),
+            ("shot", "every 1h", serde_json::json!({"one_shot": true})),
+            (
+                "expiring",
+                "once:2026-12-08T00:00:00Z",
+                serde_json::json!({"expires_at": soon}),
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at)
+                 VALUES(?, ?, ?, 1, '2026-12-08T00:00:00+00:00')",
+            )
+            .bind(id)
+            .bind(expression)
+            .bind(payload.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let pinning = crate::cron_pin::Pinning::default();
+        let claimed = claim_due_as(&pool, Utc::now(), std::process::id(), &pinning)
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 3);
+        for job in &claimed {
+            finish_run(&pool, &job.id, &job.run_id, false, Some(&held), "", None)
+                .await
+                .unwrap();
+        }
+        let left: Vec<(String, i64, Option<String>)> =
+            sqlx::query_as("SELECT id, enabled, next_run_at FROM scheduled_jobs ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!((left[0].1, left[0].2.as_deref()), (0, None), "expired");
+        assert!(left[1..].iter().all(|job| job.1 == 1 && job.2.is_some()));
+
+        let later = Utc::now() + SKIPPED_ONCE_RETRY + TimeDelta::seconds(1);
+        let again = claim_due_as(&pool, later, std::process::id(), &pinning)
+            .await
+            .unwrap();
+        assert_eq!(again.len(), 2);
+        for job in &again {
+            finish_run(&pool, &job.id, &job.run_id, true, None, "", None)
+                .await
+                .unwrap();
+        }
+        let enabled: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM scheduled_jobs WHERE enabled = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(enabled, 0);
+    }
 }
