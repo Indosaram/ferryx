@@ -24,6 +24,9 @@ struct Table {
     /// the user configured in the harness when it is given an empty name.
     #[serde(rename = "configuredModel")]
     configured_model: Vec<String>,
+    /// How the model names of a harness that lists none begin.
+    #[serde(rename = "unlistedModels")]
+    unlisted_models: HashMap<String, Vec<String>>,
 }
 
 /// The presets under which a harness keeps its own asking policy and has everything it still
@@ -85,6 +88,17 @@ pub fn unattended_preset(
     who: Unattendee,
 ) -> std::result::Result<&'static str, String> {
     TABLE.unattended_preset(harness, who)
+}
+
+/// Whether `harness`, which lists the models `listed`, is known to take `model`.
+pub fn takes_model(harness: &str, listed: &[String], model: &str) -> bool {
+    if !listed.is_empty() {
+        return listed.iter().any(|name| name == model);
+    }
+    TABLE
+        .unlisted_models
+        .get(harness)
+        .is_some_and(|starts| starts.iter().any(|start| model.starts_with(start)))
 }
 
 /// Whether an empty model name makes `harness` run the model its own settings name.
@@ -341,6 +355,16 @@ mod tests {
             assert!(unattended_preset(harness, Unattendee::Guest).is_err());
             assert!(unattended_preset(harness, Unattendee::Job).is_err());
         }
+    }
+
+    #[test]
+    fn a_model_goes_only_to_a_harness_known_to_take_it() {
+        let listed = ["gemini-4-neon-high".to_owned()];
+        assert!(takes_model("agy", &listed, "gemini-4-neon-high"));
+        assert!(!takes_model("agy", &listed, "claude-opus-5-5"));
+        assert!(takes_model("claude", &[], "claude-opus-5-5"));
+        assert!(!takes_model("claude", &[], "gpt-6-astra"));
+        assert!(!takes_model("cline", &[], "claude-opus-5-5"));
     }
 
     #[test]

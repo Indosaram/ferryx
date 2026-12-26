@@ -49,6 +49,7 @@
         "names": ["read", "write", "edit", "bash", "eval", "todo", "web_search", "webfetch"]
       }
     },
+    "cline": { "reason": "no limit on what it runs without asking has been verified" },
     "t3code": { "reason": "no limit on what it runs without asking has been verified" }
   },
   "presets": {
@@ -57,5 +58,9 @@
     "auto": "auto",
     "full_access": "full-access"
   },
-  "configuredModel": ["codex", "codex-app", "omp"]
+  "configuredModel": ["codex", "codex-app", "omp"],
+  "unlistedModels": {
+    "claude": ["claude-", "opus", "sonnet", "haiku"],
+    "claude-acp": ["claude-", "opus", "sonnet", "haiku"]
+  }
 }

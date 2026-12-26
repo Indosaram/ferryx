@@ -1,0 +1,27 @@
+{
+  "fap": 1,
+  "id": "cline",
+  "label": "Cline",
+  "wire": "acp",
+  "command": [
+    "cline",
+    "--acp"
+  ],
+  "usage": "tokens",
+  "acp": {
+    "versions": [
+      1
+    ],
+    "presets": {
+      "full-access": {
+        "mode": "act"
+      },
+      "auto": {
+        "mode": "act"
+      },
+      "read-only": {
+        "mode": "plan"
+      }
+    }
+  }
+}

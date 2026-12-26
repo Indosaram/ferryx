@@ -33,7 +33,7 @@ use crate::supervisor_chat::ops::{ActivityState, SupervisorToolCall};
 pub const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub use ferryx_hub_proto::harness::{
-    runs_configured_model, tool_args, unattended_preset, HarnessKind, PermissionMode, Unattendee,
+    runs_configured_model, takes_model, tool_args, unattended_preset, HarnessKind, PermissionMode, Unattendee,
 };
 
 /// Redacted BYOK status surfaced over HTTP and runtime stamps.

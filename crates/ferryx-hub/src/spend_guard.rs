@@ -740,6 +740,32 @@ pub async fn model_for(
     Ok(Ok(Some(model)))
 }
 
+/// The hub-wide lane model `model` for a run on `harness`: none when the harness is not known to
+/// take it, so the run uses the harness's own model and the owner is told once.
+pub async fn hub_model_for(
+    pool: &SqlitePool,
+    harness: &str,
+    listed: &[String],
+    model: Option<String>,
+) -> Result<Option<String>> {
+    let Some(model) = model else {
+        return Ok(None);
+    };
+    if crate::harness::takes_model(harness, listed, &model) {
+        return Ok(Some(model));
+    }
+    tell_owner(
+        pool,
+        &format!("hub-model:{harness}:{model}"),
+        &crate::locale::text(
+            &format!("{harness}에서 {model} 모델을 쓸 수 있는지 확인되지 않아, {harness}에 맡긴 작업은 {harness}의 기본 모델로 실행합니다."),
+            &format!("{harness} is not known to take the model {model}, so work given to it runs on its own default model."),
+        ),
+    )
+    .await?;
+    Ok(None)
+}
+
 /// Records a harness question that offers to spend; the run that asked it must end with the
 /// returned refusal.
 pub async fn observe_question(
@@ -1314,6 +1340,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn the_hub_wide_model_is_kept_from_a_harness_that_does_not_take_it() {
+        let pool = crate::storage::memory().await.unwrap();
+        let listed = ["gemini-4-neon-high".to_owned()];
+        let model = |name: &str| Some(name.to_owned());
+        for _ in 0..2 {
+            let given = hub_model_for(&pool, "agy", &listed, model("claude-opus-5-5"));
+            assert_eq!(given.await.unwrap(), None);
+        }
+        let given = hub_model_for(&pool, "claude", &[], model("claude-opus-5-5"));
+        assert_eq!(given.await.unwrap(), model("claude-opus-5-5"));
+        assert_eq!(hub_model_for(&pool, "agy", &listed, None).await.unwrap(), None);
+        let told: Vec<String> =
+            sqlx::query_scalar("SELECT value FROM hub_meta WHERE instr(key, 'hub-model:') > 0")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(told.len(), 1, "{told:?}");
     }
 
     #[tokio::test]

@@ -58,6 +58,11 @@ const answer = await connect(options).call(op, params);
 process.stdout.write(JSON.stringify(answer) + "\n", () => process.exit(0));
 "#;
 const LAUNCHER_FILE: &str = "ferryx-fap-call.ts";
+/// Agents fap has no built-in driver for, as fap spec files. A spec of the same id in the owner's
+/// own drivers folder comes first.
+const DRIVERS: &[(&str, &str)] = &[("cline.json", include_str!("drivers/cline.json"))];
+/// The folder under the state directory [`DRIVERS`] are written to.
+const DRIVERS_DIR: &str = "shipped-drivers";
 /// The folder under the state directory holding each thread's last reported token total.
 const TOTALS_DIR: &str = "usage-totals";
 /// The shipped configuration data; its `harnesses` say what a driver's reports mean.
@@ -286,6 +291,7 @@ impl FapHost {
         command
             .arg(script)
             .env("PATH", child_path(bun, &self.config.search_path)?)
+            .env("FAP_DRIVERS_PATH", drivers_path(&self.config.state_dir)?)
             .env("FAP_DRIVERS_STATE", &self.config.state_dir)
             // One fixed workspace: fap shows a caller only its own workspace's threads.
             .env("FAP_DRIVERS_WORKSPACE", &self.config.state_dir)
@@ -300,13 +306,12 @@ impl FapHost {
     /// One fap call; a refusal is the typed error of its code.
     async fn call(&self, op: &str, params: Value, env: &[(String, String)]) -> Result<Value> {
         let scripts_dir = self.assets()?.scripts_dir.clone();
-        tokio::fs::create_dir_all(&self.config.state_dir).await?;
+        let drivers = self.config.state_dir.join(DRIVERS_DIR);
+        tokio::fs::create_dir_all(&drivers).await?;
         let launcher = self.config.state_dir.join(LAUNCHER_FILE);
-        if tokio::fs::read_to_string(&launcher).await.ok().as_deref() != Some(LAUNCHER) {
-            // Written beside and renamed, so a concurrent call never runs a half-written file.
-            let staged = launcher.with_extension(uuid::Uuid::new_v4().to_string());
-            tokio::fs::write(&staged, LAUNCHER).await?;
-            tokio::fs::rename(&staged, &launcher).await?;
+        install(&launcher, LAUNCHER).await?;
+        for (name, spec) in DRIVERS {
+            install(&drivers.join(name), spec).await?;
         }
         let env: Map<String, Value> = env
             .iter()
@@ -833,6 +838,28 @@ fn parse_answer(op: &str, answer: Value) -> Result<Value> {
     }
 }
 
+/// Makes `path` hold `text`.
+async fn install(path: &Path, text: &str) -> Result<()> {
+    if tokio::fs::read_to_string(path).await.ok().as_deref() != Some(text) {
+        // Written beside and renamed, so a concurrent call never reads a half-written file.
+        let staged = path.with_extension(uuid::Uuid::new_v4().to_string());
+        tokio::fs::write(&staged, text).await?;
+        tokio::fs::rename(&staged, path).await?;
+    }
+    Ok(())
+}
+
+/// The driver folders fap reads: the owner's, then the one [`DRIVERS`] are in.
+fn drivers_path(state_dir: &Path) -> Result<OsString> {
+    let set = std::env::var_os("FAP_DRIVERS_PATH").unwrap_or_default();
+    std::env::join_paths(
+        std::env::split_paths(&set)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .chain([state_dir.join(DRIVERS_DIR)]),
+    )
+    .map_err(|error| failure("HARNESS_HOST_FAILED", error.to_string()))
+}
+
 fn parse_harnesses(answer: &Value) -> Vec<HarnessInfo> {
     answer["harnesses"]
         .as_array()
@@ -1099,7 +1126,7 @@ mod tests {
             &bun,
             "#!/bin/sh\ncase \"$2\" in\n\
              events) echo '{\"kind\":\"turn_ended\",\"turn_id\":\"t1\",\"status\":\"success\",\"response\":\"ok\"}' ;;\n\
-             *) cat >\"${0%/*}/input\"; echo '{\"kind\":\"ok\",\"prompt\":{\"thread\":\"th\",\"turn_id\":\"t1\"}}' ;;\nesac\n",
+             *) echo \"$FAP_DRIVERS_PATH\" >\"${0%/*}/drivers\"; cat >\"${0%/*}/input\"; echo '{\"kind\":\"ok\",\"prompt\":{\"thread\":\"th\",\"turn_id\":\"t1\"}}' ;;\nesac\n",
         )
         .expect("script");
         std::fs::set_permissions(&bun, std::fs::Permissions::from_mode(0o755)).expect("mode");
@@ -1143,6 +1170,15 @@ mod tests {
         // fap refuses a call whose arguments show a handed value.
         let input = std::fs::read_to_string(dir.join("input")).expect("input");
         assert_eq!(input.matches("run-1234").count(), 1, "{input}");
+        // The shipped agents are registered from a folder fap is told to read.
+        let folders = std::fs::read_to_string(dir.join("drivers")).expect("drivers");
+        let shipped = std::env::split_paths(folders.trim()).last().expect("folder");
+        for (name, spec) in DRIVERS {
+            let spec: Value = serde_json::from_str(spec).expect("spec");
+            assert_eq!(*name, format!("{}.json", spec["id"].as_str().expect("id")));
+            let written = std::fs::read_to_string(shipped.join(name)).expect("written");
+            assert_eq!(serde_json::from_str::<Value>(&written).expect("json"), spec);
+        }
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 

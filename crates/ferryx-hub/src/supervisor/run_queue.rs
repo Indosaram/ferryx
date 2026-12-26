@@ -613,10 +613,20 @@ impl RunQueue {
             ));
         }
         // The owner's pin on the lane first, then the hub-wide lane model.
-        let model = crate::spend_guard::pinned_model(&self.pool, &run.goal.lane_key)
+        let model = match crate::spend_guard::pinned_model(&self.pool, &run.goal.lane_key)
             .await
-            .map_err(|error| SupervisorError::Storage(error.to_string()))?
-            .or_else(super::lane_launch::pinned_model);
+            .map_err(guard_error)?
+        {
+            Some(model) => Some(model),
+            None => crate::spend_guard::hub_model_for(
+                &self.pool,
+                &run.harness.id,
+                &run.harness.models,
+                super::lane_launch::pinned_model(),
+            )
+            .await
+            .map_err(guard_error)?,
+        };
         Ok(RunRequest {
             run_id: run.run_id.clone(),
             harness_id: run.harness.id.clone(),
