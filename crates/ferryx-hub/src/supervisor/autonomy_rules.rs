@@ -527,6 +527,10 @@ pub async fn decide_frame(pool: &SqlitePool, frame: &Value, cwd: Option<&str>) -
 mod tests {
     use super::*;
 
+    fn actions(command: &str) -> Vec<Action> {
+        governed(command, Effect::Unknown).actions
+    }
+
     #[test]
     fn gh_merges_are_governed_past_options_and_through_the_api() {
         let merges = [
@@ -653,7 +657,6 @@ mod tests {
 
     #[test]
     fn commands_map_to_their_actions() {
-        let actions = |command| governed(command, Effect::Unknown).actions;
         assert_eq!(actions("gh pr create --fill"), [Action::OpenPr]);
         assert_eq!(actions("gh pr merge 3"), [Action::Merge]);
         assert_eq!(actions("wrangler pages deploy dist"), [Action::Deploy]);

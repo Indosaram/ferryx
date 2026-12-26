@@ -954,7 +954,7 @@ mod tests {
 
     #[tokio::test]
     async fn merge_autostash_setting_leaves_staged_owner_changes_staged() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = TempDir::new();
         let main_repo = tmp.path().join("repo");
         std::fs::create_dir_all(&main_repo).unwrap();
         init_repo(&main_repo);
