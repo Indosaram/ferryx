@@ -1039,7 +1039,8 @@ async fn keep_question(
 
 /// Stores `text`, which shows a question that is open again
 /// ([`crate::supervisor::obligations::show_reopened`]), as a post of its own in the chat
-/// `thread_id`. Returns the event that announces it once it is committed.
+/// `thread_id`. Returns the event that announces it once it is committed: it carries a request id
+/// of its own, so a client does not take it for the end of another reply that is streaming.
 pub(crate) async fn store_reopened(
     conn: &mut sqlx::SqliteConnection,
     thread_id: &str,
@@ -1071,7 +1072,8 @@ pub(crate) async fn store_reopened(
         thread_id: thread_id.to_owned(),
         parent_thread_id: parent.flatten(),
         turn_id: Some(turn_id.clone()),
-        assistant_turn_id: Some(turn_id),
+        assistant_turn_id: Some(turn_id.clone()),
+        request_id: Some(turn_id),
         role: Some("assistant".to_owned()),
         content: Some(text),
         created_at,
@@ -3071,12 +3073,24 @@ mod tests {
             }
             assert_eq!(question_status(&pool, &project).await, "answered");
             assert_eq!(shown().await, 0);
+            let mut bus = chat_bus().subscribe();
             closing.notify_one();
             let stopped = tokio::time::timeout(BUS_WAIT, send).await.unwrap();
             latch.remove();
             assert_eq!(stopped.unwrap().unwrap().status, TurnStatus::Cancelled);
             assert_eq!(question_status(&pool, &project).await, "open");
             assert_eq!(shown().await, 1);
+            // A client that streams another reply tells the post from the end of that reply.
+            let post: String = sqlx::query_scalar(
+                "SELECT turn_id FROM supervisor_chat_turns
+                  WHERE thread_id = ? AND role = 'assistant' AND instr(content, ?) > 0",
+            )
+            .bind(&thread_id)
+            .bind(&project)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            bus_event(&mut bus, "turn_assistant", &post).await;
             crate::supervisor::obligations::show_reopened(&pool).await;
             assert_eq!(shown().await, 1, "it is shown once");
 
