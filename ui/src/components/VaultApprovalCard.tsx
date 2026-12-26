@@ -51,7 +51,7 @@ export const VAULT_TTL_OPTIONS = [
 const DEFAULT_TTL = 900;
 
 const SELECT_CLASS =
-  "h-7 min-w-0 max-w-full rounded-md border border-input bg-background px-2 text-[11px] text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+  "h-7 min-w-0 max-w-full pointer-coarse:h-11 pointer-coarse:text-[13px] rounded-md border border-input bg-background px-2 text-[11px] text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 
 /** How often the same agent may repeat an approved request before it asks again. */
 export const VAULT_REPEAT_OPTIONS = [5, 20, 100] as const;
@@ -282,7 +282,7 @@ export function VaultApprovalCard({
               disabled={busy}
               onClick={() => decide(false)}
               data-testid="vault-approval-reject"
-              className="h-7 px-3 text-[11px]"
+              className="h-7 px-3 text-[11px] pointer-coarse:h-11 pointer-coarse:text-[13px]"
             >
               Reject now
             </Button>
@@ -293,7 +293,7 @@ export function VaultApprovalCard({
                 disabled={!canApprove}
                 onClick={() => decide(true)}
                 data-testid="vault-approval-approve"
-                className="h-7 px-3 text-[11px]"
+                className="h-7 px-3 text-[11px] pointer-coarse:h-11 pointer-coarse:text-[13px]"
               >
                 {busy ? "Confirming..." : "Approve"}
               </Button>
@@ -371,7 +371,7 @@ function NeedForm({
           disabled={busy || (!existingId && !isVaultItemComplete(form))}
           onClick={save}
           data-testid="vault-need-save"
-          className="h-7 px-3 text-[11px]"
+          className="h-7 px-3 text-[11px] pointer-coarse:h-11 pointer-coarse:text-[13px]"
         >
           {busy ? "Confirming..." : existingId ? "Use this item" : "Save to vault"}
         </Button>

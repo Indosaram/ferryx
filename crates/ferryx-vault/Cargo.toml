@@ -29,8 +29,8 @@ ferryx-daemon-client = { path = "../ferryx-daemon-client" }
 ferryx-foundation = { path = "../ferryx-foundation" }
 ferryx-paired-host-runtime = { path = "../ferryx-paired-host-runtime" }
 ferryx-remote-core = { path = "../ferryx-remote-core" }
-keyferryx = { git = "https://github.com/Indosaram/keyferryx", rev = "de3a54a620dd312ae83f4317e00257cf14de880a" }
-keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "de3a54a620dd312ae83f4317e00257cf14de880a" }
+keyferryx = { git = "https://github.com/Indosaram/keyferryx", rev = "148d5035e02ad5afe0183657973d51ec444beadb" }
+keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "148d5035e02ad5afe0183657973d51ec444beadb" }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -61,7 +61,7 @@ windows-sys = { version = "0.59", default-features = false, features = [
 ] }
 
 [dev-dependencies]
-keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "de3a54a620dd312ae83f4317e00257cf14de880a", features = ["scripted-presence"] }
+keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "148d5035e02ad5afe0183657973d51ec444beadb", features = ["scripted-presence"] }
 tempfile = "3.17"
 tokio = { version = "1.53", features = ["rt-multi-thread", "test-util"] }
 
