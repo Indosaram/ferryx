@@ -1,4 +1,5 @@
-//! Term-count cosine memory, the same scoring omo uses for a session's memories.
+//! Session notes (the `note` rows of `supervisor_memory`), found by term-count cosine, the same
+//! scoring omo uses for a session's memories.
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
@@ -42,9 +43,12 @@ impl MemoryStore {
             .map_err(|error| HubError::message(error.to_string()))?;
         let now = now_rfc3339();
         sqlx::query(
-            "INSERT INTO memories(id, session_key, content, metadata_json, created_at, updated_at) VALUES(?,?,?,?,?,?)",
+            "INSERT INTO supervisor_memory(memory_id, kind, source, source_ref, session_key, text,
+                metadata_json, created_at, updated_at)
+             VALUES(?, 'note', 'session', ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
+        .bind(session_key)
         .bind(session_key)
         .bind(&content)
         .bind(metadata_json)
@@ -59,7 +63,8 @@ impl MemoryStore {
 
     pub async fn get(&self, id: &str) -> Result<Option<Memory>> {
         let row: Option<(String, String, String, String, String, String)> = sqlx::query_as(
-            "SELECT id, session_key, content, metadata_json, created_at, updated_at FROM memories WHERE id = ?",
+            "SELECT memory_id, session_key, text, metadata_json, created_at, updated_at
+               FROM supervisor_memory WHERE memory_id = ? AND kind = 'note'",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -77,8 +82,8 @@ impl MemoryStore {
             return Ok(Vec::new());
         }
         let rows: Vec<(String, String, String, String, String, String)> = sqlx::query_as(
-            "SELECT id, session_key, content, metadata_json, created_at, updated_at
-             FROM memories WHERE session_key = ? ORDER BY updated_at DESC LIMIT ?",
+            "SELECT memory_id, session_key, text, metadata_json, created_at, updated_at
+             FROM supervisor_memory WHERE kind = 'note' AND session_key = ? ORDER BY updated_at DESC LIMIT ?",
         )
         .bind(session_key)
         .bind(MAX_SEARCH_SCAN_ROWS)
@@ -190,7 +195,9 @@ mod tests {
             .await
             .unwrap();
         sqlx::query(
-            "INSERT INTO memories(id, session_key, content, metadata_json, created_at, updated_at) VALUES('bad','s','deploy again','{',?,?)",
+            "INSERT INTO supervisor_memory(memory_id, kind, source, source_ref, session_key, text,
+                metadata_json, created_at, updated_at)
+             VALUES('bad', 'note', 'session', 's', 's', 'deploy again', '{', ?, ?)",
         )
         .bind(crate::storage::now_rfc3339())
         .bind(crate::storage::now_rfc3339())

@@ -1074,12 +1074,13 @@ impl Telegram {
                 }
                 acknowledge_receipt(&message.bot, &message.chat, message.message_id).await;
                 let request = self.open(&turn, &message).await;
-                if let Some(ended) = turn.command(&request, &self.engine).await {
-                    return done(match ended {
+                let engine = self.engine.resolve();
+                if let Some(outcome) = turn.command(&request, engine.as_deref()).await {
+                    return done(match outcome.ended {
                         Ended::Answered { posted } | Ended::Failed { posted } => {
                             Handled::Conversed { posted }
                         }
-                        Ended::Silent | Ended::Nothing => Handled::Silent,
+                        Ended::Silent | Ended::Nothing | Ended::Stopped => Handled::Silent,
                         Ended::NoOwner => Handled::Unavailable,
                     });
                 }
@@ -1179,13 +1180,13 @@ impl Telegram {
             return Handled::Unavailable;
         };
         let binding = self.binding(&message.chat).await;
-        let ended = turn.answer(&request, engine.as_ref(), binding).await;
+        let ended = turn.answer(&request, engine.as_ref(), binding).await.ended;
         if !request.recorded() {
             super::intake::keep(&self.pool, PLATFORM, &message.chat, &id).await;
         }
         match ended {
             Ended::Answered { posted } | Ended::Failed { posted } => Handled::Conversed { posted },
-            Ended::Silent | Ended::Nothing => Handled::Silent,
+            Ended::Silent | Ended::Nothing | Ended::Stopped => Handled::Silent,
             Ended::NoOwner => Handled::Unavailable,
         }
     }
@@ -1310,7 +1311,8 @@ pub(crate) async fn resume(pool: &SqlitePool, control: Arc<dyn AgentControl>, me
     let id = message.turn_id();
     let turn = telegram.owner_message(message, &id);
     let request = telegram.open(&turn, message).await;
-    if turn.command(&request, &telegram.engine).await.is_none() {
+    let engine = telegram.engine.resolve();
+    if turn.command(&request, engine.as_deref()).await.is_none() {
         let message = message.clone();
         telegram.run(Queued { message, request }).await;
     }
@@ -2620,15 +2622,6 @@ mod tests {
         assert!(!uncertain_grew(2, 2));
         assert!(!uncertain_grew(2, 1));
         assert!(uncertain_grew(1, 2));
-    }
-
-    #[test]
-    fn a_failed_turn_tells_the_owner_its_code_only() {
-        assert_eq!(
-            owner_turn::failure_text("MHC_NOT_RUNNING: engine at /secret/path exited"),
-            "The supervisor could not answer this message (MHC_NOT_RUNNING). Nothing new was registered by it."
-        );
-        assert!(owner_turn::failure_text("boom /secret").contains("SUPERVISOR_TURN_FAILED"));
     }
 }
 

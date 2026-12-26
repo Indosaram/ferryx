@@ -704,6 +704,14 @@ impl Conversation {
         })
     }
 
+    pub(crate) fn adapter(&self) -> ChannelProvider {
+        self.adapter
+    }
+
+    pub(crate) fn channel_id(&self) -> &str {
+        &self.channel_id
+    }
+
     /// The thread a question asked in this conversation is recorded under.
     pub(crate) fn thread_id(&self) -> &str {
         &self.thread_id

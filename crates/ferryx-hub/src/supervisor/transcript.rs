@@ -144,26 +144,26 @@ impl AppConversation for CoreAppTurn {
         let mentions = addressed_sessions(message);
         // Whatever client sent it, the turn and its questions are on the app's channel.
         let channel = super::app_work::APP_TURNS;
-        let adapter = channel.adapter;
         let owner = owner_turn::owner_principal(&self.pool).await;
-        let answered = match &owner {
-            Some(owner) => {
-                let actor = channel.actor(owner, &input.request_id, text);
-                let conversation = questions::Conversation::channel(adapter, APP_CHANNEL);
+        let place = owner.as_deref().map(|owner| owner_turn::Place {
+            owner,
+            adapter: channel.adapter,
+            conversation_id: APP_CHANNEL,
+            channel_id: APP_CHANNEL,
+            thread_id: None,
+            reply_thread: None,
+        });
+        let answered = match &place {
+            Some(place) => {
+                let actor = channel.actor(place.owner, &input.request_id, text);
                 let reference = input.question_id.clone();
                 let reference = reference.map(questions::Reference::Question);
-                owner_turn::core_answer(
-                    &self.pool,
-                    &actor,
-                    &conversation,
-                    reference.as_ref(),
-                    mentions.is_empty(),
-                )
-                .await
+                let unnamed = mentions.is_empty();
+                owner_turn::take_answer(&self.pool, place, &actor, reference.as_ref(), unnamed)
+                    .await
             }
             None => None,
         };
-        owner_turn::close_core_questions(&self.pool, adapter, APP_CHANNEL).await;
         let guard = match (&input.question_id, &answered) {
             (Some(question_id), None) => AppTurnGuard::begin_for_question(
                 runtime.turns(),
@@ -187,20 +187,14 @@ impl AppConversation for CoreAppTurn {
             .converse_request(scope, guard.token(), request)
             .await
             .map_err(failed)?;
-        let Some(owner) = owner else {
-            return Ok(guard.with_unseen(reply.shown()));
+        let Some(place) = place else {
+            return Ok(reply.shown());
         };
-        let shown = owner_turn::record_question(
-            &self.pool,
-            &owner,
-            adapter,
-            APP_CHANNEL,
-            APP_CHANNEL,
-            reply,
-        )
-        .await
-        .map_err(failed)?;
-        Ok(guard.with_unseen(shown))
+        let record = guard.record();
+        let reply = owner_turn::conclude(&self.pool, &place, reply, record, |text| text)
+            .await
+            .map_err(failed)?;
+        Ok(reply.stored())
     }
 }
 

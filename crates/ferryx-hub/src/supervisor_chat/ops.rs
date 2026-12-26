@@ -993,7 +993,11 @@ mod tests {
             1
         );
         assert_eq!(
-            count(&pool, "SELECT COUNT(*) FROM supervisor_harnesses").await,
+            count(
+                &pool,
+                "SELECT COUNT(*) FROM supervisor_harnesses WHERE id IN ('cat', 'x')"
+            )
+            .await,
             1
         );
         assert_eq!(

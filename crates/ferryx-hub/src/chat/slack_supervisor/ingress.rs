@@ -1,11 +1,13 @@
 use super::*;
-use crate::chat::owner_reply::finish_reply;
-use crate::chat::owner_turn::{Ended, Exchange, Failure, Reply};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use async_trait::async_trait;
+
+use crate::chat::owner_turn::{Ended, Exchange, Failure, OwnerMessage, Reply, TurnContext};
+use crate::chat::report_claims::{self, ExtractedClaim};
 use crate::chat::slack_turn::{reply_session, say};
-use crate::supervisor::admission::SubmitOutcome;
-use crate::supervisor::app_work::{AppTurnGuard, OwnerChannel, TurnOrigin};
+use crate::supervisor::app_work::{OwnerChannel, TurnOrigin, APP_TURNS};
 use crate::supervisor::obligations::{self, OpenRequest, OwnerRequest, Resume, TurnEnd};
-use crate::supervisor::questions;
 
 /// Swaps the read receipt of the owner's message for how its turn ended.
 async fn close_receipt(channel: &str, ts: &str, done: &str) {
@@ -49,243 +51,71 @@ pub async fn try_handle(
         }
     };
     let owner_text = owner_authored_text(&admitted.event, &admitted.bot_user);
-    let runtime = conversation.runtime();
-    let thread = admitted
-        .reply_thread
-        .as_deref()
-        .map(|thread| (admitted.channel.as_str(), thread));
-    if let Some(reply) = owner_turn::hub_command(
+    let context = SlackContext {
+        config,
         pool,
-        Some(&runtime),
-        thread,
-        Some(&routed.principal),
-        &owner_text,
-    )
-    .await
-    {
-        answer_command(
-            pool,
-            admitted,
-            &routed.source_message_id,
-            &owner_text,
-            &reply,
-        )
-        .await;
-        return Some(reply);
-    }
-    let storage_key = admitted.key.storage_key();
-    let exchange = exchange(pool, admitted, &routed.source_message_id, &owner_text);
-    let request = open_request(admitted, &exchange).await;
-    persist_session(pool, &admitted.key).await;
-    let _turn = exchange.begin(&request, prepared).await;
-    let reply_reference = super::slack_turn::reply_thread_ts(&admitted.event)
-        .map(str::to_owned)
-        .or_else(|| {
-            admitted
-                .event
-                .pointer("/message/ts")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .or_else(|| {
-            admitted
-                .event
-                .get("quoted_message_ts")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        });
-    let channel = OwnerChannel {
-        channel_key: routed.scope.channel_key.clone().into(),
-        adapter: ChannelProvider::SLACK,
-        owner_authored: true,
+        admitted,
+        routed: &routed,
+        owner_text: &owner_text,
+        prepared,
+        root_quoted: thread_root.is_some(),
+        carried: Mutex::default(),
     };
+    let scope = &routed.scope;
+    let thread = scope.channel_key.split(':').nth(4).unwrap_or_default();
     let origin = TurnOrigin {
         principal: Some(routed.principal.clone()),
         source_message_id: Some(routed.source_message_id.clone()),
         original_body: thread_root
             .and_then(|root| owner_thread_root(root, admitted, &routed.principal)),
         project_id: routed.project_id.clone(),
-        thread: Some((
-            admitted.channel.clone(),
-            routed
-                .scope
-                .channel_key
-                .split(':')
-                .nth(4)
-                .unwrap_or_default()
-                .to_owned(),
-        )),
-        conversation_id: Some(routed.scope.key()),
+        thread: Some((admitted.channel.clone(), thread.to_owned())),
+        conversation_id: Some(scope.key()),
     };
-    let guard = AppTurnGuard::begin_from(
-        runtime.turns(),
-        channel,
-        &admitted.message_ts,
-        &owner_text,
-        routed.channel_binding_id.clone(),
-        reply_reference.map(questions::Reference::Message),
-        origin,
-    );
-    let turn = guard.token();
-    // Cron deliveries mirrored into this session ride on the turn, consumed only on success.
-    let briefings = crate::mirror::peek_pending_cron_briefings(pool, &storage_key)
-        .await
-        .unwrap_or_else(|error| {
-            tracing::warn!(%error, "cron briefings were not loaded");
-            None
-        });
-    let message = conversation_message(
-        &routed,
-        &owner_text,
-        prepared,
-        briefings.as_ref().map(|briefings| briefings.text.as_str()),
-    );
-    // Only the owner's own words close record items he names; quoted text closes nothing.
-    let mut message = crate::supervisor::project_record::owner_turn_message(
-        pool,
-        &owner_text,
-        &message,
-        chrono::Utc::now(),
-    )
-    .await;
-    // The bot's own latest posts in this thread (the root is already quoted in `prepared`).
-    // A block counts as seen per engine generation, so a restarted engine sees it again.
-    let engine = format!("supervisor:{}", conversation.engine_generation());
-    let thread_turn = super::slack_turn::thread_context::ThreadTurn {
-        key: &admitted.key,
-        bot: Some(admitted.bot_user.as_str()),
-        answering: Some(admitted.message_ts.as_str()),
-        root_quoted: thread_root.is_some(),
-        fresh_engine: false,
-        engine: &engine,
-    };
-    let thread = super::slack_turn::thread_context::load(&thread_turn).await;
-    if let Some(thread) = &thread {
-        message.push_str("\n\n");
-        message.push_str(&thread.block);
-    }
-    // Only the owner's own words, without task-only lines, with their provenance, appended to
-    // the owner-message log: no engine turn per message (the periodic digest learns them). A
-    // source already queued or ingested (a backfill replay) is not queued again.
-    let learn = async {
-        if owner_text.is_empty() {
-            return;
-        }
-        crate::supervisor::memory::queue_owner_text(
-            pool,
-            &routed.principal,
-            ChannelProvider::SLACK,
-            &routed.source_message_id,
-            routed.project_id.as_deref(),
-            &owner_text,
-        )
-        .await;
-    };
-    let status_message = super::slack_turn::TurnStatus::start(
-        config,
-        &admitted.key,
-        Some(admitted.channel.as_str()),
-        admitted.reply_thread.as_deref(),
-        &owner_text,
-    );
-    // Registered like an omo turn, so `/omo-stop` ends it.
-    let registration = super::turns::begin(&storage_key, &admitted.channel);
-    let attribution = crate::usage::CallCause::new("owner_message:slack")
-        .events([format!("slack:{}", routed.source_message_id)]);
-    let converse = crate::usage::with_cause(attribution, async {
-        let Some(mut cancel) = super::turns::cancelled(&storage_key) else {
-            return conversation.converse(&routed.scope, turn, &message).await;
-        };
-        tokio::select! {
-            reply = conversation.converse(&routed.scope, turn, &message) => reply,
-            Ok(_) = cancel.wait_for(|stop| *stop) => Err(STOPPED.to_owned()),
-        }
+    // A Slack thread reply names the thread root; any other reply names the quoted message.
+    let reply_to = super::slack_turn::reply_thread_ts(&admitted.event).or_else(|| {
+        let quoted = admitted.event.get("quoted_message_ts");
+        let replied = admitted.event.pointer("/message/ts");
+        replied
+            .and_then(Value::as_str)
+            .or_else(|| quoted.and_then(Value::as_str))
     });
-    // In the session's scope, so the core names its thread for `/omo-steer`.
-    let converse = super::turns::scope(storage_key.clone(), converse);
-    let (reply, ()) = tokio::join!(converse, learn);
-    drop(registration);
-    let mut record = guard.record();
-    drop(guard);
-    if reply.is_err() {
-        // The turn's questions are taken back with it, so its notice shows none to answer.
-        record
-            .outcomes
-            .retain(|outcome| !matches!(outcome, SubmitOutcome::NeedsChoice { .. }));
-    }
-    if let Some(status_message) = status_message {
-        let outcome = match &reply {
-            Ok(_) => Ok(()),
-            Err(error) if error == STOPPED => Err("stopped by the owner".to_owned()),
-            Err(error) => Err(error.clone()),
-        };
-        status_message.finish(outcome).await;
-    }
-    if matches!(&reply, Err(error) if error == STOPPED) {
-        tracing::info!(session = %storage_key, "supervisor turn stopped by the owner");
-        // The owner stopped it: nobody continues it or reminds him of it.
-        request.settle(None, TurnEnd::Stopped).await;
-        super::slack_turn::react(&admitted.channel, &admitted.message_ts, "eyes", false).await;
-        return Some(String::new());
-    }
-    if reply.is_ok() {
-        if let Some(thread) = &thread {
-            thread.delivered();
-        }
-        if let Some(briefings) = &briefings {
-            if let Err(error) =
-                crate::mirror::mark_cron_briefings_injected(pool, &briefings.message_ids).await
-            {
-                tracing::warn!(%error, "cron briefings were not marked injected");
-            }
-        }
-    }
-    let model = match &reply {
-        Ok(text) => super::slack_turn::outgoing_text(text),
-        Err(error) => {
-            tracing::warn!(%error, "supervisor conversation turn failed");
-            crate::chat::turn_outcome::owner_failure_text(error)
-        }
+    let channel = OwnerChannel {
+        channel_key: scope.channel_key.clone().into(),
+        adapter: ChannelProvider::SLACK,
+        owner_authored: true,
     };
-    let (model, claims) = crate::chat::report_claims::strip_reply(&model);
-    let text = finish_reply(
+    let message = OwnerMessage::new(
         pool,
-        &routed.principal,
-        &model,
-        record,
-        ChannelProvider::SLACK,
-        admitted
-            .reply_thread
-            .as_deref()
-            .map(|thread| (admitted.channel.as_str(), thread)),
+        channel,
+        admitted.key.clone(),
+        &admitted.message_ts,
+        &admitted.channel,
+        &owner_text,
     )
-    .await;
-    let turn = match reply {
-        Ok(_) => Ok(Reply {
-            text,
-            silent: crate::chat::reply::is_explicit_silence(&model),
-        }),
-        Err(error) => Err(Failure {
-            error,
-            notice: text,
-        }),
+    .in_exchange(exchange(
+        pool,
+        admitted,
+        &routed.source_message_id,
+        &owner_text,
+    ))
+    .replying_to(reply_to)
+    .placed(origin, &context, prepared);
+    let request = open_request(admitted, &message.exchange).await;
+    persist_session(pool, &admitted.key).await;
+    let outcome = match message.command(&request, Some(conversation)).await {
+        Some(outcome) => outcome,
+        None => {
+            let binding = routed.channel_binding_id.clone();
+            message.answer(&request, conversation, binding).await
+        }
     };
-    let ended = exchange.settle(&request, &turn).await;
-    if matches!(ended, Ended::Answered { .. } | Ended::Failed { .. }) {
-        let target = crate::chat::report_claims::Target {
-            session_key: storage_key,
-            channel: admitted.channel.clone(),
-            thread: admitted.reply_thread.clone(),
-            cwd: crate::hub_env::var_os("HOME")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_default(),
-        };
-        let delay = crate::chat::report_claims::delay();
-        crate::chat::report_claims::record_and_schedule(pool, &target, claims, delay).await;
-    }
-    match ended {
+    match outcome.ended {
         // The request stays open and keeps its read receipt; the lead continues once.
         Ended::Nothing => {}
+        Ended::Stopped => {
+            super::slack_turn::react(&admitted.channel, &admitted.message_ts, "eyes", false).await;
+        }
         Ended::Failed { .. } | Ended::NoOwner => {
             close_receipt(&admitted.channel, &admitted.message_ts, "x").await;
         }
@@ -293,36 +123,139 @@ pub async fn try_handle(
             close_receipt(&admitted.channel, &admitted.message_ts, "white_check_mark").await;
         }
     }
-    // The continuation carries no owner turn, so its work tools act for nobody: it answers from
-    // what it knows and starts nothing.
-    exchange
-        .continue_open_requests(|notice| async move {
-            let cause = crate::usage::CallCause::new("owner_continuation:slack")
-                .events([format!("slack:{}", routed.source_message_id)]);
-            let turn = conversation.converse(&routed.scope, 0, &notice);
-            slack_reply(crate::usage::with_cause(cause, turn).await)
-        })
-        .await;
-    Some(match turn {
-        Ok(reply) => reply.text,
-        Err(failure) => failure.notice,
-    })
+    if matches!(outcome.ended, Ended::Answered { .. } | Ended::Failed { .. }) {
+        context.measure_claims().await;
+    }
+    Some(outcome.text)
 }
 
-/// The engine's answer as Slack posts it.
-fn slack_reply(answer: Result<String, String>) -> Result<Reply, Failure> {
-    match answer {
-        Ok(text) => {
-            let silent = crate::chat::reply::is_explicit_silence(&text);
-            let text = match silent {
-                true => String::new(),
-                false => super::slack_turn::outgoing_text(&text),
-            };
-            Ok(Reply { text, silent })
+/// What Slack adds around the owner's turn: the message's Slack context, his live status
+/// message and Slack's own text filters.
+struct SlackContext<'a> {
+    config: &'a SlackTurnConfig,
+    pool: &'a SqlitePool,
+    admitted: &'a Admitted,
+    routed: &'a Routed,
+    owner_text: &'a str,
+    /// The message with its quoted thread root, forwards and attachments.
+    prepared: &'a str,
+    root_quoted: bool,
+    carried: Mutex<Carried>,
+}
+
+/// What the turn under way carries, kept until it ends.
+#[derive(Default)]
+struct Carried {
+    briefings: Option<crate::mirror::CronBriefings>,
+    thread: Option<super::slack_turn::thread_context::ThreadContext>,
+    status: Option<super::slack_turn::TurnStatus>,
+    claims: Vec<ExtractedClaim>,
+}
+
+impl SlackContext<'_> {
+    fn carried(&self) -> MutexGuard<'_, Carried> {
+        self.carried.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Schedules a check of what the posted answer claimed to have measured.
+    async fn measure_claims(&self) {
+        let claims = std::mem::take(&mut self.carried().claims);
+        let target = report_claims::Target {
+            session_key: self.admitted.key.storage_key(),
+            channel: self.admitted.channel.clone(),
+            thread: self.admitted.reply_thread.clone(),
+            cwd: crate::hub_env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_default(),
+        };
+        report_claims::record_and_schedule(self.pool, &target, claims, report_claims::delay())
+            .await;
+    }
+}
+
+#[async_trait]
+impl TurnContext for SlackContext<'_> {
+    fn started(&self) {
+        self.carried().status = super::slack_turn::TurnStatus::start(
+            self.config,
+            &self.admitted.key,
+            Some(self.admitted.channel.as_str()),
+            self.admitted.reply_thread.as_deref(),
+            self.owner_text,
+        );
+    }
+
+    async fn prompt(&self, engine: &dyn Conversation) -> String {
+        // Cron deliveries mirrored into this session ride on the turn, consumed only on success.
+        let storage_key = self.admitted.key.storage_key();
+        let briefings = crate::mirror::peek_pending_cron_briefings(self.pool, &storage_key)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "cron briefings were not loaded");
+                None
+            });
+        let mut message = conversation_message(
+            self.routed,
+            self.owner_text,
+            self.prepared,
+            briefings.as_ref().map(|briefings| briefings.text.as_str()),
+        );
+        // The bot's own latest posts in this thread (the root is already quoted in `prepared`).
+        // A block counts as seen per engine generation, so a restarted engine sees it again.
+        let engine = format!("supervisor:{}", engine.engine_generation());
+        let thread_turn = super::slack_turn::thread_context::ThreadTurn {
+            key: &self.admitted.key,
+            bot: Some(self.admitted.bot_user.as_str()),
+            answering: Some(self.admitted.message_ts.as_str()),
+            root_quoted: self.root_quoted,
+            fresh_engine: false,
+            engine: &engine,
+        };
+        let thread = super::slack_turn::thread_context::load(&thread_turn).await;
+        if let Some(thread) = &thread {
+            message.push_str("\n\n");
+            message.push_str(&thread.block);
         }
-        Err(error) => {
-            let notice = crate::chat::turn_outcome::owner_failure_text(&error);
-            Err(Failure { error, notice })
+        let mut carried = self.carried();
+        carried.briefings = briefings;
+        carried.thread = thread;
+        message
+    }
+
+    fn outgoing(&self, text: String) -> String {
+        let (text, claims) = report_claims::strip_reply(&text);
+        self.carried().claims.extend(claims);
+        super::slack_turn::outgoing_text(&text)
+    }
+
+    async fn finished(&self, turn: Result<(), &str>) {
+        let (briefings, thread, status) = {
+            let mut carried = self.carried();
+            (
+                carried.briefings.take(),
+                carried.thread.take(),
+                carried.status.take(),
+            )
+        };
+        if let Some(status) = status {
+            let outcome = turn.map_err(|error| match error {
+                owner_turn::STOPPED => super::slack_turn::STOPPED_REASON.to_owned(),
+                error => error.to_owned(),
+            });
+            status.finish(outcome).await;
+        }
+        if turn.is_err() {
+            return;
+        }
+        if let Some(thread) = thread {
+            thread.delivered();
+        }
+        if let Some(briefings) = briefings {
+            if let Err(error) =
+                crate::mirror::mark_cron_briefings_injected(self.pool, &briefings.message_ids).await
+            {
+                tracing::warn!(%error, "cron briefings were not marked injected");
+            }
         }
     }
 }
@@ -490,85 +423,41 @@ pub(crate) async fn run_dashboard(
     request_id: &str,
     text: &str,
 ) -> String {
-    let storage_key = key.storage_key();
-    let exchange = Exchange {
-        pool,
-        adapter: ChannelProvider::DESKTOP,
-        conversation_id: crate::supervisor::app_work::APP_CHANNEL.to_owned(),
-        source_message_id: request_id.to_owned(),
-        channel_id: None,
-        thread_id: None,
-        text,
-        transcript: storage_key.clone(),
-        bot: String::new(),
-        // The dashboard streams the transcript; a Slack session also reads it in its thread.
-        reply: (key.platform == super::slack_turn::PLATFORM)
-            .then(|| reply_session(&key.channel_id, key.thread_id.as_deref())),
-    };
-    let request = exchange
+    let app = crate::supervisor::app_work::APP_CHANNEL;
+    let message = OwnerMessage::new(pool, APP_TURNS, key.clone(), request_id, app, text)
+        .in_exchange(Exchange {
+            pool,
+            adapter: ChannelProvider::DESKTOP,
+            conversation_id: app.to_owned(),
+            source_message_id: request_id.to_owned(),
+            channel_id: None,
+            thread_id: None,
+            text,
+            transcript: key.storage_key(),
+            bot: String::new(),
+            // The dashboard streams the transcript; a Slack session also reads it in its thread.
+            reply: (key.platform == super::slack_turn::PLATFORM)
+                .then(|| reply_session(&key.channel_id, key.thread_id.as_deref())),
+        });
+    let request = message
+        .exchange
         .open(Some(&Resume::Dashboard {
             key: key.clone(),
             request_id: request_id.to_owned(),
             text: text.to_owned(),
         }))
         .await;
+    let engine = owner_turn::engine();
     // An owner command waits for no turn and needs no engine.
-    let command = owner_turn::hub_command(pool, None, None, None, text).await;
-    let _turn = match command {
-        Some(_) => None,
-        None => Some(exchange.begin(&request, text).await),
-    };
-    let turn = match command {
-        Some(reply) => {
-            exchange.record_owner(text).await;
-            Ok(Reply {
-                text: reply,
-                silent: false,
-            })
-        }
-        None => match owner_turn::engine() {
-            None => Err(Failure::unavailable()),
-            Some(conversation) => {
-                dashboard_turn(pool, conversation.as_ref(), &storage_key, request_id, text).await
-            }
+    let outcome = match message.command(&request, engine.as_deref()).await {
+        Some(outcome) => outcome,
+        None => match engine {
+            Some(engine) => message.answer(&request, engine.as_ref(), None).await,
+            None => message.unavailable(&request).await,
         },
     };
-    exchange.settle(&request, &turn).await;
     crate::dashboard_api::notify_messages_changed();
-    match turn {
-        Ok(reply) => reply.text,
-        Err(failure) => failure.notice,
-    }
-}
-
-async fn dashboard_turn(
-    pool: &SqlitePool,
-    conversation: &dyn Conversation,
-    storage_key: &str,
-    request_id: &str,
-    text: &str,
-) -> Result<Reply, Failure> {
-    let guard = AppTurnGuard::begin(conversation.runtime().turns(), request_id, text);
-    let cause = crate::usage::CallCause::new("owner_message:dashboard")
-        .events([format!("dashboard:{storage_key}")]);
-    // The owner typed this in the dashboard: it closes the record items it names.
-    let message =
-        crate::supervisor::project_record::owner_turn_message(pool, text, text, chrono::Utc::now())
-            .await;
-    let scope = crate::supervisor::app_work::app_scope();
-    let turn = conversation.converse(&scope, guard.token(), &message);
-    let answer = slack_reply(crate::usage::with_cause(cause, turn).await)?;
-    let owner = owner_turn::owner_principal(pool).await.unwrap_or_default();
-    let text = finish_reply(
-        pool,
-        &owner,
-        &answer.text,
-        guard.record(),
-        ChannelProvider::DESKTOP,
-        None,
-    )
-    .await;
-    Ok(Reply { text, ..answer })
+    outcome.text
 }
 
 /// Answers an owner message the supervisor owns ([`route`]: the owner, a DM or bound channel)

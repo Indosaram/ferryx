@@ -640,9 +640,10 @@ async fn a_refusal_at_the_end_of_a_turn_is_shown() {
     .unwrap();
     let turn = t21_turn("req-late-no2", "1");
     tools.finish_turn(&app_scope(), turn.token()).await;
-    let rejected = turn.record().rejected;
+    let record = turn.record();
+    let rejected = &record.rejected;
     assert_eq!(rejected.len(), 1, "{rejected:?}");
-    let shown = turn.with_unseen("Noted.".into());
+    let shown = crate::chat::owner_reply::render_reply("Noted.", &record);
     assert!(shown.contains(&rejected[0]), "{shown}");
 }
 

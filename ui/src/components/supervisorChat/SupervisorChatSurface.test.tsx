@@ -6,7 +6,6 @@ import { polledChatTransport } from "../../lib/supervisorDesktopBot";
 import { createFakeChatTransport, type FakeChatTransport } from "../../lib/supervisorChatFake";
 import type { ChatOp, HarnessView, MemorySync, MemorySyncHarness, MemorySyncIdentity, OutboxEntry, RuntimeStamp, SupervisorTurn, SyncedMemory } from "../../lib/supervisorChatTypes";
 import type { VoiceCallPort } from "../../lib/voiceCall";
-import { SUPERVISOR_HARNESS_STORAGE_KEY } from "../../lib/storageKeys";
 import { assertChatThemeHooks } from "../../remote/chat/chatThemeHookAudit";
 import { keepUnconfirmed, revokeDrafts, saveDraft } from "../../remote/chat/composer/draftStorage";
 import { RuntimeStampPill } from "./RuntimeStampPill";
@@ -247,40 +246,38 @@ describe("SupervisorChatSurface", () => {
     await waitFor(() => expect(screen.queryByTestId("chat-queued-turn")).toBeNull());
   });
 
-  it("starts threads on the Settings harness and sends the picked model for the next reply only", async () => {
+  it("starts threads on the supervisor core and sends the picked model for the next reply only", async () => {
     const fake = createFakeChatTransport();
     fake.state.harnesses = [
       harnessView("claude", "Claude Code", "claude-opus-5", [{ id: "claude-opus-5", name: "Opus 5", contextTokens: 1_000_000 }]),
-      harnessView("codex", "Codex", "gpt-6", [
-        { id: "gpt-6", name: "GPT-6", contextTokens: 400_000 },
-        { id: "gpt-6-mini", name: "GPT-6 mini", contextTokens: 128_000 },
-      ]),
+      {
+        ...harnessView("mhc", "Supervisor core", "gpt-6", [
+          { id: "gpt-6", name: "GPT-6", contextTokens: 400_000 },
+          { id: "gpt-6-mini", name: "GPT-6 mini", contextTokens: 128_000 },
+        ]),
+        core: true,
+      },
     ];
-    window.localStorage.setItem(SUPERVISOR_HARNESS_STORAGE_KEY, "codex");
-    try {
-      render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" />);
-      await screen.findByTestId("chat-threads-empty");
-      expect(screen.queryByTestId("chat-harness-select")).toBeNull();
-      await waitFor(() => expect(screen.getByTestId("chat-model-label")).toHaveTextContent(/^GPT-6$/));
+    render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" />);
+    await screen.findByTestId("chat-threads-empty");
+    expect(screen.queryByTestId("chat-harness-select")).toBeNull();
+    await waitFor(() => expect(screen.getByTestId("chat-model-label")).toHaveTextContent(/^GPT-6$/));
 
-      fireEvent.click(screen.getByTestId("chat-model-chip"));
-      fireEvent.click(within(screen.getByTestId("chat-model-picker")).getByRole("button", { name: "GPT-6 mini" }));
-      fireEvent.click(screen.getByTestId("chat-access-mode"));
-      fireEvent.click(screen.getByTestId("chat-access-option-full_access"));
-      typeAndSend("ship it");
+    fireEvent.click(screen.getByTestId("chat-model-chip"));
+    fireEvent.click(within(screen.getByTestId("chat-model-picker")).getByRole("button", { name: "GPT-6 mini" }));
+    fireEvent.click(screen.getByTestId("chat-access-mode"));
+    fireEvent.click(screen.getByTestId("chat-access-option-full_access"));
+    typeAndSend("ship it");
 
-      expect(await screen.findByText("echo: ship it")).toBeInTheDocument();
-      expect(fake.calls.find((op) => op.op === "createThread")).toMatchObject({ input: { harnessId: "codex", permissionMode: "full_access" } });
-      expect(sends(fake)[0].input.modelOverride).toBe("gpt-6-mini");
-      await waitFor(() => expect(screen.getByTestId("chat-model-label")).toHaveTextContent(/^GPT-6$/));
+    expect(await screen.findByText("echo: ship it")).toBeInTheDocument();
+    expect(fake.calls.find((op) => op.op === "createThread")).toEqual({ op: "createThread", input: { permissionMode: "full_access", title: expect.any(String) } });
+    expect(sends(fake)[0].input.modelOverride).toBe("gpt-6-mini");
+    await waitFor(() => expect(screen.getByTestId("chat-model-label")).toHaveTextContent(/^GPT-6$/));
 
-      typeAndSend("again");
-      await screen.findByText("echo: again");
-      expect(sends(fake)[1].input.modelOverride).toBeUndefined();
-      expect(sends(fake)[1].input.permissionOverride).toBeUndefined();
-    } finally {
-      window.localStorage.removeItem(SUPERVISOR_HARNESS_STORAGE_KEY);
-    }
+    typeAndSend("again");
+    await screen.findByText("echo: again");
+    expect(sends(fake)[1].input.modelOverride).toBeUndefined();
+    expect(sends(fake)[1].input.permissionOverride).toBeUndefined();
   });
 
   it("sends the shown effort and the staged images with the reply, then clears them", async () => {

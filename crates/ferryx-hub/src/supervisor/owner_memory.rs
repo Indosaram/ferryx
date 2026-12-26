@@ -1,5 +1,5 @@
 //! Hub-side owner memory (supervisor parity T4): what the supervisor knows about its owner, kept
-//! as plain rows the hub writes deterministically (`supervisor_owner_memory`, 0079) and injected,
+//! as plain rows the hub writes deterministically (the owner kinds of `supervisor_memory`, 0951) and injected,
 //! fenced as untrusted, into admission, prompt decisions and conversations.
 //!
 //! Learning costs no model call unless something new needs one:
@@ -208,11 +208,11 @@ where
         source_ref
     };
     let stored = sqlx::query(
-        "INSERT INTO supervisor_owner_memory(memory_id, kind, text, source, source_ref, project_id,
-            keywords, created_at, seen_at)
+        "INSERT INTO supervisor_memory(memory_id, kind, text, source, source_ref, project_id,
+            keywords, created_at, updated_at)
          SELECT ?,?,?,?,?,?,?,?,?
           WHERE NOT EXISTS (SELECT 1 FROM hub_meta WHERE key = ?)
-         ON CONFLICT(memory_id) DO UPDATE SET seen_at = excluded.seen_at",
+         ON CONFLICT(memory_id) DO UPDATE SET updated_at = excluded.updated_at",
     )
     .bind(&id)
     .bind(item.kind.as_str())
@@ -234,11 +234,13 @@ where
 pub async fn forget(pool: &SqlitePool, id: &str) -> Result<Option<bool>, SupervisorError> {
     let key = format!("{FORGOTTEN_PREFIX}{id}");
     let mut tx = pool.begin_write().await?;
-    let removed = sqlx::query("DELETE FROM supervisor_owner_memory WHERE memory_id = ?")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
+    let removed = sqlx::query(
+        "DELETE FROM supervisor_memory WHERE memory_id = ? AND kind NOT IN ('lesson','note')",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
         > 0;
     if removed {
         sqlx::query(
@@ -273,7 +275,7 @@ pub async fn newest(
     limit: i64,
 ) -> Result<Vec<(String, String, String)>, SupervisorError> {
     Ok(sqlx::query_as(
-        "SELECT memory_id, kind, text FROM supervisor_owner_memory
+        "SELECT memory_id, kind, text FROM supervisor_memory WHERE kind NOT IN ('lesson','note')
           ORDER BY created_at DESC, memory_id LIMIT ?",
     )
     .bind(limit)
@@ -309,7 +311,7 @@ pub async fn import_engine_memory(
             };
             if let Some(id) = remember_on(&mut *tx, item, &now).await? {
                 // A paragraph the mirror already held becomes permanent too.
-                sqlx::query("UPDATE supervisor_owner_memory SET source = ? WHERE memory_id = ?")
+                sqlx::query("UPDATE supervisor_memory SET source = ? WHERE memory_id = ?")
                     .bind(SOURCE_ENGINE_IMPORT)
                     .bind(&id)
                     .execute(&mut *tx)
@@ -331,7 +333,7 @@ pub async fn import_engine_memory(
 pub async fn remember(pool: &SqlitePool, item: NewMemory<'_>) -> Result<bool, SupervisorError> {
     let id = memory_id(item.text);
     let existed: Option<i64> =
-        sqlx::query_scalar("SELECT 1 FROM supervisor_owner_memory WHERE memory_id = ?")
+        sqlx::query_scalar("SELECT 1 FROM supervisor_memory WHERE memory_id = ?")
             .bind(&id)
             .fetch_optional(pool)
             .await?;
@@ -394,14 +396,13 @@ pub async fn mirror_agent_memory(
         report.unchanged = true;
         return Ok(report);
     }
-    let before: HashSet<String> =
-        sqlx::query_scalar("SELECT memory_id FROM supervisor_owner_memory")
-            .fetch_all(pool)
-            .await?
-            .into_iter()
-            .collect();
+    let before: HashSet<String> = sqlx::query_scalar("SELECT memory_id FROM supervisor_memory")
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .collect();
     let mirrored_before: Vec<String> =
-        sqlx::query_scalar("SELECT memory_id FROM supervisor_owner_memory WHERE source = ?")
+        sqlx::query_scalar("SELECT memory_id FROM supervisor_memory WHERE source = ?")
             .bind(SOURCE_AGENT_MEMORY)
             .fetch_all(pool)
             .await?;
@@ -426,7 +427,7 @@ pub async fn mirror_agent_memory(
         }
     }
     for id in mirrored_before.iter().filter(|id| !kept.contains(*id)) {
-        sqlx::query("DELETE FROM supervisor_owner_memory WHERE memory_id = ? AND source = ?")
+        sqlx::query("DELETE FROM supervisor_memory WHERE memory_id = ? AND source = ?")
             .bind(id)
             .bind(SOURCE_AGENT_MEMORY)
             .execute(&mut *tx)
@@ -473,7 +474,8 @@ pub async fn relevant(
         return Ok(Vec::new());
     }
     let rows: Vec<(String, String, String, String, Option<String>, String)> = sqlx::query_as(
-        "SELECT memory_id, kind, text, keywords, project_id, seen_at FROM supervisor_owner_memory",
+        "SELECT memory_id, kind, text, keywords, project_id, updated_at FROM supervisor_memory
+          WHERE kind NOT IN ('lesson','note')",
     )
     .fetch_all(pool)
     .await?;
@@ -557,7 +559,7 @@ async fn note_injected(pool: &SqlitePool, lines: &[MemoryLine]) {
     let now = now_rfc3339();
     for line in lines {
         if let Err(error) = sqlx::query(
-            "UPDATE supervisor_owner_memory SET injected = injected + 1, last_injected_at = ?
+            "UPDATE supervisor_memory SET injected = injected + 1, last_injected_at = ?
               WHERE memory_id = ?",
         )
         .bind(&now)
@@ -882,12 +884,11 @@ pub async fn digest_if_due(
                         source_ref: &source_id,
                         project_id: None,
                     };
-                    let existed: Option<i64> = sqlx::query_scalar(
-                        "SELECT 1 FROM supervisor_owner_memory WHERE memory_id = ?",
-                    )
-                    .bind(memory_id(&text))
-                    .fetch_optional(pool)
-                    .await?;
+                    let existed: Option<i64> =
+                        sqlx::query_scalar("SELECT 1 FROM supervisor_memory WHERE memory_id = ?")
+                            .bind(memory_id(&text))
+                            .fetch_optional(pool)
+                            .await?;
                     if remember_on(pool, item, &stamp).await?.is_some() && existed.is_none() {
                         report.stored += 1;
                     }
@@ -921,7 +922,8 @@ pub async fn list(
     limit: i64,
 ) -> Result<Vec<(String, String, String)>, SupervisorError> {
     Ok(sqlx::query_as(
-        "SELECT kind, text, source_ref FROM supervisor_owner_memory ORDER BY text LIMIT ?",
+        "SELECT kind, text, source_ref FROM supervisor_memory
+          WHERE kind NOT IN ('lesson','note') ORDER BY text LIMIT ?",
     )
     .bind(limit)
     .fetch_all(pool)
@@ -940,7 +942,8 @@ pub async fn digest_now(
 /// last digest.
 pub async fn summary(pool: &SqlitePool) -> Result<Value, SupervisorError> {
     let kinds: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT kind, COUNT(*) FROM supervisor_owner_memory GROUP BY kind ORDER BY kind",
+        "SELECT kind, COUNT(*) FROM supervisor_memory
+          WHERE kind NOT IN ('lesson','note') GROUP BY kind ORDER BY kind",
     )
     .fetch_all(pool)
     .await?;

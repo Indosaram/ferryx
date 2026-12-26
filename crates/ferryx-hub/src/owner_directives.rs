@@ -2984,7 +2984,7 @@ INSTRUCTION: Never handle credit card details directly.\n";
         // Nothing else was written next to it, and no memory note was taken.
         let siblings: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap().collect();
         assert_eq!(siblings.len(), 1);
-        let notes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+        let notes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_memory")
             .fetch_one(&pool)
             .await
             .unwrap();
@@ -3062,7 +3062,7 @@ INSTRUCTION: Never handle credit card details directly.\n";
             "{}",
             outcome.reply
         );
-        let notes: Vec<String> = sqlx::query_scalar("SELECT content FROM memories")
+        let notes: Vec<String> = sqlx::query_scalar("SELECT text FROM supervisor_memory")
             .fetch_all(&pool)
             .await
             .unwrap();

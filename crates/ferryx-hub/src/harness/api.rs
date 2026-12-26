@@ -218,13 +218,11 @@ mod tests {
         assert_eq!(deleted.status(), StatusCode::CONFLICT);
         assert_eq!(json_of(deleted).await["code"], holder::SUPERVISOR_STANDBY);
 
-        let ids: Vec<_> = list_harnesses(&pool)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|h| h.id)
-            .collect();
-        assert_eq!(ids, vec!["kept".to_owned()]);
+        let written = |id: &'static str| {
+            let pool = pool.clone();
+            async move { get_harness(&pool, id).await.unwrap().is_some() }
+        };
+        assert!(written("kept").await && !written("new").await);
 
         let holder_gate: holder::HolderGate = Arc::new(|| true);
         let deleted = holder::scope(
@@ -234,6 +232,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(deleted.status(), StatusCode::OK);
-        assert!(list_harnesses(&pool).await.unwrap().is_empty());
+        assert!(!written("kept").await);
     }
 }

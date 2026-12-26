@@ -474,11 +474,10 @@ async fn an_owner_message_from_the_desktop_is_learned_once_with_its_provenance()
         "no engine turn per owner message"
     );
     // A stated preference is owner memory at once, before any digest.
-    let stored: Vec<(String, String)> =
-        sqlx::query_as("SELECT kind, text FROM supervisor_owner_memory")
-            .fetch_all(&fixture.pool)
-            .await
-            .unwrap();
+    let stored: Vec<(String, String)> = sqlx::query_as("SELECT kind, text FROM supervisor_memory")
+        .fetch_all(&fixture.pool)
+        .await
+        .unwrap();
     assert_eq!(
         stored,
         [(

@@ -202,5 +202,6 @@ pub(super) async fn owner_turn(pool: &SqlitePool, event: &Value, engine: &Engine
         turn.unavailable(&request).await;
         return None;
     };
-    Some(turn.answer(&request, conversation.as_ref(), None).await)
+    let outcome = turn.answer(&request, conversation.as_ref(), None).await;
+    Some(outcome.ended)
 }

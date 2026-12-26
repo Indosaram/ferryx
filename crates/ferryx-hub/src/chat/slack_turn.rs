@@ -967,7 +967,7 @@ async fn status(turn: &SessionTurn, name: &str, add: bool) {
 type StatusDriver = Arc<tokio::sync::Mutex<Option<super::turn_status::StatusMessage>>>;
 
 /// The reason a status message closes with when the owner stopped the turn.
-const STOPPED_REASON: &str = "stopped by the owner";
+pub(crate) const STOPPED_REASON: &str = "stopped by the owner";
 
 /// omo's status message for the owner's long turns: posted and edited on its interval while
 /// the turn runs, closed by [`TurnStatus::finish`]. Shared by the omo and supervisor turns.

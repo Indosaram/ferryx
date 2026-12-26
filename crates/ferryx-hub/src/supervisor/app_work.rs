@@ -187,9 +187,6 @@ struct AppTurn {
     /// What the turn's work tools did so far.
     record: TurnRecord,
     origin: TurnOrigin,
-    /// What the hub did after the model's reply ([`WorkToolHandler::finish_turn`]), so that reply
-    /// cannot tell it.
-    unseen: TurnRecord,
 }
 
 #[derive(Default)]
@@ -593,9 +590,6 @@ impl AppWorkTools {
         };
         if let Some(outcome) = &outcome {
             turns.push_outcome(Some(turn), outcome);
-            if let Some(live) = turns.lock().live.get_mut(&turn) {
-                live.unseen.outcomes.push(outcome.clone());
-            }
         }
         Ok(())
     }
@@ -763,12 +757,11 @@ impl WorkToolHandler for AppWorkTools {
         }
         if let Err(rejection) = self.finish_answer(turn).await {
             tracing::warn!(code = %rejection.code, message = %rejection.message, "an answered question was not finished");
-            if let Some(live) = turns.lock().live.get_mut(&turn) {
-                live.unseen.rejected.push(rejection.code.clone());
-                if !live.record.rejected.contains(&rejection.code) {
-                    live.record.rejected.push(rejection.code);
+            turns.update(Some(turn), |record| {
+                if !record.rejected.contains(&rejection.code) {
+                    record.rejected.push(rejection.code);
                 }
-            }
+            });
         }
     }
 }

@@ -832,7 +832,8 @@ async fn admission_and_correction_record_distinct_turns_without_recounting_lesso
             .await
             .unwrap();
     let injected: Vec<String> = sqlx::query_scalar(
-        "SELECT lesson_id FROM lesson_turn_injections WHERE turn_ref = ? ORDER BY lesson_id",
+        "SELECT memory_id FROM supervisor_memory_injections
+          WHERE subject_ref = 'turn:' || ? ORDER BY memory_id",
     )
     .bind(&first)
     .fetch_all(&pool)
@@ -859,14 +860,15 @@ async fn admission_and_correction_record_distinct_turns_without_recounting_lesso
     assert_eq!(correction.len(), 1);
     assert_ne!(correction[0].request_id, first);
     let second: Vec<String> = sqlx::query_scalar(
-        "SELECT lesson_id FROM lesson_turn_injections WHERE turn_ref = ? ORDER BY lesson_id",
+        "SELECT memory_id FROM supervisor_memory_injections
+          WHERE subject_ref = 'turn:' || ? ORDER BY memory_id",
     )
     .bind(&correction[0].request_id)
     .fetch_all(&pool)
     .await
     .unwrap();
     assert_eq!(second, ids);
-    let counts: Vec<i64> = sqlx::query_scalar("SELECT injected FROM supervisor_lessons")
+    let counts: Vec<i64> = sqlx::query_scalar("SELECT injected FROM supervisor_memory")
         .fetch_all(&pool)
         .await
         .unwrap();
@@ -931,7 +933,7 @@ async fn a_correction_ranks_lessons_by_its_instruction_before_newer_unrelated_le
         .unwrap()
         .unwrap();
         sqlx::query(
-            "UPDATE supervisor_lessons SET created_at = ?, last_injected_at = ? WHERE id = ?",
+            "UPDATE supervisor_memory SET created_at = ?, last_injected_at = ? WHERE memory_id = ?",
         )
         .bind(created_at)
         .bind(Utc::now().to_rfc3339())
@@ -970,7 +972,8 @@ async fn a_correction_ranks_lessons_by_its_instruction_before_newer_unrelated_le
     let mut expected = vec![ids[0].clone(), ids[2].clone()];
     expected.sort();
     let injected: Vec<String> = sqlx::query_scalar(
-        "SELECT lesson_id FROM lesson_turn_injections WHERE turn_ref = ? ORDER BY lesson_id",
+        "SELECT memory_id FROM supervisor_memory_injections
+          WHERE subject_ref = 'turn:' || ? ORDER BY memory_id",
     )
     .bind(&correction[0].request_id)
     .fetch_all(&pool)
@@ -3361,8 +3364,8 @@ async fn assert_settling_turn_outcome(completed: bool) {
         }
     );
     let rows: Vec<(String,)> = sqlx::query_as(
-        "SELECT i.outcome FROM lesson_turn_injections i
-         JOIN supervisor_dispatches d ON d.request_id = i.turn_ref
+        "SELECT i.outcome FROM supervisor_memory_injections i
+         JOIN supervisor_dispatches d ON 'turn:' || d.request_id = i.subject_ref
          WHERE d.goal_id = ? ORDER BY d.id",
     )
     .bind(&goal)
@@ -3371,8 +3374,8 @@ async fn assert_settling_turn_outcome(completed: bool) {
     .unwrap();
     assert_eq!(rows, vec![("neutral".into(),), (expected.into(),)]);
     let other_settled: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM lesson_turn_injections i
-         JOIN supervisor_dispatches d ON d.request_id = i.turn_ref
+        "SELECT COUNT(*) FROM supervisor_memory_injections i
+         JOIN supervisor_dispatches d ON 'turn:' || d.request_id = i.subject_ref
          WHERE d.goal_id = ? AND i.settled_at IS NOT NULL",
     )
     .bind(&other)
@@ -3381,7 +3384,7 @@ async fn assert_settling_turn_outcome(completed: bool) {
     .unwrap();
     assert_eq!(other_settled, 0);
     let rollup: (String, i64) = sqlx::query_as(
-        "SELECT outcome, COUNT(*) FROM lesson_injections
+        "SELECT outcome, COUNT(*) FROM supervisor_memory_injections
          WHERE subject_ref = ? AND settled_at IS NOT NULL",
     )
     .bind(format!("goal:{goal}"))
@@ -3390,7 +3393,7 @@ async fn assert_settling_turn_outcome(completed: bool) {
     .unwrap();
     assert_eq!(rollup, (expected.into(), 1));
     let counts: (i64, i64) =
-        sqlx::query_as("SELECT helped, hurt FROM supervisor_lessons WHERE id = ?")
+        sqlx::query_as("SELECT helped, hurt FROM supervisor_memory WHERE memory_id = ?")
             .bind(&lesson.id)
             .fetch_one(&pool)
             .await
@@ -3402,7 +3405,7 @@ async fn assert_settling_turn_outcome(completed: bool) {
         .await
         .unwrap();
     let after: (i64, i64) =
-        sqlx::query_as("SELECT helped, hurt FROM supervisor_lessons WHERE id = ?")
+        sqlx::query_as("SELECT helped, hurt FROM supervisor_memory WHERE memory_id = ?")
             .bind(&lesson.id)
             .fetch_one(&pool)
             .await

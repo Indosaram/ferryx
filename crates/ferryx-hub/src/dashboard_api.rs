@@ -1697,7 +1697,7 @@ pub async fn status(State(state): State<HttpState>) -> Json<Value> {
     let sessions = count(&state.pool, "SELECT COUNT(*) FROM sessions").await;
     let jobs = count(&state.pool, "SELECT COUNT(*) FROM scheduled_jobs").await;
     let messages = count(&state.pool, "SELECT COUNT(*) FROM messages").await;
-    let memories = count(&state.pool, "SELECT COUNT(*) FROM memories").await;
+    let memories = count(&state.pool, "SELECT COUNT(*) FROM supervisor_memory").await;
     let pending = count(
         &state.pool,
         "SELECT COUNT(*) FROM action_proposals WHERE state = 'pending'",
@@ -1771,15 +1771,28 @@ pub async fn health(State(state): State<HttpState>) -> Json<Value> {
     }))
 }
 
+/// `(memory_id, kind, session_key, text, metadata_json, created_at, updated_at)`.
+type MemoryRow = (
+    String,
+    String,
+    Option<String>,
+    String,
+    String,
+    String,
+    String,
+);
+
+/// Everything the supervisor remembers: owner memory, lessons and session notes.
 pub async fn memory(
     State(state): State<HttpState>,
     Query(query): Query<PageQuery>,
 ) -> ApiResult<Json<Value>> {
     let (page, per_page, offset) = query.values();
     let pattern = query.pattern();
-    let rows: Vec<(String, String, String, String, String, String)> = sqlx::query_as(
-        "SELECT id, session_key, content, metadata_json, created_at, updated_at FROM memories
-         WHERE ?1 IS NULL OR content LIKE ?1 ESCAPE '\\' OR session_key LIKE ?1 ESCAPE '\\'
+    let rows: Vec<MemoryRow> = sqlx::query_as(
+        "SELECT memory_id, kind, session_key, text, metadata_json, created_at, updated_at
+           FROM supervisor_memory
+         WHERE ?1 IS NULL OR text LIKE ?1 ESCAPE '\\' OR session_key LIKE ?1 ESCAPE '\\'
          ORDER BY updated_at DESC LIMIT ?2 OFFSET ?3",
     )
     .bind(&pattern)
@@ -1788,16 +1801,17 @@ pub async fn memory(
     .fetch_all(&state.pool)
     .await?;
     let total: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM memories WHERE ?1 IS NULL OR content LIKE ?1 ESCAPE '\\' OR session_key LIKE ?1 ESCAPE '\\'",
+        "SELECT COUNT(*) FROM supervisor_memory
+         WHERE ?1 IS NULL OR text LIKE ?1 ESCAPE '\\' OR session_key LIKE ?1 ESCAPE '\\'",
     )
     .bind(&pattern)
     .fetch_one(&state.pool)
     .await?;
     let items: Vec<Value> = rows
         .into_iter()
-        .map(|(id, key, content, metadata, created, updated)| {
+        .map(|(id, kind, key, content, metadata, created, updated)| {
             json!({
-                "id": id, "session_key": key, "content": content,
+                "id": id, "kind": kind, "session_key": key, "content": content,
                 "metadata": serde_json::from_str::<Value>(&metadata).unwrap_or_else(|_| json!({})),
                 "created_at": created, "updated_at": updated,
             })

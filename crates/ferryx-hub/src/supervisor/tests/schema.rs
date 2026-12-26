@@ -227,6 +227,16 @@ async fn admission_rows(pool: &SqlitePool) -> [i64; 7] {
 }
 
 /// Row count of every table except the migration ledger.
+/// Tables 0951 moved into `supervisor_memory` and `supervisor_memory_injections`; the rows are
+/// followed by `one_memory_store_keeps_every_row`.
+const MERGED_INTO_ONE_MEMORY: [&str; 5] = [
+    "lesson_injections",
+    "lesson_turn_injections",
+    "memories",
+    "supervisor_lessons",
+    "supervisor_owner_memory",
+];
+
 async fn row_counts(pool: &SqlitePool) -> BTreeMap<String, i64> {
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name <> '_sqlx_migrations'
@@ -329,6 +339,9 @@ async fn an_old_schema_upgrades_keeping_every_row_and_scheduling_nothing() {
 
     let after = row_counts(&pool).await;
     for (table, rows) in &before {
+        if MERGED_INTO_ONE_MEMORY.contains(&table.as_str()) {
+            continue;
+        }
         assert_eq!(after.get(table), Some(rows), "{table} lost or gained rows");
     }
     for table in SUPERVISOR_TABLES {
@@ -3585,6 +3598,9 @@ async fn telegram_and_system_adapters_widen_keeping_every_row_id_and_sequence() 
     }
     let counts_after = row_counts(pool).await;
     for (table, rows) in &counts_before {
+        if MERGED_INTO_ONE_MEMORY.contains(&table.as_str()) {
+            continue;
+        }
         assert_eq!(
             counts_after.get(table),
             Some(rows),
@@ -3806,6 +3822,58 @@ async fn open_harness_kinds_keep_the_saved_agents_and_take_a_new_one() {
 }
 
 #[tokio::test]
+async fn app_chats_move_to_the_core_and_keep_what_the_owner_wired_elsewhere() {
+    let pool = bare_memory_pool().await;
+    Migrator::new(SchemaUpTo(949))
+        .await
+        .unwrap()
+        .run(&pool)
+        .await
+        .unwrap();
+    let rows = [
+        "INSERT INTO supervisor_harnesses(id, name, kind, command, created_at, updated_at)
+         VALUES('mhc', 'Mine', 'codex', 'codex', 't1', 't1'),
+               ('script', 'Script', 'custom', 'sh', 't1', 't1')",
+        "INSERT INTO supervisor_chat_threads(thread_id, parent_thread_id, title, host_id,
+                harness_id, model_override, created_at, updated_at)
+         VALUES('app', NULL, 'App', 'h', 'mhc', 'gpt-6', 't1', 't1'),
+               ('child', 'app', 'Child', 'h', 'mhc', 'gpt-6', 't1', 't1'),
+               ('own', NULL, 'Own', 'h', 'script', NULL, 't1', 't1'),
+               ('hooked', NULL, 'Hooked', 'h', 'mhc', 'gpt-6', 't1', 't1')",
+        "INSERT INTO inbound_webhooks(id, name, secret_ciphertext, provider, target_kind,
+                target_id, created_at)
+         VALUES('hook', 'Hook', x'00', 'generic', 'supervisor_thread', 'hooked', 't1')",
+    ];
+    for row in rows {
+        sqlx::query(row).execute(&pool).await.unwrap();
+    }
+
+    crate::storage::migrate(&pool).await.unwrap();
+
+    let threads: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT thread_id, harness_id, model_override FROM supervisor_chat_threads
+         ORDER BY thread_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let row = |id: &str, harness: &str, model: Option<&str>| {
+        (id.to_owned(), harness.to_owned(), model.map(str::to_owned))
+    };
+    assert_eq!(
+        threads,
+        [
+            row("app", "supervisor-core", None),
+            row("child", "mhc", Some("gpt-6")),
+            row("hooked", "mhc", Some("gpt-6")),
+            row("own", "script", None),
+        ]
+    );
+    let core = crate::harness::core_harness(&pool).await.unwrap();
+    assert!(core.enabled && core.id == "supervisor-core");
+}
+
+#[tokio::test]
 async fn open_channel_providers_keep_every_row_and_need_no_list_for_a_new_messenger() {
     let fixture = filled_hub(947).await;
     let pool = &fixture.pool;
@@ -3818,7 +3886,12 @@ async fn open_channel_providers_keep_every_row_and_need_no_list_for_a_new_messen
     let sequences_before = sequences(pool).await;
     let objects_before = schema_objects(pool).await;
 
-    crate::storage::migrate(pool).await.unwrap();
+    Migrator::new(SchemaUpTo(948))
+        .await
+        .unwrap()
+        .run(pool)
+        .await
+        .unwrap();
 
     for (table, key) in REBUILT_0074 {
         assert_eq!(
@@ -4097,4 +4170,109 @@ async fn all_migrations_preserve_critical_invariants() {
         mem_fk_violations.is_empty(),
         "memory store PRAGMA foreign_key_check violations: {mem_fk_violations:?}"
     );
+}
+
+/// A hub at the last schema with separate memory tables keeps every memory: ids, text, counters,
+/// dates, and which work each lesson went into.
+#[tokio::test]
+async fn one_memory_store_keeps_every_row() {
+    let pool = bare_memory_pool().await;
+    Migrator::new(SchemaUpTo(944))
+        .await
+        .unwrap()
+        .run(&pool)
+        .await
+        .unwrap();
+    let sha = crate::usage::sha256_hex("Prefers Bun");
+    let owner = format!(
+        "INSERT INTO supervisor_owner_memory(memory_id, kind, text, source, source_ref, project_id,
+                keywords, injected, last_injected_at, created_at, seen_at)
+         VALUES('{sha}', 'preference', 'Prefers Bun', 'owner', 'slack:C1/1', 'p-1',
+                'bun prefers', 3, 't3', 't1', 't2')"
+    );
+    for sql in [
+        owner.as_str(),
+        "INSERT INTO supervisor_lessons(id, domain, project, rule, rationale, keywords,
+                source_goal, evidence_ref, state, pinned, injected, helped, hurt,
+                last_injected_at, created_at, updated_at)
+         VALUES('l-1', 'goal', 'p-1', 'run verify.sh', 'it caught a bug', 'verify', 'g-0',
+                'goal:g-1', 'effective', 1, 5, 4, 1, 't3', 't1', 't2')",
+        "INSERT INTO lesson_injections(lesson_id, subject_ref, injected_at, outcome, settled_at)
+         VALUES('l-1', 'goal:g-1', 't1', 'helped', 't2')",
+        "INSERT INTO lesson_turn_injections(turn_ref, lesson_id, injected_at)
+         VALUES('request-1', 'l-1', 't1')",
+        "INSERT INTO memories(id, session_key, content, metadata_json, created_at, updated_at)
+         VALUES('n-1', 'slack:C1:1', 'a scratch note', '{\"a\":1}', 't1', 't2')",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+
+    crate::storage::migrate(&pool).await.unwrap();
+
+    type Row = (String, String, String, String, String, String, String);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT memory_id, kind, text, source_ref, metadata_json, created_at, updated_at
+           FROM supervisor_memory ORDER BY kind",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let row = |id: &str, kind: &str, text: &str, source: &str, metadata: &str| -> Row {
+        let [id, kind, text, source, metadata, created, updated] =
+            [id, kind, text, source, metadata, "t1", "t2"].map(str::to_owned);
+        (id, kind, text, source, metadata, created, updated)
+    };
+    assert_eq!(
+        rows,
+        [
+            row(
+                "l-1",
+                "lesson",
+                "run verify.sh",
+                "goal:g-1",
+                r#"{"sourceGoal":"g-0"}"#
+            ),
+            row("n-1", "note", "a scratch note", "slack:C1:1", r#"{"a":1}"#),
+            row(&sha, "preference", "Prefers Bun", "slack:C1/1", "{}"),
+        ]
+    );
+    let lesson = crate::supervisor::lessons::get(&pool, "l-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            lesson.project.as_str(),
+            lesson.pinned,
+            lesson.injected,
+            lesson.helped,
+            lesson.hurt
+        ),
+        ("p-1", true, 5, 4, 1)
+    );
+    let injected: (i64, String, String) = sqlx::query_as(
+        "SELECT injected, last_injected_at, project_id FROM supervisor_memory
+          WHERE kind = 'preference'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(injected, (3, "t3".to_owned(), "p-1".to_owned()));
+    let ledger: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT subject_ref, outcome FROM supervisor_memory_injections ORDER BY subject_ref",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        ledger,
+        [
+            ("goal:g-1".to_owned(), Some("helped".to_owned())),
+            ("turn:request-1".to_owned(), None),
+        ]
+    );
+    let remaining = row_counts(&pool).await;
+    for table in MERGED_INTO_ONE_MEMORY {
+        assert!(!remaining.contains_key(table), "{table} is gone");
+    }
 }

@@ -6,9 +6,10 @@ use tokio::sync::{mpsc, watch};
 
 use super::{
     core_stopped, paragraph_gap, prompt_with_context, record_tool_call_event, unattended_preset,
-    wait_generation_cancel, CliExecutionOutcome, HarnessStreamEvent, HarnessTurnRequest,
-    Unattendee,
+    wait_generation_cancel, CliExecutionOutcome, HarnessKind, HarnessStreamEvent,
+    HarnessTurnRequest, PermissionMode, Unattendee,
 };
+use crate::chat::owner_turn::{self, Place};
 use crate::error::{HubError, Result};
 use crate::supervisor::app_work::{AppTurnGuard, OwnerChannel};
 use crate::supervisor::core_agent::{self, SupervisorCore, TurnRequest};
@@ -96,17 +97,33 @@ pub(super) async fn execute(
         channel_key: channel_key.clone(),
     };
     let runtime = core.runtime();
-    let guard = AppTurnGuard::begin_on(
-        runtime.turns(),
-        OwnerChannel {
-            channel_key: std::borrow::Cow::Owned(channel_key),
-            adapter: crate::supervisor::ChannelProvider::DESKTOP,
-            owner_authored: !req.tainted,
-        },
-        req.request_id.as_deref().unwrap_or(&req.turn_id),
-        &req.prompt,
-    );
-    let message = prompt_with_context(req.system_context.as_deref(), &req.prompt);
+    let pool = core.pool();
+    let owner = owner_turn::owner_principal(pool).await;
+    let place = owner.as_deref().map(|owner| Place {
+        owner,
+        adapter: crate::supervisor::ChannelProvider::DESKTOP,
+        conversation_id: &channel_key,
+        channel_id: &req.thread_id,
+        thread_id: None,
+        reply_thread: None,
+    });
+    // Every chat is its own channel, so the owner's words there answer what it last asked.
+    let channel = OwnerChannel {
+        channel_key: std::borrow::Cow::Owned(channel_key.clone()),
+        adapter: crate::supervisor::ChannelProvider::DESKTOP,
+        owner_authored: !req.tainted,
+    };
+    let request_id = req.request_id.as_deref().unwrap_or(&req.turn_id);
+    let answer = match &place {
+        Some(place) if !req.tainted => {
+            let actor = channel.actor(place.owner, request_id, &req.prompt);
+            owner_turn::take_answer(pool, place, &actor, None, true).await
+        }
+        _ => None,
+    };
+    let guard = AppTurnGuard::begin_on(runtime.turns(), channel, request_id, &req.prompt);
+    let said = answer.as_deref().unwrap_or(&req.prompt);
+    let message = prompt_with_context(req.system_context.as_deref(), said);
     let (events, mut received) = mpsc::channel(EVENT_BUFFER);
     let mut request = TurnRequest::new(message);
     request.request_id = req.request_id.clone();
@@ -115,6 +132,13 @@ pub(super) async fn execute(
         let harness = core.settings().await?.core.harness;
         let preset = unattended_preset(&harness, Unattendee::Guest).map_err(HubError::message)?;
         request.permission = Some(preset.to_owned());
+    } else if let Some(mode) = req
+        .permission_override
+        .filter(|mode| *mode != PermissionMode::Supervised)
+    {
+        // The core's own limits are the supervised mode; the owner chose another for this chat.
+        let harness = HarnessKind::parse(&core.settings().await?.core.harness)?;
+        request.permission = harness.preset(mode);
     }
     request.cwd = req.workspace_path.clone();
     request.effort = req.effort_override.clone();
@@ -154,19 +178,27 @@ pub(super) async fn execute(
             }
         }
     };
-    // What the hub did with the message after the model's words is part of the reply.
-    let reply = reply.map(|reply| reply.map(|reply| guard.with_unseen(reply.shown())));
+    let record = guard.record();
     drop(guard);
     while let Ok(event) = received.try_recv() {
         forward.take(event);
     }
     let tool_calls = forward.tool_calls();
     match reply {
-        Some(Ok(reply)) if !cancelled => Ok(CliExecutionOutcome::Completed {
-            reply,
-            exit_code: 0,
-            tool_calls,
-        }),
+        Some(Ok(reply)) if !cancelled => {
+            let reply = match &place {
+                Some(place) => owner_turn::conclude(pool, place, reply, record, |text| text)
+                    .await
+                    .map_err(HubError::message)?
+                    .stored(),
+                None => reply.shown(),
+            };
+            Ok(CliExecutionOutcome::Completed {
+                reply,
+                exit_code: 0,
+                tool_calls,
+            })
+        }
         Some(Err(error)) if !cancelled => Err(error),
         _ => Ok(CliExecutionOutcome::Cancelled {
             partial_reply: forward.text,

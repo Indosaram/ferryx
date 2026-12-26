@@ -223,7 +223,8 @@ const ENGINE_RESTARTED_PREFIX_KO: &str = "엔진이 재시작되어 작업이 �
 pub(crate) const ENGINE_RESTARTED_PREFIX_EN: &str = "The engine restarted and interrupted the work";
 
 /// The owner-facing line for a turn that failed with no automatic resume left (the raw error
-/// stays in the logs). It never asks the owner to resend.
+/// stays in the logs). It never asks the owner to resend. A refusal of the supervisor core is
+/// written for the owner, so he also reads what is missing and where to set it.
 pub fn owner_failure_text(error: &str) -> String {
     for prefix in [ENGINE_RESTARTED_PREFIX_KO, ENGINE_RESTARTED_PREFIX_EN] {
         if let Some(pos) = error.find(prefix) {
@@ -231,10 +232,20 @@ pub fn owner_failure_text(error: &str) -> String {
         }
     }
     let reason = owner_failure_reason(error);
-    if crate::locale::current().is_korean() {
+    let line = if crate::locale::current().is_korean() {
         format!("⚠️ 응답을 만들지 못했어요 ({reason}). 원인은 hub 로그에 남겼어요.")
     } else {
         format!("⚠️ I couldn't produce an answer ({reason}). The cause is in the hub log.")
+    };
+    match error.split_once(':') {
+        Some((code, detail))
+            if code.starts_with("CORE_")
+                && code.chars().all(|c| c.is_ascii_uppercase() || c == '_')
+                && !detail.trim().is_empty() =>
+        {
+            format!("{line}\n{}", detail.trim())
+        }
+        _ => line,
     }
 }
 

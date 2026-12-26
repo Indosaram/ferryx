@@ -28,7 +28,7 @@ use sqlx::SqlitePool;
 
 use super::owner_turn::Conversation;
 use super::slack_turn::{Admitted, SlackTurnConfig};
-use super::{discord_supervisor, fence, owner_turn, router, slack_turn, transcript, turns};
+use super::{discord_supervisor, fence, owner_turn, router, slack_turn, transcript};
 use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::ChannelProvider;
 
@@ -39,9 +39,6 @@ mod routing;
 pub use ingress::*;
 pub use reply_text::*;
 pub use routing::*;
-
-/// The error a supervisor conversation turn ends with when `/omo-stop` interrupts it.
-const STOPPED: &str = "supervisor turn stopped by /omo-stop";
 
 /// The owner's Slack message a profile routes to a lane pane:
 /// it keeps its routing (it is addressed to that lane), and the owner still gets a read

@@ -171,7 +171,7 @@ async fn an_owner_dm_is_a_supervisor_turn_answered_in_the_dm_with_its_obligation
 }
 
 #[tokio::test]
-async fn a_failed_turn_tells_the_owner_its_code_in_the_same_channel() {
+async fn a_failed_turn_tells_the_owner_so_in_the_same_channel() {
     let pool = owner_pool().await;
     let (handled, posted, _) = run(
         &pool,
@@ -184,7 +184,8 @@ async fn a_failed_turn_tells_the_owner_its_code_in_the_same_channel() {
     assert_eq!(handled, Handled::Conversed { posted: true });
     assert_eq!(posted.len(), 1);
     assert_eq!(posted[0].0, "901");
-    assert!(posted[0].1.contains("MHC_ENGINE_EXITED"), "{posted:?}");
+    let notice = crate::chat::turn_outcome::owner_failure_text("MHC_ENGINE_EXITED: gone");
+    assert!(posted[0].1.starts_with(&notice), "{posted:?}");
     assert!(
         !posted[0].1.contains("gone"),
         "the raw engine error never reaches the owner"

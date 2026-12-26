@@ -202,7 +202,6 @@ impl AppTurnGuard {
                 mentions: Vec::new(),
                 record: TurnRecord::default(),
                 origin: TurnOrigin::default(),
-                unseen: TurnRecord::default(),
             },
         )
     }
@@ -236,7 +235,6 @@ impl AppTurnGuard {
                 mentions,
                 record: TurnRecord::default(),
                 origin: TurnOrigin::default(),
-                unseen: TurnRecord::default(),
             },
         )
     }
@@ -266,23 +264,6 @@ impl AppTurnGuard {
             .unwrap_or_default()
     }
 
-    /// `reply` with what the hub did after the model wrote it ([`WorkToolHandler::finish_turn`]):
-    /// the goal it started, the question it asks or why it was refused. For a surface that shows
-    /// the model's text alone.
-    pub(crate) fn with_unseen(&self, reply: String) -> String {
-        let unseen = self
-            .turns
-            .lock()
-            .live
-            .get(&self.token)
-            .map(|turn| turn.unseen.clone())
-            .unwrap_or_default();
-        if !unseen.submit_attempted() {
-            return reply;
-        }
-        crate::chat::owner_reply::render_reply(&reply, &unseen)
-    }
-
     /// [`Self::begin_bound`] for a conversation with a [`TurnOrigin`].
     pub(crate) fn begin_from(
         turns: &Arc<TurnRegistry>,
@@ -304,7 +285,6 @@ impl AppTurnGuard {
                 mentions: Vec::new(),
                 record: TurnRecord::default(),
                 origin,
-                unseen: TurnRecord::default(),
             },
         )
     }

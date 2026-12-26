@@ -57,7 +57,7 @@ import {
   type ThreadDetail,
   type TurnAttachment,
 } from "../../lib/supervisorChatTypes";
-import { readModelFavorites, readSupervisorHarnessId, resolveSupervisorHarness, writeModelFavorites } from "../../lib/supervisorHarnessSetting";
+import { readModelFavorites, writeModelFavorites } from "../../lib/supervisorModelFavorites";
 import { elapsedLabel } from "../../lib/supervisorPanel/timeFormat";
 import { chatDensityClasses, ChatDensityProvider } from "../../remote/chat/ChatDensityContext";
 import { isImageFile } from "../../remote/chat/composer/composerLimits";
@@ -866,7 +866,7 @@ export function SupervisorChatSurface({
     }
   };
 
-  const defaultHarness = resolveSupervisorHarness(harnesses, readSupervisorHarnessId());
+  const defaultHarness = harnesses.find((harness) => harness.core) ?? null;
   const threadHarness =
     selectedId === null ? defaultHarness : detail ? (harnesses.find((harness) => harness.id === detail.thread.harnessId) ?? null) : null;
   const threadAccess = selectedId === null ? defaultHarness?.permissionMode : detail?.thread.permissionMode;
@@ -920,11 +920,9 @@ export function SupervisorChatSurface({
     if (creating || readOnly || holderUnavailableReason) return null;
     setCreating(true);
     setCreateError(null);
-    const harnessId = resolveSupervisorHarness(harnesses, readSupervisorHarnessId())?.id;
     const permissionMode = accessByThread[NEW_THREAD_KEY];
     const result = await client.createThread({
       ...(projectBinding ? { projectBinding } : {}),
-      ...(harnessId ? { harnessId } : {}),
       ...(permissionMode ? { permissionMode } : {}),
       ...(title ? { title } : {}),
     });
