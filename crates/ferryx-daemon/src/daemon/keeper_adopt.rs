@@ -523,8 +523,7 @@ mod tests {
             if let Some(path) = std::env::var_os("FERRYX_PTY_KEEPER_BIN") {
                 return PathBuf::from(path);
             }
-            let crate_dir =
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/ferryx-ptykeeper");
+            let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ferryx-ptykeeper");
             let output = Command::new(env!("CARGO"))
                 .args([
                     "build",

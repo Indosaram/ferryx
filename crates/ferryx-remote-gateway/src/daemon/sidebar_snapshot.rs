@@ -156,7 +156,7 @@ impl SidebarSnapshotStore {
             .as_deref()
             .is_some_and(|prior| same_structure(prior, &model));
         if needs_persist {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             self.probe("publishPersist")?;
             write_private_bytes(&self.path, &serialized)?;
         }
@@ -218,7 +218,7 @@ impl SidebarSnapshotStore {
         drop(presence);
         let result = (|| {
             if let Some(model) = invalidated? {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 self.probe("dropLivePersist")?;
                 let serialized = serde_json::to_vec(&*model).map_err(std::io::Error::from)?;
                 write_private_bytes(&self.path, &serialized)?;
