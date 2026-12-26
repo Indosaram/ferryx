@@ -21,18 +21,15 @@ use serde_json::{json, Value};
 
 use super::broker_host::VaultBrokerError;
 use super::device_sync::{
-    apply_device_introduction_with_lock, apply_sync_batch, approve_device_join_with_sink,
-    auto_enroll_device_with_lock, build_device_introduction, build_sync_batches,
+    apply_device_introduction_with_lock, apply_sync_batch_with_sink, approve_device_join_with_sink,
+    auto_enroll_device_with_lock, build_device_introduction_for_peer, build_sync_batches_for_peer,
     open_authorized_store, pending_device_join, reject_device_join_with_sink,
     remove_device_with_sink, request_device_join, AuditSink, DevicePubkeys, DeviceSyncError,
     PendingDeviceJoin, SyncContext, VaultDeviceIntroV1, VaultDeviceJoinV1, VaultSyncV1,
     MAX_SYNC_BATCH_BYTES,
 };
-use super::joiner::{self, HttpSyncTransport, JoinError, SyncTransport};
+use super::joiner::{self, HttpJoinTransport, HttpSyncTransport, JoinError, SyncTransport};
 use super::joiner_cli;
-use super::remote_lease::{
-    sha256_hex, RemoteExecPin, RemoteExecPinStore, RemoteLeaseError, RemotePinParam,
-};
 use super::{cloud_run_secret, cloud_secrets};
 use crate::mcp_register::{self, McpAgent};
 use crate::vault_mcp::{mcp_error_to_ipc, set_agent_registration, SetMcpRequest};
@@ -287,21 +284,6 @@ pub async fn dispatch_with_presence(
         .await
         .map_err(|_| VaultBrokerError::Unavailable)?;
     }
-    if is_remote_pin_method(&method) {
-        // The pin file lives in the vault home beside the pin key the master's lease route reads
-        // it with, and every call touches the filesystem, so it runs on a blocking worker.
-        let home = broker.home().to_path_buf();
-        return ferryx_foundation::task::spawn_blocking(move || {
-            dispatch_remote_pins(
-                &RemoteExecPinStore::new(home),
-                presence.as_ref(),
-                &method,
-                &params,
-            )
-        })
-        .await
-        .map_err(|_| VaultBrokerError::Unavailable)?;
-    }
     if method == "status" {
         let pending_approvals = broker.pending_approvals().map_err(map_broker_error)?;
         return Ok(json!({
@@ -380,19 +362,33 @@ fn paired_host_error_to_join(err: paired_host_client::ClientError) -> OwnerError
 pub(crate) struct PairedHostSyncTransport {
     service: PairedHostService,
     host_id: String,
+    peer_supports_causal: bool,
 }
 
 impl std::fmt::Debug for PairedHostSyncTransport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PairedHostSyncTransport")
             .field("host_id", &self.host_id)
+            .field("peer_supports_causal", &self.peer_supports_causal)
             .finish_non_exhaustive()
     }
 }
 
 impl PairedHostSyncTransport {
     pub(crate) fn new(service: PairedHostService, host_id: String) -> Self {
-        Self { service, host_id }
+        Self::with_causal(service, host_id, false)
+    }
+
+    pub(crate) fn with_causal(
+        service: PairedHostService,
+        host_id: String,
+        peer_supports_causal: bool,
+    ) -> Self {
+        Self {
+            service,
+            host_id,
+            peer_supports_causal,
+        }
     }
 
     async fn request_json<T: serde::de::DeserializeOwned>(
@@ -425,6 +421,10 @@ struct SnapshotReply {
 }
 
 impl SyncTransport for PairedHostSyncTransport {
+    fn supports_causal(&self) -> bool {
+        self.peer_supports_causal
+    }
+
     fn snapshot<'a>(
         &'a self,
     ) -> std::pin::Pin<
@@ -432,13 +432,13 @@ impl SyncTransport for PairedHostSyncTransport {
     > {
         Box::pin(async move {
             // The host answers `{ "batches": [...] }`, the same envelope `HttpSyncTransport` reads.
+            let path = if self.peer_supports_causal {
+                "/api/v1/vault/sync/snapshot?causal=true"
+            } else {
+                "/api/v1/vault/sync/snapshot"
+            };
             let reply: SnapshotReply = self
-                .request_json(
-                    "GET",
-                    "/api/v1/vault/sync/snapshot",
-                    None,
-                    super::joiner::SNAPSHOT_REPLY_MAX_BYTES,
-                )
+                .request_json("GET", path, None, super::joiner::SNAPSHOT_REPLY_MAX_BYTES)
                 .await?;
             Ok(reply.batches)
         })
@@ -511,7 +511,7 @@ async fn list_paired_join_hosts(paired_hosts: Option<&PairedHostService>) -> Own
 ///
 /// `join.begin_paired` and `join.confirm_paired` are daemon-proxied secure paths: the paired-host
 /// machine bearer is captured inside `paired_host_client::host_secure_request` and never crosses
-/// owner IPC to the renderer. Legacy `join.confirm` accepts `bearer` for CLI/compat callers only;
+/// owner IPC to the renderer. `join.begin` and `join.confirm` accept `bearer` for the CLI only;
 /// renderer UI must use `join.confirm_paired`.
 async fn dispatch_join_confirm(
     broker: &Arc<Broker>,
@@ -524,6 +524,7 @@ async fn dispatch_join_confirm(
         "join.begin_paired" => dispatch_join_begin_paired(broker, paired_hosts, params).await,
         "join.confirm_paired" => dispatch_join_confirm_paired(broker, paired_hosts, params).await,
         "join.pending_hosts" => list_paired_join_hosts(paired_hosts).await,
+        "join.begin" => dispatch_join_begin(broker, params).await,
         "join.confirm" => dispatch_join_confirm_legacy(broker, params).await,
         _ => Err(VaultBrokerError::Unavailable.into()),
     }
@@ -640,6 +641,23 @@ async fn dispatch_join_confirm_paired(
     serde_json::to_value(outcome).map_err(|_| join_error(JoinError::InvalidReply))
 }
 
+async fn dispatch_join_begin(broker: &Arc<Broker>, params: &Value) -> OwnerResult {
+    let host = string_param(params, "host", "host_endpoint")?;
+    let name = string_param(params, "name", "device_name")?;
+    let bearer = string_param(params, "bearer", "token")?;
+    let host_base = joiner_cli::normalize_host_base(host).map_err(join_error)?;
+    let home = broker.home().to_path_buf();
+    let identity = load_identity(&home)?;
+    let transport = HttpJoinTransport::new(joiner_cli::join_endpoint(&host_base), bearer)
+        .map_err(join_error)?;
+    let (join, reply, sas_code) = joiner::begin_join(&identity, name, &transport)
+        .await
+        .map_err(join_error)?;
+    joiner_cli::park_join(&home, &host_base, &join, &reply.host_pubkeys, &sas_code)
+        .map_err(join_error)?;
+    Ok(json!({ "deviceId": join.device_id, "name": join.name, "sasCode": sas_code }))
+}
+
 async fn dispatch_join_confirm_legacy(broker: &Arc<Broker>, params: &Value) -> OwnerResult {
     let sas_code = params
         .get("sas_code")
@@ -663,10 +681,14 @@ async fn dispatch_join_confirm_legacy(broker: &Arc<Broker>, params: &Value) -> O
             format!("paired-host join for {host_id} requires join.confirm_paired"),
         )));
     } else {
-        parked.host_endpoint.trim_end_matches('/').to_owned()
+        joiner_cli::normalize_host_base(&parked.host_endpoint).map_err(join_error)?
     };
-    let transport =
-        HttpSyncTransport::new(format!("{host_base}/api/v1/vault"), bearer).map_err(join_error)?;
+    let transport = HttpSyncTransport::new(joiner_cli::vault_api_base(&host_base), bearer)
+        .map_err(join_error)?;
+    // A confirm that stopped half-way left a recovery record; finish it before a new attempt.
+    joiner::reconcile_pending_join_recovery(&home, &identity, &parked.host_pubkeys, &transport)
+        .await
+        .map_err(join_error)?;
     let outcome = joiner::complete_join(
         &home,
         &identity,
@@ -717,7 +739,11 @@ fn is_local_joiner_method(method: &str) -> bool {
 fn is_broker_joiner_method(method: &str) -> bool {
     matches!(
         method,
-        "join.confirm" | "join.begin_paired" | "join.confirm_paired" | "join.pending_hosts"
+        "join.begin"
+            | "join.confirm"
+            | "join.begin_paired"
+            | "join.confirm_paired"
+            | "join.pending_hosts"
     )
 }
 
@@ -858,8 +884,13 @@ fn dispatch_device_sync(
         "device.remove" => relay_removal(&mut store, &sink, &context, params),
         "devices.remove" => settings_removal(&mut store, &sink, &context, params),
         "device.sync_snapshot" => {
-            let batches = build_sync_batches(home, &mut store, &identity)
-                .map_err(VaultBrokerError::DeviceSync)?;
+            let peer_supports_causal = params
+                .get("causal")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let batches =
+                build_sync_batches_for_peer(home, &mut store, &identity, peer_supports_causal)
+                    .map_err(VaultBrokerError::DeviceSync)?;
             Ok(json!({ "batches": batches }))
         }
         "device.sync_apply" => {
@@ -870,13 +901,17 @@ fn dispatch_device_sync(
             }
             let batch: VaultSyncV1 = serde_json::from_value(params.clone())
                 .map_err(|_| VaultBrokerError::DeviceSync(DeviceSyncError::InvalidRecord))?;
-            let merged = apply_sync_batch(home, &mut store, &owner_id, &batch)
+            let merged = apply_sync_batch_with_sink(home, &mut store, &sink, &owner_id, &batch)
                 .map_err(VaultBrokerError::DeviceSync)?;
             serde_json::to_value(merged)
                 .map_err(|_| VaultBrokerError::DeviceSync(DeviceSyncError::InvalidRecord).into())
         }
         "device.introduction" => {
-            let intro = build_device_introduction(&store, &identity)
+            let peer_supports_causal = params
+                .get("causal")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let intro = build_device_introduction_for_peer(&store, &identity, peer_supports_causal)
                 .map_err(VaultBrokerError::DeviceSync)?;
             serde_json::to_value(intro)
                 .map_err(|_| VaultBrokerError::DeviceSync(DeviceSyncError::InvalidRecord).into())
@@ -1040,167 +1075,6 @@ fn is_cloud_method(method: &str) -> bool {
             | "cloud.provider_secret"
             | "cloud.run_secret"
     )
-}
-
-/// Whether this method is the owner-authored remote exec pin surface (plan todo 20).
-///
-/// A remote lease may only run a program pinned here, so writing a pin is an owner decision:
-/// every mutation runs through the caller's presence boundary, and a vault whose pins cannot be
-/// written refuses every remote exec.
-fn is_remote_pin_method(method: &str) -> bool {
-    matches!(
-        method,
-        "remote.pins.list" | "remote.pins.upsert" | "remote.pins.remove" | "remote.pins.digest"
-    )
-}
-
-/// Maps a remote exec pin failure onto the owner error shape.
-///
-/// Codes pass through verbatim so a client can act on them, except the presence refusal: the
-/// settings UI names that case `REMOTE_PIN_REJECTED` to say the vault machine did not confirm the
-/// change, where `REJECTED` alone would read as a policy denial.
-fn map_remote_lease_error(error: RemoteLeaseError) -> OwnerError {
-    let code = match &error {
-        RemoteLeaseError::Rejected => "REMOTE_PIN_REJECTED",
-        other => other.code(),
-    };
-    OwnerError::Ipc(IpcError::new(
-        IpcErrorCode::from_code_str(code),
-        error.to_string(),
-    ))
-}
-
-/// Reads one pin out of the UI's `remote.pins.upsert` params.
-///
-/// Names are the UI's own (`VaultRemotePin`). A parameter entry the settings field submits without
-/// a `pattern` becomes the empty pattern, which matches only the empty string: the requester can
-/// then fill that slot with nothing at all, never with a value the owner did not write.
-fn remote_pin_from_params(params: &Value) -> Result<RemoteExecPin, OwnerError> {
-    fn invalid(message: &str) -> OwnerError {
-        OwnerError::Ipc(IpcError::new(IpcErrorCode::InvalidRequest, message))
-    }
-    fn required(params: &Value, key: &str) -> Result<String, OwnerError> {
-        params
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or_else(|| {
-                invalid(&format!(
-                    "remote.pins.upsert requires a string `{key}` parameter"
-                ))
-            })
-    }
-    // A malformed entry is refused rather than dropped: the owner confirms the pin it asked for,
-    // not a narrower one built from whatever happened to parse.
-    fn entries<'a>(params: &'a Value, key: &str) -> Result<&'a [Value], OwnerError> {
-        match params.get(key) {
-            None | Some(Value::Null) => Ok(&[]),
-            Some(Value::Array(entries)) => Ok(entries),
-            Some(_) => Err(invalid(&format!(
-                "remote.pins.upsert `{key}` must be an array"
-            ))),
-        }
-    }
-    fn strings(params: &Value, key: &str) -> Result<Vec<String>, OwnerError> {
-        entries(params, key)?
-            .iter()
-            .map(|entry| {
-                entry.as_str().map(str::to_owned).ok_or_else(|| {
-                    invalid(&format!(
-                        "remote.pins.upsert `{key}` entries must be strings"
-                    ))
-                })
-            })
-            .collect()
-    }
-    let declared = entries(params, "params")?
-        .iter()
-        .map(|entry| {
-            let name = entry.get("name").and_then(Value::as_str).ok_or_else(|| {
-                invalid("remote.pins.upsert `params` entries need a string `name`")
-            })?;
-            let pattern = match entry.get("pattern") {
-                None | Some(Value::Null) => "",
-                Some(Value::String(pattern)) => pattern,
-                Some(_) => {
-                    return Err(invalid(
-                        "remote.pins.upsert `params` pattern must be a string",
-                    ))
-                }
-            };
-            Ok(RemotePinParam {
-                name: name.to_owned(),
-                pattern: pattern.to_owned(),
-            })
-        })
-        .collect::<Result<Vec<_>, OwnerError>>()?;
-    let machine = params
-        .get("machine")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|machine| !machine.is_empty())
-        .map(str::to_owned);
-    Ok(RemoteExecPin {
-        name: required(params, "name")?,
-        program_path: PathBuf::from(required(params, "program_path")?),
-        program_sha256: required(params, "program_sha256")?,
-        argv: strings(params, "argv")?,
-        params: declared,
-        items: strings(params, "items")?,
-        machine,
-        env_name: required(params, "env_name")?,
-    })
-}
-
-/// Dispatches the remote exec pin verbs. Blocking: the pin file, its lock and the pin key all
-/// touch disk or the OS keystore.
-fn dispatch_remote_pins(
-    store: &RemoteExecPinStore,
-    presence: &dyn Presence,
-    method: &str,
-    params: &Value,
-) -> OwnerResult {
-    match method {
-        "remote.pins.list" => {
-            let pins = store.list().map_err(map_remote_lease_error)?;
-            serde_json::to_value(pins)
-                .map_err(IpcError::internal)
-                .map_err(OwnerError::from)
-        }
-        "remote.pins.upsert" => {
-            let pin = remote_pin_from_params(params)?;
-            store
-                .upsert(presence, pin)
-                .map_err(map_remote_lease_error)?;
-            Ok(Value::Null)
-        }
-        "remote.pins.remove" => {
-            let name = params.get("name").and_then(Value::as_str).ok_or_else(|| {
-                OwnerError::Ipc(IpcError::new(
-                    IpcErrorCode::InvalidRequest,
-                    "remote.pins.remove requires a string `name` parameter",
-                ))
-            })?;
-            store
-                .remove(presence, name)
-                .map_err(map_remote_lease_error)?;
-            Ok(Value::Null)
-        }
-        "remote.pins.digest" => {
-            let program = params
-                .get("program_path")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    OwnerError::Ipc(IpcError::new(
-                        IpcErrorCode::InvalidRequest,
-                        "remote.pins.digest requires a string `program_path` parameter",
-                    ))
-                })?;
-            let digest = sha256_hex(Path::new(program)).map_err(map_remote_lease_error)?;
-            Ok(json!({ "sha256": digest }))
-        }
-        _ => Err(VaultBrokerError::Unavailable.into()),
-    }
 }
 
 /// Dispatches the cloud provider verbs on a blocking worker.
@@ -1439,180 +1313,6 @@ fn map_broker_error(error: BrokerError) -> OwnerError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote_lease::{load_pins, resolve_pin};
-    use keyferryx_core::presence::{PresenceError, PresenceMethod, ScriptedPresence};
-
-    /// A pin over a real temp program, because `upsert` re-hashes the bytes it approves.
-    fn pin_params(root: &Path, name: &str) -> Value {
-        let program = root.join(format!("pinned-tool-{name}"));
-        std::fs::write(&program, b"#!/bin/false\n").expect("write pinned program");
-        json!({
-            "name": name,
-            "program_path": program.to_string_lossy(),
-            "program_sha256": sha256_hex(&program).expect("digest"),
-            "argv": ["--deploy", "{target}"],
-            "params": [
-                { "name": "target", "pattern": "^[a-z]+$" },
-                { "name": "region" }
-            ],
-            "items": ["6f1a3b2c-0000-4000-8000-000000000001"],
-            "machine": null,
-            "env_name": "VAULT_SECRET",
-        })
-    }
-
-    fn approving() -> ScriptedPresence {
-        ScriptedPresence::new(vec![
-            Ok(PresenceMethod::Scripted),
-            Ok(PresenceMethod::Scripted),
-        ])
-    }
-
-    #[test]
-    fn remote_pin_ops_round_trip_through_the_owner_dispatch() {
-        let root = tempfile::TempDir::new().expect("tempdir");
-        let store = RemoteExecPinStore::with_key(root.path().join("vault"), vec![7_u8; 32]);
-        let presence = approving();
-        let params = pin_params(root.path(), "deploy");
-
-        let upserted = dispatch_remote_pins(&store, &presence, "remote.pins.upsert", &params)
-            .expect("presence approves the pin");
-        assert!(upserted.is_null(), "{upserted:?}");
-
-        let listed =
-            dispatch_remote_pins(&store, &presence, "remote.pins.list", &json!({})).expect("list");
-        let pins = listed.as_array().expect("bare array of pins");
-        assert_eq!(pins.len(), 1, "{listed}");
-        let pin = &pins[0];
-        // Exactly the shape the settings UI's `VaultRemotePin` reads.
-        assert_eq!(pin["name"], "deploy");
-        assert_eq!(pin["programPath"], params["program_path"]);
-        assert_eq!(pin["programSha256"], params["program_sha256"]);
-        assert_eq!(pin["argv"], json!(["--deploy", "{target}"]));
-        assert_eq!(pin["items"], params["items"]);
-        assert!(pin["machine"].is_null(), "{pin}");
-        assert_eq!(pin["envName"], "VAULT_SECRET");
-        let declared = pin["params"].as_array().expect("declared params");
-        assert_eq!(declared.len(), 2, "{pin}");
-        assert_eq!(declared[0]["name"], "target");
-        assert_eq!(declared[0]["pattern"], "^[a-z]+$");
-        // A param the UI submitted without a pattern is unconstrained: the empty pattern only
-        // matches the empty string, so the requester can never widen what the owner approved.
-        assert_eq!(declared[1]["name"], "region");
-        assert_eq!(declared[1]["pattern"], "");
-
-        let removed = dispatch_remote_pins(
-            &store,
-            &presence,
-            "remote.pins.remove",
-            &json!({ "name": "deploy" }),
-        )
-        .expect("presence approves the removal");
-        assert!(removed.is_null(), "{removed:?}");
-        let empty =
-            dispatch_remote_pins(&store, &presence, "remote.pins.list", &json!({})).expect("list");
-        assert_eq!(empty, json!([]));
-    }
-
-    #[test]
-    fn a_denied_presence_writes_no_pin() {
-        let root = tempfile::TempDir::new().expect("tempdir");
-        let store = RemoteExecPinStore::with_key(root.path().join("vault"), vec![7_u8; 32]);
-        let denied = Arc::new(ScriptedPresence::new(vec![Err(PresenceError::Denied)]));
-        let params = pin_params(root.path(), "deploy");
-
-        let error = dispatch_remote_pins(&store, denied.as_ref(), "remote.pins.upsert", &params)
-            .expect_err("a denied presence must refuse the pin");
-        let (_, code, _) = error.to_daemon_error();
-        assert_eq!(
-            code.as_deref(),
-            Some("REMOTE_PIN_REJECTED"),
-            "the UI reports this as the machine not confirming the pin"
-        );
-
-        let listed = dispatch_remote_pins(&store, denied.as_ref(), "remote.pins.list", &json!({}))
-            .expect("list needs no presence");
-        assert_eq!(listed, json!([]), "a refused pin must not reach the file");
-    }
-
-    #[test]
-    fn a_denied_presence_removes_no_pin() {
-        let root = tempfile::TempDir::new().expect("tempdir");
-        let store = RemoteExecPinStore::with_key(root.path().join("vault"), vec![7_u8; 32]);
-        let params = pin_params(root.path(), "deploy");
-        dispatch_remote_pins(&store, &approving(), "remote.pins.upsert", &params)
-            .expect("presence approves the pin");
-
-        let denied = Arc::new(ScriptedPresence::new(vec![Err(PresenceError::Denied)]));
-        let error = dispatch_remote_pins(
-            &store,
-            denied.as_ref(),
-            "remote.pins.remove",
-            &json!({ "name": "deploy" }),
-        )
-        .expect_err("a denied presence must keep the pin");
-        let (_, code, _) = error.to_daemon_error();
-        assert_eq!(
-            code.as_deref(),
-            Some("REMOTE_PIN_REJECTED"),
-            "the UI reports this as the machine not confirming the removal"
-        );
-
-        let listed = dispatch_remote_pins(&store, &approving(), "remote.pins.list", &json!({}))
-            .expect("list needs no presence");
-        assert_eq!(listed.as_array().map(Vec::len), Some(1), "{listed}");
-    }
-
-    #[test]
-    fn the_master_lease_route_reads_what_the_owner_op_wrote() {
-        // The master's lease route loads this file with `load_pins` and resolves the request's pin
-        // with `resolve_pin`. A pin the owner op writes but that loader cannot read, or that
-        // resolves for an item the owner never listed, would refuse every remote exec, so both
-        // sides are checked against the same bytes here.
-        let root = tempfile::TempDir::new().expect("tempdir");
-        let home = root.path().join("vault");
-        let key = vec![7_u8; 32];
-        let store = RemoteExecPinStore::with_key(home.clone(), key.clone());
-        let params = pin_params(root.path(), "deploy");
-        dispatch_remote_pins(&store, &approving(), "remote.pins.upsert", &params)
-            .expect("presence approves the pin");
-
-        let pins = load_pins(&home, &key).expect("the master reads the owner's pin file");
-        let listed = "6f1a3b2c-0000-4000-8000-000000000001";
-        let pin = resolve_pin(&pins, "deploy", listed, "remote-box")
-            .expect("the item the owner listed is leasable");
-        assert_eq!(
-            pin.program_path,
-            PathBuf::from(params["program_path"].as_str().expect("program path"))
-        );
-        assert!(
-            matches!(
-                resolve_pin(
-                    &pins,
-                    "deploy",
-                    "6f1a3b2c-0000-4000-8000-000000000002",
-                    "remote-box"
-                ),
-                Err(RemoteLeaseError::Denied)
-            ),
-            "an item the owner did not list stays refused"
-        );
-    }
-
-    #[test]
-    fn remote_pin_ops_are_not_forwarded_to_the_broker() {
-        for method in [
-            "remote.pins.list",
-            "remote.pins.upsert",
-            "remote.pins.remove",
-            "remote.pins.digest",
-        ] {
-            assert!(is_remote_pin_method(method), "{method}");
-        }
-        for method in ["mcp.list", "cloud.provider_status", "device.list"] {
-            assert!(!is_remote_pin_method(method), "{method}");
-        }
-    }
 
     #[test]
     fn opaque_operation_keeps_method_and_params() {
@@ -1730,6 +1430,7 @@ mod tests {
     #[test]
     fn paired_join_broker_methods_are_not_local() {
         for method in [
+            "join.begin",
             "join.confirm",
             "join.begin_paired",
             "join.confirm_paired",

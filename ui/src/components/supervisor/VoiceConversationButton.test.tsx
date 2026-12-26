@@ -3,8 +3,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type {
   LiveVoiceAudioChannel,
+  LiveVoiceCapabilities,
   LiveVoiceChannelCallbacks,
   LiveVoicePort,
+  LiveVoiceSessionStartResponse,
 } from "../../lib/liveVoiceClient";
 import { VoiceConversationButton } from "./VoiceConversationButton";
 import type { VoiceCallPort, VoiceCallStatus } from "../../lib/voiceCall";
@@ -141,13 +143,13 @@ describe("VoiceConversationButton", () => {
       close: vi.fn(async () => undefined),
     };
     const livePort: LiveVoicePort = {
-      capabilities: vi.fn(async () => ({
+      capabilities: vi.fn(async (): Promise<LiveVoiceCapabilities> => ({
         available: true,
         defaultProvider: "openai",
         providers: [],
         settings: { provider: "auto", voice: null, model: null },
       })),
-      startSession: vi.fn(async () => ({
+      startSession: vi.fn(async (): Promise<LiveVoiceSessionStartResponse> => ({
         sessionId: "chat-live-1",
         provider: "openai",
         transport: "pcm_ws",

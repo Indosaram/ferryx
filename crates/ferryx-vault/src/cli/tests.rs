@@ -30,12 +30,13 @@ use crate::owner_ipc;
 
 const CANARY: &str = "KFX-CANARY-7f3a9";
 const STEP_TIMEOUT: Duration = Duration::from_secs(5);
-const EXPECTED_MCP_TOOLS: [&str; 7] = [
+const EXPECTED_MCP_TOOLS: [&str; 8] = [
     "browser_fill_login",
     "exec_with_secret",
     "http_request",
     "lease_status",
     "list_items",
+    "need_secret",
     "request_access",
     "revoke_my_leases",
 ];
@@ -630,7 +631,6 @@ async fn vault_status_falls_back_to_daemon_when_broker_is_unavailable() {
                 ready: false,
                 code: Some(crate::VaultBrokerErrorCode::BrokerUnavailable),
                 writer_epoch: 9,
-                remote_stop_reason: None,
             },
         };
         let mut bytes = serde_json::to_vec(&response).expect("serialize status response");
@@ -813,19 +813,13 @@ async fn owner_presence_denied_maps_to_cli_denied_exit_3() {
     fixture.shutdown().await;
 }
 
+/// Serves one daemon connection up to its first request. The CLI also opens connections that end
+/// after the handshake, to learn the daemon's pid.
 #[cfg(unix)]
-#[tokio::test]
-async fn vault_devices_reaches_device_list_handler() {
-    let root = TempDir::new().expect("tempdir");
-    let agent_socket = root.path().join("vault-agent.sock");
-    let socket = root.path().join("daemon.sock");
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))
-            .expect("secure daemon runtime dir");
-    }
-    let listener = tokio::net::UnixListener::bind(&socket).expect("bind daemon peer");
-    let peer = async {
+async fn accept_owner_request(
+    listener: &tokio::net::UnixListener,
+) -> (DaemonRequest, tokio::net::unix::OwnedWriteHalf) {
+    loop {
         let (stream, _) = listener.accept().await.expect("connect");
         let (reader, mut writer) = stream.into_split();
         let mut reader = BufReader::new(reader);
@@ -841,8 +835,27 @@ async fn vault_devices_reaches_device_list_handler() {
             .await
             .expect("write handshake");
         line.clear();
-        reader.read_line(&mut line).await.expect("read request");
-        let request: DaemonRequest = serde_json::from_str(&line).expect("parse daemon request");
+        if reader.read_line(&mut line).await.expect("read request") > 0 {
+            let request = serde_json::from_str(&line).expect("parse daemon request");
+            return (request, writer);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn vault_devices_reaches_device_list_handler() {
+    let root = TempDir::new().expect("tempdir");
+    let agent_socket = root.path().join("vault-agent.sock");
+    let socket = root.path().join("daemon.sock");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("secure daemon runtime dir");
+    }
+    let listener = tokio::net::UnixListener::bind(&socket).expect("bind daemon peer");
+    let peer = async {
+        let (request, mut writer) = accept_owner_request(&listener).await;
         let DaemonRequest::VaultOwnerV1 { op } = request else {
             panic!("expected VaultOwnerV1 request");
         };
@@ -876,4 +889,124 @@ async fn vault_devices_reaches_device_list_handler() {
         format!("{code:?}"),
         format!("{:?}", std::process::ExitCode::SUCCESS)
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn vault_holder_and_approver_send_expected_daemon_methods_and_params() {
+    let cases: &[(&[&str], &str, Value)] = &[
+        (&["ferryx-cli", "vault", "holder"], "holder.get", json!({})),
+        (
+            &["ferryx-cli", "vault", "holder", "show"],
+            "holder.get",
+            json!({}),
+        ),
+        (
+            &["ferryx-cli", "vault", "holder", "use", "host-42"],
+            "holder.set",
+            json!({ "host_id": "host-42" }),
+        ),
+        (
+            &["ferryx-cli", "vault", "holder", "local"],
+            "holder.set",
+            json!({ "host_id": null }),
+        ),
+        (
+            &["ferryx-cli", "vault", "approver"],
+            "approver.list",
+            json!({}),
+        ),
+        (
+            &["ferryx-cli", "vault", "approver", "list"],
+            "approver.list",
+            json!({}),
+        ),
+        (
+            &["ferryx-cli", "vault", "approver", "requests"],
+            "approver.requests",
+            json!({}),
+        ),
+        (
+            &["ferryx-cli", "vault", "approver", "accept", "dev-1"],
+            "approver.accept",
+            json!({ "id": "dev-1" }),
+        ),
+        (
+            &["ferryx-cli", "vault", "approver", "dismiss", "dev-2"],
+            "approver.dismiss",
+            json!({ "id": "dev-2" }),
+        ),
+        (
+            &["ferryx-cli", "vault", "approver", "remove", "dev-3"],
+            "approver.remove",
+            json!({ "id": "dev-3" }),
+        ),
+    ];
+
+    let root = TempDir::new().expect("tempdir");
+    let agent_socket = root.path().join("vault-agent.sock");
+    let socket = root.path().join("daemon.sock");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("secure daemon runtime dir");
+    }
+    let listener = tokio::net::UnixListener::bind(&socket).expect("bind daemon peer");
+
+    for (raw_args, expected_method, expected_params) in cases {
+        let peer = async {
+            let (request, mut writer) = accept_owner_request(&listener).await;
+            let DaemonRequest::VaultOwnerV1 { op } = request else {
+                panic!("expected VaultOwnerV1 request");
+            };
+            assert_eq!(op["method"], *expected_method, "args: {raw_args:?}");
+            assert_eq!(op["params"], *expected_params, "args: {raw_args:?}");
+            let response = DaemonResponse::VaultOwnerV1Ok {
+                result: json!({ "ok": true }),
+            };
+            let mut bytes = serde_json::to_vec(&response).expect("serialize response");
+            bytes.push(b'\n');
+            writer.write_all(&bytes).await.expect("write response");
+        };
+        let socket_copy = socket.clone();
+        let agent_copy = agent_socket.clone();
+        let args: Vec<String> = raw_args.iter().map(|word| (*word).to_owned()).collect();
+        let call = async {
+            tokio::task::spawn_blocking(move || {
+                super::test_run_vault_cli_with_endpoints(&args, &agent_copy, &socket_copy)
+            })
+            .await
+            .expect("blocking vault CLI call")
+        };
+        let (_, code) = tokio::time::timeout(STEP_TIMEOUT, async move { tokio::join!(peer, call) })
+            .await
+            .expect("bounded daemon verb exchange");
+        assert_eq!(
+            format!("{code:?}"),
+            format!("{:?}", std::process::ExitCode::SUCCESS),
+            "args: {raw_args:?}"
+        );
+    }
+}
+
+#[test]
+fn vault_holder_and_approver_reject_missing_and_unknown_arguments() {
+    let invalid_cases: &[&[&str]] = &[
+        &["ferryx-cli", "vault", "holder", "use"],
+        &["ferryx-cli", "vault", "holder", "bogus"],
+        &["ferryx-cli", "vault", "holder", "show", "extra"],
+        &["ferryx-cli", "vault", "approver", "accept"],
+        &["ferryx-cli", "vault", "approver", "dismiss"],
+        &["ferryx-cli", "vault", "approver", "remove"],
+        &["ferryx-cli", "vault", "approver", "bogus"],
+    ];
+    for raw_args in invalid_cases {
+        let args: Vec<String> = raw_args.iter().map(|word| (*word).to_owned()).collect();
+        let code = run_cli(&args);
+        assert_eq!(
+            format!("{code:?}"),
+            format!("{:?}", std::process::ExitCode::from(2)),
+            "args: {raw_args:?}"
+        );
+    }
 }

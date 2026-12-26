@@ -693,6 +693,7 @@ impl RunQueue {
             env,
             permission: None,
             effort: None,
+            vault_access: true,
         })
     }
 

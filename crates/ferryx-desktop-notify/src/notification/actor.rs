@@ -541,6 +541,7 @@ async fn run_actor_loop<R, W, P>(
     let mut session_meta: HashMap<String, CachedSessionMeta> = HashMap::new();
     let mut paired_owners: HashMap<String, PairedOwner> = HashMap::new();
     let mut active_browser_approvals: HashSet<String> = HashSet::new();
+    let mut active_vault_approvals: HashSet<String> = HashSet::new();
     let mut next_deadline_ms: Option<u64> = None;
 
     let shutdown = tokio_util::sync::CancellationToken::new();
@@ -921,6 +922,16 @@ async fn run_actor_loop<R, W, P>(
                             &app,
                             target,
                             pane_session_id,
+                        );
+                    }
+                    ActorCmd::IngestRemoteEvent(event)
+                        if event.event == ferryx_daemon_client::vault::approvals::VAULT_APPROVALS_EVENT =>
+                    {
+                        effects_to_run = sync_vault_approvals(
+                            &mut kernel,
+                            &mut active_vault_approvals,
+                            &event.payload,
+                            t,
                         );
                     }
                     ActorCmd::IngestRemoteEvent(event) => {
@@ -1541,6 +1552,50 @@ fn ingest_paired_pane_event(
     }
     event.payload["sessionId"] = serde_json::Value::String(owner.session_id.clone());
     ingest_daemon_event(kernel, session_meta, event, now_ms)
+}
+
+/// Shows one notice per pending vault approval and withdraws it once the request is answered.
+fn sync_vault_approvals(
+    kernel: &mut ferryx_notify::AttentionKernel,
+    active: &mut HashSet<String>,
+    pending: &serde_json::Value,
+    now_ms: u64,
+) -> Vec<KernelEffect> {
+    let key = |id: &str| AttentionKey::System {
+        kind: SystemNoticeKind::VaultApproval,
+        id: id.to_string(),
+    };
+    let mut effects = Vec::new();
+    let mut current = HashSet::new();
+    for approval in pending.as_array().into_iter().flatten() {
+        let Some(id) = approval.get("id").and_then(|id| id.as_str()) else {
+            continue;
+        };
+        current.insert(id.to_string());
+        if active.contains(id) {
+            continue;
+        }
+        effects.append(&mut kernel.apply(
+            AttentionInput::LocalSubmit {
+                key: key(id),
+                kind: AttentionKind::System,
+                title: "Vault approval needed".to_string(),
+                body: truncate_text(
+                    &sanitize_text(&ferryx_daemon_client::vault::approvals::describe(approval)),
+                    MAX_BODY_LEN,
+                ),
+                episode_id: Some(id.to_string()),
+                target: None,
+            },
+            now_ms,
+        ));
+    }
+    for answered in active.difference(&current) {
+        effects
+            .append(&mut kernel.apply(AttentionInput::RemoveItem { key: key(answered) }, now_ms));
+    }
+    *active = current;
+    effects
 }
 
 fn ingest_daemon_event(
@@ -2196,7 +2251,15 @@ mod tests {
             .expect("snapshot event emitted");
         let decoded: AttentionSnapshot = serde_json::from_str(&raw_ev).unwrap();
         assert_eq!(decoded.counts.dock_badge, 1);
-        assert!(dir.path().join("notification-diagnostics.json").is_file());
+        // The diagnostics writer runs on its own task after the snapshot event.
+        let diagnostics = dir.path().join("notification-diagnostics.json");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !diagnostics.is_file() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("diagnostics written");
     }
 
     #[tokio::test]

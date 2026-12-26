@@ -250,4 +250,7 @@ mod capability_tests;
 mod reference_chat_query_tests;
 
 #[cfg(test)]
+mod vault_routes_tests;
+
+#[cfg(test)]
 mod tests;

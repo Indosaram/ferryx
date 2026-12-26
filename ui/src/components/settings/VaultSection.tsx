@@ -5,16 +5,18 @@ import { SegmentedControl } from "../ui/SegmentedControl";
 import { SettingsHeading } from "./primitives";
 import { VaultAuditSection } from "./vault/VaultAuditSection";
 import { VaultDevicesSection } from "./vault/VaultDevicesSection";
+import { VaultGrantsSection } from "./vault/VaultGrantsSection";
 import { VaultMcpSection } from "./vault/VaultMcpSection";
 import { VaultPolicySection } from "./vault/VaultPolicySection";
-import { VaultRemotePinsSection } from "./vault/VaultRemotePinsSection";
+import { VaultProvidersSection } from "./vault/VaultProvidersSection";
 import { VaultSecretsSection } from "./vault/VaultSecretsSection";
 
-type VaultTab = "secrets" | "remote" | "policy" | "audit" | "devices" | "mcp";
+type VaultTab = "secrets" | "approvals" | "managers" | "policy" | "audit" | "devices" | "mcp";
 
 const TABS: readonly { value: VaultTab; label: string }[] = [
   { value: "secrets", label: "Secrets" },
-  { value: "remote", label: "Remote pins" },
+  { value: "approvals", label: "Approvals" },
+  { value: "managers", label: "Managers" },
   { value: "policy", label: "Policy" },
   { value: "audit", label: "Audit" },
   { value: "devices", label: "Devices" },
@@ -30,7 +32,7 @@ export function VaultSection() {
       <SettingsHeading
         icon={<KeyRound />}
         title="Vault"
-        description="The agent vault: secrets agents may reach, the remote commands they may run, the policy that governs both, and the machines it syncs to."
+        description="Secrets agents may use without seeing them, what you have approved, and the machines involved."
       />
       <h2 id="settings-vault-heading" className="sr-only">Vault</h2>
       <SegmentedControl
@@ -41,7 +43,8 @@ export function VaultSection() {
       />
       <div className="pt-4">
         {tab === "secrets" ? <VaultSecretsSection /> : null}
-        {tab === "remote" ? <VaultRemotePinsSection /> : null}
+        {tab === "approvals" ? <VaultGrantsSection /> : null}
+        {tab === "managers" ? <VaultProvidersSection /> : null}
         {tab === "policy" ? <VaultPolicySection /> : null}
         {tab === "audit" ? <VaultAuditSection /> : null}
         {tab === "devices" ? <VaultDevicesSection /> : null}

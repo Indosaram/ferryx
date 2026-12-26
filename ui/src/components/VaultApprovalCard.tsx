@@ -1,17 +1,43 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { AlertTriangle, ShieldQuestion } from "lucide-react";
 
 import {
   decideVaultApproval,
-  extractVaultError,
+  describeRequester,
+  describeVaultError,
+  fulfillVaultNeed,
   listVaultApprovals,
+  listVaultMachines,
+  listVaultSecrets,
   onVaultApprovals,
   type VaultApproval,
+  type VaultApprovalSource,
   type VaultPurpose,
   type VaultExecPurpose,
+  type VaultMachineNames,
   type VaultHttpPurpose,
+  type VaultNeed,
 } from "../lib/vault";
+import {
+  draftFromForm,
+  formFromNeed,
+  isVaultItemComplete,
+  VaultItemFields,
+  type VaultItemForm,
+} from "./settings/vault/VaultItemFields";
 import { Button } from "./ui/button";
+
+type VaultItemName = Awaited<ReturnType<VaultApprovalSource["items"]>>[number];
+
+/** This machine's own broker, answered with its OS presence check. */
+const localVaultApprovals: VaultApprovalSource = {
+  list: listVaultApprovals,
+  subscribe: onVaultApprovals,
+  items: listVaultSecrets,
+  machines: listVaultMachines,
+  decide: decideVaultApproval,
+  fulfill: fulfillVaultNeed,
+};
 
 /** TTL choices offered on the card, in seconds. */
 export const VAULT_TTL_OPTIONS = [
@@ -24,17 +50,33 @@ export const VAULT_TTL_OPTIONS = [
 
 const DEFAULT_TTL = 900;
 
+const SELECT_CLASS =
+  "h-7 min-w-0 max-w-full pointer-coarse:h-11 pointer-coarse:text-[13px] rounded-md border border-input bg-background px-2 text-[11px] text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+
+/** How often the same agent may repeat an approved request before it asks again. */
+export const VAULT_REPEAT_OPTIONS = [5, 20, 100] as const;
+
 /**
  * Owner-facing card for one pending broker approval.
  *
  * It mirrors BrowserAgentApprovalCard: it sits in the app chrome above the tab bar so a native
  * browser pane cannot cover it, shows only the metadata the broker publishes, and grants nothing
- * itself — `decideVaultApproval` asks the broker, which runs OS user presence before applying it.
+ * itself — `source.decide` asks the broker, which runs OS user presence before applying it.
  */
-export function VaultApprovalCard() {
+export function VaultApprovalCard({
+  source = localVaultApprovals,
+  approveBlocker,
+}: {
+  source?: VaultApprovalSource;
+  /** Shown instead of the approving controls while this client may only refuse. */
+  approveBlocker?: ReactNode;
+}) {
   const [pending, setPending] = useState<VaultApproval[]>([]);
   const [ttlSecs, setTtlSecs] = useState<number>(DEFAULT_TTL);
   const [interpreterApproved, setInterpreterApproved] = useState(false);
+  const [maxUses, setMaxUses] = useState(1);
+  const [items, setItems] = useState<VaultItemName[]>([]);
+  const [machines, setMachines] = useState<VaultMachineNames>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -43,17 +85,17 @@ export function VaultApprovalCard() {
     // The event carries the authoritative list; the first read only seeds it until then.
     let heardEvent = false;
     const refresh = () =>
-      listVaultApprovals().then(
+      source.list().then(
         (next) => {
           if (cancelled || heardEvent) return;
           setPending(next);
         },
         (failure: unknown) => {
-          if (!cancelled) setError(describeFailure(failure));
+          if (!cancelled) setError(describeVaultError(failure));
         },
       );
     // Subscribe before the first read so a request arriving in between is not missed.
-    const unlisten = onVaultApprovals((next) => {
+    const unlisten = source.subscribe((next) => {
       if (cancelled) return;
       heardEvent = true;
       setPending(next);
@@ -63,7 +105,7 @@ export function VaultApprovalCard() {
       cancelled = true;
       void unlisten.then((stop) => stop());
     };
-  }, []);
+  }, [source]);
 
   const current = pending[0];
   const currentId = current?.id;
@@ -72,28 +114,49 @@ export function VaultApprovalCard() {
   useEffect(() => {
     setTtlSecs(DEFAULT_TTL);
     setInterpreterApproved(false);
+    setMaxUses(1);
     setError(null);
-  }, [currentId]);
+    if (!currentId) return;
+    let cancelled = false;
+    // Only names the item; the request is still decidable by id when the list cannot be read.
+    void source.items().then(
+      (next) => {
+        if (!cancelled) setItems(next);
+      },
+      () => undefined,
+    );
+    void source.machines().then(
+      (next) => {
+        if (!cancelled) setMachines(next);
+      },
+      () => undefined,
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [currentId, source]);
 
   if (!current) return null;
 
+  const requester = describeRequester(current.principal, machines);
   const purpose = current.kind.kind === "lease" ? current.kind.purpose : null;
   const isInterpreter = purpose?.kind === "exec" && purpose.interpreter;
   const canApprove = !busy && (!isInterpreter || interpreterApproved);
+
+  const settled = () => setPending((list) => list.filter((item) => item.id !== current.id));
 
   const decide = (approve: boolean) => {
     if (busy) return;
     setBusy(true);
     setError(null);
-    void decideVaultApproval(current.id, {
+    void source
+      .decide(current.id, {
       approve,
       ttlSecs: approve ? ttlSecs : undefined,
       interpreterApproved: approve && isInterpreter ? true : undefined,
+      grant: approve && maxUses > 1 ? { ttlSecs, maxUses } : undefined,
     })
-      .then(
-        () => setPending((list) => list.filter((item) => item.id !== current.id)),
-        (failure: unknown) => setError(describeFailure(failure)),
-      )
+      .then(settled, (failure: unknown) => setError(describeVaultError(failure)))
       .finally(() => setBusy(false));
   };
 
@@ -105,25 +168,30 @@ export function VaultApprovalCard() {
       data-testid="vault-approval"
       // A card above the tab bar, not a modal: the Browser-mode tab chords keep working.
       data-maho-nonmodal=""
-      className="fixed left-1/2 top-2 z-[60] w-[min(520px,calc(100vw-24px))] -translate-x-1/2 rounded-lg border border-border bg-popover p-3 text-popover-foreground shadow-lg"
+      className="fixed left-1/2 top-[max(8px,env(safe-area-inset-top,0px))] z-[60] w-[min(520px,calc(100vw-24px))] max-h-[calc(100dvh-max(8px,env(safe-area-inset-top,0px))-max(8px,env(safe-area-inset-bottom,0px)))] -translate-x-1/2 overflow-y-auto rounded-lg border border-border bg-popover p-3 text-popover-foreground shadow-lg pointer-coarse:[&_:is(p,dl,label)]:text-[13px] pointer-coarse:[&_:is(button,select,input:not([type=checkbox]))]:min-h-11 pointer-coarse:[&_:is(button,select,input)]:text-[16px]"
     >
       <div className="flex items-start gap-2">
         <ShieldQuestion className="mt-0.5 size-4 shrink-0 text-primary" aria-hidden />
         <div className="min-w-0 flex-1">
           <p id="vault-approval-title" className="break-words text-[13px] font-medium" data-testid="vault-approval-title">
-            {current.kind.kind === "register_agent"
-              ? `${current.principal} asks to register as ${current.kind.name}`
-              : `${current.principal} requests ${current.kind.itemId}`}
+            {describeRequest(current, items, requester)}
           </p>
           <p id="vault-approval-purpose" className="mt-1 text-[11px] text-muted-foreground" data-testid="vault-approval-purpose">
-            {describePurpose(purpose)}
+            {current.kind.kind === "need"
+              ? "It is not in the vault yet. The agent never sees the value you enter."
+              : describePurpose(purpose)}
           </p>
-          {current.kind.kind === "lease" && current.kind.reason ? (
+          {current.kind.kind !== "register_agent" && current.kind.reason ? (
             <p className="mt-1 break-words text-[11px]" data-testid="vault-approval-reason">
               &ldquo;{current.kind.reason}&rdquo;
             </p>
           ) : null}
 
+          {requester === current.principal ? null : (
+            <dl className="mt-2 text-[11px]">
+              <Detail label="From" value={current.principal} testId="vault-approval-principal" />
+            </dl>
+          )}
           {purpose?.kind === "exec" ? <ExecDetails purpose={purpose} /> : null}
           {purpose?.kind === "http" ? <HttpDetails purpose={purpose} /> : null}
 
@@ -136,20 +204,51 @@ export function VaultApprovalCard() {
                 <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden />
                 This program is an interpreter or shell, so the value it receives can be used beyond the one command.
               </p>
-              <label className="mt-1.5 flex items-start gap-2 font-normal">
-                <input
-                  type="checkbox"
-                  checked={interpreterApproved}
-                  onChange={(event) => setInterpreterApproved(event.target.checked)}
-                  data-testid="vault-interpreter-confirm"
-                  className="mt-0.5"
-                />
-                <span>Allow interpreter execution for this request</span>
-              </label>
+              {approveBlocker ? null : (
+                <label className="mt-1.5 flex items-start gap-2 font-normal">
+                  <input
+                    type="checkbox"
+                    checked={interpreterApproved}
+                    onChange={(event) => setInterpreterApproved(event.target.checked)}
+                    data-testid="vault-interpreter-confirm"
+                    className="mt-0.5"
+                  />
+                  <span>Allow interpreter execution for this request</span>
+                </label>
+              )}
             </div>
           ) : null}
 
-          {pending.length === 1 ? (
+          {current.kind.kind === "need" && !approveBlocker ? (
+            <NeedForm source={source} key={current.id} approvalId={current.id} need={current.kind} items={items} onDone={settled} />
+          ) : null}
+
+          {purpose && !approveBlocker ? (
+            <label className="mt-2 flex items-center gap-2 text-[11px]">
+              <span>Allow</span>
+              <select
+                value={maxUses}
+                onChange={(event) => setMaxUses(Number(event.target.value))}
+                data-testid="vault-repeat"
+                aria-label="Number of uses"
+                className={SELECT_CLASS}
+              >
+                <option value={1}>This request</option>
+                {VAULT_REPEAT_OPTIONS.map((count) => (
+                  <option key={count} value={count}>
+                    {`Up to ${count} times without asking`}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : null}
+
+          {pending.length > 1 ? (
+            <p data-testid="vault-approval-queued" className="mt-2 text-[11px] text-muted-foreground">
+              {pending.length - 1} more waiting
+            </p>
+          ) : null}
+          {current.kind.kind !== "need" && !approveBlocker && (pending.length === 1 || maxUses > 1) ? (
             <label className="mt-2 flex items-center gap-2 text-[11px]">
               <span>Access duration</span>
               <select
@@ -157,7 +256,7 @@ export function VaultApprovalCard() {
                 onChange={(event) => setTtlSecs(Number(event.target.value))}
                 data-testid="vault-ttl"
                 aria-label="Access duration"
-                className="h-7 rounded-md border border-input bg-background px-2 text-[11px] text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                className={SELECT_CLASS}
               >
                 {VAULT_TTL_OPTIONS.map((option) => (
                   <option key={option.seconds} value={option.seconds}>
@@ -166,11 +265,7 @@ export function VaultApprovalCard() {
                 ))}
               </select>
             </label>
-          ) : (
-            <p data-testid="vault-approval-queued" className="mt-2 text-[11px] text-muted-foreground">
-              {pending.length - 1} more waiting
-            </p>
-          )}
+          ) : null}
 
           {error ? (
             <p role="alert" data-testid="vault-approval-error" className="mt-1 break-words text-[11px] text-destructive">
@@ -178,6 +273,7 @@ export function VaultApprovalCard() {
             </p>
           ) : null}
 
+          {approveBlocker}
           <div className="mt-3 flex flex-wrap justify-end gap-2">
             <Button
               type="button"
@@ -186,23 +282,25 @@ export function VaultApprovalCard() {
               disabled={busy}
               onClick={() => decide(false)}
               data-testid="vault-approval-reject"
-              className="h-7 px-3 text-[11px]"
+              className="h-7 px-3 text-[11px] pointer-coarse:h-11 pointer-coarse:text-[13px]"
             >
               Reject now
             </Button>
-            <Button
-              type="button"
-              size="sm"
-              disabled={!canApprove}
-              onClick={() => decide(true)}
-              data-testid="vault-approval-approve"
-              className="h-7 px-3 text-[11px]"
-            >
-              {busy ? "Confirming..." : "Approve"}
-            </Button>
+            {current.kind.kind === "need" || approveBlocker ? null : (
+              <Button
+                type="button"
+                size="sm"
+                disabled={!canApprove}
+                onClick={() => decide(true)}
+                data-testid="vault-approval-approve"
+                className="h-7 px-3 text-[11px] pointer-coarse:h-11 pointer-coarse:text-[13px]"
+              >
+                {busy ? "Confirming..." : "Approve"}
+              </Button>
+            )}
           </div>
           <p className="mt-1 text-right text-[11px] text-muted-foreground">
-            Your operating system confirms it is you. A request never approves itself.
+            Your device confirms it is you. A request never approves itself.
           </p>
         </div>
       </div>
@@ -210,9 +308,81 @@ export function VaultApprovalCard() {
   );
 }
 
+/** Registers the secret an agent asked for, or points the agent at an item that already exists. */
+function NeedForm({
+  source,
+  approvalId,
+  need,
+  items,
+  onDone,
+}: {
+  source: VaultApprovalSource;
+  approvalId: string;
+  need: VaultNeed;
+  items: VaultItemName[];
+  onDone: () => void;
+}) {
+  const [form, setForm] = useState<VaultItemForm>(() => formFromNeed(need));
+  const [existingId, setExistingId] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const save = () => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    void source
+      .fulfill(approvalId, existingId ? { itemId: existingId } : { item: draftFromForm(form) })
+      .then(onDone, (failure: unknown) => setError(describeVaultError(failure)))
+      .finally(() => {
+        setForm((current) => ({ ...current, secret: "" }));
+        setBusy(false);
+      });
+  };
+
+  return (
+    <div data-testid="vault-need-form" className="mt-2 space-y-2">
+      {items.length ? (
+        <select
+          value={existingId}
+          onChange={(event) => setExistingId(event.target.value)}
+          data-testid="vault-need-existing"
+          aria-label="Item to use"
+          className={SELECT_CLASS}
+        >
+          <option value="">Register a new item</option>
+          {items.map((item) => (
+            <option key={item.id} value={item.id}>
+              {`Use ${item.title}`}
+            </option>
+          ))}
+        </select>
+      ) : null}
+      {existingId ? null : <VaultItemFields form={form} onChange={setForm} />}
+      {error ? (
+        <p role="alert" className="break-words text-[11px] text-destructive">
+          {error}
+        </p>
+      ) : null}
+      <div className="flex justify-end">
+        <Button
+          type="button"
+          size="sm"
+          disabled={busy || (!existingId && !isVaultItemComplete(form))}
+          onClick={save}
+          data-testid="vault-need-save"
+          className="h-7 px-3 text-[11px] pointer-coarse:h-11 pointer-coarse:text-[13px]"
+        >
+          {busy ? "Confirming..." : existingId ? "Use this item" : "Save to vault"}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 function ExecDetails({ purpose }: { purpose: VaultExecPurpose }) {
   return (
-    <dl data-testid="vault-exec-details" className="mt-2 space-y-1 text-[11px]">
+    <dl data-testid="vault-exec-details" className="mt-1 space-y-1 text-[11px]">
       <Detail label="Program" value={purpose.programPath} />
       {purpose.programSha256 ? <Detail label="SHA-256" value={purpose.programSha256.slice(0, 12)} testId="vault-exec-sha" /> : null}
       {purpose.argv?.length ? (
@@ -224,7 +394,7 @@ function ExecDetails({ purpose }: { purpose: VaultExecPurpose }) {
 
 function HttpDetails({ purpose }: { purpose: VaultHttpPurpose }) {
   return (
-    <dl data-testid="vault-http-details" className="mt-2 space-y-1 text-[11px]">
+    <dl data-testid="vault-http-details" className="mt-1 space-y-1 text-[11px]">
       <Detail label="Hosts" value={purpose.hostAllow.join(", ") || "none"} />
       <Detail label="Header" value={purpose.headerName} />
     </dl>
@@ -242,6 +412,18 @@ function Detail({ label, value, testId }: { label: string; value: string; testId
   );
 }
 
+function describeRequest(approval: VaultApproval, items: VaultItemName[], requester: string): string {
+  const { kind } = approval;
+  switch (kind.kind) {
+    case "register_agent":
+      return `${requester} asks to register as ${kind.name}`;
+    case "need":
+      return `${requester} needs ${kind.title}`;
+    case "lease":
+      return `${requester} requests ${items.find((item) => item.id === kind.itemId)?.title ?? kind.itemId}`;
+  }
+}
+
 function describePurpose(purpose: VaultPurpose | null): string {
   if (!purpose) return "Register a new agent identity with this vault.";
   switch (purpose.kind) {
@@ -254,10 +436,4 @@ function describePurpose(purpose: VaultPurpose | null): string {
     case "ssh_askpass":
       return `Answer one SSH password prompt for ${purpose.host}.`;
   }
-}
-
-/** Stable code plus the broker's own message; never a guess derived from the message text. */
-function describeFailure(failure: unknown): string {
-  const { code, message } = extractVaultError(failure);
-  return message === code ? code : `${code}: ${message}`;
 }

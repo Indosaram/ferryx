@@ -222,6 +222,7 @@ pub(super) async fn execute(
                     env: key_env(turn.byok_env_var),
                     permission: turn.kind.preset(turn.permission),
                     effort: req.effort_override.clone(),
+                    vault_access: !req.tainted,
                 })
                 .await;
             match started {

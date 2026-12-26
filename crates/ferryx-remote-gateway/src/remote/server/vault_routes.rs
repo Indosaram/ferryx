@@ -1,54 +1,29 @@
-//! Vault remote lease and revocation routes.
+//! Vault requests from paired machines that use this machine's vault.
 
 use super::*;
+use crate::vault::holder::{serve, VaultUseRequest, VAULT_USE_MAX_REQUEST_BYTES};
 
-pub fn vault_remote_lease_machine_error(status: axum::http::StatusCode, code: &str) -> Refusal {
+fn refuse(status: axum::http::StatusCode, code: &str) -> Refusal {
     Refusal::from(machine_error(status, code))
 }
 
-pub fn verify_remote_lease_device_binding(
-    device: &crate::remote::auth::DeviceInfo,
-    request: &crate::vault::remote_lease::VaultLeaseRequestV1,
-) -> Result<(), Refusal> {
-    if device.access_scope != crate::remote::auth::DeviceAccessScope::Machine {
-        return Err(vault_remote_lease_machine_error(
-            axum::http::StatusCode::FORBIDDEN,
-            "MACHINE_ACCESS_REQUIRED",
-        ));
-    }
-    let expected_machine_id = device
-        .account_machine_id
+fn trimmed(value: &Option<String>) -> Option<&str> {
+    value
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .unwrap_or(device.id.as_str());
-    if request.remote_machine_id != expected_machine_id {
-        return Err(vault_remote_lease_machine_error(
-            axum::http::StatusCode::FORBIDDEN,
-            "MACHINE_IDENTITY_MISMATCH",
-        ));
-    }
-    let Some(expected_attach_pubkey) = device
-        .attach_public_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
-        return Err(vault_remote_lease_machine_error(
-            axum::http::StatusCode::FORBIDDEN,
-            "ATTACH_KEY_MISSING",
-        ));
-    };
-    if request.remote_attach_pubkey_b64 != expected_attach_pubkey {
-        return Err(vault_remote_lease_machine_error(
-            axum::http::StatusCode::FORBIDDEN,
-            "ATTACH_KEY_MISMATCH",
-        ));
-    }
-    Ok(())
 }
 
-pub async fn vault_remote_lease_request(
+/// The id that names a paired machine in vault principals.
+fn vault_machine_id(device: &DeviceInfo) -> &str {
+    trimmed(&device.account_machine_id).unwrap_or(&device.id)
+}
+
+/// `POST /api/v1/vault/use`: authorizes and performs one operation for a paired machine.
+///
+/// A broker refusal is a normal 200 reply with an error code. HTTP errors mean the machine or the
+/// request never reached the broker.
+pub async fn vault_use(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
@@ -59,201 +34,185 @@ pub async fn vault_remote_lease_request(
     if device.access_scope != DeviceAccessScope::Machine
         || device.permission != DevicePermission::Control
     {
-        return Err(vault_remote_lease_machine_error(
+        return Err(refuse(
             axum::http::StatusCode::FORBIDDEN,
             "MACHINE_ACCESS_REQUIRED",
         ));
     }
-    let request: crate::vault::remote_lease::VaultLeaseRequestV1 =
-        crate::remote::machine_protocol::decode_json(
-            &body,
-            crate::remote::machine_protocol::MACHINE_JSON_MAX_BYTES,
+    let request: VaultUseRequest =
+        crate::remote::machine_protocol::decode_json(&body, VAULT_USE_MAX_REQUEST_BYTES)
+            .map_err(|_| refuse(axum::http::StatusCode::BAD_REQUEST, "INVALID_REQUEST"))?;
+    let broker = match state.vault_broker() {
+        Some(slot) => slot.broker().await,
+        None => None,
+    }
+    .ok_or_else(|| {
+        refuse(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "BROKER_UNAVAILABLE",
         )
-        .map_err(|_| {
-            vault_remote_lease_machine_error(axum::http::StatusCode::BAD_REQUEST, "INVALID_REQUEST")
-        })?;
-    verify_remote_lease_device_binding(&device, &request)?;
-    let Some(slot) = state.vault_broker() else {
-        return Err(vault_remote_lease_machine_error(
+    })?;
+    let attach_key = trimmed(&device.attach_public_key);
+    let reply = serve(&broker, vault_machine_id(&device), attach_key, request).await;
+    Ok(axum::Json(reply).into_response())
+}
+
+/// Body cap for an answer: one signed attestation and at most one item.
+pub const VAULT_ANSWER_MAX_BYTES: usize = 128 * 1024;
+
+/// A phone's answer to one pending approval.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct VaultAnswer {
+    approval_id: uuid::Uuid,
+    /// Absent to refuse the request, which needs no signature.
+    #[serde(default)]
+    attestation: Option<keyferryx_core::service::RemoteAttestation>,
+    /// The exact signed text of the item that answers a needed secret.
+    #[serde(default)]
+    item: Option<String>,
+}
+
+/// The broker, for a paired device that may control this machine.
+async fn approver_broker(
+    state: &RemoteGatewayState,
+    headers: &HeaderMap,
+) -> Result<
+    (
+        Arc<crate::vault::VaultBrokerSlot>,
+        Arc<keyferryx_core::service::Broker>,
+    ),
+    Refusal,
+> {
+    let device = authenticate_machine_request_async(state, headers)
+        .await
+        .map_err(Refusal)?;
+    if device.permission != DevicePermission::Control {
+        return Err(refuse(
+            axum::http::StatusCode::FORBIDDEN,
+            "CONTROL_REQUIRED",
+        ));
+    }
+    let slot = state.vault_broker();
+    let broker = match &slot {
+        Some(slot) => slot.broker().await,
+        None => None,
+    };
+    slot.zip(broker).ok_or_else(|| {
+        refuse(
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             "BROKER_UNAVAILABLE",
-        ));
-    };
-    let Some(broker) = slot.broker().await else {
-        return Err(vault_remote_lease_machine_error(
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            "BROKER_UNAVAILABLE",
-        ));
-    };
-    let principal = format!("ferryx:remote:{}", request.remote_machine_id);
-    let home = crate::vault::broker_host::vault_home();
-    // The key read touches the filesystem or the OS keystore, so it runs off the async workers.
-    let key_home = home.clone();
-    let pin_key = match ferryx_foundation::task::spawn_blocking(move || {
-        crate::vault::remote_lease::existing_pin_file_key(&key_home)
+        )
+    })
+}
+
+fn owner_refusal(error: crate::vault::owner_ipc::OwnerError) -> Refusal {
+    let (_, code, _) = error.to_daemon_error();
+    refuse(
+        axum::http::StatusCode::CONFLICT,
+        code.as_deref().unwrap_or("BROKER_UNAVAILABLE"),
+    )
+}
+
+/// `GET /api/v1/vault/approvals`: pending approvals, item names and accepted approver ids.
+///
+/// Each approval is sent as the exact text its digest covers, so a phone signs what it shows.
+pub async fn vault_approvals(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+) -> Result<Response, Refusal> {
+    let (_, broker) = approver_broker(&state, &headers).await?;
+    let machines: Vec<_> = state
+        .auth_manager
+        .list_devices()
+        .iter()
+        .filter(|device| device.access_scope == DeviceAccessScope::Machine)
+        .map(|device| serde_json::json!({ "id": vault_machine_id(device), "name": device.name }))
+        .collect();
+    let listing = ferryx_foundation::blocking::run_blocking(move || {
+        let read = || -> Result<serde_json::Value, keyferryx_core::service::BrokerError> {
+            let approvals = broker
+                .owner_approvals_list()?
+                .iter()
+                .map(serde_json::to_string)
+                .collect::<Result<Vec<_>, _>>()?;
+            let items: Vec<_> = broker
+                .owner_items_list()?
+                .into_iter()
+                .map(|item| serde_json::json!({ "id": item.id, "title": item.title }))
+                .collect();
+            let approvers: Vec<_> = broker
+                .owner_approvers_list()?
+                .into_iter()
+                .map(|approver| approver.id)
+                .collect();
+            Ok(serde_json::json!({
+                "approvals": approvals,
+                "items": items,
+                "machines": machines,
+                "approvers": approvers,
+            }))
+        };
+        Ok(read())
     })
     .await
-    .unwrap_or(Err(
-        crate::vault::remote_lease::RemoteLeaseError::BrokerUnavailable,
-    )) {
-        Ok(Some(key)) => key,
-        Ok(None) => {
-            return Err(vault_remote_lease_machine_error(
-                axum::http::StatusCode::FORBIDDEN,
-                "DENIED",
-            ));
-        }
-        Err(error) => {
-            return Err(vault_remote_lease_machine_error(
-                axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                error.code(),
-            ));
-        }
-    };
-    match crate::vault::remote_lease::handle_remote_lease_request(
-        &broker, &home, &pin_key, &principal, &request,
-    )
-    .await
-    {
-        Ok(grant) => Ok((axum::http::StatusCode::OK, axum::Json(grant)).into_response()),
-        Err(err) => {
-            let status = match err.code() {
-                "VAULT_REMOTE_UNSUPPORTED"
-                | "VAULT_REMOTE_UNSUPPORTED_PURPOSE"
-                | "HTTP_EXECUTED_ON_MASTER_ONLY" => axum::http::StatusCode::NOT_IMPLEMENTED,
-                "BROKER_UNAVAILABLE" => axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                "INVALID_REQUEST" => axum::http::StatusCode::BAD_REQUEST,
-                "DENIED" | "REJECTED" | "OWNER_APPROVAL_REQUIRED" => {
-                    axum::http::StatusCode::FORBIDDEN
-                }
-                _ => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            };
-            Err(vault_remote_lease_machine_error(status, err.code()))
-        }
-    }
+    .map_err(|_| {
+        refuse(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "BROKER_UNAVAILABLE",
+        )
+    })?
+    .map_err(|error| owner_refusal(crate::vault::approvers::broker_error(&error)))?;
+    Ok(axum::Json(listing).into_response())
 }
 
-/// Cursor for `GET /api/v1/vault/revocations/page`.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct VaultRevocationPageQuery {
-    pub after: u64,
-    #[serde(default)]
-    pub epoch: Option<String>,
-}
-
-/// `GET /api/v1/vault/revocations/page`: revocations issued after `after`, for a remote that polls
-/// over the paired-host channel instead of holding the NDJSON stream open.
-///
-/// A cursor from an earlier ring, or one past what this ring issued, answers `truncated` so the
-/// remote stops serving rather than run with a gap in its revocation history.
-pub async fn vault_remote_revocations_page(
+/// `POST /api/v1/vault/approvals/answer`: refuses, approves or fulfills one pending approval.
+pub async fn vault_answer(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
-    query: Result<Query<VaultRevocationPageQuery>, QueryRejection>,
+    body: axum::body::Bytes,
 ) -> Result<Response, Refusal> {
-    let device = authenticate_machine_request_async(&state, &headers)
-        .await
-        .map_err(Refusal)?;
-    if device.access_scope != DeviceAccessScope::Machine
-        || device.permission != DevicePermission::Control
-    {
-        return Err(vault_remote_lease_machine_error(
-            axum::http::StatusCode::FORBIDDEN,
-            "MACHINE_ACCESS_REQUIRED",
-        ));
-    }
-    let Query(query) = query.map_err(|_| {
-        vault_remote_lease_machine_error(axum::http::StatusCode::BAD_REQUEST, "INVALID_REQUEST")
-    })?;
-    let Some(slot) = state.vault_broker() else {
-        return Err(vault_remote_lease_machine_error(
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            "BROKER_UNAVAILABLE",
-        ));
+    let (_, broker) = approver_broker(&state, &headers).await?;
+    let answer: VaultAnswer =
+        crate::remote::machine_protocol::decode_json(&body, VAULT_ANSWER_MAX_BYTES)
+            .map_err(|_| refuse(axum::http::StatusCode::BAD_REQUEST, "INVALID_REQUEST"))?;
+    let id = answer.approval_id;
+    let result = match (answer.attestation, answer.item) {
+        (None, None) => broker.owner_decide(id, false, None, false).await,
+        (Some(attestation), None) => {
+            broker
+                .owner_decide_attested(id, attestation.request_digest, &attestation)
+                .await
+        }
+        (Some(attestation), Some(item)) => {
+            let item = zeroize::Zeroizing::new(item);
+            broker
+                .owner_need_fulfill_attested(id, &item, &attestation)
+                .map(|_| crate::vault::auto_sync::local_change())
+        }
+        (None, Some(_)) => {
+            return Err(refuse(
+                axum::http::StatusCode::BAD_REQUEST,
+                "INVALID_REQUEST",
+            ))
+        }
     };
-    let page = slot
-        .remote_revocations()
-        .since_in_epoch(query.after, query.epoch.as_deref());
-    Ok((axum::http::StatusCode::OK, axum::Json(page)).into_response())
+    result.map_err(|error| owner_refusal(crate::vault::approvers::broker_error(&error)))?;
+    Ok(axum::Json(serde_json::json!({ "ok": true })).into_response())
 }
 
-pub async fn vault_remote_revocations_stream(
+/// `POST /api/v1/vault/approver`: asks the owner to accept this phone as an approver.
+pub async fn vault_approver_request(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
+    body: axum::body::Bytes,
 ) -> Result<Response, Refusal> {
-    let device = authenticate_machine_request_async(&state, &headers)
-        .await
-        .map_err(Refusal)?;
-    if device.access_scope != DeviceAccessScope::Machine
-        || device.permission != DevicePermission::Control
-    {
-        return Err(vault_remote_lease_machine_error(
-            axum::http::StatusCode::FORBIDDEN,
-            "MACHINE_ACCESS_REQUIRED",
-        ));
-    }
-    let revoked_watch = state
-        .auth_manager
-        .device_revocation(&device.id)
-        .map_err(|_| {
-            vault_remote_lease_machine_error(axum::http::StatusCode::UNAUTHORIZED, "UNAUTHORIZED")
-        })?;
-    let Some(slot) = state.vault_broker() else {
-        return Err(vault_remote_lease_machine_error(
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            "BROKER_UNAVAILABLE",
-        ));
-    };
-    let rx = slot.remote_revocations().subscribe();
-    let stream = futures_util::stream::unfold(
-        (rx, revoked_watch),
-        |(mut rx, mut revoked_watch)| async move {
-            loop {
-                if *revoked_watch.borrow() {
-                    return None;
-                }
-                let next_revoke = tokio::select! {
-                    biased;
-                    changed = revoked_watch.changed() => {
-                        if changed.is_err() || *revoked_watch.borrow() {
-                            return None;
-                        }
-                        continue;
-                    }
-                    received = rx.recv() => match received {
-                        Ok(revoke) => revoke,
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            crate::vault::remote_lease::VaultRevokeV1::all()
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
-                    },
-                };
-                match serde_json::to_vec(&next_revoke) {
-                    Ok(mut line) => {
-                        line.push(b'\n');
-                        return Some((
-                            Ok::<axum::body::Bytes, std::convert::Infallible>(
-                                axum::body::Bytes::from(line),
-                            ),
-                            (rx, revoked_watch),
-                        ));
-                    }
-                    Err(error) => {
-                        tracing::error!(%error, "Failed to serialize vault revocation frame");
-                        continue;
-                    }
-                }
-            }
-        },
-    );
-    Ok((
-        axum::http::StatusCode::OK,
-        [
-            (axum::http::header::CONTENT_TYPE, "application/x-ndjson"),
-            (axum::http::header::CACHE_CONTROL, "no-store"),
-        ],
-        axum::body::Body::from_stream(stream),
-    )
-        .into_response())
+    let (slot, _) = approver_broker(&state, &headers).await?;
+    let request: crate::vault::approvers::ApproverRequest =
+        crate::remote::machine_protocol::decode_json(&body, VAULT_ANSWER_MAX_BYTES)
+            .map_err(|_| refuse(axum::http::StatusCode::BAD_REQUEST, "INVALID_REQUEST"))?;
+    let code = request.code();
+    slot.request_approver(request)
+        .map_err(|error| owner_refusal(error.into()))?;
+    Ok(axum::Json(serde_json::json!({ "code": code })).into_response())
 }

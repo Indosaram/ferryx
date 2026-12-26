@@ -313,7 +313,7 @@ async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
         ensure!(value["accessScope"] == serde_json::to_value(expected)?, "capability scope mismatch");
         let machine_terminal_ready = server.remote_state.machine_services.as_ref().is_some_and(|services| services.workspaces.catalog().is_ok() && services.workspaces.journal.session_revision().is_ok());
         let expected_capabilities = if machine {
-            let mut capabilities = vec!["directoryBrowseV1", "machineWorkspaceV1", "managedWorktreesV1", "pairedPasteUploadV1", "pairedPasteUploadV2", "pairedFileReadV1", "pairedFileWriteV1", "vaultSyncV1", "pairedFileListV1", "pairedFileMkdirV1", "layoutSyncV1"];
+            let mut capabilities = vec!["directoryBrowseV1", "machineWorkspaceV1", "managedWorktreesV1", "pairedPasteUploadV1", "pairedPasteUploadV2", "pairedFileReadV1", "pairedFileWriteV1", "vaultSyncV1", "vaultCausalV1", "pairedFileListV1", "pairedFileMkdirV1", "layoutSyncV1"];
             capabilities.push(crate::remote::repo_discovery::REPO_DISCOVERY_CAPABILITY);
             capabilities.push(crate::remote::resources_api::RESOURCE_USAGE_CAPABILITY);
             capabilities.push(crate::remote::resources_api::RESOURCE_PROCESSES_CAPABILITY);
@@ -353,9 +353,6 @@ async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
             }
             // get_capabilities appends these after the named set, for a machine Control device,
             // on the same predicates.
-            if server.remote_state.machine_services.is_some() && server.remote_state.vault_remote_lease_ready() {
-                capabilities.push(crate::vault::VAULT_REMOTE_LEASE_CAPABILITY);
-            }
             #[cfg(feature = "remote-desktop")]
             if server.remote_state.remote_desktop.is_capable().await {
                 capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY);

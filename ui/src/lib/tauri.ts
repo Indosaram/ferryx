@@ -1882,6 +1882,8 @@ export type DeviceInfo = {
   permission: DevicePermission;
   /** "machine" devices drive this computer as a paired host and must keep Control. */
   accessScope?: "mirror" | "machine";
+  /** Set when another machine of this account holds the credential. */
+  accountMachineId?: string;
   createdAt: number;
   lastSeenAt: number;
   revoked: boolean;

@@ -9,6 +9,8 @@ const vault = vi.hoisted(() => ({
   removeVaultDevice: vi.fn(),
   getVaultSyncStatus: vi.fn(),
   syncVaultNow: vi.fn(),
+  getVaultHolder: vi.fn(),
+  setVaultHolder: vi.fn(),
 }));
 
 vi.mock("../../../lib/vault", async (importOriginal) => ({
@@ -17,6 +19,8 @@ vi.mock("../../../lib/vault", async (importOriginal) => ({
   removeVaultDevice: vault.removeVaultDevice,
   getVaultSyncStatus: vault.getVaultSyncStatus,
   syncVaultNow: vault.syncVaultNow,
+  getVaultHolder: vault.getVaultHolder,
+  setVaultHolder: vault.setVaultHolder,
 }));
 
 const laptop = { deviceId: "dev-laptop", name: "MacBook" };
@@ -42,6 +46,7 @@ function syncStatus(hosts: Array<Partial<VaultSyncHost>>) {
 describe("VaultDevicesSection", () => {
   beforeEach(() => {
     vi.resetAllMocks();
+    vault.getVaultHolder.mockResolvedValue({ hostId: null, hosts: [] });
     vault.listVaultDevices.mockResolvedValue([laptop]);
     vault.removeVaultDevice.mockResolvedValue({ rotatedItems: [] });
     vault.getVaultSyncStatus.mockResolvedValue(syncStatus([{ lastSyncAt: Date.now() - 5_000 }]));
@@ -178,5 +183,17 @@ describe("VaultDevicesSection", () => {
     fireEvent.click(await screen.findByTestId("vault-sync-now"));
     expect(await screen.findByRole("alert")).toHaveTextContent("VAULT_LOCKED: broker is busy");
     await vi.waitFor(() => expect(screen.getByTestId("vault-sync-now")).toBeEnabled());
+  });
+
+  it("lets agents here use the vault of a paired machine", async () => {
+    const hosts = [{ hostId: "host-studio", displayLabel: "Studio Mac", online: true }];
+    vault.getVaultHolder.mockResolvedValue({ hostId: null, hosts });
+    vault.setVaultHolder.mockResolvedValue({ hostId: "host-studio", hosts });
+    render(<VaultDevicesSection />);
+    const select = await screen.findByTestId("vault-holder-select");
+    expect(select).toHaveValue("");
+    fireEvent.change(select, { target: { value: "host-studio" } });
+    await vi.waitFor(() => expect(vault.setVaultHolder).toHaveBeenCalledWith("host-studio"));
+    await vi.waitFor(() => expect(screen.getByTestId("vault-holder-select")).toHaveValue("host-studio"));
   });
 });

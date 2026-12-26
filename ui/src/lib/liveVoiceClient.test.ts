@@ -69,7 +69,11 @@ const sampleSession: LiveVoiceSessionStartResponse = {
 
 function makeFakeSocket(initialState = 1) {
   const sent: Array<string | Uint8Array> = [];
-  const socket: LiveVoiceSocketLike & {
+  const socket: Omit<LiveVoiceSocketLike, "readyState" | "onopen" | "onmessage" | "onclose"> & {
+    readyState: number;
+    onopen: ((event: Event) => void) | null;
+    onmessage: ((event: MessageEvent) => void) | null;
+    onclose: ((event: CloseEvent) => void) | null;
     emitMessage: (data: unknown) => void;
     emitOpen: () => void;
     emitClose: (reason?: string) => void;
@@ -250,8 +254,8 @@ describe("desktopLiveVoicePort", () => {
 
     const { socket, sent } = makeFakeSocket(0);
     const fakeAudio = makeFakePlaybackContext();
-    let emitMicChunk: ((pcm: Uint8Array) => void) | null = null;
-    let checkMuted: (() => boolean) | null = null;
+    let emitMicChunk = null as ((pcm: Uint8Array) => void) | null;
+    let checkMuted = null as (() => boolean) | null;
     const stopMic = vi.fn();
 
     const port = desktopLiveVoicePort({
@@ -390,7 +394,7 @@ describe("remoteLiveVoicePort", () => {
 
 describe("mobileNativeLiveVoicePort", () => {
   it("delegates to native_live_audio_* commands and buffers early Tauri events inside the mobile shell", async () => {
-    let listener: ((event: { payload: LiveVoiceServerEvent }) => void) | null = null;
+    let listener = null as ((event: { payload: LiveVoiceServerEvent }) => void) | null;
     const unlisten = vi.fn();
 
     tauriCore.invoke.mockImplementation(async (command: string) => {

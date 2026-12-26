@@ -11,6 +11,7 @@ import {
   type VaultDevice,
   type VaultSyncHost,
 } from "../../../lib/vault";
+import { VaultHolderBlock } from "./VaultHolderBlock";
 
 /** How often the sync block re-reads host state while the section is open. */
 const SYNC_REFRESH_MS = 10_000;
@@ -70,6 +71,7 @@ export function VaultDevicesSection() {
 
   return (
     <div className="space-y-5">
+      <VaultHolderBlock />
       <VaultSyncBlock />
 
       <div className="space-y-3">

@@ -33,6 +33,7 @@ use crate::vault::device_sync::{
 };
 use crate::vault::owner_ipc::OwnerError;
 use crate::vault::VaultBrokerError;
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 
 /// Body cap for a join or device command: keys and a name, nothing bulkier.
 pub const VAULT_JOIN_JSON_MAX_BYTES: usize = 16 * 1024;
@@ -148,13 +149,32 @@ pub async fn join_auto(
         Err(DecodeError::PayloadTooLarge) => return failure("PAYLOAD_TOO_LARGE", &id),
         Err(DecodeError::InvalidRequest(_)) => return failure("INVALID_REQUEST", &id),
     };
-    let vault = match state.vault_broker() {
-        Some(vault) => vault,
-        None => return sync_failure(OwnerError::Broker(VaultBrokerError::Unavailable), &id),
+    let vault = match syncing_vault(&state) {
+        Ok(vault) => vault,
+        Err(error) => return sync_failure(error, &id),
     };
     match vault.auto_enroll_paired_device(request).await {
         Ok(result) => response(200, result),
         Err(error) => sync_failure(error, &id),
+    }
+}
+
+/// Optional query parameters on causal-aware vault sync GET routes.
+///
+/// Older peers omit the query parameter and therefore receive the legacy wire shape without
+/// capability lists or sealed tombstones (preserving `deny_unknown_fields` compatibility).
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct VaultCausalQuery {
+    #[serde(default)]
+    pub causal: Option<String>,
+}
+
+impl VaultCausalQuery {
+    #[must_use]
+    pub fn is_causal(&self) -> bool {
+        self.causal
+            .as_deref()
+            .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
     }
 }
 
@@ -165,12 +185,22 @@ pub const VAULT_INTRO_JSON_MAX_BYTES: usize = 128 * 1024;
 pub async fn devices_introduction(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
+    query: Result<axum::extract::Query<VaultCausalQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
     if let Err(code) = authorize_async(&state, &headers).await {
         return failure(&code, &id);
     }
-    match owner_call(&state, "device.introduction", serde_json::json!({})).await {
+    let causal = query
+        .ok()
+        .is_some_and(|axum::extract::Query(parsed)| parsed.is_causal());
+    match owner_call(
+        &state,
+        "device.introduction",
+        serde_json::json!({ "causal": causal }),
+    )
+    .await
+    {
         Ok(result) => response(200, result),
         Err(error) => sync_failure(error, &id),
     }
@@ -250,12 +280,22 @@ pub async fn sync_apply(
 pub async fn sync_snapshot(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
+    query: Result<axum::extract::Query<VaultCausalQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
     if let Err(code) = authorize_async(&state, &headers).await {
         return failure(&code, &id);
     }
-    match owner_call(&state, "device.sync_snapshot", serde_json::json!({})).await {
+    let causal = query
+        .ok()
+        .is_some_and(|axum::extract::Query(parsed)| parsed.is_causal());
+    match owner_call(
+        &state,
+        "device.sync_snapshot",
+        serde_json::json!({ "causal": causal }),
+    )
+    .await
+    {
         Ok(result) => response(200, result),
         Err(error) => sync_failure(error, &id),
     }
@@ -288,17 +328,27 @@ pub async fn device_remove(
     }
 }
 
+/// The vault slot, unless this machine uses another machine's vault: it must not receive copies.
+fn syncing_vault(
+    state: &RemoteGatewayState,
+) -> Result<Arc<crate::vault::VaultBrokerSlot>, OwnerError> {
+    let vault = state.vault_broker().ok_or(VaultBrokerError::Unavailable)?;
+    if vault.has_holder() {
+        return Err(OwnerError::Ipc(IpcError::new(
+            IpcErrorCode::from_code_str("VAULT_USES_HOLDER"),
+            "this machine uses another machine's vault",
+        )));
+    }
+    Ok(vault)
+}
+
 /// Runs one owner operation through the daemon's `VaultOwnerV1` surface.
 async fn owner_call(
     state: &RemoteGatewayState,
     method: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, OwnerError> {
-    let vault = state
-        .vault_broker()
-        .ok_or(VaultBrokerError::Unavailable)
-        .map_err(OwnerError::from)?;
-    vault
+    syncing_vault(state)?
         .owner(
             uuid::Uuid::new_v4().to_string(),
             serde_json::json!({ "method": method, "params": params }),
@@ -391,8 +441,29 @@ fn pending_sas<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_sas, pending_sas};
+    use super::{normalize_sas, pending_sas, VaultCausalQuery};
     use crate::vault::device_sync::DeviceSyncError;
+
+    #[test]
+    fn causal_query_defaults_false_for_legacy_callers() {
+        assert!(!VaultCausalQuery::default().is_causal());
+        assert!(!VaultCausalQuery {
+            causal: Some("false".to_owned()),
+        }
+        .is_causal());
+        assert!(!VaultCausalQuery {
+            causal: Some("0".to_owned()),
+        }
+        .is_causal());
+        assert!(VaultCausalQuery {
+            causal: Some("true".to_owned()),
+        }
+        .is_causal());
+        assert!(VaultCausalQuery {
+            causal: Some("1".to_owned()),
+        }
+        .is_causal());
+    }
 
     #[test]
     fn sas_comparison_ignores_the_separator_only() {

@@ -61,6 +61,16 @@ pub fn inspect_text(
     }
 }
 
+/// Whether a Ferryx-owned entry was written by a build that did not set the Codex tool timeout.
+pub fn lacks_tool_timeout(format: ConfigFormat, server: McpServerSpec, raw: &str) -> bool {
+    format == ConfigFormat::CodexToml
+        && parse_toml_table(strip_utf8_bom(raw)).is_ok_and(|root| {
+            root.get("mcp_servers")
+                .and_then(|servers| servers.get(server.name))
+                .is_some_and(|entry| entry.get("tool_timeout_sec").is_none())
+        })
+}
+
 /// Splices the Ferryx-owned `ferryx-vault` entry, pointing at `cli_path`, into `raw`.
 ///
 /// Every byte Ferryx does not own is preserved exactly; only the entry (or the missing section)
@@ -253,6 +263,7 @@ fn classify_codex_toml_entry(entry: &toml::Value, server: McpServerSpec) -> Entr
         match key.as_str() {
             "command" | "args" => {}
             "env" if value.as_table().is_some_and(toml::Table::is_empty) => {}
+            "tool_timeout_sec" if value.is_integer() || value.is_float() => {}
             _ => return EntryStatus::UserModified,
         }
     }
@@ -778,6 +789,10 @@ fn trim_trailing_blank_lines(text: &str, start: usize, end: usize) -> usize {
     cut.max(start)
 }
 
+/// Codex ends a tool call after 60 s by default, before an owner had time to answer. This outlives
+/// the longest wait of a Ferryx tool.
+const CODEX_TOOL_TIMEOUT_SECS: u64 = 360;
+
 fn codex_block(server: McpServerSpec, cli_path: &str) -> String {
     let args = server
         .args
@@ -786,7 +801,7 @@ fn codex_block(server: McpServerSpec, cli_path: &str) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "[mcp_servers.{}]\ncommand = {}\nargs = [{args}]\n",
+        "[mcp_servers.{}]\ncommand = {}\nargs = [{args}]\ntool_timeout_sec = {CODEX_TOOL_TIMEOUT_SECS}\n",
         server.name,
         toml_basic_string(cli_path)
     )

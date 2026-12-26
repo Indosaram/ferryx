@@ -973,6 +973,7 @@ fn refusal(what: &'static str, status: u16, body: &str) -> HubError {
     }
 }
 
+#[cfg(feature = "hub-discord")]
 async fn post_message(
     session: &super::session::SessionKey,
     text: &str,

@@ -104,10 +104,6 @@ pub const HOOK_AGENTS: [(&str, &[&str]); 7] = [
     ),
 ];
 
-/// Stable error code returned before any payload is sent to a peer lacking remote vault lease
-/// capability.
-pub const VAULT_REMOTE_UNSUPPORTED_CODE: &str = "VAULT_REMOTE_UNSUPPORTED";
-
 /// Environment override for the owning host id reported on reference-chat file receipts.
 pub const REFERENCE_HOST_ID_ENV: &str = "FERRYX_HOST_ID";
 

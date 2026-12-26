@@ -22,6 +22,13 @@ struct SendCtx(*mut c_void);
 unsafe impl Send for SendCtx {}
 unsafe impl Sync for SendCtx {}
 
+impl SendCtx {
+    /// Read through a method so a closure captures the wrapper, not its bare pointer.
+    fn get(self) -> *mut c_void {
+        self.0
+    }
+}
+
 fn into_c_string(mut text: String) -> *mut c_char {
     if text.as_bytes().contains(&0) {
         text = text.replace('\0', "");
@@ -141,12 +148,12 @@ pub extern "C" fn ferryx_car_live_start(
                     event_json.to_owned()
                 };
                 if let Ok(c_str) = CString::new(cleaned) {
-                    on_event(send_ctx.0, c_str.as_ptr());
+                    on_event(send_ctx.get(), c_str.as_ptr());
                 }
             };
             let pcm_cb = move |pcm: &[u8]| {
                 if !pcm.is_empty() {
-                    on_pcm(send_ctx.0, pcm.as_ptr(), pcm.len());
+                    on_pcm(send_ctx.get(), pcm.as_ptr(), pcm.len());
                 }
             };
 

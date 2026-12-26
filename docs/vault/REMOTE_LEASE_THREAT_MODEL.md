@@ -1,36 +1,31 @@
-# Remote Lease Threat Model (task 20 / N3)
+# Threat model: another machine's vault and phone approvals
 
-## Scope
+Behavior is described in [AGENT_VAULT.md](AGENT_VAULT.md). This page lists what is trusted.
 
-Relay-carried sealed remote vault leases (`vaultRemoteLeaseV1`) for task 20.
+## Asking machine and holder
 
-## Capability and transport
+- The route needs a paired device token with machine scope and `Control`. The device id and attach key
+  come from the holder's own device record, never from the request body.
+- The part of the principal after `machine:<id>/` is the asking machine's claim. A grant for one agent
+  there is really a grant for that machine.
+- The relay carries ciphertext only. A run's value is also sealed to the asking machine's attach key
+  and bound to the lease id.
+- The asking machine checks that the approved program and digest are the ones it asked for, and hashes
+  the program again before it starts it.
+- Requests are never retried, because the first attempt may already have been carried out.
+- An `exec` child on the asking machine holds the value in its environment while it runs. Root and
+  same-user memory readers there can read it.
 
-- `vaultRemoteLeaseV1` is advertised only when both sides support it. Peers without it fail with `VAULT_REMOTE_UNSUPPORTED` before any secret payload is built or sent.
-- Remote lease request/response/grant/revoke travel only over the existing E2E attach/paired channel. E2E is required.
-- `VaultLeaseGrantV1` carries a sealed payload bound to the remote machine attach X25519 key and lease AAD. It is not a bearer token.
+## Phone approvals
 
-## Authorization boundary
+- A phone approves nothing until the owner accepted its key on the machine with OS presence. A paired
+  device alone can only list and refuse requests.
+- The signing key stays in the phone's biometric store. The native side takes the prompt's wording from
+  the same text it signs, so web content cannot show one request and have another signed.
+- An accepted, unlocked phone with working biometrics can approve anything this vault asks. Remove a
+  lost phone from the list.
 
-- Remote `exec` authorizes on `lease_id` after the sealed grant is unsealed into remote broker memory. The sealed payload is the capability: possession of an unsealed grant in broker memory means the master issued it for that remote machine and lease.
-- On Unix, the agent surface is protected by same-UID peer verification and per-boot transport token hello. On Windows loopback, the transport token is the local gate; token file ACL hardening is required (N2) and must be validated on Windows.
-- `lease_id` is UUIDv4 and not a network bearer outside the local broker boundary; it is meaningful only to a broker that already holds the unsealed grant.
-- Residual risk: any local same-user process that can reach the protected agent surface and present required local auth can attempt exec for known live lease IDs. This is same-user boundary risk, not remote-relay risk.
+## Text from agents
 
-## Secret handling
-
-- Secret values are unsealed only in remote broker memory (`Zeroizing`/zeroizing grant fields) and never written to remote disk or logs.
-- Revocation (`VaultRevokeV1`) must invalidate grants immediately on receipt.
-- `Purpose::Http` is refused for remote delivery (`HTTP_EXECUTED_ON_MASTER_ONLY`).
-
-## Prompt injection / requester-controlled data
-
-- `reason` is requester-controlled. It must be length-bounded, control-character sanitized, and rendered as requester-supplied text in owner presence prompts. It must not be treated as trusted prompt structure.
-
-## Audit
-
-- Remote lease issue/deny decisions should emit audit events with stable event kinds and redacted detail (no secret, no raw sealed payload, no token). Missing audit coverage is a known gap until N5 wiring is complete.
-
-## Verification status
-
-- Source-grounded only. No cargo/bun runtime verification was executed in this environment.
+Reasons, titles and suggested hosts come from the agent. They are shown as its words, with control
+characters removed from OS prompts, and never decide where a value goes.

@@ -296,7 +296,7 @@ pub(crate) async fn start_session(
         mpsc::channel::<LiveVoiceServerEvent>(CHANNEL_CAPACITY);
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
 
-    let task = tokio::spawn(async move {
+    let task = crate::running_bot::spawn(async move {
         let (tool_tx, mut tool_rx) = mpsc::channel::<CompletedToolCall>(16);
         let mut ready_emitted = false;
         let mut speaking = false;
@@ -509,7 +509,7 @@ pub(crate) async fn start_session(
                                 let exec = Arc::clone(&executor);
                                 let event_tx = server_event_tx.clone();
                                 let done_tx = tool_tx.clone();
-                                tokio::spawn(async move {
+                                crate::running_bot::spawn(async move {
                                     let (response, end_call_reason) = execute_tool_call(
                                         &call.name,
                                         &call.args,

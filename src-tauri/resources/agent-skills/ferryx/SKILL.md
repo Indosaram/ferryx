@@ -1,6 +1,6 @@
 ---
 name: ferryx
-description: Use when running inside a Ferryx terminal pane, or when asked to watch, read, message, answer or stop other coding agents running in Ferryx panes, to run a command in a disposable cloud sandbox without giving it real credentials, or to discover what the ferryx-cli command line can do.
+description: Use when running inside a Ferryx terminal pane, or when asked to watch, read, message, answer or stop other coding agents running in Ferryx panes, to use an API key, token or password without reading it, to run a command in a disposable cloud sandbox without giving it real credentials, or to discover what the ferryx-cli command line can do.
 ferryx-managed: true
 ---
 
@@ -310,6 +310,36 @@ ferryx-cli mail cancel <queued-send-id>
 | 3 | not found: no daemon or no such message |
 | 4 | refused (`ASSISTANT_EXCLUDED`, `MAIL_OWNER_ONLY`, `UNSUPPORTED`) |
 | 5 | anything else (`MAIL_FAILED`, `TIMEOUT`, `INTERNAL`) |
+
+## Use the owner's secrets: `ferryx-cli vault`
+
+When a task needs an API key, token or password, use it through the vault. The command performs the
+operation and returns only the result; it never prints a value. Do not ask the user to paste a
+secret, and do not look for one in files or environment variables. The owner approves in Ferryx or
+on their phone, and the command waits up to two minutes for that.
+
+```
+ferryx-cli vault list --agent                       # names and ids only
+ferryx-cli vault http --item <name> --method GET --url https://api.example.com/v1/me --reason 'why'
+ferryx-cli vault exec --item <name> --env API_KEY --program /abs/path/tool --reason 'why' -- arg1 arg2
+ferryx-cli vault fill --item <login> --tab <browser id> --reason 'why'
+ferryx-cli vault need 'Example API key' --reason 'why' --host api.example.com --header Authorization --prefix 'Bearer '
+```
+
+- `--item` is an item id or its exact title. Prefer `http`: the value then never reaches a program.
+- `http` adds the secret header itself, so do not pass that header. The owner sets the allowed hosts.
+- `need` asks the owner to register a missing secret and prints its item id.
+- The commands are the same on every machine. When this machine uses another machine's vault, the
+  request goes there, and `exec` still runs the program here.
+- MCP clients have the same operations in the `ferryx-vault` server.
+
+| Code | What to do |
+| --- | --- |
+| `ITEM_NOT_FOUND` | `need` it |
+| `ITEM_AMBIGUOUS` | use the id from `list --agent` |
+| `DELIVERY_NOT_CONFIGURED` | ask the owner to set the item's hosts and header |
+| `REJECTED` | stop; do not ask again for the same thing |
+| `HOLDER_OFFLINE` | the machine with the vault is unreachable; tell the user |
 
 ## Report your own status: OSC 7501
 

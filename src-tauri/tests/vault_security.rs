@@ -7,9 +7,9 @@
 //! `Presence` trait the broker itself calls, so a test that denies presence fails for the same
 //! reason a real denial would.
 //!
-//! Scope is deliberately limited to surfaces that exist on this branch. Remote sealed leases
-//! (`vaultRemoteLeaseV1`) and multi-device sync (`vaultSyncV1`) are not present here, so this
-//! file has no remote canary-scan test; see the task report for the missing seam.
+//! Scope is deliberately limited to surfaces that exist on this branch. Remote holder
+//! (`vault/holder.rs`, `POST /api/v1/vault/use`) and multi-device sync (`vaultSyncV1`) are
+//! covered end-to-end in `scripts/qa/vault-f3/` rather than in this unit-boundary file.
 
 #![cfg(unix)]
 
@@ -447,7 +447,7 @@ async fn owner_approval_with_presence_denied_issues_no_lease() {
     broker
         .owner_decide(approval, false, None, false)
         .await
-        .expect_err("a rejection is reported as an error");
+        .expect("the refusal is applied");
     let refused = in_flight.await.expect("in-flight request completes");
     assert_eq!(error_code(&refused), "REJECTED", "{refused}");
     host.stop().await.expect("stop");
@@ -589,7 +589,7 @@ async fn tampered_policy_envelope_degrades_to_ask_not_allow() {
     broker
         .owner_decide(approval, false, None, false)
         .await
-        .expect_err("a rejection is reported as an error");
+        .expect("the refusal is applied");
     let refused = in_flight.await.expect("in-flight request completes");
     assert_eq!(error_code(&refused), "REJECTED", "{refused}");
 
@@ -906,7 +906,7 @@ async fn exec_delivers_the_secret_only_to_the_pinned_program() {
     broker
         .owner_decide(approval, false, None, false)
         .await
-        .expect_err("a rejection is reported as an error");
+        .expect("the refusal is applied");
     let refused = in_flight.await.expect("in-flight request completes");
     assert_eq!(error_code(&refused), "REJECTED", "{refused}");
 
@@ -1323,7 +1323,7 @@ async fn cloud_host_tagged_item_lease_from_pane_asks_and_never_returns_secret() 
     broker
         .owner_decide(approval, false, None, false)
         .await
-        .expect_err("rejection is reported as an error");
+        .expect("the refusal is applied");
     let (hello, refused) = in_flight.await.expect("in-flight request completes");
     assert_eq!(
         result(&hello)["principal"],

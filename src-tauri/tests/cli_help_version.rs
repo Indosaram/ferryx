@@ -181,6 +181,7 @@ fn vault_mcp_stdio_answers_initialize_and_tools_list_with_pure_json() {
             "http_request",
             "lease_status",
             "list_items",
+            "need_secret",
             "request_access",
             "revoke_my_leases",
         ]

@@ -7,7 +7,7 @@ import type { AlertLoudness, LoudnessOverrides, PhoneFinishedMode } from "./push
 
 export type { AlertLoudness, LoudnessOverrides, PhoneFinishedMode };
 
-export type SystemNoticeKind = "remoteMicrophone" | "mcp" | "testProbe";
+export type SystemNoticeKind = "remoteMicrophone" | "mcp" | "vaultApproval" | "testProbe";
 
 export type AttentionKey =
   | { readonly type: "session"; readonly hostId: string; readonly backendSessionId: string }
@@ -258,7 +258,7 @@ export function attentionKeyString(key: AttentionKey): string {
       return `ferryx.sg.${key.goalId.length}:${key.goalId}`;
     case "system": {
       const prefix =
-        key.kind === "remoteMicrophone" ? "mic" : key.kind === "mcp" ? "mcp" : "test";
+        key.kind === "remoteMicrophone" ? "mic" : key.kind === "mcp" ? "mcp" : key.kind === "vaultApproval" ? "vault" : "test";
       return `ferryx.sys.${prefix}.${key.id.length}:${key.id}`;
     }
   }

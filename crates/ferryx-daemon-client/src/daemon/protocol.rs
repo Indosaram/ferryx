@@ -6059,7 +6059,6 @@ mod tests {
                 ready: true,
                 code: None,
                 writer_epoch: 4,
-                remote_stop_reason: None,
             },
         };
         let text = serde_json::to_string(&status_ok).unwrap();
