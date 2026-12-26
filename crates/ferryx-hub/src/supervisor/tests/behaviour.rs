@@ -1323,7 +1323,9 @@ async fn s17_a_system_submit_with_push_waits_for_the_owner() {
 async fn s18_telegram_converses_with_the_owner_and_ignores_anyone_else() {
     use std::sync::Arc;
 
-    use crate::chat::telegram::stub_tests::{calls_of, parsed, private, serve_stub, OWNER_ID, TOKEN};
+    use crate::chat::telegram::stub_tests::{
+        calls_of, parsed, private, serve_stub, OWNER_ID, TOKEN,
+    };
     use crate::chat::telegram::{with_test_api, Engine, Handled, Telegram, TelegramWorkTools};
     let pool = owner_pool().await;
     let (base, calls) = serve_stub(Vec::new()).await;
