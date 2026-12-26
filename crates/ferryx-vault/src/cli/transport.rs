@@ -241,6 +241,13 @@ impl ClientTransport for FerryxVaultTransport {
                     } else {
                         method
                     };
+                    #[cfg(target_os = "linux")]
+                    let _prompt =
+                        ferryx_daemon_client::daemon::client::endpoint_owner_pid_at(
+                            &self.endpoints.daemon_socket,
+                        )
+                        .await
+                        .and_then(keyferryx_core::presence::TerminalPrompt::for_broker);
                     call_owner(&self.endpoints.daemon_socket, method, params)
                         .await
                         .map_err(CliError::from)

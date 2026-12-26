@@ -68,7 +68,13 @@ Owner commands (presence-gated via Ferryx daemon):
   holder [show|use <host>|local]  Choose which paired machine's vault this machine uses
   approver [list|requests|accept <id>|dismiss <id>|remove <id>]  Phones that may approve
   join begin|confirm|status|cancel  Enroll this device with a vault host
+  polkit-policy             Print the polkit action a Linux server needs before it can approve
 ";
+
+/// The action the broker asks polkit for. The .deb and .rpm packages install it; a machine that got
+/// only `ferryx-cli` prints it with `vault polkit-policy`.
+const POLKIT_POLICY: &str =
+    include_str!("../../../src-tauri/packaging/linux/org.keyferryx.approve.policy");
 
 const MCP_HELP: &str = "\
 Ferryx Vault MCP server & agent registration
@@ -139,6 +145,11 @@ pub fn run_vault_cli(args: &[String]) -> ExitCode {
     // keyferryx CLI has no opinion on it, so it is dispatched here before the passthrough.
     if let Some((import_args, home_flag)) = extract_import_env_args(rest) {
         return run_import_env(import_args, home_flag.as_deref());
+    }
+
+    if subcommand == Some("polkit-policy") {
+        print!("{POLKIT_POLICY}");
+        return ExitCode::SUCCESS;
     }
 
     if let Some(verb @ ("holder" | "approver")) = subcommand {

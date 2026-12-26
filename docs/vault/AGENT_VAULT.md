@@ -86,7 +86,9 @@ because a normal pane exit must not raise a biometric dialog; it removes only th
 principal's grants.
 
 Presence is Touch ID or the login password on macOS (LocalAuthentication), Windows Hello on
-Windows, and polkit on Linux. There is no terminal yes/no fallback.
+Windows, and polkit on Linux (action `org.keyferryx.approve`, installed by the .deb and .rpm). There
+is no terminal yes/no fallback. On a Linux machine without a desktop, an owner command run in a
+terminal asks there for the login password through `pkttyagent`.
 
 ## Owner operations
 
@@ -191,7 +193,7 @@ status, and restores readiness and `vaultBrokerV1`. It is a no-op while the brok
 - In test builds the broker starts only when `FERRYX_VAULT_HOME` is set, so a test cannot take
   a developer's real vault.
 - `KEYFERRYX_ALLOW_FILE_IDENTITY=1` permits the keyferryx file identity fallback on Linux hosts
-  without a Secret Service. It is a test and CI affordance, not a recommended default.
+  without a Secret Service. See [Keeping the vault on an always-on server](#keeping-the-vault-on-an-always-on-server).
 
 ## Security boundary
 
@@ -268,6 +270,25 @@ part in vault sync.
 - An unreachable holder is `HOLDER_OFFLINE`. The local vault is never used instead.
 - A Linux server without a Secret Service can use a holder: its broker then keeps its own signing key
   in `<vault home>/identity.age` (mode 0600). That key opens none of your items.
+
+## Keeping the vault on an always-on server
+
+Agents can only use a holder that is running. To keep them working while your own computer is off,
+make a Linux server the holder:
+
+1. On the server, install Ferryx and run `ferryx-cli up`, then sign in with the same account. If you
+   installed only `ferryx-cli`, add the approval action:
+   `ferryx-cli vault polkit-policy | sudo tee /usr/share/polkit-1/actions/org.keyferryx.approve.policy`.
+2. A server without a Secret Service cannot protect the vault key with an OS keystore. Accept a key
+   file in `<vault home>/identity.age` (mode 0600, not encrypted) by writing
+   `KEYFERRYX_ALLOW_FILE_IDENTITY=1` to `~/.config/environment.d/60-ferryx-vault.conf` and running
+   `systemctl --user daemon-reload` before `ferryx-cli up`. Whoever can read that user's files can then
+   open the vault, so use a server only you administer.
+3. Your items arrive by vault sync from the computers paired with the server. You can also run
+   `ferryx-cli vault add` there over SSH; it asks for the login password of that user.
+4. Accept your phone with `ferryx-cli vault approver requests` and `ferryx-cli vault approver accept
+   <id>`. From then on you approve from the phone.
+5. On each machine that should use the server: `ferryx-cli vault holder use <host id>`.
 
 ## Approving from a phone
 

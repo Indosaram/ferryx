@@ -81,7 +81,7 @@ bytes = "1.12"
 dirs = "6"
 futures-util = "0.3"
 if-addrs = "0.13"
-keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "4c6946a40cf4e7dc2333dbb50bffa3c915aea750" }
+keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "d4e0e4bf3b6f567f925e64015f070d93bf2282bc" }
 notify = "8"
 parking_lot = "0.12"
 regex = "1"

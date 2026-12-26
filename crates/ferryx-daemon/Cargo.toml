@@ -114,7 +114,7 @@ dirs = "6"
 futures-util = "0.3"
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "service"] }
-keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "4c6946a40cf4e7dc2333dbb50bffa3c915aea750" }
+keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "d4e0e4bf3b6f567f925e64015f070d93bf2282bc" }
 libc = "0.2"
 parking_lot = "0.12"
 portable-pty = { version = "0.9", path = "../../src-tauri/vendor/portable-pty" }
@@ -175,7 +175,7 @@ ferryx-terminal-types = { path = "../ferryx-terminal-types", features = ["test-s
 ferryx-vault = { path = "../ferryx-vault", features = ["test-support"] }
 ferryx-worktree = { path = "../ferryx-worktree", features = ["test-support"] }
 anyhow = "1.0"
-keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "4c6946a40cf4e7dc2333dbb50bffa3c915aea750", features = ["scripted-presence"] }
+keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "d4e0e4bf3b6f567f925e64015f070d93bf2282bc", features = ["scripted-presence"] }
 proptest = "1"
 regex = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
