@@ -243,6 +243,7 @@ export type NativeSecretErrorCode =
   | "INVALID_SECRET_NAME"
   | "INVALID_SECRET_VALUE"
   | "INVALID_KEY"
+  | "INVALID_APPROVAL"
   | "LOW_ORDER_POINT"
   | "SECRET_STORE_FAILED";
 

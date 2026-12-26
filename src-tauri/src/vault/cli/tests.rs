@@ -28,12 +28,13 @@ use crate::vault::owner_ipc;
 
 const CANARY: &str = "KFX-CANARY-7f3a9";
 const STEP_TIMEOUT: Duration = Duration::from_secs(5);
-const EXPECTED_MCP_TOOLS: [&str; 7] = [
+const EXPECTED_MCP_TOOLS: [&str; 8] = [
     "browser_fill_login",
     "exec_with_secret",
     "http_request",
     "lease_status",
     "list_items",
+    "need_secret",
     "request_access",
     "revoke_my_leases",
 ];

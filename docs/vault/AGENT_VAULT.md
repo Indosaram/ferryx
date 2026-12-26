@@ -1,15 +1,24 @@
 # Agent vault
 
 Ferryx hosts the `keyferryx` broker inside its own daemon, so coding agents can use secrets
-without ever receiving them. The agent asks for a lease; the broker checks policy, asks you for
-an OS presence confirmation, and uses the value inside its own process. The agent gets a lease
-token, never the secret.
+without ever receiving them. An agent names an item and an operation. The broker checks policy, asks
+you, performs the operation and returns the redacted result.
 
-This page describes the working tree on `feat/agent-vault-v2-20261128`. Some of what follows is
-committed (broker host, owner IPC, MCP registration) and some is not yet committed (`vault/cli.rs`,
-the unified browser store, the per-session export in `pty.rs`, cloud secret migration, device sync,
-and remote leases). Code paths are cited so a reader can check each statement against the tree; a
-fresh checkout of the branch alone will not contain the uncommitted files.
+## Using it
+
+| Who | Where |
+| --- | --- |
+| Agent in a pane or a supervisor task | `ferryx-cli vault http\|exec\|fill\|need`, or the `ferryx-vault` MCP server |
+| You, when asked | the approval card in the app, an OS notification, or your phone |
+| You, any time | Settings > Vault: items, approvals, grants, providers, phones, which machine's vault to use |
+
+- An item's value lives in the Ferryx vault, or in 1Password or Bitwarden and is read when used.
+- You set on each item which hosts may receive it and in which header. An agent cannot change that.
+- `need` opens a form on your side. The agent gets the item id, never what you typed.
+- "Up to N times without asking" and Settings > Vault > Approvals cover a longer task with a limit
+  on time and uses.
+
+The operations and their guarantees are specified in keyferryx `docs/use-layer.md`.
 
 ## What runs where
 
@@ -21,7 +30,9 @@ fresh checkout of the branch alone will not contain the uncommitted files.
 | `ferryx-cli vault` family and `vault mcp` server | `src-tauri/src/vault/cli.rs`, `src-tauri/src/vault/cli/` |
 | Cloud provider secret migration | `src-tauri/src/vault/cloud_secrets.rs`, `src-tauri/src/cloud_host/secrets.rs` |
 | Multi-device enrollment and sync | `src-tauri/src/vault/device_sync/`, `src-tauri/src/remote/vault_sync_api.rs` |
-| Remote sealed leases | `src-tauri/src/vault/remote_lease.rs`, `src-tauri/src/vault/remote_service.rs` |
+| Another machine's vault | `src-tauri/src/vault/holder.rs`, `src-tauri/src/remote/server/vault_routes.rs` |
+| Phone approvals | `src-tauri/src/vault/approvers.rs`, `src-tauri/src/remote/vault_approval_push.rs`, `mobile/src-tauri/src/biometric/approver.rs`, `ui/src/remote/vault/` |
+| Supervisor identity | `src-tauri/src/vault/supervisor_pass.rs`, `crates/ferryx-hub/src/vault_pass.rs` |
 | Session rendezvous export | `src-tauri/src/terminal/pty.rs` (`VaultSessionEnv`, `apply_vault_env`) |
 | Desktop commands | `src-tauri/src/ipc/vault_owner.rs`, `src-tauri/src/ipc/vault_mcp.rs` |
 | Approval card | `ui/src/components/VaultApprovalCard.tsx` |
@@ -237,14 +248,29 @@ vault there and keeps the two in sync. Status per host is `sync.status` (the Dev
   `SAS_NOT_CONFIRMED`), and a second device cannot replace a pending join (`JOIN_PENDING`).
 - The host cannot remove its own device row.
 
-## Remote sealed leases
+## Using another machine's vault
 
-`vaultRemoteLeaseV1` (`src-tauri/src/vault/remote_lease.rs`) keeps the vault off a remote machine
-entirely. The vault-owning master evaluates policy and obtains broker-side presence, then seals one
-time-bounded lease plus its value to the remote machine's X25519 attach public key over
-`sealed_offer`; the remote holds unsealed grants only in `Zeroizing` memory and honours
-`VaultRevokeV1` immediately. `Purpose::Http` is refused for remote delivery
-(`HTTP_EXECUTED_ON_MASTER_ONLY`), so header injection never leaves the master.
+A machine can use the vault of one machine it is paired with, its holder: Settings > Vault >
+Devices, or `ferryx-cli vault holder use <host id>`. It then keeps no copy of your items and takes no
+part in vault sync.
+
+- The local broker still identifies the pane or supervisor task that asks. The request goes to the
+  holder at `POST /api/v1/vault/use` over the paired end-to-end channel, and you approve there.
+- `http` and `fill` run on the holder. `exec` runs on the asking machine: the holder seals the value
+  to that machine's attach key for the exact program, digest and arguments you approved.
+- On the holder the asker is `machine:<device id>/<its own principal>`. Only the device id is
+  authenticated; the rest is that machine's claim.
+- An unreachable holder is `HOLDER_OFFLINE`. The local vault is never used instead.
+- A Linux server without a Secret Service can use a holder: its broker then keeps its own signing key
+  in `<vault home>/identity.age` (mode 0600). That key opens none of your items.
+
+## Approving from a phone
+
+The phone makes an Ed25519 key in its biometric store and asks to be accepted. You accept it once in
+Settings > Vault > Approvals, after comparing the code on both screens and confirming with the OS.
+From then on the phone signs each answer after its own biometric check. The signature covers the
+exact request, the limits you chose and, for `need`, the item you typed. A phone can always refuse a
+request; it can approve only after it was accepted. Removing it takes effect at once.
 
 ## What this page does not cover
 

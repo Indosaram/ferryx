@@ -176,7 +176,15 @@ impl RestartTarget {
         if let Some(identity) = &self.identity {
             return Ok(Arc::clone(identity));
         }
-        identity_store(&self.home)
+        identity_store(&self.home).or_else(|error| {
+            // A server without a keystore can still use another machine's vault. An unreadable
+            // holder setting is not a reason to open the weaker store.
+            if !matches!(super::holder::load(&self.home), Ok(Some(_))) {
+                return Err(error);
+            }
+            let store = keyferryx_core::identity::FileStore::for_holder_client(&self.home)?;
+            Ok(Arc::new(store) as Arc<_>)
+        })
     }
 }
 
@@ -1309,6 +1317,8 @@ impl VaultBrokerSlot {
             if let Err(error) = self.choose_holder(&home, host_id, paired_hosts).await {
                 return Some(Err(error.into()));
             }
+            // A server without a keystore gets its broker only once it has a holder.
+            self.restart_after_abort().await;
         }
         Some(
             super::holder::status(&home, paired_hosts)

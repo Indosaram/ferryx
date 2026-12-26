@@ -36,13 +36,15 @@ MCP server & agent registration:
   mcp uninstall <agent>     Remove Ferryx-owned MCP registration for an agent
   mcp uninstall --all       Remove Ferryx-owned MCP registrations across all supported agents
 
-Agent commands (agent socket):
-  list [--agent]            List item metadata summaries (never returns secrets)
+Agent commands (one request authorizes and uses the item; no command prints a value):
+  list --agent              List item names and ids
+  http --item <i> ...       Send one HTTP request with the item's header to its allowed hosts
+  exec --item <i> ...       Run a program with the value in one environment variable
+  fill --item <i> --tab <t> Fill a browser tab's login form
+  need <title> ...          Ask the owner to register a missing secret and print its item id
   whoami                    Print the bound agent principal
   status                    Show vault broker readiness and writer epoch
   request                   Request a scoped lease
-  exec                      Run a lease-pinned program with secret injection
-  http                      Send a broker-mediated HTTP request
   leases [lease_id]         Inspect active leases for this principal
 
 Owner commands (presence-gated via Ferryx daemon):
@@ -50,6 +52,9 @@ Owner commands (presence-gated via Ferryx daemon):
   add <kind> ...            Add an encrypted item (secret via --stdin or no-echo TTY)
   edit <id> ...             Update an item's metadata or secret
   rm <id>                   Delete an item
+  set <id> ...              Set allowed hosts and header, or link a 1Password or Bitwarden item
+  provider <list|connect|disconnect|unlock|lock>  Connect 1Password or Bitwarden
+  grant <list|create|revoke>  Approve a bounded number of uses ahead of time
   reveal <id>               Reveal a secret after OS user-presence confirmation
   approvals [--watch]       List or watch pending approval requests
   approve <id>              Approve a pending request after OS presence
@@ -60,6 +65,8 @@ Owner commands (presence-gated via Ferryx daemon):
   import <kdbx|bitwarden>   Import external vault exports after OS presence
   import-env [<file>]       Move cloud provider keys from the plaintext env file into the vault
   devices                   List enrolled devices
+  holder [show|use <host>|local]  Choose which paired machine's vault this machine uses
+  approver [list|requests|accept <id>|dismiss <id>|remove <id>]  Phones that may approve
   join begin|confirm|status|cancel  Enroll this device with a vault host
 ";
 
@@ -132,6 +139,10 @@ pub fn run_vault_cli(args: &[String]) -> ExitCode {
     // keyferryx CLI has no opinion on it, so it is dispatched here before the passthrough.
     if let Some((import_args, home_flag)) = extract_import_env_args(rest) {
         return run_import_env(import_args, home_flag.as_deref());
+    }
+
+    if let Some(verb @ ("holder" | "approver")) = subcommand {
+        return run_daemon_verb(verb, rest);
     }
 
     let runtime = match build_runtime() {
@@ -382,6 +393,46 @@ fn run_import_env(args: Vec<String>, home_flag: Option<&str>) -> ExitCode {
         }
     }
 
+    let mut params = json!({ "cleanup": cleanup });
+    if let Some(path) = path {
+        params["path"] = Value::String(path);
+    }
+    call_owner("cloud.migrate_secrets", params, json_output)
+}
+
+/// Runs `vault holder` and `vault approver`, which the daemon answers itself.
+fn run_daemon_verb(verb: &str, rest: &[String]) -> ExitCode {
+    let json_output = rest.iter().any(|arg| arg == "--json");
+    let words: Vec<&str> = rest
+        .iter()
+        .map(String::as_str)
+        .filter(|arg| *arg != "--json")
+        .collect();
+    match daemon_verb(&words) {
+        Some((method, params)) => call_owner(method, params, json_output),
+        None => {
+            eprintln!("ferryx-cli vault {verb}: see `ferryx-cli vault --help`");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// Maps the words after `vault` to an owner method.
+fn daemon_verb(words: &[&str]) -> Option<(&'static str, Value)> {
+    Some(match words {
+        ["holder"] | ["holder", "show"] => ("holder.get", json!({})),
+        ["holder", "use", host] => ("holder.set", json!({ "host_id": host })),
+        ["holder", "local"] => ("holder.set", json!({ "host_id": null })),
+        ["approver"] | ["approver", "list"] => ("approver.list", json!({})),
+        ["approver", "requests"] => ("approver.requests", json!({})),
+        ["approver", "accept", id] => ("approver.accept", json!({ "id": id })),
+        ["approver", "dismiss", id] => ("approver.dismiss", json!({ "id": id })),
+        ["approver", "remove", id] => ("approver.remove", json!({ "id": id })),
+        _ => return None,
+    })
+}
+
+fn call_owner(method: &str, params: Value, json_output: bool) -> ExitCode {
     let runtime = match build_runtime() {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -390,11 +441,7 @@ fn run_import_env(args: Vec<String>, home_flag: Option<&str>) -> ExitCode {
         }
     };
     let transport = FerryxVaultTransport::from_env();
-    let mut params = json!({ "cleanup": cleanup });
-    if let Some(path) = path {
-        params["path"] = Value::String(path);
-    }
-    let result = runtime.block_on(transport.call(Surface::Owner, "cloud.migrate_secrets", params));
+    let result = runtime.block_on(transport.call(Surface::Owner, method, params));
     match result {
         Ok(value) => {
             if let Err(error) = write_value(&mut io::stdout().lock(), &value, json_output) {
