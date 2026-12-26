@@ -59,13 +59,41 @@ checkMutants("BrowserDriverLease", {
   ],
   stale_renewal_keeps_admission: [
     "ClaimSettlesBothBrokers",
-    "IF e < svcEpochCounter THEN\n               /\\ IF admStillActive THEN",
-    "IF e < svcEpochCounter THEN\n               /\\ IF FALSE THEN",
+    "ELSE IF e < TabEffectiveFloor(b) THEN\n               /\\ IF admStillActive THEN",
+    "ELSE IF e < TabEffectiveFloor(b) THEN\n               /\\ IF FALSE THEN",
   ],
   granted_after_admission_expired: [
     "ClaimSettlesBothBrokers",
     "ELSE IF admStillActive THEN",
     "ELSE IF TRUE THEN",
+  ],
+  reclaim_all_does_not_fence_other_tabs: [
+    "StaleEpochNeverAccepted",
+    "ELSE IF e < TabEffectiveFloor(b) THEN",
+    "ELSE IF e < svcTabFloor[b] THEN",
+  ],
+});
+
+checkMutants("BrowserAdmissionCapture", {
+  fifth_captured_browser_admitted: [
+    "CapturedBrowsersBounded",
+    "/\\ (b \\in captured \\/ Cardinality(captured) < MaxCapturedBrowsers)",
+    "/\\ TRUE",
+  ],
+  fifth_viewer_on_browser_admitted: [
+    "ViewersPerBrowserBounded",
+    "/\\ viewers[b] < MaxViewersPerBrowser",
+    "/\\ viewers[b] <= MaxViewersPerBrowser",
+  ],
+  capture_event_ignores_browser_id: [
+    "NoCaptureWithZeroViewersWhenQuiescent",
+    "/\\ producerCapturing' = [producerCapturing EXCEPT ![ev.browser] = ev.capturing]",
+    "/\\ producerCapturing' = [b \\in Browsers |-> ev.capturing]",
+  ],
+  last_unsubscribe_forgets_stop_event: [
+    "NoCaptureWithZeroViewersWhenQuiescent",
+    "captureQueue' = Append(captureQueue, [browser |-> b, capturing |-> FALSE])",
+    "UNCHANGED captureQueue",
   ],
 });
 

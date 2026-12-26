@@ -866,13 +866,23 @@ pub(super) async fn run_browser_ws_session(
             capture_res = capture_rx.recv() => {
                 // Capture halting for this browser while this socket still believes it
                 // is subscribed means its viewer slot is gone: stop consuming frames.
-                if let Ok((changed_browser, capturing)) = capture_res {
-                    if changed_browser == browser_id {
-                        if !capturing {
-                            frame_rx_opt = None;
-                        } else if session.subscription_id.is_some() && frame_rx_opt.is_none() {
-                            frame_rx_opt = backend.subscribe_shared_frames(&browser_id).await.ok();
-                        }
+                // Multiple captured tabs share this broadcast channel; on lag, reconcile
+                // this tab's state directly against authoritative admission state.
+                let capturing_for_browser = match capture_res {
+                    Ok((changed_browser, capturing)) if changed_browser == browser_id => {
+                        Some(capturing)
+                    }
+                    Ok(_) => None,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        Some(admission.should_capture(&browser_id))
+                    }
+                    Err(broadcast::error::RecvError::Closed) => None,
+                };
+                if let Some(capturing) = capturing_for_browser {
+                    if !capturing {
+                        frame_rx_opt = None;
+                    } else if session.subscription_id.is_some() && frame_rx_opt.is_none() {
+                        frame_rx_opt = backend.subscribe_shared_frames(&browser_id).await.ok();
                     }
                 }
             }

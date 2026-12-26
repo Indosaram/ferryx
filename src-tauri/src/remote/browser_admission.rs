@@ -7,13 +7,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-// §8.1 Binding overrides
-pub const MAX_VIEWERS_PER_BROWSER: usize = 2;
-pub const MAX_CAPTURED_BROWSERS: usize = 1;
-/// Capture transitions a subscriber may fall behind before it loses the oldest ones. Only one
-/// browser is captured at a time, so the newest one it keeps is still the current state.
-const CAPTURE_CHANNEL_CAPACITY: usize = 64;
-pub const MAX_GLOBAL_DRIVERS: usize = 1;
+// Canonical concurrency budgets re-exported from `remote_driver`.
+pub use crate::browser::remote_driver::{
+    MAX_CAPTURED_BROWSERS, MAX_CONCURRENT_CAPTURED_BROWSERS, MAX_GLOBAL_DRIVERS,
+    MAX_VIEWERS_PER_BROWSER,
+};
+/// Capture transitions a subscriber may fall behind before lagging. Up to `MAX_CAPTURED_BROWSERS`
+/// tabs share this broadcast channel, so every event carries `(browser_id, capturing)` and a
+/// lagged subscriber reconciles its tab directly through `AdmissionController::should_capture`.
+const CAPTURE_CHANNEL_CAPACITY: usize = 64 * MAX_CAPTURED_BROWSERS;
 
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 pub const SUBSCRIPTION_TTL: Duration = Duration::from_secs(15);
@@ -51,7 +53,7 @@ pub struct DriverLease {
 }
 
 pub struct DriverBroker {
-    current_lease: Mutex<Option<DriverLease>>,
+    current_lease: Mutex<HashMap<String, DriverLease>>,
     epoch_counter: AtomicU64,
     reclaim_tx: tokio::sync::broadcast::Sender<String>,
     /// The service-side broker whose epoch floor every admission epoch must clear, because the
@@ -96,7 +98,7 @@ impl DriverBroker {
     pub fn new() -> Self {
         let (reclaim_tx, _) = tokio::sync::broadcast::channel(64);
         Self {
-            current_lease: Mutex::new(None),
+            current_lease: Mutex::new(HashMap::new()),
             epoch_counter: AtomicU64::new(1),
             reclaim_tx,
             service_broker: Mutex::new(None),
@@ -124,26 +126,38 @@ impl DriverBroker {
         now: Instant,
     ) -> Result<DriverLease, DriverClaimError> {
         let mut guard = self.current_lease.lock();
-        if let Some(existing) = guard.as_ref() {
-            if now < existing.expires_at {
-                if existing.device_id == device_id
-                    && existing.connection_id == connection_id
-                    && existing.subscription_id == subscription_id
-                    && existing.browser_id == browser_id
-                {
-                    let renewed = DriverLease {
-                        device_id: device_id.to_string(),
-                        connection_id: connection_id.to_string(),
-                        subscription_id: subscription_id.to_string(),
-                        browser_id: browser_id.to_string(),
-                        lease_epoch: existing.lease_epoch,
-                        expires_at: now + SUBSCRIPTION_TTL,
-                    };
-                    *guard = Some(renewed.clone());
-                    return Ok(renewed);
-                }
-                return Err(DriverClaimError::DriverBusy);
+        guard.retain(|_, lease| now < lease.expires_at);
+
+        if let Some(existing) = guard.get(browser_id) {
+            if existing.device_id == device_id
+                && existing.connection_id == connection_id
+                && existing.subscription_id == subscription_id
+                && existing.browser_id == browser_id
+            {
+                let renewed = DriverLease {
+                    device_id: device_id.to_string(),
+                    connection_id: connection_id.to_string(),
+                    subscription_id: subscription_id.to_string(),
+                    browser_id: browser_id.to_string(),
+                    lease_epoch: existing.lease_epoch,
+                    expires_at: now + SUBSCRIPTION_TTL,
+                };
+                guard.insert(browser_id.to_string(), renewed.clone());
+                return Ok(renewed);
             }
+            return Err(DriverClaimError::DriverBusy);
+        }
+
+        // A single subscription is bound to one tab; reject rebinding it to another tab while active.
+        if guard
+            .values()
+            .any(|existing| existing.subscription_id == subscription_id)
+        {
+            return Err(DriverClaimError::DriverBusy);
+        }
+
+        if guard.len() >= MAX_GLOBAL_DRIVERS {
+            return Err(DriverClaimError::DriverBusy);
         }
 
         let service_floor = self.service_broker.lock().as_ref().map(|b| b.epoch_floor());
@@ -159,7 +173,7 @@ impl DriverBroker {
             lease_epoch: next_epoch,
             expires_at: now + SUBSCRIPTION_TTL,
         };
-        *guard = Some(new_lease.clone());
+        guard.insert(browser_id.to_string(), new_lease.clone());
         Ok(new_lease)
     }
 
@@ -173,7 +187,7 @@ impl DriverBroker {
         now: Instant,
     ) -> Result<Instant, String> {
         let mut guard = self.current_lease.lock();
-        if let Some(existing) = guard.as_mut() {
+        if let Some(existing) = guard.get_mut(browser_id) {
             if existing.device_id == device_id
                 && existing.connection_id == connection_id
                 && existing.subscription_id == subscription_id
@@ -198,16 +212,16 @@ impl DriverBroker {
         lease_epoch: u64,
     ) -> bool {
         let mut guard = self.current_lease.lock();
-        if let Some(existing) = guard.as_ref() {
-            if existing.device_id == device_id
+        let matches = guard.get(browser_id).is_some_and(|existing| {
+            existing.device_id == device_id
                 && existing.connection_id == connection_id
                 && existing.subscription_id == subscription_id
                 && existing.browser_id == browser_id
                 && existing.lease_epoch == lease_epoch
-            {
-                *guard = None;
-                return true;
-            }
+        });
+        if matches {
+            guard.remove(browser_id);
+            return true;
         }
         false
     }
@@ -222,25 +236,45 @@ impl DriverBroker {
         now: Instant,
     ) -> bool {
         let guard = self.current_lease.lock();
-        if let Some(existing) = guard.as_ref() {
+        guard.get(browser_id).is_some_and(|existing| {
             existing.device_id == device_id
                 && existing.connection_id == connection_id
                 && existing.subscription_id == subscription_id
                 && existing.browser_id == browser_id
                 && existing.lease_epoch == lease_epoch
                 && now < existing.expires_at
-        } else {
-            false
-        }
+        })
     }
 
-    pub fn reclaim_desktop(&self) -> Option<DriverLease> {
+    /// Reclaims remote driver control for a single tab.
+    pub fn reclaim_desktop(&self, browser_id: &str) -> Option<DriverLease> {
         let mut guard = self.current_lease.lock();
-        let lease = guard.take();
+        let lease = guard.remove(browser_id);
+        self.epoch_counter.fetch_add(1, Ordering::SeqCst);
         if let Some(ref l) = lease {
             let _ = self.reclaim_tx.send(l.browser_id.clone());
         }
         lease
+    }
+
+    /// Reclaims remote driver control across every active tab.
+    pub fn reclaim_desktop_all(&self) -> Vec<DriverLease> {
+        let mut guard = self.current_lease.lock();
+        let leases: Vec<DriverLease> = guard.drain().map(|(_, lease)| lease).collect();
+        self.epoch_counter.fetch_add(1, Ordering::SeqCst);
+        for lease in &leases {
+            let _ = self.reclaim_tx.send(lease.browser_id.clone());
+        }
+        leases
+    }
+
+    pub fn active_leases(&self, now: Instant) -> Vec<DriverLease> {
+        let guard = self.current_lease.lock();
+        guard
+            .values()
+            .filter(|lease| now < lease.expires_at)
+            .cloned()
+            .collect()
     }
 }
 
@@ -726,12 +760,20 @@ impl AdmissionController {
         }
     }
 
-    pub fn reclaim_desktop(&self) -> Option<DriverLease> {
-        let lease = self.broker.reclaim_desktop();
+    pub fn reclaim_desktop(&self, browser_id: &str) -> Option<DriverLease> {
+        let lease = self.broker.reclaim_desktop(browser_id);
         if let Some(ref l) = lease {
             self.sharing.driver_released(&l.connection_id);
         }
         lease
+    }
+
+    pub fn reclaim_desktop_all(&self) -> Vec<DriverLease> {
+        let leases = self.broker.reclaim_desktop_all();
+        for lease in &leases {
+            self.sharing.driver_released(&lease.connection_id);
+        }
+        leases
     }
 
     pub fn subscribe_reclaim(&self) -> tokio::sync::broadcast::Receiver<String> {
@@ -754,30 +796,54 @@ pub mod tests {
         assert_eq!(lease1.device_id, "dev1");
         assert_eq!(lease1.lease_epoch, 1);
 
-        // Second driver claim from another device must fail with busy
-        assert!(broker
-            .claim_driver("dev2", "conn2", "sub2", "b1", now)
-            .is_err());
+        // Second driver claim from another device on the SAME tab must fail with busy
+        assert_eq!(
+            broker.claim_driver("dev2", "conn2", "sub2", "b1", now),
+            Err(DriverClaimError::DriverBusy)
+        );
 
-        // Same device and subscription renews the lease
+        // Second device claiming a DIFFERENT tab succeeds concurrently
+        let lease2 = broker
+            .claim_driver("dev2", "conn2", "sub2", "b2", now)
+            .unwrap();
+        assert_eq!(lease2.device_id, "dev2");
+        assert_eq!(lease2.browser_id, "b2");
+        assert_eq!(lease2.lease_epoch, 2);
+
+        // Same device and subscription renews the lease in place
         let lease_renewed = broker
             .claim_driver("dev1", "conn1", "sub1", "b1", now)
             .unwrap();
         assert_eq!(lease_renewed.lease_epoch, 1);
 
-        // Controller concurrency checks (max 2 viewers per browser, max 1 browser)
+        // Controller concurrency checks (max 4 viewers per browser, max 4 captured browsers)
         let ctrl = AdmissionController::new();
-        assert!(ctrl.try_subscribe("b1", "sub1", "dev1", "v1").is_ok());
-        assert!(ctrl.try_subscribe("b1", "sub2", "dev2", "v2").is_ok());
+        for i in 1..=MAX_VIEWERS_PER_BROWSER {
+            assert!(ctrl
+                .try_subscribe("b1", &format!("sub{i}"), &format!("dev{i}"), &format!("v{i}"))
+                .is_ok());
+        }
 
-        // 3rd viewer on b1 must fail
-        assert!(ctrl.try_subscribe("b1", "sub3", "dev3", "v3").is_err());
+        // 5th viewer on b1 must fail
+        assert!(ctrl.try_subscribe("b1", "sub5", "dev5", "v5").is_err());
 
-        // Attempting to capture a 2nd browser must fail (MAX_CAPTURED_BROWSERS = 1)
-        assert!(ctrl.try_subscribe("b2", "sub4", "dev4", "v4").is_err());
+        // Browsers b2, b3, b4 can all be captured concurrently (MAX_CAPTURED_BROWSERS = 4)
+        for i in 2..=MAX_CAPTURED_BROWSERS {
+            assert!(ctrl
+                .try_subscribe(
+                    &format!("b{i}"),
+                    &format!("sub-b{i}"),
+                    &format!("dev-b{i}"),
+                    &format!("v-b{i}"),
+                )
+                .is_ok());
+        }
 
-        // Same viewer reconnects -> succeeds and replaces old
-        assert!(ctrl.try_subscribe("b1", "sub5", "dev1", "v1").is_ok());
+        // Attempting to capture a 5th browser must fail
+        assert!(ctrl.try_subscribe("b5", "sub-b5", "dev-b5", "v-b5").is_err());
+
+        // Same viewer reconnects -> succeeds and replaces old even at max viewers
+        assert!(ctrl.try_subscribe("b1", "sub-reconnect", "dev1", "v1").is_ok());
     }
 
     #[test]
@@ -911,16 +977,30 @@ pub mod tests {
         // Mismatched epoch
         assert!(!broker.is_active_driver("dev1", "conn1", "sub1", "b1", 2, now));
 
-        // Reclaim broadcasts the browser_id
-        let reclaimed = broker.reclaim_desktop();
+        // Claim a second tab concurrently so per-tab reclaim leaves it untouched
+        let lease2 = broker
+            .claim_driver("dev2", "conn2", "sub2", "b2", now)
+            .unwrap();
+        assert_eq!(lease2.lease_epoch, 2);
+
+        // Per-tab reclaim broadcasts only b1 and leaves b2 active
+        let reclaimed = broker.reclaim_desktop("b1");
         assert!(reclaimed.is_some());
         assert_eq!(reclaimed.unwrap().browser_id, "b1");
 
         let broadcast_id = reclaim_rx.recv().await.unwrap();
         assert_eq!(broadcast_id, "b1");
 
-        // After reclaim, driver is no longer active
+        // After per-tab reclaim, b1 is inactive while b2 remains active
         assert!(!broker.is_active_driver("dev1", "conn1", "sub1", "b1", 1, now));
+        assert!(broker.is_active_driver("dev2", "conn2", "sub2", "b2", 2, now));
+
+        // Reclaim-all clears remaining tabs and broadcasts their browser_ids
+        let reclaimed_all = broker.reclaim_desktop_all();
+        assert_eq!(reclaimed_all.len(), 1);
+        assert_eq!(reclaimed_all[0].browser_id, "b2");
+        assert_eq!(reclaim_rx.recv().await.unwrap(), "b2");
+        assert!(!broker.is_active_driver("dev2", "conn2", "sub2", "b2", 2, now));
     }
 
     #[tokio::test]
@@ -1137,8 +1217,9 @@ pub mod tests {
         );
     }
 
-    /// A9: after a desktop reclaim on both brokers, the first gateway claim must carry an
-    /// epoch the service broker accepts (admission adopts the service floor).
+    /// A9: after per-tab or global desktop reclaim on both brokers, the first gateway claim must
+    /// carry an epoch the service broker accepts, and out-of-order claims across distinct tabs must
+    /// both succeed without weakening the epoch fence.
     #[test]
     fn test_a9_first_claim_after_reclaim_clears_the_service_epoch_floor() {
         use crate::browser::remote_driver::RemoteDriverBroker;
@@ -1154,17 +1235,55 @@ pub mod tests {
         ctrl.connect_remote_service(service);
 
         // `cmd_browser_remote_reclaim` reclaims on both brokers.
-        ctrl.reclaim_desktop();
-        service_broker.desktop_reclaim();
+        ctrl.reclaim_desktop_all();
+        service_broker.desktop_reclaim_all();
 
         let now = Instant::now();
-        let lease = ctrl
+        let lease_b1 = ctrl
             .broker
             .claim_driver("dev1", "conn1", "sub1", "b1", now)
             .unwrap();
+        let lease_b2 = ctrl
+            .broker
+            .claim_driver("dev2", "conn2", "sub2", "b2", now)
+            .unwrap();
+        assert!(lease_b2.lease_epoch > lease_b1.lease_epoch);
+
+        // Deliver b2 (newer epoch) to service broker BEFORE b1 (older epoch): both must succeed!
         service_broker
-            .claim_with_epoch("dev1", "conn1", "sub1", "b1", true, lease.lease_epoch)
-            .expect("the first claim after a reclaim must not be stale on the service broker");
+            .claim_with_epoch("dev2", "conn2", "sub2", "b2", true, lease_b2.lease_epoch)
+            .expect("newer epoch on b2 succeeds");
+        service_broker
+            .claim_with_epoch("dev1", "conn1", "sub1", "b1", true, lease_b1.lease_epoch)
+            .expect("older epoch on b1 arriving out of order must still succeed");
+
+        // Per-tab reclaim on b1 advances b1's floor while leaving b2 active; the next b1 claim
+        // adopts the service broker's floor and succeeds.
+        ctrl.reclaim_desktop("b1");
+        service_broker.desktop_reclaim("b1");
+        assert!(ctrl
+            .broker
+            .is_active_driver("dev2", "conn2", "sub2", "b2", lease_b2.lease_epoch, now));
+        assert!(service_broker
+            .validate_lease("b2", lease_b2.lease_epoch, "dev2", "conn2")
+            .is_ok());
+
+        let lease_b1_next = ctrl
+            .broker
+            .claim_driver("dev3", "conn3", "sub3", "b1", now)
+            .unwrap();
+        service_broker
+            .claim_with_epoch(
+                "dev3",
+                "conn3",
+                "sub3",
+                "b1",
+                true,
+                lease_b1_next.lease_epoch,
+            )
+            .expect(
+                "the first claim after a per-tab reclaim must not be stale on the service broker",
+            );
     }
 
     /// A2: unsubscribing and replacing a viewer both drop the admission key and the service key.
@@ -1306,5 +1425,96 @@ pub mod tests {
             !last_state,
             "last observed capture_tx state must be false when quiescent with zero viewers"
         );
+    }
+
+    #[test]
+    fn test_budget_constants_match_single_canonical_source() {
+        assert_eq!(MAX_GLOBAL_DRIVERS, 8);
+        assert_eq!(MAX_CAPTURED_BROWSERS, 4);
+        assert_eq!(MAX_CONCURRENT_CAPTURED_BROWSERS, 4);
+        assert_eq!(MAX_VIEWERS_PER_BROWSER, 4);
+        assert_eq!(
+            MAX_GLOBAL_DRIVERS,
+            crate::browser::remote_service::MAX_GLOBAL_DRIVERS
+        );
+        assert_eq!(
+            MAX_CAPTURED_BROWSERS,
+            crate::browser::remote_service::MAX_CONCURRENT_CAPTURED_BROWSERS
+        );
+        assert_eq!(
+            MAX_VIEWERS_PER_BROWSER,
+            crate::browser::remote_service::MAX_VIEWERS_PER_BROWSER
+        );
+        assert_eq!(CAPTURE_CHANNEL_CAPACITY, 64 * MAX_CAPTURED_BROWSERS);
+    }
+
+    #[test]
+    fn test_driver_broker_allows_eight_concurrent_tabs_and_refuses_ninth() {
+        let broker = DriverBroker::new();
+        let now = Instant::now();
+        let mut leases = Vec::new();
+        for i in 0..MAX_GLOBAL_DRIVERS {
+            let lease = broker
+                .claim_driver(
+                    &format!("dev-{i}"),
+                    &format!("conn-{i}"),
+                    &format!("sub-{i}"),
+                    &format!("tab-{i}"),
+                    now,
+                )
+                .expect("up to 8 concurrent tabs succeed");
+            leases.push(lease);
+        }
+        assert_eq!(broker.active_leases(now).len(), MAX_GLOBAL_DRIVERS);
+
+        // 9th concurrent tab is refused with DriverBusy
+        assert_eq!(
+            broker.claim_driver("dev-8", "conn-8", "sub-8", "tab-8", now),
+            Err(DriverClaimError::DriverBusy)
+        );
+
+        // Releasing one tab frees a slot for the 9th
+        assert!(broker.release_driver("dev-0", "conn-0", "sub-0", "tab-0", leases[0].lease_epoch));
+        let ninth = broker
+            .claim_driver("dev-8", "conn-8", "sub-8", "tab-8", now)
+            .expect("9th tab succeeds after release");
+        assert_eq!(ninth.browser_id, "tab-8");
+        assert_eq!(broker.active_leases(now).len(), MAX_GLOBAL_DRIVERS);
+    }
+
+    #[test]
+    fn test_multi_browser_capture_events_carry_browser_id_and_isolate_tabs() {
+        let ctrl = AdmissionController::new();
+        let mut capture_rx = ctrl.subscribe_capture();
+
+        // Start capture on 4 distinct tabs simultaneously.
+        for i in 1..=MAX_CAPTURED_BROWSERS {
+            let tab = format!("tab-{i}");
+            ctrl.try_subscribe(&tab, &format!("sub-{i}"), &format!("dev-{i}"), "v1")
+                .expect("capture within MAX_CAPTURED_BROWSERS");
+            assert_eq!(capture_rx.try_recv().unwrap(), (tab.clone(), true));
+            assert!(ctrl.should_capture(&tab));
+        }
+
+        // Pause tab-2: only ("tab-2", false) is emitted; other 3 tabs stay capturing.
+        ctrl.set_viewer_paused("tab-2", "sub-2", true);
+        assert_eq!(capture_rx.try_recv().unwrap(), ("tab-2".to_string(), false));
+        assert!(!ctrl.should_capture("tab-2"));
+        assert!(ctrl.should_capture("tab-1"));
+        assert!(ctrl.should_capture("tab-3"));
+        assert!(ctrl.should_capture("tab-4"));
+
+        // Resume tab-2 -> ("tab-2", true)
+        ctrl.set_viewer_paused("tab-2", "sub-2", false);
+        assert_eq!(capture_rx.try_recv().unwrap(), ("tab-2".to_string(), true));
+        assert!(ctrl.should_capture("tab-2"));
+
+        // Unsubscribe all 4 tabs: each emits its own browser_id halt event.
+        for i in 1..=MAX_CAPTURED_BROWSERS {
+            let tab = format!("tab-{i}");
+            ctrl.unsubscribe(&tab, &format!("sub-{i}"));
+            assert_eq!(capture_rx.try_recv().unwrap(), (tab.clone(), false));
+            assert!(!ctrl.should_capture(&tab));
+        }
     }
 }

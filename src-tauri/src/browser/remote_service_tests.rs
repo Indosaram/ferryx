@@ -58,64 +58,118 @@ fn setup_test_environment() -> (BrowserRemoteService, BrowserManager, String, St
 
 #[test]
 fn test_concurrency_budget_max_viewers_and_captured_browsers() {
-    let (service, _manager, b1, b2) = setup_test_environment();
+    let (service, manager, b1, b2) = setup_test_environment();
 
-    // §8.1 Budget Verification:
-    // MAX_VIEWERS_PER_BROWSER = 2
-    // MAX_CONCURRENT_CAPTURED_BROWSERS = 1
-    // MAX_GLOBAL_DRIVERS = 1
+    // Register additional browser sessions to test the 4-browser cap and 5th-browser refusal.
+    let mut extra_browsers = Vec::new();
+    for idx in 3..=5 {
+        let state = manager
+            .register_session(CreateBrowserRequest {
+                browser_id: Some(format!("browser-test-{idx}")),
+                workspace_id: Some("ws-alpha".into()),
+                worktree_path: None,
+                url: format!("https://example.com/page-{idx}"),
+                profile: None,
+                zoom_factor: None,
+                bounds: Some(LogicalRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1024.0,
+                    height: 768.0,
+                }),
+                visible: Some(true),
+            })
+            .expect("Create extra browser session");
+        extra_browsers.push(state.browser_id);
+    }
+    let (b3, b4, b5) = (&extra_browsers[0], &extra_browsers[1], &extra_browsers[2]);
 
-    assert_eq!(MAX_VIEWERS_PER_BROWSER, 2);
-    assert_eq!(MAX_CONCURRENT_CAPTURED_BROWSERS, 1);
-    assert_eq!(MAX_GLOBAL_DRIVERS, 1);
+    // Single canonical constants shared across remote_driver, remote_service, and browser_admission.
+    assert_eq!(MAX_VIEWERS_PER_BROWSER, 4);
+    assert_eq!(MAX_CONCURRENT_CAPTURED_BROWSERS, 4);
+    assert_eq!(MAX_CAPTURED_BROWSERS, 4);
+    assert_eq!(MAX_GLOBAL_DRIVERS, 8);
+    assert_eq!(
+        MAX_VIEWERS_PER_BROWSER,
+        crate::remote::browser_admission::MAX_VIEWERS_PER_BROWSER
+    );
+    assert_eq!(
+        MAX_CONCURRENT_CAPTURED_BROWSERS,
+        crate::remote::browser_admission::MAX_CAPTURED_BROWSERS
+    );
+    assert_eq!(
+        MAX_GLOBAL_DRIVERS,
+        crate::remote::browser_admission::MAX_GLOBAL_DRIVERS
+    );
 
-    // 1. Browser 1: viewer 1 subscribes -> ok
-    let sub1 = service
-        .subscribe(&b1, "device-1", "viewer-1")
-        .expect("Viewer 1 should subscribe");
+    // 1. Browser 1: 4 viewers subscribe -> all ok
+    let mut b1_subs = Vec::new();
+    for i in 1..=MAX_VIEWERS_PER_BROWSER {
+        let sub = service
+            .subscribe(&b1, &format!("device-{i}"), &format!("viewer-{i}"))
+            .expect("Viewer within limit should subscribe");
+        b1_subs.push(sub);
+    }
 
-    // 2. Browser 1: viewer 2 subscribes -> ok
-    let sub2 = service
-        .subscribe(&b1, "device-2", "viewer-2")
-        .expect("Viewer 2 should subscribe");
-
-    // 3. Browser 1: viewer 3 subscribes -> rejected (max 2 viewers per browser)
-    let sub3_err = service
-        .subscribe(&b1, "device-3", "viewer-3")
-        .expect_err("Viewer 3 should exceed viewer limit");
+    // 2. Browser 1: 5th viewer subscribes -> rejected (max 4 viewers per browser)
+    let sub5_err = service
+        .subscribe(&b1, "device-5", "viewer-5")
+        .expect_err("Viewer 5 should exceed viewer limit");
     assert!(
-        matches!(sub3_err, RemoteServiceError::QuotaExceeded(msg) if msg.contains("2 viewers")),
+        matches!(sub5_err, RemoteServiceError::QuotaExceeded(msg) if msg.contains("4 viewers")),
         "Expected QuotaExceeded for viewers: {:?}",
-        sub3_err
+        sub5_err
     );
 
-    // 4. Concurrently captured browsers: attempting to subscribe to browser 2 while browser 1 is active
-    // must fail with QuotaExceeded (max 1 concurrently captured browser)
-    let b2_sub_err = service
-        .subscribe(&b2, "device-4", "viewer-4")
-        .expect_err("Subscribing to second browser must exceed captured browser budget");
+    // 3. Concurrently captured browsers: b2, b3, b4 all succeed (total 4)
+    let b2_sub = service
+        .subscribe(&b2, "device-b2", "viewer-b2")
+        .expect("Browser 2 should subscribe");
+    let b3_sub = service
+        .subscribe(b3, "device-b3", "viewer-b3")
+        .expect("Browser 3 should subscribe");
+    let b4_sub = service
+        .subscribe(b4, "device-b4", "viewer-b4")
+        .expect("Browser 4 should subscribe");
+    assert_eq!(service.active_capture_count(), 4);
+
+    // 4. 5th browser must fail with QuotaExceeded (max 4 concurrently captured browsers)
+    let b5_sub_err = service
+        .subscribe(b5, "device-b5", "viewer-b5")
+        .expect_err("Subscribing to 5th browser must exceed captured browser budget");
     assert!(
-        matches!(b2_sub_err, RemoteServiceError::QuotaExceeded(msg) if msg.contains("1 concurrently captured browser")),
+        matches!(b5_sub_err, RemoteServiceError::QuotaExceeded(msg) if msg.contains("4 concurrently captured browsers")),
         "Expected QuotaExceeded for captured browsers: {:?}",
-        b2_sub_err
+        b5_sub_err
+    );
+    assert!(
+        !service.is_producer_active(b5),
+        "unsubscribed 5th browser must stay stopped"
     );
 
-    // 5. Unsubscribe all viewers from browser 1 -> releases captured browser permit
-    assert!(service.unsubscribe(&b1, &sub1));
-    assert!(service.unsubscribe(&b1, &sub2));
+    // 5. Unsubscribe all viewers from browser 1 -> releases one captured browser slot
+    for sub in b1_subs {
+        assert!(service.unsubscribe(&b1, &sub));
+    }
     assert_eq!(service.subscriber_count(&b1), 0);
-    assert_eq!(service.active_capture_count(), 0);
+    assert!(!service.is_producer_active(&b1));
+    assert_eq!(service.active_capture_count(), 3);
 
-    // 6. Now browser 2 can be subscribed and captured
-    let b2_sub_ok = service
-        .subscribe(&b2, "device-4", "viewer-4")
-        .expect("Browser 2 subscription should succeed now");
-    assert_eq!(service.active_capture_count(), 1);
-    assert!(service.unsubscribe(&b2, &b2_sub_ok));
+    // 6. Now browser 5 can be subscribed and captured
+    let b5_sub_ok = service
+        .subscribe(b5, "device-b5", "viewer-b5")
+        .expect("Browser 5 subscription should succeed once a slot is freed");
+    assert_eq!(service.active_capture_count(), 4);
+
+    assert!(service.unsubscribe(&b2, &b2_sub));
+    assert!(service.unsubscribe(b3, &b3_sub));
+    assert!(service.unsubscribe(b4, &b4_sub));
+    assert!(service.unsubscribe(b5, &b5_sub_ok));
+    assert_eq!(service.active_capture_count(), 0);
 }
 
 #[test]
-fn test_concurrency_budget_single_global_driver() {
+fn test_concurrency_budget_per_tab_drivers_up_to_global_cap() {
     let (service, _manager, b1, b2) = setup_test_environment();
     let sub1 = service.subscribe(&b1, "device-1", "v1").unwrap();
     let sub2 = service.subscribe(&b1, "device-2", "v2").unwrap();
@@ -128,32 +182,60 @@ fn test_concurrency_budget_single_global_driver() {
         .expect("Device 1 claim should succeed");
     assert_eq!(lease1.device_id, "device-1");
 
-    // Device 2 attempts to claim driver lease -> rejected with BrowserDriverBusy (MAX_GLOBAL_DRIVERS = 1)
+    // Device 2 attempts to claim driver lease on the SAME tab -> rejected with BrowserDriverBusy
     let err_dev2 = broker
         .claim("device-2", "conn-2", &sub2, &b1, true)
-        .expect_err("Device 2 claim should be rejected");
+        .expect_err("Second device on same tab should be rejected");
     assert!(matches!(
         err_dev2,
         RemoteDriverError::BrowserDriverBusy { .. }
     ));
 
-    // Even attempting to claim on a different browser (browser 2) must be rejected because driver is GLOBAL
-    let err_diff_browser = broker
-        .claim("device-2", "conn-2", "sub-diff", &b2, true)
-        .expect_err("Claiming another browser must be rejected: global driver is busy");
+    // Device 2 claiming a DIFFERENT tab (browser 2) succeeds concurrently!
+    let lease2 = broker
+        .claim("device-2", "conn-2", "sub-b2", &b2, true)
+        .expect("Second device on a different tab must succeed");
+    assert_eq!(lease2.device_id, "device-2");
+    assert_eq!(lease2.browser_id, b2);
+
+    // Fill remaining slots up to MAX_GLOBAL_DRIVERS (8 total)
+    let mut extra_leases = Vec::new();
+    for i in 3..=MAX_GLOBAL_DRIVERS {
+        let lease = broker
+            .claim(
+                &format!("device-{i}"),
+                &format!("conn-{i}"),
+                &format!("sub-{i}"),
+                &format!("browser-extra-{i}"),
+                true,
+            )
+            .expect("claims up to MAX_GLOBAL_DRIVERS succeed");
+        extra_leases.push(lease);
+    }
+
+    // 9th concurrent tab driver is refused as busy
+    let ninth = broker.claim("device-9", "conn-9", "sub-9", "browser-extra-9", true);
     assert!(matches!(
-        err_diff_browser,
-        RemoteDriverError::BrowserDriverBusy { .. }
+        ninth,
+        Err(RemoteDriverError::BrowserDriverBusy { .. })
     ));
 
-    // Releasing device 1 lease frees the global driver slot
+    // Releasing device 1 frees a slot so device 9 can claim browser 1
     assert!(broker.release(&sub1, lease1.lease_epoch).unwrap());
+    let lease9 = broker
+        .claim("device-9", "conn-9", "sub-9", &b1, true)
+        .expect("Device 9 should acquire driver lease after release");
+    assert_eq!(lease9.device_id, "device-9");
+    assert_eq!(lease9.browser_id, b1);
 
-    // Device 3 can now acquire the global driver lease
-    let lease3 = broker
-        .claim("device-3", "conn-3", "sub-3", &b1, true)
-        .expect("Device 3 should acquire driver lease after release");
-    assert_eq!(lease3.device_id, "device-3");
+    // Clean up extra leases
+    for lease in extra_leases {
+        assert!(broker
+            .release(&lease.subscription_id, lease.lease_epoch)
+            .unwrap());
+    }
+    assert!(broker.release("sub-b2", lease2.lease_epoch).unwrap());
+    assert!(broker.release("sub-9", lease9.lease_epoch).unwrap());
 }
 
 #[test]
@@ -278,8 +360,8 @@ fn test_guard_verification_rejections() {
         });
     assert_eq!(stale_gen_err, Err(RemoteServiceError::StaleGeneration));
 
-    // 6. Desktop owner reclaim revokes lease
-    let _ = service.driver_broker().desktop_reclaim();
+    // 6. Desktop owner reclaim revokes lease for b1
+    let _ = service.driver_broker().desktop_reclaim(&b1);
     let reclaimed_guard_err =
         service.execute_command_guard(crate::browser::remote_service::CommandGuardParams {
             browser_id: &b1,
@@ -992,4 +1074,138 @@ async fn test_r4_7_producer_visibility_loss_halts_publication() {
     );
 
     service.unsubscribe(&b1, &sub);
+}
+
+#[test]
+fn test_per_tab_command_guards_and_reclaim_isolation() {
+    let (service, manager, b1, b2) = setup_test_environment();
+    let sub1 = service.subscribe(&b1, "dev1", "v1").unwrap();
+    let sub2 = service.subscribe(&b2, "dev2", "v2").unwrap();
+
+    // Claim b1 with epoch 5 first, then b2 with older epoch 4 (out-of-order cross-tab).
+    let lease1 = service
+        .driver_broker()
+        .claim_with_epoch("dev1", "conn1", &sub1, &b1, true, 5)
+        .expect("b1 claim at epoch 5");
+    let lease2 = service
+        .driver_broker()
+        .claim_with_epoch("dev2", "conn2", &sub2, &b2, true, 4)
+        .expect("b2 out-of-order claim at epoch 4");
+
+    let inst1 = manager.get_instance_id(&b1).unwrap();
+    let inst2 = manager.get_instance_id(&b2).unwrap();
+    let dt = service.desktop_epoch();
+    let gen1 = manager.get_state(&b1).unwrap().generation;
+    let gen2 = manager.get_state(&b2).unwrap().generation;
+
+    // Both devices pass command guards on their own tabs concurrently.
+    assert!(service
+        .execute_command_guard(CommandGuardParams {
+            browser_id: &b1,
+            lease_epoch: lease1.lease_epoch,
+            device_id: "dev1",
+            connection_id: "conn1",
+            instance_id: &inst1,
+            desktop_epoch: dt,
+            generation: gen1,
+        })
+        .is_ok());
+    assert!(service
+        .execute_command_guard(CommandGuardParams {
+            browser_id: &b2,
+            lease_epoch: lease2.lease_epoch,
+            device_id: "dev2",
+            connection_id: "conn2",
+            instance_id: &inst2,
+            desktop_epoch: dt,
+            generation: gen2,
+        })
+        .is_ok());
+
+    // Per-tab reclaim on b1 rejects b1 with DesktopReclaimed while b2 keeps passing!
+    let _ = service.driver_broker().desktop_reclaim(&b1);
+    assert_eq!(
+        service.execute_command_guard(CommandGuardParams {
+            browser_id: &b1,
+            lease_epoch: lease1.lease_epoch,
+            device_id: "dev1",
+            connection_id: "conn1",
+            instance_id: &inst1,
+            desktop_epoch: dt,
+            generation: gen1,
+        }),
+        Err(RemoteServiceError::DesktopReclaimed)
+    );
+    assert!(service
+        .execute_command_guard(CommandGuardParams {
+            browser_id: &b2,
+            lease_epoch: lease2.lease_epoch,
+            device_id: "dev2",
+            connection_id: "conn2",
+            instance_id: &inst2,
+            desktop_epoch: dt,
+            generation: gen2,
+        })
+        .is_ok());
+
+    // Reclaim-all invalidates b2 too.
+    let _ = service.driver_broker().desktop_reclaim_all();
+    assert_eq!(
+        service.execute_command_guard(CommandGuardParams {
+            browser_id: &b2,
+            lease_epoch: lease2.lease_epoch,
+            device_id: "dev2",
+            connection_id: "conn2",
+            instance_id: &inst2,
+            desktop_epoch: dt,
+            generation: gen2,
+        }),
+        Err(RemoteServiceError::DesktopReclaimed)
+    );
+
+    assert!(service.unsubscribe(&b1, &sub1));
+    assert!(service.unsubscribe(&b2, &sub2));
+}
+
+#[tokio::test]
+async fn test_unviewed_tabs_stay_stopped_while_viewed_tabs_capture() {
+    let (service, _manager, b1, b2) = setup_test_environment();
+    let fake_source = Arc::new(FakeBrowserSnapshotSource::new(FakeSnapshotBehavior::Auto {
+        width: 320,
+        height: 240,
+    }));
+    service.set_snapshot_source(fake_source.clone());
+
+    // With zero viewers on either tab, neither producer runs and zero snapshots are taken.
+    assert!(!service.is_producer_active(&b1));
+    assert!(!service.is_producer_active(&b2));
+    assert_eq!(service.active_capture_count(), 0);
+    assert_eq!(fake_source.call_count(), 0);
+
+    // Subscribe to b1 only: b1 streams frames while unviewed b2 stays stopped.
+    let mut b1_frames = service.subscribe_frames(&b1);
+    let mut b2_frames = service.subscribe_frames(&b2);
+    let sub1 = service.subscribe(&b1, "dev1", "v1").unwrap();
+    assert!(service.is_producer_active(&b1));
+    assert!(!service.is_producer_active(&b2));
+    assert_eq!(service.active_capture_count(), 1);
+
+    let frame = tokio::time::timeout(std::time::Duration::from_millis(500), b1_frames.recv())
+        .await
+        .expect("b1 must emit frame")
+        .expect("b1 channel open");
+    assert!(!frame.is_empty());
+    assert!(
+        matches!(
+            b2_frames.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ),
+        "unviewed tab b2 must not emit frames"
+    );
+
+    // Unsubscribing b1 stops all capture cleanly.
+    assert!(service.unsubscribe(&b1, &sub1));
+    assert!(!service.is_producer_active(&b1));
+    assert!(!service.is_producer_active(&b2));
+    assert_eq!(service.active_capture_count(), 0);
 }

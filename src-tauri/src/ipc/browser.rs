@@ -9930,8 +9930,8 @@ impl DaemonReclaimTransport for ProductionDaemonReclaimTransport {
         Box::pin(async move {
             // 1. Authoritative in-process state if present
             if let Some(state) = self.remote_manager.state() {
-                let lease = state.admission_controller.reclaim_desktop();
-                return Ok(lease.map(|l| l.lease_epoch).unwrap_or(1));
+                let leases = state.admission_controller.reclaim_desktop_all();
+                return Ok(leases.iter().map(|l| l.lease_epoch).max().unwrap_or(1));
             }
 
             // 2. Authoritative daemon-side reclaim: revoke control permissions & clear active selection.
@@ -9973,13 +9973,13 @@ pub async fn cmd_browser_remote_reclaim<R: tauri::Runtime>(
 
     // 1. Authoritative daemon-side broker when gateway state is present in-process
     if let Some(state) = app.try_state::<Arc<crate::remote::state::RemoteGatewayState>>() {
-        let lease = state.admission_controller.reclaim_desktop();
-        epoch = Some(lease.map(|l| l.lease_epoch).unwrap_or(1));
+        let leases = state.admission_controller.reclaim_desktop_all();
+        epoch = Some(leases.iter().map(|l| l.lease_epoch).max().unwrap_or(1));
         sharing_state = Some(state.admission_controller.sharing_registry().current());
     } else if let Some(mgr) = app.try_state::<Arc<crate::ipc::remote::RemoteGatewayManager>>() {
         if let Some(state) = mgr.state() {
-            let lease = state.admission_controller.reclaim_desktop();
-            epoch = Some(lease.map(|l| l.lease_epoch).unwrap_or(1));
+            let leases = state.admission_controller.reclaim_desktop_all();
+            epoch = Some(leases.iter().map(|l| l.lease_epoch).max().unwrap_or(1));
             sharing_state = Some(state.admission_controller.sharing_registry().current());
         }
     }
@@ -9997,7 +9997,7 @@ pub async fn cmd_browser_remote_reclaim<R: tauri::Runtime>(
             if let Some(broker) =
                 app.try_state::<Arc<crate::browser::remote_driver::RemoteDriverBroker>>()
             {
-                let _ = broker.desktop_reclaim();
+                let _ = broker.desktop_reclaim_all();
             }
             e
         }
@@ -10007,7 +10007,7 @@ pub async fn cmd_browser_remote_reclaim<R: tauri::Runtime>(
                 if let Some(broker) =
                     app.try_state::<Arc<crate::browser::remote_driver::RemoteDriverBroker>>()
                 {
-                    broker.desktop_reclaim()
+                    broker.desktop_reclaim_all()
                 } else {
                     1
                 }

@@ -6794,8 +6794,8 @@ mod tests {
             .validate_lease("b1", lease.lease_epoch, "dev1", "conn1")
             .is_ok());
 
-        // 2. Desktop owner revokes / reclaims control
-        let new_epoch = broker.desktop_reclaim();
+        // 2. Desktop owner revokes / reclaims control for b1
+        let new_epoch = broker.desktop_reclaim("b1");
         assert_ne!(new_epoch, lease.lease_epoch);
 
         // 3. Prior remote lease is now rejected with DesktopReclaimed

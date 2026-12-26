@@ -61,14 +61,14 @@ pub struct SharingState {
 struct SharingInner {
     /// connection_id -> device_id for every admitted viewer socket
     viewers: HashMap<String, String>,
-    /// (connection_id, device_id) of the current remote driver
-    driver: Option<(String, String)>,
+    /// Active `(connection_id, device_id)` remote drivers in claim order (one per driven tab)
+    drivers: Vec<(String, String)>,
     last_published: Option<SharingState>,
 }
 
 impl SharingInner {
     fn snapshot(&self) -> SharingState {
-        let driver_device_id = self.driver.as_ref().map(|(_, dev)| dev.clone());
+        let driver_device_id = self.drivers.first().map(|(_, dev)| dev.clone());
         let driver_status = if driver_device_id.is_some() {
             SharingDriverStatus::Driving
         } else if self.viewers.is_empty() {
@@ -191,32 +191,33 @@ impl SharingRegistry {
         {
             let mut guard = self.inner.lock();
             guard.viewers.remove(connection_id);
-            if guard
-                .driver
-                .as_ref()
-                .is_some_and(|(conn, _)| conn == connection_id)
-            {
-                guard.driver = None;
-            }
+            guard.drivers.retain(|(conn, _)| conn != connection_id);
         }
         self.publish();
     }
 
     pub fn driver_claimed(&self, connection_id: &str, device_id: &str) {
-        self.inner.lock().driver = Some((connection_id.to_string(), device_id.to_string()));
+        {
+            let mut guard = self.inner.lock();
+            if let Some((_, existing_dev)) = guard
+                .drivers
+                .iter_mut()
+                .find(|(conn, _)| conn == connection_id)
+            {
+                *existing_dev = device_id.to_string();
+            } else {
+                guard
+                    .drivers
+                    .push((connection_id.to_string(), device_id.to_string()));
+            }
+        }
         self.publish();
     }
 
     pub fn driver_released(&self, connection_id: &str) {
         {
             let mut guard = self.inner.lock();
-            if guard
-                .driver
-                .as_ref()
-                .is_some_and(|(conn, _)| conn == connection_id)
-            {
-                guard.driver = None;
-            }
+            guard.drivers.retain(|(conn, _)| conn != connection_id);
         }
         self.publish();
     }
@@ -4420,7 +4421,7 @@ pub mod tests {
             .unwrap();
 
         // Now revoke driver lease via desktop reclaim while task is waiting for permit!
-        admission.broker.reclaim_desktop();
+        admission.broker.reclaim_desktop("b1");
 
         // Release the held permit, allowing the task to acquire it
         drop(held_permit);

@@ -1947,7 +1947,7 @@ impl InProcessBrowserServiceBackend {
         let value = if action == PairedDriverAction::Release {
             // The subscription is derived from the host-minted connection id, so only the
             // claimer can name it; releasing an already expired or reclaimed lease is a no-op.
-            if broker.current_lease().is_some_and(|lease| {
+            if broker.current_lease(&ctx.browser_id).is_some_and(|lease| {
                 lease.subscription_id == subscription_id && lease.device_id != device_id
             }) {
                 return Err(RemoteBrowserError::Forbidden(
@@ -2360,7 +2360,10 @@ impl RemoteBrowserBackend for InProcessBrowserServiceBackend {
                     }
                 }
                 "eval" => {
-                    let active_lease = self.remote_service.driver_broker().current_lease();
+                    let active_lease = self
+                        .remote_service
+                        .driver_broker()
+                        .current_lease(&ctx.browser_id);
                     let lease = active_lease.ok_or_else(|| {
                         RemoteBrowserError::Forbidden("eval requires an active driver lease".into())
                     })?;
@@ -2395,7 +2398,10 @@ impl RemoteBrowserBackend for InProcessBrowserServiceBackend {
                         condition,
                         crate::browser::model::BrowserWaitCondition::Function { .. }
                     ) {
-                        let active_lease = self.remote_service.driver_broker().current_lease();
+                        let active_lease = self
+                            .remote_service
+                            .driver_broker()
+                            .current_lease(&ctx.browser_id);
                         let lease = active_lease.ok_or_else(|| {
                             RemoteBrowserError::Forbidden(
                                 "function wait requires an active driver lease".into(),
@@ -4657,7 +4663,7 @@ pub mod tests {
             .execute_command(tuple_command("driverHeartbeat", &claim))
             .await
             .expect("a live lease heartbeats");
-        service.driver_broker().desktop_reclaim();
+        service.driver_broker().desktop_reclaim("b-paired");
         let command = backend
             .execute_command(tuple_command("reload", &claim))
             .await;
@@ -4792,7 +4798,7 @@ pub mod tests {
             matches!(refused, Err(RemoteBrowserError::InvalidRequest(_))),
             "got {refused:?}"
         );
-        assert!(service.driver_broker().current_lease().is_none());
+        assert!(service.driver_broker().current_lease("b-paired").is_none());
     }
 
     /// A backend with one leased tab, and a command builder carrying that lease's full tuple.
