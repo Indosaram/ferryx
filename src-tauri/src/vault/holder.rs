@@ -120,6 +120,7 @@ pub struct PairedHolder {
     service: PairedHostService,
     host_id: String,
     fills: Arc<ApprovedFills>,
+    browser: Option<Arc<dyn BrowserFillHandler>>,
 }
 
 impl PairedHolder {
@@ -128,11 +129,13 @@ impl PairedHolder {
         service: PairedHostService,
         host_id: String,
         fills: Arc<ApprovedFills>,
+        browser: Option<Arc<dyn BrowserFillHandler>>,
     ) -> Self {
         Self {
             service,
             host_id,
             fills,
+            browser,
         }
     }
 
@@ -228,7 +231,10 @@ impl PairedHolder {
     async fn fill(&self, principal: &str, params: Value) -> Result<Value, HolderError> {
         let request: LocalFill = serde_json::from_value(params)
             .map_err(|error| refusal("BAD_REQUEST", error.to_string()))?;
-        let browser = super::GuiBrowserFillProxy::for_runtime();
+        let browser = self
+            .browser
+            .as_ref()
+            .ok_or_else(|| refusal("TAB_UNAVAILABLE", "this machine serves no browser tabs"))?;
         let origin = browser
             .resolve_tab_origin(&request.tab)
             .await
@@ -332,6 +338,29 @@ impl ApprovedFills {
 
     fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, FillPayload>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+impl super::VaultBrokerSlot {
+    /// Leaves an approved login waiting, as a fill the holder approved does.
+    pub(crate) fn offer_fill_for_test(
+        &self,
+        lease_id: Uuid,
+        item_id: &ItemId,
+        origin: &str,
+        secret: &str,
+    ) -> impl Drop + '_ {
+        self.approved_fills().offer(
+            lease_id,
+            FillPayload {
+                item_id: item_id.to_string(),
+                title: "Example".to_owned(),
+                username: Some("me".to_owned()),
+                origin: origin.to_owned(),
+                secret: Zeroizing::new(secret.to_owned()),
+            },
+        )
     }
 }
 

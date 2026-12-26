@@ -259,6 +259,7 @@ part in vault sync.
 - `http` runs on the holder. `exec` and `fill` finish on the asking machine: the holder seals the
   value to that machine's attach key, for the exact program, digest and arguments, or the exact site,
   you approved. A login without a site is never sent to another machine.
+  `fill` works for tabs of the desktop app and for the headless tabs of a machine without the app.
 - On the holder the asker is `machine:<device id>/<its own principal>`. Only the device id is
   authenticated; the rest is that machine's claim.
 - An unreachable holder is `HOLDER_OFFLINE`. The local vault is never used instead.

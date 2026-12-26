@@ -23,6 +23,7 @@ pub mod owner_ipc;
 pub mod qa_presence;
 #[cfg(feature = "hub")]
 mod supervisor_pass;
+mod tab_fill;
 
 pub use ferryx_vault::{
     browser_sync_keys, cloud_run_secret, cloud_secrets, device_sync, joiner, joiner_cli,
@@ -38,6 +39,7 @@ pub use broker_host::{
 #[cfg(feature = "desktop")]
 pub use browser_fill_handler::FerryxBrowserFillHandler;
 pub use browser_fill_proxy::GuiBrowserFillProxy;
+pub use tab_fill::TabFillHandler;
 pub use device_sync::{VAULT_CAUSAL_CAPABILITY, VAULT_SYNC_CAPABILITY};
 pub use joiner::{HostJoinReply, JoinError, JoinOutcome};
 #[cfg(feature = "hub")]

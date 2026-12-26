@@ -755,12 +755,22 @@ impl VaultBrokerSlot {
     /// Starts the broker in `home` and publishes its state. A failed start is recorded, not
     /// returned: the daemon keeps serving every other surface.
     pub async fn start(&self, home: PathBuf) {
-        let handler = self
-            .browser_fill_handler
+        self.start_with_browser_fill(home, self.browser_fill_handler())
+            .await;
+    }
+
+    fn browser_fill_handler(
+        &self,
+    ) -> Option<Arc<dyn keyferryx_core::service::BrowserFillHandler>> {
+        self.browser_fill_handler
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        self.start_with_browser_fill(home, handler).await;
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn approved_fills(&self) -> &super::holder::ApprovedFills {
+        &self.approved_fills
     }
 
     /// Installs or clears the browser fill handler used by future starts/restarts. This does not
@@ -1365,6 +1375,7 @@ impl VaultBrokerSlot {
                     service.clone(),
                     host_id.clone(),
                     Arc::clone(&self.approved_fills),
+                    self.browser_fill_handler(),
                 ))
             }
         };
@@ -1401,6 +1412,7 @@ impl VaultBrokerSlot {
             paired_hosts.clone(),
             host_id,
             Arc::clone(&self.approved_fills),
+            self.browser_fill_handler(),
         ))))
         .await;
     }

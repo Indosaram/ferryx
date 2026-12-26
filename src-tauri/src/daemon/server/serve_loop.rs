@@ -1096,18 +1096,20 @@ impl DaemonServer {
                 // Vault MCP server registration is explicitly user-triggered from Settings
                 // (`mcp.install_detected` / `mcp.set`), never mutated silently on cold boot.
             }));
-            // Install the GUI-forwarding browser fill handler before the broker publishes
-            // readiness/capabilities. The handler is a metadata-only local-socket proxy; if the GUI
-            // bridge is absent, calls fail closed with DENIED and the broker stays running.
-            let browser_fill_handler: Option<Arc<dyn keyferryx_core::service::BrowserFillHandler>> =
-                Some(Arc::new(crate::vault::GuiBrowserFillProxy::for_runtime()));
+            // Install the browser fill handler before the holder and the broker use it. Desktop tabs
+            // go to the app over a metadata-only local socket (DENIED without the app); this
+            // daemon's own headless tabs are filled here.
+            self.vault
+                .set_browser_fill_handler(Some(Arc::new(crate::vault::TabFillHandler::new(
+                    crate::vault::GuiBrowserFillProxy::for_runtime(),
+                    self.remote_state.headless_browser(),
+                    &self.vault,
+                ))));
             let vault_home = crate::vault::vault_home();
             self.vault
                 .restore_holder(&vault_home, &self.paired_hosts)
                 .await;
-            self.vault
-                .start_with_browser_fill(vault_home, browser_fill_handler)
-                .await;
+            self.vault.start(vault_home).await;
             // Enrolls this vault on paired machines and keeps them in sync from here on.
             crate::vault::auto_sync::spawn(Arc::clone(&self.vault), self.paired_hosts.clone());
         }

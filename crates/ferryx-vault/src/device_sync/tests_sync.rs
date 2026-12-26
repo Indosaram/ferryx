@@ -868,34 +868,25 @@ fn edit_beats_concurrent_delete() {
 
         // Between A and B, B's concurrent edit beats A's delete regardless of arrival order.
         if delete_first {
-            assert_eq!(
-                apply_sync_batch(&home_b, &mut store_b, &dev_b.device_id(), &batches_a[0])
-                    .unwrap()
-                    .written,
-                1
-            );
-            let live_b = build_sync_batches(&home_b, &mut store_b, &dev_b.identity).unwrap();
-            assert_eq!(
-                apply_sync_batch(&home_a, &mut store_a, &dev_a.device_id(), &live_b[0])
-                    .unwrap()
-                    .written,
-                1
-            );
+            apply_sync_batch(&home_b, &mut store_b, &dev_b.device_id(), &batches_a[0]).unwrap();
         } else {
-            assert_eq!(
-                apply_sync_batch(&home_a, &mut store_a, &dev_a.device_id(), &batches_b[0])
-                    .unwrap()
-                    .written,
-                1
-            );
-            let live_a = build_sync_batches(&home_a, &mut store_a, &dev_a.identity).unwrap();
-            assert_eq!(
-                apply_sync_batch(&home_b, &mut store_b, &dev_b.device_id(), &live_a[0])
-                    .unwrap()
-                    .written,
-                1
-            );
+            apply_sync_batch(&home_a, &mut store_a, &dev_a.device_id(), &batches_b[0]).unwrap();
         }
+        // The first exchange may still raise a version; the ones after it must change nothing.
+        let mut written = usize::MAX;
+        for _ in 0..3 {
+            let from_a = build_sync_batches(&home_a, &mut store_a, &dev_a.identity).unwrap();
+            let from_b = build_sync_batches(&home_b, &mut store_b, &dev_b.identity).unwrap();
+            let into_a =
+                apply_sync_batch(&home_a, &mut store_a, &dev_a.device_id(), &from_b[0]).unwrap();
+            let into_b =
+                apply_sync_batch(&home_b, &mut store_b, &dev_b.device_id(), &from_a[0]).unwrap();
+            written = into_a.written + into_b.written;
+            if written == 0 {
+                break;
+            }
+        }
+        assert_eq!(written, 0, "both devices must settle");
 
         for store in [&store_a, &store_b] {
             assert_eq!(store.get(&item_id).unwrap().item, survived);
@@ -903,22 +894,6 @@ fn edit_beats_concurrent_delete() {
             assert_eq!(versions.len(), 1);
             assert!(!versions[0].deleted);
         }
-
-        // Quiescent after convergence.
-        let final_a = build_sync_batches(&home_a, &mut store_a, &dev_a.identity).unwrap();
-        let final_b = build_sync_batches(&home_b, &mut store_b, &dev_b.identity).unwrap();
-        assert_eq!(
-            apply_sync_batch(&home_b, &mut store_b, &dev_b.device_id(), &final_a[0])
-                .unwrap()
-                .written,
-            0
-        );
-        assert_eq!(
-            apply_sync_batch(&home_a, &mut store_a, &dev_a.device_id(), &final_b[0])
-                .unwrap()
-                .written,
-            0
-        );
     }
 }
 

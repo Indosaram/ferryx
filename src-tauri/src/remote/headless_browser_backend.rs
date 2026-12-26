@@ -193,6 +193,8 @@ pub trait HeadlessEngine: Send + Sync {
         tab: &'a str,
         script: &'a str,
     ) -> BoxFuture<'a, Result<String, RemoteBrowserError>>;
+    /// Runs a login fill script in the isolated world the page cannot read. Blocking.
+    fn fill(&self, tab: &str, script: String) -> Result<(), RemoteBrowserError>;
     /// Downloads, verifies and installs the published engine; `on_progress` hears
     /// (received, total) archive bytes.
     fn install(
@@ -471,6 +473,28 @@ impl HeadlessBrowserBackend {
             url: Some(url),
             visible: true,
         })
+    }
+
+    /// The live address of a headless tab.
+    pub fn page_url(&self, browser_id: &str) -> Option<String> {
+        self.shared.tab_of(browser_id)?;
+        let state = self.shared.manager.get_state(browser_id).ok()?;
+        Some(state.url)
+    }
+
+    /// Enters an approved login into a headless tab.
+    pub async fn fill_login(
+        &self,
+        browser_id: &str,
+        script: zeroize::Zeroizing<String>,
+    ) -> Result<(), RemoteBrowserError> {
+        let tab = self
+            .shared
+            .tab_of(browser_id)
+            .ok_or_else(|| RemoteBrowserError::NotFound(browser_id.to_string()))?;
+        self.shared
+            .on_engine(move |engine| engine.fill(&tab, script.to_string()))
+            .await
     }
 
     /// Closes a headless tab this backend owns and lets go of its awake lease. Any other id,
@@ -871,6 +895,10 @@ mod cef {
             })
         }
 
+        fn fill(&self, tab: &str, script: String) -> Result<(), RemoteBrowserError> {
+            cef_engine::fill(tab, script).map_err(manager_error)
+        }
+
         fn install(
             &self,
             mut on_progress: Box<dyn FnMut(u64, u64) + Send>,
@@ -1200,4 +1228,4 @@ impl RemoteBrowserBackend for DaemonBrowserBackend {
 mod route_tests;
 #[cfg(test)]
 #[path = "headless_browser_backend_tests.rs"]
-mod tests;
+pub(crate) mod tests;

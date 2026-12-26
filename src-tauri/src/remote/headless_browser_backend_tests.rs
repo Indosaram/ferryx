@@ -8,6 +8,7 @@ pub(crate) struct FakeEngine {
     readiness: Mutex<Result<(), RemoteBrowserError>>,
     pub(crate) opened: Mutex<Vec<(String, String, (u32, u32))>>,
     pub(crate) closed: Mutex<Vec<String>>,
+    pub(crate) fills: Mutex<Vec<String>>,
     events: Mutex<Option<TabEvents>>,
     frame: Mutex<Option<HeadlessFrame>>,
     /// When set, a tab's frame is read from here instead of `frame`.
@@ -29,6 +30,7 @@ impl FakeEngine {
             readiness: Mutex::new(readiness),
             opened: Mutex::new(Vec::new()),
             closed: Mutex::new(Vec::new()),
+            fills: Mutex::new(Vec::new()),
             events: Mutex::new(None),
             frame: Mutex::new(None),
             frame_source: Mutex::new(None),
@@ -105,6 +107,11 @@ impl HeadlessEngine for FakeEngine {
     ) -> BoxFuture<'a, Result<String, RemoteBrowserError>> {
         let answer = self.eval_answer.lock().clone();
         Box::pin(async move { Ok(answer) })
+    }
+
+    fn fill(&self, _tab: &str, script: String) -> Result<(), RemoteBrowserError> {
+        self.fills.lock().push(script);
+        Ok(())
     }
 
     fn install(

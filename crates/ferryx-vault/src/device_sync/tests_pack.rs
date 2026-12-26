@@ -4,8 +4,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use keyferryx_core::store::{ItemId, Store};
 
 use super::tests::{
-    encrypted_legacy_record, enroll_peer, fixture, legacy_tombstone_record, new_item,
-    new_item_with_id, signed_batch,
+    encrypted_legacy_record, enroll_peer, fixture, legacy_tombstone_record,
+    new_item_with_id, sealed_record, signed_batch,
 };
 use super::*;
 
@@ -115,13 +115,20 @@ fn pack_batches_stays_within_one_mib_across_multi_digit_batch_counts() {
     let mut store = Store::open(&home, &owner.identity, &[owner.identity.recipient()]).unwrap();
     enroll_peer(&mut store, &sender, "sender");
 
-    let recipients = [owner.identity.recipient()];
+    // Real ciphertext has a random length, so an exact fit needs opaque blobs.
     let make_record = |raw_len: usize, updated_at: i64| -> SyncItemRecord {
-        encrypted_legacy_record(
-            &new_item("packed", &"x".repeat(raw_len)),
-            1,
-            updated_at,
-            &recipients,
+        sealed_record(
+            SyncItemRecord {
+                id: ItemId::new().to_string(),
+                version: 1,
+                updated_at,
+                deleted: false,
+                blob_b64: BASE64.encode(vec![b'x'; raw_len]),
+                writer_device_id: sender.device_id(),
+                signature_b64: String::new(),
+                tombstone_blob_b64: None,
+                tombstone_signature_b64: None,
+            },
             &sender,
         )
     };
