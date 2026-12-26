@@ -545,7 +545,8 @@ impl AppWorkTools {
 
     /// Finishes the answer the live turn `turn`'s message gave a question, when none of the turn's
     /// tool calls did: one an earlier run recorded, or a message that is just an option and that
-    /// the model did nothing with. The owner answered, whatever the model called.
+    /// the model did nothing with. The owner answered, whatever the model called. A message whose
+    /// goal an earlier run admitted names that goal.
     async fn finish_answer(&self, turn: u64) -> Result<(), WorkToolRejection> {
         let turns = self.runtime.turns();
         let acted = match turns.lock().live.get(&turn) {
@@ -563,6 +564,18 @@ impl AppWorkTools {
         let Some(actor) = turn_actor(turns, &self.channel, &owner, Some(turn)) else {
             return Ok(());
         };
+        if !self.channel.owner_authored {
+            return Ok(());
+        }
+        // A run cut off after its core had answered calls no tool again: its goal is still the
+        // message's to name.
+        let admitted = admission::admitted_before(&self.pool, &actor)
+            .await
+            .map_err(|error| refused(&error))?;
+        if let Some(outcome) = admitted {
+            turns.push_outcome(Some(turn), &outcome);
+            return Ok(());
+        }
         let bound = self
             .bound_question(&actor, Some(turn))
             .await
@@ -577,17 +590,10 @@ impl AppWorkTools {
         if acted && !recorded {
             return Ok(());
         }
-        let admitted = admission::admitted_before(&self.pool, &actor)
-            .await
-            .map_err(|error| refused(&error))?;
-        let outcome = match admitted {
-            Some(outcome) => Some(outcome),
-            None => {
-                let answer = &actor.source_body;
-                self.answer(&actor, Some(turn), &question, answer, false)
-                    .await?
-            }
-        };
+        let answer = &actor.source_body;
+        let outcome = self
+            .answer(&actor, Some(turn), &question, answer, false)
+            .await?;
         if let Some(outcome) = &outcome {
             turns.push_outcome(Some(turn), outcome);
         }

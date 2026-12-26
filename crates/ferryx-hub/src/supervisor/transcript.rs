@@ -182,19 +182,26 @@ impl AppConversation for CoreAppTurn {
             request_id: Some(input.request_id.clone()),
             ..TurnRequest::new(answered.as_deref().unwrap_or(message))
         };
-        let reply = self
+        let turn = self
             .core
             .converse_request(scope, guard.token(), request)
-            .await
-            .map_err(failed)?;
+            .await;
         let Some(place) = place else {
-            return Ok(reply.shown());
+            return turn.map(|reply| reply.shown()).map_err(failed);
         };
         let record = guard.record();
-        let reply = owner_turn::conclude(&self.pool, &place, reply, record, |text| text)
-            .await
-            .map_err(failed)?;
-        Ok(reply.stored())
+        let concluded = match turn {
+            Ok(reply) => {
+                owner_turn::conclude(&self.pool, &place, reply, record.clone(), |text| text).await
+            }
+            Err(error) => Err(error),
+        };
+        match concluded {
+            Ok(reply) => Ok(reply.stored()),
+            Err(error) => owner_turn::started_anyway(&self.pool, &place, &error, &record)
+                .await
+                .ok_or_else(|| failed(error)),
+        }
     }
 }
 
@@ -273,10 +280,6 @@ pub async fn append(
     .execute(&mut *tx)
     .await?;
     let adapter = ChannelProvider::DESKTOP.as_str();
-    let said = role == Role::Supervisor && !request_id.starts_with(FAILED_PREFIX);
-    if said && done.rows_affected() == 1 {
-        questions::move_on(&mut tx, adapter, APP_CHANNEL, "", text).await?;
-    }
     if let Some(answered) = request_id.strip_prefix(REPLY_PREFIX) {
         questions::settle_turn(&mut tx, adapter, answered, TurnEnded::Completed).await?;
     }
@@ -285,6 +288,22 @@ pub async fn append(
         .await?
         .ok_or_else(|| internal(format!("transcript row {request_id} vanished after insert")))?;
     Ok((stored, done.rows_affected() == 1))
+}
+
+/// The last thing the supervisor had said in the app by `at_ms`; the marker of a dropped request
+/// ([`ABANDONED_TEXT`]) is none of its words.
+pub(super) async fn newest_said(pool: &SqlitePool, at_ms: i64) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar(
+        "SELECT text FROM supervisor_app_transcript
+          WHERE role = 'supervisor' AND created_at <= ?
+            AND substr(request_id, 1, length(?)) <> ?
+          ORDER BY id DESC LIMIT 1",
+    )
+    .bind(at_ms)
+    .bind(FAILED_PREFIX)
+    .bind(FAILED_PREFIX)
+    .fetch_optional(pool)
+    .await
 }
 
 /// Up to `limit` messages after `cursor` (a message id; 0 starts from the beginning), oldest

@@ -4,16 +4,17 @@
 //!
 //! - A message that names a question (its id, or a reply to its message) is about that question,
 //!   or, once it was answered, the question its answer led to ([`QuestionDraft::follows`]),
-//!   whatever its age. Words that pick no option are read as words for it: they hint at a project
-//!   ([`pending_project`]) or the model decides. Only a question that is done refuses an answer.
+//!   whatever was said since. Words that pick no option are read as words for it: they hint at a
+//!   project ([`pending_project`]) or the model decides. Only a question that is done refuses an
+//!   answer. A reply to any other message answers no question.
 //! - Otherwise a message is an answer only when all of it is one: an option's number, id or name,
-//!   also as `2번`, `the X one` or `X로` ([`exact_option`]). It answers the newest question open in
-//!   the message's own [`Conversation`], whether it asks for a project or a host. A sentence that
-//!   mentions a project is new work and closes nothing. A question of another conversation is never
-//!   read or changed.
-//! - A bare number says nothing about what it answers, so it answers only the newest question of
-//!   the conversation, for [`PENDING_QUESTION_MINUTES`] and until the supervisor says something
-//!   else there ([`move_on`]).
+//!   also as `2번`, `the X one` or `X로` ([`exact_option`]); and only of the question whose own
+//!   message was the newest thing the supervisor had posted in the message's [`Conversation`] when
+//!   the hub received it ([`last_asked`]). A sentence that mentions a project is new work and
+//!   closes nothing. A question of another conversation is never read or changed.
+//! - A message in a messenger's thread names the whole thread, not one message of it: below a
+//!   question it answers that question while nothing else was posted there, and else the question
+//!   posted there last.
 //! - An answer that needs a further choice moves its work to the next question ([`ask`]). Both
 //!   are one unit until the reply showing the next question is delivered: a turn cut off before
 //!   that takes the next question back and opens the answered one again ([`settle_turn`]).
@@ -23,6 +24,7 @@ use sqlx::{SqliteConnection, SqlitePool};
 use super::admission::{ActorContext, AdmissionError, SubmitWork};
 use super::orchestration::PlanPart;
 use super::{ChannelProvider, SupervisorError};
+use crate::chat::session::SessionKey;
 use crate::storage::WriteTx as _;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -466,16 +468,17 @@ pub async fn settle_turn(
     source_message_id: &str,
     ended: TurnEnded,
 ) -> sqlx::Result<()> {
-    // An app request is stored under its bare request id, whatever client sent it; the turn it
-    // runs acts on the app's channel ([`super::app_work::OwnerChannel::actor`]).
-    let source = match adapter {
-        "desktop" | "phone" | "cli" | "mcp" => format!(
-            "desktop:{}:{source_message_id}",
-            super::app_work::APP_CHANNEL
-        ),
-        _ => format!("{adapter}:{source_message_id}"),
-    };
-    settle_source(conn, &source, ended).await
+    settle_source(conn, &request_source(adapter, source_message_id), ended).await
+}
+
+/// The source ([`source_of`]) of the message of the owner request `source_message_id` of
+/// `adapter`.
+pub(super) fn request_source(adapter: &str, source_message_id: &str) -> String {
+    if APP_CLIENTS.contains(&adapter) {
+        let app = super::app_work::APP_CHANNEL;
+        return format!("desktop:{app}:{source_message_id}");
+    }
+    format!("{adapter}:{source_message_id}")
 }
 
 /// [`settle_turn`] for the message `request_id` of the supervisor chat thread `thread_id`. Such a
@@ -647,6 +650,8 @@ pub struct Conversation {
     thread_id: String,
     /// The key a threaded chat's question asked in exactly this place is stored under, else empty.
     key: String,
+    /// The owner's direct chat of a messenger with threads.
+    direct: bool,
     /// The thread the message itself is in, empty at the top level.
     place: String,
 }
@@ -660,6 +665,7 @@ impl Conversation {
             channel_id: channel_id.to_owned(),
             thread_id: String::new(),
             key: String::new(),
+            direct: false,
             place: String::new(),
         }
     }
@@ -700,6 +706,7 @@ impl Conversation {
             channel_id: channel_id.to_owned(),
             thread_id: asked_in.unwrap_or_else(|| thread_id.to_owned()),
             key,
+            direct,
             place: thread_id.to_owned(),
         })
     }
@@ -715,6 +722,11 @@ impl Conversation {
     /// The thread a question asked in this conversation is recorded under.
     pub(crate) fn thread_id(&self) -> &str {
         &self.thread_id
+    }
+
+    /// Whether `message` is the thread the owner's message is in, not one he replied to.
+    fn in_thread(&self, message: &str) -> bool {
+        !self.place.is_empty() && self.place == message
     }
 }
 
@@ -739,11 +751,6 @@ pub struct Bound {
     pub exact: bool,
 }
 
-/// How long a bare number still answers a question it does not name, and, outside a thread, a
-/// confirmation (`yes`) or a typo, and how long a project question still explains a project named
-/// in other words. An option's id or name answers an open question whatever its age.
-pub(crate) const PENDING_QUESTION_MINUTES: i64 = 30;
-
 /// An open or closed question as [`bind`] reads it.
 #[derive(sqlx::FromRow)]
 struct Asked {
@@ -752,10 +759,7 @@ struct Asked {
     status: String,
     options_json: String,
     recommended_index: Option<i64>,
-    thread_id: String,
     created_at: String,
-    /// The places the supervisor said something else in since ([`move_on`]).
-    passed: Option<String>,
 }
 
 impl Asked {
@@ -766,24 +770,6 @@ impl Asked {
 
     fn open(&self) -> bool {
         self.status == "open"
-    }
-
-    fn recent(&self) -> bool {
-        let age = chrono::Duration::minutes(PENDING_QUESTION_MINUTES);
-        chrono::DateTime::parse_from_rfc3339(&self.created_at)
-            .is_ok_and(|asked| asked >= chrono::Utc::now() - age)
-    }
-
-    /// Whether loose words may still be meant for it ([`PENDING_QUESTION_MINUTES`]).
-    fn pending(&self) -> bool {
-        !self.thread_id.is_empty() || self.recent()
-    }
-
-    /// Whether the supervisor said something else at `place` after it ([`move_on`]).
-    fn passed(&self, place: &str) -> bool {
-        places(self.passed.as_deref())
-            .iter()
-            .any(|passed| passed == place)
     }
 
     /// The question as one the owner named.
@@ -799,25 +785,17 @@ impl Asked {
         })
     }
 
-    /// The question as the one the owner's bare words at `place` answer; `None` when they pick
-    /// nothing.
-    fn unnamed(self, text: &str, place: &str) -> Result<Option<Bound>, AdmissionError> {
+    /// The question as the one the owner's bare words answer; `None` when they pick nothing.
+    fn unnamed(self, text: &str) -> Result<Option<Bound>, AdmissionError> {
         let options = self.options()?;
         // An id that names no question here is about something else, not an answer.
         if question_ids(text).any(|id| !options.iter().any(|option| option.id == id)) {
             return Ok(None);
         }
-        if is_number(text) && (!self.recent() || self.passed(place)) {
-            return Ok(None);
-        }
         let answer = answer_text(&self.question_id, &options, text);
         let exact = exact_option(&options, &answer).is_some();
-        let loose = || {
-            let confirmed =
-                self.recommended_index.is_some() && is_affirmative(&answer) && !self.passed(place);
-            self.pending() && (confirmed || typo_option(&options, &answer).is_some())
-        };
-        Ok((exact || loose()).then_some(Bound {
+        let picks = pick_option(&options, self.recommended_index, &answer).is_some();
+        Ok(picks.then_some(Bound {
             question_id: self.question_id,
             named: false,
             exact,
@@ -826,35 +804,233 @@ impl Asked {
 }
 
 const ASKED: &str = "SELECT question_id, missing, status, options_json, recommended_index, \
-     thread_id, created_at, json_extract(draft_json, '$.passed') AS passed \
-     FROM supervisor_questions";
+     created_at FROM supervisor_questions";
 
-/// The newest question of `conversation` that `actor`'s own message did not ask, or with `open` the
-/// newest open one; with `here` only one asked in exactly this thread.
-async fn newest(
+/// The question whose own message was the newest thing the supervisor had posted in
+/// `conversation` when the hub received `actor`'s message; `None` when that was anything else.
+async fn last_asked(
     pool: &SqlitePool,
     actor: &ActorContext,
     conversation: &Conversation,
-    here: bool,
-    open: bool,
 ) -> Result<Option<Asked>, AdmissionError> {
+    let open = open_questions(pool, actor, conversation).await?;
+    let Some(oldest) = open.last() else {
+        return Ok(None);
+    };
+    match newest_post(pool, actor, conversation, &oldest.created_at).await? {
+        Some(post) => shown(pool, open, &post).await,
+        None => Ok(None),
+    }
+}
+
+/// The open questions of `conversation` that `actor`'s own message did not ask, newest first.
+async fn open_questions(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+    conversation: &Conversation,
+) -> Result<Vec<Asked>, AdmissionError> {
     Ok(sqlx::query_as(&format!(
         "{ASKED}
-          WHERE owner_principal = ? AND adapter = ? AND (status = 'open' OR NOT ?)
-            AND (conversation_id = ? OR (NOT ? AND channel_id = ? AND thread_id = ?))
+          WHERE owner_principal = ? AND adapter = ? AND status = 'open'
+            AND (conversation_id = ? OR (channel_id = ? AND thread_id = ?))
             AND json_extract(draft_json, '$.asked_by') IS NOT ?
-          ORDER BY rowid DESC LIMIT 1"
+          ORDER BY rowid DESC"
     ))
     .bind(&actor.principal)
     .bind(conversation.adapter.as_str())
-    .bind(open)
     .bind(&conversation.key)
-    .bind(here)
     .bind(&conversation.channel_id)
     .bind(&conversation.thread_id)
     .bind(source_of(actor))
-    .fetch_optional(pool)
+    .fetch_all(pool)
     .await?)
+}
+
+/// The question of `open` (newest first) that `post` asks. When it also asked a later one that is
+/// done by now, bare words are no longer for what it asked last, so it is none.
+async fn shown(
+    pool: &SqlitePool,
+    open: Vec<Asked>,
+    post: &str,
+) -> Result<Option<Asked>, AdmissionError> {
+    let asked = open
+        .into_iter()
+        .find(|asked| shows(post, &asked.question_id, &asked.options_json));
+    let Some(asked) = asked else {
+        return Ok(None);
+    };
+    let later_done: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_questions
+          WHERE status <> 'open' AND instr(?1, question_id) > 0
+            AND rowid > (SELECT rowid FROM supervisor_questions WHERE question_id = ?2))",
+    )
+    .bind(post)
+    .bind(&asked.question_id)
+    .fetch_one(pool)
+    .await?;
+    Ok((!later_done).then_some(asked))
+}
+
+/// Clients whose requests are messages of the app's own conversation. Their requests are stored
+/// under the bare request id; the turn acts on the app's channel
+/// ([`super::app_work::OwnerChannel::actor`]).
+const APP_CLIENTS: &[&str] = &["desktop", "phone", "cli", "mcp"];
+
+/// When the hub received `actor`'s message, and the session of the hub's dashboard it was typed in.
+/// A message without a request (a chat turn run directly) was received now.
+async fn received(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+    conversation: &Conversation,
+) -> Result<(chrono::DateTime<chrono::Utc>, Option<String>), AdmissionError> {
+    let source = actor.source_message_id.as_str();
+    let row: Option<(String, Option<String>)> = if actor.source_adapter != ChannelProvider::DESKTOP
+    {
+        sqlx::query_as(
+            "SELECT admitted_at, NULL FROM owner_answer_obligations
+              WHERE adapter = ? AND source_message_id = ?",
+        )
+        .bind(actor.source_adapter.as_str())
+        .bind(source)
+        .fetch_optional(pool)
+        .await?
+    } else if conversation.channel_id == super::app_work::APP_CHANNEL {
+        let request = source.split_once(':').map_or(source, |(_, request)| request);
+        sqlx::query_as(
+            "SELECT admitted_at, json_extract(resume_json, '$.dashboard.key')
+               FROM owner_answer_obligations
+              WHERE source_message_id = ? AND adapter IN (SELECT value FROM json_each(?))
+              ORDER BY id LIMIT 1",
+        )
+        .bind(request)
+        .bind(serde_json::json!(APP_CLIENTS).to_string())
+        .fetch_optional(pool)
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT created_at, NULL FROM supervisor_chat_turns
+              WHERE role = 'user' AND thread_id = ?1
+                AND 'chat:' || thread_id || ':' || request_id = ?2
+              ORDER BY rowid LIMIT 1",
+        )
+        .bind(&conversation.channel_id)
+        .bind(source)
+        .fetch_optional(pool)
+        .await?
+    };
+    let Some((at, session)) = row else {
+        return Ok((chrono::Utc::now(), None));
+    };
+    let session = session
+        .map(|key| serde_json::from_str::<SessionKey>(&key).map(|key| key.storage_key()))
+        .transpose()
+        .map_err(|error| AdmissionError::Store(SupervisorError::Invalid(error.to_string())))?;
+    Ok((utc(&at)?, session))
+}
+
+fn utc(at: &str) -> Result<chrono::DateTime<chrono::Utc>, AdmissionError> {
+    chrono::DateTime::parse_from_rfc3339(at)
+        .map(|at| at.to_utc())
+        .map_err(|error| AdmissionError::Store(SupervisorError::Invalid(error.to_string())))
+}
+
+/// The newest thing the supervisor had posted in `conversation` when the hub received `actor`'s
+/// message. It is read where every post of that conversation is stored, whoever wrote it: the app
+/// transcript, a panel chat's turns, the session a dashboard message was typed in, or the outbox of
+/// a messenger, of which only posts since `since` are read.
+async fn newest_post(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+    conversation: &Conversation,
+    since: &str,
+) -> Result<Option<String>, AdmissionError> {
+    let (received, session) = received(pool, actor, conversation).await?;
+    if conversation.adapter != ChannelProvider::DESKTOP {
+        return newest_sent(pool, conversation, since, received).await;
+    }
+    let post = if let Some(session) = session {
+        sqlx::query_scalar(
+            "SELECT content FROM messages
+              WHERE session_key = ? AND role = 'assistant'
+                AND julianday(created_at) <= julianday(?)
+              ORDER BY sequence DESC LIMIT 1",
+        )
+        .bind(session)
+        .bind(received.to_rfc3339())
+        .fetch_optional(pool)
+        .await?
+    } else if conversation.channel_id == super::app_work::APP_CHANNEL {
+        super::transcript::newest_said(pool, received.timestamp_millis()).await?
+    } else {
+        sqlx::query_scalar(
+            "SELECT content FROM supervisor_chat_turns
+              WHERE thread_id = ? AND role = 'assistant' AND content <> ''
+                AND julianday(created_at) <= julianday(?)
+              ORDER BY julianday(created_at) DESC, rowid DESC LIMIT 1",
+        )
+        .bind(&conversation.channel_id)
+        .bind(received.to_rfc3339())
+        .fetch_optional(pool)
+        .await?
+    };
+    Ok(post)
+}
+
+/// [`newest_post`] of a messenger: the last message of the outbox that reached `conversation` (or
+/// may have). At the top level of a direct chat the threads below its questions belong to it; in
+/// any thread only that thread counts.
+async fn newest_sent(
+    pool: &SqlitePool,
+    conversation: &Conversation,
+    since: &str,
+    received: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<String>, AdmissionError> {
+    let below: Vec<String> = if conversation.direct && conversation.place.is_empty() {
+        sqlx::query_scalar(
+            "SELECT question_message_ts FROM supervisor_questions
+              WHERE adapter = ? AND channel_id = ? AND thread_id = ''
+                AND question_message_ts IS NOT NULL",
+        )
+        .bind(conversation.adapter.as_str())
+        .bind(&conversation.channel_id)
+        .fetch_all(pool)
+        .await?
+    } else {
+        Vec::new()
+    };
+    let sent: Vec<(String, Option<String>, String, String)> = sqlx::query_as(
+        "SELECT session_key, posted_channel, COALESCE(delivered_at, send_uncertain_at), text
+           FROM chat_outbox
+          WHERE platform = ?1 COLLATE NOCASE
+            AND (posted_channel = ?2 OR instr(session_key, ':' || ?2 || '|') > 0)
+            AND julianday(COALESCE(delivered_at, send_uncertain_at)) >= julianday(?3)
+          ORDER BY id",
+    )
+    .bind(conversation.adapter.as_str())
+    .bind(&conversation.channel_id)
+    .bind(since)
+    .fetch_all(pool)
+    .await?;
+    let mut newest: Option<(chrono::DateTime<chrono::Utc>, String)> = None;
+    for (key, channel, at, text) in sent {
+        // A row under another kind of key names no chat.
+        let Ok(session) = SessionKey::from_storage_key(&key) else {
+            continue;
+        };
+        let thread = session.thread_id.as_deref().unwrap_or_default();
+        let here = (session.channel_id == conversation.channel_id
+            || channel.as_deref() == Some(conversation.channel_id.as_str()))
+            && (conversation.key.is_empty()
+                || thread == conversation.place
+                || below.iter().any(|question| question == thread));
+        let Ok(at) = utc(&at) else {
+            continue;
+        };
+        if here && at <= received && newest.as_ref().is_none_or(|(before, _)| at >= *before) {
+            newest = Some((at, text));
+        }
+    }
+    Ok(newest.map(|(_, text)| text))
 }
 
 /// The question `question_id`, or, once it was answered, the open question its answer led to.
@@ -881,10 +1057,8 @@ async fn current(
 }
 
 /// The question `actor`'s message answers in `conversation`, by the rule of this module: the one
-/// `reference` or an id in its text names, else, with `unnamed`, the newest open one whose option
-/// its words pick. In a thread below a question, a newer question asked in that thread is
-/// the one its owner read last, so it goes before the question on top, and a bare number answers
-/// neither once the supervisor said something else in the thread.
+/// `reference` or an id in its text names, else, with `unnamed`, the one [`last_asked`] when its
+/// words pick an option of it.
 pub async fn bind(
     pool: &SqlitePool,
     actor: &ActorContext,
@@ -934,45 +1108,41 @@ pub async fn bind(
         .bind(message)
         .fetch_optional(pool)
         .await?;
-        if let Some(question_id) = replied {
-            let Some(mut asked) = current(pool, &actor.principal, &question_id).await? else {
-                return Ok(None);
-            };
-            if !conversation.key.is_empty() {
-                let below = newest(pool, actor, conversation, true, false).await?;
-                match below.filter(|below| below.question_id != asked.question_id) {
-                    Some(below) if below.open() => asked = below,
-                    Some(_) if asked.open() && is_number(text) => return Ok(None),
-                    _ => {}
-                }
-                if asked.open() && is_number(text) && asked.passed(&conversation.place) {
-                    return Ok(None);
+        let replied = match replied {
+            Some(question_id) => current(pool, &actor.principal, &question_id).await?,
+            None => None,
+        };
+        let in_thread = conversation.in_thread(message);
+        if let Some(mut asked) = replied {
+            if in_thread {
+                let since = &asked.created_at;
+                if let Some(post) = newest_post(pool, actor, conversation, since).await? {
+                    let open = open_questions(pool, actor, conversation).await?;
+                    match shown(pool, open, &post).await? {
+                        Some(below) => asked = below,
+                        None => return Ok(None),
+                    }
                 }
             }
-            let open = asked.open();
             // Below a question that is done, only an answer to it is one; the rest is new.
             let options = asked.options()?;
             let answer = answer_text(&asked.question_id, &options, text);
-            if !open && exact_option(&options, &answer).is_none() {
+            if !asked.open() && exact_option(&options, &answer).is_none() {
                 return Ok(None);
             }
             return asked.named(text).map(Some);
+        }
+        if !in_thread {
+            return Ok(None);
         }
     }
     if !unnamed {
         return Ok(None);
     }
-    let Some(asked) = newest(pool, actor, conversation, false, true).await? else {
-        return Ok(None);
-    };
-    // A number or a confirmation is for what was asked last, also when that is done by now.
-    if is_number(text) || is_affirmative(text) {
-        let last = newest(pool, actor, conversation, false, false).await?;
-        if last.is_some_and(|last| last.question_id != asked.question_id) {
-            return Ok(None);
-        }
+    match last_asked(pool, actor, conversation).await? {
+        Some(asked) => asked.unnamed(text),
+        None => Ok(None),
     }
-    asked.unnamed(text, &conversation.place)
 }
 
 /// The project question an owner message may be about ([`pending_project`]).
@@ -984,8 +1154,7 @@ pub struct PendingProject {
 }
 
 /// The project question whose words `actor`'s message may be: the open one it names, by
-/// `reference` or by its id, else the newest open question of `conversation`, when it asks for the
-/// project and is recent.
+/// `reference` or by its id, else the one [`last_asked`] in `conversation`.
 pub(crate) async fn pending_project(
     pool: &SqlitePool,
     actor: &ActorContext,
@@ -1001,62 +1170,17 @@ pub(crate) async fn pending_project(
                 named: true,
             }));
     }
-    let asked = newest(pool, actor, conversation, false, true).await?;
+    // Words sent as a reply to some other message are about that one.
+    if matches!(reference, Some(Reference::Message(message)) if !conversation.in_thread(message)) {
+        return Ok(None);
+    }
+    let asked = last_asked(pool, actor, conversation).await?;
     Ok(asked
-        .filter(|asked| asked.missing == "project" && asked.pending())
+        .filter(|asked| asked.missing == "project")
         .map(|asked| PendingProject {
             question_id: asked.question_id,
             named: false,
         }))
-}
-
-/// Records that the supervisor wrote `message` in `thread` (empty at the top level) of
-/// `channel_id`: a bare number there answers no question the owner read before it, unless
-/// `message` shows that question again. Call it before the turn of `message` is settled
-/// ([`settle_turn`]): the questions that turn asked are not read yet, whatever words its reply asks
-/// them in.
-pub(crate) async fn move_on(
-    conn: &mut SqliteConnection,
-    adapter: &str,
-    channel_id: &str,
-    thread: &str,
-    message: &str,
-) -> sqlx::Result<()> {
-    let read: Vec<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT question_id, options_json, json_extract(draft_json, '$.passed')
-           FROM supervisor_questions
-          WHERE adapter = ? AND channel_id = ? AND status = 'open'
-            AND (json_extract(draft_json, '$.delivered') IS NOT NULL
-                 OR json_extract(draft_json, '$.asked_by') IS NULL)",
-    )
-    .bind(adapter)
-    .bind(channel_id)
-    .fetch_all(&mut *conn)
-    .await?;
-    for (question_id, options, passed) in read {
-        let mut passed = places(passed.as_deref());
-        passed.retain(|place| place != thread);
-        if !shows(message, &question_id, &options) {
-            passed.push(thread.to_owned());
-        }
-        sqlx::query(
-            "UPDATE supervisor_questions
-                SET draft_json = json_set(draft_json, '$.passed', json(?))
-              WHERE question_id = ?",
-        )
-        .bind(serde_json::json!(passed).to_string())
-        .bind(question_id)
-        .execute(&mut *conn)
-        .await?;
-    }
-    Ok(())
-}
-
-/// The places [`move_on`] recorded.
-fn places(passed: Option<&str>) -> Vec<String> {
-    passed
-        .and_then(|passed| serde_json::from_str(passed).ok())
-        .unwrap_or_default()
 }
 
 /// Whether `message` shows the question `question_id`: its id, or every one of its options (stored

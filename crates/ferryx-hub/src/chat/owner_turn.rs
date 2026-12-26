@@ -183,6 +183,41 @@ pub(crate) async fn conclude(
     Ok(Reply { text, silent })
 }
 
+/// The answer of a turn that failed with `error` after its message had started or corrected work
+/// (`record`): what it did, so the owner does not send the message again. `None` when it did
+/// nothing.
+pub(crate) async fn started_anyway(
+    pool: &SqlitePool,
+    place: &Place<'_>,
+    error: &str,
+    record: &TurnRecord,
+) -> Option<String> {
+    let started = record.outcomes.iter().any(|outcome| {
+        matches!(
+            outcome,
+            SubmitOutcome::Admitted(_) | SubmitOutcome::AwaitingOwner(_)
+        )
+    });
+    if !started && record.corrected.is_empty() {
+        return None;
+    }
+    let failure = super::turn_outcome::owner_failure_text(error);
+    let kept = crate::locale::text(
+        "그래도 이 메시지로 아래 작업은 이미 등록됐으니 다시 보내지 마세요.",
+        "What this message had already set going is below, so do not send it again.",
+    );
+    let text = finish_reply(
+        pool,
+        place.owner,
+        &format!("{failure}\n{kept}"),
+        record.clone(),
+        place.adapter,
+        place.thread(),
+    )
+    .await;
+    Some(text)
+}
+
 impl Reply {
     /// The reply as a chat that shows every turn stores it: a silent one says so.
     pub(crate) fn stored(self) -> String {
@@ -536,10 +571,6 @@ impl Exchange<'_> {
         }
         if let (Some(session), Some(_)) = (&self.reply, &posted) {
             upload_tables(session, text).await;
-        }
-        let message = posted.as_ref().and_then(|posted| posted.ts.as_deref());
-        if let (Some(channel), Some(message)) = (self.channel_id, message) {
-            questions::remember_message(self.pool, self.adapter, channel, text, message).await;
         }
         Ended::Answered {
             posted: posted.is_some(),
@@ -1120,9 +1151,14 @@ impl<'a> OwnerMessage<'a> {
             Ok(reply) => Ok(reply),
             Err(error) => {
                 tracing::warn!(%error, adapter, "supervisor turn failed");
-                // What the turn did before it failed is still the owner's to read; the questions
-                // it asked are taken back with it, so none is shown.
                 let mut record = guard.record();
+                if let Some(text) = started_anyway(pool, place, &error, &record).await {
+                    return Ok(Reply {
+                        text,
+                        silent: false,
+                    });
+                }
+                // The questions the turn asked are taken back with it, so none is shown.
                 record
                     .outcomes
                     .retain(|outcome| !matches!(outcome, SubmitOutcome::NeedsChoice { .. }));

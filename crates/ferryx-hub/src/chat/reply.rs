@@ -440,7 +440,26 @@ async fn post_claimed(
     let Some(text) = crate::report_gate::prepare_delivery(pool, id).await? else {
         return Ok(None);
     };
-    publish_posted(session, &text).await
+    let posted = publish_posted(session, &text).await?;
+    if let Some(posted) = &posted {
+        remember_question(pool, session, &text, posted).await;
+    }
+    Ok(posted)
+}
+
+/// Remembers `posted`, which carries `text`, as the message of the questions `text` asks, whoever
+/// posted it and however late.
+async fn remember_question(
+    pool: &SqlitePool,
+    session: &SessionKey,
+    text: &str,
+    posted: &PostedMessage,
+) {
+    let adapter = session.platform.parse::<crate::supervisor::ChannelProvider>();
+    if let (Ok(adapter), Some(ts)) = (adapter, &posted.ts) {
+        let channel = &session.channel_id;
+        crate::supervisor::questions::remember_message(pool, adapter, channel, text, ts).await;
+    }
 }
 
 #[cfg(test)]
@@ -563,6 +582,7 @@ async fn post_parts(
         match sent {
             SlackSend::Posted(receipt) => {
                 record_chunk(pool, id, claim, index as i64, &receipt).await?;
+                remember_question(pool, session, chunk, &receipt).await;
                 if index == 0 {
                     first = Some(receipt);
                 }

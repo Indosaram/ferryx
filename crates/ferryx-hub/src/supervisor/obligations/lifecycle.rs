@@ -10,7 +10,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 
 use super::{Continuation, OwnerLanguage, STOPPED, UNANSWERED};
 use crate::chat::reply::{self, PostedMessage};
@@ -213,15 +213,6 @@ async fn try_settle(
         TurnEnd::Answer(text) => {
             if let Some(session) = session {
                 queued = Some(reply::enqueue(&mut tx, session, text, true).await?);
-                let thread = session.thread_id.as_deref().unwrap_or_default();
-                questions::move_on(
-                    &mut tx,
-                    &session.platform,
-                    &session.channel_id,
-                    thread,
-                    text,
-                )
-                .await?;
             }
             for (adapter, source) in requests {
                 sqlx::query(
@@ -298,16 +289,21 @@ async fn try_settle(
                 .await?;
                 let (attempts, before, resumable, language) =
                     row.unwrap_or((0, None, false, String::new()));
+                let started = started_line(&mut tx, adapter, source, &language).await?;
                 let wait = usize::try_from(attempts)
                     .ok()
                     .and_then(|attempt| RETRY_MINUTES.get(attempt))
                     .filter(|_| resumable);
                 // He is told once that it failed and once that the hub gave up.
                 if before.is_none() || (resumable && wait.is_none()) {
-                    told = Some(match (resumable, wait) {
-                        (true, Some(_)) => format!("{notice}\n{}", retry_line(&language)),
-                        (true, None) => format!("{notice}\n{}", gave_up_line(&language)),
-                        (false, _) => notice.to_owned(),
+                    told = Some(match (started, resumable, wait) {
+                        (Some(started), true, Some(_)) => {
+                            format!("{started}\n{}", retry_line(&language))
+                        }
+                        (Some(started), _, _) => started,
+                        (None, true, Some(_)) => format!("{notice}\n{}", retry_line(&language)),
+                        (None, true, None) => format!("{notice}\n{}", gave_up_line(&language)),
+                        (None, false, _) => notice.to_owned(),
                     });
                 }
                 sqlx::query(
@@ -364,6 +360,36 @@ fn gave_up_line(language: &str) -> &'static str {
     }
 }
 
+/// What the owner reads in place of a notice that asks him to resend when his message had already
+/// registered work: which goals it did.
+async fn started_line(
+    conn: &mut SqliteConnection,
+    adapter: &str,
+    source_message_id: &str,
+    language: &str,
+) -> Result<Option<String>> {
+    let goals: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT goal_id FROM supervisor_requests
+          WHERE source_adapter || ':' || source_message_id = ?1
+             OR substr(source_adapter || ':' || source_message_id, 1, length(?1) + 1) = ?1 || '#'",
+    )
+    .bind(questions::request_source(adapter, source_message_id))
+    .fetch_all(conn)
+    .await?;
+    if goals.is_empty() {
+        return Ok(None);
+    }
+    let goals = goals.join(", ");
+    Ok(Some(match OwnerLanguage::from_code(language) {
+        OwnerLanguage::Korean => format!(
+            "답은 만들지 못했지만 이 메시지로 이미 등록한 작업이 있어요: {goals}. 다시 보내지 마세요."
+        ),
+        OwnerLanguage::English => format!(
+            "I could not answer, but this message already registered work: {goals}. Do not send it again."
+        ),
+    }))
+}
+
 /// One request whose turn runs again now.
 pub struct Due {
     pub resume: Resume,
@@ -406,10 +432,10 @@ async fn give_up_spent(pool: &SqlitePool, now: DateTime<Utc>) -> Result<()> {
             .execute(&mut *tx)
             .await?;
             questions::settle_turn(&mut tx, &id.0, &id.1, TurnEnded::Cut).await?;
+            let started = started_line(&mut tx, &id.0, &id.1, &request.language).await?;
+            let told = started.unwrap_or_else(|| gave_up_line(&request.language).to_owned());
             let queued = match &session {
-                Some(session) => Some(
-                    reply::enqueue(&mut tx, session, gave_up_line(&request.language), true).await?,
-                ),
+                Some(session) => Some(reply::enqueue(&mut tx, session, &told, true).await?),
                 None => None,
             };
             tx.commit().await?;

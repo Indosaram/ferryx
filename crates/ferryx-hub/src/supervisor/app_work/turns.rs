@@ -135,6 +135,16 @@ impl TurnRegistry {
         .unwrap_or_default()
     }
 
+    /// Whether a submit of the live turn `token` ended on a question to the owner.
+    pub(crate) fn asked(&self, token: u64) -> bool {
+        self.lock().live.get(&token).is_some_and(|live| {
+            let outcomes = &live.record.outcomes;
+            outcomes
+                .iter()
+                .any(|outcome| matches!(outcome, SubmitOutcome::NeedsChoice { .. }))
+        })
+    }
+
     /// Records one submit's outcome on the live turn `turn`.
     pub(super) fn push_outcome(&self, turn: Option<u64>, outcome: &SubmitOutcome) {
         self.update(turn, |record| record.outcomes.push(outcome.clone()));

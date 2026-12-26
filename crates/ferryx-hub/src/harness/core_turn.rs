@@ -199,7 +199,22 @@ pub(super) async fn execute(
                 tool_calls,
             })
         }
-        Some(Err(error)) if !cancelled => Err(error),
+        Some(Err(error)) if !cancelled => {
+            let started = match &place {
+                Some(place) => {
+                    owner_turn::started_anyway(pool, place, &error.to_string(), &record).await
+                }
+                None => None,
+            };
+            match started {
+                Some(reply) => Ok(CliExecutionOutcome::Completed {
+                    reply,
+                    exit_code: 0,
+                    tool_calls,
+                }),
+                None => Err(error),
+            }
+        }
         _ => Ok(CliExecutionOutcome::Cancelled {
             partial_reply: forward.text,
             tool_calls,
