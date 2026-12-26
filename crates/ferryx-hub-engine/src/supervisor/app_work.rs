@@ -277,9 +277,25 @@ impl AppWorkTools {
         .await
     }
 
-    /// The conversation whose questions a message of this channel answers.
-    fn conversation(&self) -> questions::Conversation {
-        questions::Conversation::channel(self.channel.adapter, self.channel.question_channel_id())
+    /// The conversation whose questions the message of the live turn `turn` answers.
+    async fn conversation(
+        &self,
+        actor: &ActorContext,
+        turn: Option<u64>,
+    ) -> Result<questions::Conversation, AdmissionError> {
+        let origin = self.runtime.turns().origin(turn);
+        match (origin.thread, origin.conversation_id) {
+            (Some((channel, thread)), Some(key)) => {
+                let (pool, owner) = (&self.pool, &actor.principal);
+                let adapter = self.channel.adapter;
+                questions::Conversation::threaded(pool, owner, adapter, key, &channel, &thread)
+                    .await
+            }
+            _ => Ok(questions::Conversation::channel(
+                self.channel.adapter,
+                self.channel.question_channel_id(),
+            )),
+        }
     }
 
     /// The question the live turn `turn`'s message answers: the one an earlier run of it recorded,
