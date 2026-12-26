@@ -199,6 +199,9 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     if server.vault.is_ready() {
         capabilities.push(crate::daemon::protocol::VAULT_BROKER_CAPABILITY);
     }
+    if server.browser_registry.is_available() {
+        capabilities.push(crate::daemon::protocol::BROWSER_REGISTRY_CAPABILITY);
+    }
     capabilities.push(crate::daemon::protocol::LIST_SESSION_SUMMARIES_CAPABILITY);
     capabilities.push(crate::daemon::protocol::RESOURCE_PROCESSES_CAPABILITY);
     capabilities.push(crate::daemon::protocol::DAEMON_PERMISSIONS_CAPABILITY);

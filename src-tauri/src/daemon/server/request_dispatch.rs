@@ -3092,6 +3092,9 @@ impl DaemonServer {
                             // successor's, so this generation must let go of the writer lock
                             // before it stops answering.
                             self.vault.drain_for_handover().await;
+                            // Flush WAL and release `registry.lock` so the successor can open
+                            // `<data>/browser/registry.sqlite` without contention.
+                            Box::pin(self.browser_registry.close_for_handover()).await;
                             break;
                         }
                         Ok(()) => {
@@ -3101,6 +3104,9 @@ impl DaemonServer {
                             // commit landed: it retries the lock for up to ten seconds, and no
                             // two generations may ever write `vault.db` or the audit chain.
                             self.vault.drain_for_handover().await;
+                            // Flush WAL and release `registry.lock` before answering
+                            // `CommitHandoverOk` so the successor opens `registry.sqlite` cleanly.
+                            Box::pin(self.browser_registry.close_for_handover()).await;
                             #[cfg(all(unix, feature = "local-split-qa", feature = "native-terminal"))]
                             crate::daemon::qa_producers::note_authority_stage("predecessor-committed", &self.handover_manager).await;
                             DaemonResponse::CommitHandoverOk
@@ -3141,6 +3147,14 @@ impl DaemonServer {
                                     &self.paired_hosts,
                                 ))
                                 .await;
+                            }
+                            if let Err(error) =
+                                Box::pin(self.browser_registry.reopen_after_abort()).await
+                            {
+                                tracing::warn!(
+                                    %error,
+                                    "Could not reopen browser registry after AbortHandover"
+                                );
                             }
                             #[cfg(all(unix, feature = "local-split-qa", feature = "native-terminal"))]
                             crate::daemon::qa_producers::note_authority_stage("predecessor-aborted", &self.handover_manager).await;
@@ -3531,6 +3545,32 @@ impl DaemonServer {
                                 },
                             )
                             .await
+                        }
+                    }
+                }
+                Ok(DaemonRequest::BrowserRegistryGet { since }) => {
+                    match Box::pin(self.browser_registry.get(since)).await {
+                        Ok(snapshot) => DaemonResponse::BrowserRegistryGetOk { snapshot },
+                        Err(error) => {
+                            let (message, code, details) = error.to_daemon_error();
+                            DaemonResponse::Error {
+                                message,
+                                code,
+                                details,
+                            }
+                        }
+                    }
+                }
+                Ok(DaemonRequest::BrowserRegistryApply { ops, base_revision }) => {
+                    match Box::pin(self.browser_registry.apply(ops, base_revision)).await {
+                        Ok(result) => DaemonResponse::BrowserRegistryApplyOk { result },
+                        Err(error) => {
+                            let (message, code, details) = error.to_daemon_error();
+                            DaemonResponse::Error {
+                                message,
+                                code,
+                                details,
+                            }
                         }
                     }
                 }

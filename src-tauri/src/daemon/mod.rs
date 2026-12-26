@@ -3,6 +3,7 @@ pub mod agent_hook_install;
 pub(crate) mod agent_observer;
 pub(crate) mod agent_state;
 pub mod browser_command;
+pub mod browser_registry;
 pub mod client;
 // Frozen, version-stable control channel ("control-v1"), separate from the data protocol.
 pub use ferryx_daemon_protocol::control;

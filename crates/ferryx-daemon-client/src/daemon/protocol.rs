@@ -1713,6 +1713,22 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         connection_id: Option<String>,
     },
+    /// Reads the daemon-owned browser registry snapshot (`<data>/browser/registry.sqlite`).
+    /// Gated by [`BROWSER_REGISTRY_CAPABILITY`].
+    #[serde(rename_all = "camelCase")]
+    BrowserRegistryGet {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<u64>,
+    },
+    /// Applies intent operations atomically to the daemon-owned browser registry, rebasing stale
+    /// `baseRevision` edits and stamping with the daemon's persisted HLC. Gated by
+    /// [`BROWSER_REGISTRY_CAPABILITY`].
+    #[serde(rename_all = "camelCase")]
+    BrowserRegistryApply {
+        ops: Vec<BrowserRegistryOp>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_revision: Option<u64>,
+    },
     /// Reads a paired host's advertised capabilities (`GET /api/v1/capabilities`).
     ///
     /// This is how a caller learns what a host can actually do before asking it, so an
@@ -2378,6 +2394,16 @@ pub enum DaemonResponse {
     #[serde(rename_all = "camelCase")]
     BrowserOk {
         result: serde_json::Value,
+    },
+    /// Snapshot returned by `BrowserRegistryGet`.
+    #[serde(rename_all = "camelCase")]
+    BrowserRegistryGetOk {
+        snapshot: BrowserRegistrySnapshot,
+    },
+    /// Result returned by `BrowserRegistryApply`.
+    #[serde(rename_all = "camelCase")]
+    BrowserRegistryApplyOk {
+        result: BrowserRegistryApplyResult,
     },
     #[serde(rename_all = "camelCase")]
     HostCapabilitiesOk {
@@ -6208,5 +6234,108 @@ mod tests {
             DESKTOP_REFERENCE_CHAT_V2_CAPABILITY,
             "desktopReferenceChatV2"
         );
+    }
+
+    #[test]
+    fn browser_registry_v1_requests_and_responses_round_trip() {
+        assert_eq!(BROWSER_REGISTRY_CAPABILITY, "browserRegistryV1");
+        assert_eq!(
+            DAEMON_EVENT_BROWSER_REGISTRY_CHANGED,
+            "browserRegistryChanged"
+        );
+        assert_eq!(BROWSER_REGISTRY_TAB_CLOSED_CODE, "TAB_CLOSED");
+
+        let get_all = serde_json::to_string(&DaemonRequest::BrowserRegistryGet { since: None })
+            .unwrap();
+        assert_eq!(get_all, r#"{"type":"browserRegistryGet"}"#);
+        assert!(matches!(
+            serde_json::from_str::<DaemonRequest>(&get_all).unwrap(),
+            DaemonRequest::BrowserRegistryGet { since: None }
+        ));
+
+        let get_since =
+            serde_json::to_string(&DaemonRequest::BrowserRegistryGet { since: Some(7) }).unwrap();
+        assert_eq!(get_since, r#"{"type":"browserRegistryGet","since":7}"#);
+        assert!(matches!(
+            serde_json::from_str::<DaemonRequest>(&get_since).unwrap(),
+            DaemonRequest::BrowserRegistryGet { since: Some(7) }
+        ));
+
+        let apply_req = DaemonRequest::BrowserRegistryApply {
+            ops: vec![BrowserRegistryOp::OpenTab {
+                tab_id: Some("tab-1".into()),
+                space_id: Some("space-default".into()),
+                profile_id: Some("default".into()),
+                section: BrowserRegistryTabSection::Today,
+                folder_id: None,
+                rank: None,
+                url: "https://example.com".into(),
+                title: "Example".into(),
+                favicon_url: None,
+                engine_hint: None,
+                origin_machine_id: None,
+                origin_workspace_key: None,
+                page_state: None,
+                is_private: false,
+            }],
+            base_revision: Some(4),
+        };
+        let encoded = serde_json::to_string(&apply_req).unwrap();
+        assert!(encoded.contains(r#""type":"browserRegistryApply""#));
+        assert!(encoded.contains(r#""baseRevision":4"#));
+        assert!(encoded.contains(r#""op":"openTab""#));
+        let decoded: DaemonRequest = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(
+            serde_json::to_value(&decoded).unwrap(),
+            serde_json::to_value(&apply_req).unwrap()
+        );
+
+        let snapshot = BrowserRegistrySnapshot {
+            revision: 5,
+            unchanged: false,
+            projected: Some(serde_json::json!({ "tabs": [] })),
+            raw_state: Some(serde_json::json!({ "tabs": {} })),
+            instances: vec![TabInstance {
+                tab_id: "tab-1".into(),
+                browser_id: "b-1".into(),
+                owner: InstanceOwner::Desktop,
+                state: InstanceState::Live,
+                is_agent_tab: false,
+                profile_id: Some("default".into()),
+                url: None,
+                title: None,
+                updated_at: 100,
+            }],
+            agent_tabs: Vec::new(),
+            profile_dirs: std::collections::BTreeMap::from([(
+                "default".into(),
+                "dir-default".into(),
+            )]),
+            app_seen: AppSeenState::Aware,
+        };
+        let get_ok = DaemonResponse::BrowserRegistryGetOk {
+            snapshot: snapshot.clone(),
+        };
+        let get_ok_json = serde_json::to_string(&get_ok).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<DaemonResponse>(&get_ok_json).unwrap(),
+            DaemonResponse::BrowserRegistryGetOk { snapshot: s } if s == snapshot
+        ));
+
+        let apply_ok = DaemonResponse::BrowserRegistryApplyOk {
+            result: BrowserRegistryApplyResult {
+                revision: 5,
+                rebased: true,
+                applied_count: 1,
+                created_ids: vec!["tab-1".into()],
+                snapshot: snapshot.clone(),
+            },
+        };
+        let apply_ok_json = serde_json::to_string(&apply_ok).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<DaemonResponse>(&apply_ok_json).unwrap(),
+            DaemonResponse::BrowserRegistryApplyOk { result }
+                if result.revision == 5 && result.rebased && result.applied_count == 1
+        ));
     }
 }

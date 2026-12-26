@@ -218,6 +218,9 @@ pub struct DaemonServer {
     /// Local browser agent endpoint (`browser-daemon.sock` / `browser-daemon.port`) serving
     /// headless browser automation when no desktop app is attached.
     browser_agent_server: Arc<Mutex<Option<crate::ipc::browser_cli::BrowserCliServerHandle>>>,
+    /// Daemon-owned browser tab/space/folder/profile registry (`<data>/browser/registry.sqlite`),
+    /// guarded by `<data>/browser/registry.lock` across daemon handovers.
+    pub(crate) browser_registry: Arc<crate::daemon::browser_registry::BrowserRegistryService>,
 }
 
 #[cfg(test)]

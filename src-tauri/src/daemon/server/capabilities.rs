@@ -149,6 +149,9 @@ impl DaemonServer {
         if self.vault.is_ready() {
             capabilities.push(crate::daemon::protocol::VAULT_BROKER_CAPABILITY.into());
         }
+        if self.browser_registry.is_available() {
+            capabilities.push(crate::daemon::protocol::BROWSER_REGISTRY_CAPABILITY.into());
+        }
         capabilities.push(crate::daemon::protocol::LIST_SESSION_SUMMARIES_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::RESOURCE_PROCESSES_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::DAEMON_PERMISSIONS_CAPABILITY.into());

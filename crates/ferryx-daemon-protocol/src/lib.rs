@@ -2,6 +2,7 @@
 //! manifest, tunnel messages and the data-protocol models that need no backend types.
 //! `ferryx` re-exports these under `daemon` and `ssh`.
 
+pub mod browser_registry;
 pub mod control;
 pub mod manifest;
 pub mod protocol;

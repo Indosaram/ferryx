@@ -665,6 +665,20 @@ impl DaemonServer {
             });
         }
 
+        let browser_registry_data_dir = isolated_dir
+            .or_else(crate::browser::data_paths::process_data_root)
+            .unwrap_or_else(|| {
+                crate::remote::auth::canonical_identity_dir()
+                    .expect("daemon requires a private data directory")
+            });
+        let browser_registry = Arc::new(
+            crate::daemon::browser_registry::BrowserRegistryService::with_broadcast(
+                browser_registry_data_dir,
+                None,
+                remote_event_tx.clone(),
+            ),
+        );
+
         remote_state.set_paired_hosts(paired_hosts.clone());
         *session_service.paired_hosts.lock() = Some(paired_hosts.clone());
         Self {
@@ -701,6 +715,7 @@ impl DaemonServer {
             protocol_reporters,
             vault,
             browser_agent_server,
+            browser_registry,
         }
     }
 
@@ -756,5 +771,11 @@ impl DaemonServer {
 
     pub fn session_service(&self) -> &Arc<DaemonSessionService> {
         &self.session_service
+    }
+
+    pub fn browser_registry(
+        &self,
+    ) -> &Arc<crate::daemon::browser_registry::BrowserRegistryService> {
+        &self.browser_registry
     }
 }

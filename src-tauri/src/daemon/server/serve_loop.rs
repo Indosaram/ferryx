@@ -41,6 +41,8 @@ impl DaemonServer {
         // The broker drains in-flight requests and flushes leases and audit before its writer
         // lock is dropped, so the next daemon generation starts on a settled vault.
         self.vault.stop().await;
+        // Flush the browser registry WAL, close SQLite, and release `registry.lock` before exit.
+        self.browser_registry.close_for_handover().await;
         if let Err(message) = self
             .persist_remote_sessions_at(self.remote_sessions_path.clone())
             .await
@@ -1125,6 +1127,14 @@ impl DaemonServer {
             ))
             .await;
         }
+        // Open the daemon-owned browser registry after handover commit (and daemon locks) and
+        // before listeners accept clients, so `browserRegistryV1` reflects real lock ownership
+        // and a handover successor inherits the predecessor's exact revision once `registry.lock`
+        // is released.
+        let _ = self
+            .browser_registry
+            .open_for_serving(handover_from.is_some())
+            .await;
         // Keeper startup runs on a blocking worker because it touches the filesystem, and it is
         // finished before readiness, so every session the keeper still holds from an earlier build
         // has its pump here before a client released by the readiness signal can ask for it. New
