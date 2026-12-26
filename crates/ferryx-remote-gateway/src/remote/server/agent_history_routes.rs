@@ -136,8 +136,12 @@ pub async fn reference_chat_remote_history_page(
         .map(|page| (stream.clone(), page))
     };
     let kind = identity.native_kind();
-    let read_mode = reference_history::remote_ssh_history_read_mode(kind);
-    let budget = match read_mode {
+    #[derive(Clone, Copy)]
+    enum SshReadableMode {
+        TailReadable,
+        BoundedFullFile,
+    }
+    let (read_mode, budget) = match reference_history::remote_ssh_history_read_mode(kind) {
         reference_history::RemoteSshHistoryReadMode::Unavailable => {
             return scrollback("this agent's transcript on the paired host has no remote reader");
         }
@@ -146,12 +150,14 @@ pub async fn reference_chat_remote_history_page(
                 "this agent's database/projected store on the paired host cannot be streamed over raw SSH; pair the host with ferryx-cli for full history",
             );
         }
-        reference_history::RemoteSshHistoryReadMode::TailReadable => {
-            reference_history::REFERENCE_HISTORY_MAX_BYTES
-        }
-        reference_history::RemoteSshHistoryReadMode::BoundedFullFile => {
-            reference_history::REMOTE_SSH_MAX_PI_BYTES
-        }
+        reference_history::RemoteSshHistoryReadMode::TailReadable => (
+            SshReadableMode::TailReadable,
+            reference_history::REFERENCE_HISTORY_MAX_BYTES,
+        ),
+        reference_history::RemoteSshHistoryReadMode::BoundedFullFile => (
+            SshReadableMode::BoundedFullFile,
+            reference_history::REMOTE_SSH_MAX_PI_BYTES,
+        ),
     };
     let session_id = identity.target.target.backend_session_id.clone();
     let Some(services) = state.machine_services.clone() else {
@@ -195,20 +201,18 @@ pub async fn reference_chat_remote_history_page(
         _ => return scrollback("the pane's conversation on the paired host is not identified yet"),
     };
     let script = match read_mode {
-        reference_history::RemoteSshHistoryReadMode::TailReadable => format!(
+        SshReadableMode::TailReadable => format!(
             "{locate}; if [ -n \"$f\" ] && [ -f \"$f\" ]; then \
                printf '%s\\n' \"$f\"; n=$(wc -c < \"$f\"); printf '%s\\n' $n; \
                if [ $n -gt {budget} ]; then tail -c {budget} \"$f\" | tail -n +2; else cat -- \"$f\"; fi; \
              fi",
         ),
-        reference_history::RemoteSshHistoryReadMode::BoundedFullFile => format!(
+        SshReadableMode::BoundedFullFile => format!(
             "{locate}; if [ -n \"$f\" ] && [ -f \"$f\" ]; then \
                printf '%s\\n' \"$f\"; n=$(wc -c < \"$f\"); printf '%s\\n' $n; \
                if [ $n -le {budget} ]; then cat -- \"$f\"; fi; \
              fi",
         ),
-        reference_history::RemoteSshHistoryReadMode::Unavailable
-        | reference_history::RemoteSshHistoryReadMode::RequiresDaemonForwarding => unreachable!(),
     };
     let command = format!("sh -c {}", crate::ssh::direct::quote_posix(&script));
     let Ok(plan) = crate::ssh::direct::ssh_plan(&host, command, false) else {
@@ -233,7 +237,7 @@ pub async fn reference_chat_remote_history_page(
         return scrollback("the paired host's transcript read was incomplete");
     };
     let window_start = match read_mode {
-        reference_history::RemoteSshHistoryReadMode::BoundedFullFile => {
+        SshReadableMode::BoundedFullFile => {
             if let Err(reason) = reference_history::validate_remote_bounded_full_file_read(
                 true_bytes,
                 body.len(),
@@ -243,11 +247,7 @@ pub async fn reference_chat_remote_history_page(
             }
             0
         }
-        reference_history::RemoteSshHistoryReadMode::TailReadable => {
-            (true_bytes as u64).saturating_sub(body.len() as u64)
-        }
-        reference_history::RemoteSshHistoryReadMode::Unavailable
-        | reference_history::RemoteSshHistoryReadMode::RequiresDaemonForwarding => unreachable!(),
+        SshReadableMode::TailReadable => (true_bytes as u64).saturating_sub(body.len() as u64),
     };
     let stream = reference_history::remote_reference_history_stream(identity, &remote_path);
     let page = reference_history::reference_history_page_from_window(
