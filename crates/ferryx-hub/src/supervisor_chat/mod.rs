@@ -2905,6 +2905,72 @@ mod tests {
                 .iter()
                 .any(|f| matches!(f.event, ops::ChatEvent::TurnCancelled { .. })));
         }
+
+        /// A chat turn stopped after its partial reply showed the host question leaves that
+        /// question to the owner; one stopped before opens the project question again.
+        #[tokio::test]
+        async fn a_stopped_turn_keeps_the_question_its_partial_reply_shows() {
+            for shown in [true, false] {
+                let pool = test_pool().await;
+                let memory = test_memory().await;
+                let thread_id = thread_running(&pool, Vec::new()).await;
+                let harness_id = format!("hold-question-{}", uuid::Uuid::new_v4());
+                as_holder(harness::upsert_harness(
+                    &pool,
+                    HarnessUpsert {
+                        id: Some(harness_id.clone()),
+                        name: "Hold question".to_owned(),
+                        kind: HarnessKind::Custom,
+                        command: "/bin/sh".to_owned(),
+                        args: Vec::new(),
+                        default_model: None,
+                        byok_provider: None,
+                        byok_env_var: None,
+                        permission_mode: PermissionMode::Supervised,
+                        enabled: true,
+                    },
+                ))
+                .await
+                .unwrap();
+                let words = match shown {
+                    true => "Which host?\n1. host-a\n2. host-b",
+                    false => "Let me look",
+                };
+                let deltas = vec![words.to_owned()];
+                let latch = harness::test_support::HoldLatch::install(&harness_id, deltas);
+                let request_id = format!("req-stop-{}", uuid::Uuid::new_v4());
+                let input = SendTurnInput {
+                    harness_id: Some(harness_id),
+                    ..send_input(&request_id)
+                };
+                let send = tokio::spawn({
+                    let (pool, thread_id) = (pool.clone(), thread_id.clone());
+                    async move {
+                        let sent = send_turn(&pool, &memory, &thread_id, input, "mach-holder");
+                        as_holder(sent).await
+                    }
+                });
+                latch.wait_entered().await;
+                let project = answered_question(&pool, &thread_id, &request_id).await;
+                let host = follow_up_question(&pool, &project).await;
+                sqlx::query(
+                    "UPDATE supervisor_questions SET options_json = ? WHERE question_id = ?",
+                )
+                .bind(r#"[{"id":"a","name":"host-a"},{"id":"b","name":"host-b"}]"#)
+                .bind(&host)
+                .execute(&pool)
+                .await
+                .unwrap();
+
+                assert!(cancel::cancel_turn(&thread_id, &request_id).cancelled);
+                let stopped = tokio::time::timeout(BUS_WAIT, send).await.unwrap();
+                latch.remove();
+                assert_eq!(stopped.unwrap().unwrap().status, TurnStatus::Cancelled);
+                assert_eq!(question_exists(&pool, &host).await, shown);
+                let expected = if shown { "answered" } else { "open" };
+                assert_eq!(question_status(&pool, &project).await, expected);
+            }
+        }
     }
 
     #[test]

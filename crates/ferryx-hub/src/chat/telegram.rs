@@ -3769,6 +3769,54 @@ pub(crate) mod stub_tests {
         assert_eq!(goal_targets(&pool).await[1..], [other.clone(), other]);
     }
 
+    /// A Telegram reply in words answers the question it replies to; after the supervisor offered
+    /// other choices a bare number starts nothing, while a reply to the question still does.
+    #[tokio::test]
+    async fn a_telegram_question_is_answered_in_words_or_by_reply_after_other_choices() {
+        use crate::supervisor::system_work::tests::{goal_targets, two_host_pool, Submitting};
+        let pool = two_host_pool().await;
+        let (working, _) = connector(&pool, Engine::Fixed(Submitting::new(&pool)));
+        let talking = scripted(&pool, "Should I 1) merge or 2) wait?");
+        let (talking, _) = connector(&pool, Engine::Fixed(talking));
+        let (base, _calls) = serve_stub(Vec::new()).await;
+        let other = ("other".to_owned(), "host-a".to_owned());
+        with_test_api(base, TOKEN.into(), async {
+            let asked = |update: i64, message: i64| {
+                let (pool, working) = (&pool, &working);
+                async move {
+                    let ask = private(update, OWNER_ID, message, "고쳐줘");
+                    working.handle_update(parsed(&ask)).await.unwrap();
+                    let carried: String = sqlx::query_scalar(
+                        "SELECT question_message_ts FROM supervisor_questions
+                          ORDER BY rowid DESC LIMIT 1",
+                    )
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+                    let carried = carried.strip_prefix("123456:").unwrap().to_owned();
+                    carried.parse::<i64>().unwrap()
+                }
+            };
+            let first = asked(1, 90).await;
+            let mut words = private(2, OWNER_ID, 91, "the other one");
+            words["message"]["reply_to_message"] = json!({"message_id": first});
+            working.handle_update(parsed(&words)).await.unwrap();
+            assert_eq!(goal_targets(&pool).await, [other.clone()]);
+
+            let second = asked(3, 92).await;
+            let hello = private(4, OWNER_ID, 93, "안녕");
+            talking.handle_update(parsed(&hello)).await.unwrap();
+            let number = private(5, OWNER_ID, 94, "2");
+            working.handle_update(parsed(&number)).await.unwrap();
+            assert_eq!(goal_targets(&pool).await.len(), 1);
+            let mut reply = private(6, OWNER_ID, 95, "2");
+            reply["message"]["reply_to_message"] = json!({"message_id": second});
+            working.handle_update(parsed(&reply)).await.unwrap();
+            assert_eq!(goal_targets(&pool).await, [other.clone(), other.clone()]);
+        })
+        .await;
+    }
+
     /// A conversation that calls the chat's work tools in its turn, as the engine would, and
     /// records what each call returned.
     struct ToolProbe {

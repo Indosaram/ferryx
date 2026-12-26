@@ -922,26 +922,24 @@ pub async fn bind(
         .fetch_optional(pool)
         .await?;
         if let Some(question_id) = replied {
-            let Some(asked) = current(pool, &actor.principal, &question_id).await? else {
+            let Some(mut asked) = current(pool, &actor.principal, &question_id).await? else {
                 return Ok(None);
             };
-            let open = asked.open();
             if !conversation.key.is_empty() {
                 let below = newest(pool, actor, conversation, true, false).await?;
                 match below.filter(|below| below.question_id != asked.question_id) {
-                    Some(below) if below.open() => {
-                        return below.unnamed(text, &conversation.place);
-                    }
-                    Some(_) if is_number(text) => return Ok(None),
+                    Some(below) if below.open() => asked = below,
+                    Some(_) if asked.open() && is_number(text) => return Ok(None),
                     _ => {}
                 }
-                if open && is_number(text) && asked.passed(&conversation.place) {
+                if asked.open() && is_number(text) && asked.passed(&conversation.place) {
                     return Ok(None);
                 }
             }
+            let open = asked.open();
             // Below a question that is done, only an answer to it is one; the rest is new.
             let options = asked.options()?;
-            let answer = answer_text(&question_id, &options, text);
+            let answer = answer_text(&asked.question_id, &options, text);
             if !open && exact_option(&options, &answer).is_none() {
                 return Ok(None);
             }
@@ -1015,7 +1013,8 @@ pub(crate) async fn move_on(
         "SELECT question_id, options_json, json_extract(draft_json, '$.passed')
            FROM supervisor_questions
           WHERE adapter = ? AND channel_id = ? AND status = 'open'
-            AND json_extract(draft_json, '$.delivered') IS NOT NULL",
+            AND (json_extract(draft_json, '$.delivered') IS NOT NULL
+                 OR json_extract(draft_json, '$.asked_by') IS NULL)",
     )
     .bind(adapter)
     .bind(channel_id)

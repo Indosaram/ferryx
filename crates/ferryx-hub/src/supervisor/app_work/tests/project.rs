@@ -440,10 +440,10 @@ async fn the_newest_open_question_takes_the_number_whatever_it_asks() {
     assert_eq!(goal_targets(&pool).await, [other, ferryx]);
 }
 
-/// A project named in other words than its option closes the question too, so a later number does
-/// not start the same work again.
+/// A project named as `the X one` closes the question too, so a later number does not start the
+/// same work again.
 #[tokio::test]
-async fn a_project_named_in_a_sentence_leaves_no_question_for_a_later_number() {
+async fn a_project_named_as_the_choice_leaves_no_question_for_a_later_number() {
     let pool = many_project_pool().await;
     let tools = t21_tools(&pool);
     t21_submit(&tools, "req-words1", "고쳐줘").await;
@@ -453,6 +453,194 @@ async fn a_project_named_in_a_sentence_leaves_no_question_for_a_later_number() {
     let later = t21_submit(&tools, "req-words3", "1").await;
     assert_eq!(later["outcome"], "needs_choice", "{later}");
     assert_eq!(goals(&pool).await, 1);
+}
+
+/// All of a message has to be an answer: a number in any form, an option's id or name, or the name
+/// as the owner says it. The hub reads it whatever the model does.
+#[tokio::test]
+async fn a_whole_answer_in_any_form_picks_its_option() {
+    for (text, name) in [
+        ("2", "other"),
+        ("2.", "other"),
+        ("2번", "other"),
+        ("#2", "other"),
+        ("2번으로 해줘", "other"),
+        ("2. other", "other"),
+        ("ID", "other"),
+        ("the ferryx one", "ferryx"),
+        ("the ferryx one please", "ferryx"),
+        ("ferryx로 해줘", "ferryx"),
+        ("Pane으로", "pane"),
+    ] {
+        let pool = many_project_pool().await;
+        let projects = projects(&pool).await;
+        let expected = project_id_of(&projects, name);
+        let tools = t21_tools(&pool);
+        t21_submit(&tools, "req-form1", "고쳐줘").await;
+        let text = if text == "ID" { expected } else { text };
+        let outcomes = say(&tools, &APP_TURNS, "req-form2", text, false).await;
+        assert!(
+            matches!(outcomes.as_slice(), [SubmitOutcome::Admitted(_)]),
+            "{text}: {outcomes:?}"
+        );
+        assert_eq!(goal_target(&pool).await.0, expected, "{text}");
+    }
+}
+
+/// A new request that names a project, in the owner's words alone or also in the model's submit,
+/// leaves an earlier question open: a reply to that one starts the work it held.
+#[tokio::test]
+async fn a_request_naming_a_project_leaves_an_earlier_question_open() {
+    for call in [submit(), submit_hinted("ferryx")] {
+        let pool = many_project_pool().await;
+        let tools = t21_tools(&pool);
+        t21_submit(&tools, "req-new1", "로그인 버그 고쳐줘").await;
+        let (question_id, _) = newest_question(&pool, "project").await;
+
+        let request = t21_turn("req-new2", "In ferryx, write the release notes");
+        let admitted = tools.handle(app(Some(request.token()), call)).await;
+        assert_eq!(admitted.unwrap()["outcome"], "admitted");
+        drop(request);
+        assert_eq!(newest_question(&pool, "project").await.1, "open");
+        // A number that starts a sentence is no answer either.
+        let sentence = say(&tools, &APP_TURNS, "req-new3", "2 more things later", false).await;
+        assert!(sentence.is_empty(), "{sentence:?}");
+
+        let turns = crate::supervisor::SupervisorRuntime::of_test_thread();
+        let reply = AppTurnGuard::begin_for_question(turns.turns(), "req-new4", "2", &question_id);
+        let admitted = tools.handle(app(Some(reply.token()), submit())).await;
+        assert_eq!(admitted.unwrap()["outcome"], "admitted");
+        assert_eq!(goals(&pool).await, 2);
+    }
+}
+
+/// Words sent for an open question that pick no option are never refused: a status call answers,
+/// and the project they name takes the work and closes the question.
+#[tokio::test]
+async fn words_for_an_open_question_are_a_hint_and_never_refused() {
+    let pool = many_project_pool().await;
+    let projects = projects(&pool).await;
+    let tools = t21_tools(&pool);
+    t21_submit(&tools, "req-hint1", "고쳐줘").await;
+    let (question_id, _) = newest_question(&pool, "project").await;
+    let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+    let words = "use other for this and keep it short";
+    let turn = AppTurnGuard::begin_for_question(runtime.turns(), "req-hint2", words, &question_id);
+    let status = WorkToolCall::Status { goal_id: None };
+    tools.handle(app(Some(turn.token()), status)).await.unwrap();
+    assert_eq!(newest_question(&pool, "project").await.1, "open");
+
+    let admitted = tools
+        .handle(app(Some(turn.token()), submit()))
+        .await
+        .unwrap();
+    assert_eq!(admitted["outcome"], "admitted", "{admitted}");
+    let (project_id, _) = goal_target(&pool).await;
+    assert_eq!(project_id, project_id_of(&projects, "other"));
+    let (newest, status) = newest_question(&pool, "project").await;
+    assert_eq!((newest, status.as_str()), (question_id, "answered"));
+}
+
+/// Why a bare number is no answer to the question before it.
+#[derive(Clone, Copy, Debug)]
+enum Passed {
+    /// The question is older than 30 minutes.
+    Expired,
+    /// The supervisor offered other choices since.
+    OtherChoices,
+    /// A newer question was asked and answered since.
+    NewerAnswered,
+}
+
+/// A bare number answers only what was asked last, for 30 minutes and until the supervisor says
+/// something else, also at the end of a turn that called no tool. A reply still answers it.
+#[tokio::test]
+async fn a_bare_number_answers_only_the_last_recent_question() {
+    use crate::supervisor::transcript::{append, Role};
+
+    use Passed::{Expired, NewerAnswered, OtherChoices};
+
+    for passed in [Expired, OtherChoices, NewerAnswered] {
+        for submits in [true, false] {
+            let pool = many_project_pool().await;
+            let tools = t21_tools(&pool);
+            let done = TurnEnded::Completed;
+            t21_submit(&tools, "req-late1", "고쳐줘").await;
+            settle(&pool, &APP_TURNS, "req-late1", done).await;
+            let (question_id, _) = newest_question(&pool, "project").await;
+            let mut started = 0;
+            match passed {
+                Expired => {
+                    let asked = chrono::Utc::now() - chrono::Duration::minutes(31);
+                    sqlx::query("UPDATE supervisor_questions SET created_at = ?")
+                        .bind(asked.to_rfc3339())
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                }
+                OtherChoices => {
+                    let text = "Should I 1) merge or 2) wait?";
+                    append(&pool, Role::Supervisor, text, &[], "reply:req-late2", 1)
+                        .await
+                        .unwrap();
+                }
+                NewerAnswered => {
+                    t21_submit(&tools, "req-late2", "문서도 고쳐줘").await;
+                    t21_submit(&tools, "req-late3", "1").await;
+                    started = 1;
+                }
+            }
+
+            say(&tools, &APP_TURNS, "req-late4", "2", submits).await;
+            assert_eq!(goals(&pool).await, started, "{passed:?} {submits}");
+            let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+            let reply =
+                AppTurnGuard::begin_for_question(runtime.turns(), "req-late5", "2", &question_id);
+            tools.finish_turn(&app_scope(), reply.token()).await;
+            assert_eq!(goals(&pool).await, started + 1, "{passed:?} {submits}");
+        }
+    }
+}
+
+/// A later reply that shows the question again keeps it the one a number answers.
+#[tokio::test]
+async fn a_question_shown_again_still_takes_a_number() {
+    use crate::supervisor::transcript::{append, Role};
+    let pool = many_project_pool().await;
+    let tools = t21_tools(&pool);
+    t21_submit(&tools, "req-shown1", "고쳐줘").await;
+    settle(&pool, &APP_TURNS, "req-shown1", TurnEnded::Completed).await;
+    for (request, text) in [
+        ("reply:req-shown2", "All quiet."),
+        ("reply:req-shown3", "Still open:\n1. ferryx\n2. other\n3. pane"),
+    ] {
+        append(&pool, Role::Supervisor, text, &[], request, 1)
+            .await
+            .unwrap();
+    }
+    say(&tools, &APP_TURNS, "req-shown4", "2", false).await;
+    assert_eq!(goals(&pool).await, 1);
+}
+
+/// An answer refused after the model wrote its reply is named in that reply.
+#[tokio::test]
+async fn a_refusal_at_the_end_of_a_turn_is_shown() {
+    let pool = many_project_pool().await;
+    let tools = t21_tools(&pool);
+    t21_submit(&tools, "req-late-no1", "고쳐줘").await;
+    sqlx::query(
+        "CREATE TRIGGER refuse_goals BEFORE INSERT ON supervisor_goals
+         BEGIN SELECT RAISE(ABORT, 'refused'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let turn = t21_turn("req-late-no2", "1");
+    tools.finish_turn(&app_scope(), turn.token()).await;
+    let rejected = turn.record().rejected;
+    assert_eq!(rejected.len(), 1, "{rejected:?}");
+    let shown = turn.with_unseen("Noted.".into());
+    assert!(shown.contains(&rejected[0]), "{shown}");
 }
 
 /// One owner message of the app conversation, for the todo 21 tests.
@@ -872,9 +1060,10 @@ async fn multiple_hosts_asked_and_answered_by_explicit_question_id() {
     assert_eq!(goals(&pool).await, 1);
 }
 
-/// Explicit question id with stale or invalid answer gets refused.
+/// An answer to an explicit question id that is done is refused. A number none of an open
+/// question's options has is ordinary text.
 #[tokio::test]
-async fn explicit_question_id_stale_or_invalid_answer_gets_refusal() {
+async fn explicit_question_id_refuses_only_an_answer_to_a_done_question() {
     let pool = many_project_pool().await;
     let tools = AppWorkTools::new(
         pool.clone(),
@@ -900,18 +1089,19 @@ async fn explicit_question_id_stale_or_invalid_answer_gets_refusal() {
     .await
     .unwrap();
 
-    // Invalid answer (out of bounds option 99).
+    // Out of bounds option 99: the model's submit asks again.
     let invalid_turn = AppTurnGuard::begin_for_question(
         crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
         "req-stale2",
         "99",
         &question_id,
     );
-    let err = tools
+    let again = tools
         .handle(app(Some(invalid_turn.token()), submit()))
         .await
-        .unwrap_err();
-    assert_eq!(err.code, "SUPERVISOR_QUESTION_INVALID");
+        .unwrap();
+    assert_eq!(again["missing"], "project", "{again}");
+    assert_eq!(goals(&pool).await, 0);
 
     // Valid answer succeeds.
     let valid_turn = AppTurnGuard::begin_for_question(

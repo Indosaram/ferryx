@@ -463,9 +463,10 @@ async fn slack_top_level_number_answers_the_dms_question() {
     assert_eq!(projects, [ferryx]);
 }
 
-/// Stale or invalid answer receives one-line refusal.
+/// A number in the thread of a question that picks none of its options is refused by nobody, and an
+/// answer to a question that is done receives a one-line refusal.
 #[tokio::test]
-async fn slack_stale_or_invalid_answer_refusal() {
+async fn slack_refuses_only_an_answer_to_a_done_question() {
     let (pool, _, _, _) = multi_project_pool().await;
     let config = slack_config(false);
 
@@ -499,10 +500,10 @@ async fn slack_stale_or_invalid_answer_refusal() {
     .await
     .unwrap();
 
-    // 1. Invalid answer option "99"
+    // 1. "99" is no option: ordinary text while the question is open
     let invalid_reply = thread_message("UOWNER", "D7", "7901.000002", &q_ts, "99");
     let admitted_invalid = admit(&config, &invalid_reply, "UBOT", true).unwrap();
-    let fake2 = FakeConversation::new(&pool, true, "Answered");
+    let fake2 = FakeConversation::new(&pool, false, "There is no 99.");
     let reply = with_test_api(base.clone(), "xoxb-test".into(), async {
         try_handle(
             &config,
@@ -516,15 +517,16 @@ async fn slack_stale_or_invalid_answer_refusal() {
     })
     .await
     .unwrap();
-    assert!(reply.contains("SUPERVISOR_QUESTION_INVALID"), "{reply}");
+    assert!(!reply.contains("SUPERVISOR_QUESTION_INVALID"), "{reply}");
     assert_eq!(goals(&pool).await, 0);
 
-    // 2. Valid answer "1" answers it
-    let valid_reply = thread_message("UOWNER", "D7", "7901.000003", &q_ts, "1");
+    // 2. An option's name answers it
+    let valid_reply = thread_message("UOWNER", "D7", "7901.000003", &q_ts, "ferryx");
     let admitted_valid = admit(&config, &valid_reply, "UBOT", true).unwrap();
     let fake3 = FakeConversation::new(&pool, true, "OK");
     with_test_api(base.clone(), "xoxb-test".into(), async {
-        try_handle(&config, &pool, &admitted_valid, "1", None, fake3.as_ref()).await
+        let answer = "ferryx";
+        try_handle(&config, &pool, &admitted_valid, answer, None, fake3.as_ref()).await
     })
     .await;
     assert_eq!(goals(&pool).await, 1);
@@ -1801,8 +1803,125 @@ async fn slack_answers_only_a_recent_question_of_the_same_thread() {
         let stale = dm("UOWNER", "D21", "7901.000005", "ferryxx");
         let reply = t21_turn(&pool, &fake, &stale).await;
         assert_eq!(goals(&pool).await, 1, "{reply}");
+        // Neither does a number.
+        sqlx::query("UPDATE supervisor_questions SET created_at = '2000-01-01T00:00:00+00:00'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let number = dm("UOWNER", "D21", "7901.000006", "2");
+        let reply = t21_turn(&pool, &fake, &number).await;
+        assert_eq!(goals(&pool).await, 1, "{reply}");
     })
     .await;
+}
+
+/// Once the supervisor said something else in a direct message, or in a channel thread, a bare
+/// number there answers no earlier question. The thread below the question still answers it, until
+/// the supervisor offers other choices in that thread as well.
+#[tokio::test]
+async fn a_slack_number_after_other_words_answers_nothing() {
+    let other_choices = "Should I 1) merge or 2) wait?";
+    for (channel, in_thread, below) in [
+        ("D23", false, false),
+        ("D24", false, true),
+        ("C25", true, false),
+    ] {
+        let (pool, _, _, _) = multi_project_pool().await;
+        let asking = FakeConversation::new(&pool, true, "Which project?");
+        let talking = FakeConversation::new(&pool, false, other_choices);
+        let (base, _calls) = serve_scripted("UBOT", Vec::new()).await;
+        let root = "7960.000001";
+        let config = slack_config(false);
+        let turn = |event: Value, fake: Arc<FakeConversation>| {
+            let (pool, config) = (&pool, &config);
+            async move {
+                let admitted = admit(config, &event, "UBOT", true).unwrap();
+                let text = event["event"]["text"].as_str().unwrap();
+                try_handle(config, pool, &admitted, text, None, fake.as_ref())
+                    .await
+                    .expect("supervised")
+            }
+        };
+        let write = |ts: &str, text: &str| match in_thread {
+            true => thread_message("UOWNER", channel, ts, root, text),
+            false => dm("UOWNER", channel, ts, text),
+        };
+        with_test_api(base, "xoxb-test".into(), async {
+            let ask = match in_thread {
+                true => mention("UOWNER", channel, root, "오타 고쳐줘"),
+                false => write("7960.000002", "오타 고쳐줘"),
+            };
+            turn(ask, asking.clone()).await;
+            let asked: String =
+                sqlx::query_scalar("SELECT question_message_ts FROM supervisor_questions")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            turn(write("7960.000003", "안녕"), talking.clone()).await;
+            turn(write("7960.000004", "2"), talking.clone()).await;
+            assert_eq!(goals(&pool).await, 0, "{channel}");
+            if in_thread {
+                return;
+            }
+            if below {
+                let hello = dm_in_thread(channel, &asked, "7960.000005", "안녕");
+                turn(hello, talking.clone()).await;
+            }
+            let number = dm_in_thread(channel, &asked, "7960.000006", "2");
+            turn(number, talking.clone()).await;
+            assert_eq!(goals(&pool).await, i64::from(!below), "{channel}");
+        })
+        .await;
+    }
+}
+
+/// A reply below a question in the owner's own words is no refusal: its status call answers, and
+/// the project it names takes the work. A new request at the top level that names a project leaves
+/// the question to a reply.
+#[tokio::test]
+async fn slack_words_answer_only_as_a_reply() {
+    use crate::supervisor::system_work::tests::open_questions;
+    for (text, as_reply) in [
+        ("use other for this, please keep it short", true),
+        ("the other one", true),
+        ("In other, write the release notes", false),
+    ] {
+        let (pool, _, _, other) = multi_project_pool().await;
+        let fake = FakeConversation {
+            status: true,
+            ..Arc::into_inner(FakeConversation::new(&pool, true, "On it.")).unwrap()
+        };
+        let (base, _calls) = serve_scripted("UBOT", Vec::new()).await;
+        with_test_api(base, "xoxb-test".into(), async {
+            let ask = dm("UOWNER", "D26", "7970.000001", "오타 고쳐줘");
+            t21_turn(&pool, &fake, &ask).await;
+            let asked: String =
+                sqlx::query_scalar("SELECT question_message_ts FROM supervisor_questions")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            let event = match as_reply {
+                true => dm_in_thread("D26", &asked, "7970.000002", text),
+                false => dm("UOWNER", "D26", "7970.000002", text),
+            };
+            let reply = t21_turn(&pool, &fake, &event).await;
+            assert!(!reply.contains("SUPERVISOR_QUESTION_INVALID"), "{reply}");
+            let project: String = sqlx::query_scalar("SELECT project_id FROM supervisor_goals")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(project, other, "{text}");
+            let open = i64::from(!as_reply);
+            assert_eq!(open_questions(&pool, "project").await, open, "{text}");
+            if !as_reply {
+                let number = dm_in_thread("D26", &asked, "7970.000003", "1");
+                let submitting = FakeConversation::new(&pool, true, "On it.");
+                t21_turn(&pool, &submitting, &number).await;
+                assert_eq!(goals(&pool).await, 2);
+            }
+        })
+        .await;
+    }
 }
 
 /// Todo 21 (verify attempt 2): a destructive request in a thread whose lane belongs to a goal on
