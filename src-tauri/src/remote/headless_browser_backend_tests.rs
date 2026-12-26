@@ -13,6 +13,10 @@ pub(crate) struct FakeEngine {
     /// When set, a tab's frame is read from here instead of `frame`.
     pub(crate) frame_source: Mutex<Option<FrameSource>>,
     eval_answer: Mutex<String>,
+    /// Optional dynamic script responder used to inspect and answer unified scripts in tests.
+    eval_responder: Mutex<Option<Box<dyn Fn(&str) -> String + Send + Sync>>>,
+    /// Scripts evaluated on this engine (both page and isolated world), in order.
+    eval_scripts: Mutex<Vec<(bool, String)>>,
     /// Held installs wait for this to be sent before they finish.
     install_gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     /// When set, every open records the tab and then fails with this.
@@ -33,6 +37,8 @@ impl FakeEngine {
             frame: Mutex::new(None),
             frame_source: Mutex::new(None),
             eval_answer: Mutex::new("undefined".into()),
+            eval_responder: Mutex::new(None),
+            eval_scripts: Mutex::new(Vec::new()),
             install_gate: Mutex::new(None),
             open_failure: Mutex::new(None),
         })
@@ -101,9 +107,30 @@ impl HeadlessEngine for FakeEngine {
     fn evaluate<'a>(
         &'a self,
         _tab: &'a str,
-        _script: &'a str,
+        script: &'a str,
     ) -> BoxFuture<'a, Result<String, RemoteBrowserError>> {
-        let answer = self.eval_answer.lock().clone();
+        self.eval_scripts.lock().push((false, script.to_string()));
+        let answer = self
+            .eval_responder
+            .lock()
+            .as_ref()
+            .map(|f| f(script))
+            .unwrap_or_else(|| self.eval_answer.lock().clone());
+        Box::pin(async move { Ok(answer) })
+    }
+
+    fn evaluate_isolated<'a>(
+        &'a self,
+        _tab: &'a str,
+        script: &'a str,
+    ) -> BoxFuture<'a, Result<String, RemoteBrowserError>> {
+        self.eval_scripts.lock().push((true, script.to_string()));
+        let answer = self
+            .eval_responder
+            .lock()
+            .as_ref()
+            .map(|f| f(script))
+            .unwrap_or_else(|| self.eval_answer.lock().clone());
         Box::pin(async move { Ok(answer) })
     }
 
@@ -728,4 +755,161 @@ async fn headless_tabs_outlive_a_desktop_attaching_with_its_own_scope() {
     assert_eq!(lease.sockets(), 0);
     let listed = attached.list_sessions(&desktop_scope).await.unwrap();
     assert_eq!(listed.len(), 1, "only the desktop's own tab is left");
+}
+
+/// Headless remote commands (`snapshot` in elements and text mode, `click`, `fill`, `keypress`,
+/// `insertText`, `scroll`, `eval`) execute through the unified `observe.js` + `daemon_host`
+/// automation path rather than maintaining duplicate private scripts.
+#[cfg(all(
+    feature = "desktop",
+    any(target_os = "windows", target_os = "macos", target_os = "linux")
+))]
+#[tokio::test]
+async fn headless_commands_delegate_through_unified_observe_and_cdp_path_without_private_scripts() {
+    let engine = FakeEngine::ready();
+    *engine.eval_responder.lock() = Some(Box::new(|script: &str| {
+        if script.contains(r#""mode":"text""#) {
+            return serde_json::json!({
+                "ok": true,
+                "url": "https://example.com/",
+                "title": "Example",
+                "elements": [{
+                    "ref": "d1.1",
+                    "role": "button",
+                    "name": "Continue",
+                    "tag": "button",
+                }],
+                "text": "[d1.1] button \"Continue\"",
+                "truncated": false,
+                "frames": [],
+            })
+            .to_string();
+        }
+        if script.contains(r#""op":"observe""#) {
+            return serde_json::json!({
+                "ok": true,
+                "url": "https://example.com/",
+                "title": "Example",
+                "elements": [{
+                    "ref": "d1.1",
+                    "role": "button",
+                    "name": "Continue",
+                    "tag": "button",
+                }],
+                "truncated": false,
+                "frames": [],
+            })
+            .to_string();
+        }
+        if script.contains(r#""op":"act""#) {
+            return serde_json::json!({ "ok": true }).to_string();
+        }
+        if script == "2 + 2" {
+            return "4".into();
+        }
+        "true".into()
+    }));
+
+    let backend = HeadlessBrowserBackend::new(engine.clone());
+    let tab = backend
+        .open_tab("https://example.com", DEFAULT_VIEWPORT, None)
+        .await
+        .unwrap();
+    let svc = backend.service();
+    svc.claim_driver(&tab.browser_id, "dev-1", "conn-1", "sub-1", 1)
+        .await
+        .unwrap();
+
+    let cmd = |name: &str, params: Option<serde_json::Value>| BrowserCommandContext {
+        browser_id: tab.browser_id.clone(),
+        command: name.into(),
+        params,
+        document_generation: None,
+        browser_instance_id: None,
+        desktop_epoch: None,
+        lease_epoch: Some(1),
+        device_id: Some("dev-1".into()),
+        connection_id: Some("conn-1".into()),
+    };
+
+    // Snapshot (elements mode) uses observe.js isolated-world script, not AUTOMATION_SNAPSHOT_SCRIPT.
+    let snap = svc
+        .execute_command(cmd("snapshot", None))
+        .await
+        .expect("snapshot succeeds")
+        .value
+        .unwrap();
+    let snap_id = snap["snapshotId"].as_str().unwrap().to_string();
+    let map_rev = snap["mapRevision"].as_u64().unwrap();
+    assert_eq!(snap["elements"][0]["ref"], "d1.1");
+
+    // Snapshot (text mode) now works on headless tabs via the unified observe path.
+    let text_snap = svc
+        .execute_command(cmd("snapshot", Some(serde_json::json!({ "mode": "text" }))))
+        .await
+        .expect("text snapshot succeeds")
+        .value
+        .unwrap();
+    assert!(
+        text_snap["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Continue"),
+        "{text_snap}"
+    );
+
+    // Click and fill by reference resolve through unified observe.js act script (isolated world).
+    svc.execute_command(cmd(
+        "click",
+        Some(serde_json::json!({
+            "reference": "d1.1",
+            "snapshotId": snap_id,
+            "mapRevision": map_rev,
+        })),
+    ))
+    .await
+    .expect("click succeeds");
+
+    svc.execute_command(cmd(
+        "fill",
+        Some(serde_json::json!({
+            "reference": "d1.1",
+            "value": "hello",
+            "snapshotId": snap_id,
+            "mapRevision": map_rev,
+        })),
+    ))
+    .await
+    .expect("fill succeeds");
+
+    // Eval also works through the unified path.
+    let eval_res = svc
+        .execute_command(cmd("eval", Some(serde_json::json!({ "script": "2 + 2" }))))
+        .await
+        .expect("eval succeeds")
+        .value
+        .unwrap();
+    assert_eq!(eval_res["result"], "4");
+
+    // Verify all snapshot/act calls used the isolated unified observe.js script and never the
+    // retired private AUTOMATION_SNAPSHOT_SCRIPT (`querySelectorAll('a[href], button`).
+    let scripts = engine.eval_scripts.lock().clone();
+    assert!(
+        scripts
+            .iter()
+            .any(|(isolated, s)| *isolated && s.contains(r#""op":"observe""#)),
+        "expected isolated observe.js call"
+    );
+    assert!(
+        scripts
+            .iter()
+            .any(|(isolated, s)| *isolated && s.contains(r#""op":"act""#)),
+        "expected isolated observe.js act call"
+    );
+    assert!(
+        !scripts
+            .iter()
+            .any(|(_, s)| s.contains("querySelectorAll('a[href], button")),
+        "private AUTOMATION_SNAPSHOT_SCRIPT must not run"
+    );
 }

@@ -87,12 +87,12 @@ fn read_bounded(reader: &mut impl std::io::Read, max: u64) -> Result<Vec<u8>, Bo
 }
 
 #[derive(Debug)]
-struct StagedUpload {
-    staged_path: PathBuf,
-    file_name: String,
-    mime: String,
-    bytes: Vec<u8>,
-    sha256: String,
+pub(crate) struct StagedUpload {
+    pub(crate) staged_path: PathBuf,
+    pub(crate) file_name: String,
+    pub(crate) mime: String,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) sha256: String,
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -133,7 +133,10 @@ pub(crate) fn staged_count_for_test(browser_id: &str) -> usize {
     STAGED_UPLOADS.lock().get(browser_id).map_or(0, Vec::len)
 }
 
-fn stage_upload_blocking(browser_id: &str, raw_path: &str) -> Result<StagedUpload, BrowserError> {
+pub(crate) fn stage_upload_blocking(
+    browser_id: &str,
+    raw_path: &str,
+) -> Result<StagedUpload, BrowserError> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return Err(BrowserError::AutomationFailed(

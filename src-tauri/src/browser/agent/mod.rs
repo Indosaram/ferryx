@@ -30,12 +30,18 @@ pub mod cdp_automation;
 pub mod cef_backend;
 pub mod client;
 #[cfg(all(
+    feature = "desktop",
+    any(target_os = "windows", target_os = "macos", target_os = "linux")
+))]
+pub mod daemon_host;
+#[cfg(all(
     test,
     feature = "desktop",
     any(target_os = "windows", target_os = "macos", target_os = "linux")
 ))]
 mod fake_cdp;
 pub use ferryx_browser::browser::agent::grants;
+pub mod host;
 pub use ferryx_browser::browser::agent::limits;
 pub mod mcp;
 pub mod mcp_registration;
@@ -49,13 +55,23 @@ mod policy;
 use ferryx_browser::browser::agent::protocol;
 pub use ferryx_browser::browser::agent::redact;
 pub mod repl;
-#[cfg(feature = "desktop")]
 pub mod service;
 #[cfg(feature = "desktop")]
 pub mod trusted_input;
 pub mod wire;
 
 pub use catalog::{GrantScope, Platform, PlatformSupport, Scope, ToolId, ToolSpec, Unsupported};
+#[cfg(all(
+    feature = "desktop",
+    any(target_os = "windows", target_os = "macos", target_os = "linux")
+))]
+pub use daemon_host::DaemonBrowserAgentHost;
+#[cfg(feature = "desktop")]
+pub use host::DesktopBrowserAgentHost;
+pub use host::{
+    engine_not_in_build_error, headless_unsupported_error, BrowserAgentHost, EventSink, HostFuture,
+    NoEngineBrowserAgentHost, ResolvedTab,
+};
 pub use policy::{
     authorize, authorize_cli, authorize_remote, classify_cli, classify_remote, AssertedIdentity,
     Authorization, Caller, Classification, Obligation, PolicyContext, Target,
@@ -64,7 +80,7 @@ pub use protocol::{
     ApprovalId, ApprovalKind, ApprovalResolution, AuthorityError, ControllerDirectory,
     ControllerId, ControllerStanding, Principal, PrincipalKind, SessionEpoch, VaultAction,
     APP_CHROME_WEBVIEW_LABEL, BROWSER_CLI_REQUEST_INVALID, BROWSER_CONTROLLER_PAIRING_REQUIRED,
-    BROWSER_CONTROLLER_REVOKED, BROWSER_CONTROLLER_SESSION_STALE, BROWSER_FORBIDDEN,
-    BROWSER_UNKNOWN_CAPABILITY, MAX_PENDING_APPROVALS_PER_CONTROLLER, PAIRING_APPROVAL_TTL,
-    PAIRING_COMMAND,
+    BROWSER_CONTROLLER_REVOKED, BROWSER_CONTROLLER_SESSION_STALE, BROWSER_ENGINE_NOT_IN_BUILD,
+    BROWSER_FORBIDDEN, BROWSER_UNKNOWN_CAPABILITY, MAX_PENDING_APPROVALS_PER_CONTROLLER,
+    PAIRING_APPROVAL_TTL, PAIRING_COMMAND,
 };

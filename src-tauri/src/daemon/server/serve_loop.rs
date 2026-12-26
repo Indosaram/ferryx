@@ -26,6 +26,14 @@ impl DaemonServer {
     /// 2026-10-07 incident had to be reconstructed from, and it could not be.
     pub async fn shutdown_gracefully(&self, reason: &str) {
         tracing::warn!(reason, "Daemon shutting down");
+        // Stop the daemon browser agent endpoint and flush/release the single-writer authority
+        // file lock so a desktop app or successor daemon can take over cleanly.
+        if let Some(handle) = self.browser_agent_server.lock().take() {
+            handle.stop();
+        }
+        if let Err(error) = crate::browser::agent::service::release_authority_for_handover().await {
+            tracing::warn!(%error, "Failed to release browser agent authority lock on shutdown");
+        }
         // A pane can close and the daemon shut down before its spawned revoker runs. Wait for
         // those close-time revocations before the broker drains, so a live capability cannot
         // survive into the successor generation.
@@ -1407,6 +1415,7 @@ impl DaemonServer {
         );
         self.spawn_git_guard_staging();
         self.spawn_trash_sweeper(TRASH_SWEEP_INTERVAL);
+        self.start_browser_agent_server(handover_from.is_some());
 
         // Cooperatively drain retained SSH/paired sessions from adopted legacy peers after all
         // successor runtime services (agent-state listener, paired-host probes) are running and
@@ -1523,6 +1532,183 @@ impl DaemonServer {
         }
 
         Ok(())
+    }
+
+    /// Starts the daemon's local browser agent endpoint (`browser-daemon.sock` /
+    /// `browser-daemon.port`) backed by `HeadlessBrowserBackend` (or `NoEngineBrowserAgentHost`
+    /// when built without `desktop`) and coordinates single-writer authority lock handover
+    /// whenever the desktop app attaches or detaches.
+    fn start_browser_agent_server(self: &Arc<Self>, is_handover: bool) {
+        let event_tx = self.remote_event_tx.clone();
+        let event_sink: crate::browser::agent::EventSink = Arc::new(move |event, payload| {
+            let _ = event_tx.send(DaemonRemoteEvent {
+                event: event.to_string(),
+                payload,
+            });
+        });
+        let data_dir = crate::browser::agent::service::production_data_dir();
+
+        #[cfg(all(
+            feature = "desktop",
+            any(target_os = "windows", target_os = "macos", target_os = "linux")
+        ))]
+        let host: Arc<dyn crate::browser::agent::BrowserAgentHost> =
+            match self.remote_state.headless_browser() {
+                Some(headless) => Arc::new(crate::browser::agent::DaemonBrowserAgentHost::new(
+                    headless,
+                    Some(event_sink),
+                    data_dir.clone(),
+                )),
+                None => Arc::new(crate::browser::agent::NoEngineBrowserAgentHost::new(
+                    Some(event_sink),
+                    data_dir.clone(),
+                )),
+            };
+
+        #[cfg(not(all(
+            feature = "desktop",
+            any(target_os = "windows", target_os = "macos", target_os = "linux")
+        )))]
+        let host: Arc<dyn crate::browser::agent::BrowserAgentHost> =
+            Arc::new(crate::browser::agent::NoEngineBrowserAgentHost::new(
+                Some(event_sink),
+                data_dir.clone(),
+            ));
+
+        let endpoint_path = crate::ipc::browser_cli::daemon_browser_cli_socket_path();
+        match crate::ipc::browser_cli::start_browser_agent_server_at_path_managed(
+            Arc::clone(&host),
+            &endpoint_path,
+        ) {
+            Ok((crate::ipc::browser_cli::BrowserCliServerStart::Serving, Some(handle))) => {
+                self.note_published_endpoint(&endpoint_path);
+                self.note_published_endpoint(
+                    &crate::ipc::browser_cli::browser_cli_endpoint_token_path(&endpoint_path),
+                );
+                *self.browser_agent_server.lock() = Some(handle);
+                tracing::info!(
+                    path = %endpoint_path.display(),
+                    "Daemon browser agent endpoint listening"
+                );
+            }
+            Ok((crate::ipc::browser_cli::BrowserCliServerStart::ServedByPeer, _)) if is_handover => {
+                // During handover, the retiring predecessor stops its browser agent listener in
+                // `on_commit`; wait briefly for it to drop the endpoint lock and claim it.
+                let server = Arc::clone(self);
+                let endpoint_path = endpoint_path.clone();
+                ferryx_foundation::task::spawn(async move {
+                    for _ in 0..40 {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        match crate::ipc::browser_cli::start_browser_agent_server_at_path_managed(
+                            Arc::clone(&host),
+                            &endpoint_path,
+                        ) {
+                            Ok((
+                                crate::ipc::browser_cli::BrowserCliServerStart::Serving,
+                                Some(handle),
+                            )) => {
+                                server.note_published_endpoint(&endpoint_path);
+                                server.note_published_endpoint(
+                                    &crate::ipc::browser_cli::browser_cli_endpoint_token_path(
+                                        &endpoint_path,
+                                    ),
+                                );
+                                *server.browser_agent_server.lock() = Some(handle);
+                                tracing::info!(
+                                    path = %endpoint_path.display(),
+                                    "Daemon browser agent endpoint listening after handover"
+                                );
+                                return;
+                            }
+                            Ok((
+                                crate::ipc::browser_cli::BrowserCliServerStart::ServedByPeer,
+                                _,
+                            )) => continue,
+                            Ok((crate::ipc::browser_cli::BrowserCliServerStart::Serving, None)) => {
+                                return;
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    %error,
+                                    path = %endpoint_path.display(),
+                                    "Daemon could not start browser agent endpoint after handover"
+                                );
+                                return;
+                            }
+                        }
+                    }
+                    tracing::warn!(
+                        path = %endpoint_path.display(),
+                        "Predecessor held daemon browser agent endpoint lock past handover window"
+                    );
+                });
+            }
+            Ok((crate::ipc::browser_cli::BrowserCliServerStart::ServedByPeer, _)) => {
+                tracing::info!(
+                    path = %endpoint_path.display(),
+                    "Another daemon already serves the browser agent endpoint"
+                );
+            }
+            Ok((crate::ipc::browser_cli::BrowserCliServerStart::Serving, None)) => {}
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    path = %endpoint_path.display(),
+                    "Daemon could not start browser agent endpoint"
+                );
+            }
+        }
+
+        // Hand over `<data>/browser/agent-authority.lock` whenever a desktop app attaches or
+        // leaves, so there is always a single writer for `<data>/browser/agent-authority.json`.
+        let mut desktop_streams = self
+            .session_service
+            .workspace_service
+            .desktop_stream_count();
+        ferryx_foundation::task::spawn(async move {
+            let initial_count = *desktop_streams.borrow_and_update();
+            if initial_count == 0 {
+                if let Err(error) = crate::browser::agent::service::reacquire_authority(
+                    data_dir.as_deref(),
+                    crate::browser::agent::service::AUTHORITY_HANDOVER_TIMEOUT,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        %error,
+                        "daemon browser agent authority initial acquire failed"
+                    );
+                }
+            }
+            let mut had_desktop = initial_count > 0;
+            while desktop_streams.changed().await.is_ok() {
+                let has_desktop = *desktop_streams.borrow_and_update() > 0;
+                if has_desktop == had_desktop {
+                    continue;
+                }
+                had_desktop = has_desktop;
+                if has_desktop {
+                    if let Err(error) =
+                        crate::browser::agent::service::release_authority_for_handover().await
+                    {
+                        tracing::warn!(
+                            %error,
+                            "daemon could not release browser agent authority lock on desktop attach"
+                        );
+                    }
+                } else if let Err(error) = crate::browser::agent::service::reacquire_authority(
+                    data_dir.as_deref(),
+                    crate::browser::agent::service::AUTHORITY_HANDOVER_TIMEOUT,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        %error,
+                        "daemon could not reacquire browser agent authority lock after desktop detach"
+                    );
+                }
+            }
+        });
     }
 
     pub(super) fn resource_probes(&self) -> Vec<crate::daemon::resource_usage::SessionProbe> {

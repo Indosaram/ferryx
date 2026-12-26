@@ -17,6 +17,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "desktop")]
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Notify;
 
@@ -25,6 +26,7 @@ use super::authority::{
     TabFacts, TabLeaseSummary,
 };
 use super::catalog::{GrantScope, Platform, ToolId};
+use super::host::BrowserAgentHost;
 use super::limits::AutomationLimit;
 use super::policy::{
     authorize, classify_cli, Authorization, Caller, Classification, Obligation, PolicyContext,
@@ -35,7 +37,9 @@ use super::protocol::{
     ControllerStanding, Principal, SessionEpoch, PAIRING_APPROVAL_TTL,
 };
 use crate::browser::download::DownloadRecord;
-use crate::browser::{BrowserError, BrowserManager, BrowserSessionSummary};
+#[cfg(feature = "desktop")]
+use crate::browser::BrowserManager;
+use crate::browser::{BrowserError, BrowserSessionSummary};
 use crate::ipc::browser_cli::{BrowserCliRequest, BrowserCliResponse, ControllerAuth};
 use crate::ipc::error::{IpcError, IpcErrorCode};
 
@@ -91,17 +95,196 @@ static SERVICE: LazyLock<parking_lot::Mutex<Service>> = LazyLock::new(|| {
 /// Sequence number of the registry snapshot last written to disk; held across write+rename.
 static PERSIST_WRITTEN: LazyLock<parking_lot::Mutex<u64>> =
     LazyLock::new(|| parking_lot::Mutex::new(0));
+/// Single-writer OS advisory file lock guarding `<data>/browser/agent-authority.json`.
+static AUTHORITY_LOCK: LazyLock<parking_lot::Mutex<Option<AuthorityFileLock>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(None));
 /// Wakes requesters waiting on an approval outcome.
 static RESOLVED: LazyLock<Arc<Notify>> = LazyLock::new(|| Arc::new(Notify::new()));
+
+/// Default bounded wait when reacquiring the authority file lock during desktop/daemon handover.
+pub const AUTHORITY_HANDOVER_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// `<data>/browser/agent-authority.json` for a given data directory.
+pub fn authority_store_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("browser").join("agent-authority.json")
+}
+
+/// `<data>/browser/agent-authority.lock` sitting beside `agent-authority.json`.
+pub fn authority_lock_path(store_path: &Path) -> PathBuf {
+    store_path.with_file_name("agent-authority.lock")
+}
+
+/// Cross-platform exclusive advisory file lock (`flock` on Unix, `LockFileEx` on Windows)
+/// enforcing a single writer for `<data>/browser/agent-authority.json`.
+///
+/// Holding a value of this type is the proof required by [`write_registry_file`]. Dropping it
+/// releases the OS lock immediately so the peer process (desktop or daemon) can take over.
+#[derive(Debug)]
+pub struct AuthorityFileLock {
+    path: PathBuf,
+    _lock: crate::daemon::server::DaemonLockFile,
+}
+
+impl AuthorityFileLock {
+    /// Tries to acquire the exclusive lock for `store_path` without blocking.
+    /// Returns `Ok(None)` when another process currently holds authority.
+    pub fn try_acquire(store_path: &Path) -> Result<Option<Self>, IpcError> {
+        let lock_path = authority_lock_path(store_path);
+        if let Some(parent) = lock_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let file = crate::daemon::server::open_secure_lock_file(&lock_path)
+            .map_err(|error| IpcError::new(IpcErrorCode::IoError, error))?;
+        match crate::daemon::server::DaemonLockFile::try_lock(file) {
+            Ok(lock) => Ok(Some(Self {
+                path: store_path.to_path_buf(),
+                _lock: lock,
+            })),
+            Err(_) => Ok(None),
+        }
+    }
+
+    pub fn store_path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// Standalone single-writer handle for `<data>/browser/agent-authority.json`.
+///
+/// Acquires `<data>/browser/agent-authority.lock` before loading or writing, flushes and drops
+/// the lock on handover, and reloads fresh state from disk when reacquired.
+pub struct AuthorityOwner {
+    store_path: PathBuf,
+    lock: Option<AuthorityFileLock>,
+    state: AuthorityState,
+    settings: AgentSettings,
+    next_persist_seq: u64,
+    written: parking_lot::Mutex<u64>,
+}
+
+impl AuthorityOwner {
+    pub fn new(data_dir: &Path) -> Self {
+        Self {
+            store_path: authority_store_path(data_dir),
+            lock: None,
+            state: AuthorityState::default(),
+            settings: AgentSettings::default(),
+            next_persist_seq: 0,
+            written: parking_lot::Mutex::new(0),
+        }
+    }
+
+    pub fn store_path(&self) -> &Path {
+        &self.store_path
+    }
+
+    pub fn lock_path(&self) -> PathBuf {
+        authority_lock_path(&self.store_path)
+    }
+
+    pub fn holds_lock(&self) -> bool {
+        self.lock.is_some()
+    }
+
+    /// Acquires the single-writer lock without blocking and loads `agent-authority.json` fresh
+    /// from disk. Returns `Ok(false)` when another owner currently holds the lock.
+    pub fn try_acquire_and_load(&mut self) -> Result<bool, IpcError> {
+        if self.lock.is_none() {
+            let Some(lock) = AuthorityFileLock::try_acquire(&self.store_path)? else {
+                return Ok(false);
+            };
+            self.lock = Some(lock);
+        }
+        let file = load_registry_file(&self.store_path)?;
+        self.state = AuthorityState::from_persisted(file.registry);
+        self.settings = file.settings;
+        Ok(true)
+    }
+
+    pub fn state(&self) -> &AuthorityState {
+        &self.state
+    }
+
+    pub fn state_mut(&mut self) -> Result<&mut AuthorityState, IpcError> {
+        if !self.holds_lock() {
+            return Err(IpcError::new(
+                IpcErrorCode::WriterAlreadyActive,
+                "cannot mutate browser agent authority without holding the authority file lock",
+            ));
+        }
+        Ok(&mut self.state)
+    }
+
+    pub fn settings(&self) -> &AgentSettings {
+        &self.settings
+    }
+
+    pub fn set_settings(&mut self, settings: AgentSettings) -> Result<(), IpcError> {
+        if !self.holds_lock() {
+            return Err(IpcError::new(
+                IpcErrorCode::WriterAlreadyActive,
+                "cannot update browser agent settings without holding the authority file lock",
+            ));
+        }
+        self.settings = settings;
+        Ok(())
+    }
+
+    /// Persists the current registry snapshot atomically while holding the exclusive lock.
+    pub fn flush(&mut self) -> Result<(), IpcError> {
+        let Some(lock) = self.lock.as_ref() else {
+            return Err(IpcError::new(
+                IpcErrorCode::WriterAlreadyActive,
+                "cannot persist browser agent authority without holding the authority file lock",
+            ));
+        };
+        self.next_persist_seq += 1;
+        let file = PersistedFile {
+            settings: self.settings.clone(),
+            registry: self.state.to_persisted(),
+        };
+        write_registry_file(lock, self.next_persist_seq, &self.written, &file)
+    }
+
+    /// Flushes any dirty state and drops the exclusive file lock so the peer process can take
+    /// over writing `<data>/browser/agent-authority.json`.
+    pub fn release_for_handover(&mut self) -> Result<(), IpcError> {
+        if self.lock.is_some() {
+            self.flush()?;
+            self.lock = None;
+        }
+        Ok(())
+    }
+}
+
+/// The browser data directory for production runs. Unit tests return `None` unless
+/// `FERRYX_DATA_DIR` is explicitly set, so tests never touch the developer's registry.
+pub fn production_data_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        std::env::var_os("FERRYX_DATA_DIR")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(not(test))]
+    {
+        crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
+    }
+}
 
 /// `<data>/browser/agent-authority.json`; `FERRYX_DATA_DIR` keeps tests and QA isolated.
 #[cfg(not(test))]
 fn store_path() -> Option<PathBuf> {
-    crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
-        .map(|dir| dir.join("browser").join("agent-authority.json"))
+    production_data_dir().map(|dir| authority_store_path(&dir))
 }
 
-/// Unit tests never read or write the user's registry.
+/// Unit tests never read or write the user's registry unless passed explicitly via a host.
 #[cfg(test)]
 fn store_path() -> Option<PathBuf> {
     None
@@ -120,23 +303,156 @@ fn initial_settings() -> AgentSettings {
     }
 }
 
+fn spawn_host_task(future: impl std::future::Future<Output = ()> + Send + 'static) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(ferryx_foundation::task::boxed(future));
+    } else {
+        #[cfg(feature = "desktop")]
+        tauri::async_runtime::spawn(ferryx_foundation::task::boxed(future));
+    }
+}
+
+fn cleanup_tab_upload_staging(browser_id: &str) {
+    #[cfg(feature = "desktop")]
+    super::page::cleanup_upload_staging(browser_id);
+    #[cfg(not(feature = "desktop"))]
+    let _ = browser_id;
+}
+
+/// Acquires the single-writer lock for `data_dir` and reloads `<data>/browser/agent-authority.json`
+/// fresh from disk into the process-wide authority registry. Returns `Ok(false)` if another
+/// process currently holds the lock.
+pub async fn acquire_authority(data_dir: Option<&Path>) -> Result<bool, IpcError> {
+    let Some(path) = data_dir.map(authority_store_path) else {
+        SERVICE.lock().loaded = true;
+        return Ok(true);
+    };
+    let loaded = crate::ipc::run_blocking(move || {
+        let mut guard = AUTHORITY_LOCK.lock();
+        let holds_target = guard.as_ref().is_some_and(|lock| lock.store_path() == path);
+        if !holds_target {
+            *guard = None;
+            let Some(lock) = AuthorityFileLock::try_acquire(&path)? else {
+                return Ok(None);
+            };
+            *guard = Some(lock);
+        }
+        let file = load_registry_file(&path)?;
+        Ok(Some(file))
+    })
+    .await?;
+    let Some(file) = loaded else {
+        return Ok(false);
+    };
+    let mut service = SERVICE.lock();
+    service.state = AuthorityState::from_persisted(file.registry);
+    service.settings = file.settings;
+    service.loaded = true;
+    Ok(true)
+}
+
+/// Acquires the single-writer lock with bounded retry (for desktop attach / detach handover),
+/// then reloads `<data>/browser/agent-authority.json` fresh from disk.
+pub async fn reacquire_authority(
+    data_dir: Option<&Path>,
+    timeout: Duration,
+) -> Result<bool, IpcError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if acquire_authority(data_dir).await? {
+            return Ok(true);
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        tokio::time::sleep(Duration::from_millis(25).min(remaining)).await;
+    }
+}
+
+/// Flushes the in-memory registry to disk (if this process holds the single-writer lock), drops
+/// the file lock so the attaching desktop app or departing peer can take over, and marks the
+/// in-memory cache unloaded so a later re-acquire reloads fresh from disk.
+pub async fn release_authority_for_handover() -> Result<(), IpcError> {
+    let (seq, file) = {
+        let mut service = SERVICE.lock();
+        service.next_persist_seq += 1;
+        let file = PersistedFile {
+            settings: service.settings.clone(),
+            registry: service.state.to_persisted(),
+        };
+        (service.next_persist_seq, file)
+    };
+    let result = crate::ipc::run_blocking(move || {
+        let mut guard = AUTHORITY_LOCK.lock();
+        if let Some(lock) = guard.as_ref() {
+            write_registry_file(lock, seq, &PERSIST_WRITTEN, &file)?;
+        }
+        *guard = None;
+        Ok(())
+    })
+    .await;
+    SERVICE.lock().loaded = false;
+    result
+}
+
+/// Synchronous flush-and-release used on process exit paths (such as Tauri `RunEvent::Exit`)
+/// where no async executor may remain. No-op when this process does not hold the lock.
+pub fn release_authority_sync() {
+    let mut guard = AUTHORITY_LOCK.lock();
+    let Some(lock) = guard.as_ref() else {
+        return;
+    };
+    let (seq, file) = {
+        let mut service = SERVICE.lock();
+        service.next_persist_seq += 1;
+        let file = PersistedFile {
+            settings: service.settings.clone(),
+            registry: service.state.to_persisted(),
+        };
+        service.loaded = false;
+        (service.next_persist_seq, file)
+    };
+    if let Err(error) = write_registry_file(lock, seq, &PERSIST_WRITTEN, &file) {
+        tracing::warn!(%error, "could not flush browser agent authority on exit");
+    }
+    *guard = None;
+}
+
 pub(super) async fn ensure_loaded() -> Result<(), IpcError> {
+    ensure_loaded_at(store_path()).await
+}
+
+pub(super) async fn ensure_loaded_for_host(host: &dyn BrowserAgentHost) -> Result<(), IpcError> {
+    ensure_loaded_at(host.data_dir().map(|dir| authority_store_path(&dir))).await
+}
+
+async fn ensure_loaded_at(path: Option<PathBuf>) -> Result<(), IpcError> {
     if SERVICE.lock().loaded {
         return Ok(());
     }
-    let file = crate::ipc::run_blocking(|| {
-        let Some(path) = store_path() else {
-            return Ok(PersistedFile::default());
-        };
+    let Some(path) = path else {
+        SERVICE.lock().loaded = true;
+        return Ok(());
+    };
+    let loaded = crate::ipc::run_blocking(move || {
+        let mut guard = AUTHORITY_LOCK.lock();
+        let holds_target = guard.as_ref().is_some_and(|lock| lock.store_path() == path);
+        if !holds_target {
+            // Try to claim single-writer ownership; if a peer currently owns the file, we still
+            // read the latest committed snapshot without taking ownership (mutations will refuse
+            // until the peer hands over the lock).
+            if let Ok(Some(lock)) = AuthorityFileLock::try_acquire(&path) {
+                *guard = Some(lock);
+            }
+        }
         load_registry_file(&path)
     })
     .await?;
     let mut service = SERVICE.lock();
     if !service.loaded {
-        service.state = AuthorityState::from_persisted(file.registry);
-        if store_path().is_some() {
-            service.settings = file.settings;
-        }
+        service.state = AuthorityState::from_persisted(loaded.registry);
+        service.settings = loaded.settings;
         service.loaded = true;
     }
     Ok(())
@@ -177,8 +493,18 @@ fn load_registry_file(path: &Path) -> Result<PersistedFile, IpcError> {
     }
 }
 
-/// Writes the registry (digests only, never secrets) with an atomic replace, owner-only.
+/// Writes the registry (digests only, never secrets) with an atomic replace, owner-only,
+/// under the single-writer file lock.
+#[cfg(feature = "desktop")]
 pub(super) async fn persist() -> Result<(), IpcError> {
+    persist_at(store_path()).await
+}
+
+pub(super) async fn persist_for_host(host: &dyn BrowserAgentHost) -> Result<(), IpcError> {
+    persist_at(host.data_dir().map(|dir| authority_store_path(&dir))).await
+}
+
+async fn persist_at(path: Option<PathBuf>) -> Result<(), IpcError> {
     let (seq, file) = {
         let mut service = SERVICE.lock();
         service.next_persist_seq += 1;
@@ -188,24 +514,39 @@ pub(super) async fn persist() -> Result<(), IpcError> {
         };
         (service.next_persist_seq, file)
     };
+    let Some(path) = path else {
+        return Ok(());
+    };
     crate::ipc::run_blocking(move || {
-        let Some(path) = store_path() else {
-            return Ok(());
-        };
-        write_registry_file(&path, seq, &PERSIST_WRITTEN, &file)
+        let mut guard = AUTHORITY_LOCK.lock();
+        let holds_target = guard.as_ref().is_some_and(|lock| lock.store_path() == path);
+        if !holds_target {
+            *guard = None;
+            let Some(lock) = AuthorityFileLock::try_acquire(&path)? else {
+                return Err(IpcError::new(
+                    IpcErrorCode::WriterAlreadyActive,
+                    "browser agent authority lock is held by another Ferryx process",
+                ));
+            };
+            *guard = Some(lock);
+        }
+        let lock = guard.as_ref().expect("authority lock held");
+        write_registry_file(lock, seq, &PERSIST_WRITTEN, &file)
     })
     .await
 }
 
 /// Writes snapshot `seq` unless a newer one is already on disk. `written` is held across the
 /// write and the rename, so concurrent writers land in sequence order and a stale snapshot
-/// (taken before a revocation) never replaces a newer one.
+/// (taken before a revocation) never replaces a newer one. Requiring `&AuthorityFileLock`
+/// enforces the single-writer file lock across processes.
 fn write_registry_file(
-    path: &Path,
+    lock: &AuthorityFileLock,
     seq: u64,
     written: &parking_lot::Mutex<u64>,
     file: &PersistedFile,
 ) -> Result<(), IpcError> {
+    let path = lock.store_path();
     let mut last = written.lock();
     if seq <= *last {
         return Ok(());
@@ -252,9 +593,11 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
-pub(super) fn notify_approvals<R: tauri::Runtime>(app: &AppHandle<R>) {
-    let pending = SERVICE.lock().state.pending_approvals(Instant::now());
-    #[cfg(feature = "desktop")]
+#[cfg(feature = "desktop")]
+pub(super) fn notify_desktop_approvals<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    pending: &[PendingApproval],
+) {
     if let Some(actor) =
         tauri::Manager::try_state::<crate::notification::DesktopNotificationActor>(app)
     {
@@ -293,6 +636,18 @@ pub(super) fn notify_approvals<R: tauri::Runtime>(app: &AppHandle<R>) {
         actor.sync_browser_approvals(&alerts);
     }
     let _ = app.emit(BROWSER_AGENT_APPROVALS_EVENT, pending);
+}
+
+#[cfg(feature = "desktop")]
+pub(super) fn notify_approvals_app<R: tauri::Runtime>(app: &AppHandle<R>) {
+    let pending = SERVICE.lock().state.pending_approvals(Instant::now());
+    notify_desktop_approvals(app, &pending);
+    RESOLVED.notify_waiters();
+}
+
+pub(super) fn notify_approvals(host: &dyn BrowserAgentHost) {
+    let pending = SERVICE.lock().state.pending_approvals(Instant::now());
+    host.on_approvals_changed(&pending);
     RESOLVED.notify_waiters();
 }
 
@@ -331,11 +686,11 @@ impl LeaseWatch {
 static LEASE_WATCH: LazyLock<parking_lot::Mutex<LeaseWatch>> =
     LazyLock::new(|| parking_lot::Mutex::new(LeaseWatch::default()));
 
-/// Tells the app chrome when the tabs controllers act on change: after a request that may take,
+/// Tells the host when the tabs controllers act on change: after a request that may take,
 /// renew or release a lease, and when a lease lapses on its own. A tab is shown as controlled
 /// only while a lease is live, so a controller that went away stops showing within
 /// [`super::authority::TAB_LEASE_TTL`] (F3 r2, todo 68).
-pub fn announce_lease_changes<R: tauri::Runtime>(app: &AppHandle<R>) {
+pub fn announce_lease_changes(host: Arc<dyn BrowserAgentHost>) {
     let now = Instant::now();
     let (leased, next) = {
         let service = SERVICE.lock();
@@ -349,15 +704,14 @@ pub fn announce_lease_changes<R: tauri::Runtime>(app: &AppHandle<R>) {
     };
     let (changed, wake) = LEASE_WATCH.lock().observe(leased, next);
     if changed {
-        notify_approvals(app);
+        notify_approvals(host.as_ref());
     }
     if let Some(at) = wake {
-        let app = app.clone();
-        tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
+        spawn_host_task(async move {
             tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
             LEASE_WATCH.lock().woke(at);
-            announce_lease_changes(&app);
-        }));
+            announce_lease_changes(host);
+        });
     }
 }
 
@@ -377,8 +731,11 @@ fn with_presence(mut controllers: Vec<ControllerSummary>) -> Vec<ControllerSumma
 }
 
 /// Registers one live process of the authenticated controller.
-pub async fn attend(auth: &ControllerAuth) -> Result<ControllerId, IpcError> {
-    ensure_loaded().await?;
+pub async fn attend(
+    host: &dyn BrowserAgentHost,
+    auth: &ControllerAuth,
+) -> Result<ControllerId, IpcError> {
+    ensure_loaded_for_host(host).await?;
     let Principal::LocalController { id, .. } =
         SERVICE.lock().state.authenticate(&auth.id, &auth.secret)?
     else {
@@ -390,7 +747,7 @@ pub async fn attend(auth: &ControllerAuth) -> Result<ControllerId, IpcError> {
 
 /// One process of `controller` ended. When it was the last, its unanswered approval requests
 /// close and the tabs it was acting on are released; its pairing and grants stay.
-pub fn depart<R: tauri::Runtime>(app: &AppHandle<R>, controller: ControllerId) {
+pub fn depart(host: Arc<dyn BrowserAgentHost>, controller: ControllerId) {
     let last = {
         let mut present = PRESENT.lock();
         match present.get_mut(&controller) {
@@ -412,14 +769,14 @@ pub fn depart<R: tauri::Runtime>(app: &AppHandle<R>, controller: ControllerId) {
         .state
         .controller_departed(controller, Instant::now());
     if changed {
-        notify_approvals(app);
+        notify_approvals(host.as_ref());
     }
-    announce_lease_changes(app);
+    announce_lease_changes(host);
 }
 
 /// The requester waiting on `approval` disconnected: nobody will read the answer, so the
 /// request ends and its card closes.
-pub fn withdraw_approval<R: tauri::Runtime>(app: &AppHandle<R>, approval: &str) {
+pub fn withdraw_approval(host: &dyn BrowserAgentHost, approval: &str) {
     let Some(approval) = ApprovalId::parse(approval) else {
         return;
     };
@@ -428,11 +785,12 @@ pub fn withdraw_approval<R: tauri::Runtime>(app: &AppHandle<R>, approval: &str) 
         .state
         .withdraw_approval(approval, Instant::now());
     if withdrawn {
-        notify_approvals(app);
+        notify_approvals(host);
     }
 }
 
 /// Runs `f` on the registry under its lock (the desktop attach path in `attach.rs`).
+#[cfg(feature = "desktop")]
 pub(super) fn with_state<T>(f: impl FnOnce(&mut AuthorityState) -> T) -> T {
     f(&mut SERVICE.lock().state)
 }
@@ -480,6 +838,13 @@ tokio::task_local! {
     pub static ADMITTED_CONTROLLER: ControllerId;
 }
 
+tokio::task_local! {
+    /// Maps a headless tab's engine tab id (`webview_label`) back to the `browser_id` under which
+    /// its agent lease was acquired, so `cef_backend`/`cdp_automation` rechecks validate that exact
+    /// tab's live lease (while still refusing any other tab).
+    pub static ENGINE_TAB_LEASE_ALIAS: (String, String);
+}
+
 /// Whether the running request may reach a frame whose document is `url` with `scope`.
 ///
 /// The tab's origin grant was checked at admission through the policy; an embedded frame of
@@ -508,8 +873,34 @@ pub fn recheck_act(browser_id: &str) -> Result<(), BrowserError> {
     let Ok(fence) = ACT_FENCE.try_with(|fence| *fence) else {
         return Ok(());
     };
+    let mapped = ENGINE_TAB_LEASE_ALIAS
+        .try_with(|(engine_tab, lease_id)| {
+            if engine_tab == browser_id {
+                Some(lease_id.clone())
+            } else {
+                None
+            }
+        })
+        .ok()
+        .flatten();
+    let checked = mapped.as_deref().unwrap_or(browser_id);
     let service = SERVICE.lock();
-    check_fence(&service.state, &fence, browser_id, Instant::now()).map_err(BrowserError::Authority)
+    check_fence(&service.state, &fence, checked, Instant::now()).map_err(BrowserError::Authority)
+}
+
+/// Re-checks the admitted controller's `read` grant against a tab's live URL (prevents a
+/// post-admission navigation from carrying a granted origin's read grant onto another origin).
+pub fn recheck_read_grant(url: &str) -> Result<(), IpcError> {
+    if let Ok(controller) = ADMITTED_CONTROLLER.try_with(|id| *id) {
+        let service = SERVICE.lock();
+        if !service.state.has_grant(&controller, url, GrantScope::Read) {
+            return Err(IpcError::from(AuthorityError::Forbidden {
+                tool: Some(ToolId::Read),
+                reason: "no grant for this tab's origin and scope; request one and have the desktop user approve it",
+            }));
+        }
+    }
+    Ok(())
 }
 
 fn check_fence(
@@ -564,13 +955,13 @@ fn act_fence(
     })
 }
 
-fn tab_url(manager: &BrowserManager, target: &Target) -> Option<(String, String)> {
+fn tab_url(host: &dyn BrowserAgentHost, target: &Target) -> Option<(String, String)> {
     match target {
-        Target::Browser(browser_id) => manager
+        Target::Browser(browser_id) => host
             .tab_url(browser_id)
             .map(|url| (browser_id.clone(), url)),
-        Target::TabIndex(index) => manager
-            .list_sessions()
+        Target::TabIndex(index) => host
+            .list_tabs()
             .into_iter()
             .nth(index.saturating_sub(1))
             .map(|session| (session.browser_id, session.url)),
@@ -580,7 +971,7 @@ fn tab_url(manager: &BrowserManager, target: &Target) -> Option<(String, String)
 
 /// The tab a `tab close --index <n>` names right now; `None` for any other request or an
 /// index out of range (the dispatcher reports that).
-fn resolve_tab_close(manager: &BrowserManager, request: &BrowserCliRequest) -> Option<String> {
+fn resolve_tab_close(host: &dyn BrowserAgentHost, request: &BrowserCliRequest) -> Option<String> {
     let BrowserCliRequest::TabClose {
         browser_id: None,
         index: Some(index),
@@ -589,8 +980,7 @@ fn resolve_tab_close(manager: &BrowserManager, request: &BrowserCliRequest) -> O
         return None;
     };
     let position = index.checked_sub(1)?;
-    manager
-        .list_sessions()
+    host.list_tabs()
         .into_iter()
         .nth(position)
         .map(|session| session.browser_id)
@@ -619,18 +1009,18 @@ pub fn with_resolved_tab(
 
 /// Admits one local CLI request (the transport token was already checked).
 pub async fn admit_cli(
-    manager: &BrowserManager,
+    host: &dyn BrowserAgentHost,
     auth: Option<&ControllerAuth>,
     request: &BrowserCliRequest,
 ) -> Admission {
-    if let Err(error) = ensure_loaded().await {
+    if let Err(error) = ensure_loaded_for_host(host).await {
         return Admission::Refused(error);
     }
     let mut classification = match classify_cli(request) {
         Ok(classification) => classification,
         Err(error) => return Admission::Refused(error.into()),
     };
-    let resolved_tab = resolve_tab_close(manager, request);
+    let resolved_tab = resolve_tab_close(host, request);
     if let Some(browser_id) = &resolved_tab {
         classification.target = Target::Browser(browser_id.clone());
     }
@@ -645,7 +1035,7 @@ pub async fn admit_cli(
             None => Caller::TransportOnly,
         },
     };
-    match decide(&mut service.state, &caller, &classification, manager) {
+    match decide(&mut service.state, &caller, &classification, host) {
         Ok(admitted) => Admission::Allowed(Admitted {
             resolved_tab,
             ..admitted
@@ -675,7 +1065,7 @@ fn decide(
     state: &mut AuthorityState,
     caller: &Caller,
     classification: &Classification,
-    manager: &BrowserManager,
+    host: &dyn BrowserAgentHost,
 ) -> Result<Admitted, AuthorityError> {
     let authorization = {
         let ctx = PolicyContext {
@@ -687,7 +1077,7 @@ fn decide(
     let Caller::Principal(principal) = caller else {
         return Ok(Admitted::default());
     };
-    let tab = tab_url(manager, &classification.target);
+    let tab = tab_url(host, &classification.target);
     let facts = tab
         .as_ref()
         .map(|(browser_id, url)| TabFacts { browser_id, url });
@@ -700,7 +1090,7 @@ fn decide(
     {
         let record = crate::browser::download::get_download(download);
         may_cancel_download(state, id, record.as_ref(), |browser_id| {
-            manager.tab_url(browser_id)
+            host.tab_url(browser_id)
         })?;
     }
     Ok(Admitted {
@@ -742,11 +1132,13 @@ fn settle_spent(state: &mut AuthorityState, spent: SpentCapability, response: &B
     }
 }
 
+#[cfg(feature = "desktop")]
 static CREDENTIAL_HANDLES: LazyLock<crate::browser::vault::grants::CredentialGrants> =
     LazyLock::new(Default::default);
 static CREDENTIAL_GRANTS: LazyLock<crate::browser::vault::grants::CredentialGrants> =
     LazyLock::new(Default::default);
 
+#[cfg(feature = "desktop")]
 fn credential_binding(browser_id: &str, handle: &str, generation: u64) -> Result<String, IpcError> {
     ACT_FENCE
         .try_with(|fence| {
@@ -759,6 +1151,7 @@ fn credential_binding(browser_id: &str, handle: &str, generation: u64) -> Result
 }
 
 /// Runs only inside the admitted controller's task-local lease fence.
+#[cfg(feature = "desktop")]
 pub async fn execute_vault<R: tauri::Runtime>(
     app: &AppHandle<R>,
     manager: &BrowserManager,
@@ -1005,7 +1398,7 @@ fn visible_downloads(
 /// Limits listings (tabs, the identified tab, downloads) to what the controller may see.
 pub fn filter_response(
     listing: Option<ControllerId>,
-    manager: &BrowserManager,
+    host: &dyn BrowserAgentHost,
     response: BrowserCliResponse,
 ) -> BrowserCliResponse {
     let Some(controller) = listing else {
@@ -1022,42 +1415,42 @@ pub fn filter_response(
         },
         BrowserCliResponse::Downloads { downloads } => BrowserCliResponse::Downloads {
             downloads: visible_downloads(state, &controller, downloads, |browser_id| {
-                manager.tab_url(browser_id)
+                host.tab_url(browser_id)
             }),
         },
         other => other,
     }
 }
 
-/// Starts a pairing request; the desktop user approves or denies it in the app.
-pub async fn request_pairing<R: tauri::Runtime>(
-    app: &AppHandle<R>,
+/// Starts a pairing request; the user approves or denies it in the app.
+pub async fn request_pairing(
+    host: Arc<dyn BrowserAgentHost>,
     controller: &str,
     label: &str,
     secret: &str,
 ) -> Result<ApprovalId, IpcError> {
-    ensure_loaded().await?;
+    ensure_loaded_for_host(host.as_ref()).await?;
     let controller = ControllerId::parse(controller)?;
     let approval =
         SERVICE
             .lock()
             .state
             .request_pairing(controller, label, secret, Instant::now())?;
-    notify_approvals(app);
-    notify_when_expired(app);
+    notify_approvals(host.as_ref());
+    notify_when_expired(host);
     Ok(approval)
 }
 
 /// Starts an origin grant or one-shot capability request for an authenticated controller.
-pub async fn request_grant<R: tauri::Runtime>(
-    app: &AppHandle<R>,
+pub async fn request_grant(
+    host: Arc<dyn BrowserAgentHost>,
     auth: &ControllerAuth,
     origin: Option<&str>,
     scopes: &[GrantScope],
     tool: Option<&str>,
     path: Option<&str>,
 ) -> Result<ApprovalId, IpcError> {
-    ensure_loaded().await?;
+    ensure_loaded_for_host(host.as_ref()).await?;
     let approval = {
         let mut service = SERVICE.lock();
         let Principal::LocalController { id, .. } =
@@ -1085,19 +1478,18 @@ pub async fn request_grant<R: tauri::Runtime>(
             }
         }
     };
-    notify_approvals(app);
-    notify_when_expired(app);
+    notify_approvals(host.as_ref());
+    notify_when_expired(host);
     Ok(approval)
 }
 
 /// Expiry happens by time alone, so nothing announced it: a card of a request nobody answered
 /// (its requester exited, or never waited) stayed on screen with Approve and Deny failing until
 /// a restart. The approvals event is sent again once a new request's lifetime has passed.
-fn notify_when_expired<R: tauri::Runtime>(app: &AppHandle<R>) {
-    let app = app.clone();
-    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(after_approval_lifetime(
-        move || notify_approvals(&app),
-    )));
+fn notify_when_expired(host: Arc<dyn BrowserAgentHost>) {
+    spawn_host_task(after_approval_lifetime(move || {
+        notify_approvals(host.as_ref())
+    }));
 }
 
 async fn after_approval_lifetime(notify: impl FnOnce()) {
@@ -1110,6 +1502,18 @@ async fn after_approval_lifetime(notify: impl FnOnce()) {
 /// request or it expires.
 pub async fn await_resolution(approval: &str) -> Result<ApprovalResolution, IpcError> {
     ensure_loaded().await?;
+    await_resolution_loaded(approval).await
+}
+
+pub(super) async fn await_resolution_for_host(
+    host: &dyn BrowserAgentHost,
+    approval: &str,
+) -> Result<ApprovalResolution, IpcError> {
+    ensure_loaded_for_host(host).await?;
+    await_resolution_loaded(approval).await
+}
+
+async fn await_resolution_loaded(approval: &str) -> Result<ApprovalResolution, IpcError> {
     let approval = ApprovalId::parse(approval)
         .ok_or_else(|| IpcError::new(IpcErrorCode::InvalidArgument, "unknown approval id"))?;
     let deadline = tokio::time::Instant::now() + PAIRING_APPROVAL_TTL + Duration::from_secs(1);
@@ -1139,6 +1543,18 @@ fn take_resolution(approval: ApprovalId) -> Option<ApprovalResolution> {
 /// The calling controller's own record (no secrets).
 pub async fn controller_summary(auth: &ControllerAuth) -> Result<Vec<ControllerSummary>, IpcError> {
     ensure_loaded().await?;
+    controller_summary_loaded(auth)
+}
+
+pub(super) async fn controller_summary_for_host(
+    host: &dyn BrowserAgentHost,
+    auth: &ControllerAuth,
+) -> Result<Vec<ControllerSummary>, IpcError> {
+    ensure_loaded_for_host(host).await?;
+    controller_summary_loaded(auth)
+}
+
+fn controller_summary_loaded(auth: &ControllerAuth) -> Result<Vec<ControllerSummary>, IpcError> {
     let service = SERVICE.lock();
     let Principal::LocalController { id, .. } =
         service.state.authenticate(&auth.id, &auth.secret)?
@@ -1156,11 +1572,11 @@ pub async fn controller_summary(auth: &ControllerAuth) -> Result<Vec<ControllerS
 /// Its staged uploads are swept like the desktop revoke path does: `revoke` drops the controller's
 /// leases, so the tabs it held have to be collected *before* that call or the files stay on disk,
 /// unreachable until the tab closes.
-pub async fn revoke_self<R: tauri::Runtime>(
-    app: &AppHandle<R>,
+pub async fn revoke_self(
+    host: &dyn BrowserAgentHost,
     auth: &ControllerAuth,
 ) -> Result<(), IpcError> {
-    ensure_loaded().await?;
+    ensure_loaded_for_host(host).await?;
     let leased_tabs = {
         let mut service = SERVICE.lock();
         let Principal::LocalController { id, .. } =
@@ -1174,10 +1590,10 @@ pub async fn revoke_self<R: tauri::Runtime>(
     };
     // After the guard drops: `cleanup_upload_staging` takes the staging lock.
     for browser_id in &leased_tabs {
-        super::page::cleanup_upload_staging(browser_id);
+        cleanup_tab_upload_staging(browser_id);
     }
-    persist().await?;
-    notify_approvals(app);
+    persist_for_host(host).await?;
+    notify_approvals(host);
     Ok(())
 }
 
@@ -1189,15 +1605,15 @@ pub fn desktop_touched(browser_id: &str) {
         // Reclaim ends the agent lease; a fill already holding a consumed grant must not
         // still be able to write after the desktop user took the tab back.
         CREDENTIAL_GRANTS.bump_generation();
-        super::page::cleanup_upload_staging(browser_id);
+        cleanup_tab_upload_staging(browser_id);
     }
 }
 
-/// An agent explicitly hands control of `browser_id` back to the desktop user without closing
-/// the tab. Reclaims the tab (ending any active agent lease and blocking further agent mutations
-/// until desktop chrome resumes) and notifies app chrome.
-pub fn request_help<R: tauri::Runtime>(
-    app: &AppHandle<R>,
+/// An agent explicitly hands control of `browser_id` back to the user without closing the tab.
+/// Reclaims the tab (ending any active agent lease and blocking further agent mutations until
+/// desktop chrome resumes) and emits `"browser-agent:help-requested"` via `host`.
+pub fn request_help(
+    host: &dyn BrowserAgentHost,
     browser_id: &str,
     reason: Option<&str>,
 ) -> Result<(), IpcError> {
@@ -1208,9 +1624,9 @@ pub fn request_help<R: tauri::Runtime>(
         reclaim_for_help(&mut service.state, caller, browser_id, Instant::now())?;
         CREDENTIAL_GRANTS.bump_generation();
     }
-    super::page::cleanup_upload_staging(browser_id);
-    notify_approvals(app);
-    let _ = app.emit(
+    cleanup_tab_upload_staging(browser_id);
+    notify_approvals(host);
+    host.emit_event(
         "browser-agent:help-requested",
         serde_json::json!({
             "browserId": browser_id,
@@ -1300,9 +1716,10 @@ pub fn execute_tab_lease(
 pub fn tab_closed(browser_id: &str) {
     SERVICE.lock().state.release_tab(browser_id);
     CREDENTIAL_GRANTS.bump_generation();
-    super::page::cleanup_upload_staging(browser_id);
+    cleanup_tab_upload_staging(browser_id);
 }
 
+#[cfg(feature = "desktop")]
 pub(super) fn desktop_only<R: tauri::Runtime>(webview: &tauri::Webview<R>) -> Result<(), IpcError> {
     Principal::for_app_webview(webview.label())
         .map(|_| ())
@@ -1319,6 +1736,7 @@ pub struct AgentOverview {
     pub leases: Vec<TabLeaseSummary>,
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn cmd_browser_agent_overview<R: tauri::Runtime>(
     webview: tauri::Webview<R>,
@@ -1335,6 +1753,7 @@ pub async fn cmd_browser_agent_overview<R: tauri::Runtime>(
     })
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn cmd_browser_agent_resolve<R: tauri::Runtime>(
     app: AppHandle<R>,
@@ -1353,12 +1772,12 @@ pub async fn cmd_browser_agent_resolve<R: tauri::Runtime>(
     // Every surface replaces its list from this event, so an answer to an approval that is no
     // longer open (expired, answered elsewhere, its requester gone) still closes its card.
     if resolved.is_err() {
-        notify_approvals(&app);
+        notify_approvals_app(&app);
     }
     resolved?;
     note_approval_answered(Instant::now());
     persist().await?;
-    notify_approvals(&app);
+    notify_approvals_app(&app);
     Ok(())
 }
 
@@ -1384,6 +1803,7 @@ pub fn approval_reshow_left(now: Instant) -> Option<Duration> {
         .filter(|left| !left.is_zero())
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn cmd_browser_agent_revoke<R: tauri::Runtime>(
     app: AppHandle<R>,
@@ -1406,17 +1826,18 @@ pub async fn cmd_browser_agent_revoke<R: tauri::Runtime>(
     };
     if origin.is_none() {
         for browser_id in &leased_tabs {
-            super::page::cleanup_upload_staging(browser_id);
+            cleanup_tab_upload_staging(browser_id);
         }
     }
     CREDENTIAL_HANDLES.revoke_all();
     CREDENTIAL_GRANTS.revoke_all();
     persist().await?;
-    notify_approvals(&app);
+    notify_approvals_app(&app);
     Ok(changed)
 }
 
 /// Take control (`reclaim: true`) or hand a tab back to agents (`false`).
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn cmd_browser_agent_reclaim<R: tauri::Runtime>(
     webview: tauri::Webview<R>,
@@ -1434,11 +1855,12 @@ pub async fn cmd_browser_agent_reclaim<R: tauri::Runtime>(
         }
     }
     if reclaim {
-        super::page::cleanup_upload_staging(&browser_id);
+        cleanup_tab_upload_staging(&browser_id);
     }
     Ok(())
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn cmd_browser_agent_set_settings<R: tauri::Runtime>(
     webview: tauri::Webview<R>,
@@ -1451,7 +1873,7 @@ pub async fn cmd_browser_agent_set_settings<R: tauri::Runtime>(
 }
 
 /// Test seam: a fresh agent controller takes the tab's lease; refused once the user reclaimed it.
-#[cfg(test)]
+#[cfg(all(test, feature = "desktop"))]
 pub(crate) fn lease_tab_for_test(browser_id: &str) -> Result<Option<u64>, AuthorityError> {
     let mut service = SERVICE.lock();
     service
@@ -1461,27 +1883,32 @@ pub(crate) fn lease_tab_for_test(browser_id: &str) -> Result<Option<u64>, Author
 }
 
 /// Test seam: the epoch of the agent lease currently held on a tab, if any.
-#[cfg(test)]
+#[cfg(all(test, feature = "desktop"))]
 pub(crate) fn tab_lease_epoch_for_test(browser_id: &str) -> Option<u64> {
     SERVICE.lock().state.lease_epoch(browser_id)
 }
 
 /// Test seam: runs `f` on the process-wide registry (marked loaded, so a later admission
 /// does not replace it with the empty test store).
-#[cfg(all(
-    test,
-    any(target_os = "windows", target_os = "macos", target_os = "linux")
-))]
+#[cfg(test)]
 pub(crate) fn with_state_for_test<T>(f: impl FnOnce(&mut AuthorityState) -> T) -> T {
     let mut service = SERVICE.lock();
     service.loaded = true;
     f(&mut service.state)
 }
 
+/// Test seam: runs `f` on the process-wide settings (marked loaded).
+#[cfg(test)]
+pub(crate) fn with_settings_for_test<T>(f: impl FnOnce(&mut AgentSettings) -> T) -> T {
+    let mut service = SERVICE.lock();
+    service.loaded = true;
+    f(&mut service.settings)
+}
+
 /// F6 fail-closed guard for broker-originated fills: block when any controller holds eval on the
 /// origin, because eval can read filled values back from page world. Terminal-agent fills have no
 /// browser-agent controller identity, so the check is origin-wide and fail-closed on parse errors.
-pub(crate) fn origin_has_eval_grant(origin: &str) -> bool {
+pub fn origin_has_eval_grant(origin: &str) -> bool {
     let service = SERVICE.lock();
     service.state.any_eval_grant_on_origin(origin)
 }
@@ -1491,6 +1918,7 @@ pub(crate) fn origin_has_eval_grant(origin: &str) -> bool {
 /// admission captured.
 #[cfg(all(
     test,
+    feature = "desktop",
     any(target_os = "windows", target_os = "macos", target_os = "linux")
 ))]
 pub(crate) fn admitted_act_fence_for_test(browser_id: &str) -> (ControllerId, ActFence) {
@@ -1559,19 +1987,8 @@ pub async fn execute_read<R: tauri::Runtime>(
     max_chars: Option<u32>,
 ) -> Result<crate::ipc::browser_cli::BrowserCliResponse, IpcError> {
     recheck_act(browser_id)?;
-    if let Ok(controller) = ADMITTED_CONTROLLER.try_with(|id| *id) {
-        let state = manager.get_state(browser_id)?;
-        let service = SERVICE.lock();
-        if !service
-            .state
-            .has_grant(&controller, &state.url, GrantScope::Read)
-        {
-            return Err(IpcError::from(AuthorityError::Forbidden {
-                tool: Some(ToolId::Read),
-                reason: "no grant for this tab's origin and scope; request one and have the desktop user approve it",
-            }));
-        }
-    }
+    let state = manager.get_state(browser_id)?;
+    recheck_read_grant(&state.url)?;
     crate::ipc::browser_cli::browser_read_content(app, manager, browser_id, format, max_chars).await
 }
 
@@ -1753,6 +2170,7 @@ mod tests {
         assert_eq!(state.lease_holder("tab", now), None);
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn a_self_revoke_sweeps_the_staging_of_every_tab_it_held() {
         // `revoke` drops the leases, so the tab list has to be read *before* it or the staged
@@ -2189,6 +2607,9 @@ mod tests {
     fn an_older_registry_snapshot_never_replaces_a_newer_one() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("browser").join("agent-authority.json");
+        let lock = AuthorityFileLock::try_acquire(&path)
+            .unwrap()
+            .expect("lock free");
         let written = parking_lot::Mutex::new(0);
         let newer = PersistedFile {
             settings: AgentSettings {
@@ -2202,16 +2623,135 @@ mod tests {
             },
             ..PersistedFile::default()
         };
-        write_registry_file(&path, 2, &written, &newer).unwrap();
-        write_registry_file(&path, 1, &written, &older).unwrap();
+        write_registry_file(&lock, 2, &written, &newer).unwrap();
+        write_registry_file(&lock, 1, &written, &older).unwrap();
         let on_disk = load_registry_file(&path).unwrap();
         assert!(
             !on_disk.settings.require_pairing,
             "snapshot 2 stays on disk"
         );
         assert_eq!(*written.lock(), 2);
-        write_registry_file(&path, 3, &written, &older).unwrap();
+        write_registry_file(&lock, 3, &written, &older).unwrap();
         assert!(load_registry_file(&path).unwrap().settings.require_pairing);
+    }
+
+    #[test]
+    fn authority_file_lock_hands_over_between_daemon_and_desktop_preserving_controllers_and_grants()
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let now = Instant::now();
+
+        // 1. Daemon starts alone and acquires single-writer authority.
+        let mut daemon = AuthorityOwner::new(temp.path());
+        assert!(daemon.try_acquire_and_load().unwrap());
+        assert!(daemon.holds_lock());
+        assert!(daemon.lock_path().exists());
+
+        // Daemon pairs controller A with a persistent read grant.
+        let controller_a = ControllerId::generate();
+        let pairing_a = daemon
+            .state_mut()
+            .unwrap()
+            .request_pairing(controller_a, "daemon-agent", SECRET, now)
+            .unwrap();
+        daemon
+            .state_mut()
+            .unwrap()
+            .resolve(pairing_a, ApprovalResolution::ApprovePersistent, now)
+            .unwrap();
+        let grant_a = daemon
+            .state_mut()
+            .unwrap()
+            .request_origin_grant(controller_a, GRANTED, &[GrantScope::Read], now)
+            .unwrap();
+        daemon
+            .state_mut()
+            .unwrap()
+            .resolve(grant_a, ApprovalResolution::ApprovePersistent, now)
+            .unwrap();
+        daemon.flush().unwrap();
+
+        // 2. While daemon holds the lock, desktop cannot steal write authority.
+        let mut desktop = AuthorityOwner::new(temp.path());
+        assert!(!desktop.try_acquire_and_load().unwrap());
+        assert!(!desktop.holds_lock());
+        assert_eq!(
+            desktop.state_mut().unwrap_err().code,
+            IpcErrorCode::WriterAlreadyActive
+        );
+        assert_eq!(
+            desktop.flush().unwrap_err().code,
+            IpcErrorCode::WriterAlreadyActive
+        );
+
+        // 3. Desktop attaches: daemon flushes and hands over the file lock.
+        daemon.release_for_handover().unwrap();
+        assert!(!daemon.holds_lock());
+
+        assert!(desktop.try_acquire_and_load().unwrap());
+        assert!(desktop.holds_lock());
+        assert!(
+            desktop
+                .state()
+                .authenticate(&controller_a.to_string(), SECRET)
+                .is_ok(),
+            "desktop sees daemon's paired controller"
+        );
+        assert!(desktop
+            .state()
+            .has_grant(&controller_a, GRANTED, GrantScope::Read));
+
+        // Desktop pairs controller B with a persistent interact grant and updates settings.
+        let controller_b = ControllerId::generate();
+        let pairing_b = desktop
+            .state_mut()
+            .unwrap()
+            .request_pairing(controller_b, "desktop-agent", SECRET, now)
+            .unwrap();
+        desktop
+            .state_mut()
+            .unwrap()
+            .resolve(pairing_b, ApprovalResolution::ApprovePersistent, now)
+            .unwrap();
+        let grant_b = desktop
+            .state_mut()
+            .unwrap()
+            .request_origin_grant(
+                controller_b,
+                "https://desktop.test",
+                &[GrantScope::Read, GrantScope::Interact],
+                now,
+            )
+            .unwrap();
+        desktop
+            .state_mut()
+            .unwrap()
+            .resolve(grant_b, ApprovalResolution::ApprovePersistent, now)
+            .unwrap();
+        desktop.flush().unwrap();
+
+        // 4. Desktop detaches: releases lock; daemon reacquires and reloads both controllers.
+        desktop.release_for_handover().unwrap();
+        assert!(!desktop.holds_lock());
+
+        assert!(daemon.try_acquire_and_load().unwrap());
+        assert!(daemon.holds_lock());
+        assert!(daemon
+            .state()
+            .authenticate(&controller_a.to_string(), SECRET)
+            .is_ok());
+        assert!(daemon
+            .state()
+            .authenticate(&controller_b.to_string(), SECRET)
+            .is_ok());
+        assert!(daemon
+            .state()
+            .has_grant(&controller_a, GRANTED, GrantScope::Read));
+        assert!(daemon.state().has_grant(
+            &controller_b,
+            "https://desktop.test/app",
+            GrantScope::Interact
+        ));
     }
 
     #[test]

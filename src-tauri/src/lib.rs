@@ -4711,6 +4711,7 @@ fn handle_run_event<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>, event: 
         }
     }
     if let tauri::RunEvent::Exit = event {
+        crate::browser::agent::service::release_authority_sync();
         if let Some(watchdog) = app_handle.try_state::<crate::watchdog::WatchdogHandle>() {
             watchdog.stop();
         }

@@ -638,9 +638,13 @@ impl DaemonServer {
         let remote_handle_for_handover: Arc<
             Mutex<Option<crate::remote::server::RemoteServerHandle>>,
         > = Arc::new(Mutex::new(None));
+        let browser_agent_server: Arc<
+            Mutex<Option<crate::ipc::browser_cli::BrowserCliServerHandle>>,
+        > = Arc::new(Mutex::new(None));
         {
             let remote_state_cb = Arc::clone(&remote_state);
             let remote_handle_cb = Arc::clone(&remote_handle_for_handover);
+            let browser_agent_cb = Arc::clone(&browser_agent_server);
             let machine_events_cb = Arc::clone(&session_service.workspace_service.machine_events);
             handover_manager.on_commit(move || {
                 tracing::info!("Handover committed: tearing down legacy Remote Gateway listener and clearing active selection");
@@ -648,6 +652,10 @@ impl DaemonServer {
                 if let Some(handle) = prev_handle {
                     handle.stop();
                 }
+                if let Some(handle) = browser_agent_cb.lock().take() {
+                    handle.stop();
+                }
+                crate::browser::agent::service::release_authority_sync();
                 // stop() ends the listener, not sockets it already upgraded: close the events
                 // streams so paired holders reconnect to the successor.
                 machine_events_cb.retire();
@@ -692,6 +700,7 @@ impl DaemonServer {
             test_pane_pids: Mutex::new(std::collections::HashSet::new()),
             protocol_reporters,
             vault,
+            browser_agent_server,
         }
     }
 

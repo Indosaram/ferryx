@@ -215,6 +215,9 @@ pub struct DaemonServer {
     /// In-process keyferryx broker. The daemon owns its writer lock for its whole lifetime, and
     /// releases it at handover so exactly one generation ever writes the vault.
     pub(crate) vault: Arc<crate::vault::VaultBrokerSlot>,
+    /// Local browser agent endpoint (`browser-daemon.sock` / `browser-daemon.port`) serving
+    /// headless browser automation when no desktop app is attached.
+    browser_agent_server: Arc<Mutex<Option<crate::ipc::browser_cli::BrowserCliServerHandle>>>,
 }
 
 #[cfg(test)]

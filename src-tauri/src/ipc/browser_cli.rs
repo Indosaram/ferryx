@@ -884,7 +884,7 @@ fn clamp_wait_timeout_ms(timeout_ms: u64) -> u64 {
 }
 
 #[cfg(feature = "desktop")]
-fn clamp_cli_wait_condition(condition: BrowserWaitCondition) -> BrowserWaitCondition {
+pub(crate) fn clamp_cli_wait_condition(condition: BrowserWaitCondition) -> BrowserWaitCondition {
     match condition {
         BrowserWaitCondition::WithTimeout { inner, timeout_ms } => {
             BrowserWaitCondition::WithTimeout {
@@ -1740,6 +1740,16 @@ fn token_path_for(endpoint_path: &Path) -> PathBuf {
     })
 }
 
+/// Token file sitting beside a given browser CLI endpoint path.
+pub fn browser_cli_endpoint_token_path(endpoint_path: &Path) -> PathBuf {
+    token_path_for(endpoint_path)
+}
+
+/// Lock file sitting beside a given browser CLI endpoint path.
+pub fn browser_cli_endpoint_lock_path(endpoint_path: &Path) -> PathBuf {
+    endpoint_lock_path(endpoint_path)
+}
+
 fn generate_browser_cli_token() -> String {
     use rand::RngCore;
     let mut bytes = [0u8; BROWSER_CLI_TOKEN_BYTES];
@@ -2025,7 +2035,6 @@ async fn close_cli_browser_session<R: tauri::Runtime>(
 }
 
 /// Builds the error response for an IPC failure, keeping its code, message and details.
-#[cfg(feature = "desktop")]
 fn error_response(error: IpcError) -> BrowserCliResponse {
     BrowserCliResponse::Error {
         code: ipc_error_code_string(error.code),
@@ -2067,6 +2076,61 @@ pub fn browser_cli_socket_path() -> PathBuf {
 #[cfg(not(unix))]
 pub fn browser_cli_socket_path() -> PathBuf {
     crate::daemon::server::get_runtime_dir().join("browser.port")
+}
+
+/// Local endpoint served by the Ferryx daemon when no desktop app is attached (or alongside the
+/// desktop endpoint without competing for its socket lock). Clients resolve desktop first, daemon
+/// second.
+#[cfg(unix)]
+pub fn daemon_browser_cli_socket_path() -> PathBuf {
+    crate::daemon::server::get_runtime_dir().join("browser-daemon.sock")
+}
+
+#[cfg(not(unix))]
+pub fn daemon_browser_cli_socket_path() -> PathBuf {
+    crate::daemon::server::get_runtime_dir().join("browser-daemon.port")
+}
+
+/// Which local browser agent endpoint answered a client connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedBrowserEndpoint {
+    Desktop,
+    Daemon,
+}
+
+/// Handle to a managed browser agent endpoint server started via
+/// [`start_browser_agent_server_at_path_managed`]. Calling [`Self::stop`] or dropping the handle
+/// ends the accept loop, cleans up the endpoint files, and releases the endpoint lock.
+pub struct BrowserCliServerHandle {
+    stop_tx: tokio::sync::watch::Sender<bool>,
+    endpoint_path: PathBuf,
+}
+
+impl BrowserCliServerHandle {
+    pub fn endpoint_path(&self) -> &Path {
+        &self.endpoint_path
+    }
+
+    pub fn stop(&self) {
+        let _ = self.stop_tx.send(true);
+    }
+}
+
+impl Drop for BrowserCliServerHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn spawn_server_task(future: impl std::future::Future<Output = ()> + Send + 'static) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(ferryx_foundation::task::boxed(future));
+    } else {
+        #[cfg(feature = "desktop")]
+        tauri::async_runtime::spawn(ferryx_foundation::task::boxed(future));
+        #[cfg(not(feature = "desktop"))]
+        panic!("browser agent server requires an active Tokio runtime");
+    }
 }
 
 /// Outcome of starting the browser CLI endpoint. Several GUIs share one runtime directory, so
@@ -2176,21 +2240,39 @@ pub fn read_port_from_file(path: &Path) -> Result<u16, BrowserError> {
     Ok(port)
 }
 
-#[cfg(feature = "desktop")]
+/// Serves the local browser agent protocol on `endpoint_path` backed by `host`, returning a
+/// [`BrowserCliServerHandle`] that stops the listener cleanly when requested or dropped.
+/// Works in both desktop and headless/no-desktop daemon builds.
 #[cfg(unix)]
-pub fn start_browser_cli_server<R: tauri::Runtime>(
-    app: AppHandle<R>,
-    manager: Arc<BrowserManager>,
-) -> Result<BrowserCliServerStart, BrowserError> {
-    start_browser_cli_server_at_path(app, manager, &browser_cli_socket_path())
+pub fn start_browser_agent_server_at_path_managed(
+    host: Arc<dyn crate::browser::agent::BrowserAgentHost>,
+    socket_path: &Path,
+) -> Result<(BrowserCliServerStart, Option<BrowserCliServerHandle>), BrowserError> {
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let started = start_browser_agent_server_unix(host, socket_path, Some(stop_rx))?;
+    let handle = match started {
+        BrowserCliServerStart::Serving => Some(BrowserCliServerHandle {
+            stop_tx,
+            endpoint_path: socket_path.to_path_buf(),
+        }),
+        BrowserCliServerStart::ServedByPeer => None,
+    };
+    Ok((started, handle))
 }
 
-#[cfg(feature = "desktop")]
 #[cfg(unix)]
-fn start_browser_cli_server_at_path<R: tauri::Runtime>(
-    app: AppHandle<R>,
-    manager: Arc<BrowserManager>,
+pub fn start_browser_agent_server_at_path(
+    host: Arc<dyn crate::browser::agent::BrowserAgentHost>,
     socket_path: &Path,
+) -> Result<BrowserCliServerStart, BrowserError> {
+    start_browser_agent_server_unix(host, socket_path, None)
+}
+
+#[cfg(unix)]
+fn start_browser_agent_server_unix(
+    host: Arc<dyn crate::browser::agent::BrowserAgentHost>,
+    socket_path: &Path,
+    stop_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<BrowserCliServerStart, BrowserError> {
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     use std::os::unix::net::UnixListener;
@@ -2227,18 +2309,21 @@ fn start_browser_cli_server_at_path<R: tauri::Runtime>(
     fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))
         .map_err(|error| BrowserError::Internal(error.to_string()))?;
     let token = Arc::new(generate_browser_cli_token());
-    write_token_file(&token_path_for(socket_path), token.as_str())?;
-    // Publish this process's identity so the daemon can verify the peer it talks to before it
-    // sends a broker-authorized fill. A daemon that cannot read this record still verifies a GUI
-    // running the same image; a published record also covers a staged or relocated GUI. Publishing
-    // is never allowed to break the endpoint: the daemon fails closed without a verified peer.
-    #[cfg(unix)]
-    if let Err(error) = crate::vault::browser_fill_proxy::peer::publish_endpoint_record(socket_path)
-    {
-        tracing::warn!(%error, "browser CLI could not publish its identity beside the endpoint");
+    let token_path = token_path_for(socket_path);
+    write_token_file(&token_path, token.as_str())?;
+    // Publish desktop GUI identity so the daemon can verify the peer before sending a
+    // broker-authorized fill. Headless daemon endpoints never publish GUI identity.
+    if !host.is_headless() {
+        if let Err(error) =
+            crate::vault::browser_fill_proxy::peer::publish_endpoint_record(socket_path)
+        {
+            tracing::warn!(%error, "browser CLI could not publish its identity beside the endpoint");
+        }
     }
 
-    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
+    let managed = stop_rx.is_some();
+    let cleanup_socket = socket_path.to_path_buf();
+    spawn_server_task(async move {
         // Held for as long as this listener serves: releasing it is what allows a later
         // start to replace the endpoint.
         let _endpoint_lock = endpoint_lock;
@@ -2250,50 +2335,68 @@ fn start_browser_cli_server_at_path<R: tauri::Runtime>(
             }
         };
         let listener = &listener;
-        serve_accept_loop(
+        serve_accept_loop_until(
             move || async move { listener.accept().await.map(|(stream, _)| stream) },
             move |stream| {
-                let app = app.clone();
-                let manager = Arc::clone(&manager);
+                let host = Arc::clone(&host);
                 let token = Arc::clone(&token);
-                tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
-                    let daemon_peer = daemon_peer_verified(&stream).await;
+                spawn_server_task(async move {
+                    let daemon_peer = if host.is_headless() {
+                        false
+                    } else {
+                        daemon_peer_verified(&stream).await
+                    };
                     log_connection_result(
-                        handle_connection(stream, app, manager, token, daemon_peer).await,
+                        handle_host_connection(stream, host, token, daemon_peer).await,
                     );
-                }));
+                });
             },
+            stop_rx,
         )
         .await;
-    }));
+        if managed {
+            let _ = crate::ipc::run_blocking(move || {
+                let _ = fs::remove_file(&cleanup_socket);
+                let _ = fs::remove_file(&token_path);
+                Ok::<_, IpcError>(())
+            })
+            .await;
+        }
+        drop(_endpoint_lock);
+    });
     Ok(BrowserCliServerStart::Serving)
 }
 
-#[cfg(feature = "desktop")]
 #[cfg(not(unix))]
-pub fn start_browser_cli_server<R: tauri::Runtime>(
-    app: AppHandle<R>,
-    manager: Arc<BrowserManager>,
-) -> Result<BrowserCliServerStart, BrowserError> {
-    start_browser_cli_server_at_path(app, manager, &browser_cli_socket_path())
-}
-
-/// Test seam: serves the browser CLI endpoint at `path` (a socket on Unix, a port file elsewhere).
-#[cfg(all(test, feature = "desktop"))]
-pub(crate) fn start_browser_cli_server_for_test<R: tauri::Runtime>(
-    app: AppHandle<R>,
-    manager: Arc<BrowserManager>,
-    path: &Path,
-) -> Result<BrowserCliServerStart, BrowserError> {
-    start_browser_cli_server_at_path(app, manager, path)
-}
-
-#[cfg(feature = "desktop")]
-#[cfg(not(unix))]
-fn start_browser_cli_server_at_path<R: tauri::Runtime>(
-    app: AppHandle<R>,
-    manager: Arc<BrowserManager>,
+pub fn start_browser_agent_server_at_path_managed(
+    host: Arc<dyn crate::browser::agent::BrowserAgentHost>,
     port_path: &Path,
+) -> Result<(BrowserCliServerStart, Option<BrowserCliServerHandle>), BrowserError> {
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let started = start_browser_agent_server_tcp(host, port_path, Some(stop_rx))?;
+    let handle = match started {
+        BrowserCliServerStart::Serving => Some(BrowserCliServerHandle {
+            stop_tx,
+            endpoint_path: port_path.to_path_buf(),
+        }),
+        BrowserCliServerStart::ServedByPeer => None,
+    };
+    Ok((started, handle))
+}
+
+#[cfg(not(unix))]
+pub fn start_browser_agent_server_at_path(
+    host: Arc<dyn crate::browser::agent::BrowserAgentHost>,
+    port_path: &Path,
+) -> Result<BrowserCliServerStart, BrowserError> {
+    start_browser_agent_server_tcp(host, port_path, None)
+}
+
+#[cfg(not(unix))]
+fn start_browser_agent_server_tcp(
+    host: Arc<dyn crate::browser::agent::BrowserAgentHost>,
+    port_path: &Path,
+    stop_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<BrowserCliServerStart, BrowserError> {
     use std::net::TcpListener;
 
@@ -2322,19 +2425,24 @@ fn start_browser_cli_server_at_path<R: tauri::Runtime>(
 
     write_port_file(port_path, port)?;
     let token = Arc::new(generate_browser_cli_token());
-    write_token_file(&token_path_for(port_path), token.as_str())?;
+    let token_path = token_path_for(port_path);
+    write_token_file(&token_path, token.as_str())?;
 
+    let managed = stop_rx.is_some();
+    let cleanup_port = port_path.to_path_buf();
     #[cfg(windows)]
     let record_path = port_path.to_path_buf();
-    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
+    spawn_server_task(async move {
         #[cfg(windows)]
-        if let Err(error) = crate::ipc::run_blocking(move || {
-            crate::vault::browser_fill_proxy::peer::publish_endpoint_record(&record_path)
-                .map_err(|error| IpcError::new(IpcErrorCode::InternalError, error))
-        })
-        .await
-        {
-            tracing::warn!(%error, "Failed to publish browser CLI GUI identity");
+        if !host.is_headless() {
+            if let Err(error) = crate::ipc::run_blocking(move || {
+                crate::vault::browser_fill_proxy::peer::publish_endpoint_record(&record_path)
+                    .map_err(|error| IpcError::new(IpcErrorCode::InternalError, error))
+            })
+            .await
+            {
+                tracing::warn!(%error, "Failed to publish browser CLI GUI identity");
+            }
         }
         // Held for as long as this listener serves: releasing it is what allows a later
         // start to replace the endpoint.
@@ -2347,53 +2455,142 @@ fn start_browser_cli_server_at_path<R: tauri::Runtime>(
             }
         };
         let listener = &listener;
-        serve_accept_loop(
+        serve_accept_loop_until(
             move || async move { listener.accept().await.map(|(stream, _)| stream) },
             move |stream| {
-                let app = app.clone();
-                let manager = Arc::clone(&manager);
+                let host = Arc::clone(&host);
                 let token = Arc::clone(&token);
-                tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
-                    let daemon_peer = daemon_peer_verified(&stream).await;
+                spawn_server_task(async move {
+                    let daemon_peer = if host.is_headless() {
+                        false
+                    } else {
+                        daemon_peer_verified(&stream).await
+                    };
                     log_connection_result(
-                        handle_connection(stream, app, manager, token, daemon_peer).await,
+                        handle_host_connection(stream, host, token, daemon_peer).await,
                     );
-                }));
+                });
             },
+            stop_rx,
         )
         .await;
-    }));
+        if managed {
+            let _ = crate::ipc::run_blocking(move || {
+                let _ = fs::remove_file(&cleanup_port);
+                let _ = fs::remove_file(&token_path);
+                Ok::<_, IpcError>(())
+            })
+            .await;
+        }
+        drop(_endpoint_lock);
+    });
     Ok(BrowserCliServerStart::Serving)
+}
+
+#[cfg(feature = "desktop")]
+pub fn start_browser_cli_server<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: Arc<BrowserManager>,
+) -> Result<BrowserCliServerStart, BrowserError> {
+    let host = Arc::new(crate::browser::agent::DesktopBrowserAgentHost::new(
+        app, manager,
+    ));
+    let data_dir = crate::browser::agent::BrowserAgentHost::data_dir(host.as_ref());
+    let started = start_browser_agent_server_at_path(
+        Arc::clone(&host) as Arc<dyn crate::browser::agent::BrowserAgentHost>,
+        &browser_cli_socket_path(),
+    )?;
+    if started == BrowserCliServerStart::Serving {
+        // Claim single-writer ownership of `<data>/browser/agent-authority.json` (waiting briefly
+        // for a running daemon to hand over its lock once the desktop stream attaches).
+        spawn_server_task(async move {
+            if let Err(error) = crate::browser::agent::service::reacquire_authority(
+                data_dir.as_deref(),
+                crate::browser::agent::service::AUTHORITY_HANDOVER_TIMEOUT,
+            )
+            .await
+            {
+                tracing::warn!(%error, "desktop browser agent authority acquisition failed");
+            }
+        });
+    }
+    Ok(started)
+}
+
+/// Test seam: serves the browser CLI endpoint at `path` (a socket on Unix, a port file elsewhere).
+#[cfg(all(test, feature = "desktop"))]
+pub(crate) fn start_browser_cli_server_for_test<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: Arc<BrowserManager>,
+    path: &Path,
+) -> Result<BrowserCliServerStart, BrowserError> {
+    start_browser_cli_server_at_path(app, manager, path)
+}
+
+#[cfg(feature = "desktop")]
+fn start_browser_cli_server_at_path<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: Arc<BrowserManager>,
+    endpoint_path: &Path,
+) -> Result<BrowserCliServerStart, BrowserError> {
+    let host: Arc<dyn crate::browser::agent::BrowserAgentHost> =
+        Arc::new(crate::browser::agent::DesktopBrowserAgentHost::new(
+            app, manager,
+        ));
+    start_browser_agent_server_at_path(host, endpoint_path)
 }
 
 /// Pause after a failed `accept` before retrying. Errors such as EMFILE or ECONNABORTED are
 /// transient, so the listener keeps serving instead of ending for good.
-#[cfg(feature = "desktop")]
 const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Accepts connections until the task is dropped. A failed accept is logged and retried
 /// after a short pause, never ending the listener.
-#[cfg(feature = "desktop")]
-async fn serve_accept_loop<S, F, Fut>(mut accept: F, mut on_connection: impl FnMut(S))
+#[cfg(test)]
+async fn serve_accept_loop<S, F, Fut>(accept: F, on_connection: impl FnMut(S))
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = std::io::Result<S>>,
 {
+    serve_accept_loop_until(accept, on_connection, None).await;
+}
+
+async fn serve_accept_loop_until<S, F, Fut>(
+    mut accept: F,
+    mut on_connection: impl FnMut(S),
+    mut stop_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<S>>,
+{
     loop {
-        match accept().await {
-            Ok(stream) => on_connection(stream),
-            Err(error) => accept_error_backoff(&error).await,
+        tokio::select! {
+            biased;
+            _ = wait_server_stopped(&mut stop_rx) => break,
+            result = accept() => match result {
+                Ok(stream) => on_connection(stream),
+                Err(error) => accept_error_backoff(&error).await,
+            }
         }
     }
 }
 
-#[cfg(feature = "desktop")]
+async fn wait_server_stopped(stop_rx: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    match stop_rx {
+        Some(rx) => {
+            if rx.wait_for(|&stopped| stopped).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
 async fn accept_error_backoff(error: &std::io::Error) {
     tracing::warn!(%error, "browser CLI accept failed; retrying");
     tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
 }
 
-#[cfg(feature = "desktop")]
 fn log_connection_result(result: Result<(), BrowserError>) {
     if let Err(error) = result {
         tracing::debug!(%error, "browser CLI connection ended with an error");
@@ -2407,7 +2604,6 @@ const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
 /// How long the server waits for a connection's request line before closing it, so idle
 /// peers cannot pin connection tasks and buffers.
-#[cfg(feature = "desktop")]
 const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Upper bound for one CLI response line read by the client.
@@ -2466,7 +2662,9 @@ async fn read_limited_line<R: tokio::io::AsyncRead + Unpin>(
 ///
 /// Classification is by variant only: message text can carry page-controlled
 /// strings and must never choose the IPC code.
-fn remote_browser_error_to_ipc(e: crate::remote::browser_backend::RemoteBrowserError) -> IpcError {
+pub(crate) fn remote_browser_error_to_ipc(
+    e: crate::remote::browser_backend::RemoteBrowserError,
+) -> IpcError {
     use crate::remote::browser_backend::RemoteBrowserError;
     match e {
         RemoteBrowserError::TargetNotFound(msg) => {
@@ -2539,7 +2737,6 @@ fn ipc_error_code_string(code: IpcErrorCode) -> String {
 
 /// Requests only the daemon may send: they are refused by `classify_cli` for every other caller
 /// and reach execution only when the connection was verified as the daemon itself.
-#[cfg(feature = "desktop")]
 fn is_daemon_internal(request: &BrowserCliRequest) -> bool {
     matches!(
         request,
@@ -2551,7 +2748,7 @@ fn is_daemon_internal(request: &BrowserCliRequest) -> bool {
 /// runtime: the same uid, and the pid and start time `owner.json` records. The daemon is the only
 /// process that can be that pid, and `SO_PEERCRED`/`LOCAL_PEERPID` cannot be spoofed by a client.
 /// Anything that cannot be checked refuses.
-#[cfg(all(feature = "desktop", unix))]
+#[cfg(unix)]
 async fn daemon_peer_verified(stream: &tokio::net::UnixStream) -> bool {
     use crate::daemon::owner_admission::{
         process_start_time, read_record, AdmissionPaths, OwnerRecord,
@@ -2588,7 +2785,7 @@ async fn daemon_peer_verified(stream: &tokio::net::UnixStream) -> bool {
     matches!(recorded, Some((recorded_pid, start, Some(live))) if recorded_pid == pid && live == start)
 }
 
-#[cfg(all(feature = "desktop", windows))]
+#[cfg(windows)]
 async fn daemon_peer_verified(stream: &tokio::net::TcpStream) -> bool {
     use crate::daemon::owner_admission::{read_record, AdmissionPaths, OwnerRecord};
     use crate::vault::browser_fill_proxy::peer;
@@ -2615,7 +2812,7 @@ async fn daemon_peer_verified(stream: &tokio::net::TcpStream) -> bool {
     .unwrap_or(false)
 }
 
-#[cfg(all(feature = "desktop", not(any(unix, windows))))]
+#[cfg(not(any(unix, windows)))]
 async fn daemon_peer_verified(_stream: &tokio::net::TcpStream) -> bool {
     // No kernel endpoint attribution is implemented on this platform.
     false
@@ -2641,9 +2838,8 @@ async fn peer_gone<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) {
 /// tells the authority it departed.
 ///
 /// [`AgentRequest::Presence`]: crate::browser::agent::wire::AgentRequest::Presence
-#[cfg(feature = "desktop")]
-async fn serve_agent_presence<R, W, Rt>(
-    app: &AppHandle<Rt>,
+async fn serve_agent_presence<R, W>(
+    host: Arc<dyn crate::browser::agent::BrowserAgentHost>,
     auth: Option<&ControllerAuth>,
     reader: &mut R,
     mut writer: W,
@@ -2651,13 +2847,12 @@ async fn serve_agent_presence<R, W, Rt>(
 where
     R: tokio::io::AsyncBufRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
-    Rt: tauri::Runtime,
 {
     use crate::browser::agent::wire::AgentResponse;
     use tokio::io::AsyncWriteExt;
 
     let attended = match auth {
-        Some(auth) => crate::browser::agent::service::attend(auth).await,
+        Some(auth) => crate::browser::agent::service::attend(host.as_ref(), auth).await,
         None => Err(IpcError::from(
             crate::browser::agent::AuthorityError::PairingRequired,
         )),
@@ -2678,23 +2873,22 @@ where
         if written.is_ok() {
             peer_gone(reader).await;
         }
-        crate::browser::agent::service::depart(app, controller);
+        crate::browser::agent::service::depart(host, controller);
     }
     written.map_err(|error| BrowserError::Internal(error.to_string()))
 }
 
-/// Serves one accepted browser CLI connection. `daemon_peer` is the accept path's verdict from
-/// [`daemon_peer_verified`]; only a connection it verified may reach the daemon-internal requests.
-#[cfg(feature = "desktop")]
-async fn handle_connection<S, R: tauri::Runtime>(
+/// Serves one accepted browser CLI connection backed by `host` (desktop GUI or headless daemon).
+/// `daemon_peer` is the accept path's verdict from [`daemon_peer_verified`]; only a desktop-host
+/// connection verified as the daemon may reach daemon-internal broker requests.
+async fn handle_host_connection<S>(
     stream: S,
-    app: AppHandle<R>,
-    manager: Arc<BrowserManager>,
+    host: Arc<dyn crate::browser::agent::BrowserAgentHost>,
     expected_token: Arc<String>,
     daemon_peer: bool,
 ) -> Result<(), BrowserError>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
     use tokio::io::AsyncWriteExt;
 
@@ -2751,7 +2945,7 @@ where
                 use crate::browser::agent::wire::AgentRequest;
                 let response = match agent {
                     AgentRequest::Presence => {
-                        return serve_agent_presence(&app, auth.as_ref(), &mut reader, writer)
+                        return serve_agent_presence(host, auth.as_ref(), &mut reader, writer)
                             .await;
                     }
                     // A requester that disconnects while waiting will never read the answer:
@@ -2761,14 +2955,21 @@ where
                             approval_id: approval_id.clone(),
                         };
                         tokio::select! {
-                            response = crate::browser::agent::wire::execute(&app, auth.as_ref(), request) => response,
+                            response = crate::browser::agent::wire::execute(Arc::clone(&host), auth.as_ref(), request) => response,
                             () = peer_gone(&mut reader) => {
-                                crate::browser::agent::service::withdraw_approval(&app, &approval_id);
+                                crate::browser::agent::service::withdraw_approval(host.as_ref(), &approval_id);
                                 return Ok(());
                             }
                         }
                     }
-                    other => crate::browser::agent::wire::execute(&app, auth.as_ref(), other).await,
+                    other => {
+                        crate::browser::agent::wire::execute(
+                            Arc::clone(&host),
+                            auth.as_ref(),
+                            other,
+                        )
+                        .await
+                    }
                 };
                 let mut text = serde_json::to_string(&response)
                     .map_err(|error| BrowserError::Internal(error.to_string()))?;
@@ -2789,12 +2990,16 @@ where
                     // Every request goes through admission, including the daemon-internal broker
                     // fill. `classify_cli` refuses `VaultBrokerFill`/`VaultTabOrigin` for every
                     // caller, so they pass only when this connection is the kernel-attested
-                    // daemon (`daemon_peer`), never because a token holder asked for one.
-                    let admission = if daemon_peer && is_daemon_internal(&envelope.request) {
+                    // daemon (`daemon_peer`) talking to the desktop host, never on the daemon
+                    // endpoint and never because a token holder asked for one.
+                    let admission = if daemon_peer
+                        && !host.is_headless()
+                        && is_daemon_internal(&envelope.request)
+                    {
                         crate::browser::agent::service::Admission::Allowed(Default::default())
                     } else {
                         crate::browser::agent::service::admit_cli(
-                            &manager,
+                            host.as_ref(),
                             auth.as_ref(),
                             &envelope.request,
                         )
@@ -2815,17 +3020,17 @@ where
                             // ends one: the app chrome shows which tabs are being acted on.
                             let acting = admitted.controller.is_some();
                             if acting {
-                                agent::announce_lease_changes(&app);
+                                agent::announce_lease_changes(Arc::clone(&host));
                             }
                             let spent = admitted.spent;
                             let execute = async {
                                 match admitted.fence {
                                     Some(fence) => {
                                         agent::ACT_FENCE
-                                            .scope(fence, execute_request(&app, &manager, request))
+                                            .scope(fence, host.run_tool(request))
                                             .await
                                     }
-                                    None => execute_request(&app, &manager, request).await,
+                                    None => host.run_tool(request).await,
                                 }
                             };
                             // A request that reaches into an embedded frame checks that frame's
@@ -2838,9 +3043,9 @@ where
                             };
                             agent::settle_spent_capability(spent, &response);
                             if acting {
-                                agent::announce_lease_changes(&app);
+                                agent::announce_lease_changes(Arc::clone(&host));
                             }
-                            agent::filter_response(admitted.listing, &manager, response)
+                            agent::filter_response(admitted.listing, host.as_ref(), response)
                         }
                     }
                 }
@@ -2883,22 +3088,41 @@ where
         .map_err(|error| BrowserError::Internal(error.to_string()))?;
 
     if is_remote_attach && matches!(response, BrowserCliResponse::RemoteAttached { .. }) {
-        return run_framed_ipc_loop(&mut reader, &mut writer, &app, &manager).await;
+        return host.run_framed_ipc(&mut reader, &mut writer).await;
     }
 
     Ok(())
 }
 
+/// Desktop compatibility wrapper around [`handle_host_connection`] used by desktop tests.
+#[cfg(all(test, feature = "desktop"))]
+async fn handle_connection<S, R: tauri::Runtime>(
+    stream: S,
+    app: AppHandle<R>,
+    manager: Arc<BrowserManager>,
+    expected_token: Arc<String>,
+    daemon_peer: bool,
+) -> Result<(), BrowserError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    let host: Arc<dyn crate::browser::agent::BrowserAgentHost> =
+        Arc::new(crate::browser::agent::DesktopBrowserAgentHost::new(
+            app, manager,
+        ));
+    handle_host_connection(stream, host, expected_token, daemon_peer).await
+}
+
 #[cfg(feature = "desktop")]
-async fn run_framed_ipc_loop<R, W, Rt: tauri::Runtime>(
+pub(crate) async fn run_framed_ipc_loop<R, W, Rt: tauri::Runtime>(
     reader: &mut R,
     writer: &mut W,
     app: &AppHandle<Rt>,
     manager: &Arc<BrowserManager>,
 ) -> Result<(), BrowserError>
 where
-    R: tokio::io::AsyncRead + Unpin,
-    W: tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncRead + Unpin + ?Sized,
+    W: tokio::io::AsyncWrite + Unpin + ?Sized,
 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -3276,6 +3500,15 @@ where
         tracing::warn!(browser_id, error = %error, "could not tell the UI a suspended tab resumed");
     }
     acquired
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) async fn execute_desktop_request<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &Arc<BrowserManager>,
+    request: BrowserCliRequest,
+) -> BrowserCliResponse {
+    execute_request(app, manager, request).await
 }
 
 #[cfg(feature = "desktop")]
@@ -4096,18 +4329,24 @@ async fn execute_request<R: tauri::Runtime>(
         }
         BrowserCliRequest::RequestHelp { browser_id, reason } => {
             match manager.get_state(&browser_id) {
-                Ok(_) => match crate::browser::agent::service::request_help(
-                    app,
-                    &browser_id,
-                    reason.as_deref(),
-                ) {
-                    Ok(()) => BrowserCliResponse::HelpRequested {
-                        browser_id,
-                        handed_off: true,
-                        reason,
-                    },
-                    Err(error) => error_response(error),
-                },
+                Ok(_) => {
+                    let host = crate::browser::agent::DesktopBrowserAgentHost::new(
+                        app.clone(),
+                        Arc::clone(manager),
+                    );
+                    match crate::browser::agent::service::request_help(
+                        &host,
+                        &browser_id,
+                        reason.as_deref(),
+                    ) {
+                        Ok(()) => BrowserCliResponse::HelpRequested {
+                            browser_id,
+                            handed_off: true,
+                            reason,
+                        },
+                        Err(error) => error_response(error),
+                    }
+                }
                 Err(error) => error_response(error.into()),
             }
         }
@@ -4409,14 +4648,18 @@ fn presence_retry_pause() -> std::time::Duration {
 /// todo 76). An app that does not know presence (older build) or is not running is retried the
 /// same way; the delay keeps that idle.
 pub async fn hold_agent_presence(auth: ControllerAuth) {
-    // The path travels by value so the hold can outlive the frame that spawned it.
-    let socket_path = browser_cli_socket_path();
+    // Both paths travel by value so the hold can outlive the frame that spawned it; resolves
+    // desktop first, daemon second on every registration attempt.
+    let desktop_path = browser_cli_socket_path();
+    let daemon_path = daemon_browser_cli_socket_path();
     hold_agent_presence_with(
         move || {
-            let socket_path = socket_path.clone();
+            let desktop_path = desktop_path.clone();
+            let daemon_path = daemon_path.clone();
             async move {
-                connect_browser_endpoint_at(&socket_path)
+                connect_browser_endpoint_with_fallback(&desktop_path, &daemon_path)
                     .await
+                    .map(|(stream, token, _)| (stream, token))
                     .map_err(|error| error.to_string())
             }
         },
@@ -4448,13 +4691,35 @@ where
 }
 
 async fn connect_browser_endpoint() -> Result<(BrowserEndpointStream, String), BrowserError> {
-    connect_browser_endpoint_at(&browser_cli_socket_path()).await
+    let (stream, token, _) = connect_browser_endpoint_with_fallback(
+        &browser_cli_socket_path(),
+        &daemon_browser_cli_socket_path(),
+    )
+    .await?;
+    Ok((stream, token))
+}
+
+/// Resolves the local browser agent endpoint: tries `desktop_path` first and falls back to
+/// `daemon_path` when the desktop app is not running.
+pub(crate) async fn connect_browser_endpoint_with_fallback(
+    desktop_path: &Path,
+    daemon_path: &Path,
+) -> Result<(BrowserEndpointStream, String, ResolvedBrowserEndpoint), BrowserError> {
+    match connect_browser_endpoint_at(desktop_path).await {
+        Ok((stream, token)) => Ok((stream, token, ResolvedBrowserEndpoint::Desktop)),
+        Err(desktop_error) => match connect_browser_endpoint_at(daemon_path).await {
+            Ok((stream, token)) => Ok((stream, token, ResolvedBrowserEndpoint::Daemon)),
+            Err(daemon_error) => Err(BrowserError::CliUnavailable(format!(
+                "neither the Ferryx desktop app nor the Ferryx daemon browser endpoint is reachable (desktop: {desktop_error}; daemon: {daemon_error})"
+            ))),
+        },
+    }
 }
 
 #[cfg(unix)]
-type BrowserEndpointStream = tokio::net::UnixStream;
+pub(crate) type BrowserEndpointStream = tokio::net::UnixStream;
 #[cfg(not(unix))]
-type BrowserEndpointStream = tokio::net::TcpStream;
+pub(crate) type BrowserEndpointStream = tokio::net::TcpStream;
 
 /// Connects to the endpoint served at `socket_path` (a socket on Unix, a port file elsewhere)
 /// and reads its transport token.
@@ -4494,21 +4759,41 @@ async fn connect_browser_endpoint_at(
     Ok((stream, token))
 }
 
-#[cfg(unix)]
+/// Sends one browser CLI request resolving desktop endpoint first, daemon endpoint second.
 pub async fn send_browser_cli_request(
     request: BrowserCliRequest,
 ) -> Result<BrowserCliResponse, BrowserError> {
     let auth = cli_controller_auth().await?;
-    send_browser_cli_request_at_path_as(request, &browser_cli_socket_path(), auth).await
+    send_browser_cli_request_as(request, auth).await
 }
 
 /// Sends one request as the given controller (the pipe and MCP adapters pick their
-/// credential once per request).
+/// credential once per request), resolving desktop endpoint first and daemon endpoint second.
 pub async fn send_browser_cli_request_as(
     request: BrowserCliRequest,
     auth: Option<ControllerAuth>,
 ) -> Result<BrowserCliResponse, BrowserError> {
-    send_browser_cli_request_at_path_as(request, &browser_cli_socket_path(), auth).await
+    let (response, _) = send_browser_cli_request_with_fallback(
+        request,
+        &browser_cli_socket_path(),
+        &daemon_browser_cli_socket_path(),
+        auth,
+    )
+    .await?;
+    Ok(response)
+}
+
+/// Sends one request resolving `desktop_path` first and falling back to `daemon_path`.
+pub async fn send_browser_cli_request_with_fallback(
+    request: BrowserCliRequest,
+    desktop_path: &Path,
+    daemon_path: &Path,
+    auth: Option<ControllerAuth>,
+) -> Result<(BrowserCliResponse, ResolvedBrowserEndpoint), BrowserError> {
+    let (stream, token, resolved) =
+        connect_browser_endpoint_with_fallback(desktop_path, daemon_path).await?;
+    let response = send_over_stream_as(stream, request, token, auth).await?;
+    Ok((response, resolved))
 }
 
 /// Test seam: sends one request as `auth` to the endpoint at `path`.
@@ -4671,6 +4956,7 @@ async fn send_browser_cli_request_at_path(
     send_browser_cli_request_at_path_as(request, socket_path, None).await
 }
 
+#[cfg(test)]
 #[cfg(unix)]
 async fn send_browser_cli_request_at_path_as(
     request: BrowserCliRequest,
@@ -4689,14 +4975,6 @@ async fn send_browser_cli_request_at_path_as(
     send_over_stream_as(stream, request, token, auth).await
 }
 
-#[cfg(not(unix))]
-pub async fn send_browser_cli_request(
-    request: BrowserCliRequest,
-) -> Result<BrowserCliResponse, BrowserError> {
-    let auth = cli_controller_auth().await?;
-    send_browser_cli_request_at_path_as(request, &browser_cli_socket_path(), auth).await
-}
-
 #[cfg(test)]
 #[cfg(not(unix))]
 async fn send_browser_cli_request_at_path(
@@ -4706,6 +4984,7 @@ async fn send_browser_cli_request_at_path(
     send_browser_cli_request_at_path_as(request, port_path, None).await
 }
 
+#[cfg(test)]
 #[cfg(not(unix))]
 async fn send_browser_cli_request_at_path_as(
     request: BrowserCliRequest,
@@ -9002,5 +9281,322 @@ mod tests {
         until_live(&auth, true).await;
         holder.abort();
         let _ = holder.await;
+    }
+
+    struct FakeTestHost {
+        headless: bool,
+        sessions: Vec<BrowserSessionSummary>,
+    }
+
+    impl crate::browser::agent::BrowserAgentHost for FakeTestHost {
+        fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+
+        fn resolve_tab(&self, browser_id: &str) -> Option<crate::browser::agent::ResolvedTab> {
+            self.sessions
+                .iter()
+                .find(|s| s.browser_id == browser_id)
+                .map(|s| crate::browser::agent::ResolvedTab {
+                    browser_id: s.browser_id.clone(),
+                    url: s.url.clone(),
+                    webview_label: s.browser_id.clone(),
+                    generation: 1,
+                    is_private: false,
+                })
+        }
+
+        fn list_tabs(&self) -> Vec<BrowserSessionSummary> {
+            self.sessions.clone()
+        }
+
+        fn data_dir(&self) -> Option<PathBuf> {
+            None
+        }
+
+        fn is_headless(&self) -> bool {
+            self.headless
+        }
+
+        fn run_tool<'a>(
+            &'a self,
+            request: BrowserCliRequest,
+        ) -> crate::browser::agent::HostFuture<'a, BrowserCliResponse> {
+            Box::pin(async move {
+                match request {
+                    BrowserCliRequest::List | BrowserCliRequest::TabList => {
+                        BrowserCliResponse::List {
+                            sessions: self.sessions.clone(),
+                        }
+                    }
+                    BrowserCliRequest::Focus { .. }
+                    | BrowserCliRequest::TabSwitch { .. }
+                    | BrowserCliRequest::NativeInput { .. }
+                        if self.headless =>
+                    {
+                        crate::browser::agent::host::headless_unsupported_response()
+                    }
+                    _ => crate::browser::agent::host::engine_not_in_build_response(),
+                }
+            })
+        }
+    }
+
+    fn test_summary(browser_id: &str, url: &str) -> BrowserSessionSummary {
+        BrowserSessionSummary {
+            browser_id: browser_id.to_string(),
+            webview_label: browser_id.to_string(),
+            workspace_id: None,
+            profile_id: crate::browser::BrowserProfileId::Default,
+            url: url.to_string(),
+            title: Some(browser_id.to_string()),
+            visible: true,
+            engine: crate::browser::BrowserEngine::Chromium,
+            zoom_factor: 1.0,
+            suspended: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn endpoint_resolution_tries_desktop_first_then_falls_back_to_daemon_returning_json_for_list(
+    ) {
+        use crate::browser::agent::service::with_state_for_test;
+        use crate::browser::agent::{ApprovalResolution, ControllerId, GrantScope};
+
+        const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
+        let id = ControllerId::generate();
+        with_state_for_test(|state| {
+            let now = std::time::Instant::now();
+            let pairing = state
+                .request_pairing(id, "fallback-client", SECRET, now)
+                .unwrap();
+            state
+                .resolve(pairing, ApprovalResolution::ApproveOnce, now)
+                .unwrap();
+            let grant = state
+                .request_origin_grant(id, "https://example.com", &[GrantScope::Read], now)
+                .unwrap();
+            state
+                .resolve(grant, ApprovalResolution::ApproveOnce, now)
+                .unwrap();
+        });
+        let auth = ControllerAuth {
+            id: id.to_string(),
+            secret: SECRET.into(),
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let desktop_path = temp.path().join("browser.sock");
+        let daemon_path = temp.path().join("browser-daemon.sock");
+
+        // Only the daemon endpoint is running (desktop app absent).
+        let daemon_host: Arc<dyn crate::browser::agent::BrowserAgentHost> =
+            Arc::new(FakeTestHost {
+                headless: true,
+                sessions: vec![test_summary("headless-1", "https://example.com/")],
+            });
+        let (started, daemon_handle) =
+            start_browser_agent_server_at_path_managed(daemon_host, &daemon_path)
+                .expect("start daemon endpoint");
+        assert_eq!(started, BrowserCliServerStart::Serving);
+        let daemon_handle = daemon_handle.expect("managed handle");
+
+        let (response, resolved) = send_browser_cli_request_with_fallback(
+            BrowserCliRequest::List,
+            &desktop_path,
+            &daemon_path,
+            Some(auth.clone()),
+        )
+        .await
+        .expect("daemon endpoint must answer List instead of 'desktop app is not running'");
+        assert_eq!(resolved, ResolvedBrowserEndpoint::Daemon);
+        let json_out = serde_json::to_string(&response).expect("serializes to JSON");
+        assert!(json_out.contains("headless-1"), "{json_out}");
+        assert!(
+            matches!(
+                response,
+                BrowserCliResponse::List { ref sessions }
+                    if sessions.len() == 1 && sessions[0].browser_id == "headless-1"
+            ),
+            "{response:?}"
+        );
+
+        // Once the desktop endpoint comes up, resolution prefers desktop first.
+        let desktop_host: Arc<dyn crate::browser::agent::BrowserAgentHost> =
+            Arc::new(FakeTestHost {
+                headless: false,
+                sessions: vec![test_summary("gui-1", "https://example.com/")],
+            });
+        let (desktop_started, desktop_handle) =
+            start_browser_agent_server_at_path_managed(desktop_host, &desktop_path)
+                .expect("start desktop endpoint");
+        assert_eq!(desktop_started, BrowserCliServerStart::Serving);
+        let desktop_handle = desktop_handle.expect("desktop handle");
+
+        let (response, resolved) = send_browser_cli_request_with_fallback(
+            BrowserCliRequest::List,
+            &desktop_path,
+            &daemon_path,
+            Some(auth),
+        )
+        .await
+        .expect("desktop endpoint answers first");
+        assert_eq!(resolved, ResolvedBrowserEndpoint::Desktop);
+        assert!(
+            matches!(
+                response,
+                BrowserCliResponse::List { ref sessions }
+                    if sessions.len() == 1 && sessions[0].browser_id == "gui-1"
+            ),
+            "{response:?}"
+        );
+
+        desktop_handle.stop();
+        daemon_handle.stop();
+    }
+
+    #[tokio::test]
+    async fn daemon_endpoint_enforces_pairing_required_for_unpaired_controller() {
+        use crate::browser::agent::service::with_settings_for_test;
+        use crate::browser::agent::BROWSER_CONTROLLER_PAIRING_REQUIRED;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let desktop_path = temp.path().join("browser.sock");
+        let daemon_path = temp.path().join("browser-daemon.sock");
+        let host: Arc<dyn crate::browser::agent::BrowserAgentHost> =
+            Arc::new(crate::browser::agent::NoEngineBrowserAgentHost::new(
+                None, None,
+            ));
+        let (started, handle) =
+            start_browser_agent_server_at_path_managed(host, &daemon_path).expect("start daemon");
+        assert_eq!(started, BrowserCliServerStart::Serving);
+        let handle = handle.expect("managed handle");
+
+        let prev = with_settings_for_test(|settings| {
+            let prev = settings.require_pairing;
+            settings.require_pairing = true;
+            prev
+        });
+        let result = send_browser_cli_request_with_fallback(
+            BrowserCliRequest::List,
+            &desktop_path,
+            &daemon_path,
+            None,
+        )
+        .await;
+        with_settings_for_test(|settings| {
+            settings.require_pairing = prev;
+        });
+
+        let (response, resolved) = result.expect("daemon endpoint answers with typed refusal");
+        assert_eq!(resolved, ResolvedBrowserEndpoint::Daemon);
+        match response {
+            BrowserCliResponse::Error { code, .. } => {
+                assert_eq!(code, BROWSER_CONTROLLER_PAIRING_REQUIRED);
+            }
+            other => panic!("expected pairing refusal, got {other:?}"),
+        }
+        handle.stop();
+    }
+
+    #[tokio::test]
+    async fn daemon_endpoint_without_engine_answers_browser_engine_not_in_build_and_headless_unsupported(
+    ) {
+        use crate::browser::agent::service::with_state_for_test;
+        use crate::browser::agent::{
+            ApprovalResolution, ControllerId, GrantScope, BROWSER_ENGINE_NOT_IN_BUILD,
+        };
+
+        const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
+        let id = ControllerId::generate();
+        with_state_for_test(|state| {
+            let now = std::time::Instant::now();
+            let pairing = state
+                .request_pairing(id, "no-engine-client", SECRET, now)
+                .unwrap();
+            state
+                .resolve(pairing, ApprovalResolution::ApproveOnce, now)
+                .unwrap();
+            let grant = state
+                .request_origin_grant(
+                    id,
+                    "https://example.com",
+                    &[GrantScope::Read, GrantScope::Interact],
+                    now,
+                )
+                .unwrap();
+            state
+                .resolve(grant, ApprovalResolution::ApproveOnce, now)
+                .unwrap();
+        });
+        let auth = ControllerAuth {
+            id: id.to_string(),
+            secret: SECRET.into(),
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let desktop_path = temp.path().join("browser.sock");
+        let daemon_path = temp.path().join("browser-daemon.sock");
+        let host: Arc<dyn crate::browser::agent::BrowserAgentHost> =
+            Arc::new(crate::browser::agent::NoEngineBrowserAgentHost::new(
+                None, None,
+            ));
+        let (started, handle) =
+            start_browser_agent_server_at_path_managed(host, &daemon_path).expect("start daemon");
+        assert_eq!(started, BrowserCliServerStart::Serving);
+        let handle = handle.expect("managed handle");
+
+        let (list_resp, resolved) = send_browser_cli_request_with_fallback(
+            BrowserCliRequest::List,
+            &desktop_path,
+            &daemon_path,
+            Some(auth.clone()),
+        )
+        .await
+        .expect("List succeeds without engine");
+        assert_eq!(resolved, ResolvedBrowserEndpoint::Daemon);
+        assert_eq!(
+            list_resp,
+            BrowserCliResponse::List {
+                sessions: Vec::new(),
+            }
+        );
+
+        let (open_resp, _) = send_browser_cli_request_with_fallback(
+            BrowserCliRequest::Open {
+                url: "https://example.com".into(),
+                workspace_id: None,
+                worktree_path: None,
+            },
+            &desktop_path,
+            &daemon_path,
+            Some(auth.clone()),
+        )
+        .await
+        .expect("Open returns typed error");
+        match open_resp {
+            BrowserCliResponse::Error { code, .. } => {
+                assert_eq!(code, BROWSER_ENGINE_NOT_IN_BUILD);
+            }
+            other => panic!("expected {BROWSER_ENGINE_NOT_IN_BUILD}, got {other:?}"),
+        }
+
+        let (inbound_resp, _) = send_browser_cli_request_with_fallback(
+            BrowserCliRequest::OpenInboundUrl {
+                url: "https://example.com".into(),
+            },
+            &desktop_path,
+            &daemon_path,
+            Some(auth),
+        )
+        .await
+        .expect("OpenInboundUrl returns typed UNSUPPORTED(headless)");
+        match inbound_resp {
+            BrowserCliResponse::Error { code, details, .. } => {
+                assert_eq!(code, "UNSUPPORTED");
+                assert_eq!(details, Some(serde_json::json!({ "reason": "headless" })));
+            }
+            other => panic!("expected UNSUPPORTED(headless), got {other:?}"),
+        }
+
+        handle.stop();
     }
 }

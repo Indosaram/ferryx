@@ -70,7 +70,7 @@ pub const DEFAULT_VIEWPORT: (u32, u32) = (1280, 800);
 const MIN_VIEWPORT_SIDE: u32 = 200;
 
 /// The commands a headless tab serves.
-const HEADLESS_COMMANDS: [&str; 11] = [
+const HEADLESS_COMMANDS: [&str; 14] = [
     "navigate",
     "back",
     "forward",
@@ -82,6 +82,9 @@ const HEADLESS_COMMANDS: [&str; 11] = [
     "insertText",
     "getState",
     "snapshot",
+    "eval",
+    "wait",
+    "highlight",
 ];
 
 pub fn is_headless_browser_id(browser_id: &str) -> bool {
@@ -193,6 +196,16 @@ pub trait HeadlessEngine: Send + Sync {
         tab: &'a str,
         script: &'a str,
     ) -> BoxFuture<'a, Result<String, RemoteBrowserError>>;
+    /// Runs an isolated-world page script and answers its value as JSON text (`undefined` for
+    /// none). Defaults to [`Self::evaluate`] for fake/test engines; real engines override with
+    /// CDP `Page.createIsolatedWorld` (`cef_backend::eval_isolated`).
+    fn evaluate_isolated<'a>(
+        &'a self,
+        tab: &'a str,
+        script: &'a str,
+    ) -> BoxFuture<'a, Result<String, RemoteBrowserError>> {
+        self.evaluate(tab, script)
+    }
     /// Downloads, verifies and installs the published engine; `on_progress` hears
     /// (received, total) archive bytes.
     fn install(
@@ -319,10 +332,16 @@ impl Shared {
         }
     }
 
-    /// Drops a tab's session and its awake lease.
+    /// Drops a tab's session, agent leases, engine caches, and its awake lease.
     fn forget(&self, tab: &str) {
         if let Some(open) = self.tabs.lock().remove(tab) {
             self.manager.remove_session(&open.browser_id);
+            crate::browser::agent::service::tab_closed(&open.browser_id);
+            #[cfg(all(
+                feature = "desktop",
+                any(target_os = "windows", target_os = "macos", target_os = "linux")
+            ))]
+            crate::browser::agent::cef_backend::forget(tab);
         }
     }
 
@@ -369,7 +388,10 @@ impl HeadlessBrowserBackend {
             installing: AtomicBool::new(false),
             last_install: Mutex::new(None),
         });
-        #[cfg(feature = "desktop")]
+        #[cfg(all(
+            feature = "desktop",
+            any(target_os = "windows", target_os = "macos", target_os = "linux")
+        ))]
         service.set_executor(Arc::new(HeadlessCommandExecutor {
             shared: Arc::clone(&shared),
         }));
@@ -390,6 +412,19 @@ impl HeadlessBrowserBackend {
         Arc::clone(&self.service) as Arc<dyn RemoteBrowserBackend>
     }
 
+    /// The headless tab session manager shared with [`DaemonBrowserAgentHost`].
+    pub fn manager(&self) -> &Arc<BrowserManager> {
+        &self.shared.manager
+    }
+
+    #[cfg(all(
+        feature = "desktop",
+        any(target_os = "windows", target_os = "macos", target_os = "linux")
+    ))]
+    pub(crate) fn engine(&self) -> &Arc<dyn HeadlessEngine> {
+        &self.shared.engine
+    }
+
     pub async fn readiness(&self) -> Result<(), RemoteBrowserError> {
         self.shared.readiness().await
     }
@@ -403,8 +438,27 @@ impl HeadlessBrowserBackend {
         viewport: (u32, u32),
         awake: Option<&ActivityLease>,
     ) -> Result<RemoteBrowserSessionSummary, RemoteBrowserError> {
-        let url = validate_url_with_context(url, BrowserSecurityContext::Remote)
-            .map_err(manager_error)?;
+        let state = self
+            .open_tab_with_context(url, viewport, awake, BrowserSecurityContext::Remote)
+            .await?;
+        Ok(RemoteBrowserSessionSummary {
+            browser_id: state.browser_id,
+            title: None,
+            url: Some(state.url),
+            visible: true,
+        })
+    }
+
+    /// Opens a headless tab at `url` validated under `context` (`Local` for the local browser
+    /// agent service, `Remote` for gateway clients) and returns the full [`BrowserState`].
+    pub async fn open_tab_with_context(
+        &self,
+        url: &str,
+        viewport: (u32, u32),
+        awake: Option<&ActivityLease>,
+        context: BrowserSecurityContext,
+    ) -> Result<crate::browser::model::BrowserState, RemoteBrowserError> {
+        let url = validate_url_with_context(url, context).map_err(manager_error)?;
         self.shared.readiness().await?;
         let scope = headless_scope();
         let (width, height) = clamp_viewport(viewport);
@@ -431,6 +485,14 @@ impl HeadlessBrowserBackend {
                 visible: Some(true),
             })
             .map_err(manager_error)?;
+        let state = self
+            .shared
+            .manager
+            .set_engine(
+                &state.browser_id,
+                crate::browser::model::BrowserEngine::Chromium,
+            )
+            .unwrap_or(state);
         let tab = state.webview_label.clone();
         // Registered before the engine opens it, so the events of its first load are routed.
         self.shared.tabs.lock().insert(
@@ -465,12 +527,81 @@ impl HeadlessBrowserBackend {
         if let Some(open) = self.shared.tabs.lock().get_mut(&tab) {
             open._awake = awake.map(ActivityLease::attach);
         }
-        Ok(RemoteBrowserSessionSummary {
-            browser_id: state.browser_id,
-            title: None,
-            url: Some(url),
-            visible: true,
-        })
+        Ok(state)
+    }
+
+    #[cfg(all(
+        feature = "desktop",
+        any(target_os = "windows", target_os = "macos", target_os = "linux")
+    ))]
+    pub(crate) async fn navigate_tab(
+        &self,
+        browser_id: &str,
+        url: &str,
+        context: BrowserSecurityContext,
+    ) -> Result<crate::browser::model::BrowserState, RemoteBrowserError> {
+        let state = self
+            .shared
+            .manager
+            .get_state(browser_id)
+            .map_err(manager_error)?;
+        let normalized = self
+            .shared
+            .manager
+            .update_url_with_context(browser_id, url, context)
+            .map_err(manager_error)?;
+        let tab = state.webview_label;
+        self.shared
+            .on_engine(move |engine| engine.navigate(&tab, &normalized))
+            .await?;
+        self.shared
+            .manager
+            .get_state(browser_id)
+            .map_err(manager_error)
+    }
+
+    #[cfg(all(
+        feature = "desktop",
+        any(target_os = "windows", target_os = "macos", target_os = "linux")
+    ))]
+    pub(crate) async fn history_tab(
+        &self,
+        browser_id: &str,
+        forward: bool,
+    ) -> Result<(), RemoteBrowserError> {
+        let state = self
+            .shared
+            .manager
+            .get_state(browser_id)
+            .map_err(manager_error)?;
+        self.shared
+            .manager
+            .begin_history_navigation(browser_id, forward)
+            .map_err(manager_error)?;
+        let tab = state.webview_label;
+        self.shared
+            .on_engine(move |engine| engine.history(&tab, forward))
+            .await
+    }
+
+    #[cfg(all(
+        feature = "desktop",
+        any(target_os = "windows", target_os = "macos", target_os = "linux")
+    ))]
+    pub(crate) async fn reload_tab(&self, browser_id: &str) -> Result<(), RemoteBrowserError> {
+        let state = self
+            .shared
+            .manager
+            .get_state(browser_id)
+            .map_err(manager_error)?;
+        self.shared
+            .manager
+            .begin_reload(browser_id)
+            .map_err(manager_error)?;
+        let tab = state.webview_label;
+        self.shared
+            .on_engine(move |engine| engine.reload(&tab))
+            .await
     }
 
     /// Closes a headless tab this backend owns and lets go of its awake lease. Any other id,
@@ -651,130 +782,34 @@ pub fn encode_frame(
     Ok(BrowserSnapshot::new(bytes, options.format, width, height))
 }
 
-/// Runs the commands of headless tabs: engine navigation, and the page scripts the desktop
-/// runs for snapshots, clicks, fills and keys.
-#[cfg(feature = "desktop")]
+/// Runs the commands of headless tabs through the unified browser agent automation path
+/// (`browser::agent::daemon_host::execute_headless_remote_command`), backed by `observe.js`,
+/// `cef_backend`, and `cdp_automation`.
+#[cfg(all(
+    feature = "desktop",
+    any(target_os = "windows", target_os = "macos", target_os = "linux")
+))]
 struct HeadlessCommandExecutor {
     shared: Arc<Shared>,
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(all(
+    feature = "desktop",
+    any(target_os = "windows", target_os = "macos", target_os = "linux")
+))]
 impl crate::remote::browser_backend::BrowserCommandExecutor for HeadlessCommandExecutor {
     fn execute<'a>(
         &'a self,
         ctx: BrowserCommandContext,
     ) -> BoxFuture<'a, Result<BrowserCommandResult, RemoteBrowserError>> {
-        Box::pin(self.shared.execute(ctx))
-    }
-}
-
-#[cfg(feature = "desktop")]
-impl Shared {
-    async fn execute(
-        &self,
-        ctx: BrowserCommandContext,
-    ) -> Result<BrowserCommandResult, RemoteBrowserError> {
-        use crate::browser::remote_input::{decode_action_result, decode_point_click_result};
-        use crate::ipc::browser as page;
-        let browser_id = ctx.browser_id.as_str();
-        // The service backend has already checked the command's fences.
-        let state = self.manager.get_state(browser_id).map_err(manager_error)?;
-        let tab = state.webview_label.as_str();
-        let params = || {
-            ctx.params.as_ref().ok_or_else(|| {
-                RemoteBrowserError::InvalidRequest(format!("{} requires params", ctx.command))
-            })
-        };
-        let done =
-            |value: Option<serde_json::Value>| -> Result<BrowserCommandResult, RemoteBrowserError> {
-                Ok(BrowserCommandResult {
-                    success: true,
-                    value,
-                })
-            };
-        match ctx.command.as_str() {
-            "navigate" => {
-                let url = params()?
-                    .get("url")
-                    .and_then(|url| url.as_str())
-                    .ok_or_else(|| {
-                        RemoteBrowserError::InvalidRequest("missing url param".into())
-                    })?;
-                let url = self
-                    .manager
-                    .update_url_with_context(browser_id, url, BrowserSecurityContext::Remote)
-                    .map_err(manager_error)?;
-                let target = tab.to_owned();
-                self.on_engine(move |engine| engine.navigate(&target, &url))
-                    .await?;
-                let state = self.manager.get_state(browser_id).map_err(manager_error)?;
-                done(Some(serde_json::json!({
-                    "browserId": state.browser_id,
-                    "url": state.url,
-                    "generation": state.generation.to_string(),
-                })))
-            }
-            "back" | "forward" => {
-                let forward = ctx.command == "forward";
-                self.manager
-                    .begin_history_navigation(browser_id, forward)
-                    .map_err(manager_error)?;
-                let target = tab.to_owned();
-                self.on_engine(move |engine| engine.history(&target, forward))
-                    .await?;
-                done(None)
-            }
-            "reload" => {
-                self.manager
-                    .begin_reload(browser_id)
-                    .map_err(manager_error)?;
-                let target = tab.to_owned();
-                self.on_engine(move |engine| engine.reload(&target)).await?;
-                done(None)
-            }
-            "snapshot" => {
-                if ctx
-                    .params
-                    .as_ref()
-                    .and_then(|params| params.get("mode"))
-                    .and_then(|mode| mode.as_str())
-                    == Some("text")
-                {
-                    return Err(RemoteBrowserError::InvalidRequest(
-                        "a headless tab serves the reference snapshot only, not text mode".into(),
-                    ));
-                }
-                let result = self
-                    .engine
-                    .evaluate(tab, page::AUTOMATION_SNAPSHOT_SCRIPT)
-                    .await?;
-                page::remote_snapshot_result(&self.manager, browser_id, state.generation, &result)
-            }
-            "click" => {
-                let script = page::remote_click_script(&self.manager, browser_id, params()?)?;
-                let result = self.engine.evaluate(tab, &script).await?;
-                decode_point_click_result(&result)
-                    .map_err(page::point_click_decode_error_to_remote)?;
-                done(Some(serde_json::json!({ "clicked": true })))
-            }
-            "fill" => {
-                let script =
-                    page::build_fill_script(Some(self.manager.as_ref()), browser_id, params()?)?;
-                let result = self.engine.evaluate(tab, &script).await?;
-                decode_action_result(&result).map_err(page::fill_decode_error_to_remote)?;
-                done(Some(serde_json::json!({ "filled": true })))
-            }
-            "keypress" | "scroll" | "insertText" => {
-                let script =
-                    crate::browser::remote_input::build_input_script(&ctx.command, params()?)
-                        .map_err(|error| RemoteBrowserError::InvalidRequest(error.to_string()))?;
-                self.engine.evaluate(tab, &script).await?;
-                done(Some(serde_json::json!({ "dispatched": true })))
-            }
-            other => Err(RemoteBrowserError::InvalidRequest(format!(
-                "'{other}' is not available on a headless tab"
-            ))),
-        }
+        Box::pin(async move {
+            crate::browser::agent::daemon_host::execute_headless_remote_command(
+                &self.shared.manager,
+                &self.shared.engine,
+                ctx,
+            )
+            .await
+        })
     }
 }
 
@@ -866,6 +901,18 @@ mod cef {
         ) -> BoxFuture<'a, Result<String, RemoteBrowserError>> {
             Box::pin(async move {
                 crate::browser::agent::cef_backend::eval(tab, script)
+                    .await
+                    .map_err(manager_error)
+            })
+        }
+
+        fn evaluate_isolated<'a>(
+            &'a self,
+            tab: &'a str,
+            script: &'a str,
+        ) -> BoxFuture<'a, Result<String, RemoteBrowserError>> {
+            Box::pin(async move {
+                crate::browser::agent::cef_backend::eval_isolated(tab, script)
                     .await
                     .map_err(manager_error)
             })

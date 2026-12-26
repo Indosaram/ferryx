@@ -205,7 +205,7 @@ pub fn parse_keypress(raw: &str) -> Result<ParsedKeypress, BrowserError> {
 
 /// The page script for an action that addresses no element (keypress, window scroll, typing
 /// into the focused element). Element actions go through `observe.js` by ref instead.
-fn automation_script(action: &BrowserAutomationAction) -> Result<String, BrowserError> {
+pub(crate) fn automation_script(action: &BrowserAutomationAction) -> Result<String, BrowserError> {
     match action {
         BrowserAutomationAction::Keypress { key } => {
             let parsed = parse_keypress(key)?;
@@ -5423,7 +5423,7 @@ pub async fn browser_download_with_session<R: tauri::Runtime>(
 }
 
 /// Runs one registry download under `download_id`; every error says whether a record exists.
-async fn download_with_registration_signal(
+pub(crate) async fn download_with_registration_signal(
     request: &BrowserDownloadRequest,
     cookie_header: Option<&str>,
     download_id: &str,
@@ -5452,7 +5452,7 @@ async fn download_with_registration_signal(
 /// Tells the UI whether the failed download left a registry record (shown on the downloads
 /// shelf) or failed before one existed (so the offer row must keep it with Retry). Read from
 /// the registry itself, so the answer stays true whichever step failed.
-fn with_download_registration(error: IpcError, download_id: &str) -> IpcError {
+pub(crate) fn with_download_registration(error: IpcError, download_id: &str) -> IpcError {
     let details = if crate::browser::download::get_download(download_id).is_some() {
         serde_json::json!({ "downloadRegistered": true, "downloadId": download_id })
     } else {
@@ -6157,7 +6157,7 @@ async fn dispatch_untargeted_trusted<R: tauri::Runtime>(
 /// A type into an untargeted field reports a refused password field in-band. Reading the
 /// result is what keeps a blocked credential from being reported as a successful keystroke,
 /// on both the system-webview and the engine path.
-fn parse_type_refusal(
+pub(crate) fn parse_type_refusal(
     request: &BrowserAutomationRequest,
     result: &str,
 ) -> Result<(), BrowserError> {
@@ -9119,7 +9119,7 @@ const DEFAULT_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// Upper bound on a single browser wait; remote and CLI callers pass unclamped `timeoutMs`.
 const MAX_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
-fn wait_deadline(
+pub(crate) fn wait_deadline(
     now: tokio::time::Instant,
     timeout: Option<std::time::Duration>,
 ) -> tokio::time::Instant {
@@ -9342,7 +9342,7 @@ pub async fn screenshot_browser_session<R: tauri::Runtime>(
 /// For a target under the agent screenshot root: creates its folder owner-only and refuses it
 /// when the folder, once symlinks are resolved, is not inside the root, or when the file
 /// already exists (a planted link would redirect the write). Other targets pass untouched.
-fn confine_agent_screenshot(
+pub(crate) fn confine_agent_screenshot(
     root: &std::path::Path,
     target: &std::path::Path,
 ) -> Result<(), IpcError> {
@@ -9549,7 +9549,7 @@ pub async fn cookies_browser_session<R: tauri::Runtime>(
 
 /// The name and value of each cookie a store returned; a cookie with no name is skipped, as
 /// `cookie_header_from_cookies` skips it.
-fn cookie_entries(
+pub(crate) fn cookie_entries(
     cookies: &[cookie::Cookie<'static>],
 ) -> Vec<crate::browser::model::BrowserCookieEntry> {
     cookies
@@ -9564,7 +9564,7 @@ fn cookie_entries(
 
 /// Narrows a `get`/`list` result to the named cookie. The action matches case-insensitively,
 /// like `build_cookie_script`, so `GET name` filters the same way `get name` does.
-fn filter_cookie_entries(
+pub(crate) fn filter_cookie_entries(
     action: &str,
     name: Option<&str>,
     mut entries: Vec<crate::browser::model::BrowserCookieEntry>,
@@ -9635,9 +9635,9 @@ fn default_state_version() -> u32 {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct BrowserDumpResult {
-    local_storage: std::collections::BTreeMap<String, String>,
-    session_storage: std::collections::BTreeMap<String, String>,
+pub(crate) struct BrowserDumpResult {
+    pub(crate) local_storage: std::collections::BTreeMap<String, String>,
+    pub(crate) session_storage: std::collections::BTreeMap<String, String>,
 }
 
 pub const BROWSER_DUMP_STATE_SCRIPT: &str = r##"(() => {
@@ -9883,7 +9883,7 @@ pub async fn load_browser_state_session<R: tauri::Runtime>(
 
 /// True when both URLs parse and share a tuple (scheme, host, port) origin. Opaque origins
 /// (about:blank, data:, malformed URLs) never match.
-fn same_web_origin(a: &str, b: &str) -> bool {
+pub(crate) fn same_web_origin(a: &str, b: &str) -> bool {
     match (url::Url::parse(a), url::Url::parse(b)) {
         (Ok(a), Ok(b)) => {
             let (a, b) = (a.origin(), b.origin());
@@ -10603,7 +10603,7 @@ fn ipc_to_remote(e: IpcError) -> crate::remote::browser_backend::RemoteBrowserEr
 
 /// Reads a point-click's `viewportRevision` fence. A present value that is not a
 /// non-negative integer (number or decimal string) is refused rather than skipped.
-fn expected_viewport_revision(
+pub(crate) fn expected_viewport_revision(
     p: &serde_json::Value,
 ) -> Result<Option<u64>, crate::remote::browser_backend::RemoteBrowserError> {
     use crate::remote::browser_backend::RemoteBrowserError;

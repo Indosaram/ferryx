@@ -34,6 +34,8 @@ pub const BROWSER_STALE_LEASE: &str = "BROWSER_STALE_LEASE";
 /// The approval a desktop answer named is no longer open: it expired, was already answered, or
 /// its requester read the outcome. The card showing it is stale and only needs to close.
 pub const BROWSER_APPROVAL_CLOSED: &str = "BROWSER_APPROVAL_CLOSED";
+/// The daemon binary was built without the Chromium browser engine (`desktop` feature disabled).
+pub const BROWSER_ENGINE_NOT_IN_BUILD: &str = "BROWSER_ENGINE_NOT_IN_BUILD";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]

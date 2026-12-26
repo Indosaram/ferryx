@@ -218,7 +218,7 @@ pub async fn cmd_browser_agent_attach<R: tauri::Runtime>(
         )
     })?;
     service::persist().await?;
-    service::notify_approvals(&app);
+    service::notify_approvals_app(&app);
     Ok(AttachReply {
         controller_id: controller.to_string(),
         label,

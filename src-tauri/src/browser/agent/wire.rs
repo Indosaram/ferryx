@@ -65,7 +65,6 @@ pub enum AgentResponse {
     },
 }
 
-#[cfg(feature = "desktop")]
 pub(crate) fn error(error: crate::ipc::error::IpcError) -> AgentResponse {
     let code = serde_json::to_value(&error.code)
         .ok()
@@ -78,9 +77,8 @@ pub(crate) fn error(error: crate::ipc::error::IpcError) -> AgentResponse {
     }
 }
 
-#[cfg(feature = "desktop")]
-pub async fn execute<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
+pub async fn execute(
+    host: std::sync::Arc<dyn super::host::BrowserAgentHost>,
     auth: Option<&crate::ipc::browser_cli::ControllerAuth>,
     request: AgentRequest,
 ) -> AgentResponse {
@@ -88,65 +86,64 @@ pub async fn execute<R: tauri::Runtime>(
     use super::AuthorityError;
     let need_auth =
         || auth.ok_or_else(|| crate::ipc::error::IpcError::from(AuthorityError::PairingRequired));
-    let outcome =
-        match request {
-            AgentRequest::Pair { id, label, secret } => {
-                service::request_pairing(app, &id, &label, &secret)
-                    .await
-                    .map(|approval| AgentResponse::Pending {
-                        approval_id: approval.to_string(),
-                    })
-            }
-            AgentRequest::Grant {
-                origin,
-                scopes,
-                tool,
-                path,
-            } => match need_auth() {
-                Ok(auth) => service::request_grant(
-                    app,
-                    auth,
-                    origin.as_deref(),
-                    &scopes,
-                    tool.as_deref(),
-                    path.as_deref(),
-                )
+    let outcome = match request {
+        AgentRequest::Pair { id, label, secret } => {
+            service::request_pairing(host, &id, &label, &secret)
                 .await
                 .map(|approval| AgentResponse::Pending {
                     approval_id: approval.to_string(),
-                }),
-                Err(error) => Err(error),
-            },
-            AgentRequest::Await { approval_id } => service::await_resolution(&approval_id)
+                })
+        }
+        AgentRequest::Grant {
+            origin,
+            scopes,
+            tool,
+            path,
+        } => match need_auth() {
+            Ok(auth) => service::request_grant(
+                host,
+                auth,
+                origin.as_deref(),
+                &scopes,
+                tool.as_deref(),
+                path.as_deref(),
+            )
+            .await
+            .map(|approval| AgentResponse::Pending {
+                approval_id: approval.to_string(),
+            }),
+            Err(error) => Err(error),
+        },
+        AgentRequest::Await { approval_id } => {
+            service::await_resolution_for_host(host.as_ref(), &approval_id)
                 .await
                 .map(|resolution| AgentResponse::Resolved {
                     resolution: serde_json::to_value(resolution)
                         .ok()
                         .and_then(|value| value.as_str().map(str::to_string))
                         .unwrap_or_default(),
+                })
+        }
+        AgentRequest::Controllers => match need_auth() {
+            Ok(auth) => service::controller_summary_for_host(host.as_ref(), auth)
+                .await
+                .map(|list| AgentResponse::Controllers {
+                    controllers: serde_json::to_value(list).unwrap_or_default(),
                 }),
-            AgentRequest::Controllers => {
-                match need_auth() {
-                    Ok(auth) => service::controller_summary(auth).await.map(|list| {
-                        AgentResponse::Controllers {
-                            controllers: serde_json::to_value(list).unwrap_or_default(),
-                        }
-                    }),
-                    Err(error) => Err(error),
-                }
-            }
-            AgentRequest::Revoke => match need_auth() {
-                Ok(auth) => service::revoke_self(app, auth)
-                    .await
-                    .map(|()| AgentResponse::Revoked),
-                Err(error) => Err(error),
-            },
-            // Served by the connection handler, which holds the connection open.
-            AgentRequest::Presence => Err(crate::ipc::error::IpcError::new(
-                crate::ipc::error::IpcErrorCode::InvalidArgument,
-                "presence is held on its own connection",
-            )),
-        };
+            Err(error) => Err(error),
+        },
+        AgentRequest::Revoke => match need_auth() {
+            Ok(auth) => service::revoke_self(host.as_ref(), auth)
+                .await
+                .map(|()| AgentResponse::Revoked),
+            Err(error) => Err(error),
+        },
+        // Served by the connection handler, which holds the connection open.
+        AgentRequest::Presence => Err(crate::ipc::error::IpcError::new(
+            crate::ipc::error::IpcErrorCode::InvalidArgument,
+            "presence is held on its own connection",
+        )),
+    };
     outcome.unwrap_or_else(error)
 }
 
