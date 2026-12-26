@@ -10,7 +10,7 @@ use keyferryx_core::presence::{PresenceMethod, ScriptedPresence};
 use keyferryx_core::service::owner::ItemInput;
 use keyferryx_core::service::protocol::ApprovalInfo;
 use keyferryx_core::service::provider_admin::ItemPatch;
-use keyferryx_core::service::use_layer::FIELD_HTTP_HOSTS;
+use keyferryx_core::service::use_layer::{FIELD_HTTP_HEADER, FIELD_HTTP_HOSTS};
 use keyferryx_core::service::{approval_request_digest, Broker, RemoteAttestation};
 use keyferryx_core::store::ItemKind;
 use serde_json::{json, Value};
@@ -145,10 +145,16 @@ impl VaultRouteHarness {
                     tags: Vec::new(),
                 },
                 ItemPatch {
-                    settings: std::collections::BTreeMap::from([(
-                        FIELD_HTTP_HOSTS.to_owned(),
-                        Some("api.example.test".to_owned()),
-                    )]),
+                    settings: std::collections::BTreeMap::from([
+                        (
+                            FIELD_HTTP_HOSTS.to_owned(),
+                            Some("api.example.test".to_owned()),
+                        ),
+                        (
+                            FIELD_HTTP_HEADER.to_owned(),
+                            Some("Authorization".to_owned()),
+                        ),
+                    ]),
                     ..ItemPatch::default()
                 },
             )
@@ -163,7 +169,10 @@ impl VaultRouteHarness {
         token: Option<&str>,
         body: Vec<u8>,
     ) -> (StatusCode, Value) {
-        let mut builder = Request::builder().method(method).uri(uri);
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, "localhost");
         if let Some(token) = token {
             builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
         }
@@ -211,7 +220,7 @@ async fn vault_routes_require_token() {
 #[tokio::test]
 async fn vault_routes_reject_view_only_device() {
     let harness = VaultRouteHarness::new(false).await;
-    let (token, _) = harness.issue_token(DevicePermission::View, DeviceAccessScope::Machine);
+    let (token, _) = harness.issue_token(DevicePermission::View, DeviceAccessScope::Mirror);
 
     let (status, body) = harness
         .send("POST", "/api/v1/vault/use", Some(&token), b"{}".to_vec())
