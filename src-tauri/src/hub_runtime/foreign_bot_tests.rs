@@ -1,7 +1,7 @@
 use super::*;
 use crate::hub_runtime::holder_link::tests::{FakeAccount, FakeHosts};
+use crate::hub_runtime::holder_link::AccountGrant;
 use crate::paired_host::inventory::HostView;
-use crate::paired_host::service::RedeemGrantRequest;
 use crate::remote::protocol::{
     SupervisorBotAck, SupervisorBotEntry, SupervisorBotHolder, SupervisorBotOutcome,
     SupervisorBotRequest, SupervisorLeaseAck, SupervisorLeaseRequest,
@@ -151,8 +151,8 @@ impl PairedHosts for Recorded {
         self.hosts.list().await
     }
 
-    async fn redeem(&self, request: RedeemGrantRequest) -> Result<HostView, String> {
-        self.hosts.redeem(request).await
+    async fn redeem(&self, grant: AccountGrant) -> Result<HostView, String> {
+        self.hosts.redeem(grant).await
     }
 
     async fn send(

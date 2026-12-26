@@ -2243,10 +2243,17 @@ impl DaemonServer {
                     Ok(receipt) => DaemonResponse::PairedHostMigrateLegacyOk { receipt },
                     Err(error) => DaemonResponse::PairedHostError { error },
                 },
-                Ok(DaemonRequest::PairedHostRedeemGrant { request }) => match self.paired_hosts.redeem_grant(request).await {
-                    Ok(host) => DaemonResponse::PairedHostPairOk { host },
-                    Err(error) => DaemonResponse::PairedHostError { error },
-                },
+                Ok(DaemonRequest::PairedHostRedeemGrant { request, saved_session }) => {
+                    let redeemed = if saved_session {
+                        self.paired_hosts.redeem_saved_session_grant(request).await
+                    } else {
+                        self.paired_hosts.redeem_grant(request).await
+                    };
+                    match redeemed {
+                        Ok(host) => DaemonResponse::PairedHostPairOk { host },
+                        Err(error) => DaemonResponse::PairedHostError { error },
+                    }
+                }
                 Ok(DaemonRequest::PairedHostReconcile) => {
                     let report = self
                         .reconcile_and_open_account_machines(self.paired_hosts.reconcile_account_machines())
@@ -3083,6 +3090,7 @@ impl DaemonServer {
                     }).await {
                         Ok(()) if fault == Some(crate::daemon::handover::CommitFault::DropReplyAfterRecord) => {
                             tracing::warn!("Injected fault: CommitHandoverOk dropped after the decision");
+                            let cron = self.hand_over_cron();
                             self.release_transferred_locals().await;
                             // Boxed, like every vault await this branch added to this loop: an
                             // inline vault future here deepens `handle_client`'s layout past
@@ -3092,15 +3100,18 @@ impl DaemonServer {
                             // successor's, so this generation must let go of the writer lock
                             // before it stops answering.
                             self.vault.drain_for_handover().await;
+                            cron.await;
                             break;
                         }
                         Ok(()) => {
+                            let cron = self.hand_over_cron();
                             self.release_transferred_locals().await;
                             Box::pin(self.vault.drain_revocations()).await;
                             // Drain and release `broker.lock` before the successor is told the
                             // commit landed: it retries the lock for up to ten seconds, and no
                             // two generations may ever write `vault.db` or the audit chain.
                             self.vault.drain_for_handover().await;
+                            cron.await;
                             #[cfg(all(unix, feature = "local-split-qa", feature = "native-terminal"))]
                             crate::daemon::qa_producers::note_authority_stage("predecessor-committed", &self.handover_manager).await;
                             DaemonResponse::CommitHandoverOk

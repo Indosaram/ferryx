@@ -3382,8 +3382,26 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         &self,
         request: crate::paired_host::service::RedeemGrantRequest,
     ) -> crate::paired_host::service::Result<crate::paired_host::inventory::HostView> {
+        self.redeem_grant(request, false).await
+    }
+    /// [`Self::paired_host_redeem_grant`] for a grant issued to the account session saved on
+    /// this machine: refused `ACCOUNT_SESSION_ENDED` once that session has ended.
+    pub async fn paired_host_redeem_saved_session_grant(
+        &self,
+        request: crate::paired_host::service::RedeemGrantRequest,
+    ) -> crate::paired_host::service::Result<crate::paired_host::inventory::HostView> {
+        self.redeem_grant(request, true).await
+    }
+    async fn redeem_grant(
+        &self,
+        request: crate::paired_host::service::RedeemGrantRequest,
+        saved_session: bool,
+    ) -> crate::paired_host::service::Result<crate::paired_host::inventory::HostView> {
         match self
-            .paired_host_request(DaemonRequest::PairedHostRedeemGrant { request })
+            .paired_host_request(DaemonRequest::PairedHostRedeemGrant {
+                request,
+                saved_session,
+            })
             .await?
         {
             DaemonResponse::PairedHostPairOk { host } => Ok(host),

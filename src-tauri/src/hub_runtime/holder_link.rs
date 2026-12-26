@@ -14,7 +14,9 @@ use crate::paired_host::client::{
     ClientError, MachineClient, Operation, OperationRequest, OperationResult,
 };
 use crate::paired_host::inventory::{AuthStatus, GrantScope, HostView};
-use crate::paired_host::service::{PairedHostService, RedeemGrantRequest, Secret};
+use crate::paired_host::service::{
+    PairedHostService, RedeemGrantRequest, Secret, ACCOUNT_SESSION_ENDED,
+};
 pub(crate) use ferryx_daemon_client::hub_runtime::holder_link::holder_writes;
 
 /// How long a failed pairing attempt is not repeated.
@@ -39,14 +41,22 @@ pub(crate) enum Pairing {
 #[async_trait]
 pub(crate) trait PairedHosts: Send + Sync {
     async fn list(&self) -> Result<Vec<HostView>, String>;
-    async fn redeem(&self, request: RedeemGrantRequest) -> Result<HostView, String>;
+    async fn redeem(&self, grant: AccountGrant) -> Result<HostView, String>;
     async fn send(&self, host: &HostView, operation: Operation) -> Result<Value, ClientError>;
+}
+
+/// A grant on the holder issued by the account, before it is redeemed.
+pub(crate) struct AccountGrant {
+    pub request: RedeemGrantRequest,
+    /// The grant was issued for the account session saved on this machine, so signing out ends
+    /// it. A session the environment names is the owner's own setting and outlives a sign-out.
+    pub saved_session: bool,
 }
 
 /// Issues an account grant on the holder for this machine.
 #[async_trait]
 pub(crate) trait AccountGrants: Send + Sync {
-    async fn grant_on(&self, holder_machine_id: &str) -> Result<RedeemGrantRequest, String>;
+    async fn grant_on(&self, holder_machine_id: &str) -> Result<AccountGrant, String>;
 }
 
 pub(crate) struct HolderLink {
@@ -247,9 +257,17 @@ impl HolderLink {
             return None;
         };
         let redeemed = match account.grant_on(machine_id).await {
-            Ok(request) => hosts.redeem(request).await,
+            Ok(grant) => hosts.redeem(grant).await,
             Err(reason) => Err(reason),
         };
+        // The account signed out meanwhile, which says nothing about the holder: the session of
+        // a new sign-in is tried at once instead of after the backoff.
+        if redeemed
+            .as_ref()
+            .is_err_and(|reason| reason.starts_with(ACCOUNT_SESSION_ENDED))
+        {
+            *self.last_attempt.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
         self.needs_login.store(
             redeemed.as_ref().is_err_and(|reason| {
                 reason.starts_with(crate::cli::billing::ACCOUNT_SESSION_REQUIRED)
@@ -455,11 +473,15 @@ impl PairedHosts for DaemonPairedHosts {
             .map_err(|error| error.message)
     }
 
-    async fn redeem(&self, request: RedeemGrantRequest) -> Result<HostView, String> {
-        self.0
-            .paired_host_redeem_grant(request)
-            .await
-            .map_err(|error| format!("{}: {}", error.code, error.message))
+    async fn redeem(&self, grant: AccountGrant) -> Result<HostView, String> {
+        let redeemed = if grant.saved_session {
+            self.0
+                .paired_host_redeem_saved_session_grant(grant.request)
+                .await
+        } else {
+            self.0.paired_host_redeem_grant(grant.request).await
+        };
+        redeemed.map_err(|error| format!("{}: {}", error.code, error.message))
     }
 
     async fn send(&self, host: &HostView, operation: Operation) -> Result<Value, ClientError> {
@@ -485,11 +507,13 @@ impl PairedHosts for ServicePairedHosts {
         self.0.list().await.map_err(|error| error.message)
     }
 
-    async fn redeem(&self, request: RedeemGrantRequest) -> Result<HostView, String> {
-        self.0
-            .redeem_grant(request)
-            .await
-            .map_err(|error| format!("{}: {}", error.code, error.message))
+    async fn redeem(&self, grant: AccountGrant) -> Result<HostView, String> {
+        let redeemed = if grant.saved_session {
+            self.0.redeem_saved_session_grant(grant.request).await
+        } else {
+            self.0.redeem_grant(grant.request).await
+        };
+        redeemed.map_err(|error| format!("{}: {}", error.code, error.message))
     }
 
     async fn send(&self, host: &HostView, operation: Operation) -> Result<Value, ClientError> {
@@ -519,17 +543,22 @@ pub(crate) fn chat_hosts() -> Box<dyn PairedHosts> {
 /// set, else the session saved at `ferryx account login` / desktop link
 /// ([`crate::cli::billing::resolve_session_token_or_stored`]). No session: not paired to the
 /// holder. The request carries this machine's enrolled-key proof, so the account vouches for
-/// it as a same-account machine in the grant the holder applies.
+/// it as a same-account machine in the grant the holder applies. A grant for the saved session
+/// is redeemed only while that session lasts ([`AccountGrant::saved_session`]).
 pub(crate) struct AccountService;
 
 #[async_trait]
 impl AccountGrants for AccountService {
-    async fn grant_on(&self, holder_machine_id: &str) -> Result<RedeemGrantRequest, String> {
+    async fn grant_on(&self, holder_machine_id: &str) -> Result<AccountGrant, String> {
         use crate::remote::account_protocol::{
             AccountGrantRequest, AccountGrantResponse, AccountGrantScope,
         };
         // Reads the enrollment record and the saved session: off the async threads.
-        let (origin, token) = ferryx_foundation::blocking::run_blocking(|| {
+        let GrantBearer {
+            origin,
+            token,
+            saved_session,
+        } = ferryx_foundation::blocking::run_blocking(|| {
             Ok(crate::remote::auth::canonical_remote_dir()
                 .ok_or_else(|| "cannot resolve the identity directory".to_owned())
                 .and_then(|dir| grant_bearer_in(&dir, |key| std::env::var(key).ok())))
@@ -602,16 +631,28 @@ impl AccountGrants for AccountService {
         }
         let grant: AccountGrantResponse =
             response.json().await.map_err(|error| error.to_string())?;
-        Ok(RedeemGrantRequest {
-            relay_origin: grant.relay_origin,
-            machine_id: grant.machine_id,
-            display_label: text(&holder["displayName"]),
-            pairing_token: Secret(grant.pairing_token),
-            machine_attach_public_key: grant.machine_attach_public_key,
-            enrollment_epoch,
-            account_session_token: Secret(token),
+        Ok(AccountGrant {
+            request: RedeemGrantRequest {
+                relay_origin: grant.relay_origin,
+                machine_id: grant.machine_id,
+                display_label: text(&holder["displayName"]),
+                pairing_token: Secret(grant.pairing_token),
+                machine_attach_public_key: grant.machine_attach_public_key,
+                enrollment_epoch,
+                account_session_token: Secret(token),
+            },
+            saved_session,
         })
     }
+}
+
+/// What [`grant_bearer_in`] resolves.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct GrantBearer {
+    pub origin: String,
+    pub token: String,
+    /// `token` is the session saved on this machine, also when the environment repeats it.
+    pub saved_session: bool,
 }
 
 /// The account origin and bearer [`AccountService::grant_on`] uses, from the identity directory
@@ -621,7 +662,7 @@ impl AccountGrants for AccountService {
 pub(crate) fn grant_bearer_in<F>(
     dir: &std::path::Path,
     lookup: F,
-) -> Result<(String, String), String>
+) -> Result<GrantBearer, String>
 where
     F: Fn(&str) -> Option<String>,
 {
@@ -635,7 +676,12 @@ where
         &dir.join(crate::account::enroll_client::ACCOUNT_SESSION_FILE),
     );
     let token = session_bearer(&origin, lookup, stored.as_ref())?;
-    Ok((origin, token))
+    let saved_session = stored.is_some_and(|stored| stored.session_token.trim() == token.trim());
+    Ok(GrantBearer {
+        origin,
+        token,
+        saved_session,
+    })
 }
 
 /// The bearer [`grant_bearer_in`] picks: the environment's session, else the saved one.
@@ -737,6 +783,8 @@ pub(crate) mod tests {
         pub redeemed: parking_lot::Mutex<Vec<String>>,
         pub sent: parking_lot::Mutex<Vec<(String, Value)>>,
         pub refuse_redeem: bool,
+        /// How many next redeems are refused because the account signed out meanwhile.
+        pub end_sessions: std::sync::atomic::AtomicUsize,
         /// How many next sends the holder answers 403 FORBIDDEN (an unmarked grant).
         pub forbid_sends: std::sync::atomic::AtomicUsize,
         /// How many next sends the holder's supervisor refuses with an ordinary FORBIDDEN.
@@ -758,10 +806,16 @@ pub(crate) mod tests {
             }
             Ok(self.hosts.lock().clone())
         }
-        async fn redeem(&self, request: RedeemGrantRequest) -> Result<HostView, String> {
+        async fn redeem(&self, grant: AccountGrant) -> Result<HostView, String> {
+            let request = grant.request;
             self.redeemed.lock().push(request.machine_id.clone());
             if self.refuse_redeem {
                 return Err("PAIRING_REFUSED: the relay refused the grant".into());
+            }
+            let ended = &self.end_sessions;
+            if ended.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                ended.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                return Err(format!("{ACCOUNT_SESSION_ENDED}: the account signed out"));
             }
             let mut paired = host(&request.machine_id, AuthStatus::Paired);
             let mut listed = self.hosts.lock();
@@ -818,19 +872,22 @@ pub(crate) mod tests {
 
     #[async_trait]
     impl AccountGrants for FakeAccount {
-        async fn grant_on(&self, holder_machine_id: &str) -> Result<RedeemGrantRequest, String> {
+        async fn grant_on(&self, holder_machine_id: &str) -> Result<AccountGrant, String> {
             if !self.session {
                 return Err("ACCOUNT_SESSION_REQUIRED".into());
             }
             self.grants.lock().push(holder_machine_id.to_owned());
-            Ok(RedeemGrantRequest {
-                relay_origin: "https://relay.test".into(),
-                machine_id: holder_machine_id.into(),
-                display_label: "Laptop B".into(),
-                pairing_token: Secret("pt".into()),
-                machine_attach_public_key: "k".into(),
-                enrollment_epoch: "1".into(),
-                account_session_token: Secret("s".into()),
+            Ok(AccountGrant {
+                request: RedeemGrantRequest {
+                    relay_origin: "https://relay.test".into(),
+                    machine_id: holder_machine_id.into(),
+                    display_label: "Laptop B".into(),
+                    pairing_token: Secret("pt".into()),
+                    machine_attach_public_key: "k".into(),
+                    enrollment_epoch: "1".into(),
+                    account_session_token: Secret("s".into()),
+                },
+                saved_session: true,
             })
         }
     }
@@ -1066,15 +1123,51 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(
             grant_bearer_in(dir.path(), |_| None).unwrap(),
-            (ORIGIN.to_owned(), "file-session".to_owned())
+            GrantBearer {
+                origin: ORIGIN.into(),
+                token: "file-session".into(),
+                saved_session: true,
+            }
         );
 
-        let env = |key: &str| match key {
-            crate::cli::billing::SESSION_TOKEN_ENV => Some("env-session".to_string()),
-            crate::cli::billing::SESSION_ORIGIN_ENV => Some(ORIGIN.to_string()),
-            _ => None,
+        // Only the saved session ends with a sign-out, also when the environment repeats it.
+        for (token, saved_session) in [("env-session", false), ("file-session", true)] {
+            let env = |key: &str| match key {
+                crate::cli::billing::SESSION_TOKEN_ENV => Some(token.to_string()),
+                crate::cli::billing::SESSION_ORIGIN_ENV => Some(ORIGIN.to_string()),
+                _ => None,
+            };
+            let bearer = grant_bearer_in(dir.path(), env).unwrap();
+            assert_eq!(
+                (bearer.token.as_str(), bearer.saved_session),
+                (token, saved_session)
+            );
+        }
+    }
+
+    /// Signing out while the holder is being paired says nothing about the holder: a new sign-in
+    /// is tried at once, while a refused grant waits out the backoff.
+    #[tokio::test(start_paused = true)]
+    async fn a_sign_out_during_the_pairing_does_not_hold_the_next_attempt() {
+        let link = HolderLink::new();
+        let hosts = FakeHosts {
+            end_sessions: std::sync::atomic::AtomicUsize::new(1),
+            ..FakeHosts::default()
         };
-        assert_eq!(grant_bearer_in(dir.path(), env).unwrap().1, "env-session");
+        let account = FakeAccount {
+            session: true,
+            grants: parking_lot::Mutex::new(Vec::new()),
+        };
+        assert!(link
+            .holder_host(&holder(), &hosts, &account)
+            .await
+            .is_none());
+        assert_eq!(link.pairing_state(), "not paired to holder");
+        assert!(link
+            .holder_host(&holder(), &hosts, &account)
+            .await
+            .is_some());
+        assert_eq!(link.pairing_state(), "paired");
     }
 
     /// MAJOR-A: a standby paired before the account vouched for machines (e.g. by the desktop)

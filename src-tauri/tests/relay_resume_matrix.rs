@@ -475,7 +475,11 @@ async fn pair(account: &AccountHost, client: &DaemonClient, relay_origin: String
         machine_attach_public_key: grant.machine_attach_public_key,
         enrollment_epoch: grant.enrollment_epoch,
     };
-    match ask(client, DaemonRequest::PairedHostRedeemGrant { request }).await {
+    let redeem = DaemonRequest::PairedHostRedeemGrant {
+        request,
+        saved_session: false,
+    };
+    match ask(client, redeem).await {
         DaemonResponse::PairedHostPairOk { host } => host,
         other => panic!("pairing failed: {other:?}"),
     }

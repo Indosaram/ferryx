@@ -15,7 +15,8 @@ use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-use super::service::{PairedHostService, RedeemGrantRequest, Secret};
+use super::inventory::HostView;
+use super::service::{PairedHostService, RedeemGrantRequest, Secret, ServiceError};
 use crate::remote::protocol::HomeRelay;
 pub use ferryx_daemon_client::paired_host::account_reconcile::{ReconcileReport, ReconcileSkip};
 
@@ -465,6 +466,39 @@ impl PairedHostService {
                 tracing::debug!(code = %error.code, "account platform seed inventory unavailable")
             }
         }
+    }
+
+    /// [`PairedHostService::redeem_grant`] for a grant issued to the account session saved on this
+    /// machine: nothing is stored once that session has ended, also when it ended before the
+    /// grant arrived here.
+    pub(crate) async fn redeem_saved_session_grant(
+        &self,
+        request: RedeemGrantRequest,
+    ) -> Result<HostView, ServiceError> {
+        self.redeem_saved_session_grant_with(request, ReconcileEnv::production())
+            .await
+    }
+
+    async fn redeem_saved_session_grant_with(
+        &self,
+        request: RedeemGrantRequest,
+        env: ReconcileEnv,
+    ) -> Result<HostView, ServiceError> {
+        // Taken before the credential is read, as a reconcile pass does.
+        let fence = self.reconcile_state.session_fence();
+        let session = fence.clone();
+        let saved = ferryx_foundation::blocking::run_blocking(move || {
+            let credential = env.read_credential(session);
+            Ok(credential.map(|credential| credential.token))
+        })
+        .await
+        .ok()
+        .flatten();
+        let token = request.account_session_token.0.trim();
+        if saved.is_none_or(|saved| saved.trim() != token) {
+            return Err(ServiceError::account_session_ended());
+        }
+        self.redeem_account_grant(request, fence).await
     }
 
     /// Idempotent: an already-usable host costs one inventory read and no network call.
@@ -1709,7 +1743,8 @@ mod tests {
 
     /// Signing out while a pass is still pairing: a row the pass already claimed goes, and a
     /// machine the host accepted afterwards is refused instead of stored. A pairing the user asks
-    /// for is not tied to the account session.
+    /// for is not tied to the account session. The supervisor link's grant for the saved session is,
+    /// also when the sign-out came before its request.
     #[tokio::test]
     async fn a_pass_that_outlives_its_session_stores_nothing() {
         use axum::{routing::get, routing::post, Json};
@@ -1766,14 +1801,38 @@ mod tests {
             account_session_token: Secret("fixture-session".into()),
         };
 
-        // First a machine without a row, then one whose row the sign-out forgets.
+        let session_file = directory
+            .path()
+            .join(crate::account::enroll_client::ACCOUNT_SESSION_FILE);
+        let sign_in = |token: &str| {
+            crate::account::enroll_client::save_account_session_at(
+                &session_file,
+                &relay.origin,
+                token,
+            )
+            .unwrap();
+        };
+
+        // First a machine without a row, then one whose row the sign-out forgets, then the
+        // supervisor link's grant.
         let mut stored = claimed;
-        for _ in 0..2 {
-            let fence = service.reconcile_state.session_fence();
-            let pass = service.redeem_account_grant(grant("from-pass"), fence);
+        for from_link in [false, false, true] {
+            sign_in("fixture-session");
+            let pass = async {
+                if from_link {
+                    return service
+                        .redeem_saved_session_grant_with(grant("from-pass"), env.clone())
+                        .await;
+                }
+                let fence = service.reconcile_state.session_fence();
+                service
+                    .redeem_account_grant(grant("from-pass"), fence)
+                    .await
+            };
             let sign_out = async {
                 let wait = std::time::Duration::from_secs(20);
                 let release = tokio::time::timeout(wait, arrivals.recv()).await;
+                std::fs::remove_file(&session_file).unwrap();
                 service.reconcile_state.end_session();
                 let forgotten = service
                     .forget_account_hosts_for_origin(&relay.origin, &env)
@@ -1791,6 +1850,28 @@ mod tests {
             assert_eq!(service.list().await.unwrap().len(), 1);
             stored = direct.host_id;
         }
+
+        // The saved session ended, or another one replaced it, before the link's request arrived.
+        service
+            .forget_account_hosts_for_origin(&relay.origin, &env)
+            .await;
+        for replaced_by in [None, Some("next-session")] {
+            if let Some(token) = replaced_by {
+                sign_in(token);
+            }
+            let late = service
+                .redeem_saved_session_grant_with(grant("from-link"), env.clone())
+                .await;
+            assert_eq!(late.unwrap_err().code, "ACCOUNT_SESSION_ENDED");
+            assert!(service.list().await.unwrap().is_empty());
+        }
+        // While it lasts the link's grant pairs as before.
+        sign_in("fixture-session");
+        service
+            .redeem_saved_session_grant_with(grant("from-link"), env.clone())
+            .await
+            .unwrap();
+        assert_eq!(service.list().await.unwrap().len(), 1);
         relay.shutdown_graceful().await;
     }
 
