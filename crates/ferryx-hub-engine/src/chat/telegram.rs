@@ -1186,10 +1186,11 @@ impl Telegram {
             &message.chat,
             &message.text,
         )
-        .with_files(&message.files);
-        #[cfg(feature = "hub-telegram")]
-        if let Some(api) = Api::current() {
-            turn.exchange.bot = api.bot_id().to_owned();
+        .with_files(&message.files)
+        .replying_to(message.reply_to.as_deref());
+        // A request stored before its bot was recorded had its message stored under the bot too.
+        if message.bot.is_empty() {
+            turn.exchange.bot = current_bot();
         }
         turn
     }
@@ -3394,7 +3395,7 @@ pub mod stub_tests {
         )])
         .await;
         let (telegram, _) = connector(&pool, Engine::Fixed(scripted(&pool, "all quiet")));
-        let update = parsed(&private(1, OWNER_ID, 5, "status?"));
+        let update = parsed(&private(1, OWNER_ID, 5, "anything new?"));
         let handled = with_test_api(base, TOKEN.into(), async {
             let Accepted::Turn(queued) = telegram.accept(update).await.unwrap() else {
                 panic!("an owner message waits for its turn");
@@ -4619,7 +4620,8 @@ pub mod stub_tests {
         let pool = owner_pool().await;
         let (base, calls) = serve_stub(Vec::new()).await;
         let (telegram, _) = connector(&pool, Engine::Fixed(scripted(&pool, "all quiet")));
-        let update = parse_update(&private(1, OWNER_ID, 5, "status?"), "654321").unwrap();
+        let update = private(1, OWNER_ID, 5, "anything new?");
+        let update = parse_update(&update, "654321").unwrap();
         with_test_api(base, TOKEN.into(), async {
             let Accepted::Turn(queued) = telegram.accept(update).await.unwrap() else {
                 panic!("an owner message waits for its turn");
