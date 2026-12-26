@@ -685,6 +685,8 @@ mod own_executable_tests {
     /// still runnable through its `/proc/<pid>/exe` link.
     #[test]
     fn supervisor_program_survives_replacement_of_the_running_executable() {
+        use std::os::unix::process::CommandExt;
+
         if !cfg!(target_os = "linux") {
             assert_eq!(own_executable().unwrap(), std::env::current_exe().unwrap());
             return;
@@ -693,7 +695,7 @@ mod own_executable_tests {
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("ferryx");
         std::fs::copy("/bin/sleep", &program).unwrap();
-        let mut running = spawn_fresh_copy(StdCommand::new(&program).arg("30"));
+        let mut running = spawn_fresh_copy(StdCommand::new(&program).arg0("sleep").arg("30"));
         let link = PathBuf::from(format!("/proc/{}/exe", running.id()));
         std::fs::remove_file(&program).unwrap();
         std::fs::write(&program, b"replacement bytes").unwrap();
@@ -701,7 +703,7 @@ mod own_executable_tests {
         let text = text.to_string_lossy().into_owned();
         assert!(text.ends_with(" (deleted)"), "{text}");
         assert!(!Path::new(&text).exists(), "{text}");
-        let status = StdCommand::new(&link).arg("0").status().unwrap();
+        let status = StdCommand::new(&link).arg0("sleep").arg("0").status().unwrap();
         assert!(status.success(), "{status:?}");
         running.kill().unwrap();
         running.wait().unwrap();

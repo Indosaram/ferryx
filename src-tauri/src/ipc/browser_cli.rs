@@ -2,7 +2,8 @@ pub use ferryx_browser_host::browser_cli::*;
 
 #[cfg(feature = "desktop")]
 use crate::browser::{
-    BrowserError, BrowserManager, BrowserSessionCreatedPayload, BrowserWaitCondition,
+    BrowserDialogHandleRequest, BrowserDownloadRequest, BrowserError, BrowserManager,
+    BrowserSessionCreatedPayload, BrowserSessionSummary, BrowserWaitCondition,
     CreateBrowserRequest,
 };
 #[cfg(not(feature = "desktop"))]

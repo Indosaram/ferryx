@@ -181,7 +181,7 @@ impl InboxStore {
         }
     }
 
-    pub(crate) fn subscribe(&self, item_id: &str) -> watch::Receiver<()> {
+    pub fn subscribe(&self, item_id: &str) -> watch::Receiver<()> {
         self.signals
             .lock()
             .entry(item_id.into())

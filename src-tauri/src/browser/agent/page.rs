@@ -1484,6 +1484,7 @@ mod tests {
     /// (`now_or_never` - no engine call, no timeout to wait out).
     #[test]
     fn a_system_webview_answers_its_gap_rows_with_system_webview_without_waiting() {
+        use super::super::limits::AutomationLimit;
         use futures_util::FutureExt;
 
         let assert_system_webview_refusal = |result: Result<(), BrowserError>| {

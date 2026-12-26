@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
+#[cfg(test)]
+use super::authority::PersistedRegistry;
 use super::authority::{
     AuthorityState, ControllerSummary, PendingApproval, SpentCapability, TabFacts, TabLeaseSummary,
 };
@@ -27,8 +29,8 @@ use super::policy::{
     authorize, classify_cli, Caller, Classification, Obligation, PolicyContext, Target,
 };
 use super::protocol::{
-    ApprovalId, ApprovalResolution, AuthorityError, ControllerDirectory, ControllerId, Principal,
-    PAIRING_APPROVAL_TTL,
+    ApprovalId, ApprovalResolution, AuthorityError, ControllerDirectory, ControllerId,
+    ControllerStanding, Principal, PAIRING_APPROVAL_TTL,
 };
 pub use super::runtime::{
     act_fence, approval_reshow_left, check_fence, ensure_loaded, frame_origin_granted,

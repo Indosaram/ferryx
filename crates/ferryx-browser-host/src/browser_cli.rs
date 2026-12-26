@@ -925,7 +925,7 @@ pub struct BrowserCliEnvelopeExtras {
 pub const BROWSER_CLI_UNAUTHORIZED: &str = "BROWSER_CLI_UNAUTHORIZED";
 
 /// Length of the hex-encoded capability token (32 bytes of entropy).
-const BROWSER_CLI_TOKEN_BYTES: usize = 32;
+pub const BROWSER_CLI_TOKEN_BYTES: usize = 32;
 
 /// Capability file that carries the token for the current server instance. It
 /// sits beside the socket/port file inside the 0700 runtime directory.

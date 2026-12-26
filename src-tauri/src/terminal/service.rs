@@ -3,7 +3,7 @@
 //! liveness hooks while preserving every existing `crate::terminal::TerminalService` method and
 //! signature.
 
-use crate::terminal::{PtyManager, TerminalOutputHub};
+use crate::terminal::{PtyError, PtyManager, SessionAttachment, TerminalOutputHub, TerminalSignal};
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -99,9 +99,33 @@ impl TerminalService {
     /// it. New sessions are unaffected: every spawn opens its master in this process.
     #[cfg(unix)]
     pub fn install_keeper(&self, keeper: Arc<crate::daemon::keeper_session::KeeperRuntime>) {
-        let bridge: Arc<dyn KeeperBridge> = Arc::clone(&keeper);
+        let bridge: Arc<dyn KeeperBridge> = keeper.clone();
         self.inner.install_keeper_bridge(bridge);
         *self.keeper.write() = Some(keeper);
+    }
+
+    pub fn list_sessions(&self) -> Vec<String> {
+        self.inner.list_sessions()
+    }
+
+    pub fn attach_with_sequence(
+        &self,
+        session_id: &str,
+        after_sequence: Option<u64>,
+    ) -> Result<SessionAttachment, PtyError> {
+        self.inner.attach_with_sequence(session_id, after_sequence)
+    }
+
+    pub fn write_input(&self, session_id: &str, data: &[u8]) -> Result<(), PtyError> {
+        self.inner.write_input(session_id, data)
+    }
+
+    pub fn resize(&self, session_id: &str, cols: u16, rows: u16) -> Result<(), PtyError> {
+        self.inner.resize(session_id, cols, rows)
+    }
+
+    pub fn signal(&self, session_id: &str, signal: TerminalSignal) -> Result<(), PtyError> {
+        self.inner.signal(session_id, signal)
     }
 
     #[cfg(unix)]
