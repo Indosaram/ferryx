@@ -4,7 +4,7 @@ import { Pointer } from "@/components/landing/Pointer";
 import type { LandingLocale } from "@/lib/locale";
 import { useSteps } from "@/lib/useSteps";
 
-// 0: AttentionInbox waiting item
+// 0: PhoneSupervisorHome / Supervisor queue waiting item
 // 1: MobileChatWorkspace interactive Approve / Decline card
 // 2: Approved state + iOS Live Activity / encrypted push pill
 // 3: Voice & DOM terminal toggle + finished picture (also SSR / reduced-motion state)
@@ -67,7 +67,7 @@ export function MobileStage({ locale }: { readonly locale: LandingLocale }) {
           <div className="mt-3 flex items-center justify-between border-b border-line pb-2.5">
             <div className="min-w-0">
               <p className="truncate text-[13px] font-semibold text-ink">
-                {step === Step.Inbox ? "AttentionInbox" : "MobileChatWorkspace"}
+                {step === Step.Inbox ? "Supervisor" : "MobileChatWorkspace"}
               </p>
               <p className="truncate font-mono text-[11px] text-ink-faint">
                 Claude Code · website

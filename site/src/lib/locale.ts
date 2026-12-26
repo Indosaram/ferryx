@@ -89,7 +89,7 @@ const messages = {
         link: 'Build from source on GitHub',
         linkHref: 'https://github.com/Indosaram/ferryx/blob/main/mobile/README.md',
         points: [
-          { name: 'AttentionInbox & approvals', text: 'Triage waiting sessions in one feed and approve or decline agent prompts with a tap.' },
+          { name: 'Supervisor queue & approvals', text: 'Triage waiting sessions in one feed and approve or decline agent prompts with a tap.' },
           { name: 'Chat, voice & terminal', text: 'Work in MobileChatWorkspace with voice input, attachments, and a DOM terminal fallback.' },
           { name: 'iOS native integrations', text: 'Track progress in Live Activities, use CarPlay voice conversations, and receive encrypted push alerts.' },
           { name: 'Android native integrations', text: 'Stay updated with FCM push and Live Updates, backed by haptic feedback and biometric unlock.' },
@@ -164,7 +164,7 @@ const messages = {
         link: '在 GitHub 查看源码构建指南（英文）',
         linkHref: 'https://github.com/Indosaram/ferryx/blob/main/mobile/README.md',
         points: [
-          { name: 'AttentionInbox 与交互审批', text: '在一个收件箱中集中处理等待确认的会话，轻点即可批准或拒绝智能体请求。' },
+          { name: '督导队列与交互审批', text: '在一个队列中集中处理等待确认的会话，轻点即可批准或拒绝智能体请求。' },
           { name: '聊天、语音与终端', text: '在 MobileChatWorkspace 中支持语音输入、附件发送，并可随时切换至 DOM 终端回退视图。' },
           { name: 'iOS 原生集成', text: '支持实时活动（Live Activities）、CarPlay 语音交互以及端到端加密推送通知。' },
           { name: 'Android 原生集成', text: '支持 FCM 推送与实时更新通知（Live Updates），并内置触觉反馈和生物识别解锁。' },
