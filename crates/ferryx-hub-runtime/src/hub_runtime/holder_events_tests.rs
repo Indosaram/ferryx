@@ -445,3 +445,54 @@ fn an_owner_stop_is_read_on_its_change_and_on_connect() {
         assert_eq!(tells_of_owner_stop(SUPERVISOR_PANEL_EVENT, &resync), reads);
     }
 }
+
+/// A standby takes the holder's newer stop, and hands the holder a resume that is newer than it.
+#[tokio::test]
+async fn a_standby_and_the_holder_agree_on_the_owners_last_word() {
+    use crate::hub_runtime::holder_link::tests::{host, FakeAccount, FakeHosts};
+    use ferryx_hub::supervisor::owner_commands::{is_stopped, resume, stop_state};
+    let pool = ferryx_hub::storage::memory().await.unwrap();
+    let link = holder_link::HolderLink::new();
+    let hosts = FakeHosts::default();
+    hosts.hosts.lock().push(host(
+        "mach-b",
+        crate::paired_host::inventory::AuthStatus::Paired,
+    ));
+    let account = FakeAccount {
+        session: false,
+        grants: parking_lot::Mutex::new(Vec::new()),
+    };
+    let holder = holder_link::tests::holder();
+    let route = HolderRoute {
+        link: &link,
+        holder: &holder,
+        hosts: &hosts,
+        account: &account,
+    };
+    let stop = json!({"seq": 3, "saidAtMs": 1_000, "stopped": true, "counted": true});
+    let answers = |snapshot: Value| hosts.replies.lock().push_back(Ok(snapshot));
+
+    // A holder of an older build says nothing of it.
+    answers(json!({}));
+    agree_on_owner_stop(&pool, &route, || true).await.unwrap();
+    // Another machine took the lease during the read.
+    answers(json!({ "ownerStop": stop }));
+    agree_on_owner_stop(&pool, &route, || false).await.unwrap();
+    assert!(!is_stopped(&pool).await.unwrap());
+    answers(json!({ "ownerStop": stop }));
+    agree_on_owner_stop(&pool, &route, || true).await.unwrap();
+    assert!(is_stopped(&pool).await.unwrap());
+    assert_eq!(hosts.sent.lock().len(), 3, "only reads");
+
+    resume(&pool).await.unwrap();
+    answers(json!({ "ownerStop": stop }));
+    agree_on_owner_stop(&pool, &route, || true).await.unwrap();
+    assert!(!is_stopped(&pool).await.unwrap());
+    let handed = hosts.sent.lock().last().unwrap().1.clone();
+    assert_eq!(handed["kind"], OWNER_DECISION);
+    assert_eq!(
+        OwnerDecision::deserialize(&handed).unwrap(),
+        stop_state(&pool).await.unwrap()
+    );
+    assert_eq!(handed["seq"], 4);
+}
