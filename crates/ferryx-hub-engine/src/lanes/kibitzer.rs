@@ -179,6 +179,11 @@ pub async fn ensure_lead(pool: &SqlitePool, lead: &str) -> Result<()> {
 pub trait ModelTurn: Send + Sync {
     async fn complete(&self, prompt: &str) -> Result<String>;
 
+    /// Why no turn can run now (a stop, a limit, no core yet), asked before a job's script runs.
+    async fn held(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     /// Cron agent jobs pass the Hermes model id and `enabled_toolsets`.
     /// The default ignores both and runs [`Self::complete`].
     async fn complete_with(
