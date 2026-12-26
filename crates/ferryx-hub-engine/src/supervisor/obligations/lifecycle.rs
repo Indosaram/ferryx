@@ -675,6 +675,12 @@ async fn claim(pool: &SqlitePool, now: DateTime<Utc>, commands_only: bool) -> Re
             continue;
         }
         let resume: serde_json::Result<Resume> = serde_json::from_str(&row.resume_json);
+        // Slack is connected after this hub's first pass: until then the request waits without
+        // using up an attempt.
+        #[cfg(feature = "hub-slack")]
+        if let (Ok(Resume::Slack(_)), None) = (&resume, crate::chat::slack_turn::installed()) {
+            continue;
+        }
         if commands_only {
             // An app message runs through the core, commands included.
             let without_core = matches!(resume, Ok(Resume::App { .. }))

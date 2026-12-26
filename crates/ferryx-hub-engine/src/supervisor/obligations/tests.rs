@@ -589,6 +589,70 @@ async fn due_requests_are_grouped_by_conversation_and_commands_need_no_engine() 
     assert_eq!(texts, [vec!["first", "second"], vec!["elsewhere"]]);
 }
 
+/// A Slack request is not claimed before this hub installed its Slack turns, which could not run it
+/// yet: it keeps its attempts and is due in the first pass after.
+#[cfg(feature = "hub-slack")]
+#[tokio::test]
+async fn a_slack_request_waits_for_the_slack_turns_without_an_attempt() {
+    use crate::chat::slack_turn::{install, Admitted, SlackTurnConfig};
+    let pool = memory_pool_long_timeout().await;
+    let resume = Resume::Slack(Box::new(Admitted {
+        key: thread(),
+        channel: "C1".into(),
+        reply_thread: Some("T1".into()),
+        message_ts: "7206.1".into(),
+        user: "owner".into(),
+        text: "status".into(),
+        files: Vec::new(),
+        event: serde_json::Value::Null,
+        dm: false,
+        bot_user: "UBOT".into(),
+    }));
+    open_owner_request(
+        &pool,
+        &OwnerRequest {
+            adapter: "slack",
+            conversation_id: "C1",
+            source_message_id: "C1/7206.1",
+            channel_id: Some("C1"),
+            thread_id: Some("T1"),
+            text: "status",
+            resume: Some(&resume),
+        },
+    )
+    .await
+    .unwrap();
+    let stored = async || {
+        sqlx::query_as::<_, (i64, String)>(
+            "SELECT attempts, retry_at FROM owner_answer_obligations",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let before = stored().await;
+    let bot = crate::running_bot::BotScope::open(Default::default(), None);
+    bot.scope(async {
+        assert!(take_due(&pool, Utc::now()).await.unwrap().is_empty());
+        let commands = lifecycle::take_due_commands(&pool, Utc::now());
+        assert!(commands.await.unwrap().is_empty());
+        assert_eq!(stored().await, before);
+        install(SlackTurnConfig {
+            allowed_users: Vec::new(),
+            free_channels: Vec::new(),
+            allowed_channels: Vec::new(),
+            ignored_channels: Vec::new(),
+            thread_require_mention: false,
+            auto_thread: true,
+            allow_bots: Default::default(),
+            allow_all_users: false,
+        });
+        assert_eq!(take_due(&pool, Utc::now()).await.unwrap().len(), 1);
+    })
+    .await;
+    assert_eq!(stored().await.0, before.0 + 1);
+}
+
 /// A request that waited past the retry window ends with a word to the owner, not in silence.
 #[cfg(feature = "hub-slack")]
 #[tokio::test]

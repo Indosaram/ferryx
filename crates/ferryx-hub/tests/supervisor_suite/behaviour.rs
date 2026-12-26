@@ -963,7 +963,12 @@ mod slack {
                     let admitted = admit(&config, &message, "UBOT", false).expect("owner mention");
                     assert!(handle(&config, &pool, admitted).await);
                     assert_eq!(open(&pool).await.len(), 1, "a failure is not an answer");
-                    let due = take_due(&pool, Utc::now() + Duration::minutes(2))
+                    let bot = crate::running_bot::BotScope::open(Default::default(), None);
+                    let due = bot
+                        .scope(async {
+                            crate::chat::slack_turn::install(config.clone());
+                            take_due(&pool, Utc::now() + Duration::minutes(2)).await
+                        })
                         .await
                         .unwrap()
                         .pop()
