@@ -47,7 +47,7 @@ All remote GUI input goes through MahoRD. SSH does setup, daemon-protocol reads,
 
 Ordering:
 - The session host starts first: serve endpoint, relay, public-origin `/healthz`, daemon, enrolment, panes. Both desktops and the iPhone start together once the panes are spawned. If the session host is unavailable or fails, every lane is blocked with `SESSION_HOST_UNAVAILABLE`.
-- The iPhone answers nothing until each desktop has recorded F3-D1 and F3-D2, or has finished its scenarios without them. Answering draws the next prompt, so the same-card check compares one card.
+- The iPhone answers nothing until F3-D2 has ended on each desktop, however it ended (at most 30 minutes). Answering draws the next prompt, so the same-card check compares one card.
 - Session host cleanup (daemon by exact identity, relay and other children, profile, relay root, serve endpoint) runs after every lane settled. Its receipt is `run.json.session`; a failure or an unproven cleanup there fails the run.
 - Sign-in mail is one mutex section per sign-in (snapshot the mail directory, trigger, wait for exactly one new file), because the relay's FileMailer ignores the recipient.
 
