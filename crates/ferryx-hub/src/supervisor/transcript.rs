@@ -35,11 +35,13 @@ use super::obligations::{self, TurnEnd};
 use super::panel_contract::{
     EvidenceRef, RuleKind, RuleScope, RuleStore, SessionRef, StandingRule,
 };
+use super::questions::{self, TurnEnded};
 use super::request::{RequestContext, RequestFailure};
 use super::ChannelProvider;
 use crate::meta::mhc_fault::SupervisorFault;
 use crate::meta::mhc_profile::ConversationScope;
 use crate::meta::mhc_supervisor::MhcSupervisor;
+use crate::storage::WriteTx as _;
 
 /// The conversation channel of the app transcript.
 pub const APP_CHANNEL: &str = "app";
@@ -212,7 +214,9 @@ pub async fn by_request(
 }
 
 /// Appends a message unless `request_id` is already stored. Returns the stored message (the
-/// earlier one on a repeat, unchanged) and whether this call inserted it.
+/// earlier one on a repeat, unchanged) and whether this call inserted it. A stored reply is what
+/// the owner reads, so the questions its turn asked are his to answer from the same transaction on:
+/// a crash before the request settles does not take back one the transcript shows.
 pub async fn append(
     pool: &SqlitePool,
     role: Role,
@@ -222,6 +226,7 @@ pub async fn append(
     now_ms: i64,
 ) -> Result<(TranscriptMessage, bool), RequestFailure> {
     let evidence_json = serde_json::to_string(evidence).map_err(internal)?;
+    let mut tx = pool.begin_write().await?;
     let done = sqlx::query(
         "INSERT INTO supervisor_app_transcript (role, text, evidence_json, request_id, created_at)
          VALUES (?, ?, ?, ?, ?) ON CONFLICT(request_id) DO NOTHING",
@@ -231,8 +236,13 @@ pub async fn append(
     .bind(evidence_json)
     .bind(request_id)
     .bind(now_ms)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    if let Some(answered) = request_id.strip_prefix(REPLY_PREFIX) {
+        let adapter = ChannelProvider::Desktop.as_str();
+        questions::settle_turn(&mut tx, adapter, answered, TurnEnded::Completed).await?;
+    }
+    tx.commit().await?;
     let stored = by_request(pool, request_id)
         .await?
         .ok_or_else(|| internal(format!("transcript row {request_id} vanished after insert")))?;

@@ -396,7 +396,7 @@ async fn give_up_spent(pool: &SqlitePool, now: DateTime<Utc>) -> Result<()> {
 
 /// Takes back what the turns a dead hub process cut off had asked, before the owner can answer a
 /// question no reply showed him. Their requests run again ([`take_due`]) and ask anew.
-async fn settle_cut_off(pool: &SqlitePool) -> Result<()> {
+pub(super) async fn settle_cut_off(pool: &SqlitePool) -> Result<()> {
     let rows: Vec<RequestId> = sqlx::query_as(
         "SELECT adapter, source_message_id FROM owner_answer_obligations
           WHERE answered_at IS NULL AND resume_json IS NOT NULL

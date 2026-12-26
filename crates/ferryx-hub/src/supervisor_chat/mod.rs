@@ -2526,6 +2526,7 @@ mod tests {
             });
             bus_event(&mut bus, "turn_user", &request_id).await;
             let question = answered_question(&pool, &thread_id, &request_id).await;
+            let next = follow_up_question(&pool, &question).await;
 
             assert!(cancel::cancel_turn(&thread_id, &request_id).cancelled);
 
@@ -2539,6 +2540,7 @@ mod tests {
             assert!(stopped.assistant_turn.is_none());
             assert_eq!(user_status(&pool, &request_id).await, "cancelled");
             assert_eq!(question_status(&pool, &question).await, "open");
+            assert!(!question_exists(&pool, &next).await, "nobody read it");
             let again = cancel::cancel_turn(&thread_id, &request_id);
             assert!(!again.cancelled);
             assert_eq!(again.status, "cancelled");
@@ -3010,6 +3012,36 @@ mod tests {
         question_id
     }
 
+    /// The host question the turn that answered `question_id` asked next.
+    async fn follow_up_question(pool: &SqlitePool, question_id: &str) -> String {
+        let next = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO supervisor_questions(question_id, supervisor_id, owner_principal, adapter,
+                    conversation_id, channel_id, missing, options_json, draft_json, status,
+                    created_at)
+             SELECT ?1, supervisor_id, owner_principal, adapter, conversation_id, channel_id,
+                    'host', '[]', json_object('asked_by', answered_by, 'follows', question_id),
+                    'open', answered_at
+               FROM supervisor_questions WHERE question_id = ?2",
+        )
+        .bind(&next)
+        .bind(question_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        next
+    }
+
+    async fn question_exists(pool: &SqlitePool, question_id: &str) -> bool {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM supervisor_questions WHERE question_id = ?)",
+        )
+        .bind(question_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
     async fn question_status(pool: &SqlitePool, question_id: &str) -> String {
         sqlx::query_scalar("SELECT status FROM supervisor_questions WHERE question_id = ?")
             .bind(question_id)
@@ -3040,6 +3072,7 @@ mod tests {
                 .unwrap();
                 questions.push(answered_question(&pool, "thr-q", request_id).await);
             }
+            let next = follow_up_question(&pool, &questions[0]).await;
             match ending {
                 "error" => mark_turn_error(&pool, "turn-req-cut", "failed")
                     .await
@@ -3050,6 +3083,7 @@ mod tests {
                 _ => assert_eq!(reap_stale_turns(&pool).await.unwrap(), 1),
             }
             assert_eq!(question_status(&pool, &questions[0]).await, "open");
+            assert!(!question_exists(&pool, &next).await, "{ending}");
             assert_eq!(question_status(&pool, &questions[1]).await, "answered");
         }
     }
