@@ -398,9 +398,10 @@ impl RemoteDriverBroker {
         }
         let reclaim_epoch = self.epoch_counter.fetch_add(1, Ordering::SeqCst);
         let next_floor = reclaim_epoch + 1;
-        fence.reclaim_all_floor = fence.reclaim_all_floor.max(next_floor);
+        let reclaim_all_floor = fence.reclaim_all_floor.max(next_floor);
+        fence.reclaim_all_floor = reclaim_all_floor;
         for floor in fence.tab_epoch_floor.values_mut() {
-            *floor = (*floor).max(fence.reclaim_all_floor);
+            *floor = (*floor).max(reclaim_all_floor);
         }
         reclaim_epoch
     }
