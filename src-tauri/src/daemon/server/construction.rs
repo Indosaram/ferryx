@@ -207,6 +207,7 @@ impl DaemonServer {
             #[cfg(test)]
             local_spawn_hook: parking_lot::Mutex::new(None),
         });
+        handover_manager.set_agent_states(session_service.agent_state_hub());
         // Tunnel state belongs to the daemon: definitions in their own file beside
         // the host store, runtimes reclaimed by this module on the next boot.
         let tunnel_dispatch = Arc::new(crate::daemon::tunnel_dispatch::TunnelDispatch::new(

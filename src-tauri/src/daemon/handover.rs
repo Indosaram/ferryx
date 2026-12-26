@@ -885,6 +885,62 @@ mod spawn_owner_tests {
         assert_eq!(successor.take_handed_supervisor_lease(), None, "taken once");
     }
 
+    /// The conversations travel in the commit record only, and neither a record without them nor
+    /// an entry this build cannot read changes the decision.
+    #[test]
+    fn the_commit_decision_hands_the_learned_conversations_to_the_successor() {
+        use super::super::handover_transaction::HandoverState;
+        use crate::daemon::agent_state::{AgentState, AgentStateHub};
+        use crate::daemon::protocol::{
+            AgentProviderSession, AgentProviderSessionKey, AgentStateOrigin,
+        };
+
+        let states = Arc::new(AgentStateHub::default());
+        states.publish_canonical(AgentState {
+            session_id: "s1".into(),
+            state: "idle".into(),
+            agent: Some("claude".into()),
+            provider_session: Some(AgentProviderSession {
+                key: AgentProviderSessionKey::SessionId,
+                id: "switched".into(),
+                transcript_path: None,
+                launcher: None,
+            }),
+            detail: None,
+            origin: AgentStateOrigin::Agent,
+            outcome: None,
+            kind: None,
+        });
+        let learned = states.learned_conversations();
+        assert_eq!(learned.len(), 1);
+
+        let recorded = HandoverManager::recorded_agent_conversations;
+        let (_root, manager, _terminals, legacy) = committing_fixture();
+        manager.set_agent_states(Arc::clone(&states));
+        manager.abort_handover().expect("abort");
+        assert!(recorded(&legacy).is_empty());
+
+        let (_root, manager, terminals, legacy) = committing_fixture();
+        manager.set_agent_states(states);
+        manager.commit_handover_v5(&terminals).expect("commit");
+        assert_eq!(recorded(&legacy), learned);
+
+        let record = legacy.with_extension("transaction");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        let entries = json["agentConversations"].as_array_mut().unwrap();
+        entries.push(serde_json::json!({"sessionId": "s2", "providerSession": "unknown"}));
+        std::fs::write(&record, json.to_string()).unwrap();
+        assert_eq!(recorded(&legacy), learned);
+        json.as_object_mut().unwrap().remove("agentConversations");
+        std::fs::write(&record, json.to_string()).unwrap();
+        assert!(recorded(&legacy).is_empty());
+        assert_eq!(
+            HandoverManager::recorded_decision(&legacy).unwrap(),
+            Some(HandoverState::Retired)
+        );
+    }
+
     #[test]
     fn a_failed_decision_write_resumes_renewing_and_an_abort_hands_nothing_over() {
         let (_root, manager, terminals, legacy) = committing_fixture();
@@ -1417,6 +1473,9 @@ pub struct HandoverManager {
     commit_callbacks: CommitCallbacks,
     /// This daemon's supervisor lease client, frozen and handed over at the commit decision.
     supervisor_lease: RwLock<Option<Arc<dyn SupervisorLeaseHandover>>>,
+    /// What this daemon knows about its sessions' agents; the commit decision carries the
+    /// conversations it learned.
+    agent_states: RwLock<Option<Arc<super::agent_state::AgentStateHub>>>,
     /// The lease a committed predecessor handed this successor, taken by its lease client.
     handed_supervisor_lease: Mutex<Option<super::handover_transaction::SupervisorLeaseTransfer>>,
 }
@@ -1450,6 +1509,35 @@ impl HandoverManager {
     pub fn recorded_supervisor_lease(
         legacy: &std::path::Path,
     ) -> Option<super::handover_transaction::SupervisorLeaseTransfer> {
+        Self::committed_record(legacy)?.supervisor_lease
+    }
+
+    /// The agent conversations a predecessor wrote into its committed decision record beside
+    /// `legacy`: none from an older predecessor or for an abort decision. An entry this build
+    /// cannot read is skipped. Blocking (one small file read).
+    pub(crate) fn recorded_agent_conversations(
+        legacy: &std::path::Path,
+    ) -> Vec<super::agent_state::LearnedConversation> {
+        let Some(record) = Self::committed_record(legacy) else {
+            return Vec::new();
+        };
+        record
+            .agent_conversations
+            .into_iter()
+            .filter_map(|entry| {
+                serde_json::from_value(entry)
+                    .inspect_err(|error| {
+                        tracing::warn!(%error, "could not read a handed-over conversation");
+                    })
+                    .ok()
+            })
+            .collect()
+    }
+
+    /// The decision record beside `legacy`, only when it is a commit.
+    fn committed_record(
+        legacy: &std::path::Path,
+    ) -> Option<super::handover_transaction::HandoverTransaction> {
         use super::handover_transaction::{HandoverState, HandoverTransaction};
         let bytes = fs::read(legacy.with_extension("transaction")).ok()?;
         let transaction: HandoverTransaction = serde_json::from_slice(&bytes).ok()?;
@@ -1458,7 +1546,12 @@ impl HandoverManager {
         {
             return None;
         }
-        transaction.supervisor_lease
+        Some(transaction)
+    }
+
+    /// Registers where the commit decision reads the learned agent conversations.
+    pub(crate) fn set_agent_states(&self, states: Arc<super::agent_state::AgentStateHub>) {
+        *self.agent_states.write() = Some(states);
     }
 
     /// Registers this daemon's supervisor lease client for the handover commit.
@@ -1545,6 +1638,15 @@ impl HandoverManager {
                 sessions = transaction.session_inventory.len(),
                 "Handover decision record written with accounting that is unpopulated by construction; a zero successorPid or an empty inventory is not evidence of a missing commit"
             );
+        }
+        // Read with the serving gate closed: the newest report this daemon answered is in it.
+        if let Some(states) = self.agent_states.read().as_ref().filter(|_| committed) {
+            transaction.agent_conversations = states
+                .learned_conversations()
+                .iter()
+                .map(serde_json::to_value)
+                .collect::<Result<_, _>>()
+                .map_err(|error| error.to_string())?;
         }
         // The commit decision freezes the lease client (it renewed until here and sends nothing
         // after) and hands its lease to the successor in the same durable record.
@@ -1718,6 +1820,7 @@ impl HandoverManager {
             commit_reply: Mutex::new(None),
             commit_callbacks: Arc::new(Mutex::new(Vec::new())),
             supervisor_lease: RwLock::new(None),
+            agent_states: RwLock::new(None),
             handed_supervisor_lease: Mutex::new(None),
         }
     }

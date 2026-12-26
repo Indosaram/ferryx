@@ -534,6 +534,12 @@ pub struct HandoverTransaction {
     /// handed over", and an absent lease is not written, so older readers see the same record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervisor_lease: Option<SupervisorLeaseTransfer>,
+    /// The agent conversations the committing predecessor learned
+    /// (`daemon::agent_state::LearnedConversation`), so its successor names them before the agents
+    /// report again. Optional both ways, as the lease. Each entry is parsed on its own when it is
+    /// adopted: one this build cannot read must not make the commit decision unreadable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_conversations: Vec<serde_json::Value>,
     /// Declares that this record's successor identity and session inventory are unpopulated
     /// **by construction**, so no reader may infer "never committed" from `successorPid == 0`
     /// or an empty `sessionInventory` (plan Phase 4). Optional with a serde default: a record
@@ -630,6 +636,7 @@ impl HandoverTransaction {
             rollback_reason: None,
             result: None,
             supervisor_lease: None,
+            agent_conversations: Vec::new(),
             decision_accounting: None,
         }
     }

@@ -7,6 +7,7 @@ use ferryx_core::protocol_kernels::{
     ProgramReportState,
 };
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -151,6 +152,21 @@ pub(crate) struct IdentityCorrection {
     pub expected_provider: Option<AgentProviderSession>,
     pub agent: String,
     pub provider: Option<AgentProviderSession>,
+}
+
+/// A conversation learned from a session's agent, as a committing daemon hands it to its
+/// successor (`HandoverTransaction::agent_conversations`). An agent that switched conversations and
+/// is idle reports nothing until its next turn, and its launch arguments still name the old one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LearnedConversation {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    pub provider_session: AgentProviderSession,
+    /// The agent had left the pane.
+    #[serde(default)]
+    pub released: bool,
 }
 
 pub(crate) struct AgentStateHub {
@@ -736,6 +752,76 @@ impl AgentStateHub {
         self.retained.lock().get(session_id).cloned()
     }
 
+    /// The conversations a successor cannot find out by itself: all but those read only from the
+    /// launch arguments.
+    pub(crate) fn learned_conversations(&self) -> Vec<LearnedConversation> {
+        let retained = self.retained.lock();
+        retained
+            .values()
+            .filter(|state| !self.names_launch_argv(state))
+            .filter_map(|state| {
+                Some(LearnedConversation {
+                    session_id: state.session_id.clone(),
+                    agent: state.agent.clone(),
+                    provider_session: state.provider_session.clone()?,
+                    released: state.origin == AgentStateOrigin::ProcessReleased,
+                })
+            })
+            .collect()
+    }
+
+    /// Successor side of [`Self::learned_conversations`]. It names the conversation only: the
+    /// activity stays the screen's to infer, or what this daemon already knows. An identity this
+    /// daemon has, or another agent's state, is newer and stays. Returns whether it was taken.
+    pub(crate) fn adopt_learned(&self, learned: LearnedConversation) -> bool {
+        let mut retained = self.retained.lock();
+        let previous = retained.get(&learned.session_id);
+        let incoming = AgentState {
+            session_id: learned.session_id,
+            state: ferryx_core::protocol_kernels::AgentStateWord::Idle
+                .as_str()
+                .to_string(),
+            agent: learned.agent,
+            provider_session: Some(learned.provider_session),
+            detail: None,
+            origin: if learned.released {
+                AgentStateOrigin::ProcessReleased
+            } else {
+                AgentStateOrigin::ProcessObserved
+            },
+            outcome: None,
+            kind: None,
+        };
+        let state = if let Some(previous) = previous {
+            let other_agent = match (&previous.agent, &incoming.agent) {
+                (Some(held), Some(named)) => {
+                    !crate::terminal::foreground::same_agent_family(held, named)
+                }
+                _ => false,
+            };
+            if previous.provider_session.is_some() || other_agent {
+                return false;
+            }
+            AgentState {
+                agent: previous.agent.clone().or(incoming.agent),
+                provider_session: incoming.provider_session,
+                ..previous.clone()
+            }
+        } else {
+            let input = AgentStateInput::Legacy {
+                is_snapshot: true,
+                unchanged: false,
+            };
+            let Some((_, activity)) = self.decide(None, input, Some(&incoming)) else {
+                return false;
+            };
+            incoming.with_activity(activity)
+        };
+        retained.insert(state.session_id.clone(), state.clone());
+        self.broadcast(state, true);
+        true
+    }
+
     /// Every session's state, for deciding whether a conversation may be continued elsewhere. An
     /// agent that still runs may be writing the conversation it was started with, so that one
     /// counts too; once the agent left the pane, only a conversation learned from it does.
@@ -1035,6 +1121,55 @@ mod tests {
             hub.current("paired").unwrap().provider_session,
             Some(provider("new"))
         );
+    }
+
+    #[test]
+    fn a_successor_keeps_the_conversations_its_predecessor_learned() {
+        let predecessor = AgentStateHub::new(8);
+        let claude = |session: &str, id: Option<&str>| AgentState {
+            agent: Some("claude".into()),
+            provider_session: id.map(provider),
+            ..state(session, "idle")
+        };
+        for session in ["switched", "reported", "statusless", "codex", "left"] {
+            predecessor.publish_canonical(claude(session, Some("new")));
+        }
+        predecessor.release_foreground("left");
+        predecessor.publish_canonical(claude("plain", None));
+        assert!(predecessor.publish_launch_argv(discovered("argv", "claude", "old"), None));
+
+        let learned = serde_json::to_string(&predecessor.learned_conversations()).unwrap();
+        let mut learned: Vec<LearnedConversation> = serde_json::from_str(&learned).unwrap();
+        learned.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+        let sessions: Vec<_> = learned.iter().map(|one| one.session_id.as_str()).collect();
+        assert_eq!(
+            sessions,
+            ["codex", "left", "reported", "statusless", "switched"]
+        );
+
+        let successor = AgentStateHub::new(8);
+        successor.publish_canonical(claude("reported", Some("newest")));
+        successor.publish_canonical(claude("statusless", None));
+        successor.observe_foreground_agent("codex", Some("codex"), false);
+        let taken: Vec<_> = learned
+            .into_iter()
+            .map(|one| successor.adopt_learned(one))
+            .collect();
+        assert_eq!(taken, [false, true, false, true, true]);
+
+        // The idle agent is seen again and its launch arguments name what it left.
+        successor.observe_foreground_agent("switched", Some("claude"), false);
+        let argv = discovered("switched", "claude", "old");
+        assert!(!successor.publish_launch_argv(argv, Some(&provider("new"))));
+        let held = |session: &str| successor.current(session).unwrap();
+        assert_eq!(held("switched").provider_session, Some(provider("new")));
+        assert_eq!(held("switched").origin, AgentStateOrigin::ProcessObserved);
+        assert_eq!(held("left").provider_session, Some(provider("new")));
+        assert_eq!(held("left").origin, AgentStateOrigin::ProcessReleased);
+        assert_eq!(held("reported").provider_session, Some(provider("newest")));
+        assert_eq!(held("statusless").provider_session, Some(provider("new")));
+        assert_eq!(held("statusless").origin, AgentStateOrigin::Agent);
+        assert_eq!(held("codex").provider_session, None);
     }
 
     #[test]

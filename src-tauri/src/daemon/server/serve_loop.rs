@@ -1360,15 +1360,19 @@ impl DaemonServer {
                 .await?;
         } else if let Some(legacy) = handover_from.clone() {
             // The committed predecessor wrote its supervisor lease into the decision record;
-            // the lease client started with the hub renews it (plan todo 9).
+            // the lease client started with the hub renews it (plan todo 9). The conversations it
+            // learned from its agents are taken before anything here observes those agents.
             let manager = Arc::clone(&self.handover_manager);
-            if let Err(error) = crate::ipc::run_blocking(move || {
+            match crate::ipc::run_blocking(move || {
                 manager.adopt_recorded_supervisor_lease(&legacy);
-                Ok(())
+                Ok(HandoverManager::recorded_agent_conversations(&legacy))
             })
             .await
             {
-                tracing::warn!(%error, "Could not read the supervisor lease handed over at commit");
+                Ok(conversations) => self.adopt_learned_conversations(conversations),
+                Err(error) => {
+                    tracing::warn!(%error, "Could not read the state handed over at commit");
+                }
             }
         }
         if handover_from.is_some() {

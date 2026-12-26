@@ -69,6 +69,24 @@ pub(super) fn adopt_transferred_ownership(
     Ok(())
 }
 
+impl DaemonServer {
+    /// Takes over the conversations the committed predecessor learned from the agents of the
+    /// sessions this daemon now owns. The predecessor still reports those it retained.
+    pub(super) fn adopt_learned_conversations(
+        &self,
+        conversations: Vec<crate::daemon::agent_state::LearnedConversation>,
+    ) {
+        let owned: std::collections::HashSet<String> =
+            self.terminal_service.list_sessions().into_iter().collect();
+        let states = self.session_service.agent_state_hub();
+        for conversation in conversations {
+            if owned.contains(&conversation.session_id) {
+                states.adopt_learned(conversation);
+            }
+        }
+    }
+}
+
 /// The predecessor's decision after a CommitHandover that failed. When its answer was lost, the
 /// predecessor may still be draining or writing the decision, and reading "no decision" then
 /// would make this candidate abort a commit that is about to land: both daemons would then give
