@@ -581,7 +581,8 @@ pub(super) async fn generation_running() -> bool {
     }
 }
 
-/// Every [`crate::supervisor_checkpoint::PUBLISH_EVERY`] while this machine holds the lease:
+/// Every [`crate::supervisor_checkpoint::PUBLISH_EVERY`], and when the owner stops or resumes
+/// everything, while this machine holds the lease:
 /// a fresh checkpoint for the standbys, reported on the next renew. A leased hold also
 /// publishes as soon as it starts, so a young holder's lease row carries a checkpoint, and
 /// again ([`first_publish_retry`]) until one names its supervisor identity, so a standby can
@@ -595,6 +596,7 @@ pub(super) fn spawn_checkpoint_publisher() -> tokio::task::JoinHandle<()> {
         let mut hold_unpublished = true;
         // Publish attempts of this hold that named no identity (or failed) while it was true.
         let mut unnamed_publishes = 0u32;
+        let mut stops = ferryx_hub::supervisor::owner_commands::stop_changes();
         loop {
             // Armed before the handle is read, so a client installed from here on wakes the loop.
             let installed = LEASE_INSTALLED.notified();
@@ -634,6 +636,12 @@ pub(super) fn spawn_checkpoint_publisher() -> tokio::task::JoinHandle<()> {
             );
             tokio::select! {
                 _ = ticks.tick() => {
+                    if first_pending {
+                        continue;
+                    }
+                }
+                // The owner's stop goes out at once, so a machine that takes over keeps it.
+                _ = stops.changed() => {
                     if first_pending {
                         continue;
                     }

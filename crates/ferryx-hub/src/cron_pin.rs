@@ -475,6 +475,10 @@ pub async fn merge_database(
         // Never hand a connection with the other database attached back to the pool.
         conn.close_on_drop();
     }
+    if authority == Authority::Definitions && merged.as_ref().is_ok_and(|changed| *changed > 0) {
+        // The merge may have brought the owner's stop, which ends the jobs running here.
+        crate::supervisor::owner_commands::announce_stop_change();
+    }
     merged
 }
 
@@ -633,7 +637,7 @@ async fn merge_attached(
         crate::spend_guard::release_resumed(conn).await?;
         // An older holder's database has no stop to follow.
         if table_exists(conn, "other", "supervisor_stop").await?
-            && crate::supervisor::owner_commands::follow_stop(conn).await?
+            && crate::supervisor::owner_commands::follow_stop(conn, other_unpinned).await?
         {
             changed += 1;
         }
@@ -1140,6 +1144,52 @@ mod tests {
                 assert_eq!(is_stopped(&local).await.unwrap(), stopped);
             }
         }
+        crate::storage::close_fully(&local).await;
+    }
+
+    /// A checkpoint made before the owner's last "stop" or "resume" does not undo what the standby
+    /// already heard over the holder's link; one made after it does.
+    #[tokio::test]
+    async fn an_older_checkpoint_does_not_undo_a_stop_taken_over_the_link() {
+        use crate::supervisor::owner_commands::{
+            is_stopped, resume, stop_all, stop_state, take_holder_stop,
+        };
+        let dir = ScratchDir::new();
+        let (local, _) = file_db(&dir.0, "local.sqlite").await;
+        let (holder, holder_path) = file_db(&dir.0, "holder.sqlite").await;
+        let take = async |state: &Value| {
+            let changed = state["changed"].as_i64().unwrap();
+            take_holder_stop(&local, "m-h", state["stoppedAt"].as_str(), changed)
+                .await
+                .unwrap();
+            is_stopped(&local).await.unwrap()
+        };
+        let merge = async || {
+            let here = Pinning::of(Some("m-s"));
+            let definitions = Authority::Definitions;
+            merge_database(&local, &holder_path, &here, definitions, Some("m-h"))
+                .await
+                .unwrap();
+            is_stopped(&local).await.unwrap()
+        };
+        stop_all(&holder).await.unwrap();
+        let stopped = stop_state(&holder).await.unwrap();
+        assert!(resume(&holder).await.unwrap());
+        let resumed = stop_state(&holder).await.unwrap();
+        assert!(take(&stopped).await);
+        assert!(!take(&resumed).await);
+        assert!(!take(&stopped).await, "an older answer changes nothing");
+
+        let newer = resumed["changed"].as_i64().unwrap() + 60_000;
+        assert!(take(&serde_json::json!({"stoppedAt": T0, "changed": newer})).await);
+        assert!(merge().await, "the checkpoint is older than the stop");
+        sqlx::query("UPDATE hub_meta SET value = ? WHERE key = 'owner_stop_changed_ms'")
+            .bind((newer + 1).to_string())
+            .execute(&holder)
+            .await
+            .unwrap();
+        assert!(!merge().await);
+        crate::storage::close_fully(&holder).await;
         crate::storage::close_fully(&local).await;
     }
 

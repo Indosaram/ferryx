@@ -139,6 +139,19 @@ describe("OrchestrationPanel", () => {
     await waitFor(() => expect(request.mock.calls.at(-1)?.[0].payload).toEqual({ op: "resume" }));
   });
 
+  it("names the jobs on other computers only while everything is stopped", async () => {
+    const jobsElsewhere = ["nightly-backup"];
+    const { client } = clientAnswering((envelope) =>
+      ok({ ...VIEW, jobsElsewhere, stoppedAt: envelope.payload.op === "stop" ? "2026-01-01T00:00:00Z" : null }),
+    );
+    render(<OrchestrationPanel client={client} changed={0} surface="desktop" />);
+
+    const stop = await screen.findByRole("button", { name: "Stop everything" });
+    expect(screen.queryByText(/nightly-backup/)).toBeNull();
+    fireEvent.click(stop);
+    expect(await screen.findByText(/nightly-backup/)).toBeTruthy();
+  });
+
   it("shows the hub's refusal and retries", async () => {
     let fail = true;
     const { client } = clientAnswering(() =>

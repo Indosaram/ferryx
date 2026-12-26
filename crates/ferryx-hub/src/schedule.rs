@@ -1246,11 +1246,11 @@ pub async fn run_native_job(
     .await?;
     let model = crate::supervisor::restricted::JobModel;
     let skills = skills_root_from_env();
-    let outcome = crate::cron_exec::with_run(
+    let work = Box::pin(crate::cron_exec::with_run(
         &run_id,
         crate::cron_exec::run_payload(pool, job_id, &payload, &model, skills.as_deref()),
-    )
-    .await;
+    ));
+    let outcome = until_stopped(pool, work).await;
     if let Ok(executed) = &outcome {
         if let Some(hash) = &executed.monitor_hash {
             let _ = crate::cron_exec::commit_monitor(pool, job_id, hash).await;
@@ -1270,6 +1270,12 @@ pub async fn run_native_job(
     .bind(&run_id)
     .execute(pool)
     .await?;
+    if let Some(why) = error
+        .as_deref()
+        .and_then(|error| error.strip_prefix(crate::supervisor::restricted::JOB_CUT))
+    {
+        crate::spend_guard::tell_job_cut_short(pool, job_id, &run_id, why).await?;
+    }
     let explicit = if status == "succeeded" {
         run_delivery(pool, &run_id).await.unwrap_or(None)
     } else {
@@ -1316,6 +1322,66 @@ pub async fn run_native_job(
         last_delivery_error,
         error,
     })
+}
+
+/// Why a job did not run or was ended by the owner's "stop everything".
+const OWNER_STOP: &str = "the owner stopped everything";
+
+/// Whether `error` is that of a run the owner's stop ended.
+fn cut_by_owner(error: Option<&str>) -> bool {
+    error.and_then(|error| error.strip_prefix(crate::supervisor::restricted::JOB_CUT))
+        == Some(OWNER_STOP)
+}
+
+/// How often a running job reads the stop without being told: it may be said to another process,
+/// such as the daemon that took over the hub while this one finishes its jobs.
+const STOP_RECHECK: Duration = Duration::from_secs(5);
+
+/// Runs the `work` of a started job until the owner stops everything. Dropping it kills the
+/// process tree of its script and stops its agent's turn in the harness.
+async fn until_stopped<T>(
+    pool: &SqlitePool,
+    work: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    use crate::supervisor::owner_commands::{is_stopped, stop_changes};
+    use crate::supervisor::restricted::{JOB_CUT, JOB_HELD};
+    let mut changes = stop_changes();
+    if is_stopped(pool).await? {
+        return Err(HubError::message(format!("{JOB_HELD}{OWNER_STOP}")));
+    }
+    // Polled beside the work, which may hold the connection the read waits for.
+    let stopped = async {
+        loop {
+            tokio::select! {
+                _ = changes.changed() => {}
+                () = tokio::time::sleep(STOP_RECHECK) => {}
+            }
+            match is_stopped(pool).await {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(error) => tracing::warn!(%error, "a running job did not read the stop"),
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        done = work => done,
+        () = stopped => Err(HubError::message(format!("{JOB_CUT}{OWNER_STOP}"))),
+    }
+}
+
+/// How many started jobs run on this computer now, in this process or another.
+pub(crate) async fn running_jobs(pool: &SqlitePool) -> Result<usize> {
+    let owners: Vec<i64> = sqlx::query_scalar(
+        "SELECT owner_pid FROM cron_runs
+          WHERE status = 'running' AND unstarted_occurrence IS NULL AND owner_pid IS NOT NULL",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(owners
+        .into_iter()
+        .filter(|pid| u32::try_from(*pid).is_ok_and(process_alive))
+        .count())
 }
 
 async fn run_shell(script: &str) -> Result<String> {
@@ -2151,13 +2217,16 @@ async fn claim_occurrence(
 }
 
 /// Records that the job of a claim starts now, before its first effect. False when the claim was
-/// given back meanwhile: the job must not run then. On an error the claim still counts as not
-/// started. The lease starts over, because the claim may have outlived its own while it waited: a
-/// recovery that judged the row by the old lease leaves the started run alone.
+/// given back meanwhile or the owner stopped everything: the job must not run then, and the caller
+/// gives the claim back ([`rollback_unstarted_claim`] leaves one already given back alone). On an
+/// error the claim still counts as not started. The lease starts over, because the claim may have
+/// outlived its own while it waited: a recovery that judged the row by the old lease leaves the
+/// started run alone.
 pub async fn start_claim(pool: &SqlitePool, run_id: &str) -> Result<bool> {
     let started = sqlx::query(
         "UPDATE cron_runs SET unstarted_occurrence = NULL, lease_until = ?
-         WHERE id = ? AND status = 'running'",
+         WHERE id = ? AND status = 'running'
+           AND NOT EXISTS(SELECT 1 FROM supervisor_stop)",
     )
     .bind((Utc::now() + LEASE).to_rfc3339())
     .bind(run_id)
@@ -2605,6 +2674,7 @@ pub async fn finish_run(
         return Ok(false);
     }
     let status = if ok { "succeeded" } else { "failed" };
+    let owner_stopped = cut_by_owner(error);
     let changed = sqlx::query(
         "UPDATE cron_runs SET status = ?, finished_at = ?, error = ?, output = ? WHERE id = ? AND job_id = ? AND status = 'running'",
     )
@@ -2695,6 +2765,13 @@ pub async fn finish_run(
             Ok(next) => (Some(next), 0_i64, 1_i64),
             Err(_) => (None, 0_i64, 0_i64),
         }
+    } else if owner_stopped {
+        // The stop says nothing about the job: no failure is counted and no run is put off.
+        (
+            Some(next_run_tz(&expression, now, tz.as_deref())?),
+            failures,
+            1_i64,
+        )
     } else {
         let consecutive = failures.saturating_add(1);
         (
@@ -2711,7 +2788,7 @@ pub async fn finish_run(
         .get(PAUSE_PENDING_AT_KEY)
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let mut pause = if ok || paused_reason(&payload).is_some() {
+    let mut pause = if ok || owner_stopped || paused_reason(&payload).is_some() {
         None
     } else if uncertain_publish(job_id, &payload, error, output) {
         Some(PAUSE_UNCERTAIN_PUBLISH)
@@ -2732,7 +2809,7 @@ pub async fn finish_run(
     let mut notice = pause.map(|reason| (reason, false));
     let mut incident = pause;
     let mut pending_kept = false;
-    if let Some(pending) = pause_pending.as_deref().filter(|_| !ok) {
+    if let Some(pending) = pause_pending.as_deref().filter(|_| !ok && !owner_stopped) {
         let pending_signature = payload
             .get(PAUSE_PENDING_SIGNATURE_KEY)
             .and_then(Value::as_str);
@@ -3252,6 +3329,9 @@ async fn run_claimed(
     let mut deliveries = Vec::new();
     for job in claimed {
         if !start_claim(pool, &job.run_id).await? {
+            if let Some(occurrence) = job.occurrence.as_deref().and_then(parse_instant) {
+                rollback_unstarted_claim(pool, &job.id, &job.run_id, occurrence).await?;
+            }
             continue;
         }
         if let Some(delivery) = run_one_claimed(pool, job, model, skills_root).await? {
@@ -3281,11 +3361,11 @@ async fn run_one_claimed(
         return Ok(None);
     };
     let payload: Value = serde_json::from_str(&payload_json).unwrap_or(Value::Null);
-    let executed = crate::cron_exec::with_run(
+    let work = Box::pin(crate::cron_exec::with_run(
         &run_id,
         crate::cron_exec::run_payload(pool, &job_id, &payload, model, skills_root),
-    )
-    .await;
+    ));
+    let executed = until_stopped(pool, work).await;
     let (ok, output, error, deliver, monitor_hash) = match executed {
         Ok(executed) => (
             true,
@@ -7510,6 +7590,146 @@ mod tests {
                 assert!(at(&next.expect("the job is due again")) > Utc::now());
             })
             .await;
+    }
+
+    /// Fires `stop` once the claimed job `id` is under way and returns its run id, when it ended.
+    async fn stopped_while_it_runs(
+        pool: &SqlitePool,
+        id: &str,
+        under_way: impl std::future::Future<Output = ()>,
+    ) -> String {
+        let job = claim_due_now(pool).await.unwrap().remove(0);
+        assert_eq!(job.id, id);
+        let run_id = job.run_id.clone();
+        assert!(start_claim(pool, &run_id).await.unwrap());
+        let stop = async {
+            under_way.await;
+            let outcome = crate::supervisor::owner_commands::stop_all(pool)
+                .await
+                .unwrap();
+            assert_eq!(outcome.stopped, 1);
+        };
+        let run = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(execute_claimed_now(pool, job), stop)
+        });
+        run.await.expect("the stop ends the job").0.unwrap();
+        run_id
+    }
+
+    /// The run failed as cut short, the owner is told, and it counts as no failure of the job.
+    async fn assert_cut_by_the_owner(pool: &SqlitePool, id: &str, run_id: &str) {
+        let (status, _, error) = run_row(pool, run_id).await;
+        assert_eq!(status, "failed");
+        assert!(cut_by_owner(error.as_deref()), "{error:?}");
+        let told = crate::spend_guard::waiting_notices(pool).await.unwrap();
+        let cut = format!("cut-job:{id}:{run_id}");
+        assert!(told.iter().any(|(key, _)| *key == cut));
+        let failures: i64 =
+            sqlx::query_scalar("SELECT consecutive_failures FROM scheduled_jobs WHERE id = ?")
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(failures, 0);
+        let (enabled, next) = job_row(pool, id).await;
+        assert_eq!(enabled, 1);
+        assert!(at(&next.expect("the next occurrence is kept")) > Utc::now());
+    }
+
+    async fn make_recurring(pool: &SqlitePool) {
+        sqlx::query("UPDATE scheduled_jobs SET expression = 'every 1h'")
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_owners_stop_ends_a_running_agent_job_in_its_harness() {
+        let pool = crate::storage::memory().await.unwrap();
+        let (core, host, _data) =
+            crate::supervisor::fake_core_host::core_on(&pool, "omo-compatible").await;
+        host.hold("report");
+        let due = Utc::now() - TimeDelta::minutes(1);
+        insert_payload(&pool, "agent", serde_json::json!({"prompt": "report"}), due).await;
+        make_recurring(&pool).await;
+        a_bot()
+            .scope(async {
+                crate::supervisor::core_agent::install_for_jobs(core);
+                let runs = crate::lifecycle::Runs::default();
+                let (db, asked) = (pool.clone(), host.clone());
+                let task = runs.start(|_ended| {
+                    crate::running_bot::carry(async move {
+                        let under_way = async {
+                            asked.asked().await;
+                            asked.start_held();
+                        };
+                        let run_id = stopped_while_it_runs(&db, "agent", under_way).await;
+                        assert_cut_by_the_owner(&db, "agent", &run_id).await;
+                    })
+                });
+                task.await.unwrap();
+                // Waits for the harness to be told.
+                runs.end().await;
+                assert_eq!(host.stopped(), ["held"]);
+            })
+            .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_owners_stop_ends_a_running_script_job() {
+        use tokio::io::AsyncReadExt;
+        let pool = crate::storage::memory().await.unwrap();
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let [up, never] = ["up", "never"].map(|name| dir.join(name));
+        for path in [&up, &never] {
+            let made = std::process::Command::new("mkfifo").arg(path).status();
+            assert!(made.unwrap().success());
+        }
+        let mut started = tokio::net::unix::pipe::OpenOptions::new()
+            .read_write(true)
+            .open_receiver(&up)
+            .unwrap();
+        let (up, never) = (up.display(), never.display());
+        let script = format!("echo up > '{up}'; read line < '{never}'");
+        let payload = serde_json::json!({"command": script, "no_agent": true});
+        let due = Utc::now() - TimeDelta::minutes(1);
+        insert_payload(&pool, "script", payload, due).await;
+        make_recurring(&pool).await;
+        let under_way = async {
+            started.read_exact(&mut [0; 3]).await.unwrap();
+        };
+        let run_id = stopped_while_it_runs(&pool, "script", under_way).await;
+        assert_cut_by_the_owner(&pool, "script", &run_id).await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A claim that waited for its lane does not start under a stop: it is given back and runs
+    /// once after "resume".
+    #[tokio::test]
+    async fn a_claim_does_not_start_under_the_owners_stop_and_is_due_after_resume() {
+        use crate::supervisor::owner_commands::{resume, stop_all};
+        let pool = crate::storage::memory().await.unwrap();
+        let due = Utc::now() - TimeDelta::minutes(1);
+        let payload = serde_json::json!({"command": "true", "no_agent": true});
+        insert_payload(&pool, "once", payload, due).await;
+        let job = claim_due_now(&pool).await.unwrap().remove(0);
+        assert_eq!(stop_all(&pool).await.unwrap().stopped, 0, "nothing runs");
+        let model = crate::cron_exec::StaticModel(String::new());
+        run_claimed(&pool, vec![job.clone()], &model, None)
+            .await
+            .unwrap();
+        assert_eq!(run_row(&pool, &job.run_id).await.0, "rolled_back");
+        assert!(claim_due_now(&pool).await.unwrap().is_empty());
+
+        assert!(resume(&pool).await.unwrap());
+        let job = claim_due_now(&pool).await.unwrap().remove(0);
+        let run_id = job.run_id.clone();
+        assert!(start_claim(&pool, &run_id).await.unwrap());
+        execute_claimed_now(&pool, job).await.unwrap();
+        assert_eq!(run_row(&pool, &run_id).await.0, "succeeded");
+        assert!(claim_due_now(&pool).await.unwrap().is_empty());
     }
 
     /// The quota runs out during the turn. Only a turn that did nothing is tried again; one that

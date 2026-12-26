@@ -10,6 +10,10 @@
 //! a connect (or of a newly followed holder) emits `panel.resync` (`holderUnreachable`) once, so an
 //! idle desktop re-reads the hub and learns the holder is gone without polling.
 //!
+//! The holder's owner stop is followed the same way: on each connect and each `supervisorChanged`
+//! that carries [`OWNER_STOP_CHANGED`], this standby reads the holder's stop and makes it its own,
+//! so its scheduled jobs end or start again without waiting for the next checkpoint.
+//!
 //! The socket follows the lease role: a new holder reconnects at once, holding the lease (or no
 //! lease) closes it and relays nothing. A socket that fails or closes (the relay ends every
 //! socket after an hour) is reopened after 1 s, doubling to 30 s, reset by a successful open.
@@ -46,6 +50,9 @@ pub(crate) const HOLDER_EVENTS_PING: Duration = Duration::from_secs(30);
 /// three missed pings.
 pub(crate) const HOLDER_EVENTS_IDLE: Duration = Duration::from_secs(90);
 
+/// Key of a `supervisorChanged` payload: the owner stopped or resumed everything on the holder.
+pub(crate) const OWNER_STOP_CHANGED: &str = "ownerStop";
+
 /// The desktop event the UI's `onSupervisorPanelEvent` listens for.
 pub(crate) const SUPERVISOR_PANEL_EVENT: &str = "supervisor_panel_event";
 
@@ -65,15 +72,86 @@ pub(crate) trait HolderEventSource: Send + Sync {
 /// Where relayed frames go: the desktop event name and its payload.
 pub(crate) type DesktopSink = dyn Fn(&'static str, Value) + Send + Sync;
 
-/// Relays the holder's panel events to the desktop for as long as the daemon runs, opening the
-/// holder's socket through `service`.
+/// Relays the holder's panel events to the desktop and follows its owner stop for as long as the
+/// daemon runs, opening the holder's socket through `service`.
 pub(crate) async fn relay_holder_events(service: PairedHostService, desktop: Arc<DesktopSink>) {
     let (holders_tx, holders) = watch::channel(None);
-    let source = PairedEvents(service);
+    let source = PairedEvents(service.clone());
+    let told = Arc::new(tokio::sync::Notify::new());
+    let stop_told = Arc::clone(&told);
+    let sink = move |event: &'static str, payload: Value| {
+        if tells_of_owner_stop(event, &payload) {
+            stop_told.notify_one();
+        }
+        desktop(event, payload);
+    };
     tokio::join!(
         follow_lease_holder(holders_tx),
-        relay(holders, &source, &*desktop)
+        relay(holders, &source, &sink),
+        follow_owner_stop(&service, &told)
     );
+}
+
+/// Whether the holder's owner stop may differ from the one this standby knows: the holder says it
+/// changed, or the socket was down until now.
+pub(crate) fn tells_of_owner_stop(event: &str, payload: &Value) -> bool {
+    match event {
+        SUPERVISOR_CHANGED_EVENT => payload.get(OWNER_STOP_CHANGED).is_some(),
+        SUPERVISOR_PANEL_EVENT => {
+            payload["type"] == "panel.resync" && payload["reason"] == "holderConnected"
+        }
+        _ => false,
+    }
+}
+
+/// Takes the holder's owner stop each time `told` fires. A read that failed is tried again.
+async fn follow_owner_stop(service: &PairedHostService, told: &tokio::sync::Notify) {
+    loop {
+        told.notified().await;
+        while let Some(holder) = super::current_holder() {
+            match take_owner_stop(service, &holder).await {
+                Ok(()) => break,
+                Err(error) => tracing::debug!(%error, "the holder's owner stop was not taken"),
+            }
+            tokio::select! {
+                () = told.notified() => {}
+                () = tokio::time::sleep(BACKOFF_MAX) => {}
+            }
+        }
+    }
+}
+
+/// Reads `holder`'s owner stop and makes it this machine's. A holder older than the
+/// `ownerStop` snapshot field still brings it with its checkpoints.
+async fn take_owner_stop(service: &PairedHostService, holder: &Holder) -> Result<(), String> {
+    let pool = super::slot_get(&super::CRON_POOL).ok_or("no scheduler runs here")?;
+    let hosts = holder_link::ServicePairedHosts(service.clone());
+    let route = HolderRoute {
+        link: &holder_link::LINK,
+        holder,
+        hosts: &hosts,
+        account: &holder_link::AccountService,
+    };
+    let seen = read_holder_snapshot(&route)
+        .await
+        .map_err(|failure| failure.code)?;
+    let stop = &seen.snapshot["ownerStop"];
+    let (Some(machine), Some(changed)) = (holder.machine_id.as_deref(), stop["changed"].as_i64())
+    else {
+        return Ok(());
+    };
+    // The lease may have moved during the read.
+    if super::current_holder().as_ref() != Some(holder) {
+        return Ok(());
+    }
+    ferryx_hub::supervisor::owner_commands::take_holder_stop(
+        &pool,
+        machine,
+        stop["stoppedAt"].as_str(),
+        changed,
+    )
+    .await
+    .map_err(|error| error.to_string())
 }
 
 /// The holder this standby follows, from the lease client's role (the role [`super::standby_holder`]

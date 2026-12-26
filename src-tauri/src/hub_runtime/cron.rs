@@ -979,16 +979,17 @@ pub(super) async fn run_pass_with_window(
                             () = &mut ended => false,
                             () = std::future::ready(()) => true,
                         },
-                        // Given back meanwhile, so another claim runs the occurrence.
-                        Ok(false) => return,
+                        // Under the owner's stop. The claim may also have been given back
+                        // meanwhile; the rollback leaves such a row alone.
+                        Ok(false) => false,
                         Err(error) => {
                             tracing::warn!(%error, job_id = %job.id, "cron job was not started");
                             false
                         }
                     },
                 };
-                // The hub ended the run, a handover closed the lane or the start was not recorded:
-                // the occurrence is kept for the next start.
+                // The hub ended the run, a handover closed the lane, the owner stopped everything
+                // or the start was not recorded: the occurrence is kept for the next start.
                 if !starts {
                     record_unstarted_claim(&pool, &job, || {
                         ferryx_hub::schedule::rollback_unstarted_claim(
@@ -1330,6 +1331,37 @@ mod busy_retry_tests {
             at(due),
             "the occurrence that never ran is still due"
         );
+    }
+
+    /// A job that waits for its lane while the owner stops everything does not start when the lane
+    /// is free, and stays due.
+    #[tokio::test]
+    async fn a_claim_that_waited_for_its_lane_does_not_start_under_a_stop() {
+        use ferryx_hub::supervisor::owner_commands::{resume, stop_all};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.sqlite");
+        let pool = ferryx_hub::storage::connect(&path).await.unwrap();
+        insert_due_job(&path, "waits", "mach-a");
+        let lanes = one_job_lanes();
+        let held = Arc::clone(&lanes.fast).acquire_owned().await.unwrap();
+        cron_runs().open();
+        let pinning = Pinning::of(Some("mach-a"));
+        let started = run_pass(&pool, &pinning, &lanes).await.unwrap();
+        assert_eq!(started.len(), 1);
+
+        stop_all(&pool).await.unwrap();
+        drop(held);
+        for run in started {
+            run.await.unwrap();
+        }
+        assert_eq!(run_status_of(&path, "waits"), "rolled_back");
+        assert!(next_run_of(&path, "waits").is_some(), "still due");
+
+        assert!(resume(&pool).await.unwrap());
+        for run in run_pass(&pool, &pinning, &lanes).await.unwrap() {
+            run.await.unwrap();
+        }
+        assert_eq!(run_status_of(&path, "waits"), "succeeded");
     }
 
     /// A hub that ends in the middle of a pass lets it start its claims, so each is given back.

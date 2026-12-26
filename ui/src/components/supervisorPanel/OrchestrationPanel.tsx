@@ -25,6 +25,7 @@ export const ORCHESTRATION_COPY = {
   stop: "Stop everything",
   resume: "Resume",
   stopped: "Everything is stopped. Nothing starts until you resume.",
+  elsewhere: "A computer that cannot be reached now may still run these scheduled jobs until it connects again:",
   harnesses: "Harnesses",
   noHarnesses: "The hub reports no harnesses.",
   core: "Core",
@@ -139,6 +140,9 @@ export function OrchestrationPanel({
             {ORCHESTRATION_COPY.resume}
           </button>
         </div>
+      ) : null}
+      {view?.stoppedAt && view.jobsElsewhere.length > 0 ? (
+        <p className="break-words text-status-warning">{`${ORCHESTRATION_COPY.elsewhere} ${view.jobsElsewhere.join(", ")}`}</p>
       ) : null}
       {unstopped ? <p role="alert" className="break-words text-status-warning">{`Some runs could not be stopped: ${unstopped}`}</p> : null}
       {error ? (

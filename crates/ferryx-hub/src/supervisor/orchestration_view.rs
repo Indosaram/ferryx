@@ -396,6 +396,7 @@ pub async fn view(
         sqlx::query_scalar("SELECT stopped_at FROM supervisor_stop WHERE id = 1")
             .fetch_optional(pool)
             .await?;
+    let elsewhere = super::owner_commands::jobs_elsewhere(pool, &crate::cron_pin::current()).await?;
     Ok(json!({
         "parents": parents(pool).await?,
         "harnesses": harnesses,
@@ -430,6 +431,7 @@ pub async fn view(
             "tokensToday": tokens_today,
         },
         "stoppedAt": stopped_at,
+        "jobsElsewhere": elsewhere,
     }))
 }
 

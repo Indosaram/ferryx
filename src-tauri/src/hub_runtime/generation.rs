@@ -293,7 +293,8 @@ pub(super) fn spawn_lane_oversight(
 /// desktop and phone Supervisor views as `supervisor_changed {goalId}`, so a goal the dispatcher,
 /// a worker receipt or the wake scheduler moved is refetched without an owner action, and as
 /// `{supervisorConverse}` for an app request the hub answered by running it again. A lagged
-/// forwarder sends one `{lagged: true}` change: the views refetch everything.
+/// forwarder sends one `{lagged: true}` change: the views refetch everything. The owner's "stop"
+/// and "resume" go out as `{ownerStop: true}`, on which a standby follows them.
 pub(super) fn spawn_supervisor_change_forwarder(
     launch: &HubLaunch,
     supervisor: &ferryx_hub::supervisor::SupervisorRuntime,
@@ -302,13 +303,17 @@ pub(super) fn spawn_supervisor_change_forwarder(
     use tokio::sync::broadcast::error::RecvError;
     let state = Arc::clone(launch.server.remote_state());
     let mut changes = supervisor.changes().subscribe();
+    let mut stops = ferryx_hub::supervisor::owner_commands::stop_changes();
     ferryx_foundation::task::spawn(ferryx_hub::running_bot::carry(async move {
         loop {
-            let payload = match changes.recv().await {
-                Ok(Change::Goal(goal_id)) => json!({ "goalId": goal_id }),
-                Ok(Change::Converse(request_id)) => json!({ "supervisorConverse": request_id }),
-                Err(RecvError::Lagged(_)) => json!({ "lagged": true }),
-                Err(RecvError::Closed) => break,
+            let payload = tokio::select! {
+                change = changes.recv() => match change {
+                    Ok(Change::Goal(goal_id)) => json!({ "goalId": goal_id }),
+                    Ok(Change::Converse(request_id)) => json!({ "supervisorConverse": request_id }),
+                    Err(RecvError::Lagged(_)) => json!({ "lagged": true }),
+                    Err(RecvError::Closed) => break,
+                },
+                _ = stops.changed() => json!({ (super::holder_events::OWNER_STOP_CHANGED): true }),
             };
             crate::remote::server::agent_control_service::publish_supervisor_changed(
                 &state, payload,

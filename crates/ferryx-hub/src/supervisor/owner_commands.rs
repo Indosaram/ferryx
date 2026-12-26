@@ -4,10 +4,11 @@
 //! a command counts, and callers pass only the owner's own words (never forwarded, webhook or
 //! agent text).
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use chrono::Utc;
 use sqlx::SqlitePool;
+use tokio::sync::watch;
 
 use super::admission::ActorContext;
 use super::autonomy_rules::{self, Action, Decision};
@@ -18,11 +19,31 @@ use super::usage_limits::{self, Scope};
 use crate::agent_control::{AgentControl, AgentOp, LOCAL_HOST_ID};
 use crate::error::Result;
 use crate::running_bot::BotSlot;
-use crate::storage::now_rfc3339;
+use crate::storage::{now_rfc3339, WriteTx};
 
 static HOST: BotSlot<Arc<dyn AgentHost>> = BotSlot::new();
 static CONTROL: BotSlot<Arc<dyn AgentControl>> = BotSlot::new();
 static QUEUE: BotSlot<RunQueue> = BotSlot::new();
+
+/// `hub_meta`: when the owner last said "stop" or "resume" to this hub, in ms and always growing.
+const STOP_CHANGED_KEY: &str = "owner_stop_changed_ms";
+/// `hub_meta`, followed by the holder's machine id: the [`STOP_CHANGED_KEY`] of the state this
+/// standby last took from that holder over its link.
+const STOP_FOLLOWED_KEY: &str = "owner_stop_followed:";
+
+/// Raised after each change of the stop, of whichever hub in this process.
+static STOP_CHANGES: LazyLock<watch::Sender<()>> = LazyLock::new(|| watch::channel(()).0);
+
+/// Hears each change of the stop. Subscribe before reading [`is_stopped`], so a stop said after
+/// the read is not missed.
+pub fn stop_changes() -> watch::Receiver<()> {
+    STOP_CHANGES.subscribe()
+}
+
+/// Tells everything that listens on [`stop_changes`] to read the stop again.
+pub(crate) fn announce_stop_change() {
+    STOP_CHANGES.send_replace(());
+}
 
 /// Gives "stop everything" the host whose runs it must stop.
 pub fn install_agent_host(host: Arc<dyn AgentHost>) {
@@ -187,10 +208,22 @@ pub struct Stopped {
 pub async fn stop_all(pool: &SqlitePool) -> Result<Stopped> {
     let now = now_rfc3339();
     // The block is committed first, so nothing starts while the live runs are being stopped.
+    let mut tx = pool.begin_write().await?;
     sqlx::query("INSERT OR IGNORE INTO supervisor_stop(id, stopped_at) VALUES(1, ?)")
         .bind(&now)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    note_stop_change(&mut tx).await?;
+    tx.commit().await?;
+    // Counted before the signal, which ends them.
+    let jobs = match crate::schedule::running_jobs(pool).await {
+        Ok(jobs) => jobs,
+        Err(error) => {
+            tracing::warn!(%error, "the scheduled jobs a stop ends were not counted");
+            0
+        }
+    };
+    announce_stop_change();
     let runs: Vec<(String, Option<String>)> = sqlx::query_as(
         "UPDATE supervisor_goal_runs SET state = 'stopped', ended_at = ?
           WHERE state = 'running' RETURNING run_id, fap_thread",
@@ -210,7 +243,10 @@ pub async fn stop_all(pool: &SqlitePool) -> Result<Stopped> {
     )
     .fetch_all(pool)
     .await?;
-    let mut outcome = Stopped::default();
+    let mut outcome = Stopped {
+        stopped: jobs,
+        ..Stopped::default()
+    };
     // A bot turn already under way is work too.
     outcome.stopped += crate::chat::turns::stop_all(crate::chat::turns::current_key().as_deref());
     if let Some(core) = super::core_agent::installed() {
@@ -247,25 +283,147 @@ pub async fn stop_all(pool: &SqlitePool) -> Result<Stopped> {
             Err(error) => outcome.failed.push(format!("pane {session_id}: {error}")),
         }
     }
+    // The question a stopped turn was answering is the owner's again once that turn is settled, and
+    // the reply to the stop shows it ([`with_question`]).
+    let unsettled = crate::chat::turns::settled(turns, SETTLE_WAIT).await;
+    if unsettled > 0 {
+        outcome
+            .failed
+            .push(format!("{unsettled} turn(s) are still ending"));
+    }
     Ok(outcome)
 }
 
 /// Lifts a stop and every harness fence; returns whether there was either.
 pub async fn resume(pool: &SqlitePool) -> Result<bool> {
     let fenced = crate::spend_guard::release_harness_fences(pool).await?;
+    let mut tx = pool.begin_write().await?;
     let stopped = sqlx::query("DELETE FROM supervisor_stop")
-        .execute(pool)
+        .execute(&mut *tx)
         .await?
         .rows_affected()
         > 0;
+    if stopped {
+        note_stop_change(&mut tx).await?;
+    }
+    tx.commit().await?;
+    if stopped {
+        announce_stop_change();
+    }
     // Cron jobs that fell due under the stop run now.
     crate::schedule::poke_scheduler();
     Ok(stopped || fenced)
 }
 
-/// Makes the stop of this standby (`main`) the one in the holder's database attached as `other`:
-/// the owner says "stop" and "resume" to the holder only. Returns whether it changed.
-pub(crate) async fn follow_stop(conn: &mut sqlx::SqliteConnection) -> Result<bool> {
+/// Records in the same write that the stop changed now.
+async fn note_stop_change(conn: &mut sqlx::SqliteConnection) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO hub_meta(key, value) VALUES(?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+             value = MAX(CAST(value AS INTEGER) + 1, CAST(excluded.value AS INTEGER))",
+    )
+    .bind(STOP_CHANGED_KEY)
+    .bind(Utc::now().timestamp_millis().to_string())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// The stop as a standby asks this holder for it: `stoppedAt` (null when nothing is stopped) and
+/// `changed`, which grows with every "stop" and "resume".
+pub async fn stop_state(pool: &SqlitePool) -> Result<serde_json::Value> {
+    let (stopped_at, changed): (Option<String>, i64) = sqlx::query_as(
+        "SELECT (SELECT stopped_at FROM supervisor_stop),
+                COALESCE((SELECT CAST(value AS INTEGER) FROM hub_meta WHERE key = ?), 0)",
+    )
+    .bind(STOP_CHANGED_KEY)
+    .fetch_one(pool)
+    .await?;
+    Ok(serde_json::json!({ "stoppedAt": stopped_at, "changed": changed }))
+}
+
+/// Makes the stop of this standby the state holder `machine` answered ([`stop_state`]), unless a
+/// newer one of that holder was taken already.
+pub async fn take_holder_stop(
+    pool: &SqlitePool,
+    machine: &str,
+    stopped_at: Option<&str>,
+    changed: i64,
+) -> Result<()> {
+    let mut tx = pool.begin_write().await?;
+    let taken = sqlx::query(
+        "INSERT INTO hub_meta(key, value) VALUES(?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value
+          WHERE CAST(hub_meta.value AS INTEGER) <= CAST(excluded.value AS INTEGER)",
+    )
+    .bind(format!("{STOP_FOLLOWED_KEY}{machine}"))
+    .bind(changed.to_string())
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0;
+    if !taken {
+        return Ok(());
+    }
+    let moved = match stopped_at {
+        Some(at) => {
+            sqlx::query("INSERT OR IGNORE INTO supervisor_stop(id, stopped_at) VALUES(1, ?)")
+                .bind(at)
+                .execute(&mut *tx)
+                .await?
+        }
+        None => {
+            sqlx::query("DELETE FROM supervisor_stop")
+                .execute(&mut *tx)
+                .await?
+        }
+    }
+    .rows_affected()
+        > 0;
+    tx.commit().await?;
+    if moved {
+        announce_stop_change();
+        crate::schedule::poke_scheduler();
+    }
+    Ok(())
+}
+
+/// The enabled scheduled jobs that run on the owner's other computers. This hub cannot tell
+/// whether such a computer has heard of a stop: one that is out of reach goes on until it connects.
+pub(super) async fn jobs_elsewhere(
+    pool: &SqlitePool,
+    here: &crate::cron_pin::Pinning,
+) -> Result<Vec<String>> {
+    // Without an account machine id there is no other computer.
+    let Some(machine) = &here.machine else {
+        return Ok(Vec::new());
+    };
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM scheduled_jobs WHERE enabled = 1 AND machine_id <> ? ORDER BY id",
+    )
+    .bind(machine)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Makes the stop of this standby (`main`) the one in the database of holder `source` attached as
+/// `other`: the owner says "stop" and "resume" to the holder only. A copy made before the state
+/// this standby took over the holder's link changes nothing. Returns whether the stop changed.
+pub(crate) async fn follow_stop(
+    conn: &mut sqlx::SqliteConnection,
+    source: Option<&str>,
+) -> Result<bool> {
+    let outdated: bool = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM main.hub_meta WHERE key = ?), 0)
+              > COALESCE((SELECT CAST(value AS INTEGER) FROM other.hub_meta WHERE key = ?), 0)",
+    )
+    .bind(format!("{STOP_FOLLOWED_KEY}{}", source.unwrap_or_default()))
+    .bind(STOP_CHANGED_KEY)
+    .fetch_one(&mut *conn)
+    .await?;
+    if outdated {
+        return Ok(false);
+    }
     let lifted = sqlx::query(
         "DELETE FROM main.supervisor_stop
           WHERE NOT EXISTS(SELECT 1 FROM other.supervisor_stop)",
@@ -368,6 +526,15 @@ async fn run(pool: &SqlitePool, command: Command) -> Result<Option<String>> {
                 reply.push_str(&crate::locale::text(
                     &format!("중지하지 못한 것: {failed}"),
                     &format!("Could not stop: {failed}"),
+                ));
+            }
+            let elsewhere = jobs_elsewhere(pool, &crate::cron_pin::current()).await?;
+            if !elsewhere.is_empty() {
+                let jobs = elsewhere.join(", ");
+                reply.push('\n');
+                reply.push_str(&crate::locale::text(
+                    &format!("다른 컴퓨터의 예약 작업: {jobs}. 지금 연결되지 않는 컴퓨터에서는 다시 연결될 때까지 이 작업이 실행될 수 있습니다."),
+                    &format!("Scheduled jobs on your other computers: {jobs}. A computer that cannot be reached now may still run them until it connects again."),
                 ));
             }
             reply
@@ -509,6 +676,34 @@ mod tests {
             })
         );
         assert_eq!(parse("limit day -1"), None);
+    }
+
+    #[tokio::test]
+    async fn only_enabled_jobs_of_another_computer_may_go_on_elsewhere() {
+        let pool = crate::storage::memory().await.unwrap();
+        for (id, machine, enabled) in [
+            ("away", Some("m-b"), 1),
+            ("away-off", Some("m-b"), 0),
+            ("here", Some("m-a"), 1),
+            ("unpinned", None, 1),
+        ] {
+            sqlx::query(
+                "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, machine_id)
+                 VALUES(?, 'every 10m', '{}', ?, ?)",
+            )
+            .bind(id)
+            .bind(enabled)
+            .bind(machine)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let elsewhere = async |machine| {
+            let here = crate::cron_pin::Pinning::of(machine);
+            jobs_elsewhere(&pool, &here).await.unwrap()
+        };
+        assert_eq!(elsewhere(Some("m-a")).await, ["away"]);
+        assert!(elsewhere(None).await.is_empty());
     }
 
     #[tokio::test]
