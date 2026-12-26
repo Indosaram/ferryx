@@ -13,8 +13,10 @@ const listeners = new Set<() => void>();
 /**
  * `serving` is null for a thread shown while nothing told what serves the bot, or once that changed
  * without a chat. `reopen`: the next chat view of the bot opens it, whatever serves the bot.
+ * `left`: the panel it was opened in under a stand-in id went away before the bot list answered.
  */
-const openConversations = new Map<string, SupervisorDraftTarget & { readonly serving: string | null; readonly reopen?: boolean }>();
+type OpenConversation = SupervisorDraftTarget & { readonly serving: string | null; readonly reopen?: boolean; readonly left?: boolean };
+const openConversations = new Map<string, OpenConversation>();
 
 /** The sends whose outcome is not known, by request id. */
 export const ownSends = new Map<
@@ -114,9 +116,17 @@ const listedAs = new Map<string, string>();
 /** The bot a stand-in id turned out to be; any other id as it is. */
 export const listedBot = (supervisorId: string): string => listedAs.get(supervisorId) ?? supervisorId;
 
+/** The panel `view` showed under a stand-in id is off the screen. */
+export function leaveUnlisted(view: string): void {
+  const key = openKey(unlistedBot(view), view);
+  const open = openConversations.get(key);
+  if (open) openConversations.set(key, { ...open, left: true });
+}
+
 /**
  * The list told that the panel `view` showed under a stand-in id was `botId`'s: what was written,
- * staged, sent and picked there becomes that bot's, and its conversation is the one to open.
+ * staged, sent and picked there becomes that bot's. The conversation on screen stays open. One left
+ * earlier comes back only for what is unsent in it: that panel never told what served the bot.
  */
 export function adoptUnlisted(view: string, botId: string): void {
   const from = unlistedBot(view);
@@ -134,7 +144,9 @@ export function adoptUnlisted(view: string, botId: string): void {
   const open = openConversations.get(openKey(from, view));
   if (!open) return;
   openConversations.delete(openKey(from, view));
-  openConversations.set(openKey(botId, view), { ...open, supervisorId: botId, serving: null, reopen: true });
+  const adopted = { hostId: open.hostId, supervisorId: botId, threadId: open.threadId };
+  if (open.left && !holdsUnsent(adopted)) return;
+  openConversations.set(openKey(botId, view), { ...adopted, serving: null, reopen: true });
 }
 
 /** Whether a conversation has text, images or a send that nothing confirmed. */
