@@ -28,7 +28,7 @@ use super::device_sync::{
     PendingDeviceJoin, SyncContext, VaultDeviceIntroV1, VaultDeviceJoinV1, VaultSyncV1,
     MAX_SYNC_BATCH_BYTES,
 };
-use super::joiner::{self, HttpSyncTransport, JoinError, SyncTransport};
+use super::joiner::{self, HttpJoinTransport, HttpSyncTransport, JoinError, SyncTransport};
 use super::joiner_cli;
 use super::{cloud_run_secret, cloud_secrets};
 use crate::mcp_register::{self, McpAgent};
@@ -511,7 +511,7 @@ async fn list_paired_join_hosts(paired_hosts: Option<&PairedHostService>) -> Own
 ///
 /// `join.begin_paired` and `join.confirm_paired` are daemon-proxied secure paths: the paired-host
 /// machine bearer is captured inside `paired_host_client::host_secure_request` and never crosses
-/// owner IPC to the renderer. Legacy `join.confirm` accepts `bearer` for CLI/compat callers only;
+/// owner IPC to the renderer. `join.begin` and `join.confirm` accept `bearer` for the CLI only;
 /// renderer UI must use `join.confirm_paired`.
 async fn dispatch_join_confirm(
     broker: &Arc<Broker>,
@@ -524,6 +524,7 @@ async fn dispatch_join_confirm(
         "join.begin_paired" => dispatch_join_begin_paired(broker, paired_hosts, params).await,
         "join.confirm_paired" => dispatch_join_confirm_paired(broker, paired_hosts, params).await,
         "join.pending_hosts" => list_paired_join_hosts(paired_hosts).await,
+        "join.begin" => dispatch_join_begin(broker, params).await,
         "join.confirm" => dispatch_join_confirm_legacy(broker, params).await,
         _ => Err(VaultBrokerError::Unavailable.into()),
     }
@@ -640,6 +641,23 @@ async fn dispatch_join_confirm_paired(
     serde_json::to_value(outcome).map_err(|_| join_error(JoinError::InvalidReply))
 }
 
+async fn dispatch_join_begin(broker: &Arc<Broker>, params: &Value) -> OwnerResult {
+    let host = string_param(params, "host", "host_endpoint")?;
+    let name = string_param(params, "name", "device_name")?;
+    let bearer = string_param(params, "bearer", "token")?;
+    let host_base = joiner_cli::normalize_host_base(host).map_err(join_error)?;
+    let home = broker.home().to_path_buf();
+    let identity = load_identity(&home)?;
+    let transport = HttpJoinTransport::new(joiner_cli::join_endpoint(&host_base), bearer)
+        .map_err(join_error)?;
+    let (join, reply, sas_code) = joiner::begin_join(&identity, name, &transport)
+        .await
+        .map_err(join_error)?;
+    joiner_cli::park_join(&home, &host_base, &join, &reply.host_pubkeys, &sas_code)
+        .map_err(join_error)?;
+    Ok(json!({ "deviceId": join.device_id, "name": join.name, "sasCode": sas_code }))
+}
+
 async fn dispatch_join_confirm_legacy(broker: &Arc<Broker>, params: &Value) -> OwnerResult {
     let sas_code = params
         .get("sas_code")
@@ -663,10 +681,14 @@ async fn dispatch_join_confirm_legacy(broker: &Arc<Broker>, params: &Value) -> O
             format!("paired-host join for {host_id} requires join.confirm_paired"),
         )));
     } else {
-        parked.host_endpoint.trim_end_matches('/').to_owned()
+        joiner_cli::normalize_host_base(&parked.host_endpoint).map_err(join_error)?
     };
-    let transport =
-        HttpSyncTransport::new(format!("{host_base}/api/v1/vault"), bearer).map_err(join_error)?;
+    let transport = HttpSyncTransport::new(joiner_cli::vault_api_base(&host_base), bearer)
+        .map_err(join_error)?;
+    // A confirm that stopped half-way left a recovery record; finish it before a new attempt.
+    joiner::reconcile_pending_join_recovery(&home, &identity, &parked.host_pubkeys, &transport)
+        .await
+        .map_err(join_error)?;
     let outcome = joiner::complete_join(
         &home,
         &identity,
@@ -717,7 +739,7 @@ fn is_local_joiner_method(method: &str) -> bool {
 fn is_broker_joiner_method(method: &str) -> bool {
     matches!(
         method,
-        "join.confirm" | "join.begin_paired" | "join.confirm_paired" | "join.pending_hosts"
+        "join.begin" | "join.confirm" | "join.begin_paired" | "join.confirm_paired" | "join.pending_hosts"
     )
 }
 
@@ -1404,6 +1426,7 @@ mod tests {
     #[test]
     fn paired_join_broker_methods_are_not_local() {
         for method in [
+            "join.begin",
             "join.confirm",
             "join.begin_paired",
             "join.confirm_paired",

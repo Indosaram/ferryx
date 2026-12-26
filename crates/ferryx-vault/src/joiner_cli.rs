@@ -11,6 +11,9 @@
 //! The code is never accepted from the host: `begin` prints only what it derived, and `confirm`
 //! re-derives from the parked request. A host that answered with a code fails at parse time.
 //!
+//! The daemon does both halves: on macOS the device key opens only for the daemon's executable, so
+//! this command would otherwise stop at a Keychain dialog.
+//!
 //! The machine bearer is required on both commands and is never written to disk. Only public keys,
 //! the nonce and the derived code are parked. The bearer never travels in argv, which other local
 //! users can read through `ps` or `/proc/<pid>/cmdline`: it is read as one line from stdin
@@ -22,15 +25,13 @@ use std::io::{self, BufRead, IsTerminal as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use keyferryx_core::identity::{load_for_broker, Identity};
-use keyferryx_core::service::{device_id, identity_store};
+use ferryx_foundation::runtime_paths::get_socket_path;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use zeroize::Zeroizing;
 
-use super::joiner::{
-    begin_join, complete_join, reconcile_pending_join_recovery, HttpJoinTransport,
-    HttpSyncTransport, JoinError, JoinOutcome, MAX_JOIN_NAME_LEN,
-};
+use super::cli::transport::{call_owner, OwnerCallError};
+use super::joiner::{JoinError, JoinOutcome, MAX_JOIN_NAME_LEN};
 use super::vault_home;
 
 const JOIN_HELP: &str = "\
@@ -146,7 +147,7 @@ pub fn run_join_cli(args: &[String]) -> ExitCode {
     };
     let home = vault_home();
     match (verb, bearer) {
-        ("begin", Some(bearer)) => runtime.block_on(run_begin(&args[1..], &home, &bearer)),
+        ("begin", Some(bearer)) => runtime.block_on(run_begin(&args[1..], &bearer)),
         ("confirm", Some(bearer)) => runtime.block_on(run_confirm(&args[1..], &home, &bearer)),
         ("status", _) => run_status(&home),
         ("cancel", _) => run_cancel(&home),
@@ -227,7 +228,7 @@ fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     None
 }
 
-fn normalize_host_base(raw: &str) -> Result<String, JoinError> {
+pub(super) fn normalize_host_base(raw: &str) -> Result<String, JoinError> {
     let trimmed = raw.trim().trim_end_matches('/');
     let base = trimmed
         .strip_suffix("/api/v1/vault/join")
@@ -242,52 +243,41 @@ fn normalize_host_base(raw: &str) -> Result<String, JoinError> {
     Ok(base.to_owned())
 }
 
-fn join_endpoint(base: &str) -> String {
+pub(super) fn join_endpoint(base: &str) -> String {
     format!("{}/api/v1/vault/join", base.trim_end_matches('/'))
 }
 
-fn vault_api_base(base: &str) -> String {
+pub(super) fn vault_api_base(base: &str) -> String {
     format!("{}/api/v1/vault", base.trim_end_matches('/'))
 }
 
-async fn run_begin(args: &[String], home: &Path, bearer: &str) -> ExitCode {
+async fn run_begin(args: &[String], bearer: &str) -> ExitCode {
     let Some(host) = flag(args, "host") else {
         eprintln!("ferryx-cli vault join begin: --host is required\n\n{JOIN_HELP}");
         return ExitCode::from(2);
-    };
-    let host_base = match normalize_host_base(host) {
-        Ok(base) => base,
-        Err(error) => return join_failure(error),
     };
     let name = flag(args, "name").unwrap_or("joining device");
     if name.trim().is_empty() || name.chars().count() > MAX_JOIN_NAME_LEN {
         eprintln!("ferryx-cli vault join begin: --name must be 1..={MAX_JOIN_NAME_LEN} characters");
         return ExitCode::from(2);
     }
-    let identity = match load_identity(home) {
-        Ok(identity) => identity,
-        Err(code) => return code,
-    };
-    let transport = match HttpJoinTransport::new(join_endpoint(&host_base), bearer) {
-        Ok(transport) => transport,
+    let begun = call_owner(
+        &get_socket_path(),
+        "join.begin",
+        json!({ "host": host, "name": name, "bearer": bearer }),
+    )
+    .await;
+    let sas_code = match begun {
+        Ok(join) => join["sasCode"].as_str().unwrap_or_default().to_owned(),
         Err(error) => return join_failure(error),
     };
-    match begin_join(&identity, name, &transport).await {
-        Ok((join, reply, sas_code)) => {
-            if let Err(error) = park_join(home, &host_base, &join, &reply.host_pubkeys, &sas_code) {
-                eprintln!("ferryx-cli vault join begin: {}", error.code());
-                return ExitCode::from(4);
-            }
-            println!("{sas_code}");
-            eprintln!(
-                "Compare this code with the one shown on the host, then run:\n  \
-                 ferryx-cli vault join confirm --code <the digits you read on the host> --token-stdin\n\
-                 with the machine bearer on stdin (or in {TOKEN_ENV})"
-            );
-            ExitCode::SUCCESS
-        }
-        Err(error) => join_failure(error),
-    }
+    println!("{sas_code}");
+    eprintln!(
+        "Compare this code with the one shown on the host, then run:\n  \
+         ferryx-cli vault join confirm --code <the digits you read on the host> --token-stdin\n\
+         with the machine bearer on stdin (or in {TOKEN_ENV})"
+    );
+    ExitCode::SUCCESS
 }
 
 async fn run_confirm(args: &[String], home: &Path, bearer: &str) -> ExitCode {
@@ -295,8 +285,8 @@ async fn run_confirm(args: &[String], home: &Path, bearer: &str) -> ExitCode {
         eprintln!("ferryx-cli vault join confirm: --code is required\n\n{JOIN_HELP}");
         return ExitCode::from(2);
     };
-    let parked = match read_parked(home) {
-        Ok(Some(parked)) => parked,
+    match read_parked(home) {
+        Ok(Some(_)) => {}
         Ok(None) => {
             eprintln!("ferryx-cli vault join confirm: no pending join; run `join begin` first");
             return ExitCode::from(2);
@@ -305,39 +295,19 @@ async fn run_confirm(args: &[String], home: &Path, bearer: &str) -> ExitCode {
             eprintln!("ferryx-cli vault join confirm: {}", error.code());
             return ExitCode::from(4);
         }
-    };
-    let identity = match load_identity(home) {
-        Ok(identity) => std::sync::Arc::new(identity),
-        Err(code) => return code,
-    };
-    let host_base = match normalize_host_base(&parked.host_endpoint) {
-        Ok(base) => base,
-        Err(error) => return join_failure(error),
-    };
-    let transport = match HttpSyncTransport::new(vault_api_base(&host_base), bearer) {
-        Ok(transport) => transport,
-        Err(error) => return join_failure(error),
-    };
-    // Safe startup/retry recovery: if a previous confirm crashed after journaling, replay the
-    // durable recovery record before attempting a new complete_join. This is idempotent and
-    // identity-safe; it does not revoke unrelated same-key devices.
-    if let Err(error) =
-        reconcile_pending_join_recovery(home, &identity, &parked.host_pubkeys, &transport).await
-    {
-        return join_failure(error);
     }
-    match complete_join(
-        home,
-        &identity,
-        &parked.join,
-        &parked.host_pubkeys,
-        code,
-        &transport,
+    let confirmed = call_owner(
+        &get_socket_path(),
+        "join.confirm",
+        json!({ "sasCode": code, "bearer": bearer }),
     )
     .await
-    {
+    .and_then(|outcome| {
+        serde_json::from_value::<JoinOutcome>(outcome)
+            .map_err(|error| OwnerCallError::Unexpected(error.to_string()))
+    });
+    match confirmed {
         Ok(outcome) => {
-            let _ = clear_join(home);
             print_outcome(&outcome);
             ExitCode::SUCCESS
         }
@@ -376,21 +346,6 @@ fn run_cancel(home: &Path) -> ExitCode {
     }
 }
 
-fn load_identity(home: &Path) -> Result<Identity, ExitCode> {
-    let store = identity_store(home).map_err(|error| {
-        eprintln!("ferryx-cli vault join: keystore unavailable: {error}");
-        ExitCode::from(4)
-    })?;
-    let device = device_id(home).map_err(|error| {
-        eprintln!("ferryx-cli vault join: device id unavailable: {error}");
-        ExitCode::from(4)
-    })?;
-    load_for_broker(store.as_ref(), device).map_err(|error| {
-        eprintln!("ferryx-cli vault join: identity unavailable: {error}");
-        ExitCode::from(4)
-    })
-}
-
 fn write_parked(home: &Path, parked: &ParkedJoin) -> io::Result<()> {
     std::fs::create_dir_all(home)?;
     let bytes = serde_json::to_vec_pretty(parked).map_err(io::Error::other)?;
@@ -427,13 +382,20 @@ fn print_outcome(outcome: &JoinOutcome) {
     println!("pushed {} batch(es) to the host", outcome.pushed_batches);
 }
 
-fn join_failure(error: JoinError) -> ExitCode {
-    eprintln!("ferryx-cli vault join: {}: {error:?}", error.code());
-    match error {
-        JoinError::SasNotConfirmed | JoinError::SasMismatch => ExitCode::from(3),
-        JoinError::Transport => ExitCode::from(5),
-        _ => ExitCode::from(4),
-    }
+fn join_failure(error: OwnerCallError) -> ExitCode {
+    let (code, message) = match error {
+        OwnerCallError::Daemon { code, message } => (code, message),
+        OwnerCallError::Unreachable(message) => ("BROKER_UNAVAILABLE".to_owned(), message),
+        OwnerCallError::Unexpected(reply) => ("BROKER_ERROR".to_owned(), reply),
+    };
+    eprintln!("ferryx-cli vault join: {code}: {message}");
+    ExitCode::from(if code == JoinError::SasNotConfirmed.code() || code == JoinError::SasMismatch.code() {
+        3
+    } else if code == JoinError::Transport.code() {
+        5
+    } else {
+        4
+    })
 }
 
 #[cfg(test)]
@@ -441,7 +403,7 @@ mod tests {
     use super::*;
     use crate::device_sync::{compute_sas_code, DevicePubkeys, VaultDeviceJoinV1};
     use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-    use keyferryx_core::identity::{load_for_broker, DeviceId, MemoryStore};
+    use keyferryx_core::identity::{load_for_broker, DeviceId, Identity, MemoryStore};
 
     fn identity() -> Identity {
         load_for_broker(&MemoryStore::default(), DeviceId::new()).expect("identity")
