@@ -4491,22 +4491,37 @@ pub mod stub_tests {
             .await
             .unwrap()
             .last_insert_rowid();
-            let deliver = || crate::chat::reply::deliver_stored_posted(&pool, id, &session, "");
-            let (first, second) = with_test_api(base, TOKEN.into(), async {
-                let first = deliver().await;
-                let progress: (i64, Option<String>) = sqlx::query_as(
-                    "SELECT send_chunks_done, delivered_at FROM chat_outbox WHERE id = ?",
-                )
-                .bind(id)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-                assert_eq!(
-                    progress,
-                    (1, None),
-                    "part 1 is recorded as sent, the row is not delivered"
-                );
-                (first, deliver().await)
+        let deliver = || super::super::reply::deliver_stored_posted(&pool, id, &session, "");
+        let (first, second) = with_test_api(base, TOKEN.into(), async {
+            let first = deliver().await;
+            let progress: (i64, Option<String>) = sqlx::query_as(
+                "SELECT send_chunks_done, delivered_at FROM chat_outbox WHERE id = ?",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                progress,
+                (1, None),
+                "part 1 is recorded as sent, the row is not delivered"
+            );
+            (first, deliver().await)
+        })
+        .await;
+        assert!(first.is_err(), "{first:?}");
+        let posted = second.unwrap().unwrap();
+        assert_eq!(
+            posted.ts.as_deref(),
+            Some("123456:501"),
+            "the receipt names part 1 and the bot that sent it"
+        );
+        let sent = calls_of(&calls, "sendMessage");
+        let heads: Vec<(char, usize)> = sent
+            .iter()
+            .map(|body| {
+                let part = body["text"].as_str().unwrap();
+                (part.chars().next().unwrap(), part.len())
             })
             .await;
             assert!(first.is_err(), "{first:?}");
