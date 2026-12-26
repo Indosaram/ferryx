@@ -101,7 +101,7 @@ If the hub restarts, or a send ends, before a worker is known to have started, t
 `delivery_uncertain`. It is not sent again, because the first worker may still be running. You get
 one message naming the goal, and its backlog item or delivery shows the same reason.
 
-When more than three are found at once, you get one summary naming up to ten instead.
+When more than three are found at once, you get one summary instead, with every goal's id and the titles of the first ten.
 
 The first worker may still be running, so check that first. Then send one of these as the whole
 message (inside a longer message it is not a command):

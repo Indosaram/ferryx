@@ -613,13 +613,44 @@ mod tests {
             reply.contains("first worker") || reply.contains("첫 작업자"),
             "{reply}"
         );
+
+        // A goal held because a restart could not stop its run.
+        backlog::add(&pool, &sample_work("unconfirmed"), 0, Some("m21:c1"))
+            .await
+            .unwrap();
+        tick(&pool, &rt).await.unwrap();
+        let held: String = sqlx::query_scalar(
+            "SELECT goal_id FROM supervisor_goals WHERE run_state = 'ready'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let goal = goal_of(&pool, &held).await.unwrap().unwrap();
+        crate::supervisor::transition_goal(
+            &pool,
+            &rt,
+            &held,
+            goal.revision,
+            goal.run_state,
+            crate::supervisor::RunState::AwaitingOwner,
+            Some("RUN_UNCONFIRMED: run r1 may still be live and was not stopped"),
+        )
+        .await
+        .unwrap();
+        let reply = owner_commands::handle(&pool, &format!("cancel goal {held}"))
+            .await
+            .unwrap();
+        assert!(
+            reply.contains("may still be running") || reply.contains("직접 중지"),
+            "{reply}"
+        );
     }
 
     #[tokio::test]
     async fn many_uncertain_goals_get_one_summary_and_a_later_one_its_own_message() {
         let (pool, _) = owner_pool().await;
         let rt = SupervisorRuntime::new();
-        backlog::set_max_open(&pool, 10).await.unwrap();
+        backlog::set_max_open(&pool, 20).await.unwrap();
         let start = |n: usize| {
             let (pool, rt) = (pool.clone(), rt.clone());
             async move {
@@ -636,7 +667,7 @@ mod tests {
                 .await
                 .unwrap()
         };
-        for n in 0..5 {
+        for n in 0..12 {
             start(n).await;
         }
         crate::supervisor::reconcile_claims_after_restart(&pool, &rt)
@@ -649,9 +680,17 @@ mod tests {
         }
         let messages = told().await;
         assert_eq!(messages.len(), 1, "{messages:?}");
-        assert!(messages[0].contains("lost-0") && messages[0].contains("lost-4"));
+        let goals: Vec<String> = sqlx::query_scalar("SELECT goal_id FROM supervisor_goals")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(goals.len(), 12);
+        assert!(
+            goals.iter().all(|goal| messages[0].contains(goal.as_str())),
+            "{messages:?}"
+        );
 
-        start(5).await;
+        start(12).await;
         crate::supervisor::reconcile_claims_after_restart(&pool, &rt)
             .await
             .unwrap();
@@ -660,7 +699,7 @@ mod tests {
             .unwrap();
         let messages = told().await;
         assert_eq!(messages.len(), 2, "{messages:?}");
-        assert!(messages[1].contains("lost-5") && !messages[1].contains("lost-0"));
+        assert!(messages[1].contains("lost-12") && !messages[1].contains("lost-0"));
     }
 
     #[tokio::test]

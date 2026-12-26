@@ -491,8 +491,8 @@ pub(crate) fn uncertain_words(goal_id: &str) -> String {
 
 /// The most goals one pass tells the owner about one by one.
 const UNCERTAIN_SINGLES: usize = 3;
-/// The most goals the summary names.
-const UNCERTAIN_LISTED: usize = 10;
+/// The most goals the summary names by title.
+const UNCERTAIN_TITLED: usize = 10;
 
 /// Tells the owner, once per goal and revision, about each goal in `delivery_uncertain`; more
 /// than [`UNCERTAIN_SINGLES`] new ones at once get one summary. Read from the stored state, so a
@@ -525,21 +525,22 @@ pub(crate) async fn announce_uncertain(pool: &SqlitePool) -> Result<(), Supervis
         }
         return Ok(());
     }
+    // Every id is named, so each goal can be acted on; only the first ones carry a title.
     let listed: String = goals
         .iter()
-        .take(UNCERTAIN_LISTED)
-        .map(|(goal_id, title, _)| format!("\n- {title} ({goal_id})"))
+        .enumerate()
+        .map(|(index, (goal_id, title, _))| {
+            if index < UNCERTAIN_TITLED {
+                format!("\n- {title} ({goal_id})")
+            } else {
+                format!("\n- {goal_id}")
+            }
+        })
         .collect();
-    let rest = goals.len().saturating_sub(UNCERTAIN_LISTED);
-    let more = if rest == 0 {
-        String::new()
-    } else {
-        crate::locale::text(&format!("\n외 {rest}건"), &format!("\nand {rest} more"))
-    };
     let count = goals.len();
     let body = crate::locale::text(
-        &format!("작업 {count}건은 작업자가 시작했는지 확인되지 않아 다시 보내지 않았습니다. 첫 작업자가 아직 실행 중일 수 있으니 먼저 확인해 주세요.{listed}{more}\n다시 보내려면 '작업 다시 보내기 <id>', 그만두려면 '작업 취소 <id>'라고만 보내 주세요."),
-        &format!("{count} goals were not sent again: it was not confirmed that a worker started. A first worker may still be running, so check that first.{listed}{more}\nSend just 'resend goal <id>' to send one again, or 'cancel goal <id>' to give it up."),
+        &format!("작업 {count}건은 작업자가 시작했는지 확인되지 않아 다시 보내지 않았습니다. 첫 작업자가 아직 실행 중일 수 있으니 먼저 확인해 주세요.{listed}\n다시 보내려면 '작업 다시 보내기 <id>', 그만두려면 '작업 취소 <id>'라고만 보내 주세요."),
+        &format!("{count} goals were not sent again: it was not confirmed that a worker started. A first worker may still be running, so check that first.{listed}\nSend just 'resend goal <id>' to send one again, or 'cancel goal <id>' to give it up."),
     );
     // The message and every mark are one write: none is repeated and none is lost.
     let mut tx = pool.begin_write().await?;

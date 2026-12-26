@@ -489,11 +489,7 @@ async fn a_repair_goal_that_fails_for_good_needs_the_owner_and_retry_repairs_aga
         .fetch_all(&split.pool)
         .await
         .unwrap();
-    assert_eq!(
-        messages.iter().filter(|text| text.contains("repair")).count(),
-        1,
-        "{messages:?}"
-    );
+    assert_eq!(messages.len(), 1, "{messages:?}");
 
     let failed = row(&split, &split.parent).await;
     assert_eq!(failed.state, State::NeedsOwner);
