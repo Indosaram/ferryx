@@ -1053,12 +1053,19 @@ async fn agent_socket_and_non_control_machine_refused_with_403() {
 
     // 2. HTTP routes MUST refuse non-Control and non-Machine (phone/mirror) devices with 403
     //    `APPROVAL_FORBIDDEN_TRANSPORT`, and audit every attempt!
-    let machine_view = fixture.issue_token(DevicePermission::View, DeviceAccessScope::Machine);
+    //    (`Machine + View` cannot even be minted by AuthManager's grant invariants.)
+    assert!(
+        fixture
+            .state
+            .auth_manager
+            .issue_test_grant(DevicePermission::View, DeviceAccessScope::Machine)
+            .is_err(),
+        "Machine scope requires Control permission"
+    );
     let mirror_control = fixture.issue_token(DevicePermission::Control, DeviceAccessScope::Mirror);
     let mirror_view = fixture.issue_token(DevicePermission::View, DeviceAccessScope::Mirror);
 
     for (label, token) in [
-        ("machine-view", machine_view.as_str()),
         ("mirror-control", mirror_control.as_str()),
         ("mirror-view", mirror_view.as_str()),
     ] {

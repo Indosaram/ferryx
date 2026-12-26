@@ -1124,16 +1124,24 @@ async fn route_rejects_non_control_and_phone_devices_with_403() {
     let body = serde_json::to_vec(&bundle).expect("json");
     let url = format!("{}{LOGIN_HANDOFF_ROUTE}", target.base);
 
-    // 1. Machine + View-only device -> 403 LOGIN_HANDOFF_FORBIDDEN_TRANSPORT.
+    // 1. Machine + View-only cannot even be issued by auth invariants, and a View-only device
+    //    (Mirror + View) gets 403 LOGIN_HANDOFF_FORBIDDEN_TRANSPORT.
+    assert!(
+        target
+            .state
+            .auth_manager
+            .issue_test_grant(DevicePermission::View, DeviceAccessScope::Machine)
+            .is_err(),
+        "Machine scope requires Control permission"
+    );
     let view_pin = target
         .state
         .auth_manager
-        .issue_test_grant(DevicePermission::View, DeviceAccessScope::Machine)
-        .expect("issue view grant");
+        .issue_mirror_test_grant(DevicePermission::View);
     let (view_token, _) = target
         .state
         .auth_manager
-        .exchange_pairing_code(&view_pin, "machine-viewer")
+        .exchange_pairing_code(&view_pin, "mirror-viewer")
         .expect("exchange view");
 
     let view_resp = target

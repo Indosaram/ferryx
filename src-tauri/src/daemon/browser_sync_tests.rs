@@ -1238,6 +1238,9 @@ async fn key_id_change_clears_daemon_cursor_and_mirror_and_reuploads_unpulled_re
         .await
         .unwrap();
     daemon_a.sync.sync_now().await.unwrap();
+    // Second sync pulls Daemon A's own committed seqs so `daemon_cursor` advances past 0
+    // (write_all intentionally does not advance cursor so concurrent peer writes are never skipped).
+    daemon_a.sync.sync_now().await.unwrap();
     let meta_before = daemon_a.registry.daemon_sync_meta().await.unwrap();
     assert!(meta_before.daemon_cursor > 0);
     let old_key_id = meta_before.daemon_key_id.clone().unwrap();

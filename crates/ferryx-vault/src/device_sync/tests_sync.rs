@@ -884,6 +884,14 @@ fn edit_beats_concurrent_delete() {
                     .written,
                 1
             );
+            // A resealed at version 3; B stores A's identical-state version 3 verbatim.
+            let live_a = build_sync_batches(&home_a, &mut store_a, &dev_a.identity).unwrap();
+            assert_eq!(
+                apply_sync_batch(&home_b, &mut store_b, &dev_b.device_id(), &live_a[0])
+                    .unwrap()
+                    .written,
+                1
+            );
         } else {
             assert_eq!(
                 apply_sync_batch(&home_a, &mut store_a, &dev_a.device_id(), &batches_b[0])
