@@ -2990,7 +2990,7 @@ pub(crate) mod stub_tests {
                 Handled::Silent
             );
             assert!(calls_of(&calls, "sendMessage").is_empty());
-            let message = parse_update(&private(2, OWNER_ID, 6, "anything new?")).unwrap();
+            let message = parsed(&private(2, OWNER_ID, 6, "anything new?"));
             // No mhc engine is installed in this test process.
             assert_eq!(
                 absent.handle_update(message).await.unwrap(),
@@ -3690,7 +3690,7 @@ pub(crate) mod stub_tests {
                 requirements: vec![
                     "notes.txt contains READY | check: command [\"cargo\",\"test\"]".into(),
                 ],
-                worker: crate::meta::mhc_supervisor::WorkerPreference::Any,
+                worker: crate::supervisor::work_call::WorkerPreference::Any,
                 project: None,
                 cwd: None,
                 checks: Vec::new(),
@@ -3700,7 +3700,7 @@ pub(crate) mod stub_tests {
         let chat = SupervisorChatWorkTools::new(pool.clone(), Arc::clone(&runtime));
         let thread = OwnerChannel {
             channel_key: "chat:thr-tg".into(),
-            adapter: ChannelProvider::Desktop,
+            adapter: ChannelProvider::DESKTOP,
             owner_authored: true,
         };
         let asked = AppTurnGuard::begin(runtime.turns(), "req-both-1", "고쳐줘");

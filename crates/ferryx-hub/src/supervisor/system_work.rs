@@ -455,6 +455,7 @@ pub(crate) mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::chat::work_tools::ChatWorkTools;
     use crate::supervisor::admission::OperationClass;
     use crate::supervisor::fake_core_host;
     use crate::supervisor::work_call::{WorkToolCall, WorkerPreference};
@@ -560,7 +561,7 @@ pub(crate) mod tests {
     /// An owner chat's engine: every turn submits work that names no project, as the model does
     /// whatever the owner wrote. The next turn fails after its submit when `cut` is set.
     pub(crate) struct Submitting {
-        tools: crate::chat::telegram::TelegramWorkTools,
+        tools: ChatWorkTools,
         pub(crate) cut: std::sync::atomic::AtomicBool,
     }
 
@@ -568,26 +569,26 @@ pub(crate) mod tests {
         pub(crate) fn new(pool: &SqlitePool) -> Arc<Self> {
             let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
             Arc::new(Self {
-                tools: crate::chat::telegram::TelegramWorkTools::new(pool.clone(), runtime),
+                tools: ChatWorkTools::new(pool.clone(), runtime),
                 cut: Default::default(),
             })
         }
     }
 
     #[async_trait]
-    impl crate::chat::telegram::Conversation for Submitting {
+    impl Conversation for Submitting {
         async fn converse(
             &self,
             scope: &ConversationScope,
             turn: u64,
             _message: &str,
         ) -> std::result::Result<String, String> {
-            let submit = crate::meta::mhc_supervisor::WorkToolCall::Submit {
+            let submit = WorkToolCall::Submit {
                 title: "Write result.txt".into(),
                 requirements: vec![
                     "result.txt contains READY | check: command [\"cargo\",\"test\"]".into(),
                 ],
-                worker: crate::meta::mhc_supervisor::WorkerPreference::Any,
+                worker: WorkerPreference::Any,
                 project: None,
                 cwd: None,
                 checks: Vec::new(),
@@ -609,8 +610,8 @@ pub(crate) mod tests {
             Ok("noted".into())
         }
 
-        fn turns(&self) -> Arc<crate::supervisor::app_work::TurnRegistry> {
-            Arc::clone(crate::supervisor::SupervisorRuntime::of_test_thread().turns())
+        fn runtime(&self) -> Arc<SupervisorRuntime> {
+            SupervisorRuntime::of_test_thread()
         }
     }
 

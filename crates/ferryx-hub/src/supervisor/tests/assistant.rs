@@ -807,7 +807,7 @@ async fn the_recovery_summary_of_a_restart_reaches_the_first_owner_turn_only() {
         .unwrap();
     let telegram = rig.telegram(CHAT);
     for (id, text) in [(1, "첫 번째 질문"), (2, "두 번째 질문")] {
-        let update = parse_update(&private(CHAT, id, text)).unwrap();
+        let update = parse_update(&private(CHAT, id, text), "").unwrap();
         as_standby(telegram.handle_update(update)).await.unwrap();
     }
     let asked = rig.host.messages();

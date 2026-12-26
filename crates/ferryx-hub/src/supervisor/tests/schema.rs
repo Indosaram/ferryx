@@ -3911,7 +3911,7 @@ async fn only_an_older_builds_answer_cut_off_before_its_goal_is_open_again() {
     let pool = &fixture.pool;
     // The goal of the first answer; the others came after it.
     let mut goal = request(&fixture, "goal-of-c1", BODY);
-    goal.source_adapter = ChannelProvider::Telegram;
+    goal.source_adapter = ChannelProvider::TELEGRAM;
     let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
     admit_request(pool, &runtime, &goal).await.unwrap();
     let now = Utc::now();
@@ -3988,7 +3988,7 @@ async fn only_an_older_builds_answer_cut_off_before_its_goal_is_open_again() {
     );
 }
 
-/// Full-replay SQLite Migration Invariant Guard: applies every hub migration (`0001..0947+`) and
+/// Full-replay SQLite Migration Invariant Guard: applies every hub migration (`0001..0951+`) and
 /// every memory-store migration (`0001..0002+`) in-memory and asserts that critical unique/partial
 /// indexes, FTS5 virtual tables, required columns, tables, and foreign-key integrity survive.
 #[tokio::test]
