@@ -32,6 +32,7 @@ use super::transcript::HOLDING_PREFIX;
 mod lifecycle;
 #[cfg(test)]
 pub(crate) use lifecycle::run_again;
+pub(crate) use lifecycle::show_reopened;
 pub(super) use lifecycle::started_line;
 pub use lifecycle::{resume_forever, take_due, Due, OpenRequest, Resume, TurnEnd, FAILED, REFUSED};
 

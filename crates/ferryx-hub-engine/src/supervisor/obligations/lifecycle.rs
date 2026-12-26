@@ -13,12 +13,15 @@ use serde::{Deserialize, Serialize};
 use sqlx::{SqliteConnection, SqlitePool};
 
 use super::{Continuation, OwnerLanguage, STOPPED, UNANSWERED};
+use crate::chat::adapter::adapter_for;
 use crate::chat::reply::{self, PostedMessage};
 use crate::chat::session::SessionKey;
 use crate::chat::transcript;
-use crate::error::Result;
+use crate::error::{HubError, Result};
 use crate::storage::WriteTx as _;
-use crate::supervisor::questions::{self, TurnEnded};
+use crate::supervisor::questions::{self, Spot, TurnEnded};
+use crate::supervisor::{transcript as app_transcript, SupervisorRuntime};
+use crate::supervisor_chat;
 
 /// Status of a request whose answer is queued: its delivery settles it.
 const ANSWERING: &str = "answering";
@@ -197,7 +200,73 @@ async fn settle(
             None
         }
     };
+    if matches!(end, TurnEnd::Stopped) {
+        Box::pin(show_reopened(pool)).await;
+    }
     reply::post_queued(pool, queued?, session?).await
+}
+
+/// Shows the owner again, once, each question that a stopped turn gave back to him while something
+/// newer hides it ([`questions::take_hidden`]). It runs wherever either may have happened last:
+/// such a turn is settled, the hub's answer to a command is stored, and in each pass of
+/// [`resume_forever`] for what a crash or a late delivery left.
+pub(crate) async fn show_reopened(pool: &SqlitePool) {
+    if let Err(error) = try_show_reopened(pool).await {
+        tracing::warn!(%error, "a question that opened again was not shown");
+    }
+}
+
+async fn try_show_reopened(pool: &SqlitePool) -> Result<()> {
+    if !questions::any_unseen(pool).await? {
+        return Ok(());
+    }
+    let mut tx = pool.begin_write().await?;
+    let hidden = questions::take_hidden(&mut tx)
+        .await
+        .map_err(|error| HubError::message(error.to_string()))?;
+    let (mut queued, mut app, mut chats, mut dashboard) = (Vec::new(), None, Vec::new(), false);
+    for (spot, text) in hidden {
+        let session = match spot {
+            Spot::Messenger(session) => Some(session),
+            Spot::Dashboard(key) => {
+                transcript::record_in(&mut tx, &key.storage_key(), "assistant", &text).await?;
+                dashboard = true;
+                // A Slack session is also read in its thread.
+                adapter_for(&key.platform)
+                    .filter(|_| key.platform == crate::chat::slack::PLATFORM)
+                    .map(|slack| slack.notice_session(&key.channel_id, key.thread_id.clone()))
+            }
+            Spot::App => {
+                app = Some(app_transcript::store_reopened(&mut tx, &text).await?);
+                None
+            }
+            Spot::Chat(thread) => {
+                chats.push(supervisor_chat::store_reopened(&mut tx, &thread, text).await?);
+                continue;
+            }
+        };
+        if let Some(session) = session {
+            let id = reply::enqueue(&mut tx, &session, &text, true).await?;
+            queued.push((id, session));
+        }
+    }
+    tx.commit().await?;
+    if dashboard {
+        crate::dashboard_api::notify_messages_changed();
+    }
+    if let Some(request_id) = app {
+        SupervisorRuntime::current()
+            .changes()
+            .announce_converse(&request_id);
+    }
+    for event in chats {
+        // Without a listener there is nobody to tell.
+        let _ = supervisor_chat::chat_bus().send(event);
+    }
+    for (id, session) in queued {
+        reply::post_queued(pool, id, &session).await;
+    }
+    Ok(())
 }
 
 /// Records the end of the turn and queues what the owner reads, in one transaction.
@@ -338,7 +407,8 @@ async fn try_settle(
     // No turn of these messages runs again, so none finishes an answer they left without work.
     let ended = match end {
         TurnEnd::Answer(_) | TurnEnd::Silence => Some(TurnEnded::Completed),
-        TurnEnd::Nothing | TurnEnd::Stopped | TurnEnd::Refused(_) => Some(TurnEnded::Cut),
+        TurnEnd::Stopped => Some(TurnEnded::Stopped),
+        TurnEnd::Nothing | TurnEnd::Refused(_) => Some(TurnEnded::Cut),
         TurnEnd::Failed { .. } => None,
     };
     if let Some(ended) = ended {
@@ -600,6 +670,7 @@ pub async fn resume_forever(
             tracing::warn!(%error, "questions of an older hub were not linked to their messages");
             continue;
         }
+        show_reopened(&pool).await;
         if crate::chat::owner_turn::Engine::Installed
             .resolve()
             .is_none()

@@ -79,6 +79,8 @@ out again; an edit or a message only one person sees is no post.
   notice that asks the owner to send the message again shows that question again, so the number he
   sends next answers it. So do the replies to "stop everything" and "resume" and every answer the
   hub gives itself while a stop is in force.
+- A question that a stopped turn gives back behind a newer post, such as the reply to "resume", is
+  posted there once more (`obligations::show_reopened`), however late the turn settles.
 - A supervisor chat turn stopped after it listed a question's options keeps its partial reply, and
   the hub adds the question with its id.
 - A turn's status line is no post. A message whose send had no known outcome counts from when it was
