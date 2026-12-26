@@ -1162,7 +1162,7 @@ describe("guards on the hosts", () => {
       const plan = deployStandbyPlan(validateConfig(configOn(host, "standby")), { relayBin: binary });
       expect(plan.steps.some((step) => step.id === "build-relay")).toBe(false);
       expect(commandOf(plan, "copy-binary")).toContain(`scp '${binary}'`);
-      expect(commandOf(deployStandbyPlan(validateConfig(baseConfig())), "verify-binary")).toContain("src-tauri/target/release/ferryx-relay");
+      expect(commandOf(deployStandbyPlan(validateConfig(baseConfig())), "verify-binary")).toContain("crates/ferryx-relay/target/release/ferryx-relay");
       const elf = (abi, machine) => Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, abi, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, machine, 0, 1, 0, 0, 0]);
       const check = (bytes, uname) => {
         writeFileSync(binary, bytes);

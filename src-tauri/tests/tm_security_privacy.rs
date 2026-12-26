@@ -46,11 +46,11 @@ use ferryx_lib::remote::device_logs::{
 use ferryx_lib::remote::push::{
     format_agent_push_payload_with_loudness, scrub_push_text, AgentStateNotification, AlertLoudness,
 };
-use ferryx_lib::remote::relay_server::{relay_router, RelayState};
 use ferryx_lib::remote::tcp_forward::{validate_preview_target, PREVIEW_FORWARD_TARGET};
 use ferryx_lib::terminal::output_hub::retained_history::{
     query_spans, strip_replay_queries, RetainedHistory, RetentionBudget,
 };
+use ferryx_relay::relay_server::{relay_router, RelayState};
 
 /// The synthetic secret every containment check scans for. Never a real credential.
 const CANARY: &str = "CANARY_SECRET_9F3A_DO_NOT_LEAK";

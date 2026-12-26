@@ -27,10 +27,10 @@ use crate::remote::{
     attach_router::AxumWebSocketStream,
     auth::{AuthManager, DeviceAccessScope, DevicePermission},
     relay_client::RelayClient,
-    relay_server::RELAY_E2E_HEADER,
     session_transport::{establish_session, serve_secure_gateway, SessionTransport},
     state::RemoteGatewayState,
 };
+use ferryx_remote_core::relay_protocol::RELAY_E2E_HEADER;
 
 use super::{
     inventory::{GrantScope, HostAttach, HostView, Pairing},

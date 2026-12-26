@@ -434,7 +434,7 @@ async fn a_node_with_the_wrong_audience_gets_no_signature() {
         (Some("relay.test"), None),
         (Some("localhost"), Some("127.0.0.1:1")),
         (
-            Some(crate::remote::relay_server::LEGACY_CONTROL_AUDIENCE),
+            Some(ferryx_remote_core::relay_protocol::LEGACY_CONTROL_AUDIENCE),
             Some(""),
         ),
     ] {

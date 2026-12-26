@@ -1924,13 +1924,13 @@ fn http_504_relay_stage_allowlist_and_forgery_rejection() {
     for (status_code, stage_header, expected_stage) in [
         (
             reqwest::StatusCode::GATEWAY_TIMEOUT,
-            Some(crate::remote::relay_server::RELAY_STAGE_DATA_PAIRING_TIMEOUT),
-            Some(crate::remote::relay_server::RELAY_STAGE_DATA_PAIRING_TIMEOUT),
+            Some(ferryx_remote_core::relay_protocol::RELAY_STAGE_DATA_PAIRING_TIMEOUT),
+            Some(ferryx_remote_core::relay_protocol::RELAY_STAGE_DATA_PAIRING_TIMEOUT),
         ),
         (
             reqwest::StatusCode::GATEWAY_TIMEOUT,
-            Some(crate::remote::relay_server::RELAY_STAGE_UPSTREAM_TRANSFER_TIMEOUT),
-            Some(crate::remote::relay_server::RELAY_STAGE_UPSTREAM_TRANSFER_TIMEOUT),
+            Some(ferryx_remote_core::relay_protocol::RELAY_STAGE_UPSTREAM_TRANSFER_TIMEOUT),
+            Some(ferryx_remote_core::relay_protocol::RELAY_STAGE_UPSTREAM_TRANSFER_TIMEOUT),
         ),
         (
             reqwest::StatusCode::GATEWAY_TIMEOUT,
@@ -1939,7 +1939,7 @@ fn http_504_relay_stage_allowlist_and_forgery_rejection() {
         ),
         (
             reqwest::StatusCode::BAD_GATEWAY,
-            Some(crate::remote::relay_server::RELAY_STAGE_UPSTREAM_TRANSFER_TIMEOUT),
+            Some(ferryx_remote_core::relay_protocol::RELAY_STAGE_UPSTREAM_TRANSFER_TIMEOUT),
             None,
         ),
     ] {

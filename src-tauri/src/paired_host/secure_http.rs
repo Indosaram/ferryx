@@ -22,7 +22,7 @@ use crate::remote::relay_mux::{
     mux_resume_enabled, MuxHandshakeError, RelayMuxClient, RelayMuxStream, ResumeDenial,
     ResumeReply,
 };
-use crate::remote::relay_server::SessionKind;
+use ferryx_remote_core::relay_protocol::SessionKind;
 use std::{
     collections::HashMap,
     path::PathBuf,

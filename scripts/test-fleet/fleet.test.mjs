@@ -41,6 +41,15 @@ test("--only keeps the named jobs, and the whole library suite or none of it", (
   expect(() => select(list(), "fmt,nothing")).toThrow("nothing");
 });
 
+test("check and bins gate commands do not pass the removed server feature", () => {
+  const jobs = list();
+  expect(jobs.find(j => j.id === "check").cmd).toBe("cargo check --locked --manifest-path src-tauri/Cargo.toml");
+  expect(jobs.find(j => j.id === "bins").cmd).toBe("cargo test --locked --manifest-path src-tauri/Cargo.toml --bins --no-fail-fast");
+  for (const id of ["check", "bins"]) {
+    expect(jobs.find(j => j.id === id).cmd).not.toContain("--features");
+  }
+});
+
 test("every job is handed to exactly one machine, and shards wait for the bundle", async () => {
   const jobs = list(), { lanes, seen, ranOn } = fleet(all);
   await dispatch(jobs, lanes);

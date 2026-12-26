@@ -1,8 +1,8 @@
 use super::*;
-use crate::account::store::{AccountStore, MachineRecord, UserRecord};
-use crate::account::supervisor_bots::{self as bots, BotError};
-use crate::account::supervisor_lease::{self as lease, lease_transaction};
 use crate::remote::protocol::{SupervisorBotAck, SupervisorLeaseAck, SupervisorLeaseRequest};
+use ferryx_account::store::{AccountStore, MachineRecord, UserRecord};
+use ferryx_account::supervisor_bots::{self as bots, BotError};
+use ferryx_account::supervisor_lease::{self as lease, lease_transaction};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use tokio::sync::watch;

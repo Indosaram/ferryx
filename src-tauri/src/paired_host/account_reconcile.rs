@@ -1944,7 +1944,7 @@ mod tests {
 
     struct ReconcileAccountFixture {
         origin: String,
-        account: Arc<crate::account::service::AccountState>,
+        account: Arc<ferryx_account::service::AccountState>,
         remote_dir: std::path::PathBuf,
         enroll_bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
         code_mints: Arc<std::sync::atomic::AtomicUsize>,
@@ -1963,31 +1963,31 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let origin = format!("http://{}", listener.local_addr().unwrap());
-            let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(
+            let mailer = Arc::new(ferryx_account::mailer::FileMailer::with_dir(
                 tmp.path().join("mail"),
             ));
             let account = Arc::new(
-                crate::account::service::AccountState::new(
+                ferryx_account::service::AccountState::new(
                     tmp.path().join("account"),
                     &origin,
                     mailer,
                 )
                 .with_liveness_probe(Arc::new(|_| false)),
             );
-            let now = crate::account::store::now_secs();
+            let now = ferryx_foundation::util::now_secs();
             account
                 .mutate(|store| {
                     store.users.insert(
                         "user-a".into(),
-                        crate::account::store::UserRecord {
+                        ferryx_account::store::UserRecord {
                             user_id: "user-a".into(),
                             email: "a@test.local".into(),
                             created_at: now,
                         },
                     );
                     store.sessions.insert(
-                        crate::account::store::token_hash("session-a"),
-                        crate::account::store::SessionRecord {
+                        ferryx_account::store::token_hash("session-a"),
+                        ferryx_account::store::SessionRecord {
                             user_id: "user-a".into(),
                             expires_at: now + 3600,
                         },
@@ -2005,14 +2005,14 @@ mod tests {
             )
             .unwrap();
 
-            use crate::account::service::{
-                create_enrollment_code, enroll, enroll_challenge, get_public_key, list_machines,
-                AccountState,
-            };
             use axum::body::Bytes;
             use axum::extract::State;
             use axum::http::HeaderMap;
             use axum::routing::{get, post};
+            use ferryx_account::service::{
+                create_enrollment_code, enroll, enroll_challenge, get_public_key, list_machines,
+                AccountState,
+            };
 
             let enroll_bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
             let code_mints = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2104,7 +2104,7 @@ mod tests {
             epoch: u64,
             device_key: Option<String>,
         ) {
-            let now = crate::account::store::now_secs();
+            let now = ferryx_foundation::util::now_secs();
             let owner = owner.to_owned();
             let record_id = record_id.to_owned();
             let machine_id = machine_id.to_owned();
@@ -2112,7 +2112,7 @@ mod tests {
             self.account
                 .mutate(|store| {
                     store.users.entry(owner.clone()).or_insert_with(|| {
-                        crate::account::store::UserRecord {
+                        ferryx_account::store::UserRecord {
                             user_id: owner.clone(),
                             email: format!("{owner}@test.local"),
                             created_at: now,
@@ -2120,7 +2120,7 @@ mod tests {
                     });
                     store.machines.insert(
                         record_id.clone(),
-                        crate::account::store::MachineRecord {
+                        ferryx_account::store::MachineRecord {
                             machine_record_id: record_id,
                             owner_user_id: owner,
                             machine_id: machine_id.clone(),

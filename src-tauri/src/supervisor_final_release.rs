@@ -47,7 +47,7 @@ pub async fn keep(release: FinalRelease) -> Result<(), String> {
         .ok_or("the Ferryx data directory cannot be resolved")?;
     ferryx_foundation::blocking::run_blocking(move || {
         let path = path_in(&dir, &release.supervisor_id);
-        crate::account::store::write_private_json(&path, &release)
+        ferryx_foundation::remote_paths::write_private_json_unlocked(&path, &release)
             .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))
     })
     .await
