@@ -260,9 +260,9 @@ impl HolderLink {
             Ok(grant) => hosts.redeem(grant).await,
             Err(reason) => Err(reason),
         };
-        let needs_login = redeemed.as_ref().is_err_and(|reason| {
-            reason.starts_with(crate::cli::billing::ACCOUNT_SESSION_REQUIRED)
-        });
+        let needs_login = redeemed
+            .as_ref()
+            .is_err_and(|reason| reason.starts_with(crate::cli::billing::ACCOUNT_SESSION_REQUIRED));
         // The account is signed out, or signed out meanwhile, which says nothing about the
         // holder: the session of a new sign-in is tried at once instead of after the backoff.
         // Without a session an attempt ends before any network call.
@@ -666,10 +666,7 @@ pub(crate) struct GrantBearer {
 /// `dir`: this machine's enrollment record names the origin; the bearer is the environment's
 /// session (`lookup`), else the session saved in `dir`. `Err` ("not paired to holder") without
 /// an enrollment or without either session. Blocking: reads files.
-pub(crate) fn grant_bearer_in<F>(
-    dir: &std::path::Path,
-    lookup: F,
-) -> Result<GrantBearer, String>
+pub(crate) fn grant_bearer_in<F>(dir: &std::path::Path, lookup: F) -> Result<GrantBearer, String>
 where
     F: Fn(&str) -> Option<String>,
 {
