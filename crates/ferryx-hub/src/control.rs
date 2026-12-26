@@ -573,6 +573,9 @@ pub struct LiveLease {
     /// hub holds standby (or runs provisionally) until one can.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lease_unavailable: Option<PromotionBlock>,
+    /// Why the owner's "resume" cannot start this standby's scheduled jobs again, and what to do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jobs_stopped: Option<String>,
 }
 
 impl LiveLease {
@@ -703,6 +706,13 @@ pub async fn status_report_with(
         .and_then(|lease| lease.lease_unavailable.as_ref())
     {
         problems.push(format!("lease unavailable: {}", reason.message));
+    }
+    if let Some(why) = live
+        .lease
+        .as_ref()
+        .and_then(|lease| lease.jobs_stopped.as_ref())
+    {
+        warnings.push(format!("this computer's scheduled jobs stay stopped: {why}"));
     }
     problems.extend(
         crate::chat_gate::gate()

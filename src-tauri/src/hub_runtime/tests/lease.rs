@@ -512,6 +512,69 @@ async fn the_owners_stop_is_taken_from_a_standby_and_shown_to_the_others() {
     slot_set(&SUPERVISOR_LAUNCH, None);
 }
 
+/// A holder on a release that says nothing of the owner's stop cannot lift the one said here: the
+/// lease status names the computer to update while that keeps this standby's jobs stopped.
+#[tokio::test]
+async fn a_stop_an_older_holder_cannot_lift_names_the_computer_to_update() {
+    use holder_link::tests::{holder, host, FakeAccount, FakeHosts};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.sqlite");
+    let pool = ferryx_hub::storage::connect(&path).await.unwrap();
+    // Owned with and without a machine id, whichever this process has now.
+    for (id, machine) in [("unpinned", None), ("pinned", Some("mach-a"))] {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at, delivery_json, machine_id)
+                 VALUES(?1, 'every 1h', '{}', 1, '2026-11-01T10:00:00Z', '[]', ?2)",
+                rusqlite::params![id, machine],
+            )
+            .unwrap();
+    }
+    set_lease_gate(Some(
+        Arc::new(FakeLease::new(false, false)) as Arc<dyn LeaseGate>
+    ));
+    let link = holder_link::HolderLink::new();
+    let hosts = FakeHosts::default();
+    hosts.hosts.lock().push(host(
+        "mach-b",
+        crate::paired_host::inventory::AuthStatus::Paired,
+    ));
+    let account = FakeAccount {
+        session: false,
+        grants: parking_lot::Mutex::new(Vec::new()),
+    };
+    let holder = holder();
+    let route = holder_forward::HolderRoute {
+        link: &link,
+        holder: &holder,
+        hosts: &hosts,
+        account: &account,
+    };
+    let reads = async |snapshot: Value| {
+        hosts.replies.lock().push_back(Ok(snapshot));
+        holder_events::agree_on_owner_stop(&pool, &route, || true)
+            .await
+            .unwrap();
+        live_lease(Some(&pool)).await.jobs_stopped
+    };
+    let older = json!({ "hub": { "available": true } });
+    assert_eq!(reads(older.clone()).await, None, "nothing is stopped here");
+    ferryx_hub::supervisor::owner_commands::stop_all(&pool)
+        .await
+        .unwrap();
+    // A holder whose hub is closed says nothing either, whatever its release.
+    let closed = json!({ "hub": { "available": false } });
+    assert_eq!(reads(closed).await, None);
+    let told = reads(older).await.expect("the owner is told");
+    assert!(told.contains("Laptop B"), "{told}");
+    let updated = json!({"saidAtMs": 0, "stopped": false, "counted": false});
+    assert_eq!(reads(json!({ "ownerStop": updated })).await, None);
+    let handed = hosts.sent.lock().last().unwrap().1.clone();
+    assert_eq!(handed["kind"], holder_events::OWNER_DECISION);
+    set_lease_gate(None);
+}
+
 /// Pane ids are only unique per machine: a standby's keystrokes and relayed input land on
 /// the lane bound to that pane on the standby's paired host, never on the holder's own lane
 /// with the same pane id, and a pane of another host records nothing.

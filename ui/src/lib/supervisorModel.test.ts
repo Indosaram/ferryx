@@ -24,6 +24,16 @@ describe("normalizeSnapshot hub.takeoverProblem", () => {
   });
 });
 
+describe("normalizeSnapshot hub.jobsStopped", () => {
+  it("tells once which computer keeps its jobs stopped and why", () => {
+    const hub = { available: true, running: false, role: "standby", jobsStopped: "Update Ferryx on Laptop B" };
+    const notices = leaseNotices(normalizeSnapshot({ hub }).hub, "Studio");
+    expect(notices.map((notice) => notice.kind)).toEqual(["jobs-stopped"]);
+    expect(notices[0]?.text).toContain("Studio");
+    expect(notices[0]?.text).toContain("Update Ferryx on Laptop B");
+  });
+});
+
 describe("normalizeSnapshot hub.telegram", () => {
   const hub = { available: true, running: true };
 

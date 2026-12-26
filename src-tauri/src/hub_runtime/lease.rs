@@ -882,7 +882,38 @@ pub(super) async fn live_lease(
             .map(|(host, reason)| ferryx_hub::control::UnreachableHost { host, reason })
             .collect();
     }
+    if let Some(pool) = pool {
+        lease.jobs_stopped = stop_out_of_reach(pool, &lease).await;
+    }
     lease
+}
+
+/// Why this standby's scheduled jobs stay stopped whatever the owner says to the holder: the stop
+/// was said here, and the holder's release ([`OLDER_HOLDER`]) neither takes it nor passes a
+/// "resume" on.
+async fn stop_out_of_reach(
+    pool: &ferryx_hub::goals::SqlitePool,
+    lease: &ferryx_hub::control::LiveLease,
+) -> Option<String> {
+    let older = slot_get(&OLDER_HOLDER)?;
+    if lease.role != ferryx_hub::control::LeaseRole::Standby
+        || lease.holder_machine_id != older.machine_id
+    {
+        return None;
+    }
+    match ferryx_hub::cron_pin::held_by_stop(pool, &ferryx_hub::cron_pin::current()).await {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(error) => {
+            tracing::warn!(%error, "the owner's stop was not read for the lease status");
+            return None;
+        }
+    }
+    let holder = lease.known_holder()?;
+    Some(format!(
+        "you said \"stop everything\" while it ran the supervisor, and the Ferryx on {holder} is \
+         too old to pass a \"resume\" on to it. Update Ferryx on {holder}, then say \"resume\"."
+    ))
 }
 
 /// Account machines the relay has not seen speak `supervisorLeaseV1` (they run a daemon that
