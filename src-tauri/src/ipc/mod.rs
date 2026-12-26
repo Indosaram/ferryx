@@ -97,6 +97,8 @@ pub mod qa_barrier;
 pub mod reference_chat;
 pub mod remote;
 #[cfg(feature = "desktop")]
+pub mod remote_approval;
+#[cfg(feature = "desktop")]
 pub mod remote_auto_trust;
 #[cfg(feature = "desktop")]
 pub mod remote_desktop;

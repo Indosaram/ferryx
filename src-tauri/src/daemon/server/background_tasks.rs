@@ -403,6 +403,12 @@ impl DaemonServer {
         match self.paired_fleet.set(watcher) {
             Ok(()) => {
                 if let Some(watcher) = self.paired_fleet.get() {
+                    let approvals = self.remote_state.remote_approvals();
+                    watcher.set_remote_approval_sink(Arc::new(
+                        move |host_id, event_type, payload| {
+                            approvals.handle_peer_event(host_id, event_type, payload);
+                        },
+                    ));
                     self.remote_state.set_paired_fleet(watcher);
                 }
                 self.spawn_paired_fleet_forwarder();

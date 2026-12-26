@@ -352,6 +352,22 @@ impl DaemonServer {
                 payload,
             });
         }));
+        // Remote-attested approvals (plan todo 13): wire vault slot, machine events broadcast,
+        // desktop event bridge, and the headless browser approval hook.
+        {
+            let remote_approvals = remote_state.remote_approvals();
+            remote_approvals
+                .set_machine_events(Arc::clone(&session_service.workspace_service.machine_events));
+            let remote_approval_tx = remote_event_tx.clone();
+            remote_approvals.set_desktop_event_sink(Arc::new(move |event, payload| {
+                let _ = remote_approval_tx.send(DaemonRemoteEvent {
+                    event: event.to_string(),
+                    payload,
+                });
+            }));
+            vault.set_remote_approvals(Arc::clone(&remote_approvals));
+            remote_state.set_remote_browser_approval_hook(remote_approvals);
+        }
         // Remote desktop consent prompts and session changes reach the GUI the same way; the
         // GUI re-emits `rd-host-consent`, `rd-host-state-changed` and `rd-host-mic` as Tauri events.
         #[cfg(feature = "remote-desktop")]

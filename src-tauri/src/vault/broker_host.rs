@@ -597,6 +597,8 @@ pub struct VaultBrokerSlot {
     /// Where pending-approval changes go (the daemon's desktop event channel). Set once per
     /// daemon generation; without it the approval card only sees what it read at mount.
     approvals_sink: std::sync::OnceLock<ApprovalsSink>,
+    /// Remote-attested approval coordinator (plan todo 13), wired once by the daemon.
+    remote_approvals: std::sync::OnceLock<Arc<super::remote_approval::RemoteApprovalService>>,
 }
 
 /// Receives `(event name, payload)` for every change to the broker's pending approvals.
@@ -626,6 +628,7 @@ impl VaultBrokerSlot {
             browser_fill_handler: std::sync::Mutex::new(None),
             remote: tokio::sync::Mutex::new(None),
             approvals_sink: std::sync::OnceLock::new(),
+            remote_approvals: std::sync::OnceLock::new(),
         }
     }
 
@@ -725,24 +728,71 @@ impl VaultBrokerSlot {
         let _ = self.approvals_sink.set(sink);
     }
 
+    /// Installs the remote-attested approval service for this daemon generation. Later calls are
+    /// ignored.
+    pub fn set_remote_approvals(
+        &self,
+        service: Arc<super::remote_approval::RemoteApprovalService>,
+    ) {
+        let _ = self.remote_approvals.set(service);
+    }
+
+    /// Remote-attested approval service installed on this slot, if any.
+    #[must_use]
+    pub fn remote_approvals(&self) -> Option<Arc<super::remote_approval::RemoteApprovalService>> {
+        self.remote_approvals.get().cloned()
+    }
+
+    /// Loads this vault slot's local device identity on a blocking worker using its configured
+    /// identity store (platform keystore in production, injected `MemoryStore` in tests).
+    pub async fn load_identity_async(
+        &self,
+    ) -> Result<keyferryx_core::identity::Identity, VaultBrokerError> {
+        let target = self
+            .target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or(VaultBrokerError::Unavailable)?;
+        blocking(move || {
+            let store = target
+                .identity_store()
+                .map_err(|_| VaultBrokerError::KeychainUnavailable)?;
+            let device = device_id(&target.home)
+                .map_err(|_| VaultBrokerError::KeychainUnavailable)?;
+            keyferryx_core::identity::load_for_broker(store.as_ref(), device)
+                .map_err(|_| VaultBrokerError::KeychainUnavailable)
+        })
+        .await
+    }
+
     /// Pushes the broker's pending approvals to the sink now and on every change, until the
     /// broker is dropped. The task holds the broker weakly so it never keeps a drained
     /// generation's broker (and its writer lock) alive.
     fn relay_approvals(&self, broker: &Arc<Broker>) {
-        let Some(sink) = self.approvals_sink.get().cloned() else {
+        let sink = self.approvals_sink.get().cloned();
+        let remote_approvals = self.remote_approvals.get().cloned();
+        if sink.is_none() && remote_approvals.is_none() {
             return;
-        };
+        }
         let mut changes = broker.subscribe_approvals();
         let broker = Arc::downgrade(broker);
         ferryx_foundation::task::spawn(async move {
             loop {
                 let Some(live) = broker.upgrade() else { break };
-                match live.owner_approvals_list() {
-                    Ok(list) => match serde_json::to_value(list) {
-                        Ok(payload) => sink(VAULT_APPROVALS_EVENT, payload),
-                        Err(error) => tracing::warn!(%error, "Vault approvals did not serialize"),
-                    },
-                    Err(error) => tracing::warn!(?error, "Vault approvals could not be listed"),
+                if let Some(remote) = remote_approvals.as_ref() {
+                    remote.sync_broker_approvals(&live).await;
+                }
+                if let Some(sink) = sink.as_ref() {
+                    match live.owner_approvals_list() {
+                        Ok(list) => match serde_json::to_value(list) {
+                            Ok(payload) => sink(VAULT_APPROVALS_EVENT, payload),
+                            Err(error) => {
+                                tracing::warn!(%error, "Vault approvals did not serialize")
+                            }
+                        },
+                        Err(error) => tracing::warn!(?error, "Vault approvals could not be listed"),
+                    }
                 }
                 drop(live);
                 if changes.changed().await.is_err() {
@@ -750,7 +800,12 @@ impl VaultBrokerSlot {
                 }
             }
             // The broker is gone (drain or handover): nothing it listed can be decided any more.
-            sink(VAULT_APPROVALS_EVENT, serde_json::Value::Array(Vec::new()));
+            if let Some(remote) = remote_approvals.as_ref() {
+                remote.clear_vault_approvals();
+            }
+            if let Some(sink) = sink.as_ref() {
+                sink(VAULT_APPROVALS_EVENT, serde_json::Value::Array(Vec::new()));
+            }
         });
     }
 
@@ -1315,6 +1370,11 @@ impl VaultBrokerSlot {
         paired_hosts: Option<crate::paired_host::service::PairedHostService>,
     ) -> super::owner_ipc::OwnerResult {
         if let Some(result) = super::owner_ipc::try_dispatch_mcp(&op).await {
+            return result;
+        }
+        if let Some(result) =
+            super::remote_approval::try_dispatch_owner_op(self, &op, paired_hosts.as_ref()).await
+        {
             return result;
         }
         let broadcast_revoke = super::remote_lease::revoke_from_owner_op(&op);

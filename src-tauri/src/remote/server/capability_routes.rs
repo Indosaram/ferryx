@@ -105,6 +105,7 @@ pub(super) fn gateway_capability_names(
         // retryable until the successor generation takes the writer lock.
         capabilities.push(crate::vault::VAULT_SYNC_CAPABILITY);
         capabilities.push(crate::vault::VAULT_CAUSAL_CAPABILITY);
+        capabilities.push(crate::vault::REMOTE_APPROVAL_CAPABILITY);
         capabilities.push(crate::paired_host::file_tree::PAIRED_FILE_LIST_CAPABILITY);
         capabilities.push(crate::paired_host::file_tree::PAIRED_FILE_MKDIR_CAPABILITY);
         capabilities.push(crate::remote::machine_protocol::LAYOUT_SYNC_CAPABILITY);

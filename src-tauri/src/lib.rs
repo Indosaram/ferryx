@@ -3290,6 +3290,8 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         crate::ipc::vault_mcp::cmd_vault_mcp_list,
         crate::ipc::vault_mcp::cmd_vault_mcp_set,
         crate::ipc::vault_owner::cmd_vault_owner_op,
+        crate::ipc::remote_approval::cmd_vault_remote_approvals_list,
+        crate::ipc::remote_approval::cmd_vault_remote_approval_decide,
         cmd_browser_open_external,
         cmd_browser_open_external_scheme,
         cmd_browser_dismiss_new_window_offer,

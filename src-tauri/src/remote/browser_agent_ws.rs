@@ -916,21 +916,20 @@ async fn authorize_high_risk_operation(
         target_is_headless: host.is_headless(),
     };
 
-    if let Some(hook) = state.remote_browser_approval_hook() {
-        return match hook.authorize(approval_req).await {
-            RemoteBrowserApprovalDecision::Approved => Ok(()),
-            RemoteBrowserApprovalDecision::NeedsApp { message } => Err((
-                APPROVAL_NEEDS_APP.to_string(),
-                message,
-                Some(json!({ "tool": tool.as_str() })),
-            )),
-            RemoteBrowserApprovalDecision::Denied { code, message } => {
-                Err((code, message, Some(json!({ "tool": tool.as_str() }))))
-            }
-        };
-    }
-
     if host.is_headless() {
+        if let Some(hook) = state.remote_browser_approval_hook() {
+            return match hook.authorize(approval_req).await {
+                RemoteBrowserApprovalDecision::Approved => Ok(()),
+                RemoteBrowserApprovalDecision::NeedsApp { message } => Err((
+                    APPROVAL_NEEDS_APP.to_string(),
+                    message,
+                    Some(json!({ "tool": tool.as_str() })),
+                )),
+                RemoteBrowserApprovalDecision::Denied { code, message } => {
+                    Err((code, message, Some(json!({ "tool": tool.as_str() }))))
+                }
+            };
+        }
         return Err((
             APPROVAL_NEEDS_APP.to_string(),
             format!(

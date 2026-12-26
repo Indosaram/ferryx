@@ -124,3 +124,15 @@ fn browser_agent_capability_is_advertised_only_for_machine_control() {
     assert!(!gateway_capability_names(true, false, false, true, true, true).contains(&cap));
     assert!(!gateway_capability_names(false, true, true, true, true, true).contains(&cap));
 }
+
+#[test]
+fn remote_approval_capability_is_advertised_only_for_machine_control() {
+    let cap = crate::vault::REMOTE_APPROVAL_CAPABILITY;
+    assert_eq!(cap, "remoteApprovalV1");
+    let machine_control = gateway_capability_names(true, true, true, false, false, false);
+    assert!(machine_control.contains(&cap));
+    assert!(!gateway_capability_names(true, true, false, true, true, true).contains(&cap));
+    assert!(!gateway_capability_names(true, false, true, true, true, true).contains(&cap));
+    assert!(!gateway_capability_names(true, false, false, true, true, true).contains(&cap));
+    assert!(!gateway_capability_names(false, true, true, true, true, true).contains(&cap));
+}

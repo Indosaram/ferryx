@@ -260,3 +260,128 @@ pub(super) async fn vault_remote_revocations_stream(
     )
         .into_response())
 }
+
+/// `GET /api/v1/vault/approvals/pending`: lists remote-eligible pending vault and headless
+/// browser approvals on this target. Machine + Control devices only; view-only and phone/mirror
+/// devices are refused with 403 `APPROVAL_FORBIDDEN_TRANSPORT` and audited.
+pub(super) async fn vault_remote_approvals_pending(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+) -> Result<Response, Refusal> {
+    let device = authenticate_machine_request_async(&state, &headers)
+        .await
+        .map_err(Refusal)?;
+    if device.access_scope != DeviceAccessScope::Machine
+        || device.permission != DevicePermission::Control
+    {
+        state
+            .remote_approvals()
+            .audit_refusal(
+                None,
+                None,
+                crate::vault::remote_approval::APPROVAL_FORBIDDEN_TRANSPORT,
+                Some(&device.id),
+                None,
+            )
+            .await;
+        return Err(vault_remote_lease_machine_error(
+            axum::http::StatusCode::FORBIDDEN,
+            crate::vault::remote_approval::APPROVAL_FORBIDDEN_TRANSPORT,
+        ));
+    }
+    let approvals = state.remote_approvals().list_pending_offers().await;
+    Ok((
+        axum::http::StatusCode::OK,
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        axum::Json(serde_json::json!({ "approvals": approvals })),
+    )
+        .into_response())
+}
+
+/// `POST /api/v1/vault/approvals/{approval_id}/decide`: accepts a signed
+/// [`crate::vault::remote_approval::RemoteApprovalDecisionEnvelope`] from a paired Machine +
+/// Control peer. View-only and phone/mirror devices are refused with 403
+/// `APPROVAL_FORBIDDEN_TRANSPORT` and audited.
+pub(super) async fn vault_remote_approval_decide(
+    AxumPath(approval_id_raw): AxumPath<String>,
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, Refusal> {
+    let device = authenticate_machine_request_async(&state, &headers)
+        .await
+        .map_err(Refusal)?;
+    if device.access_scope != DeviceAccessScope::Machine
+        || device.permission != DevicePermission::Control
+    {
+        state
+            .remote_approvals()
+            .audit_refusal(
+                uuid::Uuid::parse_str(&approval_id_raw).ok(),
+                None,
+                crate::vault::remote_approval::APPROVAL_FORBIDDEN_TRANSPORT,
+                Some(&device.id),
+                None,
+            )
+            .await;
+        return Err(vault_remote_lease_machine_error(
+            axum::http::StatusCode::FORBIDDEN,
+            crate::vault::remote_approval::APPROVAL_FORBIDDEN_TRANSPORT,
+        ));
+    }
+    let Ok(path_approval_id) = uuid::Uuid::parse_str(&approval_id_raw) else {
+        state
+            .remote_approvals()
+            .audit_refusal(
+                None,
+                None,
+                crate::vault::remote_approval::APPROVAL_INVALID_REQUEST,
+                Some(&device.id),
+                None,
+            )
+            .await;
+        return Err(vault_remote_lease_machine_error(
+            axum::http::StatusCode::BAD_REQUEST,
+            crate::vault::remote_approval::APPROVAL_INVALID_REQUEST,
+        ));
+    };
+    let envelope: crate::vault::remote_approval::RemoteApprovalDecisionEnvelope =
+        crate::remote::machine_protocol::decode_json(
+            &body,
+            crate::vault::remote_approval::REMOTE_APPROVAL_BODY_MAX_BYTES,
+        )
+        .map_err(|_| {
+            vault_remote_lease_machine_error(
+                axum::http::StatusCode::BAD_REQUEST,
+                crate::vault::remote_approval::APPROVAL_INVALID_REQUEST,
+            )
+        })?;
+    if envelope.approval_id != path_approval_id {
+        state
+            .remote_approvals()
+            .audit_refusal(
+                Some(path_approval_id),
+                None,
+                crate::vault::remote_approval::APPROVAL_INVALID_REQUEST,
+                Some(&envelope.signer_device_id),
+                None,
+            )
+            .await;
+        return Err(vault_remote_lease_machine_error(
+            axum::http::StatusCode::BAD_REQUEST,
+            crate::vault::remote_approval::APPROVAL_INVALID_REQUEST,
+        ));
+    }
+    match state.remote_approvals().submit_decision(envelope).await {
+        Ok(decision) => Ok((
+            axum::http::StatusCode::OK,
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            axum::Json(decision),
+        )
+            .into_response()),
+        Err(error) => Err(vault_remote_lease_machine_error(
+            error.http_status(),
+            error.code(),
+        )),
+    }
+}

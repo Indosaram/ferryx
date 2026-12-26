@@ -231,6 +231,8 @@ const ROUTES: &[RouteEntry] = &[
     route("POST", "/api/v1/vault/lease", Device, "Request a sealed remote vault lease."),
     route("GET", "/api/v1/vault/revocations", Device, "Stream of vault revocations."),
     route("GET", "/api/v1/vault/revocations/page", Device, "One page of vault revocations."),
+    route("GET", "/api/v1/vault/approvals/pending", Device, "List pending remote-eligible vault and browser approvals (machine Control devices)."),
+    route("POST", "/api/v1/vault/approvals/{approval_id}/decide", Device, "Submit a signed remote approval decision (machine Control devices)."),
     // Push
     route("POST", "/api/v1/push/test", Device, "Send a test push to the calling device."),
     route("POST", "/api/v1/push/session-mute", Device, "Mute or unmute push for one session."),

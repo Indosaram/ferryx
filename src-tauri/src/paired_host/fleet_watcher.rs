@@ -163,6 +163,9 @@ pub struct PairedFleetWatcher {
     task: parking_lot::Mutex<Option<tokio::task::AbortHandle>>,
     /// A value in `0.0..=1.0` picking how much of [`BACKOFF_JITTER`] one wait gets.
     backoff_jitter: fn() -> f64,
+    /// Optional sink invoked for `remoteApprovalOffered` and `remoteApprovalResolved` frames
+    /// received over a paired host's `/api/v1/events` stream.
+    remote_approval_sink: parking_lot::Mutex<Option<Arc<dyn Fn(&str, &str, Value) + Send + Sync>>>,
 }
 
 /// Starts a watcher over `service` for one daemon, which keeps it. It runs until `alive` turns
@@ -198,7 +201,20 @@ impl PairedFleetWatcher {
             writes: watch::channel(0).0,
             task: parking_lot::Mutex::new(None),
             backoff_jitter,
+            remote_approval_sink: parking_lot::Mutex::new(None),
         })
+    }
+
+    /// Installs a sink notified whenever a paired host emits `remoteApprovalOffered` or
+    /// `remoteApprovalResolved` on its machine events socket.
+    pub fn set_remote_approval_sink(&self, sink: Arc<dyn Fn(&str, &str, Value) + Send + Sync>) {
+        *self.remote_approval_sink.lock() = Some(sink);
+    }
+
+    fn dispatch_remote_approval_event(&self, host_id: &str, event_type: &str, payload: Value) {
+        if let Some(sink) = self.remote_approval_sink.lock().clone() {
+            sink(host_id, event_type, payload);
+        }
     }
 
     /// Runs a watcher over `transport`, persisting to `persist` when given, with no backoff
@@ -1098,6 +1114,17 @@ impl HostTask {
                     unix_ms = now_ms(),
                 );
                 self.panel_session(&frame, own_host_id);
+                true
+            }
+            Some(
+                event_type @ (crate::vault::remote_approval::REMOTE_APPROVAL_OFFERED_EVENT
+                | crate::vault::remote_approval::REMOTE_APPROVAL_RESOLVED_EVENT),
+            ) => {
+                if let Some(payload) = frame.get("payload").cloned() {
+                    let host_id = self.host.borrow().host_id.clone();
+                    self.watcher
+                        .dispatch_remote_approval_event(&host_id, event_type, payload);
+                }
                 true
             }
             _ => true,

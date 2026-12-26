@@ -858,6 +858,8 @@ pub struct RemoteGatewayState {
     /// exist. A gateway without it refuses `vaultSyncV1` instead of acting unowned, which is why
     /// this stays `None` for a GUI-hosted gateway and for every test that does not ask for it.
     vault: RwLock<Option<Arc<crate::vault::VaultBrokerSlot>>>,
+    /// Remote-attested approval service for vault + headless browser approvals (plan todo 13).
+    remote_approvals: Arc<crate::vault::remote_approval::RemoteApprovalService>,
     snapshot_cache: RwLock<Option<WorkspaceCacheEntry>>,
     snapshot_lock: tokio::sync::Mutex<()>,
     #[cfg(test)]
@@ -965,7 +967,14 @@ impl RemoteGatewayState {
     /// whose owner revokes it must broadcast; a no-op here left the revocation stream subscribed
     /// to a different hub than the one the owner path notified.
     pub fn set_vault_broker(&self, vault: Arc<crate::vault::VaultBrokerSlot>) {
+        self.remote_approvals.set_vault_broker(Arc::clone(&vault));
         *self.vault.write() = Some(vault);
+    }
+
+    /// Remote-attested approval coordinator (plan todo 13) bound to this gateway.
+    #[must_use]
+    pub fn remote_approvals(&self) -> Arc<crate::vault::remote_approval::RemoteApprovalService> {
+        Arc::clone(&self.remote_approvals)
     }
 
     /// Ends the agent-stamp writer after it has written everything queued, and waits for it. The
@@ -1248,6 +1257,9 @@ impl RemoteGatewayState {
             host_lease_required: std::sync::atomic::AtomicBool::new(false),
             host_lease_wired: std::sync::atomic::AtomicBool::new(false),
             vault: RwLock::new(None),
+            remote_approvals: Arc::new(
+                crate::vault::remote_approval::RemoteApprovalService::new(),
+            ),
             headless_browser: RwLock::new(None),
             browser_agent_host: RwLock::new(None),
             browser_registry: RwLock::new(None),
@@ -1293,6 +1305,7 @@ impl RemoteGatewayState {
     }
 
     pub(crate) fn set_paired_hosts(&self, hosts: crate::paired_host::service::PairedHostService) {
+        self.remote_approvals.set_paired_hosts(hosts.clone());
         *self.paired_hosts.write() = Some(hosts);
     }
 
