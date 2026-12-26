@@ -348,6 +348,24 @@ async fn a_stop_shows_the_question_whose_answer_it_cut_off() {
     .await;
 }
 
+/// A question below which something else was posted meanwhile is shown once by the stop that opens
+/// it again, in the reply to that stop.
+#[tokio::test]
+async fn a_stop_shows_a_question_that_a_newer_post_hides_once() {
+    on_each(async |chat| {
+        chat.say("1", "고쳐줘", None).await;
+        chat.stop_during("1", chat.deliver("All quiet.")).await;
+        assert_eq!(open_questions(&chat.pool, "project").await, 1);
+        assert_eq!(chat.asking().await.len(), 2, "{}", chat.platform);
+
+        chat.quiet();
+        chat.say("4", "resume", None).await;
+        chat.say("5", "1", None).await;
+        assert_eq!(open_questions(&chat.pool, "host").await, 1);
+    })
+    .await;
+}
+
 /// A stopped turn that is settled only after "stop everything" and "resume" were answered shows the
 /// question it gives back below them, once, and the same number answers it.
 #[tokio::test]

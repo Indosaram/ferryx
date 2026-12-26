@@ -791,10 +791,10 @@ pub async fn converse(ctx: &Converse<'_>, input: &ConverseInput) -> Outcome {
         },
     };
     request.settle(None, end).await;
-    // "Stop everything" waits for this before it answers.
-    drop(turn);
     // The answer just stored may hide a question that a stopped turn gave back meanwhile.
     Box::pin(obligations::show_reopened(ctx.pool)).await;
+    // "Stop everything" waits for this before it answers.
+    drop(turn);
     lead.finish(&outcome);
     outcome
 }

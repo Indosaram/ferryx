@@ -2,7 +2,7 @@
 //! guidance into it (omo-gateway's `active_turns`). A turn registers for as long as it runs;
 //! the durable session id and hub-local turn id arrive after mhc opens the session.
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -14,6 +14,8 @@ struct Entry {
     /// Set for a turn with the owner's rights.
     owners: bool,
     cancel: watch::Sender<bool>,
+    /// Alive while a [`stop_all`] waits for this turn ([`StoppedTurn`]).
+    awaited: Weak<()>,
     generation: u64,
     /// Tests share this registry; [`stop_all`] of one test must not end another's turn.
     #[cfg(any(test, feature = "test-support"))]
@@ -70,6 +72,7 @@ pub fn begin(key: &str, channel: &str) -> TurnGuard {
             thread_id: None,
             owners: false,
             cancel,
+            awaited: Weak::new(),
             generation,
             #[cfg(any(test, feature = "test-support"))]
             thread: std::thread::current().id(),
@@ -128,31 +131,57 @@ pub fn stop(key: &str) -> bool {
     }
 }
 
+/// A turn that [`stop_all`] asked to stop. The stop waits for it for as long as this is held.
+#[derive(Debug)]
+pub struct StoppedTurn {
+    /// Closed once the turn left the registry.
+    left: watch::Receiver<bool>,
+    _awaited: Arc<()>,
+}
+
 /// Asks every running turn except `keep`, the one carrying the request, to stop. Returns them for
 /// [`settled`].
-pub fn stop_all(keep: Option<&str>) -> Vec<watch::Receiver<bool>> {
-    let registry = turns().lock().expect("turn registry");
+pub fn stop_all(keep: Option<&str>) -> Vec<StoppedTurn> {
+    let mut registry = turns().lock().expect("turn registry");
     let others = registry
         .1
-        .iter()
+        .iter_mut()
         .filter(|(key, _)| Some(key.as_str()) != keep);
     #[cfg(any(test, feature = "test-support"))]
     let others = others.filter(|(_, entry)| entry.thread == std::thread::current().id());
     others
         .map(|(_, entry)| {
             entry.cancel.send_replace(true);
-            entry.cancel.subscribe()
+            // Two stops at once share the mark, so it lasts until both are done with the turn.
+            let awaited = entry.awaited.upgrade().unwrap_or_default();
+            entry.awaited = Arc::downgrade(&awaited);
+            StoppedTurn {
+                left: entry.cancel.subscribe(),
+                _awaited: awaited,
+            }
         })
         .collect()
 }
 
+/// Whether a stop waits for a turn that is still registered.
+pub fn stop_waits() -> bool {
+    let registry = turns().lock().expect("turn registry");
+    let entries = registry.1.values();
+    #[cfg(test)]
+    let entries = entries.filter(|entry| entry.thread == std::thread::current().id());
+    entries
+        .map(|entry| entry.awaited.strong_count())
+        .sum::<usize>()
+        > 0
+}
+
 /// Waits at most `within` until each of `turns` left the registry; how many did not.
-pub async fn settled(turns: Vec<watch::Receiver<bool>>, within: Duration) -> usize {
+pub async fn settled(turns: Vec<StoppedTurn>, within: Duration) -> usize {
     let deadline = tokio::time::Instant::now() + within;
     let mut running = 0;
     for mut turn in turns {
         // The sender goes with the registration.
-        let left = async { while turn.changed().await.is_ok() {} };
+        let left = async { while turn.left.changed().await.is_ok() {} };
         if tokio::time::timeout_at(deadline, left).await.is_err() {
             running += 1;
         }
@@ -217,10 +246,12 @@ mod tests {
         let kept = begin("k-test-6", "C");
         let stopped = stop_all(Some("k-test-6"));
         assert_eq!(stopped.len(), 2);
+        assert!(stop_waits());
         assert!(!*kept.stop().borrow());
         assert!(*ending.stop().borrow());
         drop(ending);
         assert_eq!(settled(stopped, Duration::ZERO).await, 1);
+        assert!(!stop_waits(), "it gave up on the turn that goes on");
     }
 
     #[test]

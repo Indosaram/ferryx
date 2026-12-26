@@ -211,8 +211,12 @@ async fn settle(
 /// stopped it, or it failed for good in the app) while something newer hides it
 /// ([`questions::take_hidden`]). It runs wherever either may have happened last: such a turn is
 /// settled, the hub's answer to a command is stored, and in each pass of [`resume_forever`] for
-/// what a crash or a late delivery left.
+/// what a crash or a late delivery left. While a "stop everything" waits for the turns it ends it
+/// shows nothing: the reply to the stop shows their questions, and it runs again after that reply.
 pub(crate) async fn show_reopened(pool: &SqlitePool) {
+    if crate::chat::turns::stop_waits() {
+        return;
+    }
     if let Err(error) = try_show_reopened(pool).await {
         tracing::warn!(%error, "a question that opened again was not shown");
     }

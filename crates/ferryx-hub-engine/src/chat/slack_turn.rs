@@ -2402,6 +2402,8 @@ async fn owner_report_feedback(
             };
             let thread = thread.unwrap_or(admitted.message_ts.as_str());
             say(pool, &admitted.channel, Some(thread), &reply).await;
+            // The reply to a stop may leave out a question that a stopped turn gave back.
+            Box::pin(crate::supervisor::obligations::show_reopened(pool)).await;
             true
         }
         Ok(None) => false,

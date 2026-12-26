@@ -1020,6 +1020,10 @@ async fn a_stop_in_the_app_shows_the_question_whose_answer_it_cut_off() {
                 answer.submitted.notified().await;
                 if stop {
                     assert_eq!(open_questions(&pool, "host").await, 1);
+                    // A newer post hides the question until the reply to the stop shows it.
+                    append(&pool, Role::Supervisor, "All quiet.", &[], "report", 2)
+                        .await
+                        .unwrap();
                     return converse_at(&pool, &quiet, &stopping, 3).await.unwrap();
                 }
                 Value::Null
@@ -1036,6 +1040,17 @@ async fn a_stop_in_the_app_shows_the_question_whose_answer_it_cut_off() {
         };
         let said = said["reply"]["text"].as_str().unwrap();
         assert!(said.contains(&question), "{said}");
+        if stop {
+            let shown: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM supervisor_app_transcript
+                  WHERE role = 'supervisor' AND instr(text, ?) > 0",
+            )
+            .bind(&question)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(shown, 2, "asked, then shown once more");
+        }
         assert_eq!(open_questions(&pool, "host").await, 0);
         assert_eq!(open_questions(&pool, "project").await, 1);
         assert!(quiet.turns().is_empty(), "the hub answered itself");
