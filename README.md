@@ -193,6 +193,7 @@ unmeasured performance claims:
 
 - [User guide](https://ferryx.dev/docs/guide/): first run, workspaces and worktrees, panes, remote access, and agents
 - [Troubleshooting](https://ferryx.dev/docs/troubleshooting/): guides indexed by symptom
+- [Supervisor delivery and backlog](docs/SUPERVISOR_DELIVERY.md): how finished work is reviewed and delivered
 - [Privacy declaration](https://ferryx.dev/privacy/)
 - [Security policy](SECURITY.md): how to report a vulnerability privately, supported versions, threat model
 - [Contributing](CONTRIBUTING.md): build prerequisites, test commands, and the license for contributions
