@@ -460,7 +460,7 @@ pub async fn settle_turn(
     // An app request is stored under its bare request id, whatever client sent it; the turn it
     // runs acts on the app's channel ([`super::app_work::OwnerChannel::actor`]).
     let source = match adapter {
-        "desktop" | "phone" => format!(
+        "desktop" | "phone" | "cli" | "mcp" => format!(
             "desktop:{}:{source_message_id}",
             super::app_work::APP_CHANNEL
         ),
@@ -715,7 +715,9 @@ impl Asked {
 
     /// The question as one the owner named.
     fn named(self, text: &str) -> Result<Bound, AdmissionError> {
-        let exact = exact_option(&self.options()?, &answer_text(&self.question_id, text)).is_some();
+        let options = self.options()?;
+        let answer = answer_text(&self.question_id, &options, text);
+        let exact = exact_option(&options, &answer).is_some();
         Ok(Bound {
             exact: exact && self.status == "open",
             question_id: self.question_id,
@@ -726,7 +728,11 @@ impl Asked {
     /// The question as the one the owner's bare words answer; `None` when they pick nothing.
     fn unnamed(self, text: &str) -> Result<Option<Bound>, AdmissionError> {
         let options = self.options()?;
-        let answer = answer_text(&self.question_id, text);
+        // An id that names no question here is about something else, not an answer.
+        if question_ids(text).any(|id| !options.iter().any(|option| option.id == id)) {
+            return Ok(None);
+        }
+        let answer = answer_text(&self.question_id, &options, text);
         let exact = exact_option(&options, &answer).is_some();
         let loose = || {
             let confirmed = self.recommended_index.is_some() && is_affirmative(&answer);
@@ -855,9 +861,10 @@ pub async fn bind(
                 return Ok(None);
             };
             // Below a question that is done, only an answer to it is one; the rest is new.
-            let answers = asked.status == "open"
-                || exact_option(&asked.options()?, &answer_text(&question_id, text)).is_some();
-            if !answers {
+            let open = asked.status == "open";
+            let options = asked.options()?;
+            let answer = answer_text(&question_id, &options, text);
+            if !open && exact_option(&options, &answer).is_none() {
                 return Ok(None);
             }
             return asked.named(text).map(Some);
@@ -1086,7 +1093,7 @@ pub async fn answer_question(
         .map_err(|error| AdmissionError::Store(SupervisorError::Invalid(error.to_string())))?;
     let options: Vec<QuestionOption> = serde_json::from_str(&options_json)
         .map_err(|error| AdmissionError::Store(SupervisorError::Invalid(error.to_string())))?;
-    let answer = self::answer_text(question_id, answer_text);
+    let answer = self::answer_text(question_id, &options, answer_text);
     let answer = answer.as_str();
     let selected = match &taken {
         Some(taken) => options
@@ -1121,10 +1128,11 @@ fn question_ids(text: &str) -> impl Iterator<Item = &str> {
 }
 
 /// The answer in `text`. The owner is told to answer with the question id and an option, so an id
-/// (or a prefix of `question_id` of at least 8 characters) is not part of it.
-fn answer_text(question_id: &str, text: &str) -> String {
+/// (or a prefix of `question_id` of at least 8 characters) is not part of it, unless it is the id
+/// of one of the `options`.
+fn answer_text(question_id: &str, options: &[QuestionOption], text: &str) -> String {
     let mut answer = text.to_owned();
-    for id in question_ids(text) {
+    for id in question_ids(text).filter(|id| !options.iter().any(|option| option.id == *id)) {
         answer = answer.replace(id, " ");
     }
     let answer = answer
