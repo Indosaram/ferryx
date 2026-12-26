@@ -240,7 +240,7 @@ async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
         clients.shutdown().await;
         Ok::<_, std::io::Error>(())
     });
-    let relay_state = crate::remote::relay_server::RelayState::new_with_key_store(
+    let relay_state = ferryx_relay::relay_server::RelayState::new_with_key_store(
         vec![],
         root.join("relay-keys.json"),
     )
@@ -251,7 +251,7 @@ async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
     let relay = tokio::spawn(async move {
         axum::serve(
             relay_listener,
-            crate::remote::relay_server::relay_router(relay_state)
+            ferryx_relay::relay_server::relay_router(relay_state)
                 .into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
         .with_graceful_shutdown(async {

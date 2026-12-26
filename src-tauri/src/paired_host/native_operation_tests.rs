@@ -226,7 +226,7 @@ async fn native_operations_force_relay_equal_paths_restart_body() {
 async fn exercise(root: &Path, fixture: &mut Fixture) -> anyhow::Result<()> {
     let relay_path = root.join("relay.json");
     let relay = ferryx_foundation::blocking::run_blocking(move || {
-        crate::remote::relay_server::RelayState::new_with_key_store(vec![], relay_path)
+        ferryx_relay::relay_server::RelayState::new_with_key_store(vec![], relay_path)
             .map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))
     })
     .await
@@ -238,7 +238,7 @@ async fn exercise(root: &Path, fixture: &mut Fixture) -> anyhow::Result<()> {
     relay_socket.set_nonblocking(true)?;
     let origin = fixture.serve_on(
         tokio::net::TcpListener::from_std(relay_socket.try_clone()?)?,
-        crate::remote::relay_server::relay_router(relay),
+        ferryx_relay::relay_server::relay_router(relay),
     )?;
     let a = fixture.gateway(root.join("a"), origin.clone()).await?;
     let b = fixture.gateway(root.join("b"), origin.clone()).await?;
@@ -305,7 +305,7 @@ async fn exercise(root: &Path, fixture: &mut Fixture) -> anyhow::Result<()> {
     old.close().await?;
     let relay_path = root.join("relay.json");
     let relay = ferryx_foundation::blocking::run_blocking(move || {
-        crate::remote::relay_server::RelayState::new_with_key_store(vec![], relay_path)
+        ferryx_relay::relay_server::RelayState::new_with_key_store(vec![], relay_path)
             .map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))
     })
     .await
@@ -313,7 +313,7 @@ async fn exercise(root: &Path, fixture: &mut Fixture) -> anyhow::Result<()> {
     // Same origin: serve the relay again on a duplicate of the socket held since the start.
     let restarted = fixture.serve_on(
         tokio::net::TcpListener::from_std(relay_socket.try_clone()?)?,
-        crate::remote::relay_server::relay_router(relay),
+        ferryx_relay::relay_server::relay_router(relay),
     )?;
     ensure!(
         restarted == origin,

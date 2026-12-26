@@ -108,7 +108,7 @@ pub async fn load(path: &Path) -> Option<Takeover> {
 
 pub async fn save(path: PathBuf, takeover: Takeover) -> Result<(), String> {
     ferryx_foundation::blocking::run_blocking(move || {
-        crate::account::store::write_private_json(&path, &takeover)
+        ferryx_foundation::remote_paths::write_private_json_unlocked(&path, &takeover)
             .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))
     })
     .await

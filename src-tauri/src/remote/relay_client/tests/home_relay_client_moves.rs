@@ -7,13 +7,13 @@
 
 use super::home_relay_contract::WAIT;
 use super::*;
-use crate::account::relay_routes::{assign_machine_in, register_node_in};
-use crate::account::{mailer::FileMailer, origin::DeploymentMode, service::AccountState};
 use crate::paired_host::test_e2e_relay::relay_ready;
 use crate::remote::attach_client::load_or_generate_client_attach_identity;
 use crate::remote::auth::DevicePermission;
-use crate::remote::relay_server::{relay_router, relay_router_with_account, RelayState};
 use crate::remote::state::RemoteGatewayState;
+use ferryx_account::relay_routes::{assign_machine_in, register_node_in};
+use ferryx_account::{mailer::FileMailer, origin::DeploymentMode, service::AccountState};
+use ferryx_relay::relay_server::{relay_router, relay_router_with_account, RelayState};
 use axum::http::StatusCode;
 use serde_json::{json, Value};
 use std::net::SocketAddr;

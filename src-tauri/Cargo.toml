@@ -24,16 +24,6 @@ name = "ferryx-cli"
 path = "src/bin/cli.rs"
 required-features = []
 
-[[bin]]
-name = "ferryx-account"
-path = "src/bin/account.rs"
-required-features = ["server"]
-
-[[bin]]
-name = "ferryx-relay"
-path = "src/bin/relay.rs"
-required-features = ["server"]
-
 [[example]]
 name = "native_terminal_renderer_poc"
 required-features = ["desktop"]
@@ -61,19 +51,6 @@ name = "wry_delegate_classes_macos"
 harness = false
 required-features = ["desktop"]
 
-[[test]]
-name = "relay_node_processes"
-required-features = ["server"]
-
-[[test]]
-name = "relay_two_node"
-required-features = ["server"]
-
-# Needs the base revision's programs in FERRYX_BASE_BIN_DIR, see scripts/relay-two-node-evidence.sh.
-[[test]]
-name = "relay_mixed_versions"
-required-features = ["server"]
-
 [build-dependencies]
 # `codegen` generates the app context in build.rs (see build.rs) instead of in generate_context!.
 tauri-build = { version = "2", features = ["codegen"] }
@@ -94,8 +71,8 @@ calendar = ["dep:ferryx-calendar"]
 # Cloud sandbox orchestrator (`ferryx-cli cloud`).
 cloud-host = ["dep:ferryx-cloud-host"]
 # The Tauri GUI stack: tauri and its plugins, rodio playback, and on Linux GTK, WebKitGTK and
-# JavaScriptCore. `ferryx-cli`, `ferryx-relay` and `ferryx-account` build without it
-# (`--no-default-features`), so the Linux CLI links none of the desktop libraries.
+# JavaScriptCore. `ferryx-cli` builds without it (`--no-default-features`), so the Linux CLI links
+# none of the desktop libraries.
 # `desktop` implies `native-terminal` and `cli-full`. The native surface host is a Tauri module,
 # so enable `desktop` rather than `native-terminal` alone. The reverse edge must not exist:
 # tauri-cli resolves features recursively and overflows its stack on a cycle.
@@ -135,10 +112,6 @@ local-split-qa = [
     "ferryx-daemon-client/local-split-qa",
     "ferryx-native-terminal?/local-split-qa",
 ]
-# Gates the relay/account server binaries (`ferryx-relay`, `ferryx-account`). Off by default so
-# tauri-cli, which skips bins whose required features are off, keeps them out of the desktop
-# bundle. Build them with `--no-default-features --features server`.
-server = []
 # Todo 9 QA only: a genuinely incompatible daemon (DAEMON_PROTOCOL_VERSION 6) used as the old owner
 # against a normal build, so the update-pending path is exercised against a real process.
 qa-protocol-bump = ["local-split-qa", "ferryx-daemon-client/qa-protocol-bump"]
@@ -170,10 +143,10 @@ hub-telegram = ["hub", "ferryx-hub/hub-telegram"]
 # External MCP HTTP client (SSRF-pinned discovery and tool execution).
 hub-mcp-client = ["hub", "ferryx-hub/hub-mcp-client"]
 # Remote desktop (ferryx-rd engine): the daemon-owned host, the gateway RD routes and the GUI
-# client. Enabled by default in both desktop `ferryx` and `ferryx-cli` daemon builds. Only the
-# relay/account server binaries (`ferryx-relay`, `ferryx-account`) leave it out. Viewer audio
-# (`ferryx-rd-render`, cpal/ALSA) belongs to the GUI client and comes with `desktop`, so the
-# headless CLI never links libasound.
+# client. Enabled by default in both desktop `ferryx` and `ferryx-cli` daemon builds. Thin
+# headless CLI builds (`--no-default-features`) leave it out. Viewer audio (`ferryx-rd-render`,
+# cpal/ALSA) belongs to the GUI client and comes with `desktop`, so the headless CLI never links
+# libasound.
 remote-desktop = [
     "dep:ferryx-rd-proto",
     "dep:ferryx-rd-net",
@@ -317,7 +290,6 @@ tempfile = "3.17"
 if-addrs = "0.13"
 quinn = { version = "=0.11.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls = { version = "=0.23.43", default-features = false, features = ["ring", "std"] }
-rustls-pki-types = "=1.15.1"
 rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring"] }
 # Host WebRTC DataChannel endpoint for browser and mobile direct sessions
 # (src/remote/webrtc_direct.rs). str0m's default aws-lc backend stays off in favour of its
@@ -326,10 +298,9 @@ rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", 
 # included) from ring to aws-lc-rs; accepted by the owner 2026-12-16, since aws-lc-rs was
 # already compiled through rustls and adds no new toolchain requirement.
 str0m = { version = "=0.26.0", default-features = false, features = ["rust-crypto"] }
-# Direct TLS termination for ferryx-relay (src/remote/relay_tls.rs). Both stay on ring; never
-# enable their aws-lc defaults.
+# TLS acceptor for the cloud-host credential proxy (`src/cloud_host/credential_proxy.rs`).
+# Stays on ring; never enable its aws-lc default.
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12", "logging"] }
-rustls-acme = { version = "=0.15.4", default-features = false, features = ["ring", "webpki-roots"] }
 # APNs provider tokens (remote/apns.rs): jwt-simple on its pure-Rust (RustCrypto p256) backend
 # instead of BoringSSL.
 jwt-simple = { version = "=0.12.11", default-features = false, features = ["pure-rust"] }
@@ -496,6 +467,8 @@ ferryx-browser = { path = "../crates/ferryx-browser", features = ["test-support"
 ferryx-vault = { path = "../crates/ferryx-vault", features = ["test-support"] }
 ferryx-paired-host = { path = "../crates/ferryx-paired-host", features = ["test-support"] }
 ferryx-remote-core = { path = "../crates/ferryx-remote-core", features = ["test-support"] }
+ferryx-account = { path = "../crates/ferryx-account", features = ["test-support"] }
+ferryx-relay = { path = "../crates/ferryx-relay", features = ["test-support"] }
 ferryx-daemon-client = { path = "../crates/ferryx-daemon-client", features = ["test-support"] }
 # Tests need the scripted OS-presence implementation without turning it on in production.
 keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74", features = ["scripted-presence"] }
@@ -621,4 +594,10 @@ debug = "line-tables-only"
 debug = "line-tables-only"
 
 [profile.dev.package.ferryx-vault]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-account]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-relay]
 debug = "line-tables-only"

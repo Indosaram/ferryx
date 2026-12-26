@@ -423,7 +423,7 @@ pub fn read_persisted(path: &Path) -> Option<PersistedLease> {
 
 /// Writes `supervisor-lease.json` (0600, atomic rename). Blocking.
 pub fn write_persisted(path: &Path, lease: &PersistedLease) -> std::io::Result<()> {
-    crate::account::store::write_private_json(path, lease)
+    ferryx_foundation::remote_paths::write_private_json_unlocked(path, lease)
 }
 
 /// Reads `supervisor-lease.json` on the blocking pool ([`read_persisted`]); a read that could
@@ -455,7 +455,10 @@ pub fn reset_capability_latch(path: &Path) -> std::io::Result<()> {
     };
     write_persisted(path, &lease)?;
     let marker = path.with_file_name(RESET_CAPABILITY_MARKER);
-    crate::account::store::write_private_json(&marker, &serde_json::json!({"reset": true}))
+    ferryx_foundation::remote_paths::write_private_json_unlocked(
+        &marker,
+        &serde_json::json!({"reset": true}),
+    )
 }
 
 struct StateInner {
@@ -2269,9 +2272,9 @@ fn set_supervisor_id(request: &mut SupervisorLeaseRequest, supervisor_id: Option
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::account::supervisor_lease as lease;
     use crate::daemon::supervisor_lease_role::RELAY_LEASE_UNSUPPORTED;
     use crate::remote::protocol::SupervisorLeaseOutcome;
+    use ferryx_account::supervisor_lease as lease;
     use parking_lot::Mutex;
     use tokio::time::Instant;
 
@@ -4308,7 +4311,7 @@ mod tests {
     /// [`lease::release`]) on a temporary account store enrolling `mach-a` and `mach-b`. Its
     /// clock is the paused Tokio clock in whole seconds from [`STORE_T0`]. The query outcome,
     /// the startup quarantine and the read-only standby's answers follow
-    /// `remote::relay_server` (`query_outcome`, `quarantined_expiry`, `answer_standby_lease`).
+    /// `ferryx_relay::relay_server` (`query_outcome`, `quarantined_expiry`, `answer_standby_lease`).
     /// SQLite runs inline: a test fake on the paused current-thread runtime, where a blocking
     /// thread would let the runtime auto-advance the clock.
     struct StoreRelay {
@@ -4327,7 +4330,7 @@ mod tests {
         fn new() -> Arc<Self> {
             let dir = tempfile::tempdir().unwrap();
             let conn =
-                crate::account::store::store_sqlite::open_sqlite_connection(dir.path()).unwrap();
+                ferryx_account::store::store_sqlite::open_sqlite_connection(dir.path()).unwrap();
             conn.execute(
                 "INSERT INTO users (user_id, email, created_at) VALUES (?1, 'o@example.com', 0)",
                 [STORE_USER],
@@ -4362,13 +4365,13 @@ mod tests {
             self.start + Duration::from_secs(secs - STORE_T0)
         }
 
-        fn row(&self) -> crate::account::store::SupervisorLeaseRecord {
+        fn row(&self) -> ferryx_account::store::SupervisorLeaseRecord {
             self.row_of(lease::DEFAULT_SUPERVISOR_ID)
                 .expect("a lease row")
         }
 
         /// Bot `bot`'s lease row, `None` before any machine leased it.
-        fn row_of(&self, bot: &str) -> Option<crate::account::store::SupervisorLeaseRecord> {
+        fn row_of(&self, bot: &str) -> Option<ferryx_account::store::SupervisorLeaseRecord> {
             lease::current_in(self.dir.path(), STORE_USER, bot).unwrap()
         }
 
@@ -4376,7 +4379,7 @@ mod tests {
         fn create_bot(&self, name: &str) -> String {
             let now = self.now();
             lease::lease_transaction(self.dir.path(), |tx| {
-                crate::account::supervisor_bots::create(tx, STORE_USER, name, now)
+                ferryx_account::supervisor_bots::create(tx, STORE_USER, name, now)
             })
             .unwrap()
             .supervisor_id
@@ -4502,7 +4505,7 @@ mod tests {
             let describe =
                 |outcome,
                  reason: Option<&str>,
-                 row: Option<&crate::account::store::SupervisorLeaseRecord>| {
+                 row: Option<&ferryx_account::store::SupervisorLeaseRecord>| {
                     SupervisorLeaseAck {
                         request_id: id.to_owned(),
                         outcome,
