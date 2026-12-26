@@ -1054,6 +1054,7 @@ pub mod obligations;
 pub mod orchestration;
 pub mod orchestration_view;
 pub mod owner_commands;
+pub mod owner_decision;
 pub mod owner_memory;
 pub mod ownership;
 pub mod panel_contract;

@@ -11,8 +11,10 @@
 //! idle desktop re-reads the hub and learns the holder is gone without polling.
 //!
 //! The holder's owner stop is followed the same way: on each connect and each `supervisorChanged`
-//! that carries [`OWNER_STOP_CHANGED`], this standby reads the holder's stop and makes it its own,
-//! so its scheduled jobs end or start again without waiting for the next checkpoint.
+//! that carries [`OWNER_STOP_CHANGED`], this standby reads the holder's last stop or resume and
+//! takes it, so its scheduled jobs end or start again without waiting for the next checkpoint. When
+//! the owner's last one is known here instead (it was said here while this machine held the bot out
+//! of reach of the others), the holder is handed it as an [`OWNER_DECISION`] observation.
 //!
 //! The socket follows the lease role: a new holder reconnects at once, holding the lease (or no
 //! lease) closes it and relays nothing. A socket that fails or closes (the relay ends every
@@ -24,9 +26,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use ferryx_hub::supervisor::owner_commands::{stop_changes, take_holder_stop};
+use ferryx_hub::supervisor::owner_decision::OwnerDecision;
 use ferryx_hub::supervisor::request::RequestFailure;
 use futures_util::stream::BoxStream;
 use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
@@ -52,6 +57,10 @@ pub(crate) const HOLDER_EVENTS_IDLE: Duration = Duration::from_secs(90);
 
 /// Key of a `supervisorChanged` payload: the owner stopped or resumed everything on the holder.
 pub(crate) const OWNER_STOP_CHANGED: &str = "ownerStop";
+
+/// Kind of the observation that hands the holder a stop or resume newer than its own; its other
+/// fields are those of the [`OwnerDecision`].
+pub(crate) const OWNER_DECISION: &str = "ownerDecision";
 
 /// The desktop event the UI's `onSupervisorPanelEvent` listens for.
 pub(crate) const SUPERVISOR_PANEL_EVENT: &str = "supervisor_panel_event";
@@ -104,14 +113,31 @@ pub(crate) fn tells_of_owner_stop(event: &str, payload: &Value) -> bool {
     }
 }
 
-/// Takes the holder's owner stop each time `told` fires. A read that failed is tried again.
+/// Agrees with the holder on the owner's stop each time `told` fires and each time the stop changes
+/// here. An exchange that failed is tried again.
 async fn follow_owner_stop(service: &PairedHostService, told: &tokio::sync::Notify) {
+    let mut changes = stop_changes();
     loop {
-        told.notified().await;
+        tokio::select! {
+            () = told.notified() => {}
+            _ = changes.changed() => {}
+        }
         while let Some(holder) = super::current_holder() {
-            match take_owner_stop(service, &holder).await {
+            let hosts = holder_link::ServicePairedHosts(service.clone());
+            let route = HolderRoute {
+                link: &holder_link::LINK,
+                holder: &holder,
+                hosts: &hosts,
+                account: &holder_link::AccountService,
+            };
+            let leads = || super::current_holder().as_ref() == Some(&holder);
+            let agreed = match super::slot_get(&super::CRON_POOL) {
+                Some(pool) => agree_on_owner_stop(&pool, &route, leads).await,
+                None => Err("no scheduler runs here".to_owned()),
+            };
+            match agreed {
                 Ok(()) => break,
-                Err(error) => tracing::debug!(%error, "the holder's owner stop was not taken"),
+                Err(error) => tracing::debug!(%error, "the owner's stop was not agreed on"),
             }
             tokio::select! {
                 () = told.notified() => {}
@@ -121,37 +147,47 @@ async fn follow_owner_stop(service: &PairedHostService, told: &tokio::sync::Noti
     }
 }
 
-/// Reads `holder`'s owner stop and makes it this machine's. A holder older than the
-/// `ownerStop` snapshot field still brings it with its checkpoints.
-async fn take_owner_stop(service: &PairedHostService, holder: &Holder) -> Result<(), String> {
-    let pool = super::slot_get(&super::CRON_POOL).ok_or("no scheduler runs here")?;
-    let hosts = holder_link::ServicePairedHosts(service.clone());
-    let route = HolderRoute {
-        link: &holder_link::LINK,
-        holder,
-        hosts: &hosts,
-        account: &holder_link::AccountService,
-    };
-    let seen = read_holder_snapshot(&route)
+/// Takes the last stop or resume of the holder `route` leads to, or hands it the one kept in `pool`
+/// when that is newer. A holder older than the `ownerStop` snapshot field still brings its stop with
+/// its checkpoints. `leads`: whether that machine is the holder still.
+async fn agree_on_owner_stop(
+    pool: &ferryx_hub::goals::SqlitePool,
+    route: &HolderRoute<'_>,
+    leads: impl Fn() -> bool,
+) -> Result<(), String> {
+    let seen = read_holder_snapshot(route)
         .await
         .map_err(|failure| failure.code)?;
-    let stop = &seen.snapshot["ownerStop"];
-    let (Some(machine), Some(changed)) = (holder.machine_id.as_deref(), stop["changed"].as_i64())
-    else {
+    let Ok(holders) = OwnerDecision::deserialize(&seen.snapshot["ownerStop"]) else {
         return Ok(());
     };
     // The lease may have moved during the read.
-    if super::current_holder().as_ref() != Some(holder) {
+    if !leads() {
         return Ok(());
     }
-    ferryx_hub::supervisor::owner_commands::take_holder_stop(
-        &pool,
-        machine,
-        stop["stoppedAt"].as_str(),
-        changed,
-    )
-    .await
-    .map_err(|error| error.to_string())
+    let newer = take_holder_stop(pool, holders)
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some(newer) = newer else {
+        return Ok(());
+    };
+    let mut observation = json!(newer);
+    observation["kind"] = json!(OWNER_DECISION);
+    let answer = route
+        .link
+        .forward(
+            route.holder,
+            route.hosts,
+            route.account,
+            super::lease::holder_observe(observation),
+        )
+        .await
+        .map_err(|failure| failure.code)?;
+    if answer["ok"] == true {
+        Ok(())
+    } else {
+        Err("the holder did not take the owner's stop".to_owned())
+    }
 }
 
 /// The holder this standby follows, from the lease client's role (the role [`super::standby_holder`]

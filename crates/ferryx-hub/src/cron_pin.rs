@@ -39,6 +39,7 @@ use sqlx::SqlitePool;
 
 use crate::error::{HubError, Result};
 use crate::running_bot::BotSlot;
+use crate::supervisor::owner_decision;
 
 /// The pin of a job whose machine is not known: no machine runs it until the owner re-pins it.
 pub const UNKNOWN_MACHINE: &str = "unknown";
@@ -365,7 +366,7 @@ pub async fn record_import_source(
 
 /// What the daemon does once it opened (and migrated) its hub database. When an import
 /// replaced the database, `previous` is the replaced file: this machine's run state, its own
-/// jobs the holder does not know yet and its deletions are put back from it
+/// jobs the holder does not know yet, its deletions and a newer stop or resume are put back from it
 /// ([`merge_database`] with the replaced database as the run-state authority). Unpinned rows
 /// stay unpinned: only the lease settles them.
 pub async fn settle_opened(
@@ -438,8 +439,9 @@ pub enum Authority {
 /// (`enabled_at`); a newer definition that changed the schedule or pin, or set `enabled`,
 /// takes the defining side's next run. A row `other` leaves
 /// unpinned gets `other_unpinned`. The holder's copy also carries the owner's last resume, which
-/// lifts this machine's older harness fences, and the owner's stop, which holds or frees this
-/// machine's jobs too. Returns the jobs added, changed or deleted, one more when the stop changed.
+/// lifts this machine's older harness fences. The owner's newest stop or resume of the two
+/// databases holds or frees this machine's jobs under either authority. Returns the jobs added,
+/// changed or deleted, one more when the stop changed.
 ///
 /// The merge holds a pooled connection (never a detached one) and the write lock from before it
 /// reads, so a scheduler claim cannot interleave and closing the pool for a staged swap waits
@@ -626,6 +628,23 @@ fn local_payload(local: &str, defining: &str) -> String {
     merged.to_string()
 }
 
+/// The owner's last stop or resume in `other`. One without a count says nothing in this machine's
+/// previous database, where it may be a stop from its own time as the holder.
+async fn others_decision(
+    conn: &mut sqlx::SqliteConnection,
+    holders: bool,
+) -> Result<Option<owner_decision::OwnerDecision>> {
+    if table_exists(conn, "other", "supervisor_stop_decision").await? {
+        let decision = owner_decision::read(conn, "other").await?;
+        return Ok((holders || decision.counted).then_some(decision));
+    }
+    // A holder older than the record, or older than the stop itself.
+    if holders && table_exists(conn, "other", "supervisor_stop").await? {
+        return Ok(Some(owner_decision::read_uncounted_other(conn).await?));
+    }
+    Ok(None)
+}
+
 async fn merge_attached(
     conn: &mut sqlx::SqliteConnection,
     pinning: &Pinning,
@@ -633,14 +652,13 @@ async fn merge_attached(
     other_unpinned: Option<&str>,
 ) -> Result<u64> {
     let mut changed = 0;
-    if authority == Authority::Definitions {
+    let definitions = authority == Authority::Definitions;
+    if definitions {
         crate::spend_guard::release_resumed(conn).await?;
-        // An older holder's database has no stop to follow.
-        if table_exists(conn, "other", "supervisor_stop").await?
-            && crate::supervisor::owner_commands::follow_stop(conn, other_unpinned).await?
-        {
-            changed += 1;
-        }
+    }
+    if let Some(decision) = others_decision(conn, definitions).await? {
+        let merged = owner_decision::merge(conn, decision, definitions).await?;
+        changed += u64::from(merged.moved);
     }
     let job_columns = shared_columns(conn, "scheduled_jobs").await?;
     if job_columns.is_empty() {
@@ -666,7 +684,6 @@ async fn merge_attached(
             .collect::<Vec<_>>(),
     );
     let ids: BTreeSet<&String> = others.keys().chain(mains.keys()).collect();
-    let definitions = authority == Authority::Definitions;
     let mut runs_from_other = Vec::new();
     let tx = &mut *conn;
     for id in ids {
@@ -1111,8 +1128,8 @@ mod tests {
         crate::storage::close_fully(&local).await;
     }
 
-    /// The owner tells only the holder to stop or resume: a standby's jobs follow, and a stop left
-    /// from its own time as the holder does not hold them for good.
+    /// A holder of a build without the decision record: a standby's jobs follow its stop and its
+    /// resume, and a stop left from an earlier build here does not hold them for good.
     #[tokio::test]
     async fn a_standby_follows_the_owners_stop_and_resume_on_the_holder() {
         use crate::supervisor::owner_commands::is_stopped;
@@ -1121,6 +1138,10 @@ mod tests {
         let standby = Pinning::of(Some("m-s"));
         for (name, stopped) in [("stop.sqlite", true), ("resume.sqlite", false)] {
             let (holder, holder_path) = file_db(&dir.0, name).await;
+            sqlx::query("DROP TABLE supervisor_stop_decision")
+                .execute(&holder)
+                .await
+                .unwrap();
             if stopped {
                 sqlx::query("INSERT INTO supervisor_stop(id, stopped_at) VALUES(1, ?)")
                     .bind(T0)
@@ -1147,8 +1168,18 @@ mod tests {
         crate::storage::close_fully(&local).await;
     }
 
+    async fn copy(pool: &SqlitePool, dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        sqlx::query("VACUUM INTO ?")
+            .bind(path.to_string_lossy().into_owned())
+            .execute(pool)
+            .await
+            .unwrap();
+        path
+    }
+
     /// A checkpoint made before the owner's last "stop" or "resume" does not undo what the standby
-    /// already heard over the holder's link; one made after it does.
+    /// already heard over the holder's link; one made after it brings it.
     #[tokio::test]
     async fn an_older_checkpoint_does_not_undo_a_stop_taken_over_the_link() {
         use crate::supervisor::owner_commands::{
@@ -1156,41 +1187,64 @@ mod tests {
         };
         let dir = ScratchDir::new();
         let (local, _) = file_db(&dir.0, "local.sqlite").await;
-        let (holder, holder_path) = file_db(&dir.0, "holder.sqlite").await;
-        let take = async |state: &Value| {
-            let changed = state["changed"].as_i64().unwrap();
-            take_holder_stop(&local, "m-h", state["stoppedAt"].as_str(), changed)
-                .await
-                .unwrap();
-            is_stopped(&local).await.unwrap()
-        };
-        let merge = async || {
+        let (holder, _) = file_db(&dir.0, "holder.sqlite").await;
+        let merge = async |checkpoint: &Path| {
             let here = Pinning::of(Some("m-s"));
             let definitions = Authority::Definitions;
-            merge_database(&local, &holder_path, &here, definitions, Some("m-h"))
+            merge_database(&local, checkpoint, &here, definitions, Some("m-h"))
                 .await
                 .unwrap();
             is_stopped(&local).await.unwrap()
         };
+        let before = copy(&holder, &dir.0, "before.sqlite").await;
         stop_all(&holder).await.unwrap();
         let stopped = stop_state(&holder).await.unwrap();
+        let stop = copy(&holder, &dir.0, "stop.sqlite").await;
         assert!(resume(&holder).await.unwrap());
         let resumed = stop_state(&holder).await.unwrap();
-        assert!(take(&stopped).await);
-        assert!(!take(&resumed).await);
-        assert!(!take(&stopped).await, "an older answer changes nothing");
+        let resume = copy(&holder, &dir.0, "resume.sqlite").await;
 
-        let newer = resumed["changed"].as_i64().unwrap() + 60_000;
-        assert!(take(&serde_json::json!({"stoppedAt": T0, "changed": newer})).await);
-        assert!(merge().await, "the checkpoint is older than the stop");
-        sqlx::query("UPDATE hub_meta SET value = ? WHERE key = 'owner_stop_changed_ms'")
-            .bind((newer + 1).to_string())
-            .execute(&holder)
-            .await
-            .unwrap();
-        assert!(!merge().await);
+        assert_eq!(take_holder_stop(&local, stopped).await.unwrap(), None);
+        assert!(merge(&before).await, "the checkpoint is older than it");
+        assert!(!merge(&resume).await);
+        assert!(!merge(&stop).await, "the checkpoint is older than it");
+        let newer = take_holder_stop(&local, stopped).await.unwrap();
+        assert_eq!(newer, Some(resumed), "an older answer changes nothing");
+        assert!(!is_stopped(&local).await.unwrap());
         crate::storage::close_fully(&holder).await;
         crate::storage::close_fully(&local).await;
+    }
+
+    /// A take-over replaces this machine's database with the last checkpoint the relay knows: the
+    /// owner's newest decision of the two stays, whichever has it.
+    #[tokio::test]
+    async fn a_take_over_keeps_the_owners_last_decision() {
+        use crate::supervisor::owner_commands::{is_stopped, resume, stop_all};
+        let dir = ScratchDir::new();
+        let (holder, _) = file_db(&dir.0, "holder.sqlite").await;
+        let mut said = vec![copy(&holder, &dir.0, "never.sqlite").await];
+        stop_all(&holder).await.unwrap();
+        said.push(copy(&holder, &dir.0, "stop.sqlite").await);
+        resume(&holder).await.unwrap();
+        said.push(copy(&holder, &dir.0, "resume.sqlite").await);
+        crate::storage::close_fully(&holder).await;
+        for (checkpoint, imported) in said.iter().enumerate() {
+            for (heard, previous) in said.iter().enumerate() {
+                let live = dir.0.join(format!("hub-{checkpoint}-{heard}.sqlite"));
+                std::fs::copy(imported, &live).unwrap();
+                let pool = crate::storage::connect(&live).await.unwrap();
+                settle_opened(&pool, Some(previous), &Pinning::of(Some("m-s")))
+                    .await
+                    .unwrap();
+                let last_is_stop = checkpoint.max(heard) == 1;
+                assert_eq!(
+                    is_stopped(&pool).await.unwrap(),
+                    last_is_stop,
+                    "checkpoint {checkpoint}, heard {heard}"
+                );
+                crate::storage::close_fully(&pool).await;
+            }
+        }
     }
 
     /// The relay's lease answer survives a restart of the daemon (it is in the database).

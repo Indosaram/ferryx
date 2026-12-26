@@ -1316,8 +1316,9 @@ pub struct Observer<'a> {
 /// The holder applies a standby's observation of its own panes as if local, with `host_id`
 /// the sender machine's paired host key on this holder (the key its remote panes are bound
 /// under): a keystroke burst, a relayed input, or a worker report. A machine this holder has not
-/// paired supervises nothing here, but its lines for the owner are taken when the account vouches
-/// for it: a standby pairs itself to the holder, not the holder to it.
+/// paired supervises nothing here, but its lines for the owner and the owner's stop or resume said
+/// to it are taken when the account vouches for it: a standby pairs itself to the holder, not the
+/// holder to it.
 pub async fn apply_observation(
     sender: Observer<'_>,
     hosts: &[crate::paired_host::inventory::HostView],
@@ -1341,10 +1342,16 @@ pub async fn apply_observation(
         ));
     };
     let host_id = observer_host(hosts, machine_id);
-    if observation["kind"] == "ownerNotice"
-        && (sender.account_machine.is_some() || host_id.is_some())
-    {
-        return take_owner_notice(&hub.pool, machine_id, &observation).await;
+    if sender.account_machine.is_some() || host_id.is_some() {
+        match observation["kind"].as_str() {
+            Some("ownerNotice") => {
+                return take_owner_notice(&hub.pool, machine_id, &observation).await;
+            }
+            Some(super::holder_events::OWNER_DECISION) => {
+                return take_owner_decision(&hub.pool, &observation).await;
+            }
+            _ => {}
+        }
     }
     let Some(host_id) = host_id else {
         return Err(RequestFailure::new(
@@ -1370,6 +1377,21 @@ async fn take_owner_notice(
         ));
     };
     ferryx_hub::spend_guard::take_notice(pool, machine_id, key, line)
+        .await
+        .map_err(|error| RequestFailure::new("STORAGE", error.to_string()))?;
+    Ok(json!({ "ok": true }))
+}
+
+/// Takes a stop or resume the owner said last to the standby.
+async fn take_owner_decision(
+    pool: &ferryx_hub::goals::SqlitePool,
+    observation: &Value,
+) -> Result<Value, ferryx_hub::supervisor::request::RequestFailure> {
+    use ferryx_hub::supervisor::request::RequestFailure;
+    use serde::Deserialize;
+    let said = ferryx_hub::supervisor::owner_decision::OwnerDecision::deserialize(observation)
+        .map_err(|error| RequestFailure::new("INVALID_REQUEST", format!("observation: {error}")))?;
+    ferryx_hub::supervisor::owner_commands::take_standby_stop(pool, said)
         .await
         .map_err(|error| RequestFailure::new("STORAGE", error.to_string()))?;
     Ok(json!({ "ok": true }))

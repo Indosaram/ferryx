@@ -1370,12 +1370,18 @@ async fn until_stopped<T>(
     }
 }
 
-/// How many started jobs run on this computer now, in this process or another.
-pub(crate) async fn running_jobs(pool: &SqlitePool) -> Result<usize> {
-    let owners: Vec<i64> = sqlx::query_scalar(
+/// How many started jobs run on this computer now, in this process or another. Only those of jobs
+/// `pinning` owns: a run of another machine was copied here with that machine's pid.
+pub(crate) async fn running_jobs(
+    pool: &SqlitePool,
+    pinning: &crate::cron_pin::Pinning,
+) -> Result<usize> {
+    let owners: Vec<i64> = sqlx::query_scalar(&format!(
         "SELECT owner_pid FROM cron_runs
-          WHERE status = 'running' AND unstarted_occurrence IS NULL AND owner_pid IS NOT NULL",
-    )
+          WHERE status = 'running' AND unstarted_occurrence IS NULL AND owner_pid IS NOT NULL
+            AND job_id IN (SELECT id FROM scheduled_jobs WHERE {OWNED_JOB})"
+    ))
+    .bind(&pinning.machine)
     .fetch_all(pool)
     .await?;
     Ok(owners
@@ -5732,6 +5738,29 @@ mod tests {
             assert_eq!(job_row(&pool, id).await, (1, None), "{id}");
         }
         assert_eq!(recover().await.unwrap(), 0);
+    }
+
+    /// Two machines each run a job under the same pid; a stop here counts only the one here.
+    #[tokio::test]
+    async fn a_run_of_another_machine_with_the_same_pid_is_not_counted_here() {
+        use crate::cron_pin::Pinning;
+
+        let pool = crate::storage::memory().await.unwrap();
+        let until = Utc::now() + TimeDelta::minutes(20);
+        for (id, machine) in [("here", "a"), ("elsewhere", "b")] {
+            insert_job(&pool, id, 1, None).await;
+            sqlx::query("UPDATE scheduled_jobs SET machine_id = ? WHERE id = ?")
+                .bind(machine)
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            insert_running(&pool, id, id, i64::from(std::process::id()), until).await;
+        }
+        let here = Pinning::of(Some("a"));
+        assert_eq!(running_jobs(&pool, &here).await.unwrap(), 1);
+        let third = Pinning::of(Some("c"));
+        assert_eq!(running_jobs(&pool, &third).await.unwrap(), 0);
     }
 
     /// Claims every due job as `owner_pid` and returns the runs, oldest occurrence first.

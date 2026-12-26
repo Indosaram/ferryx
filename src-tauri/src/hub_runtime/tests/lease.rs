@@ -481,6 +481,37 @@ async fn an_owner_notice_is_taken_from_a_standby_this_holder_never_paired() {
     slot_set(&SUPERVISOR_LAUNCH, None);
 }
 
+/// A stop said on the former holder is taken from it as a standby, and the snapshot a standby reads
+/// carries the holder's last decision.
+#[tokio::test]
+async fn the_owners_stop_is_taken_from_a_standby_and_shown_to_the_others() {
+    use ferryx_hub::supervisor::owner_commands::{is_stopped, stop_all, stop_state};
+    set_lease_gate(None);
+    let former = ferryx_hub::storage::memory().await.unwrap();
+    stop_all(&former).await.unwrap();
+    let said = stop_state(&former).await.unwrap();
+    let pool = lane_pool().await;
+    let (launch, _) = test_launch(pool.clone(), HubConfig::default(), &CountingEffects::new());
+    publish_hub(&launch, &Arc::new(tokio::sync::Mutex::new(None)));
+    let server = DaemonServer::new();
+    let before = supervisor_snapshot(server.remote_state()).await;
+    assert_eq!(before["ownerStop"]["stopped"], false);
+
+    let mut observation = json!(said);
+    observation["kind"] = json!(holder_events::OWNER_DECISION);
+    let standby = Observer {
+        account_machine: Some("mach-z"),
+        ..Observer::default()
+    };
+    let answer = apply_observation(standby, &[], observation).await.unwrap();
+    assert_eq!(answer, json!({"ok": true}));
+    assert!(is_stopped(&pool).await.unwrap());
+    let after = supervisor_snapshot(server.remote_state()).await;
+    assert_eq!(after["ownerStop"], json!(said));
+    slot_set(&SUPERVISOR_VIEW, None);
+    slot_set(&SUPERVISOR_LAUNCH, None);
+}
+
 /// Pane ids are only unique per machine: a standby's keystrokes and relayed input land on
 /// the lane bound to that pane on the standby's paired host, never on the holder's own lane
 /// with the same pane id, and a pane of another host records nothing.

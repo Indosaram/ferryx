@@ -13,6 +13,7 @@ use tokio::sync::watch;
 use super::admission::ActorContext;
 use super::autonomy_rules::{self, Action, Decision};
 use super::orchestration::AgentHost;
+use super::owner_decision::{self, OwnerDecision};
 use super::questions;
 use super::run_queue::RunQueue;
 use super::usage_limits::{self, Scope};
@@ -25,17 +26,11 @@ static HOST: BotSlot<Arc<dyn AgentHost>> = BotSlot::new();
 static CONTROL: BotSlot<Arc<dyn AgentControl>> = BotSlot::new();
 static QUEUE: BotSlot<RunQueue> = BotSlot::new();
 
-/// `hub_meta`: when the owner last said "stop" or "resume" to this hub, in ms and always growing.
-const STOP_CHANGED_KEY: &str = "owner_stop_changed_ms";
-/// `hub_meta`, followed by the holder's machine id: the [`STOP_CHANGED_KEY`] of the state this
-/// standby last took from that holder over its link.
-const STOP_FOLLOWED_KEY: &str = "owner_stop_followed:";
-
 /// `hub_meta`: when the stop that the last "resume" lifted was said, for the questions the reply to
 /// that "resume" shows ([`questions::shown_to`]).
 pub(super) const STOP_LIFTED_KEY: &str = "owner_stop_lifted";
 
-/// Raised after each change of the stop, of whichever hub in this process.
+/// Raised after each decision of the owner to stop or resume, of whichever hub in this process.
 static STOP_CHANGES: LazyLock<watch::Sender<()>> = LazyLock::new(|| watch::channel(()).0);
 
 /// Hears each change of the stop. Subscribe before reading [`is_stopped`], so a stop said after
@@ -218,17 +213,19 @@ pub struct Stopped {
 
 /// Blocks every new start until [`resume`], then stops all live runs.
 pub async fn stop_all(pool: &SqlitePool) -> Result<Stopped> {
-    let now = now_rfc3339();
     // The block is committed first, so nothing starts while the live runs are being stopped.
     let mut tx = pool.begin_write().await?;
-    sqlx::query("INSERT OR IGNORE INTO supervisor_stop(id, stopped_at) VALUES(1, ?)")
-        .bind(&now)
-        .execute(&mut *tx)
-        .await?;
-    note_stop_change(&mut tx).await?;
+    owner_decision::say(&mut tx, true).await?;
     tx.commit().await?;
+    end_live_work(pool).await
+}
+
+/// Ends what runs here once a stop is committed.
+async fn end_live_work(pool: &SqlitePool) -> Result<Stopped> {
+    let now = now_rfc3339();
     // Counted before the signal, which ends them.
-    let jobs = match crate::schedule::running_jobs(pool).await {
+    let here = crate::cron_pin::current();
+    let jobs = match crate::schedule::running_jobs(pool, &here).await {
         Ok(jobs) => jobs,
         Err(error) => {
             tracing::warn!(%error, "the scheduled jobs a stop ends were not counted");
@@ -307,104 +304,81 @@ pub async fn stop_all(pool: &SqlitePool) -> Result<Stopped> {
     Ok(outcome)
 }
 
-/// Lifts a stop and every harness fence; returns whether there was either.
+/// Lifts a stop and every harness fence; returns whether there was either. It is recorded without
+/// a stop too: another computer may still hold an older one this hub never heard of.
 pub async fn resume(pool: &SqlitePool) -> Result<bool> {
     let fenced = crate::spend_guard::release_harness_fences(pool).await?;
     let mut tx = pool.begin_write().await?;
-    let stopped = sqlx::query(
+    sqlx::query(
         "INSERT INTO hub_meta(key, value) SELECT ?, stopped_at FROM supervisor_stop WHERE true
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
     )
     .bind(STOP_LIFTED_KEY)
     .execute(&mut *tx)
-    .await?
-    .rows_affected()
-        > 0;
-    if stopped {
-        sqlx::query("DELETE FROM supervisor_stop")
-            .execute(&mut *tx)
-            .await?;
-        note_stop_change(&mut tx).await?;
-    }
+    .await?;
+    let stopped = owner_decision::say(&mut tx, false).await?;
     tx.commit().await?;
-    if stopped {
-        announce_stop_change();
-    }
+    announce_stop_change();
     // Cron jobs that fell due under the stop run now.
     crate::schedule::poke_scheduler();
     Ok(stopped || fenced)
 }
 
-/// Records in the same write that the stop changed now.
-async fn note_stop_change(conn: &mut sqlx::SqliteConnection) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO hub_meta(key, value) VALUES(?, ?)
-         ON CONFLICT(key) DO UPDATE SET
-             value = MAX(CAST(value AS INTEGER) + 1, CAST(excluded.value AS INTEGER))",
-    )
-    .bind(STOP_CHANGED_KEY)
-    .bind(Utc::now().timestamp_millis().to_string())
-    .execute(conn)
-    .await?;
-    Ok(())
+/// The owner's last decision, as a standby asks this holder for it.
+pub async fn stop_state(pool: &SqlitePool) -> Result<OwnerDecision> {
+    let mut conn = pool.acquire().await?;
+    owner_decision::read(&mut conn, "main").await
 }
 
-/// The stop as a standby asks this holder for it: `stoppedAt` (null when nothing is stopped) and
-/// `changed`, which grows with every "stop" and "resume".
-pub async fn stop_state(pool: &SqlitePool) -> Result<serde_json::Value> {
-    let (stopped_at, changed): (Option<String>, i64) = sqlx::query_as(
-        "SELECT (SELECT stopped_at FROM supervisor_stop),
-                COALESCE((SELECT CAST(value AS INTEGER) FROM hub_meta WHERE key = ?), 0)",
-    )
-    .bind(STOP_CHANGED_KEY)
-    .fetch_one(pool)
-    .await?;
-    Ok(serde_json::json!({ "stoppedAt": stopped_at, "changed": changed }))
-}
-
-/// Makes the stop of this standby the state holder `machine` answered ([`stop_state`]), unless a
-/// newer one of that holder was taken already.
+/// Takes the decision the holder answered to this standby ([`stop_state`]) unless the owner's last
+/// one is known here. Returns that one when the holder has yet to hear it.
 pub async fn take_holder_stop(
     pool: &SqlitePool,
-    machine: &str,
-    stopped_at: Option<&str>,
-    changed: i64,
-) -> Result<()> {
+    holders: OwnerDecision,
+) -> Result<Option<OwnerDecision>> {
     let mut tx = pool.begin_write().await?;
-    let taken = sqlx::query(
-        "INSERT INTO hub_meta(key, value) VALUES(?, ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value
-          WHERE CAST(hub_meta.value AS INTEGER) <= CAST(excluded.value AS INTEGER)",
-    )
-    .bind(format!("{STOP_FOLLOWED_KEY}{machine}"))
-    .bind(changed.to_string())
-    .execute(&mut *tx)
-    .await?
-    .rows_affected()
-        > 0;
-    if !taken {
-        return Ok(());
-    }
-    let moved = match stopped_at {
-        Some(at) => {
-            sqlx::query("INSERT OR IGNORE INTO supervisor_stop(id, stopped_at) VALUES(1, ?)")
-                .bind(at)
-                .execute(&mut *tx)
-                .await?
-        }
-        None => {
-            sqlx::query("DELETE FROM supervisor_stop")
-                .execute(&mut *tx)
-                .await?
-        }
-    }
-    .rows_affected()
-        > 0;
+    let merged = owner_decision::merge(&mut tx, holders, true).await?;
     tx.commit().await?;
-    if moved {
+    if merged.changed {
         announce_stop_change();
+    }
+    if merged.moved {
         crate::schedule::poke_scheduler();
     }
+    let kept = merged.decision;
+    Ok((kept.counted && kept.supersedes(&holders)).then_some(kept))
+}
+
+/// Takes, on the holder, the decision a standby was told while it held the bot itself or that it
+/// has from an earlier holder ([`take_holder_stop`]). A newer stop ends what runs here.
+pub async fn take_standby_stop(pool: &SqlitePool, standbys: OwnerDecision) -> Result<()> {
+    let mut tx = pool.begin_write().await?;
+    let merged = owner_decision::merge(&mut tx, standbys, false).await?;
+    tx.commit().await?;
+    if merged.changed {
+        announce_stop_change();
+    }
+    if !merged.moved {
+        return Ok(());
+    }
+    if !merged.decision.stopped {
+        crate::schedule::poke_scheduler();
+        return Ok(());
+    }
+    // Not the standby's to wait for: its request may end before the turns do.
+    let pool = pool.clone();
+    crate::running_bot::spawn(async move {
+        match end_live_work(&pool).await {
+            Ok(outcome) if outcome.failed.is_empty() => {}
+            Ok(outcome) => {
+                let failed = outcome.failed.join("; ");
+                tracing::warn!(%failed, "a stop from another computer left work running");
+            }
+            Err(error) => {
+                tracing::warn!(%error, "a stop from another computer did not end the running work");
+            }
+        }
+    });
     Ok(())
 }
 
@@ -424,41 +398,6 @@ pub(super) async fn jobs_elsewhere(
     .bind(machine)
     .fetch_all(pool)
     .await?)
-}
-
-/// Makes the stop of this standby (`main`) the one in the database of holder `source` attached as
-/// `other`: the owner says "stop" and "resume" to the holder only. A copy made before the state
-/// this standby took over the holder's link changes nothing. Returns whether the stop changed.
-pub(crate) async fn follow_stop(
-    conn: &mut sqlx::SqliteConnection,
-    source: Option<&str>,
-) -> Result<bool> {
-    let outdated: bool = sqlx::query_scalar(
-        "SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM main.hub_meta WHERE key = ?), 0)
-              > COALESCE((SELECT CAST(value AS INTEGER) FROM other.hub_meta WHERE key = ?), 0)",
-    )
-    .bind(format!("{STOP_FOLLOWED_KEY}{}", source.unwrap_or_default()))
-    .bind(STOP_CHANGED_KEY)
-    .fetch_one(&mut *conn)
-    .await?;
-    if outdated {
-        return Ok(false);
-    }
-    let lifted = sqlx::query(
-        "DELETE FROM main.supervisor_stop
-          WHERE NOT EXISTS(SELECT 1 FROM other.supervisor_stop)",
-    )
-    .execute(&mut *conn)
-    .await?
-    .rows_affected();
-    let stopped = sqlx::query(
-        "INSERT OR IGNORE INTO main.supervisor_stop(id, stopped_at)
-         SELECT id, stopped_at FROM other.supervisor_stop",
-    )
-    .execute(&mut *conn)
-    .await?
-    .rows_affected();
-    Ok(lifted + stopped > 0)
 }
 
 async fn status(pool: &SqlitePool) -> Result<String> {
@@ -724,6 +663,69 @@ mod tests {
         };
         assert_eq!(elsewhere(Some("m-a")).await, ["away"]);
         assert!(elsewhere(None).await.is_empty());
+    }
+
+    const MINUTE_MS: i64 = 60_000;
+
+    fn stop_said(seq: i64, minutes_ago: i64) -> OwnerDecision {
+        OwnerDecision {
+            seq,
+            said_at_ms: Utc::now().timestamp_millis() - minutes_ago * MINUTE_MS,
+            stopped: true,
+            counted: true,
+        }
+    }
+
+    /// The holder is stopped while it is offline, and another computer takes the bot over without
+    /// having heard: the stop stays, and reaches the new holder when the first one is back.
+    #[tokio::test]
+    async fn a_stop_said_on_an_offline_holder_reaches_the_holder_after_it() {
+        let former = crate::storage::memory().await.unwrap();
+        let holder = crate::storage::memory().await.unwrap();
+        stop_all(&former).await.unwrap();
+        let unheard = stop_state(&holder).await.unwrap();
+        let newer = take_holder_stop(&former, unheard).await.unwrap();
+        assert!(is_stopped(&former).await.unwrap());
+        take_standby_stop(&holder, newer.expect("the holder has yet to hear it"))
+            .await
+            .unwrap();
+        assert!(is_stopped(&holder).await.unwrap());
+        let heard = stop_state(&holder).await.unwrap();
+        assert_eq!(take_holder_stop(&former, heard).await.unwrap(), None);
+        assert!(is_stopped(&former).await.unwrap());
+    }
+
+    /// "resume" on a new holder that never heard of the stop is the owner's last word for the
+    /// computer that did.
+    #[tokio::test]
+    async fn a_resume_after_a_take_over_wins_over_the_older_stop() {
+        let former = crate::storage::memory().await.unwrap();
+        let holder = crate::storage::memory().await.unwrap();
+        take_standby_stop(&former, stop_said(1, 1)).await.unwrap();
+        assert!(is_stopped(&former).await.unwrap());
+        assert!(!resume(&holder).await.unwrap(), "nothing was stopped there");
+        let resumed = stop_state(&holder).await.unwrap();
+        assert_eq!(take_holder_stop(&former, resumed).await.unwrap(), None);
+        assert!(!is_stopped(&former).await.unwrap());
+        // Offered late, the old stop changes nothing.
+        take_standby_stop(&holder, stop_said(1, 1)).await.unwrap();
+        assert!(!is_stopped(&holder).await.unwrap());
+    }
+
+    /// The clock of the computer that was stopped is an hour ahead.
+    #[tokio::test]
+    async fn a_resume_wins_over_a_stop_from_a_fast_clock() {
+        let holder = crate::storage::memory().await.unwrap();
+        let standby = crate::storage::memory().await.unwrap();
+        let ahead = stop_said(4, -60);
+        for pool in [&holder, &standby] {
+            assert_eq!(take_holder_stop(pool, ahead).await.unwrap(), None);
+            assert!(is_stopped(pool).await.unwrap());
+        }
+        assert!(resume(&holder).await.unwrap());
+        let resumed = stop_state(&holder).await.unwrap();
+        assert_eq!(take_holder_stop(&standby, resumed).await.unwrap(), None);
+        assert!(!is_stopped(&standby).await.unwrap());
     }
 
     #[tokio::test]

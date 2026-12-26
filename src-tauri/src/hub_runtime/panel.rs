@@ -54,7 +54,7 @@ async fn read_snapshot(state: &RemoteGatewayState) -> Value {
         .unwrap_or_default();
     let telegram = snapshot_telegram(&hub.pool, &config).await;
     let owner_stop = match ferryx_hub::supervisor::owner_commands::stop_state(&hub.pool).await {
-        Ok(state) => state,
+        Ok(state) => json!(state),
         Err(error) => {
             tracing::warn!(%error, "the owner's stop was not read for the snapshot");
             Value::Null
@@ -67,7 +67,7 @@ async fn read_snapshot(state: &RemoteGatewayState) -> Value {
         "actions": actions,
         "supervisor": unified_snapshot(&hub.pool).await,
         "setup": snapshot_setup_unless_standby(&hub.pool).await,
-        // For the scheduled jobs of a standby (`holder_events`); no view shows it.
+        // The owner's last stop or resume, for a standby (`holder_events`); no view shows it.
         "ownerStop": owner_stop,
     })
 }
