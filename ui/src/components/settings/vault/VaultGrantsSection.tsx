@@ -1,0 +1,182 @@
+import { useCallback, useEffect, useState } from "react";
+
+import { Input } from "../../ui/input";
+import { AlertText, MicroButton, SubsectionHeading } from "../primitives";
+import {
+  createVaultGrant,
+  describeVaultError,
+  listVaultGrants,
+  listVaultSecrets,
+  revokeVaultGrant,
+  type VaultGrant,
+  type VaultPurpose,
+  type VaultSecretSummary,
+} from "../../../lib/vault";
+
+const DURATIONS = [
+  { seconds: 3600, label: "1 hour" },
+  { seconds: 28_800, label: "8 hours" },
+  { seconds: 86_400, label: "24 hours" },
+] as const;
+
+const SELECT_CLASS =
+  "h-8 w-full rounded-md border border-input bg-background px-2 text-[13px] text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+
+/** Approvals that cover later uses: approve ahead of a task, see what is left, take it back. */
+export function VaultGrantsSection() {
+  const [grants, setGrants] = useState<VaultGrant[] | null>(null);
+  const [items, setItems] = useState<VaultSecretSummary[]>([]);
+  const [itemId, setItemId] = useState("");
+  const [principal, setPrincipal] = useState("");
+  const [ttlSecs, setTtlSecs] = useState<number>(DURATIONS[0].seconds);
+  const [maxUses, setMaxUses] = useState("20");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(
+    () => listVaultGrants().then(setGrants, (failure: unknown) => setError(describeVaultError(failure))),
+    [],
+  );
+
+  useEffect(() => {
+    void load();
+    void listVaultSecrets().then(setItems, (failure: unknown) => setError(describeVaultError(failure)));
+  }, [load]);
+
+  const uses = Number(maxUses);
+  const complete = itemId && principal.trim() && Number.isInteger(uses) && uses > 0;
+
+  const create = () => {
+    if (busy || !complete) return;
+    setBusy(true);
+    setError(null);
+    void createVaultGrant({ itemId, principal: principal.trim(), limits: { ttlSecs, maxUses: uses } })
+      .then(load, (failure: unknown) => setError(describeVaultError(failure)))
+      .finally(() => setBusy(false));
+  };
+
+  const revoke = (id: string) => {
+    setError(null);
+    void revokeVaultGrant(id).then(load, (failure: unknown) => setError(describeVaultError(failure)));
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="space-y-2">
+        <SubsectionHeading>Active approvals</SubsectionHeading>
+        <div className="divide-y divide-border/40 border-t border-border">
+          {grants?.length === 0 ? (
+            <p data-testid="vault-grants-empty" className="py-3 text-center text-[13px] text-muted-foreground">
+              No standing approvals. Agents ask each time.
+            </p>
+          ) : null}
+          {grants?.map((grant) => (
+            <div key={grant.id} data-testid="vault-grant-row" className="flex items-center gap-2 py-2 text-[13px]">
+              <div className="min-w-0 flex-1">
+                <div className="truncate font-medium">
+                  {items.find((item) => item.id === grant.itemId)?.title ?? grant.itemId}
+                </div>
+                <div className="break-words text-muted-foreground">
+                  {grant.principal} · {describeUse(grant.purpose)}
+                </div>
+                <div className="text-muted-foreground">
+                  {grant.usesLeft} uses left · until {new Date(grant.expiresAt * 1000).toLocaleString()}
+                </div>
+              </div>
+              <MicroButton
+                type="button"
+                variant="outline"
+                onClick={() => revoke(grant.id)}
+                data-testid="vault-grant-revoke"
+              >
+                Revoke
+              </MicroButton>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="space-y-2">
+        <SubsectionHeading>Approve ahead of time</SubsectionHeading>
+        <p className="text-[13px] text-muted-foreground">
+          Lets an agent send one item to the hosts set on that item without asking each time.
+        </p>
+        <div className="grid gap-2 sm:grid-cols-2">
+          <label className="space-y-1 text-[13px]">
+            <span className="text-muted-foreground">Item</span>
+            <select
+              value={itemId}
+              onChange={(event) => setItemId(event.target.value)}
+              data-testid="vault-grant-item"
+              className={SELECT_CLASS}
+            >
+              <option value="">Choose an item</option>
+              {items.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.title}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="space-y-1 text-[13px]">
+            <span className="text-muted-foreground">Agent</span>
+            <Input
+              value={principal}
+              onChange={(event) => setPrincipal(event.target.value)}
+              data-testid="vault-grant-principal"
+              placeholder="ferryx-supervisor:*"
+              spellCheck={false}
+              className="h-8 font-mono text-[13px]"
+            />
+          </label>
+          <label className="space-y-1 text-[13px]">
+            <span className="text-muted-foreground">For</span>
+            <select
+              value={ttlSecs}
+              onChange={(event) => setTtlSecs(Number(event.target.value))}
+              data-testid="vault-grant-ttl"
+              className={SELECT_CLASS}
+            >
+              {DURATIONS.map((option) => (
+                <option key={option.seconds} value={option.seconds}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="space-y-1 text-[13px]">
+            <span className="text-muted-foreground">Uses</span>
+            <Input
+              type="number"
+              min={1}
+              value={maxUses}
+              onChange={(event) => setMaxUses(event.target.value)}
+              data-testid="vault-grant-uses"
+              className="h-8 text-[13px]"
+            />
+          </label>
+        </div>
+        <div className="flex justify-end">
+          <MicroButton type="button" onClick={create} disabled={busy || !complete} data-testid="vault-grant-create">
+            {busy ? "Confirming..." : "Approve"}
+          </MicroButton>
+        </div>
+      </div>
+
+      {error ? <AlertText>{error}</AlertText> : null}
+    </div>
+  );
+}
+
+function describeUse(purpose: VaultPurpose): string {
+  switch (purpose.kind) {
+    case "exec":
+      return `runs ${purpose.programPath}`;
+    case "http":
+      return `sends to ${purpose.hostAllow.join(", ")}`;
+    case "browser_fill":
+      return `fills ${purpose.origin}`;
+    case "ssh_askpass":
+      return `SSH to ${purpose.host}`;
+  }
+}

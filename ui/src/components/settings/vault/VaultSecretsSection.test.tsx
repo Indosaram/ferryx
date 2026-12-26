@@ -7,6 +7,9 @@ const vault = vi.hoisted(() => ({
   listVaultSecrets: vi.fn(),
   addVaultSecret: vi.fn(),
   deleteVaultSecret: vi.fn(),
+  getVaultItem: vi.fn(),
+  patchVaultItem: vi.fn(),
+  revealVaultSecret: vi.fn(),
 }));
 
 vi.mock("../../../lib/vault", async (importOriginal) => ({
@@ -14,6 +17,9 @@ vi.mock("../../../lib/vault", async (importOriginal) => ({
   listVaultSecrets: vault.listVaultSecrets,
   addVaultSecret: vault.addVaultSecret,
   deleteVaultSecret: vault.deleteVaultSecret,
+  getVaultItem: vault.getVaultItem,
+  patchVaultItem: vault.patchVaultItem,
+  revealVaultSecret: vault.revealVaultSecret,
 }));
 
 const existing = {
@@ -116,5 +122,36 @@ describe("VaultSecretsSection", () => {
     fireEvent.click(await screen.findByTestId("vault-secret-delete"));
     expect(await screen.findByRole("alert")).toHaveTextContent("ITEM_NOT_FOUND");
     expect(screen.getByTestId("vault-secret-row")).toBeInTheDocument();
+  });
+
+  it("edits delivery without resending the stored value", async () => {
+    vault.getVaultItem.mockResolvedValue({
+      id: "item-1", kind: "api_key", title: "OpenAI", tags: [], hasUsername: false, settings: {},
+    });
+    vault.patchVaultItem.mockResolvedValue(undefined);
+    render(<VaultSecretsSection />);
+    fireEvent.click(await screen.findByTestId("vault-secret-edit"));
+    fireEvent.change(await screen.findByTestId("vault-secret-hosts"), { target: { value: "api.openai.com" } });
+    expect(screen.getByTestId("vault-secret-save")).toBeDisabled();
+    fireEvent.change(screen.getByTestId("vault-secret-header"), { target: { value: "Authorization" } });
+    fireEvent.click(screen.getByTestId("vault-secret-save"));
+    await vi.waitFor(() => expect(vault.patchVaultItem).toHaveBeenCalled());
+    const [id, patch] = vault.patchVaultItem.mock.calls[0];
+    expect(id).toBe("item-1");
+    expect(patch.secret).toBeUndefined();
+    expect(patch.settings).toMatchObject({
+      "kfx.http.hosts": "api.openai.com",
+      "kfx.http.header": "Authorization",
+      "kfx.provider": null,
+    });
+  });
+
+  it("shows a revealed value and hides it on the next click", async () => {
+    vault.revealVaultSecret.mockResolvedValue("sk-live-PLACEHOLDER");
+    render(<VaultSecretsSection />);
+    fireEvent.click(await screen.findByTestId("vault-secret-reveal"));
+    await vi.waitFor(() => expect(screen.getByTestId("vault-secret-revealed")).toHaveTextContent("sk-live-PLACEHOLDER"));
+    fireEvent.click(screen.getByTestId("vault-secret-reveal"));
+    expect(document.body.innerHTML).not.toContain("sk-live-PLACEHOLDER");
   });
 });

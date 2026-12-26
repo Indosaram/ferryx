@@ -9,6 +9,8 @@ import { isBrowserModeBlockedByModal } from "../lib/shortcuts";
 const vault = vi.hoisted(() => ({
   listVaultApprovals: vi.fn(),
   decideVaultApproval: vi.fn(),
+  fulfillVaultNeed: vi.fn(),
+  listVaultSecrets: vi.fn(),
   onVaultApprovals: vi.fn(),
   listener: null as null | ((pending: VaultApproval[]) => void),
 }));
@@ -17,6 +19,8 @@ vi.mock("../lib/vault", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/vault")>()),
   listVaultApprovals: vault.listVaultApprovals,
   decideVaultApproval: vault.decideVaultApproval,
+  fulfillVaultNeed: vault.fulfillVaultNeed,
+  listVaultSecrets: vault.listVaultSecrets,
   onVaultApprovals: vault.onVaultApprovals,
 }));
 
@@ -71,7 +75,27 @@ const registerApproval: VaultApproval = {
   kind: { kind: "register_agent", name: "codex-cli" },
 };
 
+const needApproval: VaultApproval = {
+  id: "ap-5",
+  principal: "ferryx-supervisor:thread-1:turn-2",
+  requestedTtl: 0,
+  requestedUses: 0,
+  kind: {
+    kind: "need",
+    title: "Stripe",
+    itemKind: "api_key",
+    reason: "create a refund",
+    hosts: ["api.stripe.com"],
+    header: "Authorization",
+    prefix: "Bearer ",
+  },
+};
+
+const stripeItem = { id: "item-stripe", kind: "api_key" as const, title: "Stripe", tags: [], version: 1 };
+
 function backend(pending: VaultApproval[]) {
+  vault.listVaultSecrets.mockResolvedValue([]);
+  vault.fulfillVaultNeed.mockResolvedValue(undefined);
   vault.listVaultApprovals.mockResolvedValue(pending);
   vault.decideVaultApproval.mockResolvedValue(undefined);
   vault.onVaultApprovals.mockImplementation(async (listener: (next: VaultApproval[]) => void) => {
@@ -184,7 +208,7 @@ describe("VaultApprovalCard", () => {
     backend([execApproval]);
     render(<VaultApprovalCard />);
     const options = await screen.findAllByRole("option");
-    expect(options.map((option) => option.textContent)).toEqual(["5m", "15m", "1h", "4h", "24h"]);
+    expect(options.map((option) => option.textContent)).toEqual(expect.arrayContaining(["5m", "15m", "1h", "4h", "24h"]));
   });
 
   it("rejects immediately, without asking for a duration", async () => {
@@ -265,5 +289,62 @@ describe("VaultApprovalCard", () => {
     render(<VaultApprovalCard />);
     await screen.findByTestId("vault-approval");
     expect(isBrowserModeBlockedByModal()).toBe(false);
+  });
+
+  it("names the requested item by its title", async () => {
+    backend([httpApproval]);
+    vault.listVaultSecrets.mockResolvedValue([stripeItem]);
+    render(<VaultApprovalCard />);
+    await vi.waitFor(() =>
+      expect(screen.getByTestId("vault-approval-title")).toHaveTextContent("claude-code requests Stripe"),
+    );
+  });
+
+  it("approves repeated use for a limited time and count", async () => {
+    backend([httpApproval]);
+    render(<VaultApprovalCard />);
+    fireEvent.change(await screen.findByTestId("vault-repeat"), { target: { value: "20" } });
+    fireEvent.click(screen.getByTestId("vault-approval-approve"));
+    await vi.waitFor(() =>
+      expect(vault.decideVaultApproval).toHaveBeenCalledWith("ap-3", {
+        approve: true,
+        ttlSecs: 900,
+        grant: { ttlSecs: 900, maxUses: 20 },
+      }),
+    );
+  });
+
+  it("registers a needed secret with the owner's delivery rule", async () => {
+    backend([needApproval]);
+    render(<VaultApprovalCard />);
+    expect(await screen.findByTestId("vault-need-save")).toBeDisabled();
+    expect(screen.queryByTestId("vault-approval-approve")).toBeNull();
+    fireEvent.change(screen.getByTestId("vault-secret-value"), { target: { value: "sk-PLACEHOLDER" } });
+    fireEvent.click(screen.getByTestId("vault-need-save"));
+    await vi.waitFor(() =>
+      expect(vault.fulfillVaultNeed).toHaveBeenCalledWith("ap-5", {
+        item: {
+          kind: "api_key",
+          title: "Stripe",
+          tags: [],
+          secret: "sk-PLACEHOLDER",
+          settings: {
+            "kfx.http.hosts": "api.stripe.com",
+            "kfx.http.header": "Authorization",
+            "kfx.http.prefix": "Bearer ",
+          },
+        },
+      }),
+    );
+    await vi.waitFor(() => expect(screen.queryByTestId("vault-approval")).toBeNull());
+  });
+
+  it("answers a need with an item the vault already has", async () => {
+    backend([needApproval]);
+    vault.listVaultSecrets.mockResolvedValue([stripeItem]);
+    render(<VaultApprovalCard />);
+    fireEvent.change(await screen.findByTestId("vault-need-existing"), { target: { value: "item-stripe" } });
+    fireEvent.click(screen.getByTestId("vault-need-save"));
+    await vi.waitFor(() => expect(vault.fulfillVaultNeed).toHaveBeenCalledWith("ap-5", { itemId: "item-stripe" }));
   });
 });

@@ -53,7 +53,19 @@ export type VaultPurpose =
 /** Why the owner is being asked. */
 export type VaultApprovalKind =
   | { kind: "register_agent"; name: string }
-  | { kind: "lease"; itemId: string; purpose: VaultPurpose; reason: string };
+  | { kind: "lease"; itemId: string; purpose: VaultPurpose; reason: string }
+  | ({ kind: "need" } & VaultNeed);
+
+/** A secret an agent asks the owner to register. The delivery fields are only its suggestion. */
+export type VaultNeed = {
+  title: string;
+  itemKind: VaultItemKind;
+  reason: string;
+  hosts: string[];
+  header?: string;
+  prefix?: string;
+  origin?: string;
+};
 
 export type VaultApproval = {
   id: string;
@@ -138,20 +150,6 @@ export type VaultMcpRegistration = {
   legacyConfigPath?: string;
 };
 
-/** Owner-authored remote exec pin. A remote agent may only request execution through these. */
-export type VaultRemotePinParam = { name: string; pattern?: string };
-
-export type VaultRemotePin = {
-  name: string;
-  programPath: string;
-  programSha256: string;
-  argv: string[];
-  params: VaultRemotePinParam[];
-  items: string[];
-  machine?: string | null;
-  envName: string;
-};
-
 export type VaultError = { code: string; message: string; details?: unknown };
 
 const FALLBACK_CODE = "VAULT_IPC_FAILED";
@@ -170,6 +168,12 @@ export function extractVaultError(err: unknown): VaultError {
   }
   if (typeof err === "string" && err.trim()) return { code: FALLBACK_CODE, message: err.trim() };
   return { code: FALLBACK_CODE, message: "The vault request failed." };
+}
+
+/** Stable code plus the broker's own message; never a guess derived from the message text. */
+export function describeVaultError(err: unknown): string {
+  const { code, message } = extractVaultError(err);
+  return message === code ? code : `${code}: ${message}`;
 }
 
 export function vaultErrorCode(err: unknown): string {
@@ -199,7 +203,17 @@ type WirePurpose =
 
 type WireApprovalKind =
   | { kind: "register_agent"; name: string }
-  | { kind: "lease"; item_id: string; purpose: WirePurpose; reason: string };
+  | { kind: "lease"; item_id: string; purpose: WirePurpose; reason: string }
+  | {
+      kind: "need";
+      title: string;
+      item_kind: VaultItemKind;
+      reason: string;
+      hosts?: string[];
+      header?: string | null;
+      prefix?: string | null;
+      origin?: string | null;
+    };
 
 type WireApproval = {
   id: string;
@@ -248,17 +262,36 @@ function toPurpose(wire: WirePurpose, exec?: WireExecDetails | null): VaultPurpo
   }
 }
 
+function toApprovalKind(wire: WireApproval): VaultApprovalKind {
+  const kind = wire.kind;
+  switch (kind.kind) {
+    case "lease":
+      return {
+        kind: "lease",
+        itemId: kind.item_id,
+        purpose: toPurpose(kind.purpose, wire.exec_details),
+        reason: kind.reason,
+      };
+    case "need":
+      return {
+        kind: "need",
+        title: kind.title,
+        itemKind: kind.item_kind,
+        reason: kind.reason,
+        hosts: kind.hosts ?? [],
+        header: kind.header ?? undefined,
+        prefix: kind.prefix ?? undefined,
+        origin: kind.origin ?? undefined,
+      };
+    case "register_agent":
+      return { kind: "register_agent", name: kind.name };
+  }
+}
+
 function toApproval(wire: WireApproval): VaultApproval {
   return {
     id: wire.id,
-    kind: wire.kind.kind === "lease"
-      ? {
-          kind: "lease",
-          itemId: wire.kind.item_id,
-          purpose: toPurpose(wire.kind.purpose, wire.exec_details),
-          reason: wire.kind.reason,
-        }
-      : { kind: "register_agent", name: wire.kind.name },
+    kind: toApprovalKind(wire),
     principal: wire.principal,
     itemId: wire.item_id ?? (wire.kind.kind === "lease" ? wire.kind.item_id : undefined),
     requestedTtl: wire.requested_ttl,
@@ -279,18 +312,37 @@ export function onVaultApprovals(listener: (approvals: VaultApproval[]) => void)
   });
 }
 
+/** How long and how many times an approval may be reused without asking again. */
+export type VaultGrantLimits = { ttlSecs: number; maxUses: number };
+
+function toWireLimits(limits: VaultGrantLimits) {
+  return { ttl_seconds: limits.ttlSecs, max_uses: limits.maxUses };
+}
+
 /**
  * Applies a decision. Approval makes the broker run OS user presence itself; this call only
  * asks for it, so a UI that never reached the user cannot approve anything.
  */
 export function decideVaultApproval(
   id: string,
-  decision: { approve: boolean; ttlSecs?: number; interpreterApproved?: boolean },
+  decision: { approve: boolean; ttlSecs?: number; interpreterApproved?: boolean; grant?: VaultGrantLimits },
 ): Promise<void> {
   const params: Record<string, unknown> = { approval_id: id, approve: decision.approve };
   if (decision.approve && decision.ttlSecs !== undefined) params.ttl_override = decision.ttlSecs;
   if (decision.approve && decision.interpreterApproved) params.interpreter_approved = true;
+  if (decision.approve && decision.grant) params.grant = toWireLimits(decision.grant);
   return ownerOp<void>("decide", params);
+}
+
+/** Answers a `need` with a new item or one the vault already has. */
+export async function fulfillVaultNeed(
+  approvalId: string,
+  provided: { itemId: string } | { item: VaultSecretDraft },
+): Promise<void> {
+  await ownerOp<{ id: string }>("need.fulfill", {
+    approval_id: approvalId,
+    ...("itemId" in provided ? { item_id: provided.itemId } : { item: toWireDraft(provided.item) }),
+  });
 }
 
 type WireItemSummary = {
@@ -313,11 +365,7 @@ function toSecretSummary(wire: WireItemSummary): VaultSecretSummary {
   };
 }
 
-/**
- * The owner surface exposes no item list in the pinned rev, so the list is derived from the
- * broker's `list_items` agent projection only when the backend provides one. Callers get an
- * empty list rather than an invented one when the method is unavailable.
- */
+/** Metadata of every item. Values never cross this call. */
 export async function listVaultSecrets(): Promise<VaultSecretSummary[]> {
   const wire = await ownerOp<WireItemSummary[]>("items.list");
   return (wire ?? []).map(toSecretSummary);
@@ -329,22 +377,80 @@ export type VaultSecretDraft = {
   username?: string;
   origin?: string;
   tags?: string[];
-  /** Sent once. The caller clears its own copy in `finally`. */
+  /** Sent once. The caller clears its own copy in `finally`. Empty for a linked item. */
   secret: string;
+  settings?: VaultItemSettingValues;
 };
 
-/** Adds one item. Returns the broker-assigned id. */
-export async function addVaultSecret(draft: VaultSecretDraft): Promise<string> {
-  const params: Record<string, unknown> = {
-    kind: draft.kind,
-    title: draft.title,
-    secret: draft.secret,
-  };
+/** Where a value lives and where it may be sent, by keyferryx field name. `null` removes one. */
+export type VaultItemSettingName =
+  | "kfx.provider"
+  | "kfx.ref"
+  | "kfx.ref.field"
+  | "kfx.http.hosts"
+  | "kfx.http.header"
+  | "kfx.http.prefix";
+export type VaultItemSettingValues = Partial<Record<VaultItemSettingName, string | null>>;
+
+function toWireDraft(draft: VaultSecretDraft): Record<string, unknown> {
+  const params: Record<string, unknown> = { kind: draft.kind, title: draft.title, secret: draft.secret };
   if (draft.username) params.username = draft.username;
   if (draft.origin) params.origin = draft.origin;
   if (draft.tags?.length) params.tags = draft.tags;
-  const result = await ownerOp<{ id: string }>("item.add", params);
+  if (draft.settings) params.settings = draft.settings;
+  return params;
+}
+
+/** Adds one item. Returns the broker-assigned id. */
+export async function addVaultSecret(draft: VaultSecretDraft): Promise<string> {
+  const result = await ownerOp<{ id: string }>("item.add", toWireDraft(draft));
   return result?.id ?? "";
+}
+
+/** One item as the edit form needs it. The value and the login name are never included. */
+export type VaultItemDetails = {
+  id: string;
+  kind: VaultItemKind;
+  title: string;
+  origin?: string;
+  tags: string[];
+  hasUsername: boolean;
+  settings: VaultItemSettingValues;
+};
+
+export async function getVaultItem(id: string): Promise<VaultItemDetails> {
+  const wire = await ownerOp<{
+    id: string;
+    kind: VaultItemKind;
+    title: string;
+    origin?: string | null;
+    tags?: string[];
+    has_username: boolean;
+    settings: VaultItemSettingValues;
+  }>("item.settings", { id });
+  return {
+    id: wire.id,
+    kind: wire.kind,
+    title: wire.title,
+    origin: wire.origin ?? undefined,
+    tags: wire.tags ?? [],
+    hasUsername: wire.has_username,
+    settings: wire.settings,
+  };
+}
+
+/** A partial edit; an absent field keeps its stored value. */
+export type VaultItemPatch = {
+  title?: string;
+  username?: string;
+  secret?: string;
+  origin?: string;
+  tags?: string[];
+  settings?: VaultItemSettingValues;
+};
+
+export async function patchVaultItem(id: string, patch: VaultItemPatch): Promise<void> {
+  await ownerOp<{ ok: boolean }>("item.patch", { id, patch });
 }
 
 export function deleteVaultSecret(id: string): Promise<void> {
@@ -451,45 +557,105 @@ export function installDetectedVaultMcpRegistrations(): Promise<VaultMcpInstallD
   return ownerOp<VaultMcpInstallDetectedResult>("mcp.install_detected");
 }
 
-// ---------- Remote exec pins (task 20) ----------
+/** An approval that covers later uses until it expires or runs out. */
+export type VaultGrant = {
+  id: string;
+  principal: string;
+  itemId: string;
+  purpose: VaultPurpose;
+  /** Unix seconds. */
+  expiresAt: number;
+  usesLeft: number;
+};
 
-export function listRemotePins(): Promise<VaultRemotePin[]> {
-  return ownerOp<VaultRemotePin[]>("remote.pins.list");
+export async function listVaultGrants(): Promise<VaultGrant[]> {
+  const wire = await ownerOp<
+    { id: string; principal: string; item_id: string; purpose: WirePurpose; expires_at: number; uses_left: number }[]
+  >("grant.list");
+  return (wire ?? []).map((grant) => ({
+    id: grant.id,
+    principal: grant.principal,
+    itemId: grant.item_id,
+    purpose: toPurpose(grant.purpose),
+    expiresAt: grant.expires_at,
+    usesLeft: grant.uses_left,
+  }));
 }
 
-export function upsertRemotePin(pin: VaultRemotePin): Promise<void> {
-  return ownerOp<void>("remote.pins.upsert", {
-    name: pin.name,
-    program_path: pin.programPath,
-    program_sha256: pin.programSha256,
-    argv: pin.argv,
-    params: pin.params.map((p) => (p.pattern ? { name: p.name, pattern: p.pattern } : { name: p.name })),
-    items: pin.items,
-    machine: pin.machine ?? null,
-    env_name: pin.envName,
+/** Approves HTTP use of one item before the work starts, under the item's own delivery rule. */
+export async function createVaultGrant(grant: {
+  itemId: string;
+  principal: string;
+  limits: VaultGrantLimits;
+}): Promise<void> {
+  await ownerOp<{ id: string }>("grant.create", {
+    item: grant.itemId,
+    principal: grant.principal,
+    limits: toWireLimits(grant.limits),
   });
 }
 
-export function removeRemotePin(name: string): Promise<void> {
-  return ownerOp<void>("remote.pins.remove", { name });
+export async function revokeVaultGrant(id: string): Promise<void> {
+  await ownerOp<{ revoked: number }>("grant.revoke", { grant_id: id });
 }
 
-export function remotePinDigest(programPath: string): Promise<string> {
-  return ownerOp<{ sha256: string }>("remote.pins.digest", { program_path: programPath }).then(
-    (result) => result?.sha256 ?? "",
-  );
+export type VaultProviderKind = "onepassword" | "bitwarden";
+
+export type VaultProvider = {
+  kind: VaultProviderKind;
+  connected: boolean;
+  path?: string;
+  /** The manager's command-line program found on this machine. */
+  availablePath?: string;
+  /** Null for a manager that unlocks itself. */
+  unlocked: boolean | null;
+};
+
+export async function listVaultProviders(): Promise<VaultProvider[]> {
+  const wire = await ownerOp<
+    {
+      kind: VaultProviderKind;
+      connected: boolean;
+      path?: string | null;
+      available_path?: string | null;
+      unlocked: boolean | null;
+    }[]
+  >("provider.list");
+  return (wire ?? []).map((provider) => ({
+    kind: provider.kind,
+    connected: provider.connected,
+    path: provider.path ?? undefined,
+    availablePath: provider.available_path ?? undefined,
+    unlocked: provider.unlocked,
+  }));
 }
 
-export function describePin(pin: VaultRemotePin): string {
-  const lines = [
-    `name: ${pin.name}`,
-    `program: ${pin.programPath}`,
-    `sha256: ${pin.programSha256}`,
-    `argv: ${pin.argv.length ? pin.argv.join(" ") : "(none)"}`,
-    `params: ${pin.params.length ? pin.params.map((p) => (p.pattern ? `${p.name} ${p.pattern}` : p.name)).join(", ") : "(none)"}`,
-    `items: ${pin.items.join(", ")}`,
-    `machine: ${pin.machine ?? "any"}`,
-    `env: ${pin.envName}`,
-  ];
-  return lines.join("\n");
+export async function connectVaultProvider(kind: VaultProviderKind, path?: string): Promise<void> {
+  await ownerOp("provider.connect", path ? { provider: kind, path } : { provider: kind });
+}
+
+export async function disconnectVaultProvider(kind: VaultProviderKind): Promise<void> {
+  await ownerOp("provider.disconnect", { provider: kind });
+}
+
+export async function unlockBitwarden(password: string): Promise<void> {
+  await ownerOp("provider.unlock", { password });
+}
+
+export async function lockBitwarden(): Promise<void> {
+  await ownerOp("provider.lock");
+}
+
+/** Which machine's vault this machine uses. `hostId` is null when it uses its own. */
+export type VaultHolderStatus = {
+  hostId: string | null;
+  hosts: { hostId: string; displayLabel: string; online: boolean }[];
+};
+
+export function getVaultHolder(): Promise<VaultHolderStatus> {
+  return ownerOp<VaultHolderStatus>("holder.get");
+}
+
+export function setVaultHolder(hostId: string | null): Promise<VaultHolderStatus> {
+  return ownerOp<VaultHolderStatus>("holder.set", { host_id: hostId });
 }

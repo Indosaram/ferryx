@@ -5,7 +5,7 @@ import { VaultSection } from "./VaultSection";
 
 const vault = vi.hoisted(() => ({
   listVaultSecrets: vi.fn(),
-  listRemotePins: vi.fn(),
+  getVaultHolder: vi.fn(),
   getVaultPolicy: vi.fn(),
   getVaultAudit: vi.fn(),
   listVaultDevices: vi.fn(),
@@ -16,7 +16,7 @@ const vault = vi.hoisted(() => ({
 vi.mock("../../lib/vault", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../lib/vault")>()),
   listVaultSecrets: vault.listVaultSecrets,
-  listRemotePins: vault.listRemotePins,
+  getVaultHolder: vault.getVaultHolder,
   getVaultPolicy: vault.getVaultPolicy,
   getVaultAudit: vault.getVaultAudit,
   listVaultDevices: vault.listVaultDevices,
@@ -28,7 +28,7 @@ describe("VaultSection", () => {
   beforeEach(() => {
     vi.resetAllMocks();
     vault.listVaultSecrets.mockResolvedValue([]);
-    vault.listRemotePins.mockResolvedValue([]);
+    vault.getVaultHolder.mockResolvedValue({ hostId: null, hosts: [] });
     vault.getVaultPolicy.mockResolvedValue({ toml: "", integrityOk: true });
     vault.getVaultAudit.mockResolvedValue([]);
     vault.listVaultDevices.mockResolvedValue([]);
@@ -41,7 +41,7 @@ describe("VaultSection", () => {
     render(<VaultSection />);
     const tablist = screen.getByRole("tablist", { name: "Vault sections" });
     const labels = Array.from(tablist.querySelectorAll("[role=tab]")).map((tab) => tab.textContent);
-    expect(labels).toEqual(["Secrets", "Remote pins", "Policy", "Audit", "Devices", "Agent MCP"]);
+    expect(labels).toEqual(["Secrets", "Approvals", "Managers", "Policy", "Audit", "Devices", "Agent MCP"]);
     expect(await screen.findByTestId("vault-secrets-empty")).toBeInTheDocument();
   });
 
