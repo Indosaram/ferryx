@@ -9,6 +9,7 @@ const nativeShellState = vi.hoisted(() => ({
   mobile: false,
   permission: (async () => null) as () => Promise<unknown>,
   ensureSealKey: vi.fn(async (_grant: string): Promise<unknown> => "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"),
+  resetSeqLedger: vi.fn(async (_grant: string): Promise<void> => undefined),
 }));
 
 vi.mock("./clientRuntime", () => ({
@@ -25,6 +26,9 @@ vi.mock("@tauri-apps/api/core", () => ({
     if (command === "cmd_mobile_ensure_push_seal_key") {
       return nativeShellState.ensureSealKey(String(args?.grant ?? ""));
     }
+    if (command === "cmd_mobile_reset_push_seq_ledger") {
+      return nativeShellState.resetSeqLedger(String(args?.grant ?? ""));
+    }
     return Promise.reject(new Error(`unexpected command ${command}`));
   },
   isTauri: () => true,
@@ -34,6 +38,8 @@ import {
   disablePhoneAlerts,
   enablePhoneAlerts,
   readPhoneAlertState,
+  remotePushGrantStorageKey,
+  resetMobilePushSeqLedger,
   updatePhoneAlertPreferences,
   type PhoneAlertPreferences,
 } from "./pushSubscription";
@@ -46,6 +52,8 @@ afterEach(() => {
   nativeShellState.permission = async () => null;
   nativeShellState.ensureSealKey.mockReset();
   nativeShellState.ensureSealKey.mockImplementation(async () => wireVectors.sealedPush.masterKeyB64url);
+  nativeShellState.resetSeqLedger.mockReset();
+  nativeShellState.resetSeqLedger.mockResolvedValue(undefined);
 });
 
 describe("pushSubscription on the native iOS shell", () => {
@@ -163,25 +171,139 @@ describe("pushSubscription on the native iOS shell", () => {
     ).resolves.toBe("enabled");
 
     expect(nativeShellState.ensureSealKey).toHaveBeenCalledWith("dev-grant-01");
+    expect(nativeShellState.resetSeqLedger).toHaveBeenCalledWith("dev-grant-01");
     expect(calls.map((c) => c.path)).toEqual(["/api/v1/push/apns", "/api/v1/push/seal-key"]);
     expect(calls[1].body).toEqual({ sealKeyB64: wireVectors.sealedPush.masterKeyB64url });
+    expect(localStorage.getItem(remotePushGrantStorageKey("host-a"))).toBe("dev-grant-01");
     await expect(readPhoneAlertState("host-a")).resolves.toBe("enabled");
   });
 
-  it("reports error and does not remember opt-in when seal-key upload fails", async () => {
+  it("rolls back APNs registration and does not remember opt-in when seal-key upload fails", async () => {
     nativeShellState.mobile = true;
     nativeShellState.permission = async () => ({ token: "ab".repeat(32), sandbox: true });
+    const paths: string[] = [];
     const request = vi.fn(async (path: string) => {
+      paths.push(path);
       if (path === "/api/v1/push/apns") {
         return new Response(JSON.stringify({ ok: true, grant: "dev-grant-01" }), { status: 200 });
       }
-      return new Response(null, { status: 500 });
+      if (path === "/api/v1/push/seal-key") {
+        return new Response(null, { status: 500 });
+      }
+      return new Response(null, { status: 204 });
     });
 
     await expect(
       enablePhoneAlerts(request as never, { phoneNeedsInput: true, phoneFinishedMode: "longTurns" }, "host-a"),
     ).resolves.toBe("error");
+    expect(paths).toEqual(["/api/v1/push/apns", "/api/v1/push/seal-key", "/api/v1/push/apns/unsubscribe"]);
+    expect(nativeShellState.resetSeqLedger).not.toHaveBeenCalled();
+    expect(localStorage.getItem(remotePushGrantStorageKey("host-a"))).toBeNull();
     await expect(readPhoneAlertState("host-a")).resolves.toBe("disabled");
+  });
+
+  it("rolls back APNs registration when ensureMobilePushSealKey returns null or throws", async () => {
+    nativeShellState.mobile = true;
+    nativeShellState.permission = async () => ({ token: "ab".repeat(32), sandbox: true });
+    nativeShellState.ensureSealKey.mockResolvedValueOnce(null);
+    const paths: string[] = [];
+    const request = vi.fn(async (path: string) => {
+      paths.push(path);
+      if (path === "/api/v1/push/apns") {
+        return new Response(JSON.stringify({ ok: true, grant: "dev-grant-01" }), { status: 200 });
+      }
+      return new Response(null, { status: 204 });
+    });
+
+    await expect(
+      enablePhoneAlerts(request as never, { phoneNeedsInput: true, phoneFinishedMode: "longTurns" }, "host-a"),
+    ).resolves.toBe("error");
+    expect(paths).toEqual(["/api/v1/push/apns", "/api/v1/push/apns/unsubscribe"]);
+    await expect(readPhoneAlertState("host-a")).resolves.toBe("disabled");
+
+    paths.length = 0;
+    nativeShellState.ensureSealKey.mockRejectedValueOnce(new Error("keychain locked"));
+    await expect(
+      enablePhoneAlerts(request as never, { phoneNeedsInput: true, phoneFinishedMode: "longTurns" }, "host-a"),
+    ).resolves.toBe("error");
+    expect(paths).toEqual(["/api/v1/push/apns", "/api/v1/push/apns/unsubscribe"]);
+    await expect(readPhoneAlertState("host-a")).resolves.toBe("disabled");
+  });
+
+  it("sends sealKeyB64 atomically in /api/v1/push/apns on re-enable when grant is already cached", async () => {
+    nativeShellState.mobile = true;
+    nativeShellState.permission = async () => ({ token: "ab".repeat(32), sandbox: false });
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const request = vi.fn(async (path: string, init?: RequestInit) => {
+      calls.push({ path, body: init?.body ? JSON.parse(String(init.body)) : null });
+      if (path === "/api/v1/push/apns" || path === "/api/v1/push/seal-key") {
+        return new Response(JSON.stringify({ ok: true, grant: "dev-grant-01" }), { status: 200 });
+      }
+      return new Response(null, { status: 204 });
+    });
+
+    // First enable learns and caches the grant and resets the replay ledger.
+    await expect(
+      enablePhoneAlerts(request as never, { phoneNeedsInput: true, phoneFinishedMode: "longTurns" }, "host-a"),
+    ).resolves.toBe("enabled");
+    expect(nativeShellState.resetSeqLedger).toHaveBeenCalledTimes(1);
+
+    await expect(disablePhoneAlerts(request as never, "host-a")).resolves.toBe("disabled");
+    calls.length = 0;
+    nativeShellState.ensureSealKey.mockClear();
+    nativeShellState.resetSeqLedger.mockClear();
+
+    // Re-enable uses cached grant to prefetch key and send sealKeyB64 atomically in /api/v1/push/apns.
+    await expect(
+      enablePhoneAlerts(request as never, { phoneNeedsInput: true, phoneFinishedMode: "longTurns" }, "host-a"),
+    ).resolves.toBe("enabled");
+    expect(nativeShellState.ensureSealKey).toHaveBeenCalledWith("dev-grant-01");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toEqual({
+      path: "/api/v1/push/apns",
+      body: expect.objectContaining({
+        token: "ab".repeat(32),
+        sandbox: false,
+        sealKeyB64: wireVectors.sealedPush.masterKeyB64url,
+      }),
+    });
+    expect(nativeShellState.resetSeqLedger).not.toHaveBeenCalled();
+  });
+
+  it("rotates seal key and resets seq ledger when returned grant differs from cached grant", async () => {
+    nativeShellState.mobile = true;
+    nativeShellState.permission = async () => ({ token: "ab".repeat(32), sandbox: false });
+    localStorage.setItem(remotePushGrantStorageKey("host-a"), "old-grant-01");
+    nativeShellState.ensureSealKey.mockImplementation(async (grant: string) =>
+      grant === "new-grant-02" ? "new-seal-key-b64" : wireVectors.sealedPush.masterKeyB64url,
+    );
+
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const request = vi.fn(async (path: string, init?: RequestInit) => {
+      calls.push({ path, body: init?.body ? JSON.parse(String(init.body)) : null });
+      return new Response(JSON.stringify({ ok: true, grant: "new-grant-02" }), { status: 200 });
+    });
+
+    await expect(
+      enablePhoneAlerts(request as never, { phoneNeedsInput: true, phoneFinishedMode: "longTurns" }, "host-a"),
+    ).resolves.toBe("enabled");
+
+    expect(calls.map((c) => c.path)).toEqual(["/api/v1/push/apns", "/api/v1/push/seal-key"]);
+    expect(calls[1].body).toEqual({ sealKeyB64: "new-seal-key-b64" });
+    expect(nativeShellState.resetSeqLedger).toHaveBeenCalledWith("new-grant-02");
+    expect(localStorage.getItem(remotePushGrantStorageKey("host-a"))).toBe("new-grant-02");
+  });
+
+  it("resetMobilePushSeqLedger invokes cmd_mobile_reset_push_seq_ledger best-effort in mobile Tauri runtime", async () => {
+    await resetMobilePushSeqLedger("dev-grant-01");
+    expect(nativeShellState.resetSeqLedger).not.toHaveBeenCalled();
+
+    nativeShellState.mobile = true;
+    await resetMobilePushSeqLedger("  dev-grant-01  ");
+    expect(nativeShellState.resetSeqLedger).toHaveBeenCalledWith("dev-grant-01");
+
+    nativeShellState.resetSeqLedger.mockRejectedValueOnce(new Error("unknown command"));
+    await expect(resetMobilePushSeqLedger("dev-grant-01")).resolves.toBeUndefined();
   });
 });
 

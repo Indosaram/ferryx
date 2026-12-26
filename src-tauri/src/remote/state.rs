@@ -1595,7 +1595,9 @@ impl RemoteGatewayState {
 
     /// Removes a closed desktop window label from multiplexed presence tracking.
     pub fn remove_desktop_window(&self, window_label: &str) {
-        self.desktop_presence.write().remove_window(window_label);
+        self.desktop_presence
+            .write()
+            .remove_window(window_label, std::time::Instant::now());
     }
 
     /// Applies an authoritative multi-window desktop presence update from `DesktopNotificationActor`.
@@ -1866,6 +1868,14 @@ impl RemoteGatewayState {
 
     pub(crate) fn cancel_held_decision_matching(&self, session_ref_or_id: &str) {
         self.decision_gate.left_needs_you(session_ref_or_id);
+        if let Ok(parsed) =
+            ferryx_hub_proto::supervisor::panel_contract::SessionRef::parse(session_ref_or_id)
+        {
+            if crate::remote::push_actor::is_local_host_id(parsed.host_id()) {
+                self.decision_gate
+                    .left_needs_you(parsed.backend_session_id());
+            }
+        }
         let matching_refs: Vec<String> = {
             let mut held = self.held_decision_refs.lock();
             let matches: Vec<String> = held
@@ -2405,6 +2415,11 @@ struct RemoteDesktopPresenceState {
         crate::daemon::protocol::DesktopPresenceUpdate,
         std::time::Instant,
     )>,
+    /// Highest `last_human_input_ms` observed in `authoritative.windows`, anchored to
+    /// `authoritative.1` so focus/removal recomputes `active_recently` in the same clock domain.
+    auth_clock_base_ms: u64,
+    /// Preserved across legacy `set_window_focus` / `RemoteSetWindowFocused` updates.
+    privacy_silence: bool,
 }
 
 impl Default for RemoteDesktopPresenceState {
@@ -2414,6 +2429,8 @@ impl Default for RemoteDesktopPresenceState {
             map: ferryx_notify::DesktopPresenceMap::new(),
             reported_at: std::collections::HashMap::new(),
             authoritative: None,
+            auth_clock_base_ms: 0,
+            privacy_silence: false,
         }
     }
 }
@@ -2427,18 +2444,38 @@ impl RemoteDesktopPresenceState {
     }
 
     fn set_window_focus(&mut self, window_label: &str, focused: bool, now: std::time::Instant) {
-        self.authoritative = None;
         let now_ms = self.now_ms(now);
         self.map.set_focus(window_label, focused, now_ms);
         self.reported_at.insert(window_label.to_string(), now);
+        if let Some((ref mut auth, ref mut auth_at)) = self.authoritative {
+            let elapsed_ms: u64 = now
+                .saturating_duration_since(*auth_at)
+                .as_millis()
+                .try_into()
+                .unwrap_or(u64::MAX);
+            let auth_now_ms = self.auth_clock_base_ms.saturating_add(elapsed_ms);
+            auth.windows.set_focus(window_label, focused, auth_now_ms);
+            self.auth_clock_base_ms = auth_now_ms;
+            *auth_at = now;
+            auth.any_focused = auth.windows.any_focused();
+            auth.active_recently = auth.windows.is_desktop_active(auth_now_ms);
+        }
     }
 
-    fn remove_window(&mut self, window_label: &str) {
+    fn remove_window(&mut self, window_label: &str, now: std::time::Instant) {
         self.map.remove_window(window_label);
         self.reported_at.remove(window_label);
-        if let Some((ref mut auth, _)) = self.authoritative {
+        if let Some((ref mut auth, auth_at)) = self.authoritative {
             auth.windows.remove_window(window_label);
             auth.any_focused = auth.windows.any_focused();
+            let elapsed_ms: u64 = now
+                .saturating_duration_since(auth_at)
+                .as_millis()
+                .try_into()
+                .unwrap_or(u64::MAX);
+            let auth_now_ms = self.auth_clock_base_ms.saturating_add(elapsed_ms);
+            auth.active_recently =
+                auth.active_recently && auth.windows.is_desktop_active(auth_now_ms);
         }
     }
 
@@ -2447,6 +2484,14 @@ impl RemoteDesktopPresenceState {
         presence: crate::daemon::protocol::DesktopPresenceUpdate,
         now: std::time::Instant,
     ) {
+        self.privacy_silence = presence.privacy_silence;
+        self.auth_clock_base_ms = presence
+            .windows
+            .windows
+            .values()
+            .map(|w| w.last_human_input_ms)
+            .max()
+            .unwrap_or(0);
         self.map = presence.windows.clone();
         self.reported_at.clear();
         for label in self.map.windows.keys() {
@@ -2475,7 +2520,7 @@ impl RemoteDesktopPresenceState {
         ferryx_notify::DesktopPresenceSummary {
             any_focused,
             active_recently: any_focused,
-            privacy_silence: false,
+            privacy_silence: self.privacy_silence,
         }
     }
 }

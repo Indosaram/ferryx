@@ -19,6 +19,7 @@ use ferryx_lib::ipc::remote::RemoteGatewayManager;
 use ferryx_lib::native_terminal::surface_host::{
     NativeTerminalEvent, NativeTerminalSurfaceHostState,
 };
+use ferryx_lib::notification::activation::NotificationActivation;
 use ferryx_lib::notification::actor::BrowserApprovalAlert;
 use ferryx_lib::notification::capture_guard::CaptureGuard as GatewayCaptureGuard;
 use ferryx_lib::notification::{
@@ -31,7 +32,8 @@ use ferryx_lib::remote::apns::{ApnsCredentials, ApnsEnvironment, ApnsSender};
 use ferryx_lib::remote::auth::{DeviceAccessScope, DevicePermission};
 use ferryx_lib::remote::push::{FinishedMode as RemoteFinishedMode, PushPreferences};
 use ferryx_lib::remote::push_seal::{
-    decode_key_b64, structural_key, unseal_with_ledger, SealedEnvelope, SeqLedger,
+    decode_key_b64, opaque_structural_key, structural_key, unseal_with_ledger, SealedEnvelope,
+    SeqLedger,
 };
 use ferryx_lib::remote::state::RemoteGatewayState;
 use ferryx_lib::terminal::screen_mirror::{ScreenMirror, ScreenSeed};
@@ -200,8 +202,13 @@ impl Drop for MockApnsServer {
 
 const TEST_SEAL_KEY_B64: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 
-fn register_sealed_apns_device(state: &RemoteGatewayState, name: &str, token: &str) -> String {
-    let dev_id = pair_mirror_device(state, name);
+fn register_sealed_apns_device_with_scope(
+    state: &RemoteGatewayState,
+    name: &str,
+    token: &str,
+    scope: DeviceAccessScope,
+) -> String {
+    let dev_id = pair_device_with_scope(state, name, scope);
     state
         .push
         .store
@@ -228,6 +235,10 @@ fn register_sealed_apns_device(state: &RemoteGatewayState, name: &str, token: &s
     dev_id
 }
 
+fn register_sealed_apns_device(state: &RemoteGatewayState, name: &str, token: &str) -> String {
+    register_sealed_apns_device_with_scope(state, name, token, DeviceAccessScope::Mirror)
+}
+
 fn new_gateway(dir: &std::path::Path) -> Arc<RemoteGatewayState> {
     let terminal = Arc::new(TerminalService::new(
         Arc::new(PtyManager::new()),
@@ -241,18 +252,16 @@ fn new_gateway(dir: &std::path::Path) -> Arc<RemoteGatewayState> {
     ))
 }
 
-fn pair_mirror_device(state: &RemoteGatewayState, name: &str) -> String {
+fn pair_device_with_scope(
+    state: &RemoteGatewayState,
+    name: &str,
+    scope: DeviceAccessScope,
+) -> String {
     let code = format!("pair-code-{}", uuid::Uuid::new_v4());
     state
         .auth_manager
-        .register_account_machine_capability(
-            &code,
-            DevicePermission::Control,
-            DeviceAccessScope::Mirror,
-            None,
-            None,
-        )
-        .expect("register mirror capability");
+        .register_account_machine_capability(&code, DevicePermission::Control, scope, None, None)
+        .expect("register device capability");
     let (_, device) = state
         .auth_manager
         .exchange_pairing_code(&code, name)
@@ -329,6 +338,7 @@ async fn scenario_01_unfocused_active_pane_completes_banner_sound_badge_never_au
             prompt_action: None,
             turn_duration_ms: Some(12_000),
             suppressed: false,
+            initial_triage: None,
         },
         1_200,
     );
@@ -448,6 +458,7 @@ async fn scenario_02_disabled_bell_then_150ms_agent_finish_fires_banner_and_soun
             prompt_action: None,
             turn_duration_ms: Some(15_000),
             suppressed: false,
+            initial_triage: None,
         },
         1_150,
     );
@@ -1015,20 +1026,26 @@ async fn scenario_08_desktop_ack_withdraws_banner_cancels_batch_and_seals_clear_
         .recv_timeout(Duration::from_secs(2))
         .await
         .expect("DesktopNotificationActor ack triggers real sealed kind=clear APNs push");
+    let master_key = decode_key_b64(TEST_SEAL_KEY_B64).unwrap();
+    let expected_skey = opaque_structural_key(
+        &master_key,
+        &structural_key("finished", "local:s-ack-1", "finished"),
+    );
     assert_eq!(clear_send.token, token);
     assert_eq!(clear_send.push_type.as_deref(), Some("background"));
     assert!(clear_send.payload["aps"].get("alert").is_none());
     assert_eq!(clear_send.payload["aps"]["content-available"], 1);
-    assert_eq!(clear_send.payload["aps"]["mutable-content"], 1);
-    assert_eq!(
-        clear_send.payload["aps"]["thread-id"],
-        structural_key("finished", "local:s-ack-1", "finished")
+    assert!(
+        clear_send.payload["aps"].get("mutable-content").is_none(),
+        "background clear push must not set mutable-content"
     );
+    assert_eq!(clear_send.payload["aps"]["thread-id"], expected_skey);
 
     let clear_env: SealedEnvelope =
         serde_json::from_value(clear_send.payload["envelope"].clone()).unwrap();
     assert_eq!(clear_env.kind, "clear");
-    let master_key = decode_key_b64(TEST_SEAL_KEY_B64).unwrap();
+    assert_eq!(clear_env.structural_key, expected_skey);
+    assert_eq!(first_env.structural_key, expected_skey);
     let mut ledger = SeqLedger::new();
     let first_pt = unseal_with_ledger(&master_key, &first_env, &mut ledger).unwrap();
     assert!(std::str::from_utf8(&first_pt).unwrap().contains("finished"));
@@ -1168,7 +1185,12 @@ async fn scenario_09_capture_guard_suppresses_all_four_push_paths() {
     let mut mock_apns = MockApnsServer::start().await;
     mock_apns.install(&state);
     let token = "b".repeat(64);
-    let dev_id = register_sealed_apns_device(&state, "GuardedPhone", &token);
+    let dev_id = register_sealed_apns_device_with_scope(
+        &state,
+        "GuardedPhone",
+        &token,
+        DeviceAccessScope::Machine,
+    );
     let actor = state.push_actor();
     let now = Instant::now();
 
@@ -1366,4 +1388,144 @@ async fn scenario_10_dock_badge_scope_terminal_browser_approval_and_mail_toggle(
     settings.include_mail_in_dock_badge = false;
     actor.set_settings(settings).await.unwrap();
     assert_eq!(actor.get_snapshot().await.counts.dock_badge, 2);
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 11: Cold-start / panel.resync seeding, MCP click originating key,
+// and relay-URL SessionRef::parse round-trip.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn scenario_11_cold_seed_mcp_click_key_isolation_and_relay_url_session_ref() {
+    let (app, actor, _dir) = start_isolated_actor(&["main"]);
+    let handle = app.handle();
+    mark_window_navigation_ready(handle, "main");
+    let main = app.get_webview_window("main").expect("main alive");
+    let (nav_tx, nav_rx) = std::sync::mpsc::channel();
+    main.listen(ATTENTION_NAVIGATE_EVENT, move |ev| {
+        let _ = nav_tx.send(ev.payload().to_string());
+    });
+
+    // 1. Cold-start / resync panel seed with a relay-URL host ID populates active attention.
+    let relay_host = "https://relay.ferryx.dev/host/abc-123";
+    let relay_ref = format!("{relay_host}:sess-1");
+    actor.ingest_panel_fallback(serde_json::json!({
+        "sessions": [
+            {
+                "sessionRef": relay_ref,
+                "state": "blocked",
+                "agent": "Claude",
+                "workspaceId": "ws-relay",
+                "episodeId": "ep-relay-1",
+                "attention": {
+                    "axes": {
+                        "demand": "approval",
+                        "activity": "stopped",
+                        "completion": "none",
+                        "read": "unread",
+                        "ownership": "owner"
+                    }
+                }
+            }
+        ]
+    }));
+    let seeded = actor.get_snapshot().await;
+    assert_eq!(seeded.counts.dock_badge, 1);
+    assert_eq!(
+        seeded.items[0].key,
+        AttentionKey::Session {
+            host_id: relay_host.into(),
+            backend_session_id: "sess-1".into(),
+        }
+    );
+
+    // Clicking a SupervisorDecision for the relay URL acks the exact relay Session key.
+    actor.handle_os_click(NavigationTarget::SupervisorDecision {
+        session_ref: relay_ref.clone(),
+        prompt_id: "p-relay".into(),
+    });
+    let _ = nav_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("relay SupervisorDecision navigation delivered");
+    assert_eq!(actor.get_snapshot().await.counts.dock_badge, 0);
+
+    // 2. MCP notification targeting a local session with an unrelated active agent prompt:
+    // clicking the MCP notification acks ONLY System::Mcp, never the agent prompt, while still
+    // navigating to NavigationTarget::Session.
+    actor.ingest_remote_event(DaemonRemoteEvent {
+        event: DAEMON_EVENT_AGENT_ATTENTION_DELTA.into(),
+        payload: serde_json::json!({
+            "sequence": 10,
+            "sessionId": "bk-busy",
+            "state": "blocked",
+            "stateSource": "provider",
+            "agent": "Claude",
+            "episodeId": "ep-busy",
+            "kind": "approval",
+            "read": false
+        }),
+    });
+    assert_eq!(actor.get_snapshot().await.counts.dock_badge, 1);
+
+    let session_nav = NavigationTarget::Session {
+        host_id: "local".into(),
+        backend_session_id: "bk-busy".into(),
+        workspace_hint: Some("ws-1".into()),
+    };
+    let submitted = actor
+        .submit_system_notice_checked(
+            SystemNoticeKind::Mcp,
+            "mcp-e2e-1".into(),
+            "Build finished".into(),
+            "All green".into(),
+            Some(session_nav.clone()),
+        )
+        .await;
+    assert!(submitted);
+
+    let mcp_key = AttentionKey::System {
+        kind: SystemNoticeKind::Mcp,
+        id: "mcp-e2e-1".into(),
+    };
+    actor.handle_os_click(NotificationActivation::new(
+        session_nav.clone(),
+        Some(mcp_key.clone()),
+    ));
+    let delivered_raw = nav_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("MCP click navigates to session");
+    let delivered: NavigationTarget = serde_json::from_str(&delivered_raw).unwrap();
+    assert_eq!(delivered, session_nav);
+
+    let after_mcp_click = actor.get_snapshot().await;
+    assert_eq!(
+        after_mcp_click.counts.dock_badge, 1,
+        "unrelated agent prompt must remain unacked after MCP click"
+    );
+    assert!(
+        after_mcp_click.items.iter().any(|item| item.key
+            == AttentionKey::Session {
+                host_id: "local".into(),
+                backend_session_id: "bk-busy".into(),
+            }),
+        "agent prompt must still be active"
+    );
+    assert!(
+        !after_mcp_click.items.iter().any(|item| item.key == mcp_key),
+        "MCP notice must be acknowledged and removed"
+    );
+
+    // 3. Checked MCP submission returns false when privacy_silence or enabled=false suppresses it.
+    let mut settings = actor.get_settings().await;
+    settings.privacy_silence = true;
+    actor.set_settings(settings).await.unwrap();
+    let suppressed = actor
+        .submit_system_notice_checked(
+            SystemNoticeKind::Mcp,
+            "mcp-e2e-silenced".into(),
+            "Suppressed".into(),
+            "Should not submit".into(),
+            None,
+        )
+        .await;
+    assert!(!suppressed);
 }

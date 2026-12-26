@@ -279,15 +279,43 @@ fn started_talking(previous: &[String], current: &[String]) -> Vec<String> {
         .collect()
 }
 
+fn display_mic_guest(guest: &str) -> String {
+    let clean_guest = crate::notification::sanitize_text(guest);
+    if clean_guest.is_empty() {
+        "A remote desktop guest".to_string()
+    } else {
+        clean_guest
+    }
+}
+
+/// Sanitized display guest names that were talking in `previous` and are no longer
+/// talking in `current`, deduplicated in encounter order.
+fn stopped_talking(previous: &[String], current: &[String]) -> Vec<String> {
+    let current_display: std::collections::HashSet<String> = current
+        .iter()
+        .map(|guest| display_mic_guest(guest))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut stopped = Vec::new();
+    for guest in previous {
+        let display = display_mic_guest(guest);
+        if !current_display.contains(&display) && seen.insert(display.clone()) {
+            stopped.push(display);
+        }
+    }
+    stopped
+}
+
 /// Follows `rd-host-mic`: the tray shows who talks into this host's virtual microphone, and
-/// every guest that starts talking raises one OS notification. `talking` is the bridge's
-/// memory of the previous event.
+/// every guest that starts talking raises one OS notification (withdrawn when that guest stops).
+/// `talking` is the bridge's memory of the previous event.
 pub async fn follow_mic_guests<R: Runtime>(
     app: &AppHandle<R>,
     talking: &mut Vec<String>,
     current: Vec<String>,
 ) {
     let started = started_talking(talking, &current);
+    let stopped = stopped_talking(talking, &current);
     talking.clone_from(&current);
     let tray_app = app.clone();
     if let Err(error) = crate::ipc::run_blocking(move || {
@@ -301,16 +329,17 @@ pub async fn follow_mic_guests<R: Runtime>(
             error.message
         );
     }
-    for guest in started {
-        if let Some(actor) =
-            tauri::Manager::try_state::<crate::notification::DesktopNotificationActor>(app)
-        {
-            let clean_guest = crate::notification::sanitize_text(&guest);
-            let display_guest = if clean_guest.is_empty() {
-                "A remote desktop guest".to_string()
-            } else {
-                clean_guest
-            };
+    if let Some(actor) =
+        tauri::Manager::try_state::<crate::notification::DesktopNotificationActor>(app)
+    {
+        for display_guest in stopped {
+            actor.remove_system_notice(
+                ferryx_notify::SystemNoticeKind::RemoteMicrophone,
+                format!("mic:{display_guest}"),
+            );
+        }
+        for guest in started {
+            let display_guest = display_mic_guest(&guest);
             let body = crate::notification::truncate_text(
                 &format!("{display_guest} is talking into Ferryx Microphone"),
                 crate::notification::MAX_BODY_LEN,
@@ -465,6 +494,20 @@ mod tests {
         assert_eq!(
             started_talking(&["Air".to_owned()], &current),
             vec!["Phone".to_owned()]
+        );
+        assert_eq!(
+            stopped_talking(&current, &["Air".to_owned()]),
+            vec!["Phone".to_owned()]
+        );
+        assert_eq!(
+            stopped_talking(&current, &[]),
+            vec!["Air".to_owned(), "Phone".to_owned()]
+        );
+        // Distinct raw strings mapping to the same fallback display name do not falsely withdraw.
+        assert!(stopped_talking(&[" ".to_owned()], &["  ".to_owned()]).is_empty());
+        assert_eq!(
+            stopped_talking(&[" ".to_owned()], &[]),
+            vec!["A remote desktop guest".to_owned()]
         );
         assert!(mic_guests(&serde_json::json!({})).is_empty());
     }

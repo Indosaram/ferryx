@@ -152,6 +152,21 @@ fn paired_device(state: &RemoteGatewayState) -> String {
     device.id
 }
 
+fn paired_machine_device(state: &RemoteGatewayState) -> String {
+    let code = state
+        .auth_manager
+        .issue_test_grant(
+            crate::remote::auth::DevicePermission::Control,
+            crate::remote::auth::DeviceAccessScope::Machine,
+        )
+        .unwrap();
+    let (_, device) = state
+        .auth_manager
+        .exchange_pairing_code(&code, "MachinePhone")
+        .unwrap();
+    device.id
+}
+
 const REF: &str = "mac:s1";
 
 fn panel_frame(session_ref: &str, prompt_id: &str) -> serde_json::Value {
@@ -1123,7 +1138,13 @@ async fn a_settled_phone_goal_sends_one_report_push_unless_the_panel_is_shown() 
     let dir = tempfile::tempdir().unwrap();
     let state = gateway(dir.path());
     let mut mock = MockApns::start(StatusCode::OK, None).await;
-    subscribed_phone(&state, &mock);
+    mock.install(&state);
+    register(
+        &state,
+        &paired_machine_device(&state),
+        &"a".repeat(64),
+        FinishedMode::Off,
+    );
     let notice = ReportNotice {
         goal_id: "g1".into(),
         state: ferryx_hub::supervisor::RunState::Completed,
@@ -1583,12 +1604,26 @@ async fn capture_guard_suppresses_decision_attention_and_goal_report_paths() {
 
     let dev_cap = paired_device(&state);
     let dev_priv = paired_device(&state);
+    let mach_cap = paired_machine_device(&state);
+    let mach_priv = paired_machine_device(&state);
     register(&state, &dev_cap, &"1".repeat(64), FinishedMode::EveryTurn);
     register(&state, &dev_priv, &"2".repeat(64), FinishedMode::EveryTurn);
+    register(&state, &mach_cap, &"3".repeat(64), FinishedMode::EveryTurn);
+    register(&state, &mach_priv, &"4".repeat(64), FinishedMode::EveryTurn);
 
     state.set_panel_presence(&dev_cap, false, CaptureGuard::from_report(Some(true), None));
     state.set_panel_presence(
         &dev_priv,
+        false,
+        CaptureGuard::from_report(None, Some(true)),
+    );
+    state.set_panel_presence(
+        &mach_cap,
+        false,
+        CaptureGuard::from_report(Some(true), None),
+    );
+    state.set_panel_presence(
+        &mach_priv,
         false,
         CaptureGuard::from_report(None, Some(true)),
     );
@@ -1661,6 +1696,14 @@ async fn acknowledge_cancels_held_batch_and_dispatches_clear_sealed_push() {
     assert_eq!(alert_env.seq, 1);
 
     let master_key = decode_key_b64(seal_key_b64).unwrap();
+    let expected_wire_skey = crate::remote::push_seal::opaque_structural_key(
+        &master_key,
+        &crate::remote::push_seal::structural_key("decision", "mac:s1", "decision"),
+    );
+    assert_eq!(alert_env.structural_key, expected_wire_skey);
+    assert!(alert_env.structural_key.starts_with("sk:"));
+    assert!(!alert_env.structural_key.contains("mac"));
+    assert!(!alert_env.structural_key.contains("s1"));
     let mut ledger = SeqLedger::new();
     let pt = unseal_with_ledger(&master_key, &alert_env, &mut ledger).unwrap();
     let pt_json: serde_json::Value = serde_json::from_slice(&pt).unwrap();
@@ -1701,7 +1744,10 @@ async fn acknowledge_cancels_held_batch_and_dispatches_clear_sealed_push() {
     assert!(clear_payload["aps"].get("alert").is_none());
     assert!(clear_payload["aps"].get("sound").is_none());
     assert_eq!(clear_payload["aps"]["content-available"], 1);
-    assert_eq!(clear_payload["aps"]["mutable-content"], 1);
+    assert!(
+        clear_payload["aps"].get("mutable-content").is_none(),
+        "silent clear APNs payload must not set mutable-content"
+    );
     assert_eq!(clear_payload["aps"]["thread-id"], alert_env.structural_key);
 
     let clear_env: SealedEnvelope =
@@ -1816,13 +1862,16 @@ fn sealed_push_matches_contracts_notification_wire_vectors() {
     let pt = format_agent_push_payload_with_loudness(&notif, AlertLoudness::TimeSensitive).unwrap();
     assert_eq!(pt, sealed["alert"]["plaintext"].as_str().unwrap());
 
+    let alert_skey = sealed["alert"]["apns"]["envelope"]["structural_key"]
+        .as_str()
+        .unwrap();
     let env = seal_push_envelope_with_nonce(
         &master_key,
         "dev-grant-01",
         "notif-0001",
         "decision",
         42,
-        "decision:sess-abc:tool_approval",
+        alert_skey,
         &alert_nonce,
         pt.as_bytes(),
     )
@@ -1842,13 +1891,16 @@ fn sealed_push_matches_contracts_notification_wire_vectors() {
         )
         .unwrap();
     let clear_nonce: [u8; 12] = clear_nonce_vec.try_into().unwrap();
+    let clear_skey = sealed["clear"]["apns"]["envelope"]["structural_key"]
+        .as_str()
+        .unwrap();
     let clear_env = seal_push_envelope_with_nonce(
         &master_key,
         "dev-grant-01",
         "notif-0002",
         "clear",
         43,
-        "decision:sess-abc:tool_approval",
+        clear_skey,
         &clear_nonce,
         sealed["clear"]["plaintext"].as_str().unwrap().as_bytes(),
     )
@@ -2024,15 +2076,15 @@ async fn bare_session_id_acknowledge_cancels_held_decision_gate_entry() {
     register(&state, &device, &"a".repeat(64), FinishedMode::EveryTurn);
 
     let t0 = Instant::now();
-    assert_eq!(state.push_decision("mac:s1", "p1", t0).await, 1);
+    assert_eq!(state.push_decision("local:s1", "p1", t0).await, 1);
     assert_eq!(
         state
-            .push_decision("mac:s2", "p2", t0 + Duration::from_secs(2))
+            .push_decision("local:s2", "p2", t0 + Duration::from_secs(2))
             .await,
         0
     );
 
-    // Acknowledge with bare session ID (without "mac:" host prefix).
+    // Acknowledge with bare local session ID (without "local:" host prefix).
     state.acknowledge_push("s2").await;
 
     assert_eq!(
@@ -2043,10 +2095,10 @@ async fn bare_session_id_acknowledge_cancels_held_decision_gate_entry() {
     );
     assert_eq!(mock.flush_and_receive(&state).await.len(), 1);
 
-    // Subsequent decision prompt on mac:s2 after the batch window must still deliver.
+    // Subsequent decision prompt on local:s2 after the batch window must still deliver.
     assert_eq!(
         state
-            .push_decision("mac:s2", "p3", t0 + Duration::from_secs(40))
+            .push_decision("local:s2", "p3", t0 + Duration::from_secs(40))
             .await,
         1
     );
@@ -2062,7 +2114,7 @@ async fn delivered_structural_keys_stay_bounded_at_capacity() {
     let state = gateway(dir.path());
     let mut mock = MockApns::start(StatusCode::OK, None).await;
     mock.install(&state);
-    let device = paired_device(&state);
+    let device = paired_machine_device(&state);
     register(&state, &device, &"b".repeat(64), FinishedMode::EveryTurn);
 
     let t0 = Instant::now();
@@ -2182,12 +2234,12 @@ async fn push_test_dispatches_multiple_tokens_sequentially_with_monotonic_seal_s
         &"88".repeat(32),
         FinishedMode::EveryTurn,
     );
-    register(
-        &state,
-        &device.id,
-        &"99".repeat(32),
-        FinishedMode::EveryTurn,
-    );
+    // Token rotation replaces the stale token so only one active token exists per device.
+    let active_token = "99".repeat(32);
+    register(&state, &device.id, &active_token, FinishedMode::EveryTurn);
+    let active_subs = state.push.store.apns_for_device(&device.id);
+    assert_eq!(active_subs.len(), 1);
+    assert_eq!(active_subs[0].token, active_token);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -2197,25 +2249,30 @@ async fn push_test_dispatches_multiple_tokens_sequentially_with_monotonic_seal_s
     });
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
 
-    let res = http
-        .post(format!("http://{addr}/api/v1/push/test"))
-        .bearer_auth(&token)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-    let body: serde_json::Value = res.json().await.unwrap();
-    assert_eq!(body["sent"], 2);
-    assert_eq!(body["delivered"], 2);
+    for _ in 0..2 {
+        let res = http
+            .post(format!("http://{addr}/api/v1/push/test"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = res.json().await.unwrap();
+        assert_eq!(body["sent"], 1);
+        assert_eq!(body["delivered"], 1);
+    }
 
     let received = mock.received();
     assert_eq!(received.len(), 2);
+    assert_eq!(received[0].token, active_token);
+    assert_eq!(received[1].token, active_token);
     let env1: SealedEnvelope =
         serde_json::from_value(received[0].payload["envelope"].clone()).unwrap();
     let env2: SealedEnvelope =
         serde_json::from_value(received[1].payload["envelope"].clone()).unwrap();
     assert_eq!(env1.seq, 1);
     assert_eq!(env2.seq, 2);
+    assert!(env1.structural_key.starts_with("sk:"));
 
     let master_key = decode_key_b64(key).unwrap();
     let mut ledger = SeqLedger::new();
@@ -2298,7 +2355,7 @@ async fn repeated_goal_report_transitions_do_not_collide_and_respect_needs_input
     let state = gateway(dir.path());
     let mut mock = MockApns::start(StatusCode::OK, None).await;
     mock.install(&state);
-    let device = paired_device(&state);
+    let device = paired_machine_device(&state);
     register(&state, &device, &"a".repeat(64), FinishedMode::Off);
 
     let awaiting = ReportNotice {
@@ -2615,6 +2672,7 @@ async fn acknowledge_session_does_not_block_when_apns_is_slow_and_preserves_fifo
     assert_eq!(env2.kind, "clear");
     assert_eq!(env2.seq, 2);
     assert_eq!(env2.structural_key, env1.structural_key);
+    assert!(env1.structural_key.starts_with("sk:"));
 
     let master_key = decode_key_b64(seal_key_b64).unwrap();
     let mut ledger = SeqLedger::new();
@@ -2622,4 +2680,556 @@ async fn acknowledge_session_does_not_block_when_apns_is_slow_and_preserves_fifo
     assert!(unseal_with_ledger(&master_key, &env2, &mut ledger).is_ok());
 
     server.abort();
+}
+
+#[tokio::test]
+async fn unsubscribe_then_resubscribe_with_same_seal_key_preserves_monotonic_seal_seqs() {
+    use crate::remote::push_seal::{decode_key_b64, unseal_with_ledger, SealedEnvelope, SeqLedger};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = gateway(dir.path());
+    let mut mock = MockApns::start(StatusCode::OK, None).await;
+    mock.install(&state);
+
+    let code = state
+        .auth_manager
+        .issue_mirror_test_grant(crate::remote::auth::DevicePermission::Control);
+    let (token, device) = state
+        .auth_manager
+        .exchange_pairing_code(&code, "iPhone")
+        .unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn({
+        let router = crate::remote::server::create_remote_router(Arc::clone(&state));
+        async move { axum::serve(listener, router).await.unwrap() }
+    });
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let key1 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+    let key2 = "Hh0bGhkYFxUUExIREA8ODQwLCgoJCAcGBQQDAgEA_wA";
+    let apns_tok1 = "a1".repeat(32);
+    let apns_tok2 = "a2".repeat(32);
+
+    // 1. Subscribe with key1 and receive push seq=1.
+    let t0 = Instant::now();
+    let res = http
+        .post(format!("http://{addr}/api/v1/push/apns"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "token": apns_tok1,
+            "sandbox": true,
+            "phoneNeedsInput": true,
+            "sealKeyB64": key1,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(state.push_decision("mac:off-on-1", "p1", t0).await, 1);
+    let sent1 = mock.flush_and_receive(&state).await;
+    assert_eq!(sent1.len(), 1);
+    let env1: SealedEnvelope =
+        serde_json::from_value(sent1[0].payload["envelope"].clone()).unwrap();
+    assert_eq!(env1.seq, 1);
+    let master1 = decode_key_b64(key1).unwrap();
+    let mut ledger = SeqLedger::new();
+    assert!(unseal_with_ledger(&master1, &env1, &mut ledger).is_ok());
+
+    // 2. Toggle alerts OFF (POST /api/v1/push/apns/unsubscribe): token removed, seal_seqs kept.
+    let unsub = http
+        .post(format!("http://{addr}/api/v1/push/apns/unsubscribe"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unsub.status(), StatusCode::NO_CONTENT);
+    assert!(state.push.store.apns_for_device(&device.id).is_empty());
+
+    // 3. Toggle alerts ON with the SAME seal key: seq MUST continue at 2 (never collide with SeqLedger).
+    let resub = http
+        .post(format!("http://{addr}/api/v1/push/apns"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "token": apns_tok2,
+            "sandbox": true,
+            "phoneNeedsInput": true,
+            "sealKeyB64": key1,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resub.status(), StatusCode::OK);
+    assert_eq!(
+        state
+            .push_decision(
+                "mac:off-on-2",
+                "p2",
+                t0 + DECISION_BATCH_WINDOW + Duration::from_secs(1)
+            )
+            .await,
+        1
+    );
+    let sent2 = mock.flush_and_receive(&state).await;
+    assert_eq!(sent2.len(), 1);
+    let env2: SealedEnvelope =
+        serde_json::from_value(sent2[0].payload["envelope"].clone()).unwrap();
+    assert_eq!(env2.seq, 2, "OFF->ON with same key must keep monotonic seq");
+    assert!(
+        unseal_with_ledger(&master1, &env2, &mut ledger).is_ok(),
+        "mobile SeqLedger must accept post-resubscribe envelope"
+    );
+
+    // 4. Rotating to a DIFFERENT seal key resets seal_seqs back to 1.
+    let rotate = http
+        .post(format!("http://{addr}/api/v1/push/apns"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "token": apns_tok2,
+            "sandbox": true,
+            "phoneNeedsInput": true,
+            "sealKeyB64": key2,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rotate.status(), StatusCode::OK);
+    assert_eq!(state.push.store.next_seal_seq(&device.id).unwrap(), 1);
+
+    server.abort();
+}
+
+#[test]
+fn token_rotation_keeps_single_active_token_preserves_prefs_and_rolls_back_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub_dir = dir.path().join("store-dir");
+    let path = sub_dir.join(PUSH_SUBSCRIPTIONS_FILE);
+    let key1 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+    let key2 = "Hh0bGhkYFxUUExIREA8ODQwLCgoJCAcGBQQDAgEA_wA";
+    let tok1 = "11".repeat(32);
+    let tok2 = "22".repeat(32);
+    let tok3 = "33".repeat(32);
+
+    let store = PushStore::load(Some(path.clone()));
+    store
+        .subscribe_apns_with_options(
+            "d1",
+            &tok1,
+            ApnsEnvironment::Sandbox,
+            true,
+            Some(&PushPreferences {
+                phone_needs_input: Some(true),
+                phone_finished_mode: Some(FinishedMode::EveryTurn),
+                phone_error_enabled: Some(false),
+                phone_loudness: Some(
+                    LoudnessOverrides {
+                        finished: Some(AlertLoudness::Active),
+                        ..Default::default()
+                    }
+                    .into(),
+                ),
+            }),
+            Some(Some(key1.to_string())),
+        )
+        .unwrap();
+    assert_eq!(store.next_seal_seq("d1").unwrap(), 1);
+
+    // Rotating token replaces tok1 with tok2 and preserves existing prefs/loudness.
+    store
+        .subscribe_apns("d1", &tok2, ApnsEnvironment::Production, true)
+        .unwrap();
+    let subs = store.apns_for_device("d1");
+    assert_eq!(subs.len(), 1, "only one active APNs token per device");
+    assert_eq!(subs[0].token, tok2);
+    assert_eq!(subs[0].environment, ApnsEnvironment::Production);
+    assert_eq!(subs[0].finished_mode, FinishedMode::EveryTurn);
+    assert!(!subs[0].error_enabled);
+    assert_eq!(subs[0].loudness.finished, Some(AlertLoudness::Active));
+
+    // Persist failure rolls back token, prefs, seal_keys, and seal_seqs atomically.
+    let backup_dir = dir.path().join("store-dir-bak");
+    std::fs::rename(&sub_dir, &backup_dir).unwrap();
+    std::fs::write(&sub_dir, b"not-a-directory").unwrap();
+
+    assert!(store
+        .subscribe_apns_with_options(
+            "d1",
+            &tok3,
+            ApnsEnvironment::Sandbox,
+            false,
+            Some(&PushPreferences {
+                phone_finished_mode: Some(FinishedMode::Off),
+                ..Default::default()
+            }),
+            Some(Some(key2.to_string())),
+        )
+        .is_err());
+
+    let after_fail = store.apns_for_device("d1");
+    assert_eq!(after_fail.len(), 1);
+    assert_eq!(after_fail[0].token, tok2);
+    assert_eq!(after_fail[0].finished_mode, FinishedMode::EveryTurn);
+    assert_eq!(store.device_seal_key("d1").as_deref(), Some(key1));
+
+    std::fs::remove_file(&sub_dir).unwrap();
+    std::fs::rename(&backup_dir, &sub_dir).unwrap();
+    assert_eq!(
+        store.next_seal_seq("d1").unwrap(),
+        2,
+        "failed atomic subscribe must not reset seal_seqs"
+    );
+}
+
+#[test]
+fn desktop_privacy_silence_survives_set_window_focus_and_remove_window_recomputes_active_recently()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let state = gateway(dir.path());
+
+    let mut windows = ferryx_notify::DesktopPresenceMap::new();
+    windows.set_focus("win-stale", true, 100);
+    windows.set_focus("win-active", true, 100_000);
+    state.update_desktop_presence(crate::daemon::protocol::DesktopPresenceUpdate {
+        any_focused: true,
+        active_recently: true,
+        observed_session: None,
+        windows,
+        privacy_silence: true,
+    });
+
+    // Removing the only recently active window must recompute active_recently to false while
+    // keeping win-stale focused and privacy_silence intact.
+    state.remove_desktop_window("win-active");
+    let after_remove = state.desktop_presence_summary(Instant::now());
+    assert!(after_remove.any_focused);
+    assert!(
+        !after_remove.active_recently,
+        "remove_window must recompute active_recently when only an away window remains"
+    );
+    assert!(after_remove.privacy_silence);
+
+    // Legacy set_window_focus / set_desktop_window_focused must NEVER wipe privacy_silence.
+    state.set_desktop_window_focus("win-stale", false);
+    let after_blur = state.desktop_presence_summary(Instant::now());
+    assert!(!after_blur.any_focused);
+    assert!(!after_blur.active_recently);
+    assert!(
+        after_blur.privacy_silence,
+        "set_window_focus must preserve privacy_silence"
+    );
+
+    state.set_desktop_window_focused(true);
+    let after_legacy_focus = state.desktop_presence_summary(Instant::now());
+    assert!(after_legacy_focus.any_focused);
+    assert!(after_legacy_focus.active_recently);
+    assert!(
+        after_legacy_focus.privacy_silence,
+        "RemoteSetWindowFocused must preserve privacy_silence"
+    );
+}
+
+#[tokio::test]
+async fn mirror_device_blocked_from_goal_report_and_chat_reply_while_machine_receives() {
+    use ferryx_hub_proto::supervisor::push_policy::ChatReplyPush;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = gateway(dir.path());
+    let mut mock = MockApns::start(StatusCode::OK, None).await;
+    mock.install(&state);
+
+    let mirror = paired_device(&state);
+    let machine = paired_machine_device(&state);
+    let mirror_token = "a".repeat(64);
+    let machine_token = "b".repeat(64);
+    register(&state, &mirror, &mirror_token, FinishedMode::EveryTurn);
+    register(&state, &machine, &machine_token, FinishedMode::EveryTurn);
+
+    let reply = ChatReplyPush {
+        thread_id: "thr-scope-test".into(),
+        title: "Supervisor replied",
+        body: "Open Ferryx to read the reply.",
+        url: "/?panel=chat&thread=thr-scope-test".into(),
+        turn: Duration::from_secs(5),
+    };
+    assert_eq!(
+        state
+            .push_actor
+            .dispatch_chat_reply(&state, &reply, Instant::now())
+            .await,
+        1
+    );
+    let chat_sends = mock.flush_and_receive(&state).await;
+    assert_eq!(chat_sends.len(), 1);
+    assert_eq!(
+        chat_sends[0].token, machine_token,
+        "only Machine device may receive ChatReply push"
+    );
+
+    #[cfg(feature = "hub")]
+    {
+        use ferryx_hub::supervisor::goal_report::ReportNotice;
+        let notice = ReportNotice {
+            goal_id: "g-scope-test".into(),
+            state: ferryx_hub::supervisor::RunState::Completed,
+            title: "Goal done".into(),
+        };
+        assert_eq!(state.push_goal_report(&notice, Instant::now()).await, 1);
+        let goal_sends = mock.flush_and_receive(&state).await;
+        assert_eq!(goal_sends.len(), 1);
+        assert_eq!(
+            goal_sends[0].token, machine_token,
+            "only Machine device may receive GoalReport push"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cross_host_ack_does_not_clear_other_host_and_grouped_batch_clears_only_when_empty() {
+    use crate::remote::push_seal::SealedEnvelope;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = gateway(dir.path());
+    let mut mock = MockApns::start(StatusCode::OK, None).await;
+    mock.install(&state);
+    let device = paired_device(&state);
+    register(&state, &device, &"c".repeat(64), FinishedMode::EveryTurn);
+    let seal_key_b64 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+    state
+        .push
+        .store
+        .set_device_seal_key(&device, Some(seal_key_b64.to_string()))
+        .unwrap();
+
+    // 1. Cross-host isolation: acknowledging hostB:sess-1 must NEVER clear hostA:sess-1.
+    let t0 = Instant::now();
+    assert_eq!(state.push_decision("hostA:sess-1", "p1", t0).await, 1);
+    let sent_a = mock.flush_and_receive(&state).await;
+    assert_eq!(sent_a.len(), 1);
+    let env_a: SealedEnvelope =
+        serde_json::from_value(sent_a[0].payload["envelope"].clone()).unwrap();
+
+    assert_eq!(state.acknowledge_push("hostB:sess-1").await, 0);
+    assert_eq!(state.acknowledge_push("sess-1").await, 0);
+    assert!(
+        mock.flush_and_receive(&state).await.is_empty(),
+        "foreign host or bare local ack must never clear hostA:sess-1"
+    );
+
+    assert_eq!(state.acknowledge_push("hostA:sess-1").await, 1);
+    let clear_a = mock.flush_and_receive(&state).await;
+    assert_eq!(clear_a.len(), 1);
+    let clear_a_env: SealedEnvelope =
+        serde_json::from_value(clear_a[0].payload["envelope"].clone()).unwrap();
+    assert_eq!(clear_a_env.kind, "clear");
+    assert_eq!(clear_a_env.structural_key, env_a.structural_key);
+
+    // 2. Grouped batch: acking mac:s1 from ["mac:s1", "mac:s2"] leaves mac:s2 intact;
+    //    acking mac:s2 then emits kind: "clear".
+    let t1 = t0 + DECISION_BATCH_WINDOW + Duration::from_secs(1);
+    assert_eq!(state.push_decision("mac:s0", "p0", t1).await, 1);
+    assert_eq!(
+        state
+            .push_decision("mac:s1", "p1", t1 + Duration::from_secs(1))
+            .await,
+        0
+    );
+    assert_eq!(
+        state
+            .push_decision("mac:s2", "p2", t1 + Duration::from_secs(2))
+            .await,
+        0
+    );
+    assert_eq!(
+        state.flush_decision_batch(t1 + DECISION_BATCH_WINDOW).await,
+        1
+    );
+    let batch_sends = mock.flush_and_receive(&state).await;
+    assert_eq!(batch_sends.len(), 2);
+    let grouped_env: SealedEnvelope =
+        serde_json::from_value(batch_sends[1].payload["envelope"].clone()).unwrap();
+
+    // Acking only mac:s1 must NOT clear the grouped notification while mac:s2 is still active.
+    assert_eq!(state.acknowledge_push("mac:s1").await, 0);
+    assert!(
+        mock.flush_and_receive(&state).await.is_empty(),
+        "partial ack of grouped batch must leave remaining session's alert intact"
+    );
+
+    // Acking mac:s2 empties the grouped batch and dispatches kind: "clear".
+    assert_eq!(state.acknowledge_push("mac:s2").await, 1);
+    let clear_group = mock.flush_and_receive(&state).await;
+    assert_eq!(clear_group.len(), 1);
+    let clear_group_env: SealedEnvelope =
+        serde_json::from_value(clear_group[0].payload["envelope"].clone()).unwrap();
+    assert_eq!(clear_group_env.kind, "clear");
+    assert_eq!(clear_group_env.structural_key, grouped_env.structural_key);
+}
+
+#[tokio::test]
+async fn long_turns_mode_fires_at_60s_and_suppresses_below_60s() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = gateway(dir.path());
+    let mut mock = MockApns::start(StatusCode::OK, None).await;
+    mock.install(&state);
+    register(
+        &state,
+        &paired_device(&state),
+        &"d".repeat(64),
+        FinishedMode::LongTurns,
+    );
+
+    assert_eq!(
+        state
+            .handle_panel_frame(&edge_frame("done:short", "none", "reported", Some(59_999)))
+            .await,
+        0
+    );
+    assert!(mock.flush_and_receive(&state).await.is_empty());
+
+    assert_eq!(
+        state
+            .handle_panel_frame(&edge_frame("done:long", "none", "reported", Some(60_000)))
+            .await,
+        1
+    );
+    let sent = mock.flush_and_receive(&state).await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].payload["aps"]["alert"]["title"], "Turn finished");
+}
+
+#[tokio::test]
+async fn push_test_route_uses_push_actor_fifo_queue_with_monotonic_seal_seqs() {
+    use crate::remote::push_seal::{decode_key_b64, unseal_with_ledger, SealedEnvelope, SeqLedger};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = gateway(dir.path());
+    let (tx, mut rx) = mpsc::unbounded_channel::<serde_json::Value>();
+    let first_started = Arc::new(Notify::new());
+    let release_first = Arc::new(Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let apns_app = Router::new().route(
+        "/3/device/{token}",
+        post({
+            let tx = tx.clone();
+            let first_started = Arc::clone(&first_started);
+            let release_first = Arc::clone(&release_first);
+            let calls = Arc::clone(&calls);
+            move |axum::Json(payload): axum::Json<serde_json::Value>| {
+                let tx = tx.clone();
+                let first_started = Arc::clone(&first_started);
+                let release_first = Arc::clone(&release_first);
+                let calls = Arc::clone(&calls);
+                async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        first_started.notify_one();
+                        release_first.notified().await;
+                    }
+                    let _ = tx.send(payload);
+                    StatusCode::OK
+                }
+            }
+        }),
+    );
+    let apns_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let apns_addr = apns_listener.local_addr().unwrap();
+    let apns_server = tokio::spawn(async move {
+        axum::serve(apns_listener, apns_app).await.unwrap();
+    });
+
+    let credentials =
+        crate::remote::apns::ApnsCredentials::for_test(test_key_pem(), "HLC2K69Y8G", "5DUM8WPB4C");
+    let sender = crate::remote::apns::ApnsSender::for_test(
+        credentials,
+        "com.ferryx.mobile".to_string(),
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap(),
+        format!("http://{apns_addr}"),
+    );
+    state.push.install_apns_for_test(Arc::new(sender));
+
+    let code = state
+        .auth_manager
+        .issue_mirror_test_grant(crate::remote::auth::DevicePermission::Control);
+    let (bearer, device) = state
+        .auth_manager
+        .exchange_pairing_code(&code, "iPhone")
+        .unwrap();
+    let seal_key_b64 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+    state
+        .push
+        .store
+        .subscribe_apns_with_options(
+            &device.id,
+            &"f".repeat(64),
+            ApnsEnvironment::Sandbox,
+            true,
+            None,
+            Some(Some(seal_key_b64.to_string())),
+        )
+        .unwrap();
+
+    let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = api_listener.local_addr().unwrap();
+    let api_server = tokio::spawn({
+        let router = crate::remote::server::create_remote_router(Arc::clone(&state));
+        async move { axum::serve(api_listener, router).await.unwrap() }
+    });
+
+    // 1. Start a slow decision push on PushActor's per-device FIFO queue.
+    assert_eq!(
+        state
+            .push_decision("mac:fifo-test", "p1", Instant::now())
+            .await,
+        1
+    );
+    tokio::time::timeout(Duration::from_secs(2), first_started.notified())
+        .await
+        .expect("first APNs POST started");
+
+    // 2. Call POST /api/v1/push/test while the first push is in-flight: it MUST wait behind
+    //    the first push on the per-device FIFO queue rather than overtaking with a higher seq.
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let test_req = tokio::spawn(async move {
+        http.post(format!("http://{api_addr}/api/v1/push/test"))
+            .bearer_auth(&bearer)
+            .send()
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        rx.try_recv().is_err(),
+        "test push must queue behind in-flight alert in PushActor FIFO queue"
+    );
+
+    release_first.notify_one();
+    let response = tokio::time::timeout(Duration::from_secs(5), test_req)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let first = rx.try_recv().expect("decision push arrived first");
+    let second = rx.try_recv().expect("test push arrived second");
+    let env1: SealedEnvelope = serde_json::from_value(first["envelope"].clone()).unwrap();
+    let env2: SealedEnvelope = serde_json::from_value(second["envelope"].clone()).unwrap();
+    assert_eq!(env1.kind, "decision");
+    assert_eq!(env1.seq, 1);
+    assert_eq!(env2.kind, "test");
+    assert_eq!(env2.seq, 2);
+
+    let master_key = decode_key_b64(seal_key_b64).unwrap();
+    let mut ledger = SeqLedger::new();
+    assert!(unseal_with_ledger(&master_key, &env1, &mut ledger).is_ok());
+    assert!(unseal_with_ledger(&master_key, &env2, &mut ledger).is_ok());
+
+    api_server.abort();
+    apns_server.abort();
 }

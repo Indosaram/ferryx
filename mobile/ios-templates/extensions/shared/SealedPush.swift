@@ -1,10 +1,15 @@
 import CryptoKit
+#if canImport(Darwin)
+import Darwin
+#endif
 import Foundation
 
 /// Shared constants for the Ferryx iOS app and its app extensions.
 public enum FerryxSharedConstants {
     public static let appGroupIdentifier = "group.com.ferryx.mobile"
     public static let keychainService = "com.ferryx.mobile.push-seal"
+    public static let keychainAccessGroupSuffix = "com.ferryx.mobile.push-seal"
+    public static let infoPlistAppIdentifierPrefixKey = "FerryxAppIdentifierPrefix"
     public static let keychainMasterKeyAccount = "master-key-v1"
     public static let keychainSealKeyAccountPrefix = "seal-key:"
     public static let urlScheme = "ferryx"
@@ -18,6 +23,23 @@ public enum FerryxSharedConstants {
             return keychainMasterKeyAccount
         }
         return "\(keychainSealKeyAccountPrefix)\(trimmed)"
+    }
+
+    /// Resolves the explicit shared Keychain access group (`<TeamID>.com.ferryx.mobile.push-seal`)
+    /// from an `Info.plist` `FerryxAppIdentifierPrefix` value. Returns `nil` when absent, blank,
+    /// or an unexpanded Xcode variable (`$(...)`).
+    public static func resolveKeychainAccessGroup(appIdentifierPrefix rawPrefix: String?) -> String? {
+        guard
+            let trimmed = rawPrefix?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !trimmed.isEmpty,
+            !trimmed.contains("$(")
+        else {
+            return nil
+        }
+        if trimmed.hasSuffix(".") {
+            return "\(trimmed)\(keychainAccessGroupSuffix)"
+        }
+        return "\(trimmed).\(keychainAccessGroupSuffix)"
     }
 }
 
@@ -134,7 +156,7 @@ public struct DecryptedPushPayload: Codable, Equatable {
 
 /// Swift mirror of `src-tauri/src/remote/push_seal.rs`.
 /// Uses RFC 5869 HKDF-SHA256 (`info = "ferryx-push-seal-v1"`) + AES-256-GCM
-/// with canonical AAD `"{grant}\0{id}\0{kind}"`.
+/// with canonical binary AAD binding `(v, grant, id, kind, seq, structural_key)`.
 public enum SealedPush {
     public static let sealVersion = 1
     public static let maxSealedBytes = 2048
@@ -163,8 +185,59 @@ public enum SealedPush {
         return hmacSHA256(key: prk, message: expandInput)
     }
 
-    public static func canonicalAAD(grant: String, id: String, kind: String) -> Data {
-        Data("\(grant)\0\(id)\0\(kind)".utf8)
+    private static func appendBE32(_ value: UInt32, to data: inout Data) {
+        var bigEndian = value.bigEndian
+        withUnsafeBytes(of: &bigEndian) { data.append(contentsOf: $0) }
+    }
+
+    private static func appendBE64(_ value: UInt64, to data: inout Data) {
+        var bigEndian = value.bigEndian
+        withUnsafeBytes(of: &bigEndian) { data.append(contentsOf: $0) }
+    }
+
+    private static func appendLengthPrefixedUTF8(_ value: String, to data: inout Data) {
+        let bytes = Data(value.utf8)
+        appendBE32(UInt32(bytes.count), to: &data)
+        data.append(bytes)
+    }
+
+    /// Canonical binary AAD:
+    /// `[version: u8] || len_be32(grant) || grant_utf8 || len_be32(id) || id_utf8 || len_be32(kind) || kind_utf8 || seq_be64 || len_be32(structural_key) || structural_key_utf8`.
+    public static func canonicalAAD(
+        version: UInt8,
+        grant: String,
+        id: String,
+        kind: String,
+        seq: UInt64,
+        structuralKey: String
+    ) -> Data {
+        var data = Data()
+        data.append(version)
+        appendLengthPrefixedUTF8(grant, to: &data)
+        appendLengthPrefixedUTF8(id, to: &data)
+        appendLengthPrefixedUTF8(kind, to: &data)
+        appendBE64(seq, to: &data)
+        appendLengthPrefixedUTF8(structuralKey, to: &data)
+        return data
+    }
+
+    public static func aadSHA256Hex(
+        version: UInt8,
+        grant: String,
+        id: String,
+        kind: String,
+        seq: UInt64,
+        structuralKey: String
+    ) -> String {
+        let digest = SHA256.hash(data: canonicalAAD(
+            version: version,
+            grant: grant,
+            id: id,
+            kind: kind,
+            seq: seq,
+            structuralKey: structuralKey
+        ))
+        return digest.map { String(format: "%02x", $0) }.joined()
     }
 
     public static func structuralKey(kind: String, sessionId: String, actionType: String) -> String {
@@ -225,7 +298,14 @@ public enum SealedPush {
         }
 
         let derivedKey = SymmetricKey(data: derivePushKey(masterKey: masterKey))
-        let aad = canonicalAAD(grant: envelope.grant, id: envelope.id, kind: envelope.kind)
+        let aad = canonicalAAD(
+            version: UInt8(envelope.v),
+            grant: envelope.grant,
+            id: envelope.id,
+            kind: envelope.kind,
+            seq: envelope.seq,
+            structuralKey: envelope.structural_key
+        )
         let ciphertext = combinedCT.prefix(combinedCT.count - tagLength)
         let tag = combinedCT.suffix(tagLength)
 
@@ -321,6 +401,48 @@ public struct SeqLedger: Codable, Equatable {
         grants.removeValue(forKey: grant)
     }
 
+    public static func lockURL(for url: URL) -> URL {
+        url.deletingPathExtension().appendingPathExtension("lock")
+    }
+
+    /// Acquires an exclusive advisory `flock` on the sibling `seq-ledger.lock` file while
+    /// running `body`, serializing ledger mutations between `FerryxNotify` and the main app.
+    public static func withFileLock<T>(for url: URL, _ body: () throws -> T) throws -> T {
+        let fm = FileManager.default
+        let lockFileURL = lockURL(for: url)
+        let dir = lockFileURL.deletingLastPathComponent()
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch {
+            throw PushSealError.storage(error.localizedDescription)
+        }
+        #if canImport(Darwin)
+        let fd = Darwin.open(lockFileURL.path, O_CREAT | O_RDWR, mode_t(S_IRUSR | S_IWUSR))
+        guard fd >= 0 else {
+            throw PushSealError.storage("failed to open ledger lock file (errno=\(errno))")
+        }
+        #if os(iOS) || os(tvOS) || os(watchOS)
+        try? fm.setAttributes(
+            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+            ofItemAtPath: lockFileURL.path
+        )
+        #endif
+        defer {
+            _ = Darwin.flock(fd, LOCK_UN)
+            Darwin.close(fd)
+        }
+        while Darwin.flock(fd, LOCK_EX) != 0 {
+            if errno == EINTR {
+                continue
+            }
+            throw PushSealError.storage("failed to lock ledger file (errno=\(errno))")
+        }
+        return try body()
+        #else
+        return try body()
+        #endif
+    }
+
     public static func load(from url: URL) throws -> SeqLedger {
         let fm = FileManager.default
         guard fm.fileExists(atPath: url.path) else {
@@ -335,26 +457,31 @@ public struct SeqLedger: Codable, Equatable {
     }
 
     /// Atomically persists the ledger via temp file + rename, applying
-    /// `FileProtectionType.completeUntilFirstUserAuthentication` on Apple platforms.
+    /// `.completeFileProtectionUntilFirstUserAuthentication` on Apple mobile platforms.
     public func save(to url: URL) throws {
         let fm = FileManager.default
         let dir = url.deletingLastPathComponent()
+        let tmpURL = dir.appendingPathComponent(".\(url.lastPathComponent).tmp.\(UUID().uuidString)")
+        var moved = false
+        defer {
+            if !moved {
+                try? fm.removeItem(at: tmpURL)
+            }
+        }
         do {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
             let data = try JSONEncoder().encode(self)
-            let tmpURL = dir.appendingPathComponent(".\(url.lastPathComponent).tmp.\(UUID().uuidString)")
-            try data.write(to: tmpURL, options: [])
             #if os(iOS) || os(tvOS) || os(watchOS)
-            try fm.setAttributes(
-                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-                ofItemAtPath: tmpURL.path
-            )
+            try data.write(to: tmpURL, options: [.completeFileProtectionUntilFirstUserAuthentication])
+            #else
+            try data.write(to: tmpURL, options: [])
             #endif
             if fm.fileExists(atPath: url.path) {
                 _ = try fm.replaceItemAt(url, withItemAt: tmpURL)
             } else {
                 try fm.moveItem(at: tmpURL, to: url)
             }
+            moved = true
         } catch {
             throw PushSealError.storage(error.localizedDescription)
         }

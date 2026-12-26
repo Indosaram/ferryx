@@ -181,6 +181,23 @@ jobs:
       - name: Test notification boundary policy gate
         run: bun test scripts/check-notification-boundaries.test.mjs scripts/check-notification-boundaries.regression.test.mjs
 
+      - name: Test mobile native patch scripts
+        run: bun test mobile/scripts/patches.test.mjs
+
+      - name: Test iOS sealed push vectors (Swift)
+        shell: bash
+        run: |
+          set -euo pipefail
+          swiftc \
+            mobile/ios-templates/extensions/shared/SealedPush.swift \
+            mobile/ios-templates/extensions/tests/sealed_push_test.swift \
+            -o "$RUNNER_TEMP/sealed-push-tests"
+          "$RUNNER_TEMP/sealed-push-tests" contracts/notification-wire-vectors.json
+
+      - name: Test mobile Rust crate (lib)
+        shell: bash
+        run: cargo test --manifest-path mobile/src-tauri/Cargo.toml --lib
+
       # ---- Unit and integration suites ----
       - name: Test CI process supervision
         run: python3 -m unittest discover -s scripts -p 'ci_*_test.py'
@@ -353,6 +370,49 @@ jobs:
         run: >-
           cargo test --manifest-path crates/ferryx-hub/Cargo.toml --no-fail-fast --lib --tests
           --features hub-slack,hub-discord,hub-voice,hub-telegram,hub-mcp-client
+
+  # Host JVM verification for the Android sealed push decoder against the shared wire vectors.
+  mobile-android-push:
+    name: Android sealed push vectors (Kotlin JVM)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Cache Kotlin compiler
+        id: cache-kotlin
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ferryx-kotlinc-2.0.21
+          key: kotlinc-2.0.21-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Test Android sealed push payload decoder (Kotlin JVM)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v kotlinc >/dev/null 2>&1; then
+            KOTLIN_VERSION="2.0.21"
+            KOTLIN_DIR="$HOME/.cache/ferryx-kotlinc-${KOTLIN_VERSION}"
+            if [ ! -x "${KOTLIN_DIR}/kotlinc/bin/kotlinc" ]; then
+              mkdir -p "${KOTLIN_DIR}"
+              curl -fsSL "https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN_VERSION}/kotlin-compiler-${KOTLIN_VERSION}.zip" -o "$RUNNER_TEMP/kotlin-compiler.zip"
+              unzip -q "$RUNNER_TEMP/kotlin-compiler.zip" -d "${KOTLIN_DIR}"
+            fi
+            export PATH="${KOTLIN_DIR}/kotlinc/bin:$PATH"
+          fi
+          kotlinc \
+            mobile/android-templates/PushPayloadDecoder.kt \
+            mobile/android-templates/tests/PushPayloadTest.kt \
+            -include-runtime \
+            -d "$RUNNER_TEMP/PushPayloadTest.jar"
+          java -jar "$RUNNER_TEMP/PushPayloadTest.jar" contracts/notification-wire-vectors.json
 
   # =========================================================================
   # LEGACY MATRIX: MANUAL DISPATCH ONLY

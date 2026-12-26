@@ -38,6 +38,9 @@ const WINDOWS_TOAST_GROUP: &str = "ferryx";
 const POWERSHELL_FALLBACK_APP_ID: &str =
     r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe";
 
+#[cfg(any(target_os = "linux", test))]
+const LINUX_WAITER_TTL: std::time::Duration = std::time::Duration::from_secs(900);
+
 #[cfg(target_os = "windows")]
 const WINDOWS_WAITER_QUEUE_CAP: usize = 256;
 
@@ -56,12 +59,12 @@ fn waiter_registry() -> &'static waiter_registry::WaiterRegistry {
 }
 
 #[derive(Clone)]
-enum RoutedPayload {
+enum RoutedTarget {
     Navigation(NavigationTarget),
     Legacy(NotificationTarget),
 }
 
-impl RoutedPayload {
+impl RoutedTarget {
     fn to_json(&self) -> String {
         match self {
             Self::Navigation(nav) => serde_json::to_string(nav).unwrap_or_default(),
@@ -70,16 +73,40 @@ impl RoutedPayload {
     }
 }
 
-fn routed_payload_and_key(
+#[derive(Clone)]
+struct RoutedPayload {
+    target: RoutedTarget,
+    attention_key: Option<ferryx_notify::AttentionKey>,
+}
+
+impl RoutedPayload {
+    fn target_json(&self) -> String {
+        self.target.to_json()
+    }
+
+    fn attention_key_json(&self) -> Option<String> {
+        self.attention_key
+            .as_ref()
+            .and_then(|key| serde_json::to_string(key).ok())
+    }
+}
+
+/// Resolves the [`WaiterRegistry`] key and optional click-routing payload for `content`.
+///
+/// Any notification carrying a non-empty `stable_tag` yields a waiter key even when
+/// targetless (`payload: None`) so Linux can withdraw and replace banners without stacking.
+fn waiter_registration(
     content: &NotificationContent,
-) -> Option<((String, String), RoutedPayload)> {
-    let payload = if let Some(nav) = &content.navigation_target {
-        RoutedPayload::Navigation(nav.clone())
-    } else if let Some(target) = &content.target {
-        RoutedPayload::Legacy(target.clone())
+) -> Option<((String, String), Option<RoutedPayload>)> {
+    let target = if let Some(nav) = &content.navigation_target {
+        Some(RoutedTarget::Navigation(nav.clone()))
     } else {
-        return None;
+        content.target.clone().map(RoutedTarget::Legacy)
     };
+    let payload = target.map(|target| RoutedPayload {
+        target,
+        attention_key: content.attention_key.clone(),
+    });
 
     let key = if let Some(tag) = content
         .stable_tag
@@ -107,7 +134,7 @@ struct LinuxClickWaiterJob {
     key: (String, String),
     token: u64,
     cancel_rx: tokio::sync::oneshot::Receiver<()>,
-    payload: RoutedPayload,
+    payload: Option<RoutedPayload>,
     activations: Arc<NotificationActivations>,
 }
 
@@ -145,11 +172,13 @@ fn linux_waiter_sender(
                                 let close_handle = &job.handle;
                                 let wait_fut = async move {
                                     let mut captured = None;
-                                    wait_handle
-                                        .wait_for_action_async(|response| {
+                                    let _ = tokio::time::timeout(
+                                        LINUX_WAITER_TTL,
+                                        wait_handle.wait_for_action_async(|response| {
                                             captured = Some(classify_action(response));
-                                        })
-                                        .await;
+                                        }),
+                                    )
+                                    .await;
                                     captured
                                 };
                                 let close_fut = move || async move {
@@ -167,7 +196,9 @@ fn linux_waiter_sender(
                                 if let waiter_registry::WaiterOutcome::Action(Some(action)) =
                                     outcome
                                 {
-                                    route_payload(action, &job.payload, job.activations.as_ref());
+                                    if let Some(payload) = &job.payload {
+                                        route_payload(action, payload, job.activations.as_ref());
+                                    }
                                 }
                             });
                         }
@@ -527,12 +558,15 @@ pub(super) fn submit_notification(
             builder.hint(notify_rust::Hint::SuppressSound(true));
         }
 
-        let routed = routed_payload_and_key(content);
-        if routed.is_some() {
+        let waiter = waiter_registration(content);
+        if waiter
+            .as_ref()
+            .is_some_and(|(_, payload)| payload.is_some())
+        {
             builder.action(DEFAULT_ACTION_ID, "Open");
         }
 
-        let registration = routed.as_ref().map(|(key, _)| {
+        let registration = waiter.as_ref().map(|(key, _)| {
             let (token, cancel_rx) = waiter_registry().register(key.clone());
             (key.clone(), token, cancel_rx)
         });
@@ -547,7 +581,7 @@ pub(super) fn submit_notification(
             }
         };
 
-        let Some((_, payload)) = routed else {
+        let Some((_, payload)) = waiter else {
             return Ok(());
         };
         let Some((key, token, mut cancel_rx)) = registration else {
@@ -566,22 +600,21 @@ pub(super) fn submit_notification(
         let sender = match linux_waiter_sender() {
             Ok(sender) => sender,
             Err(error) => {
+                handle.close();
                 waiter_registry().finish_token(&key, token);
                 tracing::error!("notification click waiter runtime failed: {error}");
                 return Err(error);
             }
         };
-        if sender
-            .send(LinuxClickWaiterJob {
-                handle,
-                key: key.clone(),
-                token,
-                cancel_rx,
-                payload,
-                activations,
-            })
-            .is_err()
-        {
+        if let Err(send_err) = sender.send(LinuxClickWaiterJob {
+            handle,
+            key: key.clone(),
+            token,
+            cancel_rx,
+            payload,
+            activations,
+        }) {
+            send_err.0.handle.close();
             waiter_registry().finish_token(&key, token);
             let error = "notification click waiter channel closed".to_string();
             tracing::error!("{error}");
@@ -614,7 +647,8 @@ pub(super) fn submit_notification(
             .unwrap_or(POWERSHELL_FALLBACK_APP_ID)
             .to_string();
 
-        let routed = routed_payload_and_key(content);
+        let routed =
+            waiter_registration(content).and_then(|(key, payload)| payload.map(|p| (key, p)));
         let silent = content.sound == NotificationSound::Silent;
         let xml_str = build_windows_toast_xml(content, routed.is_some(), silent);
 
@@ -806,13 +840,16 @@ fn route_payload(
     payload: &RoutedPayload,
     activations: &NotificationActivations,
 ) -> bool {
-    let json = payload.to_json();
-    route_activation(activations, action, Some(&json))
+    let json = payload.target_json();
+    let key_json = payload.attention_key_json();
+    route_activation(activations, action, Some(&json), key_json.as_deref())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notification::activation::NotificationActivation;
+    use ferryx_notify::{AttentionKey, BannerContent, SystemNoticeKind};
     use notify_rust::CloseReason;
 
     fn nav_target() -> NavigationTarget {
@@ -820,6 +857,13 @@ mod tests {
             host_id: "local".into(),
             backend_session_id: "bk-1".into(),
             workspace_hint: Some("ws".into()),
+        }
+    }
+
+    fn routed_nav(attention_key: Option<AttentionKey>) -> RoutedPayload {
+        RoutedPayload {
+            target: RoutedTarget::Navigation(nav_target()),
+            attention_key,
         }
     }
 
@@ -834,19 +878,65 @@ mod tests {
     #[test]
     fn default_response_routes_canonical_navigation_target() {
         let queue = NotificationActivations::new();
-        let payload = RoutedPayload::Navigation(nav_target());
+        let payload = routed_nav(None);
         assert!(route_response(
             &NotificationResponse::Default,
             &payload,
             &queue
         ));
-        assert_eq!(queue.drain(), vec![nav_target()]);
+        assert_eq!(
+            queue.drain(),
+            vec![NotificationActivation::from(nav_target())]
+        );
+    }
+
+    #[test]
+    fn default_response_preserves_originating_mcp_attention_key() {
+        let queue = NotificationActivations::new();
+        let mcp_key = AttentionKey::System {
+            kind: SystemNoticeKind::Mcp,
+            id: "mcp-1".into(),
+        };
+        let payload = routed_nav(Some(mcp_key.clone()));
+        assert!(route_response(
+            &NotificationResponse::Default,
+            &payload,
+            &queue
+        ));
+        assert_eq!(
+            queue.drain(),
+            vec![NotificationActivation::new(nav_target(), Some(mcp_key))]
+        );
+    }
+
+    #[test]
+    fn waiter_registration_tracks_targetless_tagged_banners_without_action_payload() {
+        let mic_key = AttentionKey::System {
+            kind: SystemNoticeKind::RemoteMicrophone,
+            id: "mic:Air".into(),
+        };
+        let content = NotificationContent::from_banner(
+            &mic_key,
+            &BannerContent {
+                title: "Microphone in use".into(),
+                body: "Air is talking".into(),
+                target: None,
+                prompt_action: None,
+            },
+            true,
+            true,
+        );
+        let (key, payload) =
+            waiter_registration(&content).expect("targetless tagged banner registers waiter");
+        assert_eq!(key, tag_waiter_key(&mic_key.stable_id()));
+        assert!(payload.is_none());
+        assert_eq!(LINUX_WAITER_TTL, std::time::Duration::from_secs(900));
     }
 
     #[test]
     fn default_named_action_routes_the_target() {
         let queue = NotificationActivations::new();
-        let payload = RoutedPayload::Navigation(nav_target());
+        let payload = routed_nav(None);
         assert!(route_response(
             &NotificationResponse::Action(DEFAULT_ACTION_ID.into()),
             &payload,
@@ -858,7 +948,7 @@ mod tests {
     #[test]
     fn close_and_other_actions_do_not_route() {
         let queue = NotificationActivations::new();
-        let payload = RoutedPayload::Navigation(nav_target());
+        let payload = routed_nav(None);
         assert!(!route_response(
             &NotificationResponse::Closed(CloseReason::Dismissed),
             &payload,

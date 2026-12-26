@@ -579,6 +579,16 @@ impl PushStore {
         })
     }
 
+    /// Drops every APNs token owned by `device_id` when the user disables phone alerts while the
+    /// device remains paired. Preserves `seal_keys` and `seal_seqs` so re-enabling alerts with
+    /// the same seal key keeps sequence numbers monotonic with the mobile `SeqLedger`.
+    pub fn unsubscribe_apns_device(&self, device_id: &str) -> Result<(), PushStoreError> {
+        self.mutate_apns(|apns| {
+            apns.retain(|_, stored| stored.device_id != device_id);
+            Ok(())
+        })
+    }
+
     /// Drops every APNs token and E2EE seal state (`seal_keys`, `seal_seqs`) the device owns,
     /// after the device itself was revoked. Apple has no push endpoint to delete, so this row is
     /// the only record that the install is gone.
@@ -626,9 +636,119 @@ impl PushStore {
         Ok(result)
     }
 
-    /// Registers an APNs token for `device_id`. Re-registering the same token refreshes it
-    /// instead of duplicating, and a token owned by another device is refused: a phone must not
-    /// be able to steal another phone's alerts.
+    /// Atomically registers an APNs token for `device_id` (enforcing a single active token per
+    /// device by replacing any prior token owned by `device_id`), applies optional preference
+    /// overrides (preserving existing preferences/loudness across token rotation when omitted),
+    /// and optionally updates the device's E2EE seal key in a single lock acquisition and single
+    /// persist. Rolls back all maps atomically on any storage error.
+    pub fn subscribe_apns_with_options(
+        &self,
+        device_id: &str,
+        token: &str,
+        environment: crate::remote::apns::ApnsEnvironment,
+        needs_input: bool,
+        preferences: Option<&PushPreferences>,
+        seal_key_b64: Option<Option<String>>,
+    ) -> Result<(), PushStoreError> {
+        if !crate::remote::apns::ApnsSubscription::valid_token(token) {
+            return Err(PushStoreError::InvalidEndpoint);
+        }
+        let normalized_seal_key = match seal_key_b64 {
+            Some(Some(ref key)) => {
+                use base64::Engine as _;
+                let decoded = crate::remote::push_seal::decode_key_b64(key)
+                    .map_err(|_| PushStoreError::InvalidEndpoint)?;
+                Some(Some(
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(decoded.as_ref()),
+                ))
+            }
+            Some(None) => Some(None),
+            None => None,
+        };
+
+        let mut apns = self.apns.lock();
+        let muted = self.muted.lock();
+        let mut seal_keys = self.seal_keys.lock();
+        let mut seal_seqs = self.seal_seqs.lock();
+
+        if apns
+            .get(token)
+            .is_some_and(|stored| stored.device_id != device_id)
+        {
+            return Err(PushStoreError::ForeignEndpoint);
+        }
+
+        let prev_apns = apns.clone();
+        let prev_keys = seal_keys.clone();
+        let prev_seqs = seal_seqs.clone();
+
+        let previous = apns.get(token).cloned().or_else(|| {
+            apns.values()
+                .filter(|stored| stored.device_id == device_id)
+                .min_by(|a, b| a.token.cmp(&b.token))
+                .cloned()
+        });
+        apns.retain(|_, stored| stored.device_id != device_id);
+        let mut sub = crate::remote::apns::ApnsSubscription {
+            device_id: device_id.to_string(),
+            token: token.to_string(),
+            environment,
+            needs_input,
+            finished_mode: previous
+                .as_ref()
+                .map(|stored| stored.finished_mode)
+                .unwrap_or_default(),
+            error_enabled: previous.as_ref().is_none_or(|stored| stored.error_enabled),
+            loudness: previous.map(|stored| stored.loudness).unwrap_or_default(),
+        };
+        if let Some(prefs) = preferences {
+            if let Some(needs_input) = prefs.phone_needs_input {
+                sub.needs_input = needs_input;
+            }
+            if let Some(mode) = prefs.phone_finished_mode {
+                sub.finished_mode = mode;
+            }
+            if let Some(error_enabled) = prefs.phone_error_enabled {
+                sub.error_enabled = error_enabled;
+            }
+            if let Some(loudness) = &prefs.phone_loudness {
+                sub.loudness.apply_patch(loudness);
+            }
+        }
+        apns.insert(token.to_string(), sub);
+
+        if let Some(seal_update) = normalized_seal_key {
+            match seal_update {
+                Some(key) => {
+                    let unchanged = seal_keys
+                        .get(device_id)
+                        .is_some_and(|existing| existing == &key);
+                    seal_keys.insert(device_id.to_string(), key);
+                    if !unchanged {
+                        seal_seqs.remove(device_id);
+                    }
+                }
+                None => {
+                    seal_keys.remove(device_id);
+                    seal_seqs.remove(device_id);
+                }
+            }
+        }
+
+        if *apns != prev_apns || *seal_keys != prev_keys || *seal_seqs != prev_seqs {
+            if let Err(error) = self.persist_locked(&apns, &muted, &seal_keys, &seal_seqs) {
+                *apns = prev_apns;
+                *seal_keys = prev_keys;
+                *seal_seqs = prev_seqs;
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Registers an APNs token for `device_id`. Replacing any prior token owned by `device_id`
+    /// keeps a single active token per device, and a token owned by another device is refused: a
+    /// phone must not be able to steal another phone's alerts.
     pub fn subscribe_apns(
         &self,
         device_id: &str,
@@ -636,34 +756,7 @@ impl PushStore {
         environment: crate::remote::apns::ApnsEnvironment,
         needs_input: bool,
     ) -> Result<(), PushStoreError> {
-        if !crate::remote::apns::ApnsSubscription::valid_token(token) {
-            return Err(PushStoreError::InvalidEndpoint);
-        }
-        self.mutate_apns(|apns| {
-            if apns
-                .get(token)
-                .is_some_and(|stored| stored.device_id != device_id)
-            {
-                return Err(PushStoreError::ForeignEndpoint);
-            }
-            let previous = apns.get(token).cloned();
-            apns.insert(
-                token.to_string(),
-                crate::remote::apns::ApnsSubscription {
-                    device_id: device_id.to_string(),
-                    token: token.to_string(),
-                    environment,
-                    needs_input,
-                    finished_mode: previous
-                        .as_ref()
-                        .map(|stored| stored.finished_mode)
-                        .unwrap_or_default(),
-                    error_enabled: previous.as_ref().is_none_or(|stored| stored.error_enabled),
-                    loudness: previous.map(|stored| stored.loudness).unwrap_or_default(),
-                },
-            );
-            Ok(())
-        })
+        self.subscribe_apns_with_options(device_id, token, environment, needs_input, None, None)
     }
 
     /// Drops an APNs token. Only its owner may remove it.
@@ -881,15 +974,22 @@ impl PushService {
     ) -> Result<crate::remote::apns::ApnsPayload, String> {
         let notif = notif.public();
         if let Some(seal_key_b64) = self.store.device_seal_key(&sub.device_id) {
+            let key = crate::remote::push_seal::decode_key_b64(&seal_key_b64)
+                .map_err(|error| format!("invalid push seal key: {error}"))?;
+            let wire_skey = crate::remote::push_seal::opaque_structural_key(&key, structural_key);
             let seq = self.allocate_seal_seq(&sub.device_id).await?;
-            let envelope = seal_payload(
+            let inner = format_agent_push_payload_with_loudness(&notif, loudness)?;
+            let id = uuid::Uuid::new_v4().to_string();
+            let envelope = crate::remote::push_seal::seal_push_envelope(
+                &key,
                 &sub.device_id,
-                &seal_key_b64,
+                &id,
+                &notif.state,
                 seq,
-                &notif,
-                loudness,
-                structural_key,
-            )?;
+                &wire_skey,
+                inner.as_bytes(),
+            )
+            .map_err(|error| format!("push sealing failed: {error}"))?;
             Ok(crate::remote::apns::ApnsPayload::sealed(envelope, loudness))
         } else {
             Ok(crate::remote::apns::ApnsPayload::alert(
@@ -914,6 +1014,7 @@ impl PushService {
         };
         let key = crate::remote::push_seal::decode_key_b64(&seal_key_b64)
             .map_err(|error| format!("invalid push seal key: {error}"))?;
+        let wire_skey = crate::remote::push_seal::opaque_structural_key(&key, structural_key);
         let seq = self.allocate_seal_seq(&sub.device_id).await?;
         let id = uuid::Uuid::new_v4().to_string();
         let envelope = crate::remote::push_seal::seal_push_envelope(
@@ -922,7 +1023,7 @@ impl PushService {
             &id,
             "clear",
             seq,
-            structural_key,
+            &wire_skey,
             br#"{"state":"clear"}"#,
         )
         .map_err(|error| format!("push clear sealing failed: {error}"))?;
@@ -1024,13 +1125,14 @@ pub fn format_sealed_push_payload(
     let id = uuid::Uuid::new_v4().to_string();
     let skey =
         crate::remote::push_seal::structural_key(&notif.state, &notif.agent_id, &notif.state);
+    let wire_skey = crate::remote::push_seal::opaque_structural_key(&key, &skey);
     let envelope = crate::remote::push_seal::seal_push_envelope(
         &key,
         grant,
         &id,
         &notif.state,
         seq,
-        &skey,
+        &wire_skey,
         inner.as_bytes(),
     )
     .map_err(|e| format!("push sealing failed: {e}"))?;

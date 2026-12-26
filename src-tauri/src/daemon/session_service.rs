@@ -1221,12 +1221,15 @@ impl DesktopPresenceState {
 
     pub fn set_legacy_focused(&self, focused: bool) {
         let mut guard = self.inner.write();
+        let privacy_silence = guard
+            .as_ref()
+            .is_some_and(|(existing, _)| existing.privacy_silence);
         let update = crate::daemon::protocol::DesktopPresenceUpdate {
             any_focused: focused,
             active_recently: focused,
             observed_session: None,
             windows: Default::default(),
-            privacy_silence: false,
+            privacy_silence,
         };
         *guard = Some((update, Instant::now()));
     }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Bell,
@@ -11,8 +11,12 @@ import {
 } from "lucide-react";
 
 import { Alert, AlertDescription } from "../ui/alert";
-import type { AlertLoudness, NotificationDiagnostics, NotificationSettings } from "../../lib/attentionTypes";
-import { useNotificationSettings } from "../../lib/notificationSettings";
+import type { AlertLoudness, LoudnessOverrides, NotificationDiagnostics, NotificationSettings } from "../../lib/attentionTypes";
+import {
+  DEFAULT_NOTIFICATION_SETTINGS,
+  normalizeNotificationSettings,
+  useNotificationSettings,
+} from "../../lib/notificationSettings";
 import {
   disablePhoneAlerts,
   enablePhoneAlerts,
@@ -113,6 +117,52 @@ function extractErrorMessage(err: unknown, fallback: string): string {
   return fallback;
 }
 
+const PHONE_ALERT_PREFS_STORAGE_PREFIX = "ferryx.remote.phoneAlertPrefs.";
+
+export type HostPhoneAlertPreferences = Pick<
+  NotificationSettings,
+  "phoneNeedsInput" | "phoneFinishedMode" | "phoneErrorEnabled" | "phoneLoudness"
+>;
+
+export function phoneAlertPrefsStorageKey(hostId: string): string {
+  return `${PHONE_ALERT_PREFS_STORAGE_PREFIX}${hostId}`;
+}
+
+function extractHostPhonePrefs(settings: NotificationSettings): HostPhoneAlertPreferences {
+  return {
+    phoneNeedsInput: settings.phoneNeedsInput,
+    phoneFinishedMode: settings.phoneFinishedMode,
+    phoneErrorEnabled: settings.phoneErrorEnabled,
+    phoneLoudness: { ...settings.phoneLoudness },
+  };
+}
+
+export function readHostPhoneAlertPreferences(
+  hostId: string,
+  fallback: NotificationSettings = DEFAULT_NOTIFICATION_SETTINGS,
+): HostPhoneAlertPreferences {
+  const seed = extractHostPhonePrefs(fallback);
+  if (typeof window === "undefined" || !window.localStorage) return seed;
+  try {
+    const raw = window.localStorage.getItem(phoneAlertPrefsStorageKey(hostId));
+    if (!raw) return seed;
+    const parsed = JSON.parse(raw) as Partial<NotificationSettings> | null;
+    const normalized = normalizeNotificationSettings(parsed, fallback);
+    return extractHostPhonePrefs(normalized);
+  } catch {
+    return seed;
+  }
+}
+
+function writeHostPhoneAlertPreferences(hostId: string, prefs: HostPhoneAlertPreferences): void {
+  if (typeof window === "undefined" || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(phoneAlertPrefsStorageKey(hostId), JSON.stringify(prefs));
+  } catch {
+    // ignore disabled/full storage
+  }
+}
+
 /**
  * Phone alerts for the paired mobile app: registers the device's APNs token and keeps the
  * gateway's copy of the alert preferences in step.
@@ -127,15 +177,30 @@ export function PhoneAlertsSettings({
   showPrivacySilence?: boolean;
 }) {
   const { settings, updateSettings } = useNotificationSettings();
+  const [hostPrefs, setHostPrefs] = useState<HostPhoneAlertPreferences>(() =>
+    readHostPhoneAlertPreferences(hostId, settings),
+  );
+  const hostPrefsRef = useRef(hostPrefs);
+  hostPrefsRef.current = hostPrefs;
+  const committedPrefsRef = useRef(hostPrefs);
+  const hostIdRef = useRef(hostId);
+  hostIdRef.current = hostId;
+  const prefSeqRef = useRef(0);
   const [state, setState] = useState<PhoneAlertState | null>(null);
   const [busy, setBusy] = useState(false);
+  const [prefError, setPrefError] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<TestResult | null>(null);
-  const preferences: PhoneAlertPreferences = {
-    phoneNeedsInput: settings.phoneNeedsInput,
-    phoneFinishedMode: settings.phoneFinishedMode,
-    phoneErrorEnabled: settings.phoneErrorEnabled,
-    phoneLoudness: settings.phoneLoudness,
-  };
+
+  useEffect(() => {
+    const loaded = readHostPhoneAlertPreferences(hostId, settings);
+    hostPrefsRef.current = loaded;
+    committedPrefsRef.current = loaded;
+    setHostPrefs(loaded);
+    setPrefError(null);
+    setTestResult(null);
+    prefSeqRef.current += 1;
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- re-seed per host only when hostId changes
+  }, [hostId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -150,30 +215,70 @@ export function PhoneAlertsSettings({
 
   const handleToggle = async (checked: boolean) => {
     setBusy(true);
+    setPrefError(null);
     setTestResult(null);
     try {
+      const currentPrefs: PhoneAlertPreferences = {
+        phoneNeedsInput: hostPrefsRef.current.phoneNeedsInput,
+        phoneFinishedMode: hostPrefsRef.current.phoneFinishedMode,
+        phoneErrorEnabled: hostPrefsRef.current.phoneErrorEnabled,
+        phoneLoudness: hostPrefsRef.current.phoneLoudness,
+      };
       setState(checked
-        ? await enablePhoneAlerts(request, preferences, hostId)
+        ? await enablePhoneAlerts(request, currentPrefs, hostId)
         : await disablePhoneAlerts(request, hostId));
     } finally {
       setBusy(false);
     }
   };
 
-  const changePreferences = (
-    partial: Pick<
-      Partial<NotificationSettings>,
-      "phoneNeedsInput" | "phoneFinishedMode" | "phoneErrorEnabled" | "phoneLoudness"
-    >,
+  const changePreferences = async (
+    partial: Partial<HostPhoneAlertPreferences>,
     wirePatch?: Partial<PhoneAlertPreferences>,
   ) => {
-    updateSettings(partial);
-    if (enabled) void updatePhoneAlertPreferences(request, { ...preferences, ...partial, ...wirePatch });
+    const next: HostPhoneAlertPreferences = {
+      ...hostPrefsRef.current,
+      ...partial,
+      phoneLoudness:
+        partial.phoneLoudness !== undefined
+          ? { ...partial.phoneLoudness }
+          : { ...hostPrefsRef.current.phoneLoudness },
+    };
+    setPrefError(null);
+    hostPrefsRef.current = next;
+    setHostPrefs(next);
+    if (!enabled) {
+      committedPrefsRef.current = next;
+      writeHostPhoneAlertPreferences(hostId, next);
+      return;
+    }
+    const seq = ++prefSeqRef.current;
+    const targetHostId = hostId;
+    const ok = await updatePhoneAlertPreferences(request, {
+      phoneNeedsInput: next.phoneNeedsInput,
+      phoneFinishedMode: next.phoneFinishedMode,
+      phoneErrorEnabled: next.phoneErrorEnabled,
+      phoneLoudness: next.phoneLoudness,
+      ...wirePatch,
+    });
+    if (prefSeqRef.current !== seq || hostIdRef.current !== targetHostId) return;
+    if (!ok) {
+      const rollback = committedPrefsRef.current;
+      hostPrefsRef.current = rollback;
+      setHostPrefs(rollback);
+      setPrefError("Could not update phone alert preferences. Try again.");
+      return;
+    }
+    committedPrefsRef.current = next;
+    writeHostPhoneAlertPreferences(targetHostId, next);
   };
 
   const changeLoudness = (kind: "decision" | "finished" | "error", value: "default" | AlertLoudness) => {
-    const nextLoudness = { ...settings.phoneLoudness };
-    const wireLoudness: LoudnessOverridesPatch = { ...settings.phoneLoudness };
+    const currentLoudness: LoudnessOverrides = hostPrefsRef.current.phoneLoudness;
+    const nextLoudness: { decision?: AlertLoudness; finished?: AlertLoudness; error?: AlertLoudness } = {
+      ...currentLoudness,
+    };
+    const wireLoudness: LoudnessOverridesPatch = { ...currentLoudness };
     if (value === "default") {
       delete nextLoudness[kind];
       wireLoudness[kind] = null;
@@ -181,7 +286,7 @@ export function PhoneAlertsSettings({
       nextLoudness[kind] = value;
       wireLoudness[kind] = value;
     }
-    changePreferences({ phoneLoudness: nextLoudness }, { phoneLoudness: wireLoudness });
+    void changePreferences({ phoneLoudness: nextLoudness }, { phoneLoudness: wireLoudness });
   };
 
   const handleTest = async () => {
@@ -215,17 +320,22 @@ export function PhoneAlertsSettings({
           <AlertDescription className="text-[13px] leading-normal">{notice}</AlertDescription>
         </Alert>
       ) : null}
+      {prefError ? (
+        <Alert role="alert" variant="destructive" className="my-2" data-testid="phone-alerts-pref-error">
+          <AlertDescription className="text-[13px] leading-normal">{prefError}</AlertDescription>
+        </Alert>
+      ) : null}
       <SettingRow label="Needs input" description="Alert when an agent is waiting for an answer.">
         <Switch
           aria-label="Phone alert when an agent needs input"
-          checked={settings.phoneNeedsInput}
-          onCheckedChange={(checked) => changePreferences({ phoneNeedsInput: checked })}
+          checked={hostPrefs.phoneNeedsInput}
+          onCheckedChange={(checked) => { void changePreferences({ phoneNeedsInput: checked }); }}
         />
       </SettingRow>
       <SettingRow label="Finished" description="Alert when an agent finishes a turn. Long turns are one minute or more.">
         <Select
-          value={settings.phoneFinishedMode}
-          onValueChange={(value) => changePreferences({ phoneFinishedMode: value as PhoneFinishedMode })}
+          value={hostPrefs.phoneFinishedMode}
+          onValueChange={(value) => { void changePreferences({ phoneFinishedMode: value as PhoneFinishedMode }); }}
         >
           <SelectTrigger aria-label="Phone alert when an agent finishes" className="h-8 w-[180px] text-[13px]">
             <SelectValue placeholder="Finished alerts" />
@@ -240,14 +350,14 @@ export function PhoneAlertsSettings({
       <SettingRow label="Errors" description="Alert when an agent stops with an error.">
         <Switch
           aria-label="Phone alert on error"
-          checked={settings.phoneErrorEnabled}
-          onCheckedChange={(checked) => changePreferences({ phoneErrorEnabled: checked })}
+          checked={hostPrefs.phoneErrorEnabled}
+          onCheckedChange={(checked) => { void changePreferences({ phoneErrorEnabled: checked }); }}
         />
       </SettingRow>
       <SettingRow label="Alert Loudness" description="Interruption level overrides for phone push alerts.">
         <div className="flex flex-wrap items-center gap-2">
           <Select
-            value={settings.phoneLoudness.decision ?? "default"}
+            value={hostPrefs.phoneLoudness.decision ?? "default"}
             onValueChange={(val) => changeLoudness("decision", val as "default" | AlertLoudness)}
           >
             <SelectTrigger aria-label="Decision loudness" className="h-8 w-[140px] text-[12px]">
@@ -260,7 +370,7 @@ export function PhoneAlertsSettings({
             </SelectContent>
           </Select>
           <Select
-            value={settings.phoneLoudness.finished ?? "default"}
+            value={hostPrefs.phoneLoudness.finished ?? "default"}
             onValueChange={(val) => changeLoudness("finished", val as "default" | AlertLoudness)}
           >
             <SelectTrigger aria-label="Finished loudness" className="h-8 w-[140px] text-[12px]">
@@ -273,7 +383,7 @@ export function PhoneAlertsSettings({
             </SelectContent>
           </Select>
           <Select
-            value={settings.phoneLoudness.error ?? "default"}
+            value={hostPrefs.phoneLoudness.error ?? "default"}
             onValueChange={(val) => changeLoudness("error", val as "default" | AlertLoudness)}
           >
             <SelectTrigger aria-label="Error loudness" className="h-8 w-[140px] text-[12px]">

@@ -107,8 +107,8 @@ const TAP_URL_PREFIXES: [&str; 4] = [
     "/?panel=chat&thread=",
     "/#/supervisor?session=",
 ];
-/// The hub's link that opens the decision panel without naming a card.
-const PANEL_ONLY_TAP_URL: &str = "/?panel=decision";
+/// The hub's panel-only links that open a panel without naming a specific card.
+const PANEL_ONLY_TAP_URLS: [&str; 2] = ["/?panel=decision", "/?panel=session"];
 const MAX_TAP_URL_LEN: usize = 2048;
 
 /// Accepts only the relative links the hub mints (`push_policy::{decision,session}_deep_link`,
@@ -121,7 +121,7 @@ pub fn validate_tap_url(raw: &str) -> Option<String> {
     if raw.len() > MAX_TAP_URL_LEN {
         return None;
     }
-    if raw == PANEL_ONLY_TAP_URL {
+    if PANEL_ONLY_TAP_URLS.contains(&raw) {
         return Some(raw.to_owned());
     }
     let value = TAP_URL_PREFIXES
@@ -224,6 +224,19 @@ impl PendingTapUrl {
             *slot = Some(url);
         }
     }
+
+    /// Clears the queued cold-launch link if it still equals `url` (used after an early
+    /// `eval_in_main_webview` already queued and dispatched the link on `window`, preventing
+    /// `take_pending_notification_url` from delivering the same tap a second time).
+    fn clear_if_matches(&self, url: &str) {
+        let mut slot = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.as_deref() == Some(url) {
+            *slot = None;
+        }
+    }
 }
 
 static PENDING_TAP: PendingTapUrl = PendingTapUrl::new();
@@ -268,7 +281,9 @@ pub fn deliver_notification_tap(raw: &str) -> TapDelivery {
     match &delivery {
         TapDelivery::Dropped => {}
         TapDelivery::Queued(url) => {
-            let _ = eval_in_main_webview(&native_open_url_script(url, true));
+            if eval_in_main_webview(&native_open_url_script(url, true)) {
+                PENDING_TAP.clear_if_matches(url);
+            }
         }
         TapDelivery::Dispatch(url) => {
             if !eval_in_main_webview(&native_open_url_script(url, false)) {
@@ -437,18 +452,28 @@ where
     let Some(master_key) = load_key(&envelope.grant) else {
         return BackgroundClearDecision::Rejected;
     };
-    let Ok(mut ledger) = crate::push_seal::SeqLedger::load_from_path(ledger_path) else {
-        return BackgroundClearDecision::Rejected;
-    };
-    if crate::push_seal::unseal_with_ledger(&*master_key, envelope, &mut ledger).is_err() {
-        return BackgroundClearDecision::Rejected;
-    }
-    if ledger.save_to_path(ledger_path).is_err() {
+    let verified = crate::push_seal::with_ledger_lock(ledger_path, || {
+        let mut ledger = crate::push_seal::SeqLedger::load_from_path(ledger_path)?;
+        crate::push_seal::unseal_with_ledger(&*master_key, envelope, &mut ledger)?;
+        ledger.save_to_path(ledger_path)?;
+        Ok(())
+    });
+    if verified.is_err() {
         return BackgroundClearDecision::Rejected;
     }
     BackgroundClearDecision::Withdraw {
         structural_key: envelope.structural_key.clone(),
     }
+}
+
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+fn reset_ledger_grant_at_path(ledger_path: &std::path::Path, grant: &str) -> Result<(), String> {
+    crate::push_seal::with_ledger_lock(ledger_path, || {
+        let mut ledger = crate::push_seal::SeqLedger::load_from_path(ledger_path)?;
+        ledger.reset_grant(grant);
+        ledger.save_to_path(ledger_path)
+    })
+    .map_err(|e| e.to_string())
 }
 
 /// Returns true when a delivered notification matches `structural_key` via either its
@@ -509,6 +534,38 @@ pub async fn cmd_mobile_ensure_push_seal_key(grant: String) -> Result<String, St
     tauri::async_runtime::spawn_blocking(move || crate::push_seal::ensure_push_seal_key(&grant))
         .await
         .map_err(|error| format!("push seal key worker failed: {error}"))?
+}
+
+/// Resets the persisted replay-protection sequence ledger for `grant` (called after key
+/// rotation or device re-pair so fresh `seq = 1` envelopes are accepted).
+#[tauri::command]
+pub async fn cmd_mobile_reset_push_seq_ledger(grant: String) -> Result<(), String> {
+    let grant = crate::push_seal::validate_grant(&grant)?;
+    #[cfg(target_os = "ios")]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            // SAFETY: queries Foundation's shared App Group container URL.
+            let Some(ledger_path) = (unsafe { ios::shared_ledger_path() }) else {
+                return Err("shared App Group container unavailable".to_string());
+            };
+            reset_ledger_grant_at_path(&ledger_path, &grant)
+        })
+        .await
+        .map_err(|error| format!("push seq ledger reset worker failed: {error}"))?
+    }
+    #[cfg(target_os = "android")]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            crate::push_seal::reset_push_seq_ledger(&grant)
+        })
+        .await
+        .map_err(|error| format!("push seq ledger reset worker failed: {error}"))?
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        let _ = grant;
+        Ok(())
+    }
 }
 
 /// Asks for alert permission, registers with APNs, and returns the registered token and the
@@ -945,7 +1002,7 @@ mod ios {
         super::parse_raw_envelope(super::RawEnvelopePayload::JsonBytes(&bytes))
     }
 
-    unsafe fn shared_ledger_path() -> Option<std::path::PathBuf> {
+    pub(super) unsafe fn shared_ledger_path() -> Option<std::path::PathBuf> {
         let fm_class = AnyClass::get(c"NSFileManager")?;
         let fm: Option<objc2::rc::Retained<AnyObject>> = objc2::msg_send![fm_class, defaultManager];
         let fm = fm?;
@@ -973,8 +1030,8 @@ mod ios {
         use core_foundation::string::CFString;
         use security_framework_sys::base::{errSecSuccess, CFStringRef};
         use security_framework_sys::item::{
-            kSecAttrAccount, kSecAttrService, kSecClass, kSecClassGenericPassword, kSecMatchLimit,
-            kSecMatchLimitOne, kSecReturnData,
+            kSecAttrAccessGroup, kSecAttrAccount, kSecAttrService, kSecClass,
+            kSecClassGenericPassword, kSecMatchLimit, kSecMatchLimitOne, kSecReturnData,
         };
         use security_framework_sys::keychain_item::SecItemCopyMatching;
 
@@ -983,7 +1040,7 @@ mod ios {
             unsafe { CFString::wrap_under_get_rule(constant) }
         }
 
-        let pairs: Vec<(CFString, CFType)> = vec![
+        let mut pairs: Vec<(CFString, CFType)> = vec![
             (
                 cf_key(unsafe { kSecClass }),
                 cf_key(unsafe { kSecClassGenericPassword }).as_CFType(),
@@ -1005,6 +1062,12 @@ mod ios {
                 cf_key(unsafe { kSecMatchLimitOne }).as_CFType(),
             ),
         ];
+        if let Some(access_group) = crate::push_seal::ios_keychain_access_group() {
+            pairs.push((
+                cf_key(unsafe { kSecAttrAccessGroup }),
+                CFString::new(&access_group).as_CFType(),
+            ));
+        }
         let query = CFDictionary::from_CFType_pairs(&pairs);
         let mut result: CFTypeRef = std::ptr::null();
         // SAFETY: valid CFDictionary query and out-pointer.
@@ -1077,15 +1140,21 @@ mod ios {
         matching
     }
 
+    struct SendCompletionBlock(block2::RcBlock<dyn Fn(usize)>);
+    // SAFETY: Objective-C heap-copied blocks (`Block::copy`) are atomically reference-counted and
+    // safe to transport back to the main thread where UIKit requires `fetchCompletionHandler` to
+    // be invoked.
+    unsafe impl Send for SendCompletionBlock {}
+
     unsafe fn withdraw_delivered_notifications(
         structural_key: String,
         completion: block2::RcBlock<dyn Fn(usize)>,
     ) {
         use objc2_user_notifications::UNUserNotificationCenter;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex, PoisonError};
 
         let center = UNUserNotificationCenter::currentNotificationCenter();
-        let finished = AtomicBool::new(false);
+        let completion_slot = Arc::new(Mutex::new(Some(SendCompletionBlock(completion))));
         let handler = block2::RcBlock::new(move |delivered: *mut AnyObject| {
             // SAFETY: UNUserNotificationCenter invokes this callback with a live
             // NSArray<UNNotification *> (or nil).
@@ -1095,8 +1164,27 @@ mod ios {
                 let center = UNUserNotificationCenter::currentNotificationCenter();
                 center.removeDeliveredNotificationsWithIdentifiers(&array);
             }
-            if !finished.swap(true, Ordering::AcqRel) {
-                completion.call((super::BG_FETCH_NEW_DATA,));
+            let slot = Arc::clone(&completion_slot);
+            let dispatched = super::APP
+                .get()
+                .and_then(|app| {
+                    let main_slot = Arc::clone(&slot);
+                    app.run_on_main_thread(move || {
+                        if let Some(block) = main_slot
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .take()
+                        {
+                            block.0.call((super::BG_FETCH_NEW_DATA,));
+                        }
+                    })
+                    .ok()
+                })
+                .is_some();
+            if !dispatched {
+                if let Some(block) = slot.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                    block.0.call((super::BG_FETCH_NEW_DATA,));
+                }
             }
         });
         let _: () = objc2::msg_send![
@@ -1583,6 +1671,7 @@ mod tests {
             "/?panel=session&session=mac%3As1",
             "/#/supervisor?session=mac%3As1",
             "/?panel=decision",
+            "/?panel=session",
             "/?panel=chat&thread=thr-123",
             "/?panel=chat&thread=thr-0b8f6c2e-4d1a-4f7e-9c3b-5a2d7e1f8c90",
             "/?panel=chat&thread=thr+a%2Fb",
@@ -1641,6 +1730,45 @@ mod tests {
             Some(first),
             "an undeliverable tap is kept"
         );
+    }
+
+    #[test]
+    fn cold_launch_clear_if_matches_dedupes_without_clobbering_newer_tap() {
+        let pending = PendingTapUrl::new();
+        let first = "/?panel=decision&session=mac%3As1";
+        let newer = "/?panel=session&session=mac%3As2";
+
+        assert_eq!(pending.offer(first), TapDelivery::Queued(first.into()));
+        pending.clear_if_matches(newer);
+        assert_eq!(
+            pending.slot.lock().unwrap().as_deref(),
+            Some(first),
+            "non-matching url must not clear a newer queued tap"
+        );
+        pending.clear_if_matches(first);
+        assert_eq!(
+            pending.take(),
+            None,
+            "matching early-dispatched cold-launch tap is not returned a second time"
+        );
+    }
+
+    #[test]
+    fn reset_ledger_grant_at_path_clears_only_target_grant_under_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger_path = shared_ledger_path_in(dir.path());
+        let mut ledger = crate::push_seal::SeqLedger::new();
+        ledger.record("dev-grant-01", 43, "id-43");
+        ledger.record("dev-grant-02", 9, "id-9");
+        ledger.save_to_path(&ledger_path).unwrap();
+
+        reset_ledger_grant_at_path(&ledger_path, "dev-grant-01").unwrap();
+        assert!(crate::push_seal::ledger_lock_path(&ledger_path).exists());
+
+        let reloaded = crate::push_seal::SeqLedger::load_from_path(&ledger_path).unwrap();
+        assert_eq!(reloaded.floor("dev-grant-01"), 0);
+        assert!(reloaded.check("dev-grant-01", 1, "id-1").is_ok());
+        assert_eq!(reloaded.floor("dev-grant-02"), 9);
     }
 
     #[test]

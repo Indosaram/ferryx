@@ -197,11 +197,12 @@ pub fn classify_attention_edge(frame: &Value) -> Option<AttentionEdge> {
         .to_owned();
     let errored = axes.demand == AttentionDemand::Error
         || session.get("outcome").and_then(Value::as_str) == Some("error");
-    let kind = if errored {
+    let kind = if axes.read != AttentionRead::Unread {
+        return None;
+    } else if errored {
         AlertKind::Error
     } else if axes.demand == AttentionDemand::None
         && axes.completion == AttentionCompletion::Reported
-        && axes.read == AttentionRead::Unread
     {
         AlertKind::Finished
     } else {
@@ -623,6 +624,127 @@ mod tests {
         assert_eq!(
             classify_frame(&serde_json::json!({ "type": "panel.sessionRemoved" })),
             PanelFrame::Ignore
+        );
+    }
+
+    #[test]
+    fn errored_session_with_read_axes_yields_no_attention_edge() {
+        let error_demand_read = serde_json::json!({
+            "type": "panel.session",
+            "sessionRef": "mac:s1",
+            "session": {
+                "sessionRef": "mac:s1",
+                "episodeId": "err:1",
+                "attention": {
+                    "axes": {
+                        "demand": "error",
+                        "activity": "stopped",
+                        "completion": "none",
+                        "read": "read",
+                        "ownership": "owner"
+                    },
+                    "group": "seen"
+                }
+            }
+        });
+        assert_eq!(classify_attention_edge(&error_demand_read), None);
+
+        let error_outcome_read = serde_json::json!({
+            "type": "panel.session",
+            "sessionRef": "mac:s1",
+            "session": {
+                "sessionRef": "mac:s1",
+                "episodeId": "err:2",
+                "outcome": "error",
+                "attention": {
+                    "axes": {
+                        "demand": "none",
+                        "activity": "stopped",
+                        "completion": "reported",
+                        "read": "read",
+                        "ownership": "owner"
+                    },
+                    "group": "seen"
+                }
+            }
+        });
+        assert_eq!(classify_attention_edge(&error_outcome_read), None);
+
+        let error_unread = serde_json::json!({
+            "type": "panel.session",
+            "sessionRef": "mac:s1",
+            "session": {
+                "sessionRef": "mac:s1",
+                "episodeId": "err:3",
+                "outcome": "error",
+                "attention": {
+                    "axes": {
+                        "demand": "error",
+                        "activity": "stopped",
+                        "completion": "none",
+                        "read": "unread",
+                        "ownership": "owner"
+                    },
+                    "group": "needsYou"
+                }
+            }
+        });
+        assert_eq!(
+            classify_attention_edge(&error_unread),
+            Some(AttentionEdge {
+                session_ref: "mac:s1".to_owned(),
+                episode_id: "err:3".to_owned(),
+                kind: AlertKind::Error,
+                turn_duration_ms: None,
+            })
+        );
+    }
+
+    #[test]
+    fn classify_attention_edge_reads_turn_duration_ms_from_fleet_session() {
+        use crate::fleet::{merge_sessions, InventoryEntry};
+
+        let labels = HashMap::from([("mac".to_owned(), "This Mac".to_owned())]);
+        let entries = [InventoryEntry {
+            host_id: "mac".to_owned(),
+            sessions: vec![serde_json::json!({
+                "sessionId": "s1",
+                "title": "Done",
+                "cwd": "/work/ferryx",
+                "agent": "claude",
+                "state": "idle",
+                "stateSource": "provider",
+                "episodeId": "done:42",
+                "outcome": "done",
+                "turnDurationMs": 75_000,
+                "attention": {
+                    "axes": {
+                        "demand": "none",
+                        "activity": "stopped",
+                        "completion": "reported",
+                        "read": "unread",
+                        "ownership": "owner"
+                    },
+                    "group": "unread"
+                }
+            })],
+            error: None,
+            stale: false,
+        }];
+        let session = merge_sessions(&labels, &entries, 1_000).remove(0);
+        let frame = serde_json::json!({
+            "type": "panel.session",
+            "sessionRef": session.session_ref.as_str(),
+            "session": session,
+        });
+        assert_eq!(
+            classify_attention_edge(&frame),
+            Some(AttentionEdge {
+                session_ref: "mac:s1".to_owned(),
+                episode_id: "done:42".to_owned(),
+                kind: AlertKind::Finished,
+                turn_duration_ms: Some(75_000),
+            })
         );
     }
 }

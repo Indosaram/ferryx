@@ -288,6 +288,10 @@ pub struct NotificationContent {
     /// Stable injective tag (`AttentionKey::stable_id()`) for OS banner replacement & withdrawal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stable_tag: Option<String>,
+    /// Originating [`ferryx_notify::AttentionKey`] carried through OS payloads so clicks
+    /// acknowledge the exact item that raised the banner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_key: Option<ferryx_notify::AttentionKey>,
     /// Whether the OS banner presents visibly when Ferryx is frontmost (Decision 1-A).
     #[serde(default)]
     pub present_in_foreground: bool,
@@ -317,6 +321,7 @@ impl NotificationContent {
             target: None,
             navigation_target: banner.target.clone(),
             stable_tag: Some(key.stable_id()),
+            attention_key: Some(key.clone()),
             present_in_foreground,
         }
     }
@@ -686,6 +691,7 @@ pub fn format_notification(request: &DispatchNotificationRequest) -> Notificatio
         target: request.target.clone(),
         navigation_target: None,
         stable_tag: None,
+        attention_key: None,
         present_in_foreground: matches!(
             request.source,
             NotificationSource::Test | NotificationSource::RemoteMicrophone

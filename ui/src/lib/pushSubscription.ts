@@ -51,6 +51,31 @@ export function forgetPhoneAlerts(hostId: string): void {
   localStorage.removeItem(remotePhoneAlertsStorageKey(hostId));
 }
 
+const REMOTE_PUSH_GRANT_PREFIX = "ferryx.remote.pushGrant.";
+
+/** Per-host cached push grant (`ferryx.remote.pushGrant.<hostId>`) so re-enable can send `sealKeyB64` atomically. */
+export function remotePushGrantStorageKey(hostId: string): string {
+  return `${REMOTE_PUSH_GRANT_PREFIX}${hostId}`;
+}
+
+function readCachedPushGrant(hostId: string): string | null {
+  try {
+    const raw = localStorage.getItem(remotePushGrantStorageKey(hostId));
+    const trimmed = raw?.trim() ?? "";
+    return trimmed.length > 0 ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedPushGrant(hostId: string, grant: string): void {
+  try {
+    localStorage.setItem(remotePushGrantStorageKey(hostId), grant);
+  } catch {
+    // ignore disabled/full storage
+  }
+}
+
 /** Ensures a 32-byte per-grant E2EE seal key in native mobile storage and returns base64url. */
 export async function ensureMobilePushSealKey(grant: string): Promise<string | null> {
   if (!isTauri()) return null;
@@ -69,6 +94,18 @@ export async function ensureMobilePushSealKey(grant: string): Promise<string | n
   return null;
 }
 
+/** Clears the mobile replay-sequence ledger entry for `grant` (best-effort in mobile Tauri runtime). */
+export async function resetMobilePushSeqLedger(grant: string): Promise<void> {
+  if (!isTauri() || !isMobileCompanion()) return;
+  const trimmedGrant = grant.trim();
+  if (!trimmedGrant) return;
+  try {
+    await invoke<void>("cmd_mobile_reset_push_seq_ledger", { grant: trimmedGrant });
+  } catch {
+    // Best-effort: older native builds may not expose this command yet.
+  }
+}
+
 /** The "Phone alerts" tap: asks for permission (only here) and registers the APNs token. */
 export async function enablePhoneAlerts(
   request: PushRequest,
@@ -83,15 +120,36 @@ export async function enablePhoneAlerts(
     return "error";
   }
   if (!registration?.token) return "error";
+
+  const cachedGrant = readCachedPushGrant(hostId);
+  let prefetchedSealKeyB64: string | null = null;
+  if (cachedGrant !== null) {
+    try {
+      prefetchedSealKeyB64 = await ensureMobilePushSealKey(cachedGrant);
+    } catch {
+      return "error";
+    }
+    if (!prefetchedSealKeyB64) return "error";
+  }
+
+  let apnsRegistered = false;
+  const rollbackApns = async () => {
+    if (!apnsRegistered) return;
+    apnsRegistered = false;
+    await request("/api/v1/push/apns/unsubscribe", { method: "POST" }).catch(() => {});
+  };
+
   try {
     // `sandbox` must match the environment the token was minted for: a development build's
     // token only exists on the APNs sandbox, and posting it to production answers
     // `BadDeviceToken`, which the gateway treats as dead and drops.
-    const res = await request(
-      "/api/v1/push/apns",
-      jsonPost({ token: registration.token, sandbox: registration.sandbox, ...preferences }),
-    );
+    const apnsBody = prefetchedSealKeyB64 !== null
+      ? { token: registration.token, sandbox: registration.sandbox, ...preferences, sealKeyB64: prefetchedSealKeyB64 }
+      : { token: registration.token, sandbox: registration.sandbox, ...preferences };
+    const res = await request("/api/v1/push/apns", jsonPost(apnsBody));
     if (!res.ok) return "error";
+    apnsRegistered = true;
+
     const rawBody = await res.text().catch(() => "");
     let grant: string | null = null;
     if (rawBody.trim().length > 0) {
@@ -105,14 +163,29 @@ export async function enablePhoneAlerts(
       }
     }
     if (grant !== null) {
-      const sealKeyB64 = await ensureMobilePushSealKey(grant);
-      if (!sealKeyB64) return "error";
-      const sealRes = await request("/api/v1/push/seal-key", jsonPost({ sealKeyB64 }));
-      if (!sealRes.ok) return "error";
+      const sentMatchingSealKeyAtomically =
+        cachedGrant !== null && grant === cachedGrant && prefetchedSealKeyB64 !== null;
+      if (!sentMatchingSealKeyAtomically) {
+        const sealKeyB64 = await ensureMobilePushSealKey(grant);
+        if (!sealKeyB64) {
+          await rollbackApns();
+          return "error";
+        }
+        const sealRes = await request("/api/v1/push/seal-key", jsonPost({ sealKeyB64 }));
+        if (!sealRes.ok) {
+          await rollbackApns();
+          return "error";
+        }
+        writeCachedPushGrant(hostId, grant);
+        await resetMobilePushSeqLedger(grant);
+      } else {
+        writeCachedPushGrant(hostId, grant);
+      }
     }
     localStorage.setItem(remotePhoneAlertsStorageKey(hostId), "1");
     return "enabled";
   } catch {
+    await rollbackApns();
     return "error";
   }
 }

@@ -180,6 +180,18 @@ impl AttentionStatus {
     }
 }
 
+/// Atomic initial triage state supplied on `AttentionInput::SessionState` so cold-restored
+/// settled or snoozed episodes never enter `Active` or flash the dock badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InitialTriage {
+    Settled,
+    #[serde(rename_all = "camelCase")]
+    Snoozed {
+        until_ms: u64,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum NavigationTarget {

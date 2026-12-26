@@ -13,6 +13,7 @@ import UserNotifications
 final class NotificationService: UNNotificationServiceExtension {
     private var contentHandler: ((UNNotificationContent) -> Void)?
     private var bestAttemptContent: UNMutableNotificationContent?
+    private var isClearEnvelope = false
 
     override func didReceive(
         _ request: UNNotificationRequest,
@@ -22,35 +23,45 @@ final class NotificationService: UNNotificationServiceExtension {
         let mutable = (request.content.mutableCopy() as? UNMutableNotificationContent)
             ?? UNMutableNotificationContent()
         self.bestAttemptContent = mutable
+        self.isClearEnvelope = false
 
-        guard
-            let envelope = extractEnvelope(from: request.content.userInfo),
-            let sealKey = loadSealKeyFromKeychain(grant: envelope.grant),
-            let ledgerURL = sharedLedgerURL()
-        else {
+        guard let envelope = extractEnvelope(from: request.content.userInfo) else {
             applyScrubbedFallback(to: mutable)
             contentHandler(mutable)
             return
         }
 
-        do {
-            var ledger = try SeqLedger.load(from: ledgerURL)
-            let plaintext = try SealedPush.unsealWithLedger(
-                masterKey: sealKey,
-                envelope: envelope,
-                ledger: &ledger
-            )
-            try ledger.save(to: ledgerURL)
+        let isClear = envelope.kind == "clear"
+        self.isClearEnvelope = isClear
 
-            if envelope.kind == "clear" {
+        guard
+            let sealKey = loadSealKeyFromKeychain(grant: envelope.grant),
+            let ledgerURL = sharedLedgerURL()
+        else {
+            if isClear {
+                suppressClearContent(mutable)
+            } else {
+                applyScrubbedFallback(to: mutable)
+            }
+            contentHandler(mutable)
+            return
+        }
+
+        do {
+            let plaintext = try SeqLedger.withFileLock(for: ledgerURL) {
+                var ledger = try SeqLedger.load(from: ledgerURL)
+                let decrypted = try SealedPush.unsealWithLedger(
+                    masterKey: sealKey,
+                    envelope: envelope,
+                    ledger: &ledger
+                )
+                try ledger.save(to: ledgerURL)
+                return decrypted
+            }
+
+            if isClear {
                 withdrawDeliveredNotifications(matching: envelope.structural_key) {
-                    mutable.title = ""
-                    mutable.body = ""
-                    mutable.sound = nil
-                    mutable.badge = nil
-                    if #available(iOS 15.0, macOS 12.0, *) {
-                        mutable.interruptionLevel = .passive
-                    }
+                    self.suppressClearContent(mutable)
                     contentHandler(mutable)
                 }
                 return
@@ -70,15 +81,34 @@ final class NotificationService: UNNotificationServiceExtension {
             applyLoudness(payload?.loudness, to: mutable)
             contentHandler(mutable)
         } catch {
-            applyScrubbedFallback(to: mutable)
+            if isClear {
+                suppressClearContent(mutable)
+            } else {
+                applyScrubbedFallback(to: mutable)
+            }
             contentHandler(mutable)
         }
     }
 
     override func serviceExtensionTimeWillExpire() {
         guard let handler = contentHandler, let content = bestAttemptContent else { return }
-        applyScrubbedFallback(to: content)
+        if isClearEnvelope {
+            suppressClearContent(content)
+        } else {
+            applyScrubbedFallback(to: content)
+        }
         handler(content)
+    }
+
+    private func suppressClearContent(_ content: UNMutableNotificationContent) {
+        content.title = ""
+        content.body = ""
+        content.subtitle = ""
+        content.sound = nil
+        content.badge = nil
+        if #available(iOS 15.0, macOS 12.0, *) {
+            content.interruptionLevel = .passive
+        }
     }
 
     private func applyScrubbedFallback(to content: UNMutableNotificationContent) {
@@ -155,13 +185,19 @@ final class NotificationService: UNNotificationServiceExtension {
 
     private func loadKeychainItem(account: String) -> Data? {
         #if canImport(Security)
-        let query: [String: Any] = [
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: FerryxSharedConstants.keychainService,
             kSecAttrAccount as String: account,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
+        let rawPrefix = Bundle.main.object(
+            forInfoDictionaryKey: FerryxSharedConstants.infoPlistAppIdentifierPrefixKey
+        ) as? String
+        if let accessGroup = FerryxSharedConstants.resolveKeychainAccessGroup(appIdentifierPrefix: rawPrefix) {
+            query[kSecAttrAccessGroup as String] = accessGroup
+        }
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         guard status == errSecSuccess, let data = result as? Data, data.count == SealedPush.keyLength else {
@@ -174,6 +210,10 @@ final class NotificationService: UNNotificationServiceExtension {
     }
 
     private func withdrawDeliveredNotifications(matching structuralKey: String, completion: @escaping () -> Void) {
+        guard nonEmpty(structuralKey) != nil else {
+            completion()
+            return
+        }
         let center = UNUserNotificationCenter.current()
         center.getDeliveredNotifications { delivered in
             let ids = delivered

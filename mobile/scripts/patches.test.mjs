@@ -13,11 +13,16 @@ import {
   patchTheme,
 } from "./android-patches.mjs";
 import {
+  INFO_PLIST_APP_IDENTIFIER_PREFIX_KEY,
+  IOS_EXTENSION_TARGETS,
+  KEYCHAIN_ACCESS_GROUP,
+  PUSH_SEAL_KEYCHAIN_ACCESS_GROUP,
   patchCarPlayEntitlements,
   patchCarPlayFrameworks,
   patchCarPlayInfoPlist,
   patchCarPlayProjectYml,
   patchEntitlements,
+  patchExtensionsProjectYml,
   patchInfoPlist,
   patchLaunchScreen,
   patchLocalNetworkingInfoPlist,
@@ -393,6 +398,9 @@ describe("ios patches", () => {
     expect(patched).toMatch(/<key>NSSupportsLiveActivities<\/key>\n\t<true\/>/);
     expect(patched).toMatch(/<key>UIBackgroundModes<\/key>\n\t<array>\n\t\t<string>remote-notification<\/string>\n\t<\/array>/);
     expect(patched).toContain("<string>ferryx</string>");
+    expect(patched).toMatch(
+      new RegExp(`<key>${INFO_PLIST_APP_IDENTIFIER_PREFIX_KEY}</key>\\n\\t<string>\\$\\(AppIdentifierPrefix\\)</string>`),
+    );
     expect(patchInfoPlist(patched)).toBe(patched);
     const existing = plist.replace("</dict>", "\t<key>ITSAppUsesNonExemptEncryption</key>\n\t<true/>\n</dict>");
     expect(patchInfoPlist(existing)).toMatch(/<key>ITSAppUsesNonExemptEncryption<\/key>\n\t<false\/>/);
@@ -499,8 +507,71 @@ describe("ios patches", () => {
     expect(patched).not.toContain("<dict/>");
     expect(patched).toMatch(/<dict>\n\t<key>aps-environment<\/key>\n\t<string>development<\/string>\n/);
     expect(patched).toContain("<string>group.com.ferryx.mobile</string>");
-    expect(patched).toContain("<string>$(AppIdentifierPrefix)com.ferryx.mobile</string>");
+    expect(patched).toContain(`<string>${KEYCHAIN_ACCESS_GROUP}</string>`);
+    expect(patched).toContain(`<string>${PUSH_SEAL_KEYCHAIN_ACCESS_GROUP}</string>`);
+    expect(patched.indexOf(`<string>${KEYCHAIN_ACCESS_GROUP}</string>`)).toBeLessThan(
+      patched.indexOf(`<string>${PUSH_SEAL_KEYCHAIN_ACCESS_GROUP}</string>`),
+    );
     expect(patchEntitlements(patched)).toBe(patched);
+  });
+
+  test("entitlements merges dedicated push-seal keychain group after the private default group", () => {
+    const existing = `<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0">\n<dict>\n\t<key>aps-environment</key>\n\t<string>development</string>\n\t<key>com.apple.security.application-groups</key>\n\t<array>\n\t\t<string>group.com.ferryx.mobile</string>\n\t</array>\n\t<key>keychain-access-groups</key>\n\t<array>\n\t\t<string>${KEYCHAIN_ACCESS_GROUP}</string>\n\t</array>\n</dict>\n</plist>\n`;
+    const merged = patchEntitlements(existing);
+    expect(merged.match(/<key>keychain-access-groups<\/key>/g)).toHaveLength(1);
+    expect(merged).toMatch(
+      /<key>keychain-access-groups<\/key>\n\t<array>\n\t\t<string>\$\(AppIdentifierPrefix\)com\.ferryx\.mobile<\/string>\n\t\t<string>\$\(AppIdentifierPrefix\)com\.ferryx\.mobile\.push-seal<\/string>\n\t<\/array>/,
+    );
+    expect(patchEntitlements(merged)).toBe(merged);
+  });
+
+  test("FerryxNotify extension entitlements isolate push-seal keychain group and Info.plist exports AppIdentifierPrefix", () => {
+    const notifyEnt = readFileSync(
+      new URL("../ios-templates/extensions/notify/FerryxNotify.entitlements", import.meta.url),
+      "utf8",
+    );
+    expect(notifyEnt).toContain(`<string>${PUSH_SEAL_KEYCHAIN_ACCESS_GROUP}</string>`);
+    expect(notifyEnt).not.toContain(`<string>${KEYCHAIN_ACCESS_GROUP}</string>`);
+
+    const notifyPlist = readFileSync(
+      new URL("../ios-templates/extensions/notify/Info.plist", import.meta.url),
+      "utf8",
+    );
+    expect(notifyPlist).toMatch(
+      new RegExp(`<key>${INFO_PLIST_APP_IDENTIFIER_PREFIX_KEY}</key>\\s*<string>\\$\\(AppIdentifierPrefix\\)</string>`),
+    );
+  });
+
+  test("extension targets inherit team, version settings, and setting group app idempotently", () => {
+    const concreteYml = yml
+      .replace("{{apple.bundle-version-short}}", "2.1.0")
+      .replace("{{apple.bundle-version}}", "42");
+    const withTeam = patchExtensionsProjectYml(patchProjectYml(concreteYml, "TEAM123456"));
+    expect(patchExtensionsProjectYml(patchProjectYml(withTeam, "TEAM123456"))).toBe(withTeam);
+
+    for (const ext of IOS_EXTENSION_TARGETS) {
+      const targetStart = withTeam.indexOf(`  ${ext.name}:\n`);
+      expect(targetStart).toBeGreaterThan(0);
+      const block = withTeam.slice(targetStart, targetStart + 600);
+      expect(block).toContain(`        PRODUCT_NAME: ${ext.name}\n`);
+      expect(block).toContain(`        PRODUCT_BUNDLE_IDENTIFIER: ${ext.bundleId}\n`);
+      expect(block).toContain("        DEVELOPMENT_TEAM: TEAM123456\n");
+      expect(block).toContain('        MARKETING_VERSION: "2.1.0"\n');
+      expect(block).toContain('        CURRENT_PROJECT_VERSION: "42"\n');
+      expect(block).toContain("        SKIP_INSTALL: true\n");
+      expect(block).toContain("      groups: [app]\n");
+    }
+
+    // Changing team rewrites all extension targets without duplicating them.
+    const switched = patchExtensionsProjectYml(patchProjectYml(withTeam, "BBBBBBBBBB"));
+    expect(switched).not.toContain("TEAM123456");
+    expect(switched.match(/DEVELOPMENT_TEAM: BBBBBBBBBB\n/g)).toHaveLength(1 + IOS_EXTENSION_TARGETS.length);
+
+    // Without a team, extensions omit DEVELOPMENT_TEAM cleanly.
+    const noTeam = patchExtensionsProjectYml(patchProjectYml(concreteYml, undefined));
+    expect(noTeam).not.toContain("DEVELOPMENT_TEAM: undefined");
+    expect(noTeam).toContain('        MARKETING_VERSION: "2.1.0"\n');
+    expect(noTeam).toContain("      groups: [app]\n");
   });
 });
 

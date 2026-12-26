@@ -34,10 +34,13 @@ mod tests {
         assert!(bridge.contains(&format!("\"{DEEP_LINK_EXTRA}\"")));
         assert!(bridge.contains("external fun nativeOnTap(url: String)"));
         assert!(bridge.contains("fun ensurePushSealKey(context: Context, grant: String, candidateKeyB64: String): String"));
+        assert!(bridge.contains("fun loadPushSealKey(context: Context, grant: String): ByteArray?"));
+        assert!(bridge.contains("fun resetPushSeqLedger(context: Context, grant: String)"));
+        assert!(bridge.contains("PushPayloadDecoder.sealKeyPrefKey"));
 
         let fcm = include_str!("../../android-templates/FerryxMessagingService.kt");
         assert!(fcm.contains("NotificationTapBridge.DEEP_LINK_EXTRA"));
-        assert!(fcm.contains("PushPayloadDecoder.sealKeyPrefKey"));
+        assert!(fcm.contains("NotificationTapBridge.loadPushSealKey"));
         assert!(fcm.contains("PushPayloadDecoder.resolveDeepLink"));
     }
 
@@ -54,7 +57,11 @@ mod tests {
             "/?panel=chat&thread=thr-123&next=https://evil.test",
             "/?panel=chat&thread=",
         ] {
-            assert_eq!(deliver_notification_tap(hostile), TapDelivery::Dropped, "{hostile}");
+            assert_eq!(
+                deliver_notification_tap(hostile),
+                TapDelivery::Dropped,
+                "{hostile}"
+            );
         }
     }
 }

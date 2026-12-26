@@ -822,6 +822,7 @@ fn macos_submits_through_user_notifications_not_the_legacy_bridge() {
         target: None,
         navigation_target: None,
         stable_tag: None,
+        attention_key: None,
         present_in_foreground: false,
     };
 

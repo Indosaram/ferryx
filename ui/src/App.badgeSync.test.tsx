@@ -185,6 +185,8 @@ const { emptyPanelSnapshot } = await import("./lib/supervisorPanel/emptySnapshot
 const { resetSessionStatusStoreForTests } = await import("./lib/sessionStatusStore");
 const { resetAttentionStoreForTests } = await import("./lib/attentionStore");
 const { resetPairedSessionOwnersForTest } = await import("./lib/pairedSessionOwners");
+const { setMailUnreadCount } = await import("./mail/unreadStore");
+const { setMailTransport } = await import("./mail/shellTransport");
 
 type WorkspaceState = import("./state/workspaceStore").WorkspaceState;
 
@@ -279,6 +281,11 @@ function readCollapsedSupervisorBadgeCount(): number {
   return badge ? Number(badge.textContent ?? "0") : 0;
 }
 
+function readMailBadgeCount(): number {
+  const badge = screen.queryByTestId("activity-mode-mail-badge");
+  return badge ? Number(badge.textContent ?? "0") : 0;
+}
+
 describe("App badge synchronization from Rust AttentionSnapshot", () => {
   let storeState: WorkspaceState;
 
@@ -336,6 +343,8 @@ describe("App badge synchronization from Rust AttentionSnapshot", () => {
     localStorage.clear();
     resetAttentionStoreForTests();
     resetSessionStatusStoreForTests();
+    setMailUnreadCount(0);
+    setMailTransport(null);
     native.panelHandlers.length = 0;
     native.snapshotHandlers.length = 0;
     vi.clearAllMocks();
@@ -373,6 +382,8 @@ describe("App badge synchronization from Rust AttentionSnapshot", () => {
     resetPairedSessionOwnersForTest();
     resetAttentionStoreForTests();
     resetSessionStatusStoreForTests();
+    setMailUnreadCount(0);
+    setMailTransport(null);
   });
 
   function pushSnapshot(snapshot: AttentionSnapshot) {
@@ -460,5 +471,64 @@ describe("App badge synchronization from Rust AttentionSnapshot", () => {
     expect(readWorktreesBadgeCount()).toBe(0);
     expect(readCollapsedSupervisorBadgeCount()).toBe(0);
     expect(within(popup).getByTestId("inbox-empty")).toBeInTheDocument();
+  });
+
+  it("keeps the full mail unread count on new mail arrival and hides mailBadge when unreadBadgeEnabled is false", async () => {
+    let unreadBadgeEnabled = true;
+    const mailListeners = new Set<(event: import("./mail/shellTransport").MailBackendEvent) => void>();
+    setMailTransport({
+      kind: "tauri",
+      status: async () => ({ configured: true, opened: true }),
+      subscribe: (listener) => {
+        mailListeners.add(listener);
+        return () => { mailListeners.delete(listener); };
+      },
+      call: async (method) => {
+        if (method === "GetUnreadSummary") {
+          return { ok: true, resultJson: JSON.stringify({ total_unread: 12, by_account: [] }) };
+        }
+        if (method === "GetAppSetting") {
+          return {
+            ok: true,
+            resultJson: JSON.stringify(
+              JSON.stringify({
+                desktop_notifications: true,
+                sound_enabled: true,
+                unread_badge_enabled: unreadBadgeEnabled,
+                notification_preview: "sender_subject",
+              }),
+            ),
+          };
+        }
+        return { ok: true, resultJson: "null" };
+      },
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(native.snapshotHandlers.length).toBeGreaterThan(0);
+      expect(readMailBadgeCount()).toBe(12);
+    });
+
+    // New mail arrives in Rust AttentionSnapshot (`mailBadge: 1`): must stay 12, never drop 12 -> 1.
+    const baseSnap = makeSnapshot(10, []);
+    pushSnapshot({ ...baseSnap, counts: { ...baseSnap.counts, mailBadge: 1 } });
+    expect(readMailBadgeCount()).toBe(12);
+
+    // Turning off Mail's unreadBadgeEnabled suppresses the rail badge even when Rust mailBadge > 0.
+    unreadBadgeEnabled = false;
+    act(() => {
+      for (const listener of mailListeners) listener({ kind: "behaviorPrefsChanged" });
+    });
+    await waitFor(() => expect(readMailBadgeCount()).toBe(0));
+    pushSnapshot({ ...baseSnap, revision: 11, counts: { ...baseSnap.counts, mailBadge: 3 } });
+    expect(readMailBadgeCount()).toBe(0);
+
+    // Re-enabling unreadBadgeEnabled restores Math.max(attention.counts.mailBadge, mailUnreadCount).
+    unreadBadgeEnabled = true;
+    act(() => {
+      for (const listener of mailListeners) listener({ kind: "behaviorPrefsChanged" });
+    });
+    await waitFor(() => expect(readMailBadgeCount()).toBe(12));
   });
 });

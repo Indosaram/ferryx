@@ -370,8 +370,10 @@ impl ApnsPayload {
         }
     }
 
-    /// Silent withdrawal payload (`kind: "clear"`) instructing the mobile NSE to remove
-    /// delivered notifications matching `envelope.structural_key`.
+    /// Silent background withdrawal payload (`kind: "clear"`) instructing the mobile app's
+    /// background remote-notification handler to remove delivered notifications matching
+    /// `envelope.structural_key`. Omits `mutable-content` so iOS routes it strictly as a
+    /// silent background push (`apns-push-type: background`, `apns-priority: 5`).
     pub fn clear(envelope: crate::remote::push_seal::SealedEnvelope) -> Self {
         let thread_id =
             (!envelope.structural_key.is_empty()).then(|| envelope.structural_key.clone());
@@ -381,7 +383,7 @@ impl ApnsPayload {
                 sound: None,
                 thread_id,
                 interruption_level: None,
-                mutable_content: Some(1),
+                mutable_content: None,
                 content_available: Some(1),
             },
             url: None,
@@ -868,6 +870,9 @@ mod tests {
         let clear = ApnsPayload::clear(clear_env);
         let clear_json: serde_json::Value =
             serde_json::from_str(&clear.to_json().unwrap()).unwrap();
+        assert_eq!(clear_json["aps"]["content-available"], 1);
+        assert!(clear_json["aps"].get("mutable-content").is_none());
+        assert!(clear_json["aps"].get("alert").is_none());
         assert_eq!(clear_json, *clear_expected);
     }
 }

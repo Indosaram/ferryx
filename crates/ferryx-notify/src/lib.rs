@@ -22,12 +22,13 @@ pub use diagnostics::{DiagnosticEvent, NotificationDiagnostics, MAX_DIAGNOSTIC_E
 pub use kernel::{
     AttentionAction, AttentionInput, AttentionKernel, BannerContent, KernelEffect,
     KernelTraceEvent, BELL_COALESCE_WINDOW_MS, BELL_THROTTLE_MS, DONE_SETTLE_MS,
+    MAX_EPHEMERAL_SYSTEM_ITEMS,
 };
 pub use model::{
     AlertLoudness, AttentionCounts, AttentionItem, AttentionKey, AttentionKind, AttentionShelf,
-    AttentionSnapshot, AttentionStatus, ChattyPrompt, FinishedMode, LoudnessOverrides,
-    NavigationTarget, NotificationSettings, NotifyError, PromptAction, SystemNoticeKind,
-    LONG_TURN_MS,
+    AttentionSnapshot, AttentionStatus, ChattyPrompt, FinishedMode, InitialTriage,
+    LoudnessOverrides, NavigationTarget, NotificationSettings, NotifyError, PromptAction,
+    SystemNoticeKind, LONG_TURN_MS,
 };
 pub use mute::{ChattyTracker, MuteStore, CHATTY_THRESHOLD, CHATTY_WINDOW_MS};
 pub use presence::{DesktopPresenceMap, WindowPresence, AWAY_TIMEOUT_MS};

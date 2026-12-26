@@ -2031,6 +2031,29 @@ fn install_macos_terminal_scroll_monitor<R: tauri::Runtime>(
 }
 
 #[cfg(feature = "desktop")]
+async fn fetch_and_ingest_panel_snapshot<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    daemon_client: &DaemonClient,
+    cancel: &tokio_util::sync::CancellationToken,
+) {
+    let response = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return,
+        res = daemon_client.send_request(
+            crate::daemon::protocol::DaemonRequest::SupervisorReadV1 {
+                request: crate::daemon::protocol::SupervisorReadAction::Panel,
+                supervisor_id: None,
+            },
+        ) => res,
+    };
+    if let Ok(crate::daemon::protocol::DaemonResponse::SupervisorReadV1Ok { value }) = response {
+        if let Some(actor) = app.try_state::<DesktopNotificationActor>() {
+            actor.ingest_panel_fallback(value);
+        }
+    }
+}
+
+#[cfg(feature = "desktop")]
 /// Relays desktop-directed remote gateway events from the daemon (which owns the
 /// gateway) into Tauri events the frontend already listens for. Without this the
 /// remote client's selection requests never reach the desktop.
@@ -2064,69 +2087,116 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
                     let opened = std::time::Instant::now();
                     let daemon_confirmed_modern =
                         Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    let (conn_stop_tx, mut conn_stop_rx) = tokio::sync::oneshot::channel::<()>();
+                    let conn_cancel = tokio_util::sync::CancellationToken::new();
 
-                    // Re-sync desktop presence on every remote-event stream connect/reconnect.
-                    // If the daemon handles `UpdateDesktopPresence` natively, it is confirmed
-                    // modern and we never run the rolling-upgrade 3s `Panel` fallback poller.
+                    // Re-sync desktop presence on every remote-event stream connect/reconnect and
+                    // seed DesktopNotificationActor with one initial Panel snapshot. When the
+                    // daemon handles `UpdateDesktopPresence` natively it is confirmed modern, so we
+                    // still run the one-shot seed but never start the 3s legacy polling loop.
                     {
                         let poll_app = app.clone();
                         let poll_client = Arc::clone(&daemon_client);
                         let poll_modern = Arc::clone(&daemon_confirmed_modern);
+                        let poll_cancel = conn_cancel.clone();
                         tauri::async_runtime::spawn(async move {
                             let actor_opt = poll_app
                                 .try_state::<DesktopNotificationActor>()
                                 .map(|state| state.inner().clone());
                             if let Some(actor) = actor_opt {
                                 let modern = tokio::select! {
-                                    _ = &mut conn_stop_rx => return,
+                                    biased;
+                                    _ = poll_cancel.cancelled() => return,
                                     res = actor.resync_presence() => res,
                                 };
                                 if modern {
                                     poll_modern.store(true, std::sync::atomic::Ordering::Release);
+                                    fetch_and_ingest_panel_snapshot(
+                                        &poll_app,
+                                        &poll_client,
+                                        &poll_cancel,
+                                    )
+                                    .await;
                                     return;
                                 }
                             }
+                            fetch_and_ingest_panel_snapshot(&poll_app, &poll_client, &poll_cancel)
+                                .await;
                             tokio::select! {
-                                _ = &mut conn_stop_rx => return,
+                                biased;
+                                _ = poll_cancel.cancelled() => return,
                                 _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
                             }
                             while !poll_modern.load(std::sync::atomic::Ordering::Acquire) {
-                                if let Ok(
-                                    crate::daemon::protocol::DaemonResponse::SupervisorReadV1Ok {
-                                        value,
-                                    },
-                                ) = poll_client
-                                    .send_request(
-                                        crate::daemon::protocol::DaemonRequest::SupervisorReadV1 {
-                                            request:
-                                                crate::daemon::protocol::SupervisorReadAction::Panel,
-                                            supervisor_id: None,
-                                        },
-                                    )
-                                    .await
-                                {
-                                    if let Some(actor) =
-                                        poll_app.try_state::<DesktopNotificationActor>()
-                                    {
-                                        actor.ingest_panel_fallback(value);
-                                    }
-                                }
+                                fetch_and_ingest_panel_snapshot(
+                                    &poll_app,
+                                    &poll_client,
+                                    &poll_cancel,
+                                )
+                                .await;
                                 tokio::select! {
-                                    _ = &mut conn_stop_rx => break,
+                                    biased;
+                                    _ = poll_cancel.cancelled() => break,
                                     _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {}
                                 }
                             }
                         });
                     }
 
+                    // Coalesced/debounced one-shot Panel fetch for `panel.resync` events.
+                    let resync_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let resync_notify = Arc::new(tokio::sync::Notify::new());
+                    {
+                        let resync_app = app.clone();
+                        let resync_client = Arc::clone(&daemon_client);
+                        let resync_cancel = conn_cancel.clone();
+                        let pending = Arc::clone(&resync_pending);
+                        let notify = Arc::clone(&resync_notify);
+                        tauri::async_runtime::spawn(async move {
+                            const RESYNC_DEBOUNCE: std::time::Duration =
+                                std::time::Duration::from_millis(150);
+                            loop {
+                                if !pending.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                                    tokio::select! {
+                                        biased;
+                                        _ = resync_cancel.cancelled() => break,
+                                        _ = notify.notified() => continue,
+                                    }
+                                }
+                                tokio::select! {
+                                    biased;
+                                    _ = resync_cancel.cancelled() => break,
+                                    _ = tokio::time::sleep(RESYNC_DEBOUNCE) => {}
+                                }
+                                pending.store(false, std::sync::atomic::Ordering::Release);
+                                fetch_and_ingest_panel_snapshot(
+                                    &resync_app,
+                                    &resync_client,
+                                    &resync_cancel,
+                                )
+                                .await;
+                            }
+                        });
+                    }
+
                     let relay_app = app.clone();
                     let relay_modern = Arc::clone(&daemon_confirmed_modern);
+                    let relay_resync_pending = Arc::clone(&resync_pending);
+                    let relay_resync_notify = Arc::clone(&resync_notify);
                     let relay = move |event: crate::daemon::protocol::DaemonRemoteEvent| {
                         if event.event
                             == crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
                         {
                             relay_modern.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        if event.event == crate::daemon::server::SUPERVISOR_PANEL_EVENT
+                            && event
+                                .payload
+                                .get("type")
+                                .and_then(serde_json::Value::as_str)
+                                == Some("panel.resync")
+                        {
+                            relay_resync_pending.store(true, std::sync::atomic::Ordering::Release);
+                            relay_resync_notify.notify_one();
                         }
                         if matches!(
                             event.event.as_str(),
@@ -2161,7 +2231,7 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
                             relay(event);
                         }
                     }
-                    let _ = conn_stop_tx.send(());
+                    conn_cancel.cancel();
                     // Only a subscription that stayed up resets the backoff: the daemon sends an
                     // event right after accepting, so one that accepts and closes must not spin.
                     if opened.elapsed() >= MAX_RETRY {
@@ -2190,11 +2260,11 @@ fn install_notification_activation_routing<R: tauri::Runtime>(
     activations: Arc<NotificationActivations>,
 ) -> tauri::Result<()> {
     let app_handle = app.handle().clone();
-    activations.set_wake_sink(Arc::new(move |target| {
+    activations.set_wake_sink(Arc::new(move |activation| {
         if let Some(actor) = app_handle.try_state::<DesktopNotificationActor>() {
-            actor.handle_os_click(target);
+            actor.handle_os_click(activation);
         } else {
-            window_registry::dispatch_attention_navigation(&app_handle, target, None);
+            window_registry::dispatch_attention_navigation(&app_handle, activation.target, None);
         }
     }));
 

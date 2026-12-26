@@ -109,6 +109,14 @@ impl WindowRegistry {
         self.inner.lock().owners.get(session_id).cloned()
     }
 
+    /// All session ids currently known to the registry (owned or viewed), sorted.
+    pub fn list_session_ids(&self) -> Vec<String> {
+        let inner = self.inner.lock();
+        let mut ids: BTreeSet<String> = inner.owners.keys().cloned().collect();
+        ids.extend(inner.viewers.keys().cloned());
+        ids.into_iter().collect()
+    }
+
     /// Sessions owned by `window_label`, sorted for a stable order.
     pub fn sessions_owned_by(&self, window_label: &str) -> Vec<String> {
         let mut sessions: Vec<String> = self
@@ -380,17 +388,16 @@ impl AttentionNavigationQueue {
     }
 }
 
-fn backend_session_id_for_target(target: &NavigationTarget) -> Option<&str> {
+fn backend_session_id_for_target(target: &NavigationTarget) -> Option<String> {
     match target {
         NavigationTarget::Session {
             backend_session_id, ..
-        } => Some(backend_session_id.as_str()),
-        NavigationTarget::SupervisorDecision { session_ref, .. } => {
-            Some(match session_ref.split_once(':') {
-                Some((_, sid)) => sid,
-                None => session_ref.as_str(),
-            })
-        }
+        } => Some(backend_session_id.clone()),
+        NavigationTarget::SupervisorDecision { session_ref, .. } => Some(
+            ferryx_hub_proto::supervisor::panel_contract::SessionRef::parse(session_ref)
+                .map(|parsed| parsed.backend_session_id().to_string())
+                .unwrap_or_else(|_| session_ref.clone()),
+        ),
         NavigationTarget::Mail { .. }
         | NavigationTarget::BrowserApproval { .. }
         | NavigationTarget::SupervisorChat { .. } => None,
@@ -470,7 +477,11 @@ pub fn dispatch_attention_navigation<R: Runtime>(
     target: NavigationTarget,
     pane_session_id: Option<&str>,
 ) -> Option<String> {
-    let sid = pane_session_id.or_else(|| backend_session_id_for_target(&target));
+    let fallback_sid = pane_session_id
+        .is_none()
+        .then(|| backend_session_id_for_target(&target))
+        .flatten();
+    let sid = pane_session_id.or(fallback_sid.as_deref());
     let target_window = resolve_attention_target_window(app, sid);
     let target_label = target_window.as_ref().map(|w| w.label().to_string());
 
@@ -860,5 +871,25 @@ mod tests {
         let delivered: NavigationTarget =
             serde_json::from_str(&main_events.try_recv().expect("flushed to main")).unwrap();
         assert_eq!(delivered, nav);
+    }
+
+    #[test]
+    fn list_session_ids_and_relay_url_supervisor_decision_target_work() {
+        let registry = WindowRegistry::default();
+        registry.set_owner("daemon-session:p1", "ws-2");
+        registry.add_viewer("local-1", "main");
+        assert_eq!(
+            registry.list_session_ids(),
+            vec!["daemon-session:p1".to_string(), "local-1".to_string()]
+        );
+
+        let decision = NavigationTarget::SupervisorDecision {
+            session_ref: "https://relay.ferryx.dev/host/abc-123:sess-1".into(),
+            prompt_id: "p-1".into(),
+        };
+        assert_eq!(
+            backend_session_id_for_target(&decision).as_deref(),
+            Some("sess-1")
+        );
     }
 }

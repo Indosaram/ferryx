@@ -1754,6 +1754,7 @@ async fn test_subscribe_remote_events_emits_terminal_alerts_attention_delta_and_
     assert_eq!(delta.payload["sessionId"], "sess-alerts");
     assert_eq!(delta.payload["state"], "idle");
     assert_eq!(delta.payload["outcome"], "done");
+    assert_eq!(delta.payload["supervisorOwned"], false);
 
     // 3. UpdateDesktopPresence updates both daemon and RemoteGatewayState presence without protocol bump.
     let mut windows = ferryx_notify::DesktopPresenceMap::new();
@@ -1836,6 +1837,278 @@ async fn test_subscribe_remote_events_emits_terminal_alerts_attention_delta_and_
     assert!(
         !server.remote_state.decision_gate.left_needs_you(&ack_sid),
         "AcknowledgeAgentOutcome must trigger remote_state.acknowledge_push"
+    );
+}
+
+#[tokio::test]
+async fn daemon_delta_emits_turn_duration_stale_ack_preserves_push_and_legacy_focus_preserves_privacy_silence(
+) {
+    let server = Arc::new(DaemonServer::new());
+    let (stream_client, stream_server) = UnixStream::pair().expect("unix pair");
+    let server_clone = Arc::clone(&server);
+    let _stream_task = AbortTask(tokio::spawn(async move {
+        server_clone.handle_client(stream_server).await;
+    }));
+
+    let (read_half, mut write_half) = stream_client.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    let mut sub_json = serde_json::to_string(&DaemonRequest::SubscribeRemoteEvents).unwrap();
+    sub_json.push('\n');
+    write_half.write_all(sub_json.as_bytes()).await.unwrap();
+    reader.read_line(&mut line).await.unwrap();
+    assert!(matches!(
+        serde_json::from_str::<DaemonResponse>(line.trim()).unwrap(),
+        DaemonResponse::SubscribeRemoteEventsOk
+    ));
+
+    async fn next_delta(
+        reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    ) -> DaemonRemoteEvent {
+        let mut buf = String::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                buf.clear();
+                let n = reader.read_line(&mut buf).await.unwrap();
+                assert!(n > 0, "stream closed unexpectedly");
+                let ev: DaemonRemoteEvent = serde_json::from_str(buf.trim()).unwrap();
+                if ev.event == crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA {
+                    return ev;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for agent_attention_delta")
+    }
+
+    // 1. Working -> Idle(Done) emits turnDurationMs and supervisorOwned on delta JSON.
+    server
+        .remote_state
+        .agent_events
+        .publish(crate::agent_control::events::ObservationDraft {
+            session_id: "sess-turn".into(),
+            state: crate::agent_control::AgentControlState::Working,
+            state_source: crate::agent_control::AgentStateSource::Provider,
+            tier: crate::agent_control::AgentTier::Native,
+            prompt_id: None,
+            kind: None,
+            screen_revision: None,
+            workspace_id: None,
+            outcome: None,
+            interrupted: false,
+            lease_expires_at_ms: None,
+        });
+    let working_delta = next_delta(&mut reader).await;
+    assert_eq!(working_delta.payload["sessionId"], "sess-turn");
+    assert_eq!(working_delta.payload["state"], "working");
+    assert_eq!(working_delta.payload["supervisorOwned"], false);
+    assert!(working_delta.payload.get("turnDurationMs").is_none());
+
+    server
+        .remote_state
+        .agent_events
+        .publish(crate::agent_control::events::ObservationDraft {
+            session_id: "sess-turn".into(),
+            state: crate::agent_control::AgentControlState::Idle,
+            state_source: crate::agent_control::AgentStateSource::Provider,
+            tier: crate::agent_control::AgentTier::Native,
+            prompt_id: None,
+            kind: None,
+            screen_revision: None,
+            workspace_id: None,
+            outcome: Some(crate::daemon::protocol::AgentOutcome::Done),
+            interrupted: false,
+            lease_expires_at_ms: None,
+        });
+    let done_delta = next_delta(&mut reader).await;
+    assert_eq!(done_delta.payload["sessionId"], "sess-turn");
+    assert_eq!(done_delta.payload["state"], "idle");
+    assert_eq!(done_delta.payload["supervisorOwned"], false);
+    assert!(
+        done_delta.payload["turnDurationMs"].as_u64().is_some(),
+        "Working -> Idle(Done) delta must include turnDurationMs: {:?}",
+        done_delta.payload
+    );
+
+    // 2. RemoteSetWindowFocused preserves privacy_silence set via UpdateDesktopPresence.
+    let (req_client, req_server) = UnixStream::pair().expect("unix pair req");
+    let server_clone2 = Arc::clone(&server);
+    let _req_task = AbortTask(tokio::spawn(async move {
+        server_clone2.handle_client(req_server).await;
+    }));
+    let (req_r, mut req_w) = req_client.into_split();
+    let mut req_reader = BufReader::new(req_r);
+    let send_req = |req: &DaemonRequest| format!("{}\n", serde_json::to_string(req).unwrap());
+
+    let mut resp_line = String::new();
+    req_w
+        .write_all(
+            send_req(&DaemonRequest::UpdateDesktopPresence {
+                presence: crate::daemon::protocol::DesktopPresenceUpdate {
+                    any_focused: true,
+                    active_recently: true,
+                    observed_session: None,
+                    windows: ferryx_notify::DesktopPresenceMap::new(),
+                    privacy_silence: true,
+                },
+            })
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    req_reader.read_line(&mut resp_line).await.unwrap();
+    assert!(matches!(
+        serde_json::from_str::<DaemonResponse>(resp_line.trim()).unwrap(),
+        DaemonResponse::UpdateDesktopPresenceOk
+    ));
+
+    resp_line.clear();
+    req_w
+        .write_all(send_req(&DaemonRequest::RemoteSetWindowFocused { focused: false }).as_bytes())
+        .await
+        .unwrap();
+    req_reader.read_line(&mut resp_line).await.unwrap();
+    assert!(matches!(
+        serde_json::from_str::<DaemonResponse>(resp_line.trim()).unwrap(),
+        DaemonResponse::RemoteSetWindowFocusedOk
+    ));
+    assert!(
+        server
+            .session_service
+            .desktop_presence
+            .summary(Duration::from_secs(30))
+            .privacy_silence,
+        "DesktopPresenceState::set_legacy_focused must preserve privacy_silence"
+    );
+    assert!(
+        server
+            .remote_state
+            .desktop_presence_summary(std::time::Instant::now())
+            .privacy_silence,
+        "RemoteDesktopPresenceState::set_window_focus must preserve privacy_silence"
+    );
+
+    // 3. Stale expected_episode on AcknowledgeAgentOutcome must NOT clear a newer held push.
+    let mut ack_cmd = portable_pty::CommandBuilder::new("sh");
+    ack_cmd.args(["-c", "sleep 30"]);
+    let (ack_sid, mut ack_output) = server
+        .terminal_service
+        .pty_manager()
+        .spawn(ack_cmd, 80, 24)
+        .expect("spawn ack test session");
+    server
+        .terminal_service
+        .output_hub()
+        .register_session(&ack_sid);
+    let ack_drain = AbortTask(tokio::spawn(async move {
+        while ack_output.recv().await.is_some() {}
+    }));
+
+    server
+        .remote_state
+        .agent_events
+        .publish(crate::agent_control::events::ObservationDraft {
+            session_id: ack_sid.clone(),
+            state: crate::agent_control::AgentControlState::Working,
+            state_source: crate::agent_control::AgentStateSource::Provider,
+            tier: crate::agent_control::AgentTier::Native,
+            prompt_id: None,
+            kind: None,
+            screen_revision: None,
+            workspace_id: None,
+            outcome: None,
+            interrupted: false,
+            lease_expires_at_ms: None,
+        });
+    server
+        .remote_state
+        .agent_events
+        .publish(crate::agent_control::events::ObservationDraft {
+            session_id: ack_sid.clone(),
+            state: crate::agent_control::AgentControlState::Idle,
+            state_source: crate::agent_control::AgentStateSource::Provider,
+            tier: crate::agent_control::AgentTier::Native,
+            prompt_id: None,
+            kind: None,
+            screen_revision: None,
+            workspace_id: None,
+            outcome: Some(crate::daemon::protocol::AgentOutcome::Done),
+            interrupted: false,
+            lease_expires_at_ms: None,
+        });
+    let current_episode = server
+        .remote_state
+        .agent_events
+        .episode_id(&ack_sid)
+        .expect("episode");
+
+    let local_ref = ferryx_hub_proto::supervisor::panel_contract::SessionRef::new(
+        &crate::remote::reference_chat::files::reference_host_id(),
+        &ack_sid,
+    )
+    .to_string();
+    let t0 = std::time::Instant::now();
+    // First admit opens the 30s batch window; second admit holds `local_ref`.
+    server
+        .remote_state
+        .decision_gate
+        .admit("local:window-opener", "p0", false, false, t0);
+    server
+        .remote_state
+        .decision_gate
+        .admit(&local_ref, "p-new", false, false, t0);
+
+    // Stale expected_episode must NOT cancel `local_ref` from decision_gate.
+    resp_line.clear();
+    req_w
+        .write_all(
+            send_req(&DaemonRequest::AcknowledgeAgentOutcome {
+                session_id: ack_sid.clone(),
+                expected_episode: Some("done:stale".into()),
+            })
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    req_reader.read_line(&mut resp_line).await.unwrap();
+    assert!(matches!(
+        serde_json::from_str::<DaemonResponse>(resp_line.trim()).unwrap(),
+        DaemonResponse::AcknowledgeAgentOutcomeOk
+    ));
+    assert!(!server.remote_state.agent_events.read_state(&ack_sid));
+    assert!(
+        server.remote_state.decision_gate.left_needs_you(&local_ref),
+        "stale expected_episode must leave held push in decision_gate"
+    );
+
+    // Re-admit `local_ref` and send matching expected_episode: MUST mark read and clear push.
+    server
+        .remote_state
+        .decision_gate
+        .admit(&local_ref, "p-new-2", false, false, t0);
+    resp_line.clear();
+    req_w
+        .write_all(
+            send_req(&DaemonRequest::AcknowledgeAgentOutcome {
+                session_id: ack_sid.clone(),
+                expected_episode: Some(current_episode),
+            })
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    req_reader.read_line(&mut resp_line).await.unwrap();
+    let ack_resp = serde_json::from_str::<DaemonResponse>(resp_line.trim()).unwrap();
+    let _ = server.terminal_service.pty_manager().kill(&ack_sid);
+    drop(ack_drain);
+    assert!(matches!(
+        ack_resp,
+        DaemonResponse::AcknowledgeAgentOutcomeOk
+    ));
+    assert!(server.remote_state.agent_events.read_state(&ack_sid));
+    assert!(
+        !server.remote_state.decision_gate.left_needs_you(&local_ref),
+        "matching AcknowledgeAgentOutcome must clear canonical local SessionRef push"
     );
 }
 

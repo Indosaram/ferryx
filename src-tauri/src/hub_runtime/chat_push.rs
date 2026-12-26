@@ -328,6 +328,21 @@ mod tests {
     fn paired_device(state: &RemoteGatewayState, name: &str) -> String {
         let code = state
             .auth_manager
+            .issue_test_grant(
+                crate::remote::auth::DevicePermission::Control,
+                crate::remote::auth::DeviceAccessScope::Machine,
+            )
+            .unwrap();
+        let (_, device) = state
+            .auth_manager
+            .exchange_pairing_code(&code, name)
+            .unwrap();
+        device.id
+    }
+
+    fn paired_mirror_device(state: &RemoteGatewayState, name: &str) -> String {
+        let code = state
+            .auth_manager
             .issue_mirror_test_grant(crate::remote::auth::DevicePermission::Control);
         let (_, device) = state
             .auth_manager
@@ -446,6 +461,52 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(token, "d".repeat(64));
+        assert!(mock.sends.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn mirror_scoped_device_receives_no_chat_reply_push() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = gateway(dir.path());
+        let mut mock = MockApns::start().await;
+        mock.install(&state);
+
+        let mirror = paired_mirror_device(&state, "MirrorPhone");
+        let machine = paired_device(&state, "MachinePhone");
+        let mirror_token = "1".repeat(64);
+        let machine_token = "2".repeat(64);
+        for (dev, token) in [(&mirror, &mirror_token), (&machine, &machine_token)] {
+            state
+                .push
+                .store
+                .subscribe_apns(dev, token, ApnsEnvironment::Sandbox, true)
+                .unwrap();
+            state
+                .push
+                .store
+                .set_preferences(
+                    dev,
+                    &PushPreferences {
+                        phone_finished_mode: Some(FinishedMode::EveryTurn),
+                        ..PushPreferences::default()
+                    },
+                )
+                .unwrap();
+        }
+
+        let reply = ChatReplyPush {
+            thread_id: "thr-scope".into(),
+            title: "Supervisor replied",
+            body: "Open Ferryx to read the reply.",
+            url: ferryx_hub::supervisor::push_policy::supervisor_chat_deep_link("thr-scope"),
+            turn: Duration::from_secs(5),
+        };
+        assert_eq!(deliver(&state, &reply).await, 1);
+        let (token, _) = tokio::time::timeout(WAIT, mock.sends.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(token, machine_token);
         assert!(mock.sends.try_recv().is_err());
     }
 }

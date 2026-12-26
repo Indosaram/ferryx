@@ -138,20 +138,37 @@ export function usePanelPresence(
     const onFocus = () => {
       if (reporting) report(true);
     };
+    let cancelled = false;
+    let captureEventSeen = false;
     const onCaptureChanged = (event: Event) => {
-      if (!reporting) return;
+      captureEventSeen = true;
       const captured = (event as CustomEvent<{ captured?: unknown } | null>).detail?.captured;
-      report(true, captured === true);
+      report(reporting, captured === true);
     };
     sync();
-    if (!reporting && isNewRequest && privacySilenceRef.current === true) {
-      prevPrivacyRef.current = privacySilenceRef.current;
-      report(false);
+    if (!reporting && isNewRequest) {
+      if (privacySilenceRef.current === true) {
+        prevPrivacyRef.current = privacySilenceRef.current;
+        report(false);
+      } else {
+        const initialCapture = readCaptureRef.current();
+        if (initialCapture !== null) {
+          void initialCapture.then(
+            (captured) => {
+              if (!cancelled && !reporting && !captureEventSeen && captured) {
+                report(false, true);
+              }
+            },
+            () => undefined,
+          );
+        }
+      }
     }
     document.addEventListener("visibilitychange", sync);
     window.addEventListener("focus", onFocus);
     window.addEventListener(SCREEN_CAPTURE_EVENT, onCaptureChanged);
     return () => {
+      cancelled = true;
       document.removeEventListener("visibilitychange", sync);
       window.removeEventListener("focus", onFocus);
       window.removeEventListener(SCREEN_CAPTURE_EVENT, onCaptureChanged);

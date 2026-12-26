@@ -451,7 +451,11 @@ impl DaemonServer {
                 let mut shown = std::collections::HashMap::<String, Option<String>>::new();
                 let mut last_deltas = std::collections::HashMap::<
                     String,
-                    crate::daemon::protocol::AgentAttentionDeltaPayload,
+                    (
+                        crate::daemon::protocol::AgentAttentionDeltaPayload,
+                        Option<u64>,
+                        bool,
+                    ),
                 >::new();
                 let panel = transitions;
                 let mut observations_seen: u64 = 0;
@@ -483,6 +487,12 @@ impl DaemonServer {
                                 let triage = state.agent_events.triage(&observation.session_id);
                                 let bus_outcome =
                                     state.agent_events.outcome(&observation.session_id);
+                                let turn_duration_ms = state
+                                    .agent_events
+                                    .turn_duration_ms(&observation.session_id);
+                                let supervisor_owned =
+                                    session_is_supervisor_owned(&state, &observation.session_id)
+                                        .await;
                                 let prompt_action = state
                                     .agent_events
                                     .prompt_action(&observation.session_id)
@@ -512,7 +522,7 @@ impl DaemonServer {
                                 };
                                 let changed = last_deltas
                                     .get(&observation.session_id)
-                                    .is_none_or(|prev| {
+                                    .is_none_or(|(prev, prev_turn, prev_sup)| {
                                         prev.state != delta.state
                                             || prev.state_source != delta.state_source
                                             || prev.agent != delta.agent
@@ -525,16 +535,33 @@ impl DaemonServer {
                                             || prev.snooze_until_ms != delta.snooze_until_ms
                                             || prev.triage_revision != delta.triage_revision
                                             || prev.prompt_action != delta.prompt_action
+                                            || *prev_turn != turn_duration_ms
+                                            || *prev_sup != supervisor_owned
                                     });
                                 if changed {
-                                    if let Ok(payload) = serde_json::to_value(&delta) {
+                                    if let Ok(mut payload) = serde_json::to_value(&delta) {
+                                        if let Some(obj) = payload.as_object_mut() {
+                                            if let Some(turn_ms) = turn_duration_ms {
+                                                obj.insert(
+                                                    "turnDurationMs".to_owned(),
+                                                    serde_json::json!(turn_ms),
+                                                );
+                                            }
+                                            obj.insert(
+                                                "supervisorOwned".to_owned(),
+                                                serde_json::json!(supervisor_owned),
+                                            );
+                                        }
                                         let _ = prompt_tx.send(DaemonRemoteEvent {
                                             event: crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
                                                 .to_owned(),
                                             payload,
                                         });
                                     }
-                                    last_deltas.insert(observation.session_id.clone(), delta);
+                                    last_deltas.insert(
+                                        observation.session_id.clone(),
+                                        (delta, turn_duration_ms, supervisor_owned),
+                                    );
                                 }
                             }
                             if !crate::terminal::paired_runtime::Runtime::owns(
@@ -748,4 +775,64 @@ impl DaemonServer {
     pub fn session_service(&self) -> &Arc<DaemonSessionService> {
         &self.session_service
     }
+}
+
+/// Whether the supervisor currently owns the next step for `session_id` (a live handling entry
+/// with no pending owner escalation, matching `ferryx_hub::fleet::overlay_attention`).
+#[cfg(feature = "hub")]
+async fn session_is_supervisor_owned(state: &RemoteGatewayState, session_id: &str) -> bool {
+    use ferryx_hub_proto::supervisor::panel_contract::SessionRef;
+
+    let Some(autonomy) = crate::hub_runtime::panel_autonomy::installed() else {
+        return false;
+    };
+    let canonical_ref = if let Some(desc) = state.terminal_service.paired().descriptor(session_id) {
+        SessionRef::new(&desc.host_id, &desc.target.session_id)
+    } else {
+        let local_host = crate::remote::reference_chat::files::reference_host_id();
+        SessionRef::new(&local_host, session_id)
+    };
+    let is_local = state
+        .terminal_service
+        .paired()
+        .descriptor(session_id)
+        .is_none();
+    let matches_session = |session_ref: &SessionRef| {
+        session_ref.as_str() == canonical_ref.as_str()
+            || (is_local
+                && session_ref.host_id() == ferryx_hub::agent_control::LOCAL_HOST_ID
+                && session_ref.backend_session_id() == session_id)
+    };
+    let since_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .saturating_sub(24 * 60 * 60 * 1000);
+    let (handling, decisions) = tokio::join!(
+        async {
+            autonomy
+                .action_log()
+                .list_today(since_ms)
+                .await
+                .unwrap_or_default()
+        },
+        async {
+            autonomy
+                .escalation_source()
+                .pending()
+                .await
+                .unwrap_or_default()
+        },
+    );
+    if decisions.iter().any(|d| matches_session(&d.session_ref)) {
+        return false;
+    }
+    handling
+        .iter()
+        .filter(|entry| entry.live)
+        .any(|entry| entry.session_ref.as_ref().is_some_and(matches_session))
+}
+
+#[cfg(not(feature = "hub"))]
+async fn session_is_supervisor_owned(_state: &RemoteGatewayState, _session_id: &str) -> bool {
+    false
 }

@@ -17,7 +17,7 @@ use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -282,9 +282,15 @@ fn run_audio_worker(
     }
 }
 
+struct WorkerSlot {
+    worker_gen: u64,
+    tx: mpsc::Sender<AudioWorkerCmd>,
+}
+
 /// Lazily-initialized audio output backed by one reusable `"ferryx-audio-worker"` thread.
 pub(super) struct NotificationAudioPlayer {
-    worker_tx: Mutex<Option<mpsc::Sender<AudioWorkerCmd>>>,
+    worker_tx: Mutex<Option<WorkerSlot>>,
+    next_worker_gen: AtomicU64,
     last_played_at: Mutex<Option<Instant>>,
     idle_grace: Duration,
     test_hook: Mutex<Option<TestAudioHook>>,
@@ -300,6 +306,7 @@ impl NotificationAudioPlayer {
     pub(super) fn new() -> Self {
         Self {
             worker_tx: Mutex::new(None),
+            next_worker_gen: AtomicU64::new(1),
             last_played_at: Mutex::new(None),
             idle_grace: IDLE_CLOSE_GRACE,
             test_hook: Mutex::new(None),
@@ -323,10 +330,10 @@ impl NotificationAudioPlayer {
         *self.worker_tx.lock() = None;
     }
 
-    fn ensure_worker(&self) -> Result<mpsc::Sender<AudioWorkerCmd>, PlaySoundReason> {
+    fn ensure_worker(&self) -> Result<(u64, mpsc::Sender<AudioWorkerCmd>), PlaySoundReason> {
         let mut guard = self.worker_tx.lock();
-        if let Some(tx) = guard.as_ref() {
-            return Ok(tx.clone());
+        if let Some(slot) = guard.as_ref() {
+            return Ok((slot.worker_gen, slot.tx.clone()));
         }
         let (tx, rx) = mpsc::channel();
         let idle_grace = self.idle_grace;
@@ -335,18 +342,33 @@ impl NotificationAudioPlayer {
             .name("ferryx-audio-worker".into())
             .spawn(move || run_audio_worker(rx, idle_grace, test_hook))
             .map_err(|_| PlaySoundReason::BackendError)?;
-        *guard = Some(tx.clone());
-        Ok(tx)
+        let worker_gen = self.next_worker_gen.fetch_add(1, Ordering::Relaxed);
+        *guard = Some(WorkerSlot {
+            worker_gen,
+            tx: tx.clone(),
+        });
+        Ok((worker_gen, tx))
+    }
+
+    fn clear_worker_if_gen(&self, expected_gen: u64) {
+        let mut guard = self.worker_tx.lock();
+        if guard
+            .as_ref()
+            .is_some_and(|slot| slot.worker_gen == expected_gen)
+        {
+            *guard = None;
+        }
     }
 
     /// Decode and play `path` at `volume_percent` (`0..=100`).
     ///
     /// Atomically checks and stamps [`DEDUPE_WINDOW`] under one mutex before
-    /// touching disk or decoding audio.
+    /// touching disk or decoding audio. Forced previews (`force: true`) bypass
+    /// and never stamp the automatic dedupe window.
     pub(super) fn play(&self, path: &Path, volume_percent: f32, force: bool) -> PlaySoundResult {
-        {
+        if !force {
             let mut last = self.last_played_at.lock();
-            if !force && last.is_some_and(|at| at.elapsed() < DEDUPE_WINDOW) {
+            if last.is_some_and(|at| at.elapsed() < DEDUPE_WINDOW) {
                 return PlaySoundResult::failed(PlaySoundReason::Deduped);
             }
             *last = Some(Instant::now());
@@ -363,8 +385,8 @@ impl NotificationAudioPlayer {
         let volume = normalize_volume(volume_percent);
         if volume <= 0.0 {
             if force {
-                if let Some(tx) = self.worker_tx.lock().as_ref() {
-                    let _ = tx.send(AudioWorkerCmd::StopPreview);
+                if let Some(slot) = self.worker_tx.lock().as_ref() {
+                    let _ = slot.tx.send(AudioWorkerCmd::StopPreview);
                 }
             }
             return PlaySoundResult::played();
@@ -383,8 +405,8 @@ impl NotificationAudioPlayer {
             }
         };
 
-        let tx = match self.ensure_worker() {
-            Ok(tx) => tx,
+        let (worker_gen, tx) = match self.ensure_worker() {
+            Ok(worker) => worker,
             Err(reason) => return PlaySoundResult::failed(reason),
         };
 
@@ -398,8 +420,8 @@ impl NotificationAudioPlayer {
             }))
             .is_err()
         {
-            // Worker exited unexpectedly; clear slot so next call respawns it.
-            *self.worker_tx.lock() = None;
+            // Worker exited unexpectedly; clear slot only if no newer worker replaced it.
+            self.clear_worker_if_gen(worker_gen);
             return PlaySoundResult::failed(PlaySoundReason::BackendError);
         }
 
@@ -407,8 +429,8 @@ impl NotificationAudioPlayer {
             Ok(Ok(())) => PlaySoundResult::played(),
             Ok(Err(reason)) => PlaySoundResult::failed(reason),
             Err(_) => {
-                // Worker exited before replying; clear slot so the next play() respawns it.
-                *self.worker_tx.lock() = None;
+                // Worker exited before replying; clear slot only if no newer worker replaced it.
+                self.clear_worker_if_gen(worker_gen);
                 PlaySoundResult::failed(PlaySoundReason::BackendError)
             }
         }
@@ -431,7 +453,7 @@ impl std::fmt::Debug for NotificationAudioPlayer {
 mod tests {
     use super::*;
     use std::io::Write;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
     use tempfile::TempDir;
 
@@ -702,7 +724,10 @@ mod tests {
 
         // Install a dummy worker channel that receives one command and drops it without replying.
         let (fake_tx, fake_rx) = mpsc::channel::<AudioWorkerCmd>();
-        *player.worker_tx.lock() = Some(fake_tx);
+        *player.worker_tx.lock() = Some(WorkerSlot {
+            worker_gen: 1,
+            tx: fake_tx,
+        });
         let handle = std::thread::spawn(move || {
             let _ = fake_rx.recv();
         });
@@ -720,6 +745,120 @@ mod tests {
         assert!(
             recovered.played,
             "next play() must respawn worker cleanly: {recovered:?}"
+        );
+    }
+
+    #[test]
+    fn forced_preview_does_not_suppress_subsequent_automatic_sound() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = write_file(&dir, "sound.wav", &tiny_wav_bytes());
+        let player = NotificationAudioPlayer::new();
+
+        // Forced Settings preview click must not stamp last_played_at.
+        let preview = player.play(&path, 0.0, true);
+        assert!(preview.played);
+
+        // An automatic notification arriving immediately after (< 400ms) must still play.
+        let automatic = player.play(&path, 0.0, false);
+        assert!(
+            automatic.played,
+            "forced preview must not contaminate automatic dedupe: {automatic:?}"
+        );
+
+        // A second immediate automatic notification is deduped as usual.
+        let second_auto = player.play(&path, 0.0, false);
+        assert_eq!(second_auto.reason, Some(PlaySoundReason::Deduped));
+    }
+
+    #[test]
+    fn clear_worker_if_gen_preserves_newly_respawned_worker() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = write_file(&dir, "sound.wav", &tiny_wav_bytes());
+        let player = Arc::new(NotificationAudioPlayer::new());
+        player.set_test_hook(Arc::new(|| Ok(())), Duration::from_millis(50), None, None);
+
+        // First verify generation check directly.
+        let (tx_a, _rx_a) = mpsc::channel::<AudioWorkerCmd>();
+        let (tx_b, _rx_b) = mpsc::channel::<AudioWorkerCmd>();
+        *player.worker_tx.lock() = Some(WorkerSlot {
+            worker_gen: 10,
+            tx: tx_a,
+        });
+        *player.worker_tx.lock() = Some(WorkerSlot {
+            worker_gen: 11,
+            tx: tx_b,
+        });
+        player.clear_worker_if_gen(10);
+        assert_eq!(
+            player.worker_tx.lock().as_ref().map(|slot| slot.worker_gen),
+            Some(11),
+            "stale generation must not clear a newer worker"
+        );
+        player.clear_worker_if_gen(11);
+        assert!(player.worker_tx.lock().is_none());
+
+        // Simulate two concurrent callers hitting the same crashed worker generation:
+        // both enqueue onto gen 42 before either fails; caller A fails first and respawns a
+        // healthy worker; caller B fails late and must not kill the newly respawned worker.
+        let (dead_tx, dead_rx) = mpsc::channel::<AudioWorkerCmd>();
+        *player.worker_tx.lock() = Some(WorkerSlot {
+            worker_gen: 42,
+            tx: dead_tx,
+        });
+        let (release_second_tx, release_second_rx) = mpsc::sync_channel::<()>(1);
+        let crash_thread = std::thread::spawn(move || {
+            // Wait until BOTH callers have enqueued onto gen 42 before dropping the first command.
+            let first_cmd = dead_rx.recv().unwrap();
+            let second_cmd = dead_rx.recv().unwrap();
+            drop(first_cmd);
+            let _ = release_second_rx.recv();
+            drop(second_cmd);
+        });
+
+        let (done_tx, done_rx) = mpsc::channel::<PlaySoundResult>();
+        let p1 = Arc::clone(&player);
+        let path1 = path.clone();
+        let done1 = done_tx.clone();
+        let t1 = std::thread::spawn(move || {
+            let _ = done1.send(p1.play(&path1, 80.0, true));
+        });
+
+        let p2 = Arc::clone(&player);
+        let path2 = path.clone();
+        let done2 = done_tx;
+        let t2 = std::thread::spawn(move || {
+            let _ = done2.send(p2.play(&path2, 80.0, true));
+        });
+
+        let first_result = done_rx.recv().unwrap();
+        assert_eq!(first_result.reason, Some(PlaySoundReason::BackendError));
+        assert!(
+            player.worker_tx.lock().is_none(),
+            "first failure on gen 42 must clear the dead slot"
+        );
+
+        // Respawn healthy worker while the second caller is still blocked on gen 42's reply.
+        let healthy = player.play(&path, 80.0, true);
+        assert!(healthy.played);
+        let healthy_gen = player
+            .worker_tx
+            .lock()
+            .as_ref()
+            .expect("healthy worker active")
+            .worker_gen;
+        assert_ne!(healthy_gen, 42);
+
+        // Now let the second caller fail its stale gen-42 reply; it must NOT clear `healthy_gen`.
+        let _ = release_second_tx.send(());
+        let second_result = done_rx.recv().unwrap();
+        t1.join().unwrap();
+        t2.join().unwrap();
+        crash_thread.join().unwrap();
+        assert_eq!(second_result.reason, Some(PlaySoundReason::BackendError));
+        assert_eq!(
+            player.worker_tx.lock().as_ref().map(|slot| slot.worker_gen),
+            Some(healthy_gen),
+            "late failure on gen 42 must not clear newly respawned worker"
         );
     }
 }

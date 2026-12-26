@@ -77,32 +77,32 @@ fn apns_alert_key(token: &str) -> String {
     format!("apns:{token}")
 }
 
-fn session_lookup_keys(session_ref_or_id: &str) -> Vec<String> {
-    let mut keys = vec![session_ref_or_id.to_string()];
-    if let Ok(parsed) = SessionRef::parse(session_ref_or_id) {
-        let backend = parsed.backend_session_id().to_string();
-        if backend != session_ref_or_id {
-            keys.push(backend);
-        }
-    }
-    keys
+pub(crate) fn is_local_host_id(host_id: &str) -> bool {
+    host_id == "local" || host_id == crate::remote::reference_chat::files::reference_host_id()
 }
 
 pub(crate) fn session_matches(candidate: &str, ack_target: &str) -> bool {
     if candidate == ack_target {
         return true;
     }
-    if let Ok(parsed) = SessionRef::parse(candidate) {
-        if parsed.backend_session_id() == ack_target {
-            return true;
+    match (SessionRef::parse(candidate), SessionRef::parse(ack_target)) {
+        // Two qualified SessionRefs match only if they name the exact same host+session
+        // (handled above) or both alias this local host with the same backend session id.
+        (Ok(cand), Ok(ack)) => {
+            cand.backend_session_id() == ack.backend_session_id()
+                && is_local_host_id(cand.host_id())
+                && is_local_host_id(ack.host_id())
         }
-    }
-    if let Ok(parsed) = SessionRef::parse(ack_target) {
-        if parsed.backend_session_id() == candidate {
-            return true;
+        // Bare local ack_target falls back to local-host candidates only, never remote hosts.
+        (Ok(cand), Err(_)) => {
+            is_local_host_id(cand.host_id()) && cand.backend_session_id() == ack_target
         }
+        // Bare local candidate matches a qualified local-host ack_target only.
+        (Err(_), Ok(ack)) => {
+            is_local_host_id(ack.host_id()) && ack.backend_session_id() == candidate
+        }
+        (Err(_), Err(_)) => false,
     }
-    false
 }
 
 enum OutboundApnsJob {
@@ -112,7 +112,7 @@ enum OutboundApnsJob {
         sub: ApnsSubscription,
         payload: crate::remote::apns::ApnsPayload,
         log_context: &'static str,
-        done: Option<oneshot::Sender<()>>,
+        done: Option<oneshot::Sender<SendOutcome>>,
     },
     #[cfg(test)]
     Barrier(oneshot::Sender<()>),
@@ -120,7 +120,7 @@ enum OutboundApnsJob {
 
 struct DispatchAck {
     enqueued: usize,
-    completions: Vec<oneshot::Receiver<()>>,
+    completions: Vec<oneshot::Receiver<SendOutcome>>,
 }
 
 enum PushCommand {
@@ -173,6 +173,12 @@ enum PushCommand {
         muted: bool,
         reply: oneshot::Sender<()>,
     },
+    SendTestPush {
+        state: Weak<RemoteGatewayState>,
+        sub: ApnsSubscription,
+        notification: AgentStateNotification,
+        reply: oneshot::Sender<Result<oneshot::Receiver<SendOutcome>, SendOutcome>>,
+    },
     #[cfg(test)]
     FlushOutbound {
         reply: oneshot::Sender<Vec<oneshot::Receiver<()>>>,
@@ -202,6 +208,7 @@ struct PushActorInner {
     delivered_by_structural_key: BTreeMap<String, Vec<String>>,
     delivered_structural_key_order: VecDeque<String>,
     structural_keys_by_session: HashMap<String, BTreeSet<String>>,
+    members_by_structural_key: HashMap<String, BTreeSet<String>>,
     alert_last_sent: HashMap<String, Instant>,
     alert_held: HashMap<String, Vec<HeldBatchAlert>>,
     outbound_queues: HashMap<String, mpsc::UnboundedSender<OutboundApnsJob>>,
@@ -223,6 +230,7 @@ impl PushActorInner {
             delivered_by_structural_key: BTreeMap::new(),
             delivered_structural_key_order: VecDeque::new(),
             structural_keys_by_session: HashMap::new(),
+            members_by_structural_key: HashMap::new(),
             alert_last_sent: HashMap::new(),
             alert_held: HashMap::new(),
             outbound_queues: HashMap::new(),
@@ -271,11 +279,11 @@ impl PushActorInner {
                             .push
                             .dispatch_apns_payload(&sender, &sub, &payload)
                             .await;
-                        if let SendOutcome::Failed(error) = outcome {
+                        if let SendOutcome::Failed(ref error) = outcome {
                             tracing::warn!("{log_context} failed: {error}");
                         }
                         if let Some(done) = done {
-                            let _ = done.send(());
+                            let _ = done.send(outcome);
                         }
                     }
                     #[cfg(test)]
@@ -326,6 +334,7 @@ impl PushActorInner {
                     break;
                 };
                 if self.delivered_by_structural_key.remove(&evicted).is_some() {
+                    self.members_by_structural_key.remove(&evicted);
                     self.structural_keys_by_session.retain(|_, set| {
                         set.remove(&evicted);
                         !set.is_empty()
@@ -342,7 +351,12 @@ impl PushActorInner {
         if !devices.iter().any(|id| id == device_id) {
             devices.push(device_id.to_string());
         }
+        let members = self
+            .members_by_structural_key
+            .entry(structural_key.to_string())
+            .or_default();
         for session_key in session_keys {
+            members.insert(session_key.clone());
             self.structural_keys_by_session
                 .entry(session_key.clone())
                 .or_default()
@@ -413,7 +427,7 @@ impl PushActorInner {
         session_ref_or_id: &str,
         clear_all_kinds: bool,
     ) -> Vec<(String, Vec<String>)> {
-        let mut matched_skeys = BTreeSet::new();
+        let mut candidate_skeys = BTreeSet::new();
         let keys_to_inspect: Vec<String> = self
             .structural_keys_by_session
             .keys()
@@ -423,7 +437,7 @@ impl PushActorInner {
         for k in &keys_to_inspect {
             if clear_all_kinds {
                 if let Some(skeys) = self.structural_keys_by_session.remove(k) {
-                    matched_skeys.extend(skeys);
+                    candidate_skeys.extend(skeys);
                 }
             } else if let Some(skeys) = self.structural_keys_by_session.get_mut(k) {
                 let decision_keys: Vec<String> = skeys
@@ -433,21 +447,39 @@ impl PushActorInner {
                     .collect();
                 for skey in decision_keys {
                     skeys.remove(&skey);
-                    matched_skeys.insert(skey);
+                    candidate_skeys.insert(skey);
                 }
                 if skeys.is_empty() {
                     self.structural_keys_by_session.remove(k);
                 }
             }
         }
-        for skey in &matched_skeys {
+        let mut skeys_to_clear = BTreeSet::new();
+        for skey in candidate_skeys {
+            let should_clear = if let Some(members) = self.members_by_structural_key.get_mut(&skey)
+            {
+                members.retain(|member| !session_matches(member, session_ref_or_id));
+                if members.is_empty() {
+                    self.members_by_structural_key.remove(&skey);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+            if should_clear {
+                skeys_to_clear.insert(skey);
+            }
+        }
+        for skey in &skeys_to_clear {
             self.structural_keys_by_session.retain(|_, set| {
                 set.remove(skey);
                 !set.is_empty()
             });
         }
         let mut out = Vec::new();
-        for skey in matched_skeys {
+        for skey in skeys_to_clear {
             let devices = select_clear_withdrawals(&mut self.delivered_by_structural_key, &skey);
             if !self.delivered_by_structural_key.contains_key(&skey) {
                 self.delivered_structural_key_order.retain(|k| k != &skey);
@@ -851,6 +883,37 @@ impl PushActor {
         rx.await.unwrap_or(0)
     }
 
+    /// Routes an explicit test push through the serialized actor and per-device FIFO outbound
+    /// queue so `seal_seq` allocation and APNs delivery stay strictly ordered with alerts/clears.
+    pub async fn send_test_push(
+        &self,
+        state: &Arc<RemoteGatewayState>,
+        sub: ApnsSubscription,
+        notification: AgentStateNotification,
+    ) -> SendOutcome {
+        self.ensure_started();
+        let (reply, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(PushCommand::SendTestPush {
+                state: Arc::downgrade(state),
+                sub,
+                notification,
+                reply,
+            })
+            .is_err()
+        {
+            return SendOutcome::Failed("push actor unavailable".into());
+        }
+        match rx.await {
+            Ok(Ok(done_rx)) => done_rx
+                .await
+                .unwrap_or_else(|_| SendOutcome::Failed("test push delivery aborted".into())),
+            Ok(Err(outcome)) => outcome,
+            Err(_) => SendOutcome::Failed("push actor dropped test push".into()),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) async fn flush_outbound_for_test(&self) {
         self.ensure_started();
@@ -913,6 +976,20 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<PushCommand>, initial_muted: 
             } => {
                 inner.mute_store.set_muted(&session_ref, muted);
                 let _ = reply.send(());
+            }
+            PushCommand::SendTestPush {
+                state,
+                sub,
+                notification,
+                reply,
+            } => {
+                let result = match state.upgrade() {
+                    Some(state) => {
+                        handle_send_test_push(&mut inner, &state, sub, &notification).await
+                    }
+                    None => Err(SendOutcome::Failed("gateway unavailable".into())),
+                };
+                let _ = reply.send(result);
             }
             PushCommand::DispatchDecision {
                 state,
@@ -1144,14 +1221,13 @@ async fn handle_dispatch_decision(
             [only] => crate::remote::push_seal::structural_key("decision", only, "decision"),
             _ => crate::remote::push_seal::structural_key("decision", "", "decision"),
         };
-        let session_keys: Vec<String> = refs.iter().flat_map(|r| session_lookup_keys(r)).collect();
         match state
             .push
             .prepare_apns_payload_with_options(&sub, &notification, loudness, &skey)
             .await
         {
             Ok(payload) => {
-                inner.record_delivered(&session_keys, &skey, &sub.device_id);
+                inner.record_delivered(&refs, &skey, &sub.device_id);
                 let done = if track_completion {
                     let (done_tx, done_rx) = oneshot::channel();
                     completions.push(done_rx);
@@ -1275,7 +1351,6 @@ async fn handle_dispatch_attention(
     }
 
     let refs = [edge.session_ref.clone()];
-    let session_keys = session_lookup_keys(&edge.session_ref);
     let mut enqueued = 0;
     let mut completions = Vec::new();
     for (sub, loudness) in apns_now {
@@ -1292,7 +1367,7 @@ async fn handle_dispatch_attention(
             .await
         {
             Ok(payload) => {
-                inner.record_delivered(&session_keys, &skey, &sub.device_id);
+                inner.record_delivered(&refs, &skey, &sub.device_id);
                 let done = if track_completion {
                     let (done_tx, done_rx) = oneshot::channel();
                     completions.push(done_rx);
@@ -1435,14 +1510,13 @@ async fn handle_flush_alert_batch(
             [only] => crate::remote::push_seal::structural_key(kind.state(), only, kind.state()),
             _ => crate::remote::push_seal::structural_key(kind.state(), "", kind.state()),
         };
-        let session_keys: Vec<String> = refs.iter().flat_map(|r| session_lookup_keys(r)).collect();
         match state
             .push
             .prepare_apns_payload_with_options(&sub, &notification, loudness, &skey)
             .await
         {
             Ok(payload) => {
-                inner.record_delivered(&session_keys, &skey, &sub.device_id);
+                inner.record_delivered(&refs, &skey, &sub.device_id);
                 let done = if track_completion {
                     let (done_tx, done_rx) = oneshot::channel();
                     completions.push(done_rx);
@@ -1511,7 +1585,10 @@ async fn handle_dispatch_goal_report(
     let mut enqueued = 0;
     let mut completions = Vec::new();
     for sub in state.push.store.list_apns() {
-        if state.auth_manager.live_device(&sub.device_id).is_none() {
+        let Some(device) = state.auth_manager.live_device(&sub.device_id) else {
+            continue;
+        };
+        if device.access_scope != crate::remote::auth::DeviceAccessScope::Machine {
             continue;
         }
         match inner.arbitrate_for_device(
@@ -1610,7 +1687,10 @@ async fn handle_dispatch_chat_reply(
     let mut enqueued = 0;
     let mut completions = Vec::new();
     for sub in state.push.store.list_apns() {
-        if state.auth_manager.live_device(&sub.device_id).is_none() {
+        let Some(device) = state.auth_manager.live_device(&sub.device_id) else {
+            continue;
+        };
+        if device.access_scope != crate::remote::auth::DeviceAccessScope::Machine {
             continue;
         }
         match inner.arbitrate_for_device(
@@ -1676,6 +1756,45 @@ async fn handle_dispatch_chat_reply(
         enqueued,
         completions,
     }
+}
+
+async fn handle_send_test_push(
+    inner: &mut PushActorInner,
+    state: &Arc<RemoteGatewayState>,
+    sub: ApnsSubscription,
+    notification: &AgentStateNotification,
+) -> Result<oneshot::Receiver<SendOutcome>, SendOutcome> {
+    let Some(sender) = state.push.apns().await else {
+        return Err(SendOutcome::Failed(
+            "APNs is not configured on this computer, so the test alert was not sent".into(),
+        ));
+    };
+    let loudness = notification.loudness(&sub.loudness);
+    let skey = crate::remote::push_seal::structural_key(
+        &notification.state,
+        &notification.agent_id,
+        &notification.state,
+    );
+    let payload = state
+        .push
+        .prepare_apns_payload_with_options(&sub, notification, loudness, &skey)
+        .await
+        .map_err(SendOutcome::Failed)?;
+    let (done_tx, done_rx) = oneshot::channel();
+    let device_id = sub.device_id.clone();
+    inner.enqueue_outbound(
+        state,
+        &device_id,
+        OutboundApnsJob::Send {
+            state: Arc::clone(state),
+            sender,
+            sub,
+            payload,
+            log_context: "test push",
+            done: Some(done_tx),
+        },
+    );
+    Ok(done_rx)
 }
 
 async fn handle_acknowledge_session(

@@ -242,9 +242,113 @@ test("Rule 1: single-line #[cfg(test)] items do not swallow next prod function a
   );
   const violations = checkNotificationBoundaries(sandbox);
   expect(violations.filter((v) => v.startsWith("[Rule 1]"))).toEqual([
-    "[Rule 1] src-tauri/src/ipc/single_line_cfg.rs:10: forbidden OS notification call `NotificationAudioPlayer::play` outside src-tauri/src/notification/: let _ = NotificationAudioPlayer::play();",
+    "[Rule 1] src-tauri/src/ipc/single_line_cfg.rs:10: forbidden OS notification call `NotificationAudioPlayer` outside src-tauri/src/notification/: let _ = NotificationAudioPlayer::play();",
     "[Rule 1] src-tauri/src/ipc/single_line_cfg.rs:3: forbidden OS notification call `UNUserNotificationCenter` outside src-tauri/src/notification/: let _ = UNUserNotificationCenter::currentNotificationCenter();",
   ]);
+});
+
+test("Rule 1: catches any NotificationAudioPlayer reference outside notification/ (not only ::play)", () => {
+  writeFileSync(
+    join(sandbox, "src-tauri", "src", "ipc", "audio_leak.rs"),
+    [
+      "use crate::notification::audio::NotificationAudioPlayer;",
+      "pub fn leak() { let _ = NotificationAudioPlayer::new(); }",
+    ].join("\n"),
+  );
+  const violations = checkNotificationBoundaries(sandbox);
+  expect(violations.filter((v) => v.startsWith("[Rule 1]")).length).toBe(2);
+});
+
+test("Rule 1: raw strings and nested block comments inside #[cfg(test)] never desync braceDepth", () => {
+  writeFileSync(
+    join(sandbox, "src-tauri", "src", "ipc", "raw_and_nested.rs"),
+    [
+      "#[cfg(test)]",
+      "mod tests {",
+      "    fn ok() {",
+      '        let a = r#"',
+      "            {{{{",
+      '        "#;',
+      '        let b = r"{{{";',
+      "        /* outer { /* inner {{{ */ still outer { } } } */",
+      "        let _ = UNUserNotificationCenter::currentNotificationCenter();",
+      "    }",
+      "}",
+      "pub fn leak_after_complex_test_mod() {",
+      "    let _ = NotificationAudioPlayer::new();",
+      "}",
+    ].join("\n"),
+  );
+  const violations = checkNotificationBoundaries(sandbox);
+  expect(violations.filter((v) => v.startsWith("[Rule 1]"))).toEqual([
+    "[Rule 1] src-tauri/src/ipc/raw_and_nested.rs:13: forbidden OS notification call `NotificationAudioPlayer` outside src-tauri/src/notification/: let _ = NotificationAudioPlayer::new();",
+  ]);
+});
+
+test("Rule 4: JS/TS regex literals containing /* or quotes never swallow later violations", () => {
+  writeFileSync(
+    join(sandbox, "ui", "src", "components", "RegexFollowedByLeak.tsx"),
+    [
+      "export function parse(input: string) {",
+      "  const a = input.replace(/\\/\\*/g, '');",
+      "  const b = /[/*]/.test(input);",
+      "  const c = /foo'bar/.test(input);",
+      '  new Notification("leaked after regex");',
+      "  return a && b && c;",
+      "}",
+    ].join("\n"),
+  );
+  const violations = checkNotificationBoundaries(sandbox);
+  expect(violations.filter((v) => v.startsWith("[Rule 4]")).length).toBe(1);
+});
+
+test("Rule 5: checks AttentionSnapshot, AttentionCounts, NavigationTarget, AttentionKey, #[serde(rename)], and rejects extra/stale fields", () => {
+  const vectorsPath = join(sandbox, "contracts", "notification-wire-vectors.json");
+  const vectors = JSON.parse(readFileSync(vectorsPath, "utf8"));
+  vectors.notificationSettings.staleLegacyField = true;
+  vectors.attentionSnapshot.extraSnapshotField = 1;
+  delete vectors.attentionSnapshot.counts.mailBadge;
+  vectors.attentionSnapshot.counts.staleCount = 9;
+  vectors.attentionSnapshot.items[0].key.extraKeyField = "x";
+  vectors.navigationTargets[0].staleTargetField = "y";
+  writeFileSync(vectorsPath, JSON.stringify(vectors, null, 2));
+
+  const violations = checkNotificationBoundaries(sandbox);
+  expect(violations).toContain(
+    "[Rule 5] contracts/notification-wire-vectors.json has extra NotificationSettings field `staleLegacyField`",
+  );
+  expect(violations).toContain(
+    "[Rule 5] contracts/notification-wire-vectors.json attentionSnapshot has extra AttentionSnapshot field `extraSnapshotField`",
+  );
+  expect(violations).toContain(
+    "[Rule 5] contracts/notification-wire-vectors.json attentionSnapshot.counts missing AttentionCounts field `mailBadge`",
+  );
+  expect(violations).toContain(
+    "[Rule 5] contracts/notification-wire-vectors.json attentionSnapshot.counts has extra AttentionCounts field `staleCount`",
+  );
+  expect(violations).toContain(
+    "[Rule 5] contracts/notification-wire-vectors.json attentionSnapshot.items[0].key has extra AttentionKey.session field `extraKeyField`",
+  );
+  expect(violations).toContain(
+    "[Rule 5] contracts/notification-wire-vectors.json navigationTargets[0] has extra NavigationTarget.session field `staleTargetField`",
+  );
+});
+
+test("Rule 5: honors #[serde(rename = \"...\")] on Rust fields", () => {
+  const modelPath = join(sandbox, "crates", "ferryx-notify", "src", "model.rs");
+  const model = readFileSync(modelPath, "utf8").replace(
+    "    pub mail_badge: u32,",
+    '    #[serde(rename = "mailUnreadBadge")]\n    pub mail_badge: u32,',
+  );
+  writeFileSync(modelPath, model);
+
+  const violations = checkNotificationBoundaries(sandbox);
+  expect(violations).toContain(
+    "[Rule 5] contracts/notification-wire-vectors.json attentionSnapshot.counts missing AttentionCounts field `mailUnreadBadge`",
+  );
+  expect(violations).toContain(
+    "[Rule 5] contracts/notification-wire-vectors.json attentionSnapshot.counts has extra AttentionCounts field `mailBadge`",
+  );
 });
 
 test("Rule 3: catches window/globalThis/self-qualified BroadcastChannel attention sync", () => {

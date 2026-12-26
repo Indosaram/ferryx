@@ -4,6 +4,9 @@
 export const LAUNCH_BACKGROUND = { red: 10 / 255, green: 10 / 255, blue: 10 / 255 }; // #0a0a0a
 export const APP_GROUP_ID = "group.com.ferryx.mobile";
 export const KEYCHAIN_ACCESS_GROUP = "$(AppIdentifierPrefix)com.ferryx.mobile";
+export const PUSH_SEAL_KEYCHAIN_ACCESS_GROUP = "$(AppIdentifierPrefix)com.ferryx.mobile.push-seal";
+export const INFO_PLIST_APP_IDENTIFIER_PREFIX_KEY = "FerryxAppIdentifierPrefix";
+export const DEFAULT_MARKETING_VERSION = "1.4.0";
 export const URL_SCHEME = "ferryx";
 export const IOS_EXTENSION_TARGETS = [
   {
@@ -137,6 +140,15 @@ export function patchInfoPlist(source) {
     ].join("\n");
     s = replaceRequired(s, /<\/dict>\s*<\/plist>\s*$/, `${urlTypes}\n</dict>\n</plist>\n`, "Info.plist root dict");
   }
+  if (s.includes(`<key>${INFO_PLIST_APP_IDENTIFIER_PREFIX_KEY}</key>`)) {
+    s = s.replace(
+      new RegExp(`(<key>${INFO_PLIST_APP_IDENTIFIER_PREFIX_KEY}</key>\\s*)<string>[^<]*</string>`),
+      "$1<string>$(AppIdentifierPrefix)</string>",
+    );
+  } else {
+    const prefixEntry = `\t<key>${INFO_PLIST_APP_IDENTIFIER_PREFIX_KEY}</key>\n\t<string>$(AppIdentifierPrefix)</string>`;
+    s = replaceRequired(s, /<\/dict>\s*<\/plist>\s*$/, `${prefixEntry}\n</dict>\n</plist>\n`, "Info.plist root dict");
+  }
   return s;
 }
 
@@ -179,11 +191,34 @@ export function patchEntitlements(source) {
     ].join("\n");
     s = replaceRequired(s, /<\/dict>\s*<\/plist>\s*$/, `${appGroup}\n</dict>\n</plist>\n`, "entitlements root dict");
   }
-  if (!s.includes(`<string>${KEYCHAIN_ACCESS_GROUP}</string>`)) {
+  const keychainPattern = /(<key>keychain-access-groups<\/key>\s*)(<array\s*\/>|<array>([\s\S]*?)<\/array>)/;
+  if (keychainPattern.test(s)) {
+    s = s.replace(keychainPattern, (match, keyPart, _arrayPart, inner) => {
+      const hasPrimary = inner !== undefined && inner.includes(`<string>${KEYCHAIN_ACCESS_GROUP}</string>`);
+      const hasPushSeal = inner !== undefined && inner.includes(`<string>${PUSH_SEAL_KEYCHAIN_ACCESS_GROUP}</string>`);
+      if (hasPrimary && hasPushSeal) return match;
+      if (inner === undefined) {
+        return `${keyPart}<array>\n\t\t<string>${KEYCHAIN_ACCESS_GROUP}</string>\n\t\t<string>${PUSH_SEAL_KEYCHAIN_ACCESS_GROUP}</string>\n\t</array>`;
+      }
+      let updated = inner.replace(/[ \t]*$/, "");
+      if (!hasPrimary) {
+        const leadSep = updated.startsWith("\n") ? "" : "\n";
+        updated = `\n\t\t<string>${KEYCHAIN_ACCESS_GROUP}</string>${leadSep}${updated}`;
+      }
+      if (!hasPushSeal) {
+        const tailSep = updated.endsWith("\n") ? "" : "\n";
+        updated = `${updated}${tailSep}\t\t<string>${PUSH_SEAL_KEYCHAIN_ACCESS_GROUP}</string>\n`;
+      }
+      return `${keyPart}<array>${updated}\t</array>`;
+    });
+  } else if (s.includes("<key>keychain-access-groups</key>")) {
+    throw new Error("ios patch anchor missing: keychain-access-groups array");
+  } else {
     const keychainGroup = [
       "\t<key>keychain-access-groups</key>",
       "\t<array>",
       `\t\t<string>${KEYCHAIN_ACCESS_GROUP}</string>`,
+      `\t\t<string>${PUSH_SEAL_KEYCHAIN_ACCESS_GROUP}</string>`,
       "\t</array>",
     ].join("\n");
     s = replaceRequired(s, /<\/dict>\s*<\/plist>\s*$/, `${keychainGroup}\n</dict>\n</plist>\n`, "entitlements root dict");
@@ -194,9 +229,31 @@ export function patchEntitlements(source) {
 /**
  * project.yml (XcodeGen spec): idempotently add FerryxNotify, FerryxShare, and FerryxActivity
  * app-extension targets and embed them as dependencies of the main iOS app target.
+ *
+ * `options` may be omitted (reads `DEVELOPMENT_TEAM`, `CFBundleShortVersionString`, and
+ * `CFBundleVersion` from `source`), a team string, or
+ * `{ team, marketingVersion, currentProjectVersion }`.
  */
-export function patchExtensionsProjectYml(source) {
+export function patchExtensionsProjectYml(source, options = {}) {
+  const opts = typeof options === "string" ? { team: options } : (options ?? {});
   let s = source;
+  // Strip any previously emitted extension blocks so re-running after `patchProjectYml`
+  // (or with an updated team/version) re-emits them cleanly and idempotently.
+  for (const ext of IOS_EXTENSION_TARGETS) {
+    const existingBlock = new RegExp(`^  ${ext.name}:\\n(?: {4}.*\\n)*`, "gm");
+    s = s.replace(existingBlock, "");
+  }
+  const detectedTeam = s.match(/^ *DEVELOPMENT_TEAM:\s*([A-Z0-9]+)\s*$/m)?.[1];
+  const team = opts.team ?? detectedTeam;
+  const detectedMarketing = s
+    .match(/^ *CFBundleShortVersionString:\s*"?([^"\n{}]+)"?\s*$/m)?.[1]
+    ?.trim();
+  const marketingVersion = opts.marketingVersion ?? detectedMarketing ?? DEFAULT_MARKETING_VERSION;
+  const detectedBuild = s
+    .match(/^ *CFBundleVersion:\s*"?([^"\n{}]+)"?\s*$/m)?.[1]
+    ?.trim();
+  const currentProjectVersion = opts.currentProjectVersion ?? detectedBuild ?? marketingVersion;
+
   // Inject dependencies into the main app target idempotently.
   for (const ext of IOS_EXTENSION_TARGETS) {
     const depLine = `      - target: ${ext.name}`;
@@ -209,11 +266,17 @@ export function patchExtensionsProjectYml(source) {
       );
     }
   }
-  // Append missing extension target definitions at the end of `targets:`.
+  // Append extension target definitions at the end of `targets:`.
   for (const ext of IOS_EXTENSION_TARGETS) {
-    const header = new RegExp(`^  ${ext.name}:\\n`, "m");
-    if (header.test(s)) continue;
     const sourcesYaml = ext.sources.map(src => `      - path: ${src}`).join("\n");
+    const baseSettings = [
+      `        PRODUCT_NAME: ${ext.name}`,
+      `        PRODUCT_BUNDLE_IDENTIFIER: ${ext.bundleId}`,
+      ...(team ? [`        DEVELOPMENT_TEAM: ${team}`] : []),
+      `        MARKETING_VERSION: "${marketingVersion}"`,
+      `        CURRENT_PROJECT_VERSION: "${currentProjectVersion}"`,
+      "        SKIP_INSTALL: true",
+    ];
     const block = [
       `  ${ext.name}:`,
       "    type: app-extension",
@@ -226,8 +289,8 @@ export function patchExtensionsProjectYml(source) {
       `      path: ${ext.entitlements}`,
       "    settings:",
       "      base:",
-      `        PRODUCT_BUNDLE_IDENTIFIER: ${ext.bundleId}`,
-      "        SKIP_INSTALL: true",
+      ...baseSettings,
+      "      groups: [app]",
       "",
     ].join("\n");
     s = s.replace(/\s*$/, "\n") + block;

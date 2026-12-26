@@ -86,6 +86,12 @@ ApplyEvent(e) ==
                        IF sessStatus = "pending"
                        THEN (IF e.observed THEN "acked" ELSE "active")
                        ELSE sessStatus
+                 [] e.event = "snooze" ->
+                       IF sessStatus \in {"pending", "active"} THEN "snoozed" ELSE sessStatus
+                 [] e.event = "snoozeTick" ->
+                       IF sessStatus = "snoozed"
+                       THEN (IF e.observed THEN "acked" ELSE "active")
+                       ELSE sessStatus
                  [] e.event = "ack" -> "acked"
                  [] e.event = "resumeWorking" -> "idle"
                  [] OTHER -> sessStatus
@@ -109,6 +115,11 @@ ApplyEvent(e) ==
                  [] e.event = "agentNeedsYou" -> ~e.observed
                  [] e.event = "settleTick" ->
                        IF sessStatus = "pending" THEN ~e.observed ELSE sessBanner
+                 [] e.event = "snooze" -> FALSE
+                 [] e.event = "snoozeTick" ->
+                       IF sessStatus = "snoozed"
+                       THEN (~e.observed /\ (sessKind # "bell" \/ e.bellEnabled))
+                       ELSE sessBanner
                  [] e.event = "ack" -> FALSE
                  [] e.event = "resumeWorking" -> FALSE
                  [] OTHER -> sessBanner
@@ -119,7 +130,7 @@ ApplyEvent(e) ==
                  [] e.event = "observe" ->
                        IF winIsFocused /\ e.observed /\ sessStatus \in {"pending", "active"}
                        THEN FALSE ELSE bellShown
-                 [] e.event \in {"agentCompleted", "agentNeedsYou", "ack", "resumeWorking"} -> FALSE
+                 [] e.event \in {"agentCompleted", "agentNeedsYou", "snooze", "ack", "resumeWorking"} -> FALSE
                  [] OTHER -> bellShown
            nextBellCooldown ==
                CASE e.event = "bell" ->
@@ -165,7 +176,7 @@ ApplyEvent(e) ==
            \* Leaves out what the unfocused and stale flags already report.
            sessionHit ==
                /\ e.event \in {"observe", "bell", "agentCompleted", "agentNeedsYou", "settleTick",
-                              "ack", "resumeWorking"}
+                              "snooze", "snoozeTick", "ack", "resumeWorking"}
                /\ ~unfocusedHit /\ ~staleHit
                /\ \/ e.sessionStatus # (IF nextSessStatus = "idle" THEN "none" ELSE nextSessStatus)
                   \/ e.sessionBannerShown # nextSessBanner

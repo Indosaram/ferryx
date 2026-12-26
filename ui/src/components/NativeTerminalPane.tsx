@@ -1524,7 +1524,16 @@ export function NativeTerminalPane({
         if (getNativeWindowFocused() === false) return;
         if (typeof document !== "undefined" && typeof document.hasFocus === "function" && !document.hasFocus()) return;
         reportObserved();
-        acknowledgeOutcomeOnce(targetSessionId, activityAckRef.current.key, activityAckRef.current.episodeId);
+        const observed = sessionRef.current;
+        const resolvedHostId = resolveAttentionHostId(hostIdRef.current, observed);
+        const ownerId = owningBackendSessionId(observed?.id ?? targetSessionId, targetSessionId);
+        const pairedSessionRef = resolvedHostId !== "local" ? `${resolvedHostId}:${ownerId}` : null;
+        acknowledgeOutcomeOnce(
+          targetSessionId,
+          activityAckRef.current.key,
+          activityAckRef.current.episodeId,
+          pairedSessionRef,
+        );
       };
 
       const handleWindowFocus = () => {

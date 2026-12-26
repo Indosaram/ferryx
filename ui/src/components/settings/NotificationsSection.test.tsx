@@ -7,7 +7,7 @@ import {
   resetNotificationSettings,
   saveNotificationSettings,
 } from "../../lib/notificationSettings";
-import { NotificationsSection, PhoneAlertsSettings } from "./NotificationsSection";
+import { NotificationsSection, PhoneAlertsSettings, readHostPhoneAlertPreferences } from "./NotificationsSection";
 
 const mockPushState = vi.hoisted(() => ({
   mobile: true,
@@ -437,7 +437,7 @@ describe("PhoneAlertsSettings", () => {
     await act(async () => {
       fireEvent.click(await screen.findByRole("option", { name: "Every turn" }));
     });
-    expect(loadNotificationSettings().phoneFinishedMode).toBe("everyTurn");
+    expect(readHostPhoneAlertPreferences("host-a").phoneFinishedMode).toBe("everyTurn");
     expect(request).toHaveBeenCalledWith("/api/v1/push/preferences", expect.objectContaining({
       body: JSON.stringify({
         phoneNeedsInput: true,
@@ -490,7 +490,7 @@ describe("PhoneAlertsSettings", () => {
     await act(async () => {
       fireEvent.click(await screen.findByRole("option", { name: "Decision: Passive" }));
     });
-    expect(loadNotificationSettings().phoneLoudness).toEqual({ decision: "passive" });
+    expect(readHostPhoneAlertPreferences("host-a").phoneLoudness).toEqual({ decision: "passive" });
     expect(request).toHaveBeenLastCalledWith(
       "/api/v1/push/preferences",
       expect.objectContaining({
@@ -517,8 +517,8 @@ describe("PhoneAlertsSettings", () => {
       fireEvent.click(await screen.findByRole("option", { name: "Decision: Default" }));
     });
 
-    expect(loadNotificationSettings().phoneLoudness).toEqual({ error: "timeSensitive" });
-    expect("decision" in loadNotificationSettings().phoneLoudness).toBe(false);
+    expect(readHostPhoneAlertPreferences("host-a").phoneLoudness).toEqual({ error: "timeSensitive" });
+    expect("decision" in readHostPhoneAlertPreferences("host-a").phoneLoudness).toBe(false);
     expect(request).toHaveBeenLastCalledWith(
       "/api/v1/push/preferences",
       expect.objectContaining({
@@ -530,6 +530,77 @@ describe("PhoneAlertsSettings", () => {
         }),
       }),
     );
+  });
+
+  it("rolls back optimistic preference changes and renders an inline error when the gateway rejects /api/v1/push/preferences", async () => {
+    const request = vi.fn(async (path: string) => {
+      if (path === "/api/v1/push/preferences") return new Response(null, { status: 500 });
+      return new Response(null, { status: 204 });
+    });
+    await act(async () => { render(<PhoneAlertsSettings hostId="host-a" request={request} />); });
+    await act(async () => { fireEvent.click(screen.getByRole("switch", { name: "Phone alerts" })); });
+
+    const needsInputSwitch = screen.getByRole("switch", { name: "Phone alert when an agent needs input" });
+    expect(needsInputSwitch).toHaveAttribute("data-state", "checked");
+
+    await act(async () => { fireEvent.click(needsInputSwitch); });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("phone-alerts-pref-error")).toHaveTextContent(
+        "Could not update phone alert preferences. Try again.",
+      );
+    });
+    expect(needsInputSwitch).toHaveAttribute("data-state", "checked");
+    expect(readHostPhoneAlertPreferences("host-a").phoneNeedsInput).toBe(true);
+  });
+
+  it("scopes phone alert preferences per hostId so editing Host A never overwrites Host B", async () => {
+    const request = gateway();
+    const { rerender } = await act(async () => render(<PhoneAlertsSettings hostId="host-a" request={request} />));
+    await act(async () => { fireEvent.click(screen.getByRole("switch", { name: "Phone alerts" })); });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("switch", { name: "Phone alert when an agent needs input" }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("combobox", { name: /finishes/i }));
+    });
+    await act(async () => {
+      fireEvent.click(await screen.findByRole("option", { name: "Every turn" }));
+    });
+
+    expect(screen.getByRole("switch", { name: "Phone alert when an agent needs input" })).toHaveAttribute(
+      "data-state",
+      "unchecked",
+    );
+    expect(readHostPhoneAlertPreferences("host-a")).toMatchObject({
+      phoneNeedsInput: false,
+      phoneFinishedMode: "everyTurn",
+    });
+
+    // Switch to Host B: must retain its own defaults, unaffected by Host A's edits.
+    await act(async () => {
+      rerender(<PhoneAlertsSettings hostId="host-b" request={request} />);
+    });
+    expect(screen.getByRole("switch", { name: "Phone alert when an agent needs input" })).toHaveAttribute(
+      "data-state",
+      "checked",
+    );
+    expect(screen.getByRole("combobox", { name: /finishes/i })).toHaveTextContent("Long turns only");
+    expect(readHostPhoneAlertPreferences("host-b")).toMatchObject({
+      phoneNeedsInput: true,
+      phoneFinishedMode: "longTurns",
+    });
+
+    // Switch back to Host A: Host A's preferences remain intact.
+    await act(async () => {
+      rerender(<PhoneAlertsSettings hostId="host-a" request={request} />);
+    });
+    expect(screen.getByRole("switch", { name: "Phone alert when an agent needs input" })).toHaveAttribute(
+      "data-state",
+      "unchecked",
+    );
+    expect(screen.getByRole("combobox", { name: /finishes/i })).toHaveTextContent("Every turn");
   });
 });
 

@@ -35,25 +35,40 @@ class FerryxMessagingService : FirebaseMessagingService() {
             return
         }
 
-        val sealKey = loadSealKey(envelope.grant)
+        val isClear = envelope.kind == "clear"
+        val sealKey = NotificationTapBridge.loadPushSealKey(this, envelope.grant)
         if (sealKey == null) {
-            showScrubbedNotification(tag = envelope.structuralKey.ifBlank { "ferryx-default" })
+            if (!isClear) {
+                showScrubbedNotification(tag = envelope.structuralKey.ifBlank { "ferryx-default" })
+            }
             return
         }
 
-        val ledgerFile = File(filesDir, "push/seq-ledger.tsv")
-        val ledger = PushPayloadDecoder.SeqLedger.load(ledgerFile)
-        when (val result = PushPayloadDecoder.unsealWithLedger(sealKey, envelope, ledger)) {
+        val ledgerFile = File(filesDir, PushPayloadDecoder.SEQ_LEDGER_RELATIVE_PATH)
+        val result = try {
+            PushPayloadDecoder.SeqLedger.withLock {
+                val ledger = PushPayloadDecoder.SeqLedger.load(ledgerFile)
+                val decoded = PushPayloadDecoder.unsealWithLedger(sealKey, envelope, ledger)
+                if (decoded is PushPayloadDecoder.DecodeResult.Clear || decoded is PushPayloadDecoder.DecodeResult.Alert) {
+                    ledger.saveAtomically(ledgerFile)
+                }
+                decoded
+            }
+        } finally {
+            sealKey.fill(0)
+        }
+
+        when (result) {
             is PushPayloadDecoder.DecodeResult.Clear -> {
-                ledger.saveAtomically(ledgerFile)
                 cancelByStructuralKey(result.structuralKey)
             }
             is PushPayloadDecoder.DecodeResult.Alert -> {
-                ledger.saveAtomically(ledgerFile)
                 showDecodedNotification(result.envelope.structuralKey, result.plaintextJson)
             }
             is PushPayloadDecoder.DecodeResult.Failure -> {
-                showScrubbedNotification(tag = envelope.structuralKey.ifBlank { "ferryx-default" })
+                if (!isClear) {
+                    showScrubbedNotification(tag = envelope.structuralKey.ifBlank { "ferryx-default" })
+                }
             }
         }
     }
@@ -74,25 +89,8 @@ class FerryxMessagingService : FirebaseMessagingService() {
         null
     }
 
-    private fun loadSealKey(grant: String): ByteArray? {
-        val prefs = getSharedPreferences(PushPayloadDecoder.SEAL_KEY_PREFS, Context.MODE_PRIVATE)
-        val perGrant = prefs.getString(PushPayloadDecoder.sealKeyPrefKey(grant), null)
-        if (!perGrant.isNullOrBlank()) {
-            try {
-                return PushPayloadDecoder.decodeKeyB64(perGrant)
-            } catch (_: Exception) {
-                // Fall through to legacy master key if present.
-            }
-        }
-        val legacy = prefs.getString(PushPayloadDecoder.MASTER_KEY_PREF, null) ?: return null
-        return try {
-            PushPayloadDecoder.decodeKeyB64(legacy)
-        } catch (_: Exception) {
-            null
-        }
-    }
-
     private fun cancelByStructuralKey(structuralKey: String) {
+        if (structuralKey.isBlank()) return
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.cancel(structuralKey, NOTIFICATION_ID)
     }
@@ -140,7 +138,7 @@ class FerryxMessagingService : FirebaseMessagingService() {
 
     private fun postNotification(tag: String, title: String, body: String, deepLink: String, loudness: String) {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        ensureChannel(manager)
+        ensureChannels(manager)
 
         val launchIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -156,13 +154,14 @@ class FerryxMessagingService : FirebaseMessagingService() {
         )
 
         val normalizedLoudness = loudness.trim().lowercase()
+        val channelId = channelForLoudness(normalizedLoudness)
         val priority = when (normalizedLoudness) {
             "passive" -> NotificationCompat.PRIORITY_LOW
-            "active" -> NotificationCompat.PRIORITY_DEFAULT
-            else -> NotificationCompat.PRIORITY_HIGH
+            "timesensitive", "time-sensitive" -> NotificationCompat.PRIORITY_HIGH
+            else -> NotificationCompat.PRIORITY_DEFAULT
         }
 
-        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, channelId)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentTitle(title)
             .setContentText(body)
@@ -177,19 +176,43 @@ class FerryxMessagingService : FirebaseMessagingService() {
         manager.notify(tag, NOTIFICATION_ID, builder.build())
     }
 
-    private fun ensureChannel(manager: NotificationManager) {
+    private fun channelForLoudness(normalizedLoudness: String): String = when (normalizedLoudness) {
+        "passive" -> CHANNEL_ID_PASSIVE
+        "active" -> CHANNEL_ID_ACTIVE
+        "timesensitive", "time-sensitive" -> CHANNEL_ID_URGENT
+        else -> CHANNEL_ID_ACTIVE
+    }
+
+    private fun ensureChannels(manager: NotificationManager) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
+            val passive = NotificationChannel(
+                CHANNEL_ID_PASSIVE,
+                "Ferryx Quiet Updates",
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                setSound(null, null)
+                enableVibration(false)
+            }
+            val active = NotificationChannel(
+                CHANNEL_ID_ACTIVE,
                 "Ferryx Alerts",
+                NotificationManager.IMPORTANCE_DEFAULT,
+            )
+            val urgent = NotificationChannel(
+                CHANNEL_ID_URGENT,
+                "Ferryx Urgent Decisions",
                 NotificationManager.IMPORTANCE_HIGH,
             )
-            manager.createNotificationChannel(channel)
+            manager.createNotificationChannel(passive)
+            manager.createNotificationChannel(active)
+            manager.createNotificationChannel(urgent)
         }
     }
 
     companion object {
-        const val CHANNEL_ID = "ferryx_alerts"
+        const val CHANNEL_ID_PASSIVE = "ferryx_alerts_passive"
+        const val CHANNEL_ID_ACTIVE = "ferryx_alerts_active"
+        const val CHANNEL_ID_URGENT = "ferryx_alerts_urgent"
         private const val NOTIFICATION_ID = 4100
     }
 }

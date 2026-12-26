@@ -30,6 +30,7 @@ pub fn run() {
             share::share_text_file,
             apns::request_push_permission,
             apns::cmd_mobile_ensure_push_seal_key,
+            apns::cmd_mobile_reset_push_seq_ledger,
             apns::take_pending_notification_url,
             apns::get_screen_captured,
             attach_bridge::get_client_attach_public_key,

@@ -5,7 +5,9 @@ import android.content.Intent
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import java.io.File
+import java.nio.charset.StandardCharsets
 import java.security.KeyStore
+import java.security.MessageDigest
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -26,7 +28,10 @@ object NotificationTapBridge {
   private const val KEYSTORE = "AndroidKeyStore"
   private const val ATTACH_KEY_ALIAS = "ferryx_attach_identity_v1"
   private const val ATTACH_BLOB = "ferryx-attach/identity.bin"
+  private const val PUSH_SEAL_KEY_ALIAS = "ferryx_push_seal_wrap_v1"
+  private const val PUSH_SEAL_DIR = "ferryx-push-seal"
   private const val TRANSFORMATION = "AES/GCM/NoPadding"
+  private val pushSealStoreLock = Any()
 
   @JvmStatic
   fun handleIntent(intent: Intent?) {
@@ -44,8 +49,9 @@ object NotificationTapBridge {
   external fun nativeOnTap(url: String)
 
   /**
-   * Returns an existing valid 32-byte base64url seal key for [grant] from private storage, or
-   * persists and returns [candidateKeyB64] synchronously so upload + FCM decryption stay aligned.
+   * Returns an existing valid 32-byte base64url seal key for [grant] from Android Keystore-sealed
+   * no-backup storage (migrating and deleting any legacy plaintext `SharedPreferences` entry), or
+   * seals and persists [candidateKeyB64] synchronously so upload + FCM decryption stay aligned.
    */
   @JvmStatic
   fun ensurePushSealKey(context: Context, grant: String, candidateKeyB64: String): String {
@@ -53,23 +59,153 @@ object NotificationTapBridge {
     if (trimmedGrant.isEmpty()) {
       throw IllegalArgumentException("INVALID_GRANT")
     }
-    val prefs = context.getSharedPreferences(PushPayloadDecoder.SEAL_KEY_PREFS, Context.MODE_PRIVATE)
-    val prefKey = PushPayloadDecoder.sealKeyPrefKey(trimmedGrant)
-    val existing = prefs.getString(prefKey, null)?.trim()
-    if (!existing.isNullOrEmpty()) {
+    synchronized(pushSealStoreLock) {
+      val prefKey = PushPayloadDecoder.sealKeyPrefKey(trimmedGrant)
+      val existing = loadOrMigratePushSealKeyLocked(context, prefKey)
+      if (existing != null) {
+        try {
+          return PushPayloadDecoder.base64UrlEncode(existing)
+        } finally {
+          existing.fill(0)
+        }
+      }
+      val candidateBytes = PushPayloadDecoder.decodeKeyB64(candidateKeyB64)
       try {
-        PushPayloadDecoder.decodeKeyB64(existing)
-        return existing
-      } catch (_: Exception) {
-        // Corrupt entry; replace with fresh candidate key below.
+        storeEncryptedPushSealKey(context, prefKey, candidateBytes.copyOf())
+        return PushPayloadDecoder.base64UrlEncode(candidateBytes)
+      } finally {
+        candidateBytes.fill(0)
       }
     }
-    PushPayloadDecoder.decodeKeyB64(candidateKeyB64)
-    val normalized = candidateKeyB64.trim()
-    if (!prefs.edit().putString(prefKey, normalized).commit()) {
-      throw IllegalStateException("SEAL_KEY_STORE_FAILED")
+  }
+
+  /**
+   * Loads the 32-byte push seal key for [grant] from Android Keystore-sealed no-backup storage
+   * (falling back to the legacy master key account and migrating any plaintext preference entry).
+   */
+  @JvmStatic
+  fun loadPushSealKey(context: Context, grant: String): ByteArray? {
+    synchronized(pushSealStoreLock) {
+      val prefKey = PushPayloadDecoder.sealKeyPrefKey(grant)
+      loadOrMigratePushSealKeyLocked(context, prefKey)?.let { return it }
+      if (prefKey != PushPayloadDecoder.MASTER_KEY_PREF) {
+        loadOrMigratePushSealKeyLocked(context, PushPayloadDecoder.MASTER_KEY_PREF)?.let { return it }
+      }
+      return null
     }
-    return normalized
+  }
+
+  /**
+   * Resets the persisted replay-protection sequence ledger for [grant] under the shared ledger
+   * lock so fresh `seq = 1` envelopes are accepted after key rotation or device re-pair.
+   */
+  @JvmStatic
+  fun resetPushSeqLedger(context: Context, grant: String) {
+    val trimmedGrant = grant.trim()
+    if (trimmedGrant.isEmpty()) {
+      throw IllegalArgumentException("INVALID_GRANT")
+    }
+    val ledgerFile = File(context.filesDir, PushPayloadDecoder.SEQ_LEDGER_RELATIVE_PATH)
+    PushPayloadDecoder.SeqLedger.withLock {
+      val ledger = PushPayloadDecoder.SeqLedger.load(ledgerFile)
+      ledger.resetGrant(trimmedGrant)
+      ledger.saveAtomically(ledgerFile)
+    }
+  }
+
+  private fun loadOrMigratePushSealKeyLocked(context: Context, prefKey: String): ByteArray? {
+    val encrypted = try {
+      loadEncryptedPushSealKey(context, prefKey)
+    } catch (_: Exception) {
+      null
+    }
+    if (encrypted != null) {
+      if (encrypted.size == PushPayloadDecoder.KEY_LEN) {
+        removeLegacyPushSealPref(context, prefKey)
+        return encrypted
+      }
+      encrypted.fill(0)
+    }
+    val prefs = context.getSharedPreferences(PushPayloadDecoder.SEAL_KEY_PREFS, Context.MODE_PRIVATE)
+    val legacy = prefs.getString(prefKey, null)?.trim()
+    if (legacy.isNullOrEmpty()) return null
+    val decoded = try {
+      PushPayloadDecoder.decodeKeyB64(legacy)
+    } catch (_: Exception) {
+      prefs.edit().remove(prefKey).commit()
+      return null
+    }
+    try {
+      storeEncryptedPushSealKey(context, prefKey, decoded.copyOf())
+      prefs.edit().remove(prefKey).commit()
+      return decoded
+    } catch (e: Exception) {
+      decoded.fill(0)
+      throw e
+    }
+  }
+
+  private fun removeLegacyPushSealPref(context: Context, prefKey: String) {
+    val prefs = context.getSharedPreferences(PushPayloadDecoder.SEAL_KEY_PREFS, Context.MODE_PRIVATE)
+    if (prefs.contains(prefKey)) {
+      prefs.edit().remove(prefKey).commit()
+    }
+  }
+
+  private fun pushSealBlobFile(context: Context, prefKey: String): File {
+    val digest = MessageDigest.getInstance("SHA-256")
+      .digest(prefKey.toByteArray(StandardCharsets.UTF_8))
+    val digits = "0123456789abcdef"
+    val hex = CharArray(digest.size * 2)
+    for (i in digest.indices) {
+      val b = digest[i].toInt() and 0xFF
+      hex[i * 2] = digits[b ushr 4]
+      hex[i * 2 + 1] = digits[b and 0x0F]
+    }
+    return File(File(context.noBackupFilesDir, PUSH_SEAL_DIR), "${String(hex)}.bin")
+  }
+
+  private fun loadEncryptedPushSealKey(context: Context, prefKey: String): ByteArray? {
+    val file = pushSealBlobFile(context, prefKey)
+    if (!file.exists()) return null
+    val key = attachKeyStore().getKey(PUSH_SEAL_KEY_ALIAS, null) as? SecretKey
+      ?: throw IllegalStateException("PUSH_SEAL_KEY_MISSING")
+    val bytes = file.readBytes()
+    val ivLength = bytes.firstOrNull()?.toInt()?.and(0xFF)
+      ?: throw IllegalStateException("PUSH_SEAL_BLOB_CORRUPT")
+    if (ivLength <= 0 || bytes.size <= 1 + ivLength) {
+      throw IllegalStateException("PUSH_SEAL_BLOB_CORRUPT")
+    }
+    val cipher = Cipher.getInstance(TRANSFORMATION)
+    cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, bytes, 1, ivLength))
+    return cipher.doFinal(bytes, 1 + ivLength, bytes.size - 1 - ivLength)
+  }
+
+  private fun storeEncryptedPushSealKey(context: Context, prefKey: String, rawKey: ByteArray) {
+    try {
+      val key = attachKeyStore().getKey(PUSH_SEAL_KEY_ALIAS, null) as? SecretKey
+        ?: createKeystoreKey(PUSH_SEAL_KEY_ALIAS)
+      val cipher = Cipher.getInstance(TRANSFORMATION).apply { init(Cipher.ENCRYPT_MODE, key) }
+      val sealed = cipher.doFinal(rawKey)
+      val iv = cipher.iv
+      val target = pushSealBlobFile(context, prefKey).apply { parentFile?.mkdirs() }
+      val staging = File(
+        target.parentFile,
+        "${target.name}.${System.nanoTime()}.${Thread.currentThread().id}.tmp",
+      )
+      try {
+        staging.writeBytes(byteArrayOf(iv.size.toByte()) + iv + sealed)
+        if (!staging.renameTo(target)) {
+          staging.delete()
+          throw IllegalStateException("SEAL_KEY_STORE_FAILED")
+        }
+      } catch (e: Exception) {
+        staging.delete()
+        throw e
+      }
+    } finally {
+      rawKey.fill(0)
+    }
   }
 
   /** The unsealed attach identity, or null before the first [storeDeviceKey]. */
@@ -109,8 +245,10 @@ object NotificationTapBridge {
 
   private fun attachKeyStore(): KeyStore = KeyStore.getInstance(KEYSTORE).apply { load(null) }
 
-  private fun createAttachKey(): SecretKey {
-    val spec = KeyGenParameterSpec.Builder(ATTACH_KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+  private fun createAttachKey(): SecretKey = createKeystoreKey(ATTACH_KEY_ALIAS)
+
+  private fun createKeystoreKey(alias: String): SecretKey {
+    val spec = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
       .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
       .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
       .setKeySize(256)

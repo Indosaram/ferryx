@@ -110,10 +110,11 @@ impl DesktopPresenceMap {
     }
 
     pub fn observed_session(&self, now_ms: u64) -> Option<String> {
-        self.windows
-            .values()
-            .find(|w| w.is_active_at(now_ms) && w.activity_mode == "worktrees")
-            .and_then(|w| w.active_session_ref.clone())
+        self.windows.values().find_map(|w| {
+            (w.is_active_at(now_ms) && w.activity_mode == "worktrees")
+                .then(|| w.active_session_ref.clone())
+                .flatten()
+        })
     }
 
     /// Earliest timestamp after `now_ms` when a currently active window will expire into Away.
@@ -127,5 +128,29 @@ impl DesktopPresenceMap {
                     .saturating_add(1)
             })
             .min()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observed_session_skips_active_worktrees_window_with_no_active_session() {
+        let mut presence = DesktopPresenceMap::new();
+        presence.set_focus("a-main", true, 1_000);
+        presence.observe("a-main", "worktrees".to_string(), None, Some(1_000));
+        presence.set_focus("b-secondary", true, 1_000);
+        presence.observe(
+            "b-secondary",
+            "worktrees".to_string(),
+            Some("local:s1".to_string()),
+            Some(1_000),
+        );
+
+        assert_eq!(
+            presence.observed_session(1_500),
+            Some("local:s1".to_string())
+        );
     }
 }

@@ -9,15 +9,44 @@
 //! until the sink is installed at app setup.
 
 use super::model::NotificationTarget;
-use ferryx_notify::NavigationTarget;
+use ferryx_notify::{AttentionKey, NavigationTarget};
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+
+/// Decoded OS notification click carrying the UI destination and, when
+/// available, the originating [`AttentionKey`] that raised the banner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationActivation {
+    pub target: NavigationTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_key: Option<AttentionKey>,
+}
+
+impl NotificationActivation {
+    pub fn new(target: NavigationTarget, attention_key: Option<AttentionKey>) -> Self {
+        Self {
+            target,
+            attention_key,
+        }
+    }
+}
+
+impl From<NavigationTarget> for NotificationActivation {
+    fn from(target: NavigationTarget) -> Self {
+        Self {
+            target,
+            attention_key: None,
+        }
+    }
+}
 
 /// Thread-safe, app-managed bridge from OS click callbacks to `DesktopNotificationActor`.
 #[derive(Default)]
 pub struct NotificationActivations {
-    pending: Mutex<Vec<NavigationTarget>>,
-    wake: Mutex<Option<Arc<dyn Fn(NavigationTarget) + Send + Sync>>>,
+    pending: Mutex<Vec<NotificationActivation>>,
+    wake: Mutex<Option<Arc<dyn Fn(NotificationActivation) + Send + Sync>>>,
 }
 
 impl NotificationActivations {
@@ -27,30 +56,31 @@ impl NotificationActivations {
 
     /// Install the wake sink (`actor.handle_os_click`) and flush any clicks that
     /// landed before setup completed.
-    pub fn set_wake_sink(&self, wake: Arc<dyn Fn(NavigationTarget) + Send + Sync>) {
+    pub fn set_wake_sink(&self, wake: Arc<dyn Fn(NotificationActivation) + Send + Sync>) {
         let early = {
             let mut sink = self.wake.lock();
             *sink = Some(Arc::clone(&wake));
             std::mem::take(&mut *self.pending.lock())
         };
-        for target in early {
-            wake(target);
+        for activation in early {
+            wake(activation);
         }
     }
 
-    /// Enqueue a click target and forward immediately when the wake sink is live.
+    /// Enqueue a click activation and forward immediately when the wake sink is live.
     /// Safe from any thread; lock is never held across the external callback.
-    pub fn push(&self, target: NavigationTarget) {
+    pub fn push(&self, activation: impl Into<NotificationActivation>) {
+        let activation = activation.into();
         let wake = self.wake.lock().clone();
         if let Some(wake) = wake {
-            wake(target);
+            wake(activation);
         } else {
-            self.pending.lock().push(target);
+            self.pending.lock().push(activation);
         }
     }
 
-    /// Atomically take any buffered early targets, leaving the queue empty.
-    pub fn drain(&self) -> Vec<NavigationTarget> {
+    /// Atomically take any buffered early activations, leaving the queue empty.
+    pub fn drain(&self) -> Vec<NotificationActivation> {
         std::mem::take(&mut *self.pending.lock())
     }
 
@@ -120,11 +150,17 @@ pub(crate) fn parse_navigation_target(raw: &str) -> Option<NavigationTarget> {
     None
 }
 
-/// Decode a click payload and route its target when activation is warranted.
+/// Parse canonical [`AttentionKey`] JSON carried alongside a notification click.
+pub(crate) fn parse_attention_key(raw: &str) -> Option<AttentionKey> {
+    serde_json::from_str::<AttentionKey>(raw).ok()
+}
+
+/// Decode a click payload and route its activation when activation is warranted.
 pub(crate) fn route_activation(
     queue: &NotificationActivations,
     action: ActivationAction,
     target_json: Option<&str>,
+    attention_key_json: Option<&str>,
 ) -> bool {
     if action != ActivationAction::Default {
         return false;
@@ -135,13 +171,18 @@ pub(crate) fn route_activation(
     let Some(target) = parse_navigation_target(raw) else {
         return false;
     };
-    queue.push(target);
+    let attention_key = attention_key_json.and_then(parse_attention_key);
+    queue.push(NotificationActivation {
+        target,
+        attention_key,
+    });
     true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferryx_notify::SystemNoticeKind;
 
     fn session_target(session: &str) -> NavigationTarget {
         NavigationTarget::Session {
@@ -158,7 +199,13 @@ mod tests {
         queue.push(session_target("b"));
 
         let drained = queue.drain();
-        assert_eq!(drained, vec![session_target("a"), session_target("b")]);
+        assert_eq!(
+            drained,
+            vec![
+                NotificationActivation::from(session_target("a")),
+                NotificationActivation::from(session_target("b")),
+            ]
+        );
         assert!(queue.drain().is_empty());
     }
 
@@ -169,14 +216,17 @@ mod tests {
 
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen_clone = Arc::clone(&seen);
-        queue.set_wake_sink(Arc::new(move |target| {
-            seen_clone.lock().push(target);
+        queue.set_wake_sink(Arc::new(move |activation| {
+            seen_clone.lock().push(activation);
         }));
 
         queue.push(session_target("live"));
         assert_eq!(
             *seen.lock(),
-            vec![session_target("early"), session_target("live")]
+            vec![
+                NotificationActivation::from(session_target("early")),
+                NotificationActivation::from(session_target("live")),
+            ]
         );
         assert!(queue.is_empty());
     }
@@ -188,9 +238,47 @@ mod tests {
         assert!(route_activation(
             &queue,
             ActivationAction::Default,
-            Some(&json)
+            Some(&json),
+            None,
         ));
-        assert_eq!(queue.drain(), vec![session_target("bk-3")]);
+        assert_eq!(
+            queue.drain(),
+            vec![NotificationActivation::from(session_target("bk-3"))]
+        );
+    }
+
+    #[test]
+    fn route_preserves_originating_attention_key_for_mcp_session_target() {
+        let queue = NotificationActivations::new();
+        let target = session_target("bk-9");
+        let key = AttentionKey::System {
+            kind: SystemNoticeKind::Mcp,
+            id: "mcp-123".into(),
+        };
+        let target_json = serde_json::to_string(&target).unwrap();
+        let key_json = serde_json::to_string(&key).unwrap();
+        assert!(route_activation(
+            &queue,
+            ActivationAction::Default,
+            Some(&target_json),
+            Some(&key_json),
+        ));
+        assert_eq!(
+            queue.drain(),
+            vec![NotificationActivation::new(target.clone(), Some(key))]
+        );
+
+        // Malformed attention_key JSON gracefully falls back to None while still routing target.
+        assert!(route_activation(
+            &queue,
+            ActivationAction::Default,
+            Some(&target_json),
+            Some("not-json"),
+        ));
+        assert_eq!(
+            queue.drain(),
+            vec![NotificationActivation::new(target, None)]
+        );
     }
 
     #[test]
@@ -200,7 +288,8 @@ mod tests {
         assert!(!route_activation(
             &queue,
             ActivationAction::Dismiss,
-            Some(&json)
+            Some(&json),
+            None,
         ));
         assert_eq!(queue.len(), 0);
     }
@@ -208,21 +297,29 @@ mod tests {
     #[test]
     fn route_drops_missing_and_malformed_target() {
         let queue = NotificationActivations::new();
-        assert!(!route_activation(&queue, ActivationAction::Default, None));
         assert!(!route_activation(
             &queue,
             ActivationAction::Default,
-            Some("not json")
+            None,
+            None,
         ));
         assert!(!route_activation(
             &queue,
             ActivationAction::Default,
-            Some(r#"{"type":"session","hostId":"local","backendSessionId":""}"#)
+            Some("not json"),
+            None,
         ));
         assert!(!route_activation(
             &queue,
             ActivationAction::Default,
-            Some(r#"{"type":"mail","accountId":"","emailId":""}"#)
+            Some(r#"{"type":"session","hostId":"local","backendSessionId":""}"#),
+            None,
+        ));
+        assert!(!route_activation(
+            &queue,
+            ActivationAction::Default,
+            Some(r#"{"type":"mail","accountId":"","emailId":""}"#),
+            None,
         ));
         assert_eq!(queue.len(), 0);
     }
@@ -235,25 +332,27 @@ mod tests {
         assert!(route_activation(
             &queue,
             ActivationAction::Default,
-            Some(mail_json)
+            Some(mail_json),
+            None,
         ));
         assert!(route_activation(
             &queue,
             ActivationAction::Default,
-            Some(appr_json)
+            Some(appr_json),
+            None,
         ));
         let drained = queue.drain();
         assert_eq!(
             drained,
             vec![
-                NavigationTarget::Mail {
+                NotificationActivation::from(NavigationTarget::Mail {
                     account_id: "acc-1".into(),
                     email_id: "msg-9".into(),
-                },
-                NavigationTarget::BrowserApproval {
+                }),
+                NotificationActivation::from(NavigationTarget::BrowserApproval {
                     approval_id: "appr-7".into(),
                     browser_id: None,
-                },
+                }),
             ]
         );
     }

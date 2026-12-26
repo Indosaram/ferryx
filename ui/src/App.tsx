@@ -185,7 +185,9 @@ import {
 import { chatSupportedAgents, isChatSupportedAgent, loadLastChatAgentId, pickChatAgent, saveLastChatAgentId } from "./lib/paneChatPreferences";
 import {
   ACTIVE_PROJECT_STORAGE_KEY,
+  getMailItem,
   getMigratedItem,
+  MAIL_BEHAVIOR_PREFS_CACHE_STORAGE_KEY,
   PROJECTS_STORAGE_KEY,
   SETUP_PROGRESS_HINT_STORAGE_KEY,
   SIDEBAR_OPEN_STORAGE_KEY,
@@ -342,7 +344,13 @@ import { publishPersistedLayouts } from "./state/layoutSync";
 import { listPairedProjectWorktrees } from "./state/pairedProjectWorktrees";
 import { useMailUnreadCount } from "./mail/unreadStore";
 import { useMailShellMonitor } from "./mail/useMailShellMonitor";
-import { requestOpenMailEmail, type MailOpenTarget } from "./mail/shellTransport";
+import {
+  getMailStatus,
+  loadMailShellPrefs,
+  onMailEvent,
+  requestOpenMailEmail,
+  type MailOpenTarget,
+} from "./mail/shellTransport";
 import { MailOtpBanner } from "./components/MailOtpBanner";
 import { getCloseBatchTabIds, getTabById, getTabLayoutById, getTabSessionIds, hasNavigableSession, selectSessionActivity, selectWorktreeActivitySummaries, setLocalRecoveryPersistence, wakeLocalSessionRecovery, useWorkspaceStore, useWorkspaceActivity, LANE_LIFECYCLE_UNDO_MS, laneHolderTooOld, pendingLaneLifecycleState, renderedLaneOwners, type LaneLifecycleAction, type PendingLaneLifecycle, type WorkspaceActivitySource, type WorkspaceActivityViews, type WorkspaceState } from "./state/workspaceStore";
 import { activityStateOfGroup, groupOf, LOCAL_HOST_ID, type AttentionBySessionId } from "./lib/supervisorPanel/sessionAttention";
@@ -3679,6 +3687,43 @@ function WorkspaceApp({
   // The Remote Desktop canvas shows one host at a time; the drawer and its tabs both select it.
   const [remoteDesktopHostId, setRemoteDesktopHostId] = useState<string | null>(null);
   const mailUnreadCount = useMailUnreadCount();
+  const [mailUnreadBadgeEnabled, setMailUnreadBadgeEnabled] = useState<boolean>(() => {
+    try {
+      const raw = getMailItem(MAIL_BEHAVIOR_PREFS_CACHE_STORAGE_KEY);
+      if (!raw) return true;
+      const parsed = JSON.parse(raw) as { unread_badge_enabled?: unknown };
+      return parsed?.unread_badge_enabled !== false;
+    } catch {
+      return true;
+    }
+  });
+  useEffect(() => {
+    if (!isNativeRuntime) return;
+    let cancelled = false;
+    const refreshBadgePref = () => {
+      void loadMailShellPrefs().then((prefs) => {
+        if (!cancelled) setMailUnreadBadgeEnabled(prefs.unreadBadgeEnabled);
+      });
+    };
+    const unsubscribe = onMailEvent((event) => {
+      if (
+        event.kind === "behaviorPrefsChanged"
+        || event.kind === "accountsChanged"
+        || (event.kind === "lifecycle" && event.state === "ready")
+      ) {
+        refreshBadgePref();
+      }
+    }, { passive: true });
+    void getMailStatus().then((status) => {
+      if (!cancelled && (status.configured || status.opened)) {
+        refreshBadgePref();
+      }
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [isNativeRuntime]);
   const remoteDesktopSessionCount = useSyncExternalStore(
     remoteDesktopStore.subscribe,
     () => liveRemoteDesktopSessionCount(remoteDesktopStore.getState()),
@@ -7733,7 +7778,11 @@ function WorkspaceApp({
         sidebarOpen={isSidebarOpen}
         onToggleSidebar={toggleSidebar}
         onOpenResources={() => setIsResourcesOpen(true)}
-        mailBadge={(attention.counts.mailBadge || mailUnreadCount) > 0 ? (attention.counts.mailBadge || mailUnreadCount) : null}
+        mailBadge={
+          mailUnreadBadgeEnabled && Math.max(attention.counts.mailBadge, mailUnreadCount) > 0
+            ? Math.max(attention.counts.mailBadge, mailUnreadCount)
+            : null
+        }
         onOpenSettings={handleOpenSettings}
         isMac={isMacPlatform}
       />

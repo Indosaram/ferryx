@@ -174,20 +174,28 @@ export function useDecisionDeepLink(
     // Listen before draining the native cold-launch queue, so a link forwarded in between is
     // neither lost nor read twice.
     window.addEventListener(NATIVE_OPEN_URL_EVENT, onNative);
+    const drainedPendingUrls = new Set<string>();
     const host = window as unknown as Record<string, unknown>;
     const pending = host[NATIVE_PENDING_OPEN_URLS_KEY];
     if (Array.isArray(pending)) {
       host[NATIVE_PENDING_OPEN_URLS_KEY] = [];
-      for (const url of pending) follow(url);
+      for (const url of pending) {
+        if (typeof url === "string") drainedPendingUrls.add(url);
+        follow(url);
+      }
     }
     // The native shell also keeps the cold-launch tap in its own slot (`PendingTapUrl`); drain it
-    // once. The command takes the link, so a remount does not replay it.
+    // once. The command takes the link, so a remount does not replay it. Skip a URL already
+    // drained from `__ferryxPendingOpenUrls` during this mount so one cold-launch tap is never
+    // followed twice.
     let cancelled = false;
     if ("__TAURI_INTERNALS__" in window) {
       void import("@tauri-apps/api/core")
         .then(({ invoke }) => invoke<string | null>("take_pending_notification_url"))
         .then((url) => {
-          if (!cancelled) follow(url);
+          if (cancelled) return;
+          if (typeof url === "string" && drainedPendingUrls.has(url)) return;
+          follow(url);
         })
         .catch(() => {});
     }

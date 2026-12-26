@@ -33,7 +33,7 @@ VARIABLES
     includeMail,         \* BOOLEAN: settings.include_mail_in_dock_badge
     captureGuard,        \* [Devices -> BOOLEAN]: screen_captured \/ privacy_silence
     sessEp,              \* [Sessions -> 0..MaxEpisodes]
-    sessStatus,          \* [Sessions -> {"idle", "pending", "active", "acked"}]
+    sessStatus,          \* [Sessions -> {"idle", "pending", "active", "acked", "snoozed"}]
     sessKind,            \* [Sessions -> {"none", "completed", "needsYou", "bell"}]
     sessBanner,          \* [Sessions -> BOOLEAN]
     bellShown,           \* [Sessions -> BOOLEAN]
@@ -67,7 +67,7 @@ TypeOK ==
     /\ includeMail \in BOOLEAN
     /\ captureGuard \in [Devices -> BOOLEAN]
     /\ sessEp \in [Sessions -> 0..MaxEpisodes]
-    /\ sessStatus \in [Sessions -> {"idle", "pending", "active", "acked"}]
+    /\ sessStatus \in [Sessions -> {"idle", "pending", "active", "acked", "snoozed"}]
     /\ sessKind \in [Sessions -> {"none", "completed", "needsYou", "bell"}]
     /\ sessBanner \in [Sessions -> BOOLEAN]
     /\ bellShown \in [Sessions -> BOOLEAN]
@@ -158,7 +158,7 @@ BellCooldownExpire(s) ==
                    bellSuppressedAgent, unfocusedAutoAck, pushedWhileGuarded>>
 
 AgentNeedsYou(s) ==
-    /\ sessStatus[s] \in {"idle", "active", "acked"}
+    /\ sessStatus[s] \in {"idle", "pending", "active", "acked", "snoozed"}
     /\ sessEp[s] < MaxEpisodes
     /\ LET ep == sessEp[s] + 1
            obs == IsObserved(s)
@@ -173,7 +173,7 @@ AgentNeedsYou(s) ==
        /\ sessBanner' = sb
        /\ bellShown' = [bellShown EXCEPT ![s] = FALSE]
        /\ dockBadge' = ExpectedBadge(ss, sk, mailActive, approvalActive, bellEnabled, includeMail)
-       /\ epAlerts' = IF ~obs /\ ~coalesce
+       /\ epAlerts' = IF ~obs
                       THEN [epAlerts EXCEPT ![s][ep] = @ + 1]
                       ELSE epAlerts
        /\ bellSuppressedAgent' = (bellSuppressedAgent \/ (bellCooldown[s] /\ ~bellEnabled))
@@ -182,7 +182,7 @@ AgentNeedsYou(s) ==
                    unfocusedAutoAck, pushedWhileGuarded>>
 
 AgentCompleted(s) ==
-    /\ sessStatus[s] \in {"idle", "active", "acked"}
+    /\ sessStatus[s] \in {"idle", "pending", "active", "acked", "snoozed"}
     /\ sessEp[s] < MaxEpisodes
     /\ LET ep == sessEp[s] + 1
            obs == IsObserved(s)
@@ -197,9 +197,12 @@ AgentCompleted(s) ==
        /\ sessBanner' = sb
        /\ bellShown' = [bellShown EXCEPT ![s] = FALSE]
        /\ dockBadge' = ExpectedBadge(ss, sk, mailActive, approvalActive, bellEnabled, includeMail)
+       /\ epAlerts' = IF ~obs /\ coalesce
+                      THEN [epAlerts EXCEPT ![s][ep] = @ + 1]
+                      ELSE epAlerts
        /\ bellSuppressedAgent' = (bellSuppressedAgent \/ (bellCooldown[s] /\ ~bellEnabled))
     /\ UNCHANGED <<winFocused, winSession, bellEnabled, includeMail, captureGuard,
-                   bellCooldown, mailActive, approvalActive, epAlerts, mobileClaimed,
+                   bellCooldown, mailActive, approvalActive, mobileClaimed,
                    unfocusedAutoAck, pushedWhileGuarded>>
 
 SettleComplete(s) ==
@@ -218,8 +221,35 @@ SettleComplete(s) ==
                    sessEp, sessKind, bellShown, bellCooldown, mailActive, approvalActive,
                    mobileClaimed, bellSuppressedAgent, unfocusedAutoAck, pushedWhileGuarded>>
 
+SnoozeSession(s) ==
+    /\ sessStatus[s] \in {"pending", "active"}
+    /\ LET ss == [sessStatus EXCEPT ![s] = "snoozed"]
+           sb == [sessBanner EXCEPT ![s] = FALSE]
+       IN
+       /\ sessStatus' = ss
+       /\ sessBanner' = sb
+       /\ bellShown' = [bellShown EXCEPT ![s] = FALSE]
+       /\ dockBadge' = ExpectedBadge(ss, sessKind, mailActive, approvalActive, bellEnabled, includeMail)
+    /\ UNCHANGED <<winFocused, winSession, bellEnabled, includeMail, captureGuard,
+                   sessEp, sessKind, bellCooldown, mailActive, approvalActive,
+                   epAlerts, mobileClaimed, bellSuppressedAgent, unfocusedAutoAck, pushedWhileGuarded>>
+
+SnoozeExpire(s) ==
+    /\ sessStatus[s] = "snoozed"
+    /\ LET obs == IsObserved(s)
+           allowed == (sessKind[s] # "bell" \/ bellEnabled)
+           ss == [sessStatus EXCEPT ![s] = IF obs THEN "acked" ELSE "active"]
+           sb == [sessBanner EXCEPT ![s] = ~obs /\ allowed]
+       IN
+       /\ sessStatus' = ss
+       /\ sessBanner' = sb
+       /\ dockBadge' = ExpectedBadge(ss, sessKind, mailActive, approvalActive, bellEnabled, includeMail)
+    /\ UNCHANGED <<winFocused, winSession, bellEnabled, includeMail, captureGuard,
+                   sessEp, sessKind, bellShown, bellCooldown, mailActive, approvalActive,
+                   epAlerts, mobileClaimed, bellSuppressedAgent, unfocusedAutoAck, pushedWhileGuarded>>
+
 SessionResumeWorking(s) ==
-    /\ sessStatus[s] \in {"pending", "active", "acked"}
+    /\ sessStatus[s] \in {"pending", "active", "acked", "snoozed"}
     /\ LET ss == [sessStatus EXCEPT ![s] = "idle"]
            sk == [sessKind EXCEPT ![s] = "none"]
            sb == [sessBanner EXCEPT ![s] = FALSE]
@@ -320,7 +350,8 @@ Next ==
     \/ \E w \in Windows, s \in Sessions : ObserveSession(w, s)
     \/ \E s \in Sessions :
           TerminalBell(s) \/ BellCooldownExpire(s) \/ AgentNeedsYou(s)
-          \/ AgentCompleted(s) \/ SettleComplete(s) \/ SessionResumeWorking(s) \/ AckSession(s)
+          \/ AgentCompleted(s) \/ SettleComplete(s) \/ SnoozeSession(s) \/ SnoozeExpire(s)
+          \/ SessionResumeWorking(s) \/ AckSession(s)
     \/ \E m \in MailItems : MailArrive(m) \/ MailAck(m)
     \/ \E b \in BrowserApprovals : ApprovalArrive(b) \/ ApprovalResolve(b)
     \/ ToggleIncludeMail

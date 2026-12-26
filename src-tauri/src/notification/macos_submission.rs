@@ -24,6 +24,9 @@ static SUBMISSION_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// it back to `DesktopNotificationActor` on click.
 pub(crate) const TARGET_USER_INFO_KEY: &str = "ferryx.notification.target";
 
+/// Canonical userInfo key carrying the originating [`ferryx_notify::AttentionKey`] JSON.
+pub(crate) const ATTENTION_KEY_USER_INFO_KEY: &str = "ferryx_attention_key";
+
 /// Canonical, ferryx-namespaced userInfo key controlling foreground presentation
 /// in [`super::macos_delegate::FerryxNotificationDelegate`]:
 /// `"banner_sound" | "banner_silent" | "none"`.
@@ -60,26 +63,45 @@ fn native_content(content: &NotificationContent) -> Retained<UNMutableNotificati
 
     let fg_key = NSString::from_str(PRESENT_IN_FOREGROUND_KEY);
     let fg_val = NSString::from_str(foreground_mode_value(content));
+    let target_entry = encoded_target_json(content).map(|json| {
+        (
+            NSString::from_str(TARGET_USER_INFO_KEY),
+            NSString::from_str(&json),
+        )
+    });
+    let attention_key_entry = content
+        .attention_key
+        .as_ref()
+        .and_then(|key| serde_json::to_string(key).ok())
+        .map(|json| {
+            (
+                NSString::from_str(ATTENTION_KEY_USER_INFO_KEY),
+                NSString::from_str(&json),
+            )
+        });
 
-    if let Some(json) = encoded_target_json(content) {
-        let target_key = NSString::from_str(TARGET_USER_INFO_KEY);
-        let target_val = NSString::from_str(&json);
-        let fg_obj: &AnyObject = &fg_val;
-        let target_obj: &AnyObject = &target_val;
-        let dict = NSDictionary::from_slices(&[&*fg_key, &*target_key], &[fg_obj, target_obj]);
-        // SAFETY: `NSDictionary<NSString, AnyObject>` has identical layout to untyped `NSDictionary`
-        // and all keys/values are `NSString` instances retained by the dictionary.
-        let user_info: Retained<NSDictionary> = unsafe { Retained::cast_unchecked(dict) };
-        // SAFETY: `userInfo` accepts this immutable NSString-keyed dictionary.
-        unsafe { native.setUserInfo(&user_info) };
-    } else {
-        let fg_obj: &AnyObject = &fg_val;
-        let dict = NSDictionary::from_slices(&[&*fg_key], &[fg_obj]);
-        // SAFETY: same as above.
-        let user_info: Retained<NSDictionary> = unsafe { Retained::cast_unchecked(dict) };
-        // SAFETY: same as above.
-        unsafe { native.setUserInfo(&user_info) };
+    let mut keys: Vec<&NSString> = Vec::with_capacity(3);
+    let mut vals: Vec<&AnyObject> = Vec::with_capacity(3);
+    keys.push(&*fg_key);
+    let fg_obj: &AnyObject = &fg_val;
+    vals.push(fg_obj);
+    if let Some((k, v)) = target_entry.as_ref() {
+        keys.push(&**k);
+        let obj: &AnyObject = v;
+        vals.push(obj);
     }
+    if let Some((k, v)) = attention_key_entry.as_ref() {
+        keys.push(&**k);
+        let obj: &AnyObject = v;
+        vals.push(obj);
+    }
+
+    let dict = NSDictionary::from_slices(&keys, &vals);
+    // SAFETY: `NSDictionary<NSString, AnyObject>` has identical layout to untyped `NSDictionary`
+    // and all keys/values are `NSString` instances retained by the dictionary.
+    let user_info: Retained<NSDictionary> = unsafe { Retained::cast_unchecked(dict) };
+    // SAFETY: `userInfo` accepts this immutable NSString-keyed dictionary.
+    unsafe { native.setUserInfo(&user_info) };
     native
 }
 
@@ -182,9 +204,9 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::notification::activation::parse_navigation_target;
+    use crate::notification::activation::{parse_attention_key, parse_navigation_target};
     use crate::notification::model::{format_notification, DispatchNotificationRequest};
-    use ferryx_notify::{AttentionKey, BannerContent, NavigationTarget};
+    use ferryx_notify::{AttentionKey, BannerContent, NavigationTarget, SystemNoticeKind};
 
     fn user_info_string(
         content: &objc2_user_notifications::UNMutableNotificationContent,
@@ -228,6 +250,40 @@ mod tests {
         let raw_target =
             user_info_string(&native, TARGET_USER_INFO_KEY).expect("userInfo carries target");
         assert_eq!(parse_navigation_target(&raw_target), Some(nav));
+        let raw_key = user_info_string(&native, ATTENTION_KEY_USER_INFO_KEY)
+            .expect("userInfo carries originating attention key");
+        assert_eq!(parse_attention_key(&raw_key), Some(key));
+    }
+
+    #[test]
+    fn native_content_encodes_mcp_attention_key_alongside_session_target() {
+        let key = AttentionKey::System {
+            kind: SystemNoticeKind::Mcp,
+            id: "mcp-42".into(),
+        };
+        let nav = NavigationTarget::Session {
+            host_id: "local".into(),
+            backend_session_id: "bk-11".into(),
+            workspace_hint: Some("ws-5".into()),
+        };
+        let content = NotificationContent::from_banner(
+            &key,
+            &BannerContent {
+                title: "Build done".into(),
+                body: "42 tests passed".into(),
+                target: Some(nav.clone()),
+                prompt_action: None,
+            },
+            false,
+            true,
+        );
+        let native = native_content(&content);
+        let raw_target =
+            user_info_string(&native, TARGET_USER_INFO_KEY).expect("userInfo carries target");
+        let raw_key = user_info_string(&native, ATTENTION_KEY_USER_INFO_KEY)
+            .expect("userInfo carries mcp attention key");
+        assert_eq!(parse_navigation_target(&raw_target), Some(nav));
+        assert_eq!(parse_attention_key(&raw_key), Some(key));
     }
 
     #[test]

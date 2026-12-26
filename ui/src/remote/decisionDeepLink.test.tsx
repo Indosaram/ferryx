@@ -400,6 +400,26 @@ describe("supervisor chat links", () => {
     expect(result.current.focus).toEqual(focus);
   });
 
+  it("deduplicates a cold-launch tap present in both __ferryxPendingOpenUrls and take_pending_notification_url", async () => {
+    host.__TAURI_INTERNALS__ = {};
+    host[NATIVE_PENDING_OPEN_URLS_KEY] = [CHAT];
+    tauriCore.invoke.mockResolvedValueOnce(CHAT);
+    const onLink = vi.fn();
+    const { result } = renderHook(() => useDecisionDeepLink(onLink));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(tauriCore.invoke).toHaveBeenCalledWith("take_pending_notification_url");
+    expect(onLink).toHaveBeenCalledTimes(1);
+    expect(result.current.focus).toEqual({ sessionRef: null, seq: 1, panel: "chat", threadId: "thr-123" });
+
+    // A later warm tap for the identical URL must still be followed.
+    tap(CHAT);
+    expect(onLink).toHaveBeenCalledTimes(2);
+    expect(result.current.focus).toEqual({ sessionRef: null, seq: 2, panel: "chat", threadId: "thr-123" });
+  });
+
   it("follows each warm tap from the native shell through one listener", () => {
     const added = vi.spyOn(window, "addEventListener");
     const onLink = vi.fn();

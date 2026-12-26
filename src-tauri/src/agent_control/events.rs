@@ -363,6 +363,10 @@ struct Log {
     settled_prompt_episodes: HashMap<String, String>,
     /// Latest completion outcome per session (cleared when returning to Working).
     outcomes: HashMap<String, crate::daemon::protocol::AgentOutcome>,
+    /// Epoch ms when each session entered `Working` for its current turn.
+    working_since_ms: HashMap<String, i64>,
+    /// Measured duration (ms) of each session's last completed turn, cleared on the next `Working`.
+    last_turn_duration_ms: HashMap<String, u64>,
     capacity: usize,
 }
 
@@ -875,6 +879,8 @@ impl AgentEventBus {
                 prompt_actions: HashMap::new(),
                 settled_prompt_episodes: HashMap::new(),
                 outcomes: HashMap::new(),
+                working_since_ms: HashMap::new(),
+                last_turn_duration_ms: HashMap::new(),
                 capacity,
             }),
             stamp_sink: Mutex::new(None),
@@ -944,6 +950,19 @@ impl AgentEventBus {
             log.latest
                 .insert(observation.session_id.clone(), observation.clone());
             log.retained.push_back(observation);
+        }
+        let working_starts: Vec<(String, i64)> = log
+            .latest
+            .iter()
+            .filter_map(|(session_id, observation)| {
+                (observation.state == AgentControlState::Working)
+                    .then_some(observation.state_since_ms)
+                    .flatten()
+                    .map(|since| (session_id.clone(), since))
+            })
+            .collect();
+        for (session_id, since) in working_starts {
+            log.working_since_ms.insert(session_id, since);
         }
         // The resumed rows are the session's newest readings, so `latest` holds them; the read
         // store is left to the stamps seeded just before, which carry the acknowledgement an
@@ -1174,6 +1193,8 @@ impl AgentEventBus {
         log.prompt_actions.remove(session_id);
         log.settled_prompt_episodes.remove(session_id);
         log.outcomes.remove(session_id);
+        log.working_since_ms.remove(session_id);
+        log.last_turn_duration_ms.remove(session_id);
         log.retained.retain(|row| row.session_id != session_id);
         drop(log);
         self.lines.lock().newest.remove(session_id);
@@ -1217,6 +1238,16 @@ impl AgentEventBus {
     /// Latest recorded outcome for `session_id`, if any.
     pub fn outcome(&self, session_id: &str) -> Option<crate::daemon::protocol::AgentOutcome> {
         self.log.lock().outcomes.get(session_id).copied()
+    }
+
+    /// Measured duration (ms) of `session_id`'s last completed turn, until the next `Working`
+    /// turn clears it.
+    pub fn turn_duration_ms(&self, session_id: &str) -> Option<u64> {
+        self.log
+            .lock()
+            .last_turn_duration_ms
+            .get(session_id)
+            .copied()
     }
 
     /// The session's effective triage of its current episode. A mark left on an older episode
@@ -1403,6 +1434,18 @@ impl AgentEventBus {
         session_id: &str,
         expected_episode: Option<&str>,
     ) -> Option<AgentObservation> {
+        self.acknowledge_episode_matched(session_id, expected_episode)
+            .0
+    }
+
+    /// Atomically verifies `expected_episode` under the bus lock and marks `session_id`'s current
+    /// episode read when it matches (or when `expected_episode` is `None`). Returns
+    /// `(republished_observation, matched)`.
+    pub fn acknowledge_episode_matched(
+        &self,
+        session_id: &str,
+        expected_episode: Option<&str>,
+    ) -> (Option<AgentObservation>, bool) {
         let (latest, episode) = {
             let log = self.log.lock();
             if expected_episode.is_some_and(|expected| {
@@ -1411,7 +1454,7 @@ impl AgentEventBus {
                     .and_then(|mark| mark.episode.as_deref())
                     != Some(expected)
             }) {
-                return None;
+                return (None, false);
             }
             let latest = log.latest.get(session_id).cloned();
             (
@@ -1431,7 +1474,7 @@ impl AgentEventBus {
                         .and_then(|mark| mark.episode.as_deref())
                         != Some(expected)
                 }) {
-                    return None;
+                    return (None, false);
                 }
                 let mark = log.reads.entry(session_id.to_string()).or_insert(ReadMark {
                     episode: None,
@@ -1455,16 +1498,14 @@ impl AgentEventBus {
                     sink(session_id, &stamps);
                 }
             }
-            return None;
+            return (None, true);
         };
         let draft = draft_of(&latest);
         let sequence = self.allocate(&draft, now, Some(&episode));
-        let observation = self.record_read(sequence, draft, now, Some(&episode));
-        if expected_episode.is_some() && self.episode_id(session_id).as_deref() != expected_episode
-        {
-            return None;
+        match self.record_read_checked(sequence, draft, now, Some(&episode), expected_episode) {
+            Some(observation) => (Some(observation), true),
+            None => (None, false),
         }
-        Some(observation)
     }
 
     /// Installs the receiver of stamp changes (the journal writer). It runs on the publishing
@@ -1624,14 +1665,36 @@ impl AgentEventBus {
     fn record_read(
         &self,
         sequence: u64,
-        mut draft: ObservationDraft,
+        draft: ObservationDraft,
         now: i64,
         ack: Option<&Option<String>>,
     ) -> AgentObservation {
+        self.record_read_checked(sequence, draft, now, ack, None)
+            .expect("unchecked record_read always records")
+    }
+
+    fn record_read_checked(
+        &self,
+        sequence: u64,
+        mut draft: ObservationDraft,
+        now: i64,
+        ack: Option<&Option<String>>,
+        expected_episode: Option<&str>,
+    ) -> Option<AgentObservation> {
         let observation;
         let changed_stamps;
         {
             let mut log = self.log.lock();
+            if let Some(expected) = expected_episode {
+                if log
+                    .reads
+                    .get(&draft.session_id)
+                    .and_then(|mark| mark.episode.as_deref())
+                    != Some(expected)
+                {
+                    return None;
+                }
+            }
             if ack.is_some() {
                 if let Some(latest) = log.latest.get(&draft.session_id) {
                     draft = draft_of(latest);
@@ -1639,7 +1702,51 @@ impl AgentEventBus {
             }
             let (state_since_ms, screen_changed_at_ms) = stamps(&log, &draft, now);
             let previous = effective_stamps(&log, &draft.session_id);
+            let previous_state = previous.as_ref().map(|seen| seen.state);
             let read = next_read(&log, &draft, state_since_ms, ack, now);
+            if ack.is_none() {
+                if draft.state == AgentControlState::Working {
+                    if previous_state != Some(AgentControlState::Working) {
+                        log.working_since_ms
+                            .insert(draft.session_id.clone(), state_since_ms.unwrap_or(now));
+                        log.last_turn_duration_ms.remove(&draft.session_id);
+                    } else {
+                        log.working_since_ms
+                            .entry(draft.session_id.clone())
+                            .or_insert_with(|| state_since_ms.unwrap_or(now));
+                    }
+                } else if draft.interrupted && draft.outcome.is_none() {
+                    log.working_since_ms.remove(&draft.session_id);
+                    log.last_turn_duration_ms.remove(&draft.session_id);
+                } else {
+                    let current = log.reads.get(&draft.session_id);
+                    let continuing_outcome = draft.outcome.is_some()
+                        && previous_state == Some(draft.state)
+                        && current.is_some_and(|mark| {
+                            mark.episode
+                                .as_deref()
+                                .is_some_and(|ep| ep.starts_with(DONE_EPISODE))
+                        });
+                    let opening_done = !continuing_outcome
+                        && opened_episode(previous_state, &draft, Some(now))
+                            .as_deref()
+                            .is_some_and(|ep| ep.starts_with(DONE_EPISODE));
+                    if opening_done {
+                        let started_at =
+                            log.working_since_ms.remove(&draft.session_id).or_else(|| {
+                                previous
+                                    .as_ref()
+                                    .filter(|seen| seen.state == AgentControlState::Working)
+                                    .and_then(|seen| seen.state_since_ms)
+                            });
+                        if let Some(started_at) = started_at {
+                            let duration_ms = now.saturating_sub(started_at).max(0) as u64;
+                            log.last_turn_duration_ms
+                                .insert(draft.session_id.clone(), duration_ms);
+                        }
+                    }
+                }
+            }
             observation = AgentObservation {
                 sequence,
                 session_id: draft.session_id,
@@ -1707,7 +1814,7 @@ impl AgentEventBus {
         if let Some(sink) = sink {
             sink(self.instance(), &observation);
         }
-        observation
+        Some(observation)
     }
 
     fn allocate_sequence(&self, draft: &ObservationDraft, now: i64) -> u64 {
@@ -3647,5 +3754,62 @@ mod tests {
             );
             assert!(bus.prompt_action("s2").is_some());
         }
+    }
+
+    #[test]
+    fn working_to_idle_done_records_turn_duration_ms_for_long_turns_gate() {
+        use crate::remote::push::FinishedMode;
+        use std::sync::atomic::Ordering;
+
+        let (bus, clock) = clocked_bus();
+
+        // Short turn: 15_000 ms (< 60_000 ms) -> suppressed by FinishedMode::LongTurns.
+        clock.store(10_000, Ordering::SeqCst);
+        bus.publish(draft("s", AgentControlState::Working));
+        assert_eq!(bus.turn_duration_ms("s"), None);
+        clock.store(25_000, Ordering::SeqCst);
+        let mut short_done = draft("s", AgentControlState::Idle);
+        short_done.outcome = Some(crate::daemon::protocol::AgentOutcome::Done);
+        bus.publish(short_done);
+        let short_ms = bus.turn_duration_ms("s").expect("short turn duration");
+        assert_eq!(short_ms, 15_000);
+        assert!(
+            !FinishedMode::LongTurns.allows(Duration::from_millis(short_ms)),
+            "short turn must be suppressed by LongTurns"
+        );
+
+        // Entering Working resets last_turn_duration_ms until the next completion.
+        clock.store(30_000, Ordering::SeqCst);
+        bus.publish(draft("s", AgentControlState::Working));
+        assert_eq!(bus.turn_duration_ms("s"), None);
+
+        // Staying Working across a screen repaint keeps the original working_since_ms.
+        clock.store(55_000, Ordering::SeqCst);
+        bus.publish(revised("s", AgentControlState::Working, "r2"));
+        assert_eq!(bus.turn_duration_ms("s"), None);
+
+        // Long turn: 65_000 ms (>= 60_000 ms) -> allowed by FinishedMode::LongTurns.
+        clock.store(95_000, Ordering::SeqCst);
+        let mut long_done = revised("s", AgentControlState::Idle, "r3");
+        long_done.outcome = Some(crate::daemon::protocol::AgentOutcome::Done);
+        bus.publish(long_done);
+        let long_ms = bus.turn_duration_ms("s").expect("long turn duration");
+        assert_eq!(long_ms, 65_000);
+        assert!(
+            FinishedMode::LongTurns.allows(Duration::from_millis(long_ms)),
+            "long turn must fire under LongTurns"
+        );
+
+        // Acknowledging the completion preserves turn_duration_ms; removing the session clears it.
+        let (acked, matched) = bus.acknowledge_episode_matched("s", Some("done:95000"));
+        assert!(matched);
+        assert!(acked.is_some());
+        assert_eq!(bus.turn_duration_ms("s"), Some(65_000));
+        let (stale_acked, stale_matched) = bus.acknowledge_episode_matched("s", Some("done:1"));
+        assert!(!stale_matched);
+        assert!(stale_acked.is_none());
+
+        assert!(bus.remove_session("s"));
+        assert_eq!(bus.turn_duration_ms("s"), None);
     }
 }

@@ -7,6 +7,7 @@ import {
   attentionKeyString,
   attentionLocationLabel,
   sessionRefOfKey,
+  type AttentionAction,
   type AttentionItem,
   type AttentionKind,
   type ChattyPrompt,
@@ -60,6 +61,31 @@ function nextMorning0900Ms(nowMs: number): number {
     date.setDate(date.getDate() + 1);
   }
   return date.getTime();
+}
+
+function toPromptActionRespondError(
+  error: unknown,
+  choice: string,
+): Extract<PromptActionRespondResult, { readonly ok: false }> {
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof error === "object" &&
+          error !== null &&
+          "message" in error &&
+          typeof (error as { message?: unknown }).message === "string"
+        ? (error as { message: string }).message
+        : String(error);
+  if (/episode.?settled|already.?settled/i.test(message)) {
+    return { ok: false, error: { reason: "episodeSettled" } };
+  }
+  if (/invalid.?choice/i.test(message)) {
+    return { ok: false, error: { reason: "invalidChoice", choice } };
+  }
+  return {
+    ok: false,
+    error: { reason: "ipcError", message: message || "Could not submit action." },
+  };
 }
 
 export type InboxPopoverProps = {
@@ -234,11 +260,17 @@ export function InboxPopover({
 
   const totalCount = stageItems.length + centerItems.length;
 
+  const runAttentionAction = (action: AttentionAction, label: string) => {
+    void dispatchAttentionAction(action).catch((error: unknown) => {
+      console.warn(`inbox ${label} failed`, error);
+    });
+  };
+
   const acknowledge = (item: AttentionItem) => {
     if (onAcknowledgeItem) {
       onAcknowledgeItem(item);
     } else {
-      void dispatchAttentionAction({ type: "acknowledge", key: item.key });
+      runAttentionAction({ type: "acknowledge", key: item.key }, "acknowledge");
     }
   };
 
@@ -246,7 +278,7 @@ export function InboxPopover({
     if (onAcknowledgeAll) {
       onAcknowledgeAll();
     } else {
-      void dispatchAttentionAction({ type: "acknowledgeAll" });
+      runAttentionAction({ type: "acknowledgeAll" }, "acknowledgeAll");
     }
   };
 
@@ -296,7 +328,7 @@ export function InboxPopover({
 
   const handlePromptActionSettled = (item: AttentionItem) => {
     setReconcileNotice(`"${item.title}" was already settled. Shelf state refreshed.`);
-    void dispatchAttentionAction({ type: "settle", key: item.key });
+    runAttentionAction({ type: "settle", key: item.key }, "settle");
     reload();
   };
 
@@ -304,11 +336,11 @@ export function InboxPopover({
     if (item.key.type !== "session") return [];
     return triageMenuItems({
       pending: false,
-      onDone: () => void dispatchAttentionAction({ type: "settle", key: item.key }),
+      onDone: () => runAttentionAction({ type: "settle", key: item.key }, "settle"),
       onSnooze1h: () =>
-        void dispatchAttentionAction({ type: "snooze", key: item.key, untilMs: now() + 3_600_000 }),
+        runAttentionAction({ type: "snooze", key: item.key, untilMs: now() + 3_600_000 }, "snooze"),
       onSnoozeUntil0900: () =>
-        void dispatchAttentionAction({ type: "snooze", key: item.key, untilMs: nextMorning0900Ms(now()) }),
+        runAttentionAction({ type: "snooze", key: item.key, untilMs: nextMorning0900Ms(now()) }, "snooze"),
     });
   };
 
@@ -368,13 +400,18 @@ export function InboxPopover({
                     ? (request, ctx) => onRespondPromptAction(request, { sessionRef: ctx.sessionId, item })
                     : sessionRef
                       ? async (request) => {
-                          await dispatchAttentionAction({
-                            type: "respondPromptAction",
-                            sessionRef,
-                            episodeId: request.episodeId,
-                            choice: request.actionChoice,
-                          });
-                          return { ok: true as const };
+                          try {
+                            await dispatchAttentionAction({
+                              type: "respondPromptAction",
+                              sessionRef,
+                              episodeId: request.episodeId,
+                              choice: request.actionChoice,
+                            });
+                            return { ok: true as const };
+                          } catch (error) {
+                            console.warn("respond prompt action failed", error);
+                            return toPromptActionRespondError(error, request.actionChoice);
+                          }
                         }
                       : undefined
                 }
