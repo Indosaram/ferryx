@@ -62,6 +62,26 @@ Every text the hub says in a chat goes through `chat_outbox` (`reply::queue_and_
 - The owner's address is read when the row is sent, not when it is written.
 - `direct` marks a line of a conversation: the outbound rate cap never holds it.
 
+## Which question a message answers
+
+`chat_posts` (migration 0954) holds every message the hub put in a messenger, whoever wrote it:
+turn replies, notices, reports, cron output, files. The function that calls the messenger's API
+records it (`chat/posts.rs`), so a new sender needs no code of its own. A deleted message is taken
+out again; an edit or a message only one person sees is no post.
+
+- `asks_json` lists the questions a post shows. It is written when the post is queued or sent, and
+  nothing compares texts later. A question shown again has a second post, and a reply to either
+  answers it. A list of the same projects without the question's id is no question.
+- A bare number or name is for the question the newest post shows, if it shows one.
+- A reply to a question that was answered goes to the question its answer led to (the host of a
+  project) only when the text is an option of that one and none of the first. Any other text is an
+  ordinary message.
+- `owner_answer_obligations.answers_question` notes what a message was for before its turn runs. A
+  notice that asks the owner to send the message again shows that question again, so the number he
+  sends next answers it.
+- Posts that show a question are kept; the others go with the other ledgers (`retention.rs`), but
+  not while a question asked before them in that chat is open.
+
 ## Model calls
 
 A supervisor session follows mhc's default model: a session left on another model is switched

@@ -570,7 +570,7 @@ impl Exchange<'_> {
             };
         }
         if let (Some(session), Some(_)) = (&self.reply, &posted) {
-            upload_tables(session, text).await;
+            upload_tables(self.pool, session, text).await;
         }
         Ended::Answered {
             posted: posted.is_some(),
@@ -730,8 +730,8 @@ async fn name_files(
 }
 
 /// Sends the tables of a posted reply as images, where its messenger takes files and does not
-/// already attach them itself.
-async fn upload_tables(session: &SessionKey, text: &str) {
+/// already attach them itself. They are part of the reply, so they show the questions it asks.
+async fn upload_tables(pool: &SqlitePool, session: &SessionKey, text: &str) {
     let Some(messenger) = adapter_for(&session.platform)
         .filter(|messenger| messenger.capabilities().upload && !messenger.attaches_tables())
     else {
@@ -739,16 +739,22 @@ async fn upload_tables(session: &SessionKey, text: &str) {
     };
     let redacted = crate::outbound_redact::redact(text);
     let (_, tables) = crate::table_image::transform_markdown_tables(&redacted);
+    if tables.is_empty() {
+        return;
+    }
+    let asks = async { questions::asked_in(&mut pool.acquire().await?, text).await };
+    let asks = asks
+        .await
+        .inspect_err(|error| tracing::warn!(%error, "the questions of a reply were not read"))
+        .ok();
     for table in tables {
-        if let Err(error) = messenger
-            .upload(
-                &session.channel_id,
-                session.thread_id.as_deref(),
-                &table.filename,
-                table.image_bytes,
-            )
-            .await
-        {
+        let upload = messenger.upload(
+            &session.channel_id,
+            session.thread_id.as_deref(),
+            &table.filename,
+            table.image_bytes,
+        );
+        if let Err(error) = super::posts::carrying(pool, asks.clone(), upload).await {
             tracing::warn!(%error, "a table of a reply was not attached");
         }
     }
@@ -944,7 +950,42 @@ impl<'a> OwnerMessage<'a> {
     /// Tells the owner that no ready engine can take the message.
     pub(crate) async fn unavailable(&self, request: &OpenRequest) -> Outcome {
         self.exchange.record_owner(self.exchange.text).await;
+        if let Some(owner) = self.principal().await {
+            self.note_answer(&owner).await;
+        }
         self.settle(request, Err(Failure::unavailable())).await
+    }
+
+    fn actor(&self, owner: &str) -> ActorContext {
+        let mut actor = self
+            .channel
+            .actor(owner, self.message_id, self.exchange.text);
+        if let Some(source) = &self.origin.source_message_id {
+            actor.source_message_id = source.clone();
+        }
+        actor
+    }
+
+    fn reference(&self) -> Option<questions::Reference> {
+        self.reply_to
+            .map(|replied| questions::Reference::Message(replied.to_owned()))
+    }
+
+    /// Notes which question the message is for before anything can fail: a notice that asks the
+    /// owner to send it again shows that question again ([`questions::note_answer`]).
+    async fn note_answer(&self, owner: &str) {
+        if !self.channel.owner_authored {
+            return;
+        }
+        let pool = self.exchange.pool;
+        let noted = async {
+            let conversation = self.place(owner).conversation(pool).await?;
+            let (actor, reference) = (self.actor(owner), self.reference());
+            questions::note_answer(pool, &actor, &conversation, reference.as_ref()).await
+        };
+        if let Err(error) = noted.await {
+            tracing::warn!(%error, "the question of an owner message was not noted");
+        }
     }
 
     /// Runs the message's supervisor turn and settles `request` with how it ended.
@@ -965,18 +1006,14 @@ impl<'a> OwnerMessage<'a> {
             };
         };
         let place = self.place(&owner);
+        self.note_answer(&owner).await;
         let _turn = self.exchange.begin(request, self.heard).await;
-        let reference = self
-            .reply_to
-            .map(|replied| questions::Reference::Message(replied.to_owned()));
+        let reference = self.reference();
         // Only the owner's own words teach, answer a question or close record items he names;
         // quoted text does none of it.
         let answer = if self.channel.owner_authored {
             self.learn(&owner).await;
-            let mut actor = self.channel.actor(&owner, self.message_id, text);
-            if let Some(source) = &self.origin.source_message_id {
-                actor.source_message_id = source.clone();
-            }
+            let actor = self.actor(&owner);
             take_answer(pool, &place, &actor, reference.as_ref(), true).await
         } else {
             None
@@ -1320,6 +1357,14 @@ pub fn quote_forwarded(origin: &str, text: &str) -> String {
         quoted.join("\n")
     )
 }
+
+#[cfg(all(
+    test,
+    feature = "hub-telegram",
+    feature = "hub-discord",
+    feature = "hub-slack"
+))]
+mod question_posts;
 
 #[cfg(test)]
 mod tests {

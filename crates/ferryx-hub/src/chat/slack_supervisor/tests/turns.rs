@@ -557,6 +557,17 @@ async fn slack_refuses_only_an_answer_to_a_done_question() {
     assert_eq!(goals(&pool).await, 1, "neither adds a second goal");
 }
 
+/// Makes `message` of the direct chat `channel` the one that shows every question asked so far.
+async fn show_questions_as(pool: &SqlitePool, channel: &str, message: &str) {
+    let asked: Vec<String> = sqlx::query_scalar(
+        "UPDATE supervisor_questions SET question_message_ts = NULL RETURNING question_id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    crate::chat::posts::store_shown(pool, "slack", channel, None, message, &asked).await;
+}
+
 /// With two open questions in one DM a number answers the newer one, and a reply below the older
 /// one answers that.
 #[tokio::test]
@@ -568,10 +579,7 @@ async fn slack_two_open_questions_are_answered_newest_first_or_by_reply() {
     with_test_api(base, "xoxb-test".into(), async {
         let first = dm("UOWNER", "D8", "7951.000001", "오타 고쳐줘");
         t21_turn(&pool, &fake, &first).await;
-        sqlx::query("UPDATE supervisor_questions SET question_message_ts = '7951.000009'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        show_questions_as(&pool, "D8", "7951.000009").await;
         let second = dm("UOWNER", "D8", "7951.000002", "문서 고쳐줘");
         t21_turn(&pool, &fake, &second).await;
         assert_eq!(open_questions(&pool, "project").await, 2);
@@ -611,11 +619,7 @@ async fn a_slack_thread_reply_answers_the_newest_question_of_the_thread() {
     with_test_api(base, "xoxb-test".into(), async {
         let first = dm("UOWNER", "D27", "7985.000001", "오타 고쳐줘");
         t21_turn(&pool, &asking, &first).await;
-        sqlx::query("UPDATE supervisor_questions SET question_message_ts = ?")
-            .bind(root)
-            .execute(&pool)
-            .await
-            .unwrap();
+        show_questions_as(&pool, "D27", root).await;
         let second = dm_in_thread("D27", root, "7985.000010", "문서도 고쳐줘");
         t21_turn(&pool, &asking, &second).await;
         assert_eq!(open_questions(&pool, "project").await, 2);
@@ -1221,12 +1225,8 @@ async fn ask_for_project(
     let thread = Some(QUESTION_THREAD);
     let session = SessionKey::new("slack", Some("T1"), "D17", thread, "UOWNER");
     crate::chat::reply::store_posted(pool, &session, &shown).await;
-    sqlx::query("UPDATE supervisor_questions SET question_message_ts = ? WHERE question_id = ?")
-        .bind(QUESTION_TS)
-        .bind(&question_id)
-        .execute(pool)
-        .await
-        .unwrap();
+    let asked = std::slice::from_ref(&question_id);
+    crate::chat::posts::store_shown(pool, "slack", "D17", thread, QUESTION_TS, asked).await;
     question_id
 }
 

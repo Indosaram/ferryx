@@ -1370,7 +1370,34 @@ async fn slack_call_checked(
             "slack {method} invalid response: {value}"
         ))));
     }
+    note_post(method, &body, &value).await;
     Ok(Some(value))
+}
+
+/// Records what the JSON call `method` with `body`, answered with `answer`, put in or took out of a
+/// conversation ([`super::posts`]). An ephemeral message and an edit are no posts.
+#[cfg(feature = "hub-slack")]
+pub(super) async fn note_post(method: &str, body: &Value, answer: &Value) {
+    let text = |value: &Value, key: &str| value.get(key)?.as_str().map(str::to_owned);
+    if matches!(method, "chat.postMessage" | "files.completeUploadExternal") {
+        let channel = text(answer, "channel")
+            .or_else(|| text(body, "channel"))
+            .or_else(|| text(body, "channel_id"));
+        // The answer to a finished upload names the file, not the message that shares it.
+        let message = text(answer, "ts").filter(|_| method == "chat.postMessage");
+        super::posts::record(super::posts::Post {
+            platform: PLATFORM,
+            channel: channel.as_deref().unwrap_or_default(),
+            thread: text(body, "thread_ts").as_deref(),
+            message: message.as_deref(),
+            text: text(body, "text").as_deref().unwrap_or_default(),
+        })
+        .await;
+    } else if method == "chat.delete" {
+        if let (Some(channel), Some(message)) = (text(body, "channel"), text(body, "ts")) {
+            super::posts::forget(PLATFORM, &channel, &message).await;
+        }
+    }
 }
 
 /// The outcome of one outbox post to Slack, as far as a retry is concerned.

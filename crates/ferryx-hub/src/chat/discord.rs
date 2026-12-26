@@ -1076,6 +1076,14 @@ async fn post_one(
         .and_then(Value::as_str)
         .filter(|id| !id.trim().is_empty())
         .map(str::to_owned);
+    super::posts::record(super::posts::Post {
+        platform: PLATFORM,
+        channel,
+        thread: None,
+        message: id.as_deref(),
+        text,
+    })
+    .await;
     Ok(super::reply::PostedMessage {
         channel: channel.to_owned(),
         ts: id,
@@ -1333,6 +1341,14 @@ impl ChannelAdapter for DiscordAdapter {
             );
             let request = reqwest::Client::new().post(&url).multipart(form);
             rest(request, &token, "file upload").await?;
+            super::posts::record(super::posts::Post {
+                platform: PLATFORM,
+                channel: chat,
+                thread: None,
+                message: None,
+                text: "",
+            })
+            .await;
             Ok(true)
         }
         #[cfg(not(feature = "hub-discord"))]

@@ -1570,7 +1570,25 @@ impl Api {
             .send()
             .await
             .map_err(Self::unsent_or_transport)?;
-        Self::answer(response).await
+        let result = Self::answer(response).await?;
+        if method == "sendMessage" {
+            let field = |key: &str| body.get(key).and_then(Value::as_str).unwrap_or_default();
+            self.note_post(field("chat_id"), field("text"), &result)
+                .await;
+        }
+        Ok(result)
+    }
+
+    /// Records a message this bot put in `chat` ([`super::posts`]); `sent` is the API's answer.
+    async fn note_post(&self, chat: &str, text: &str, sent: &Value) {
+        super::posts::record(super::posts::Post {
+            platform: PLATFORM,
+            channel: chat,
+            thread: None,
+            message: self.sent_ref(sent).as_deref(),
+            text,
+        })
+        .await;
     }
 
     fn unsent_or_transport(error: reqwest::Error) -> ApiError {
@@ -1605,7 +1623,9 @@ impl Api {
             .send()
             .await
             .map_err(Self::unsent_or_transport)?;
-        Self::answer(response).await
+        let sent = Self::answer(response).await?;
+        self.note_post(chat, "", &sent).await;
+        Ok(sent)
     }
 
     /// The bytes of the file `file_id`.
@@ -3744,13 +3764,27 @@ pub(crate) mod stub_tests {
             assert_eq!(open_questions(&pool, "host").await, 1);
             assert!(goal_targets(&pool).await.is_empty());
 
-            let mut picks = private(5, OWNER_ID, 83, "2");
             let replied: i64 = project_message
                 .strip_prefix("123456:")
                 .unwrap()
                 .parse()
                 .unwrap();
-            picks["message"]["reply_to_message"] = json!({"message_id": replied});
+            let reply = |update: i64, message: i64, text: &str| {
+                let mut reply = private(update, OWNER_ID, message, text);
+                reply["message"]["reply_to_message"] = json!({"message_id": replied});
+                reply
+            };
+            // The number is an option of the answered project question too, so it picks no host.
+            engine
+                .quiet
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            say(reply(8, 86, "2")).await;
+            assert!(goal_targets(&pool).await.is_empty());
+            assert_eq!(open_questions(&pool, "host").await, 1);
+            engine
+                .quiet
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            let picks = reply(5, 83, "host-b");
             for _ in 0..2 {
                 say(picks.clone()).await;
                 assert_eq!(goal_targets(&pool).await.len(), 1);

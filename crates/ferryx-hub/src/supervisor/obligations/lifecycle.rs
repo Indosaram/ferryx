@@ -277,6 +277,7 @@ async fn try_settle(
         }
         TurnEnd::Failed { error, notice } => {
             let mut told = None;
+            let mut asks = Vec::new();
             for (adapter, source) in requests {
                 let row: Option<(i64, Option<String>, bool, String)> = sqlx::query_as(
                     "SELECT attempts, last_error, resume_json IS NOT NULL, language
@@ -294,6 +295,7 @@ async fn try_settle(
                     .ok()
                     .and_then(|attempt| RETRY_MINUTES.get(attempt))
                     .filter(|_| resumable);
+                let resend = started.is_none() && wait.is_none();
                 // He is told once that it failed and once that the hub gave up.
                 if before.is_none() || (resumable && wait.is_none()) {
                     told = Some(match (started, resumable, wait) {
@@ -323,9 +325,12 @@ async fn try_settle(
                     None => TurnEnded::Cut,
                 };
                 questions::settle_turn(&mut tx, adapter, source, ended).await?;
+                if resend {
+                    asks.extend(questions::answered_again(&mut tx, adapter, source).await?);
+                }
             }
             if let (Some(told), Some(session)) = (told, session) {
-                queued = Some(reply::enqueue(&mut tx, session, &told, true).await?);
+                queued = Some(enqueue_notice(&mut tx, session, &told, &asks).await?);
             }
         }
     }
@@ -342,6 +347,18 @@ async fn try_settle(
     }
     tx.commit().await?;
     Ok(queued)
+}
+
+/// Queues the failure notice `told`. The owner may read it as "send it again", so it shows the
+/// questions `asks` that the failed messages were for, and what he sends next answers them.
+async fn enqueue_notice(
+    conn: &mut SqliteConnection,
+    session: &SessionKey,
+    told: &str,
+    asks: &[String],
+) -> Result<i64> {
+    let asks = serde_json::json!(asks).to_string();
+    reply::enqueue_showing(conn, session, told, true, &asks).await
 }
 
 fn retry_line(language: &str) -> &'static str {
@@ -433,9 +450,14 @@ async fn give_up_spent(pool: &SqlitePool, now: DateTime<Utc>) -> Result<()> {
             .await?;
             questions::settle_turn(&mut tx, &id.0, &id.1, TurnEnded::Cut).await?;
             let started = started_line(&mut tx, &id.0, &id.1, &request.language).await?;
+            let asks = match started {
+                None => questions::answered_again(&mut tx, &id.0, &id.1).await?,
+                Some(_) => None,
+            };
+            let asks: Vec<String> = asks.into_iter().collect();
             let told = started.unwrap_or_else(|| gave_up_line(&request.language).to_owned());
             let queued = match &session {
-                Some(session) => Some(reply::enqueue(&mut tx, session, &told, true).await?),
+                Some(session) => Some(enqueue_notice(&mut tx, session, &told, &asks).await?),
                 None => None,
             };
             tx.commit().await?;
@@ -543,6 +565,10 @@ pub async fn resume_forever(
                 tracing::warn!(%error, "unfinished answers of an older hub were not opened again");
                 continue;
             }
+        }
+        if let Err(error) = questions::link_older_posts(&pool).await {
+            tracing::warn!(%error, "questions of an older hub were not linked to their messages");
+            continue;
         }
         if crate::chat::owner_turn::Engine::Installed
             .resolve()

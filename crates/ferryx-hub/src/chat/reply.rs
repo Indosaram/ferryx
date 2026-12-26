@@ -66,15 +66,29 @@ pub(crate) async fn enqueue(
     text: &str,
     direct: bool,
 ) -> Result<i64> {
+    let asks = crate::supervisor::questions::asked_in(conn, text).await?;
+    enqueue_showing(conn, session, text, direct, &asks).await
+}
+
+/// [`enqueue`] of a row that shows the questions `asks` (a JSON list), whatever its text says: a
+/// reply to any message it is posted as answers one of them.
+pub(crate) async fn enqueue_showing(
+    conn: &mut sqlx::SqliteConnection,
+    session: &SessionKey,
+    text: &str,
+    direct: bool,
+    asks: &str,
+) -> Result<i64> {
     Ok(sqlx::query(
-        "INSERT INTO chat_outbox(session_key, platform, text, created_at, direct)
-         VALUES(?, ?, ?, ?, ?)",
+        "INSERT INTO chat_outbox(session_key, platform, text, created_at, direct, asks_json)
+         VALUES(?, ?, ?, ?, ?, ?)",
     )
     .bind(session.storage_key())
     .bind(&session.platform)
     .bind(crate::outbound_redact::redact(text))
     .bind(now_rfc3339())
     .bind(direct)
+    .bind(asks)
     .execute(conn)
     .await?
     .last_insert_rowid())
@@ -440,39 +454,28 @@ async fn release_send(pool: &SqlitePool, id: i64, claim: &str) -> Result<()> {
     Ok(())
 }
 
-/// The owner-rule recheck and the post of a row this sender holds the claim on.
+/// The owner-rule recheck and the post of a row this sender holds the claim on. Every message of
+/// the row shows the row's questions ([`super::posts`]).
 async fn post_claimed(
     pool: &SqlitePool,
     id: i64,
     session: &SessionKey,
     claim: &str,
 ) -> Result<Option<PostedMessage>> {
-    if let Some(adapter) = outbox_adapter(&session.platform) {
-        return post_parts(pool, id, session, claim, adapter).await;
-    }
-    let Some(text) = crate::report_gate::prepare_delivery(pool, id).await? else {
-        return Ok(None);
-    };
-    let posted = publish_posted(session, &text).await?;
-    if let Some(posted) = &posted {
-        remember_question(pool, session, &text, posted).await;
-    }
-    Ok(posted)
-}
-
-/// Remembers `posted`, which carries `text`, as the message of the questions `text` asks, whoever
-/// posted it and however late.
-async fn remember_question(
-    pool: &SqlitePool,
-    session: &SessionKey,
-    text: &str,
-    posted: &PostedMessage,
-) {
-    let adapter = session.platform.parse::<crate::supervisor::ChannelProvider>();
-    if let (Ok(adapter), Some(ts)) = (adapter, &posted.ts) {
-        let channel = &session.channel_id;
-        crate::supervisor::questions::remember_message(pool, adapter, channel, text, ts).await;
-    }
+    let asks: Option<String> = sqlx::query_scalar("SELECT asks_json FROM chat_outbox WHERE id = ?")
+        .bind(id)
+        .fetch_one(pool)
+        .await?;
+    super::posts::carrying(pool, asks, async {
+        if let Some(adapter) = outbox_adapter(&session.platform) {
+            return post_parts(pool, id, session, claim, adapter).await;
+        }
+        let Some(text) = crate::report_gate::prepare_delivery(pool, id).await? else {
+            return Ok(None);
+        };
+        publish_posted(session, &text).await
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -595,7 +598,6 @@ async fn post_parts(
         match sent {
             SlackSend::Posted(receipt) => {
                 record_chunk(pool, id, claim, index as i64, &receipt).await?;
-                remember_question(pool, session, chunk, &receipt).await;
                 if index == 0 {
                     first = Some(receipt);
                 }
