@@ -1724,8 +1724,8 @@ async fn without_an_engine_the_dashboard_chat_answers_with_the_notice() {
     assert_eq!(unanswered(&pool).await, 1, "a notice is not an answer");
 }
 
-/// The last failure of a dashboard message shows the question it was for in the session, whether its
-/// retries are used up or its time is: the number sent again answers that question.
+/// The last failure of a dashboard message shows the question it was for in the session, whether
+/// its retries are used up or its time is: the number sent again answers that question.
 #[tokio::test]
 async fn the_last_failure_of_a_dashboard_answer_shows_its_question() {
     use crate::chat::slack_supervisor::run_dashboard;

@@ -166,7 +166,10 @@ fn render_asked(
 }
 
 /// The stored question `question_id` as the owner reads it, to show it once more.
-pub(super) async fn render_stored(conn: &mut SqliteConnection, question_id: &str) -> sqlx::Result<String> {
+pub(super) async fn render_stored(
+    conn: &mut SqliteConnection,
+    question_id: &str,
+) -> sqlx::Result<String> {
     type Row = (String, String, Option<i64>, Option<String>, Option<String>);
     let (missing, options, index, reason, title): Row = sqlx::query_as(
         "SELECT missing, options_json, recommended_index, recommendation_reason,
