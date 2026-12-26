@@ -118,6 +118,11 @@ pub(crate) mod ssh {
     pub use ferryx_ssh::{socket_forward, transport_unix};
 }
 
+#[cfg(test)]
+pub(crate) mod ipc {
+    pub use ferryx_foundation::blocking::run_blocking;
+}
+
 pub(crate) mod vault {
     pub use ferryx_browser_host::browser_cli::GuiBrowserFillProxy;
     pub use ferryx_vault::*;

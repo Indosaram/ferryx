@@ -195,7 +195,7 @@ mod pane_custody_tests {
     #[test]
     fn the_daemon_custody_hooks_hold_a_managed_checkout_from_spawn_to_exit_and_restart_clears_a_crash(
     ) {
-        let (temp, manager) = crate::worktree::tests::setup_test_repo();
+        let (temp, manager) = crate::worktree::test_support::setup_test_repo();
         let path = manager.worktree_path_for("ws", "hooked").unwrap();
         manager
             .create_worktree(crate::worktree::CreateWorktreeOptions::new(

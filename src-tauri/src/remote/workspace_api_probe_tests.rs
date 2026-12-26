@@ -1,4 +1,3 @@
-
 use super::*;
 
 fn run_git_test(dir: &std::path::Path, args: &[&str]) -> String {

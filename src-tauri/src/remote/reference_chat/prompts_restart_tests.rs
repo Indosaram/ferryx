@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::scoped_contracts::ScopeErrorCode;
 

@@ -27,6 +27,7 @@ remote-desktop = [
 local-split-qa = [
     "ferryx-foundation/local-split-qa",
     "ferryx-terminal/local-split-qa",
+    "ferryx-terminal/native-terminal",
     "ferryx-daemon-client/local-split-qa",
     "ferryx-paired-host-runtime/local-split-qa",
     "ferryx-ssh/local-split-qa",

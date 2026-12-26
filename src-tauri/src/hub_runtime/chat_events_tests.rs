@@ -1,4 +1,3 @@
-
 use super::*;
 
 fn stream(event_type: &str, content: Option<&str>) -> ChatStreamEvent {
