@@ -20,13 +20,13 @@ import {
   type BotsView,
   type SupervisorBot,
 } from '../../lib/supervisorBots';
-import { adoptUnlisted, chatView, unlistedBot, useServing } from '../supervisorChat/composerKeep';
+import { adoptUnlisted, chatView, leaveUnlisted, unlistedBot, useServing } from '../supervisorChat/composerKeep';
 import { SupervisorPanelHost, type SupervisorPanelHostProps } from '../supervisorPanel/SupervisorPanelHost';
 import { BotSwitcher } from './BotSwitcher';
 
 const HERE = 'this computer';
 /** How long the first bot list may take before a panel is drawn without it. */
-const LIST_PATIENCE_MS = 10_000;
+const LIST_PATIENCE_MS = 2_500;
 /** A list that could not be read is asked for again after this long, doubling up to the maximum. */
 const LIST_RETRY_MS = 5_000;
 const LIST_RETRY_MAX_MS = 60_000;
@@ -82,7 +82,7 @@ export function SupervisorBotHost({ directory = desktopBots(), sourcesFor = desk
     if (hostedBot !== null) adoptUnlisted(chat, hostedBot);
   }, [chat, hostedBot]);
   if (!view || !shown || !directory) {
-    if (unlisted) return <UnlistedPanel key="unlisted" id={unlistedBot(chat)} panel={props} />;
+    if (unlisted) return <UnlistedPanel key="unlisted" view={chat} panel={props} />;
     return loading ? (
       <div data-testid="supervisor-bot-loading" role="status" className="flex-1 p-4 text-xs text-muted-foreground">
         Loading supervisor…
@@ -117,7 +117,9 @@ export function SupervisorBotHost({ directory = desktopBots(), sourcesFor = desk
 }
 
 /** The panel of the bot this computer hosts, while the list cannot say which one that is. */
-function UnlistedPanel({ id, panel }: { id: string; panel: SupervisorPanelHostProps }) {
+function UnlistedPanel({ view, panel }: { view: string; panel: SupervisorPanelHostProps }) {
+  const id = unlistedBot(view);
+  useEffect(() => () => leaveUnlisted(view), [view]);
   const given = panel.chatClient;
   const chatClient = useMemo(() => ({ ...(given ?? createSupervisorChatClient(desktopChatTransport())), botId: id }), [given, id]);
   return <SupervisorPanelHost {...panel} chatClient={chatClient} />;

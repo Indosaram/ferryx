@@ -323,7 +323,7 @@ it("draws a usable panel when the first list takes too long", async () => {
   try {
     visit({ ...hostedHere("work", "mac"), list: () => new Promise(() => undefined) });
     expect(loadingBot()).not.toBeNull();
-    await act(async () => void (await vi.advanceTimersByTimeAsync(10_000)));
+    await act(async () => void (await vi.advanceTimersByTimeAsync(3_000)));
     expect(loadingBot()).toBeNull();
     expect(screen.getByTestId("supervisor-panel")).toBeInTheDocument();
   } finally {
@@ -346,6 +346,33 @@ it("gives what was written while the list could not be read to the bot it turns 
   await shows("thr-older");
   expect(screen.getByTestId("chat-composer-input")).toHaveValue("half a message");
   expect(screen.getByTestId("chat-composer-attachment")).toHaveTextContent("shot.png");
+});
+
+it("brings a thread left before the list landed back only for what is unsent in it", async () => {
+  const { visit } = await hostOf();
+  const hosted = hostedHere("work", "mac");
+  visit(failingFirst(hosted).directory);
+  await openOlder();
+  visit(hosted);
+  await shows("thr-latest");
+
+  // The list lands in a later visit, which showed the latest thread.
+  visit(failingFirst(hosted).directory);
+  await openOlder();
+  const { directory, readAgain } = failingFirst(hosted);
+  visit(directory);
+  await shows("thr-latest");
+  const unnamed = picker();
+  await readAgain();
+  await waitFor(() => expect(picker()).not.toBe(unnamed));
+  await shows("thr-latest");
+
+  visit(failingFirst(hosted).directory);
+  await openOlder();
+  fireEvent.change(screen.getByTestId("chat-composer-input"), { target: { value: "half a message" } });
+  visit(hosted);
+  await shows("thr-older");
+  expect(screen.getByTestId("chat-composer-input")).toHaveValue("half a message");
 });
 
 it("gives a message refused after the list landed back to the bot it was written for", async () => {
