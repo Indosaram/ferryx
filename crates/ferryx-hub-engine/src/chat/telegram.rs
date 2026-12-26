@@ -1053,6 +1053,17 @@ fn current_bot() -> String {
     }
 }
 
+/// An owner message whose request is stored and that nothing has carried out yet.
+pub struct Queued {
+    message: OwnerText,
+    request: OpenRequest,
+}
+
+enum Accepted {
+    Done(Handled),
+    Turn(Queued),
+}
+
 /// The connector: the hub database, the pane control approvals answer through, the owner's
 /// numeric user id and the conversation engine.
 #[derive(Clone)]
@@ -1087,13 +1098,13 @@ impl Telegram {
     pub async fn handle_update(&self, update: Update) -> Result<Handled> {
         match self.accept(update).await? {
             Accepted::Done(handled) => Ok(handled),
-            Accepted::Turn(queued) => Ok(self.run(queued).await),
+            Accepted::Turn(queued) => Ok(self.carry_out(queued).await),
         }
     }
 
     /// Everything an update needs before its offset may be stored: a click is answered, and an
-    /// owner message is stored as a request that a crash runs again. A command, which waits for
-    /// no turn, and a message whose request could not be stored are finished here instead.
+    /// owner message is stored as a request that a crash runs again. A message whose request could
+    /// not be stored is finished here instead.
     async fn accept(&self, update: Update) -> Result<Accepted> {
         let done = |handled| Ok(Accepted::Done(handled));
         match update {
@@ -1142,16 +1153,35 @@ impl Telegram {
                         return Ok(Handled::NoticeReply);
                     }
                 }
-                Ok(self
-                    .converse(&OwnerText {
-                        chat,
-                        message_id,
-                        text: text.to_owned(),
-                        owner_authored: true,
-                        reply_to: replied,
-                        bot,
-                    })
-                    .await)
+                let message = OwnerText {
+                    chat,
+                    message_id,
+                    text: prompt,
+                    owner_authored,
+                    files,
+                    reply_to: message.reply_to,
+                    bot,
+                };
+                let id = message.turn_id();
+                let turn = self.owner_message(&message, &id);
+                if owner_turn::already_owned(
+                    &self.pool,
+                    ChannelProvider::TELEGRAM,
+                    &turn.exchange.source_message_id,
+                )
+                .await
+                {
+                    super::intake::keep(&self.pool, PLATFORM, &message.chat, &id).await;
+                    return done(Handled::Ignored);
+                }
+                acknowledge_receipt(&message.bot, &message.chat, message.message_id).await;
+                let request = self.open(&turn, &message).await;
+                let queued = Queued { message, request };
+                if queued.request.recorded() {
+                    Ok(Accepted::Turn(queued))
+                } else {
+                    done(self.carry_out(queued).await)
+                }
             }
             Update::Callback {
                 id, from_id, data, ..
@@ -1225,39 +1255,39 @@ impl Telegram {
         owner_turn::bind(&self.pool, &address).await
     }
 
-    /// One turn for the owner's message, which gets the same request lifecycle as on Slack: a
-    /// read receipt at once, holding lines in this chat, an answer or a failure notice, and one
-    /// continuation of the lead when a turn settled with requests still unanswered.
-    async fn converse(&self, message: &OwnerText) -> Handled {
-        let OwnerText {
-            chat,
-            message_id,
-            text,
-            owner_authored,
-            reply_to,
-            ..
-        } = message;
-        let (message_id, owner_authored) = (*message_id, *owner_authored);
-        let conversation = format!("{CHANNEL_PREFIX}{chat}");
-        // The admission source id of this message ([`OwnerChannel::actor`]), so the obligation
-        // finds the goal the message admitted.
-        let turn_id = message.turn_id();
-        let source = format!("{conversation}:{turn_id}");
-        let session = Self::session(chat);
-        acknowledge_receipt(&message.bot, chat, message_id).await;
-        let request = obligations::open_and_arm(
-            &self.pool,
-            &obligations::OwnerRequest {
-                adapter: PLATFORM,
-                conversation_id: &conversation,
-                source_message_id: &source,
-                channel_id: Some(chat),
-                thread_id: None,
-                text,
-                resume: Some(&obligations::Resume::Telegram(message.clone())),
-            },
-        )
-        .await;
+    /// Carries out an accepted message: a command at once, any other as a turn.
+    async fn carry_out(&self, queued: Queued) -> Handled {
+        match self.command(&queued).await {
+            Some(handled) => handled,
+            None => self.run(queued).await,
+        }
+    }
+
+    /// Carries out an accepted message that is one of the owner's direct commands; `None` leaves
+    /// it to [`Self::run`]. It waits for no turn of the chat, but "stop everything" waits for the
+    /// turns it ends.
+    async fn command(&self, queued: &Queued) -> Option<Handled> {
+        let id = queued.message.turn_id();
+        let turn = self.owner_message(&queued.message, &id);
+        let engine = self.engine.resolve();
+        let outcome = turn.command(&queued.request, engine.as_deref()).await?;
+        Some(handled(outcome.ended))
+    }
+
+    /// Runs an accepted message in the chat's conversation ([`super::owner_turn`]).
+    pub async fn run(&self, queued: Queued) -> Handled {
+        let Queued { message, request } = queued;
+        let id = message.turn_id();
+        let turn = self.owner_message(&message, &id);
+        if self.answered_notice(&message).await {
+            let nothing = Ok(owner_turn::Reply {
+                text: String::new(),
+                silent: true,
+            });
+            turn.exchange.settle(&request, &nothing).await;
+            super::intake::keep(&self.pool, PLATFORM, &message.chat, &id).await;
+            return Handled::NoticeReply;
+        }
         let Some(engine) = self.engine.resolve() else {
             turn.unavailable(&request).await;
             return Handled::Unavailable;
@@ -1293,95 +1323,7 @@ impl Telegram {
         {
             tracing::warn!(%error, "telegram owner message was not stored");
         }
-        let channel = if owner_authored {
-            owner_channel(chat)
-        } else {
-            quoted_channel(chat)
-        };
-        let scope = channel.scope();
-        let reference = reply_to
-            .map(|replied| questions::Reference::Message(message_ref(&message.bot, replied)));
-        let guard = AppTurnGuard::begin_bound(
-            &engine.turns(),
-            channel,
-            &turn_id,
-            text,
-            binding,
-            reference,
-        );
-        let cause = crate::usage::CallCause::new("owner_message:telegram")
-            .events([format!("telegram:{chat}/{message_id}")]);
-        // Only the owner's own words close record items he names; a forward closes nothing.
-        let turn_text = match owner_authored {
-            true => {
-                crate::supervisor::project_record::owner_turn_message(
-                    &self.pool,
-                    text,
-                    text,
-                    chrono::Utc::now(),
-                )
-                .await
-            }
-            false => text.to_owned(),
-        };
-        let reply =
-            crate::usage::with_cause(cause, engine.converse(&scope, guard.token(), &turn_text))
-                .await;
-        let outcomes = guard.outcomes();
-        drop(guard);
-        let handled = match reply {
-            Ok(model) => {
-                // An explicit silence drops only the model's own words: what admission did (a
-                // receipt, a question to answer) is still the owner's to read.
-                let silent = super::reply::is_explicit_silence(&model);
-                let reply = render_reply(if silent { "" } else { &model }, &outcomes);
-                if reply.trim().is_empty() {
-                    let end = if silent {
-                        TurnEnd::Silence
-                    } else {
-                        TurnEnd::Nothing
-                    };
-                    request.settle(None, end).await;
-                    Handled::Silent
-                } else {
-                    self.record_reply(&storage_key, &reply).await;
-                    let posted = request
-                        .settle(Some(&session), TurnEnd::Answer(&reply))
-                        .await;
-                    if let Some(ts) = posted.as_ref().and_then(|posted| posted.ts.as_deref()) {
-                        let adapter = ChannelProvider::Telegram;
-                        questions::remember_message(&self.pool, adapter, chat, &reply, ts).await;
-                    }
-                    Handled::Conversed {
-                        posted: posted.is_some(),
-                    }
-                }
-            }
-            Err(error) => {
-                tracing::warn!(%error, "telegram supervisor turn failed");
-                let notice = failure_text(&error);
-                self.record_reply(&storage_key, &notice).await;
-                let end = TurnEnd::Failed {
-                    error: &error,
-                    notice: &notice,
-                };
-                let posted = request.settle(Some(&session), end).await;
-                Handled::Conversed {
-                    posted: posted.is_some(),
-                }
-            }
-        };
-        self.continue_open_requests(engine.as_ref(), message, &conversation)
-            .await;
-        handled
-    }
-
-    async fn record_reply(&self, storage_key: &str, reply: &str) {
-        if let Err(error) =
-            super::transcript::record(&self.pool, storage_key, "assistant", reply).await
-        {
-            tracing::warn!(%error, "telegram supervisor reply was not stored");
-        }
+        handled(ended)
     }
 
     /// Cataly's stop gate for this chat: when the lead turn settled and requests here are still
@@ -1465,20 +1407,36 @@ impl Telegram {
     }
 }
 
-/// How a lead continuation ended, with the text its [`TurnEnd`] borrows.
-pub(crate) enum ContinuationEnd {
-    Answer(String),
-    Nothing,
-    Failed { error: String, notice: String },
+fn handled(ended: Ended) -> Handled {
+    match ended {
+        Ended::Answered { posted } | Ended::Failed { posted } => Handled::Conversed { posted },
+        Ended::Silent | Ended::Nothing | Ended::Stopped => Handled::Silent,
+        Ended::NoOwner => Handled::Unavailable,
+    }
 }
 
-impl ContinuationEnd {
-    pub(crate) fn as_turn_end(&self) -> TurnEnd<'_> {
-        match self {
-            Self::Answer(text) => TurnEnd::Answer(text),
-            Self::Nothing => TurnEnd::Nothing,
-            Self::Failed { error, notice } => TurnEnd::Failed { error, notice },
-        }
+/// A parsed message update in the neutral inbound form.
+#[allow(clippy::too_many_arguments)]
+fn incoming(
+    bot: &str,
+    chat_id: i64,
+    private: bool,
+    from_id: Option<i64>,
+    from_bot: bool,
+    message_id: i64,
+    text: String,
+    reply_to: Option<i64>,
+    forwarded_from: Option<String>,
+) -> Incoming {
+    Incoming {
+        chat: chat_id.to_string(),
+        message_id: message_ref(bot, message_id),
+        sender: from_id.map(|id| id.to_string()).unwrap_or_default(),
+        sender_is_bot: from_bot,
+        private,
+        text,
+        reply_to: reply_to.map(|id| message_ref(bot, id)),
+        forwarded_from,
     }
 }
 
@@ -1512,11 +1470,8 @@ pub async fn resume(pool: &SqlitePool, control: Arc<dyn AgentControl>, message: 
     let id = message.message_id.to_string();
     let turn = telegram.owner_message(message, &id);
     let request = telegram.open(&turn, message).await;
-    let engine = telegram.engine.resolve();
-    if turn.command(&request, engine.as_deref()).await.is_none() {
-        let message = message.clone();
-        telegram.run(Queued { message, request }).await;
-    }
+    let message = message.clone();
+    telegram.carry_out(Queued { message, request }).await;
 }
 
 /// Posts every due Telegram outbox row: rows queued without a post of their own (system-turn
@@ -2356,10 +2311,10 @@ pub async fn reply(chat: &str, message_id: &str, text: &str) -> Result<bool> {
 
 #[cfg(feature = "hub-telegram")]
 impl Telegram {
-    /// One `getUpdates` round. Button clicks and owner commands are answered at once. Returns the
-    /// other owner messages, in `update_id` order, for the caller to run one at a time, so a long
-    /// turn never stops the next click from being read. The next offset is stored only after
-    /// every message of the batch is stored as a request or finished: a crash before that has
+    /// One `getUpdates` round. Button clicks are answered at once. Returns the owner's messages, in
+    /// `update_id` order, for the caller to carry out one at a time, so neither a long turn nor a
+    /// command that waits stops the next update from being read. The next offset is stored only
+    /// after every message of the batch is stored as a request or finished: a crash before that has
     /// Telegram deliver the batch again, and a stored request is never taken twice.
     pub async fn poll_once(&self, api: &Api) -> std::result::Result<Vec<Queued>, PollError> {
         let mut body = json!({
@@ -2469,15 +2424,25 @@ impl Telegram {
     ///
     /// The owner's messages queue in arrival order and are taken one at a time inside this
     /// future, never on a task of their own: a hub stop or handover that drops it cancels the
-    /// turn in flight too.
+    /// turn in flight too. A command overtakes the turns before it, but no message overtakes a
+    /// command: what follows "stop everything" or "resume" finds it carried out and answered.
     pub async fn poll_forever(self, backoff: fn(u32) -> std::time::Duration) {
+        let (accepted, mut incoming) = tokio::sync::mpsc::unbounded_channel();
         let (queue, mut messages) = tokio::sync::mpsc::unbounded_channel();
+        let commands = async {
+            while let Some(queued) = incoming.recv().await {
+                if self.command(&queued).await.is_none() {
+                    // The receiver lives as long as this future.
+                    let _ = queue.send(queued);
+                }
+            }
+        };
         let turns = async {
             while let Some(queued) = messages.recv().await {
                 self.run(queued).await;
             }
         };
-        tokio::join!(self.poll_into(queue, backoff), turns);
+        tokio::join!(self.poll_into(accepted, backoff), commands, turns);
     }
 
     async fn poll_into(
@@ -3874,17 +3839,190 @@ pub mod stub_tests {
             ],
         )])
         .await;
-            let order = Arc::new(Mutex::new(Vec::new()));
-            let control = Arc::new(HeldControl {
-                entered: tokio::sync::Notify::new(),
-                release: tokio::sync::Notify::new(),
-                order: order.clone(),
-            });
-            let engine = Arc::new(Ordered {
-                entered: tokio::sync::Notify::new(),
-                order: order.clone(),
-            });
-            let telegram = Telegram::new(
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let control = Arc::new(HeldControl {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            order: order.clone(),
+        });
+        let engine = Arc::new(Ordered {
+            entered: tokio::sync::Notify::new(),
+            order: order.clone(),
+        });
+        let telegram = Telegram::new(
+            pool.clone(),
+            control.clone(),
+            &OWNER_ID.to_string(),
+            Engine::Fixed(engine.clone()),
+        );
+        let poller = tokio::spawn(with_test_api(
+            base,
+            TOKEN.into(),
+            telegram.poll_forever(|_| {
+                POLLED_AGAIN.notify_one();
+                std::time::Duration::from_secs(3600)
+            }),
+        ));
+        tokio::time::timeout(WAIT, control.entered.notified())
+            .await
+            .expect("the first message reached its pane");
+        // Both messages were read and the poller went on to the next round.
+        tokio::time::timeout(WAIT, POLLED_AGAIN.notified())
+            .await
+            .expect("the poller polled again");
+        control.release.notify_one();
+        tokio::time::timeout(WAIT, engine.entered.notified())
+            .await
+            .expect("the second message's turn ran");
+        assert_eq!(*order.lock().unwrap(), ["notice reply", "then this"]);
+        poller.abort();
+    }
+
+    /// Neither "resume" nor "stop everything" holds up the poller while a stopped turn is still
+    /// ending: a stop said right after "resume" ends the work begun since. The commands are still
+    /// carried out and answered in the order the owner said them.
+    #[tokio::test]
+    async fn a_stop_right_after_a_resume_acts_while_a_stopped_turn_is_still_ending() {
+        use crate::chat::turns;
+        use crate::supervisor::owner_commands::{handle, is_stopped, stop_changes, SETTLE_WITHIN};
+        // The post rate of a chat is counted across the tests of this process.
+        const CHAT: i64 = 4_243_001;
+        static POLLED_AGAIN: std::sync::LazyLock<tokio::sync::Notify> =
+            std::sync::LazyLock::new(tokio::sync::Notify::new);
+        let pool = owner_pool().await;
+        let ending = turns::begin("app:ending", "app");
+        let stop = SETTLE_WITHIN.scope(std::time::Duration::ZERO, handle(&pool, "stop everything"));
+        assert!(stop.await.is_some());
+        let begun = turns::begin("app:begun", "app");
+        let mut told = begun.stop();
+
+        let (base, _) = serve_stub(vec![(
+            "getUpdates",
+            vec![
+                (
+                    200,
+                    json!({"ok": true, "result": [private(1, CHAT, 1, "resume")]}),
+                ),
+                (
+                    200,
+                    json!({"ok": true, "result": [
+                        private(2, CHAT, 2, "stop everything"),
+                        private(3, CHAT, 3, "resume"),
+                    ]}),
+                ),
+                conflict(),
+            ],
+        )])
+        .await;
+        let telegram = Telegram::new(
+            pool.clone(),
+            Arc::new(RecordingControl::default()),
+            &CHAT.to_string(),
+            Engine::Fixed(scripted(&pool, "unused")),
+        );
+        let replies = async || count(&pool, "SELECT COUNT(*) FROM chat_outbox").await;
+        let polling = telegram.poll_forever(|_| {
+            POLLED_AGAIN.notify_one();
+            std::time::Duration::from_secs(3600)
+        });
+        // Whatever waits for the turns waits until they end.
+        let poller = tokio::spawn(SETTLE_WITHIN.scope(
+            std::time::Duration::from_secs(3600),
+            with_test_api(base, TOKEN.into(), polling),
+        ));
+        tokio::time::timeout(WAIT, told.wait_for(|stop| *stop))
+            .await
+            .expect("the stop acted at once")
+            .unwrap();
+        tokio::time::timeout(WAIT, POLLED_AGAIN.notified())
+            .await
+            .expect("the poller went on while the stop waited");
+        assert!(is_stopped(&pool).await.unwrap());
+        assert_eq!(replies().await, 1, "only the first resume is answered");
+
+        let mut changes = stop_changes();
+        drop((ending, begun));
+        tokio::time::timeout(WAIT, async {
+            // Another test's stop may wake this too.
+            while is_stopped(&pool).await.unwrap() {
+                changes.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("the last resume was carried out");
+        assert!(replies().await >= 2, "the stop was answered before it");
+        poller.abort();
+    }
+
+    #[tokio::test]
+    async fn a_transport_error_never_names_the_token() {
+        // Nothing listens on this port.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let error = with_test_api(base, TOKEN.into(), async {
+            Api::current()
+                .unwrap()
+                .call("getMe", &json!({}), std::time::Duration::from_secs(5))
+                .await
+                .unwrap_err()
+        })
+        .await;
+        // A refused connection never reached Telegram: a retry may send it again.
+        assert!(matches!(error, ApiError::Unsent(_)), "{error}");
+        assert!(!error.to_string().contains("stub-token"), "{error}");
+    }
+
+    /// A conversation that submits work in its turn, as the engine would, then answers
+    /// `NO_REPLY`.
+    struct QuietSubmit {
+        tools: ChatWorkTools,
+    }
+
+    #[async_trait]
+    impl Conversation for QuietSubmit {
+        async fn converse(
+            &self,
+            scope: &ConversationScope,
+            turn: u64,
+            _message: &str,
+        ) -> std::result::Result<String, String> {
+            self.tools
+                .handle(WorkToolRequest {
+                    engine_corrects: false,
+                    request_id: "quiet-submit".into(),
+                    scope: scope.clone(),
+                    turn: Some(turn),
+                    call: WorkToolCall::Submit {
+                        title: "Write result.txt".into(),
+                        requirements: vec![
+                            "result.txt contains READY | check: command [\"cargo\",\"test\"]"
+                                .into(),
+                        ],
+                        worker: crate::supervisor::work_call::WorkerPreference::Any,
+                        project: Some("ferryx".into()),
+                        cwd: None,
+                        checks: Vec::new(),
+                    },
+                })
+                .await
+                .map_err(|rejection| rejection.message)?;
+            Ok("NO_REPLY".into())
+        }
+
+        fn runtime(&self) -> Arc<crate::supervisor::SupervisorRuntime> {
+            self.tools.runtime.clone()
+        }
+    }
+
+    /// Todo 15 review: `NO_REPLY` silences only the model's words. A turn that registered work
+    /// still posts its receipt, as Slack does, and the token itself never reaches the chat.
+    #[tokio::test]
+    async fn a_silence_token_still_posts_what_the_turn_registered() {
+        let pool = owner_pool().await;
+        let (base, calls) = serve_stub(Vec::new()).await;
+        let quiet = Arc::new(QuietSubmit {
+            tools: ChatWorkTools::new(
                 pool.clone(),
                 crate::supervisor::SupervisorRuntime::of_test_thread(),
             ),
