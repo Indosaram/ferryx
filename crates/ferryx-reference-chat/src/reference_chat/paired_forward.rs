@@ -334,7 +334,7 @@ pub fn read_query_string(
     target: &TargetRef,
 ) -> Result<String, ScopeError> {
     // A payload ref addresses a staged file route, not a history or prompt read.
-    let query = super::wire::desktop_reference_read_query(request, Some(target))?;
+    let query = crate::reference_chat::wire::desktop_reference_read_query(request, Some(target))?;
     query_string(&query)
 }
 
@@ -384,7 +384,7 @@ pub fn mutation_body(
     request: &DesktopReferenceChatRequest,
     target: &TargetRef,
 ) -> Result<Vec<u8>, ScopeError> {
-    let envelope = super::wire::desktop_reference_mutation_envelope(request, target);
+    let envelope = crate::reference_chat::wire::desktop_reference_mutation_envelope(request, target);
     serde_json::to_vec(&envelope).map_err(|error| ScopeError {
         code: ScopeErrorCode::InvalidRequest,
         message: format!("the mutation envelope is not writable: {error}"),
@@ -489,7 +489,7 @@ pub fn file_request(
                 retryable: false,
                 details: serde_json::Value::Null,
             })?;
-            if body.len() > super::wire::REFERENCE_CHAT_MUTATION_MAX_BYTES {
+            if body.len() > crate::reference_chat::wire::REFERENCE_CHAT_MUTATION_MAX_BYTES {
                 return Err(ScopeError {
                     code: ScopeErrorCode::PayloadTooLarge,
                     message: "the stage envelope is larger than one mutation may carry".into(),
@@ -556,7 +556,7 @@ pub fn file_reply(
 
 /// A refusal on the file lane, in the same envelope the owner's own routes answer with.
 pub fn file_refusal_reply(error: &ScopeError) -> DesktopChatFileReply {
-    let reply = super::wire::reference_chat_refusal_reply(error);
+    let reply = crate::reference_chat::wire::reference_chat_refusal_reply(error);
     DesktopChatFileReply {
         status: reply.status,
         body: reply.body,
@@ -615,7 +615,7 @@ pub async fn forward(
     let route = PairedChatRoute::resolve(&descriptor?, &request.target)?;
     Some(match forward_bound(hosts, &route, request).await {
         Ok(reply) => reply,
-        Err(error) => super::wire::reference_chat_refusal_reply(&error),
+        Err(error) => crate::reference_chat::wire::reference_chat_refusal_reply(&error),
     })
 }
 
@@ -661,7 +661,7 @@ fn name_expired_refusal(body: &mut Value, owner: &OwnerHost) {
     }
 }
 
-const CHAT_REPLY_MAX_BYTES: usize = super::wire::REFERENCE_CHAT_MUTATION_MAX_BYTES;
+const CHAT_REPLY_MAX_BYTES: usize = crate::reference_chat::wire::REFERENCE_CHAT_MUTATION_MAX_BYTES;
 
 const IDENTITY_MAX_BYTES: usize = ferryx_daemon_client::remote::machine_protocol::MACHINE_JSON_MAX_BYTES;
 
@@ -1036,7 +1036,7 @@ mod tests {
                 serde_json::json!({ "hostId": "host-1", "hostLabel": "studio", "cause": wire })
             );
             // The reply the desktop receives carries the same `details` under `error`.
-            let reply = super::wire::reference_chat_refusal_reply(&scope);
+            let reply = crate::reference_chat::wire::reference_chat_refusal_reply(&scope);
             assert_eq!(reply.body["error"]["details"], scope.details);
             assert_eq!(reply.body["error"]["message"], scope.message.as_str());
             let file = file_refusal_reply(&scope);
@@ -1216,7 +1216,7 @@ mod tests {
 
     #[test]
     fn a_forwarded_removal_names_the_file_in_one_segment_and_the_bound_target() {
-        use super::wire::ReferenceChatReadQuery as ReadQuery;
+        use crate::reference_chat::wire::ReferenceChatReadQuery as ReadQuery;
 
         let route = route();
         let bound = route.bind(&identity());
@@ -1364,7 +1364,7 @@ mod tests {
 
         // A small declared size cannot smuggle a body past the route's own envelope cap.
         let mut params = stage_params();
-        let filler = "A".repeat(super::wire::REFERENCE_CHAT_MUTATION_MAX_BYTES);
+        let filler = "A".repeat(crate::reference_chat::wire::REFERENCE_CHAT_MUTATION_MAX_BYTES);
         params["contentBase64"] = serde_json::Value::String(filler);
         let smuggled = ReferenceChatFileOp::Stage { params };
         let error = file_request(&route, &bound, &smuggled).expect_err("over the envelope cap");

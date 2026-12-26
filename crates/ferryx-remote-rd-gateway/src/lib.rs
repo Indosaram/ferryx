@@ -2815,9 +2815,9 @@ mod tests {
         const BOUND: Duration = Duration::from_secs(15);
 
         struct TestRdGateway {
-            auth_manager: AuthManager,
+            auth_manager: Arc<AuthManager>,
             remote_desktop: Arc<RemoteDesktopHost>,
-            direct_datagram_peers: LoopbackPeerRegistry,
+            direct_datagram_peers: Arc<LoopbackPeerRegistry>,
         }
 
         #[async_trait::async_trait]
@@ -2880,13 +2880,13 @@ mod tests {
         async fn gateway() -> Gateway {
             let dir = tempfile::tempdir().expect("tempdir");
             let state = Arc::new(TestRdGateway {
-                auth_manager: AuthManager::with_persistence(Some(
+                auth_manager: Arc::new(AuthManager::with_persistence(Some(
                     dir.path().join("remote-auth.json"),
-                )),
+                ))),
                 remote_desktop: Arc::new(RemoteDesktopHost::new(Some(
                     dir.path().join("remote-desktop"),
                 ))),
-                direct_datagram_peers: LoopbackPeerRegistry::default(),
+                direct_datagram_peers: Arc::new(LoopbackPeerRegistry::default()),
             });
             let host_tcp = TcpListener::bind("127.0.0.1:0").await.expect("host tcp");
             let host_udp = UdpSocket::bind("127.0.0.1:0").await.expect("host udp");

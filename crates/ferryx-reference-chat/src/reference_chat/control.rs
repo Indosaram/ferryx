@@ -757,7 +757,7 @@ impl ComposerHost {
         probe_spec_for(&provider, cwd)?;
         let cli = self.cli.lookup(&provider, launch_program).await?;
         let key = discovery_cache_key(
-            &super::files::reference_host_id(),
+            &crate::reference_chat::files::reference_host_id(),
             &provider,
             cwd,
             home,
@@ -808,7 +808,7 @@ impl ComposerHost {
     ) -> Option<ReferenceComposerCapabilities> {
         let provider = registry_id.trim().to_ascii_lowercase();
         let key = discovery_cache_key(
-            &super::files::reference_host_id(),
+            &crate::reference_chat::files::reference_host_id(),
             &provider,
             cwd,
             home,
@@ -1960,7 +1960,7 @@ mod tests {
         );
         host.cache.lock().insert(
             discovery_cache_key(
-                &super::files::reference_host_id(),
+                &crate::reference_chat::files::reference_host_id(),
                 "claude",
                 Some("/work"),
                 Some("/home"),
@@ -2395,7 +2395,7 @@ mod tests {
         );
         host.cache.lock().insert(
             discovery_cache_key(
-                &super::files::reference_host_id(),
+                &crate::reference_chat::files::reference_host_id(),
                 "codex",
                 Some("/work"),
                 Some("/home"),

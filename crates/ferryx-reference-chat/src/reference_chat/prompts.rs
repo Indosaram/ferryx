@@ -1072,7 +1072,6 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
-    use std::sync::Arc;
 
     use super::super::prompt_claude::parse_claude_prompt;
     use super::super::prompt_omo::omo_form_is_trusted;
@@ -2414,6 +2413,10 @@ mod tests {
     // -----------------------------------------------------------------------------------------
 
     /// The card the ledger still counts as waiting on `session`.
+    fn fresh_ledger() -> Mutex<ReferenceOccurrenceLedger> {
+        Mutex::new(ReferenceOccurrenceLedger::default())
+    }
+
     fn awaiting(ledger: &Mutex<ReferenceOccurrenceLedger>, session: &str) -> Option<String> {
         ledger.lock().unwrap().showing(session).map(str::to_string)
     }
