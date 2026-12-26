@@ -192,6 +192,37 @@ fn select_adapter_index(
     infos.iter().position(|i| !is_cpu(i)).or(Some(0))
 }
 
+/// Captures the GPU errors the current thread causes until [`GpuErrorScope::finish`].
+///
+/// Every terminal and remote desktop surface shares one device, so an error must reach the frame
+/// that caused it and no other. wgpu keeps error scopes per thread: create, use and finish one on
+/// the same thread.
+pub struct GpuErrorScope {
+    // wgpu requires reverse pop order; fields drop in declaration order, last pushed first.
+    internal: wgpu::ErrorScopeGuard,
+    out_of_memory: wgpu::ErrorScopeGuard,
+    validation: wgpu::ErrorScopeGuard,
+}
+
+impl GpuErrorScope {
+    /// Returns the first GPU error captured since the scope was created.
+    pub fn finish(self) -> Result<(), NativeTerminalError> {
+        let Self {
+            internal,
+            out_of_memory,
+            validation,
+        } = self;
+        // Native scopes resolve immediately; nothing here waits for the GPU.
+        let internal = pollster::block_on(internal.pop());
+        let out_of_memory = pollster::block_on(out_of_memory.pop());
+        let validation = pollster::block_on(validation.pop());
+        match validation.or(out_of_memory).or(internal) {
+            Some(error) => Err(NativeTerminalError::GpuPipelineError(error.to_string())),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Encapsulated GPU context managing wgpu Instance, Adapter, Device, and Queue.
 #[derive(Clone)]
 pub struct GpuContext {
@@ -203,7 +234,6 @@ pub struct GpuContext {
     pub device: Arc<wgpu::Device>,
     pub queue: Arc<wgpu::Queue>,
     pub adapter_info: wgpu::AdapterInfo,
-    uncaptured_error: Arc<Mutex<Option<String>>>,
     // Last field: all context-owned handles release before the retained instance.
     // Cloned contexts retain the same owner until their last release.
     _owned_instance: Option<Arc<OwnedInstance>>,
@@ -387,8 +417,6 @@ impl GpuContext {
             &adapter_info.name,
             adapter_info.device_type == wgpu::DeviceType::Cpu,
         );
-        let uncaptured_error = Arc::new(Mutex::new(None));
-        let err_slot = Arc::clone(&uncaptured_error);
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("Ferryx Native Terminal Device"),
@@ -399,9 +427,8 @@ impl GpuContext {
         }))
         .map_err(|e| NativeTerminalError::GpuDeviceUnavailable(e.to_string()))?;
 
-        device.on_uncaptured_error(Arc::new(move |err| {
-            let mut slot = err_slot.lock();
-            *slot = Some(err.to_string());
+        device.on_uncaptured_error(Arc::new(|error| {
+            tracing::warn!(%error, "GPU error outside any frame");
         }));
 
         Ok(Self {
@@ -412,7 +439,6 @@ impl GpuContext {
             device: Arc::new(device),
             queue: Arc::new(queue),
             adapter_info,
-            uncaptured_error,
             _owned_instance: owned_instance,
         })
     }
@@ -473,17 +499,21 @@ impl GpuContext {
             view_formats: vec![],
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
+        let errors = self.error_scope();
         surface.configure(&self.device, &config);
+        errors.finish()?;
         Ok(format)
     }
 
-    /// Checks if any uncaptured GPU error occurred and returns a typed error.
-    pub fn check_error(&self) -> Result<(), NativeTerminalError> {
-        let mut slot = self.uncaptured_error.lock();
-        if let Some(err) = slot.take() {
-            Err(NativeTerminalError::GpuPipelineError(err))
-        } else {
-            Ok(())
+    /// Starts capturing the GPU errors this thread causes on the shared device.
+    pub fn error_scope(&self) -> GpuErrorScope {
+        let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let out_of_memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let internal = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
+        GpuErrorScope {
+            internal,
+            out_of_memory,
+            validation,
         }
     }
 }
