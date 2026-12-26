@@ -648,6 +648,7 @@ async fn completing_a_part_starts_no_review() {
 #[tokio::test]
 async fn unsplit_goal_with_own_worktree_unchanged_reports_no_not_reviewed_note() {
     let split = Split::new("a.txt").await;
+    split.parent_tree().await;
     split.complete(&split.parent).await;
     assert!(report_settled(&split.pool, &split.rt, &split.parent)
         .await
