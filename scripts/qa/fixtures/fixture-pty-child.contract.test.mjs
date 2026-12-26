@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { spawn } from 'node:child_process';
 import { createConnection } from 'node:net';
 import { watch, existsSync } from 'node:fs';
-import { mkdtemp, mkdir, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -12,20 +12,27 @@ import { joinFixtureChild } from './native-configured-adapters.mjs';
 import { recordExactChild, terminateExactChild, probeOsProcessIdentity } from './paired-isolated-provider.mjs';
 import { TransportBarrier } from './transport-provider.mjs';
 
+// Answers `ferryx qa-exact-pid-probe <pid>` from ps, for macOS without a prebuilt candidate. ps knows
+// whole seconds only; that still tells this test's child from any process it did not start.
+const DARWIN_PROBE_STUB = `#!/bin/sh
+set -eu
+[ "$1" = qa-exact-pid-probe ] || exit 64
+exe=$(ps -o comm= -p "$2")
+start=$(LC_ALL=C ps -o lstart= -p "$2" | sed 's/ *$//')
+printf '{"exited":false,"executable":"%s","processStart":"%s:000000"}' "$exe" "$(LC_ALL=C date -j -f '%a %b %d %T %Y' "$start" +%s)"
+`;
+
 describe('fixture-pty-child contract', () => {
   it('retained PTY child publishes readiness, enforces scoped correlation, and emits markers directly to stdout', async () => {
-    const candidateProbeBinary = process.env.FERRYX_CANDIDATE_BINARY
-      || process.env.FERRYX_BINARY
-      || null;
-
-    if (!candidateProbeBinary || !existsSync(candidateProbeBinary)) {
-      throw new TransportBarrier(
-        'CANDIDATE_BINARY_REQUIRED',
-        `Explicit candidate probe binary required for OS exact PID probe via FERRYX_CANDIDATE_BINARY or FERRYX_BINARY: ${candidateProbeBinary ?? '(unset)'}`
-      );
+    const candidateBinary = process.env.FERRYX_CANDIDATE_BINARY || process.env.FERRYX_BINARY;
+    if (candidateBinary && !existsSync(candidateBinary)) {
+      throw new TransportBarrier('CANDIDATE_BINARY_REQUIRED', `Named candidate probe binary does not exist: ${candidateBinary}`);
     }
 
     const tempProfile = await mkdtemp(join(tmpdir(), 'fixture-child-test-'));
+    // Only the macOS probe runs this binary; Linux reads /proc and Windows asks PowerShell.
+    const candidateProbeBinary = candidateBinary || join(tempProfile, 'ferryx');
+    if (!candidateBinary) await writeFile(candidateProbeBinary, DARWIN_PROBE_STUB, { mode: 0o755 });
     const receiptsDir = join(tempProfile, 'receipts');
     await mkdir(receiptsDir, { recursive: true });
 
