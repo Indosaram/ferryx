@@ -1105,8 +1105,23 @@ pub fn daemon_sessions(
 ) -> &DaemonSessionService {
     backend
         .as_any()
-        .downcast_ref::<DaemonSessionService>()
+        .downcast_ref::<DaemonSessionBackend>()
+        .map(|wrapper| wrapper.0.as_ref())
+        .or_else(|| backend.as_any().downcast_ref::<DaemonSessionService>())
         .expect("gateway machine_services backed by DaemonSessionService")
+}
+
+/// Clones the owning `Arc<DaemonSessionService>` out of a `MachineDaemonBackend` trait object.
+pub fn daemon_sessions_arc(
+    backend: &dyn ferryx_remote_gateway::machine_backend::MachineDaemonBackend,
+) -> Arc<DaemonSessionService> {
+    Arc::clone(
+        &backend
+            .as_any()
+            .downcast_ref::<DaemonSessionBackend>()
+            .expect("gateway machine_services backed by DaemonSessionBackend")
+            .0,
+    )
 }
 
 impl ferryx_remote_gateway::machine_backend::AsMachineDaemonBackend for DaemonSessionService {
@@ -1232,7 +1247,7 @@ impl crate::remote::backend::RemoteSessionBackend for DaemonSessionBackend {
 
 impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSessionBackend {
     fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
-        &*self.0
+        self
     }
 
     fn as_session_backend(&self) -> Arc<dyn crate::remote::backend::RemoteSessionBackend> {
