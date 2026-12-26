@@ -1,7 +1,7 @@
 use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ferryx_account::billing::entitlement::{FREE_HOSTS, GRACE_SECS};
 use ferryx_account::mailer::FileMailer;
-use ferryx_remote_core::origin::DeploymentMode;
 use ferryx_account::relay_routes::{
     assign_machine_in, list_nodes_in, list_routes_in, register_node_in, revoke_node_in,
     set_node_state_in,
@@ -11,8 +11,8 @@ use ferryx_account::store::store_sqlite::{STANDBY_MARKER_FILENAME, STORE_SQLITE_
 use ferryx_account::store::{
     BillingStateRecord, MachineRecord, SessionRecord, SubscriptionRecord, UserRecord,
 };
+use ferryx_remote_core::origin::DeploymentMode;
 use ferryx_remote_core::relay_protocol::ControlAuth;
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
@@ -60,10 +60,7 @@ impl Drop for Control {
 }
 
 impl Control {
-    pub(in crate::relay_node) async fn start(
-        mode: DeploymentMode,
-        timing: StreamTiming,
-    ) -> Self {
+    pub(in crate::relay_node) async fn start(mode: DeploymentMode, timing: StreamTiming) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mailer = Arc::new(FileMailer::with_dir(dir.path().join("mail")));
         let account = Arc::new(
@@ -131,12 +128,7 @@ impl Control {
         &self.account.data_dir
     }
 
-    pub(in crate::relay_node) fn enroll(
-        &self,
-        user_id: &str,
-        machine_id: &str,
-        public_key: &str,
-    ) {
+    pub(in crate::relay_node) fn enroll(&self, user_id: &str, machine_id: &str, public_key: &str) {
         let record = MachineRecord {
             machine_record_id: format!("rec-{machine_id}"),
             owner_user_id: user_id.into(),
@@ -273,11 +265,7 @@ impl Control {
         )
     }
 
-    pub(in crate::relay_node) async fn post(
-        &self,
-        path: &str,
-        body: Value,
-    ) -> (u16, Value) {
+    pub(in crate::relay_node) async fn post(&self, path: &str, body: Value) -> (u16, Value) {
         self.post_as(("node-1", &self.token), path, body).await
     }
 
@@ -292,11 +280,7 @@ impl Control {
         serde_json::from_value(answer["value"].clone()).unwrap()
     }
 
-    pub(in crate::relay_node) async fn refusal(
-        &self,
-        path: &str,
-        body: Value,
-    ) -> AccountRefusal {
+    pub(in crate::relay_node) async fn refusal(&self, path: &str, body: Value) -> AccountRefusal {
         let (status, answer) = self.post(path, body).await;
         assert_eq!(
             (status, &answer["result"]),
@@ -357,9 +341,7 @@ impl Control {
     }
 }
 
-pub(in crate::relay_node) async fn serve(
-    router: Router,
-) -> (String, tokio::task::JoinHandle<()>) {
+pub(in crate::relay_node) async fn serve(router: Router) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let service = router.into_make_service_with_connect_info::<std::net::SocketAddr>();

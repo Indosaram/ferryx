@@ -791,8 +791,8 @@ async fn a_reference_chat_submit_through_the_relay_reaches_the_real_pane() {
         test_e2e_relay::pair_running_host,
     };
     use crate::remote::relay_client::RelayClient;
-    use ferryx_relay::relay_server::{relay_router, RelayState};
     use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use ferryx_relay::relay_server::{relay_router, RelayState};
 
     // Given an isolated gateway, real PTY, and production E2E-only relay/client with synthetic keys.
     let fixture = fixture().await;

@@ -30,9 +30,7 @@ impl Drop for Fixture {
 
 pub(super) async fn spawn(mode: DeploymentMode) -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
-    let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-        tmp.path().join("mail"),
-    ));
+    let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
     // The requests below arrive the way Cloudflare forwards them (`cf-connecting-ip`), so the
     // fixture trusts that header as a Cloudflare-fronted deployment opts in to.
     let state = Arc::new(
@@ -853,4 +851,3 @@ fn onboarding_records_round_trip_through_sqlite() {
     );
     assert_eq!(loaded.machine_requests.get("mreq_1"), Some(&request));
 }
-

@@ -40,25 +40,6 @@ pub use crate::account_gateway::{
 };
 use crate::relay_node::control::{self as relay_node, NodeHub};
 use crate::relay_node::node::SESSION_REVOKED;
-use ferryx_account::relay_routes::{MachineCapabilityStatus, MachineRouteRecord, NodeLoad};
-use ferryx_remote_core::auth::{verify_control_challenge, write_private_json};
-use ferryx_remote_core::relay_protocol::{
-    AccountGrantOfferDelivered, AccountGrantOfferDelivery, ControlAuth, ControlAuthResponse,
-    ControlChallenge, SupervisorBotAck, SupervisorBotCreate, SupervisorBotDelete,
-    SupervisorBotList, SupervisorBotOutcome, SupervisorBotRename, SupervisorBotRequest,
-    SupervisorHolderLookup, SupervisorLeaseAck, SupervisorLeaseAcquire, SupervisorLeaseOutcome,
-    SupervisorLeaseQuery, SupervisorLeaseRelease, SupervisorLeaseRenew, SupervisorLeaseRequest,
-    SupervisorTokenClaim, DAEMON_CAPABILITIES_HEADER, HOME_RELAY_CAPABILITY, ROUTE_EPOCH_HEADER,
-    SUPERVISOR_LEASE_CAPABILITY,
-};
-pub use ferryx_remote_core::relay_protocol::{
-    valid_socket_target, IncomingSessionNotice, SessionKind, GRANT_DELIVERY_TIMEOUT,
-    LEGACY_CONTROL_AUDIENCE, MACHINE_REVOKED_REASON, RELAY_E2E_HEADER,
-    RELAY_STAGE_DATA_PAIRING_TIMEOUT, RELAY_STAGE_HEADER, RELAY_STAGE_UPSTREAM_TRANSFER_TIMEOUT,
-    REMOTE_DESKTOP_SESSION_TIMEOUT, SESSION_TRANSFER_TIMEOUT,
-};
-use ferryx_remote_core::relay_routes::CONTROL_NODE_ID;
-pub use ferryx_remote_core::relay_url::DEFAULT_RELAY_URL;
 use axum::{
     body::{Body, Bytes},
     extract::{
@@ -70,6 +51,25 @@ use axum::{
     routing::{any, get, post},
     Json, Router,
 };
+use ferryx_account::relay_routes::{MachineCapabilityStatus, MachineRouteRecord, NodeLoad};
+use ferryx_remote_core::auth::{verify_control_challenge, write_private_json};
+pub use ferryx_remote_core::relay_protocol::{
+    valid_socket_target, IncomingSessionNotice, SessionKind, GRANT_DELIVERY_TIMEOUT,
+    LEGACY_CONTROL_AUDIENCE, MACHINE_REVOKED_REASON, RELAY_E2E_HEADER,
+    RELAY_STAGE_DATA_PAIRING_TIMEOUT, RELAY_STAGE_HEADER, RELAY_STAGE_UPSTREAM_TRANSFER_TIMEOUT,
+    REMOTE_DESKTOP_SESSION_TIMEOUT, SESSION_TRANSFER_TIMEOUT,
+};
+use ferryx_remote_core::relay_protocol::{
+    AccountGrantOfferDelivered, AccountGrantOfferDelivery, ControlAuth, ControlAuthResponse,
+    ControlChallenge, SupervisorBotAck, SupervisorBotCreate, SupervisorBotDelete,
+    SupervisorBotList, SupervisorBotOutcome, SupervisorBotRename, SupervisorBotRequest,
+    SupervisorHolderLookup, SupervisorLeaseAck, SupervisorLeaseAcquire, SupervisorLeaseOutcome,
+    SupervisorLeaseQuery, SupervisorLeaseRelease, SupervisorLeaseRenew, SupervisorLeaseRequest,
+    SupervisorTokenClaim, DAEMON_CAPABILITIES_HEADER, HOME_RELAY_CAPABILITY, ROUTE_EPOCH_HEADER,
+    SUPERVISOR_LEASE_CAPABILITY,
+};
+use ferryx_remote_core::relay_routes::CONTROL_NODE_ID;
+pub use ferryx_remote_core::relay_url::DEFAULT_RELAY_URL;
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -680,7 +680,9 @@ impl RelayState {
         // be trusted rather than loading entries that would admit or lock out a machine.
         // Keys are base64-encoded Ed25519 public keys (32 bytes -> 44 chars with padding).
         if let Some((machine, _)) = keys.iter().find(|(machine, key)| {
-            machine.is_empty() || key.is_empty() || !ferryx_remote_core::auth::is_valid_public_key(key)
+            machine.is_empty()
+                || key.is_empty()
+                || !ferryx_remote_core::auth::is_valid_public_key(key)
         }) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -2563,12 +2565,14 @@ fn relay_refusal(status: StatusCode) -> Option<Response> {
         ),
         _ => return None,
     };
-    Some(ferryx_remote_core::machine_http::machine_error_with_details(
-        status,
-        code,
-        message,
-        serde_json::Map::new(),
-    ))
+    Some(
+        ferryx_remote_core::machine_http::machine_error_with_details(
+            status,
+            code,
+            message,
+            serde_json::Map::new(),
+        ),
+    )
 }
 
 enum RoundTripError {
@@ -6662,11 +6666,11 @@ pub(crate) mod tests {
         server.abort();
     }
     use super::*;
+    use axum::body::to_bytes;
     use ferryx_remote_core::relay_protocol::{
         DAEMON_WS_BRIDGE_BATCHED_CAPABILITY, DAEMON_WS_BRIDGE_CAPABILITIES,
         SUPERVISOR_LEASE_V2_CAPABILITY, SUPERVISOR_LEASE_V3_CAPABILITY,
     };
-    use axum::body::to_bytes;
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::Message as TMessage;
 
@@ -8411,8 +8415,11 @@ pub(crate) mod tests {
     async fn capabilities_cleared_on_new_control_generation() {
         let state = test_state(vec!["test-machine-token".into()]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let _advertising =
-            bridge_control(&base, Some(ferryx_remote_core::relay_protocol::DAEMON_WS_BRIDGE_CAPABILITIES)).await;
+        let _advertising = bridge_control(
+            &base,
+            Some(ferryx_remote_core::relay_protocol::DAEMON_WS_BRIDGE_CAPABILITIES),
+        )
+        .await;
         let first = state.inner.control_channels.lock()["browser-machine"].generation;
         assert!(state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_BATCHED_CAPABILITY));
         // The machine reconnects under a new generation that advertises nothing.
@@ -12671,10 +12678,12 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (state, account) = lease_relay(tmp.path());
         state.answer_supervisor_bot("owned-machine", &create_bot_req("work"), LEASE_T0);
-        let token = vec![ferryx_remote_core::relay_protocol::SupervisorTokenFingerprint {
-            platform: "slack".into(),
-            sha256: "0".repeat(64),
-        }];
+        let token = vec![
+            ferryx_remote_core::relay_protocol::SupervisorTokenFingerprint {
+                platform: "slack".into(),
+                sha256: "0".repeat(64),
+            },
+        ];
         let send = |machine: &str, bot: &str, fingerprints: Vec<_>, release: Option<u64>| {
             state.answer_supervisor_bot(
                 machine,
@@ -12970,12 +12979,14 @@ pub(crate) mod tests {
         let free = state.answer_supervisor_lease("second-machine", &query_req(), LEASE_T0 + 70);
         assert_eq!(
             free.no_holder,
-            Some(ferryx_remote_core::relay_protocol::SupervisorLeaseNoHolder {
-                free_for_secs: Some(60),
-                since: Some(LEASE_T0 + 10),
-                fence: Some(fence),
-                reported_by: None,
-            })
+            Some(
+                ferryx_remote_core::relay_protocol::SupervisorLeaseNoHolder {
+                    free_for_secs: Some(60),
+                    since: Some(LEASE_T0 + 10),
+                    fence: Some(fence),
+                    reported_by: None,
+                }
+            )
         );
         assert_eq!(
             report("second-machine", LEASE_T0 + 200)
@@ -13120,10 +13131,12 @@ pub(crate) mod tests {
         );
         assert_eq!(
             plain.released,
-            Some(ferryx_remote_core::relay_protocol::SupervisorLeaseReleased {
-                final_checkpoint: Some(false),
-                ..Default::default()
-            }),
+            Some(
+                ferryx_remote_core::relay_protocol::SupervisorLeaseReleased {
+                    final_checkpoint: Some(false),
+                    ..Default::default()
+                }
+            ),
             "it recorded no checkpoint of its own"
         );
     }

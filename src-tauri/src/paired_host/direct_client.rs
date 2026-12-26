@@ -446,10 +446,10 @@ mod tests {
     use super::*;
     use crate::account::enroll_client::{AccountEnrollmentRecord, ACCOUNT_ENROLLMENT_FILE};
     use crate::account::peer_record::sign_peer_record;
-    use ferryx_account::peer_record::test_support::*;
     use crate::paired_host::inventory::{AuthStatus, GrantScope};
     use crate::scoped_contracts::Epoch;
     use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use ferryx_account::peer_record::test_support::*;
     use std::time::Duration;
 
     const LIMIT: Duration = Duration::from_secs(15);

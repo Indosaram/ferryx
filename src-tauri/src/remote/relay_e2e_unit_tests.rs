@@ -25,9 +25,8 @@ const LEASE_USER: &str = "user-1";
 const OTHER_MACHINE_OWNER_ID: &str = "another-user";
 const TOUCH_WAIT: Duration = Duration::from_secs(10);
 
-type TestSocket = tokio_tungstenite::WebSocketStream<
-    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
->;
+type TestSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 fn identity(seed: u8, machine_id: &str) -> crate::remote::auth::MachineIdentity {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -376,11 +375,9 @@ fn http_response_complete(raw: &[u8]) -> bool {
 async fn account_enrolled_daemon_opens_its_control_tunnel_without_an_operator_token() {
     use crate::remote::relay_client::RelayClient;
     let tmp = tempfile::tempdir().unwrap();
-    let state = RelayState::new_with_key_store(
-        vec!["operator-token".into()],
-        tmp.path().join("keys.json"),
-    )
-    .unwrap();
+    let state =
+        RelayState::new_with_key_store(vec!["operator-token".into()], tmp.path().join("keys.json"))
+            .unwrap();
     let ident = identity(23, "owned-machine");
     let account = test_account_state(
         tmp.path(),
@@ -428,11 +425,9 @@ async fn account_enrolled_daemon_opens_its_control_tunnel_without_an_operator_to
 async fn unenrolled_daemon_cannot_open_a_control_tunnel_on_a_private_relay() {
     use crate::remote::relay_client::RelayClient;
     let tmp = tempfile::tempdir().unwrap();
-    let state = RelayState::new_with_key_store(
-        vec!["operator-token".into()],
-        tmp.path().join("keys.json"),
-    )
-    .unwrap();
+    let state =
+        RelayState::new_with_key_store(vec!["operator-token".into()], tmp.path().join("keys.json"))
+            .unwrap();
     let account = test_account_state(
         tmp.path(),
         "user-1",
@@ -480,11 +475,10 @@ async fn the_relay_carries_an_account_attach_only_as_ciphertext() {
         }
     };
     let client_dir = tempfile::tempdir().unwrap();
-    let device_public = crate::remote::attach_client::load_or_generate_client_attach_identity(
-        client_dir.path(),
-    )
-    .expect("client identity")
-    .public_key;
+    let device_public =
+        crate::remote::attach_client::load_or_generate_client_attach_identity(client_dir.path())
+            .expect("client identity")
+            .public_key;
 
     // The daemon half: the same responder `relay_client::handle_session` runs, reached
     // through the relay's data route.
@@ -616,11 +610,10 @@ async fn send_largest_chat_turn(multiplexed: bool) {
     state.register_device_token(MACHINE, RELAY_TOKEN);
     let machine = e2e_attach_identity();
     let client_dir = tempfile::tempdir().unwrap();
-    let device_public = crate::remote::attach_client::load_or_generate_client_attach_identity(
-        client_dir.path(),
-    )
-    .unwrap()
-    .public_key;
+    let device_public =
+        crate::remote::attach_client::load_or_generate_client_attach_identity(client_dir.path())
+            .unwrap()
+            .public_key;
     let op = |binding: &str| {
         serde_json::json!({"op": "listThreads", "query": {"projectBinding": binding}}).to_string()
     };
@@ -707,11 +700,10 @@ async fn an_e2e_host_proxy_request_never_reaches_the_relay_in_plaintext() {
 
     let machine = e2e_attach_identity();
     let client_dir = tempfile::tempdir().unwrap();
-    let device_public = crate::remote::attach_client::load_or_generate_client_attach_identity(
-        client_dir.path(),
-    )
-    .expect("client identity")
-    .public_key;
+    let device_public =
+        crate::remote::attach_client::load_or_generate_client_attach_identity(client_dir.path())
+            .expect("client identity")
+            .public_key;
 
     // HTTP over one encrypted session.
     let allocated = allocate_e2e(&http, TOKEN, MACHINE).await;
@@ -1013,11 +1005,8 @@ async fn real_gateway_fixture() {
             .register("e2e-workspace", workspace.path())
             .expect("register workspace");
         let manager = registry_handle.manager("e2e-workspace").expect("manager");
-        let mut command = portable_pty::CommandBuilder::new(if cfg!(windows) {
-            "cmd.exe"
-        } else {
-            "/bin/sh"
-        });
+        let mut command =
+            portable_pty::CommandBuilder::new(if cfg!(windows) { "cmd.exe" } else { "/bin/sh" });
         command.cwd(workspace.path());
         #[cfg(windows)]
         command.args(["/D", "/Q"]);

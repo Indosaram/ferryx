@@ -2005,14 +2005,14 @@ mod tests {
             )
             .unwrap();
 
-            use ferryx_account::service::{
-                create_enrollment_code, enroll, enroll_challenge, get_public_key, list_machines,
-                AccountState,
-            };
             use axum::body::Bytes;
             use axum::extract::State;
             use axum::http::HeaderMap;
             use axum::routing::{get, post};
+            use ferryx_account::service::{
+                create_enrollment_code, enroll, enroll_challenge, get_public_key, list_machines,
+                AccountState,
+            };
 
             let enroll_bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
             let code_mints = Arc::new(std::sync::atomic::AtomicUsize::new(0));

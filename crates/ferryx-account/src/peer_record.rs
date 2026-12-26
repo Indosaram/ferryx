@@ -70,9 +70,7 @@ pub mod test_support {
             );
         }
         store.save(tmp.path()).unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = Arc::new(crate::service::AccountState::new(
             tmp.path(),
             "https://relay.test",

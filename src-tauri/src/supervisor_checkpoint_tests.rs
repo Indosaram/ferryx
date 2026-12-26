@@ -18,8 +18,7 @@ struct Relay {
 impl Relay {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let conn =
-            ferryx_account::store::store_sqlite::open_sqlite_connection(dir.path()).unwrap();
+        let conn = ferryx_account::store::store_sqlite::open_sqlite_connection(dir.path()).unwrap();
         conn.execute(
             "INSERT INTO users (user_id, email, created_at) VALUES (?1, 'o@example.com', 0)",
             [USER],

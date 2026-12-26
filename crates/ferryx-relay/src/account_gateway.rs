@@ -567,7 +567,9 @@ fn authorize_admission(
             now,
         )
         .map_err(entitlement_unavailable)?;
-        if entitlement.status == ferryx_remote_core::billing::entitlement::EntitlementStatus::Stopped {
+        if entitlement.status
+            == ferryx_remote_core::billing::entitlement::EntitlementStatus::Stopped
+        {
             return Err(refused(ApiError::new(
                 StatusCode::FORBIDDEN,
                 "REMOTE_SUSPENDED",
@@ -1913,10 +1915,10 @@ pub(crate) fn suspension_targets_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::to_bytes;
     use ferryx_account::mailer::FileMailer;
     use ferryx_account::store::{MachineRecord, SessionRecord, UserRecord};
     use ferryx_foundation::util::now_secs;
-    use axum::body::to_bytes;
 
     #[tokio::test]
     async fn unavailable_error_renders_503_with_typed_json_body() {

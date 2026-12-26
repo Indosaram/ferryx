@@ -450,10 +450,7 @@ mod tests {
 
     fn seeded_dir() -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
-        drop(
-            crate::store::store_sqlite::open_sqlite_connection(dir.path())
-                .expect("init sqlite"),
-        );
+        drop(crate::store::store_sqlite::open_sqlite_connection(dir.path()).expect("init sqlite"));
         dir
     }
 
@@ -471,9 +468,7 @@ mod tests {
     async fn admin_endpoint_auth_capability_hook_and_malformed_input() {
         let dir = seeded_dir();
         let token = "admin-secret-token-of-32-bytes-or-more";
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            dir.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(dir.path().join("mail")));
         let account = AccountState::new(dir.path(), "https://account.example.com", mailer)
             .with_relay_origin("https://relay.example.com");
         let state = Arc::new(AdminState::new(
@@ -721,9 +716,7 @@ mod tests {
     async fn node_list_and_metrics_show_the_drain_and_the_load_but_no_identity() {
         let dir = seeded_dir();
         let admin_token = "admin-secret-token-of-32-bytes-or-more";
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            dir.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(dir.path().join("mail")));
         let account = AccountState::new(dir.path(), "https://relay.example.com", mailer);
         let now = now_secs();
         account
