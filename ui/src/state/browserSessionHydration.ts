@@ -11,7 +11,6 @@ import {
   type BrowserAgentOverview,
 } from "../lib/browserAgent";
 import { getBrowserScroll, recordBrowserScroll, type BrowserScrollPosition } from "../lib/browserHistory";
-import { browserMediaStore } from "../lib/browserMedia";
 import { extractRegistryErrorCode, startBrowserRegistryBridge } from "../lib/browserRegistry";
 import { browserTabNavigation } from "../lib/browserTabNavigation";
 import {
@@ -821,19 +820,25 @@ export function useGlobalBrowserStoreSync(store: BrowserStore = browserStore, en
         })
       : undefined;
 
-    const syncMediaFlags = () => {
-      const mediaStates = browserMediaStore.getState();
-      const currentTabs = store.getState().tabs;
-      for (const tab of Object.values(currentTabs)) {
-        const media = mediaStates.get(tab.browserId) ?? (tab.liveBrowserId ? mediaStates.get(tab.liveBrowserId) : undefined);
-        const playingMedia = Boolean(media?.hasMedia && media.playing);
-        if (playingMedia !== Boolean(tab.playingMedia)) {
-          store.setTabRuntimeFlags(tab.browserId, { playingMedia });
-        }
-      }
-    };
-    const unsubscribeMedia = browserMediaStore.subscribe(syncMediaFlags);
-    syncMediaFlags();
+    let unsubscribeMedia: (() => void) | undefined;
+    void import("../lib/browserMedia")
+      .then(({ browserMediaStore }) => {
+        if (disposed) return;
+        const syncMediaFlags = () => {
+          const mediaStates = browserMediaStore.getState();
+          const currentTabs = store.getState().tabs;
+          for (const tab of Object.values(currentTabs)) {
+            const media = mediaStates.get(tab.browserId) ?? (tab.liveBrowserId ? mediaStates.get(tab.liveBrowserId) : undefined);
+            const playingMedia = Boolean(media?.hasMedia && media.playing);
+            if (playingMedia !== Boolean(tab.playingMedia)) {
+              store.setTabRuntimeFlags(tab.browserId, { playingMedia });
+            }
+          }
+        };
+        unsubscribeMedia = browserMediaStore.subscribe(syncMediaFlags);
+        syncMediaFlags();
+      })
+      .catch(() => undefined);
 
     const reportSuspended = () => {
       void reportSuspendedBrowsers(store).catch((error: unknown) => {
@@ -890,7 +895,7 @@ export function useGlobalBrowserStoreSync(store: BrowserStore = browserStore, en
     return () => {
       disposed = true;
       stopRegistryBridge?.();
-      unsubscribeMedia();
+      unsubscribeMedia?.();
       unsubscribeStore();
       deferredRestoreListeners.delete(reportSuspended);
       unlistenState?.();

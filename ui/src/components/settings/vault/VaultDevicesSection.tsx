@@ -426,7 +426,7 @@ function VaultSyncBlock({
                     <Badge
                       variant="outline"
                       data-testid="vault-sync-route"
-                      className="px-1.5 py-0 text-[11px] font-normal"
+                      className="px-1.5 py-0 text-[12px] font-normal"
                     >
                       {ROUTE_LABEL[row.route]}
                     </Badge>

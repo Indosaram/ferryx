@@ -4930,11 +4930,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
                 }],
                 base_revision: None,
             };
-            if let Err(attempt) = conn.request(&announce).await {
-                tracing::debug!(
-                    error = %attempt.error,
-                    "could not announce desktop profile-lock awareness before SubscribeRemoteEvents; reconnecting"
-                );
+            if conn.request(&announce).await.is_err() {
                 conn = self.connect_and_handshake().await?;
                 if conn.needs_capability_fallback(crate::daemon::protocol::BROWSER_SYNC_CAPABILITY)
                 {

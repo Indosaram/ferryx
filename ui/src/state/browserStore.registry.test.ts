@@ -458,6 +458,7 @@ describe("browserStore shared registry integration", () => {
       const moved = store.moveTab("tab-1", { section: "pinned" });
       expect(moved.ok).toBe(true);
       expect(store.getState().tabs["tab-1"].section).toBe("pinned");
+      await Promise.resolve();
       expect(applyMock).toHaveBeenCalledWith(
         [expect.objectContaining({ op: "moveTab", tabId: "tab-1", section: "pinned" })],
         4,
