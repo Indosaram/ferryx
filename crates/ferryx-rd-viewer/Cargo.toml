@@ -1,0 +1,18 @@
+[package]
+name = "ferryx-rd-viewer"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Desktop remote-desktop viewer, media/mic/WGPU surface host, display refresh, and transport orchestration for Ferryx"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+desktop = []
+remote-desktop = []
+test-support = []
+
+[dependencies]
+
+[workspace]

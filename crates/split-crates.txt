@@ -42,3 +42,6 @@ crates/ferryx-remote-direct/Cargo.toml
 crates/ferryx-remote-ssh-server/Cargo.toml
 crates/ferryx-remote-gateway/Cargo.toml
 crates/ferryx-hub-runtime/Cargo.toml
+crates/ferryx-daemon/Cargo.toml
+crates/ferryx-file-preview/Cargo.toml
+crates/ferryx-rd-viewer/Cargo.toml

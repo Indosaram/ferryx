@@ -1,0 +1,29 @@
+[package]
+name = "ferryx-daemon"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Headless Ferryx daemon server, client, handover/keeper/supervisor lifecycle, terminal service bridge, and mail/machine backends"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+desktop-host = []
+hub = []
+hub-slack = ["hub"]
+hub-discord = ["hub"]
+hub-voice = ["hub"]
+hub-telegram = ["hub"]
+hub-mcp-client = ["hub"]
+mail = []
+calendar = []
+remote-desktop = []
+local-split-qa = []
+qa-protocol-bump = ["local-split-qa"]
+qa-protocol-next = []
+test-support = []
+
+[dependencies]
+
+[workspace]

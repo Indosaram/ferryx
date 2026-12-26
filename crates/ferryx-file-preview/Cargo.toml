@@ -1,0 +1,16 @@
+[package]
+name = "ferryx-file-preview"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Headless file preview HTTP capability server, contract validation, open-with and file link resolution for Ferryx"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+test-support = []
+
+[dependencies]
+
+[workspace]
