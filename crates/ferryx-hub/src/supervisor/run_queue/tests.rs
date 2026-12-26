@@ -269,23 +269,37 @@ async fn run_states(pool: &SqlitePool, goal: &str) -> Vec<(String, String)> {
     .unwrap()
 }
 
+const NO_AGENT_NOTICES: &str =
+    "SELECT value FROM hub_meta WHERE key LIKE 'spend_notice:held-no-agent:%'";
+
+async fn no_agent_notices(pool: &SqlitePool) -> Vec<String> {
+    sqlx::query_scalar(NO_AGENT_NOTICES)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
-async fn no_available_harness_tells_the_owner_once_and_the_goal_starts_later() {
+async fn no_available_harness_for_a_minute_tells_the_owner_once_for_all_waiting_goals() {
     let mut f = fixture().await;
     f.host.signed_out.store(true, Ordering::SeqCst);
     let goal = admit(&f.pool, "m-1").await;
-    let notices = "SELECT value FROM hub_meta WHERE key LIKE 'spend_notice:held:-:%'";
+    admit(&f.pool, "m-2").await;
+    f.dispatcher.drain().await;
+    assert_eq!(no_agent_notices(&f.pool).await, Vec::<String>::new());
+    // The stored start of the wait is moved two minutes back.
+    sqlx::query(
+        "UPDATE hub_meta SET value = printf('%d,%d', CAST(strftime('%s','now') AS INTEGER) - 120,
+                CAST(strftime('%s','now') AS INTEGER))
+          WHERE key = 'no_harness_since'",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
     for _ in 0..2 {
-        let results = f.dispatcher.drain().await;
-        assert!(
-            matches!(results.as_slice(), [DispatchResult::Skipped { code, .. }] if code == RUN_QUEUED),
-            "{results:?}"
-        );
+        f.dispatcher.drain().await;
     }
-    let messages: Vec<String> = sqlx::query_scalar(notices)
-        .fetch_all(&f.pool)
-        .await
-        .unwrap();
+    let messages = no_agent_notices(&f.pool).await;
     assert_eq!(messages.len(), 1, "{messages:?}");
     assert!(messages[0].contains("alpha: not_signed_in"), "{messages:?}");
     assert!(messages[0].contains("beta: not_signed_in"), "{messages:?}");
@@ -293,6 +307,25 @@ async fn no_available_harness_tells_the_owner_once_and_the_goal_starts_later() {
     f.host.signed_out.store(false, Ordering::SeqCst);
     start(&mut f, "thread-1").await;
     assert_eq!(run_states(&f.pool, &goal).await.len(), 1);
+    // The unsent message is not sent once a run was admitted.
+    assert_eq!(no_agent_notices(&f.pool).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_listing_that_recovers_within_a_minute_says_nothing() {
+    let mut f = fixture().await;
+    f.host.signed_out.store(true, Ordering::SeqCst);
+    admit(&f.pool, "m-1").await;
+    f.dispatcher.drain().await;
+    f.host.signed_out.store(false, Ordering::SeqCst);
+    start(&mut f, "thread-1").await;
+    assert_eq!(no_agent_notices(&f.pool).await, Vec::<String>::new());
+    let waiting: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM hub_meta WHERE key = 'no_harness_since'")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(waiting, 0);
 }
 
 #[tokio::test]

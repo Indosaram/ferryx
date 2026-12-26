@@ -845,23 +845,60 @@ async fn tell_owner(pool: &SqlitePool, key: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Tells the owner that no agent can take `goal_id`, once a day per goal. `listed` says why for
-/// each harness. A stop the owner asked for is not reported back.
+/// Where [`tell_no_harness`] keeps since when, and until when, no agent could take a task.
+const NO_HARNESS_KEY: &str = "no_harness_since";
+/// How long no agent must have been available before the owner hears of it.
+const NO_HARNESS_AFTER_SECS: i64 = 60;
+/// A wait not seen for this long is over; the next one is timed anew.
+const NO_HARNESS_GAP_SECS: i64 = 300;
+
+/// Tells the owner that no agent can take the waiting tasks, naming `goal_id` as the first, once
+/// that has lasted a minute and at most once a day. `listed` says why for each harness. A stop the
+/// owner asked for is not reported back.
 pub async fn tell_no_harness(pool: &SqlitePool, goal_id: &str, listed: &str) -> Result<()> {
     if crate::supervisor::owner_commands::is_stopped(pool).await? {
         return Ok(());
     }
-    let day = chrono::Utc::now().date_naive();
+    let now = chrono::Utc::now();
+    let seen = now.timestamp();
+    let kept: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+        .bind(NO_HARNESS_KEY)
+        .fetch_optional(pool)
+        .await?;
+    let since = kept
+        .as_deref()
+        .and_then(|value| value.split_once(','))
+        .and_then(|(since, last)| Some((since.parse::<i64>().ok()?, last.parse::<i64>().ok()?)))
+        .filter(|(_, last)| seen - last <= NO_HARNESS_GAP_SECS)
+        .map_or(seen, |(since, _)| since);
+    sqlx::query("INSERT OR REPLACE INTO hub_meta(key, value) VALUES(?, ?)")
+        .bind(NO_HARNESS_KEY)
+        .bind(format!("{since},{seen}"))
+        .execute(pool)
+        .await?;
+    if seen - since < NO_HARNESS_AFTER_SECS {
+        return Ok(());
+    }
     let title = goal_title(pool, goal_id).await?;
     tell_owner(
         pool,
-        &format!("held:-:{goal_id}:{day}"),
+        &format!("held-no-agent:{}", now.date_naive()),
         &crate::locale::text(
-            &format!("\"{title}\" 작업을 맡을 수 있는 에이전트가 없어 기다리는 중입니다. {listed}\n이 컴퓨터에서 에이전트에 로그인하거나, 감독자 화면의 Core에서 다른 에이전트를 골라 주세요(상태는 Harnesses에 나옵니다)."),
-            &format!("The task \"{title}\" is waiting, no agent can take it. {listed}\nSign in to an agent on this computer, or pick another one as Core in the supervisor panel (Harnesses shows each one's state)."),
+            &format!("작업을 맡을 수 있는 에이전트가 없어 작업들이 기다리는 중입니다(첫 작업: \"{title}\"). {listed}\n이 컴퓨터에서 에이전트에 로그인하거나 에이전트를 설치해 주세요. 기다리는 작업은 그다음 저절로 시작합니다."),
+            &format!("Tasks are waiting: no agent can take them (first: \"{title}\"). {listed}\nSign in to or install an agent on this computer; waiting tasks then start by themselves."),
         ),
     )
     .await
+}
+
+/// An agent can take a task again: the wait is over, and a message about it not yet sent is dropped.
+pub async fn harness_available(pool: &SqlitePool) -> Result<()> {
+    sqlx::query("DELETE FROM hub_meta WHERE key = ? OR (key LIKE ? AND value <> '')")
+        .bind(NO_HARNESS_KEY)
+        .bind(format!("{NOTICE_PREFIX}held-no-agent:%"))
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 /// The title of the lane of `goal_id`, or the id where there is none.

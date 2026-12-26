@@ -369,6 +369,9 @@ impl RunQueue {
             let why = format!("harness {harness_id} is unavailable: {why}");
             return self.agent_missing(goal, &harness_id, &why).await;
         }
+        crate::spend_guard::harness_available(&self.pool)
+            .await
+            .map_err(guard_error)?;
         let account_env = if account.is_empty() {
             Vec::new()
         } else {
@@ -1283,9 +1286,6 @@ pub(super) fn cannot_work(failure: &str) -> bool {
     failure.contains("HARNESS_UNSUPPORTED") || super::fault::is_sign_in(failure)
 }
 
-/// The harness of the attempt after `failed`: the same one after a first real failure, else one
-/// that was not tried. The third real failure ends the retries; a harness that cannot work at all
-/// ([`cannot_work`]) does not count, so every usable harness gets its turn.
 /// What keeps each listed harness from taking a task, short enough for a message.
 fn why_none(harnesses: &[HarnessInfo], failed: &[(String, bool)]) -> String {
     const HARNESSES: usize = 6;
@@ -1295,12 +1295,11 @@ fn why_none(harnesses: &[HarnessInfo], failed: &[(String, bool)]) -> String {
         .take(HARNESSES)
         .map(|harness| {
             let why = if failed.iter().any(|(id, _)| *id == harness.id) {
-                "already failed this task"
+                crate::locale::text("이 작업에서 이미 실패함", "already failed this task")
             } else {
-                harness
-                    .unavailable_reason
-                    .as_deref()
-                    .unwrap_or("no reason given")
+                harness.unavailable_reason.clone().unwrap_or_else(|| {
+                    crate::locale::text("이유 없음", "no reason given")
+                })
             };
             let why: String = why.chars().take(REASON_CHARS).collect();
             format!("{}: {why}", harness.id)
@@ -1310,11 +1309,17 @@ fn why_none(harnesses: &[HarnessInfo], failed: &[(String, bool)]) -> String {
         lines.push(format!("+{}", harnesses.len() - HARNESSES));
     }
     if lines.is_empty() {
-        return "the agent host lists no harness".to_owned();
+        return crate::locale::text(
+            "에이전트 호스트에 등록된 에이전트가 없음",
+            "the agent host lists no harness",
+        );
     }
     lines.join("; ")
 }
 
+/// The harness of the attempt after `failed`: the same one after a first real failure, else one
+/// that was not tried. The third real failure ends the retries; a harness that cannot work at all
+/// ([`cannot_work`]) does not count, so every usable harness gets its turn.
 fn next_harness(harnesses: &[HarnessInfo], failed: &[(String, bool)]) -> Option<String> {
     let real = failed.iter().filter(|(_, unusable)| !unusable).count();
     match failed.last() {
