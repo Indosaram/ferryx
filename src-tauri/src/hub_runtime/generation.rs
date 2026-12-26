@@ -536,6 +536,7 @@ pub(super) async fn spawn_generation(
         &launch.hub.pool,
         &data_dir,
         Arc::clone(&supervisor),
+        Some(Arc::new(super::orchestration::StoredAccounts)),
     )
     .await
     {

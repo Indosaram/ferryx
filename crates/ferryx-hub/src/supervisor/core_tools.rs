@@ -94,7 +94,7 @@ pub static TOOLS: &[CoreTool] = &[
          "parts": json!({"type": "array", "items": {"type": "object",
              "properties": {"key": text(), "title": text(), "requirements": texts(),
                  "checks": {"type": "array"}, "after": texts(), "writeScope": texts(),
-                 "harness": text()},
+                 "harness": text(), "account": text()},
              "required": ["key", "title", "requirements"], "additionalProperties": false}})},
         crate::supervisor::instructions::PLAN_INSTRUCTIONS),
     tool!("supervisor_status", "status", false, [], {"goalId": text()},

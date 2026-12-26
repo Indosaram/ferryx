@@ -8,6 +8,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use sqlx::SqlitePool;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::watch;
@@ -30,6 +31,8 @@ struct Reply {
     format: Option<Format>,
     lines: stream_json::Lines,
     tools: Mutex<Vec<SupervisorToolCall>>,
+    /// What the run says it used; a plain text format says nothing.
+    tokens: Option<u64>,
 }
 
 impl Reply {
@@ -46,6 +49,7 @@ impl Reply {
             format,
             lines: stream_json::Lines::default(),
             tools: Mutex::default(),
+            tokens: None,
         }
     }
 
@@ -137,6 +141,7 @@ const ARG_PROMPT_MAX_BYTES: usize = if cfg!(windows) { 16 * 1024 } else { 96 * 1
 /// the reply.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute(
+    pool: &SqlitePool,
     profile: &HarnessProfile,
     req: &HarnessTurnRequest,
     model: Option<&str>,
@@ -299,6 +304,12 @@ pub(super) async fn execute(
         }
     }
     reply.finish();
+    if let Some(tokens) = reply.tokens {
+        let recorded = crate::supervisor::usage_limits::record_usage(pool, &req.turn_id, tokens);
+        if let Err(error) = recorded.await {
+            tracing::warn!(%error, "the command's usage was not recorded");
+        }
+    }
 
     if cancelled {
         if let Some(task) = feed_task {

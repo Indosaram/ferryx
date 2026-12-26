@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use ferryx_hub::goals::SqlitePool;
 use ferryx_hub::running_bot::BotSlot;
-use ferryx_hub::supervisor::orchestration::{AgentHost, HarnessInfo};
+use ferryx_hub::supervisor::orchestration::{AgentAccounts, AgentHost, HarnessInfo};
 use ferryx_hub::supervisor::orchestration_view::{self, OwnerChange};
 use ferryx_hub::supervisor::owner_commands;
 use ferryx_hub::supervisor::request::RequestFailure;
@@ -14,6 +14,7 @@ use ferryx_hub::HubError;
 use serde_json::{json, Value};
 
 use super::{mark_committed, SupervisorCaller};
+use crate::agent_accounts::AgentAccountStore;
 use crate::remote::state::RemoteGatewayState;
 
 pub(super) const ORCHESTRATION_ACTION: &str = "orchestration";
@@ -24,6 +25,49 @@ static HOST: BotSlot<Arc<dyn AgentHost>> = BotSlot::new();
 pub fn install_orchestration_host(host: Arc<dyn AgentHost>) {
     owner_commands::install_agent_host(host.clone());
     HOST.set(host);
+}
+
+/// This computer's account profiles, for the runs that name one.
+pub(super) struct StoredAccounts;
+
+impl AgentAccounts for StoredAccounts {
+    fn env(&self, harness: &str, account: &str) -> Result<Vec<(String, String)>, String> {
+        let store = AgentAccountStore::from_env().map_err(|error| error.to_string())?;
+        account_env(&store, harness, account)
+    }
+}
+
+/// The variables that sign `harness` in as `account`. A provider's harnesses carry its name
+/// (`claude`, `claude-acp`) and read the same home.
+fn account_env(
+    store: &AgentAccountStore,
+    harness: &str,
+    account: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let provider = harness.split('-').next().unwrap_or(harness);
+    let usable: Vec<String> = store
+        .load()
+        .map_err(|error| error.to_string())?
+        .profiles
+        .into_iter()
+        .filter(|profile| profile.enabled && profile.provider.as_str() == provider)
+        .map(|profile| profile.id)
+        .collect();
+    if !usable.iter().any(|id| id == account) {
+        let known = if usable.is_empty() {
+            "it has none".to_owned()
+        } else {
+            format!("it has {}", usable.join(", "))
+        };
+        return Err(format!(
+            "harness {harness} has no enabled account {account}; {known}"
+        ));
+    }
+    let home = store
+        .resolve_account_home(account)
+        .map_err(|error| error.to_string())?;
+    let (name, path) = home.variable();
+    Ok(vec![(name.to_owned(), path.to_string_lossy().into_owned())])
 }
 
 fn failure(error: HubError) -> RequestFailure {
@@ -104,6 +148,32 @@ pub(super) async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_account_signs_in_only_its_own_provider_s_harnesses() {
+        use crate::agent_accounts::{AccountProvider, UpsertAccountRequest};
+        let dir = tempfile::tempdir().unwrap();
+        let store = AgentAccountStore::new(dir.path());
+        let account = UpsertAccountRequest {
+            id: "work".into(),
+            provider: AccountProvider::Claude,
+            label: None,
+            enabled: None,
+            claude_usage_probe_opt_in: None,
+        };
+        store.upsert(account, 1).unwrap();
+        for harness in ["claude", "claude-acp"] {
+            let env = account_env(&store, harness, "work").unwrap();
+            assert_eq!(env[0].0, "CLAUDE_CONFIG_DIR");
+            assert!(std::path::Path::new(&env[0].1).is_dir());
+        }
+        assert!(account_env(&store, "codex", "work").is_err());
+        assert!(account_env(&store, "claude", "home")
+            .unwrap_err()
+            .contains("it has work"));
+        store.set_enabled("work", false).unwrap();
+        assert!(account_env(&store, "claude", "work").is_err());
+    }
 
     #[test]
     fn an_agent_process_may_only_read_the_view() {

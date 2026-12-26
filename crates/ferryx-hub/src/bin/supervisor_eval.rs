@@ -103,7 +103,7 @@ impl Trial {
         }
         // The evaluation is its own hub generation.
         let runtime = SupervisorRuntime::new();
-        core_agent::start(&pool, &dir.join("core"), Arc::clone(&runtime)).await?;
+        core_agent::start(&pool, &dir.join("core"), Arc::clone(&runtime), None).await?;
         let core = core_agent::installed().ok_or("the core did not start")?;
         Ok(Self {
             dir,

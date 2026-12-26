@@ -18,9 +18,9 @@ use tokio::sync::mpsc;
 
 use super::core_tools::{self, Grants, IssuedTools};
 use super::fap_host::{
-    load_bins, save_bins, CoreHost, FapHost, FapHostConfig, McpServer, MCP_UNSUPPORTED,
+    load_bins, save_bins, CoreHost, FapHost, FapHostConfig, McpServer, BUNDLED_BIN, MCP_UNSUPPORTED,
 };
-use super::orchestration::{AgentHost, RunEnd, RunEvent, RunRequest};
+use super::orchestration::{AgentAccounts, AgentHost, RunEnd, RunEvent, RunRequest};
 use super::panel_contract::WorkSource;
 use super::project_record::{named_projects, project_picture};
 use super::session_tools::FleetSource;
@@ -680,6 +680,23 @@ impl AgentCore {
         if let Err(error) = observed.await {
             tracing::warn!(%error, "a failed run was not read for a spend signal");
         }
+    }
+
+    /// The harness the core runs on and its program, for what calls an agent outside a turn.
+    pub(crate) async fn program(&self) -> Option<(String, String)> {
+        let settings = match self.settings().await {
+            Ok(settings) => settings,
+            Err(error) => {
+                tracing::debug!(%error, "the core's program was not looked up");
+                return None;
+            }
+        };
+        for choice in std::iter::once(settings.core).chain(settings.fallback) {
+            if let Some(program) = self.host.program(&choice.harness).await {
+                return Some((choice.harness, program));
+            }
+        }
+        None
     }
 
     pub(crate) fn pool(&self) -> &SqlitePool {
@@ -1391,13 +1408,39 @@ struct DefaultCore {
     bins: BTreeMap<String, String>,
 }
 
+fn shipped() -> Result<DefaultCore> {
+    serde_json::from_str(DEFAULT_CORE)
+        .map_err(|error| HubError::message(format!("the shipped core setting: {error}")))
+}
+
+/// The owner's own program per harness; the ones that come with the app are not his.
+pub(crate) async fn owner_bins(pool: &SqlitePool) -> Result<BTreeMap<String, String>> {
+    let mut bins = load_bins(pool).await?;
+    bins.retain(|_, bin| bin != BUNDLED_BIN);
+    Ok(bins)
+}
+
+/// Sets the owner's program for `harness`; `None` goes back to the one that comes with the app,
+/// or to the one its driver finds.
+pub(crate) async fn set_owner_bin(
+    pool: &SqlitePool,
+    harness: &str,
+    program: Option<String>,
+) -> Result<()> {
+    let mut bins = load_bins(pool).await?;
+    match program.or(shipped()?.bins.remove(harness)) {
+        Some(program) => bins.insert(harness.to_owned(), program),
+        None => bins.remove(harness),
+    };
+    save_bins(pool, &bins).await
+}
+
 /// Writes the shipped core setting where the owner has none; a binary he registered stays.
 async fn write_default(pool: &SqlitePool) -> Result<()> {
     if load_settings(pool).await?.is_some() {
         return Ok(());
     }
-    let default: DefaultCore = serde_json::from_str(DEFAULT_CORE)
-        .map_err(|error| HubError::message(format!("the shipped core setting: {error}")))?;
+    let default = shipped()?;
     let mut bins = load_bins(pool).await?;
     for (harness, bin) in default.bins {
         bins.entry(harness).or_insert(bin);
@@ -1413,10 +1456,12 @@ pub async fn start(
     pool: &SqlitePool,
     data_dir: &Path,
     runtime: Arc<SupervisorRuntime>,
+    accounts: Option<Arc<dyn AgentAccounts>>,
 ) -> Result<Arc<dyn AgentHost>> {
     write_default(pool).await?;
     tokio::fs::create_dir_all(data_dir).await?;
-    let host = Arc::new(FapHost::new(FapHostConfig::bundled(pool, data_dir).await?));
+    let config = FapHostConfig::bundled(pool, data_dir).await?;
+    let host = Arc::new(FapHost::new(config).with_accounts(accounts));
     let cwd = data_dir.to_string_lossy().into_owned();
     install(Arc::new(AgentCore::new(
         pool.clone(),

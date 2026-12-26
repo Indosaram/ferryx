@@ -39,6 +39,23 @@ fn summary(input: Option<&Value>) -> Option<String> {
         .map(|value| value.chars().take(160).collect())
 }
 
+/// Every token a result's `usage` counts, in either spelling CLIs use; `None` when it counts none.
+fn tokens_in(usage: &Value) -> Option<u64> {
+    [
+        ["input_tokens", "inputTokens"],
+        ["output_tokens", "outputTokens"],
+        ["cache_read_input_tokens", "cacheReadTokens"],
+        ["cache_creation_input_tokens", "cacheWriteTokens"],
+    ]
+    .iter()
+    .filter_map(|names| {
+        names
+            .iter()
+            .find_map(|name| usage.get(*name).and_then(Value::as_u64))
+    })
+    .reduce(u64::saturating_add)
+}
+
 impl Reply {
     pub(super) fn stream_json(&mut self, text: &str) {
         self.lines.partial.push_str(text);
@@ -132,8 +149,11 @@ impl Reply {
                     self.delta(text);
                 }
             }
-            "result" if self.text.is_empty() => {
-                if let Some(text) = field("result") {
+            "result" => {
+                if let Some(used) = obj.get("usage").and_then(tokens_in) {
+                    self.tokens = Some(self.tokens.unwrap_or(0).max(used));
+                }
+                if let Some(text) = field("result").filter(|_| self.text.is_empty()) {
                     self.emit(text);
                 }
             }

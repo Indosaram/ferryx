@@ -40,6 +40,14 @@ pub fn run_internal_mode(program: Program) -> Option<i32> {
     if is_mode(super::agent_hook::AGENT_HOOK_SUBCOMMAND) {
         return Some(super::agent_hook::run(std::env::args_os().skip(2)));
     }
+    // The hub's command shims stand in for `git`, `rm` and others in an agent's shell. Before
+    // any setup, so the real program inherits this process as it was started.
+    #[cfg(all(unix, feature = "hub"))]
+    if is_mode(ferryx_hub::supervisor::command_guard::GUARD_SUBCOMMAND) {
+        return Some(ferryx_hub::supervisor::command_guard::run(
+            std::env::args_os().skip(2),
+        ));
+    }
     // Internal, like `agent-hook`: the managed git hooks ask it for the commit owner on every
     // commit, so it runs before any other setup.
     if is_mode(super::why::COMMIT_OWNER_SUBCOMMAND) {

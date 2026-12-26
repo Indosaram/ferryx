@@ -71,6 +71,18 @@ impl AgentHost for FakeHost {
     async fn close(&self, _thread: &str) -> crate::error::Result<()> {
         Ok(())
     }
+    async fn account_env(
+        &self,
+        _harness: &str,
+        account: &str,
+    ) -> crate::error::Result<Vec<(String, String)>> {
+        match account {
+            "work" => Ok(vec![("AGENT_HOME".into(), "/homes/work".into())]),
+            other => Err(crate::error::HubError::config(format!(
+                "no account {other}"
+            ))),
+        }
+    }
 }
 
 struct Fixture {
@@ -500,6 +512,41 @@ async fn a_question_of_a_run_lost_in_a_restart_is_closed() {
 }
 
 #[tokio::test]
+async fn a_command_of_a_run_waits_for_the_owner_and_is_refused_when_the_run_ends() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    let (request, events) = start(&mut f, "thread-1").await;
+    let asking = "SELECT EXISTS(SELECT 1 FROM supervisor_goals
+                   WHERE goal_id = ? AND instr(state_detail, 'RUN_NEEDS_ANSWER') = 1)";
+    let ask = |queue: RunQueue| {
+        let (goal, run) = (goal.clone(), request.run_id.clone());
+        tokio::spawn(async move { queue.ask_command(&goal, &run, "git push origin x").await })
+    };
+
+    let mut changes = f.queue.runtime.changes().subscribe();
+    let asked = ask(f.queue.clone());
+    until(&f.pool, &mut changes, asking, &goal).await;
+    let code: String = sqlx::query_scalar(
+        "SELECT json_extract(value, '$.code') FROM hub_meta WHERE instr(key, 'run_question:') = 1",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(f.queue.answer_by_code(&code, "1").await.unwrap().is_some());
+    assert!(timeout(DEADLINE, asked).await.unwrap().unwrap().unwrap());
+
+    let asked = ask(f.queue.clone());
+    until(&f.pool, &mut changes, asking, &goal).await;
+    events
+        .send(RunEvent::Ended(RunEnd::Succeeded {
+            response: "done".into(),
+        }))
+        .await
+        .unwrap();
+    assert!(!timeout(DEADLINE, asked).await.unwrap().unwrap().unwrap());
+}
+
+#[tokio::test]
 async fn a_correction_is_steered_into_a_run_that_can_take_it() {
     let mut f = fixture().await;
     f.host.steers.store(true, Ordering::SeqCst);
@@ -580,6 +627,30 @@ async fn pane_launches_start_side_by_side() {
         .await
         .expect("both launches under way at once");
     assert_eq!(results.len(), 2, "{results:?}");
+}
+
+#[tokio::test]
+async fn a_run_signs_in_as_the_account_it_names_and_waits_when_there_is_none() {
+    let mut f = fixture().await;
+    for (message, account) in [("m-1", "work"), ("m-2", "gone")] {
+        let goal = admit(&f.pool, message).await;
+        let mut tx = f.pool.begin_write().await.unwrap();
+        request_harness(&mut tx, &goal, "alpha", account)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let (request, _events) = start(&mut f, "th-1").await;
+    assert!(request
+        .env
+        .contains(&("AGENT_HOME".into(), "/homes/work".into())));
+    assert!(f.runs.try_recv().is_err(), "the other waits");
+    let notice: String =
+        sqlx::query_scalar("SELECT value FROM hub_meta WHERE instr(key, 'held:alpha:') > 0")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert!(notice.contains("no account gone"), "{notice}");
 }
 
 #[tokio::test]

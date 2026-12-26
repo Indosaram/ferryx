@@ -108,6 +108,22 @@ describe("OrchestrationPanel", () => {
     await waitFor(() => expect(request.mock.calls.at(-1)?.[0].payload).toMatchObject({ core: "h1", coreModel: "custom" }));
   });
 
+  it("sets and clears where a harness's program is", async () => {
+    const { client, request } = clientAnswering(() => ok({ ...VIEW, bins: [{ harnessId: "h1", path: "/opt/alpha" }] }));
+    render(<OrchestrationPanel client={client} changed={0} surface="desktop" />);
+
+    const own = (await screen.findByLabelText("Alpha program")) as HTMLInputElement;
+    expect(own.value).toBe("/opt/alpha");
+    fireEvent.change(own, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save Alpha program" }));
+    await waitFor(() => expect(request.mock.calls.at(-1)?.[0].payload).toEqual({ op: "setBin", harnessId: "h1", path: null }));
+    const missing = screen.getByLabelText("Beta program") as HTMLInputElement;
+    await waitFor(() => expect((screen.getByLabelText("Core") as HTMLSelectElement).disabled).toBe(false));
+    fireEvent.change(missing, { target: { value: "/opt/beta" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save Beta program" }));
+    await waitFor(() => expect(request.mock.calls.at(-1)?.[0].payload).toEqual({ op: "setBin", harnessId: "h2", path: "/opt/beta" }));
+  });
+
   it.each(["none", "running", "fallback", "stopped"])("shows the %s core state", async (state) => {
     const reason = state === "fallback" || state === "stopped" ? "quota exhausted" : null;
     const { client } = clientAnswering(() => ok({ ...VIEW, core: { ...chosen, fallback: "h2", state, reason } }));

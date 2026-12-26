@@ -137,7 +137,7 @@ fn key_env(name: Option<&str>) -> Vec<(String, String)> {
 }
 
 /// The reply of a turn that was not run: the owner is the one reading it.
-fn held_reply(why: &str) -> CliExecutionOutcome {
+pub(super) fn held_reply(why: &str) -> CliExecutionOutcome {
     CliExecutionOutcome::Completed {
         reply: crate::locale::text(
             &format!("실행을 시작하지 않았습니다: {why}"),
