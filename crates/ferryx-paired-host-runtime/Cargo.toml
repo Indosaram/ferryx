@@ -29,6 +29,7 @@ local-split-qa = [
 ferryx-agent-control-proto = { path = "../ferryx-agent-control-proto" }
 ferryx-core = { path = "../ferryx-core" }
 ferryx-daemon-client = { path = "../ferryx-daemon-client" }
+ferryx-dag = { path = "../ferryx-dag" }
 ferryx-foundation = { path = "../ferryx-foundation" }
 ferryx-hub-proto = { path = "../ferryx-hub-proto" }
 ferryx-paired-host = { path = "../ferryx-paired-host" }

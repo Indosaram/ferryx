@@ -1992,15 +1992,15 @@ pub const TEAM_MACHINE_STATE_FILE: &str = "team-machine-state.v1.json";
 /// One daemon's team-machine state: the companion store, the inbox over it and the send-queue
 /// worker. Opened on first use and kept for the daemon's lifetime.
 pub struct TeamMachine {
-    companion: Arc<crate::remote::companion_state::CompanionStateStore>,
-    inbox: crate::agent_control::inbox::InboxStore,
-    worker: Arc<crate::agent_control::send_queue::SendQueueWorker>,
+    pub companion: Arc<crate::remote::companion_state::CompanionStateStore>,
+    pub inbox: crate::agent_control::inbox::InboxStore,
+    pub worker: Arc<crate::agent_control::send_queue::SendQueueWorker>,
     /// Per session, what its open inbox asks demand. Refreshed after every inbox change, so a
     /// list or a read never touches the disk for it.
-    open_asks: parking_lot::Mutex<std::collections::HashMap<String, InboxDemand>>,
+    pub open_asks: parking_lot::Mutex<std::collections::HashMap<String, InboxDemand>>,
     /// Per session, the highest-priority open [`InboxItem`] for surfacing `InboxAsk` /
     /// `InboxSecret` onto `observe_entry` / `FleetSession` without touching disk on reads.
-    open_ask_items: parking_lot::Mutex<
+    pub open_ask_items: parking_lot::Mutex<
         std::collections::HashMap<String, crate::agent_control::inbox::InboxItem>,
     >,
 }
@@ -4276,7 +4276,7 @@ pub struct FenceBody {
         default,
         deserialize_with = "ferryx_agent_control_proto::fence::deserialize_optional_supervisor_id"
     )]
-    supervisor_id: Option<String>,
+    pub supervisor_id: Option<String>,
 }
 
 /// `POST /api/v1/supervisor/fence`: a new lease holder raises this machine's fence for its
@@ -4536,7 +4536,7 @@ pub struct SendBody {
         default,
         deserialize_with = "ferryx_agent_control_proto::fence::deserialize_optional_supervisor_id"
     )]
-    supervisor_id: Option<String>,
+    pub supervisor_id: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -4556,7 +4556,7 @@ pub struct AnswerBody {
         default,
         deserialize_with = "ferryx_agent_control_proto::fence::deserialize_optional_supervisor_id"
     )]
-    supervisor_id: Option<String>,
+    pub supervisor_id: Option<String>,
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -4573,7 +4573,7 @@ pub struct StopBody {
         default,
         deserialize_with = "ferryx_agent_control_proto::fence::deserialize_optional_supervisor_id"
     )]
-    supervisor_id: Option<String>,
+    pub supervisor_id: Option<String>,
 }
 
 fn query_error(rejection: QueryRejection) -> Response {
@@ -4632,7 +4632,7 @@ pub async fn http_events(
 #[serde(rename_all = "camelCase")]
 pub struct AckRequestBody {
     #[serde(default)]
-    expected_episode: Option<String>,
+    pub expected_episode: Option<String>,
 }
 
 pub async fn http_ack(
@@ -4879,7 +4879,7 @@ pub struct SpawnBody {
         default,
         deserialize_with = "ferryx_agent_control_proto::fence::deserialize_optional_supervisor_id"
     )]
-    supervisor_id: Option<String>,
+    pub supervisor_id: Option<String>,
 }
 
 /// `POST /api/v1/agent-control/spawn`: open an agent pane on this machine, optionally as the

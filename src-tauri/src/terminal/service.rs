@@ -34,8 +34,10 @@ impl Deref for TerminalService {
     }
 }
 
-impl ferryx_remote_gateway::IntoTerminalRuntimeArc for Arc<TerminalService> {
-    fn into_terminal_runtime_arc(self) -> Arc<ferryx_terminal_runtime::service::TerminalService> {
+impl ferryx_remote_gateway::AsTerminalRuntimeArc for TerminalService {
+    fn as_terminal_runtime_arc(
+        self: Arc<Self>,
+    ) -> Arc<ferryx_terminal_runtime::service::TerminalService> {
         self.inner_arc()
     }
 }

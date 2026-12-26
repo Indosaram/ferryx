@@ -157,7 +157,15 @@ async fn unattached_paired_machine_upgrade_refuses_before_takeover() {
             session_id: id.clone(),
         };
         assert_eq!(
-            sessions.validate_machine_target(&target).await.unwrap_err(),
+            fixture
+                .state
+                .machine_services
+                .as_ref()
+                .unwrap()
+                .sessions
+                .validate_machine_target(&target)
+                .await
+                .unwrap_err(),
             "SESSION_EXPIRED"
         );
         assert!(sessions.desktop_geometry(&id).is_none());
@@ -281,7 +289,15 @@ async fn retained_paired_blocked_and_exited_output_survives_pruning_without_inpu
             sessions.prune_paired_metadata_for_test();
             let target = serde_json::from_value(paired["target"].clone()).unwrap();
             assert_eq!(
-                sessions.validate_machine_target(&target).await.unwrap_err(),
+                fixture
+                    .state
+                    .machine_services
+                    .as_ref()
+                    .unwrap()
+                    .sessions
+                    .validate_machine_target(&target)
+                    .await
+                    .unwrap_err(),
                 "SESSION_EXPIRED"
             );
             assert!(sessions.desktop_geometry(&id).is_none());
@@ -846,7 +862,9 @@ async fn spawn_records_the_desktop_baseline_so_a_phone_resize_restores_without_a
             // The spawn size came from a remote device, so any viewer may bring its own back
             // until the desktop types or sizes the terminal.
             assert!(services.remote_may_resume_size(id, "another-device"));
-            services.take_desktop_size(id, b" ").await;
+            crate::daemon::session_service::daemon_sessions(services.as_ref())
+                .take_desktop_size(id, b" ")
+                .await;
             assert!(!services.remote_may_resume_size(id, "another-device"));
         })
         .catch_unwind()

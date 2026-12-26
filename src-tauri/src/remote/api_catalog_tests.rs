@@ -11,7 +11,8 @@ const SERVER_RS: &str =
     include_str!("../../../crates/ferryx-remote-gateway/src/remote/server.rs");
 const ATTACH_ROUTER_RS: &str =
     include_str!("../../../crates/ferryx-remote-gateway/src/remote/attach_router.rs");
-const HUB_BRIDGE_RS: &str = include_str!("../hub_runtime/gateway_bridge.rs");
+const HUB_BRIDGE_RS: &str =
+    include_str!("../../../crates/ferryx-hub-runtime/src/hub_runtime/gateway_bridge.rs");
 #[cfg(feature = "remote-desktop")]
 const REMOTE_DESKTOP_RS: &str =
     include_str!("../../../crates/ferryx-remote-rd-gateway/src/lib.rs");

@@ -1684,7 +1684,7 @@ async fn a_session_has_exactly_one_daemon_engine_after_attach() {
     let session_id = uuid::Uuid::new_v4().to_string();
     let bus = Arc::new(crate::agent_control::events::AgentEventBus::new(32));
     let observers = crate::daemon::agent_observer::AgentObserverHub::with_timing(
-        Arc::clone(&terminals),
+        terminals.inner_arc(),
         Arc::clone(&bus),
         crate::daemon::agent_observer::ObserverTiming {
             debounce: Duration::from_millis(20),

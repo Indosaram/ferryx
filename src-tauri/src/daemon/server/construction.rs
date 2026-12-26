@@ -753,3 +753,45 @@ impl DaemonServer {
         &self.session_service
     }
 }
+
+#[cfg(feature = "hub")]
+impl ferryx_hub_runtime::HubDaemonHost for DaemonServer {
+    fn remote_state(&self) -> &Arc<RemoteGatewayState> {
+        &self.remote_state
+    }
+
+    fn paired_hosts(&self) -> &crate::paired_host::service::PairedHostService {
+        &self.paired_hosts
+    }
+
+    fn set_supervisor_lease(
+        &self,
+        lease: Option<Arc<dyn crate::daemon::handover::SupervisorLeaseHandover>>,
+    ) {
+        self.handover_manager.set_supervisor_lease(lease);
+    }
+
+    fn take_handed_supervisor_lease(
+        &self,
+    ) -> Option<crate::daemon::handover_transaction::SupervisorLeaseTransfer> {
+        self.handover_manager.take_handed_supervisor_lease()
+    }
+
+    fn on_handover_commit(&self, cb: fn()) {
+        self.handover_manager.on_commit(cb);
+    }
+
+    fn spawn_pane_with_env<'a>(
+        &'a self,
+        client_request_id: &'a str,
+        workspace_id: &'a str,
+        options: (SpawnOptions, PaneSpawnOptions),
+    ) -> futures_util::future::BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            self.session_service
+                .handle_spawn_with_pane_env(client_request_id, workspace_id, options, None)
+                .await
+                .map_err(|error| error.to_string())
+        })
+    }
+}

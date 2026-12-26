@@ -38,7 +38,7 @@ pub mod linux_file_drop;
 pub mod macos_file_drop;
 pub mod mcp;
 #[cfg(feature = "hub")]
-pub mod mhc_install;
+pub use ferryx_hub_runtime::mhc_install;
 pub mod native_terminal;
 pub mod notification;
 pub mod paired_host;
@@ -59,11 +59,11 @@ pub mod ssh;
 #[cfg(feature = "hub")]
 pub mod supervisor_checkpoint;
 #[cfg(feature = "hub")]
-pub mod supervisor_final_release;
+pub use ferryx_hub_runtime::supervisor_final_release;
 #[cfg(feature = "hub")]
-pub mod supervisor_move;
+pub use ferryx_hub_runtime::supervisor_move;
 #[cfg(feature = "hub")]
-pub mod supervisor_takeover;
+pub use ferryx_hub_runtime::supervisor_takeover;
 #[cfg(feature = "desktop")]
 pub mod system_file_drop;
 pub mod terminal;

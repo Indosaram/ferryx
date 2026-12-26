@@ -7,15 +7,29 @@
 use std::any::Any;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
+use ferryx_browser::browser::remote_bridge_protocol::BrowserSharingState;
 use ferryx_browser::browser::vault::VaultItemSummary;
-use ferryx_browser::browser::{BrowserError, BrowserManager};
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use ferryx_browser::browser::BrowserManager;
+use ferryx_browser::browser::BrowserError;
 use ferryx_foundation::ipc_error::IpcError;
+use tauri::Manager;
 use zeroize::Zeroizing;
 
-/// Event emitted when a browser tab's state changes (matches `ipc::browser`).
+/// Event emitted when a browser tab's state changes (matches `ipc_browser`).
 pub const BROWSER_STATE_CHANGED_EVENT: &str = "browser_state_changed";
+
+/// Primary Ferryx shell window label (matches `window_registry::PRIMARY_WINDOW_LABEL`).
+pub const PRIMARY_WINDOW_LABEL: &str = "main";
+/// Prefix for secondary Ferryx shell windows (matches `window_registry::SECONDARY_WINDOW_PREFIX`).
+pub const SECONDARY_WINDOW_PREFIX: &str = "ws-";
+
+/// True for windows that host the Ferryx shell: `main` or a `ws-` secondary window.
+pub fn is_app_window_label(label: &str) -> bool {
+    label == PRIMARY_WINDOW_LABEL || label.starts_with(SECONDARY_WINDOW_PREFIX)
+}
 
 /// Boxed `Send` future used across the dynamic hook boundary.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -28,56 +42,46 @@ pub struct BrowserApprovalAlert {
     pub body: String,
 }
 
+/// Result of reclaiming an in-process remote gateway's browser admission lease.
+#[derive(Debug, Clone)]
+pub struct GatewayReclaimOutcome {
+    pub lease_epoch: u64,
+    pub sharing_state: Option<BrowserSharingState>,
+}
+
 /// Host callbacks owned by `ferryx` (`src-tauri`) and registered once on desktop startup.
 pub trait DesktopHooks: Send + Sync {
     /// Forwards pending browser agent approvals to the desktop notification actor.
     fn sync_browser_approvals(&self, app_any: &dyn Any, alerts: &[BrowserApprovalAlert]);
 
+    /// Forwards a browser page notification to the desktop notification actor.
+    fn submit_browser_page_notification(
+        &self,
+        app_any: &dyn Any,
+        origin: String,
+        title: String,
+        body: String,
+    );
+
     /// Resolves the focused desktop app window label from `window_registry`, if any.
     fn focused_window_label(&self, app_any: &dyn Any) -> Option<String>;
 
-    /// Routes native guest webview focus changes through `ipc::browser::note_user_page_focused`.
-    fn note_user_page_focused(
-        &self,
-        app_any: &dyn Any,
-        manager: &BrowserManager,
-        window_label: Option<&str>,
-        browser_id: &str,
-    );
+    /// Resolves the owning desktop app window label for `session_id` from `window_registry`.
+    fn window_for_session_label(&self, app_any: &dyn Any, session_id: &str) -> Option<String>;
 
-    /// Evaluates a page-world script via `ipc::browser::eval_webview` so open JS dialogs report
-    /// `BrowserError::DialogBlocking` on timeout. Returns `None` if the runtime is not handled.
-    fn eval_webview(
-        &self,
-        webview_any: Box<dyn Any + Send>,
-        script: String,
-    ) -> Option<BoxFuture<'static, Result<String, BrowserError>>>;
+    /// Records `window_label` as the owner of `session_id` in `window_registry`.
+    fn record_window_owner(&self, app_any: &dyn Any, session_id: &str, window_label: &str);
 
-    /// Matches saved browser vault logins for `url` via the app's shared vault store.
-    fn vault_matches(
-        &self,
-        app_any: Box<dyn Any + Send>,
-        url: String,
-    ) -> BoxFuture<'static, Result<Vec<VaultItemSummary>, IpcError>>;
+    /// Releases the recorded window owner of `session_id` in `window_registry`.
+    fn release_window_owner(&self, app_any: &dyn Any, session_id: &str);
 
-    /// Requests a broker-authorized fill lease from the app's shared vault store.
-    fn vault_request_fill_lease(
-        &self,
-        app_any: Box<dyn Any + Send>,
-        item_id: String,
-        origin: String,
-        principal: String,
-    ) -> BoxFuture<'static, Result<String, IpcError>>;
+    /// Executes an authoritative in-process `RemoteGatewayState` / `RemoteGatewayManager`
+    /// desktop reclaim, returning `None` when no in-process gateway state is active.
+    fn reclaim_remote_gateway(&self, app_any: &dyn Any) -> Option<GatewayReclaimOutcome>;
 
-    /// Reads the leased credential and builds the isolated-world fill script.
-    fn vault_fill_script(
-        &self,
-        app_any: Box<dyn Any + Send>,
-        item_id: String,
-        lease_id: String,
-        expected_origin: String,
-        url: String,
-    ) -> BoxFuture<'static, Result<Zeroizing<String>, IpcError>>;
+    /// Builds the synthetic `DragEvent` script that replays an OS file drop inside a system
+    /// webview tab (`crate::system_file_drop::file_drop_script`).
+    fn file_drop_script(&self, paths: &[String], point: (f64, f64)) -> String;
 }
 
 static HOOKS: OnceLock<&'static dyn DesktopHooks> = OnceLock::new();
@@ -96,11 +100,116 @@ pub(crate) fn sync_browser_approvals<R: tauri::Runtime>(
     }
 }
 
+pub(crate) fn submit_browser_page_notification<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    origin: String,
+    title: String,
+    body: String,
+) {
+    if let Some(hooks) = HOOKS.get() {
+        hooks.submit_browser_page_notification(app, origin, title, body);
+    } else {
+        tracing::debug!("page notification dropped: desktop hooks unavailable");
+    }
+}
+
+/// `main`, else the first live app window by label.
+pub(crate) fn primary_window<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Option<tauri::Window<R>> {
+    if let Some(window) = app.get_window(PRIMARY_WINDOW_LABEL) {
+        return Some(window);
+    }
+    let mut windows: Vec<(String, tauri::Window<R>)> = app
+        .windows()
+        .into_iter()
+        .filter(|(label, _)| is_app_window_label(label))
+        .collect();
+    windows.sort_by(|a, b| a.0.cmp(&b.0));
+    windows.into_iter().next().map(|(_, window)| window)
+}
+
 #[cfg(target_os = "macos")]
-pub(crate) fn focused_window_label<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<String> {
-    HOOKS
-        .get()
-        .and_then(|hooks| hooks.focused_window_label(app))
+pub(crate) fn focused_window_label<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Option<String> {
+    if let Some(hooks) = HOOKS.get() {
+        return hooks.focused_window_label(app);
+    }
+    focused_window_fallback(app).map(|window| window.label().to_string())
+}
+
+fn focused_window_fallback<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Option<tauri::Window<R>> {
+    let mut focused: Vec<(String, tauri::Window<R>)> = app
+        .windows()
+        .into_iter()
+        .filter(|(label, window)| {
+            is_app_window_label(label) && matches!(window.is_focused(), Ok(true))
+        })
+        .collect();
+    focused.sort_by(|a, b| a.0.cmp(&b.0));
+    if let Some((_, window)) = focused.into_iter().next() {
+        return Some(window);
+    }
+    primary_window(app)
+}
+
+pub(crate) fn focused_window<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Option<tauri::Window<R>> {
+    if let Some(hooks) = HOOKS.get() {
+        return hooks
+            .focused_window_label(app)
+            .and_then(|label| app.get_window(&label));
+    }
+    focused_window_fallback(app)
+}
+
+pub(crate) fn window_for_session<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    session_id: &str,
+) -> Option<tauri::Window<R>> {
+    if let Some(hooks) = HOOKS.get() {
+        return hooks
+            .window_for_session_label(app, session_id)
+            .and_then(|label| app.get_window(&label));
+    }
+    primary_window(app)
+}
+
+pub(crate) fn record_window_owner<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    session_id: &str,
+    window_label: &str,
+) {
+    if let Some(hooks) = HOOKS.get() {
+        hooks.record_window_owner(app, session_id, window_label);
+    }
+}
+
+pub(crate) fn release_window_owner<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    session_id: &str,
+) {
+    if let Some(hooks) = HOOKS.get() {
+        hooks.release_window_owner(app, session_id);
+    }
+}
+
+pub(crate) fn reclaim_remote_gateway<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Option<GatewayReclaimOutcome> {
+    HOOKS.get().and_then(|hooks| hooks.reclaim_remote_gateway(app))
+}
+
+pub(crate) fn file_drop_script(paths: &[String], point: (f64, f64)) -> String {
+    if let Some(hooks) = HOOKS.get() {
+        return hooks.file_drop_script(paths, point);
+    }
+    // Standalone fallback when no desktop host hook is registered.
+    ferryx_browser_host::ipc_browser_pure::fallback_file_drop_script(paths, point)
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -110,52 +219,21 @@ pub(crate) fn note_user_page_focused<R: tauri::Runtime>(
     window_label: Option<&str>,
     browser_id: &str,
 ) {
-    if let Some(hooks) = HOOKS.get() {
-        hooks.note_user_page_focused(app, manager, window_label, browser_id);
-        return;
-    }
-    let _ = (app, manager.record_user_page_focus(window_label, browser_id));
+    crate::ipc_browser::note_user_page_focused(app, manager, window_label, browser_id);
 }
 
 pub(crate) async fn eval_webview<R: tauri::Runtime>(
     webview: tauri::Webview<R>,
     script: String,
 ) -> Result<String, BrowserError> {
-    if let Some(hooks) = HOOKS.get() {
-        let label_clone = webview.clone();
-        if let Some(fut) = hooks.eval_webview(Box::new(label_clone), script.clone()) {
-            return fut.await;
-        }
-    }
-    // Standalone fallback when no desktop host hook is registered (e.g. unit tests).
-    crate::browser::webview_ready::wait(
-        webview.label(),
-        crate::browser::bridge::EVAL_READY_TIMEOUT,
-    )
-    .await;
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    let sender = Arc::new(std::sync::Mutex::new(Some(sender)));
-    webview
-        .eval_with_callback(script, move |result| {
-            if let Some(sender) = sender.lock().ok().and_then(|mut slot| slot.take()) {
-                let _ = sender.send(result);
-            }
-        })
-        .map_err(|error| BrowserError::AutomationFailed(error.to_string()))?;
-    tokio::time::timeout(std::time::Duration::from_secs(5), receiver)
-        .await
-        .map_err(|_| BrowserError::AutomationFailed("webview evaluation timed out".into()))?
-        .map_err(|_| BrowserError::AutomationFailed("webview evaluation was cancelled".into()))
+    crate::ipc_browser::eval_webview(webview, script).await
 }
 
 pub(crate) async fn vault_matches<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     url: String,
 ) -> Result<Vec<VaultItemSummary>, IpcError> {
-    let Some(hooks) = HOOKS.get() else {
-        return Err(IpcError::internal("desktop vault bridge is not registered"));
-    };
-    hooks.vault_matches(Box::new(app.clone()), url).await
+    crate::ipc_browser_vault::with_store(app, move |store, _| Ok(store.matches(&url))).await
 }
 
 pub(crate) async fn vault_request_fill_lease<R: tauri::Runtime>(
@@ -164,12 +242,10 @@ pub(crate) async fn vault_request_fill_lease<R: tauri::Runtime>(
     origin: String,
     principal: String,
 ) -> Result<String, IpcError> {
-    let Some(hooks) = HOOKS.get() else {
-        return Err(IpcError::internal("desktop vault bridge is not registered"));
-    };
-    hooks
-        .vault_request_fill_lease(Box::new(app.clone()), item_id, origin, principal)
-        .await
+    crate::ipc_browser_vault::with_store(app, move |store, _| {
+        store.request_fill_lease(&item_id, &origin, &principal)
+    })
+    .await
 }
 
 pub(crate) async fn vault_fill_script<R: tauri::Runtime>(
@@ -179,16 +255,14 @@ pub(crate) async fn vault_fill_script<R: tauri::Runtime>(
     expected_origin: String,
     url: String,
 ) -> Result<Zeroizing<String>, IpcError> {
-    let Some(hooks) = HOOKS.get() else {
-        return Err(IpcError::internal("desktop vault bridge is not registered"));
-    };
-    hooks
-        .vault_fill_script(
-            Box::new(app.clone()),
-            item_id,
-            lease_id,
-            expected_origin,
-            url,
-        )
-        .await
+    crate::ipc_browser_vault::with_store(app, move |store, _| {
+        let credential = store.leased_credential(&item_id, &lease_id, &expected_origin)?;
+        if !crate::browser::vault::credential_origin_matches(credential.origin.as_str(), &url) {
+            return Err(crate::browser::vault::VaultError::InvalidArgument(
+                "credential origin changed".into(),
+            ));
+        }
+        crate::browser::vault::fill_for_page(&credential, &url)
+    })
+    .await
 }

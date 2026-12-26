@@ -22,7 +22,9 @@ ferryx-browser = { path = "../ferryx-browser", features = ["desktop"] }
 ferryx-browser-engine-protocol = { path = "../browser-engine-protocol" }
 ferryx-browser-host = { path = "../ferryx-browser-host", features = ["desktop"] }
 ferryx-foundation = { path = "../ferryx-foundation" }
+ferryx-remote-core = { path = "../ferryx-remote-core" }
 base64 = "0.23"
+cookie = "0.18"
 futures-util = "0.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 parking_lot = "0.12"
@@ -30,6 +32,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 sha2 = "0.10"
 tauri = { version = "2", features = ["macos-private-api", "test", "unstable", "image-png", "devtools"] }
+tauri-plugin-dialog = "2"
 tempfile = "3.17"
 tokio = { version = "1.53", features = ["full"] }
 tracing = "0.1"

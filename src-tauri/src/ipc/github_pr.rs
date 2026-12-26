@@ -1,17 +1,17 @@
-//! Desktop Tauri command and hub `PrSource` adapter over the pure `gh pr view` core in
-//! `ferryx_remote_gateway::remote_ipc::github_pr`.
+//! Desktop Tauri command and hub `PrSource` re-export over `ferryx_remote_gateway::remote_ipc::github_pr`
+//! and `ferryx_hub_runtime::gh_pr_source`.
 
 #[cfg(feature = "desktop")]
 use crate::ipc::error::{IpcError, IpcErrorCode};
-#[cfg(any(feature = "desktop", feature = "hub"))]
+#[cfg(feature = "desktop")]
 use crate::ipc::run_blocking;
 #[cfg(feature = "desktop")]
 use crate::worktree::WorkspaceRegistry;
-#[cfg(feature = "hub")]
-use std::path::PathBuf;
 #[cfg(feature = "desktop")]
 use tauri::State;
 
+#[cfg(feature = "hub")]
+pub use ferryx_hub_runtime::gh_pr_source::GhPrSource;
 pub use ferryx_remote_gateway::remote_ipc::github_pr::*;
 
 /// The lane's pull request, or None when its branch has none.
@@ -42,53 +42,4 @@ pub async fn cmd_github_pr_view(
         fetch_pr(&program, &target)
     })
     .await
-}
-
-/// The hub's read-only source of a lane's pull request: the production
-/// [`ferryx_hub::lanes::pull_request::PrSource`].
-#[cfg(feature = "hub")]
-pub struct GhPrSource;
-
-#[cfg(feature = "hub")]
-#[async_trait::async_trait]
-impl ferryx_hub::lanes::pull_request::PrSource for GhPrSource {
-    async fn read(
-        &self,
-        target: &ferryx_hub::lanes::pull_request::PrReadTarget,
-    ) -> ferryx_hub::Result<Option<ferryx_hub::lanes::pull_request::LanePullRequest>> {
-        let directory = PathBuf::from(&target.cwd);
-        let branch = ferryx_hub::lanes::pull_request::lane_branch(&target.lane_key);
-        let lane_key = target.lane_key.clone();
-        let observed = run_blocking(move || {
-            let plan = plan_pr(&directory, Some(branch.as_str()))?;
-            let program = resolve_gh_program()?;
-            fetch_pr(&program, &plan)
-        })
-        .await;
-        let pr = match observed {
-            Ok(Some(pr)) => pr,
-            Ok(None) => return Ok(None),
-            Err(error) if is_absent(&error) => return Ok(None),
-            Err(error) => return Err(ferryx_hub::HubError::message(error.to_string())),
-        };
-        let Ok(pr_number) = i64::try_from(pr.number) else {
-            return Err(ferryx_hub::HubError::message(format!(
-                "the GitHub CLI reported a pull request number Ferryx cannot store: {}",
-                pr.number
-            )));
-        };
-        Ok(Some(ferryx_hub::lanes::pull_request::LanePullRequest {
-            lane_key,
-            repo: pr.repository,
-            pr_number,
-            state: pr.state,
-            url: pr.url,
-            title: pr.title,
-            head_branch: pr.head_branch,
-            // Stamped by `record` with the read time it is given.
-            observed_at: String::new(),
-            head_sha: pr.head_sha,
-            checks_state: pr.checks_state,
-        }))
-    }
 }

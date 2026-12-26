@@ -8,12 +8,16 @@ pub use ferryx_scope::ssh as helper_runtime;
 /// Persisted helper descriptors and the helper drain. Remove in the release after
 /// `remove-ssh-remote-helper`.
 pub mod helper_setup;
+pub mod ipc_ssh;
+pub mod ipc_tunnel;
 pub mod manual;
 pub mod master;
 pub mod mux_client;
 pub mod operations;
 pub mod password;
+pub mod project_remote;
 pub mod projects;
+pub mod remote_file;
 pub mod remote_hooks;
 pub mod resources;
 pub mod runtime;

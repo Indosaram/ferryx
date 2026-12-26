@@ -12,6 +12,7 @@ pub mod browser;
 pub mod browser_cli;
 pub mod browser_input;
 pub mod daemon_browser_command;
+pub mod ipc_browser_pure;
 pub mod remote;
 
 pub use remote::browser_backend::BoxFuture;

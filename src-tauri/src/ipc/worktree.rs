@@ -1,78 +1,37 @@
-use crate::daemon::protocol::DaemonResponse;
 #[cfg(feature = "desktop")]
-use crate::daemon::{protocol::DaemonRequest, DaemonClient};
-#[cfg(any(feature = "desktop", test))]
-use crate::ipc::IpcErrorCode;
+use crate::daemon::protocol::{DaemonRequest, DaemonResponse};
 #[cfg(feature = "desktop")]
-use crate::ipc::run_blocking;
-use crate::ipc::IpcError;
+use crate::daemon::DaemonClient;
+#[cfg(feature = "desktop")]
+use crate::ipc::{run_blocking, IpcError, IpcErrorCode};
 #[cfg(test)]
 use crate::remote::companion_state::CompanionStateStore;
-#[cfg(test)]
-use crate::worktree::changes::GitChangeError;
+#[cfg(feature = "desktop")]
 use crate::worktree::hydrate::ExternalWorktreeConfigInspection;
 #[cfg(feature = "desktop")]
-use crate::worktree::{BranchDeletionPreview, DirtyState, ExternalWorktree};
+use crate::worktree::{BranchDeletionPreview, DirtyState, ExternalWorktree, Worktree, WorktreeIdentity};
 #[cfg(any(feature = "desktop", test))]
-use crate::worktree::Worktree;
-use crate::worktree::{WorkspaceRegistry, WorktreeIdentity};
-use serde::{Deserialize, Serialize};
+use crate::worktree::WorkspaceRegistry;
 #[cfg(any(feature = "desktop", test))]
 use std::sync::Arc;
 #[cfg(feature = "desktop")]
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
+pub use ferryx_remote_gateway::remote_ipc::worktree::{
+    commit_for_remote, push_for_remote, remote_worktree_path, RemoteCommitRequest,
+    RemotePushRequest, COMMIT_STAGE_ALL_CAPABILITY,
+};
+#[cfg(test)]
+use ferryx_remote_gateway::remote_ipc::worktree::write_target_id;
 pub use ferryx_worktree::change_events::{
     WorktreeChangeKind, WorktreeChangedPayload, GIT_BRANCH_MOVED, GIT_HEAD_MOVED,
     WORKTREE_CHANGED_EVENT,
 };
-
-#[cfg(feature = "desktop")]
-static DIRTY_SNAPSHOTS: std::sync::LazyLock<
-    parking_lot::Mutex<std::collections::HashMap<std::path::PathBuf, bool>>,
-> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
-
-#[cfg(feature = "desktop")]
-fn record_dirty_snapshot(canonical: std::path::PathBuf, is_dirty: bool) -> bool {
-    let previous = DIRTY_SNAPSHOTS.lock().insert(canonical, is_dirty);
-    matches!(previous, Some(previous_dirty) if previous_dirty != is_dirty)
-}
-
-#[cfg(feature = "desktop")]
-fn clear_dirty_snapshot(path: &std::path::Path) {
-    DIRTY_SNAPSHOTS.lock().remove(path);
-}
-
-pub(crate) fn worktree_response(response: DaemonResponse) -> Result<DaemonResponse, IpcError> {
-    match response {
-        DaemonResponse::WorktreeError { error } => Err(error),
-        DaemonResponse::Error { message, .. } => Err(IpcError::internal(message)),
-        response => Ok(response),
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CreateWorktreeRequest {
-    pub workspace_id: String,
-    pub worktree: WorktreeIdentity,
-    pub base_ref: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DeleteWorktreeRequest {
-    pub workspace_id: String,
-    pub worktree: WorktreeIdentity,
-    pub delete_branch: Option<bool>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct WorktreeStatusRequest {
-    pub workspace_id: String,
-    pub worktree: WorktreeIdentity,
-}
+pub use ferryx_worktree::ipc_worktree::{
+    detect_external_worktree_configs, worktree_response, worktree_settings_get,
+    worktree_settings_set, CreateWorktreeRequest, DeleteWorktreeRequest, WorktreeSettingsResponse,
+    WorktreeSettingsSetRequest, WorktreeStatusRequest,
+};
 
 #[cfg(feature = "desktop")]
 pub(crate) fn register_desktop_emitter<R: Runtime>(app: AppHandle<R>) {
@@ -139,112 +98,8 @@ pub async fn cmd_worktree_list<R: Runtime>(
     }
 
     let registry = (*registry).clone();
-    run_blocking(move || {
-        let manager = registry.manager(&workspace_id).map_err(IpcError::from)?;
-        if !manager.is_git_backed() {
-            return Ok(Vec::new());
-        }
-        manager.list_worktrees().map_err(IpcError::from)
-    })
-    .await
-}
-
-/// Branch prefix and managed directory new worktrees of a repository use.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorktreeSettingsResponse {
-    pub workspace_id: String,
-    /// The prefix new worktree branches get (`<prefix>/<ws>/<slug>`).
-    pub branch_prefix: String,
-    /// The directory, under the repository root, new worktrees are created in.
-    pub worktree_dir: String,
-    /// The prefix explicitly stored for this repository, if any.
-    pub configured_prefix: Option<String>,
-    /// The command typed into the first shell of every new worktree, if any.
-    pub setup_command: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct WorktreeSettingsSetRequest {
-    pub workspace_id: String,
-    /// `None` clears the stored prefix and restores the default for the repository.
-    pub branch_prefix: Option<String>,
-    /// `None` clears the stored setup command.
-    #[serde(default)]
-    pub setup_command: Option<String>,
-}
-
-fn worktree_settings_for(
-    workspace_id: &str,
-    manager: &crate::worktree::WorktreeManager,
-) -> WorktreeSettingsResponse {
-    let layout = manager.layout();
-    WorktreeSettingsResponse {
-        workspace_id: workspace_id.to_string(),
-        branch_prefix: layout.branch_prefix,
-        worktree_dir: layout.worktree_dir.to_string(),
-        configured_prefix: crate::worktree::naming::configured_prefix(
-            manager.settings_path(),
-            manager.repo_root(),
-        ),
-        setup_command: crate::worktree::naming::configured_setup_command(
-            manager.settings_path(),
-            manager.repo_root(),
-        ),
-    }
-}
-
-/// Reads the worktree naming of a local repository. The values live backend-side in
-/// `<data>/worktree-settings.json`, so the daemon, SSH helper and CLI read the same setting.
-pub fn worktree_settings_get(
-    registry: &WorkspaceRegistry,
-    workspace_id: &str,
-) -> Result<WorktreeSettingsResponse, IpcError> {
-    WorkspaceRegistry::validate_workspace_id(workspace_id).map_err(IpcError::from)?;
-    let manager = registry.manager(workspace_id).map_err(IpcError::from)?;
-    Ok(worktree_settings_for(workspace_id, &manager))
-}
-
-/// Stores the branch prefix and setup command of a local repository after validating both.
-/// An invalid prefix (`^[a-z0-9][a-z0-9._-]{0,30}$`) fails with `INVALID_NAMESPACE`; a setup
-/// command that is empty, over 1024 bytes or not a single line fails with
-/// `WORKTREE_SETUP_COMMAND_INVALID`. Nothing is stored when either is invalid.
-pub fn worktree_settings_set(
-    registry: &WorkspaceRegistry,
-    request: &WorktreeSettingsSetRequest,
-) -> Result<WorktreeSettingsResponse, IpcError> {
-    WorkspaceRegistry::validate_workspace_id(&request.workspace_id).map_err(IpcError::from)?;
-    let manager = registry
-        .manager(&request.workspace_id)
-        .map_err(IpcError::from)?;
-    if let Some(prefix) = request.branch_prefix.as_deref() {
-        crate::worktree::naming::validate_branch_prefix(prefix).map_err(|error| {
-            IpcError::from(crate::worktree::WorktreeError::InvalidNamespace {
-                reason: error.reason,
-            })
-        })?;
-    }
-    if let Some(command) = request.setup_command.as_deref() {
-        crate::worktree::naming::validate_setup_command(command).map_err(|error| {
-            IpcError::from(crate::worktree::WorktreeError::InvalidSetupCommand {
-                reason: error.reason,
-            })
-        })?;
-    }
-    let path = manager.settings_path().ok_or_else(|| {
-        IpcError::internal(
-            "No Ferryx data directory; set FERRYX_DATA_DIR to store worktree settings",
-        )
-    })?;
-    crate::worktree::naming::write_repo_settings(
-        path,
-        manager.repo_root(),
-        request.branch_prefix.as_deref(),
-        request.setup_command.as_deref(),
-    )
-    .map_err(|error| IpcError::from(crate::worktree::WorktreeError::Io(error)))?;
-    Ok(worktree_settings_for(&request.workspace_id, &manager))
+    run_blocking(move || ferryx_worktree::ipc_worktree::list_local_worktrees(&registry, &workspace_id))
+        .await
 }
 
 #[cfg(feature = "desktop")]
@@ -267,37 +122,6 @@ pub async fn cmd_worktree_settings_set(
     run_blocking(move || worktree_settings_set(&registry, &request)).await
 }
 
-/// Inspects `repo_path` for `.worktreeinclude` and external worktree configuration files
-/// (`t3.json`, `conductor.json`, `.cursor/worktrees.json`), returning detected config files,
-/// effective copy globs, override state, and unexecuted `setup_commands` for UI/CLI preview.
-///
-/// Setup commands are NEVER executed.
-pub fn detect_external_worktree_configs(
-    repo_path: &str,
-) -> Result<ExternalWorktreeConfigInspection, IpcError> {
-    let trimmed = repo_path.trim();
-    if trimmed.is_empty() {
-        return Err(IpcError::from(
-            crate::worktree::WorktreeError::InvalidRepoRoot {
-                path: std::path::PathBuf::from(repo_path),
-            },
-        ));
-    }
-    let path = std::path::Path::new(trimmed);
-    let canonical = std::fs::canonicalize(path).map_err(|_| {
-        IpcError::from(crate::worktree::WorktreeError::InvalidRepoRoot {
-            path: path.to_path_buf(),
-        })
-    })?;
-    if !canonical.is_dir() {
-        return Err(IpcError::from(
-            crate::worktree::WorktreeError::InvalidRepoRoot { path: canonical },
-        ));
-    }
-    crate::worktree::hydrate::inspect_external_worktree_configs(&canonical)
-        .map_err(|error| IpcError::from(crate::worktree::WorktreeError::from(error)))
-}
-
 #[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn cmd_detect_external_worktree_configs(
@@ -315,13 +139,9 @@ pub async fn cmd_worktree_list_external(
     registry: State<'_, WorkspaceRegistry>,
     workspace_id: String,
 ) -> Result<Vec<ExternalWorktree>, IpcError> {
-    if crate::ssh::projects::is_remote(&workspace_id) || workspace_id.starts_with("daemon:") {
-        return Ok(Vec::new());
-    }
     let registry = (*registry).clone();
     run_blocking(move || {
-        let manager = registry.manager(&workspace_id).map_err(IpcError::from)?;
-        manager.list_external_worktrees().map_err(IpcError::from)
+        ferryx_worktree::ipc_worktree::list_external_worktrees(&registry, &workspace_id)
     })
     .await
 }
@@ -411,9 +231,9 @@ async fn delete_worktree<R: Runtime>(
         _ => return Err(IpcError::internal("Unexpected worktree response")),
     };
     registry.bump_revision();
-    clear_dirty_snapshot(&deleted_path);
+    ferryx_worktree::ipc_worktree::clear_dirty_snapshot(&deleted_path);
     if let Some(ref canonical_path) = canonical_deleted_path {
-        clear_dirty_snapshot(canonical_path);
+        ferryx_worktree::ipc_worktree::clear_dirty_snapshot(canonical_path);
     }
 
     // The disk-scan cache is optional app state: a host that never managed it
@@ -477,15 +297,7 @@ pub async fn cmd_worktree_delete_preview(
     request: WorktreeStatusRequest,
 ) -> Result<BranchDeletionPreview, IpcError> {
     let registry = (*registry).clone();
-    run_blocking(move || {
-        let (manager, worktree) = registry
-            .resolve_deletion_worktree(&request.workspace_id, &request.worktree)
-            .map_err(IpcError::from)?;
-        manager
-            .branch_deletion_preview(&worktree.path)
-            .map_err(IpcError::from)
-    })
-    .await
+    run_blocking(move || ferryx_worktree::ipc_worktree::delete_preview(&registry, &request)).await
 }
 
 #[cfg(feature = "desktop")]
@@ -502,15 +314,11 @@ pub async fn cmd_worktree_status<R: Runtime>(
     let event_identity = identity.clone();
 
     let (status, changed) = run_blocking(move || {
-        let (manager, worktree) = registry
-            .resolve_worktree(&workspace_id, &identity)
-            .map_err(IpcError::from)?;
-        let canonical = manager
-            .canonical_allowed_path(&worktree.path)
-            .map_err(IpcError::from)?;
-        let status = crate::worktree::git_status_porcelain(&canonical).map_err(IpcError::from)?;
-        let changed = record_dirty_snapshot(canonical, status.is_dirty);
-        Ok((status, changed))
+        ferryx_worktree::ipc_worktree::worktree_status_with_snapshot(
+            &registry,
+            &workspace_id,
+            &identity,
+        )
     })
     .await?;
 
@@ -525,90 +333,9 @@ pub async fn cmd_worktree_status<R: Runtime>(
     Ok(status)
 }
 
-pub use ferryx_remote_gateway::remote_ipc::worktree::{
-    commit_for_remote, push_for_remote, remote_worktree_path, RemoteCommitRequest,
-    RemotePushRequest, COMMIT_STAGE_ALL_CAPABILITY,
-};
 #[cfg(test)]
-use ferryx_remote_gateway::remote_ipc::worktree::write_target_id;
-
-#[cfg(test)]
-mod git_change_error_tests {
+mod remote_write_contract_tests {
     use super::*;
-
-    #[test]
-    fn git_change_errors_map_to_structured_codes() {
-        let code =
-            |error: GitChangeError| serde_json::to_value(IpcError::from(error).code).unwrap();
-        assert_eq!(
-            code(GitChangeError::NothingToCommit),
-            "GIT_NOTHING_TO_COMMIT"
-        );
-        assert_eq!(code(GitChangeError::NoRemote), "GIT_NO_REMOTE");
-        let rejected = IpcError::from(GitChangeError::PushRejected {
-            stderr: "! [rejected]".into(),
-        });
-        assert_eq!(
-            serde_json::to_value(&rejected.code).unwrap(),
-            "GIT_PUSH_REJECTED"
-        );
-        assert_eq!(rejected.details.unwrap()["stderr"], "! [rejected]");
-        assert_eq!(code(GitChangeError::EmptyMessage), "INVALID_ARGUMENT");
-        let outside = GitChangeError::Worktree(crate::worktree::WorktreeError::InvalidPath {
-            path: "../x".into(),
-            reason: "parent traversal".into(),
-        });
-        assert_eq!(code(outside), "INVALID_PATH");
-        for wire in [
-            "GIT_NOTHING_TO_COMMIT",
-            "GIT_PUSH_REJECTED",
-            "GIT_NO_REMOTE",
-        ] {
-            assert_eq!(
-                serde_json::to_value(IpcErrorCode::from_code_str(wire)).unwrap(),
-                wire
-            );
-        }
-    }
-
-    #[test]
-    fn git_write_fence_errors_map_to_structured_codes() {
-        let code =
-            |error: GitChangeError| serde_json::to_value(IpcError::from(error).code).unwrap();
-        let moved = IpcError::from(GitChangeError::HeadMoved {
-            expected: "a".into(),
-            actual: "b".into(),
-        });
-        assert_eq!(serde_json::to_value(&moved.code).unwrap(), "GIT_HEAD_MOVED");
-        assert_eq!(moved.details.unwrap()["actual"], "b");
-        assert_eq!(
-            code(GitChangeError::BranchMoved {
-                expected: "main".into(),
-                actual: "other".into()
-            }),
-            "GIT_BRANCH_MOVED"
-        );
-        assert_eq!(
-            code(GitChangeError::RequestConflict {
-                request_id: "r".into()
-            }),
-            "REQUEST_CONFLICT"
-        );
-        assert_eq!(
-            code(GitChangeError::OutcomeUnknown {
-                request_id: "r".into()
-            }),
-            "OPERATION_OUTCOME_UNKNOWN"
-        );
-        assert_eq!(
-            code(GitChangeError::InvalidRevision {
-                value: "--exec=x".into()
-            }),
-            "INVALID_ARGUMENT"
-        );
-        assert_eq!(code(GitChangeError::InvalidRequestId), "INVALID_ARGUMENT");
-        assert_eq!(code(GitChangeError::InvalidAttribution), "INVALID_ARGUMENT");
-    }
 
     #[test]
     fn remote_write_requests_require_the_fence_and_never_take_a_path() {
@@ -807,9 +534,6 @@ mod remote_git_write_tests {
 
     #[tokio::test]
     async fn a_write_without_a_slug_commits_and_pushes_the_workspace_root_checkout() {
-        // Given a workspace whose own checkout has a change, when the phone commits and pushes
-        // with no slug, then the root checkout's branch moves and reaches the remote, fenced to
-        // `ws1/ws1`; the managed worktree is untouched.
         let fx = fixture();
         let root = fx.registry.repo_root("ws1").unwrap();
         let base = head(&root);
@@ -839,7 +563,6 @@ mod remote_git_write_tests {
             Some(root_head.as_str())
         );
         assert_eq!(head(&fx.worktree), worktree_head);
-        // Staging everything in the root never sweeps the managed worktrees nested under it.
         let tracked = run_git(&root, &["ls-tree", "-r", "--name-only", "HEAD"]).unwrap();
         assert_eq!(tracked.trim(), "a.txt");
 
@@ -864,70 +587,6 @@ mod remote_git_write_tests {
                 .unwrap()
                 .trim(),
             root_head
-        );
-    }
-}
-
-#[cfg(test)]
-mod worktree_settings_tests {
-    use super::*;
-
-    fn registry() -> (tempfile::TempDir, WorkspaceRegistry) {
-        let (temp, manager) = crate::worktree::tests::setup_test_repo();
-        let registry = WorkspaceRegistry::new();
-        registry.publish("ws1".into(), manager);
-        (temp, registry)
-    }
-
-    fn set(
-        registry: &WorkspaceRegistry,
-        prefix: Option<&str>,
-        command: Option<&str>,
-    ) -> Result<WorktreeSettingsResponse, IpcError> {
-        worktree_settings_set(
-            registry,
-            &WorktreeSettingsSetRequest {
-                workspace_id: "ws1".into(),
-                branch_prefix: prefix.map(str::to_string),
-                setup_command: command.map(str::to_string),
-            },
-        )
-    }
-
-    #[test]
-    fn setup_command_round_trips_and_a_multi_line_one_is_refused_without_writing() {
-        let (_temp, registry) = registry();
-        let stored = set(&registry, Some("team"), Some("bun install")).unwrap();
-        assert_eq!(stored.configured_prefix.as_deref(), Some("team"));
-        assert_eq!(stored.setup_command.as_deref(), Some("bun install"));
-
-        let refused = set(&registry, Some("other"), Some("bun install\nrm -rf x")).unwrap_err();
-        assert_eq!(
-            serde_json::to_value(&refused.code).unwrap(),
-            "WORKTREE_SETUP_COMMAND_INVALID"
-        );
-        let unchanged = worktree_settings_get(&registry, "ws1").unwrap();
-        assert_eq!(unchanged.configured_prefix.as_deref(), Some("team"));
-        assert_eq!(unchanged.setup_command.as_deref(), Some("bun install"));
-
-        let cleared = set(&registry, Some("team"), None).unwrap();
-        assert_eq!(cleared.configured_prefix.as_deref(), Some("team"));
-        assert_eq!(cleared.setup_command, None);
-    }
-
-    #[test]
-    fn a_request_without_the_setup_command_field_still_parses() {
-        let request: WorktreeSettingsSetRequest = serde_json::from_value(
-            serde_json::json!({ "workspaceId": "ws1", "branchPrefix": null }),
-        )
-        .unwrap();
-        assert_eq!(request.setup_command, None);
-        assert_eq!(
-            serde_json::to_value(IpcErrorCode::from_code_str(
-                "WORKTREE_SETUP_COMMAND_INVALID"
-            ))
-            .unwrap(),
-            "WORKTREE_SETUP_COMMAND_INVALID"
         );
     }
 }
@@ -1211,64 +870,5 @@ mod deletion_repair_tests {
         let (cached, _) = scans.begin("repair", false);
         assert!(cached.rows.is_empty(), "reopen must not return deleted row");
         stop_deletion_daemon(stop, daemon).await;
-    }
-}
-
-#[cfg(test)]
-mod external_worktree_config_ipc_tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    #[test]
-    fn detect_external_worktree_configs_returns_effective_globs_and_unexecuted_setup() {
-        let dir = TempDir::new().unwrap();
-        let root = dir.path();
-        let marker = root.join("ipc-setup-must-not-run.marker");
-        let setup_cmd = format!("touch {}", marker.display());
-        std::fs::create_dir_all(root.join(".cursor")).unwrap();
-        std::fs::write(
-            root.join(".cursor/worktrees.json"),
-            serde_json::to_string(&serde_json::json!({
-                "copy": [".env.local"],
-                "setup-worktree": [setup_cmd]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let report = detect_external_worktree_configs(root.to_str().unwrap()).unwrap();
-        assert!(
-            !marker.exists(),
-            "IPC inspection must never execute setup commands"
-        );
-        assert!(!report.worktree_include_present);
-        assert!(!report.overridden_by_worktree_include);
-        assert_eq!(report.configs.len(), 1);
-        assert_eq!(report.configs[0].config_path, ".cursor/worktrees.json");
-        assert_eq!(report.effective_copy_globs, vec![".env.local".to_string()]);
-        assert_eq!(
-            report.setup_commands,
-            vec![format!("touch {}", marker.display())]
-        );
-
-        // Adding .worktreeinclude overrides effective_copy_globs while preserving detected configs
-        // and unexecuted setup_commands for preview.
-        std::fs::write(root.join(".worktreeinclude"), ".env.override\n").unwrap();
-        let overridden = detect_external_worktree_configs(root.to_str().unwrap()).unwrap();
-        assert!(overridden.worktree_include_present);
-        assert!(overridden.overridden_by_worktree_include);
-        assert_eq!(
-            overridden.effective_copy_globs,
-            vec![".env.override".to_string()]
-        );
-        assert_eq!(
-            overridden.setup_commands,
-            vec![format!("touch {}", marker.display())]
-        );
-        assert!(!marker.exists());
-
-        // Invalid or empty path returns InvalidRepoRoot.
-        let err = detect_external_worktree_configs("   ").unwrap_err();
-        assert_eq!(err.code, IpcErrorCode::InvalidRepoRoot);
     }
 }

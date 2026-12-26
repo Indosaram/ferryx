@@ -250,7 +250,6 @@ async fn the_first_standby_pull_pauses_off_standby_and_resumes_under_a_new_holde
 /// lease client config exactly once; a later client (a hub restart) acquires normally.
 #[test]
 fn the_lease_client_config_carries_the_lease_handed_over_at_commit() {
-    use crate::daemon::handover::HandoverManager;
     use crate::daemon::handover_transaction::{
         HandoverState, HandoverTransaction, SupervisorLeaseTransfer,
     };
@@ -272,8 +271,13 @@ fn the_lease_client_config_carries_the_lease_handed_over_at_commit() {
     )
     .unwrap();
 
-    let successor = HandoverManager::new(root.path().join("successor.sock"));
-    successor.adopt_recorded_supervisor_lease(&legacy);
+    let successor = crate::daemon::server::DaemonServer::new_with_paths(
+        Some(root.path().join("config")),
+        Some(root.path().join("auth")),
+    );
+    successor
+        .handover_manager
+        .adopt_recorded_supervisor_lease(&legacy);
     let config = lease_client_config(
         "rec-a".to_owned(),
         Some("acct".to_owned()),
@@ -2044,7 +2048,9 @@ async fn a_committed_goal_stays_a_success_when_the_switch_lands_before_the_re_re
     let bot = |id| HostedBot::Bot(SupervisorId::parse(id).unwrap());
     let prev = set_hosted_state_for_test(Some(bot("work")));
     let effects = CountingEffects::new();
-    let (launch, _control) = test_launch(lane_pool().await, HubConfig::default(), &effects);
+    let server = Arc::new(DaemonServer::new());
+    let (mut launch, _control) = test_launch(lane_pool().await, HubConfig::default(), &effects);
+    launch.server = Arc::clone(&server) as Arc<dyn HubDaemonHost>;
     publish_hub(&launch, &Arc::default());
     let request = DaemonRequest::SupervisorGoal {
         request: SupervisorGoalAction::Set {
@@ -2060,12 +2066,12 @@ async fn a_committed_goal_stays_a_success_when_the_switch_lands_before_the_re_re
         supervisor_id: Some("work".into()),
     };
     let mut frame = serde_json::to_value(&request).unwrap();
-    if let Some(token) = launch.server.transport_token() {
+    if let Some(token) = server.transport_token() {
         frame["token"] = token.into();
     }
     let (client, server_side) = tokio::net::UnixStream::pair().unwrap();
     switch_at("committed", bot("ops"));
-    let serving = tokio::spawn(Arc::clone(&launch.server).handle_unix_client(server_side));
+    let serving = tokio::spawn(Arc::clone(&server).handle_unix_client(server_side));
     let (read_half, mut write_half) = client.into_split();
     write_half
         .write_all(format!("{frame}\n").as_bytes())

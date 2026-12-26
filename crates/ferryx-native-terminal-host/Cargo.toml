@@ -41,6 +41,7 @@ ferryx-terminal-runtime = { path = "../ferryx-terminal-runtime" }
 ferryx-terminal-types = { path = "../ferryx-terminal-types" }
 bytes = "1.12"
 dpi = "0.1"
+futures-util = "0.3"
 memchr = "2"
 parking_lot = "0.12"
 raw-window-handle = "0.6"
@@ -52,6 +53,9 @@ tracing = "0.1"
 uuid = { version = "1.26", features = ["v4", "serde"] }
 wgpu = "30"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 dispatch2 = "0.3"
 objc2 = { version = "0.6", features = ["exception"] }
@@ -61,6 +65,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSApplication",
     "NSColor",
     "NSGraphics",
+    "NSPasteboard",
     "NSResponder",
     "NSScreen",
     "NSView",
@@ -79,6 +84,13 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = [
     "CAMetalLayer",
 ] }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+] }
+
 [dev-dependencies]
 ferryx-daemon-client = { path = "../ferryx-daemon-client", features = ["test-support"] }
 ferryx-foundation = { path = "../ferryx-foundation", features = ["test-support"] }
@@ -87,6 +99,7 @@ ferryx-native-vt = { path = "../ferryx-native-vt", features = ["test-support"] }
 ferryx-terminal = { path = "../ferryx-terminal", features = ["test-support"] }
 ferryx-terminal-runtime = { path = "../ferryx-terminal-runtime", features = ["test-support"] }
 ferryx-terminal-types = { path = "../ferryx-terminal-types", features = ["test-support"] }
+portable-pty = { version = "0.9", path = "../../src-tauri/vendor/portable-pty" }
 tempfile = "3.17"
 tokio = { version = "1.53", features = ["test-util"] }
 

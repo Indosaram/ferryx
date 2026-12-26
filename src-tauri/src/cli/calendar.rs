@@ -5,69 +5,67 @@
 //! and password goes to the OS keystore the browser vault and mail already use (Keychain,
 //! DPAPI, Secret Service). The hub daemon opens the same registry ([`open_registry`]) for the
 //! secretary's calendar reads.
-#[cfg(feature = "calendar")]
-use std::path::PathBuf;
-#[cfg(feature = "calendar")]
-use std::sync::Arc;
 
-#[cfg(feature = "calendar")]
-use ferryx_calendar::{CalendarError, Registry};
+#[cfg(all(feature = "hub", feature = "calendar"))]
+pub use ferryx_hub_runtime::calendar_store::{open_registry, KeystoreSecrets};
 
-#[cfg(feature = "calendar")]
-use crate::browser::vault::keystore::{self, KeyStore, KeystoreError};
+#[cfg(all(not(feature = "hub"), feature = "calendar"))]
+mod standalone {
+    use std::path::PathBuf;
+    use std::sync::Arc;
 
-#[cfg(feature = "calendar")]
-fn calendar_dir() -> Option<PathBuf> {
-    crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
-        .map(|dir| dir.join("calendar"))
-}
+    use ferryx_calendar::{CalendarError, Registry};
 
-/// The calendar crate's secret store over the OS keystore. The keystore names a DPAPI key
-/// file after the account on Windows, so the account's `:` becomes `-`.
-#[cfg(feature = "calendar")]
-struct KeystoreSecrets(Box<dyn KeyStore>);
+    use crate::browser::vault::keystore::{self, KeyStore, KeystoreError};
 
-#[cfg(feature = "calendar")]
-fn slot(account: &str) -> String {
-    account.replace(':', "-")
-}
+    fn calendar_dir() -> Option<PathBuf> {
+        crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
+            .map(|dir| dir.join("calendar"))
+    }
 
-#[cfg(feature = "calendar")]
-fn keystore_error(error: KeystoreError) -> CalendarError {
-    match error {
-        KeystoreError::Unavailable(reason) => CalendarError::Unavailable(reason),
-        KeystoreError::Failed(reason) => CalendarError::Io(reason),
+    pub struct KeystoreSecrets(pub Box<dyn KeyStore>);
+
+    fn slot(account: &str) -> String {
+        account.replace(':', "-")
+    }
+
+    fn keystore_error(error: KeystoreError) -> CalendarError {
+        match error {
+            KeystoreError::Unavailable(reason) => CalendarError::Unavailable(reason),
+            KeystoreError::Failed(reason) => CalendarError::Io(reason),
+        }
+    }
+
+    impl ferryx_calendar::SecretStore for KeystoreSecrets {
+        fn load(&self, account: &str) -> ferryx_calendar::Result<Option<Vec<u8>>> {
+            self.0.load(&slot(account)).map_err(keystore_error)
+        }
+
+        fn store(&self, account: &str, secret: &[u8]) -> ferryx_calendar::Result<()> {
+            self.0.store(&slot(account), secret).map_err(keystore_error)
+        }
+
+        fn delete(&self, account: &str) -> ferryx_calendar::Result<()> {
+            self.0.delete(&slot(account)).map_err(keystore_error)
+        }
+    }
+
+    /// The owner's calendar registry. Blocking (reads the registry file): call it off the async
+    /// runtime threads.
+    pub fn open_registry() -> Result<Registry, String> {
+        let dir = calendar_dir().ok_or("no Ferryx data directory")?;
+        let secrets = KeystoreSecrets(keystore::platform(&dir));
+        let http = ferryx_calendar::ReqwestHttp::try_new().map_err(|error| error.to_string())?;
+        Ok(Registry::new(
+            dir.join("connections.json"),
+            Arc::new(secrets),
+            Arc::new(http),
+        ))
     }
 }
 
-#[cfg(feature = "calendar")]
-impl ferryx_calendar::SecretStore for KeystoreSecrets {
-    fn load(&self, account: &str) -> ferryx_calendar::Result<Option<Vec<u8>>> {
-        self.0.load(&slot(account)).map_err(keystore_error)
-    }
-
-    fn store(&self, account: &str, secret: &[u8]) -> ferryx_calendar::Result<()> {
-        self.0.store(&slot(account), secret).map_err(keystore_error)
-    }
-
-    fn delete(&self, account: &str) -> ferryx_calendar::Result<()> {
-        self.0.delete(&slot(account)).map_err(keystore_error)
-    }
-}
-
-/// The owner's calendar registry. Blocking (reads the registry file): call it off the async
-/// runtime threads.
-#[cfg(feature = "calendar")]
-pub fn open_registry() -> Result<Registry, String> {
-    let dir = calendar_dir().ok_or("no Ferryx data directory")?;
-    let secrets = KeystoreSecrets(keystore::platform(&dir));
-    let http = ferryx_calendar::ReqwestHttp::try_new().map_err(|error| error.to_string())?;
-    Ok(Registry::new(
-        dir.join("connections.json"),
-        Arc::new(secrets),
-        Arc::new(http),
-    ))
-}
+#[cfg(all(not(feature = "hub"), feature = "calendar"))]
+pub use standalone::{open_registry, KeystoreSecrets};
 
 #[cfg(feature = "calendar")]
 fn runtime() -> Result<tokio::runtime::Runtime, String> {
@@ -123,83 +121,10 @@ pub fn run_calendar_cli(_args: &[String]) -> i32 {
 }
 
 #[cfg(all(feature = "hub", feature = "calendar"))]
-pub fn run_secretary_cli(args: &[String]) -> i32 {
-    // It reads the hub database of the bot this machine hosts.
-    let args = match super::supervisor_bots::take_hosted_bot(args) {
-        Ok(args) => args,
-        Err(code) => return code,
-    };
-    let Some(command) = ferryx_hub::secretary::cli::parse(args.get(2..).unwrap_or_default()) else {
-        eprintln!("{}", ferryx_hub::secretary::cli::USAGE);
-        return 2;
-    };
-    let runtime = match runtime() {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            eprintln!("{error}");
-            return 1;
-        }
-    };
-    runtime.block_on(async move {
-        let (_, path) = match super::supervisor_bots::hosted_database().await {
-            Ok(database) => database,
-            Err(refusal) => {
-                eprintln!("{}: {}", refusal.code, refusal.message);
-                return 1;
-            }
-        };
-        if !path.exists() {
-            eprintln!("hub database not found at {}", path.display());
-            return 1;
-        }
-        let pool = match ferryx_hub::storage::connect(&path).await {
-            Ok(pool) => pool,
-            Err(error) => {
-                eprintln!("hub database: {error}");
-                return 1;
-            }
-        };
-        match ferryx_hub::secretary::cli::run(&pool, command, open_registry).await {
-            Ok(text) => {
-                println!("{text}");
-                0
-            }
-            Err(error) => {
-                eprintln!("secretary: {error}");
-                1
-            }
-        }
-    })
-}
+pub use ferryx_hub_runtime::calendar_store::run_secretary_cli;
 
 #[cfg(not(all(feature = "hub", feature = "calendar")))]
 pub fn run_secretary_cli(_args: &[String]) -> i32 {
     eprintln!("HUB_FEATURE_NOT_COMPILED: secretary requires the hub and calendar features");
     2
-}
-
-#[cfg(all(test, feature = "calendar"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn keystore_slots_are_file_name_safe() {
-        assert_eq!(
-            slot(&ferryx_calendar::secret_account("google-1")),
-            "calendar-google-1"
-        );
-    }
-
-    #[test]
-    fn the_calendar_secret_store_round_trips_through_a_keystore() {
-        use ferryx_calendar::SecretStore;
-        let secrets = KeystoreSecrets(Box::new(keystore::MemoryKeyStore::default()));
-        secrets.store("calendar:ics-1", b"token").unwrap();
-        assert_eq!(
-            secrets.load("calendar:ics-1").unwrap(),
-            Some(b"token".to_vec())
-        );
-        secrets.delete("calendar:ics-1").unwrap();
-        assert_eq!(secrets.load("calendar:ics-1").unwrap(), None);
-    }
 }

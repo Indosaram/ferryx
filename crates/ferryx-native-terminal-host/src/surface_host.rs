@@ -8445,7 +8445,7 @@ pub enum FrameEvent {
 }
 
 pub struct InjectedFrameTarget {
-    acquisitions: std::collections::VecDeque<SimulatedAcquisition>,
+    pub acquisitions: std::collections::VecDeque<SimulatedAcquisition>,
     pub cell_metrics: CellMetrics,
     pub events: Arc<Mutex<Vec<FrameEvent>>>,
     pub assert_host_locked: Box<dyn Fn() + Send>,

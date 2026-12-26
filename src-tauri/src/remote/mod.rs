@@ -179,6 +179,12 @@ mod browser_protocol_tests;
 #[cfg(test)]
 mod browser_security_tests;
 
+#[cfg(test)]
+mod exec_api_tests;
+
+#[cfg(test)]
+mod tcp_forward_tests;
+
 #[cfg(all(test, feature = "desktop"))]
 mod browser_lifecycle_tests;
 

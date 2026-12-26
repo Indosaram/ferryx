@@ -16,6 +16,7 @@ use ferryx_remote_core::session_transport::AttachPeerRegistry;
 
 pub mod direct_api;
 pub mod discovery;
+pub mod tailscale_ssh_sync;
 pub mod webrtc_direct;
 
 /// Boxed refusal response kept pointer-sized in `Result<_, Refusal>`.

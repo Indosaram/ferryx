@@ -766,7 +766,7 @@ mod tests {
     #[cfg(unix)]
     mod fixture_gh {
         use super::*;
-        use crate::remote_ipc::worktree::GIT_HEAD_MOVED;
+        use ferryx_worktree::change_events::GIT_HEAD_MOVED;
         use crate::worktree::git::run_git;
 
         struct Fixture {

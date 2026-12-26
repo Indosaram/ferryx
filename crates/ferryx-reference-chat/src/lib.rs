@@ -3,6 +3,7 @@
 //! `remote::protocol`, `remote::mirror`, and `remote::reference_chat`.
 
 pub mod agent_transcript;
+pub mod ipc_reference_chat;
 pub mod mirror;
 pub mod protocol;
 pub mod reference_chat;

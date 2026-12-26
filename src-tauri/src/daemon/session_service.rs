@@ -1109,9 +1109,9 @@ pub fn daemon_sessions(
         .expect("gateway machine_services backed by DaemonSessionService")
 }
 
-impl ferryx_remote_gateway::machine_backend::IntoMachineDaemonBackend for Arc<DaemonSessionService> {
-    fn into_machine_daemon_backend(
-        self,
+impl ferryx_remote_gateway::machine_backend::AsMachineDaemonBackend for DaemonSessionService {
+    fn as_machine_daemon_backend(
+        self: Arc<Self>,
     ) -> Arc<dyn ferryx_remote_gateway::machine_backend::MachineDaemonBackend> {
         Arc::new(DaemonSessionBackend(self))
     }

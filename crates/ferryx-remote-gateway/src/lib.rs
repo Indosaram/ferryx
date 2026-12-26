@@ -18,15 +18,31 @@ pub mod remote;
 pub mod remote_ipc;
 pub mod supervisor_bridge;
 
+/// Implemented directly on local wrapper types (such as `src-tauri`'s `TerminalService`) so
+/// `Arc<T>` automatically satisfies [`IntoTerminalRuntimeArc`] without violating orphan rules.
+pub trait AsTerminalRuntimeArc {
+    fn as_terminal_runtime_arc(
+        self: Arc<Self>,
+    ) -> Arc<ferryx_terminal_runtime::service::TerminalService>;
+}
+
+impl AsTerminalRuntimeArc for ferryx_terminal_runtime::service::TerminalService {
+    fn as_terminal_runtime_arc(
+        self: Arc<Self>,
+    ) -> Arc<ferryx_terminal_runtime::service::TerminalService> {
+        self
+    }
+}
+
 /// Conversion into `Arc<ferryx_terminal_runtime::service::TerminalService>` so `src-tauri` can
 /// pass its wrapper `Arc<crate::terminal::TerminalService>` directly to `RemoteGatewayState::new*`.
 pub trait IntoTerminalRuntimeArc {
     fn into_terminal_runtime_arc(self) -> Arc<ferryx_terminal_runtime::service::TerminalService>;
 }
 
-impl IntoTerminalRuntimeArc for Arc<ferryx_terminal_runtime::service::TerminalService> {
+impl<T: AsTerminalRuntimeArc> IntoTerminalRuntimeArc for Arc<T> {
     fn into_terminal_runtime_arc(self) -> Arc<ferryx_terminal_runtime::service::TerminalService> {
-        self
+        self.as_terminal_runtime_arc()
     }
 }
 

@@ -115,7 +115,7 @@ async fn owner_handshake<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     }
 }
 
-pub(super) async fn upgrade(
+pub(crate) async fn upgrade(
     ws: WebSocketUpgrade,
     peer: Arc<LegacyPeer>,
     id: String,

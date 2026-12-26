@@ -18,6 +18,7 @@ ferryx-foundation = { path = "../ferryx-foundation" }
 ferryx-paired-host = { path = "../ferryx-paired-host" }
 ferryx-paired-host-runtime = { path = "../ferryx-paired-host-runtime" }
 ferryx-remote-core = { path = "../ferryx-remote-core" }
+ferryx-ssh = { path = "../ferryx-ssh" }
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.23"

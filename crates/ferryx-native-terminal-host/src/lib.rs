@@ -16,6 +16,8 @@ pub use ferryx_native_terminal::{
 };
 pub use ferryx_native_vt::ScrollViewport;
 
+pub mod hyperlink;
+pub mod ipc_native_terminal;
 pub mod platform;
 pub mod surface_adapter;
 pub mod surface_host;

@@ -1,17 +1,13 @@
 //! Registers desktop app-shell callbacks into `ferryx-browser-desktop`.
 //!
-//! Bridges `DesktopNotificationActor`, `window_registry::focused_window`,
-//! `ipc::browser::{note_user_page_focused, eval_webview}`, and `ipc::browser_vault::with_store`
-//! without creating crate cycles between `ferryx` and `ferryx-browser-desktop`.
+//! Bridges `DesktopNotificationActor`, `window_registry`, `RemoteGatewayState` /
+//! `RemoteGatewayManager` reclaim, and `system_file_drop::file_drop_script` without creating
+//! crate cycles between `ferryx` and `ferryx-browser-desktop`.
 
 use std::any::Any;
-use std::sync::Once;
+use std::sync::{Arc, Once};
 
-use ferryx_browser::browser::vault::VaultItemSummary;
-use ferryx_browser::browser::{BrowserError, BrowserManager};
-use ferryx_browser_desktop::hooks::{BoxFuture, BrowserApprovalAlert, DesktopHooks};
-use ferryx_foundation::ipc_error::IpcError;
-use zeroize::Zeroizing;
+use ferryx_browser_desktop::hooks::{BrowserApprovalAlert, DesktopHooks, GatewayReclaimOutcome};
 
 fn sync_approvals_for<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
@@ -35,48 +31,51 @@ fn sync_approvals_for<R: tauri::Runtime>(
     }
 }
 
-fn vault_matches_for<R: tauri::Runtime>(
-    app: tauri::AppHandle<R>,
-    url: String,
-) -> BoxFuture<'static, Result<Vec<VaultItemSummary>, IpcError>> {
-    Box::pin(async move {
-        crate::ipc::browser_vault::with_store(&app, move |store, _| Ok(store.matches(&url))).await
-    })
-}
-
-fn vault_request_fill_lease_for<R: tauri::Runtime>(
-    app: tauri::AppHandle<R>,
-    item_id: String,
+fn submit_page_notification_for<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
     origin: String,
-    principal: String,
-) -> BoxFuture<'static, Result<String, IpcError>> {
-    Box::pin(async move {
-        crate::ipc::browser_vault::with_store(&app, move |store, _| {
-            store.request_fill_lease(&item_id, &origin, &principal)
-        })
-        .await
-    })
+    title: String,
+    body: String,
+) {
+    if let Some(actor) =
+        tauri::Manager::try_state::<crate::notification::DesktopNotificationActor>(app)
+    {
+        actor.submit_browser_page(origin, None, title, body);
+    } else {
+        tracing::debug!("page notification dropped: DesktopNotificationActor unavailable");
+    }
 }
 
-fn vault_fill_script_for<R: tauri::Runtime>(
-    app: tauri::AppHandle<R>,
-    item_id: String,
-    lease_id: String,
-    expected_origin: String,
-    url: String,
-) -> BoxFuture<'static, Result<Zeroizing<String>, IpcError>> {
-    Box::pin(async move {
-        crate::ipc::browser_vault::with_store(&app, move |store, _| {
-            let credential = store.leased_credential(&item_id, &lease_id, &expected_origin)?;
-            if !crate::browser::vault::credential_origin_matches(credential.origin.as_str(), &url) {
-                return Err(crate::browser::vault::VaultError::InvalidArgument(
-                    "credential origin changed".into(),
-                ));
-            }
-            crate::browser::vault::fill_for_page(&credential, &url)
-        })
-        .await
-    })
+fn reclaim_remote_gateway_for<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Option<GatewayReclaimOutcome> {
+    if let Some(state) =
+        tauri::Manager::try_state::<Arc<crate::remote::state::RemoteGatewayState>>(app)
+    {
+        let lease = state.admission_controller.reclaim_desktop();
+        let sharing = state.admission_controller.sharing_registry().current();
+        return Some(GatewayReclaimOutcome {
+            lease_epoch: lease.map(|l| l.lease_epoch).unwrap_or(1),
+            sharing_state: Some(
+                crate::browser::remote_bridge_protocol::BrowserSharingState::from(&sharing),
+            ),
+        });
+    }
+    if let Some(mgr) =
+        tauri::Manager::try_state::<Arc<crate::ipc::remote::RemoteGatewayManager>>(app)
+    {
+        if let Some(state) = mgr.state() {
+            let lease = state.admission_controller.reclaim_desktop();
+            let sharing = state.admission_controller.sharing_registry().current();
+            return Some(GatewayReclaimOutcome {
+                lease_epoch: lease.map(|l| l.lease_epoch).unwrap_or(1),
+                sharing_state: Some(
+                    crate::browser::remote_bridge_protocol::BrowserSharingState::from(&sharing),
+                ),
+            });
+        }
+    }
+    None
 }
 
 struct FerryxDesktopHooks;
@@ -93,6 +92,23 @@ impl DesktopHooks for FerryxDesktopHooks {
         }
     }
 
+    fn submit_browser_page_notification(
+        &self,
+        app_any: &dyn Any,
+        origin: String,
+        title: String,
+        body: String,
+    ) {
+        if let Some(app) = app_any.downcast_ref::<tauri::AppHandle<tauri::Wry>>() {
+            submit_page_notification_for(app, origin, title, body);
+            return;
+        }
+        #[cfg(test)]
+        if let Some(app) = app_any.downcast_ref::<tauri::AppHandle<tauri::test::MockRuntime>>() {
+            submit_page_notification_for(app, origin, title, body);
+        }
+    }
+
     fn focused_window_label(&self, app_any: &dyn Any) -> Option<String> {
         if let Some(app) = app_any.downcast_ref::<tauri::AppHandle<tauri::Wry>>() {
             return crate::window_registry::focused_window(app)
@@ -106,106 +122,54 @@ impl DesktopHooks for FerryxDesktopHooks {
         None
     }
 
-    fn note_user_page_focused(
-        &self,
-        app_any: &dyn Any,
-        manager: &BrowserManager,
-        window_label: Option<&str>,
-        browser_id: &str,
-    ) {
+    fn window_for_session_label(&self, app_any: &dyn Any, session_id: &str) -> Option<String> {
         if let Some(app) = app_any.downcast_ref::<tauri::AppHandle<tauri::Wry>>() {
-            crate::ipc::browser::note_user_page_focused(app, manager, window_label, browser_id);
+            return crate::window_registry::window_for_session(app, session_id)
+                .map(|window| window.label().to_string());
+        }
+        #[cfg(test)]
+        if let Some(app) = app_any.downcast_ref::<tauri::AppHandle<tauri::test::MockRuntime>>() {
+            return crate::window_registry::window_for_session(app, session_id)
+                .map(|window| window.label().to_string());
+        }
+        None
+    }
+
+    fn record_window_owner(&self, app_any: &dyn Any, session_id: &str, window_label: &str) {
+        if let Some(app) = app_any.downcast_ref::<tauri::AppHandle<tauri::Wry>>() {
+            crate::window_registry::record_owner(app, session_id, window_label);
             return;
         }
         #[cfg(test)]
         if let Some(app) = app_any.downcast_ref::<tauri::AppHandle<tauri::test::MockRuntime>>() {
-            crate::ipc::browser::note_user_page_focused(app, manager, window_label, browser_id);
+            crate::window_registry::record_owner(app, session_id, window_label);
         }
     }
 
-    fn eval_webview(
-        &self,
-        webview_any: Box<dyn Any + Send>,
-        script: String,
-    ) -> Option<BoxFuture<'static, Result<String, BrowserError>>> {
-        match webview_any.downcast::<tauri::Webview<tauri::Wry>>() {
-            Ok(webview) => Some(Box::pin(async move {
-                crate::ipc::browser::eval_webview(*webview, script).await
-            })),
-            Err(other) => {
-                #[cfg(test)]
-                if let Ok(webview) = other.downcast::<tauri::Webview<tauri::test::MockRuntime>>() {
-                    return Some(Box::pin(async move {
-                        crate::ipc::browser::eval_webview(*webview, script).await
-                    }));
-                }
-                #[cfg(not(test))]
-                let _ = other;
-                None
-            }
+    fn release_window_owner(&self, app_any: &dyn Any, session_id: &str) {
+        if let Some(app) = app_any.downcast_ref::<tauri::AppHandle<tauri::Wry>>() {
+            crate::window_registry::release_owner(app, session_id);
+            return;
+        }
+        #[cfg(test)]
+        if let Some(app) = app_any.downcast_ref::<tauri::AppHandle<tauri::test::MockRuntime>>() {
+            crate::window_registry::release_owner(app, session_id);
         }
     }
 
-    fn vault_matches(
-        &self,
-        app_any: Box<dyn Any + Send>,
-        url: String,
-    ) -> BoxFuture<'static, Result<Vec<VaultItemSummary>, IpcError>> {
-        match app_any.downcast::<tauri::AppHandle<tauri::Wry>>() {
-            Ok(app) => vault_matches_for(*app, url),
-            Err(other) => {
-                #[cfg(test)]
-                if let Ok(app) = other.downcast::<tauri::AppHandle<tauri::test::MockRuntime>>() {
-                    return vault_matches_for(*app, url);
-                }
-                #[cfg(not(test))]
-                let _ = other;
-                Box::pin(async { Err(IpcError::internal("unsupported desktop runtime")) })
-            }
+    fn reclaim_remote_gateway(&self, app_any: &dyn Any) -> Option<GatewayReclaimOutcome> {
+        if let Some(app) = app_any.downcast_ref::<tauri::AppHandle<tauri::Wry>>() {
+            return reclaim_remote_gateway_for(app);
         }
+        #[cfg(test)]
+        if let Some(app) = app_any.downcast_ref::<tauri::AppHandle<tauri::test::MockRuntime>>() {
+            return reclaim_remote_gateway_for(app);
+        }
+        None
     }
 
-    fn vault_request_fill_lease(
-        &self,
-        app_any: Box<dyn Any + Send>,
-        item_id: String,
-        origin: String,
-        principal: String,
-    ) -> BoxFuture<'static, Result<String, IpcError>> {
-        match app_any.downcast::<tauri::AppHandle<tauri::Wry>>() {
-            Ok(app) => vault_request_fill_lease_for(*app, item_id, origin, principal),
-            Err(other) => {
-                #[cfg(test)]
-                if let Ok(app) = other.downcast::<tauri::AppHandle<tauri::test::MockRuntime>>() {
-                    return vault_request_fill_lease_for(*app, item_id, origin, principal);
-                }
-                #[cfg(not(test))]
-                let _ = other;
-                Box::pin(async { Err(IpcError::internal("unsupported desktop runtime")) })
-            }
-        }
-    }
-
-    fn vault_fill_script(
-        &self,
-        app_any: Box<dyn Any + Send>,
-        item_id: String,
-        lease_id: String,
-        expected_origin: String,
-        url: String,
-    ) -> BoxFuture<'static, Result<Zeroizing<String>, IpcError>> {
-        match app_any.downcast::<tauri::AppHandle<tauri::Wry>>() {
-            Ok(app) => vault_fill_script_for(*app, item_id, lease_id, expected_origin, url),
-            Err(other) => {
-                #[cfg(test)]
-                if let Ok(app) = other.downcast::<tauri::AppHandle<tauri::test::MockRuntime>>() {
-                    return vault_fill_script_for(*app, item_id, lease_id, expected_origin, url);
-                }
-                #[cfg(not(test))]
-                let _ = other;
-                Box::pin(async { Err(IpcError::internal("unsupported desktop runtime")) })
-            }
-        }
+    fn file_drop_script(&self, paths: &[String], point: (f64, f64)) -> String {
+        crate::system_file_drop::file_drop_script(paths, point)
     }
 }
 

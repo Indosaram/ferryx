@@ -13,6 +13,7 @@ pub mod attach;
 pub mod client;
 pub mod client_error_map;
 pub mod daemon_route;
+pub mod dag_watch;
 pub mod direct_autotrust;
 pub mod direct_client;
 pub mod direct_trust;

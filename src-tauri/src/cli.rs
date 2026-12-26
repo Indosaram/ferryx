@@ -22,15 +22,9 @@ pub mod join_link;
 pub mod notify_diag;
 pub mod run_window;
 #[cfg(feature = "hub")]
-pub mod supervisor_bots;
-#[cfg(feature = "hub")]
-pub mod supervisor_dispatch;
-#[cfg(feature = "hub")]
-pub mod supervisor_engine;
-#[cfg(feature = "hub")]
-pub mod supervisor_goal;
-#[cfg(feature = "hub")]
-pub mod supervisor_request;
+pub use ferryx_hub_runtime::cli::{
+    supervisor_bots, supervisor_dispatch, supervisor_engine, supervisor_goal, supervisor_request,
+};
 pub mod theme;
 pub mod why;
 

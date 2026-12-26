@@ -510,6 +510,12 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<Response, (StatusCode, String)>>;
 }
 
+/// Implemented directly on concrete local session-service structs so `Arc<T>` satisfies
+/// [`IntoMachineDaemonBackend`] without violating Rust orphan rules.
+pub trait AsMachineDaemonBackend {
+    fn as_machine_daemon_backend(self: Arc<Self>) -> Arc<dyn MachineDaemonBackend>;
+}
+
 /// Conversion into `Arc<dyn MachineDaemonBackend>` so `src-tauri` can pass
 /// `Arc<DaemonSessionService>` directly to `RemoteGatewayState::with_machine_services`.
 pub trait IntoMachineDaemonBackend {
@@ -519,6 +525,12 @@ pub trait IntoMachineDaemonBackend {
 impl IntoMachineDaemonBackend for Arc<dyn MachineDaemonBackend> {
     fn into_machine_daemon_backend(self) -> Arc<dyn MachineDaemonBackend> {
         self
+    }
+}
+
+impl<T: AsMachineDaemonBackend> IntoMachineDaemonBackend for Arc<T> {
+    fn into_machine_daemon_backend(self) -> Arc<dyn MachineDaemonBackend> {
+        self.as_machine_daemon_backend()
     }
 }
 

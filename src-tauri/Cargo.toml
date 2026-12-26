@@ -63,11 +63,11 @@ default = ["desktop", "hub", "mail", "calendar", "cloud-host", "hub-slack", "hub
 # (`ferryx-cli-linux-amd64-headless`, `ferryx-cli-linux-arm64`) build with `--no-default-features`.
 cli-full = ["hub", "mail", "calendar", "cloud-host"]
 # Supervisor hub daemon, MCP server, chat, memory sync, and checkpoint move.
-hub = ["dep:ferryx-hub", "calendar", "ferryx-agent-accounts/hub"]
+hub = ["dep:ferryx-hub", "dep:ferryx-hub-runtime", "calendar", "ferryx-agent-accounts/hub"]
 # Local encrypted mail store, IMAP/SMTP sync, and mail CLI/API.
-mail = ["dep:ferryx-mail"]
+mail = ["dep:ferryx-mail", "ferryx-hub-runtime?/mail"]
 # Calendar registry and CLI.
-calendar = ["dep:ferryx-calendar"]
+calendar = ["dep:ferryx-calendar", "ferryx-hub-runtime?/calendar"]
 # Cloud sandbox orchestrator (`ferryx-cli cloud`).
 cloud-host = ["dep:ferryx-cloud-host"]
 # The Tauri GUI stack: tauri and its plugins, rodio playback, and on Linux GTK, WebKitGTK and
@@ -117,6 +117,7 @@ local-split-qa = [
     "ferryx-ssh/local-split-qa",
     "ferryx-terminal-runtime/local-split-qa",
     "ferryx-remote-gateway/local-split-qa",
+    "ferryx-hub-runtime?/local-split-qa",
     "ferryx-native-terminal?/local-split-qa",
     "ferryx-native-terminal-host?/local-split-qa",
 ]
@@ -144,13 +145,13 @@ native-terminal = [
 ]
 # Hub connectors. Cargo cannot scope default features to macOS, so every OS build
 # includes them. They stay idle until a token or speech key is present.
-hub-slack = ["hub", "ferryx-hub/hub-slack"]
-hub-discord = ["hub", "ferryx-hub/hub-discord"]
-hub-voice = ["hub", "ferryx-hub/hub-voice"]
+hub-slack = ["hub", "ferryx-hub/hub-slack", "ferryx-hub-runtime?/hub-slack"]
+hub-discord = ["hub", "ferryx-hub/hub-discord", "ferryx-hub-runtime?/hub-discord"]
+hub-voice = ["hub", "ferryx-hub/hub-voice", "ferryx-hub-runtime?/hub-voice"]
 # Telegram long polling: idle until a bot token and the owner's numeric user id are set.
-hub-telegram = ["hub", "ferryx-hub/hub-telegram"]
+hub-telegram = ["hub", "ferryx-hub/hub-telegram", "ferryx-hub-runtime?/hub-telegram"]
 # External MCP HTTP client (SSRF-pinned discovery and tool execution).
-hub-mcp-client = ["hub", "ferryx-hub/hub-mcp-client"]
+hub-mcp-client = ["hub", "ferryx-hub/hub-mcp-client", "ferryx-hub-runtime?/hub-mcp-client"]
 # Remote desktop (ferryx-rd engine): the daemon-owned host, the gateway RD routes and the GUI
 # client. Enabled by default in both desktop `ferryx` and `ferryx-cli` daemon builds. Thin
 # headless CLI builds (`--no-default-features`) leave it out. Viewer audio (`ferryx-rd-render`,
@@ -193,6 +194,7 @@ ferryx-remote-relay-client = { path = "../crates/ferryx-remote-relay-client" }
 ferryx-remote-direct = { path = "../crates/ferryx-remote-direct" }
 ferryx-remote-ssh-server = { path = "../crates/ferryx-remote-ssh-server" }
 ferryx-remote-gateway = { path = "../crates/ferryx-remote-gateway" }
+ferryx-hub-runtime = { path = "../crates/ferryx-hub-runtime", optional = true }
 ferryx-remote-core = { path = "../crates/ferryx-remote-core" }
 ferryx-foundation = { path = "../crates/ferryx-foundation" }
 ferryx-notify = { path = "../crates/ferryx-notify" }
@@ -523,6 +525,7 @@ ferryx-remote-rd-gateway = { path = "../crates/ferryx-remote-rd-gateway", featur
 ferryx-remote-relay-client = { path = "../crates/ferryx-remote-relay-client", features = ["test-support"] }
 ferryx-remote-direct = { path = "../crates/ferryx-remote-direct", features = ["test-support"] }
 ferryx-remote-gateway = { path = "../crates/ferryx-remote-gateway", features = ["test-support"] }
+ferryx-hub-runtime = { path = "../crates/ferryx-hub-runtime", features = ["test-support"] }
 # Tests need the scripted OS-presence implementation without turning it on in production.
 keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74", features = ["scripted-presence"] }
 proptest = "1"
@@ -725,4 +728,7 @@ debug = "line-tables-only"
 debug = "line-tables-only"
 
 [profile.dev.package.ferryx-remote-gateway]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-hub-runtime]
 debug = "line-tables-only"

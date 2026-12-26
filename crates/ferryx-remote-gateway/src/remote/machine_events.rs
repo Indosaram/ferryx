@@ -15,7 +15,7 @@ pub struct MachineEvents {
     pub owner_streams: tokio::sync::watch::Sender<usize>,
     socket_slots: tokio::sync::Semaphore,
     /// Retained by refresh workers after socket cancellation until native watches drain.
-    watch_slots: Arc<tokio::sync::Semaphore>,
+    pub watch_slots: Arc<tokio::sync::Semaphore>,
     /// Set once a daemon hand-over commits: every open events socket closes, so its subscriber
     /// reconnects to the successor instead of staying on this draining daemon.
     retired: tokio::sync::watch::Sender<bool>,
