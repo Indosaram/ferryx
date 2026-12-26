@@ -270,19 +270,35 @@ fx_checkout_packages() {
 
 # Files under target $1 that belong to the fingerprints of the packages in root $2 (debug, release
 # and --target profiles, both build-dir layouts), narrowed by the remaining find arguments.
+# Globs each package's own directories directly so find never walks thousands of third-party crates.
 fx_checkout_fingerprints() {
-  local tdir="$1" root="$2" name d
+  local tdir="$1" root="$2" name d p
   shift 2
-  local -a dirs=() match=()
-  for d in "$tdir"/*/.fingerprint "$tdir"/*/*/.fingerprint "$tdir"/*/build "$tdir"/*/*/build; do
-    [ -d "$d" ] && dirs+=("$d")
+  local -a names=() pkg_dirs=()
+  while IFS= read -r name; do
+    [ -n "$name" ] && names+=("$name")
+  done <<EOF
+$(fx_checkout_packages "$root")
+EOF
+  [ ${#names[@]} -gt 0 ] || return 0
+  for d in "$tdir"/*/.fingerprint "$tdir"/*/*/.fingerprint; do
+    [ -d "$d" ] || continue
+    for name in "${names[@]}"; do
+      for p in "$d/$name"-????????????????; do
+        [ -d "$p" ] && pkg_dirs+=("$p")
+      done
+    done
   done
-  for name in $(fx_checkout_packages "$root"); do
-    [ ${#match[@]} -eq 0 ] || match+=(-o)
-    match+=(-path "*/.fingerprint/$name-????????????????/*" -o -path "*/build/$name/????????????????/*")
+  for d in "$tdir"/*/build "$tdir"/*/*/build; do
+    [ -d "$d" ] || continue
+    for name in "${names[@]}"; do
+      for p in "$d/$name"/????????????????; do
+        [ -d "$p" ] && pkg_dirs+=("$p")
+      done
+    done
   done
-  [ ${#dirs[@]} -gt 0 ] && [ ${#match[@]} -gt 0 ] || return 0
-  find "${dirs[@]}" -type f \( "${match[@]}" \) "$@" 2>/dev/null
+  [ ${#pkg_dirs[@]} -gt 0 ] || return 0
+  find "${pkg_dirs[@]}" -type f "$@" 2>/dev/null
 }
 
 # True when marker $2 (in target $1) names root $3 and nothing has written those packages since:
@@ -434,41 +450,14 @@ fx_fresh_cargo() {
     }
   fi
   # This run also builds packages recorded by this checkout's other workspaces (path dependencies);
-  # records that are trustworthy now stay so after it. Pre-filter in one find pass against the
-  # oldest candidate marker so 48 split crates do not trigger 48 separate fingerprint scans.
-  local m other oldest_m=""
-  local -a cand_siblings=() cand_roots=() siblings=()
+  # records that are trustworthy now stay so after it.
+  local m other
+  local -a siblings=()
   for m in "$tdir"/.fx-checkout.*; do
     [ -f "$m" ] && [ "$m" != "$marker" ] || continue
     other=$(cat "$m")
-    case "$other" in
-      "$repo"|"$repo"/*)
-        cand_siblings+=("$m")
-        cand_roots+=("$other")
-        if [ -z "$oldest_m" ] || [ "$m" -ot "$oldest_m" ]; then
-          oldest_m="$m"
-        fi
-        ;;
-    esac
+    case "$other" in "$repo"|"$repo"/*) fx_checkout_trusted "$tdir" "$m" "$other" && siblings+=("$m") ;; esac
   done
-  if [ ${#cand_siblings[@]} -gt 0 ]; then
-    local -a fp_dirs=()
-    local fp_d
-    for fp_d in "$tdir"/*/.fingerprint "$tdir"/*/*/.fingerprint "$tdir"/*/build "$tdir"/*/*/build; do
-      [ -d "$fp_d" ] && fp_dirs+=("$fp_d")
-    done
-    if [ ${#fp_dirs[@]} -eq 0 ] || [ -z "$(find "${fp_dirs[@]}" -type f -newer "$oldest_m" -print 2>/dev/null | head -n 1)" ]; then
-      siblings=("${cand_siblings[@]}")
-    else
-      local si=0
-      while [ "$si" -lt "${#cand_siblings[@]}" ]; do
-        if fx_checkout_trusted "$tdir" "${cand_siblings[$si]}" "${cand_roots[$si]}"; then
-          siblings+=("${cand_siblings[$si]}")
-        fi
-        si=$((si + 1))
-      done
-    fi
-  fi
   FERRYX_CHECKOUT_HELD="${FERRYX_CHECKOUT_HELD:-}:$marker=$root" "$real" "$@" || rc=$?
   if [ "$rc" -lt 128 ]; then
     mkdir -p "$tdir" && printf '%s\n' "$root" >"$marker"

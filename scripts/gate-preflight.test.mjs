@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 
 // A gate runs this suite with the wrapper's own variables and exported function set.
 for (const key of Object.keys(process.env)) {
-  if (/^(FERRYX_(NO_PREFLIGHT|PREFLIGHT|CHECKOUT|SCCACHE|BATCH|SPLIT)|BASH_FUNC_cargo)/.test(key)) delete process.env[key];
+  if (/^(FERRYX_(NO_PREFLIGHT|PREFLIGHT|CHECKOUT|SCCACHE|BATCH|SPLIT|SHARED_TARGET)|CARGO_(BUILD_)?TARGET_DIR|BASH_FUNC_cargo)/.test(key)) delete process.env[key];
 }
 
 const SCRIPTS = import.meta.dir;
@@ -288,10 +288,13 @@ bash -l -s
   chmodSync(join(bin, "ssh"), 0o755);
 
   const log2 = join(root, "cargo2.calls");
+  const fakeHome = join(root, "home");
+  mkdirSync(fakeHome, { recursive: true });
   const r2 = await runBash(
     `"${join(scriptsDir, "build-remote.sh")}" --no-preflight optout -- cargo test --manifest-path "${join(repo, "src-tauri/Cargo.toml")}" --lib`,
     repo,
     {
+      HOME: fakeHome,
       PATH: `${bin}:${process.env.PATH}`,
       FERRYX_BUILD_LOCKDIR: lockDir,
       FERRYX_BUILD_HOSTS_FILE: roster,

@@ -672,12 +672,14 @@ test("the final line of a run with a known failure is never a plain PASS", () =>
 });
 
 test("hostScript skips the ui build for pure crate, fmt, and policy batches and keeps it for src-tauri and shards", () => {
+  // Check the script body after the inlined batch-setup.sh helper definitions.
+  const body = script => script.split('git -C "$c" worktree add').at(-1);
   const crateOnly = hostScript({ sha: SHA, slug: "s", deadline: 60, jobs: [{ id: "ferryx-daemon", group: "crates", cmd: "true" }, { id: "fmt", group: "fmt", cmd: "true" }] });
-  expect(crateOnly).not.toContain("bun run --cwd ui build");
+  expect(body(crateOnly)).not.toContain("bun run --cwd ui build");
   const withCheck = hostScript({ sha: SHA, slug: "s", deadline: 60, jobs: [{ id: "check", group: "check", cmd: "true" }] });
-  expect(withCheck).toContain("bun run --cwd ui build");
+  expect(body(withCheck)).toContain("bun run --cwd ui build");
   const shards = hostScript({ sha: SHA, slug: "s", deadline: 60, shards: 4, index: [0] });
-  expect(shards).toContain("bun run --cwd ui build");
+  expect(body(shards)).toContain("bun run --cwd ui build");
 });
 
 test("SECONDS covers every split crate in crates/split-crates.txt for tight GHA runner packing", () => {
