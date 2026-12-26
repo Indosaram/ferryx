@@ -9,7 +9,9 @@ use crate::paired_lane::PAIRED_HOST_UNREACHABLE;
 use crate::supervisor::admission::{self, AdmissionError, SubmitOutcome};
 use crate::supervisor::backlog::{self, BacklogItem, GoalEndState};
 use crate::supervisor::receipts::PAIRED_SETTLE_UNOBSERVED;
-use crate::supervisor::system_work::SYSTEM_TURNS;
+use crate::supervisor::memory_import::looks_like_secret;
+use crate::supervisor::system_work::{SYSTEM_CHANNEL, SYSTEM_TURNS};
+use crate::supervisor::transcript::{self, Role};
 use crate::supervisor::{
     delivery_report, goal_delivery, goal_of, launch_retry_pending, owner_commands, request,
     RunState, SupervisorError, SupervisorRuntime,
@@ -29,9 +31,19 @@ pub async fn tick(pool: &SqlitePool, rt: &SupervisorRuntime) -> Result<(), Super
         return Ok(());
     }
 
+    cancel_orphaned_goals(pool, rt).await?;
     let mut attempted = HashSet::new();
     settle_and_recover(pool, rt, &mut attempted).await?;
+    start_queued(pool, rt, &mut attempted).await?;
+    // After every move to `question`, including one an earlier process did not get to tell.
+    announce_questions(pool).await
+}
 
+async fn start_queued(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+    attempted: &mut HashSet<String>,
+) -> Result<(), SupervisorError> {
     if backlog::start_block_reason(pool).await?.is_some() {
         return Ok(());
     }
@@ -67,6 +79,69 @@ pub async fn tick(pool: &SqlitePool, rt: &SupervisorRuntime) -> Result<(), Super
     Ok(())
 }
 
+/// Cancels the goal of a cancelled item: the owner's cancel won against the admission of its
+/// last start, whether or not this process saw that happen.
+async fn cancel_orphaned_goals(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+) -> Result<(), SupervisorError> {
+    let orphans: Vec<String> = sqlx::query_scalar(
+        "SELECT g.goal_id FROM supervisor_backlog b
+           JOIN supervisor_requests r
+             ON r.source_message_id = ? || b.item_id || ':' || b.start_no
+           JOIN supervisor_goals g ON g.goal_id = r.goal_id
+          WHERE b.state = 'cancelled' AND g.run_state NOT IN ('completed', 'cancelled')",
+    )
+    .bind(format!("{SYSTEM_CHANNEL}:backlog:"))
+    .fetch_all(pool)
+    .await?;
+    let control = owner_commands::agent_control();
+    for goal_id in orphans {
+        let Some(goal) = goal_of(pool, &goal_id).await? else {
+            continue;
+        };
+        if let Err(error) = request::cancel_goal(
+            pool,
+            rt,
+            &goal,
+            goal.revision,
+            "backlog item cancelled",
+            control.as_ref(),
+        )
+        .await
+        {
+            tracing::warn!(%error, %goal_id, "the goal of a cancelled backlog item was not cancelled");
+        }
+    }
+    Ok(())
+}
+
+/// Tells the owner, in the app transcript, about each item waiting on his answer. The request id
+/// carries the item and its start number, so it is said once, also across restarts.
+async fn announce_questions(pool: &SqlitePool) -> Result<(), SupervisorError> {
+    for item in backlog::list(pool, false).await? {
+        if item.state != backlog::State::Question {
+            continue;
+        }
+        let title = &item.title;
+        let reason = item.reason.as_deref().unwrap_or_default();
+        let body = crate::locale::text(
+            &format!("백로그 확인 필요: {title}\n이유: {reason}\n답을 말씀해 주시면 다시 대기열에 넣고, 그만두려면 이 항목을 취소해 달라고 해 주세요."),
+            &format!("Backlog item needs your answer: {title}\nReason: {reason}\nReply with the answer to queue it again, or ask me to cancel the item."),
+        );
+        let body = body
+            .lines()
+            .filter(|line| !looks_like_secret(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let key = format!("backlog-question:{}:{}", item.item_id, item.start_no);
+        transcript::append(pool, Role::Supervisor, &body, &[], &key, transcript::now_ms())
+            .await
+            .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
+    }
+    Ok(())
+}
+
 async fn settle_and_recover(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,
@@ -76,6 +151,20 @@ async fn settle_and_recover(
     for item in started {
         let Some(goal_id) = item.goal_id.as_deref() else {
             attempted.insert(item.item_id.clone());
+            // While starts are blocked, only a goal already admitted for this start is linked.
+            // The item stays `started` with no goal, and a later pass starts it.
+            if backlog::start_block_reason(pool).await?.is_some() {
+                let admitted: Option<String> = sqlx::query_scalar(
+                    "SELECT goal_id FROM supervisor_requests WHERE source_message_id = ? LIMIT 1",
+                )
+                .bind(backlog::system_source_message_id(&item.item_id, item.start_no))
+                .fetch_optional(pool)
+                .await?;
+                if let Some(goal_id) = admitted {
+                    backlog::set_goal_id(pool, &item.item_id, &goal_id).await?;
+                }
+                continue;
+            }
             if let Err(error) = submit_claimed(pool, rt, &item).await {
                 tracing::warn!(%error, item_id = %item.item_id, "backlog crash recovery failed");
             }
@@ -213,12 +302,11 @@ async fn submit_claimed(
     let goal_id = Uuid::new_v4();
     match admission::submit_hub_work(pool, rt, &actor, &item.work, goal_id, None).await {
         Ok(SubmitOutcome::Admitted(work)) => {
-            backlog::set_goal_id(pool, &item.item_id, &work.receipt.goal_id).await?;
+            link_goal(pool, rt, &item.item_id, &work.receipt.goal_id).await?;
             Ok(false)
         }
         Ok(SubmitOutcome::AwaitingOwner(work)) => {
-            backlog::set_goal_id(pool, &item.item_id, &work.receipt.goal_id).await?;
-            Ok(true)
+            link_goal(pool, rt, &item.item_id, &work.receipt.goal_id).await
         }
         Ok(SubmitOutcome::Conversational { reason })
         | Ok(SubmitOutcome::NeedsChoice { detail: reason, .. }) => {
@@ -241,6 +329,21 @@ async fn submit_claimed(
         }
         Err(AdmissionError::Store(error)) => Err(error),
     }
+}
+
+/// Records the goal just admitted for an item, or cancels it when the item was cancelled while
+/// admission ran. Returns whether it was recorded.
+async fn link_goal(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+    item_id: &str,
+    goal_id: &str,
+) -> Result<bool, SupervisorError> {
+    let linked = backlog::set_goal_id(pool, item_id, goal_id).await?;
+    if !linked {
+        cancel_orphaned_goals(pool, rt).await?;
+    }
+    Ok(linked)
 }
 
 #[cfg(test)]
@@ -618,7 +721,7 @@ mod tests {
                 engine_corrects: true,
                 call: crate::supervisor::work_call::WorkToolCall::BacklogAdd {
                     title: title.into(),
-                    requirements: vec!["Tests pass | check: cargo test".into()],
+                    requirements: vec![r#"Tests pass | check: command ["cargo","test"]"#.into()],
                     project: None,
                     cwd: None,
                     checks: Vec::new(),
@@ -636,7 +739,7 @@ mod tests {
             engine_corrects: true,
             call: crate::supervisor::work_call::WorkToolCall::BacklogAdd {
                 title: "one".into(),
-                requirements: vec!["Tests pass | check: cargo test".into()],
+                requirements: vec![r#"Tests pass | check: command ["cargo","test"]"#.into()],
                 project: None,
                 cwd: None,
                 checks: Vec::new(),
@@ -667,7 +770,7 @@ mod tests {
                 engine_corrects: true,
                 call: crate::supervisor::work_call::WorkToolCall::BacklogAdd {
                     title: "readme fix".into(),
-                    requirements: vec!["Tests pass | check: cargo test".into()],
+                    requirements: vec![r#"Tests pass | check: command ["cargo","test"]"#.into()],
                     project: Some(project.into()),
                     cwd: None,
                     checks: Vec::new(),
@@ -730,7 +833,7 @@ mod tests {
             engine_corrects: true,
             call: crate::supervisor::work_call::WorkToolCall::BacklogAdd {
                 title: "tainted".into(),
-                requirements: vec!["Tests pass | check: cargo test".into()],
+                requirements: vec![r#"Tests pass | check: command ["cargo","test"]"#.into()],
                 project: None,
                 cwd: None,
                 checks: Vec::new(),
@@ -753,6 +856,76 @@ mod tests {
             },
         };
         assert!(tools.handle(upd_req).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn blocked_recovery_admits_nothing_until_resume() {
+        let (pool, _) = owner_pool().await;
+        let rt = SupervisorRuntime::new();
+        let item = backlog::add(&pool, &sample_work("paused-crash"), 0, Some("m13:c1"))
+            .await
+            .unwrap();
+        backlog::claim(&pool, &item.item_id).await.unwrap().unwrap();
+        backlog::set_paused(&pool, true).await.unwrap();
+
+        tick(&pool, &rt).await.unwrap();
+        let held = backlog::get(&pool, &item.item_id).await.unwrap().unwrap();
+        assert_eq!(held.state, backlog::State::Started);
+        assert!(held.goal_id.is_none());
+        let goals: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_goals")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(goals, 0);
+
+        backlog::set_paused(&pool, false).await.unwrap();
+        tick(&pool, &rt).await.unwrap();
+        let resumed = backlog::get(&pool, &item.item_id).await.unwrap().unwrap();
+        assert!(resumed.goal_id.is_some());
+    }
+
+    #[tokio::test]
+    async fn item_cancelled_during_admission_leaves_no_live_goal() {
+        let (pool, _) = owner_pool().await;
+        let rt = SupervisorRuntime::new();
+        let item = backlog::add(&pool, &sample_work("cancel-race"), 0, Some("m14:c1"))
+            .await
+            .unwrap();
+        let claimed = backlog::claim(&pool, &item.item_id).await.unwrap().unwrap();
+        backlog::cancel(&pool, &item.item_id, Some("stop")).await.unwrap();
+
+        submit_claimed(&pool, &rt, &claimed).await.unwrap();
+
+        let states: Vec<String> = sqlx::query_scalar("SELECT run_state FROM supervisor_goals")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(states, vec!["cancelled".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn item_that_becomes_a_question_is_told_once() {
+        let (pool, _) = owner_pool().await;
+        let rt = SupervisorRuntime::new();
+        let item = backlog::add(&pool, &sample_work("ask-me"), 0, Some("m15:c1"))
+            .await
+            .unwrap();
+        for reason in ["first refusal", "several hosts; pick one"] {
+            backlog::claim(&pool, &item.item_id).await.unwrap().unwrap();
+            backlog::fail_unadmitted(&pool, &item.item_id, reason)
+                .await
+                .unwrap();
+        }
+
+        tick(&pool, &rt).await.unwrap();
+        tick(&pool, &SupervisorRuntime::new()).await.unwrap();
+
+        let told: Vec<String> = sqlx::query_scalar("SELECT text FROM supervisor_app_transcript")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("ask-me") && told[0].contains("pick one"), "{told:?}");
     }
 
     #[tokio::test]

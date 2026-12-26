@@ -460,7 +460,10 @@ async fn one_broken_repository_does_not_block_another() {
 
 #[tokio::test]
 async fn a_dirty_delivered_tree_is_kept_and_named() {
-    let (split, tree, _) = ready(Mode::Local).await;
+    let (split, tree, head) = ready(Mode::Local).await;
+    // Written after the review, so only cleanup meets it.
+    set_row(&split, "landing", &head).await;
+    receipt(&split, &head).await;
     std::fs::write(tree.join("notes.txt"), "mine\n").unwrap();
 
     let host = Arc::new(PassingReviewer::default());
@@ -471,6 +474,118 @@ async fn a_dirty_delivered_tree_is_kept_and_named() {
     assert_eq!(stored.reason_code.as_deref(), Some("worktree_kept"));
     assert!(stored.reason.unwrap().contains("notes.txt"));
     assert!(tree.join("notes.txt").exists());
+}
+
+#[tokio::test]
+async fn a_hub_that_loses_the_lease_during_checks_does_not_land() {
+    let split = Split::new("a.txt").await;
+    let marker = split.repo.parent().unwrap().join("checked");
+    let check = serde_json::json!([{ "kind": "command", "argv": ["touch", marker] }]);
+    let goal = split.admit("slow checks", &check.to_string()).await;
+    let tree = split.tree_of(&goal).await;
+    commit(&tree, "c.txt", "goal\n");
+    rule(&split, Action::Merge, Decision::Allow).await;
+    queue(&split, &goal, Mode::Local).await;
+    let base = main_of(&split.repo);
+    let host = Arc::new(PassingReviewer::default());
+    let seen = marker.clone();
+    let gate: crate::holder::HolderGate = Arc::new(move || !seen.exists());
+    let mut held = driver(&split, &host);
+
+    crate::holder::scope(gate, held.pass(Utc::now()))
+        .await
+        .unwrap();
+
+    assert!(marker.exists(), "the checks ran");
+    let stored = row(&split, &goal).await;
+    assert_eq!((stored.state.is_open(), stored.transient_errors), (true, 0));
+    assert_eq!(main_of(&split.repo), base);
+    drive(&split, &mut held, Utc::now()).await;
+    assert_eq!(row(&split, &goal).await.state, State::Delivered);
+}
+
+#[tokio::test]
+async fn a_later_deny_stops_the_push_of_a_landed_change() {
+    let (split, _, head) = ready(Mode::LocalPush).await;
+    let origin = add_origin(&split);
+    let base = main_of(&origin);
+    set_row(&split, "landing", &head).await;
+    receipt(&split, &head).await;
+    git(&split.repo, &["merge", "-q", "--ff-only", &head]);
+    rule(&split, Action::Merge, Decision::Deny).await;
+
+    Driver::new(split.pool.clone(), Arc::clone(&split.rt), None)
+        .pass(Utc::now())
+        .await
+        .unwrap();
+
+    assert_eq!(row(&split, &split.parent).await.state, State::Declined);
+    assert_eq!(main_of(&origin), base);
+}
+
+#[tokio::test]
+async fn an_untracked_file_is_repaired_before_the_checks() {
+    let (split, tree, _) = ready(Mode::Local).await;
+    std::fs::write(tree.join("forgot.txt"), "needed\n").unwrap();
+    let base = main_of(&split.repo);
+    let host = Arc::new(PassingReviewer::default());
+
+    drive(&split, &mut driver(&split, &host), Utc::now()).await;
+
+    let stored = row(&split, &split.parent).await;
+    assert_eq!(stored.state, State::Repairing);
+    assert_eq!(stored.reason_code.as_deref(), Some("uncommitted_changes"));
+    assert!(stored.repair_body.unwrap().contains("forgot.txt"));
+    assert_eq!(main_of(&split.repo), base);
+}
+
+#[tokio::test]
+async fn an_ignored_file_keeps_the_tree_and_an_ignored_folder_does_not() {
+    for keep in [true, false] {
+        let (split, tree, _) = ready(Mode::Local).await;
+        std::fs::write(split.repo.join(".git/info/exclude"), ".env\ntarget/\n").unwrap();
+        std::fs::create_dir_all(tree.join("target")).unwrap();
+        std::fs::write(tree.join("target/out"), "built\n").unwrap();
+        if keep {
+            std::fs::write(tree.join(".env"), "SECRET=owner\n").unwrap();
+        }
+        let host = Arc::new(PassingReviewer::default());
+
+        drive(&split, &mut driver(&split, &host), Utc::now()).await;
+
+        let stored = row(&split, &split.parent).await;
+        assert_eq!(stored.state, State::Delivered);
+        assert_eq!(tree.exists(), keep);
+        if keep {
+            assert!(stored.reason.unwrap().contains(".env"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_tree_another_goal_works_inside_is_not_removed() {
+    let (split, tree, head) = ready(Mode::Local).await;
+    set_row(&split, "landing", &head).await;
+    receipt(&split, &head).await;
+    let other = split.admit("other", &check("base.txt")).await;
+    std::fs::create_dir_all(tree.join("sub")).unwrap();
+    sqlx::query(
+        "UPDATE lanes SET cwd = ?
+          WHERE key = (SELECT lane_key FROM supervisor_goals WHERE goal_id = ?)",
+    )
+    .bind(tree.join("sub").to_string_lossy().into_owned())
+    .bind(&other)
+    .execute(&split.pool)
+    .await
+    .unwrap();
+
+    Driver::new(split.pool.clone(), Arc::clone(&split.rt), None)
+        .pass(Utc::now())
+        .await
+        .unwrap();
+
+    assert_eq!(row(&split, &split.parent).await.state, State::Delivered);
+    assert!(tree.join("sub").exists());
 }
 
 #[tokio::test]

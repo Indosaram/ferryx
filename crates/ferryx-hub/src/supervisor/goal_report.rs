@@ -565,10 +565,20 @@ pub async fn report_settled(
                         );
                     }
                 }
-            } else if change.is_some() {
+            } else if change.is_some()
+                || goal.operation_grant.iter().any(|operation| {
+                    matches!(
+                        operation,
+                        super::admission::OperationClass::Edit
+                            | super::admission::OperationClass::Commit
+                    )
+                })
+            {
+                // A goal without write access changed nothing; any other may have.
                 not_run.push(crate::locale::text(
-                    "리뷰하지 않음 (이 컴퓨터에 자체 로컬 워크트리 없음)",
-                    "not reviewed (no worktree of its own on this computer)",
+                    "리뷰하지 않음 (이 컴퓨터에 자체 로컬 워크트리가 없어 변경을 확인할 수 없음)",
+                    "not reviewed (it has no worktree of its own on this computer, so its \
+                     changes cannot be checked here)",
                 ));
             }
         }

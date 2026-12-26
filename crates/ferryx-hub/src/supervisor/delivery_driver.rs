@@ -360,14 +360,24 @@ impl Driver {
             .max(std::time::Duration::from_secs(1))
     }
 
+    /// Whether nothing may move or be published now: the owner said stop, or this process no
+    /// longer holds the lease. Read before every step and again before every effect.
+    async fn halted(&self) -> Result<bool, SupervisorError> {
+        if !crate::holder::is_holder_now() {
+            return Ok(true);
+        }
+        Ok(
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM supervisor_stop)")
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
     /// Advances every open delivery until it waits for something, then removes the trees of
     /// delivered goals and tells the owner what ended. Does nothing while the hub is stopped. An
     /// error of a delivery touches its own row.
     pub async fn pass(&mut self, now: DateTime<Utc>) -> Result<(), SupervisorError> {
-        let stopped: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM supervisor_stop)")
-            .fetch_one(&self.pool)
-            .await?;
-        if stopped {
+        if self.halted().await? {
             return Ok(());
         }
         let open = goal_delivery::list_open_deliveries(&self.pool)
@@ -411,7 +421,11 @@ impl Driver {
                     break;
                 }
             }
-            let stepped = self.step(&row, now).await;
+            let stepped = match self.halted().await {
+                Ok(true) => break,
+                Ok(false) => self.step(&row, now).await,
+                Err(error) => Err(error),
+            };
             if let Err(error) = stepped {
                 let failed = self.transient(&row, "error", &error.to_string(), now).await;
                 if let Err(error) = failed {
@@ -749,14 +763,15 @@ impl Driver {
         goal: &SupervisorGoal,
         tree: &Path,
     ) -> Result<(), SupervisorError> {
-        if parts_finish::has_uncommitted_tracked_changes(&self.pool, &goal.lane_key).await? {
-            return self
-                .repair(
-                    row,
-                    "uncommitted_changes",
-                    "Commit or remove the uncommitted tracked changes in this worktree.",
-                )
-                .await;
+        // A file a check left behind shows up here the next time: one of the two repairs ignores
+        // or removes it, and a check that keeps writing it ends in `needs_owner`.
+        let dirty = parts_finish::uncommitted_files(&self.pool, &goal.lane_key).await?;
+        if !dirty.is_empty() {
+            let body = format!(
+                "Commit, delete or ignore these files in this worktree:\n{}",
+                dirty.join("\n")
+            );
+            return self.repair(row, "uncommitted_changes", &body).await;
         }
         let head = head_of(tree).await?;
         if row.checked_head.as_deref() != Some(head.as_str()) {
@@ -879,10 +894,13 @@ impl Driver {
             return self.open_pr(row, goal, tree, &head, target, now).await;
         }
 
-        if !contained(tree, &head, &local).await? {
-            if !self.may_merge(row, goal).await? {
-                return Ok(());
-            }
+        let publish = row.mode == Mode::LocalPush && !contained(tree, &head, &remote).await?;
+        let land = !contained(tree, &head, &local).await?;
+        // A push of an already landed head needs the permission as much as the landing does.
+        if (land || publish) && !self.may_merge(row, goal).await? {
+            return Ok(());
+        }
+        if land {
             let before = if ref_exists(tree, &local).await? {
                 Some(git(tree, &["rev-parse", &local]).await.map_err(storage)?)
             } else {
@@ -898,6 +916,9 @@ impl Driver {
             .bind(&row.goal_id)
             .execute(&self.pool)
             .await?;
+            if self.halted().await? {
+                return Ok(());
+            }
             match delivery_git::land_local(tree, &head, target)
                 .await
                 .map_err(storage)?
@@ -923,7 +944,10 @@ impl Driver {
             }
         }
 
-        if row.mode == Mode::LocalPush && !contained(tree, &head, &remote).await? {
+        if publish {
+            if self.halted().await? {
+                return Ok(());
+            }
             let landed = format!("local {target} moved to {head} but was not pushed");
             match delivery_git::push_target(tree, &head, target).await {
                 Ok(PushOutcome::Pushed) => {}
@@ -982,6 +1006,9 @@ impl Driver {
         .bind(&row.goal_id)
         .execute(&self.pool)
         .await?;
+        if self.halted().await? {
+            return Ok(());
+        }
         match delivery_git::push_target(tree, head, &branch)
             .await
             .map_err(storage)?
@@ -1007,12 +1034,16 @@ impl Driver {
         .bind(&goal.lane_key)
         .fetch_all(&self.pool)
         .await?;
+        let title = self.title_of(goal).await?;
+        if self.halted().await? {
+            return Ok(());
+        }
         let pr = delivery_pr::ensure_pr(
             &self.gh,
             tree,
             &branch,
             target,
-            &self.title_of(goal).await?,
+            &title,
             &requirements,
             &format!("Independent review passed at commit {head}."),
         )
@@ -1078,6 +1109,9 @@ impl Driver {
                 if self.approved_head(row, goal, tree).await?.is_none()
                     || !self.may_merge(row, goal).await?
                 {
+                    return Ok(());
+                }
+                if self.halted().await? {
                     return Ok(());
                 }
                 status = delivery_pr::merge_pr(&self.gh, tree, pr.number, head)
@@ -1420,6 +1454,9 @@ impl Driver {
             );
         }
         for (goal_id, lane_key, path, next_retry_at) in left {
+            if self.halted().await? {
+                break;
+            }
             if parse_time(next_retry_at.as_deref()).is_some_and(|at| now < at) {
                 continue;
             }
@@ -1427,7 +1464,8 @@ impl Driver {
             let canonical = tokio::fs::canonicalize(&tree)
                 .await
                 .unwrap_or_else(|_| tree.clone());
-            if in_use.contains(&canonical) {
+            // A goal may work in a folder inside the tree.
+            if in_use.iter().any(|used| used.starts_with(&canonical)) {
                 continue;
             }
             let (code, reason, next) = match worktree::remove_delivered_tree(&tree).await {
@@ -1445,7 +1483,7 @@ impl Driver {
                 Ok(dirty) => (
                     Some("worktree_kept"),
                     Some(format!(
-                        "the worktree {path} was kept; uncommitted: {}",
+                        "the worktree {path} was kept for these files: {}",
                         dirty.join(", ")
                     )),
                     None,

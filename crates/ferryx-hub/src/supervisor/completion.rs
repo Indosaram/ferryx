@@ -118,10 +118,10 @@ pub const JUDGE_UNAVAILABLE: &str = "JUDGE_UNAVAILABLE";
 pub const SUPERVISOR_DEGRADED: &str = "SUPERVISOR_DEGRADED";
 /// Skip code of a decision whose goal moved (revision or state) while it was made.
 pub const REVISION_CONFLICT: &str = "REVISION_CONFLICT";
-/// The worktree still has uncommitted tracked changes after verification.
+/// The worktree still has uncommitted or untracked files after verification.
 pub const UNCOMMITTED_CHANGES: &str = "UNCOMMITTED_CHANGES";
-/// Opens the correction sent to a goal when its worktree has uncommitted tracked changes.
-const UNCOMMITTED_CHANGES_MARKER: &str = "The worktree still has uncommitted tracked changes";
+/// Opens the correction sent to a goal when its worktree has uncommitted or untracked files.
+const UNCOMMITTED_CHANGES_MARKER: &str = "The worktree still has uncommitted changes";
 /// Skip code of a settle whose pane is not idle when it is about to be graded.
 pub const PANE_NOT_IDLE: &str = "PANE_NOT_IDLE";
 /// Skip code of a degraded goal whose judge retry is not due yet.
@@ -818,7 +818,9 @@ impl CompletionDriver {
         if !super::parts_finish::reviewable(&self.pool, goal).await? {
             return Ok(None);
         }
-        if super::parts_finish::has_uncommitted_tracked_changes(&self.pool, &goal.lane_key).await? {
+        let dirty = super::parts_finish::uncommitted_files(&self.pool, &goal.lane_key).await?;
+        if !dirty.is_empty() {
+            let dirty = dirty.join(", ");
             let sent: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM supervisor_dispatches
                   WHERE goal_id = ? AND instr(instruction, ?) > 0)",
@@ -833,16 +835,16 @@ impl CompletionDriver {
                         goal,
                         RunState::AwaitingOwner,
                         format!(
-                            "{UNCOMMITTED_CHANGES}: {UNCOMMITTED_CHANGES_MARKER}; \
-                             commit or remove them"
+                            "{UNCOMMITTED_CHANGES}: {UNCOMMITTED_CHANGES_MARKER}: {dirty}; \
+                             commit, delete or ignore them"
                         ),
                     )
                     .await?,
                 ));
             }
             let instruction = format!(
-                "{UNCOMMITTED_CHANGES_MARKER}. Commit or remove them before the change is \
-                 reviewed."
+                "{UNCOMMITTED_CHANGES_MARKER}: {dirty}. Commit them, delete them, or add them \
+                 to .gitignore before the change is reviewed."
             );
             return Ok(Some(
                 self.correct_with(goal, &instruction, Vec::new(), UNCOMMITTED_CHANGES)

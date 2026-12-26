@@ -417,8 +417,9 @@ async fn registered(repo: &Path, path: &str) -> Result<bool> {
 }
 
 /// Removes a delivered goal's worktree without `--force`, never touching the main checkout.
-/// Returns the uncommitted and untracked entries of a tree it kept for them; empty when the
-/// tree is gone, including one already removed.
+/// Returns the uncommitted, untracked and ignored files of a tree it kept for them; empty when
+/// the tree is gone, including one already removed. Wholly ignored folders are build output and
+/// go with the tree.
 pub(crate) async fn remove_delivered_tree(tree: &Path) -> Result<Vec<String>> {
     if !tokio::fs::try_exists(tree)
         .await
@@ -442,9 +443,24 @@ pub(crate) async fn remove_delivered_tree(tree: &Path) -> Result<Vec<String>> {
     if canon_tree == canon_main {
         return Ok(Vec::new());
     }
-    let dirty = git(tree, &["status", "--porcelain", "--untracked-files=all"]).await?;
-    if !dirty.is_empty() {
-        return Ok(dirty.lines().map(|line| line.trim().to_owned()).collect());
+    // `matching` lists an ignored folder as one `dir/` entry and ignored files by name.
+    let status = git(
+        tree,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignored=matching",
+        ],
+    )
+    .await?;
+    let kept: Vec<String> = status
+        .lines()
+        .filter(|line| !(line.starts_with("!!") && line.trim_end_matches('"').ends_with('/')))
+        .map(|line| line.trim().to_owned())
+        .collect();
+    if !kept.is_empty() {
+        return Ok(kept);
     }
     let tree_str = tree.to_string_lossy().into_owned();
     git(main_root, &["worktree", "remove", &tree_str]).await?;

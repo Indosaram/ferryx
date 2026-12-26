@@ -575,7 +575,9 @@ async fn unsplit_goal_with_commit_is_reviewed_and_new_commit_blocks_completion()
 
 #[tokio::test]
 async fn unsplit_goal_without_commits_starts_no_review() {
-    let split = Split::new("a.txt").await;
+    // The check holds without a commit of the goal's own: the repository already has the file.
+    let split = Split::new("base.txt").await;
+    split.parent_tree().await;
     split.settle_parent("run-1").await;
     let host = Arc::new(PassingReviewer::default());
     let answers = [ASSESS_COMPLETE, CONVERGED];
@@ -620,6 +622,30 @@ async fn paired_host_goal_completes_without_review_and_reports_not_reviewed() {
             .unwrap()
             .is_none()
     );
+    split.complete(&split.parent).await;
+    assert!(report_settled(&split.pool, &split.rt, &split.parent)
+        .await
+        .unwrap());
+    let report: String = sqlx::query_scalar("SELECT text FROM supervisor_app_transcript LIMIT 1")
+        .fetch_one(&split.pool)
+        .await
+        .unwrap();
+    assert!(
+        report.contains("not reviewed") || report.contains("리뷰하지 않음"),
+        "{report}"
+    );
+}
+
+#[tokio::test]
+async fn a_goal_without_a_local_tree_says_not_reviewed_even_without_a_pull_request() {
+    let split = Split::new("a.txt").await;
+    let goal = goal_of(&split.pool, &split.parent).await.unwrap().unwrap();
+    split.parent_tree().await;
+    sqlx::query("UPDATE lane_owned_worktrees SET host_id = 'paired-host' WHERE lane_key = ?")
+        .bind(&goal.lane_key)
+        .execute(&split.pool)
+        .await
+        .unwrap();
     split.complete(&split.parent).await;
     assert!(report_settled(&split.pool, &split.rt, &split.parent)
         .await

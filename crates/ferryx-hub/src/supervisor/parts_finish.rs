@@ -389,18 +389,19 @@ pub(super) async fn reviewable(
     Ok(count > 0)
 }
 
-/// Whether the goal's own local worktree has uncommitted tracked changes.
-pub(super) async fn has_uncommitted_tracked_changes(
+/// The uncommitted entries of the goal's own local worktree, untracked files that are not
+/// ignored included: checks would pass on them although the commit does not hold them.
+pub(super) async fn uncommitted_files(
     pool: &SqlitePool,
     lane_key: &str,
-) -> Result<bool, SupervisorError> {
+) -> Result<Vec<String>, SupervisorError> {
     let Some((tree, _)) = parent_tree(pool, lane_key).await? else {
-        return Ok(false);
+        return Ok(Vec::new());
     };
-    let dirty = git(&tree, &["status", "--porcelain", "--untracked-files=no"])
+    let dirty = git(&tree, &["status", "--porcelain", "--untracked-files=all"])
         .await
         .map_err(storage)?;
-    Ok(!dirty.trim().is_empty())
+    Ok(dirty.lines().map(|line| line.trim().to_owned()).collect())
 }
 
 fn review_prefix(goal: &SupervisorGoal, head: &str, round: i64) -> String {

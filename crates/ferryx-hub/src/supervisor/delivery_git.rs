@@ -329,7 +329,7 @@ pub(super) async fn sync(
         }
         let output = git_with_timeout(
             worktree,
-            &["merge", "--no-edit", &merge_ref],
+            &["merge", "--no-edit", "--no-autostash", &merge_ref],
             WORKTREE_MERGE_TIMEOUT,
         )
         .await?;
@@ -501,6 +501,8 @@ pub(super) async fn land_local(repo: &Path, head: &str, target: &str) -> Result<
             "merge".to_owned(),
             "--ff-only".to_owned(),
             "--no-overwrite-ignore".to_owned(),
+            // `merge.autoStash` would stash the owner's files and can lose what was staged.
+            "--no-autostash".to_owned(),
             head.to_owned(),
         ];
         let merge_out = git_unbounded_detached(&wt_path, &merge_args).await?;
@@ -948,6 +950,37 @@ mod tests {
         };
         assert!(files.contains(&"old.txt".to_owned()));
         assert_eq!(run_git(&main_repo, &["rev-parse", "main"]), main_head);
+    }
+
+    #[tokio::test]
+    async fn merge_autostash_setting_leaves_staged_owner_changes_staged() {
+        let tmp = TempDir::new().unwrap();
+        let main_repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&main_repo).unwrap();
+        init_repo(&main_repo);
+        std::fs::write(main_repo.join("notes.txt"), "one\n").unwrap();
+        run_git(&main_repo, &["add", "notes.txt"]);
+        run_git(&main_repo, &["commit", "-m", "notes"]);
+        run_git(&main_repo, &["config", "merge.autoStash", "true"]);
+        let wt = tmp.path().join("wt-stash");
+        run_git(
+            &main_repo,
+            &["worktree", "add", "-b", "goal-stash", wt.to_str().unwrap()],
+        );
+        std::fs::write(wt.join("goal.txt"), "goal\n").unwrap();
+        run_git(&wt, &["add", "goal.txt"]);
+        run_git(&wt, &["commit", "-m", "goal"]);
+        let head = run_git(&wt, &["rev-parse", "HEAD"]);
+        std::fs::write(main_repo.join("notes.txt"), "two\n").unwrap();
+        run_git(&main_repo, &["add", "notes.txt"]);
+
+        let result = land_local(&main_repo, &head, "main").await.unwrap();
+
+        assert_eq!(result, LandOutcome::Landed { head });
+        assert_eq!(
+            run_git(&main_repo, &["diff", "--cached", "--name-only"]),
+            "notes.txt"
+        );
     }
 
     #[tokio::test]

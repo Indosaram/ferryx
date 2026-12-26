@@ -278,9 +278,9 @@ fn words_of(code: &str, reason: &str, target: Option<&str>, pr: Option<&str>) ->
         "worktree_kept" => with(
             say(
                 "저장하지 않은 파일이 있어 워크트리를 남겼습니다",
-                "the worktree was kept because it has uncommitted files",
+                "the worktree was kept because it holds files that are not committed",
             ),
-            after(reason, "uncommitted: "),
+            after(reason, "for these files: "),
         ),
         "cleanup_failed" => with(
             say(
