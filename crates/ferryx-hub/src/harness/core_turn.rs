@@ -193,12 +193,10 @@ pub(super) async fn execute(
     match reply {
         Some(Ok(reply)) if !cancelled => {
             let reply = match &place {
-                Some(place) => {
-                    owner_turn::conclude(pool, place, reply, record, |text| text)
-                        .await
-                        .map_err(HubError::message)?
-                        .text
-                }
+                Some(place) => owner_turn::conclude(pool, place, reply, record, |text| text)
+                    .await
+                    .map_err(HubError::message)?
+                    .stored(),
                 None => reply.shown(),
             };
             Ok(CliExecutionOutcome::Completed {

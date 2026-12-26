@@ -195,6 +195,16 @@ pub(crate) async fn conclude(
     Ok(Reply { text, silent })
 }
 
+impl Reply {
+    /// The reply as a chat that shows every turn stores it: a silent one says so.
+    pub(crate) fn stored(self) -> String {
+        match self.silent && self.text.is_empty() {
+            true => "NO_REPLY".to_owned(),
+            false => self.text,
+        }
+    }
+}
+
 impl Place<'_> {
     fn thread(&self) -> Option<(&str, &str)> {
         self.reply_thread.map(|thread| (self.channel_id, thread))

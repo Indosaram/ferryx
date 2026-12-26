@@ -187,10 +187,7 @@ impl AppConversation for CoreAppTurn {
         let reply = owner_turn::conclude(&self.pool, &place, reply, record, |text| text)
             .await
             .map_err(failed)?;
-        Ok(match reply.silent && reply.text.is_empty() {
-            true => "NO_REPLY".to_owned(),
-            false => reply.text,
-        })
+        Ok(reply.stored())
     }
 }
 

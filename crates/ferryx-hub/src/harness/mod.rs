@@ -1753,8 +1753,13 @@ mod tests {
             .await
             .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["harnesses"].as_array().unwrap().len(), 1);
-        assert_eq!(json["harnesses"][0]["id"], "sh-custom");
+        let listed = json["harnesses"].as_array().unwrap();
+        let core = |id: &str| {
+            let view = listed.iter().find(|view| view["id"] == id).unwrap();
+            view["core"].as_bool().unwrap()
+        };
+        assert_eq!(listed.len(), 2);
+        assert!(core("mhc") && !core("sh-custom"));
 
         let stamps_req = Request::builder()
             .method("GET")

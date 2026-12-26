@@ -3822,6 +3822,58 @@ async fn open_harness_kinds_keep_the_saved_agents_and_take_a_new_one() {
 }
 
 #[tokio::test]
+async fn app_chats_move_to_the_core_and_keep_what_the_owner_wired_elsewhere() {
+    let pool = bare_memory_pool().await;
+    Migrator::new(SchemaUpTo(949))
+        .await
+        .unwrap()
+        .run(&pool)
+        .await
+        .unwrap();
+    let rows = [
+        "INSERT INTO supervisor_harnesses(id, name, kind, command, created_at, updated_at)
+         VALUES('mhc', 'Mine', 'codex', 'codex', 't1', 't1'),
+               ('script', 'Script', 'custom', 'sh', 't1', 't1')",
+        "INSERT INTO supervisor_chat_threads(thread_id, parent_thread_id, title, host_id,
+                harness_id, model_override, created_at, updated_at)
+         VALUES('app', NULL, 'App', 'h', 'mhc', 'gpt-6', 't1', 't1'),
+               ('child', 'app', 'Child', 'h', 'mhc', 'gpt-6', 't1', 't1'),
+               ('own', NULL, 'Own', 'h', 'script', NULL, 't1', 't1'),
+               ('hooked', NULL, 'Hooked', 'h', 'mhc', 'gpt-6', 't1', 't1')",
+        "INSERT INTO inbound_webhooks(id, name, secret_ciphertext, provider, target_kind,
+                target_id, created_at)
+         VALUES('hook', 'Hook', x'00', 'generic', 'supervisor_thread', 'hooked', 't1')",
+    ];
+    for row in rows {
+        sqlx::query(row).execute(&pool).await.unwrap();
+    }
+
+    crate::storage::migrate(&pool).await.unwrap();
+
+    let threads: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT thread_id, harness_id, model_override FROM supervisor_chat_threads
+         ORDER BY thread_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let row = |id: &str, harness: &str, model: Option<&str>| {
+        (id.to_owned(), harness.to_owned(), model.map(str::to_owned))
+    };
+    assert_eq!(
+        threads,
+        [
+            row("app", "supervisor-core", None),
+            row("child", "mhc", Some("gpt-6")),
+            row("hooked", "mhc", Some("gpt-6")),
+            row("own", "script", None),
+        ]
+    );
+    let core = crate::harness::core_harness(&pool).await.unwrap();
+    assert!(core.enabled && core.id == "supervisor-core");
+}
+
+#[tokio::test]
 async fn open_channel_providers_keep_every_row_and_need_no_list_for_a_new_messenger() {
     let fixture = filled_hub(947).await;
     let pool = &fixture.pool;
@@ -3834,7 +3886,12 @@ async fn open_channel_providers_keep_every_row_and_need_no_list_for_a_new_messen
     let sequences_before = sequences(pool).await;
     let objects_before = schema_objects(pool).await;
 
-    crate::storage::migrate(pool).await.unwrap();
+    Migrator::new(SchemaUpTo(948))
+        .await
+        .unwrap()
+        .run(pool)
+        .await
+        .unwrap();
 
     for (table, key) in REBUILT_0074 {
         assert_eq!(
