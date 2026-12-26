@@ -2773,6 +2773,7 @@ dependencies = [
  "ferryx-notify",
  "ferryx-paired-host",
  "ferryx-paired-host-runtime",
+ "ferryx-power",
  "ferryx-reference-chat",
  "ferryx-remote-core",
  "ferryx-remote-gateway",

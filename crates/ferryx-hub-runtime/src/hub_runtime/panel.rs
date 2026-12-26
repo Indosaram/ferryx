@@ -65,10 +65,7 @@ async fn read_snapshot(state: &RemoteGatewayState) -> Value {
 
 /// The snapshot's `hub.telegram` object (camelCase), which apps older than `hub.messengers` read:
 /// null when no Telegram bot token is set. No token and no message text.
-pub async fn snapshot_telegram(
-    pool: &ferryx_hub::goals::SqlitePool,
-    config: &HubConfig,
-) -> Value {
+pub async fn snapshot_telegram(pool: &ferryx_hub::goals::SqlitePool, config: &HubConfig) -> Value {
     let probe = ferryx_hub::chat::adapter::HealthProbe {
         pool,
         running: false,
