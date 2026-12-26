@@ -650,6 +650,10 @@ other, nothing tells which came last: everything stays stopped, and the supervis
 that you may say "resume" again. The same holds for a stop recorded by an older Ferryx, which does
 not count them.
 
+A standby that takes over also keeps the messages it still had for you, such as a scheduled job that
+failed while the holder was out of reach, and sends each once. Only the notice of a blocked harness
+stays behind, because the block does not move either.
+
 An old holder that comes back (after sleep or a network cut) finds another machine holding the
 lease and becomes standby; every send it had queued is rejected with `STALE_SUPERVISOR_FENCE`.
 While the relay runs on its standby, nothing changes hands, but the standby cannot extend the

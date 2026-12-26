@@ -381,7 +381,7 @@ pub async fn record_import_source(
 
 /// What a staged import gets before it becomes this machine's hub database, once its copy `pool`
 /// is opened and migrated. `previous` is the database it replaces: this machine's run state, its
-/// own jobs the holder does not know yet, its deletions and the owner's stop or
+/// own jobs the holder does not know yet, its deletions, its lines for the owner and his stop or
 /// resume are taken from it ([`merge_database`] with the replaced database as the run-state
 /// authority). Unpinned rows stay unpinned: only the lease settles them.
 pub async fn settle_opened(
@@ -672,6 +672,8 @@ async fn merge_attached(
     if definitions {
         crate::spend_guard::release_resumed(conn).await?;
     } else {
+        // Before the decision, which may keep a line of its own.
+        crate::spend_guard::carry_notices(conn).await?;
         if table_exists(conn, "other", "supervisor_computer").await? {
             owner_decision::keep_computer(conn).await?;
         }
@@ -1325,6 +1327,46 @@ mod tests {
             }
             crate::storage::close_fully(&pool).await;
         }
+    }
+
+    /// The lines this machine still has for the owner are taken along by its take-over and sent
+    /// once, also when it is done again; one sent before stays sent, and a fence stays behind.
+    #[tokio::test]
+    async fn a_take_over_keeps_the_unsent_lines_for_the_owner() {
+        use crate::spend_guard::{notice_sent, send_notices, take_notice, waiting_notices};
+        use crate::supervisor::owner_commands::{resume, stop_all};
+        let dir = ScratchDir::new();
+        let (previous, previous_path) = file_db(&dir.0, "previous.sqlite").await;
+        stop_all(&previous).await.unwrap();
+        for key in ["cut-job:r1", "sent-here", "sent-there", "fence:omo:1000"] {
+            take_notice(&previous, "m-s", key, key).await.unwrap();
+        }
+        notice_sent(&previous, "sent-here").await.unwrap();
+        crate::storage::close_fully(&previous).await;
+        let (live, _) = file_db(&dir.0, "hub.sqlite").await;
+        resume(&live).await.unwrap();
+        take_notice(&live, "m-s", "sent-there", "sent-there")
+            .await
+            .unwrap();
+        notice_sent(&live, "sent-there").await.unwrap();
+
+        let here = Pinning::of(Some("m-s"));
+        for _ in 0..2 {
+            settle_opened(&live, Some(&previous_path), &here)
+                .await
+                .unwrap();
+            let mut waiting = waiting_notices(&live).await.unwrap();
+            waiting.sort_unstable();
+            assert_eq!(waiting.len(), 2, "{waiting:?}");
+            assert_eq!(waiting[0].0, "cut-job:r1");
+            assert!(waiting[1].0.starts_with("resume-overruled:"));
+        }
+        assert_eq!(send_notices(&live, "slack:C:U").await.unwrap(), 2);
+        settle_opened(&live, Some(&previous_path), &here)
+            .await
+            .unwrap();
+        assert!(waiting_notices(&live).await.unwrap().is_empty());
+        crate::storage::close_fully(&live).await;
     }
 
     /// After a take-over this machine counts its decisions under its own name still, not under the

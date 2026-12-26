@@ -952,6 +952,21 @@ pub(crate) async fn tell_job_cut_short(
     .await
 }
 
+/// Takes the lines for the owner along from this machine's replaced database, attached as `other`,
+/// at a take-over; those already sent too, so that none is sent again. A fence stays behind with
+/// its line.
+pub(crate) async fn carry_notices(conn: &mut sqlx::SqliteConnection) -> Result<()> {
+    sqlx::query(
+        "INSERT OR IGNORE INTO main.hub_meta(key, value)
+         SELECT key, value FROM other.hub_meta WHERE key LIKE ? AND key NOT LIKE ?",
+    )
+    .bind(format!("{NOTICE_PREFIX}%"))
+    .bind(format!("{NOTICE_PREFIX}{FENCE_NOTICE}%"))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// The lines not yet sent, as `(key, text)`.
 pub async fn waiting_notices(pool: &SqlitePool) -> Result<Vec<(String, String)>> {
     let rows: Vec<(String, String)> =
