@@ -3835,9 +3835,9 @@ pub mod tests {
     #[tokio::test]
     async fn test_r5_8_ws_claim_propagates_backend_error_and_heartbeat_renews() {
         use ferryx_remote_core::auth::DevicePermission;
-        use super::browser_admission::AdmissionController;
+        use crate::remote::browser_admission::AdmissionController;
         use ferryx_browser::remote::browser_protocol::{ClientMessage, ServerMessage};
-        use super::browser_ws::BrowserWsSession;
+        use crate::remote::browser_ws::BrowserWsSession;
         use std::time::Instant;
 
         let now = Instant::now();
@@ -4810,7 +4810,7 @@ pub mod tests {
         }
         assert_eq!(manager.get_state(&state.browser_id).unwrap().url, state.url);
         assert_eq!(
-            super::browser_ws::map_remote_browser_error(
+            crate::remote::browser_ws::map_remote_browser_error(
                 &RemoteBrowserError::StaleIdentity("x".into())
             )
             .0,
@@ -4836,7 +4836,7 @@ pub mod tests {
         assert_eq!(manager.get_state(&state.browser_id).unwrap().url, state.url);
         let stale = RemoteBrowserError::StaleGeneration("x".into());
         assert_eq!(
-            super::browser_ws::map_remote_browser_error(&stale).0,
+            crate::remote::browser_ws::map_remote_browser_error(&stale).0,
             "BROWSER_STALE_GENERATION"
         );
         assert!(matches!(

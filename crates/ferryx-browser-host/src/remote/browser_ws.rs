@@ -4,10 +4,10 @@
 use crate::browser::model::LogicalRect;
 use crate::browser::remote_input::{map_point_mainframe, validate_point_timing_and_viewport};
 use ferryx_remote_core::auth::DevicePermission;
-use super::browser_admission::{
+use crate::remote::browser_admission::{
     AdmissionController, SubscriberQueue, CONTROL_QUEUE_MAX_COUNT,
 };
-use super::browser_backend::{
+use crate::remote::browser_backend::{
     BrowserCommandContext, RemoteBrowserBackend, RemoteBrowserError,
 };
 use ferryx_browser::remote::browser_protocol::{
@@ -297,7 +297,7 @@ pub struct BrowserWsSession {
     /// Authoritative sharing publisher for the desktop indicator (R4-5).
     pub sharing: Option<Arc<SharingRegistry>>,
     /// Real identity negotiated at subscription time (R4-7).
-    pub negotiated_identity: Option<super::browser_backend::BrowserSubscribeIdentity>,
+    pub negotiated_identity: Option<crate::remote::browser_backend::BrowserSubscribeIdentity>,
     /// The `paused` flag this socket last published (a fresh stream starts unpaused), so a
     /// page the desktop hides or shows reaches the viewer as a state change, not a stall.
     pub published_paused: bool,
@@ -949,7 +949,7 @@ impl BrowserWsSession {
             0
         };
         match queue.enqueue_frame(seq, frame_bytes, now) {
-            super::browser_admission::AdmissionOutcome::Admit(frame_bytes) => {
+            crate::remote::browser_admission::AdmissionOutcome::Admit(frame_bytes) => {
                 self.record_sent_frame(&frame_bytes, seq, now);
                 Some(frame_bytes)
             }
@@ -1248,7 +1248,7 @@ impl BrowserWsSession {
                 // Authoritative document generation refresh on heartbeat (R5-7):
                 let mut changed_state = None;
                 if let Some(ref mut ident) = self.negotiated_identity {
-                    let scope = super::browser_backend::DesktopScope {
+                    let scope = crate::remote::browser_backend::DesktopScope {
                         workspace_id: "".into(),
                         worktree_slug: "".into(),
                     };
@@ -1269,7 +1269,7 @@ impl BrowserWsSession {
                             .is_some_and(|id| *id != ident.browser_instance_id),
                         Err(error) => matches!(
                             error,
-                            super::browser_backend::RemoteBrowserError::NotFound(_)
+                            crate::remote::browser_backend::RemoteBrowserError::NotFound(_)
                         ),
                     };
                     if gone {
@@ -2360,7 +2360,7 @@ impl BrowserWsSession {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use super::browser_backend::{BrowserCommandResult, InProcessTestBackend};
+    use crate::remote::browser_backend::{BrowserCommandResult, InProcessTestBackend};
     use ferryx_browser::remote::browser_protocol::BrowserSubscribeOptions;
 
     #[test]
@@ -2429,8 +2429,8 @@ pub mod tests {
     }
 
     /// The state a backend reports for the tab a test streams.
-    pub fn live_tab_state(browser_id: &str) -> super::browser_backend::BrowserRemoteState {
-        super::browser_backend::BrowserRemoteState {
+    pub fn live_tab_state(browser_id: &str) -> crate::remote::browser_backend::BrowserRemoteState {
+        crate::remote::browser_backend::BrowserRemoteState {
             browser_id: browser_id.into(),
             browser_instance_id: Some("bi1".into()),
             url: None,
@@ -2921,11 +2921,11 @@ pub mod tests {
     impl RemoteBrowserBackend for ErrorBackend {
         fn list_sessions<'a>(
             &'a self,
-            _scope: &'a super::browser_backend::DesktopScope,
+            _scope: &'a crate::remote::browser_backend::DesktopScope,
         ) -> futures_util::future::BoxFuture<
             'a,
             Result<
-                Vec<super::browser_backend::RemoteBrowserSessionSummary>,
+                Vec<crate::remote::browser_backend::RemoteBrowserSessionSummary>,
                 RemoteBrowserError,
             >,
         > {
@@ -2933,11 +2933,11 @@ pub mod tests {
         }
         fn identify_session<'a>(
             &'a self,
-            _scope: &'a super::browser_backend::DesktopScope,
+            _scope: &'a crate::remote::browser_backend::DesktopScope,
         ) -> futures_util::future::BoxFuture<
             'a,
             Result<
-                Option<super::browser_backend::RemoteBrowserSessionSummary>,
+                Option<crate::remote::browser_backend::RemoteBrowserSessionSummary>,
                 RemoteBrowserError,
             >,
         > {
@@ -2946,10 +2946,10 @@ pub mod tests {
         fn get_state<'a>(
             &'a self,
             _browser_id: &'a str,
-            _scope: &'a super::browser_backend::DesktopScope,
+            _scope: &'a crate::remote::browser_backend::DesktopScope,
         ) -> futures_util::future::BoxFuture<
             'a,
-            Result<super::browser_backend::BrowserRemoteState, RemoteBrowserError>,
+            Result<crate::remote::browser_backend::BrowserRemoteState, RemoteBrowserError>,
         > {
             Box::pin(async move { Err(self.err.clone()) })
         }
@@ -2962,10 +2962,10 @@ pub mod tests {
         }
         fn capabilities(
             &self,
-        ) -> futures_util::future::BoxFuture<'_, super::browser_backend::BrowserCapabilities>
+        ) -> futures_util::future::BoxFuture<'_, crate::remote::browser_backend::BrowserCapabilities>
         {
             Box::pin(async move {
-                super::browser_backend::BrowserCapabilities {
+                crate::remote::browser_backend::BrowserCapabilities {
                     browser_available: false,
                     supported_formats: vec![],
                     supported_commands: vec![],
@@ -3332,11 +3332,11 @@ pub mod tests {
         impl RemoteBrowserBackend for FillTestBackend {
             fn list_sessions<'a>(
                 &'a self,
-                _scope: &'a super::browser_backend::DesktopScope,
+                _scope: &'a crate::remote::browser_backend::DesktopScope,
             ) -> futures_util::future::BoxFuture<
                 'a,
                 Result<
-                    Vec<super::browser_backend::RemoteBrowserSessionSummary>,
+                    Vec<crate::remote::browser_backend::RemoteBrowserSessionSummary>,
                     RemoteBrowserError,
                 >,
             > {
@@ -3344,11 +3344,11 @@ pub mod tests {
             }
             fn identify_session<'a>(
                 &'a self,
-                _scope: &'a super::browser_backend::DesktopScope,
+                _scope: &'a crate::remote::browser_backend::DesktopScope,
             ) -> futures_util::future::BoxFuture<
                 'a,
                 Result<
-                    Option<super::browser_backend::RemoteBrowserSessionSummary>,
+                    Option<crate::remote::browser_backend::RemoteBrowserSessionSummary>,
                     RemoteBrowserError,
                 >,
             > {
@@ -3357,10 +3357,10 @@ pub mod tests {
             fn get_state<'a>(
                 &'a self,
                 _browser_id: &'a str,
-                _scope: &'a super::browser_backend::DesktopScope,
+                _scope: &'a crate::remote::browser_backend::DesktopScope,
             ) -> futures_util::future::BoxFuture<
                 'a,
-                Result<super::browser_backend::BrowserRemoteState, RemoteBrowserError>,
+                Result<crate::remote::browser_backend::BrowserRemoteState, RemoteBrowserError>,
             > {
                 Box::pin(async move { Err(RemoteBrowserError::NotFound("b1".into())) })
             }
@@ -3388,10 +3388,10 @@ pub mod tests {
                 &self,
             ) -> futures_util::future::BoxFuture<
                 '_,
-                super::browser_backend::BrowserCapabilities,
+                crate::remote::browser_backend::BrowserCapabilities,
             > {
                 Box::pin(async move {
-                    super::browser_backend::BrowserCapabilities {
+                    crate::remote::browser_backend::BrowserCapabilities {
                         browser_available: true,
                         supported_formats: vec![],
                         supported_commands: vec!["fill".into()],
@@ -3495,11 +3495,11 @@ pub mod tests {
         impl RemoteBrowserBackend for ControlledBackend {
             fn list_sessions<'a>(
                 &'a self,
-                _scope: &'a super::browser_backend::DesktopScope,
+                _scope: &'a crate::remote::browser_backend::DesktopScope,
             ) -> futures_util::future::BoxFuture<
                 'a,
                 Result<
-                    Vec<super::browser_backend::RemoteBrowserSessionSummary>,
+                    Vec<crate::remote::browser_backend::RemoteBrowserSessionSummary>,
                     RemoteBrowserError,
                 >,
             > {
@@ -3507,11 +3507,11 @@ pub mod tests {
             }
             fn identify_session<'a>(
                 &'a self,
-                _scope: &'a super::browser_backend::DesktopScope,
+                _scope: &'a crate::remote::browser_backend::DesktopScope,
             ) -> futures_util::future::BoxFuture<
                 'a,
                 Result<
-                    Option<super::browser_backend::RemoteBrowserSessionSummary>,
+                    Option<crate::remote::browser_backend::RemoteBrowserSessionSummary>,
                     RemoteBrowserError,
                 >,
             > {
@@ -3520,10 +3520,10 @@ pub mod tests {
             fn get_state<'a>(
                 &'a self,
                 _browser_id: &'a str,
-                _scope: &'a super::browser_backend::DesktopScope,
+                _scope: &'a crate::remote::browser_backend::DesktopScope,
             ) -> futures_util::future::BoxFuture<
                 'a,
-                Result<super::browser_backend::BrowserRemoteState, RemoteBrowserError>,
+                Result<crate::remote::browser_backend::BrowserRemoteState, RemoteBrowserError>,
             > {
                 Box::pin(async move { Err(RemoteBrowserError::NotFound("b1".into())) })
             }
@@ -3557,10 +3557,10 @@ pub mod tests {
                 &self,
             ) -> futures_util::future::BoxFuture<
                 '_,
-                super::browser_backend::BrowserCapabilities,
+                crate::remote::browser_backend::BrowserCapabilities,
             > {
                 Box::pin(async move {
-                    super::browser_backend::BrowserCapabilities {
+                    crate::remote::browser_backend::BrowserCapabilities {
                         browser_available: true,
                         supported_formats: vec![],
                         supported_commands: vec!["fill".into()],
@@ -3712,11 +3712,11 @@ pub mod tests {
         impl RemoteBrowserBackend for HangingBackend {
             fn list_sessions<'a>(
                 &'a self,
-                _scope: &'a super::browser_backend::DesktopScope,
+                _scope: &'a crate::remote::browser_backend::DesktopScope,
             ) -> futures_util::future::BoxFuture<
                 'a,
                 Result<
-                    Vec<super::browser_backend::RemoteBrowserSessionSummary>,
+                    Vec<crate::remote::browser_backend::RemoteBrowserSessionSummary>,
                     RemoteBrowserError,
                 >,
             > {
@@ -3724,11 +3724,11 @@ pub mod tests {
             }
             fn identify_session<'a>(
                 &'a self,
-                _scope: &'a super::browser_backend::DesktopScope,
+                _scope: &'a crate::remote::browser_backend::DesktopScope,
             ) -> futures_util::future::BoxFuture<
                 'a,
                 Result<
-                    Option<super::browser_backend::RemoteBrowserSessionSummary>,
+                    Option<crate::remote::browser_backend::RemoteBrowserSessionSummary>,
                     RemoteBrowserError,
                 >,
             > {
@@ -3737,10 +3737,10 @@ pub mod tests {
             fn get_state<'a>(
                 &'a self,
                 _browser_id: &'a str,
-                _scope: &'a super::browser_backend::DesktopScope,
+                _scope: &'a crate::remote::browser_backend::DesktopScope,
             ) -> futures_util::future::BoxFuture<
                 'a,
-                Result<super::browser_backend::BrowserRemoteState, RemoteBrowserError>,
+                Result<crate::remote::browser_backend::BrowserRemoteState, RemoteBrowserError>,
             > {
                 Box::pin(async move { Err(RemoteBrowserError::NotFound("b1".into())) })
             }
@@ -3773,10 +3773,10 @@ pub mod tests {
                 &self,
             ) -> futures_util::future::BoxFuture<
                 '_,
-                super::browser_backend::BrowserCapabilities,
+                crate::remote::browser_backend::BrowserCapabilities,
             > {
                 Box::pin(async move {
-                    super::browser_backend::BrowserCapabilities {
+                    crate::remote::browser_backend::BrowserCapabilities {
                         browser_available: true,
                         supported_formats: vec![],
                         supported_commands: vec!["click".into()],
@@ -3873,11 +3873,11 @@ pub mod tests {
         impl RemoteBrowserBackend for SnapshotBackend {
             fn list_sessions<'a>(
                 &'a self,
-                _scope: &'a super::browser_backend::DesktopScope,
+                _scope: &'a crate::remote::browser_backend::DesktopScope,
             ) -> futures_util::future::BoxFuture<
                 'a,
                 Result<
-                    Vec<super::browser_backend::RemoteBrowserSessionSummary>,
+                    Vec<crate::remote::browser_backend::RemoteBrowserSessionSummary>,
                     RemoteBrowserError,
                 >,
             > {
@@ -3885,11 +3885,11 @@ pub mod tests {
             }
             fn identify_session<'a>(
                 &'a self,
-                _scope: &'a super::browser_backend::DesktopScope,
+                _scope: &'a crate::remote::browser_backend::DesktopScope,
             ) -> futures_util::future::BoxFuture<
                 'a,
                 Result<
-                    Option<super::browser_backend::RemoteBrowserSessionSummary>,
+                    Option<crate::remote::browser_backend::RemoteBrowserSessionSummary>,
                     RemoteBrowserError,
                 >,
             > {
@@ -3898,10 +3898,10 @@ pub mod tests {
             fn get_state<'a>(
                 &'a self,
                 _browser_id: &'a str,
-                _scope: &'a super::browser_backend::DesktopScope,
+                _scope: &'a crate::remote::browser_backend::DesktopScope,
             ) -> futures_util::future::BoxFuture<
                 'a,
-                Result<super::browser_backend::BrowserRemoteState, RemoteBrowserError>,
+                Result<crate::remote::browser_backend::BrowserRemoteState, RemoteBrowserError>,
             > {
                 Box::pin(async move { Err(RemoteBrowserError::NotFound("b1".into())) })
             }
@@ -3933,10 +3933,10 @@ pub mod tests {
                 &self,
             ) -> futures_util::future::BoxFuture<
                 '_,
-                super::browser_backend::BrowserCapabilities,
+                crate::remote::browser_backend::BrowserCapabilities,
             > {
                 Box::pin(async move {
-                    super::browser_backend::BrowserCapabilities {
+                    crate::remote::browser_backend::BrowserCapabilities {
                         browser_available: true,
                         supported_formats: vec![],
                         supported_commands: vec!["snapshot".into()],
@@ -4007,11 +4007,11 @@ pub mod tests {
     impl RemoteBrowserBackend for SlowBackend {
         fn list_sessions<'a>(
             &'a self,
-            _scope: &'a super::browser_backend::DesktopScope,
+            _scope: &'a crate::remote::browser_backend::DesktopScope,
         ) -> futures_util::future::BoxFuture<
             'a,
             Result<
-                Vec<super::browser_backend::RemoteBrowserSessionSummary>,
+                Vec<crate::remote::browser_backend::RemoteBrowserSessionSummary>,
                 RemoteBrowserError,
             >,
         > {
@@ -4019,11 +4019,11 @@ pub mod tests {
         }
         fn identify_session<'a>(
             &'a self,
-            _scope: &'a super::browser_backend::DesktopScope,
+            _scope: &'a crate::remote::browser_backend::DesktopScope,
         ) -> futures_util::future::BoxFuture<
             'a,
             Result<
-                Option<super::browser_backend::RemoteBrowserSessionSummary>,
+                Option<crate::remote::browser_backend::RemoteBrowserSessionSummary>,
                 RemoteBrowserError,
             >,
         > {
@@ -4032,10 +4032,10 @@ pub mod tests {
         fn get_state<'a>(
             &'a self,
             _browser_id: &'a str,
-            _scope: &'a super::browser_backend::DesktopScope,
+            _scope: &'a crate::remote::browser_backend::DesktopScope,
         ) -> futures_util::future::BoxFuture<
             'a,
-            Result<super::browser_backend::BrowserRemoteState, RemoteBrowserError>,
+            Result<crate::remote::browser_backend::BrowserRemoteState, RemoteBrowserError>,
         > {
             Box::pin(async move { Ok(live_tab_state("b1")) })
         }
@@ -4056,10 +4056,10 @@ pub mod tests {
         }
         fn capabilities(
             &self,
-        ) -> futures_util::future::BoxFuture<'_, super::browser_backend::BrowserCapabilities>
+        ) -> futures_util::future::BoxFuture<'_, crate::remote::browser_backend::BrowserCapabilities>
         {
             Box::pin(async move {
-                super::browser_backend::BrowserCapabilities {
+                crate::remote::browser_backend::BrowserCapabilities {
                     browser_available: true,
                     supported_formats: vec![],
                     supported_commands: vec![],
@@ -4220,11 +4220,11 @@ pub mod tests {
     impl RemoteBrowserBackend for LeakingBackend {
         fn list_sessions<'a>(
             &'a self,
-            _scope: &'a super::browser_backend::DesktopScope,
+            _scope: &'a crate::remote::browser_backend::DesktopScope,
         ) -> futures_util::future::BoxFuture<
             'a,
             Result<
-                Vec<super::browser_backend::RemoteBrowserSessionSummary>,
+                Vec<crate::remote::browser_backend::RemoteBrowserSessionSummary>,
                 RemoteBrowserError,
             >,
         > {
@@ -4232,11 +4232,11 @@ pub mod tests {
         }
         fn identify_session<'a>(
             &'a self,
-            _scope: &'a super::browser_backend::DesktopScope,
+            _scope: &'a crate::remote::browser_backend::DesktopScope,
         ) -> futures_util::future::BoxFuture<
             'a,
             Result<
-                Option<super::browser_backend::RemoteBrowserSessionSummary>,
+                Option<crate::remote::browser_backend::RemoteBrowserSessionSummary>,
                 RemoteBrowserError,
             >,
         > {
@@ -4245,10 +4245,10 @@ pub mod tests {
         fn get_state<'a>(
             &'a self,
             _browser_id: &'a str,
-            _scope: &'a super::browser_backend::DesktopScope,
+            _scope: &'a crate::remote::browser_backend::DesktopScope,
         ) -> futures_util::future::BoxFuture<
             'a,
-            Result<super::browser_backend::BrowserRemoteState, RemoteBrowserError>,
+            Result<crate::remote::browser_backend::BrowserRemoteState, RemoteBrowserError>,
         > {
             Box::pin(async move { Err(RemoteBrowserError::NotFound("b1".into())) })
         }
@@ -4271,10 +4271,10 @@ pub mod tests {
         }
         fn capabilities(
             &self,
-        ) -> futures_util::future::BoxFuture<'_, super::browser_backend::BrowserCapabilities>
+        ) -> futures_util::future::BoxFuture<'_, crate::remote::browser_backend::BrowserCapabilities>
         {
             Box::pin(async move {
-                super::browser_backend::BrowserCapabilities {
+                crate::remote::browser_backend::BrowserCapabilities {
                     browser_available: true,
                     supported_formats: vec![],
                     supported_commands: vec![],
@@ -4712,11 +4712,11 @@ pub mod tests {
     impl RemoteBrowserBackend for SnapshotBackend {
         fn list_sessions<'a>(
             &'a self,
-            _scope: &'a super::browser_backend::DesktopScope,
+            _scope: &'a crate::remote::browser_backend::DesktopScope,
         ) -> futures_util::future::BoxFuture<
             'a,
             Result<
-                Vec<super::browser_backend::RemoteBrowserSessionSummary>,
+                Vec<crate::remote::browser_backend::RemoteBrowserSessionSummary>,
                 RemoteBrowserError,
             >,
         > {
@@ -4724,11 +4724,11 @@ pub mod tests {
         }
         fn identify_session<'a>(
             &'a self,
-            _scope: &'a super::browser_backend::DesktopScope,
+            _scope: &'a crate::remote::browser_backend::DesktopScope,
         ) -> futures_util::future::BoxFuture<
             'a,
             Result<
-                Option<super::browser_backend::RemoteBrowserSessionSummary>,
+                Option<crate::remote::browser_backend::RemoteBrowserSessionSummary>,
                 RemoteBrowserError,
             >,
         > {
@@ -4737,10 +4737,10 @@ pub mod tests {
         fn get_state<'a>(
             &'a self,
             _browser_id: &'a str,
-            _scope: &'a super::browser_backend::DesktopScope,
+            _scope: &'a crate::remote::browser_backend::DesktopScope,
         ) -> futures_util::future::BoxFuture<
             'a,
-            Result<super::browser_backend::BrowserRemoteState, RemoteBrowserError>,
+            Result<crate::remote::browser_backend::BrowserRemoteState, RemoteBrowserError>,
         > {
             Box::pin(async move { Err(RemoteBrowserError::NotFound("b1".into())) })
         }
@@ -4760,10 +4760,10 @@ pub mod tests {
         }
         fn capabilities(
             &self,
-        ) -> futures_util::future::BoxFuture<'_, super::browser_backend::BrowserCapabilities>
+        ) -> futures_util::future::BoxFuture<'_, crate::remote::browser_backend::BrowserCapabilities>
         {
             Box::pin(async move {
-                super::browser_backend::BrowserCapabilities {
+                crate::remote::browser_backend::BrowserCapabilities {
                     browser_available: true,
                     supported_formats: vec![],
                     supported_commands: vec!["snapshot".into()],
@@ -4780,11 +4780,11 @@ pub mod tests {
     impl RemoteBrowserBackend for CapturingBackend {
         fn list_sessions<'a>(
             &'a self,
-            _scope: &'a super::browser_backend::DesktopScope,
+            _scope: &'a crate::remote::browser_backend::DesktopScope,
         ) -> futures_util::future::BoxFuture<
             'a,
             Result<
-                Vec<super::browser_backend::RemoteBrowserSessionSummary>,
+                Vec<crate::remote::browser_backend::RemoteBrowserSessionSummary>,
                 RemoteBrowserError,
             >,
         > {
@@ -4792,11 +4792,11 @@ pub mod tests {
         }
         fn identify_session<'a>(
             &'a self,
-            _scope: &'a super::browser_backend::DesktopScope,
+            _scope: &'a crate::remote::browser_backend::DesktopScope,
         ) -> futures_util::future::BoxFuture<
             'a,
             Result<
-                Option<super::browser_backend::RemoteBrowserSessionSummary>,
+                Option<crate::remote::browser_backend::RemoteBrowserSessionSummary>,
                 RemoteBrowserError,
             >,
         > {
@@ -4805,10 +4805,10 @@ pub mod tests {
         fn get_state<'a>(
             &'a self,
             _browser_id: &'a str,
-            _scope: &'a super::browser_backend::DesktopScope,
+            _scope: &'a crate::remote::browser_backend::DesktopScope,
         ) -> futures_util::future::BoxFuture<
             'a,
-            Result<super::browser_backend::BrowserRemoteState, RemoteBrowserError>,
+            Result<crate::remote::browser_backend::BrowserRemoteState, RemoteBrowserError>,
         > {
             Box::pin(async move { Err(RemoteBrowserError::NotFound("b1".into())) })
         }
@@ -4838,14 +4838,14 @@ pub mod tests {
                     String,
                     u32,
                     ferryx_browser::remote::browser_protocol::BrowserSubscribeOptions,
-                    super::browser_backend::BrowserSubscribeIdentity,
+                    crate::remote::browser_backend::BrowserSubscribeIdentity,
                 ),
                 RemoteBrowserError,
             >,
         > {
             Box::pin(async move {
                 let sub_id = format!("sub-{}", uuid::Uuid::new_v4());
-                let identity = super::browser_backend::BrowserSubscribeIdentity {
+                let identity = crate::remote::browser_backend::BrowserSubscribeIdentity {
                     browser_instance_id: "bi1".into(),
                     browser_service_epoch: "1".into(),
                     desktop_epoch: "1".into(),
@@ -4856,10 +4856,10 @@ pub mod tests {
         }
         fn capabilities(
             &self,
-        ) -> futures_util::future::BoxFuture<'_, super::browser_backend::BrowserCapabilities>
+        ) -> futures_util::future::BoxFuture<'_, crate::remote::browser_backend::BrowserCapabilities>
         {
             Box::pin(async move {
-                super::browser_backend::BrowserCapabilities {
+                crate::remote::browser_backend::BrowserCapabilities {
                     browser_available: true,
                     supported_formats: vec![],
                     supported_commands: vec!["click".into()],
@@ -5317,7 +5317,7 @@ pub mod tests {
         use crate::browser::remote_driver::RemoteDriverBroker;
         use crate::browser::remote_service::BrowserRemoteService;
         use crate::browser::snapshot_source::UnsupportedSnapshotSource;
-        use super::browser_backend::InProcessBrowserServiceBackend;
+        use crate::remote::browser_backend::InProcessBrowserServiceBackend;
 
         let manager = Arc::new(BrowserManager::new());
         let broker = Arc::new(RemoteDriverBroker::new());
@@ -5514,7 +5514,7 @@ pub mod tests {
         use crate::browser::model::CreateBrowserRequest;
         use crate::browser::remote_driver::RemoteDriverBroker;
         use crate::browser::remote_service::BrowserRemoteService;
-        use super::browser_backend::InProcessBrowserServiceBackend;
+        use crate::remote::browser_backend::InProcessBrowserServiceBackend;
 
         let now = Instant::now();
         let manager = Arc::new(BrowserManager::new());
@@ -5838,7 +5838,7 @@ pub mod tests {
         use crate::browser::model::CreateBrowserRequest;
         use crate::browser::remote_driver::RemoteDriverBroker;
         use crate::browser::remote_service::BrowserRemoteService;
-        use super::browser_backend::InProcessBrowserServiceBackend;
+        use crate::remote::browser_backend::InProcessBrowserServiceBackend;
 
         let manager = Arc::new(BrowserManager::new());
         let broker = Arc::new(RemoteDriverBroker::new());
@@ -5949,7 +5949,7 @@ pub mod tests {
 #[cfg(test)]
 mod hardening_tests {
     use super::*;
-    use super::browser_backend::{
+    use crate::remote::browser_backend::{
         BrowserCapabilities, BrowserCommandResult, BrowserRemoteState, BrowserSubscribeIdentity,
         DesktopScope, RemoteBrowserSessionSummary,
     };
@@ -6307,7 +6307,7 @@ mod hardening_tests {
             subscription_id: session.subscription_id.clone(),
         };
         let later = Instant::now()
-            + super::browser_admission::SUBSCRIPTION_TTL
+            + crate::remote::browser_admission::SUBSCRIPTION_TTL
             + std::time::Duration::from_secs(1);
         match send_at(&mut session, &backend, &admission, hb, later).await {
             Some(ServerMessage::BrowserDriverRevoked {
@@ -6528,7 +6528,7 @@ mod hardening_tests {
             browser_id: session.browser_id.clone(),
         };
         let expired_now = Instant::now()
-            - super::browser_admission::SUBSCRIPTION_TTL
+            - crate::remote::browser_admission::SUBSCRIPTION_TTL
             - std::time::Duration::from_secs(1);
         let resp = session
             .handle_client_message(claim, &backend, &admission, expired_now)

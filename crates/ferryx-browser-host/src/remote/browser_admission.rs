@@ -425,7 +425,7 @@ pub struct AdmissionController {
     /// browser crosses zero, so capture never outlives its last accepted viewer (R4-6).
     capture_tx: tokio::sync::broadcast::Sender<(String, bool)>,
     /// Authoritative sharing publisher shared by every socket on this gateway (R4-5).
-    sharing: Arc<super::browser_ws::SharingRegistry>,
+    sharing: Arc<crate::remote::browser_ws::SharingRegistry>,
     mapped_service_subs: Mutex<HashMap<String, String>>,
     eligibility_hook: parking_lot::RwLock<Option<ViewerEligibilityHook>>,
 }
@@ -447,7 +447,7 @@ impl AdmissionController {
             captured_browsers: Mutex::new(HashSet::new()),
             limiters: Mutex::new(HashMap::new()),
             capture_tx,
-            sharing: Arc::new(super::browser_ws::SharingRegistry::new()),
+            sharing: Arc::new(crate::remote::browser_ws::SharingRegistry::new()),
             mapped_service_subs: Mutex::new(HashMap::new()),
             eligibility_hook: parking_lot::RwLock::new(None),
         };
@@ -494,7 +494,7 @@ impl AdmissionController {
     }
 
     /// The gateway-wide sharing publisher every browser socket reports through (R4-5).
-    pub fn sharing_registry(&self) -> Arc<super::browser_ws::SharingRegistry> {
+    pub fn sharing_registry(&self) -> Arc<crate::remote::browser_ws::SharingRegistry> {
         Arc::clone(&self.sharing)
     }
 
@@ -1004,7 +1004,7 @@ pub mod tests {
 
     #[tokio::test]
     async fn test_r5_5_sharing_registry_forwards_live_changes_with_dto() {
-        let registry = super::browser_ws::SharingRegistry::new();
+        let registry = crate::remote::browser_ws::SharingRegistry::new();
         let received = Arc::new(std::sync::Mutex::new(Vec::<
             crate::browser::remote_bridge_protocol::BrowserSharingState,
         >::new()));
