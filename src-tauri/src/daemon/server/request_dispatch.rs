@@ -3363,7 +3363,10 @@ impl DaemonServer {
                 Ok(DaemonRequest::Shutdown) => {
                     tracing::info!("Daemon shutdown requested over the control socket");
                     match self.persist_remote_sessions_at(self.remote_sessions_path.clone()).await {
-                        Ok(()) => std::process::exit(0),
+                        Ok(()) => {
+                            crate::hub_runtime::settle_cron_before_exit().await;
+                            std::process::exit(0)
+                        }
                         Err(message) => daemon_error(message),
                     }
                 }

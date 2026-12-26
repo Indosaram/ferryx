@@ -2508,6 +2508,8 @@ impl HandoverManager {
                 if let Some(path) = legacy_path {
                     let _ = fs::remove_file(&path);
                 }
+                // Claims the commit answer did not wait for are given back before the exit.
+                crate::hub_runtime::settle_cron_before_exit().await;
                 tracing::info!("Predecessor daemon completed v5 session ownership transfer and retired immediately.");
                 retirement_action();
             });
@@ -2635,6 +2637,8 @@ impl HandoverManager {
             if let Err(error) = cleanup {
                 tracing::warn!(%error, "Failed to clean up retired daemon route");
             }
+            // Cron jobs it started before the commit went on beside its sessions; they end here.
+            crate::hub_runtime::settle_cron_before_exit().await;
             tracing::info!("Old daemon drained all active sessions and is retiring cleanly.");
             retirement_action();
         });

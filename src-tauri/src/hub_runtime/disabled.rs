@@ -77,6 +77,11 @@ pub(crate) fn hand_over_cron(
     Box::pin(std::future::ready(()))
 }
 
+pub(crate) fn settle_cron_before_exit(
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(std::future::ready(()))
+}
+
 pub fn subscribe_panel_events() -> broadcast::Receiver<Value> {
     PANEL_EVENTS.subscribe()
 }

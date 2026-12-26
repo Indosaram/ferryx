@@ -1,8 +1,9 @@
 //! Scheduled jobs ported from omo-gateway's cron scheduler.
 //!
-//! A due job is claimed with a lease. An expired lease is reclaimed when its owner
-//! is gone, or after the stale-lease safety net. Retries back off. Delivery targets
-//! come from the job payload (`slack:CHANNEL:THREAD`, `discord:ID`, `origin`).
+//! A due job is claimed with a lease. A run whose owner process is gone is failed at
+//! once for a job of this machine, else when its lease has expired; the stale-lease
+//! safety net ends the rest. Retries back off. Delivery targets come from the job
+//! payload (`slack:CHANNEL:THREAD`, `discord:ID`, `origin`).
 //! The scheduler sleeps until the next `next_run_at`; it does not poll.
 use crate::storage::WriteTx;
 use std::collections::HashSet;
@@ -1607,6 +1608,9 @@ pub const INTERRUPTED_ERROR: &str =
 /// Payload flag: a run interrupted by a lost owner (daemon restart, crash) is run again at
 /// once instead of waiting for the next occurrence. Only for jobs that are safe to repeat.
 pub const RETRY_INTERRUPTED_KEY: &str = "retry_interrupted";
+/// How long the scheduler sleeps at most while another process runs one of its jobs: that process
+/// may exit or give the occurrence back, and neither wakes this one.
+const OTHER_OWNER_RECHECK: TimeDelta = TimeDelta::minutes(1);
 /// How often a running batch pushes its leases forward.
 pub const LEASE_RENEW_EVERY: Duration = Duration::from_secs(60);
 
@@ -1754,7 +1758,7 @@ async fn settle_abandoned_runs(pool: &SqlitePool, run_ids: &[String]) -> Result<
         if owner != Some(std::process::id()) {
             continue;
         }
-        if fail_run_and_reschedule(&mut tx, run_id, &job_id, None, now).await? {
+        if fail_run_and_reschedule(&mut tx, run_id, &job_id, None, INTERRUPTED_ERROR, now).await? {
             tracing::warn!(%job_id, %run_id, "cron batch was abandoned mid-run; marked failed and rescheduled");
         }
     }
@@ -1896,31 +1900,73 @@ where
             should_reclaim(owner, true, now - lease, &is_alive)
         })
         .collect();
-    if stale.is_empty() {
+    fail_leased_runs(pool, stale, LEASE_EXPIRED_ERROR, now).await
+}
+
+/// Fails the `running` rows whose owner process is gone without waiting for their lease: a daemon
+/// that crashed, or an older one that exited after a handover without recording its runs. Only for
+/// jobs `pinning` owns: the runs of another machine's job were copied here with that machine's
+/// pid. Returns the number of recovered runs.
+async fn recover_dead_owner_runs<F>(
+    pool: &SqlitePool,
+    now: DateTime<Utc>,
+    pinning: &crate::cron_pin::Pinning,
+    is_alive: F,
+) -> Result<u64>
+where
+    F: Fn(u32) -> bool,
+{
+    let rows: Vec<(String, String, Option<i64>, String)> = sqlx::query_as(&format!(
+        "SELECT id, job_id, owner_pid, lease_until FROM cron_runs
+         WHERE status = 'running' AND lease_until IS NOT NULL
+           AND job_id IN (SELECT id FROM scheduled_jobs WHERE {OWNED_JOB})"
+    ))
+    .bind(&pinning.machine)
+    .fetch_all(pool)
+    .await?;
+    let orphaned: Vec<_> = rows
+        .into_iter()
+        .filter(|(_, _, owner_pid, _)| {
+            owner_pid
+                .and_then(|pid| u32::try_from(pid).ok())
+                .is_some_and(|pid| pid != std::process::id() && !is_alive(pid))
+        })
+        .collect();
+    fail_leased_runs(pool, orphaned, INTERRUPTED_ERROR, now).await
+}
+
+/// Fails each of `runs` (id, job, owner, lease) that still holds the lease it was judged by.
+async fn fail_leased_runs(
+    pool: &SqlitePool,
+    runs: Vec<(String, String, Option<i64>, String)>,
+    error: &str,
+    now: DateTime<Utc>,
+) -> Result<u64> {
+    if runs.is_empty() {
         return Ok(0);
     }
-    let mut recovered = 0;
+    let mut failed = 0;
     let mut tx = pool.begin_write().await?;
-    for (run_id, job_id, _, lease_until) in stale {
-        if fail_run_and_reschedule(&mut tx, &run_id, &job_id, Some(lease_until.as_str()), now)
-            .await?
-        {
-            recovered += 1;
-            tracing::warn!(%job_id, %run_id, "cron run lease expired; marked failed and rescheduled");
+    for (run_id, job_id, _, lease_until) in runs {
+        let lease = Some(lease_until.as_str());
+        if fail_run_and_reschedule(&mut tx, &run_id, &job_id, lease, error, now).await? {
+            failed += 1;
+            tracing::warn!(%job_id, %run_id, error, "cron run lost its owner; marked failed and rescheduled");
         }
     }
     tx.commit().await?;
-    Ok(recovered)
+    Ok(failed)
 }
 
 /// Fails one running row and gives its job its next occurrence. `lease_until` pins the exact
-/// lease that was judged, so a renewal or a finish that landed in between wins. Returns false
-/// when the row had already moved.
+/// lease that was judged, so a renewal or a finish that landed in between wins. A job another
+/// scheduler claimed meanwhile is left to that run. Returns false when the row had already moved.
 async fn fail_run_and_reschedule(
     tx: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
     run_id: &str,
     job_id: &str,
     lease_until: Option<&str>,
+    error: &str,
     now: DateTime<Utc>,
 ) -> Result<bool> {
     let now_text = now.to_rfc3339();
@@ -1929,7 +1975,7 @@ async fn fail_run_and_reschedule(
             "UPDATE cron_runs SET status = 'failed', finished_at = ?, error = ? WHERE id = ? AND status = 'running' AND lease_until = ?",
         )
         .bind(&now_text)
-        .bind(LEASE_EXPIRED_ERROR)
+        .bind(error)
         .bind(run_id)
         .bind(lease)
         .execute(&mut **tx)
@@ -1939,7 +1985,7 @@ async fn fail_run_and_reschedule(
             "UPDATE cron_runs SET status = 'failed', finished_at = ?, error = ? WHERE id = ? AND status = 'running'",
         )
         .bind(&now_text)
-        .bind(INTERRUPTED_ERROR)
+        .bind(error)
         .bind(run_id)
         .execute(&mut **tx)
         .await?
@@ -1949,7 +1995,10 @@ async fn fail_run_and_reschedule(
         return Ok(false);
     }
     let job: Option<(String, String)> = sqlx::query_as(
-        "SELECT expression, payload_json FROM scheduled_jobs WHERE id = ? AND enabled = 1 AND next_run_at IS NULL",
+        "SELECT expression, payload_json FROM scheduled_jobs
+         WHERE id = ? AND enabled = 1 AND next_run_at IS NULL
+           AND NOT EXISTS(SELECT 1 FROM cron_runs WHERE job_id = scheduled_jobs.id
+                          AND status = 'running' AND lease_until IS NOT NULL)",
     )
     .bind(job_id)
     .fetch_optional(&mut **tx)
@@ -2024,6 +2073,7 @@ pub async fn claim_due_as(
     pinning: &crate::cron_pin::Pinning,
 ) -> Result<Vec<ClaimedJob>> {
     recover_stale_runs(pool, now, process_alive).await?;
+    recover_dead_owner_runs(pool, now, pinning, process_alive).await?;
     clear_resumed_pauses(pool, now).await?;
     clear_resumed_retirements(pool, now).await?;
     let now_text = now.to_rfc3339();
@@ -2862,14 +2912,17 @@ pub async fn next_wait_as(
     // whose only jobs are stuck behind orphan runs is repaired in minutes.
     // An expired lease this process already abandoned is reclaimable this instant: sleeping
     // on it would re-create the two-hour delay the settle path exists to remove.
-    let running_leases: Vec<(String, Option<i64>, String)> = sqlx::query_as(
-        "SELECT id, owner_pid, lease_until FROM cron_runs WHERE status = 'running' AND lease_until IS NOT NULL",
-    )
+    let running_leases: Vec<(String, Option<i64>, String, i64)> = sqlx::query_as(&format!(
+        "SELECT id, owner_pid, lease_until,
+                EXISTS(SELECT 1 FROM scheduled_jobs WHERE id = cron_runs.job_id AND {OWNED_JOB})
+         FROM cron_runs WHERE status = 'running' AND lease_until IS NOT NULL"
+    ))
+    .bind(&pinning.machine)
     .fetch_all(pool)
     .await?;
     let self_pid = std::process::id();
     let mut recovery: Option<DateTime<Utc>> = None;
-    for (run_id, owner_pid, lease_until) in &running_leases {
+    for (run_id, owner_pid, lease_until, owned_job) in &running_leases {
         let Some(lease) = parse_instant(lease_until) else {
             continue;
         };
@@ -2877,11 +2930,14 @@ pub async fn next_wait_as(
         if owner == Some(self_pid) && !in_flight(run_id) && lease <= now {
             return Ok(Duration::ZERO);
         }
-        let candidate = if lease > now {
+        let mut candidate = if lease > now {
             lease
         } else {
             lease + STALE_LEASE
         };
+        if *owned_job != 0 && owner.is_some_and(|pid| pid != self_pid) {
+            candidate = candidate.min(now + OTHER_OWNER_RECHECK);
+        }
         recovery = Some(recovery.map_or(candidate, |cur| cur.min(candidate)));
     }
     // Ignore unparseable `next_run_at` values (after warning once) rather than clamping them to
@@ -4208,7 +4264,8 @@ mod tests {
                 .await
                 .unwrap();
             let now = Utc::now();
-            let (a, b) = tokio::join!(claim_due(&first, now, 111), claim_due(&second, now, 222));
+            let pid = std::process::id();
+            let (a, b) = tokio::join!(claim_due(&first, now, pid), claim_due(&second, now, pid));
             let total = a.unwrap().len() + b.unwrap().len();
             assert_eq!(
                 total, 1,
@@ -4289,7 +4346,8 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let claimed = claim_due(&pool, Utc::now(), 9).await.unwrap();
+        let pid = std::process::id();
+        let claimed = claim_due(&pool, Utc::now(), pid).await.unwrap();
         assert_eq!(
             claimed
                 .iter()
@@ -4299,7 +4357,7 @@ mod tests {
         );
         let occurrence = claimed[0].occurrence.clone();
         assert_eq!(occurrence.as_deref(), Some(due.as_str()));
-        assert!(claim_due(&pool, Utc::now(), 9).await.unwrap().is_empty());
+        assert!(claim_due(&pool, Utc::now(), pid).await.unwrap().is_empty());
         finish_run(
             &pool,
             "job",
@@ -5410,11 +5468,77 @@ mod tests {
             wait > Duration::ZERO,
             "a live-owner row must not spin the loop"
         );
-        // A lease that has not expired yet wakes when it expires.
+        // Another process may end its run, or give it back, long before the lease runs out.
+        let pool = crate::storage::memory().await.unwrap();
         insert_job(&pool, "other", 1, None).await;
         insert_running(&pool, "fresh", "other", 1, now + TimeDelta::minutes(7)).await;
         let wait = next_wait(&pool, now).await.unwrap();
+        assert_eq!(wait, Duration::from_secs(60));
+        // A run of this process only wakes for its lease.
+        let own = i64::from(std::process::id());
+        sqlx::query("UPDATE cron_runs SET owner_pid = ?")
+            .bind(own)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let wait = next_wait(&pool, now).await.unwrap();
         assert_eq!(wait, Duration::from_secs(7 * 60));
+    }
+
+    #[tokio::test]
+    async fn a_run_of_a_dead_process_is_recovered_before_its_lease_runs_out() {
+        use crate::cron_pin::Pinning;
+
+        let pool = crate::storage::memory().await.unwrap();
+        let now = at("2026-10-26T01:00:00Z");
+        for id in ["crashed", "alive", "mine", "elsewhere"] {
+            insert_job(&pool, id, 1, None).await;
+        }
+        sqlx::query("UPDATE scheduled_jobs SET machine_id = iif(id = 'elsewhere', 'b', 'a')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let own = i64::from(std::process::id());
+        for (id, pid) in [
+            ("crashed", 69535),
+            ("alive", 1),
+            ("mine", own),
+            ("elsewhere", 69535),
+        ] {
+            insert_running(&pool, id, id, pid, now + TimeDelta::minutes(20)).await;
+        }
+        let here = Pinning::of(Some("a"));
+        let recover = || recover_dead_owner_runs(&pool, now, &here, |pid| pid == 1);
+        assert_eq!(recover().await.unwrap(), 1);
+        let (status, _, error) = run_row(&pool, "crashed").await;
+        assert_eq!(status, "failed");
+        assert_eq!(error.as_deref(), Some(INTERRUPTED_ERROR));
+        let (_, next) = job_row(&pool, "crashed").await;
+        assert!(at(&next.expect("the job is rescheduled")) > now);
+        for id in ["alive", "mine", "elsewhere"] {
+            assert_eq!(run_row(&pool, id).await.0, "running", "{id}");
+            assert_eq!(job_row(&pool, id).await, (1, None), "{id}");
+        }
+        assert_eq!(recover().await.unwrap(), 0);
+    }
+
+    /// A job that another scheduler claimed again is not made due beside that run.
+    #[tokio::test]
+    async fn a_recovered_run_leaves_a_job_that_runs_again_alone() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = at("2026-10-26T01:00:00Z");
+        insert_job(&pool, "job", 1, None).await;
+        insert_running(&pool, "old", "job", 69535, now - TimeDelta::minutes(5)).await;
+        insert_running(&pool, "new", "job", 1, now + LEASE).await;
+        assert_eq!(
+            recover_stale_runs(&pool, now, |pid| pid == 1)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(run_row(&pool, "old").await.0, "failed");
+        assert_eq!(run_row(&pool, "new").await.0, "running");
+        assert_eq!(job_row(&pool, "job").await, (1, None));
     }
 
     #[tokio::test]
