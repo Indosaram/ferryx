@@ -311,8 +311,25 @@ if [ "$batch_mode" -eq 1 ] && [ "${FERRYX_BATCH_REMOTE_CHECKOUT:-1}" != "0" ]; t
         "[ \"\$_fx_b_head\" = \"\$_fx_b_sha\" ] || { echo \"batch-gate: expected HEAD \$_fx_b_sha, got \${_fx_b_head:-none}\" >&2; exit 13; }" \
         "echo \"batch-gate: remote testing \$_fx_b_head in \$_fx_b_wt\" >&2")
       # Runs after the cleanup trap is set, so a failed setup still removes the worktree.
+      batch_skip_ui=""
+      if [ -z "${FERRYX_BATCH_SKIP_UI+set}" ]; then
+        case "$quoted" in
+          *test-fleet/shard.mjs*|*"--cwd ui"*|*gridFrameSeam*|*"src-tauri/Cargo.toml"*)
+            case "$quoted" in
+              *"cargo fmt"*)
+                case "$quoted" in
+                  *"cargo check"*|*"cargo test"*|*"cargo clippy"*|*"cargo build"*|*"cargo nextest"*) ;;
+                  *) batch_skip_ui="FERRYX_BATCH_SKIP_UI=1 " ;;
+                esac ;;
+            esac ;;
+          *"--manifest-path crates/"*)
+            batch_skip_ui="FERRYX_BATCH_SKIP_UI=1 " ;;
+          *crate-policy.mjs*|*release-workflow-policy.mjs*|*native-terminal-thread-policy.mjs*|*multi-window-policy.mjs*)
+            batch_skip_ui="FERRYX_BATCH_SKIP_UI=1 FERRYX_BATCH_ROOT_BUN=1 " ;;
+        esac
+      fi
       batch_remote_setup="$(cat "$HERE/lib/batch-setup.sh")
-fx_batch_setup \"\$_fx_b_repo\" \"\$_fx_b_wt\" || exit 13"
+${batch_skip_ui}fx_batch_setup \"\$_fx_b_repo\" \"\$_fx_b_wt\" || exit 13"
       batch_remote_leave='if [ -n "${_fx_b_wt:-}" ] && [ -n "${_fx_b_repo:-}" ]; then cd "$HOME" || true; git -C "$_fx_b_repo" worktree remove --force "$_fx_b_wt" >/dev/null 2>&1 || rm -rf -- "$_fx_b_wt"; git -C "$_fx_b_repo" worktree prune >/dev/null 2>&1 || true; fi'
       ;;
   esac

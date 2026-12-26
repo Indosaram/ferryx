@@ -1,6 +1,226 @@
 # Cargo profile overrides for CI and fleet builds only, installed by ci-profile.sh. The developer
-# profile in src-tauri/Cargo.toml keeps line tables for `ferryx`; CI does not read them, and
-# emitting them costs compile time and peak memory. Every machine that shares the sccache bucket
-# has to compile with the same settings, or `ferryx_lib` is cached once per variant.
+# profile keeps line tables for local Ferryx crates; CI does not read them, and emitting them costs
+# compile time and peak memory. Every machine and crate that shares the sccache bucket has to
+# compile with the same settings, or dependencies and split crates miss cache across manifests.
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package."*"]
+debug = 0
+
 [profile.dev.package.ferryx]
+debug = 0
+
+[profile.dev.package.ferryx-account]
+debug = 0
+
+[profile.dev.package.ferryx-agent-accounts]
+debug = 0
+
+[profile.dev.package.ferryx-agent-control]
+debug = 0
+
+[profile.dev.package.ferryx-agent-control-proto]
+debug = 0
+
+[profile.dev.package.ferryx-agent-detect]
+debug = 0
+
+[profile.dev.package.ferryx-attach-core]
+debug = 0
+
+[profile.dev.package.ferryx-browser]
+debug = 0
+
+[profile.dev.package.ferryx-browser-desktop]
+debug = 0
+
+[profile.dev.package.ferryx-browser-engine-protocol]
+debug = 0
+
+[profile.dev.package.ferryx-browser-host]
+debug = 0
+
+[profile.dev.package.ferryx-browser-import]
+debug = 0
+
+[profile.dev.package.ferryx-calendar]
+debug = 0
+
+[profile.dev.package.ferryx-cli]
+debug = 0
+
+[profile.dev.package.ferryx-cloud-host]
+debug = 0
+
+[profile.dev.package.ferryx-core]
+debug = 0
+
+[profile.dev.package.ferryx-daemon]
+debug = 0
+
+[profile.dev.package.ferryx-daemon-client]
+debug = 0
+
+[profile.dev.package.ferryx-daemon-protocol]
+debug = 0
+
+[profile.dev.package.ferryx-dag]
+debug = 0
+
+[profile.dev.package.ferryx-desktop-notify]
+debug = 0
+
+[profile.dev.package.ferryx-file-preview]
+debug = 0
+
+[profile.dev.package.ferryx-foundation]
+debug = 0
+
+[profile.dev.package.ferryx-fxsh]
+debug = 0
+
+[profile.dev.package.ferryx-host]
+debug = 0
+
+[profile.dev.package.ferryx-hub]
+debug = 0
+
+[profile.dev.package.ferryx-hub-proto]
+debug = 0
+
+[profile.dev.package.ferryx-hub-runtime]
+debug = 0
+
+[profile.dev.package.ferryx-mail]
+debug = 0
+
+[profile.dev.package.ferryx-mail-core]
+debug = 0
+
+[profile.dev.package.ferryx-mail-proto]
+debug = 0
+
+[profile.dev.package.ferryx-mcp-server]
+debug = 0
+
+[profile.dev.package.ferryx-native-terminal]
+debug = 0
+
+[profile.dev.package.ferryx-native-terminal-host]
+debug = 0
+
+[profile.dev.package.ferryx-native-vt]
+debug = 0
+
+[profile.dev.package.ferryx-notify]
+debug = 0
+
+[profile.dev.package.ferryx-paired-host]
+debug = 0
+
+[profile.dev.package.ferryx-paired-host-runtime]
+debug = 0
+
+[profile.dev.package.ferryx-power]
+debug = 0
+
+[profile.dev.package.ferryx-ptykeeper]
+debug = 0
+
+[profile.dev.package.ferryx-rd-app]
+debug = 0
+
+[profile.dev.package.ferryx-rd-decode]
+debug = 0
+
+[profile.dev.package.ferryx-rd-host]
+debug = 0
+
+[profile.dev.package.ferryx-rd-mobile]
+debug = 0
+
+[profile.dev.package.ferryx-rd-net]
+debug = 0
+
+[profile.dev.package.ferryx-rd-proto]
+debug = 0
+
+[profile.dev.package.ferryx-rd-relay]
+debug = 0
+
+[profile.dev.package.ferryx-rd-render]
+debug = 0
+
+[profile.dev.package.ferryx-rd-viewer]
+debug = 0
+
+[profile.dev.package.ferryx-rd-voice]
+debug = 0
+
+[profile.dev.package.ferryx-reference-chat]
+debug = 0
+
+[profile.dev.package.ferryx-relay]
+debug = 0
+
+[profile.dev.package.ferryx-remote-chat]
+debug = 0
+
+[profile.dev.package.ferryx-remote-core]
+debug = 0
+
+[profile.dev.package.ferryx-remote-direct]
+debug = 0
+
+[profile.dev.package.ferryx-remote-gateway]
+debug = 0
+
+[profile.dev.package.ferryx-remote-push]
+debug = 0
+
+[profile.dev.package.ferryx-remote-rd-gateway]
+debug = 0
+
+[profile.dev.package.ferryx-remote-relay-client]
+debug = 0
+
+[profile.dev.package.ferryx-remote-ssh-server]
+debug = 0
+
+[profile.dev.package.ferryx-scope]
+debug = 0
+
+[profile.dev.package.ferryx-session]
+debug = 0
+
+[profile.dev.package.ferryx-session-core]
+debug = 0
+
+[profile.dev.package.ferryx-ssh]
+debug = 0
+
+[profile.dev.package.ferryx-terminal]
+debug = 0
+
+[profile.dev.package.ferryx-terminal-runtime]
+debug = 0
+
+[profile.dev.package.ferryx-terminal-types]
+debug = 0
+
+[profile.dev.package.ferryx-theme]
+debug = 0
+
+[profile.dev.package.ferryx-vault]
+debug = 0
+
+[profile.dev.package.ferryx-vt]
+debug = 0
+
+[profile.dev.package.ferryx-worktree]
+debug = 0
+
+[profile.dev.package.ferryx_engine]
 debug = 0

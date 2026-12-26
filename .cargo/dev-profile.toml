@@ -1,0 +1,242 @@
+# Repository-wide dev/test Cargo profile defaults, included first by .cargo/config.toml so
+# src-tauri and every standalone crate in crates/ compile dependencies and local packages with
+# identical rustc flags (maximizing shared target and R2 sccache hits across all 72 crates).
+# CI and fleet builds install .cargo/ci-profile.toml (included second) to override debug = 0.
+
+[profile.dev.build-override]
+strip = "none"
+
+[profile.test.build-override]
+strip = "none"
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.bindgen]
+opt-level = 3
+
+[profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.ferryx-rd-app]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.dev.package.ferryx]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-account]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-agent-accounts]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-agent-control]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-agent-control-proto]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-agent-detect]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-attach-core]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-browser]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-browser-desktop]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-browser-engine-protocol]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-browser-host]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-browser-import]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-calendar]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-cli]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-cloud-host]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-core]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-daemon]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-daemon-client]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-daemon-protocol]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-dag]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-desktop-notify]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-file-preview]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-foundation]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-fxsh]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-host]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-hub]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-hub-proto]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-hub-runtime]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-mail]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-mail-core]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-mail-proto]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-mcp-server]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-native-terminal]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-native-terminal-host]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-native-vt]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-notify]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-paired-host]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-paired-host-runtime]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-power]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-ptykeeper]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-rd-decode]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-rd-host]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-rd-mobile]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-rd-net]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-rd-proto]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-rd-relay]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-rd-render]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-rd-viewer]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-rd-voice]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-reference-chat]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-relay]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-remote-chat]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-remote-core]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-remote-direct]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-remote-gateway]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-remote-push]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-remote-rd-gateway]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-remote-relay-client]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-remote-ssh-server]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-scope]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-session]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-session-core]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-ssh]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-terminal]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-terminal-runtime]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-terminal-types]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-theme]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-vault]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-vt]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-worktree]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx_engine]
+debug = "line-tables-only"

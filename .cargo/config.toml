@@ -1,5 +1,9 @@
-# CI and fleet builds only; scripts/sccache/ci-profile.sh creates the file.
-include = [{ path = "ci-profile.toml", optional = true }]
+# Developer profile defaults first; CI/fleet overrides (installed by scripts/sccache/ci-profile.sh)
+# come second so they override both dev-profile.toml and Cargo.toml with `debug = 0`.
+include = [
+  { path = "dev-profile.toml" },
+  { path = "ci-profile.toml", optional = true },
+]
 
 # Repository-wide cargo settings. [env] values never override a variable already set in the
 # environment, so release hosts and custom setups keep their own values.

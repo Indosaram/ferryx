@@ -47,7 +47,7 @@ const GATE = {
   check: "cargo check --locked --manifest-path src-tauri/Cargo.toml",
   // The unit tests inside the src-tauri binaries (`ferryx`, `ferryx-cli`).
   bins: "cargo test --locked --manifest-path src-tauri/Cargo.toml --bins --no-fail-fast",
-  fmt: 'bad=0; for m in src-tauri/Cargo.toml crates/*/Cargo.toml; do cargo fmt --manifest-path "$m" --all -- --check || bad=1; done; [ $bad = 0 ]',
+  fmt: `printf "%s\\n" src-tauri/Cargo.toml crates/*/Cargo.toml | xargs -P "\${FERRYX_FMT_JOBS:-8}" -I{} sh -c 'cargo fmt --manifest-path "$1" --all -- --check || { echo "fmt failed: $1" >&2; exit 1; }' _ {}`,
   ui: "bun run --cwd ui build && { bad=0; bun run --cwd ui typecheck:test || bad=1; bun run --cwd ui test || bad=1; [ $bad = 0 ]; }",
   policy: "bun scripts/release-workflow-policy.mjs && bun scripts/native-terminal-thread-policy.mjs && bun test scripts/native-terminal-thread-policy.test.mjs && bun scripts/multi-window-policy.mjs && bun test scripts/multi-window-policy.test.mjs && bun scripts/crate-policy.mjs && bun test scripts/crate-policy.test.mjs && python3 scripts/ci_native_tests_test.py",
 };
@@ -127,7 +127,26 @@ export function select(jobs, only) {
 
 // Slowest successful seconds per command job on a hosted Ubuntu runner (2026-12-25). Jobs are packed
 // into one run up to PACK_SECONDS; a job that has no figure yet counts as 300 s.
-export const SECONDS = {"ferryx-foundation":21,"ferryx-remote-chat":29,"ferryx-cloud-host":44,"ferryx-vault":171,"ferryx-hub":1120,"ferryx-rd":424,"ferryx-core":18,"fmt":46,"policy":5,"browser-engine-protocol":9,"ferryx-agent-control-proto":134,"ferryx-agent-detect":32,"ferryx-attach-core":18,"ferryx-browser":114,"ferryx-browser-import":55,"ferryx-calendar":39,"ferryx-daemon-client":531,"ferryx-daemon-protocol":114,"ferryx-host":231,"ferryx-mail":224,"ferryx-native-vt":291,"ferryx-paired-host":135,"ferryx-ptykeeper":129,"ferryx-remote-core":43,"ferryx-terminal":333,"ferryx-terminal-types":21,"ferryx-vt":307,"fxsh":19,"session-core":73,"bins":641,"ferryx-mail-core":172,"ferryx-native-terminal":321,"check":644,"clippy":897,"ui":1041,"ferryx-browser-engine":177,"ferryx-account":120,"ferryx-relay":180};
+export const SECONDS = {
+  "ferryx-foundation": 21, "ferryx-remote-chat": 29, "ferryx-cloud-host": 44, "ferryx-vault": 171,
+  "ferryx-hub": 1120, "ferryx-rd": 424, "ferryx-core": 18, "fmt": 18, "policy": 5,
+  "browser-engine-protocol": 9, "ferryx-agent-control-proto": 134, "ferryx-agent-detect": 32,
+  "ferryx-attach-core": 18, "ferryx-browser": 114, "ferryx-browser-import": 55, "ferryx-calendar": 39,
+  "ferryx-daemon-client": 531, "ferryx-daemon-protocol": 114, "ferryx-host": 231, "ferryx-mail": 224,
+  "ferryx-native-vt": 291, "ferryx-paired-host": 135, "ferryx-ptykeeper": 129, "ferryx-remote-core": 43,
+  "ferryx-terminal": 333, "ferryx-terminal-types": 21, "ferryx-vt": 307, "fxsh": 19, "session-core": 73,
+  "bins": 641, "ferryx-mail-core": 172, "ferryx-native-terminal": 321, "check": 644, "clippy": 897,
+  "ui": 1041, "ferryx-browser-engine": 177, "ferryx-account": 120, "ferryx-relay": 180,
+  "ferryx-hub-proto": 25, "ferryx-mail-proto": 20, "ferryx-dag": 25, "ferryx-power": 30,
+  "ferryx-session": 35, "ferryx-mcp-server": 35, "ferryx-theme": 20, "ferryx-worktree": 90,
+  "ferryx-agent-accounts": 45, "ferryx-scope": 65, "ferryx-ssh": 110, "ferryx-agent-control": 90,
+  "ferryx-paired-host-runtime": 120, "ferryx-terminal-runtime": 180, "ferryx-browser-host": 110,
+  "ferryx-browser-desktop": 160, "ferryx-notify": 85, "ferryx-native-terminal-host": 150,
+  "ferryx-desktop-notify": 95, "ferryx-reference-chat": 95, "ferryx-remote-push": 75,
+  "ferryx-remote-rd-gateway": 110, "ferryx-remote-relay-client": 95, "ferryx-remote-direct": 110,
+  "ferryx-remote-ssh-server": 120, "ferryx-remote-gateway": 220, "ferryx-hub-runtime": 240,
+  "ferryx-daemon": 360, "ferryx-file-preview": 60, "ferryx-rd-viewer": 210, "ferryx-cli": 240,
+};
 const PACK_SECONDS = 900;
 
 // The command jobs one runner takes at once. A job being run again, and an integration slice, goes alone.
@@ -559,6 +578,8 @@ async function onSandbox(provider, batch, ctx, alive) {
 const SUBMODULE_LIB = readFileSync(join(import.meta.dir, "../lib/batch-setup.sh"), "utf8");
 
 export function hostScript({ sha, shards, index, slug, jobs, deadline }) {
+  const needsUi = !jobs || jobs.some(j => !["crates", "fmt", "policy"].includes(j.group));
+  const needsRootBun = needsUi || jobs.some(j => j.group === "policy");
   const payload = jobs
     ? packScript(jobs, deadline)
     : `bun scripts/test-fleet/shard.mjs build --out fleet-out
@@ -610,8 +631,7 @@ $submods
 EOF_SUBMOD
 fi
 [ ! -f scripts/zig-prefetch.sh ] || bash scripts/zig-prefetch.sh src-tauri/vendor/ghostty >&2 || echo 'fleet: zig package prefetch failed; the ghostty build fetches them itself' >&2
-bun install --frozen-lockfile >/dev/null; bun install --cwd ui --frozen-lockfile >/dev/null; bun run --cwd ui build >/dev/null
-sdk="$w/src-tauri/resources/ffmpeg/sdk"
+${needsUi ? "bun install --frozen-lockfile >/dev/null; bun install --cwd ui --frozen-lockfile >/dev/null; bun run --cwd ui build >/dev/null\n" : needsRootBun ? "bun install --frozen-lockfile >/dev/null\n" : ""}sdk="$w/src-tauri/resources/ffmpeg/sdk"
 if [ -z "\${FFMPEG_DIR:-}" ] && [ -f "$w/scripts/fetch-ffmpeg.mjs" ]; then
   if [ -d "$c/src-tauri/resources/ffmpeg/sdk" ] && cmp -s "$c/src-tauri/resources/ffmpeg/pin.json" "$w/src-tauri/resources/ffmpeg/pin.json"; then
     mkdir -p "$sdk" && cp -R "$c/src-tauri/resources/ffmpeg/sdk/." "$sdk/"

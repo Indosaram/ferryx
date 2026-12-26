@@ -63,9 +63,29 @@ if [ "$(os)" = linux ] || [ "$(os)" = windows ]; then
   [ -f src-tauri/Cargo.toml ] && sed -i 's/^crate-type = .*/crate-type = ["rlib"]/' src-tauri/Cargo.toml
 fi
 # tauri::generate_context! needs ui/dist (frontendDist) to exist at compile time.
-bun install --frozen-lockfile || bun install
-bun install --cwd ui --frozen-lockfile || bun install --cwd ui
-bun run --cwd ui build
+# Pure crate jobs under crates/, rustfmt, and policy scripts do not embed ui/dist.
+needs_ui=1
+case "$BF_CMD" in
+  *test-fleet/shard.mjs*|*"--cwd ui"*|*gridFrameSeam*|*"src-tauri/Cargo.toml"*)
+    case "$BF_CMD" in
+      *"cargo fmt"*)
+        case "$BF_CMD" in
+          *"cargo check"*|*"cargo test"*|*"cargo clippy"*|*"cargo build"*|*"cargo nextest"*) needs_ui=1 ;;
+          *) needs_ui=0 ;;
+        esac ;;
+    esac ;;
+  *"--manifest-path crates/"*|*crate-policy.mjs*|*release-workflow-policy.mjs*)
+    needs_ui=0 ;;
+esac
+if [ "$needs_ui" = 1 ]; then
+  bun install --frozen-lockfile || bun install
+  bun install --cwd ui --frozen-lockfile || bun install --cwd ui
+  bun run --cwd ui build
+else
+  case "$BF_CMD" in
+    *policy*|*ast-grep*) bun install --frozen-lockfile || bun install ;;
+  esac
+fi
 if [ "$(os)" != linux ]; then
   bun scripts/fetch-ffmpeg.mjs
   ensure_windows_toolchain_env
