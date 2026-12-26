@@ -191,7 +191,7 @@ const dialogCaptures: [string, (win: DialogWindow) => void][] = [
     );
   }],
   ['Chromium dialog capture', (win) => {
-    const source = readFileSync(resolve(__dirname, '../../../src-tauri/src/browser/agent/cef_backend.rs'), 'utf8');
+    const source = readFileSync(resolve(__dirname, '../../../crates/ferryx-browser-host/src/browser/agent/cef_backend.rs'), 'utf8');
     const script = between(source, 'const DIALOG_CAPTURE_SCRIPT: &str = r#"', '"#;');
     new Function('window', script)(win);
   }],
