@@ -3769,22 +3769,32 @@ pub(crate) mod stub_tests {
                 .unwrap()
                 .parse()
                 .unwrap();
-            let reply = |update: i64, message: i64, text: &str| {
+            let reply = |update: i64, message: i64, text: &str, to: i64| {
                 let mut reply = private(update, OWNER_ID, message, text);
-                reply["message"]["reply_to_message"] = json!({"message_id": replied});
+                reply["message"]["reply_to_message"] = json!({"message_id": to});
                 reply
             };
-            // The number is an option of the answered project question too, so it picks no host.
+            // The answered project question does not show the hosts, so a reply to it picks none.
             engine
                 .quiet
                 .store(true, std::sync::atomic::Ordering::SeqCst);
-            say(reply(8, 86, "2")).await;
-            assert!(goal_targets(&pool).await.is_empty());
-            assert_eq!(open_questions(&pool, "host").await, 1);
+            for (update, message, text) in [(8, 86, "2"), (9, 87, "host-b")] {
+                say(reply(update, message, text, replied)).await;
+                assert!(goal_targets(&pool).await.is_empty());
+                assert_eq!(open_questions(&pool, "host").await, 1);
+            }
             engine
                 .quiet
                 .store(false, std::sync::atomic::Ordering::SeqCst);
-            let picks = reply(5, 83, "host-b");
+            let host_message: String = sqlx::query_scalar(
+                "SELECT question_message_ts FROM supervisor_questions
+                  WHERE adapter = 'telegram' AND missing = 'host'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let asked = host_message.strip_prefix("123456:").unwrap();
+            let picks = reply(5, 83, "host-b", asked.parse().unwrap());
             for _ in 0..2 {
                 say(picks.clone()).await;
                 assert_eq!(goal_targets(&pool).await.len(), 1);

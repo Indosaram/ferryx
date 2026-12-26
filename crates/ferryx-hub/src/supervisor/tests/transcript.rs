@@ -918,3 +918,60 @@ async fn a_no_reply_answer_stores_and_shows_nothing_and_a_retry_runs_no_second_t
         1
     );
 }
+
+/// The owner stops everything after a question in the app, sends its number, resumes and sends it
+/// again: the hub asked for it, so it answers, wherever he stopped and resumed.
+#[tokio::test]
+async fn a_number_sent_again_after_resume_answers_the_question_before_the_stop() {
+    use crate::supervisor::app_work::{AppTurnGuard, AppWorkTools};
+    use crate::supervisor::owner_commands;
+    use crate::supervisor::system_work::tests::{goal_targets, two_host_pool};
+    use crate::supervisor::work_call::{
+        WorkToolCall, WorkToolHandler, WorkToolRequest, WorkerPreference,
+    };
+    for elsewhere in [false, true] {
+        let pool = two_host_pool().await;
+        let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+        let app = AppWorkTools::new(pool.clone(), Arc::clone(&runtime));
+        let submit = |turn: &AppTurnGuard| WorkToolRequest {
+            engine_corrects: false,
+            request_id: "app-submit".into(),
+            scope: app_scope(),
+            turn: Some(turn.token()),
+            call: WorkToolCall::Submit {
+                title: "Write notes.txt".into(),
+                requirements: vec![
+                    "notes.txt contains READY | check: command [\"cargo\",\"test\"]".into(),
+                ],
+                worker: WorkerPreference::Any,
+                project: None,
+                cwd: None,
+                checks: Vec::new(),
+            },
+        };
+        let turn = AppTurnGuard::begin(runtime.turns(), "ask", "고쳐줘");
+        let question = app.handle(submit(&turn)).await.unwrap();
+        drop(turn);
+        let shown = question["detail"].as_str().unwrap();
+        append(&pool, Role::Supervisor, shown, &[], "reply:ask", 1)
+            .await
+            .unwrap();
+
+        let engine = FakeEngine::replying("noted");
+        for (at, text) in [(2, "stop everything"), (3, "2"), (4, "resume")] {
+            if elsewhere && text != "2" {
+                assert!(owner_commands::handle(&pool, text).await.is_some());
+                continue;
+            }
+            let message = input(text, &format!("req-{at}"));
+            converse_at(&pool, &engine, &message, at).await.unwrap();
+        }
+        assert!(engine.turns().is_empty(), "the hub answered each itself");
+        assert!(goal_targets(&pool).await.is_empty());
+
+        let turn = AppTurnGuard::begin(runtime.turns(), "again", "2");
+        app.handle(submit(&turn)).await.unwrap();
+        let other = ("other".to_owned(), "host-a".to_owned());
+        assert_eq!(goal_targets(&pool).await, [other]);
+    }
+}

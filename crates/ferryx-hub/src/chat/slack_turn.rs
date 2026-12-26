@@ -2400,6 +2400,14 @@ async fn owner_report_feedback(
     .await
     {
         Ok(Some(reply)) => {
+            // At the top level the reply opens a thread of its own, which hides no question.
+            let reply = match thread {
+                Some(_) => {
+                    let text = &admitted.text;
+                    super::slack_supervisor::keep_question(pool, admitted, text, reply).await
+                }
+                None => reply,
+            };
             let thread = thread.unwrap_or(admitted.message_ts.as_str());
             say(pool, &admitted.channel, Some(thread), &reply).await;
             true

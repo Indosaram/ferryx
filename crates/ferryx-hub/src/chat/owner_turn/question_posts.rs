@@ -6,6 +6,7 @@ use serde_json::json;
 
 use super::*;
 use crate::chat::posts;
+use crate::supervisor::bind_project_host;
 use crate::supervisor::obligations::take_due;
 use crate::supervisor::system_work::tests::{
     goal_targets, open_questions, two_host_pool, Submitting,
@@ -15,20 +16,13 @@ use crate::supervisor::system_work::tests::{
 struct Chat {
     pool: SqlitePool,
     platform: &'static str,
+    id: String,
     engine: Arc<Submitting>,
 }
 
 impl Chat {
     fn threaded(&self) -> bool {
         self.platform == crate::chat::slack::PLATFORM
-    }
-
-    fn id(&self) -> &'static str {
-        if self.threaded() {
-            "D4242"
-        } else {
-            "4242"
-        }
     }
 
     /// From here on the model calls no work tool.
@@ -39,10 +33,11 @@ impl Chat {
     /// The owner writes `text`, as a reply to `reply_to` when given. A Slack reply is a message in
     /// the thread below it.
     async fn say(&self, message_id: &str, text: &str, reply_to: Option<&str>) {
-        let chat = self.id();
+        let chat = self.id.as_str();
         let thread = reply_to.filter(|_| self.threaded());
         let key = if self.threaded() {
-            format!("slack:T1:UBOT:{chat}:{}", thread.unwrap_or("dm"))
+            let place = thread.unwrap_or("dm");
+            format!("{}:T1:UBOT:{chat}:{place}", self.platform)
         } else {
             format!("{}:{chat}", self.platform)
         };
@@ -51,8 +46,8 @@ impl Chat {
             adapter: self.platform.parse().unwrap(),
             owner_authored: true,
         };
-        let team = self.threaded().then_some("T1");
-        let session = SessionKey::new(self.platform, team, chat, thread, "4242");
+        let adapter = adapter_for(self.platform).unwrap();
+        let session = adapter.bound_session(chat, thread.map(str::to_owned), "UOWNER");
         let mut message = OwnerMessage::new(&self.pool, channel, session, message_id, chat, text)
             .replying_to(reply_to);
         message.exchange.thread_id = thread;
@@ -68,7 +63,10 @@ impl Chat {
             data: json!({}),
         };
         let request = message.exchange.open(Some(&resume)).await;
-        message.answer(&request, &*self.engine, None).await;
+        let command = message.command(&request, Some(&*self.engine)).await;
+        if command.is_none() {
+            message.answer(&request, &*self.engine, None).await;
+        }
     }
 
     /// Something else than an owner turn posts `text`, as a cron run delivers its output.
@@ -77,7 +75,7 @@ impl Chat {
         let posted = bot.scope(async {
             posts::install_pool(self.pool.clone());
             let adapter = adapter_for(self.platform).unwrap();
-            adapter.deliver(self.id(), None, text).await
+            adapter.deliver(&self.id, None, text).await
         });
         assert!(posted.await.unwrap(), "{}", self.platform);
     }
@@ -89,7 +87,7 @@ impl Chat {
               WHERE platform = ? AND channel_id = ? AND asks_json <> '[]' ORDER BY id",
         )
         .bind(self.platform)
-        .bind(self.id())
+        .bind(&self.id)
         .fetch_all(&self.pool)
         .await
         .unwrap()
@@ -125,20 +123,28 @@ async fn messenger_api() -> String {
 /// Runs `flow` in each messenger on a hub of its own: `ferryx` is on host-a and host-b, `other` on
 /// host-a.
 async fn on_each(flow: impl AsyncFn(&Chat)) {
-    for platform in ["telegram", "discord", "slack"] {
+    use crate::chat::{discord, slack, telegram};
+    // The post rate of a chat is counted across the tests of this process.
+    static CHATS: AtomicU64 = AtomicU64::new(4242);
+    for platform in [telegram::PLATFORM, discord::PLATFORM, slack::PLATFORM] {
+        let id = match platform {
+            slack::PLATFORM => "D4242".to_owned(),
+            _ => CHATS.fetch_add(1, Ordering::SeqCst).to_string(),
+        };
         let pool = two_host_pool().await;
         let engine = Submitting::new(&pool);
         let chat = Chat {
             pool,
             platform,
+            id,
             engine,
         };
         let (base, token) = (messenger_api().await, "123456:stub".to_owned());
         let flow = Box::pin(flow(&chat));
         match platform {
-            "telegram" => crate::chat::telegram::with_test_api(base, token, flow).await,
-            "discord" => crate::chat::discord::with_test_api(base, token, flow).await,
-            _ => crate::chat::slack::with_test_api(base, token, flow).await,
+            telegram::PLATFORM => telegram::with_test_api(base, token, flow).await,
+            discord::PLATFORM => discord::with_test_api(base, token, flow).await,
+            _ => slack::with_test_api(base, token, flow).await,
         }
     }
 }
@@ -164,26 +170,40 @@ async fn a_number_after_a_cron_post_is_not_for_the_question_before_it() {
     }
 }
 
-/// A reply to a project question that was answered picks the host its answer asked for only with
-/// words that are an option of the host question alone.
+/// A reply to a project question that was answered never picks the host its answer asked for, also
+/// with words that are an option of the host question alone. A reply to the host question does.
 #[tokio::test]
-async fn a_reply_to_an_answered_question_answers_its_follow_up_only_when_it_fits() {
-    for (reply, goals) in [
-        ("2", vec![]),
-        ("other", vec![]),
-        ("host-b", vec![target("ferryx", "host-b")]),
-    ] {
+async fn a_reply_to_an_answered_question_never_answers_its_follow_up() {
+    for reply in ["2", "other", "3", "host-b", "ok"] {
         on_each(async |chat| {
+            let ferryx: String = sqlx::query_scalar(
+                "SELECT project_id FROM supervisor_projects WHERE name = 'ferryx'",
+            )
+            .fetch_one(&chat.pool)
+            .await
+            .unwrap();
+            bind_project_host(&chat.pool, &ferryx, "host-c", "/opt/ferryx/.git")
+                .await
+                .unwrap();
             chat.say("1", "고쳐줘", None).await;
             chat.quiet();
             chat.say("2", "1", None).await;
             assert_eq!(open_questions(&chat.pool, "host").await, 1);
+            sqlx::query(
+                "UPDATE supervisor_questions
+                    SET recommended_index = 1, recommendation_reason = 'near'
+                  WHERE missing = 'host'",
+            )
+            .execute(&chat.pool)
+            .await
+            .unwrap();
 
-            let project = chat.asking().await.remove(0);
-            chat.say("3", reply, Some(&project)).await;
-            assert_eq!(chat.goals().await, goals, "{} {reply}", chat.platform);
-            let open = i64::from(goals.is_empty());
-            assert_eq!(open_questions(&chat.pool, "host").await, open);
+            let asking = chat.asking().await;
+            chat.say("3", reply, Some(&asking[0])).await;
+            assert!(chat.goals().await.is_empty(), "{} {reply}", chat.platform);
+            assert_eq!(open_questions(&chat.pool, "host").await, 1);
+            chat.say("4", "host-c", Some(&asking[1])).await;
+            assert_eq!(chat.goals().await, [target("ferryx", "host-c")]);
         })
         .await;
     }
@@ -266,6 +286,61 @@ async fn a_number_sent_again_after_the_hub_gave_up_answers_its_question() {
         })
         .await;
     }
+}
+
+/// "stop everything" and "resume" show the question before them again, so its number still answers
+/// it.
+#[tokio::test]
+async fn a_number_after_a_stop_and_a_resume_answers_the_question_before_them() {
+    on_each(async |chat| {
+        chat.say("1", "고쳐줘", None).await;
+        chat.quiet();
+        chat.say("2", "stop everything", None).await;
+        chat.say("3", "status", None).await;
+        chat.say("4", "resume", None).await;
+        assert!(chat.goals().await.is_empty(), "{}", chat.platform);
+        chat.say("5", "2", None).await;
+        let goals = chat.goals().await;
+        assert_eq!(goals, [target("other", "host-a")], "{}", chat.platform);
+    })
+    .await;
+}
+
+/// A message whose send had no known outcome, found in the chat after a question was posted, was
+/// sent before that question and does not hide it.
+#[tokio::test]
+async fn a_message_found_late_counts_from_when_it_was_sent() {
+    on_each(async |chat| {
+        let adapter = adapter_for(chat.platform).unwrap();
+        let session = adapter.bound_session(&chat.id, None, "UOWNER");
+        let sent = chrono::Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO chat_outbox(session_key, platform, text, created_at, send_uncertain_at)
+             VALUES(?, ?, 'report', ?, ?)",
+        )
+        .bind(session.storage_key())
+        .bind(chat.platform)
+        .bind(&sent)
+        .bind(&sent)
+        .execute(&chat.pool)
+        .await
+        .unwrap();
+        chat.say("1", "고쳐줘", None).await;
+        chat.quiet();
+        sqlx::query(
+            "UPDATE chat_outbox SET delivered_at = ?, posted_channel = ?, posted_ts = 'found'
+              WHERE text = 'report'",
+        )
+        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(&chat.id)
+        .execute(&chat.pool)
+        .await
+        .unwrap();
+        chat.say("2", "2", None).await;
+        let goals = chat.goals().await;
+        assert_eq!(goals, [target("other", "host-a")], "{}", chat.platform);
+    })
+    .await;
 }
 
 /// A question an older hub posted is linked to its message once, and a reply answers it.

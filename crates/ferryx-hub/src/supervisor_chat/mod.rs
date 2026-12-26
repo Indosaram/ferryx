@@ -22,8 +22,10 @@ use crate::harness::{
     self, HarnessTurnRequest, PermissionMode, RuntimeStamp, TurnImage, DEFAULT_TURN_TIMEOUT,
 };
 use crate::storage::{now_rfc3339, WriteTx};
+use crate::supervisor::app_work::OwnerChannel;
 use crate::supervisor::questions::{self, TurnEnded};
 use crate::supervisor::request::RequestFailure;
+use crate::supervisor::{owner_commands, ChannelProvider};
 use crate::sync::{self, MemoryStore, SessionEventInput, SyncedMemory};
 use ops::{hub_failure, TurnStatus};
 
@@ -952,7 +954,8 @@ pub(super) async fn send_turn_for_caller(
     // The owner's direct commands are answered here, with no harness. A webhook's text and a
     // delegated child thread's text are not the owner's words.
     if !is_webhook && thread.parent_thread_id.is_none() {
-        if let Some(reply) = crate::supervisor::owner_commands::handle(pool, &prompt).await {
+        if let Some(reply) = owner_commands::handle(pool, &prompt).await {
+            let reply = keep_question(pool, &thread.thread_id, &request_id, &prompt, reply).await;
             return settle_command(pool, user_turn, &request_id, reply).await;
         }
     }
@@ -1023,6 +1026,28 @@ pub(super) async fn send_turn_for_caller(
             format!("the supervisor chat turn stopped before it settled: {join}"),
         ))
     })
+}
+
+/// `reply` to the owner command `prompt`, with the question a stop would hide
+/// ([`owner_commands::with_question`]).
+async fn keep_question(
+    pool: &SqlitePool,
+    thread_id: &str,
+    request_id: &str,
+    prompt: &str,
+    reply: String,
+) -> String {
+    let Some(owner) = crate::chat::owner_turn::owner_principal(pool).await else {
+        return reply;
+    };
+    let channel = OwnerChannel {
+        channel_key: format!("chat:{thread_id}").into(),
+        adapter: ChannelProvider::DESKTOP,
+        owner_authored: true,
+    };
+    let actor = channel.actor(&owner, request_id, prompt);
+    let conversation = questions::Conversation::channel(channel.adapter, thread_id);
+    owner_commands::with_question(pool, &actor, &conversation, None, reply).await
 }
 
 /// Stores the hub's own answer to an owner command as the turn's reply.
@@ -1728,7 +1753,7 @@ async fn run_claimed_turn(
             running.handle().mark_cancelled();
             drop(running);
             let assistant_created_at = now_rfc3339();
-            let non_empty_partial = (!partial_reply.trim().is_empty()).then_some(partial_reply);
+            let mut non_empty_partial = (!partial_reply.trim().is_empty()).then_some(partial_reply);
             let has_assistant = non_empty_partial.is_some() || !tool_calls.is_empty();
             let tool_calls_json = if tool_calls.is_empty() {
                 None
@@ -1748,9 +1773,14 @@ async fn run_claimed_turn(
                 .await
                 .map_err(storage_failure)?;
                 let partial = non_empty_partial.as_deref().unwrap_or("");
-                questions::settle_stopped_chat_turn(&mut tx, thread_id, request_id, partial)
-                    .await
-                    .map_err(storage_failure)?;
+                let unnamed =
+                    questions::settle_stopped_chat_turn(&mut tx, thread_id, request_id, partial)
+                        .await
+                        .map_err(storage_failure)?;
+                if let (Some(partial), Some(question)) = (&mut non_empty_partial, unnamed) {
+                    partial.push_str("\n\n");
+                    partial.push_str(&question);
+                }
                 if has_assistant {
                     sqlx::query(
                         "INSERT INTO supervisor_chat_turns
@@ -2953,6 +2983,20 @@ mod tests {
                 assert_eq!(question_exists(&pool, &host).await, shown);
                 let expected = if shown { "answered" } else { "open" };
                 assert_eq!(question_status(&pool, &project).await, expected);
+
+                // The number the owner sends next picks the host, though the model wrote no id.
+                let channel = OwnerChannel {
+                    channel_key: format!("chat:{thread_id}").into(),
+                    adapter: ChannelProvider::DESKTOP,
+                    owner_authored: true,
+                };
+                let actor = channel.actor("desktop:owner", "req-next", "2");
+                let conversation = questions::Conversation::channel(channel.adapter, &thread_id);
+                let next = questions::bind(&pool, &actor, &conversation, None, true)
+                    .await
+                    .unwrap();
+                let picked = next.map(|bound| (bound.question_id, bound.exact));
+                assert_eq!(picked, shown.then_some((host, true)));
             }
         }
     }

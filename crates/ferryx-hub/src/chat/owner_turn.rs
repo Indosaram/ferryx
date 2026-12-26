@@ -25,6 +25,7 @@ use crate::supervisor::admission::{ActorContext, AdmissionError, SubmitOutcome};
 use crate::supervisor::app_work::{AppTurnGuard, OwnerChannel, TurnOrigin, TurnRecord};
 use crate::supervisor::core_agent::{AgentCore, SupervisorCore, TurnReply, TurnRequest};
 use crate::supervisor::obligations::{self, OpenRequest, Resume, TurnEnd};
+use crate::supervisor::owner_commands;
 use crate::supervisor::questions::{self, QuestionDraft, QuestionOption};
 use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::{ChannelAddress, ChannelProvider};
@@ -928,6 +929,10 @@ impl<'a> OwnerMessage<'a> {
             text,
         )
         .await?;
+        let reply = match &principal {
+            Some(owner) => self.keep_question(owner, reply).await,
+            None => reply,
+        };
         request.started().await;
         self.exchange.record_owner(text).await;
         let reply = Reply {
@@ -935,6 +940,21 @@ impl<'a> OwnerMessage<'a> {
             silent: false,
         };
         Some(self.settle(request, Ok(reply)).await)
+    }
+
+    /// `reply` to the owner's command, with the question a stop would hide
+    /// ([`owner_commands::with_question`]).
+    async fn keep_question(&self, owner: &str, reply: String) -> String {
+        let pool = self.exchange.pool;
+        let conversation = match self.place(owner).conversation(pool).await {
+            Ok(conversation) => conversation,
+            Err(error) => {
+                tracing::warn!(%error, "the questions of an owner chat were not read");
+                return reply;
+            }
+        };
+        let (actor, reference) = (self.actor(owner), self.reference());
+        owner_commands::with_question(pool, &actor, &conversation, reference.as_ref(), reply).await
     }
 
     async fn settle(
@@ -1348,7 +1368,7 @@ pub(crate) async fn hub_command(
             return Some(reply);
         }
     }
-    crate::supervisor::owner_commands::handle(pool, text).await
+    owner_commands::handle(pool, text).await
 }
 
 /// The engine's message for a forwarded `text`: marked as quoted, every line prefixed.

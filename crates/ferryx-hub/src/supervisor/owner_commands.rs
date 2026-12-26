@@ -9,8 +9,10 @@ use std::sync::Arc;
 use chrono::Utc;
 use sqlx::SqlitePool;
 
+use super::admission::ActorContext;
 use super::autonomy_rules::{self, Action, Decision};
 use super::orchestration::AgentHost;
+use super::questions;
 use super::run_queue::RunQueue;
 use super::usage_limits::{self, Scope};
 use crate::agent_control::{AgentControl, AgentOp, LOCAL_HOST_ID};
@@ -130,6 +132,36 @@ pub async fn stopped_notice(pool: &SqlitePool) -> Option<String> {
             "Everything is stopped, so this message was not handled. Say 'resume', then send it again.",
         )
     })
+}
+
+/// Whether the hub's own answer to `text` may come between a question and the owner's answer to it:
+/// he stops or resumes everything, or a stop is in force and his answer has to wait for "resume".
+pub(crate) async fn hides_question(pool: &SqlitePool, text: &str) -> bool {
+    matches!(parse(text), Some(Command::Stop | Command::Resume))
+        || is_stopped(pool).await.unwrap_or(false)
+}
+
+/// `said`, the hub's own answer to `actor`'s message, with the open question the message was sent
+/// under when `said` would hide it ([`hides_question`]): the number the owner sends after "resume"
+/// still answers it.
+pub(crate) async fn with_question(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+    conversation: &questions::Conversation,
+    reference: Option<&questions::Reference>,
+    said: String,
+) -> String {
+    if !hides_question(pool, &actor.source_body).await {
+        return said;
+    }
+    match questions::shown_to(pool, actor, conversation, reference).await {
+        Ok(Some(question)) => format!("{said}\n\n{question}"),
+        Ok(None) => said,
+        Err(error) => {
+            tracing::warn!(%error, "the question before a stop was not shown again");
+            said
+        }
+    }
 }
 
 /// Work that is running now: hub runs and terminal workers with a dispatch in flight.

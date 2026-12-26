@@ -722,7 +722,16 @@ pub async fn converse(ctx: &Converse<'_>, input: &ConverseInput) -> Outcome {
     )
     .await;
     request.started().await;
-    let outcome = run(ctx, request_id, text, &mentions, change.as_ref()).await;
+    let question_id = input.question_id.as_deref();
+    let outcome = run(
+        ctx,
+        request_id,
+        text,
+        &mentions,
+        question_id,
+        change.as_ref(),
+    )
+    .await;
     // The reply is in the transcript the app reads, so it is delivered as it is stored.
     let end = match &outcome {
         Ok(done) if done["reply"].is_null() => TurnEnd::Silence,
@@ -767,11 +776,32 @@ pub(crate) async fn resume(pool: &SqlitePool, adapter: &str, input: &ConverseInp
     }
 }
 
+/// `said` in place of the turn of the app message `request_id`, with the question a stop would
+/// hide ([`super::owner_commands::with_question`]).
+async fn keep_question(
+    pool: &SqlitePool,
+    request_id: &str,
+    text: &str,
+    question_id: Option<&str>,
+    said: String,
+) -> String {
+    let Some(owner) = owner_turn::owner_principal(pool).await else {
+        return said;
+    };
+    let channel = super::app_work::APP_TURNS;
+    let actor = channel.actor(&owner, request_id, text);
+    let conversation = questions::Conversation::channel(channel.adapter, APP_CHANNEL);
+    let reference = question_id.map(|id| questions::Reference::Question(id.to_owned()));
+    super::owner_commands::with_question(pool, &actor, &conversation, reference.as_ref(), said)
+        .await
+}
+
 async fn run(
     ctx: &Converse<'_>,
     request_id: &str,
     text: &str,
     mentions: &[SessionRef],
+    question_id: Option<&str>,
     change: Option<&RuleChange>,
 ) -> Outcome {
     let pool = ctx.pool;
@@ -808,6 +838,10 @@ async fn run(
     let command = match command {
         None if change.is_none() => super::owner_commands::stopped_notice(pool).await,
         command => command,
+    };
+    let command = match command {
+        Some(said) => Some(keep_question(pool, request_id, &owner.text, question_id, said).await),
+        None => None,
     };
     let (answer, evidence) = match (change, command) {
         (_, Some(reply)) => (reply, Vec::new()),

@@ -4,9 +4,9 @@
 //!
 //! - A message that names a question (its id, or a reply to a message that shows it) is about that
 //!   question, whatever was said since. Words that pick no option are read as words for it: they
-//!   hint at a project ([`pending_project`]) or the model decides. Once it was answered, a message
-//!   that names it answers the open question that answer led to ([`QuestionDraft::follows`]) only
-//!   with an option of that one which is no option of its own ([`pointed_at`]). A question that is
+//!   hint at a project ([`pending_project`]) or the model decides. It never answers another
+//!   question: while the one its answer led to ([`QuestionDraft::follows`]) is open, a message that
+//!   names the answered one is an ordinary message ([`pointed_at`]). Any other question that is
 //!   done refuses an answer. A reply to any other message answers no question.
 //! - A messenger's post shows a question by the link recorded when it was posted
 //!   ([`crate::chat::posts`]), never by what its text looks like: a list of the same projects is no
@@ -135,7 +135,17 @@ pub fn render(
     options: &[QuestionOption],
     recommendation: Option<&Recommendation>,
 ) -> String {
-    let mut lines = vec![format!("Question {question_id}: choose the {missing}:")];
+    let asked = format!("choose the {missing}:");
+    render_asked(question_id, &asked, options, recommendation)
+}
+
+fn render_asked(
+    question_id: &str,
+    asked: &str,
+    options: &[QuestionOption],
+    recommendation: Option<&Recommendation>,
+) -> String {
+    let mut lines = vec![format!("Question {question_id}: {asked}")];
     for (index, option) in options.iter().enumerate() {
         let mut line = format!("{}. {}", index + 1, option.name);
         if let Some(path) = &option.path {
@@ -153,6 +163,30 @@ pub fn render(
         ));
     }
     lines.join("\n")
+}
+
+/// The stored question `question_id` as the owner reads it, to show it once more.
+async fn render_stored(conn: &mut SqliteConnection, question_id: &str) -> sqlx::Result<String> {
+    type Row = (String, String, Option<i64>, Option<String>, Option<String>);
+    let (missing, options, index, reason, title): Row = sqlx::query_as(
+        "SELECT missing, options_json, recommended_index, recommendation_reason,
+                json_extract(draft_json, '$.work.title')
+           FROM supervisor_questions WHERE question_id = ?",
+    )
+    .bind(question_id)
+    .fetch_one(conn)
+    .await?;
+    let options: Vec<QuestionOption> =
+        serde_json::from_str(&options).map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+    let recommendation = index.zip(reason).and_then(|(index, reason)| {
+        let option = usize::try_from(index).ok()?;
+        Some(Recommendation { option, reason })
+    });
+    Ok(match title.filter(|_| missing == CORE_QUESTION) {
+        // The core's own question is its title.
+        Some(asked) => render_asked(question_id, &asked, &options, recommendation.as_ref()),
+        None => render(question_id, &missing, &options, recommendation.as_ref()),
+    })
 }
 
 /// The note a reply carries while a submit waits for the owner's choice: what is missing, how
@@ -499,12 +533,14 @@ pub async fn settle_chat_turn(
 
 /// [`settle_chat_turn`] for a turn the owner stopped after it wrote `partial`, which the thread
 /// keeps: a question the turn asked and `partial` shows is his to answer, and nothing else is.
+/// Returns that question's text when `partial` does not carry its id, for the caller to add: the
+/// stored post shows a question by its id only ([`newest_post`]).
 pub async fn settle_stopped_chat_turn(
     conn: &mut SqliteConnection,
     thread_id: &str,
     request_id: &str,
     partial: &str,
-) -> sqlx::Result<()> {
+) -> sqlx::Result<Option<String>> {
     let asked: Vec<(String, String)> = sqlx::query_as(
         "SELECT question_id, options_json FROM supervisor_questions
           WHERE status = 'open' AND json_extract(draft_json, '$.asked_by') = ?",
@@ -513,13 +549,19 @@ pub async fn settle_stopped_chat_turn(
     .fetch_all(&mut *conn)
     .await?;
     let read = asked
-        .iter()
-        .any(|(question_id, options)| shows(partial, question_id, options));
+        .into_iter()
+        .find(|(question_id, options)| shows(partial, question_id, options));
     let ended = match read {
-        true => TurnEnded::Completed,
-        false => TurnEnded::Cut,
+        Some(_) => TurnEnded::Completed,
+        None => TurnEnded::Cut,
     };
-    settle_chat_turn(conn, thread_id, request_id, ended).await
+    settle_chat_turn(conn, thread_id, request_id, ended).await?;
+    match read {
+        Some((question_id, _)) if !partial.contains(&question_id) => {
+            render_stored(conn, &question_id).await.map(Some)
+        }
+        _ => Ok(None),
+    }
 }
 
 async fn settle_source(
@@ -779,13 +821,6 @@ impl Asked {
         self.status == "open"
     }
 
-    /// Whether `text` picks an option of the question.
-    fn takes(&self, text: &str) -> Result<bool, AdmissionError> {
-        let options = self.options()?;
-        let answer = answer_text(&self.question_id, &options, text);
-        Ok(pick_option(&options, self.recommended_index, &answer).is_some())
-    }
-
     /// The question as one the owner named.
     fn named(self, text: &str) -> Result<Bound, AdmissionError> {
         let options = self.options()?;
@@ -1008,14 +1043,15 @@ async fn newest_sent(
     .bind(since)
     .fetch_all(pool)
     .await?;
-    // A message whose post has no recorded outcome, or that an older hub posted.
+    // A message whose post has no recorded outcome, or that an older hub posted. One that was found
+    // in the chat later counts from when it was sent, not from when it was found.
     let unrecorded: Vec<(String, Option<String>, String, String)> = sqlx::query_as(
-        "SELECT session_key, posted_channel, COALESCE(delivered_at, send_uncertain_at),
+        "SELECT session_key, posted_channel, COALESCE(send_uncertain_at, delivered_at),
                 COALESCE(asks_json, '[]')
            FROM chat_outbox o
           WHERE platform = ?1 COLLATE NOCASE
             AND (posted_channel = ?2 OR instr(session_key, ':' || ?2 || '|') > 0)
-            AND julianday(COALESCE(delivered_at, send_uncertain_at)) >= julianday(?3)
+            AND julianday(COALESCE(send_uncertain_at, delivered_at)) >= julianday(?3)
             AND (delivered_at IS NULL OR NOT EXISTS (
                 SELECT 1 FROM chat_posts post
                  WHERE post.platform = ?1 AND post.channel_id = ?2
@@ -1069,33 +1105,27 @@ async fn question(
     .await?)
 }
 
-/// The question the message `text` is about when it names `asked`: `asked` itself, unless its
-/// answer led to a question that is still open. Then it is that one, when `text` is an option of it
-/// and of `asked` none: an option of both may correct the first answer. Any other text is an ordinary
-/// message, so `None`.
+/// The question a message is about when it names `asked`: `asked` itself, or none when its answer
+/// led to a question that is still open. What the owner names does not show that one, so his words
+/// are an ordinary message.
 async fn pointed_at(
     pool: &SqlitePool,
     owner: &str,
     asked: Asked,
-    text: &str,
 ) -> Result<Option<Asked>, AdmissionError> {
     if asked.open() {
         return Ok(Some(asked));
     }
-    let next: Option<Asked> = sqlx::query_as(&format!(
-        "{ASKED}
+    let followed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_questions
           WHERE owner_principal = ? AND status = 'open'
-            AND json_extract(draft_json, '$.follows') = ?
-          ORDER BY rowid DESC LIMIT 1"
-    ))
+            AND json_extract(draft_json, '$.follows') = ?)",
+    )
     .bind(owner)
     .bind(&asked.question_id)
-    .fetch_optional(pool)
+    .fetch_one(pool)
     .await?;
-    match next {
-        None => Ok(Some(asked)),
-        Some(next) => Ok((next.takes(text)? && !asked.takes(text)?).then_some(next)),
-    }
+    Ok((!followed).then_some(asked))
 }
 
 /// The question `actor`'s message answers in `conversation`, by the rule of this module: the one
@@ -1111,7 +1141,7 @@ pub async fn bind(
     let text = actor.source_body.as_str();
     if let Some(Reference::Question(question_id)) = reference {
         return match question(pool, &actor.principal, question_id).await? {
-            Some(asked) => pointed_at(pool, &actor.principal, asked, text)
+            Some(asked) => pointed_at(pool, &actor.principal, asked)
                 .await?
                 .map(|asked| asked.named(text))
                 .transpose(),
@@ -1137,7 +1167,7 @@ pub async fn bind(
             continue;
         }
         if let Some(asked) = question(pool, &actor.principal, question_id).await? {
-            return pointed_at(pool, &actor.principal, asked, text)
+            return pointed_at(pool, &actor.principal, asked)
                 .await?
                 .map(|asked| asked.named(text))
                 .transpose();
@@ -1166,7 +1196,7 @@ pub async fn bind(
             };
             let asked = match below {
                 Some(post) => shown(open_questions(pool, actor, conversation).await?, &post),
-                None => pointed_at(pool, &actor.principal, asked, text).await?,
+                None => pointed_at(pool, &actor.principal, asked).await?,
             };
             let Some(asked) = asked else {
                 return Ok(None);
@@ -1190,6 +1220,29 @@ pub async fn bind(
         Some(asked) => asked.unnamed(text),
         None => Ok(None),
     }
+}
+
+/// The text of the open question `actor`'s message was sent under: the one it answers ([`bind`]),
+/// else the one [`last_asked`]. A post that answers the message without a turn shows it again.
+pub(crate) async fn shown_to(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+    conversation: &Conversation,
+    reference: Option<&Reference>,
+) -> Result<Option<String>, AdmissionError> {
+    let named = match bind(pool, actor, conversation, reference, true).await? {
+        Some(bound) => question(pool, &actor.principal, &bound.question_id).await?,
+        None => None,
+    };
+    let asked = match named.filter(Asked::open) {
+        Some(asked) => Some(asked),
+        None => last_asked(pool, actor, conversation).await?,
+    };
+    let Some(asked) = asked else {
+        return Ok(None);
+    };
+    let mut conn = pool.acquire().await?;
+    Ok(Some(render_stored(&mut conn, &asked.question_id).await?))
 }
 
 /// The project question an owner message may be about ([`pending_project`]).
