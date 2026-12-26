@@ -158,7 +158,7 @@ pub fn parse_fixture_kinds(raw: Option<&str>) -> Result<Vec<QaFixtureKind>, Stri
 
 /// Release-watch cadence of the feature-gated watcher task. Never a hot path:
 /// the channel only exists when the runner installed a private barrier dir.
-const RELEASE_POLL_MS: u64 = 25;
+pub const RELEASE_POLL_MS: u64 = 25;
 /// The classifier treats a write pending for >250ms as `BlockedInIpcWrite`.
 /// The held receipt is only written once the real pending age passed that
 /// threshold, so the verdict is measured evidence, not an artifact of

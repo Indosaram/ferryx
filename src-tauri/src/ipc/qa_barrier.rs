@@ -198,9 +198,7 @@ mod native_persist_receipt_tests {
         std::fs::create_dir(root.path().join("receipts")).unwrap();
         let mut incomplete = tuple();
         incomplete.incarnation = None;
-        assert!(channel
-            .append_native_binding_persisted(&incomplete)
-            .is_err());
+        assert!(append_native_binding_persisted(&channel, &incomplete).is_err());
         assert!(!root.path().join("receipts/native-events.jsonl").exists());
     }
     #[test]

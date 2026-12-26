@@ -8448,7 +8448,7 @@ pub struct InjectedFrameTarget {
     acquisitions: std::collections::VecDeque<SimulatedAcquisition>,
     pub cell_metrics: CellMetrics,
     pub events: Arc<Mutex<Vec<FrameEvent>>>,
-    assert_host_locked: Box<dyn Fn() + Send>,
+    pub assert_host_locked: Box<dyn Fn() + Send>,
     /// Mirrors the production native target, which never paints inline: the direct render
     /// call only reports `render_deferred` and the frame is painted by the scheduled GPU
     /// pass. Off by default so the existing direct-path tests keep their inline semantics.
