@@ -97,8 +97,8 @@ async fn git_with_timeout(
     let stderr_pipe = child.stderr.take();
 
     let wait_fut = async {
-        let stdout_task = tokio::spawn(read_pipe(stdout_pipe));
-        let stderr_task = tokio::spawn(read_pipe(stderr_pipe));
+        let stdout_task = crate::running_bot::spawn(read_pipe(stdout_pipe));
+        let stderr_task = crate::running_bot::spawn(read_pipe(stderr_pipe));
         let status = child.wait().await?;
         let stdout = stdout_task.await.map_err(std::io::Error::other)??;
         let stderr = stderr_task.await.map_err(std::io::Error::other)??;
@@ -132,7 +132,7 @@ async fn git_with_timeout(
 async fn git_unbounded_detached(repo: &Path, args: &[String]) -> Result<std::process::Output> {
     let repo = repo.to_path_buf();
     let args = args.to_vec();
-    tokio::spawn(async move {
+    crate::running_bot::spawn(async move {
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let mut cmd = build_git_cmd(&repo, &arg_refs);
         let output = cmd.output();

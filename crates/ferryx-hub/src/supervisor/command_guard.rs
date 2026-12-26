@@ -407,6 +407,10 @@ fn deletes_inside(folder: &Path, cwd: &Path, targets: &[PathBuf]) -> bool {
     let temporary = std::env::temp_dir().canonicalize().ok();
     cwd.starts_with(&folder)
         && targets.iter().all(|target| {
+            // Windows resolves a trailing `..` while joining onto the canonical `cwd`.
+            if target.components().next_back() == Some(std::path::Component::ParentDir) {
+                return false;
+            }
             let target = cwd.join(target);
             // Without a last name it is a folder itself (`..`), possibly this one or above.
             let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
