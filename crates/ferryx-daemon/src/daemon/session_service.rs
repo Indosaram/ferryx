@@ -23,7 +23,7 @@ use std::{
 };
 use tokio::sync::broadcast;
 
-pub(crate) use ferryx_foundation::util::normalize_process_cwd;
+pub use ferryx_foundation::util::normalize_process_cwd;
 
 #[path = "machine_owner.rs"]
 mod machine_owner;
