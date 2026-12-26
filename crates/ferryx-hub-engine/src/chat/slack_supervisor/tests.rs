@@ -77,6 +77,10 @@ struct FakeConversation {
     block: Option<Arc<tokio::sync::Notify>>,
     /// When set, after a submit that asked a question the turn recommends this option.
     recommend: Option<usize>,
+    /// When set, a turn signals it once its tool calls are done and then runs until it is stopped.
+    hold: Option<Arc<tokio::sync::Notify>>,
+    /// Whether a turn fails once its tool calls are done.
+    fail_after: bool,
     turns: AtomicUsize,
     messages: Mutex<Vec<String>>,
 }
@@ -96,6 +100,8 @@ impl FakeConversation {
             error: Mutex::new(None),
             block: None,
             recommend: None,
+            hold: None,
+            fail_after: false,
             turns: AtomicUsize::new(0),
             messages: Mutex::new(Vec::new()),
         })
@@ -123,6 +129,8 @@ impl FakeConversation {
             error: Mutex::new(Some(error.to_owned())),
             block: None,
             recommend: None,
+            hold: None,
+            fail_after: false,
             turns: AtomicUsize::new(0),
             messages: Mutex::new(Vec::new()),
         })
@@ -143,6 +151,8 @@ impl FakeConversation {
             error: Mutex::new(None),
             block: Some(started),
             recommend: None,
+            hold: None,
+            fail_after: false,
             turns: AtomicUsize::new(0),
             messages: Mutex::new(Vec::new()),
         })
@@ -232,6 +242,13 @@ impl Conversation for FakeConversation {
                     .await
                     .map_err(|rejection| rejection.message)?;
             }
+        }
+        if let Some(done) = &self.hold {
+            done.notify_one();
+            std::future::pending::<()>().await;
+        }
+        if self.fail_after {
+            return Err("provider: unavailable".into());
         }
         // As the engine does at the end of a turn.
         self.tools.finish_turn(scope, turn).await;

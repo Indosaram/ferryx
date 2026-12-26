@@ -5,7 +5,62 @@ fn refused(error: &admission::AdmissionError) -> WorkToolRejection {
     WorkToolRejection::new(error.code(), &error.to_string())
 }
 
+/// The channel and the thread of a Slack `scope`; the thread is empty at the top level.
+fn place(scope: &ConversationScope) -> (&str, &str) {
+    let mut parts = scope.channel_key.split(':').skip(3);
+    (
+        parts.next().unwrap_or_default(),
+        parts.next().unwrap_or_default(),
+    )
+}
+
 impl SlackWorkTools {
+    /// The conversation whose questions a message of `scope` answers.
+    async fn conversation(
+        &self,
+        scope: &ConversationScope,
+        actor: &ActorContext,
+    ) -> Result<questions::Conversation, WorkToolRejection> {
+        let (channel, thread) = place(scope);
+        questions::Conversation::slack(&self.pool, &actor.principal, scope.key(), channel, thread)
+            .await
+            .map_err(|error| refused(&error))
+    }
+
+    /// The question `actor`'s message answers by [`questions::bind`].
+    async fn bound_question(
+        &self,
+        scope: &ConversationScope,
+        turn: Option<u64>,
+        actor: &ActorContext,
+    ) -> Result<Option<questions::Bound>, WorkToolRejection> {
+        let conversation = self.conversation(scope, actor).await?;
+        let reference = reply_reference_for(scope, turn).map(questions::Reference::Message);
+        questions::bind(&self.pool, actor, &conversation, reference.as_ref(), true)
+            .await
+            .map_err(|error| refused(&error))
+    }
+
+    /// `draft` as the question `actor`'s message asks in `scope`, after it answered `follows`.
+    async fn asked_here(
+        &self,
+        scope: &ConversationScope,
+        actor: &ActorContext,
+        follows: Option<String>,
+        draft: questions::QuestionDraft,
+    ) -> Result<questions::QuestionDraft, WorkToolRejection> {
+        let (channel, _) = place(scope);
+        let conversation = self.conversation(scope, actor).await?;
+        Ok(questions::QuestionDraft {
+            conversation_id: scope.key(),
+            channel_id: channel.to_owned(),
+            thread_id: conversation.thread_id().to_owned(),
+            asked_by: Some(questions::source_of(actor)),
+            follows,
+            ..draft
+        })
+    }
+
     pub(super) async fn answer_question(
         &self,
         scope: &ConversationScope,
@@ -86,9 +141,9 @@ impl SlackWorkTools {
                 .await
                 .map_err(|error| refused(&error))?;
             if let Some(next) = next {
-                questions::supersede_asked_since(&self.pool, question_id)
-                    .await
-                    .map_err(|error| refused(&error))?;
+                let next = self
+                    .asked_here(scope, actor, Some(question_id.to_owned()), next)
+                    .await?;
                 let missing = next.missing.clone();
                 // His message is an answer, not a request that narrows the list.
                 let asked = self.ask_owner(scope, turn, actor, next, "", None).await?;
@@ -123,18 +178,25 @@ impl SlackWorkTools {
         ))
     }
 
-    /// Finishes the answer `actor`'s message recorded for a question, when none of the turn's
-    /// tool calls did. `None` when there is nothing to finish.
+    /// Finishes the answer `actor`'s message gave a question, when none of the turn's tool calls
+    /// did: one an earlier run recorded, or, unless the model `acted`, a message that is just an
+    /// option. `None` when there is nothing to finish.
     async fn finish_answer(
         &self,
         scope: &ConversationScope,
         turn: Option<u64>,
         actor: &ActorContext,
+        acted: bool,
     ) -> Result<Option<SubmitOutcome>, WorkToolRejection> {
         let store = |error: admission::AdmissionError| refused(&error);
         let answered = questions::answered_by(&self.pool, actor).await;
-        let Some(question_id) = answered.map_err(store)? else {
-            return Ok(None);
+        let question_id = match answered.map_err(store)? {
+            Some(question_id) => question_id,
+            None if acted => return Ok(None),
+            None => match self.bound_question(scope, turn, actor).await? {
+                Some(bound) if bound.exact => bound.question_id,
+                _ => return Ok(None),
+            },
         };
         let admitted = admission::admitted_before(&self.pool, actor).await;
         if let Some(outcome) = admitted.map_err(store)? {
@@ -193,6 +255,9 @@ impl WorkToolHandler for SlackWorkTools {
                 }
             }
         }
+        if !submits && !crate::supervisor::app_work::only_reads(&request.call) {
+            update_record(&request.scope, turn, |record| record.acted = true);
+        }
         // A question this message answered before it admitted anything is finished by the first
         // call of its next run, as the first run answered it. A correction instead sends the
         // owner's words to work that already runs, unless he replied to the question. Once a turn
@@ -202,7 +267,11 @@ impl WorkToolHandler for SlackWorkTools {
             Ok(Some(question_id)) => {
                 let reference = reply_reference_for(&request.scope, turn).filter(|_| corrects);
                 let replied = match reference {
-                    Some(reference) => replies_to(&self.pool, &question_id, &reference).await?,
+                    Some(reference) => {
+                        questions::replies_to(&self.pool, &question_id, &reference)
+                            .await
+                            .map_err(|error| refused(&error))?
+                    }
                     None => false,
                 };
                 let mut unfinished = false;
@@ -211,25 +280,39 @@ impl WorkToolHandler for SlackWorkTools {
                         && record.outcomes.is_empty()
                         && (submits || record.rejected.is_empty());
                 });
-                Ok(unfinished.then(|| (question_id, actor.source_body.clone(), true)))
+                Ok(unfinished.then_some((question_id, true)))
             }
-            Ok(None) => match reply_reference_for(&request.scope, turn) {
-                Some(reference) => {
-                    referenced_question(&self.pool, &actor, &request.scope, &reference).await
+            // A message that names its question answers it whatever the model calls. An unnamed
+            // answer is read by a submit, else by the end of the turn ([`Self::finish_turn`]). A
+            // turn that already did something answers nothing more.
+            Ok(None) => {
+                let mut first = false;
+                update_record(&request.scope, turn, |record| {
+                    first = record.outcomes.is_empty();
+                });
+                if first {
+                    self.bound_question(&request.scope, turn, &actor)
+                        .await
+                        .map(|bound| {
+                            bound
+                                .filter(|bound| bound.named || submits)
+                                .map(|bound| (bound.question_id, bound.named))
+                        })
+                } else {
+                    Ok(None)
                 }
-                None => Ok(None),
-            },
+            }
             Err(error) => Err(WorkToolRejection::new(error.code(), &error.to_string())),
         };
         match question {
-            Ok(Some((question_id, answer, explicitly))) => {
+            Ok(Some((question_id, named))) => {
                 match self
                     .answer_question(
                         &request.scope,
                         turn,
                         &actor,
                         &question_id,
-                        &answer,
+                        &actor.source_body,
                         request.engine_corrects,
                     )
                     .await
@@ -242,10 +325,10 @@ impl WorkToolHandler for SlackWorkTools {
                             WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
                         });
                     }
-                    // A thread message that names no option is not an answer: it goes on
-                    // as the request it is.
-                    Err(rejection)
-                        if !explicitly && rejection.code == "SUPERVISOR_QUESTION_INVALID" => {}
+                    // A message that names neither its question nor an option is not an
+                    // answer: it goes on as the request it is.
+                    Err(rejection) if !named && rejection.code == "SUPERVISOR_QUESTION_INVALID" => {
+                    }
                     Err(rejection) => {
                         let code = rejection.code.clone();
                         update_record(&request.scope, turn, |record| {
@@ -307,45 +390,40 @@ impl WorkToolHandler for SlackWorkTools {
                             work.host_id = Some(host_id);
                         }
                     } else if let Some(project_id) = work.project_id.clone() {
+                        let conversation = self.conversation(&request.scope, &actor).await?;
+                        let pending = questions::pending_project(&self.pool, &actor, &conversation)
+                            .await
+                            .map_err(|error| refused(&error))?;
+                        if let Some(question_id) = pending {
+                            answers = crate::supervisor::app_work::answer_with_hint(
+                                &self.pool,
+                                &identity.supervisor_id,
+                                &actor,
+                                &question_id,
+                                &project_id,
+                            )
+                            .await
+                            .map_err(|error| refused(&error))?;
+                        }
                         if let Ok(Some(host_id)) =
                             crate::supervisor::app_work::single_host(&self.pool, &project_id).await
                         {
                             work.host_id = Some(host_id);
                         }
                     } else {
-                        // The recent open project question of this conversation (its thread)
-                        // this message may answer, and the thread whose goals may name the
-                        // project.
-                        let channel_id = request
-                            .scope
-                            .channel_key
-                            .split(':')
-                            .nth(3)
-                            .unwrap_or_default();
-                        let thread_id = request
-                            .scope
-                            .channel_key
-                            .split(':')
-                            .nth(4)
-                            .unwrap_or_default();
-                        let question_id = crate::supervisor::app_work::open_project_question(
-                            &self.pool,
-                            &actor.principal,
-                            ChannelProvider::Slack.as_str(),
-                            channel_id,
-                            Some(request.scope.key().as_str()),
-                        )
-                        .await
-                        .map_err(|error| {
-                            WorkToolRejection::new(error.code(), &error.to_string())
-                        })?;
+                        // The project question of this conversation the message may answer in
+                        // other words, and the thread whose goals may name the project.
+                        let conversation = self.conversation(&request.scope, &actor).await?;
+                        let question_id =
+                            questions::pending_project(&self.pool, &actor, &conversation)
+                                .await
+                                .map_err(|error| refused(&error))?;
                         let context = crate::supervisor::app_work::TurnContext {
                             mentions: &[],
                             sessions: self.sessions.as_deref(),
-                            answering: question_id.is_some(),
                             question_id: question_id.as_deref(),
                             actor: Some(&actor),
-                            thread: Some((channel_id, thread_id)),
+                            thread: Some(place(&request.scope)),
                         };
                         if let Some(resolved) = crate::supervisor::app_work::resolve_project(
                             &self.pool,
@@ -373,7 +451,7 @@ impl WorkToolHandler for SlackWorkTools {
                     )
                     .await;
                 }
-                // The turn may have been stopped before its number was recorded as the answer.
+                // The turn may have been stopped before its words were recorded as the answer.
                 if answers.is_some() && actor_for(&request.scope, turn).is_none() {
                     let ended = questions::withdraw(&self.pool, &actor, None).await;
                     return Err(refused(&ended));
@@ -443,28 +521,21 @@ impl WorkToolHandler for SlackWorkTools {
                                     "no supervisor identity for this owner",
                                 )
                             })?;
-                        let channel_id = request
-                            .scope
-                            .channel_key
-                            .split(':')
-                            .nth(3)
-                            .unwrap_or_default();
-                        let thread_id = request
-                            .scope
-                            .channel_key
-                            .split(':')
-                            .nth(4)
-                            .unwrap_or_default();
                         let draft = questions::QuestionDraft {
                             work: work.clone(),
                             supervisor_id: identity.supervisor_id,
                             owner_principal: actor.principal.clone(),
                             adapter: ChannelProvider::Slack,
-                            conversation_id: request.scope.key(),
-                            channel_id: channel_id.to_owned(),
-                            thread_id: thread_id.to_owned(),
+                            conversation_id: String::new(),
+                            channel_id: String::new(),
+                            thread_id: String::new(),
                             missing: missing.clone(),
+                            asked_by: None,
+                            follows: None,
                         };
+                        let draft = self
+                            .asked_here(&request.scope, &actor, answers, draft)
+                            .await?;
                         let text = &actor.source_body;
                         let confirming = confirming.as_deref();
                         let asked = self
@@ -543,9 +614,16 @@ impl WorkToolHandler for SlackWorkTools {
                 update_record(&request.scope, turn, |record| {
                     record.corrected.push((goal_id.clone(), revision));
                 });
-                questions::supersede_unfinished(&self.pool, &actor)
-                    .await
-                    .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?;
+                // A question this turn itself asked or answered stands: its reply shows it.
+                let mut nothing_yet = false;
+                update_record(&request.scope, turn, |record| {
+                    nothing_yet = record.outcomes.is_empty();
+                });
+                if nothing_yet {
+                    questions::supersede_unfinished(&self.pool, &actor)
+                        .await
+                        .map_err(|error| refused(&error))?;
+                }
                 Ok(corrected)
             }
             WorkToolCall::RecommendOption {
@@ -632,11 +710,15 @@ impl WorkToolHandler for SlackWorkTools {
             return;
         };
         let mut unfinished = false;
-        update_record(scope, turn, |live| unfinished = live.outcomes.is_empty());
+        let mut acted = false;
+        update_record(scope, turn, |live| {
+            unfinished = live.outcomes.is_empty();
+            acted = live.acted || !live.rejected.is_empty();
+        });
         if !unfinished {
             return;
         }
-        let finished = self.finish_answer(scope, turn, &actor).await;
+        let finished = self.finish_answer(scope, turn, &actor, acted).await;
         update_record(scope, turn, |live| match finished {
             Ok(outcome) => live.outcomes.extend(outcome),
             Err(rejection) if !live.rejected.contains(&rejection.code) => {

@@ -317,7 +317,7 @@ pub async fn fail_interrupted_turns(pool: &SqlitePool) -> Result<u64, RequestFai
         .bind(live)
         .fetch_all(&mut *tx)
         .await?;
-        super::reopen_unfinished_answers(&mut tx, &marked).await?;
+        super::settle_cut_turns(&mut tx, &marked).await?;
         tx.commit().await?;
         Ok::<u64, sqlx::Error>(marked.len() as u64)
     };

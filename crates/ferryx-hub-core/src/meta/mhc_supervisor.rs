@@ -1139,6 +1139,9 @@ impl MhcSupervisor {
             ),
         )
         .await?;
+        if let (Some(turn), MhcStreamOutcome::Completed(_)) = (turn, &outcome) {
+            self.inner.work_handler().finish_turn(scope, turn).await;
+        }
         Ok(match outcome {
             MhcStreamOutcome::Completed(reply) => MhcStreamOutcome::Completed(
                 crate::supervisor::project_record::strip_record_blocks(&reply),
