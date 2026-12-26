@@ -2319,6 +2319,89 @@ mod tests {
         assert_eq!(terminal.search_grid("line 019999 ", true).unwrap().len(), 1);
     }
 
+    type GridMatches = Vec<(u16, u16, u16)>;
+
+    #[test]
+    fn search_grid_matches_wide_glyphs_and_covers_both_of_their_cells() {
+        let mut terminal = NativeTerminal::new(40, 5).unwrap();
+        // 한국 in columns 0..=3, "ab" in 5..=6, 대한민국 in 7..=14, "c" in 16.
+        terminal.feed_str("한국 ab대한민국 c").unwrap();
+        let cases: [(&str, GridMatches); 9] = [
+            ("한", vec![(0, 0, 1), (0, 9, 10)]),
+            ("한국", vec![(0, 0, 3)]),
+            ("한민국", vec![(0, 9, 14)]),
+            ("대한민국", vec![(0, 7, 14)]),
+            ("B대", vec![(0, 6, 8)]),
+            ("국 ab대", vec![(0, 2, 8)]),
+            ("국 c", vec![(0, 13, 16)]),
+            ("ab", vec![(0, 5, 6)]),
+            ("한 국", vec![]),
+        ];
+        for (query, expected) in cases {
+            assert_eq!(
+                terminal.search_grid(query, false).unwrap(),
+                expected,
+                "{query:?}"
+            );
+        }
+        assert_eq!(
+            terminal.search_grid("b대한민국", true).unwrap(),
+            vec![(0, 6, 14)]
+        );
+    }
+
+    #[test]
+    fn search_grid_follows_soft_wraps() {
+        // At 5 columns 한 does not fit after "abcd", nor 대 after 한국: each leaves a spacer
+        // head in column 4.
+        let cases: [(u16, &str, &str, GridMatches); 10] = [
+            (5, "abcd한국대", "한국", vec![(1, 0, 3)]),
+            (5, "abcd한국대", "d한", vec![(0, 3, 3)]),
+            (5, "abcd한국대", "abcd한국", vec![(0, 0, 3)]),
+            (5, "abcd한국대", "국대", vec![(1, 2, 3)]),
+            (5, "abcd한국대", "d한국대", vec![(0, 3, 3)]),
+            (5, "abcd한국대", "d 한", vec![]),
+            (4, "가나다라", "나다", vec![(0, 2, 3)]),
+            (4, "가나\r\n다라", "나다", vec![]),
+            (4, "abcdefab", "ab", vec![(0, 0, 1), (1, 2, 3)]),
+            (4, "abcdefab", "cdefa", vec![(0, 2, 3)]),
+        ];
+        for (cols, text, query, expected) in cases {
+            for case_sensitive in [true, false] {
+                let mut terminal = NativeTerminal::new(cols, 5).unwrap();
+                terminal.feed_str(text).unwrap();
+                assert_eq!(
+                    terminal.search_grid(query, case_sensitive).unwrap(),
+                    expected,
+                    "{query:?} in {text:?} at {cols} columns"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn search_with_ghostty_reports_wrapped_matches_like_search_grid() {
+        let mut terminal = NativeTerminal::new(4, 5).unwrap();
+        terminal.feed_str("abcdefab").unwrap();
+        for (query, expected) in [
+            ("abcdefab", (0, 0, 3)),
+            ("cdefa", (0, 2, 3)),
+            ("de", (0, 3, 3)),
+            ("ef", (1, 0, 1)),
+        ] {
+            assert_eq!(
+                terminal.search_with_ghostty(query, false).unwrap(),
+                vec![expected],
+                "{query:?}"
+            );
+            assert_eq!(
+                terminal.search_grid(query, false).unwrap(),
+                vec![expected],
+                "{query:?}"
+            );
+        }
+    }
+
     #[test]
     fn select_range_rejects_out_of_bounds_cells() {
         let mut terminal = NativeTerminal::new(10, 5).expect("create native terminal");

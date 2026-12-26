@@ -157,7 +157,9 @@ pub trait TerminalEngine {
     /// Query the current 256-color palette.
     fn palette(&self) -> Result<[ColorRgb; 256], NativeTerminalError>;
 
-    /// Search full-screen text, including retained scrollback, returning inclusive column bounds.
+    /// Search full-screen text, including retained scrollback, for `(row, first column, last
+    /// column)` with inclusive columns that cover both cells of a wide glyph. A match across a
+    /// soft wrap is reported on the row it starts on, up to that row's last glyph.
     fn search_grid(
         &self,
         query: &str,
