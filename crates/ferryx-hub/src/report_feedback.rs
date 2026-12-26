@@ -1247,7 +1247,7 @@ mod tests {
         let hurt = lessons::get(&pool, &lesson.id).await.unwrap().unwrap().hurt;
         assert_eq!(hurt, 1);
         let outcome: String = sqlx::query_scalar(
-            "SELECT outcome FROM lesson_injections WHERE subject_ref = 'report:inbox:r2'",
+            "SELECT outcome FROM supervisor_memory_injections WHERE subject_ref = 'report:inbox:r2'",
         )
         .fetch_one(&pool)
         .await
@@ -1255,7 +1255,8 @@ mod tests {
         assert_eq!(outcome, "hurt");
         let rule = report_rules::active_rules(&pool).await.unwrap().remove(0);
         let reflected: Vec<(String, String)> = sqlx::query_as(
-            "SELECT project, evidence_ref FROM supervisor_lessons WHERE domain = 'report' AND id != ?",
+            "SELECT project_id, source_ref FROM supervisor_memory
+              WHERE domain = 'report' AND memory_id != ?",
         )
         .bind(&lesson.id)
         .fetch_all(&pool)

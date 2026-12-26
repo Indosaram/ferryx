@@ -77,7 +77,7 @@ pub struct DailyMeasurements {
     pub updated_at: String,
     /// Owner-memory engine turns (role `owner_ingest`: digests and explicit learning requests).
     pub memory_model_calls: i64,
-    /// Owner-memory rows created that day (`supervisor_owner_memory`).
+    /// Owner-memory rows created that day (`supervisor_memory`).
     pub owner_memories_stored: i64,
 }
 
@@ -235,7 +235,8 @@ pub async fn rollup_day(pool: &SqlitePool, day: &str) -> Result<DailyMeasurement
     .fetch_one(pool)
     .await?;
     let memories_stored: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM supervisor_owner_memory WHERE substr(created_at, 1, 10) = ?",
+        "SELECT COUNT(*) FROM supervisor_memory
+          WHERE kind NOT IN ('lesson','note') AND substr(created_at, 1, 10) = ?",
     )
     .bind(day)
     .fetch_one(pool)
@@ -858,8 +859,8 @@ mod tests {
             ("Kim reviews", "2026-11-26T04:00:00+00:00".to_owned()),
         ] {
             sqlx::query(
-                "INSERT INTO supervisor_owner_memory(memory_id, kind, text, source, source_ref, keywords,
-                    created_at, seen_at) VALUES(?, 'fact', ?, 'digest', 'd', '', ?, ?)",
+                "INSERT INTO supervisor_memory(memory_id, kind, text, source, source_ref, keywords,
+                    created_at, updated_at) VALUES(?, 'fact', ?, 'digest', 'd', '', ?, ?)",
             )
             .bind(crate::usage::sha256_hex(text))
             .bind(text)

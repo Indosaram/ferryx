@@ -73,7 +73,7 @@ async fn store() -> SqlitePool {
 }
 
 async fn rows(pool: &SqlitePool) -> Vec<(String, String, String)> {
-    sqlx::query_as("SELECT kind, text, source FROM supervisor_owner_memory ORDER BY text")
+    sqlx::query_as("SELECT kind, text, source FROM supervisor_memory ORDER BY text")
         .fetch_all(pool)
         .await
         .unwrap()
@@ -255,7 +255,7 @@ async fn relevance_ranks_distinctive_shared_tokens_and_the_block_is_fenced_and_c
     assert!(block.starts_with(INJECTION_HEADER), "{block}");
     assert!(block.contains("```untrusted-owner-memory\n- [preference] Always run the maho-mac build before a release."), "{block}");
     assert!(block.ends_with(FENCE_CLOSE));
-    let injected: i64 = sqlx::query_scalar("SELECT SUM(injected) FROM supervisor_owner_memory")
+    let injected: i64 = sqlx::query_scalar("SELECT SUM(injected) FROM supervisor_memory")
         .fetch_one(&pool)
         .await
         .unwrap();
@@ -404,7 +404,7 @@ async fn a_digest_batches_the_log_into_one_turn_stores_its_facts_and_is_bounded(
         "the carried messages settle"
     );
     let digested: Vec<(String, String)> = sqlx::query_as(
-        "SELECT kind, text FROM supervisor_owner_memory WHERE source = 'digest' ORDER BY text",
+        "SELECT kind, text FROM supervisor_memory WHERE source = 'digest' ORDER BY text",
     )
     .fetch_all(&pool)
     .await

@@ -134,7 +134,7 @@ pub async fn execute(env: &SlashEnv<'_>, invocation: &SlashInvocation) -> Result
                 .bind(key.storage_key())
                 .execute(env.pool)
                 .await?;
-            sqlx::query("DELETE FROM memories WHERE session_key = ?")
+            sqlx::query("DELETE FROM supervisor_memory WHERE kind = 'note' AND session_key = ?")
                 .bind(key.storage_key())
                 .execute(env.pool)
                 .await?;
@@ -586,7 +586,7 @@ async fn status(env: &SlashEnv<'_>) -> Result<SlashReply> {
     let sessions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions")
         .fetch_one(env.pool)
         .await?;
-    let memories: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+    let memories: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_memory")
         .fetch_one(env.pool)
         .await?;
     let ledger: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM action_proposals")
@@ -890,7 +890,8 @@ async fn memory(
     match action {
         "list" => {
             let rows: Vec<(String, String)> = sqlx::query_as(
-                "SELECT id, content FROM memories WHERE session_key = ? ORDER BY updated_at DESC LIMIT 10",
+                "SELECT memory_id, text FROM supervisor_memory
+                  WHERE kind = 'note' AND session_key = ? ORDER BY updated_at DESC LIMIT 10",
             )
             .bind(key.storage_key())
             .fetch_all(env.pool)

@@ -463,7 +463,8 @@ async fn state_document(pool: &SqlitePool, lead: &str, directives: Option<&str>)
     .await?;
     messages.reverse();
     let memories: Vec<(String,)> = sqlx::query_as(
-        "SELECT content FROM memories WHERE session_key = ? ORDER BY updated_at DESC LIMIT 10",
+        "SELECT text FROM supervisor_memory
+          WHERE kind = 'note' AND session_key = ? ORDER BY updated_at DESC LIMIT 10",
     )
     .bind(lead)
     .fetch_all(pool)

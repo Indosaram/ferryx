@@ -773,7 +773,7 @@ async fn answer_command(
             let sessions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions")
                 .fetch_one(pool)
                 .await?;
-            let memories: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+            let memories: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_memory")
                 .fetch_one(pool)
                 .await?;
             let ledger: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM action_proposals")

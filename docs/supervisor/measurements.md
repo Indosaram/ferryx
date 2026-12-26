@@ -58,7 +58,7 @@ its source table, and the exact definition applied by `rollup_day`.
 | `wake_latency_p50_ms` | `supervisor_wake_latencies` | median of that day's samples |
 | `wake_latency_p95_ms` | `supervisor_wake_latencies` | 95th percentile of that day's samples |
 | `memory_model_calls` | `supervisor_model_calls` | calls with `role = 'owner_ingest'` that day: owner-memory digests and explicit learning requests (0079). The target is 0 on a day nothing new was queued and at most `FERRYX_HUB_OWNER_MEMORY_DIGESTS_PER_DAY` (default 4) otherwise |
-| `owner_memories_stored` | `supervisor_owner_memory` | owner-memory rows created that day (mirrored agent memory, stated preferences, digest facts) |
+| `owner_memories_stored` | `supervisor_memory` | owner-memory rows created that day (mirrored agent memory, stated preferences, digest facts) |
 
 One definition deserves the caveat.
 
