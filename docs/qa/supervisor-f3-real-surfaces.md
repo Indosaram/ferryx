@@ -4,7 +4,6 @@ This is the acceptance run for plan `supervisor-chat-redesign` F3, as the owner 
 
 - The macOS and Windows desktops show the same decision card, the same prompt and the same Reply.
 - On the iPhone, Safari drives approve, reject and Stop. Each is one tap, and the decision card sits inside the gesture area.
-- A decision push arrives while the user is on another card. Push-permission gating is explicit.
 - Transcript export downloads a real file, and the long report opens in Viewer.
 
 Producer: `scripts/qa/supervisor-f3/`. It reuses the existing real-surface QA machinery instead of adding a parallel framework:
@@ -23,26 +22,26 @@ New files:
 | `contract.mjs` | Scenario ids, the clause each one proves, required artifact kinds and named assertions, and the fail-closed validator |
 | `steps.mjs` | Per-step timings, named assertions, hashed artifacts, bounded waits, exact-pid termination, mutex and latch |
 | `run.mjs` | The control-host runner: lane ordering, cross-lane assertions, receipts and manifest |
-| `session.mjs` | Session host services (`sessionHost`, Linux by default): the run-owned relay behind a run-owned `tailscale serve` endpoint, the fixture daemon and panes, file-mailer sign-in under one mutex, push store, cleanup and phone gates |
+| `session.mjs` | Session host services (`sessionHost`, Linux by default): the run-owned relay behind a run-owned `tailscale serve` endpoint, the fixture daemon and panes, file-mailer sign-in under one mutex, cleanup and phone gates |
 | `verify.mjs` | On-disk verdict: artifact bytes and sha256 recomputed, `manifest.json` cross-checked, control script hashes compared |
 | `desktop-lane.mjs` | The macOS and Windows lanes (setup over SSH, GUI through MahoRD only, OCR of real frames) |
-| `iphone-lane.mjs` | The iPhone lane (Safari and the Home Screen web app through WDA) |
+| `iphone-lane.mjs` | The iPhone lane (Safari through WDA) |
 | `host-helper.mjs` | Per-host JSONL RPC: identity, daemon protocol, fixture wrappers, run-owned children, profile file reads, the run's `tailscale serve` port, and the macOS GUI launcher bundle |
-| `fixture-agent.mjs` | Fixture pane that stands in for a Claude session: decision, held decision (for push), or upstream 502 |
+| `fixture-agent.mjs` | Fixture pane that stands in for a Claude session: decision, upstream 502, or idle (the desktop focus panes) |
 | `seams.mjs` | Pure checks: config, daemon replies, the run-owned gateway port, the serve endpoint diff, the macOS launcher bundle, the iPhone web-context page channel, row, rules-line and answered-card checks (self-tests in `seams.test.mjs`) |
 | `config.example.json` | Every field the run needs |
 
 ## Topology
 
 - **Control host:** the MacBook. It holds MahoRD (`maho-client`), `tesseract`, the SSH keys and the WDA endpoint. It builds nothing and tests nothing.
-- **Session host (`sessionHost`, default `omarchy`, Linux):** runs the run-owned `ferryx-relay` with its embedded account service, and an isolated headless candidate daemon (`ferryx-cli --daemon`) that holds three fixture panes (`f3decision`, `f3push`, `f3upstream`), the agent sessions every surface acts on.
+- **Session host (`sessionHost`, default `omarchy`, Linux):** runs the run-owned `ferryx-relay` with its embedded account service, and an isolated headless candidate daemon (`ferryx-cli --daemon`) that holds two fixture panes (`f3decision`, `f3upstream`; each runs in a directory of that name, which is the session title), the agent sessions every surface acts on.
   - `relayFront.kind: "tailscale-serve"`: `web-front.mjs` listens on plain HTTP `backendPort` (47931). The run adds `tailscale serve --bg --yes --https=<publicPort> http://127.0.0.1:<backendPort>` (47930), checks that only that entry was added, and turns it off at cleanup, proving the serve config equals the snapshot taken before. A port already served is refused. tailscaled terminates TLS with the node certificate, so no key file is copied.
   - `relayFront.kind: "tls"`: `web-front.mjs` serves an operator PEM (`cert`, `key`) on `relayOrigin`'s port.
   - `web-front.mjs` listens on that port, serves the candidate `uiDist` and forwards everything else to the relay on a free port. Both bind `0.0.0.0`, which tailnet peers can reach in plain HTTP. Behind it, every client is `127.0.0.1` to the relay, so all lanes share one admission bucket (30 admissions per 60 s; 5 auth failures lock everyone out for 60 s).
 - **Windows (`maho-win`) and macOS (`maho-mac`):** each joins the same account through the relay (`ferryx-cli account login` device authorization) and runs its own isolated candidate daemon and GUI.
   - Windows: MahoRD types the launcher's 8.3 short path into the Run dialog.
   - macOS: the host helper writes a run-owned `F3Launch.app` into the profile and runs `open -n` on it. LaunchServices starts it in the logged-in Aqua session; an SSH child has no window server. Its executable `exec`s `bun native-remote-agent.mjs --launch-gui <spec>`, which checks the candidate hash and the isolated env, spawns the GUI and writes the exact-pid launch and exit receipts. No shell hotkey is needed.
-- **iPhone:** loads the candidate UI from `web-front.mjs` in Safari, signs in to the same account through the emailed link, and uses the Home Screen web app for push.
+- **iPhone:** loads the candidate UI from `web-front.mjs` in Safari and signs in to the same account through the emailed link.
 
 All remote GUI input goes through MahoRD. SSH does setup, daemon-protocol reads, file reads, the serve endpoint and (macOS) opening the launcher bundle.
 
@@ -70,19 +69,14 @@ Ordering:
 
    The stamp, binary and UI hashes are recorded in `lanes.<lane>.candidate`.
 1a. **Control host.** The control checkout must be at `REV` and clean. `run.json.control` records its hostname, HEAD, clean state, and the sha256 of every `supervisor-f3/*.mjs` script plus the reused producers. `--validate` fails if the scripts validating now differ.
-1b. **HTTPS relay origin.** iOS Web Push needs a secure context, so `relayOrigin` must be `https://<DNS name>:<port>`. An IP address or plain HTTP is a usage error.
+1b. **HTTPS relay origin.** Safari gives the web client WebCrypto, which it needs for its attach key, only in a secure context, so `relayOrigin` must be `https://<DNS name>:<port>`. An IP address or plain HTTP is a usage error.
    - With `relayFront.kind: "tailscale-serve"`, the name is the session host's tailnet name (omarchy: `indo.taila0cef2.ts.net`) and the port is `publicPort`. The tailscale operator user must be the SSH user (omarchy: `OperatorUser=indo`).
    - The name must resolve from the iPhone, both desktops and the control host. maho-mac resolves `*.ts.net` through `/etc/resolver/ts.net`.
 2. **MahoRD.** MahoRD must be paired with both hosts (pairing ids go in the config), and each host's desktop session must be unlocked.
 3. **iPhone.** WebDriverAgent must be running against the device and reachable at `iphone.driverEndpoint`. The device must be unlocked and trusted. If the device or driver is absent or unacknowledged, the lane is BLOCKED.
    - `driverEndpoint` must be an Appium XCUITest server, not raw WebDriverAgent. Raw WDA has no `execute/sync` route, so page reads go through Safari's `WEBVIEW_*` context instead. Safari > Advanced > Web Inspector must be on.
    - Without a web context, the lane is BLOCKED with `WEB_CONTEXT_UNSUPPORTED` or `WEB_CONTEXT_ABSENT`.
-4. **Push permission.** This is the owner's action and is never automated.
-   - Once per origin: in Safari, do Share > Add to Home Screen.
-   - During each run, when the lane logs "F3-P4 waiting": open that web app, sign in, then Settings > Phone alerts > on > Allow. The run's daemon profile is new, so its push store starts empty.
-   - The lane waits `iphone.pushPermissionWaitMs` for a subscription with `needsInput: true` in the session host daemon's push store. Without one, F3-P4 is BLOCKED with `PUSH_PERMISSION_ABSENT`.
-   - Delivery itself is proven, never assumed: the banner in the device accessibility tree, the tap that opens the new card, and the push store read before and after.
-5. **Config.** Copy `scripts/qa/supervisor-f3/config.example.json` outside the repository and fill every value. A missing field is a usage error (exit 5).
+4. **Config.** Copy `scripts/qa/supervisor-f3/config.example.json` outside the repository and fill every value. A missing field is a usage error (exit 5). The control names the desktop lane looks for are fields too (`exportLabel`, `viewerLabel`), so a renamed control needs no code change.
 
 ## All-local lane run (one machine)
 
@@ -124,10 +118,9 @@ The gesture area is a fixed band of the visual viewport, the same in code and he
 |---|---|---|---|
 | F3-D1 | macos, windows | `card-is-the-fleet-decision`, `card-command-on-screen`, `recommended-option-on-screen` (whole words `Yes` and `No`); cross `same-card-both-desktops` (identical sessionRef, promptId, question, command) | screenshot, ocr, panel-read, gui-receipt |
 | F3-D2 | macos, windows | `prompt-row-stored`, `reply-row-stored`, `prompt-on-screen`, `reply-on-screen`; cross `same-prompt-and-reply-both-desktops` (prompt typed once on Windows through MahoRD) | screenshot, ocr, transcript-read |
-| F3-P1 | iphone | `card-in-gesture-area`, `button-in-gesture-area`, `touch-target-44pt` (width and height), `one-tap-one-answer` (exactly one approve/reject/option chunk, and it is option 1; report and draw writes are not counted), `answered-card-left` | screenshot, accessibility-source, panel-read, fixture-log |
+| F3-P1 | iphone | `card-in-gesture-area` (the part of the card its scrolling shelf shows), `button-in-gesture-area` (the whole button, after the lane scrolled the shelf to it), `touch-target-44pt` (width and height), `one-tap-one-answer` (exactly one approve/reject/option chunk, and it is option 1, "Yes", found by its label because the recommended option is "No"; report writes are not counted), `answered-card-left` (no card names the answered nonce) | screenshot, accessibility-source, panel-read, fixture-log |
 | F3-P2 | iphone | same as P1, with option 4 ("No") | same |
 | F3-P3 | iphone | `card-visible-while-stopping`, `stop-touch-target-44pt`, `one-tap-stopped-session` (exactly one Ctrl-C, pane exited 130) | same |
-| F3-P4 | iphone | `user-on-another-card`, `banner-absent-before-release`, `push-banner-shown`, `push-opened-new-card`, `opened-card-in-gesture-area` (fails if WDA reports no window size) | screenshot, accessibility-source, push-subscription, panel-read |
 | F3-D3 | macos, windows | `export-holds-prompt`, `export-holds-reply` (bytes of the new file in the profile's `Downloads`); cross `both-desktops-pass` | screenshot, export-file, transcript-read |
 | F3-D4 | macos, windows | `report-not-open-before-viewer` (neither `End of report <token>` nor `viewerMarker` on the pre-click frame), `viewer-shows-report-heading` (full `F3 long report <token>`), `viewer-marker-shown` (the configured Viewer-only text), `viewer-shows-report-end`. The report is the fixture's 40 sections, sent on the product's `supervisorReport` path. Cross `both-desktops-pass` | screenshot, ocr, transcript-read |
 | F3-D5 | macos, windows | `phone-answered-card` (the nonces the fixture pane answered in P1 and P2), `answered-card-gone-from-panel`, `answered-card-gone-from-screen`. Cross `both-desktops-pass` | screenshot, ocr, panel-read |
@@ -179,7 +172,7 @@ Raw artifacts per surface:
 | `<desktop>/daemon-launch.json`, `<desktop>/gui-launch.json`, `<desktop>/gui-bundle.json` (macOS), `<desktop>/account/enroll.json` | Each desktop's exact-PID launch receipts, the macOS launcher bundle, and enrolment |
 | `<lane>/daemon/<ms>-<label>.json` | Every daemon-protocol exchange, frames and replies |
 | `<lane>/frames/*.png` | MahoRD frames that are not attached to a step (failure frames included) |
-| `<lane>/F3-*/` | Each step's screenshots (`*.png`), OCR TSV (`*.ocr.tsv`), panel and transcript reads (`*.panel.json`, `*.transcript.json`), the downloaded export (`export/<file>`), the iPhone accessibility source (`*.xml`) and page reads (`*.page.json`), fixture-pane logs (`*.agent.jsonl`), and the push store (`subscriptions.json`) |
+| `<lane>/F3-*/` | Each step's screenshots (`*.png`), OCR TSV (`*.ocr.tsv`), panel and transcript reads (`*.panel.json`, `*.transcript.json`), the downloaded export (`export/<file>`), the iPhone accessibility source (`*.xml`) and page reads (`*.page.json`), and fixture-pane logs (`*.agent.jsonl`) |
 | `iphone/wda/prereq/*.json` | WDA driver status, session and provenance, from the reused producer |
 
 ## Failure and cleanup policy
@@ -197,21 +190,14 @@ Raw artifacts per surface:
 
   Nothing is killed by pattern. Live production daemons and sessions are never addressed: every daemon call goes to the isolated profile's own endpoint.
 
-## Product gaps found while writing this (at d552f528b)
+## Not covered
 
-A genuine F3 run fails on these clauses until the product provides them. The steps fail closed with these codes rather than passing:
-
-- **Reply on screen (F3-D2 `reply-on-screen`).** The panel composer posts `converse`, and the reply is stored in the app transcript (`GET /api/v1/supervisor/transcript`, daemon read `transcript`). However, no panel component renders transcript rows: `ui/src/components/supervisorPanel/PanelSurface.tsx` shows only the status line, cards, handling, sessions, log, rules and composer.
-- **Transcript export (F3-D3 `PRODUCT_GAP_EXPORT_CONTROL`).** There is no export control or download path for the supervisor transcript anywhere in `ui/src`.
-- **Long report in Viewer (F3-D4 `PRODUCT_GAP_VIEWER_CONTROL`).** There is no "Viewer" surface or open-in-Viewer action for a supervisor report in `ui/src`. Only the file preview pane and the remote desktop viewer exist.
-- **Push on iOS (F3-P4).** iOS delivers Web Push only to a Home Screen web app, and its page cannot be scripted by WDA. For that reason, P4 reads the card from the accessibility tree, not the DOM.
-
-The labels the desktop lane looks for are config fields (`exportLabel`, `viewerLabel`, `viewerMarker`), so the final revision's real control names can be set without a code change.
+**Phone alerts.** The run proves nothing about notifications. The product sends them only to the installed iPhone app, through APNs; the web client in Safari has none, and the run neither installs the app nor holds an APNs key for its isolated daemon. The former F3-P4 clause, a web push to a Home Screen web app, is retired with the feature. `src-tauri/src/remote/push_tests.rs` covers what the gateway sends, to a fake APNs; a banner on a real device is not covered.
 
 ## Live-only risks (kept fail-closed, not proven by this source)
 
 These can only be settled on the real run. Each one fails its step and never passes it:
-- WDA tap coordinates for page rects, and the iOS push banner text match.
+- WDA tap and drag coordinates for page rects.
 - The fixture pane's chunk classifier against the bytes the product actually sends for a tapped option.
 - The WebView2 download location on Windows: the export is looked for only in the profile's `home/Downloads`.
 - The Stop control's accessible label (`Stop <session>`) and the window title used as `viewerMarker`.

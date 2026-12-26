@@ -173,7 +173,7 @@ export const runLanes = (config) => config?.lanes ?? [...LANES];
  * `tailscale-serve`: public HTTPS port -> loopback relay port), any host serving an operator
  * PEM itself (`tls`), or `loopback`: an all-local run where the control host, the session host
  * and every desktop in the run are one machine (`sshDestination` "local") and the relay is
- * plain HTTP on 127.0.0.1, which only a run without the iPhone may use (iOS push needs HTTPS).
+ * plain HTTP on 127.0.0.1, which only a run without the iPhone may use (the phone needs HTTPS).
  * Its hostId names its machine token, so it must differ from the desktops'.
  */
 export function configProblems(config) {
@@ -196,13 +196,13 @@ export function configProblems(config) {
   const originPort = Number(origin.port || (origin.protocol === 'http:' ? 80 : 443));
   if (front?.kind === 'loopback') {
     if (origin.protocol !== 'http:' || origin.hostname !== '127.0.0.1' || !isPort(originPort) || origin.pathname !== '/') problems.push(`relayOrigin ${config.relayOrigin} must be http://127.0.0.1:<port> for a loopback relay`);
-    if (lanes.includes('iphone')) problems.push('a loopback relay cannot serve the iPhone lane (iOS push needs an HTTPS origin)');
+    if (lanes.includes('iphone')) problems.push('a loopback relay cannot serve the iPhone lane (Safari needs an HTTPS origin)');
     const remote = [['sessionHost', host], ...desktops.map((name) => [`hosts.${name}`, config.hosts[name]])].filter(([, h]) => h.sshDestination !== 'local');
     if (remote.length) problems.push(`a loopback relay needs every host on the control host: ${remote.map(([key]) => `${key}.sshDestination`).join(', ')} must be "local"`);
   } else if (origin.protocol !== 'https:' || /^\d+\.\d+\.\d+\.\d+$/.test(origin.hostname) || origin.hostname === 'localhost') {
-    // iOS Web Push needs a secure context: the phone loads the relay over HTTPS with a name the
-    // certificate covers, never plain HTTP to a tailnet address.
-    problems.push(`relayOrigin ${config.relayOrigin} must be https:// with a DNS name the relay certificate covers (iOS push needs a secure context)`);
+    // Safari gives the client WebCrypto (its attach key) only in a secure context: the phone loads
+    // the relay over HTTPS with a name the certificate covers, never plain HTTP.
+    problems.push(`relayOrigin ${config.relayOrigin} must be https:// with a DNS name the relay certificate covers (Safari needs a secure context)`);
   }
   if (desktops.some((name) => config.hosts[name].hostId === host.hostId)) problems.push(`sessionHost.hostId ${host.hostId} must differ from the desktop hostIds`);
   for (const name of desktops.filter((n) => config.hosts[n].platform === 'win32')) {
@@ -471,14 +471,13 @@ export function scrollDelta(platform, direction, pixels) {
 export const startupDsrObserved = (reply) => reply?.type === 'attachOk' && Buffer.from(reply.history ?? '', 'base64').includes(Buffer.from('\x1b[6n'));
 
 /** Pure input classification with an explicit bounded control buffer carried between chunks. */
-export function classifyFixtureInput({ bytes, controlInput, drawn, mode }) {
+export function classifyFixtureInput({ bytes, controlInput, mode }) {
   if (bytes.includes(0x03)) return { kind: 'stop', controlInput };
   const text = bytes.toString('utf8');
   const buffered = (controlInput + text).slice(-4096);
   const report = /F3-REPORT:([a-z0-9]+)[\r\n]/.exec(buffered);
   if (report) return { kind: `report:${report[1]}`, controlInput: '' };
-  if (!drawn && buffered.includes('F3-DRAW')) return { kind: 'draw', controlInput: '' };
-  if (!drawn || mode === 'upstream' || mode === 'focus') return { kind: 'input', controlInput: buffered };
+  if (mode === 'upstream' || mode === 'focus') return { kind: 'input', controlInput: buffered };
   const digit = /^([1-4])/.exec(text);
   const arrows = text.split('\x1b[B').length - 1;
   const index = digit ? Number(digit[1]) : text.endsWith('\r') ? arrows + 1 : text === '\x1b' ? 4 : null;
@@ -594,6 +593,26 @@ export function guiBundleFiles({ bundleId, bun, agent, specPath, logPath }) {
     `PATH=${shq(`/usr/bin:/bin:/usr/sbin:/sbin:${bunDir}`)}; export PATH`,
     `exec ${shq(bun)} ${shq(agent)} --launch-gui ${shq(specPath)} >> ${shq(logPath)} 2>&1`, ''].join('\n');
   return { 'Contents/Info.plist': plist, 'Contents/MacOS/f3-launch': script };
+}
+
+/**
+ * The option of a decision card that approves or rejects, by its label. A button's text is its
+ * number and its label ("1\nYes"); "Yes, and ..." is another option.
+ */
+export const decisionOption = (buttons, kind) =>
+  buttons.find((b) => (kind === 'approve' ? /^(?:\d+\s+)?yes$/i : /^(?:\d+\s+)?no\b/i).test(b.text));
+
+/**
+ * How far (points, positive = content moves down) one drag inside `pane` moves a control that is
+ * not wholly in it; 0 when it is. At most 0.8 of the pane, so it starts and ends inside, and at least
+ * 24 pt, so it is never taken for a tap.
+ */
+export function dragInto(rect, pane) {
+  const over = rect.bottom - pane.bottom;
+  const under = pane.y - rect.y;
+  if (over <= 1 && under <= 1) return 0;
+  const size = Math.max(24, Math.min(Math.max(over, under), pane.h * 0.8));
+  return over > under ? -size : size;
 }
 
 /** The Safari web area's frame in the accessibility tree (points), or null. */

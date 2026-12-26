@@ -1,5 +1,5 @@
 {
-  "$comment": "F3 real-surface acceptance config. Copy outside the repo, fill every value, never commit secrets. Paths are on the named host; mahordExecutable, tesseract and sshExecutable are on the control host. sessionHost runs the relay, web-front.mjs in front of it and the fixture daemon (the agent sessions), and its uiDist must exist there because web-front.mjs serves it; relayOrigin must be https:// with a DNS name the session host's certificate covers (iOS Web Push needs a secure context) and must reach web-front.mjs from the phone, both desktops and the control host. With relayFront tailscale-serve, relayOrigin's port is publicPort and web-front.mjs listens on backendPort.",
+  "$comment": "F3 real-surface acceptance config. Copy outside the repo, fill every value, never commit secrets. Paths are on the named host; mahordExecutable, tesseract and sshExecutable are on the control host. sessionHost runs the relay, web-front.mjs in front of it and the fixture daemon (the agent sessions), and its uiDist must exist there because web-front.mjs serves it; relayOrigin must be https:// with a DNS name the session host's certificate covers (Safari gives the web client WebCrypto only in a secure context) and must reach web-front.mjs from the phone, both desktops and the control host. With relayFront tailscale-serve, relayOrigin's port is publicPort and web-front.mjs listens on backendPort.",
   "ownerEmail": "owner@example.invalid",
   "mahordExecutable": "/Users/indo/.cargo/bin/maho-client",
   "tesseract": "/opt/homebrew/bin/tesseract",
@@ -71,7 +71,6 @@
     "serial": "<iPhone UDID>",
     "driverEndpoint": "http://127.0.0.1:8100",
     "model": null,
-    "osVersion": null,
-    "pushPermissionWaitMs": 300000
+    "osVersion": null
   }
 }
