@@ -30,8 +30,9 @@ use tokio::time::{sleep_until, Instant};
 use super::transcript::HOLDING_PREFIX;
 
 mod lifecycle;
-#[cfg(any(test, feature = "test-support"))]
-pub use lifecycle::run_again;
+#[cfg(test)]
+pub(crate) use lifecycle::run_again;
+pub(super) use lifecycle::started_line;
 pub use lifecycle::{resume_forever, take_due, Due, OpenRequest, Resume, TurnEnd, FAILED, REFUSED};
 
 const HOLDING_AFTER_SECS: i64 = 60;

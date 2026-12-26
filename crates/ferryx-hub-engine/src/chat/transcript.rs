@@ -2,7 +2,7 @@
 //! message and assistant reply of a Slack or dashboard session, in order. The dashboard's
 //! session view and websocket read it.
 use crate::storage::WriteTx;
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 
 use crate::error::Result;
 use crate::storage::now_rfc3339;
@@ -15,13 +15,26 @@ pub async fn record(
     role: &str,
     content: &str,
 ) -> Result<String> {
+    let mut tx = pool.begin_write().await?;
+    let id = record_in(&mut tx, session_key, role, content).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// [`record`] in the caller's write transaction.
+pub(crate) async fn record_in(
+    conn: &mut SqliteConnection,
+    session_key: &str,
+    role: &str,
+    content: &str,
+) -> Result<String> {
     let content = if role == "assistant" {
         crate::outbound_redact::redact(content)
     } else {
         content.to_owned()
     };
     let id = uuid::Uuid::new_v4().to_string();
-    insert(pool, &id, session_key, role, &content).await?;
+    insert(conn, &id, session_key, role, &content).await?;
     Ok(id)
 }
 
@@ -35,20 +48,22 @@ pub async fn record_owner_message(
     content: &str,
 ) -> Result<()> {
     let id = format!("owner-message:{adapter}:{source_message_id}");
-    insert(pool, &id, session_key, "user", content).await
+    let mut tx = pool.begin_write().await?;
+    insert(&mut tx, &id, session_key, "user", content).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Appends a message unless `id` is stored already.
 async fn insert(
-    pool: &SqlitePool,
+    conn: &mut SqliteConnection,
     id: &str,
     session_key: &str,
     role: &str,
     content: &str,
 ) -> Result<()> {
-    let mut tx = pool.begin_write().await?;
     let sequence: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(sequence), 0) + 1 FROM messages")
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *conn)
         .await?;
     sqlx::query(
         "INSERT INTO messages (id, session_key, role, content, sequence, created_at) VALUES (?, ?, ?, ?, ?, ?)
@@ -60,9 +75,8 @@ async fn insert(
     .bind(content)
     .bind(sequence)
     .bind(now_rfc3339())
-    .execute(&mut *tx)
+    .execute(conn)
     .await?;
-    tx.commit().await?;
     Ok(())
 }
 
