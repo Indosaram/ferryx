@@ -129,7 +129,7 @@ fn dispatch_on_main(f: impl FnOnce(objc2::MainThreadMarker) + Send + 'static) ->
             if let Some(callback) = guard.take() {
                 callback(mtm);
             }
-        }
+        };
     }
 
     let _ = RcBlock::new(|| {});
