@@ -68,7 +68,9 @@ impl OwnerDecision {
 
     /// Whether a "resume" lifted the harness fence `number` of `computer`.
     pub(crate) fn lifts(&self, computer: &str, number: u64) -> bool {
-        self.lifted.get(computer).is_some_and(|last| *last >= number)
+        self.lifted
+            .get(computer)
+            .is_some_and(|last| *last >= number)
     }
 
     /// Whether this one, known after `before`, has a "resume" that was not known then.
