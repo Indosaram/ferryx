@@ -242,6 +242,31 @@ function launchedDaemon({ child, pid, binary, platform }) {
 }
 
 /**
+ * Gives this run's private macOS HOME its own unlocked default keychain. The broker keeps its device
+ * key in the login keychain, and the daemon finds that through HOME.
+ */
+async function ensureRunKeychain(plan) {
+  if (plan.platform !== 'mac') return;
+  if (!isInside(plan.layout.home, plan.layout.root, plan.platform)) {
+    throw new GuardError('ENV_NOT_ISOLATED', `keychain home ${plan.layout.home} is outside the run root`);
+  }
+  const file = path.join(plan.layout.home, 'Library', 'Keychains', 'login.keychain-db');
+  if (existsSync(file)) return;
+  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  mkdirSync(path.join(plan.layout.home, 'Library', 'Preferences'), { recursive: true, mode: 0o700 });
+  for (const args of [
+    ['create-keychain', '-p', 'f3', file],
+    ['list-keychains', '-d', 'user', '-s', file],
+    ['default-keychain', '-d', 'user', '-s', file],
+    ['unlock-keychain', '-p', 'f3', file],
+    ['set-keychain-settings', file],
+  ]) {
+    const result = await run('/usr/bin/security', args, { env: { ...runEnv(plan), HOME: plan.layout.home } });
+    if (result.status !== 0) throw new Error(`security ${args[0]} exited ${result.status}: ${result.stderr}`);
+  }
+}
+
+/**
  * Starts the isolated daemon, records the pid, then waits for its own readiness line, bounded.
  *
  * The pid is recorded before the wait: a daemon that never prints readiness is still a process this
@@ -252,6 +277,7 @@ function launchedDaemon({ child, pid, binary, platform }) {
  * this run launched, the child is killed through the handle from spawn (never the pid).
  */
 async function startRunDaemon({ plan, binaries, readyTimeoutMs = 120_000, extraArgs = [], readyProbe = null }) {
+  await ensureRunKeychain(plan);
   const logFile = path.join(plan.layout.logs, 'daemon.log');
   const started = await startDaemon({ cliPath: binaries.ferryx, env: runEnv(plan), logFile, cwd: plan.layout.root, readyTimeoutMs, extraArgs, readyProbe });
   const daemon = launchedDaemon({ ...started, binary: binaries.ferryx, platform: plan.platform });
