@@ -421,9 +421,11 @@ export function inputSourceScript(id) {
 }
 
 /**
- * The mhc engine the isolated desktop daemon runs (FERRYX_HUB_ENV_FILE): the supervisor on, with
- * the loopback stub provider only (no real model or network). `agentDir` gets models.json and
- * mcp.json (built-in remote MCP servers off); the env keys keep the engine offline.
+ * What the isolated desktop daemon's supervisor core runs on: mhc (the shipped core setting) with
+ * the loopback stub provider only (no real model or network). `agentDir` gets models.json,
+ * settings.json (the core's model, since the core setting names none) and mcp.json (built-in
+ * remote MCP servers off); the env file (FERRYX_HUB_ENV_FILE) names the mhc binary and the env
+ * keys keep the engine offline.
  */
 export const ENGINE_PROVIDER = 'qa-stub';
 export const ENGINE_MODEL = 'qa-supervisor-1';
@@ -431,11 +433,18 @@ export function engineFiles({ baseUrl, mhcBin }) {
   return {
     models: { providers: { [ENGINE_PROVIDER]: { api: 'openai-completions', baseUrl, apiKey: 'qa-loopback-fixture',
       models: [{ id: ENGINE_MODEL, contextWindow: 200_000, maxTokens: 8192 }] } } },
+    settings: { defaultProvider: ENGINE_PROVIDER, defaultModel: ENGINE_MODEL },
     mcp: { mcpServers: { context7: { enabled: false }, grep_app: { enabled: false } } },
-    envFile: ['FERRYX_HUB_MHC_SUPERVISOR=1', `FERRYX_HUB_MHC_BIN=${mhcBin}`, `FERRYX_HUB_MHC_PROVIDER=${ENGINE_PROVIDER}`, `FERRYX_HUB_MHC_MODEL=${ENGINE_MODEL}`, ''].join('\n'),
+    envFile: `FERRYX_HUB_MHC_BIN=${mhcBin}\n`,
     offline: { DO_NOT_TRACK: '1', OMO_DISABLE_POSTHOG: '1', MAHO_OFFLINE: '1', MAHO_SKIP_VERSION_CHECK: '1' },
   };
 }
+
+/**
+ * Whether a `supervisorEngine` status reply says the core itself can take a turn. An error reply
+ * (the core has not started yet) and a core that only its fallback could stand in for do not.
+ */
+export const engineReady = (reply) => reply?.type === 'supervisorEngineOk' && reply.snapshot?.engine?.available === true;
 
 /** `text` with middle dots, hyphens and dashes removed and spaces collapsed (OCR reads '·' as '-'). */
 export const dotless = (text) => String(text ?? '').replace(/[\u00b7\u2022\u2013\u2014.\-]/g, ' ').replace(/\s+/g, ' ').trim();

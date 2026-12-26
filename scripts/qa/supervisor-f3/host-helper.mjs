@@ -234,6 +234,7 @@ async function startEngineStub({ profile, mhcBin }) {
   const agentDir = join(profile, 'home', '.omo', 'agent');
   mkdirSync(agentDir, { recursive: true });
   writeFileSync(join(agentDir, 'models.json'), `${JSON.stringify(files.models, null, 2)}\n`, { mode: 0o600 });
+  writeFileSync(join(agentDir, 'settings.json'), `${JSON.stringify(files.settings, null, 2)}\n`, { mode: 0o600 });
   writeFileSync(join(agentDir, 'mcp.json'), `${JSON.stringify(files.mcp, null, 2)}\n`, { mode: 0o600 });
   const envFile = join(profile, 'data', 'hub-f3.env');
   mkdirSync(dirname(envFile), { recursive: true });
