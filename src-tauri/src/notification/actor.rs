@@ -2159,7 +2159,15 @@ mod tests {
             .expect("snapshot event emitted");
         let decoded: AttentionSnapshot = serde_json::from_str(&raw_ev).unwrap();
         assert_eq!(decoded.counts.dock_badge, 1);
-        assert!(dir.path().join("notification-diagnostics.json").is_file());
+        // The diagnostics writer runs on its own task after the snapshot event.
+        let diagnostics = dir.path().join("notification-diagnostics.json");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !diagnostics.is_file() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("diagnostics written");
     }
 
     #[tokio::test]

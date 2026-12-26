@@ -19,7 +19,7 @@ base64 = "0.23"
 dirs = "6"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 ferryx-foundation = { path = "../ferryx-foundation" }
-keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "6da49be9e797e7c7cd797a5fc01c285447bc81ae" }
+keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "4c6946a40cf4e7dc2333dbb50bffa3c915aea750" }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -41,7 +41,7 @@ libc = "0.2"
 security-framework = "3.7.0"
 
 [dev-dependencies]
-keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "6da49be9e797e7c7cd797a5fc01c285447bc81ae", features = ["scripted-presence"] }
+keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "4c6946a40cf4e7dc2333dbb50bffa3c915aea750", features = ["scripted-presence"] }
 tempfile = "3.17"
 tokio = { version = "1.53", features = ["rt-multi-thread", "test-util"] }
 
