@@ -7784,6 +7784,7 @@ mod tests {
                 })
                 .await;
         }
+    }
 
     /// A one-time job that a limit, a stop or a busy lane kept from starting is not lost: it is
     /// tried again, and only a run that started ends it.
