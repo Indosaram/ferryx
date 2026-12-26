@@ -28,3 +28,4 @@ crates/ferryx-agent-accounts/Cargo.toml
 crates/ferryx-scope/Cargo.toml
 crates/ferryx-ssh/Cargo.toml
 crates/ferryx-agent-control/Cargo.toml
+crates/ferryx-paired-host-runtime/Cargo.toml

@@ -4,8 +4,6 @@ use super::output_hub::TerminalOutputHub;
 use crate::{
     paired_host::{
         client::{ClientError, MachineClient},
-        inventory::CredentialLease,
-        path_select::AttachPath,
         relay_mux::DialedVia,
         service::PairedHostService,
     },
@@ -16,12 +14,14 @@ use crate::{
     },
     scoped_contracts::Epoch,
 };
-pub use ferryx_daemon_client::terminal::paired_daemon::Descriptor;
+#[cfg(test)]
+use crate::paired_host::path_select::AttachPath;
+pub use ferryx_paired_host_runtime::terminal_transport::{Descriptor, Transport};
 #[cfg(feature = "local-split-qa")]
-pub use ferryx_daemon_client::terminal::paired_daemon::PairedRouteReceipt;
-use futures_util::{SinkExt, StreamExt};
+pub use ferryx_paired_host_runtime::terminal_transport::PairedRouteReceipt;
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 use tokio_tungstenite::tungstenite::Message;
+#[cfg(any(test, feature = "local-split-qa"))]
 use {crate::paired_host::secure_http::PairedStream, tokio_tungstenite::MaybeTlsStream};
 type Result<T> = std::result::Result<T, ClientError>;
 /// Bound on one relay->direct upgrade. Input queued in the owner mailbox while
@@ -77,49 +77,6 @@ fn invalid_response(session_id: &str, reason: &'static str, sample: &str) -> Cli
     error("PAIRED_HOST_INVALID_RESPONSE")
 }
 
-pub struct Transport {
-    pub(crate) socket: crate::paired_host::secure_http::PairedSocket,
-    pub(crate) lease: CredentialLease,
-    /// Direct-route epoch this socket was opened on; `None` on the relay. A resumable mux can
-    /// leave that route: [`Transport::current_direct_epoch`].
-    pub(crate) direct_epoch: Option<u64>,
-    /// Host-scoped pid the host reported for the attached session.
-    pub(crate) remote_pid: Option<crate::ssh::bridge::RemotePid>,
-}
-
-impl Transport {
-    pub(crate) fn is_mux(&self) -> bool {
-        matches!(
-            self.socket.get_ref(),
-            MaybeTlsStream::Plain(PairedStream::Mux(_))
-        )
-    }
-    /// The state of the resumable mux stream this socket rides, if it rides one.
-    fn mux_state(&self) -> Option<tokio::sync::watch::Receiver<ResumeState>> {
-        match self.socket.get_ref() {
-            MaybeTlsStream::Plain(PairedStream::Mux(stream)) => stream.resume_state(),
-            _ => None,
-        }
-    }
-    /// The route of the resumable mux stream this socket rides, if it rides one.
-    fn mux_route(&self) -> Option<tokio::sync::watch::Receiver<DialedVia>> {
-        match self.socket.get_ref() {
-            MaybeTlsStream::Plain(PairedStream::Mux(stream)) => stream.attached_via(),
-            _ => None,
-        }
-    }
-    /// Direct-route epoch this socket rides now; `None` on the relay.
-    fn current_direct_epoch(&self) -> Option<u64> {
-        let Some(route) = self.mux_route() else {
-            return self.direct_epoch;
-        };
-        let via = route.borrow();
-        match via.path {
-            AttachPath::Direct => via.direct_epoch.or(self.direct_epoch),
-            _ => None,
-        }
-    }
-}
 /// Live identity of a paired proxy as its owner actor last observed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PairedLive {
@@ -128,31 +85,6 @@ pub struct PairedLive {
     pub reader_open: bool,
     /// True while a transport and controller generation are held.
     pub connected: bool,
-}
-impl std::fmt::Debug for Transport {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Transport").finish()
-    }
-}
-impl Transport {
-    async fn receive(&mut self) -> Result<Message> {
-        self.lease.token()?;
-        let mut cancelled = self.lease.cancellation();
-        tokio::select! { biased;
-            _ = cancelled.changed() => Err(error("PAIRED_HOST_STALE_GENERATION")),
-            result = tokio::time::timeout(Duration::from_secs(60), self.socket.next()) =>
-                result.map_err(|_| error("TIMEOUT"))?.ok_or_else(|| error("HOST_UNAVAILABLE"))?.map_err(|_| error("HOST_UNAVAILABLE")),
-        }
-    }
-    async fn send(&mut self, message: Message) -> Result<()> {
-        self.lease.token()?;
-        let mut cancelled = self.lease.cancellation();
-        tokio::select! { biased;
-            _ = cancelled.changed() => Err(error("PAIRED_HOST_STALE_GENERATION")),
-            result = tokio::time::timeout(Duration::from_secs(30), self.socket.send(message)) =>
-                result.map_err(|_| error("TIMEOUT"))?.map_err(|_| error("HOST_UNAVAILABLE")),
-        }
-    }
 }
 
 pub struct Proxy {

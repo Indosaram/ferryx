@@ -2,7 +2,7 @@ pub use ferryx_ssh::bridge;
 pub use ferryx_ssh::browse;
 pub use ferryx_ssh::config;
 pub use ferryx_ssh::daemon_probe;
-pub mod daemon_route;
+pub use ferryx_paired_host_runtime::daemon_route;
 pub use ferryx_ssh::direct;
 pub use ferryx_ssh::exec;
 pub use ferryx_scope::ssh as helper_runtime;
@@ -54,6 +54,8 @@ pub use ferryx_ssh::worktree;
 
 pub use ferryx_ssh::{SshAuthMethod, SshHost, SshHostSource};
 
+#[cfg(test)]
+mod daemon_route_tests;
 #[cfg(all(test, feature = "desktop"))]
 mod password_cli_tests;
 #[cfg(all(test, feature = "desktop"))]

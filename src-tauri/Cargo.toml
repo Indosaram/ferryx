@@ -110,6 +110,7 @@ local-split-qa = [
     "ferryx-foundation/local-split-qa",
     "ferryx-terminal/local-split-qa",
     "ferryx-daemon-client/local-split-qa",
+    "ferryx-paired-host-runtime/local-split-qa",
     "ferryx-ssh/local-split-qa",
     "ferryx-native-terminal?/local-split-qa",
 ]
@@ -170,6 +171,7 @@ ferryx-daemon-protocol = { path = "../crates/ferryx-daemon-protocol" }
 ferryx-daemon-client = { path = "../crates/ferryx-daemon-client" }
 # The direct QUIC path and path selection (`paired_host` re-exports them).
 ferryx-paired-host = { path = "../crates/ferryx-paired-host" }
+ferryx-paired-host-runtime = { path = "../crates/ferryx-paired-host-runtime" }
 ferryx-remote-core = { path = "../crates/ferryx-remote-core" }
 ferryx-foundation = { path = "../crates/ferryx-foundation" }
 ferryx-notify = { path = "../crates/ferryx-notify" }
@@ -478,6 +480,7 @@ ferryx-terminal = { path = "../crates/ferryx-terminal", features = ["test-suppor
 ferryx-browser = { path = "../crates/ferryx-browser", features = ["test-support"] }
 ferryx-vault = { path = "../crates/ferryx-vault", features = ["test-support"] }
 ferryx-paired-host = { path = "../crates/ferryx-paired-host", features = ["test-support"] }
+ferryx-paired-host-runtime = { path = "../crates/ferryx-paired-host-runtime", features = ["test-support"] }
 ferryx-remote-core = { path = "../crates/ferryx-remote-core", features = ["test-support"] }
 ferryx-account = { path = "../crates/ferryx-account", features = ["test-support"] }
 ferryx-relay = { path = "../crates/ferryx-relay", features = ["test-support"] }
@@ -647,4 +650,7 @@ debug = "line-tables-only"
 debug = "line-tables-only"
 
 [profile.dev.package.ferryx-agent-control]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-paired-host-runtime]
 debug = "line-tables-only"

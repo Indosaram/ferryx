@@ -9,6 +9,7 @@ pub mod attach_client;
 pub mod attach_crypto;
 pub mod attached_via;
 pub mod auth;
+pub mod axum_ws;
 pub mod billing;
 pub mod browser_security;
 pub mod browser_sync;
