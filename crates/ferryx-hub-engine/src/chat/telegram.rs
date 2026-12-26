@@ -1062,6 +1062,8 @@ pub struct Queued {
 enum Accepted {
     Done(Handled),
     Turn(Queued),
+    /// An owner message whose request could not be stored: it is not handled yet.
+    Unstored,
 }
 
 /// The connector: the hub database, the pane control approvals answer through, the owner's
@@ -1099,12 +1101,13 @@ impl Telegram {
         match self.accept(update).await? {
             Accepted::Done(handled) => Ok(handled),
             Accepted::Turn(queued) => Ok(self.carry_out(queued).await),
+            Accepted::Unstored => Err(not_stored()),
         }
     }
 
     /// Everything an update needs before its offset may be stored: a click is answered, and an
     /// owner message is stored as a request that a crash runs again. A message whose request could
-    /// not be stored is finished here instead.
+    /// not be stored is given back: Telegram delivers it again.
     async fn accept(&self, update: Update) -> Result<Accepted> {
         let done = |handled| Ok(Accepted::Done(handled));
         match update {
@@ -1180,7 +1183,8 @@ impl Telegram {
                 if queued.request.recorded() {
                     Ok(Accepted::Turn(queued))
                 } else {
-                    done(self.carry_out(queued).await)
+                    super::intake::release(PLATFORM, &queued.message.chat, &id);
+                    Ok(Accepted::Unstored)
                 }
             }
             Update::Callback {
@@ -1405,6 +1409,10 @@ impl Telegram {
             }
         }
     }
+}
+
+fn not_stored() -> HubError {
+    HubError::message("an owner message was not stored; it is taken when it is delivered again")
 }
 
 fn handled(ended: Ended) -> Handled {
@@ -2311,12 +2319,17 @@ pub async fn reply(chat: &str, message_id: &str, text: &str) -> Result<bool> {
 
 #[cfg(feature = "hub-telegram")]
 impl Telegram {
-    /// One `getUpdates` round. Button clicks are answered at once. Returns the owner's messages, in
-    /// `update_id` order, for the caller to carry out one at a time, so neither a long turn nor a
-    /// command that waits stops the next update from being read. The next offset is stored only
-    /// after every message of the batch is stored as a request or finished: a crash before that has
-    /// Telegram deliver the batch again, and a stored request is never taken twice.
-    pub async fn poll_once(&self, api: &Api) -> std::result::Result<Vec<Queued>, PollError> {
+    /// One `getUpdates` round. Button clicks are answered at once. Adds the owner's messages, in
+    /// `update_id` order, to `turns` for the caller to carry out one at a time, also when the round
+    /// fails, so neither a long turn nor a command that waits stops the next update from being
+    /// read. The next offset is stored only after every message of the batch is stored as a request
+    /// or finished: a crash or a message that could not be stored has Telegram deliver the batch
+    /// again, and a stored request is never taken twice.
+    async fn poll_batch(
+        &self,
+        api: &Api,
+        turns: &mut Vec<Queued>,
+    ) -> std::result::Result<(), PollError> {
         let mut body = json!({
             "timeout": POLL_TIMEOUT_SECONDS,
             "allowed_updates": ALLOWED_UPDATES,
@@ -2345,6 +2358,12 @@ impl Telegram {
             .unwrap_or_default();
         updates.sort_by_key(Update::update_id);
         let next = updates.iter().map(Update::update_id).max();
+        // The bot of that offset returns its last batch whole, the update right below it included.
+        let unowned = unowned.filter(|(offset, _)| {
+            updates
+                .iter()
+                .any(|update| update.update_id() == offset - 1)
+        });
         if let Some((offset, stored_at)) = unowned {
             let batch = offset - UPDATES_BATCH..offset;
             let mut taken = Vec::with_capacity(updates.len());
@@ -2356,33 +2375,36 @@ impl Telegram {
                     Update::Message { update_id, date: Some(date), .. }
                         if batch.contains(update_id) && *date <= stored_at.timestamp()
                 );
-                if !(seen && self.handled_unnamed(&update).await?) {
+                if !(seen && self.handled_unnamed(&update, stored_at).await?) {
                     taken.push(update);
                 }
             }
             updates = taken;
         }
-        if let Some(next) = next {
-            store_offset(&self.pool, api.bot_id(), next + 1, fresh.is_none()).await?;
-        }
-        let mut turns = Vec::new();
         for update in updates {
             match self.accept(update).await {
                 Ok(Accepted::Turn(queued)) => turns.push(queued),
                 Ok(Accepted::Done(_)) => {}
+                // What came after it waits too, so it is still taken in order.
+                Ok(Accepted::Unstored) => return Err(not_stored().into()),
                 Err(error) => tracing::warn!(%error, "telegram update was not handled"),
             }
         }
         if let Some(next) = next {
             store_offset(&self.pool, next + 1, fresh.is_none()).await?;
         }
-        Ok(turns)
+        Ok(())
     }
 
     /// Whether a build that stored message numbers without their bot handled the message
-    /// `update`: it opened an owner request with the message's number and words, or gave the
-    /// message to the pane of the notice it replies to.
-    async fn handled_unnamed(&self, update: &Update) -> Result<bool> {
+    /// `update` of the batch whose offset it stored at `stored_at`: it opened an owner request with
+    /// the message's number and words, or gave the message to the pane of the notice it replies to.
+    /// That build stored the offset first, so an older request is another bot's.
+    async fn handled_unnamed(
+        &self,
+        update: &Update,
+        stored_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool> {
         let Update::Message {
             bot,
             chat_id,
@@ -2409,10 +2431,12 @@ impl Telegram {
         }
         let kept: Option<String> = sqlx::query_scalar(
             "SELECT request_text FROM owner_answer_obligations
-              WHERE adapter = ? AND source_message_id = ?",
+              WHERE adapter = ? AND source_message_id = ?
+                AND julianday(admitted_at) >= julianday(?)",
         )
         .bind(PLATFORM)
         .bind(format!("{CHANNEL_PREFIX}{chat}:{message_id}"))
+        .bind(stored_at.to_rfc3339())
         .fetch_optional(&self.pool)
         .await?;
         Ok(kept.is_some_and(|kept| kept == obligations::kept_text(&words)))
@@ -2459,12 +2483,14 @@ impl Telegram {
                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                 continue;
             };
-            let wait = match self.poll_once(&api).await {
-                Ok(turns) => {
-                    for queued in turns {
-                        // The receiver lives as long as this loop's caller.
-                        let _ = queue.send(queued);
-                    }
+            let mut turns = Vec::new();
+            let polled = self.poll_batch(&api, &mut turns).await;
+            for queued in turns {
+                // The receiver lives as long as this loop's caller.
+                let _ = queue.send(queued);
+            }
+            let wait = match polled {
+                Ok(()) => {
                     connector.polled();
                     failures = 0;
                     continue;
@@ -2934,6 +2960,15 @@ pub mod stub_tests {
         parse_update(update, BOT).unwrap()
     }
 
+    impl Telegram {
+        /// The owner's messages of one round that did not fail.
+        async fn poll_once(&self, api: &Api) -> std::result::Result<Vec<Queued>, PollError> {
+            let mut turns = Vec::new();
+            self.poll_batch(api, &mut turns).await?;
+            Ok(turns)
+        }
+    }
+
     /// A conversation that answers `reply` and records what it was asked and the offset the
     /// hub had stored by then.
     struct Scripted {
@@ -3101,6 +3136,51 @@ pub mod stub_tests {
         );
         assert_eq!(stored_offset(&pool).await.unwrap(), Some(9));
         assert!(conversation.seen.lock().unwrap().is_empty());
+        assert!(calls_of(&calls, "sendMessage").is_empty());
+    }
+
+    /// A message that cannot be stored runs no turn in the poller, which would stop reading: the
+    /// offset stays, so Telegram delivers it again, and what came after it waits behind it.
+    #[tokio::test]
+    async fn a_message_that_cannot_be_stored_is_fetched_again() {
+        let pool = owner_pool().await;
+        sqlx::query(
+            "CREATE TRIGGER no_room BEFORE INSERT ON owner_answer_obligations
+               WHEN NEW.source_message_id LIKE '%:7302'
+               BEGIN SELECT RAISE(ABORT, 'no room'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let batch = [(8, 7301, "one"), (9, 7302, "two"), (10, 7303, "three")]
+            .map(|(update, message, text)| private(update, OWNER_ID, message, text));
+        let (base, calls) = serve_stub(vec![(
+            "getUpdates",
+            vec![(200, json!({"ok": true, "result": batch}))],
+        )])
+        .await;
+        let conversation = scripted(&pool, "all quiet");
+        let (telegram, _) = connector(&pool, Engine::Fixed(conversation.clone()));
+        with_test_api(base, TOKEN.into(), async {
+            let api = Api::current().unwrap();
+            let ids = |turns: &[Queued]| -> Vec<i64> {
+                turns.iter().map(|turn| turn.message.message_id).collect()
+            };
+            let mut stored = Vec::new();
+            telegram.poll_batch(&api, &mut stored).await.unwrap_err();
+            assert_eq!(ids(&stored), [7301]);
+            assert_eq!(stored_offset(&pool).await.unwrap(), None);
+            assert!(conversation.seen.lock().unwrap().is_empty());
+
+            sqlx::query("DROP TRIGGER no_room")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let again = telegram.poll_once(&api).await.unwrap();
+            assert_eq!(ids(&again), [7302, 7303]);
+            assert_eq!(stored_offset(&pool).await.unwrap(), Some(11));
+        })
+        .await;
         assert!(calls_of(&calls, "sendMessage").is_empty());
     }
 
@@ -4649,6 +4729,56 @@ pub mod stub_tests {
             assert!(polls[0].get("offset").is_none(), "{}", polls[0]);
             assert!(polls[1].get("offset").is_none(), "{}", polls[1]);
             assert_eq!(polls[2]["offset"], updates[1] + 1);
+        }
+    }
+
+    /// Another bot's message with the number and the words of one an older build handled is taken:
+    /// its batch lacks the update that offset was stored for, or that build handled its own
+    /// message in an earlier batch.
+    #[tokio::test]
+    async fn another_bots_message_of_a_handled_number_and_words_is_taken() {
+        for (update_id, handled_minutes_ago) in [(898, 0), (899, 60)] {
+            let pool = owner_pool().await;
+            store_offset(&pool, "", 900, false).await.unwrap();
+            sqlx::query("DELETE FROM hub_meta WHERE key = ?")
+                .bind(OFFSET_BOT_KEY)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let id = obligations::open_owner_request(
+                &pool,
+                &obligations::OwnerRequest {
+                    adapter: PLATFORM,
+                    conversation_id: "telegram:4242",
+                    source_message_id: "telegram:4242:7311",
+                    channel_id: Some("4242"),
+                    thread_id: None,
+                    text: "status of the build?",
+                    resume: None,
+                },
+            )
+            .await
+            .unwrap();
+            let handled = chrono::Utc::now() - chrono::Duration::minutes(handled_minutes_ago);
+            sqlx::query("UPDATE owner_answer_obligations SET admitted_at = ? WHERE id = ?")
+                .bind(handled.to_rfc3339())
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let mut update = private(update_id, OWNER_ID, 7311, "status of the build?");
+            update["message"]["date"] = json!(chrono::Utc::now().timestamp() - 7200);
+            let (base, _) = serve_stub(vec![(
+                "getUpdates",
+                vec![(200, json!({"ok": true, "result": [update]}))],
+            )])
+            .await;
+            let (telegram, _) = connector(&pool, Engine::Fixed(scripted(&pool, "hi")));
+            let turns = with_test_api(base, TOKEN.into(), async {
+                telegram.poll_once(&Api::current().unwrap()).await.unwrap()
+            })
+            .await;
+            assert_eq!(turns.len(), 1, "{update_id}");
         }
     }
 
