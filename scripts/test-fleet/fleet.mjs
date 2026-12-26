@@ -385,7 +385,12 @@ export function verdict(jobs, { sha, shards, results, integration = [], leftover
   return { problems: [...problems, ...(leftovers ?? [])], lib, itests, moves, unstable, knownFailures };
 }
 
-export const hostEnv = env => ({ ...env, FERRYX_BUILD_NO_CLOUD: "1", FERRYX_BUILD_NO_METERED: "1", FERRYX_BUILD_RAM_FLOOR_GB: HOST_RAM_FLOOR_GB });
+export const hostEnv = env => ({
+  ...env,
+  FERRYX_BUILD_NO_CLOUD: "1",
+  FERRYX_BUILD_NO_METERED: "1",
+  FERRYX_BUILD_RAM_FLOOR_GB: env.FERRYX_BUILD_RAM_FLOOR_GB || HOST_RAM_FLOOR_GB,
+});
 
 // The environment as the caller gave it: machines and tools we start never get the provider keys.
 let childEnv = process.env;

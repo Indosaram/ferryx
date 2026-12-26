@@ -354,6 +354,12 @@ test("a roster floor cannot lower the RAM a fleet host job needs", () => {
   expect(pick({ a: ["3 24", 0, 20] }, hostEnv({})).code).toBe(3);
 });
 
+test("an explicit FERRYX_BUILD_RAM_FLOOR_GB overrides the fleet host default", () => {
+  const small = { a: ["3 4", 0, 5] };
+  expect(pick(small, hostEnv({})).code).toBe(3);
+  expect(pick(small, hostEnv({ FERRYX_BUILD_RAM_FLOOR_GB: "4" })).host).toBe("a");
+});
+
 test("a fleet host job never lands on a metered line", () => {
   for (const transport of ["instabox", "codespace"]) {
     const refused = pick({ a: ["", 0, 32, transport] }, hostEnv({}));

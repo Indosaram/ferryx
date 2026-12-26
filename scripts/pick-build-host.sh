@@ -20,6 +20,8 @@
 #   FERRYX_BUILD_NO_METERED=1   instabox and codespace lines are skipped, for unattended runs.
 #   FERRYX_BUILD_RAM_FLOOR_GB=<n>   the least free RAM this job needs. A roster floor may raise
 #     it, never lower it; cloud lines are skipped because a box's RAM is not probed.
+#   FERRYX_BUILD_RELAY_PROBE_TIMEOUT=<secs>   socket timeout for a relay resources probe
+#     (default 30; cold relay tunnels over VPN can take >12 s).
 #   FERRYX_BUILD_ONLY_HOST=<name>   for tests: consider only that roster line. It is still
 #     probed, filtered and claimed like any other.
 set -u
@@ -73,6 +75,8 @@ NO_CLOUD=${FERRYX_BUILD_NO_CLOUD:-}
 NO_METERED=${FERRYX_BUILD_NO_METERED:-}
 RAM_FLOOR=${FERRYX_BUILD_RAM_FLOOR_GB:-0}
 case "$RAM_FLOOR" in *[!0-9]*) echo "picker: FERRYX_BUILD_RAM_FLOOR_GB must be a whole number of GB (got '$RAM_FLOOR')" >&2; exit 2 ;; esac
+RELAY_PROBE_TIMEOUT=${FERRYX_BUILD_RELAY_PROBE_TIMEOUT:-30}
+case "$RELAY_PROBE_TIMEOUT" in ''|*[!0-9]*|0) echo "picker: FERRYX_BUILD_RELAY_PROBE_TIMEOUT must be a positive number of seconds (got '$RELAY_PROBE_TIMEOUT')" >&2; exit 2 ;; esac
 ONLY_HOST=${FERRYX_BUILD_ONLY_HOST:-}; only_seen=0
 
 # relay_os <cli> <target>: the OS of a relay host, asked through the same `ferryx-cli exec`
@@ -183,15 +187,15 @@ PWSH
       echo "0 0 0 $((q - u)) 1 - headroom"
       ;;
     relay|ferryx-relay)
-      tmo 15 python3 - "$2" "$3" "$4" "$FX_RUN_DIR" "$FX_RUN_FRESH" "$FX_DAEMON_PROTOCOL_VERSION" <<'PY' 2>/dev/null | relay_probe_line "$5" "$2"
+      tmo "$((RELAY_PROBE_TIMEOUT + 5))" python3 - "$2" "$3" "$4" "$FX_RUN_DIR" "$FX_RUN_FRESH" "$FX_DAEMON_PROTOCOL_VERSION" "$RELAY_PROBE_TIMEOUT" <<'PY' 2>/dev/null | relay_probe_line "$5" "$2"
 import base64, json, os, socket, sys, time, uuid
 
 target, claim, slots, run_dir, fresh = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], int(sys.argv[5])
-protocol = int(sys.argv[6])
+protocol, probe_timeout = int(sys.argv[6]), int(sys.argv[7])
 rdir = os.environ.get("FERRYX_RUNTIME_DIR") or f"/tmp/ferryx-{os.getuid()}"
 sock_path = os.path.join(rdir, "daemon.sock")
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.settimeout(12)
+s.settimeout(probe_timeout)
 s.connect(sock_path)
 f = s.makefile("rw", encoding="utf-8")
 
