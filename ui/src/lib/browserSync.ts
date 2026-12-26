@@ -16,6 +16,15 @@ export const BROWSER_SYNC_CHANGED_EVENT = "browser_sync_changed";
 
 export type BrowserSyncError = { code: string; message: string; at: number };
 
+export type BrowserSyncLifecycleState =
+  | "synced"
+  | "disabled"
+  | "needsKey"
+  | "accountMismatch"
+  | "signedOut"
+  | "offline"
+  | "pausedOldApp";
+
 export type BrowserSyncStatus = {
   signedIn: boolean;
   enabled: boolean;
@@ -25,6 +34,14 @@ export type BrowserSyncStatus = {
   deviceName: string;
   lastSyncAt: number | null;
   lastError: BrowserSyncError | null;
+  state?: BrowserSyncLifecycleState;
+  optedOut?: boolean;
+  daemonCursor?: number;
+  stateCursor?: number;
+  pausedByOldApp?: boolean;
+  longPollSupported?: boolean;
+  lockHeld?: boolean;
+  previousAccountId?: string | null;
 };
 
 export type BrowserSyncDevice = { deviceId: string; name: string; createdAt: number; lastSeenAt: number };
@@ -41,7 +58,7 @@ export type BrowserSyncMeta = {
 };
 
 export type BrowserSyncEnableOutcome =
-  | { outcome: "created"; recoverySecret: string }
+  | { outcome: "created"; recoverySecret?: string; recoverySecretRedacted?: boolean }
   | { outcome: "joined" }
   | { outcome: "needsKey" };
 
@@ -54,6 +71,7 @@ export type BrowserSyncReport = {
   historyChanged: boolean;
   settingsChanged: boolean;
   tabsChanged: boolean;
+  sharedChanged?: boolean;
   keysShared: number;
   keyShareError?: string;
 };
@@ -95,11 +113,95 @@ const SYNC_ERROR_TEXT: Record<string, string> = {
   SYNC_VAULT_UNAVAILABLE: "The vault isn't reachable, so the key can't be shared with other devices yet.",
   SYNC_NETWORK: "The sync server can't be reached. Sync will retry.",
   SYNC_LOCAL_STORAGE: "Sync data on this device couldn't be read or written.",
+  SYNC_LOCK_HELD: "Another Ferryx process is currently syncing this device.",
+  BROWSER_SYNC_PAUSED_OLD_APP: "Sync is paused while an older Ferryx app is open.",
 };
 
 /** Plain words for a sync error code, or the code itself when it has none. */
 export function browserSyncErrorText(code: string): string {
   return SYNC_ERROR_TEXT[code] ?? code;
+}
+
+export type SidebarSyncAttentionKind =
+  | "signedOut"
+  | "needsKey"
+  | "offline"
+  | "accountMismatch"
+  | "error";
+
+export type SidebarSyncAttention = {
+  kind: SidebarSyncAttentionKind;
+  label: string;
+  detail: string;
+  actionLabel: string;
+  settingsSection: "account" | "browser";
+};
+
+/**
+ * Derives whether the browser sidebar should display a compact sync attention badge.
+ * Returns `null` when sync is healthy (`synced`), intentionally off (`disabled` / `optedOut`),
+ * paused for compatibility (`pausedOldApp`), or unavailable.
+ */
+export function deriveSidebarSyncAttention(
+  status: BrowserSyncStatus | null,
+): SidebarSyncAttention | null {
+  if (!status) return null;
+  if (status.state === "synced" || status.state === "disabled" || status.state === "pausedOldApp") {
+    return null;
+  }
+  if (status.optedOut && !status.enabled) return null;
+
+  if (status.state === "signedOut" || !status.signedIn) {
+    return {
+      kind: "signedOut",
+      label: "Not signed in",
+      detail: "Sign in to sync your browser spaces, tabs, and profiles.",
+      actionLabel: "Sign in",
+      settingsSection: "account",
+    };
+  }
+  if (status.state === "accountMismatch" || status.lastError?.code === "SYNC_ACCOUNT_CHANGED") {
+    return {
+      kind: "accountMismatch",
+      label: "Account changed",
+      detail: browserSyncErrorText("SYNC_ACCOUNT_CHANGED"),
+      actionLabel: "Review",
+      settingsSection: "browser",
+    };
+  }
+  if (
+    status.state === "needsKey"
+    || (status.enabled && !status.hasKey)
+    || status.lastError?.code === "SYNC_NEEDS_KEY"
+    || status.lastError?.code === "SYNC_KEY_CHANGED"
+  ) {
+    return {
+      kind: "needsKey",
+      label: "Sync needs key",
+      detail: "Approve this device or enter your recovery secret to sync.",
+      actionLabel: "Unlock",
+      settingsSection: "browser",
+    };
+  }
+  if (status.state === "offline" || status.lastError?.code === "SYNC_NETWORK") {
+    return {
+      kind: "offline",
+      label: "Sync offline",
+      detail: "Working locally. Changes will sync automatically once back online.",
+      actionLabel: "Details",
+      settingsSection: "browser",
+    };
+  }
+  if (status.enabled && status.hasKey && status.lastError) {
+    return {
+      kind: "error",
+      label: "Sync attention",
+      detail: browserSyncErrorText(status.lastError.code),
+      actionLabel: "Details",
+      settingsSection: "browser",
+    };
+  }
+  return null;
 }
 
 export function getBrowserSyncStatus(): Promise<BrowserSyncStatus> {
@@ -197,7 +299,11 @@ export function startBrowserSyncBridge(onError: (error: unknown) => void = () =>
 
   const publishTabs = () => {
     tabsTimer = null;
-    const spaces = syncedSpacesFrom(browserStore.getState());
+    const state = browserStore.getState();
+    // When backed by `browserRegistryV1`, the daemon owns shared tab sync and also mirrors the
+    // legacy per-device `tabs` record itself from `registry.sqlite`.
+    if (state.registryMode === "registry") return;
+    const spaces = syncedSpacesFrom(state);
     const serialized = JSON.stringify(spaces);
     if (serialized === lastTabs) return;
     lastTabs = serialized;

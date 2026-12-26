@@ -2061,6 +2061,7 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
             match daemon_client
                 .subscribe_remote_events_as_lock_aware_desktop_with_capabilities(vec![
                     crate::daemon::protocol::BROWSER_SYNC_CAPABILITY.to_string(),
+                    crate::daemon::protocol::BROWSER_REGISTRY_CAPABILITY.to_string(),
                 ])
                 .await
             {
@@ -2069,6 +2070,15 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
                         !crate::ipc::browser_sync::should_run_app_sync_loop(&daemon_capabilities),
                     );
                     let _ = app.emit("desktop_local_projects_resync", ());
+                    if daemon_capabilities
+                        .iter()
+                        .any(|cap| cap == crate::daemon::protocol::BROWSER_REGISTRY_CAPABILITY)
+                    {
+                        let _ = app.emit(
+                            crate::daemon::protocol::DAEMON_EVENT_BROWSER_REGISTRY_CHANGED,
+                            serde_json::json!({ "revision": 0, "resync": true }),
+                        );
+                    }
                     let opened = std::time::Instant::now();
                     let daemon_confirmed_modern =
                         Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3310,6 +3320,9 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         dag_unwatch_project,
         dag_discover_watch_roots,
         ipc::browser_library::cmd_browser_bookmarks_get,
+        ipc::browser_registry::cmd_browser_registry_get,
+        ipc::browser_registry::cmd_browser_registry_apply,
+        ipc::browser_registry::cmd_browser_registry_local_profile_dirs,
         ipc::browser_sync::cmd_browser_sync_status,
         ipc::browser_sync::cmd_browser_sync_devices,
         ipc::browser_sync::cmd_browser_sync_enable,

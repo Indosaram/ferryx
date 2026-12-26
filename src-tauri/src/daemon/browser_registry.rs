@@ -33,10 +33,10 @@ use ferryx_browser::browser::sync::now_ms;
 use ferryx_browser::browser::sync::rank::{is_valid_rank, rank_after, rank_initial};
 use ferryx_browser::browser::sync::shared_merge::{
     close_tab, create_folder, create_profile, create_space, create_tab, delete_folder,
-    delete_profile, delete_space, merge_shared_batch, move_tab, navigate_tab,
-    project_shared_browser, prune_expired_tombstones, reconcile_after_stale_offline_pull,
-    update_folder, update_profile, update_space, NewSharedTab, ProjectedBrowserView,
-    SharedMergeStats, SharedMutationError,
+    delete_profile, delete_space, disambiguate_local_duplicate_profiles, merge_shared_batch,
+    move_tab, navigate_tab, project_shared_browser, prune_expired_tombstones,
+    reconcile_after_stale_offline_pull, reconcile_first_sync, update_folder, update_profile,
+    update_space, NewSharedTab, ProjectedBrowserView, SharedMergeStats, SharedMutationError,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
@@ -70,6 +70,7 @@ const SYNC_META_OPT_OUT: &str = "sync_opt_out";
 const SYNC_META_ACCOUNT_ID: &str = "sync_account_id";
 const SYNC_META_ENABLED: &str = "sync_enabled";
 const SYNC_META_LAST_SYNC_AT: &str = "last_sync_at";
+const SYNC_META_FIRST_SYNC_DONE: &str = "first_sync_done";
 
 type EventSink = Arc<dyn Fn(DaemonRemoteEvent) + Send + Sync>;
 
@@ -693,7 +694,19 @@ impl RegistryStore {
         let mut after = before.clone();
 
         let stats = merge_shared_batch(&mut after, Some(&mut clock), batch, now);
-        if stats.applied() == 0 {
+        let before_profile_dirs = tx_load_profile_dirs(&tx)?;
+        let mut after_profile_dirs = before_profile_dirs.clone();
+        let is_first_sync = tx_get_sync_meta(&tx, SYNC_META_FIRST_SYNC_DONE)?.is_none()
+            && tx_get_sync_meta(&tx, SYNC_META_LAST_SYNC_AT)?.is_none();
+        let first_sync_changed = if is_first_sync {
+            let outcome =
+                reconcile_first_sync(&mut after, &mut after_profile_dirs, &mut clock, now);
+            tx_set_sync_meta(&tx, SYNC_META_FIRST_SYNC_DONE, "1")?;
+            outcome.changed
+        } else {
+            false
+        };
+        if stats.applied() == 0 && !first_sync_changed {
             let clock_json = serde_json::to_string(&clock).map_err(storage_err)?;
             tx_set_meta(&tx, META_HLC, &clock_json)?;
             tx.commit().map_err(storage_err)?;
@@ -728,6 +741,16 @@ impl RegistryStore {
                     )
                     .map_err(storage_err)?;
                 }
+            }
+        }
+        for (profile_id, dir_id) in &after_profile_dirs {
+            if before_profile_dirs.get(profile_id) != Some(dir_id) {
+                tx.execute(
+                    "INSERT INTO profile_dirs (profile_id, dir_id) VALUES (?1, ?2)
+                     ON CONFLICT(profile_id) DO UPDATE SET dir_id = excluded.dir_id",
+                    params![profile_id, dir_id],
+                )
+                .map_err(storage_err)?;
             }
         }
         tx_set_meta(&tx, META_REVISION, &next_rev.to_string())?;
@@ -1891,7 +1914,8 @@ impl crate::browser::sync::SharedSyncBackend for BrowserRegistryService {
                 &store.conn,
                 SYNC_META_LAST_SYNC_AT,
                 &synced_at_ms.to_string(),
-            )
+            )?;
+            conn_set_sync_meta(&store.conn, SYNC_META_FIRST_SYNC_DONE, "1")
         })
         .map_err(crate::browser::sync::SyncError::local)
     }
@@ -3209,6 +3233,14 @@ fn apply_import_snapshot(
             dirty.profile_dirs.insert(profile_id);
             imported_any = true;
         }
+    }
+
+    // Number local duplicate profile names that BOTH have a directory on this machine before the
+    // first push, because other machines cannot see which profile directories exist here.
+    let disambiguated = disambiguate_local_duplicate_profiles(state, profile_dirs, clock, now);
+    for profile_id in disambiguated.into_keys() {
+        dirty.profiles.insert(profile_id);
+        imported_any = true;
     }
 
     if let Some(seen) = import_app_seen {

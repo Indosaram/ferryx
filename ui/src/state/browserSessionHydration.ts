@@ -11,6 +11,7 @@ import {
   type BrowserAgentOverview,
 } from "../lib/browserAgent";
 import { getBrowserScroll, recordBrowserScroll, type BrowserScrollPosition } from "../lib/browserHistory";
+import { extractRegistryErrorCode, startBrowserRegistryBridge } from "../lib/browserRegistry";
 import { browserTabNavigation } from "../lib/browserTabNavigation";
 import {
   closeBrowser,
@@ -759,6 +760,13 @@ export function useGlobalBrowserStoreSync(store: BrowserStore = browserStore, en
     let unlistenState: (() => void) | undefined;
     let unlistenAgent: (() => void) | undefined;
     let unlistenResumed: (() => void) | undefined;
+    const stopRegistryBridge = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window
+      ? startBrowserRegistryBridge(store, {
+          onError: (error) => {
+            if (!disposed) console.warn("Browser registry sync failed:", extractRegistryErrorCode(error));
+          },
+        })
+      : undefined;
 
     const reportSuspended = () => {
       void reportSuspendedBrowsers(store).catch((error: unknown) => {
@@ -814,6 +822,7 @@ export function useGlobalBrowserStoreSync(store: BrowserStore = browserStore, en
 
     return () => {
       disposed = true;
+      stopRegistryBridge?.();
       unsubscribeStore();
       deferredRestoreListeners.delete(reportSuspended);
       unlistenState?.();

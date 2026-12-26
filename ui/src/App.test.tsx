@@ -368,7 +368,10 @@ vi.mock("./lib/updater", async (importOriginal) => {
 
 const parkedRemoteRecovery = vi.hoisted(() => ({ start: vi.fn((_options: unknown) => vi.fn()) }));
 const sidebarProbe = vi.hoisted(() => ({ reorder: null as null | ((orderedWorkspaceIds: string[]) => void) }));
-vi.mock("./lib/browserSync", () => ({ startBrowserSyncBridge: vi.fn(() => () => {}) }));
+vi.mock("./lib/browserSync", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./lib/browserSync")>()),
+  startBrowserSyncBridge: vi.fn(() => () => {}),
+}));
 
 vi.mock("./lib/parkedRemoteRecovery", () => ({
   startParkedRemoteRecovery: (options: unknown) => parkedRemoteRecovery.start(options),

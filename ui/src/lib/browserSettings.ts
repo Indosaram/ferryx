@@ -59,7 +59,92 @@ export const BROWSER_SETTINGS_EVENT = "ferryx:browser-settings";
 const SEARCH_ENGINES = new Set<BrowserSearchEngine>(["duckduckgo", "google", "bing", "brave"]);
 export const BROWSER_ZOOM_LEVELS = [75, 80, 90, 100, 110, 125, 150, 175, 200] as const;
 const ZOOM_LEVELS = new Set<number>(BROWSER_ZOOM_LEVELS);
-const PROFILE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const PROFILE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+export type RegistryProfileMutationHandler = (
+  previous: readonly BrowserProfile[],
+  next: readonly BrowserProfile[],
+) => void;
+
+let registryProfiles: BrowserProfile[] | null = null;
+let registryProfileMutationHandler: RegistryProfileMutationHandler | null = null;
+
+function mergeRegistryProfiles(list: readonly BrowserProfile[]): BrowserProfile[] {
+  const defaultEntry = list.find((profile) => profile.id === DEFAULT_BROWSER_PROFILE.id);
+  const normalized: BrowserProfile[] = [
+    defaultEntry ? { id: DEFAULT_BROWSER_PROFILE.id, name: defaultEntry.name } : DEFAULT_BROWSER_PROFILE,
+    PRIVATE_BROWSER_PROFILE,
+  ];
+  const seen = new Set(normalized.map((profile) => profile.id));
+  for (const candidate of list) {
+    const profile = normalizeProfile(candidate);
+    if (!profile || seen.has(profile.id)) continue;
+    seen.add(profile.id);
+    normalized.push(profile);
+  }
+  return normalized;
+}
+
+/**
+ * Feeds shared profiles from the daemon browser registry into `loadBrowserSettings` /
+ * `useBrowserSettings`. Passing `null` restores legacy `ferryx.settings.browser` storage
+ * (older daemon without `browserRegistryV1`).
+ */
+export function setRegistryProfiles(profiles: readonly BrowserProfile[] | null): void {
+  const next = profiles === null ? null : mergeRegistryProfiles(profiles);
+  if (JSON.stringify(registryProfiles) === JSON.stringify(next)) return;
+  registryProfiles = next;
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent<BrowserSettingsState>(BROWSER_SETTINGS_EVENT, { detail: loadBrowserSettings() }));
+  }
+}
+
+/** Returns whether profiles are currently backed by the daemon browser registry. */
+export function areBrowserProfilesRegistryBacked(): boolean {
+  return registryProfiles !== null;
+}
+
+/** Registers the handler that routes `saveBrowserSettings({ profiles })` writes to the registry. */
+export function setRegistryProfileMutationHandler(handler: RegistryProfileMutationHandler | null): void {
+  registryProfileMutationHandler = handler;
+}
+
+/**
+ * Removes legacy `profiles` from `ferryx.settings.browser` after one-time import into the
+ * daemon registry so profiles live only in the registry while keeping all other settings intact.
+ */
+export function stripProfilesFromBrowserSettingsStorage(
+  storage: Storage | null = browserStorage(),
+): void {
+  if (!storage) return;
+  try {
+    const raw = storage.getItem(BROWSER_SETTINGS_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    if (!("profiles" in parsed)) return;
+    const rest: Record<string, unknown> = { ...(parsed as Record<string, unknown>) };
+    delete rest.profiles;
+    storage.setItem(BROWSER_SETTINGS_STORAGE_KEY, JSON.stringify(rest));
+  } catch {
+    // ignore storage failures
+  }
+}
+
+/** Reads legacy profiles directly from `ferryx.settings.browser` (used only by one-time import). */
+export function readLegacyBrowserProfilesFromStorage(
+  storage: Storage | null = browserStorage(),
+): BrowserProfile[] {
+  if (!storage) return [DEFAULT_BROWSER_PROFILE, PRIVATE_BROWSER_PROFILE];
+  try {
+    const raw = storage.getItem(BROWSER_SETTINGS_STORAGE_KEY);
+    if (!raw) return [DEFAULT_BROWSER_PROFILE, PRIVATE_BROWSER_PROFILE];
+    const parsed = JSON.parse(raw) as Partial<BrowserSettingsState> | null;
+    return normalizeProfiles(parsed?.profiles);
+  } catch {
+    return [DEFAULT_BROWSER_PROFILE, PRIVATE_BROWSER_PROFILE];
+  }
+}
 
 function browserStorage(): Storage | null {
   if (typeof window === "undefined") return null;
@@ -244,10 +329,24 @@ function settingsForPersistence(settings: BrowserSettingsState): Partial<Browser
       (persisted as Record<string, unknown>)[key] = settings[key];
     }
   }
-  if (JSON.stringify(settings.profiles) !== JSON.stringify(DEFAULT_BROWSER_SETTINGS.profiles)) {
+  if (
+    registryProfiles === null
+    && JSON.stringify(settings.profiles) !== JSON.stringify(DEFAULT_BROWSER_SETTINGS.profiles)
+  ) {
     persisted.profiles = settings.profiles;
   }
   return persisted;
+}
+
+function applyRegistryProfilesOverride(settings: BrowserSettingsState): BrowserSettingsState {
+  if (registryProfiles === null) return settings;
+  const profiles = registryProfiles;
+  const ids = new Set(profiles.map((profile) => profile.id));
+  return {
+    ...settings,
+    profiles,
+    defaultProfileId: ids.has(settings.defaultProfileId) ? settings.defaultProfileId : DEFAULT_BROWSER_PROFILE.id,
+  };
 }
 
 function applyHistorySettingOverride(settings: BrowserSettingsState, storage: Storage): BrowserSettingsState {
@@ -259,15 +358,15 @@ function applyHistorySettingOverride(settings: BrowserSettingsState, storage: St
 }
 
 export function loadBrowserSettings(storage: Storage | null = browserStorage()): BrowserSettingsState {
-  if (!storage) return normalizeBrowserSettings(DEFAULT_BROWSER_SETTINGS);
+  if (!storage) return applyRegistryProfilesOverride(normalizeBrowserSettings(DEFAULT_BROWSER_SETTINGS));
   try {
     const raw = storage.getItem(BROWSER_SETTINGS_STORAGE_KEY);
     const normalized = raw
       ? normalizeBrowserSettings(JSON.parse(raw))
       : normalizeBrowserSettings(DEFAULT_BROWSER_SETTINGS);
-    return applyHistorySettingOverride(normalized, storage);
+    return applyRegistryProfilesOverride(applyHistorySettingOverride(normalized, storage));
   } catch {
-    return applyHistorySettingOverride(normalizeBrowserSettings(DEFAULT_BROWSER_SETTINGS), storage);
+    return applyRegistryProfilesOverride(applyHistorySettingOverride(normalizeBrowserSettings(DEFAULT_BROWSER_SETTINGS), storage));
   }
 }
 
@@ -275,7 +374,16 @@ export function saveBrowserSettings(
   patch: Partial<BrowserSettingsState>,
   storage: Storage | null = browserStorage(),
 ): BrowserSettingsState {
-  const next = normalizeBrowserSettings({ ...loadBrowserSettings(storage), ...patch });
+  const previous = loadBrowserSettings(storage);
+  if (registryProfiles !== null && patch.profiles !== undefined) {
+    const nextProfiles = mergeRegistryProfiles(patch.profiles);
+    if (registryProfileMutationHandler) {
+      registryProfileMutationHandler(previous.profiles, nextProfiles);
+    } else {
+      registryProfiles = nextProfiles;
+    }
+  }
+  const next = applyRegistryProfilesOverride(normalizeBrowserSettings({ ...previous, ...patch }));
   try {
     storage?.setItem(BROWSER_SETTINGS_STORAGE_KEY, JSON.stringify(settingsForPersistence(next)));
     if (storage) {
@@ -301,7 +409,7 @@ export function resetBrowserSettings(storage: Storage | null = browserStorage())
   } catch {
     // ignore
   }
-  const next = normalizeBrowserSettings(DEFAULT_BROWSER_SETTINGS);
+  const next = applyRegistryProfilesOverride(normalizeBrowserSettings(DEFAULT_BROWSER_SETTINGS));
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent<BrowserSettingsState>(BROWSER_SETTINGS_EVENT, { detail: next }));
   }

@@ -23,6 +23,8 @@ export const BROWSER_CLOSED_TABS_STORAGE_KEY = "ferryx.browser.closed-tabs:v1";
 export const BROWSER_AUTO_ARCHIVE_HOURS_STORAGE_KEY = "ferryx.browser.autoArchiveHours";
 /** Global browser store: Spaces, folders, favorites/pinned/today tabs, archive, MRU, split refs. */
 export const BROWSER_STORE_STORAGE_KEY = "ferryx.browser.store:v1";
+/** Pre-sync backup of `ferryx.browser.store:v1` preserved untouched on one-time registry import. */
+export const BROWSER_STORE_PRE_SYNC_STORAGE_KEY = "ferryx.browser.store:v1.pre-sync";
 /** One-shot guard: legacy worktree browser tabs have been copied into the global store. */
 export const BROWSER_STORE_MIGRATION_KEY = "ferryx.browser.store.migrated:v1";
 /** Browser mode's 2-way split ratio (0.25-0.75), persisted so the divider keeps its place. */

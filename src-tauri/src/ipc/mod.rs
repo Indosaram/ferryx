@@ -23,6 +23,8 @@ pub mod browser_library;
 #[cfg(feature = "desktop")]
 pub mod browser_osr;
 #[cfg(feature = "desktop")]
+pub mod browser_registry;
+#[cfg(feature = "desktop")]
 pub mod browser_sync;
 #[cfg(feature = "desktop")]
 pub mod browser_system;

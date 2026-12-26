@@ -1602,3 +1602,194 @@ fn randomized_three_replica_convergence_across_shuffled_orders_and_clock_skew() 
         }
     }
 }
+
+#[test]
+fn first_sync_reconciles_profiles_then_spaces_preserves_profile_dirs_and_gates_tab_collapse_on_origin_machine(
+) {
+    let mut state = SharedBrowserState::default();
+    let mut clock_a = HlcClock::new(DEV_A);
+    let mut clock_b = HlcClock::new(DEV_B);
+
+    // Remote machine A created profile "Work" (lower UUID) and space "Client" (lower UUID).
+    create_profile(
+        &mut state,
+        &mut clock_a,
+        1_000,
+        "11111111-1111-5111-8111-111111111111",
+        "Work",
+        None,
+        None,
+        "V",
+    )
+    .unwrap();
+    create_space(
+        &mut state,
+        &mut clock_a,
+        1_000,
+        "22222222-2222-5222-8222-222222222222",
+        "Client",
+        "#112233",
+        None,
+        "11111111-1111-5111-8111-111111111111",
+        "V",
+    )
+    .unwrap();
+
+    // Local machine B created " work " (higher UUID, with a local directory) and " client " (higher UUID).
+    create_profile(
+        &mut state,
+        &mut clock_b,
+        2_000,
+        "99999999-9999-5999-8999-999999999999",
+        "  work  ",
+        None,
+        None,
+        "W",
+    )
+    .unwrap();
+    create_space(
+        &mut state,
+        &mut clock_b,
+        2_000,
+        "88888888-8888-5888-8888-888888888888",
+        " CLIENT ",
+        "#445566",
+        None,
+        "99999999-9999-5999-8999-999999999999",
+        "W",
+    )
+    .unwrap();
+    create_folder(
+        &mut state,
+        &mut clock_b,
+        2_000,
+        "folder-b",
+        "88888888-8888-5888-8888-888888888888",
+        "Specs",
+        None,
+        "V",
+    )
+    .unwrap();
+
+    // Two tabs with the SAME url, space (after space merge), section, and SAME originMachineId -> collapse!
+    let mut tab_same_1 = new_tab_input(
+        "tab-1000",
+        "22222222-2222-5222-8222-222222222222",
+        SharedTabSection::Today,
+        "V",
+        "https://docs.example/spec",
+        "Spec",
+    );
+    tab_same_1.profile_id = "11111111-1111-5111-8111-111111111111".into();
+    tab_same_1.origin_machine_id = "machine-a".into();
+    create_tab(&mut state, &mut clock_a, 1_000, tab_same_1).unwrap();
+
+    let mut tab_same_2 = new_tab_input(
+        "tab-2000",
+        "88888888-8888-5888-8888-888888888888",
+        SharedTabSection::Today,
+        "W",
+        "https://docs.example/spec",
+        "Spec copy",
+    );
+    tab_same_2.profile_id = "99999999-9999-5999-8999-999999999999".into();
+    tab_same_2.origin_machine_id = "machine-a".into();
+    create_tab(&mut state, &mut clock_b, 2_000, tab_same_2).unwrap();
+
+    // A third tab with the SAME url, space, section, but DIFFERENT originMachineId -> MUST NOT collapse!
+    let mut tab_other_machine = new_tab_input(
+        "tab-3000",
+        "88888888-8888-5888-8888-888888888888",
+        SharedTabSection::Today,
+        "X",
+        "https://docs.example/spec",
+        "Spec on B",
+    );
+    tab_other_machine.profile_id = "99999999-9999-5999-8999-999999999999".into();
+    tab_other_machine.origin_machine_id = "machine-b".into();
+    create_tab(&mut state, &mut clock_b, 2_000, tab_other_machine).unwrap();
+
+    let mut local_profile_dirs = BTreeMap::from([(
+        "99999999-9999-5999-8999-999999999999".to_string(),
+        "work-legacy-dir".to_string(),
+    )]);
+
+    let res = reconcile_first_sync(&mut state, &mut local_profile_dirs, &mut clock_b, 3_000);
+    assert!(res.changed);
+    assert_eq!(
+        res.profile_aliases
+            .get("99999999-9999-5999-8999-999999999999")
+            .map(String::as_str),
+        Some("11111111-1111-5111-8111-111111111111")
+    );
+    assert_eq!(
+        res.space_aliases
+            .get("88888888-8888-5888-8888-888888888888")
+            .map(String::as_str),
+        Some("22222222-2222-5222-8222-222222222222")
+    );
+    // `profileDirs` keeps pointing the winning profileId at THIS machine's old directory.
+    assert_eq!(
+        local_profile_dirs
+            .get("11111111-1111-5111-8111-111111111111")
+            .map(String::as_str),
+        Some("work-legacy-dir")
+    );
+    // Duplicate from same originMachineId collapsed to lowest tabId; tab from machine-b survived!
+    assert_eq!(
+        res.tab_aliases.get("tab-2000").map(String::as_str),
+        Some("tab-1000")
+    );
+    assert!(!res.tab_aliases.contains_key("tab-3000"));
+
+    let projected = project_shared_browser(&state);
+    assert!(projected
+        .profiles
+        .iter()
+        .any(|p| p.profile_id == "11111111-1111-5111-8111-111111111111"));
+    assert!(!projected
+        .profiles
+        .iter()
+        .any(|p| p.profile_id == "99999999-9999-5999-8999-999999999999"));
+    assert_eq!(
+        projected
+            .folders
+            .iter()
+            .find(|f| f.folder_id == "folder-b")
+            .map(|f| f.space_id.as_str()),
+        Some("22222222-2222-5222-8222-222222222222")
+    );
+    let live_tab_ids: Vec<&str> = projected.tabs.iter().map(|t| t.tab_id.as_str()).collect();
+    assert_eq!(live_tab_ids, vec!["tab-1000", "tab-3000"]);
+    assert!(projected
+        .tabs
+        .iter()
+        .all(|t| t.profile_id == "11111111-1111-5111-8111-111111111111"));
+}
+
+#[test]
+fn first_sync_never_merges_two_profiles_with_local_directories_on_same_machine() {
+    let mut state = SharedBrowserState::default();
+    let mut clock = HlcClock::new(DEV_A);
+    create_profile(&mut state, &mut clock, 1_000, "p-1", "Work", None, None, "V").unwrap();
+    create_profile(&mut state, &mut clock, 1_000, "p-2", " work ", None, None, "W").unwrap();
+
+    let mut local_dirs = BTreeMap::from([
+        ("p-1".to_string(), "work".to_string()),
+        ("p-2".to_string(), "work-2".to_string()),
+    ]);
+
+    let res = reconcile_first_sync(&mut state, &mut local_dirs, &mut clock, 2_000);
+    assert!(res.changed);
+    assert!(res.profile_aliases.is_empty());
+    assert_eq!(
+        res.disambiguated_profiles.get("p-2").map(String::as_str),
+        Some("work 2")
+    );
+    assert!(!state.profiles["p-1"].is_deleted());
+    assert!(!state.profiles["p-2"].is_deleted());
+    assert_eq!(state.profiles["p-1"].name, "Work");
+    assert_eq!(state.profiles["p-2"].name, "work 2");
+    assert_eq!(local_dirs.get("p-1").map(String::as_str), Some("work"));
+    assert_eq!(local_dirs.get("p-2").map(String::as_str), Some("work-2"));
+}

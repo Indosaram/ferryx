@@ -1958,6 +1958,388 @@ pub fn close_tab(
     Ok(closed)
 }
 
+/// Summary of name-based merges, local duplicate profile numbering, and `originMachineId`-gated
+/// tab deduplication applied during first-sync reconciliation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FirstSyncReconcileResult {
+    /// Local profiles that both had a directory on this machine and shared a trimmed
+    /// case-insensitive name: `profileId -> disambiguated name` (e.g. `"Work 2"`).
+    pub disambiguated_profiles: BTreeMap<String, String>,
+    /// Merged profiles: `loserProfileId -> winningProfileId` (lowest UUID wins; `"default"` wins
+    /// if present).
+    pub profile_aliases: BTreeMap<String, String>,
+    /// Merged spaces: `loserSpaceId -> winningSpaceId` (lowest UUID wins; `"space-default"` wins
+    /// if present).
+    pub space_aliases: BTreeMap<String, String>,
+    /// Deduplicated tabs: `closedDuplicateTabId -> survivingTabId` (collapsed only when `url`,
+    /// `spaceId`, `section`, and non-empty `originMachineId` all match).
+    pub tab_aliases: BTreeMap<String, String>,
+    /// `true` if any record or local `profileDirs` entry changed.
+    pub changed: bool,
+}
+
+fn normalized_name_key(name: &str) -> String {
+    name.trim().to_lowercase()
+}
+
+fn pick_canonical_profile_id(ids: &[String]) -> String {
+    if ids.iter().any(|id| id == DEFAULT_PROFILE_ID) {
+        return DEFAULT_PROFILE_ID.to_string();
+    }
+    ids.iter().min().cloned().unwrap_or_default()
+}
+
+fn pick_canonical_space_id(ids: &[String]) -> String {
+    if ids.iter().any(|id| id == DEFAULT_SPACE_ID) {
+        return DEFAULT_SPACE_ID.to_string();
+    }
+    ids.iter().min().cloned().unwrap_or_default()
+}
+
+fn has_local_profile_dir(local_profile_dirs: &BTreeMap<String, String>, profile_id: &str) -> bool {
+    local_profile_dirs
+        .get(profile_id)
+        .is_some_and(|dir| !dir.trim().is_empty())
+}
+
+/// Disambiguates local profiles on THIS machine that share the same trimmed case-insensitive name
+/// and BOTH have a local storage directory in `local_profile_dirs`.
+///
+/// Must run before the first push (and as step 0 of first-sync reconciliation) because other
+/// machines cannot see which profile directories exist here. Keeps both profiles and appends
+/// `" 2"`, `" 3"`, ... to the higher-UUID duplicates so logins stay separated.
+pub fn disambiguate_local_duplicate_profiles(
+    state: &mut SharedBrowserState,
+    local_profile_dirs: &BTreeMap<String, String>,
+    clock: &mut HlcClock,
+    now_ms: i64,
+) -> BTreeMap<String, String> {
+    let mut used_names: BTreeSet<String> = state
+        .profiles
+        .values()
+        .filter(|profile| !profile.is_deleted() && !is_private_profile(&profile.profile_id))
+        .map(|profile| normalized_name_key(&profile.name))
+        .filter(|key| !key.is_empty())
+        .collect();
+
+    let mut local_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for profile in state.profiles.values() {
+        if profile.is_deleted() || is_private_profile(&profile.profile_id) {
+            continue;
+        }
+        if !has_local_profile_dir(local_profile_dirs, &profile.profile_id) {
+            continue;
+        }
+        let key = normalized_name_key(&profile.name);
+        if key.is_empty() {
+            continue;
+        }
+        local_groups
+            .entry(key)
+            .or_default()
+            .push(profile.profile_id.clone());
+    }
+
+    let mut renamed = BTreeMap::new();
+    for mut ids in local_groups.into_values() {
+        if ids.len() <= 1 {
+            continue;
+        }
+        ids.sort_by(|a, b| {
+            (a != DEFAULT_PROFILE_ID)
+                .cmp(&(b != DEFAULT_PROFILE_ID))
+                .then_with(|| a.cmp(b))
+        });
+        for dup_id in ids.into_iter().skip(1) {
+            let Some(existing) = state.profiles.get(&dup_id).cloned() else {
+                continue;
+            };
+            let base = existing.name.trim();
+            let mut suffix = 2u32;
+            let next_name = loop {
+                let candidate = format!("{base} {suffix}");
+                let candidate_key = normalized_name_key(&candidate);
+                if used_names.insert(candidate_key) {
+                    break candidate;
+                }
+                suffix = suffix.saturating_add(1);
+            };
+            if update_profile(
+                state,
+                clock,
+                now_ms,
+                &dup_id,
+                next_name.clone(),
+                existing.color.clone(),
+                existing.icon.clone(),
+                existing.rank.clone(),
+            )
+            .is_ok()
+            {
+                renamed.insert(dup_id, next_name);
+            }
+        }
+    }
+    renamed
+}
+
+/// First-sync reconciliation (runs at first sync only, never at local import):
+///
+/// 1. **Profiles first**:
+///    * Never merges two profiles that both have a local directory on this machine — keeps both
+///      and appends a number to one name ([`disambiguate_local_duplicate_profiles`]).
+///    * Merges remaining live profiles with the same trimmed case-insensitive name: lowest UUID
+///      wins (`"default"` wins if present), others become tombstoned aliases, spaces and tabs
+///      re-point to the winning profile, and `local_profile_dirs` keeps pointing at this machine's
+///      existing directory under the winning `profileId` so logins stay intact.
+/// 2. **Spaces second**:
+///    * Merges live spaces with the same trimmed case-insensitive name: lowest UUID wins
+///      (`"space-default"` wins if present), others become tombstoned aliases, and folders/tabs
+///      re-point to the winning space.
+/// 3. **Tabs third**:
+///    * Collapses live tabs with equal `(url, spaceId, section)` ONLY when they also share a
+///      non-empty `originMachineId` (lowest `tabId` wins; duplicates are closed).
+pub fn reconcile_first_sync(
+    state: &mut SharedBrowserState,
+    local_profile_dirs: &mut BTreeMap<String, String>,
+    clock: &mut HlcClock,
+    now_ms: i64,
+) -> FirstSyncReconcileResult {
+    let mut result = FirstSyncReconcileResult::default();
+    let mut profile_dirs_changed = false;
+
+    // 1a. Number local duplicate profiles that both have directories on this machine.
+    result.disambiguated_profiles =
+        disambiguate_local_duplicate_profiles(state, local_profile_dirs, clock, now_ms);
+
+    // 1b. Merge same trimmed case-insensitive profile names (at most one per group has a local dir).
+    let mut profile_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for profile in state.profiles.values() {
+        if profile.is_deleted() || is_private_profile(&profile.profile_id) {
+            continue;
+        }
+        let key = normalized_name_key(&profile.name);
+        if key.is_empty() {
+            continue;
+        }
+        profile_groups
+            .entry(key)
+            .or_default()
+            .push(profile.profile_id.clone());
+    }
+    for ids in profile_groups.into_values() {
+        if ids.len() <= 1 {
+            continue;
+        }
+        let winner_id = pick_canonical_profile_id(&ids);
+        if !has_local_profile_dir(local_profile_dirs, &winner_id) {
+            if let Some(local_dir) = ids
+                .iter()
+                .filter(|id| id.as_str() != winner_id.as_str())
+                .find_map(|id| local_profile_dirs.get(id).cloned())
+                .filter(|dir| !dir.trim().is_empty())
+            {
+                local_profile_dirs.insert(winner_id.clone(), local_dir);
+                profile_dirs_changed = true;
+            }
+        }
+        for loser_id in ids {
+            if loser_id == winner_id {
+                continue;
+            }
+            if delete_profile(state, clock, now_ms, &loser_id).is_ok() {
+                result.profile_aliases.insert(loser_id, winner_id.clone());
+            }
+        }
+    }
+
+    // 1c. Re-point spaces and tabs referencing aliased profiles.
+    if !result.profile_aliases.is_empty() {
+        let space_updates: Vec<(String, String)> = state
+            .spaces
+            .values()
+            .filter(|space| !space.is_deleted())
+            .filter_map(|space| {
+                result
+                    .profile_aliases
+                    .get(&space.profile_id)
+                    .map(|winner| (space.space_id.clone(), winner.clone()))
+            })
+            .collect();
+        for (space_id, winner_profile_id) in space_updates {
+            if let Some(existing) = state.spaces.get(&space_id).cloned() {
+                let _ = update_space(
+                    state,
+                    clock,
+                    now_ms,
+                    &space_id,
+                    existing.name,
+                    existing.color,
+                    existing.icon,
+                    winner_profile_id,
+                    existing.rank,
+                );
+            }
+        }
+
+        let tab_updates: Vec<(String, String)> = state
+            .tabs
+            .values()
+            .filter(|tab| !tab.is_closed() && !is_private_profile(&tab.profile_id))
+            .filter_map(|tab| {
+                result
+                    .profile_aliases
+                    .get(&tab.profile_id)
+                    .map(|winner| (tab.tab_id.clone(), winner.clone()))
+            })
+            .collect();
+        for (tab_id, winner_profile_id) in tab_updates {
+            if let Some(existing) = state.tabs.get(&tab_id).cloned() {
+                let _ = move_tab(
+                    state,
+                    clock,
+                    now_ms,
+                    &tab_id,
+                    existing.space_id,
+                    winner_profile_id,
+                    existing.section,
+                    existing.folder_id,
+                    existing.rank,
+                );
+            }
+        }
+    }
+
+    // 2a. Merge same trimmed case-insensitive space names (lowest UUID wins; `space-default` fixed).
+    let mut space_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for space in state.spaces.values() {
+        if space.is_deleted() || is_private_profile(&space.profile_id) {
+            continue;
+        }
+        let key = normalized_name_key(&space.name);
+        if key.is_empty() {
+            continue;
+        }
+        space_groups
+            .entry(key)
+            .or_default()
+            .push(space.space_id.clone());
+    }
+    for ids in space_groups.into_values() {
+        if ids.len() <= 1 {
+            continue;
+        }
+        let winner_id = pick_canonical_space_id(&ids);
+        for loser_id in ids {
+            if loser_id == winner_id {
+                continue;
+            }
+            if delete_space(state, clock, now_ms, &loser_id).is_ok() {
+                result.space_aliases.insert(loser_id, winner_id.clone());
+            }
+        }
+    }
+
+    // 2b. Re-point folders and tabs referencing aliased spaces.
+    if !result.space_aliases.is_empty() {
+        let folder_updates: Vec<(String, String)> = state
+            .folders
+            .values()
+            .filter(|folder| !folder.is_deleted())
+            .filter_map(|folder| {
+                result
+                    .space_aliases
+                    .get(&folder.space_id)
+                    .map(|winner| (folder.folder_id.clone(), winner.clone()))
+            })
+            .collect();
+        for (folder_id, winner_space_id) in folder_updates {
+            if let Some(existing) = state.folders.get(&folder_id).cloned() {
+                let _ = update_folder(
+                    state,
+                    clock,
+                    now_ms,
+                    &folder_id,
+                    winner_space_id,
+                    existing.name,
+                    existing.parent_id,
+                    existing.rank,
+                );
+            }
+        }
+
+        let tab_updates: Vec<(String, String)> = state
+            .tabs
+            .values()
+            .filter(|tab| !tab.is_closed() && !is_private_profile(&tab.profile_id))
+            .filter_map(|tab| {
+                result
+                    .space_aliases
+                    .get(&tab.space_id)
+                    .map(|winner| (tab.tab_id.clone(), winner.clone()))
+            })
+            .collect();
+        for (tab_id, winner_space_id) in tab_updates {
+            if let Some(existing) = state.tabs.get(&tab_id).cloned() {
+                let _ = move_tab(
+                    state,
+                    clock,
+                    now_ms,
+                    &tab_id,
+                    winner_space_id,
+                    existing.profile_id,
+                    existing.section,
+                    existing.folder_id,
+                    existing.rank,
+                );
+            }
+        }
+    }
+
+    // 3. Collapse tabs with equal `(url, spaceId, section)` ONLY when they also share a non-empty
+    //    `originMachineId` (lowest `tabId` wins).
+    let mut tab_groups: BTreeMap<(String, String, SharedTabSection, String), Vec<String>> =
+        BTreeMap::new();
+    for tab in state.tabs.values() {
+        if tab.is_closed() || is_private_profile(&tab.profile_id) {
+            continue;
+        }
+        let origin = tab.origin_machine_id.trim();
+        if origin.is_empty() {
+            continue;
+        }
+        tab_groups
+            .entry((
+                tab.url.trim().to_string(),
+                tab.space_id.clone(),
+                tab.section,
+                origin.to_string(),
+            ))
+            .or_default()
+            .push(tab.tab_id.clone());
+    }
+    for mut tab_ids in tab_groups.into_values() {
+        if tab_ids.len() <= 1 {
+            continue;
+        }
+        tab_ids.sort();
+        let winner_id = tab_ids[0].clone();
+        for loser_id in tab_ids.into_iter().skip(1) {
+            if close_tab(state, clock, now_ms, &loser_id).is_ok() {
+                result.tab_aliases.insert(loser_id, winner_id.clone());
+            }
+        }
+    }
+
+    result.changed = profile_dirs_changed
+        || !result.disambiguated_profiles.is_empty()
+        || !result.profile_aliases.is_empty()
+        || !result.space_aliases.is_empty()
+        || !result.tab_aliases.is_empty();
+    result
+}
+
 #[cfg(test)]
 #[path = "shared_merge_tests.rs"]
 mod tests;

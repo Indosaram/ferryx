@@ -493,7 +493,7 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
         return;
       }
       setError(null);
-      onOpenTab?.(browserId);
+      onOpenTab?.(result.value.browserId);
     } catch (err: unknown) {
       setError(`Restore failed: ${describeBrowserError(err)}`);
     }
@@ -571,7 +571,11 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
                         <span className="maho-library-tile" aria-hidden="true">{entry.tab.faviconUrl ? <img src={entry.tab.faviconUrl} alt="" /> : label.charAt(0).toUpperCase()}</span>
                         <span className="min-w-0 flex-1">
                           <span className="maho-library-row__title">{label}</span>
-                          <span className="maho-library-row__subtitle">{compactLocation(entry.tab.url)}</span>
+                          <span className="maho-library-row__subtitle">
+                            {entry.closedOnMachine
+                              ? `${compactLocation(entry.tab.url)} · Closed on ${entry.closedOnMachine}`
+                              : compactLocation(entry.tab.url)}
+                          </span>
                         </span>
                       </button>
                       <button type="button" className="maho-library-row__delete" aria-label={`Delete archived tab ${label}`} onClick={() => deleteEntry(entry.tab.browserId)}>

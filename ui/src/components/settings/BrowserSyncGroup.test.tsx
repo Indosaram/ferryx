@@ -126,4 +126,32 @@ describe("BrowserSyncGroup", () => {
     render(<BrowserSyncGroup />);
     expect(await screen.findByText(/storage for this account is full/)).toBeInTheDocument();
   });
+
+  it("shows recovery secret input when daemon reports needsKey before enabling", async () => {
+    sync.getBrowserSyncStatus.mockResolvedValue({
+      ...signedOut,
+      signedIn: true,
+      enabled: false,
+      hasKey: false,
+      state: "needsKey",
+    });
+    sync.recoverBrowserSync.mockResolvedValue(undefined);
+    render(<BrowserSyncGroup />);
+    fireEvent.change(await screen.findByTestId("sync-secret-input"), { target: { value: "FXS1-AUTOJOIN" } });
+    fireEvent.click(screen.getByTestId("sync-recover"));
+    await vi.waitFor(() => expect(sync.recoverBrowserSync).toHaveBeenCalledWith("FXS1-AUTOJOIN"));
+  });
+
+  it("surfaces accountMismatch state and lets the user turn off sync for the previous account", async () => {
+    sync.getBrowserSyncStatus.mockResolvedValue({
+      ...enabled,
+      state: "accountMismatch",
+      previousAccountId: "old-acct",
+    });
+    sync.disableBrowserSync.mockResolvedValue(undefined);
+    render(<BrowserSyncGroup />);
+    expect(await screen.findByTestId("sync-account-mismatch")).toHaveTextContent(/different account/);
+    fireEvent.click(screen.getByTestId("sync-disconnect-account"));
+    await vi.waitFor(() => expect(sync.disableBrowserSync).toHaveBeenCalledWith(false));
+  });
 });

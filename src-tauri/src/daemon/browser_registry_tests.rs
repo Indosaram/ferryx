@@ -1450,3 +1450,149 @@ async fn older_client_and_older_daemon_without_browser_registry_v1_stay_compatib
     drop(client);
     old_task.await.unwrap();
 }
+
+#[tokio::test]
+async fn first_sync_reconciles_once_and_import_numbers_local_duplicate_profile_dirs() {
+    use ferryx_browser::browser::sync::model::{SharedProfileRecord, SharedSpaceRecord};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (svc, _events) = test_service(dir.path(), Some("dev-local"));
+
+    // Import two local profiles that BOTH have directories and share a case-insensitive name,
+    // plus one single-dir profile "Client" and space "Team".
+    let imported = svc
+        .apply_at(
+            vec![BrowserRegistryOp::ImportSnapshot {
+                import_key: "first-import".into(),
+                profiles: vec![
+                    ImportProfileInput {
+                        profile_id: "p-local-a".into(),
+                        name: "Work".into(),
+                        color: None,
+                        icon: None,
+                        rank: None,
+                    },
+                    ImportProfileInput {
+                        profile_id: "p-local-b".into(),
+                        name: "  work ".into(),
+                        color: None,
+                        icon: None,
+                        rank: None,
+                    },
+                    ImportProfileInput {
+                        profile_id: "p-local-z".into(),
+                        name: "Client".into(),
+                        color: None,
+                        icon: None,
+                        rank: None,
+                    },
+                ],
+                spaces: vec![ImportSpaceInput {
+                    space_id: "s-local-z".into(),
+                    name: "Team".into(),
+                    color: "#336699".into(),
+                    icon: None,
+                    profile_id: Some("p-local-z".into()),
+                    rank: None,
+                }],
+                folders: Vec::new(),
+                tabs: Vec::new(),
+                profile_dirs: BTreeMap::from([
+                    ("p-local-a".into(), "work-dir-a".into()),
+                    ("p-local-b".into(), "work-dir-b".into()),
+                    ("p-local-z".into(), "client-dir".into()),
+                ]),
+                app_seen: Some(AppSeenState::Aware),
+            }],
+            None,
+            1_000,
+        )
+        .await
+        .unwrap();
+
+    // Local duplicate profile names with directories on this machine are numbered before push.
+    let proj_after_import = decode_projected(&imported.snapshot);
+    let work_a = proj_after_import
+        .profiles
+        .iter()
+        .find(|p| p.profile_id == "p-local-a")
+        .unwrap();
+    let work_b = proj_after_import
+        .profiles
+        .iter()
+        .find(|p| p.profile_id == "p-local-b")
+        .unwrap();
+    assert_eq!(work_a.name, "Work");
+    assert_eq!(work_b.name, "work 2");
+
+    // First sync pulls remote "client" (lower UUID) and remote "team" (lower UUID).
+    let remote_batch = SharedSyncBatch {
+        profiles: vec![SharedProfileRecord {
+            profile_id: "p-aaa-remote".into(),
+            name: " client ".into(),
+            color: None,
+            icon: None,
+            rank: "V".into(),
+            created_at: 500,
+            updated_stamp: HlcStamp::new(500, 1, "dev-remote"),
+            deleted_stamp: None,
+            extra: BTreeMap::new(),
+        }],
+        spaces: vec![SharedSpaceRecord {
+            space_id: "s-aaa-remote".into(),
+            name: " TEAM ".into(),
+            color: "#112233".into(),
+            icon: None,
+            profile_id: "p-aaa-remote".into(),
+            rank: "V".into(),
+            created_at: 500,
+            updated_stamp: HlcStamp::new(500, 1, "dev-remote"),
+            deleted_stamp: None,
+            extra: BTreeMap::new(),
+        }],
+        folders: Vec::new(),
+        tabs: Vec::new(),
+    };
+    let _ = svc.merge_remote_batch(&remote_batch, 2_000).await.unwrap();
+
+    let snap = svc.get(None).await.unwrap();
+    let proj = decode_projected(&snap);
+    assert!(proj.profiles.iter().any(|p| p.profile_id == "p-aaa-remote"));
+    assert!(!proj.profiles.iter().any(|p| p.profile_id == "p-local-z"));
+    // profileDirs keeps pointing the winning profileId at THIS machine's existing directory.
+    assert_eq!(
+        snap.profile_dirs.get("p-aaa-remote").map(String::as_str),
+        Some("client-dir")
+    );
+    assert!(proj.spaces.iter().any(|s| s.space_id == "s-aaa-remote"));
+    assert!(!proj.spaces.iter().any(|s| s.space_id == "s-local-z"));
+
+    // Subsequent sync MUST NOT merge newly created spaces that share a name.
+    let second_batch = SharedSyncBatch {
+        profiles: Vec::new(),
+        spaces: vec![SharedSpaceRecord {
+            space_id: "s-later-same-name".into(),
+            name: "Team".into(),
+            color: "#778899".into(),
+            icon: None,
+            profile_id: DEFAULT_PROFILE_ID.into(),
+            rank: "W".into(),
+            created_at: 3_000,
+            updated_stamp: HlcStamp::new(3_000, 1, "dev-remote"),
+            deleted_stamp: None,
+            extra: BTreeMap::new(),
+        }],
+        folders: Vec::new(),
+        tabs: Vec::new(),
+    };
+    let _ = svc.merge_remote_batch(&second_batch, 3_500).await.unwrap();
+    let proj_after_second = decode_projected(&svc.get(None).await.unwrap());
+    assert!(proj_after_second
+        .spaces
+        .iter()
+        .any(|s| s.space_id == "s-aaa-remote"));
+    assert!(proj_after_second
+        .spaces
+        .iter()
+        .any(|s| s.space_id == "s-later-same-name"));
+}

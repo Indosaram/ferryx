@@ -105,7 +105,7 @@ export function BrowserSyncGroup() {
   const enable = () =>
     run(async () => {
       const outcome = await enableBrowserSync(deviceName.trim() || "This device");
-      if (outcome.outcome === "created") setShownSecret(outcome.recoverySecret);
+      if (outcome.outcome === "created" && outcome.recoverySecret) setShownSecret(outcome.recoverySecret);
     });
 
   const copySecret = (secret: string) => {
@@ -145,6 +145,49 @@ export function BrowserSyncGroup() {
         <p data-testid="sync-signed-out" className="text-[13px] text-muted-foreground">
           Sign in to your Ferryx account (Settings &gt; Account) to sync this browser across your devices.
         </p>
+      ) : status.state === "accountMismatch" ? (
+        <div data-testid="sync-account-mismatch" className="mb-4 rounded-md border border-border p-3">
+          <p className="mb-2 text-[13px] text-muted-foreground">
+            {browserSyncErrorText("SYNC_ACCOUNT_CHANGED")}
+          </p>
+          <Button
+            size="sm"
+            variant="outline"
+            data-testid="sync-disconnect-account"
+            disabled={busy}
+            onClick={() => run(() => disableBrowserSync(false))}
+          >
+            Turn off sync for previous account
+          </Button>
+        </div>
+      ) : !status.enabled && status.state === "needsKey" ? (
+        <div data-testid="sync-needs-key" className="mb-4 rounded-md border border-border p-3">
+          <p className="mb-2 text-[13px] text-muted-foreground">
+            This device needs the sync key. Approve it from a device that already syncs (Passwords &gt; Devices),
+            and the key arrives on its next sync. Or enter the recovery secret.
+          </p>
+          <div className="flex gap-2">
+            <Input
+              data-testid="sync-secret-input"
+              placeholder="FXS1-..."
+              value={secretInput}
+              onChange={(event) => setSecretInput(event.target.value)}
+              className="flex-1 font-mono"
+            />
+            <Button
+              data-testid="sync-recover"
+              disabled={busy || !secretInput.trim()}
+              onClick={() =>
+                run(async () => {
+                  await recoverBrowserSync(secretInput);
+                  setSecretInput("");
+                })
+              }
+            >
+              Use secret
+            </Button>
+          </div>
+        </div>
       ) : !status.enabled ? (
         <SettingRow title="Turn on sync" description="Name this device so you can tell it apart in the device list.">
           <div className="flex gap-2">
