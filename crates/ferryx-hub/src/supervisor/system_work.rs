@@ -582,6 +582,8 @@ pub(crate) mod tests {
         pub(crate) cut: std::sync::atomic::AtomicBool,
         pub(crate) quiet: std::sync::atomic::AtomicBool,
         pub(crate) hold: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
+        /// What the next stop waits for before the engine has ended its turn.
+        pub(crate) ending: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
     }
 
     impl Submitting {
@@ -592,6 +594,7 @@ pub(crate) mod tests {
                 cut: Default::default(),
                 quiet: Default::default(),
                 hold: Default::default(),
+                ending: Default::default(),
             })
         }
     }
@@ -636,6 +639,13 @@ pub(crate) mod tests {
             }
             self.tools.finish_turn(scope, turn).await;
             Ok("noted".into())
+        }
+
+        async fn stop(&self, _scope: &ConversationScope) {
+            let ending = self.ending.lock().unwrap().take();
+            if let Some(ending) = ending {
+                ending.notified().await;
+            }
         }
 
         fn runtime(&self) -> Arc<SupervisorRuntime> {

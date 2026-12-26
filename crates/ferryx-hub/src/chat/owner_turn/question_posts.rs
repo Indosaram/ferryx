@@ -348,6 +348,43 @@ async fn a_stop_shows_the_question_whose_answer_it_cut_off() {
     .await;
 }
 
+/// A stopped turn that is settled only after "stop everything" and "resume" were answered shows the
+/// question it gives back below them, once, and the same number answers it.
+#[tokio::test]
+async fn a_turn_settled_after_a_resume_shows_its_question_again() {
+    on_each(async |chat| {
+        chat.say("1", "고쳐줘", None).await;
+        let held = Arc::new(tokio::sync::Notify::new());
+        let ending = Arc::new(tokio::sync::Notify::new());
+        *chat.engine.hold.lock().unwrap() = Some(held.clone());
+        *chat.engine.ending.lock().unwrap() = Some(ending.clone());
+        tokio::join!(chat.say("2", "1", None), async {
+            held.notified().await;
+            for (id, text) in [("3", "stop everything"), ("4", "resume")] {
+                let said = chat.say(id, text, None);
+                owner_commands::SETTLE_WITHIN
+                    .scope(Duration::ZERO, said)
+                    .await;
+            }
+            assert_eq!(open_questions(&chat.pool, "project").await, 0);
+            assert_eq!(chat.asking().await.len(), 1, "{}", chat.platform);
+            ending.notify_one();
+        });
+        assert_eq!(open_questions(&chat.pool, "project").await, 1);
+        assert_eq!(chat.asking().await.len(), 2, "{}", chat.platform);
+        obligations::show_reopened(&chat.pool).await;
+        assert_eq!(chat.asking().await.len(), 2, "shown once");
+
+        chat.quiet();
+        chat.say("5", "1", None).await;
+        assert_eq!(open_questions(&chat.pool, "host").await, 1);
+        chat.say("6", "2", None).await;
+        let goals = chat.goals().await;
+        assert_eq!(goals, [target("ferryx", "host-b")], "{}", chat.platform);
+    })
+    .await;
+}
+
 /// The hub's line that it is still thinking hides no question, also when its send has no known
 /// outcome.
 #[tokio::test]

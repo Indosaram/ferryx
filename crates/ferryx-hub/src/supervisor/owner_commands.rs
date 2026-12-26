@@ -46,6 +46,22 @@ pub(crate) fn announce_stop_change() {
 
 /// How long a stop waits for the turns it ended to be settled before it answers.
 const SETTLE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long a "resume" waits for the turns a stop ended: a harness that does not end on the
+/// interrupt is killed within this time.
+const RESUME_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(test)]
+tokio::task_local! {
+    /// How long the stops and resumes of a test wait for the turns they end.
+    pub(crate) static SETTLE_WITHIN: std::time::Duration;
+}
+
+/// Waits until `turns` are settled, at most `within`; how many are not.
+async fn settled(turns: Vec<watch::Receiver<bool>>, within: std::time::Duration) -> usize {
+    #[cfg(test)]
+    let within = SETTLE_WITHIN.try_with(|wait| *wait).unwrap_or(within);
+    crate::chat::turns::settled(turns, within).await
+}
 
 /// Gives "stop everything" the host whose runs it must stop.
 pub fn install_agent_host(host: Arc<dyn AgentHost>) {
@@ -295,7 +311,7 @@ async fn end_live_work(pool: &SqlitePool) -> Result<Stopped> {
     }
     // The question a stopped turn was answering is the owner's again once that turn is settled, and
     // the reply to the stop shows it ([`with_question`]).
-    let unsettled = crate::chat::turns::settled(turns, SETTLE_WAIT).await;
+    let unsettled = settled(turns, SETTLE_WAIT).await;
     if unsettled > 0 {
         outcome
             .failed
@@ -503,10 +519,22 @@ async fn run(pool: &SqlitePool, command: Command) -> Result<Option<String>> {
             if !resume(pool).await? {
                 return Ok(None);
             }
-            crate::locale::text(
+            // As after a stop: the question such a turn was answering is the owner's again once it
+            // is settled. One that takes longer shows it itself (`obligations::show_reopened`).
+            let ending = crate::chat::turns::stopping(crate::chat::turns::current_key().as_deref());
+            let unsettled = settled(ending, RESUME_WAIT).await;
+            let mut reply = crate::locale::text(
                 "다시 시작합니다. 새 작업을 시작할 수 있습니다.",
                 "Resumed. New work can start again.",
-            )
+            );
+            if unsettled > 0 {
+                reply.push('\n');
+                reply.push_str(&crate::locale::text(
+                    &format!("아직 끝나지 않은 이전 답변: {unsettled}건"),
+                    &format!("{unsettled} stopped turn(s) are still ending."),
+                ));
+            }
+            reply
         }
         Command::Status => status(pool).await?,
         Command::Rules => rules(pool).await?,
@@ -751,6 +779,29 @@ mod tests {
         let resumed = stop_state(&holder).await.unwrap();
         assert_eq!(take_holder_stop(&standby, resumed).await.unwrap(), None);
         assert!(!is_stopped(&standby).await.unwrap());
+    }
+
+    /// "resume" is answered after the turns that a stop ended are settled.
+    #[tokio::test]
+    async fn a_resume_waits_for_the_turns_still_ending() {
+        let pool = crate::storage::memory().await.unwrap();
+        let turn = crate::chat::turns::begin("turn-ending", "C1");
+        let stop = SETTLE_WITHIN.scope(std::time::Duration::ZERO, handle(&pool, "stop everything"));
+        assert!(stop.await.is_some());
+        let mut changes = stop_changes();
+        let settled = std::cell::Cell::new(false);
+        let resume = async {
+            assert!(handle(&pool, "resume").await.is_some());
+            assert!(settled.get(), "the reply waits for the turn");
+        };
+        tokio::join!(resume, async {
+            // Another test's stop may wake this too.
+            while is_stopped(&pool).await.unwrap() {
+                changes.changed().await.unwrap();
+            }
+            settled.set(true);
+            drop(turn);
+        });
     }
 
     #[tokio::test]

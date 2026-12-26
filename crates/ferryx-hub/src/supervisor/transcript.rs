@@ -28,7 +28,7 @@ use async_trait::async_trait;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqliteExecutor, SqlitePool};
 use tokio::sync::watch;
 
 use super::app_work::AppTurnGuard;
@@ -57,6 +57,8 @@ const FAILED_PREFIX: &str = "failed:";
 pub const REPORT_PREFIX: &str = "report:";
 /// Prefix of the request id a holding or progress line ([`obligations`]) is stored under.
 pub(super) const HOLDING_PREFIX: &str = "holding:";
+/// Prefix of the request id a question that is open again ([`store_reopened`]) is stored under.
+const REOPENED_PREFIX: &str = "reopened:";
 /// Text of the failure marker.
 const ABANDONED_TEXT: &str = "This request did not finish: the connection was dropped before the supervisor answered. Send it again to retry.";
 /// Shortest retry interval a rule change may set, in seconds.
@@ -298,7 +300,10 @@ pub async fn append(
 
 /// The last thing the supervisor had said in the app by `at_ms`. Neither the marker of a dropped
 /// request ([`ABANDONED_TEXT`]) nor a line that he is still at work ([`HOLDING_PREFIX`]) counts.
-pub(super) async fn newest_said(pool: &SqlitePool, at_ms: i64) -> sqlx::Result<Option<String>> {
+pub(super) async fn newest_said(
+    db: impl SqliteExecutor<'_>,
+    at_ms: i64,
+) -> sqlx::Result<Option<String>> {
     sqlx::query_scalar(
         "SELECT text FROM supervisor_app_transcript
           WHERE role = 'supervisor' AND created_at <= ?1
@@ -309,8 +314,28 @@ pub(super) async fn newest_said(pool: &SqlitePool, at_ms: i64) -> sqlx::Result<O
     .bind(at_ms)
     .bind(FAILED_PREFIX)
     .bind(HOLDING_PREFIX)
-    .fetch_optional(pool)
+    .fetch_optional(db)
     .await
+}
+
+/// Stores `text`, which shows a question that is open again
+/// ([`obligations::show_reopened`]), and returns the request id it is stored under.
+pub(super) async fn store_reopened(
+    conn: &mut SqliteConnection,
+    text: &str,
+) -> sqlx::Result<String> {
+    let request_id = format!("{REOPENED_PREFIX}{}", uuid::Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO supervisor_app_transcript (role, text, evidence_json, request_id, created_at)
+         VALUES (?, ?, '[]', ?, ?)",
+    )
+    .bind(Role::Supervisor.as_str())
+    .bind(text)
+    .bind(&request_id)
+    .bind(now_ms())
+    .execute(conn)
+    .await?;
+    Ok(request_id)
 }
 
 /// Up to `limit` messages after `cursor` (a message id; 0 starts from the beginning), oldest
@@ -756,6 +781,8 @@ pub async fn converse(ctx: &Converse<'_>, input: &ConverseInput) -> Outcome {
     request.settle(None, end).await;
     // "Stop everything" waits for this before it answers.
     drop(turn);
+    // The answer just stored may hide a question that a stopped turn gave back meanwhile.
+    Box::pin(obligations::show_reopened(ctx.pool)).await;
     lead.finish(&outcome);
     outcome
 }

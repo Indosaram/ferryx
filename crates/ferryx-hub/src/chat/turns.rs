@@ -131,6 +131,21 @@ pub fn stop(key: &str) -> bool {
 /// Asks every running turn except `keep`, the one carrying the request, to stop. Returns them for
 /// [`settled`].
 pub fn stop_all(keep: Option<&str>) -> Vec<watch::Receiver<bool>> {
+    others(keep, |cancel| {
+        cancel.send_replace(true);
+        true
+    })
+}
+
+/// The turns except `keep` that were asked to stop and are still ending, for [`settled`].
+pub fn stopping(keep: Option<&str>) -> Vec<watch::Receiver<bool>> {
+    others(keep, |cancel| *cancel.borrow())
+}
+
+fn others(
+    keep: Option<&str>,
+    take: impl Fn(&watch::Sender<bool>) -> bool,
+) -> Vec<watch::Receiver<bool>> {
     let registry = turns().lock().expect("turn registry");
     let others = registry
         .1
@@ -139,10 +154,8 @@ pub fn stop_all(keep: Option<&str>) -> Vec<watch::Receiver<bool>> {
     #[cfg(test)]
     let others = others.filter(|(_, entry)| entry.thread == std::thread::current().id());
     others
-        .map(|(_, entry)| {
-            entry.cancel.send_replace(true);
-            entry.cancel.subscribe()
-        })
+        .filter(|(_, entry)| take(&entry.cancel))
+        .map(|(_, entry)| entry.cancel.subscribe())
         .collect()
 }
 

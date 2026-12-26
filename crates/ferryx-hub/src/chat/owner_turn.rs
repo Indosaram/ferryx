@@ -974,7 +974,10 @@ impl<'a> OwnerMessage<'a> {
             text: reply,
             silent: false,
         };
-        Some(self.settle(request, Ok(reply)).await)
+        let outcome = self.settle(request, Ok(reply)).await;
+        // A stopped turn may have given a question back while this was on its way.
+        Box::pin(obligations::show_reopened(self.exchange.pool)).await;
+        Some(outcome)
     }
 
     /// `reply` to the owner's command, with the question a stop would hide

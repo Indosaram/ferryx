@@ -316,6 +316,7 @@ async fn answer_command(
         silent: false,
     });
     exchange.settle(&request, &answer).await;
+    Box::pin(obligations::show_reopened(pool)).await;
     close_receipt(&admitted.channel, &admitted.message_ts, "white_check_mark").await;
 }
 

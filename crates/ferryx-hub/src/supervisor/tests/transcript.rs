@@ -927,6 +927,8 @@ enum AppTurnEnd {
     Failed,
     /// It works on until it is stopped.
     Stopped,
+    /// As [`Self::Stopped`], and it ends only once it may close.
+    StoppedLate,
 }
 
 /// An app turn whose model submits work.
@@ -935,6 +937,7 @@ struct SubmittingApp {
     request: ConverseInput,
     end: AppTurnEnd,
     submitted: Notify,
+    close: Notify,
 }
 
 #[async_trait]
@@ -972,10 +975,13 @@ impl AppConversation for SubmittingApp {
         if self.end == AppTurnEnd::Answered {
             return Ok(done["detail"].as_str().unwrap().to_owned());
         }
-        if self.end == AppTurnEnd::Stopped {
+        if matches!(self.end, AppTurnEnd::Stopped | AppTurnEnd::StoppedLate) {
             let stop = crate::chat::turns::cancelled(&format!("app:{request_id}"));
             let mut stop = stop.expect("the turn is registered");
             stop.wait_for(|stop| *stop).await.expect("a stop");
+        }
+        if self.end == AppTurnEnd::StoppedLate {
+            self.close.notified().await;
         }
         Err(SupervisorFault::provider("the turn was stopped"))
     }
@@ -997,6 +1003,7 @@ async fn a_stop_in_the_app_shows_the_question_whose_answer_it_cut_off() {
             request: input(text, request_id),
             end,
             submitted: Notify::new(),
+            close: Notify::new(),
         };
         let ask = app("고쳐줘", "req-ask", AppTurnEnd::Answered);
         converse_at(&pool, &ask, &ask.request, 1).await.unwrap();
@@ -1043,6 +1050,65 @@ async fn a_stop_in_the_app_shows_the_question_whose_answer_it_cut_off() {
     }
 }
 
+/// An app turn that is settled only after "stop everything" and "resume" were answered shows the
+/// question it gives back below them, once, and the same number answers it.
+#[tokio::test]
+async fn an_app_turn_settled_after_a_resume_shows_its_question_again() {
+    use crate::supervisor::app_work::AppWorkTools;
+    use crate::supervisor::obligations::show_reopened;
+    use crate::supervisor::owner_commands::SETTLE_WITHIN;
+    use crate::supervisor::system_work::tests::{open_questions, two_host_pool};
+    let pool = two_host_pool().await;
+    let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+    let app = |text: &str, request_id: &str, end| SubmittingApp {
+        tools: AppWorkTools::new(pool.clone(), Arc::clone(&runtime)),
+        request: input(text, request_id),
+        end,
+        submitted: Notify::new(),
+        close: Notify::new(),
+    };
+    let ask = app("고쳐줘", "req-ask", AppTurnEnd::Answered);
+    converse_at(&pool, &ask, &ask.request, 1).await.unwrap();
+    let question: String = sqlx::query_scalar("SELECT question_id FROM supervisor_questions")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let shown = async || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM supervisor_app_transcript
+              WHERE role = 'supervisor' AND instr(text, ?) > 0",
+        )
+        .bind(&question)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+
+    let answer = app("1", "req-answer", AppTurnEnd::StoppedLate);
+    let quiet = FakeEngine::replying("noted");
+    let (ended, ()) = tokio::join!(converse_at(&pool, &answer, &answer.request, 2), async {
+        answer.submitted.notified().await;
+        for (at, text) in [(3, "stop everything"), (4, "resume")] {
+            let message = input(text, &format!("req-{at}"));
+            let said = converse_at(&pool, &quiet, &message, at);
+            let said = SETTLE_WITHIN.scope(std::time::Duration::ZERO, said);
+            said.await.unwrap();
+        }
+        assert_eq!(open_questions(&pool, "project").await, 0);
+        assert_eq!(shown().await, 1);
+        answer.close.notify_one();
+    });
+    ended.unwrap_err();
+    assert_eq!(open_questions(&pool, "project").await, 1);
+    assert_eq!(shown().await, 2);
+    show_reopened(&pool).await;
+    assert_eq!(shown().await, 2, "it is shown once");
+
+    let again = app("1", "req-again", AppTurnEnd::Answered);
+    converse_at(&pool, &again, &again.request, 5).await.unwrap();
+    assert_eq!(open_questions(&pool, "host").await, 1, "it was answered");
+}
+
 /// A holding line in the app is not the newest thing said, so it hides no question.
 #[tokio::test]
 async fn a_holding_line_in_the_app_hides_no_question() {
@@ -1082,6 +1148,7 @@ async fn a_rerun_under_a_stop_names_the_goal_the_message_already_started() {
         request: input(text, request_id),
         end,
         submitted: Notify::new(),
+        close: Notify::new(),
     };
     let ask = app("고쳐줘", "req-ask", AppTurnEnd::Answered);
     converse_at(&pool, &ask, &ask.request, 1).await.unwrap();

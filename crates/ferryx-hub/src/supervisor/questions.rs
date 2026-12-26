@@ -498,8 +498,13 @@ pub enum TurnEnded {
     /// It was cut off and the same message runs again: that run finishes the answer it recorded
     /// and asks what it needs anew.
     RunsAgain,
-    /// It was stopped or failed for good: nothing it asked was shown and nothing finishes it.
+    /// It failed for good, or the hub answers in its place: nothing it asked was shown and nothing
+    /// finishes it. What the hub says about that shows the question it was answering.
     Cut,
+    /// As [`Self::Cut`] for a turn that ends without a word to the owner, as a stopped one does.
+    /// The question it opens again is shown once more if something newer hides it
+    /// ([`take_hidden`]).
+    Stopped,
 }
 
 /// Settles the questions of the message `source_message_id` once its turn ended. A question it
@@ -559,7 +564,7 @@ pub async fn settle_stopped_chat_turn(
         .find(|(question_id, options)| shows(partial, question_id, options));
     let ended = match read {
         Some(_) => TurnEnded::Completed,
-        None => TurnEnded::Cut,
+        None => TurnEnded::Stopped,
     };
     settle_chat_turn(conn, thread_id, request_id, ended).await?;
     match read {
@@ -610,7 +615,8 @@ async fn settle_source(
 
 /// Opens the question the message `source` answered, unless its work was admitted or moved to a
 /// question that message asked. A completed turn took the answer to a question of the core. When it
-/// opened again is kept for the reply to a stop ([`shown_to`]).
+/// opened again is kept for the reply to a stop ([`shown_to`]), and the message of a turn that
+/// ended without a word for [`take_hidden`].
 async fn reopen_answer(
     conn: &mut SqliteConnection,
     source: &str,
@@ -619,7 +625,8 @@ async fn reopen_answer(
     sqlx::query(
         "UPDATE supervisor_questions
             SET status = 'open', answered_at = NULL, answered_by = NULL, answered_body = NULL,
-                answered_option = NULL, draft_json = json_set(draft_json, '$.reopened', ?4)
+                answered_option = NULL,
+                draft_json = json_set(draft_json, '$.reopened', ?4, '$.unseen', ?5)
           WHERE status = 'answered' AND answered_by = ?1
             AND NOT (?2 AND missing = ?3)
             AND NOT EXISTS (
@@ -635,9 +642,186 @@ async fn reopen_answer(
     .bind(ended == TurnEnded::Completed)
     .bind(CORE_QUESTION)
     .bind(chrono::Utc::now().to_rfc3339())
+    .bind((ended == TurnEnded::Stopped).then_some(source))
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// Where an open question is shown once more ([`take_hidden`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Spot {
+    Messenger(SessionKey),
+    /// The dashboard session the message that answered it was typed in.
+    Dashboard(SessionKey),
+    /// The app transcript.
+    App,
+    /// A supervisor chat thread of the panel.
+    Chat(String),
+}
+
+/// An open question that a turn gave back without a word to the owner ([`TurnEnded::Stopped`]).
+#[derive(sqlx::FromRow)]
+struct Unseen {
+    question_id: String,
+    adapter: String,
+    conversation_id: String,
+    channel_id: String,
+    thread_id: String,
+    created_at: String,
+    /// The source ([`source_of`]) of the message whose turn it was.
+    source: String,
+}
+
+/// Whether a question waits for [`take_hidden`].
+pub(super) async fn any_unseen(pool: &SqlitePool) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_questions
+          WHERE status = 'open' AND json_extract(draft_json, '$.unseen') IS NOT NULL)",
+    )
+    .fetch_one(pool)
+    .await
+}
+
+/// Takes the questions that turns gave back without a word to the owner and that something newer
+/// hides in their conversation: the text to post there, one per place, for the caller to store in
+/// the same transaction. The owner believes such a question answered, so it is never left behind a
+/// newer post, however late its turn settled; each is taken once. The text also carries the
+/// questions of the post it follows, which it would hide in turn. The newest is last.
+pub(super) async fn take_hidden(
+    conn: &mut SqliteConnection,
+) -> Result<Vec<(Spot, String)>, AdmissionError> {
+    let unseen: Vec<Unseen> = sqlx::query_as(
+        "SELECT question_id, adapter, conversation_id, channel_id,
+                COALESCE(thread_id, '') AS thread_id, created_at,
+                json_extract(draft_json, '$.unseen') AS source
+           FROM supervisor_questions
+          WHERE status = 'open' AND json_extract(draft_json, '$.unseen') IS NOT NULL
+          ORDER BY rowid",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut spots: Vec<(Spot, Vec<String>)> = Vec::new();
+    for question in unseen {
+        let Some((spot, mut post)) = newest_beside(conn, &question).await? else {
+            continue;
+        };
+        if post.contains(&question.question_id) {
+            continue;
+        }
+        match spots.iter_mut().find(|(at, _)| *at == spot) {
+            Some((_, shown)) => shown.push(question.question_id),
+            None => {
+                post.push(question.question_id);
+                spots.push((spot, post));
+            }
+        }
+    }
+    let mut hidden = Vec::with_capacity(spots.len());
+    for (spot, shown) in spots {
+        let open: Vec<String> = sqlx::query_scalar(
+            "SELECT question_id FROM supervisor_questions
+              WHERE status = 'open' AND question_id IN (SELECT value FROM json_each(?))
+              ORDER BY rowid",
+        )
+        .bind(serde_json::json!(shown).to_string())
+        .fetch_all(&mut *conn)
+        .await?;
+        let lead = crate::locale::text(
+            "멈춘 답변이 처리하던 질문이 다시 열렸습니다. 다시 답해 주세요.",
+            "The reply that was stopped left this question open. Please answer it again.",
+        );
+        let questions = show(conn, &open).await?;
+        hidden.push((spot, format!("{lead}\n\n{questions}")));
+    }
+    Ok(hidden)
+}
+
+/// Where the newest post beside `question` is, and the questions that post shows. `None` when
+/// nothing was posted there.
+async fn newest_beside(
+    conn: &mut SqliteConnection,
+    question: &Unseen,
+) -> Result<Option<(Spot, Vec<String>)>, AdmissionError> {
+    let now = chrono::Utc::now();
+    let since = question.created_at.as_str();
+    let adapter: ChannelProvider = question.adapter.parse()?;
+    if adapter != ChannelProvider::DESKTOP {
+        let Some(messenger) = crate::chat::adapter::adapter_for(adapter.as_str()) else {
+            return Ok(None);
+        };
+        let direct = messenger.is_direct(&question.channel_id);
+        let key = if direct || !question.thread_id.is_empty() {
+            question.conversation_id.clone()
+        } else {
+            String::new()
+        };
+        let conversation = Conversation {
+            adapter,
+            channel_id: question.channel_id.clone(),
+            thread_id: question.thread_id.clone(),
+            key,
+            direct,
+            place: question.thread_id.clone(),
+        };
+        let newest = newest_sent(conn, &conversation, since, now).await?;
+        return Ok(newest.map(|(thread, post)| {
+            let thread = (!thread.is_empty()).then_some(thread);
+            let session = messenger.notice_session(&question.channel_id, thread);
+            (Spot::Messenger(session), post)
+        }));
+    }
+    let conversation = Conversation::channel(adapter, &question.channel_id);
+    let dashboard = match question.source.strip_prefix("desktop:app:") {
+        Some(request) => dashboard_of(conn, request).await?,
+        None => None,
+    };
+    let session = dashboard.as_ref().map(SessionKey::storage_key);
+    let post = newest_post_by(conn, &conversation, session, since, now).await?;
+    let spot = match dashboard {
+        Some(key) => Spot::Dashboard(key),
+        None if question.channel_id == super::app_work::APP_CHANNEL => Spot::App,
+        None => Spot::Chat(question.channel_id.clone()),
+    };
+    Ok(post.map(|post| (spot, post)))
+}
+
+/// The dashboard session the app request `request` was typed in.
+async fn dashboard_of(
+    conn: &mut SqliteConnection,
+    request: &str,
+) -> Result<Option<SessionKey>, AdmissionError> {
+    let key: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT json_extract(resume_json, '$.dashboard.key') FROM owner_answer_obligations
+          WHERE source_message_id = ? AND adapter IN (SELECT value FROM json_each(?))
+          ORDER BY id LIMIT 1",
+    )
+    .bind(request)
+    .bind(serde_json::json!(APP_CLIENTS).to_string())
+    .fetch_optional(conn)
+    .await?;
+    key.flatten()
+        .map(|key| serde_json::from_str(&key))
+        .transpose()
+        .map_err(|error| AdmissionError::Store(SupervisorError::Invalid(error.to_string())))
+}
+
+/// The text of the questions `shown`, for a post that is on its way to the owner: none of them
+/// waits for [`take_hidden`] any more.
+async fn show(conn: &mut SqliteConnection, shown: &[String]) -> sqlx::Result<String> {
+    let mut texts = Vec::with_capacity(shown.len());
+    for question_id in shown {
+        texts.push(render_stored(conn, question_id).await?);
+    }
+    sqlx::query(
+        "UPDATE supervisor_questions SET draft_json = json_remove(draft_json, '$.unseen')
+          WHERE question_id IN (SELECT value FROM json_each(?))
+            AND json_extract(draft_json, '$.unseen') IS NOT NULL",
+    )
+    .bind(serde_json::json!(shown).to_string())
+    .execute(conn)
+    .await?;
+    Ok(texts.join("\n\n"))
 }
 
 /// Refuses to go on with `actor`'s message, whose turn ended while its tool call ran: the question
@@ -658,15 +842,19 @@ pub async fn withdraw(
                 .execute(&mut *tx)
                 .await?;
         }
-        reopen_answer(&mut tx, &source_of(actor), TurnEnded::Cut).await?;
+        reopen_answer(&mut tx, &source_of(actor), TurnEnded::Stopped).await?;
         tx.commit().await
     }
     .await;
     match undone {
-        Ok(()) => AdmissionError::Refused {
-            code: "SUPERVISOR_WORK_STALE",
-            message: "the turn of this message ended; nothing was started".into(),
-        },
+        Ok(()) => {
+            // The turn is over, so nothing else tells the owner that his question is open.
+            Box::pin(super::obligations::show_reopened(pool)).await;
+            AdmissionError::Refused {
+                code: "SUPERVISOR_WORK_STALE",
+                message: "the turn of this message ended; nothing was started".into(),
+            }
+        }
         Err(error) => error.into(),
     }
 }
@@ -916,6 +1104,18 @@ fn shown(open: Vec<Asked>, post: &[String]) -> Option<Asked> {
 /// ([`super::app_work::OwnerChannel::actor`]).
 const APP_CLIENTS: &[&str] = &["desktop", "phone", "cli", "mcp"];
 
+/// The request id of `actor`'s message when it is one of [`APP_CLIENTS`].
+fn app_request<'a>(actor: &'a ActorContext, conversation: &Conversation) -> Option<&'a str> {
+    let app = actor.source_adapter == ChannelProvider::DESKTOP
+        && conversation.channel_id == super::app_work::APP_CHANNEL;
+    let source = actor.source_message_id.as_str();
+    app.then(|| {
+        source
+            .split_once(':')
+            .map_or(source, |(_, request)| request)
+    })
+}
+
 /// When the hub received `actor`'s message, and the session of the hub's dashboard it was typed in.
 /// A message without a request (a chat turn run directly) was received now.
 async fn received(
@@ -934,10 +1134,7 @@ async fn received(
         .bind(source)
         .fetch_optional(pool)
         .await?
-    } else if conversation.channel_id == super::app_work::APP_CHANNEL {
-        let request = source
-            .split_once(':')
-            .map_or(source, |(_, request)| request);
+    } else if let Some(request) = app_request(actor, conversation) {
         sqlx::query_as(
             "SELECT admitted_at, json_extract(resume_json, '$.dashboard.key')
                FROM owner_answer_obligations
@@ -988,20 +1185,22 @@ async fn newest_post(
     since: &str,
 ) -> Result<Option<Vec<String>>, AdmissionError> {
     let (received, session) = received(pool, actor, conversation).await?;
-    newest_post_by(pool, conversation, session, since, received).await
+    let mut conn = pool.acquire().await?;
+    newest_post_by(&mut conn, conversation, session, since, received).await
 }
 
 /// [`newest_post`] by the time `received`; `session` is the dashboard session the message was typed
 /// in.
 async fn newest_post_by(
-    pool: &SqlitePool,
+    conn: &mut SqliteConnection,
     conversation: &Conversation,
     session: Option<String>,
     since: &str,
     received: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<Vec<String>>, AdmissionError> {
     if conversation.adapter != ChannelProvider::DESKTOP {
-        return newest_sent(pool, conversation, since, received).await;
+        let newest = newest_sent(conn, conversation, since, received).await?;
+        return Ok(newest.map(|(_, post)| post));
     }
     let post: Option<String> = if let Some(session) = session {
         sqlx::query_scalar(
@@ -1012,10 +1211,10 @@ async fn newest_post_by(
         )
         .bind(session)
         .bind(received.to_rfc3339())
-        .fetch_optional(pool)
+        .fetch_optional(conn)
         .await?
     } else if conversation.channel_id == super::app_work::APP_CHANNEL {
-        super::transcript::newest_said(pool, received.timestamp_millis()).await?
+        super::transcript::newest_said(conn, received.timestamp_millis()).await?
     } else {
         // What a stopped turn had written so far asks nothing, unless it shows a question.
         sqlx::query_scalar(
@@ -1029,7 +1228,7 @@ async fn newest_post_by(
         )
         .bind(&conversation.channel_id)
         .bind(received.to_rfc3339())
-        .fetch_optional(pool)
+        .fetch_optional(conn)
         .await?
     };
     Ok(post.map(|text| question_ids(&text).map(str::to_owned).collect()))
@@ -1037,13 +1236,14 @@ async fn newest_post_by(
 
 /// [`newest_post`] of a messenger: the last post that reached `conversation`, or the last message
 /// of the outbox that may have. At the top level of a direct chat the threads below its questions
-/// belong to it; in any thread only that thread counts.
+/// belong to it; in any thread only that thread counts. Returns the thread it is in, empty at the
+/// top level, and the questions it shows.
 async fn newest_sent(
-    pool: &SqlitePool,
+    conn: &mut SqliteConnection,
     conversation: &Conversation,
     since: &str,
     received: chrono::DateTime<chrono::Utc>,
-) -> Result<Option<Vec<String>>, AdmissionError> {
+) -> Result<Option<(String, Vec<String>)>, AdmissionError> {
     let below: Vec<String> = if conversation.direct && conversation.place.is_empty() {
         sqlx::query_scalar(
             "SELECT post.message_id FROM chat_posts post
@@ -1054,7 +1254,7 @@ async fn newest_sent(
         )
         .bind(conversation.adapter.as_str())
         .bind(&conversation.channel_id)
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
         .await?
     } else {
         Vec::new()
@@ -1067,7 +1267,7 @@ async fn newest_sent(
     .bind(conversation.adapter.as_str())
     .bind(&conversation.channel_id)
     .bind(since)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
     // A message whose post has no recorded outcome, or that an older hub posted. One that was found
     // in the chat later counts from when it was sent, not from when it was found.
@@ -1089,7 +1289,7 @@ async fn newest_sent(
     .bind(&conversation.channel_id)
     .bind(since)
     .bind(crate::chat::posts::STATUS_LINE)
-    .fetch_all(pool)
+    .fetch_all(conn)
     .await?;
     let unrecorded = unrecorded
         .into_iter()
@@ -1100,7 +1300,7 @@ async fn newest_sent(
                 || channel.as_deref() == Some(conversation.channel_id.as_str());
             here.then_some((session.thread_id, at, asks))
         });
-    let mut newest: Option<(chrono::DateTime<chrono::Utc>, String)> = None;
+    let mut newest: Option<(chrono::DateTime<chrono::Utc>, String, String)> = None;
     for (thread, at, asks) in posts.into_iter().chain(unrecorded) {
         let thread = thread.as_deref().unwrap_or_default();
         let here = conversation.key.is_empty()
@@ -1109,12 +1309,12 @@ async fn newest_sent(
         let Ok(at) = utc(&at) else {
             continue;
         };
-        if here && at <= received && newest.as_ref().is_none_or(|(before, _)| at >= *before) {
-            newest = Some((at, asks));
+        if here && at <= received && newest.as_ref().is_none_or(|(before, ..)| at >= *before) {
+            newest = Some((at, thread.to_owned(), asks));
         }
     }
     newest
-        .map(|(_, asks)| serde_json::from_str(&asks))
+        .map(|(_, thread, asks)| serde_json::from_str(&asks).map(|asks| (thread, asks)))
         .transpose()
         .map_err(|error| AdmissionError::Store(SupervisorError::Invalid(error.to_string())))
 }
@@ -1274,7 +1474,8 @@ pub(crate) async fn shown_to(
         Some(oldest) => {
             let (_, session) = received(pool, actor, conversation).await?;
             let (since, now) = (oldest.created_at.as_str(), chrono::Utc::now());
-            newest_post_by(pool, conversation, session, since, now).await?
+            let mut conn = pool.acquire().await?;
+            newest_post_by(&mut conn, conversation, session, since, now).await?
         }
         None => None,
     }
@@ -1303,12 +1504,10 @@ pub(crate) async fn shown_to(
     if shown.is_empty() {
         return Ok(None);
     }
-    let mut conn = pool.acquire().await?;
-    let mut texts = Vec::with_capacity(shown.len());
-    for question_id in &shown {
-        texts.push(render_stored(&mut conn, question_id).await?);
-    }
-    Ok(Some(texts.join("\n\n")))
+    let mut tx = pool.begin_write().await?;
+    let text = show(&mut tx, &shown).await?;
+    tx.commit().await?;
+    Ok(Some(text))
 }
 
 /// The project question an owner message may be about ([`pending_project`]).
@@ -1437,13 +1636,21 @@ pub(crate) async fn note_answer(
     let Some(bound) = bind(pool, actor, conversation, reference, true).await? else {
         return Ok(());
     };
+    let (adapters, source) = match app_request(actor, conversation) {
+        Some(request) => (APP_CLIENTS.to_vec(), request),
+        None => (
+            vec![actor.source_adapter.as_str()],
+            actor.source_message_id.as_str(),
+        ),
+    };
     sqlx::query(
         "UPDATE owner_answer_obligations SET answers_question = ?
-          WHERE adapter = ? AND source_message_id = ? AND answers_question IS NULL",
+          WHERE adapter IN (SELECT value FROM json_each(?)) AND source_message_id = ?
+            AND answers_question IS NULL",
     )
     .bind(bound.question_id)
-    .bind(actor.source_adapter.as_str())
-    .bind(&actor.source_message_id)
+    .bind(serde_json::json!(adapters).to_string())
+    .bind(source)
     .execute(pool)
     .await?;
     Ok(())
