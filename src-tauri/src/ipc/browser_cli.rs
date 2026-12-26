@@ -51,6 +51,18 @@ pub enum BrowserCliRequest {
     VaultTabOrigin {
         browser_id: String,
     },
+    /// Daemon-internal: export one non-private tab's cookies and `localStorage` strictly in memory
+    /// after local OS presence on the sending machine (plan todo 15).
+    #[serde(rename_all = "camelCase")]
+    LoginHandoffExport {
+        browser_id: String,
+    },
+    /// Daemon-internal: import one verified, decrypted single-site login handoff payload into the
+    /// matching `profileId` strictly in memory and reload the tab (plan todo 15).
+    #[serde(rename_all = "camelCase")]
+    LoginHandoffImport {
+        payload: crate::browser::login_handoff::LoginHandoffPayload,
+    },
     List,
     Snapshot {
         browser_id: String,
@@ -1868,6 +1880,17 @@ pub enum BrowserCliResponse {
     TabOrigin {
         origin: String,
     },
+    /// Daemon-internal in-memory exported site state for login handoff (redacted `Debug`,
+    /// zeroized on drop).
+    #[serde(rename_all = "camelCase")]
+    LoginHandoffExported {
+        state: crate::browser::login_handoff::ExportedSiteState,
+    },
+    /// Daemon-internal post-reload inspection after importing a single-site login handoff.
+    #[serde(rename_all = "camelCase")]
+    LoginHandoffImported {
+        summary: crate::browser::login_handoff::ImportedReloadSummary,
+    },
     Opened {
         browser: BrowserSessionSummary,
         adoption: crate::browser::adoption::BrowserAdoption,
@@ -2744,7 +2767,10 @@ fn ipc_error_code_string(code: IpcErrorCode) -> String {
 fn is_daemon_internal(request: &BrowserCliRequest) -> bool {
     matches!(
         request,
-        BrowserCliRequest::VaultBrokerFill { .. } | BrowserCliRequest::VaultTabOrigin { .. }
+        BrowserCliRequest::VaultBrokerFill { .. }
+            | BrowserCliRequest::VaultTabOrigin { .. }
+            | BrowserCliRequest::LoginHandoffExport { .. }
+            | BrowserCliRequest::LoginHandoffImport { .. }
     )
 }
 
@@ -3567,6 +3593,37 @@ async fn execute_request<R: tauri::Runtime>(
         BrowserCliRequest::VaultTabOrigin { browser_id } => {
             match resolve_vault_tab_origin(manager, &browser_id) {
                 Ok(origin) => BrowserCliResponse::TabOrigin { origin },
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::LoginHandoffExport { browser_id } => {
+            match crate::ipc::browser::export_login_handoff_state_session(app, manager, &browser_id)
+                .await
+            {
+                Ok(state) => BrowserCliResponse::LoginHandoffExported { state },
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::LoginHandoffImport { payload } => {
+            match crate::ipc::browser::prepare_and_import_login_handoff_session(
+                app, manager, &payload,
+            )
+            .await
+            {
+                Ok(browser_id) => match reload_browser_session(app, manager, &browser_id).await {
+                    Ok(()) => {
+                        let summary = crate::ipc::browser::inspect_login_handoff_after_reload(
+                            app,
+                            manager,
+                            &browser_id,
+                            &payload.tab_url,
+                            payload.tab_id.clone(),
+                        )
+                        .await;
+                        BrowserCliResponse::LoginHandoffImported { summary }
+                    }
+                    Err(error) => error_response(error),
+                },
                 Err(error) => error_response(error),
             }
         }

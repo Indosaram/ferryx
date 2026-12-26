@@ -223,6 +223,13 @@ pub fn classify_cli(request: &BrowserCliRequest) -> Result<Classification, Autho
                 reason: "vault broker fill is daemon-internal",
             })
         }
+        // Daemon-internal single-site login handoff bridge. Refused for every agent/CLI caller.
+        R::LoginHandoffExport { .. } | R::LoginHandoffImport { .. } => {
+            return Err(AuthorityError::Forbidden {
+                tool: None,
+                reason: "browser login handoff is daemon-internal",
+            })
+        }
         R::List | R::TabList => Classification::new(ToolId::List, Target::Global),
         R::Identify => Classification::new(ToolId::Identify, Target::Global),
         R::Snapshot { browser_id } | R::SnapshotText { browser_id, .. } => {

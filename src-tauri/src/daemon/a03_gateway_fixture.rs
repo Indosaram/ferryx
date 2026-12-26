@@ -353,6 +353,8 @@ async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
             capabilities.push(crate::remote::server::BROWSER_REMOTE_CAPABILITY);
             // Full ticketed browser-agent WebSocket (`/api/v1/browser/agent`).
             capabilities.push(crate::remote::server::BROWSER_AGENT_CAPABILITY);
+            // One-shot single-site login handoff (`/api/v1/browser/login-handoff`).
+            capabilities.push(crate::remote::server::BROWSER_LOGIN_HANDOFF_CAPABILITY);
             #[cfg(feature = "hub")]
             if crate::hub_runtime::supervisor_available() {
                 capabilities.push(crate::remote::server::supervisor_api::SUPERVISOR_CAPABILITY);

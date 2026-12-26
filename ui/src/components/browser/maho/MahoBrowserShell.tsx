@@ -40,9 +40,18 @@ import { listen } from "@tauri-apps/api/event";
 import { copyTextToClipboard } from "../../../lib/clipboard";
 import { openBrowserExtensionPage, openSettingsSection } from "../../../lib/browserExtensions";
 import { getBrowserScroll } from "../../../lib/browserHistory";
+import {
+  formatLoginHandoffHeadline,
+  listSendLoginTargets,
+  sendBrowserLoginToMachine,
+  type LoginHandoffNoticeState,
+} from "../../../lib/browserLoginHandoff";
 import { isPrivateBrowserProfileId, PRIVATE_BROWSER_PROFILE } from "../../../lib/browserSettings";
+import { fillVaultItem, vaultMatchesForBrowser } from "../../../lib/browserVault";
 import { indexRemoteLiveTabs, listLiveTabsAcrossPairedHosts } from "../../../lib/pairedBrowserTabs";
 import {
+  buildLiveViewOffer,
+  findRemoteLiveTabForTab,
   isForeignLocalhostTab,
   PageStateThrottle,
   type LiveViewOffer,
@@ -105,7 +114,8 @@ import {
   type BrowserAgentActivity,
 } from "./MahoAgentControl";
 import { MahoBrowserSidebar } from "./MahoBrowserSidebar";
-import type { SyncedTabActions } from "./mahoTabContextMenu";
+import type { SendLoginToMachineTarget, SyncedTabActions } from "./mahoTabContextMenu";
+import { LoginHandoffResultNotice } from "../LoginHandoffResultNotice";
 import { MahoCommandBar, type MahoCommandBarMode, type MahoCommandBarTarget } from "./MahoCommandBar";
 import { MahoLibraryMode } from "./MahoLibraryMode";
 import { MahoMiniPane } from "./MahoMiniPane";
@@ -388,16 +398,24 @@ export function useMahoBrowserShell({
     ReadonlyMap<string, readonly RemoteLiveTabInfo[]>
   >(() => new Map());
   const [liveViewByTabId, setLiveViewByTabId] = useState<Readonly<Record<string, LiveViewOffer>>>({});
+  const [sendLoginTargets, setSendLoginTargets] = useState<readonly SendLoginToMachineTarget[]>([]);
+  const [loginHandoffNotice, setLoginHandoffNotice] = useState<LoginHandoffNoticeState | null>(null);
 
   const refreshRemoteLiveTabs = useCallback(() => {
     const hosts = selectHostList(remoteHostStore.getState());
     if (hosts.every((host) => !host.online || host.authStatus !== "paired" || host.grantScope !== "machine")) {
       setRemoteLiveTabsByTabId((prev) => (prev.size === 0 ? prev : new Map()));
+      setSendLoginTargets((prev) => (prev.length === 0 ? prev : []));
       return;
     }
     void listLiveTabsAcrossPairedHosts(hosts)
       .then((entries) => {
         setRemoteLiveTabsByTabId(indexRemoteLiveTabs(entries));
+      })
+      .catch(() => undefined);
+    void listSendLoginTargets(hosts)
+      .then((targets) => {
+        setSendLoginTargets(targets);
       })
       .catch(() => undefined);
   }, []);
@@ -722,6 +740,89 @@ export function useMahoBrowserShell({
       landOnMahoTab(store, browserId);
     },
     [store],
+  );
+
+  const handleSendLoginToMachine = useCallback(
+    (browserId: string, target: SendLoginToMachineTarget) => {
+      const tab = store.getState().tabs[browserId];
+      if (!tab) return;
+      if (tab.private || isPrivateBrowserProfileId(tab.profileId)) {
+        toast.error("Private browsing profiles cannot send logins to another machine");
+        return;
+      }
+      const liveBrowserId = tab.liveBrowserId ?? browserId;
+      const targetHost = target.hostId ?? target.machineId;
+      void sendBrowserLoginToMachine(liveBrowserId, targetHost).then(
+        (result) => {
+          setLoginHandoffNotice({ browserId, target, result });
+          const headline = formatLoginHandoffHeadline(target.machineName, result.outcome);
+          if (result.outcome === "works") {
+            toast.success(headline);
+          } else if (result.outcome === "refused") {
+            toast.error(headline);
+          } else {
+            toast.info(headline);
+          }
+          if (result.outcome !== "refused") {
+            refreshRemoteLiveTabs();
+          }
+        },
+        (error: unknown) => {
+          reportMahoActionFailure(`Send login to ${target.machineName}`)(error);
+        },
+      );
+    },
+    [refreshRemoteLiveTabs, store],
+  );
+
+  const handleLoginHandoffViewLive = useCallback(() => {
+    if (!loginHandoffNotice) return;
+    const { browserId, target, result } = loginHandoffNotice;
+    const tab = store.getState().tabs[browserId];
+    const matchedRemote = tab
+      ? findRemoteLiveTabForTab(tab, remoteLiveTabsByTabId, store.getState().localMachineId)
+      : null;
+    const offer: LiveViewOffer = matchedRemote && matchedRemote.machineId === target.machineId
+      ? buildLiveViewOffer(matchedRemote)!
+      : {
+          hostId: target.hostId ?? target.machineId,
+          machineId: target.machineId,
+          machineName: target.machineName,
+          remoteBrowserId: result.browserId ?? result.tabId ?? browserId,
+          owner: "desktop",
+          label: `View live on ${target.machineName}`,
+        };
+    setLoginHandoffNotice(null);
+    handleViewLiveOnMachine(browserId, offer);
+  }, [handleViewLiveOnMachine, loginHandoffNotice, remoteLiveTabsByTabId, store]);
+
+  const handleLoginHandoffSignInWithVault = useCallback(() => {
+    if (!loginHandoffNotice) return;
+    const { browserId } = loginHandoffNotice;
+    const tab = store.getState().tabs[browserId];
+    const liveBrowserId = tab?.liveBrowserId ?? browserId;
+    void vaultMatchesForBrowser(liveBrowserId)
+      .then((matches) => {
+        if (matches.length > 0) {
+          return fillVaultItem(liveBrowserId, matches[0].id).then(() => {
+            setLoginHandoffNotice(null);
+            toast.success("Filled saved login from Vault");
+          });
+        }
+        openSettingsSection("browser", "browser-passwords");
+        toast.info("No saved Vault login matched this page");
+        return undefined;
+      })
+      .catch(reportMahoActionFailure("Sign in with Vault"));
+  }, [loginHandoffNotice, store]);
+
+  const effectiveSyncedTabActions = useMemo<SyncedTabActions>(
+    () => ({
+      ...syncedTabActions,
+      sendLoginTargets: syncedTabActions?.sendLoginTargets ?? sendLoginTargets,
+      onSendLoginToMachine: syncedTabActions?.onSendLoginToMachine ?? handleSendLoginToMachine,
+    }),
+    [handleSendLoginToMachine, sendLoginTargets, syncedTabActions],
   );
 
   const handleExitLiveView = useCallback(
@@ -1094,7 +1195,7 @@ export function useMahoBrowserShell({
           localWorkspaceKeys={localWorkspaceKeys}
           remoteLiveTabsByTabId={remoteLiveTabsByTabId}
           onViewLiveOnMachine={handleViewLiveOnMachine}
-          syncedTabActions={syncedTabActions}
+          syncedTabActions={effectiveSyncedTabActions}
           agentPanelOpen={agentPanelOpen}
           onToggleAgentPanel={() => setAgentPanelOpen((open) => !open)}
           controlActivity={(
@@ -1151,7 +1252,20 @@ export function useMahoBrowserShell({
         store={store}
         active
         bannerSlot={
-          focusedBrowserId ? <MahoAgentControlledBanner activity={activity} browserId={focusedBrowserId} /> : null
+          focusedBrowserId || loginHandoffNotice ? (
+            <>
+              {focusedBrowserId ? <MahoAgentControlledBanner activity={activity} browserId={focusedBrowserId} /> : null}
+              {loginHandoffNotice && (!focusedBrowserId || loginHandoffNotice.browserId === focusedBrowserId) ? (
+                <LoginHandoffResultNotice
+                  machineName={loginHandoffNotice.target.machineName}
+                  result={loginHandoffNotice.result}
+                  onViewLiveOnMachine={handleLoginHandoffViewLive}
+                  onSignInWithVault={handleLoginHandoffSignInWithVault}
+                  onDismiss={() => setLoginHandoffNotice(null)}
+                />
+              ) : null}
+            </>
+          ) : null
         }
         rightOverlayPane={
           agentPanelOpen || miniBrowserId ? (

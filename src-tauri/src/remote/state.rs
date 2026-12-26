@@ -860,6 +860,8 @@ pub struct RemoteGatewayState {
     vault: RwLock<Option<Arc<crate::vault::VaultBrokerSlot>>>,
     /// Remote-attested approval service for vault + headless browser approvals (plan todo 13).
     remote_approvals: Arc<crate::vault::remote_approval::RemoteApprovalService>,
+    /// One-shot, sealed, signed, memory-only single-site login handoff coordinator (plan todo 15).
+    login_handoff: Arc<crate::browser::login_handoff::LoginHandoffService>,
     snapshot_cache: RwLock<Option<WorkspaceCacheEntry>>,
     snapshot_lock: tokio::sync::Mutex<()>,
     #[cfg(test)]
@@ -968,6 +970,7 @@ impl RemoteGatewayState {
     /// to a different hub than the one the owner path notified.
     pub fn set_vault_broker(&self, vault: Arc<crate::vault::VaultBrokerSlot>) {
         self.remote_approvals.set_vault_broker(Arc::clone(&vault));
+        self.login_handoff.set_vault_broker(Arc::clone(&vault));
         *self.vault.write() = Some(vault);
     }
 
@@ -975,6 +978,12 @@ impl RemoteGatewayState {
     #[must_use]
     pub fn remote_approvals(&self) -> Arc<crate::vault::remote_approval::RemoteApprovalService> {
         Arc::clone(&self.remote_approvals)
+    }
+
+    /// Single-site login handoff coordinator (plan todo 15) bound to this gateway.
+    #[must_use]
+    pub fn login_handoff(&self) -> Arc<crate::browser::login_handoff::LoginHandoffService> {
+        Arc::clone(&self.login_handoff)
     }
 
     /// Ends the agent-stamp writer after it has written everything queued, and waits for it. The
@@ -1260,6 +1269,7 @@ impl RemoteGatewayState {
             remote_approvals: Arc::new(
                 crate::vault::remote_approval::RemoteApprovalService::new(),
             ),
+            login_handoff: Arc::new(crate::browser::login_handoff::LoginHandoffService::new()),
             headless_browser: RwLock::new(None),
             browser_agent_host: RwLock::new(None),
             browser_registry: RwLock::new(None),
@@ -1306,6 +1316,7 @@ impl RemoteGatewayState {
 
     pub(crate) fn set_paired_hosts(&self, hosts: crate::paired_host::service::PairedHostService) {
         self.remote_approvals.set_paired_hosts(hosts.clone());
+        self.login_handoff.set_paired_hosts(hosts.clone());
         *self.paired_hosts.write() = Some(hosts);
     }
 
@@ -1395,6 +1406,7 @@ impl RemoteGatewayState {
                 Arc::clone(&headless),
             ),
         ));
+        self.login_handoff.set_headless_browser(Arc::clone(&headless));
         *self.headless_browser.write() = Some(headless);
     }
 

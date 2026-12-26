@@ -4,6 +4,7 @@ use std::sync::Arc;
 pub mod agent_hook;
 pub mod api_catalog;
 pub mod ask;
+pub mod browser_login;
 pub mod browser_sync;
 pub mod crash_report;
 pub mod dispatch;
@@ -43,6 +44,10 @@ pub fn run_mcp_cli(args: &[String]) -> i32 {
 }
 
 pub use billing::AccountCliError;
+pub use browser_login::{
+    parse_browser_login_cli, run_browser_login_cli, BrowserLoginCliCommand,
+    BROWSER_LOGIN_CLI_USAGE,
+};
 pub use browser_sync::{
     parse_browser_sync_cli, run_browser_sync_cli, BrowserSyncCliCommand, BROWSER_SYNC_CLI_USAGE,
 };
@@ -527,6 +532,9 @@ where
     }
     if args.get(2).is_some_and(|arg| arg == "sync") {
         return Err(browser_sync::BROWSER_SYNC_ROUTE.into());
+    }
+    if args.get(2).is_some_and(|arg| arg == "login") {
+        return Err(browser_login::BROWSER_LOGIN_ROUTE.into());
     }
     if args
         .get(2)

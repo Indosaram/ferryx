@@ -967,6 +967,7 @@ pub fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::Browser { .. } => "browser",
         DaemonRequest::BrowserAgentForward { .. } => "browserAgentForward",
         DaemonRequest::BrowserListAll { .. } => "browserListAll",
+        DaemonRequest::BrowserLoginSend { .. } => "browserLoginSend",
         DaemonRequest::BrowserRegistryGet { .. } => "browserRegistryGet",
         DaemonRequest::BrowserRegistryApply { .. } => "browserRegistryApply",
         DaemonRequest::BrowserProfileHandover { .. } => "browserProfileHandover",
@@ -1564,7 +1565,9 @@ pub fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
         // IMAP round trip with an OAuth refresh, a full-folder sync or an AI call.
         DaemonRequest::Mail { .. } | DaemonRequest::MailImportLegacy { .. } => MAIL_REQUEST_TIMEOUT,
         // Presence confirmation runs inside the broker, so this outlasts it.
-        DaemonRequest::VaultOwnerV1 { .. } => VAULT_OWNER_REQUEST_TIMEOUT,
+        DaemonRequest::VaultOwnerV1 { .. } | DaemonRequest::BrowserLoginSend { .. } => {
+            VAULT_OWNER_REQUEST_TIMEOUT
+        }
         DaemonRequest::LayoutGet {
             after_revision: Some(_),
             ..

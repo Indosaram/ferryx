@@ -10094,6 +10094,276 @@ pub async fn load_browser_state_session<R: tauri::Runtime>(
     Ok(())
 }
 
+/// Exports one desktop tab's cookies and `localStorage` strictly in memory for single-site login
+/// handoff (zero files written to disk). Refuses private profiles.
+pub async fn export_login_handoff_state_session<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &BrowserManager,
+    browser_id: &str,
+) -> Result<crate::browser::login_handoff::ExportedSiteState, IpcError> {
+    let state = manager.get_state(browser_id)?;
+    if state.profile_id.is_private() {
+        return Err(IpcError::new(
+            IpcErrorCode::from_code_str(
+                crate::browser::login_handoff::LOGIN_HANDOFF_PRIVATE_REFUSED,
+            ),
+            "private browsing profiles are refused for login handoff",
+        ));
+    }
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    let engine_cookies = if crate::browser::agent::page::is_engine_tab(browser_id) {
+        Some(crate::browser::agent::cef_backend::cookies(browser_id, &[]).await?)
+    } else {
+        None
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    let engine_cookies: Option<Vec<cookie::Cookie<'static>>> = None;
+    let raw_cookies = match engine_cookies {
+        Some(cookies) => cookies,
+        None => {
+            let webview = app
+                .get_webview(&state.webview_label)
+                .ok_or_else(|| BrowserError::WebviewNotFound(state.webview_label.clone()))?;
+            crate::ipc::run_blocking(move || {
+                webview.cookies().map_err(|e| {
+                    IpcError::new(
+                        IpcErrorCode::InternalError,
+                        format!("failed to read cookies from webview: {e}"),
+                    )
+                })
+            })
+            .await?
+        }
+    };
+    let cookies = raw_cookies
+        .into_iter()
+        .map(|c| crate::browser::state_cookies::PersistedCookie::from_cookie(&c))
+        .collect::<Vec<_>>();
+
+    let raw_storage = crate::browser::agent::page::eval(
+        app,
+        manager,
+        browser_id,
+        crate::browser::login_handoff::LOCAL_STORAGE_ONLY_DUMP_SCRIPT.to_string(),
+    )
+    .await
+    .ok();
+    let local_storage = raw_storage
+        .as_deref()
+        .and_then(|raw| {
+            crate::browser::login_handoff::parse_origin_local_storage_dump(raw, &state.url)
+        })
+        .into_iter()
+        .collect();
+
+    Ok(crate::browser::login_handoff::ExportedSiteState {
+        browser_id: state.browser_id,
+        tab_id: None,
+        profile_id: state.profile_id.as_str().to_string(),
+        url: state.url,
+        cookies,
+        local_storage,
+    })
+}
+
+/// Imports a verified, decrypted single-site login handoff payload into a desktop tab in the
+/// exact matching `profileId`, strictly in memory (zero files written to disk).
+pub async fn prepare_and_import_login_handoff_session<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &Arc<BrowserManager>,
+    payload: &crate::browser::login_handoff::LoginHandoffPayload,
+) -> Result<String, IpcError> {
+    if crate::browser::login_handoff::is_private_profile_id(&payload.profile_id) {
+        return Err(IpcError::new(
+            IpcErrorCode::from_code_str(
+                crate::browser::login_handoff::LOGIN_HANDOFF_PRIVATE_REFUSED,
+            ),
+            "private browsing profiles are refused for login handoff",
+        ));
+    }
+
+    let existing_id = manager
+        .list_sessions()
+        .into_iter()
+        .find(|session| {
+            session.profile_id.as_str() == payload.profile_id
+                && !session.profile_id.is_private()
+                && (payload.tab_id.as_deref() == Some(session.browser_id.as_str())
+                    || crate::browser::login_handoff::extract_registrable_domain_from_url(
+                        &session.url,
+                    )
+                    .is_ok_and(|reg| reg == payload.registrable_domain))
+        })
+        .map(|session| session.browser_id);
+
+    let browser_id = match existing_id {
+        Some(id) => id,
+        None => {
+            let profile = crate::browser::model::BrowserProfileId::from_id(&payload.profile_id)
+                .filter(|p| !p.is_private())
+                .ok_or_else(|| {
+                    IpcError::new(
+                        IpcErrorCode::from_code_str(
+                            crate::browser::login_handoff::LOGIN_HANDOFF_PRIVATE_REFUSED,
+                        ),
+                        "invalid or private profile for login handoff",
+                    )
+                })?;
+            let created = create_browser_session(
+                app,
+                manager,
+                CreateBrowserRequest {
+                    browser_id: None,
+                    workspace_id: None,
+                    worktree_path: None,
+                    url: payload.tab_url.clone(),
+                    profile: Some(profile),
+                    zoom_factor: None,
+                    bounds: None,
+                    visible: Some(false),
+                },
+            )
+            .await?;
+            created.browser_id
+        }
+    };
+
+    let state = manager.get_state(&browser_id)?;
+    if state.profile_id.is_private() {
+        return Err(IpcError::new(
+            IpcErrorCode::from_code_str(
+                crate::browser::login_handoff::LOGIN_HANDOFF_PRIVATE_REFUSED,
+            ),
+            "private browsing profiles are refused for login handoff",
+        ));
+    }
+
+    let engine_tab = crate::browser::agent::page::is_engine_tab(&browser_id);
+    if engine_tab {
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        for cookie in &payload.cookies {
+            crate::browser::agent::cef_backend::set_cookie(&browser_id, cookie, &payload.tab_url)
+                .await?;
+        }
+    } else {
+        let webview = app
+            .get_webview(&state.webview_label)
+            .ok_or_else(|| BrowserError::WebviewNotFound(state.webview_label.clone()))?;
+        for persisted in &payload.cookies {
+            let cookie = persisted.to_cookie_for_url(&payload.tab_url).map_err(|e| {
+                IpcError::new(
+                    IpcErrorCode::InternalError,
+                    format!("invalid cookie in login handoff: {e}"),
+                )
+            })?;
+            webview.set_cookie(cookie).map_err(|e| {
+                IpcError::new(
+                    IpcErrorCode::InternalError,
+                    format!("failed to set cookie in webview: {e}"),
+                )
+            })?;
+        }
+    }
+
+    if !payload.local_storage.is_empty() {
+        if !same_web_origin(&state.url, &payload.tab_url) {
+            navigate_browser_session(app, manager, &browser_id, &payload.tab_url).await?;
+        }
+        let current_url = manager
+            .get_state(&browser_id)
+            .map(|s| s.url)
+            .unwrap_or_else(|_| payload.tab_url.clone());
+        if let Some(script) = crate::browser::login_handoff::build_local_storage_import_script(
+            &payload.local_storage,
+            &current_url,
+        ) {
+            if engine_tab {
+                let _ = crate::browser::agent::page::eval(
+                    app,
+                    manager,
+                    &browser_id,
+                    script.as_str().to_string(),
+                )
+                .await;
+            } else if let Some(webview) = app.get_webview(&state.webview_label) {
+                let _ = eval_webview(webview, script.as_str().to_string()).await;
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if engine_tab {
+        let _ = crate::browser::agent::cdp_automation::network_list(&browser_id, Some(1), true)
+            .await;
+    }
+
+    Ok(browser_id)
+}
+
+/// Inspects a desktop tab after reload to classify whether the handed-off login worked, was
+/// refused, or remained unknown without capturing page text or secrets.
+pub async fn inspect_login_handoff_after_reload<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &BrowserManager,
+    browser_id: &str,
+    initial_url: &str,
+    tab_id: Option<String>,
+) -> crate::browser::login_handoff::ImportedReloadSummary {
+    let engine_tab = crate::browser::agent::page::is_engine_tab(browser_id);
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    let status_code = if engine_tab {
+        crate::browser::agent::cdp_automation::network_list(browser_id, Some(32), false)
+            .await
+            .ok()
+            .and_then(|listing| {
+                listing
+                    .entries
+                    .into_iter()
+                    .rev()
+                    .find(|entry| {
+                        entry.resource_type.as_deref() == Some("Document")
+                            && entry.status.is_some()
+                    })
+                    .and_then(|entry| entry.status)
+            })
+    } else {
+        None
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    let status_code: Option<u16> = {
+        let _ = engine_tab;
+        None
+    };
+
+    let inspect_raw = crate::browser::agent::page::eval(
+        app,
+        manager,
+        browser_id,
+        crate::browser::login_handoff::POST_RELOAD_INSPECT_SCRIPT.to_string(),
+    )
+    .await
+    .ok();
+    let fallback_url = manager
+        .get_state(browser_id)
+        .map(|s| s.url)
+        .unwrap_or_else(|_| initial_url.to_string());
+    let (final_url, has_password_field_after_reload) = inspect_raw
+        .as_deref()
+        .and_then(crate::browser::login_handoff::parse_post_reload_inspection)
+        .unwrap_or((fallback_url, false));
+
+    crate::browser::login_handoff::ImportedReloadSummary {
+        browser_id: Some(browser_id.to_string()),
+        tab_id,
+        inspection: crate::browser::login_handoff::ReloadInspection {
+            initial_url: initial_url.to_string(),
+            final_url,
+            status_code,
+            has_password_field_after_reload,
+        },
+    }
+}
+
 /// True when both URLs parse and share a tuple (scheme, host, port) origin. Opaque origins
 /// (about:blank, data:, malformed URLs) never match.
 pub(crate) fn same_web_origin(a: &str, b: &str) -> bool {

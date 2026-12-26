@@ -1,5 +1,6 @@
 import { toast } from "sonner";
 import { requestBrowserAgentAction, type BrowserAgentAttachment } from "../../../lib/browserAgentAttach";
+import { isPrivateBrowserProfileId } from "../../../lib/browserSettings";
 import { copyTextToClipboard } from "../../../lib/clipboard";
 import { openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from "../../../lib/contextMenu";
 import type { LiveViewOffer } from "../../../lib/syncedTabBehavior";
@@ -107,7 +108,8 @@ export function buildMahoTabContextMenuItems(
   if (liveViewOffer && onViewLive) {
     items.push({ kind: "item", id: "view-live-on-machine", label: liveViewOffer.label });
   }
-  if (onSendLogin && sendLoginTargets.length > 0 && hasUrl && !tab.private) {
+  const isPrivateTab = Boolean(tab.private || isPrivateBrowserProfileId(tab.profileId));
+  if (onSendLogin && sendLoginTargets.length > 0 && hasUrl && !isPrivateTab) {
     for (const target of sendLoginTargets) {
       items.push({
         kind: "item",

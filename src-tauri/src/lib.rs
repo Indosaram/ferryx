@@ -3287,6 +3287,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         crate::ipc::browser_vault::cmd_browser_vault_fill,
         crate::ipc::browser_vault::cmd_browser_vault_save_pending,
         crate::ipc::browser_vault::cmd_browser_vault_dismiss_pending,
+        crate::ipc::browser_login::cmd_browser_login_send,
         crate::ipc::vault_mcp::cmd_vault_mcp_list,
         crate::ipc::vault_mcp::cmd_vault_mcp_set,
         crate::ipc::vault_owner::cmd_vault_owner_op,

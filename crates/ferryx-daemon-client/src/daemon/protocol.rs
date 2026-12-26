@@ -1763,6 +1763,14 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         controller_auth: Option<DaemonBrowserControllerAuth>,
     },
+    /// Exports one tab's cookies and localStorage for its registrable domain only (in memory,
+    /// after local OS presence on this machine), seals to `target_host`'s vault X25519 key, signs
+    /// with this machine's vault Ed25519 key, and sends directly over the paired-host channel.
+    #[serde(rename_all = "camelCase")]
+    BrowserLoginSend {
+        browser_id: String,
+        target_host: String,
+    },
     /// Reads the daemon-owned browser registry snapshot (`<data>/browser/registry.sqlite`).
     /// Gated by [`BROWSER_REGISTRY_CAPABILITY`].
     #[serde(rename_all = "camelCase")]
@@ -2480,6 +2488,11 @@ pub enum DaemonResponse {
         tabs: serde_json::Value,
         #[serde(default)]
         hosts: serde_json::Value,
+    },
+    /// Answer to `BrowserLoginSend`: serialized `LoginHandoffResult` (`works` | `refused` | `unknown`).
+    #[serde(rename_all = "camelCase")]
+    BrowserLoginSendOk {
+        result: serde_json::Value,
     },
     /// Snapshot returned by `BrowserRegistryGet`.
     #[serde(rename_all = "camelCase")]

@@ -181,6 +181,16 @@ pub(crate) fn removed_device_ids_in_links(home: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Resolves the enrolled vault device id recorded for paired `host_id` (if not removed).
+pub(crate) async fn host_vault_device_id(home: &Path, host_id: &str) -> Option<String> {
+    let links = load_links_async(home).await;
+    links
+        .hosts
+        .get(host_id)
+        .filter(|link| !link.removed && !link.host_device_id.trim().is_empty())
+        .map(|link| link.host_device_id.clone())
+}
+
 /// Starts the coordinator for this daemon generation. A predecessor's loop stops doing work as
 /// soon as its broker is drained, because every round starts by asking for a live broker.
 pub fn spawn(vault: Arc<VaultBrokerSlot>, paired_hosts: PairedHostService) {

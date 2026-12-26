@@ -26,6 +26,9 @@ pub use ferryx_browser::browser::library;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
 pub mod linux;
 pub use ferryx_browser::browser::load_error;
+pub mod login_handoff;
+#[cfg(test)]
+mod login_handoff_tests;
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 pub mod macos_dialogs;
 pub use ferryx_browser::browser::manager;

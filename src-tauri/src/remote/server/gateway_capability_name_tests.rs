@@ -136,3 +136,15 @@ fn remote_approval_capability_is_advertised_only_for_machine_control() {
     assert!(!gateway_capability_names(true, false, false, true, true, true).contains(&cap));
     assert!(!gateway_capability_names(false, true, true, true, true, true).contains(&cap));
 }
+
+#[test]
+fn browser_login_handoff_capability_is_advertised_only_for_machine_control() {
+    let cap = crate::remote::server::BROWSER_LOGIN_HANDOFF_CAPABILITY;
+    assert_eq!(cap, "browserLoginHandoffV1");
+    let machine_control = gateway_capability_names(true, true, true, false, false, false);
+    assert!(machine_control.contains(&cap));
+    assert!(!gateway_capability_names(true, true, false, true, true, true).contains(&cap));
+    assert!(!gateway_capability_names(true, false, true, true, true, true).contains(&cap));
+    assert!(!gateway_capability_names(true, false, false, true, true, true).contains(&cap));
+    assert!(!gateway_capability_names(false, true, true, true, true, true).contains(&cap));
+}

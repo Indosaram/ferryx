@@ -850,6 +850,12 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         .route("/api/v1/browser/command", post(browser_command))
         .route("/api/v1/browser/identify", get(identify_browser_session))
         .route(
+            "/api/v1/browser/login-handoff",
+            post(browser_login_handoff).layer(axum::extract::DefaultBodyLimit::max(
+                crate::browser::login_handoff::LOGIN_HANDOFF_MAX_BODY_BYTES,
+            )),
+        )
+        .route(
             "/api/v1/browser/agent",
             get(super::browser_agent_ws::ws_browser_agent_handler),
         )

@@ -2,8 +2,8 @@
 
 use super::*;
 pub use ferryx_daemon_client::remote::server::browser_routes::{
-    BROWSER_AGENT_CAPABILITY, BROWSER_AGENT_SOCKET_TARGET, BROWSER_REMOTE_CAPABILITY,
-    OPERATION_OUTCOME_UNKNOWN,
+    BROWSER_AGENT_CAPABILITY, BROWSER_AGENT_SOCKET_TARGET, BROWSER_LOGIN_HANDOFF_CAPABILITY,
+    BROWSER_REMOTE_CAPABILITY, LOGIN_HANDOFF_ROUTE, OPERATION_OUTCOME_UNKNOWN,
 };
 
 #[derive(Debug, Deserialize)]
@@ -1187,5 +1187,50 @@ pub(super) async fn run_browser_ws_session(
         .is_err()
     {
         writer_task.abort();
+    }
+}
+
+/// `POST /api/v1/browser/login-handoff`: receives one sealed, signed, single-use, 60-second
+/// single-site login handoff bundle directly from a paired Machine + Control peer.
+/// View-only devices and phone/mirror devices are refused with 403 `LOGIN_HANDOFF_FORBIDDEN_TRANSPORT`.
+/// Never caches (`Cache-Control: no-store`) and never writes bundle/cookies/storage to disk.
+pub(super) async fn browser_login_handoff(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, Refusal> {
+    let device = authenticate_machine_request_async(&state, &headers)
+        .await
+        .map_err(Refusal)?;
+    if device.access_scope != DeviceAccessScope::Machine
+        || device.permission != DevicePermission::Control
+    {
+        return Err(Refusal::from(machine_error(
+            StatusCode::FORBIDDEN,
+            crate::browser::login_handoff::LOGIN_HANDOFF_FORBIDDEN_TRANSPORT,
+        )));
+    }
+    let bundle: crate::browser::login_handoff::LoginHandoffBundle =
+        crate::remote::machine_protocol::decode_json(
+            &body,
+            crate::browser::login_handoff::LOGIN_HANDOFF_MAX_BODY_BYTES,
+        )
+        .map_err(|_| {
+            Refusal::from(machine_error(
+                StatusCode::BAD_REQUEST,
+                crate::browser::login_handoff::LOGIN_HANDOFF_INVALID_REQUEST,
+            ))
+        })?;
+    match state.login_handoff().receive_bundle(bundle).await {
+        Ok(result) => Ok((
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(result),
+        )
+            .into_response()),
+        Err(error) => Err(Refusal::from(machine_error(
+            error.http_status(),
+            error.code(),
+        ))),
     }
 }

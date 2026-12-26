@@ -151,6 +151,8 @@ pub(super) fn gateway_capability_names(
         capabilities.push(BROWSER_REMOTE_CAPABILITY);
         // Full ticketed browser-agent WebSocket (`/api/v1/browser/agent`), Machine + Control only.
         capabilities.push(BROWSER_AGENT_CAPABILITY);
+        // One-shot sealed/signed single-site login handoff (`/api/v1/browser/login-handoff`), Machine + Control only.
+        capabilities.push(BROWSER_LOGIN_HANDOFF_CAPABILITY);
         #[cfg(feature = "hub")]
         if supervisor {
             capabilities.push(supervisor_api::SUPERVISOR_CAPABILITY);

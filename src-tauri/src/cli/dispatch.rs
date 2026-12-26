@@ -8,11 +8,12 @@
 
 use super::{
     host_ref, parse_browser_adapter_cli_with_host, parse_browser_cli,
-    parse_browser_controllers_cli, parse_browser_driver_cli, parse_browser_sync_cli,
-    parse_direct_trust_cli, parse_handover_from, parse_launch_mode, parse_open_cli, parse_pair_cli,
-    parse_remote_cli, print_browser_cli_error, run_browser_adapter_cli_with_host, run_browser_cli,
-    run_browser_cli_on_daemon, run_browser_cli_on_host, run_browser_controllers_cli,
-    run_browser_driver_on_host, run_browser_sync_cli, run_daemon_crash_supervisor,
+    parse_browser_controllers_cli, parse_browser_driver_cli, parse_browser_login_cli,
+    parse_browser_sync_cli, parse_direct_trust_cli, parse_handover_from, parse_launch_mode,
+    parse_open_cli, parse_pair_cli, parse_remote_cli, print_browser_cli_error,
+    run_browser_adapter_cli_with_host, run_browser_cli, run_browser_cli_on_daemon,
+    run_browser_cli_on_host, run_browser_controllers_cli, run_browser_driver_on_host,
+    run_browser_login_cli, run_browser_sync_cli, run_daemon_crash_supervisor,
     run_daemon_headless, run_daemon_supervisor, run_direct_trust_cli, run_open_cli,
     run_pair_list_cli, run_rd_bridge_cli, run_remote_cli, LaunchMode,
 };
@@ -178,7 +179,9 @@ fn run_browser(args: &[String]) -> i32 {
                 .and_then(|command| run_browser_cli_on_host(&host, command)),
         });
     }
-    let outcome = if let Some(parsed) = parse_browser_sync_cli(args) {
+    let outcome = if let Some(parsed) = parse_browser_login_cli(args) {
+        parsed.and_then(run_browser_login_cli)
+    } else if let Some(parsed) = parse_browser_sync_cli(args) {
         parsed.and_then(run_browser_sync_cli)
     } else if let Some(parsed) = parse_browser_controllers_cli(args) {
         parsed.and_then(run_browser_controllers_cli)

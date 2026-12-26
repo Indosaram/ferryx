@@ -21,6 +21,8 @@ pub mod browser_import;
 #[cfg(feature = "desktop")]
 pub mod browser_library;
 #[cfg(feature = "desktop")]
+pub mod browser_login;
+#[cfg(feature = "desktop")]
 pub mod browser_osr;
 #[cfg(feature = "desktop")]
 pub mod browser_registry;

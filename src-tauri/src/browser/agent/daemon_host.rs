@@ -131,10 +131,14 @@ impl DaemonBrowserAgentHost {
 
             // Daemon-internal desktop-GUI-only requests: never served on the daemon endpoint.
             BrowserCliRequest::VaultBrokerFill { .. }
-            | BrowserCliRequest::VaultTabOrigin { .. } => error_to_cli_response(IpcError::new(
-                IpcErrorCode::Custom(super::protocol::BROWSER_FORBIDDEN.into()),
-                "vault broker fill is desktop-GUI-internal",
-            )),
+            | BrowserCliRequest::VaultTabOrigin { .. }
+            | BrowserCliRequest::LoginHandoffExport { .. }
+            | BrowserCliRequest::LoginHandoffImport { .. } => {
+                error_to_cli_response(IpcError::new(
+                    IpcErrorCode::Custom(super::protocol::BROWSER_FORBIDDEN.into()),
+                    "daemon-internal browser bridge request is desktop-GUI-only",
+                ))
+            }
 
             BrowserCliRequest::List | BrowserCliRequest::TabList => BrowserCliResponse::List {
                 sessions: self.manager().list_sessions(),

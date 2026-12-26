@@ -3627,6 +3627,30 @@ impl DaemonServer {
                     ))
                     .await
                 }
+                Ok(DaemonRequest::BrowserLoginSend {
+                    browser_id,
+                    target_host,
+                }) => {
+                    match Box::pin(
+                        self.remote_state
+                            .login_handoff()
+                            .send_login(&browser_id, &target_host),
+                    )
+                    .await
+                    {
+                        Ok(result) => match serde_json::to_value(&result) {
+                            Ok(result) => DaemonResponse::BrowserLoginSendOk { result },
+                            Err(error) => daemon_error(format!(
+                                "failed to serialize login handoff result: {error}"
+                            )),
+                        },
+                        Err(error) => DaemonResponse::Error {
+                            message: error.to_string(),
+                            code: Some(error.code().to_owned()),
+                            details: None,
+                        },
+                    }
+                }
                 Ok(DaemonRequest::BrowserRegistryGet { since }) => {
                     match Box::pin(self.browser_registry.get(since)).await {
                         Ok(snapshot) => DaemonResponse::BrowserRegistryGetOk { snapshot },
