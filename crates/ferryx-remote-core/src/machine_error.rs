@@ -52,3 +52,11 @@ pub struct MachineError {
 pub struct ErrorEnvelope {
     pub error: MachineError,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Platform {
+    Linux,
+    Macos,
+    Windows,
+}
