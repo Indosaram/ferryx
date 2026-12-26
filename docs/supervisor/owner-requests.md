@@ -73,12 +73,16 @@ out again; an edit or a message only one person sees is no post.
   nothing compares texts later. A question shown again has a second post, and a reply to either
   answers it. A list of the same projects without the question's id is no question.
 - A bare number or name is for the question the newest post shows, if it shows one.
-- A reply to a question that was answered goes to the question its answer led to (the host of a
-  project) only when the text is an option of that one and none of the first. Any other text is an
-  ordinary message.
+- A reply answers only a question its target shows. While the question an answer led to (the host
+  of a project) is open, a reply to the answered one is an ordinary message.
 - `owner_answer_obligations.answers_question` notes what a message was for before its turn runs. A
   notice that asks the owner to send the message again shows that question again, so the number he
-  sends next answers it.
+  sends next answers it. So do the replies to "stop everything" and "resume" and every answer the
+  hub gives itself while a stop is in force.
+- A supervisor chat turn stopped after it listed a question's options keeps its partial reply, and
+  the hub adds the question with its id.
+- A turn's status line is no post. A message whose send had no known outcome counts from when it was
+  sent, also when it is found in the chat later.
 - Posts that show a question are kept; the others go with the other ledgers (`retention.rs`), but
   not while a question asked before them in that chat is open.
 
