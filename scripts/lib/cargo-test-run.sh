@@ -25,13 +25,24 @@ find_nextest() {
 }
 
 # Split arguments before and after `--` so both nextest and cargo-test fallback forward them cleanly.
+# `--partition <spec>` (e.g. `hash:1/4`) is forwarded natively to cargo-nextest; under the
+# cargo-test fallback, shard 1 runs the full crate and shards >1 exit 0 so no test is dropped.
 before=()
+before_fallback=()
 after=()
 seen_sep=0
 has_config=0
 has_no_fail_fast=0
 has_no_tests=0
+partition_spec=""
+expect_partition=0
 for arg in "$@"; do
+  if [ "$expect_partition" -eq 1 ]; then
+    partition_spec="$arg"
+    before+=("$arg")
+    expect_partition=0
+    continue
+  fi
   if [ "$seen_sep" -eq 0 ] && [ "$arg" = "--" ]; then
     seen_sep=1
     continue
@@ -41,8 +52,19 @@ for arg in "$@"; do
       --config-file|--config-file=*) has_config=1 ;;
       --no-fail-fast) has_no_fail_fast=1 ;;
       --no-tests|--no-tests=*) has_no_tests=1 ;;
+      --partition)
+        expect_partition=1
+        before+=("$arg")
+        continue
+        ;;
+      --partition=*)
+        partition_spec="${arg#--partition=}"
+        before+=("$arg")
+        continue
+        ;;
     esac
     before+=("$arg")
+    before_fallback+=("$arg")
   else
     after+=("$arg")
   fi
@@ -74,12 +96,21 @@ if [ "${FERRYX_NO_NEXTEST:-0}" != "1" ] && nextest_bin=$(find_nextest); then
   exec "${cmd[@]}"
 fi
 
+if [ -n "$partition_spec" ]; then
+  shard_idx="${partition_spec#*:}"
+  shard_idx="${shard_idx%%/*}"
+  if [ -n "$shard_idx" ] && [ "$shard_idx" != "1" ]; then
+    echo "cargo-test-run: nextest unavailable; shard ${partition_spec} covered by shard 1" >&2
+    exit 0
+  fi
+fi
+
 cmd=(cargo test)
 if [ "$has_no_fail_fast" -eq 0 ]; then
   cmd+=(--no-fail-fast)
 fi
-if [ "${#before[@]}" -gt 0 ]; then
-  cmd+=("${before[@]}")
+if [ "${#before_fallback[@]}" -gt 0 ]; then
+  cmd+=("${before_fallback[@]}")
 fi
 cmd+=(-- --test-threads=1)
 if [ "${#after[@]}" -gt 0 ]; then

@@ -57,12 +57,13 @@ const CRATE_ALSO = { "crates/ferryx-rd/Cargo.toml": "bash scripts/lib/cargo-test
 // machine without PipeWire still runs the other tests, and the mic tests fail there by name.
 const CRATE_UNDER = { "crates/ferryx-rd/Cargo.toml": "$(command -v wireplumber >/dev/null && echo bash crates/ferryx-rd/ferryx-rd-host/tests/support/with-pipewire.sh) " };
 
-function crateCommand(manifest) {
+function crateCommand(manifest, extra = "") {
   const lock = manifest.replace(/Cargo\.toml$/, "Cargo.lock");
   // The features src-tauri builds the crate with: tests behind one would silently not exist.
   // Workspace members share root Cargo.lock (--locked); excluded standalone sub-workspaces use
   // their own Cargo.lock when present. cargo-test-run.sh runs cargo-nextest across all cores.
-  const test = `f=$(bun scripts/lib/crate-features.mjs ${manifest}) && ${CRATE_UNDER[manifest] ?? ""}bash scripts/lib/cargo-test-run.sh $({ [ -f ${lock} ] || { [ -f Cargo.lock ] && ! grep -q '^\\[workspace\\]' ${manifest}; }; } && echo --locked) --manifest-path ${manifest} $f`;
+  const extraFlag = extra ? ` ${extra}` : "";
+  const test = `f=$(bun scripts/lib/crate-features.mjs ${manifest}) && ${CRATE_UNDER[manifest] ?? ""}bash scripts/lib/cargo-test-run.sh $({ [ -f ${lock} ] || { [ -f Cargo.lock ] && ! grep -q '^\\[workspace\\]' ${manifest}; }; } && echo --locked) --manifest-path ${manifest}${extraFlag} $f`;
   return CRATE_ALSO[manifest] ? `${test} && ${CRATE_ALSO[manifest]}` : test;
 }
 
@@ -100,13 +101,22 @@ export const KNOWN_FAILURES = [
 
 const knownFailure = (known, os, test, machine) => known.find(k => k.test === test && k.os === os && String(machine).startsWith(k.machine ?? ""));
 
-export function jobList({ os, shards, crates, gha, integration = 8, uiShards = 4 }) {
+export function jobList({ os, shards, crates, gha, integration = 8, uiShards = 4, hubShards = 4 }) {
   const command = (id, cmd, group = id) => ({ id, group, kind: "cmd", cmd });
   const itests = Array.from({ length: integration }, (_, i) => command(`itest-${i}`, `bun scripts/test-fleet/shard.mjs integration --index ${i} --of ${integration}`, "integration"));
   const uiTests = Array.from({ length: uiShards }, (_, i) => command(`ui-test-${i}`, `bun run --cwd ui test -- --shard=${i + 1}/${uiShards}`, "ui"));
+  const crateJobs = crates.filter(m => !NOT_ON_LINUX[m]).flatMap(m => {
+    const name = m.split("/").at(-2);
+    if (name === "ferryx-hub" && hubShards > 1) {
+      return Array.from({ length: hubShards }, (_, i) =>
+        command(`ferryx-hub-${i}`, crateCommand(m, `--partition hash:${i + 1}/${hubShards}`), "crates"),
+      );
+    }
+    return [command(name, crateCommand(m), "crates")];
+  });
   const linux = os !== "linux" ? [] : [
     command("clippy", GATE.clippy), command("check", GATE.check),
-    ...crates.filter(m => !NOT_ON_LINUX[m]).map(m => command(m.split("/").at(-2), crateCommand(m), "crates")),
+    ...crateJobs,
     command("bins", GATE.bins),
     command("fmt", GATE.fmt),
     command("ui-build", GATE.ui, "ui"),
@@ -135,7 +145,7 @@ export function select(jobs, only) {
 // into one run up to PACK_SECONDS; a job that has no figure yet counts as 300 s.
 export const SECONDS = {
   "ferryx-foundation": 21, "ferryx-remote-chat": 29, "ferryx-cloud-host": 44, "ferryx-vault": 171,
-  "ferryx-hub": 420, "ferryx-rd": 320, "ferryx-core": 18, "fmt": 18, "policy": 5,
+  "ferryx-hub": 420, "ferryx-hub-0": 260, "ferryx-hub-1": 260, "ferryx-hub-2": 260, "ferryx-hub-3": 260, "ferryx-rd": 320, "ferryx-core": 18, "fmt": 18, "policy": 5,
   "browser-engine-protocol": 9, "ferryx-agent-control-proto": 134, "ferryx-agent-detect": 32,
   "ferryx-attach-core": 18, "ferryx-browser": 114, "ferryx-browser-import": 55, "ferryx-calendar": 39,
   "ferryx-daemon-client": 360, "ferryx-daemon-protocol": 114, "ferryx-host": 231, "ferryx-mail": 224,
@@ -161,7 +171,7 @@ const PACK_SECONDS = 900;
 // and non-Rust jobs stay on the fast-boot path in farm-test.yml.
 function pack(queue, seconds) {
   const [head] = queue;
-  const alone = j => j.attempts || j.group === "integration" || j.group === "ui" || j.group === "fmt" || j.group === "policy";
+  const alone = j => j.attempts || j.group === "integration" || j.group === "ui" || j.group === "fmt" || j.group === "policy" || j.id.startsWith("ferryx-hub-");
   if (!head || !seconds || alone(head)) return queue.slice(0, 1);
   const cost = j => seconds[j.id] ?? 300;
   let total = cost(head);
@@ -794,11 +804,11 @@ function report(table, dir) {
 
 const USAGE = `usage: fleet.mjs [--ref REV] [--os linux|darwin|windows] [--only job,...] [--gha 8] [--hosts 1]
   [--sandboxes e2b,daytona,daytona-alt,freestyle|none] [--xeno 0] [--deadline SEC] [--hedge SEC] [--shards 24]
-  [--integration-jobs 8] [--ui-shards 4] [--batch 2] [--host-jobs 3] [--host-shards 8] [--ttl 1800] [--workflow-ref main]
+  [--integration-jobs 8] [--ui-shards 4] [--hub-shards 4] [--batch 2] [--host-jobs 3] [--host-shards 8] [--ttl 1800] [--workflow-ref main]
   fleet.mjs verdict RUN_DIR`;
 
 // The smallest value of each numeric option.
-const MINIMUM = { gha: 0, hosts: 0, xeno: 0, shards: 1, "integration-jobs": 1, "ui-shards": 1, batch: 1, "host-jobs": 1, "host-shards": 1, ttl: 60, deadline: 1, hedge: 1 };
+const MINIMUM = { gha: 0, hosts: 0, xeno: 0, shards: 1, "integration-jobs": 1, "ui-shards": 1, "hub-shards": 1, batch: 1, "host-jobs": 1, "host-shards": 1, ttl: 60, deadline: 1, hedge: 1 };
 
 function badUsage(why) {
   console.error(`fleet: ${why}\n${USAGE}`);
@@ -820,7 +830,7 @@ async function main() {
     return Bun.write(args[1], res);
   }
   if (mode === "--help" || mode === "-h") return console.log(USAGE);
-  const o = { ref: "HEAD", os: "linux", only: "", gha: 8, hosts: -1, xeno: 0, sandboxes: "e2b,daytona,daytona-alt,freestyle", shards: 24, "integration-jobs": 8, "ui-shards": 4, batch: 2, "host-jobs": 3, "host-shards": 8, ttl: 1800, deadline: 0, hedge: 0, "workflow-ref": "main" };
+  const o = { ref: "HEAD", os: "linux", only: "", gha: 8, hosts: -1, xeno: 0, sandboxes: "e2b,daytona,daytona-alt,freestyle", shards: 24, "integration-jobs": 8, "ui-shards": 4, "hub-shards": 4, batch: 2, "host-jobs": 3, "host-shards": 8, ttl: 1800, deadline: 0, hedge: 0, "workflow-ref": "main" };
   const a = process.argv.slice(2);
   for (let i = 0; i < a.length; i += 2) {
     const k = a[i].replace(/^--/, "");
@@ -844,7 +854,7 @@ async function main() {
   const blobs = new Map();
   for (const f of (await sh(["git", "grep", "-lE", "#\\[(tokio::)?test", sha, "--", "crates"], false)).split("\n")) blobs.set(f.slice(sha.length + 1), "#[test]");
   const crates = testedCrates(tree, f => blobs.get(f) ?? "");
-  const jobs = select(jobList({ os: o.os, shards: o.shards, crates, gha: o.gha > 0, integration: o["integration-jobs"], uiShards: o["ui-shards"] }), o.only);
+  const jobs = select(jobList({ os: o.os, shards: o.shards, crates, gha: o.gha > 0, integration: o["integration-jobs"], uiShards: o["ui-shards"], hubShards: o["hub-shards"] }), o.only);
   const tag = `fleet-${Date.now().toString(36)}`, dir = join(homedir(), ".cache/test-fleet", tag);
   mkdirSync(join(dir, "results"), { recursive: true });
   const ctx = { sha, os: o.os, shards: o.shards, dir, tag, ttl: o.ttl, deadline: o.deadline, workflowRef: o["workflow-ref"], seq: 0, boxes: new Map(), leftovers: [], sandboxRuns: new Set(), procs: new Set(), signals: new EventEmitter() };

@@ -57,3 +57,40 @@ test.skipIf(process.platform === "win32")("cargo-test-run falls back cleanly to 
     }
   }
 });
+
+test.skipIf(process.platform === "win32")("cargo-test-run forwards --partition to nextest and handles fallback shards safely", () => {
+  const f1 = makeStubEnv({ withNextest: true });
+  try {
+    const r = Bun.spawnSync(
+      ["bash", SCRIPT, "--locked", "--manifest-path", "crates/ferryx-hub/Cargo.toml", "--partition", "hash:2/4"],
+      { env: { PATH: `${f1.bin}:/usr/bin:/bin`, HOME: f1.home } },
+    );
+    expect(r.exitCode).toBe(0);
+    expect(readFileSync(f1.log, "utf8").trim()).toBe(
+      `nextest run --config-file ${join(REPO_ROOT, ".config/nextest.toml")} --no-fail-fast --no-tests=pass --locked --manifest-path crates/ferryx-hub/Cargo.toml --partition hash:2/4`,
+    );
+  } finally {
+    rmSync(f1.dir, { recursive: true, force: true });
+  }
+
+  const f2 = makeStubEnv({ withNextest: false });
+  try {
+    const r1 = Bun.spawnSync(
+      ["bash", SCRIPT, "--locked", "--manifest-path", "crates/ferryx-hub/Cargo.toml", "--partition", "hash:1/4"],
+      { env: { PATH: `${f2.bin}:/usr/bin:/bin`, HOME: f2.home } },
+    );
+    expect(r1.exitCode).toBe(0);
+    expect(readFileSync(f2.log, "utf8").trim()).toBe(
+      "test --no-fail-fast --locked --manifest-path crates/ferryx-hub/Cargo.toml -- --test-threads=1",
+    );
+    writeFileSync(f2.log, "");
+    const r2 = Bun.spawnSync(
+      ["bash", SCRIPT, "--locked", "--manifest-path", "crates/ferryx-hub/Cargo.toml", "--partition", "hash:2/4"],
+      { env: { PATH: `${f2.bin}:/usr/bin:/bin`, HOME: f2.home } },
+    );
+    expect(r2.exitCode).toBe(0);
+    expect(readFileSync(f2.log, "utf8").trim()).toBe("");
+  } finally {
+    rmSync(f2.dir, { recursive: true, force: true });
+  }
+});

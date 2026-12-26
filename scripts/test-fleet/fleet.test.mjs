@@ -8,7 +8,7 @@ import { cargoStack, inside, integrationTargets, osOnly, testTargets } from "./s
 
 const SHA = "a".repeat(40);
 const crates = ["browser", "new", "hub", "rd", "core"].map(n => `crates/ferryx-${n}/Cargo.toml`);
-const list = (over = {}) => jobList({ os: "linux", shards: 6, crates, gha: true, integration: 0, uiShards: 2, ...over });
+const list = (over = {}) => jobList({ os: "linux", shards: 6, crates, gha: true, integration: 0, uiShards: 2, hubShards: 1, ...over });
 const ids = jobs => jobs.map(j => j.id);
 
 // A shard report as shard.mjs writes it, over a list of 6 tests split into 6 shards.
@@ -52,6 +52,18 @@ test("UI shards fan out onto separate runners and never pack with Rust jobs", ()
   expect(picked.map(j => j.id)).toEqual(["ui-build"]);
   const nextPicked = claim(gha, uiJobs.slice(1), [gha], { seconds: SECONDS });
   expect(nextPicked.map(j => j.id)).toEqual(["ui-test-0"]);
+});
+
+test("ferryx-hub shards fan out across runners with nextest --partition hash:k/N", () => {
+  const jobs = list({ hubShards: 4 });
+  const hubJobs = jobs.filter(j => j.id.startsWith("ferryx-hub-"));
+  expect(hubJobs.map(j => j.id)).toEqual(["ferryx-hub-0", "ferryx-hub-1", "ferryx-hub-2", "ferryx-hub-3"]);
+  expect(hubJobs.map(j => j.cmd)).toEqual(
+    [1, 2, 3, 4].map(n => expect.stringContaining(`--partition hash:${n}/4`)),
+  );
+  const gha = { cls: "gha", name: "g1" };
+  const picked = claim(gha, hubJobs, [gha], { seconds: SECONDS });
+  expect(picked.map(j => j.id)).toEqual(["ferryx-hub-0"]);
 });
 
 test("check and bins gate commands do not pass the removed server feature", () => {
