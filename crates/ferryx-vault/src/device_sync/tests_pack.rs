@@ -117,10 +117,11 @@ fn pack_batches_stays_within_one_mib_across_multi_digit_batch_counts() {
 
     let recipients = [owner.identity.recipient()];
     // `age` adds a small random-length GREASE stanza per encryption, so size each pair directly
-    // against `MAX_SYNC_BATCH_BYTES` and tune the final 0..=15 bytes via `updated_at` digits
-    // (re-signing without re-encrypting) so every pair lands on `MAX_SYNC_BATCH_BYTES` exactly.
+    // against `MAX_SYNC_BATCH_BYTES` and tune the final 0..=60 bytes via `updated_at`/`version`
+    // digits (re-signing without re-encrypting) so every pair lands on `MAX_SYNC_BATCH_BYTES`
+    // deterministically with zero flake.
     let make_exact_pair = || -> (SyncItemRecord, SyncItemRecord) {
-        let first = encrypted_legacy_record(
+        let mut first = encrypted_legacy_record(
             &new_item("packed", &"x".repeat(392_200)),
             1,
             1,
@@ -128,7 +129,8 @@ fn pack_batches_stays_within_one_mib_across_multi_digit_batch_counts() {
             &sender,
         );
         let mut second_len = 392_200_usize;
-        for _ in 0..32 {
+        let target_len = MAX_SYNC_BATCH_BYTES - 30;
+        for _ in 0..128 {
             let mut second = encrypted_legacy_record(
                 &new_item("packed", &"x".repeat(second_len)),
                 1,
@@ -146,8 +148,16 @@ fn pack_batches_stays_within_one_mib_across_multi_digit_batch_counts() {
             .len();
             if wire_len <= MAX_SYNC_BATCH_BYTES {
                 let slack = MAX_SYNC_BATCH_BYTES - wire_len;
-                if slack <= 15 {
-                    second.updated_at = 10_i64.pow(u32::try_from(slack).unwrap());
+                if slack <= 60 {
+                    let d1 = slack.min(15);
+                    let d2 = (slack - d1).min(15);
+                    let d3 = (slack - d1 - d2).min(15);
+                    let d4 = slack - d1 - d2 - d3;
+                    first.updated_at = 10_i64.pow(u32::try_from(d1).unwrap());
+                    second.updated_at = 10_i64.pow(u32::try_from(d2).unwrap());
+                    first.version = 10_i64.pow(u32::try_from(d3).unwrap());
+                    second.version = 10_i64.pow(u32::try_from(d4).unwrap());
+                    let first = sealed_record(first, &sender);
                     let second = sealed_record(second, &sender);
                     assert_eq!(
                         serde_json::to_vec(&signed_batch(
@@ -162,10 +172,10 @@ fn pack_batches_stays_within_one_mib_across_multi_digit_batch_counts() {
                     );
                     return (first, second);
                 }
-                second_len += ((slack - 4) * 3) / 4;
+                second_len += ((target_len.saturating_sub(wire_len)).max(4) * 3) / 4;
             } else {
-                let excess = wire_len - MAX_SYNC_BATCH_BYTES;
-                second_len = second_len.saturating_sub(((excess + 8) * 3) / 4);
+                let excess = wire_len - target_len;
+                second_len = second_len.saturating_sub(((excess + 4) * 3) / 4);
             }
         }
         panic!("could not construct exact 1 MiB encrypted sync pair");
