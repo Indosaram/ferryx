@@ -21,6 +21,7 @@ type Listing = {
   /** Each approval as the exact text its digest covers. */
   approvals: string[];
   items: { id: string; title: string }[];
+  machines: { id: string; name: string }[];
   approvers: string[];
 };
 
@@ -60,11 +61,13 @@ export function phoneVaultApprovals(
 ): VaultApprovalSource {
   const texts = new Map<string, string>();
   let items: Listing["items"] = [];
+  let machines: Listing["machines"] = [];
 
   const list = async () => {
     const listing = await call<Listing>(request, "/api/v1/vault/approvals");
     texts.clear();
     items = listing.items;
+    machines = listing.machines;
     onApprovers(listing.approvers);
     return listing.approvals.map((text) => {
       const approval = toApproval(JSON.parse(text) as WireApproval);
@@ -113,6 +116,7 @@ export function phoneVaultApprovals(
       };
     },
     items: async () => items,
+    machines: async () => Object.fromEntries(machines.map((machine) => [machine.id, machine.name])),
     decide: (approvalId, decision) =>
       decision.approve
         ? answer(approvalId, {

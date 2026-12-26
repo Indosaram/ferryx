@@ -124,7 +124,7 @@ describe("VaultApprovalCard", () => {
     backend([execApproval]);
     render(<VaultApprovalCard />);
     expect(await screen.findByTestId("vault-approval-title")).toHaveTextContent(
-      "ferryx:ws-1:session-7 requests item-openai",
+      "An agent requests item-openai",
     );
     expect(screen.getByTestId("vault-exec-details")).toHaveTextContent("/usr/local/bin/node");
     expect(screen.getByTestId("vault-exec-argv")).toHaveTextContent("node scripts/release.mjs --dry-run");

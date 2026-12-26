@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
+import { listRemoteDevices } from "./tauri";
+
 /**
  * Bridge to the daemon-hosted keyferryx broker.
  *
@@ -354,12 +356,32 @@ export function decideVaultApproval(
 export type VaultDecision = Parameters<typeof decideVaultApproval>[1];
 export type VaultProvidedItem = { itemId: string } | { item: VaultSecretDraft };
 
+/** Names of the paired machines that may ask, by the id their requests carry. */
+export type VaultMachineNames = Record<string, string>;
+
+export async function listVaultMachines(): Promise<VaultMachineNames> {
+  const devices = await listRemoteDevices();
+  return Object.fromEntries(devices.map((device) => [device.accountMachineId?.trim() || device.id, device.name]));
+}
+
+/** Who asks, in words. The broker's own principal is an id, so callers show it separately. */
+export function describeRequester(principal: string, machines: VaultMachineNames): string {
+  const [, machineId, claimed] = /^machine:([^/]+)\/(.*)$/.exec(principal) ?? [null, null, principal];
+  const name = /^ferryx-supervisor:/.test(claimed)
+    ? "The supervisor"
+    : /^ferryx:/.test(claimed)
+      ? "An agent"
+      : claimed;
+  return machineId ? `${name} on ${machines[machineId] ?? "a paired machine"}` : name;
+}
+
 /** Where the approval card reads requests from and sends answers to. */
 export type VaultApprovalSource = {
   list: () => Promise<VaultApproval[]>;
   /** Calls back with the whole pending list on every change. */
   subscribe: (listener: (approvals: VaultApproval[]) => void) => Promise<UnlistenFn>;
   items: () => Promise<Pick<VaultSecretSummary, "id" | "title">[]>;
+  machines: () => Promise<VaultMachineNames>;
   decide: (id: string, decision: VaultDecision) => Promise<void>;
   fulfill: (id: string, provided: VaultProvidedItem) => Promise<void>;
 };

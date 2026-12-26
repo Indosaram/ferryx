@@ -72,7 +72,7 @@ mockIPC((cmd, args) => {
 async function phoneRequest(path: string): Promise<Response> {
   return Response.json(
     path.endsWith("/approvals")
-      ? { approvals: qaApprovals(approval).map((entry) => JSON.stringify(entry)), items: QA_VAULT_ITEMS, approvers: ["phone-1"] }
+      ? { approvals: qaApprovals(approval).map((entry) => JSON.stringify(entry)), items: QA_VAULT_ITEMS, machines: [{ id: "build-linux", name: "Build server" }], approvers: ["phone-1"] }
       : { code: "K7QM-24TX" },
   );
 }

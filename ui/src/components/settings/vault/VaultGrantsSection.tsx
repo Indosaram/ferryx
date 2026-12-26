@@ -5,11 +5,14 @@ import { AlertText, MicroButton, SubsectionHeading } from "../primitives";
 import { VaultApproversBlock } from "./VaultApproversBlock";
 import {
   createVaultGrant,
+  describeRequester,
   describeVaultError,
   listVaultGrants,
+  listVaultMachines,
   listVaultSecrets,
   revokeVaultGrant,
   type VaultGrant,
+  type VaultMachineNames,
   type VaultPurpose,
   type VaultSecretSummary,
 } from "../../../lib/vault";
@@ -27,6 +30,7 @@ const SELECT_CLASS =
 export function VaultGrantsSection() {
   const [grants, setGrants] = useState<VaultGrant[] | null>(null);
   const [items, setItems] = useState<VaultSecretSummary[]>([]);
+  const [machines, setMachines] = useState<VaultMachineNames>({});
   const [itemId, setItemId] = useState("");
   const [principal, setPrincipal] = useState("");
   const [ttlSecs, setTtlSecs] = useState<number>(DURATIONS[0].seconds);
@@ -41,6 +45,8 @@ export function VaultGrantsSection() {
 
   useEffect(() => {
     void load();
+    // Only names the requester; without it the row still says "a paired machine".
+    void listVaultMachines().then(setMachines, () => undefined);
     void listVaultSecrets().then(setItems, (failure: unknown) => setError(describeVaultError(failure)));
   }, [load]);
 
@@ -83,8 +89,9 @@ export function VaultGrantsSection() {
                   {items.find((item) => item.id === grant.itemId)?.title ?? grant.itemId}
                 </div>
                 <div className="break-words text-muted-foreground">
-                  {grant.principal} · {describeUse(grant.purpose)}
+                  {describeRequester(grant.principal, machines)} · {describeUse(grant.purpose)}
                 </div>
+                <div className="break-all font-mono text-[11px] text-muted-foreground">{grant.principal}</div>
                 <div className="text-muted-foreground">
                   {grant.usesLeft} uses left · until {new Date(grant.expiresAt * 1000).toLocaleString()}
                 </div>

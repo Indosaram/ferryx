@@ -3,15 +3,18 @@ import { AlertTriangle, ShieldQuestion } from "lucide-react";
 
 import {
   decideVaultApproval,
+  describeRequester,
   describeVaultError,
   fulfillVaultNeed,
   listVaultApprovals,
+  listVaultMachines,
   listVaultSecrets,
   onVaultApprovals,
   type VaultApproval,
   type VaultApprovalSource,
   type VaultPurpose,
   type VaultExecPurpose,
+  type VaultMachineNames,
   type VaultHttpPurpose,
   type VaultNeed,
 } from "../lib/vault";
@@ -31,6 +34,7 @@ const localVaultApprovals: VaultApprovalSource = {
   list: listVaultApprovals,
   subscribe: onVaultApprovals,
   items: listVaultSecrets,
+  machines: listVaultMachines,
   decide: decideVaultApproval,
   fulfill: fulfillVaultNeed,
 };
@@ -72,6 +76,7 @@ export function VaultApprovalCard({
   const [interpreterApproved, setInterpreterApproved] = useState(false);
   const [maxUses, setMaxUses] = useState(1);
   const [items, setItems] = useState<VaultItemName[]>([]);
+  const [machines, setMachines] = useState<VaultMachineNames>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -120,6 +125,12 @@ export function VaultApprovalCard({
       },
       () => undefined,
     );
+    void source.machines().then(
+      (next) => {
+        if (!cancelled) setMachines(next);
+      },
+      () => undefined,
+    );
     return () => {
       cancelled = true;
     };
@@ -156,13 +167,13 @@ export function VaultApprovalCard({
       data-testid="vault-approval"
       // A card above the tab bar, not a modal: the Browser-mode tab chords keep working.
       data-maho-nonmodal=""
-      className="fixed left-1/2 top-2 z-[60] w-[min(520px,calc(100vw-24px))] max-h-[calc(100vh-16px)] -translate-x-1/2 overflow-y-auto rounded-lg border border-border bg-popover p-3 text-popover-foreground shadow-lg"
+      className="fixed left-1/2 top-[max(8px,env(safe-area-inset-top,0px))] z-[60] w-[min(520px,calc(100vw-24px))] max-h-[calc(100dvh-max(8px,env(safe-area-inset-top,0px))-max(8px,env(safe-area-inset-bottom,0px)))] -translate-x-1/2 overflow-y-auto rounded-lg border border-border bg-popover p-3 text-popover-foreground shadow-lg pointer-coarse:[&_:is(p,dl,label)]:text-[13px] pointer-coarse:[&_:is(button,select,input:not([type=checkbox]))]:min-h-11 pointer-coarse:[&_:is(button,select,input)]:text-[16px]"
     >
       <div className="flex items-start gap-2">
         <ShieldQuestion className="mt-0.5 size-4 shrink-0 text-primary" aria-hidden />
         <div className="min-w-0 flex-1">
           <p id="vault-approval-title" className="break-words text-[13px] font-medium" data-testid="vault-approval-title">
-            {describeRequest(current, items)}
+            {describeRequest(current, items, machines)}
           </p>
           <p id="vault-approval-purpose" className="mt-1 text-[11px] text-muted-foreground" data-testid="vault-approval-purpose">
             {current.kind.kind === "need"
@@ -175,6 +186,9 @@ export function VaultApprovalCard({
             </p>
           ) : null}
 
+          <dl className="mt-2 text-[11px]">
+            <Detail label="From" value={current.principal} testId="vault-approval-principal" />
+          </dl>
           {purpose?.kind === "exec" ? <ExecDetails purpose={purpose} /> : null}
           {purpose?.kind === "http" ? <HttpDetails purpose={purpose} /> : null}
 
@@ -187,6 +201,7 @@ export function VaultApprovalCard({
                 <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden />
                 This program is an interpreter or shell, so the value it receives can be used beyond the one command.
               </p>
+              {approveBlocker ? null : (
               <label className="mt-1.5 flex items-start gap-2 font-normal">
                 <input
                   type="checkbox"
@@ -197,6 +212,7 @@ export function VaultApprovalCard({
                 />
                 <span>Allow interpreter execution for this request</span>
               </label>
+              )}
             </div>
           ) : null}
 
@@ -363,7 +379,7 @@ function NeedForm({
 
 function ExecDetails({ purpose }: { purpose: VaultExecPurpose }) {
   return (
-    <dl data-testid="vault-exec-details" className="mt-2 space-y-1 text-[11px]">
+    <dl data-testid="vault-exec-details" className="mt-1 space-y-1 text-[11px]">
       <Detail label="Program" value={purpose.programPath} />
       {purpose.programSha256 ? <Detail label="SHA-256" value={purpose.programSha256.slice(0, 12)} testId="vault-exec-sha" /> : null}
       {purpose.argv?.length ? (
@@ -375,7 +391,7 @@ function ExecDetails({ purpose }: { purpose: VaultExecPurpose }) {
 
 function HttpDetails({ purpose }: { purpose: VaultHttpPurpose }) {
   return (
-    <dl data-testid="vault-http-details" className="mt-2 space-y-1 text-[11px]">
+    <dl data-testid="vault-http-details" className="mt-1 space-y-1 text-[11px]">
       <Detail label="Hosts" value={purpose.hostAllow.join(", ") || "none"} />
       <Detail label="Header" value={purpose.headerName} />
     </dl>
@@ -393,15 +409,16 @@ function Detail({ label, value, testId }: { label: string; value: string; testId
   );
 }
 
-function describeRequest(approval: VaultApproval, items: VaultItemName[]): string {
-  const { kind, principal } = approval;
+function describeRequest(approval: VaultApproval, items: VaultItemName[], machines: VaultMachineNames): string {
+  const { kind } = approval;
+  const requester = describeRequester(approval.principal, machines);
   switch (kind.kind) {
     case "register_agent":
-      return `${principal} asks to register as ${kind.name}`;
+      return `${requester} asks to register as ${kind.name}`;
     case "need":
-      return `${principal} needs ${kind.title}`;
+      return `${requester} needs ${kind.title}`;
     case "lease":
-      return `${principal} requests ${items.find((item) => item.id === kind.itemId)?.title ?? kind.itemId}`;
+      return `${requester} requests ${items.find((item) => item.id === kind.itemId)?.title ?? kind.itemId}`;
   }
 }
 

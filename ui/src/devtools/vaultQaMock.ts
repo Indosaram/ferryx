@@ -7,14 +7,14 @@ const NOW = Math.floor(Date.now() / 1000);
 const APPROVALS: Record<string, WireApproval> = {
   http: {
     id: "ap-http",
-    principal: "machine:build-linux/task:release-notes",
+    principal: "machine:build-linux/ferryx:9f2c4be0-1a77:5c1e7d02-88ab",
     kind: { kind: "lease", item_id: "it-openai", purpose: HTTP, reason: "Summarize the merged pull requests" },
     requested_ttl: 900,
     requested_uses: 1,
   },
   exec: {
     id: "ap-exec",
-    principal: "agent:claude",
+    principal: "claude-code",
     kind: {
       kind: "lease",
       item_id: "it-deploy",
@@ -32,7 +32,7 @@ const APPROVALS: Record<string, WireApproval> = {
   },
   need: {
     id: "ap-need",
-    principal: "agent:codex",
+    principal: "codex",
     kind: {
       kind: "need",
       title: "Stripe test key",
@@ -76,8 +76,8 @@ export function qaVaultOwnerOp(op: { method: string; params?: Record<string, unk
     }
     case "grant.list":
       return filled([
-        { id: "gr-1", principal: "machine:build-linux/task:release-notes", item_id: "it-openai", purpose: HTTP, expires_at: NOW + 3000, uses_left: 18 },
-        { id: "gr-2", principal: "agent:claude", item_id: "it-github", purpose: { kind: "browser_fill", origin: "https://github.com" }, expires_at: NOW + 80_000, uses_left: 4 },
+        { id: "gr-1", principal: "machine:build-linux/ferryx:9f2c4be0-1a77:5c1e7d02-88ab", item_id: "it-openai", purpose: HTTP, expires_at: NOW + 3000, uses_left: 18 },
+        { id: "gr-2", principal: "claude-code", item_id: "it-github", purpose: { kind: "browser_fill", origin: "https://github.com" }, expires_at: NOW + 80_000, uses_left: 4 },
       ]);
     case "approver.list":
       return filled([{ id: "phone-1", label: "iPhone" }]);
@@ -98,8 +98,8 @@ export function qaVaultOwnerOp(op: { method: string; params?: Record<string, unk
       return { toml: empty ? "" : '[[rule]]\neffect = "ask"\nprincipal = "agent:*"\n', integrity: null };
     case "audit.tail":
       return filled([
-        JSON.stringify({ seq: 42, ts: NOW - 20, event: "lease_redeemed", principal: "agent:claude", item_id: "it-openai", purpose_kind: "http" }),
-        JSON.stringify({ seq: 41, ts: NOW - 60, event: "approval_granted", principal: "agent:claude", item_id: "it-openai", approver: "touch_id" }),
+        JSON.stringify({ seq: 42, ts: NOW - 20, event: "lease_redeemed", principal: "claude-code", item_id: "it-openai", purpose_kind: "http" }),
+        JSON.stringify({ seq: 41, ts: NOW - 60, event: "approval_granted", principal: "claude-code", item_id: "it-openai", approver: "touch_id" }),
       ]);
     case "mcp.list":
       return ["claude", "codex", "opencode", "mhc", "cursor"].map((agent, index) => ({ agent, enabled: !empty && index < 2, supported: agent !== "cursor" }));

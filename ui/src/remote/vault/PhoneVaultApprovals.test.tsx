@@ -64,7 +64,7 @@ describe("PhoneVaultApprovals", () => {
   it("lists pending requests", async () => {
     localStorage.setItem(APPROVER_KEY, JSON.stringify({ id: "ph-1", publicKey: "pk-1" }));
     const request = vi.fn<HostRequest>().mockResolvedValue(
-      jsonResponse({ approvals: [leaseWire], items: [], approvers: ["ph-1"] }),
+      jsonResponse({ approvals: [leaseWire], items: [], machines: [], approvers: ["ph-1"] }),
     );
 
     render(<PhoneVaultApprovals request={request} hostLabel="Studio Mac" />);
@@ -78,7 +78,7 @@ describe("PhoneVaultApprovals", () => {
     let current = [leaseWire];
     const request = vi.fn<HostRequest>(async (path) => {
       if (path === "/api/v1/vault/approvals") {
-        return jsonResponse({ approvals: current, items: [], approvers: ["ph-1"] });
+        return jsonResponse({ approvals: current, items: [], machines: [], approvers: ["ph-1"] });
       }
       if (path === "/api/v1/vault/approvals/answer") {
         current = [];
@@ -105,7 +105,7 @@ describe("PhoneVaultApprovals", () => {
     let current = [leaseWire];
     const request = vi.fn<HostRequest>(async (path) => {
       if (path === "/api/v1/vault/approvals") {
-        return jsonResponse({ approvals: current, items: [], approvers: ["ph-1"] });
+        return jsonResponse({ approvals: current, items: [], machines: [], approvers: ["ph-1"] });
       }
       if (path === "/api/v1/vault/approvals/answer") {
         current = [];
@@ -136,7 +136,7 @@ describe("PhoneVaultApprovals", () => {
     native.callNative.mockResolvedValue({ id: "ph-new", publicKey: "pk-new" });
     const request = vi.fn<HostRequest>(async (path) => {
       if (path === "/api/v1/vault/approvals") {
-        return jsonResponse({ approvals: [leaseWire], items: [], approvers: [] });
+        return jsonResponse({ approvals: [leaseWire], items: [], machines: [], approvers: [] });
       }
       if (path === "/api/v1/vault/approver") {
         return jsonResponse({ code: "482-910" });
@@ -156,7 +156,7 @@ describe("PhoneVaultApprovals", () => {
     localStorage.setItem(APPROVER_KEY, JSON.stringify({ id: "ph-1", publicKey: "pk-1" }));
     native.callNative.mockRejectedValue({ code: "USER_CANCELLED", message: "USER_CANCELLED" });
     const request = vi.fn<HostRequest>(async () =>
-      jsonResponse({ approvals: [leaseWire], items: [], approvers: ["ph-1"] }),
+      jsonResponse({ approvals: [leaseWire], items: [], machines: [], approvers: ["ph-1"] }),
     );
 
     render(<PhoneVaultApprovals request={request} hostLabel="Studio Mac" />);
@@ -176,7 +176,7 @@ describe("PhoneVaultApprovals", () => {
     let current = [needWire];
     const request = vi.fn<HostRequest>(async (path) => {
       if (path === "/api/v1/vault/approvals") {
-        return jsonResponse({ approvals: current, items: [], approvers: ["ph-1"] });
+        return jsonResponse({ approvals: current, items: [], machines: [], approvers: ["ph-1"] });
       }
       if (path === "/api/v1/vault/approvals/answer") {
         current = [];

@@ -7,6 +7,18 @@ fn refuse(status: axum::http::StatusCode, code: &str) -> Refusal {
     Refusal::from(machine_error(status, code))
 }
 
+fn trimmed(value: &Option<String>) -> Option<&str> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+/// The id that names a paired machine in vault principals.
+fn vault_machine_id(device: &DeviceInfo) -> &str {
+    trimmed(&device.account_machine_id).unwrap_or(&device.id)
+}
+
 /// `POST /api/v1/vault/use`: authorizes and performs one operation for a paired machine.
 ///
 /// A broker refusal is a normal 200 reply with an error code. HTTP errors mean the machine or the
@@ -40,16 +52,8 @@ pub(super) async fn vault_use(
             "BROKER_UNAVAILABLE",
         )
     })?;
-    let trimmed = |value: &Option<String>| {
-        value
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-    };
-    let machine_id = trimmed(&device.account_machine_id).unwrap_or_else(|| device.id.clone());
     let attach_key = trimmed(&device.attach_public_key);
-    let reply = serve(&broker, &machine_id, attach_key.as_deref(), request).await;
+    let reply = serve(&broker, vault_machine_id(&device), attach_key, request).await;
     Ok(axum::Json(reply).into_response())
 }
 
@@ -118,6 +122,13 @@ pub(super) async fn vault_approvals(
     headers: HeaderMap,
 ) -> Result<Response, Refusal> {
     let (_, broker) = approver_broker(&state, &headers).await?;
+    let machines: Vec<_> = state
+        .auth_manager
+        .list_devices()
+        .iter()
+        .filter(|device| device.access_scope == DeviceAccessScope::Machine)
+        .map(|device| serde_json::json!({ "id": vault_machine_id(device), "name": device.name }))
+        .collect();
     let listing = crate::ipc::run_blocking(move || {
         let read = || -> Result<serde_json::Value, keyferryx_core::service::BrokerError> {
             let approvals = broker
@@ -138,6 +149,7 @@ pub(super) async fn vault_approvals(
             Ok(serde_json::json!({
                 "approvals": approvals,
                 "items": items,
+                "machines": machines,
                 "approvers": approvers,
             }))
         };
