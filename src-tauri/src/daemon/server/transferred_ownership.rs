@@ -76,7 +76,7 @@ const DESCRIBE_CONVERSATIONS_WAIT: Duration = Duration::from_secs(3);
 /// The conversation the predecessor shows for each of `sessions`, asked before the transfer: a
 /// daemon from before the commit record carried them answers this, but not whether it only read
 /// an id from the agent's launch arguments ([`DaemonServer::adopt_described_conversations`]
-/// decides that). A session it does not answer for in time is left out.
+/// decides that). All sessions are asked at once; one it does not answer for in time is left out.
 #[cfg(unix)]
 pub(super) async fn described_conversations(
     predecessor: &crate::daemon::proxy::LegacyPeer,
@@ -85,26 +85,24 @@ pub(super) async fn described_conversations(
     use crate::remote::machine_protocol::SessionDetail;
 
     let deadline = tokio::time::Instant::now() + DESCRIBE_CONVERSATIONS_WAIT;
-    let mut described = Vec::new();
-    for session_id in sessions {
+    let asked = sessions.iter().map(|session_id| async move {
         let detail = DaemonSessionService::legacy_peer_machine_detail(predecessor, session_id);
         let Ok(detail) = tokio::time::timeout_at(deadline, detail).await else {
-            tracing::warn!("The predecessor did not name every conversation in time");
-            break;
+            tracing::warn!(%session_id, "The predecessor did not name a conversation in time");
+            return None;
         };
         let Ok(SessionDetail::Running { session }) = detail else {
-            continue;
+            return None;
         };
-        if let Some(provider_session) = session.provider_session {
-            described.push(crate::daemon::agent_state::LearnedConversation {
-                session_id: session_id.clone(),
-                agent: session.agent_type,
-                provider_session,
-                released: false,
-            });
-        }
-    }
-    described
+        Some(crate::daemon::agent_state::LearnedConversation {
+            session_id: session_id.clone(),
+            agent: session.agent_type,
+            provider_session: session.provider_session?,
+            released: false,
+        })
+    });
+    let described = futures_util::future::join_all(asked).await;
+    described.into_iter().flatten().collect()
 }
 
 impl DaemonServer {

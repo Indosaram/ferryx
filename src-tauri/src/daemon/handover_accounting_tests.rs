@@ -157,6 +157,99 @@ async fn a_successor_adopts_conversations_only_for_sessions_it_owns() {
     let _ = server.terminal_service.close_session(&session_id).await;
 }
 
+/// The predecessor answers for `slow` only after it was asked for `quick`, so a slow answer must
+/// not keep the other sessions from being asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_answer_for_one_session_does_not_cost_the_others_their_conversation() {
+    use crate::remote::machine_protocol::{RemoteTerminalTarget, Session, SessionDetail};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn answer(request: &DaemonRequest) -> DaemonResponse {
+        let DaemonRequest::MachineSessionDetail { session_id } = request else {
+            return DaemonResponse::HandshakeOk {
+                version: crate::daemon::protocol::DAEMON_PROTOCOL_VERSION,
+                pid: 1,
+                epoch: 1,
+                binary_path: None,
+                binary_mtime_ms: None,
+                daemon_version: None,
+                capabilities: Vec::new(),
+                admission_time_unix_ms: None,
+            };
+        };
+        let epoch = crate::scoped_contracts::Epoch;
+        let session = Session {
+            title: None,
+            agent_type: Some("claude".into()),
+            target: RemoteTerminalTarget {
+                machine_id: "machine".into(),
+                daemon_epoch: epoch(1),
+                session_id: session_id.clone(),
+            },
+            workspace_id: "workspace".into(),
+            worktree: None,
+            cwd: "/".into(),
+            cols: 80,
+            rows: 24,
+            running: true,
+            provider_session: Some(AgentProviderSession {
+                launcher: None,
+                key: AgentProviderSessionKey::SessionId,
+                id: format!("conversation-{session_id}"),
+                transcript_path: None,
+            }),
+            launch_provider_session: None,
+            start_sequence: epoch(0),
+            end_sequence: epoch(0),
+            pid: None,
+            thread_title: None,
+            foreground: None,
+        };
+        DaemonResponse::MachineSessionDetailOk {
+            detail: SessionDetail::Running { session },
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = root.path().join("legacy.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let quick_asked = Arc::new(tokio::sync::Notify::new());
+    let serving = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let quick_asked = Arc::clone(&quick_asked);
+            tokio::spawn(async move {
+                let (read_half, mut write_half) = stream.into_split();
+                let mut lines = BufReader::new(read_half).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let request: DaemonRequest = serde_json::from_str(&line).unwrap();
+                    if let DaemonRequest::MachineSessionDetail { session_id } = &request {
+                        match session_id.as_str() {
+                            "slow" => quick_asked.notified().await,
+                            _ => quick_asked.notify_one(),
+                        }
+                    }
+                    let mut reply = serde_json::to_string(&answer(&request)).unwrap();
+                    reply.push('\n');
+                    if write_half.write_all(reply.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let sessions = ["slow".to_owned(), "quick".to_owned()];
+    let peer = crate::daemon::proxy::LegacyPeer::new(socket, sessions.to_vec());
+    let described = described_conversations(&peer, &sessions).await;
+    serving.abort();
+    let ids: Vec<&str> = described
+        .iter()
+        .map(|one| one.provider_session.id.as_str())
+        .collect();
+    assert_eq!(ids, ["conversation-slow", "conversation-quick"]);
+}
+
 /// The cron jobs a committed daemon started end with it: at once, or with its last session.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
