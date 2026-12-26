@@ -2647,7 +2647,7 @@ export async function buildHost({
         });
 
         // No mhc payload: macOS packages ship without the supervisor runtime, which
-        // `ferryx hub setup` installs on demand (src-tauri/src/mhc_install.rs). Only Windows
+        // `ferryx hub setup` installs on demand (crates/ferryx-hub-runtime/src/mhc_install.rs). Only Windows
         // packages and an offline build bundle it (src-tauri/tauri.offline-mhc.conf.json, LOCAL_RELEASE_RUNBOOK.md).
         mkdirSync(cargoTargetDir, { recursive: true });
 

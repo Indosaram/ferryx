@@ -1582,7 +1582,7 @@ function assertSameTarget(echoed, session, label) {
  * Typed refusals, controls, and evidence redaction
  *
  * The frozen mapping is `reference_chat_status` / `reference_chat_wire_code` in
- * `src-tauri/src/remote/server.rs`. The wire strings are UPPERCASE; the Rust enum variants are
+ * `crates/ferryx-remote-gateway/src/remote/server/reference_chat_context.rs`. The wire strings are UPPERCASE; the Rust enum variants are
  * CamelCase, and every check below quotes the WIRE form, never the variant name.
  *
  * Two envelopes answer on these routes, told apart by where `requestId` sits:

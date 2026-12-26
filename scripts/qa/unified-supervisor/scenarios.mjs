@@ -45,7 +45,7 @@ const ADMISSION_WORK = Object.freeze({
   requirements: [{ id: 'r1', text: 'result.txt contains exactly READY', verifier: 'verify.sh exits 0' }],
   operations: ['edit', 'test'],
 });
-// Daemon protocol version of this source revision (src-tauri/src/daemon/protocol.rs); a
+// Daemon protocol version of this source revision (crates/ferryx-daemon-client/src/daemon/protocol.rs); a
 // daemon that speaks another one answers protocolMismatch with its own, which is used instead.
 export const DAEMON_PROTOCOL_VERSION = 5;
 export const HELD_STATES = new Set(['degraded', 'awaiting_owner', 'delivery_uncertain', 'cancelled', 'paused', 'completed']);
@@ -446,7 +446,7 @@ const remoteWork = (nonce) => ({
   requirements: [{ id: 'r1', text: 'result.txt contains exactly READY', verifier: 'verify.sh exits 0' }],
   operations: ['edit', 'test'],
 });
-// The product forces the gateway onto this loopback port (src-tauri/src/remote/state.rs); only
+// The product forces the gateway onto this loopback port (crates/ferryx-remote-core/src/state.rs); only
 // the target daemon binds it (relay mode), the hub daemon's gateway stays off.
 export const GATEWAY_PORT = 43821;
 const TURN_START_MS = 6_000;
@@ -1187,7 +1187,7 @@ const hubControl = async (ctx, env, op, step) => {
 
 /**
  * `ferryx-cli hub status [--check]` until `accept(result)` holds, bounded by `deadlineMs`.
- * The daemon opens its hub only after it announced ready (src-tauri/src/cli.rs:3920-3925), and
+ * The daemon opens its hub only after it announced ready (crates/ferryx-cli/src/cli.rs), and
  * binds control.sock after the hub's first generation (hub_runtime.rs serve_control), so right
  * after a daemon start (or a `hub start`, whose HTTP bind is async) the answer can still be
  * "no control socket" or "unhealthy". Each try is one bounded CLI round trip; there is no

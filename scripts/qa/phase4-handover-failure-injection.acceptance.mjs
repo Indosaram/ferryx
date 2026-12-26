@@ -17,10 +17,10 @@
  *
  *   daemon    NDJSON on `<FERRYX_RUNTIME_DIR>/daemon.sock`: `handshake` (v6), `spawn`,
  *             `describeLiveSessions`, `attach`, `write`, `prepareHandover`, `abortHandover`
- *             (`src-tauri/src/daemon/protocol.rs`).
+ *             (`crates/ferryx-daemon-client/src/daemon/protocol.rs`).
  *   handover  the successor is a real daemon started with `--handover-from`, so it runs the production
  *             candidate path: `ListSessions` -> `DescribeSession` -> `TransferSessions` -> authority
- *             handoff -> `CommitHandover` (`src-tauri/src/daemon/server.rs`).
+ *             handoff -> `CommitHandover` (`crates/ferryx-daemon/src/daemon/server.rs`).
  *
  * Fault injection is a relay in front of the predecessor's legacy socket, the same shape as
  * `run_delivery_shortfall_case` in `src-tauri/tests/daemon_handover_transfer_contract.rs`. The
