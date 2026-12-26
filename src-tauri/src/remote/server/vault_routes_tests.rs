@@ -274,7 +274,10 @@ async fn vault_routes_return_broker_unavailable_when_no_broker() {
     ] {
         let (status, body) = harness.send(method, uri, Some(&token), payload).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method} {uri}");
-        assert_eq!(body["error"]["code"], "BROKER_UNAVAILABLE", "{method} {uri}");
+        assert_eq!(
+            body["error"]["code"], "BROKER_UNAVAILABLE",
+            "{method} {uri}"
+        );
     }
 }
 

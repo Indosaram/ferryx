@@ -28,6 +28,8 @@ document.documentElement.dataset.theme = theme;
 window.localStorage.setItem(APPEARANCE_SETTINGS_STORAGE_KEY, JSON.stringify({ theme }));
 applyAppearanceSettings(loadAppearanceSettings());
 
+Object.defineProperty(globalThis, "isTauri", { value: true, configurable: true });
+
 const approval = params.get("approval");
 const phone = params.get("phone");
 
