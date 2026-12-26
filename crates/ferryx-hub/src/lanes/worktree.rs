@@ -416,6 +416,41 @@ async fn registered(repo: &Path, path: &str) -> Result<bool> {
         .any(|line| line.strip_prefix("worktree ") == Some(path)))
 }
 
+/// Removes a delivered goal's worktree without `--force`, never touching the main checkout.
+/// Returns the uncommitted and untracked entries of a tree it kept for them; empty when the
+/// tree is gone, including one already removed.
+pub(crate) async fn remove_delivered_tree(tree: &Path) -> Result<Vec<String>> {
+    if !tokio::fs::try_exists(tree)
+        .await
+        .map_err(|error| HubError::message(format!("{}: {error}", tree.display())))?
+    {
+        return Ok(Vec::new());
+    }
+    let common = git(tree, &["rev-parse", "--git-common-dir"]).await?;
+    let common_path = if Path::new(&common).is_absolute() {
+        PathBuf::from(&common)
+    } else {
+        tree.join(&common)
+    };
+    let main_root = common_path.parent().unwrap_or(&common_path);
+    let canon_tree = tokio::fs::canonicalize(tree)
+        .await
+        .unwrap_or_else(|_| tree.to_path_buf());
+    let canon_main = tokio::fs::canonicalize(main_root)
+        .await
+        .unwrap_or_else(|_| main_root.to_path_buf());
+    if canon_tree == canon_main {
+        return Ok(Vec::new());
+    }
+    let dirty = git(tree, &["status", "--porcelain", "--untracked-files=all"]).await?;
+    if !dirty.is_empty() {
+        return Ok(dirty.lines().map(|line| line.trim().to_owned()).collect());
+    }
+    let tree_str = tree.to_string_lossy().into_owned();
+    git(main_root, &["worktree", "remove", &tree_str]).await?;
+    Ok(Vec::new())
+}
+
 /// Re-adds a removed lane worktree from its branch (omo's restore_cwd on reopen).
 pub async fn restore(pool: &SqlitePool, key: &str) -> Result<()> {
     for (path, state, repo, branch, _) in owned(pool, key).await? {

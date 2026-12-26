@@ -10,6 +10,7 @@ use ferryx_hub::supervisor::orchestration::{AgentAccounts, AgentHost, HarnessInf
 use ferryx_hub::supervisor::orchestration_view::{self, OwnerChange};
 use ferryx_hub::supervisor::owner_commands;
 use ferryx_hub::supervisor::request::RequestFailure;
+use ferryx_hub::supervisor::SupervisorRuntime;
 use ferryx_hub::HubError;
 use serde_json::{json, Value};
 
@@ -127,7 +128,7 @@ pub(super) async fn serve(
                 .map_err(|error| RequestFailure::new("INVALID_REQUEST", error.to_string()))?;
             // Removing a limit works without a host; naming a harness needs it.
             let known = harnesses().await.unwrap_or_default();
-            orchestration_view::apply(pool, change, &known)
+            orchestration_view::apply(pool, &SupervisorRuntime::current(), change, &known)
                 .await
                 .map_err(failure)?;
         }
@@ -180,11 +181,29 @@ mod tests {
         let envelope = |op: &str| json!({ "payload": { "op": op } });
         for caller in [SupervisorCaller::Cli, SupervisorCaller::Mcp] {
             assert!(admit(&caller, &envelope("view")).is_ok());
-            assert_eq!(
-                admit(&caller, &envelope("setRule")).unwrap_err().code,
-                "FORBIDDEN"
-            );
+            for op in [
+                "setRule",
+                "setBacklogPriority",
+                "cancelBacklogItem",
+                "answerBacklogItem",
+                "setBacklogPaused",
+                "setBacklogLimit",
+                "setDelivery",
+                "retryDelivery",
+                "answerDelivery",
+            ] {
+                assert_eq!(
+                    admit(&caller, &envelope(op)).unwrap_err().code,
+                    "FORBIDDEN"
+                );
+            }
         }
-        assert!(admit(&SupervisorCaller::Desktop, &envelope("stop")).is_ok());
+        let phone = SupervisorCaller::Remote {
+            device_id: "phone".into(),
+        };
+        for caller in [SupervisorCaller::Desktop, phone] {
+            assert!(admit(&caller, &envelope("stop")).is_ok());
+            assert!(admit(&caller, &envelope("cancelBacklogItem")).is_ok());
+        }
     }
 }

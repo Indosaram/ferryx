@@ -23,6 +23,7 @@ use super::completion::{
     VERIFIED,
 };
 use super::dispatcher::LANE_PAUSED;
+use super::goal_delivery::{self, Mode};
 use super::{
     check_revision, goal_of, require_binding, require_goal, require_holder, transition_goal_in,
     RunState, SupervisorError, SupervisorGoal, SupervisorRuntime,
@@ -257,13 +258,13 @@ pub async fn complete_claim(
     {
         return Ok(ClaimClose::Stale(reason));
     }
-    match complete_in_tx(pool, rt, lane, &record, close_at).await {
+    let delivery = super::delivery_driver::pending_for(pool, &goal_id)
+        .await
+        .map_err(to_hub)?;
+    match complete_in_tx(pool, rt, lane, &record, close_at, delivery).await {
         Ok(None) => {}
         Ok(Some(reason)) => return Ok(ClaimClose::Stale(reason)),
         Err(error) => return Err(to_hub(error)),
-    }
-    if let Err(error) = super::parts_finish::merge_when_allowed(pool, &goal_id).await {
-        tracing::warn!(%error, goal = %goal_id, "the allowed merge into the main branch failed");
     }
     super::after_settle(pool, rt, &goal_id, RunState::Completed).await;
     rt.changes().announce(&goal_id);
@@ -283,6 +284,7 @@ async fn complete_in_tx(
     lane: &str,
     record: &ClaimRecord,
     close_at: DateTime<Utc>,
+    delivery: Option<(Mode, String)>,
 ) -> Result<Option<String>, SupervisorError> {
     let mut tx = pool.begin_write().await?;
     let goal = require_goal(&mut tx, &record.goal_id).await?;
@@ -352,6 +354,11 @@ async fn complete_in_tx(
     .bind(lane)
     .execute(&mut *tx)
     .await?;
+    if let Some((mode, head)) = delivery {
+        goal_delivery::insert_delivery_in(&mut tx, &goal.goal_id, mode, Some(&head), None)
+            .await
+            .map_err(|error| SupervisorError::Storage(error.to_string()))?;
+    }
     tx.commit().await?;
     Ok(None)
 }

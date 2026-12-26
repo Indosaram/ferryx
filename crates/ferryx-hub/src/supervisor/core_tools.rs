@@ -181,6 +181,19 @@ pub static TOOLS: &[CoreTool] = &[
          "decision": json!({"type": "string", "enum": ["approve", "decline"]})},
         "Record the owner's decision on a proposed event, only after his own later message names \
          that proposalId; never approve for him."),
+    tool!("supervisor_backlog_add", "backlog_add", true, ["title", "requirements"],
+        {"title": text(), "requirements": texts(), "project": text(), "cwd": text(),
+         "checks": json!({"type": "array"}), "priority": integer()},
+        "Queue a task in the owner's backlog for automatic start when a slot is free. Priority \
+         is 0 (highest) to 3 (default 2)."),
+    tool!("supervisor_backlog_list", "backlog_list", false, [],
+        {"includeClosed": boolean()},
+        "List items in the owner's backlog."),
+    tool!("supervisor_backlog_update", "backlog_update", true, ["itemId"],
+        {"itemId": text(), "priority": integer(), "cancel": boolean(), "answer": boolean(),
+         "reason": text()},
+        "Update a backlog item: change priority (0..3), cancel it, or answer a question to \
+         re-queue it."),
 ];
 
 /// Which tools a turn may call.

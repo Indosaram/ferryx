@@ -1,0 +1,947 @@
+//! Automatic backlog starter and settlement pass, run after each dispatcher drain.
+
+use std::collections::HashSet;
+
+use sqlx::SqlitePool;
+use uuid::Uuid;
+
+use crate::paired_lane::PAIRED_HOST_UNREACHABLE;
+use crate::supervisor::admission::{self, AdmissionError, SubmitOutcome};
+use crate::supervisor::backlog::{self, BacklogItem, GoalEndState};
+use crate::supervisor::receipts::PAIRED_SETTLE_UNOBSERVED;
+use crate::supervisor::system_work::SYSTEM_TURNS;
+use crate::supervisor::{
+    delivery_report, goal_delivery, goal_of, launch_retry_pending, owner_commands, request, RunState,
+    SupervisorError, SupervisorRuntime,
+};
+
+/// The cancel detail of a failed goal the starter replaces.
+const FAILED_GOAL_CANCELLED: &str = "BACKLOG_FAILED_GOAL_REPLACED";
+
+/// Settles finished `started` backlog items from their goals and deliveries, recovers any
+/// `started` item whose `goal_id` was not recorded before a crash, and starts queued items
+/// while the hub is running, unpaused, within the day token limit, and under `max_open`.
+pub async fn tick(pool: &SqlitePool, rt: &SupervisorRuntime) -> Result<(), SupervisorError> {
+    if owner_commands::is_stopped(pool)
+        .await
+        .map_err(backlog::storage_error)?
+    {
+        return Ok(());
+    }
+
+    let mut attempted = HashSet::new();
+    settle_and_recover(pool, rt, &mut attempted).await?;
+
+    if backlog::start_block_reason(pool).await?.is_some() {
+        return Ok(());
+    }
+
+    let ready_waiting: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_dispatches WHERE state = 'ready')",
+    )
+    .fetch_one(pool)
+    .await?;
+    if ready_waiting {
+        return Ok(());
+    }
+
+    while backlog::start_block_reason(pool).await?.is_none() {
+        let Some(next) = backlog::next(pool).await? else {
+            break;
+        };
+        if !attempted.insert(next.item_id.clone()) {
+            break;
+        }
+        let Some(claimed) = backlog::claim(pool, &next.item_id).await? else {
+            break;
+        };
+        match submit_claimed(pool, rt, &claimed).await {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(%error, item_id = %claimed.item_id, "backlog start failed");
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn settle_and_recover(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+    attempted: &mut HashSet<String>,
+) -> Result<(), SupervisorError> {
+    let started = backlog::list_started(pool).await?;
+    for item in started {
+        let Some(goal_id) = item.goal_id.as_deref() else {
+            attempted.insert(item.item_id.clone());
+            if let Err(error) = submit_claimed(pool, rt, &item).await {
+                tracing::warn!(%error, item_id = %item.item_id, "backlog crash recovery failed");
+            }
+            continue;
+        };
+        let row: Option<(String, Option<String>)> = match sqlx::query_as(
+            "SELECT run_state, state_detail FROM supervisor_goals WHERE goal_id = ?",
+        )
+        .bind(goal_id)
+        .fetch_optional(pool)
+        .await
+        {
+            Ok(row) => row,
+            Err(error) => {
+                tracing::warn!(%error, item_id = %item.item_id, "backlog goal lookup failed");
+                continue;
+            }
+        };
+        let Some((run_state, state_detail)) = row else {
+            continue;
+        };
+        let settle_res = match run_state.as_str() {
+            "completed" => {
+                let delivery = match goal_delivery::get_delivery(pool, goal_id).await {
+                    Ok(delivery) => delivery,
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            item_id = %item.item_id,
+                            "backlog delivery lookup failed"
+                        );
+                        continue;
+                    }
+                };
+                let (d_state, d_reason) = match delivery {
+                    Some(record) => (
+                        Some(record.state),
+                        delivery_report::reason_words(&record),
+                    ),
+                    None => (None, None),
+                };
+                backlog::settle_from_goal(
+                    pool,
+                    goal_id,
+                    GoalEndState::Completed {
+                        delivery: d_state,
+                        reason: d_reason,
+                    },
+                )
+                .await
+            }
+            // The starter's own cancel of a failed goal: the pass that made it stopped before
+            // queueing the item again.
+            "cancelled" if state_detail.as_deref() == Some(FAILED_GOAL_CANCELLED) => {
+                let reason = item.reason.clone().unwrap_or_else(|| "goal failed".to_owned());
+                backlog::settle_from_goal(pool, goal_id, GoalEndState::Failed { reason }).await
+            }
+            "cancelled" => {
+                backlog::settle_from_goal(
+                    pool,
+                    goal_id,
+                    GoalEndState::Cancelled {
+                        reason: state_detail,
+                    },
+                )
+                .await
+            }
+            // A goal has no `failed` state: `degraded` with no automatic recovery left is what
+            // the owner is told failed.
+            "degraded" => {
+                fail_degraded(pool, rt, &item.item_id, goal_id, state_detail.as_deref()).await
+            }
+            _ => Ok(false),
+        };
+        if let Err(error) = settle_res {
+            tracing::warn!(%error, item_id = %item.item_id, "backlog settle_from_goal failed");
+        }
+    }
+    Ok(())
+}
+
+/// Settles a `degraded` goal as failed, unless it can still move on without a new goal: a
+/// configuration launch retry is to come, its paired host may return
+/// ([`crate::supervisor::dispatcher::Dispatcher::resume_paired_hosts`]), or its paired run can
+/// no longer be observed and may still be working, which only the owner can tell. The goal is
+/// cancelled first, so it cannot resume beside the goal that replaces it.
+async fn fail_degraded(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+    item_id: &str,
+    goal_id: &str,
+    detail: Option<&str>,
+) -> Result<bool, SupervisorError> {
+    let held = detail.is_some_and(|detail| {
+        detail.starts_with(PAIRED_HOST_UNREACHABLE) || detail.starts_with(PAIRED_SETTLE_UNOBSERVED)
+    });
+    if held || launch_retry_pending(pool, goal_id, detail).await? {
+        return Ok(false);
+    }
+    let Some(goal) = goal_of(pool, goal_id).await? else {
+        return Ok(false);
+    };
+    if goal.run_state != RunState::Degraded {
+        return Ok(false);
+    }
+    let reason = detail.unwrap_or("goal failed").to_owned();
+    backlog::note_failure(pool, item_id, &reason).await?;
+    let control = owner_commands::agent_control();
+    request::cancel_goal(
+        pool,
+        rt,
+        &goal,
+        goal.revision,
+        FAILED_GOAL_CANCELLED,
+        control.as_ref(),
+    )
+    .await
+    .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
+    backlog::settle_from_goal(pool, goal_id, GoalEndState::Failed { reason }).await
+}
+
+/// Returns `Ok(true)` when admission held the goal for the owner (`AwaitingOwner`).
+async fn submit_claimed(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+    item: &BacklogItem,
+) -> Result<bool, SupervisorError> {
+    let owner = admission::installation_owner(pool)
+        .await
+        .map_err(|error| SupervisorError::Storage(error.to_string()))?;
+    let source_message_id = backlog::start_source_id(&item.item_id, item.start_no);
+    let mut actor = SYSTEM_TURNS.actor(&owner, &source_message_id, &item.work.instruction);
+    actor.choices.project_id = item.work.project_id.clone();
+    actor.choices.host_id = item.work.host_id.clone();
+    let goal_id = Uuid::new_v4();
+    match admission::submit_hub_work(pool, rt, &actor, &item.work, goal_id, None).await {
+        Ok(SubmitOutcome::Admitted(work)) => {
+            backlog::set_goal_id(pool, &item.item_id, &work.receipt.goal_id).await?;
+            Ok(false)
+        }
+        Ok(SubmitOutcome::AwaitingOwner(work)) => {
+            backlog::set_goal_id(pool, &item.item_id, &work.receipt.goal_id).await?;
+            Ok(true)
+        }
+        Ok(SubmitOutcome::Conversational { reason })
+        | Ok(SubmitOutcome::NeedsChoice { detail: reason, .. }) => {
+            backlog::fail_unadmitted(pool, &item.item_id, &reason).await?;
+            Ok(false)
+        }
+        Err(AdmissionError::Refused { message, .. }) => {
+            backlog::fail_unadmitted(pool, &item.item_id, &message).await?;
+            Ok(false)
+        }
+        Err(AdmissionError::Unauthorized(message)) => {
+            backlog::fail_unadmitted(pool, &item.item_id, &message).await?;
+            Ok(false)
+        }
+        Err(AdmissionError::Store(
+            ref error @ (SupervisorError::Invalid(_) | SupervisorError::Unknown { .. }),
+        )) => {
+            backlog::fail_unadmitted(pool, &item.item_id, &error.to_string()).await?;
+            Ok(false)
+        }
+        Err(AdmissionError::Store(error)) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::goals::contract::RequirementSpec;
+    use crate::supervisor::usage_limits::{self, Scope};
+    use crate::supervisor::work_call::WorkToolHandler;
+    use crate::supervisor::{bind_project_host, create_project, ensure_identity};
+    use ferryx_hub_proto::supervisor::SubmitWork;
+
+    /// An owner with one project checked out at `/tmp/proj-1`, and that project's id.
+    async fn owner_pool() -> (SqlitePool, String) {
+        let pool = crate::storage::memory().await.unwrap();
+        let identity = ensure_identity(&pool, "desktop:owner").await.unwrap();
+        let project = add_project(&pool, &identity.supervisor_id, "proj-1").await;
+        (pool, project)
+    }
+
+    async fn add_project(pool: &SqlitePool, supervisor_id: &str, name: &str) -> String {
+        let repo = format!("github.com/example/{name}");
+        let project = create_project(pool, supervisor_id, name, &repo)
+            .await
+            .unwrap();
+        bind_project_host(
+            pool,
+            &project.project_id,
+            crate::agent_control::LOCAL_HOST_ID,
+            &format!("/tmp/{name}/.git"),
+        )
+        .await
+        .unwrap();
+        project.project_id
+    }
+
+    async fn complete_goal(pool: &SqlitePool, goal_id: &str) {
+        sqlx::query(
+            "UPDATE lanes SET status = 'closed'
+              WHERE key = (SELECT lane_key FROM supervisor_goals WHERE goal_id = ?)",
+        )
+        .bind(goal_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE supervisor_goals SET run_state = 'completed' WHERE goal_id = ?")
+            .bind(goal_id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    async fn fail_goal(pool: &SqlitePool, goal_id: &str) {
+        degrade(pool, goal_id, "DISPATCH_FAILED: worker exited").await;
+    }
+
+    async fn degrade(pool: &SqlitePool, goal_id: &str, detail: &str) {
+        sqlx::query(
+            "UPDATE supervisor_goals SET run_state = 'degraded', state_detail = ?
+              WHERE goal_id = ?",
+        )
+        .bind(detail)
+        .bind(goal_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// One queued item, started: its id and its goal.
+    async fn started_item(pool: &SqlitePool, rt: &SupervisorRuntime) -> (String, String) {
+        let item = backlog::add(pool, &sample_work("failing"), 0, Some("m12:c1"))
+            .await
+            .unwrap();
+        tick(pool, rt).await.unwrap();
+        let started = backlog::get(pool, &item.item_id).await.unwrap().unwrap();
+        (item.item_id, started.goal_id.unwrap())
+    }
+
+    async fn goal_state(pool: &SqlitePool, goal_id: &str) -> String {
+        sqlx::query_scalar("SELECT run_state FROM supervisor_goals WHERE goal_id = ?")
+            .bind(goal_id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn degraded_goal_is_left_alone_until_its_automatic_retries_are_used_up() {
+        let (pool, _) = owner_pool().await;
+        let rt = SupervisorRuntime::new();
+        let (item_id, goal_id) = started_item(&pool, &rt).await;
+        degrade(&pool, &goal_id, "LAUNCH_FAILED_CONFIG: no workspace").await;
+
+        tick(&pool, &rt).await.unwrap();
+        let waiting = backlog::get(&pool, &item_id).await.unwrap().unwrap();
+        assert_eq!(waiting.goal_id.as_deref(), Some(goal_id.as_str()));
+        assert_eq!(waiting.attempts, 0);
+        assert_eq!(goal_state(&pool, &goal_id).await, "degraded");
+
+        sqlx::query("INSERT INTO hub_meta(key, value) VALUES(?, ?)")
+            .bind(format!("supervisor.auto_retry.{goal_id}"))
+            .bind(r#"{"count":3,"lastAt":null}"#)
+            .execute(&pool)
+            .await
+            .unwrap();
+        // Paused, so the queued item is read before anything starts it again.
+        backlog::set_paused(&pool, true).await.unwrap();
+        tick(&pool, &rt).await.unwrap();
+        let queued = backlog::get(&pool, &item_id).await.unwrap().unwrap();
+        assert_eq!(queued.state, backlog::State::Queued);
+        assert_eq!(queued.attempts, 1);
+        assert_eq!(goal_state(&pool, &goal_id).await, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn crash_after_cancelling_a_failed_goal_still_queues_the_item() {
+        let (pool, _) = owner_pool().await;
+        let rt = SupervisorRuntime::new();
+        let (item_id, goal_id) = started_item(&pool, &rt).await;
+        backlog::note_failure(&pool, &item_id, "DISPATCH_FAILED: first reason")
+            .await
+            .unwrap();
+        let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
+        request::cancel_goal(&pool, &rt, &goal, goal.revision, FAILED_GOAL_CANCELLED, None)
+            .await
+            .unwrap();
+
+        backlog::set_paused(&pool, true).await.unwrap();
+        tick(&pool, &rt).await.unwrap();
+        let queued = backlog::get(&pool, &item_id).await.unwrap().unwrap();
+        assert_eq!(queued.state, backlog::State::Queued);
+        assert_eq!(queued.reason.as_deref(), Some("first reason"));
+    }
+
+    #[tokio::test]
+    async fn no_code_prefix_reaches_the_item() {
+        let (pool, _) = owner_pool().await;
+        let rt = SupervisorRuntime::new();
+        let (item_id, goal_id) = started_item(&pool, &rt).await;
+        backlog::set_paused(&pool, true).await.unwrap();
+        degrade(
+            &pool,
+            &goal_id,
+            "SETTLE_REFUSED: CHECK_FAILED: tests failed; OWNER_APPROVAL_REQUIRED: confirm it",
+        )
+        .await;
+
+        tick(&pool, &rt).await.unwrap();
+        let queued = backlog::get(&pool, &item_id).await.unwrap().unwrap();
+        assert_eq!(queued.reason.as_deref(), Some("tests failed; confirm it"));
+
+        backlog::claim(&pool, &item_id).await.unwrap().unwrap();
+        backlog::fail_unadmitted(&pool, &item_id, "SUPERVISOR_STANDBY: goal g is held")
+            .await
+            .unwrap();
+        let asked = backlog::get(&pool, &item_id).await.unwrap().unwrap();
+        assert_eq!(asked.reason.as_deref(), Some("goal g is held"));
+    }
+
+    #[tokio::test]
+    async fn goal_cancelled_by_the_owner_closes_the_item() {
+        let (pool, _) = owner_pool().await;
+        let rt = SupervisorRuntime::new();
+        let (item_id, goal_id) = started_item(&pool, &rt).await;
+        let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
+        request::cancel_goal(&pool, &rt, &goal, goal.revision, "cancelled by owner", None)
+            .await
+            .unwrap();
+
+        tick(&pool, &rt).await.unwrap();
+        let closed = backlog::get(&pool, &item_id).await.unwrap().unwrap();
+        assert_eq!(closed.state, backlog::State::Cancelled);
+    }
+
+    /// Stands in for the dispatcher: no start waits for a worker any more.
+    async fn drain_ready(pool: &SqlitePool) {
+        sqlx::query("UPDATE supervisor_dispatches SET state = 'superseded' WHERE state = 'ready'")
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    fn sample_work(title: &str) -> SubmitWork {
+        SubmitWork {
+            project_id: None,
+            host_id: None,
+            kind: None,
+            title: title.into(),
+            instruction: format!("Complete {title}."),
+            requirements: vec![RequirementSpec {
+                id: "R1".into(),
+                text: "Tests pass".into(),
+                verifier: "cargo test".into(),
+            }],
+            cwd: None,
+            operations: Vec::new(),
+            turn_limit: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn starts_up_to_limit_in_priority_order_and_starts_third_when_one_ends() {
+        let (pool, _) = owner_pool().await;
+        let rt = SupervisorRuntime::new();
+        let a = backlog::add(&pool, &sample_work("low"), 2, Some("m1:c1"))
+            .await
+            .unwrap();
+        let b = backlog::add(&pool, &sample_work("high-1"), 0, Some("m1:c2"))
+            .await
+            .unwrap();
+        let c = backlog::add(&pool, &sample_work("high-2"), 1, Some("m1:c3"))
+            .await
+            .unwrap();
+
+        tick(&pool, &rt).await.unwrap();
+        let b_after = backlog::get(&pool, &b.item_id).await.unwrap().unwrap();
+        let c_after = backlog::get(&pool, &c.item_id).await.unwrap().unwrap();
+        let a_after = backlog::get(&pool, &a.item_id).await.unwrap().unwrap();
+        assert_eq!(b_after.state, backlog::State::Started);
+        assert_eq!(c_after.state, backlog::State::Started);
+        assert_eq!(a_after.state, backlog::State::Queued);
+
+        complete_goal(&pool, &b_after.goal_id.unwrap()).await;
+        drain_ready(&pool).await;
+
+        tick(&pool, &rt).await.unwrap();
+        let b_done = backlog::get(&pool, &b.item_id).await.unwrap().unwrap();
+        let a_started = backlog::get(&pool, &a.item_id).await.unwrap().unwrap();
+        assert_eq!(b_done.state, backlog::State::Done);
+        assert_eq!(a_started.state, backlog::State::Started);
+    }
+
+    #[tokio::test]
+    async fn crash_after_claim_recovers_same_goal_not_two() {
+        let (pool, _) = owner_pool().await;
+        let rt = SupervisorRuntime::new();
+        let item = backlog::add(&pool, &sample_work("crash-test"), 0, Some("m2:c1"))
+            .await
+            .unwrap();
+        let claimed = backlog::claim(&pool, &item.item_id).await.unwrap().unwrap();
+        assert_eq!(claimed.start_no, 1);
+        assert!(claimed.goal_id.is_none());
+
+        tick(&pool, &rt).await.unwrap();
+        let first = backlog::get(&pool, &item.item_id).await.unwrap().unwrap();
+        let goal_id = first.goal_id.clone().expect("goal_id recorded");
+
+        sqlx::query("UPDATE supervisor_backlog SET goal_id = NULL WHERE item_id = ?")
+            .bind(&item.item_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        tick(&pool, &rt).await.unwrap();
+        let second = backlog::get(&pool, &item.item_id).await.unwrap().unwrap();
+        assert_eq!(second.goal_id.as_deref(), Some(goal_id.as_str()));
+        assert_eq!(second.start_no, 1);
+    }
+
+    #[tokio::test]
+    async fn failed_twice_then_answered_gets_new_goal() {
+        let (pool, _) = owner_pool().await;
+        let rt = SupervisorRuntime::new();
+        let item = backlog::add(&pool, &sample_work("retry-test"), 0, Some("m3:c1"))
+            .await
+            .unwrap();
+
+        tick(&pool, &rt).await.unwrap();
+        let s1 = backlog::get(&pool, &item.item_id).await.unwrap().unwrap();
+        let g1 = s1.goal_id.unwrap();
+        fail_goal(&pool, &g1).await;
+
+        tick(&pool, &rt).await.unwrap();
+        let s2 = backlog::get(&pool, &item.item_id).await.unwrap().unwrap();
+        let g2 = s2.goal_id.unwrap();
+        assert_ne!(g1, g2);
+        fail_goal(&pool, &g2).await;
+
+        tick(&pool, &rt).await.unwrap();
+        let q = backlog::get(&pool, &item.item_id).await.unwrap().unwrap();
+        assert_eq!(q.state, backlog::State::Question);
+
+        assert!(backlog::answer(&pool, &item.item_id, Some("try again")).await.unwrap());
+        tick(&pool, &rt).await.unwrap();
+        let s3 = backlog::get(&pool, &item.item_id).await.unwrap().unwrap();
+        assert_eq!(s3.state, backlog::State::Started);
+        let g3 = s3.goal_id.unwrap();
+        assert_ne!(g3, g2);
+    }
+
+    #[tokio::test]
+    async fn stop_pause_question_and_day_limit_start_nothing() {
+        let (pool, _) = owner_pool().await;
+        let rt = SupervisorRuntime::new();
+        let item = backlog::add(&pool, &sample_work("gated"), 0, Some("m4:c1"))
+            .await
+            .unwrap();
+
+        backlog::set_paused(&pool, true).await.unwrap();
+        tick(&pool, &rt).await.unwrap();
+        assert_eq!(
+            backlog::get(&pool, &item.item_id).await.unwrap().unwrap().state,
+            backlog::State::Queued
+        );
+        backlog::set_paused(&pool, false).await.unwrap();
+
+        sqlx::query("INSERT INTO supervisor_stop(id, stopped_at) VALUES(1, '2026-12-26T00:00:00Z')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        tick(&pool, &rt).await.unwrap();
+        assert_eq!(
+            backlog::get(&pool, &item.item_id).await.unwrap().unwrap().state,
+            backlog::State::Queued
+        );
+        sqlx::query("DELETE FROM supervisor_stop").execute(&pool).await.unwrap();
+
+        usage_limits::set_limit(&pool, Scope::Day, Some(100))
+            .await
+            .unwrap();
+        usage_limits::record_usage(&pool, "run-1", 100).await.unwrap();
+        tick(&pool, &rt).await.unwrap();
+        assert_eq!(
+            backlog::get(&pool, &item.item_id).await.unwrap().unwrap().state,
+            backlog::State::Queued
+        );
+    }
+
+    #[tokio::test]
+    async fn one_message_queues_three_items_and_replay_adds_none() {
+        let (pool, _) = owner_pool().await;
+        let rt = std::sync::Arc::new(SupervisorRuntime::new());
+        let tools = crate::supervisor::app_work::AppWorkTools::new(
+            pool.clone(),
+            std::sync::Arc::clone(&rt),
+        );
+        let guard = crate::supervisor::app_work::AppTurnGuard::begin_on(
+            rt.turns(),
+            crate::supervisor::app_work::APP_TURNS,
+            "msg-1",
+            "queue three items",
+        );
+        let turn = Some(guard.token());
+        for title in ["one", "two", "three"] {
+            let req = crate::supervisor::work_call::WorkToolRequest {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                scope: crate::supervisor::app_work::app_scope(),
+                turn,
+                engine_corrects: true,
+                call: crate::supervisor::work_call::WorkToolCall::BacklogAdd {
+                    title: title.into(),
+                    requirements: vec!["Tests pass | check: cargo test".into()],
+                    project: None,
+                    cwd: None,
+                    checks: Vec::new(),
+                    priority: 2,
+                },
+            };
+            tools.handle(req).await.unwrap();
+        }
+        assert_eq!(backlog::list(&pool, false).await.unwrap().len(), 3);
+
+        let replay = crate::supervisor::work_call::WorkToolRequest {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            scope: crate::supervisor::app_work::app_scope(),
+            turn,
+            engine_corrects: true,
+            call: crate::supervisor::work_call::WorkToolCall::BacklogAdd {
+                title: "one".into(),
+                requirements: vec!["Tests pass | check: cargo test".into()],
+                project: None,
+                cwd: None,
+                checks: Vec::new(),
+                priority: 2,
+            },
+        };
+        tools.handle(replay).await.unwrap();
+        assert_eq!(backlog::list(&pool, false).await.unwrap().len(), 3);
+    }
+
+    /// One owner turn that queues a task for the project it names.
+    async fn add_to_project(
+        pool: &SqlitePool,
+        project: &str,
+    ) -> Result<serde_json::Value, crate::supervisor::work_call::WorkToolRejection> {
+        let rt = SupervisorRuntime::new();
+        let tools = crate::supervisor::app_work::AppWorkTools::new(pool.clone(), rt.clone());
+        let guard = crate::supervisor::app_work::AppTurnGuard::begin(
+            rt.turns(),
+            "msg-named",
+            "queue the readme fix",
+        );
+        tools
+            .handle(crate::supervisor::work_call::WorkToolRequest {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                scope: crate::supervisor::app_work::app_scope(),
+                turn: Some(guard.token()),
+                engine_corrects: true,
+                call: crate::supervisor::work_call::WorkToolCall::BacklogAdd {
+                    title: "readme fix".into(),
+                    requirements: vec!["Tests pass | check: cargo test".into()],
+                    project: Some(project.into()),
+                    cwd: None,
+                    checks: Vec::new(),
+                    priority: 2,
+                },
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn backlog_add_uses_the_named_project() {
+        let (pool, _) = owner_pool().await;
+        let identity = ensure_identity(&pool, "desktop:owner").await.unwrap();
+        let second = add_project(&pool, &identity.supervisor_id, "proj-2").await;
+
+        add_to_project(&pool, "proj-2").await.unwrap();
+
+        let items = backlog::list(&pool, false).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].project_id, second);
+    }
+
+    #[tokio::test]
+    async fn backlog_add_refuses_an_unknown_project_and_stores_nothing() {
+        let (pool, _) = owner_pool().await;
+        let identity = ensure_identity(&pool, "desktop:owner").await.unwrap();
+        add_project(&pool, &identity.supervisor_id, "proj-2").await;
+
+        let refused = add_to_project(&pool, "nosuchproject").await.unwrap_err();
+
+        assert_eq!(refused.code, "SUPERVISOR_WORK_INVALID");
+        assert!(backlog::list(&pool, true).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mail_or_webhook_turn_cannot_add_or_update() {
+        let (pool, _) = owner_pool().await;
+        let rt = std::sync::Arc::new(SupervisorRuntime::new());
+        let hub_channel = crate::supervisor::app_work::OwnerChannel {
+            channel_key: std::borrow::Cow::Borrowed("system"),
+            adapter: crate::supervisor::ChannelProvider::SYSTEM,
+            owner_authored: false,
+        };
+        let tools = crate::supervisor::app_work::AppWorkTools::on(
+            pool.clone(),
+            std::sync::Arc::clone(&rt),
+            hub_channel.clone(),
+        );
+        let guard = crate::supervisor::app_work::AppTurnGuard::begin_on(
+            rt.turns(),
+            hub_channel.clone(),
+            "mail-1",
+            "from mail",
+        );
+        let turn = Some(guard.token());
+        let add_req = crate::supervisor::work_call::WorkToolRequest {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            scope: hub_channel.scope(),
+            turn,
+            engine_corrects: true,
+            call: crate::supervisor::work_call::WorkToolCall::BacklogAdd {
+                title: "tainted".into(),
+                requirements: vec!["Tests pass | check: cargo test".into()],
+                project: None,
+                cwd: None,
+                checks: Vec::new(),
+                priority: 2,
+            },
+        };
+        assert!(tools.handle(add_req).await.is_err());
+
+        let upd_req = crate::supervisor::work_call::WorkToolRequest {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            scope: hub_channel.scope(),
+            turn,
+            engine_corrects: true,
+            call: crate::supervisor::work_call::WorkToolCall::BacklogUpdate {
+                item_id: "x".into(),
+                priority: Some(0),
+                cancel: false,
+                answer: false,
+                reason: None,
+            },
+        };
+        assert!(tools.handle(upd_req).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn answer_reaches_new_goal_body() {
+        let (pool, _) = owner_pool().await;
+        let rt = SupervisorRuntime::new();
+        let item = backlog::add(&pool, &sample_work("ans-body"), 0, Some("m5:c1"))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE supervisor_backlog SET state = 'question', attempts = 2 WHERE item_id = ?")
+            .bind(&item.item_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert!(backlog::answer(&pool, &item.item_id, Some("use port 8080")).await.unwrap());
+        tick(&pool, &rt).await.unwrap();
+        let updated = backlog::get(&pool, &item.item_id).await.unwrap().unwrap();
+        assert_eq!(updated.state, backlog::State::Started);
+        assert!(updated.work.instruction.contains("use port 8080"));
+    }
+
+    #[tokio::test]
+    async fn temporary_error_does_not_use_attempt() {
+        let (pool, _) = owner_pool().await;
+        let rt = SupervisorRuntime::new();
+        let item = backlog::add(&pool, &sample_work("temp-err"), 0, Some("m6:c1"))
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER fail_req_insert BEFORE INSERT ON supervisor_requests
+             BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        tick(&pool, &rt).await.unwrap();
+        let after_err = backlog::get(&pool, &item.item_id).await.unwrap().unwrap();
+        assert_eq!(after_err.state, backlog::State::Started);
+        assert_eq!(after_err.attempts, 0);
+        assert_eq!(after_err.start_no, 1);
+        assert!(after_err.goal_id.is_none());
+
+        sqlx::query("DROP TRIGGER fail_req_insert")
+            .execute(&pool)
+            .await
+            .unwrap();
+        tick(&pool, &rt).await.unwrap();
+        let recovered = backlog::get(&pool, &item.item_id).await.unwrap().unwrap();
+        assert_eq!(recovered.state, backlog::State::Started);
+        assert_eq!(recovered.start_no, 1);
+        assert!(recovered.goal_id.is_some());
+    }
+
+    #[tokio::test]
+    async fn cancel_started_item_without_goal_id_cancels_goal() {
+        let (pool, _) = owner_pool().await;
+        let rt = SupervisorRuntime::new();
+        let item = backlog::add(&pool, &sample_work("cancel-no-id"), 0, Some("m8b:c1"))
+            .await
+            .unwrap();
+        tick(&pool, &rt).await.unwrap();
+        let started = backlog::get(&pool, &item.item_id).await.unwrap().unwrap();
+        let goal_id = started.goal_id.unwrap();
+
+        sqlx::query("UPDATE supervisor_backlog SET goal_id = NULL WHERE item_id = ?")
+            .bind(&item.item_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert!(
+            backlog::cancel_item_and_goal(&pool, &rt, &item.item_id, Some("stop"), None)
+                .await
+                .unwrap()
+        );
+        let cancelled = backlog::get(&pool, &item.item_id).await.unwrap().unwrap();
+        assert_eq!(cancelled.state, backlog::State::Cancelled);
+        let run_state: String =
+            sqlx::query_scalar("SELECT run_state FROM supervisor_goals WHERE goal_id = ?")
+                .bind(&goal_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(run_state, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn refusal_ends_as_question_after_two_passes() {
+        let (pool, _) = owner_pool().await;
+        let item = backlog::add(&pool, &sample_work("refuse-2"), 0, Some("m7:c1"))
+            .await
+            .unwrap();
+        backlog::claim(&pool, &item.item_id).await.unwrap().unwrap();
+        assert!(backlog::fail_unadmitted(&pool, &item.item_id, "refused 1").await.unwrap());
+        let after1 = backlog::get(&pool, &item.item_id).await.unwrap().unwrap();
+        assert_eq!(after1.state, backlog::State::Queued);
+        assert_eq!(after1.attempts, 1);
+
+        backlog::claim(&pool, &item.item_id).await.unwrap().unwrap();
+        assert!(backlog::fail_unadmitted(&pool, &item.item_id, "refused 2").await.unwrap());
+        let after2 = backlog::get(&pool, &item.item_id).await.unwrap().unwrap();
+        assert_eq!(after2.state, backlog::State::Question);
+        assert_eq!(after2.attempts, 2);
+    }
+
+    #[tokio::test]
+    async fn cancelling_started_item_cancels_goal() {
+        let (pool, _) = owner_pool().await;
+        let rt = SupervisorRuntime::new();
+        let item = backlog::add(&pool, &sample_work("cancel-goal"), 0, Some("m8:c1"))
+            .await
+            .unwrap();
+        tick(&pool, &rt).await.unwrap();
+        let started = backlog::get(&pool, &item.item_id).await.unwrap().unwrap();
+        let goal_id = started.goal_id.unwrap();
+
+        assert!(
+            backlog::cancel_item_and_goal(&pool, &rt, &item.item_id, Some("stop"), None)
+                .await
+                .unwrap()
+        );
+        let cancelled = backlog::get(&pool, &item.item_id).await.unwrap().unwrap();
+        assert_eq!(cancelled.state, backlog::State::Cancelled);
+        let run_state: String =
+            sqlx::query_scalar("SELECT run_state FROM supervisor_goals WHERE goal_id = ?")
+                .bind(&goal_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(run_state, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn held_admissions_do_not_drain_backlog() {
+        let (pool, _) = owner_pool().await;
+        let rt = SupervisorRuntime::new();
+        let mut w1 = sample_work("held-1");
+        w1.cwd = Some("/tmp/nonexistent-project".into());
+        let mut w2 = sample_work("held-2");
+        w2.cwd = Some("/tmp/nonexistent-project".into());
+        let i1 = backlog::add(&pool, &w1, 0, Some("m9:c1")).await.unwrap();
+        let i2 = backlog::add(&pool, &w2, 0, Some("m9:c2")).await.unwrap();
+
+        tick(&pool, &rt).await.unwrap();
+        let s1 = backlog::get(&pool, &i1.item_id).await.unwrap().unwrap();
+        let s2 = backlog::get(&pool, &i2.item_id).await.unwrap().unwrap();
+        assert_eq!(s1.state, backlog::State::Started);
+        assert_eq!(s2.state, backlog::State::Queued);
+    }
+
+    #[tokio::test]
+    async fn project_and_cwd_reach_goal_without_hold() {
+        let (pool, project) = owner_pool().await;
+        let rt = SupervisorRuntime::new();
+        let mut w = sample_work("with-proj");
+        w.project_id = Some(project);
+        w.cwd = Some("/tmp/proj-1".into());
+        let item = backlog::add(&pool, &w, 0, Some("m10:c1")).await.unwrap();
+        tick(&pool, &rt).await.unwrap();
+        let started = backlog::get(&pool, &item.item_id).await.unwrap().unwrap();
+        assert_eq!(started.state, backlog::State::Started);
+        let goal_id = started.goal_id.unwrap();
+        let run_state: String =
+            sqlx::query_scalar("SELECT run_state FROM supervisor_goals WHERE goal_id = ?")
+                .bind(&goal_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_ne!(run_state, "awaiting_owner");
+    }
+
+    #[tokio::test]
+    async fn unchanged_pass_writes_nothing() {
+        let (pool, _) = owner_pool().await;
+        let rt = SupervisorRuntime::new();
+        let item = backlog::add(&pool, &sample_work("no-write"), 0, Some("m11:c1"))
+            .await
+            .unwrap();
+        tick(&pool, &rt).await.unwrap();
+        let started = backlog::get(&pool, &item.item_id).await.unwrap().unwrap();
+        let goal_id = started.goal_id.unwrap();
+
+        let changed = backlog::settle_from_goal(
+            &pool,
+            &goal_id,
+            GoalEndState::Completed {
+                delivery: Some(goal_delivery::State::Declined),
+                reason: Some("declined by owner".into()),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(changed);
+        let first_ts = backlog::get(&pool, &item.item_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .updated_at;
+
+        let changed_again = backlog::settle_from_goal(
+            &pool,
+            &goal_id,
+            GoalEndState::Completed {
+                delivery: Some(goal_delivery::State::Declined),
+                reason: Some("declined by owner".into()),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!changed_again);
+        let second_ts = backlog::get(&pool, &item.item_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .updated_at;
+        assert_eq!(first_ts, second_ts);
+    }
+}

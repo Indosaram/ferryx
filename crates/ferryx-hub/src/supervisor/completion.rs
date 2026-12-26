@@ -118,6 +118,10 @@ pub const JUDGE_UNAVAILABLE: &str = "JUDGE_UNAVAILABLE";
 pub const SUPERVISOR_DEGRADED: &str = "SUPERVISOR_DEGRADED";
 /// Skip code of a decision whose goal moved (revision or state) while it was made.
 pub const REVISION_CONFLICT: &str = "REVISION_CONFLICT";
+/// The worktree still has uncommitted tracked changes after verification.
+pub const UNCOMMITTED_CHANGES: &str = "UNCOMMITTED_CHANGES";
+/// Opens the correction sent to a goal when its worktree has uncommitted tracked changes.
+const UNCOMMITTED_CHANGES_MARKER: &str = "The worktree still has uncommitted tracked changes";
 /// Skip code of a settle whose pane is not idle when it is about to be graded.
 pub const PANE_NOT_IDLE: &str = "PANE_NOT_IDLE";
 /// Skip code of a degraded goal whose judge retry is not due yet.
@@ -805,17 +809,47 @@ impl CompletionDriver {
         self.correct(goal, &instruction, unmet).await
     }
 
-    /// The independent review a split goal needs before it claims completion. `None`: not
-    /// split, or the review passed.
+    /// The independent review a reviewable goal needs before it claims completion. `None`: not
+    /// reviewable, or the review passed.
     async fn review_gate(
         &self,
         goal: &SupervisorGoal,
     ) -> Result<Option<Verification>, SupervisorError> {
-        if super::plan_parts::parts_of(&self.pool, &goal.goal_id)
-            .await?
-            .is_empty()
-        {
+        if !super::parts_finish::reviewable(&self.pool, goal).await? {
             return Ok(None);
+        }
+        if super::parts_finish::has_uncommitted_tracked_changes(&self.pool, &goal.lane_key)
+            .await?
+        {
+            let sent: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM supervisor_dispatches
+                  WHERE goal_id = ? AND instr(instruction, ?) > 0)",
+            )
+            .bind(&goal.goal_id)
+            .bind(UNCOMMITTED_CHANGES_MARKER)
+            .fetch_one(&self.pool)
+            .await?;
+            if sent {
+                return Ok(Some(
+                    self.hold(
+                        goal,
+                        RunState::AwaitingOwner,
+                        format!(
+                            "{UNCOMMITTED_CHANGES}: {UNCOMMITTED_CHANGES_MARKER}; \
+                             commit or remove them"
+                        ),
+                    )
+                    .await?,
+                ));
+            }
+            let instruction = format!(
+                "{UNCOMMITTED_CHANGES_MARKER}. Commit or remove them before the change is \
+                 reviewed."
+            );
+            return Ok(Some(
+                self.correct_with(goal, &instruction, Vec::new(), UNCOMMITTED_CHANGES)
+                    .await?,
+            ));
         }
         let review = match &self.finisher {
             Some(finisher) => finisher.review(goal).await?,

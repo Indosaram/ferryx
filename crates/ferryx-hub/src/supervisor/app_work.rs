@@ -136,6 +136,31 @@ impl OwnerChannel {
     }
 }
 
+/// Applies the model's `project` and `cwd` hints to `work` and returns the project they name;
+/// `None` leaves `work` unchanged ([`project_of_hints`]).
+async fn apply_project_hints(
+    pool: &SqlitePool,
+    owner: &str,
+    work: &mut SubmitWork,
+    project: Option<&str>,
+    cwd: Option<String>,
+) -> Result<Option<String>, WorkToolRejection> {
+    let Some(identity) = identity_of(pool, owner)
+        .await
+        .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let hinted = project_of_hints(pool, &identity.supervisor_id, project, cwd.as_deref())
+        .await
+        .map_err(|error| refused(&error))?;
+    if let Some(project_id) = &hinted {
+        work.project_id = Some(project_id.clone());
+        work.cwd = cwd;
+    }
+    Ok(hinted)
+}
+
 /// The conversation scope of every app turn: no project, channel `"app"`.
 pub fn app_scope() -> ConversationScope {
     APP_TURNS.scope()
@@ -365,6 +390,8 @@ impl WorkToolHandler for AppWorkTools {
                 | WorkToolCall::SubmitPlan { .. }
                 | WorkToolCall::Correct { .. }
                 | WorkToolCall::Cancel { .. }
+                | WorkToolCall::BacklogAdd { .. }
+                | WorkToolCall::BacklogUpdate { .. }
         );
         let answer = self.dispatch(request).await;
         if let Err(rejection) = &answer {
@@ -412,23 +439,7 @@ impl AppWorkTools {
             } => {
                 let actor = turn_actor(turns, &self.channel, &owner, turn).ok_or_else(no_turn)?;
                 let mut work = submit_from_call(&title, &requirements, &checks, worker, &actor)?;
-                if let Some(identity) = identity_of(&self.pool, &owner)
-                    .await
-                    .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?
-                {
-                    if let Some(hinted) = project_of_hints(
-                        &self.pool,
-                        &identity.supervisor_id,
-                        project.as_deref(),
-                        cwd.as_deref(),
-                    )
-                    .await
-                    .map_err(|error| refused(&error))?
-                    {
-                        work.project_id = Some(hinted);
-                        work.cwd = cwd;
-                    }
-                }
+                apply_project_hints(&self.pool, &owner, &mut work, project.as_deref(), cwd).await?;
                 let question = turn.and_then(|token| {
                     turns
                         .lock()
@@ -879,6 +890,149 @@ impl AppWorkTools {
                         "no such goal for this owner",
                     )),
                 }
+            }
+            WorkToolCall::BacklogAdd {
+                title,
+                requirements,
+                project,
+                cwd,
+                checks,
+                priority,
+            } => {
+                let actor = turn_actor(turns, &self.channel, &owner, turn).ok_or_else(no_turn)?;
+                let mut work =
+                    submit_from_call(&title, &requirements, &checks, WorkerPreference::Any, &actor)?;
+                let hinted = apply_project_hints(
+                    &self.pool,
+                    &owner,
+                    &mut work,
+                    project.as_deref(),
+                    cwd.clone(),
+                )
+                .await?;
+                // Submit can fall back to another project here; a queued item starts with nobody
+                // watching, so a project the owner named is used or the add is refused.
+                if let Some(name) = project.as_deref() {
+                    let bound = actor.choices.project_id.as_deref();
+                    let Some(hinted) = hinted.as_deref() else {
+                        return Err(WorkToolRejection::new(
+                            "SUPERVISOR_WORK_INVALID",
+                            &format!("project '{name}' does not name exactly one project; nothing was queued"),
+                        ));
+                    };
+                    if bound.is_some_and(|bound| bound != hinted) {
+                        return Err(WorkToolRejection::new(
+                            "SUPERVISOR_WORK_INVALID",
+                            &format!("project '{name}' is not this conversation's project; nothing was queued"),
+                        ));
+                    }
+                }
+                let (mut work, inferred) = resolve_for_turn(
+                    &self.pool,
+                    turns,
+                    &self.channel,
+                    &owner,
+                    &actor,
+                    &work,
+                    turn,
+                    self.sessions.as_deref(),
+                )
+                .await
+                .map_err(|error| refused(&error))?;
+                let Some(project_id) = work.project_id.clone() else {
+                    return Err(WorkToolRejection::new(
+                        "SUPERVISOR_WORK_INVALID",
+                        "project could not be resolved; name a single project",
+                    ));
+                };
+                // Submit asks the owner to confirm here. A backlog item holds no open question,
+                // so the owner names the project and adds it again.
+                if inferred && inferred_needs_confirmation(&actor.source_body, &work).is_some() {
+                    return Err(WorkToolRejection::new(
+                        "SUPERVISOR_WORK_INVALID",
+                        "this work is destructive or external and its project was only inferred; nothing was queued: ask the owner to name the project",
+                    ));
+                }
+                if let Some(cwd) = cwd {
+                    let Some(cwd) = validate_cwd_hint(&self.pool, &project_id, &cwd).await else {
+                        return Err(WorkToolRejection::new(
+                            "SUPERVISOR_WORK_INVALID",
+                            "the working directory is not inside the project's checkout; nothing was queued",
+                        ));
+                    };
+                    work.cwd = Some(cwd);
+                }
+                let work_key = serde_json::to_string(&work).map_err(|error| {
+                    WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
+                })?;
+                let source_key = format!("{}:{work_key}", actor.source_message_id);
+                let item = super::backlog::add(&self.pool, &work, priority, Some(&source_key))
+                    .await
+                    .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?;
+                // The starter runs after the dispatcher's drain.
+                self.runtime.poke_dispatcher();
+                Ok(serde_json::json!({
+                    "itemId": item.item_id,
+                    "title": item.title,
+                    "priority": item.priority,
+                    "state": item.state.as_str(),
+                }))
+            }
+            WorkToolCall::BacklogList { include_closed } => {
+                if !turn_current(turns, &self.channel, turn) {
+                    return Err(no_turn());
+                }
+                let items = super::backlog::list(&self.pool, include_closed)
+                    .await
+                    .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?;
+                let blocked_reason = super::backlog::start_block_reason(&self.pool)
+                    .await
+                    .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?;
+                Ok(serde_json::json!({
+                    "items": items,
+                    "blockedReason": blocked_reason,
+                }))
+            }
+            WorkToolCall::BacklogUpdate {
+                item_id,
+                priority,
+                cancel,
+                answer,
+                reason,
+            } => {
+                let _actor = turn_actor(turns, &self.channel, &owner, turn).ok_or_else(no_turn)?;
+                let updated = if cancel {
+                    let control = super::owner_commands::agent_control();
+                    super::backlog::cancel_item_and_goal(
+                        &self.pool,
+                        &self.runtime,
+                        &item_id,
+                        reason.as_deref(),
+                        control.as_ref(),
+                    )
+                    .await
+                    .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?
+                } else if answer {
+                    super::backlog::answer(&self.pool, &item_id, reason.as_deref())
+                        .await
+                        .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?
+                } else if let Some(priority) = priority {
+                    super::backlog::reprioritise(&self.pool, &item_id, priority)
+                        .await
+                        .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?
+                } else {
+                    return Err(WorkToolRejection::new(
+                        "SUPERVISOR_WORK_INVALID",
+                        "backlog_update needs priority, cancel, or answer",
+                    ));
+                };
+                if updated {
+                    self.runtime.poke_dispatcher();
+                }
+                Ok(serde_json::json!({
+                    "updated": updated,
+                    "itemId": item_id,
+                }))
             }
             call => {
                 if !turn_current(turns, &self.channel, turn) {

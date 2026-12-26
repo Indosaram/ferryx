@@ -299,7 +299,7 @@ impl Governed {
 }
 
 /// Where git's subcommand is in its arguments, past the global options and their values.
-fn git_subcommand(args: &[&str]) -> Option<usize> {
+pub(super) fn git_subcommand(args: &[&str]) -> Option<usize> {
     let mut at = 0;
     while let Some(arg) = args.get(at) {
         match *arg {
@@ -316,10 +316,18 @@ fn git_subcommand(args: &[&str]) -> Option<usize> {
 fn governed_argv(program: &str, argv: &[String]) -> Governed {
     let rest: Vec<&str> = argv.iter().map(String::as_str).collect();
     let mut found = Governed::default();
-    // `git stash push` or `git commit -m push` pushes nothing.
-    let other_git = program == "git"
-        && !git_subcommand(&rest).is_some_and(|at| matches!(rest[at], "push" | "clean" | "branch"));
-    if !other_git {
+    if program == "git" {
+        if let Some(at) = git_subcommand(&rest) {
+            match rest[at] {
+                "push" | "clean" | "branch" => found.invocation(program, &rest, true),
+                "merge" | "pull" | "rebase" => {
+                    found.add(Action::Merge);
+                    found.plain |= at == 0;
+                }
+                _ => {}
+            }
+        }
+    } else {
         found.invocation(program, &rest, true);
     }
     found.plain &= found.actions.len() == 1;
@@ -329,6 +337,11 @@ fn governed_argv(program: &str, argv: &[String]) -> Governed {
 /// Whether running `program` with `argv` takes an action the rules govern.
 pub fn is_governed(program: &str, argv: &[String]) -> bool {
     !governed_argv(program, argv).actions.is_empty()
+}
+
+/// Whether running `program` with `argv` takes [`Action::Merge`].
+pub(super) fn is_merge_action(program: &str, argv: &[String]) -> bool {
+    governed_argv(program, argv).actions.contains(&Action::Merge)
 }
 
 /// The action of `git push <args>`, and whether it is simple enough for an `allow` rule: an
@@ -557,6 +570,10 @@ mod tests {
         assert!(!governed("git", &["stash", "push"]));
         assert!(governed("git", &["-C", "repo", "push", "origin", "x"]));
         assert!(governed("git", &["-C", "repo", "clean", "-fd"]));
+        assert!(governed("git", &["merge", "feature"]));
+        assert!(governed("git", &["-C", "repo", "merge", "feature"]));
+        assert!(governed("git", &["pull"]));
+        assert!(governed("git", &["rebase", "main"]));
         assert!(governed("rm", &["a b"]));
     }
 

@@ -29,6 +29,8 @@ use sqlx::SqlitePool;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use super::delivery_report;
+use super::goal_delivery::{self, DeliveryRecord};
 use super::memory_import::looks_like_secret;
 use super::transcript::{self, Role};
 use super::{ChannelProvider, RunState, SupervisorError};
@@ -156,6 +158,56 @@ fn list_or_none(lines: &[String]) -> String {
     }
 }
 
+/// The proof behind [`super::completion::VERIFIED`] is for the task's record, not for the owner.
+fn verified_words() -> String {
+    crate::locale::text(
+        "Ferryx가 모든 요구사항을 직접 확인했습니다.",
+        "Ferryx checked every requirement itself.",
+    )
+}
+
+/// Whether `word` is a typed code such as `DISPATCH_FAILED`.
+fn is_code(word: &str) -> bool {
+    word.contains('_')
+        && word
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// A recorded reason as the owner reads it outside a report: the message without the typed codes
+/// in front of it or of its `; ` joined parts. A reason that is only a code reads as that code's
+/// words.
+pub(crate) fn plain_reason(reason: &str) -> String {
+    let reason = reason.trim();
+    if reason.starts_with(super::completion::VERIFIED) {
+        return verified_words();
+    }
+    let parts: Vec<&str> = reason
+        .split("; ")
+        .map(|mut part| {
+            while let Some((code, rest)) = part.split_once(':') {
+                if !is_code(code.trim()) {
+                    break;
+                }
+                part = rest.trim_start();
+            }
+            part
+        })
+        .filter(|part| !part.is_empty() && !is_code(part))
+        .collect();
+    if !parts.is_empty() {
+        return parts.join("; ");
+    }
+    let words = reason
+        .trim_end_matches(':')
+        .to_ascii_lowercase()
+        .replace('_', " ");
+    crate::locale::text(
+        &format!("자세한 내용이 기록되지 않았습니다 ({words})"),
+        &format!("no further detail was recorded ({words})"),
+    )
+}
+
 /// Everything the five-part body is made of.
 struct Facts<'a> {
     state: RunState,
@@ -169,6 +221,8 @@ struct Facts<'a> {
     setup_wait: bool,
     /// What finished and what did not, for a split goal.
     parts: Option<String>,
+    /// The delivery of a completed goal that needs one.
+    delivery: Option<DeliveryRecord>,
 }
 
 /// The headline word and next step of a goal waiting on setup.
@@ -197,16 +251,19 @@ fn body_of(facts: &Facts<'_>) -> String {
     } else {
         (word, next_step(facts.state))
     };
+    let next = match &facts.delivery {
+        Some(delivery) if delivery.state.is_open() => crate::locale::text(
+            "아래 전달 상태를 확인해 주세요.",
+            "See the delivery line below.",
+        ),
+        _ => next,
+    };
     let detail = facts
         .detail
         .map(str::trim)
         .filter(|detail| !detail.is_empty());
     let detail = match detail {
-        // The proof behind the code is for the task's record, not for the owner.
-        Some(detail) if detail.starts_with(super::completion::VERIFIED) => crate::locale::text(
-            "Ferryx가 모든 요구사항을 직접 확인했습니다.",
-            "Ferryx checked every requirement itself.",
-        ),
+        Some(detail) if detail.starts_with(super::completion::VERIFIED) => verified_words(),
         Some(detail) => detail.to_owned(),
         None => crate::locale::text("기록된 내용이 없습니다", "no detail was recorded"),
     };
@@ -224,6 +281,17 @@ fn body_of(facts: &Facts<'_>) -> String {
     );
     let text = match &facts.parts {
         Some(parts) => format!("{text}\n{parts}"),
+        None => text,
+    };
+    let text = match &facts.delivery {
+        Some(delivery) => {
+            let status = delivery_report::status_line(delivery);
+            let line = crate::locale::text(
+                &format!("전달: {status}"),
+                &format!("Delivery: {status}"),
+            );
+            format!("{text}\n{line}")
+        }
         None => text,
     };
     text.lines()
@@ -447,13 +515,9 @@ pub async fn report_settled(
             .bind(&goal.lane_key)
             .fetch_optional(pool)
             .await?;
-    let (run, not_run) = checks_of(pool, &goal.lane_key).await?;
+    let (run, mut not_run) = checks_of(pool, &goal.lane_key).await?;
     let setup_wait = goal.run_state == RunState::Degraded
-        && goal
-            .state_detail
-            .as_deref()
-            .is_some_and(super::is_config_launch_failure)
-        && super::auto_retry_count(pool, goal_id).await? < super::AUTO_RETRY_LIMIT;
+        && super::launch_retry_pending(pool, goal_id, goal.state_detail.as_deref()).await?;
     let files = super::parts_finish::committed_files(pool, goal_id).await?;
     let change: Vec<String> = pr
         .map(|(url, state)| format!("pull request {url} ({state})"))
@@ -461,6 +525,62 @@ pub async fn report_settled(
         .chain(files.map(|files| files.join(", ")))
         .collect();
     let change = (!change.is_empty()).then(|| change.join("; "));
+    if goal.run_state == RunState::Completed
+        && super::plan_parts::parent_of(pool, goal_id)
+            .await?
+            .is_none()
+    {
+        let reviewed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM supervisor_goal_runs
+              WHERE goal_id = ? AND state = 'succeeded' AND instr(run_id, 'review:') = 1)",
+        )
+        .bind(goal_id)
+        .fetch_one(pool)
+        .await?;
+        if !reviewed {
+            let local_tree: Option<String> = sqlx::query_scalar(
+                "SELECT path FROM lane_owned_worktrees
+                  WHERE lane_key = ? AND branch IS NOT NULL AND host_id IS NULL
+                  ORDER BY rowid DESC LIMIT 1",
+            )
+            .bind(&goal.lane_key)
+            .fetch_optional(pool)
+            .await?;
+            if let Some(tree_path) = local_tree {
+                match crate::lanes::worktree::git(
+                    std::path::Path::new(&tree_path),
+                    &["status", "--porcelain"],
+                )
+                .await
+                {
+                    Ok(status) if !status.trim().is_empty() => {
+                        not_run.push(crate::locale::text(
+                            "리뷰하지 않음 (자체 워크트리에 커밋 없음; 커밋되지 않은 변경)",
+                            "not reviewed (its own worktree has no commit; \
+                             changes left uncommitted)",
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            %goal_id,
+                            "the worktree status could not be read for the report"
+                        );
+                    }
+                }
+            } else if change.is_some() {
+                not_run.push(crate::locale::text(
+                    "리뷰하지 않음 (이 컴퓨터에 자체 로컬 워크트리 없음)",
+                    "not reviewed (no worktree of its own on this computer)",
+                ));
+            }
+        }
+    }
+    let delivery = goal_delivery::get_delivery(pool, goal_id)
+        .await
+        .map_err(|error| SupervisorError::Storage(error.to_string()))?
+        .filter(|_| goal.run_state == RunState::Completed);
     let body = body_of(&Facts {
         state: goal.run_state,
         title: &title,
@@ -470,6 +590,7 @@ pub async fn report_settled(
         not_run,
         setup_wait,
         parts: super::parts_finish::parts_summary(pool, goal_id).await?,
+        delivery,
     });
     if body.trim().is_empty() {
         return Ok(false);
@@ -806,6 +927,7 @@ mod tests {
         let text = transcript_text(&fx.pool, &report_key(&goal_id, 1, RunState::Completed)).await;
         assert!(text.starts_with("완료: Finish the fetch cache\n"), "{text}");
         assert!(text.contains("the fetch cache is wired"), "{text}");
+        assert!(!text.contains("전달:"), "a goal with no delivery: {text}");
         // The same settle again writes nothing.
         assert!(!report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
         assert_eq!(transcripts(&fx.pool).await, 1);

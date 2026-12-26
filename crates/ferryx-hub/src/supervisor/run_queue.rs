@@ -226,6 +226,11 @@ impl RunQueue {
         }
     }
 
+    /// The host this queue runs workers on; delivery reviews run there too.
+    pub(super) fn agent_host(&self) -> Arc<dyn AgentHost> {
+        Arc::clone(&self.host)
+    }
+
     /// The harness of goals that name none; otherwise the first available one.
     pub fn with_default_harness(mut self, harness_id: impl Into<String>) -> Self {
         self.default_harness = Some(harness_id.into());

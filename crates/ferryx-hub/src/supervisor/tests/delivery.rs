@@ -1,0 +1,852 @@
+//! Delivery of completed goals against real repositories. The clock is passed in, a review's
+//! end is awaited on the goal-change channel, and a restart is a new [`Driver`].
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration as StdDuration;
+
+use chrono::{DateTime, Duration, Utc};
+use tokio::time::timeout;
+
+use super::completion::{close_claims, git, ASSESS_COMPLETE};
+use super::finish::{commit, verify_after_review, PassingReviewer, Split};
+use crate::supervisor::autonomy_rules::{set_rule, Action, Decision};
+use crate::supervisor::completion::Verification;
+use crate::supervisor::delivery_driver::{approve, decline, retry, state_for_display, Driver};
+use crate::supervisor::goal_delivery::{self, DeliveryRecord, Mode, State};
+use crate::supervisor::goal_of;
+use crate::supervisor::goal_report::report_settled;
+use crate::supervisor::orchestration_view::{apply, view, OwnerChange};
+use crate::supervisor::owner_commands;
+
+const DEADLINE: StdDuration = StdDuration::from_secs(10);
+const CONVERGED: &str =
+    r#"{"requirements":[{"req_id":"r1","met":true,"evidence_refs":["sig:req:r1"]}]}"#;
+
+fn check(file: &str) -> String {
+    serde_json::json!([{
+        "kind": "command",
+        "argv": ["git", "cat-file", "-e", format!("HEAD:{file}")],
+    }])
+    .to_string()
+}
+
+fn driver(split: &Split, host: &Arc<PassingReviewer>) -> Driver {
+    Driver::new(
+        split.pool.clone(),
+        Arc::clone(&split.rt),
+        Some(host.clone()),
+    )
+}
+
+async fn rule(split: &Split, action: Action, decision: Decision) {
+    set_rule(&split.pool, "", action, decision).await.unwrap();
+}
+
+/// Completes `goal_id` and stores the row the completion would have stored.
+async fn queue(split: &Split, goal_id: &str, mode: Mode) -> String {
+    split.complete(goal_id).await;
+    let head = git(&split.tree_of(goal_id).await, &["rev-parse", "HEAD"]);
+    let mut conn = split.pool.acquire().await.unwrap();
+    goal_delivery::insert_delivery_in(&mut conn, goal_id, mode, Some(&head), None)
+        .await
+        .unwrap();
+    head
+}
+
+/// A goal allowed to merge, with one commit adding `a.txt`, waiting for delivery.
+async fn ready(mode: Mode) -> (Split, PathBuf, String) {
+    let split = Split::new("a.txt").await;
+    let tree = split.parent_tree().await;
+    commit(&tree, "a.txt", "goal\n");
+    rule(&split, Action::Merge, Decision::Allow).await;
+    let head = queue(&split, &split.parent, mode).await;
+    (split, tree, head)
+}
+
+async fn row(split: &Split, goal_id: &str) -> DeliveryRecord {
+    state_for_display(&split.pool, goal_id)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn count(split: &Split, sql: &str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(&split.pool).await.unwrap()
+}
+
+/// Passes until no pass starts another review.
+async fn drive(split: &Split, driver: &mut Driver, now: DateTime<Utc>) {
+    const RUNS: &str = "SELECT COUNT(*) FROM supervisor_goal_runs";
+    const RUNNING: &str = "SELECT COUNT(*) FROM supervisor_goal_runs WHERE state = 'running'";
+    let mut changes = split.rt.changes().subscribe();
+    loop {
+        let before = count(split, RUNS).await;
+        driver.pass(now).await.unwrap();
+        timeout(DEADLINE, async {
+            while count(split, RUNNING).await > 0 {
+                let _ = changes.recv().await;
+            }
+        })
+        .await
+        .unwrap();
+        if count(split, RUNS).await == before {
+            break;
+        }
+    }
+}
+
+async fn set_row(split: &Split, state: &str, head: &str) {
+    sqlx::query(
+        "UPDATE supervisor_deliveries
+            SET state = ?, head = ?2, checked_head = ?2, target = 'main'
+          WHERE goal_id = ?3",
+    )
+    .bind(state)
+    .bind(head)
+    .bind(&split.parent)
+    .execute(&split.pool)
+    .await
+    .unwrap();
+}
+
+/// The receipt of a passed first-round review of `head`.
+async fn receipt(split: &Split, head: &str) {
+    let goal = goal_of(&split.pool, &split.parent).await.unwrap().unwrap();
+    sqlx::query(
+        "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, state,
+                created_at) VALUES(?, ?, 1, 'other', 'succeeded', '2026-12-26T00:00:00Z')",
+    )
+    .bind(format!("review:{}:r{}:{head}:1", goal.goal_id, goal.revision))
+    .bind(&goal.goal_id)
+    .execute(&split.pool)
+    .await
+    .unwrap();
+}
+
+fn add_origin(split: &Split) -> PathBuf {
+    let origin = split.repo.parent().unwrap().join("origin.git");
+    std::fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "-q", "--bare", "-b", "main"]);
+    git(
+        &split.repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&split.repo, &["push", "-q", "-u", "origin", "main"]);
+    origin
+}
+
+fn main_of(repo: &Path) -> String {
+    git(repo, &["rev-parse", "main"])
+}
+
+#[tokio::test]
+async fn completing_a_goal_through_the_completion_path_stores_the_row_and_lands() {
+    let split = Split::new("a.txt").await;
+    let tree = split.parent_tree().await;
+    commit(&tree, "a.txt", "goal\n");
+    rule(&split, Action::Merge, Decision::Allow).await;
+    split.settle_parent("run-1").await;
+    let host = Arc::new(PassingReviewer::default());
+    let answers = [ASSESS_COMPLETE, CONVERGED].repeat(2);
+    let completion = split.driver(&answers, host.clone());
+    let verified = verify_after_review(&split, &completion).await;
+    assert!(
+        matches!(verified, Verification::Claimed { .. }),
+        "{verified:?}"
+    );
+    close_claims(&split.pool).await;
+
+    let head = git(&tree, &["rev-parse", "HEAD"]);
+    let stored = row(&split, &split.parent).await;
+    assert_eq!(
+        (stored.state, stored.mode, stored.head.as_deref()),
+        (State::Pending, Mode::Local, Some(head.as_str()))
+    );
+
+    drive(&split, &mut driver(&split, &host), Utc::now()).await;
+    assert_eq!(row(&split, &split.parent).await.state, State::Delivered);
+    assert_eq!(main_of(&split.repo), head);
+    assert!(!tree.exists(), "the delivered worktree is removed");
+}
+
+#[tokio::test]
+async fn two_goals_finish_together_and_the_second_is_checked_and_reviewed_again() {
+    let split = Split::new("a.txt").await;
+    let second = split.admit("second", &check("base.txt")).await;
+    let first_tree = split.parent_tree().await;
+    let second_tree = split.tree_of(&second).await;
+    commit(&first_tree, "a.txt", "first\n");
+    commit(&second_tree, "b.txt", "second\n");
+    rule(&split, Action::Merge, Decision::Allow).await;
+    queue(&split, &split.parent, Mode::Local).await;
+    let second_head = queue(&split, &second, Mode::Local).await;
+    sqlx::query(
+        "UPDATE supervisor_deliveries SET created_at = '2999-01-01T00:00:00Z'
+          WHERE goal_id = ?",
+    )
+    .bind(&second)
+    .execute(&split.pool)
+    .await
+    .unwrap();
+    std::fs::write(split.repo.join("base.txt"), "owner's edit\n").unwrap();
+
+    let host = Arc::new(PassingReviewer::default());
+    drive(&split, &mut driver(&split, &host), Utc::now()).await;
+
+    assert_eq!(row(&split, &split.parent).await.state, State::Delivered);
+    let landed = row(&split, &second).await;
+    assert_eq!(landed.state, State::Delivered);
+    assert_ne!(landed.checked_head.as_deref(), Some(second_head.as_str()));
+    assert_eq!(Some(main_of(&split.repo)), landed.checked_head);
+    git(&split.repo, &["cat-file", "-e", "main:a.txt"]);
+    git(&split.repo, &["cat-file", "-e", "main:b.txt"]);
+    assert_eq!(host.requests.lock().unwrap().len(), 2);
+    assert!(host.requests.lock().unwrap()[1].prompt.contains("..."));
+    assert_eq!(
+        std::fs::read_to_string(split.repo.join("base.txt")).unwrap(),
+        "owner's edit\n"
+    );
+}
+
+#[tokio::test]
+async fn a_restart_after_every_state_lands_exactly_once() {
+    for state in ["pending", "syncing", "checking", "reviewing", "landing", "landed"] {
+        let (split, _, head) = ready(Mode::Local).await;
+        let stored = if state == "landed" { "landing" } else { state };
+        set_row(&split, stored, &head).await;
+        if stored == "landing" {
+            receipt(&split, &head).await;
+        }
+        if state == "landed" {
+            git(&split.repo, &["merge", "-q", "--ff-only", &head]);
+        }
+        let host = Arc::new(PassingReviewer::default());
+        drive(&split, &mut driver(&split, &host), Utc::now()).await;
+        drive(&split, &mut driver(&split, &host), Utc::now()).await;
+
+        assert_eq!(
+            row(&split, &split.parent).await.state,
+            State::Delivered,
+            "{state}"
+        );
+        assert_eq!(
+            git(&split.repo, &["rev-list", "--count", "main"]),
+            "2",
+            "{state}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_question_survives_a_restart_and_yes_lands_while_deny_and_no_do_not() {
+    let split = Split::new("a.txt").await;
+    commit(&split.parent_tree().await, "a.txt", "goal\n");
+    let head = queue(&split, &split.parent, Mode::Local).await;
+    let base = main_of(&split.repo);
+    let host = Arc::new(PassingReviewer::default());
+    drive(&split, &mut driver(&split, &host), Utc::now()).await;
+    drive(&split, &mut driver(&split, &host), Utc::now()).await;
+    assert_eq!(row(&split, &split.parent).await.state, State::Asking);
+    assert_eq!(
+        count(&split, "SELECT COUNT(*) FROM supervisor_app_transcript").await,
+        1
+    );
+    assert_eq!(main_of(&split.repo), base);
+
+    assert!(approve(&split.pool, &split.rt, &split.parent)
+        .await
+        .unwrap());
+    drive(&split, &mut driver(&split, &host), Utc::now()).await;
+    assert_eq!(row(&split, &split.parent).await.state, State::Delivered);
+    assert_eq!(main_of(&split.repo), head);
+
+    for denied in [true, false] {
+        let split = Split::new("a.txt").await;
+        let tree = split.parent_tree().await;
+        commit(&tree, "a.txt", "goal\n");
+        if denied {
+            rule(&split, Action::Merge, Decision::Deny).await;
+        }
+        queue(&split, &split.parent, Mode::Local).await;
+        let base = main_of(&split.repo);
+        drive(&split, &mut driver(&split, &host), Utc::now()).await;
+        if !denied {
+            assert!(decline(&split.pool, &split.rt, &split.parent)
+                .await
+                .unwrap());
+        }
+        assert_eq!(row(&split, &split.parent).await.state, State::Declined);
+        assert_eq!(main_of(&split.repo), base);
+        assert!(tree.exists(), "a declined tree is kept");
+    }
+}
+
+#[tokio::test]
+async fn a_foreign_base_or_missing_start_commit_is_not_landed() {
+    for missing in [false, true] {
+        let (split, _, _) = ready(Mode::Local).await;
+        git(&split.repo, &["checkout", "-q", "-b", "feature-x"]);
+        commit(&split.repo, "x.txt", "x\n");
+        let foreign = git(&split.repo, &["rev-parse", "HEAD"]);
+        git(&split.repo, &["checkout", "-q", "main"]);
+        sqlx::query("UPDATE lane_owned_worktrees SET start_commit = ?")
+            .bind((!missing).then_some(&foreign))
+            .execute(&split.pool)
+            .await
+            .unwrap();
+        let base = main_of(&split.repo);
+
+        let host = Arc::new(PassingReviewer::default());
+        drive(&split, &mut driver(&split, &host), Utc::now()).await;
+
+        let stored = row(&split, &split.parent).await;
+        assert_eq!(stored.state, State::NeedsOwner);
+        let expected = if missing {
+            "no_start_commit"
+        } else {
+            "foreign_base"
+        };
+        assert_eq!(stored.reason_code.as_deref(), Some(expected));
+        assert_eq!(main_of(&split.repo), base);
+    }
+}
+
+#[tokio::test]
+async fn a_head_changed_after_review_is_not_landed() {
+    let (split, tree, head) = ready(Mode::Local).await;
+    set_row(&split, "landing", &head).await;
+    receipt(&split, &head).await;
+    commit(&tree, "late.txt", "late\n");
+    let base = main_of(&split.repo);
+
+    Driver::new(split.pool.clone(), Arc::clone(&split.rt), None)
+        .pass(Utc::now())
+        .await
+        .unwrap();
+
+    let stored = row(&split, &split.parent).await;
+    assert_eq!(stored.state, State::NeedsOwner);
+    assert_eq!(stored.reason_code.as_deref(), Some("review_unavailable"));
+    assert_eq!(main_of(&split.repo), base);
+}
+
+#[tokio::test]
+async fn the_fifth_move_ends_in_needs_owner() {
+    let (split, _, head) = ready(Mode::Local).await;
+    set_row(&split, "landing", &head).await;
+    receipt(&split, &head).await;
+    sqlx::query("UPDATE supervisor_deliveries SET moved_count = 4")
+        .execute(&split.pool)
+        .await
+        .unwrap();
+    commit(&split.repo, "c.txt", "moved\n");
+
+    let host = Arc::new(PassingReviewer::default());
+    drive(&split, &mut driver(&split, &host), Utc::now()).await;
+
+    let stored = row(&split, &split.parent).await;
+    assert_eq!(stored.state, State::NeedsOwner);
+    assert_eq!(stored.reason_code.as_deref(), Some("moved_limit"));
+    assert_eq!(stored.moved_count, 5);
+}
+
+#[tokio::test]
+async fn a_conflict_starts_one_repair_goal_even_after_a_crash_in_submission() {
+    let (split, _, _) = ready(Mode::Local).await;
+    commit(&split.repo, "a.txt", "owner\n");
+    let host = Arc::new(PassingReviewer::default());
+    drive(&split, &mut driver(&split, &host), Utc::now()).await;
+    let first = row(&split, &split.parent).await;
+    assert_eq!(first.state, State::Repairing);
+    let repair_id = first.repair_goal_id.unwrap();
+
+    sqlx::query("UPDATE supervisor_deliveries SET repair_goal_id = NULL")
+        .execute(&split.pool)
+        .await
+        .unwrap();
+    drive(&split, &mut driver(&split, &host), Utc::now()).await;
+
+    let again = row(&split, &split.parent).await;
+    assert_eq!(again.repair_goal_id.as_deref(), Some(repair_id.as_str()));
+    assert_eq!(again.repairs, 1);
+    assert_eq!(
+        count(
+            &split,
+            "SELECT COUNT(*) FROM supervisor_requests
+              WHERE source_message_id LIKE 'system:delivery:%'"
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_third_failure_needs_the_owner_and_retry_runs_the_checks_again() {
+    let split = Split::new("wanted.txt").await;
+    let second = split.admit("second", &check("base.txt")).await;
+    let first_tree = split.parent_tree().await;
+    commit(&first_tree, "a.txt", "first\n");
+    commit(&split.tree_of(&second).await, "b.txt", "second\n");
+    rule(&split, Action::Merge, Decision::Allow).await;
+    queue(&split, &split.parent, Mode::Local).await;
+    queue(&split, &second, Mode::Local).await;
+    sqlx::query(
+        "UPDATE supervisor_deliveries SET repairs = 2, created_at = '2000-01-01T00:00:00Z'
+          WHERE goal_id = ?",
+    )
+    .bind(&split.parent)
+    .execute(&split.pool)
+    .await
+    .unwrap();
+    let host = Arc::new(PassingReviewer::default());
+    drive(&split, &mut driver(&split, &host), Utc::now()).await;
+
+    let failed = row(&split, &split.parent).await;
+    assert_eq!(failed.state, State::NeedsOwner);
+    assert_eq!(failed.reason_code.as_deref(), Some("check_failed"));
+    assert_eq!(row(&split, &second).await.state, State::Delivered);
+
+    commit(&first_tree, "wanted.txt", "now\n");
+    assert!(retry(&split.pool, &split.rt, &split.parent)
+        .await
+        .unwrap());
+    let retried = row(&split, &split.parent).await;
+    assert_eq!((retried.repairs, retried.review_round), (0, 2));
+    drive(&split, &mut driver(&split, &host), Utc::now()).await;
+    assert_eq!(row(&split, &split.parent).await.state, State::Delivered);
+    git(&split.repo, &["cat-file", "-e", "main:wanted.txt"]);
+}
+
+#[tokio::test]
+async fn one_broken_repository_does_not_block_another() {
+    let (split, _, head) = ready(Mode::Local).await;
+    let broken = split.admit("broken", &check("base.txt")).await;
+    queue(&split, &broken, Mode::Local).await;
+    sqlx::query(
+        "UPDATE lane_owned_worktrees SET repo = '/nonexistent/repo', path = '/nonexistent/tree'
+          WHERE lane_key = (SELECT lane_key FROM supervisor_goals WHERE goal_id = ?)",
+    )
+    .bind(&broken)
+    .execute(&split.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE supervisor_deliveries SET created_at = '2000-01-01T00:00:00Z'
+          WHERE goal_id = ?",
+    )
+    .bind(&broken)
+    .execute(&split.pool)
+    .await
+    .unwrap();
+
+    let host = Arc::new(PassingReviewer::default());
+    drive(&split, &mut driver(&split, &host), Utc::now()).await;
+
+    assert_eq!(row(&split, &split.parent).await.state, State::Delivered);
+    assert_eq!(main_of(&split.repo), head);
+    assert_eq!(row(&split, &broken).await.transient_errors, 1);
+}
+
+#[tokio::test]
+async fn a_dirty_delivered_tree_is_kept_and_named() {
+    let (split, tree, _) = ready(Mode::Local).await;
+    std::fs::write(tree.join("notes.txt"), "mine\n").unwrap();
+
+    let host = Arc::new(PassingReviewer::default());
+    drive(&split, &mut driver(&split, &host), Utc::now()).await;
+
+    let stored = row(&split, &split.parent).await;
+    assert_eq!(stored.state, State::Delivered);
+    assert_eq!(stored.reason_code.as_deref(), Some("worktree_kept"));
+    assert!(stored.reason.unwrap().contains("notes.txt"));
+    assert!(tree.join("notes.txt").exists());
+}
+
+#[tokio::test]
+async fn local_push_while_offline_retries_and_then_needs_the_owner() {
+    let (split, _, _) = ready(Mode::LocalPush).await;
+    add_origin(&split);
+    let gone = split.repo.parent().unwrap().join("gone.git");
+    git(
+        &split.repo,
+        &["remote", "set-url", "origin", gone.to_str().unwrap()],
+    );
+    let base = main_of(&split.repo);
+    let host = Arc::new(PassingReviewer::default());
+    let mut driver = driver(&split, &host);
+    let start = Utc::now();
+    for attempt in 0..5 {
+        drive(&split, &mut driver, start + Duration::seconds(61 * attempt)).await;
+    }
+
+    let stored = row(&split, &split.parent).await;
+    assert_eq!(stored.state, State::NeedsOwner);
+    assert_eq!(stored.reason_code.as_deref(), Some("offline"));
+    assert_eq!(main_of(&split.repo), base);
+}
+
+#[tokio::test]
+async fn ci_waiting_over_a_day_needs_the_owner() {
+    let (split, _, head) = ready(Mode::Pr).await;
+    set_row(&split, "waiting_ci", &head).await;
+    sqlx::query(
+        "UPDATE supervisor_deliveries
+            SET pr_url = 'https://example.test/pr/1', ci_wait_started_at = ?",
+    )
+    .bind((Utc::now() - Duration::hours(25)).to_rfc3339())
+    .execute(&split.pool)
+    .await
+    .unwrap();
+
+    Driver::new(split.pool.clone(), Arc::clone(&split.rt), None)
+        .with_gh("false")
+        .pass(Utc::now())
+        .await
+        .unwrap();
+
+    let stored = row(&split, &split.parent).await;
+    assert_eq!(stored.state, State::NeedsOwner);
+    assert_eq!(stored.reason_code.as_deref(), Some("ci_timeout"));
+}
+
+/// The transcript lines whose request id starts with `kind`.
+async fn told(split: &Split, kind: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT text FROM supervisor_app_transcript
+          WHERE instr(request_id, ?) = 1 ORDER BY rowid",
+    )
+    .bind(kind)
+    .fetch_all(&split.pool)
+    .await
+    .unwrap()
+}
+
+async fn change(split: &Split, value: serde_json::Value) -> crate::error::Result<()> {
+    let change: OwnerChange = serde_json::from_value(value).unwrap();
+    apply(&split.pool, &split.rt, change, &[]).await
+}
+
+/// A goal waiting for the owner's yes to merge.
+async fn asking() -> (Split, String) {
+    let split = Split::new("a.txt").await;
+    commit(&split.parent_tree().await, "a.txt", "goal\n");
+    let head = queue(&split, &split.parent, Mode::Local).await;
+    let host = Arc::new(PassingReviewer::default());
+    drive(&split, &mut driver(&split, &host), Utc::now()).await;
+    assert_eq!(row(&split, &split.parent).await.state, State::Asking);
+    (split, head)
+}
+
+#[tokio::test]
+async fn the_owner_answers_by_command_and_each_end_is_told_once() {
+    let (split, head) = asking().await;
+    let id = split.parent.clone();
+    let unknown = "0f8fad5b-d9cb-469f-a165-70867728950e";
+    let refused = owner_commands::handle(&split.pool, &format!("전달 승인 {unknown}"))
+        .await
+        .unwrap();
+    assert!(refused.contains(unknown), "{refused}");
+    assert_eq!(row(&split, &id).await.state, State::Asking);
+    assert!(told(&split, "delivery-end:").await.is_empty());
+
+    assert!(owner_commands::handle(&split.pool, &format!("전달 승인 {id}"))
+        .await
+        .is_some());
+    assert_eq!(row(&split, &id).await.state, State::Pending);
+    let host = Arc::new(PassingReviewer::default());
+    drive(&split, &mut driver(&split, &host), Utc::now()).await;
+    drive(&split, &mut driver(&split, &host), Utc::now()).await;
+
+    let ends = told(&split, "delivery-end:").await;
+    assert_eq!(ends.len(), 1, "once across a restart: {ends:?}");
+    assert!(
+        ends[0].contains("합쳤습니다") && ends[0].contains(&head[..12]),
+        "{}",
+        ends[0]
+    );
+    let late = owner_commands::handle(&split.pool, &format!("deliver no {id}"))
+        .await
+        .unwrap();
+    assert!(late.contains("이미"), "{late}");
+    assert_eq!(row(&split, &id).await.state, State::Delivered);
+}
+
+#[tokio::test]
+async fn a_delivery_that_needs_the_owner_says_how_to_retry_without_codes() {
+    let (split, tree, head) = ready(Mode::Local).await;
+    set_row(&split, "landing", &head).await;
+    receipt(&split, &head).await;
+    commit(&tree, "late.txt", "late\n");
+    let mut driver = Driver::new(split.pool.clone(), Arc::clone(&split.rt), None);
+    driver.pass(Utc::now()).await.unwrap();
+    driver.pass(Utc::now()).await.unwrap();
+    let id = split.parent.clone();
+
+    let ends = told(&split, "delivery-end:").await;
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert!(ends[0].contains(&format!("전달 재시도 {id}")), "{}", ends[0]);
+    assert!(!ends[0].contains("review_unavailable"), "{}", ends[0]);
+
+    let shown = view(&split.pool, Ok(Vec::new())).await.unwrap();
+    assert_eq!(shown["deliveries"][0]["canRetry"], true);
+    assert_eq!(shown["deliveries"][0]["canAnswer"], false);
+    let refused = change(
+        &split,
+        serde_json::json!({"op": "answerDelivery", "goalId": id, "approve": true}),
+    )
+    .await;
+    assert!(refused.is_err());
+    assert_eq!(row(&split, &id).await.state, State::NeedsOwner);
+    change(&split, serde_json::json!({"op": "retryDelivery", "goalId": id}))
+        .await
+        .unwrap();
+    assert_eq!(row(&split, &id).await.state, State::Pending);
+}
+
+#[tokio::test]
+async fn the_panel_sets_the_mode_for_later_deliveries_and_answers_this_one() {
+    let (split, _) = asking().await;
+    let id = split.parent.clone();
+    change(
+        &split,
+        serde_json::json!({"op": "setDelivery", "projectId": "", "mode": "pr"}),
+    )
+    .await
+    .unwrap();
+    for refused in [
+        serde_json::json!({"op": "setDelivery", "projectId": "nowhere", "mode": "local"}),
+        serde_json::json!({"op": "setDelivery", "projectId": "", "mode": "squash"}),
+    ] {
+        assert!(change(&split, refused).await.is_err());
+    }
+
+    let shown = view(&split.pool, Ok(Vec::new())).await.unwrap();
+    assert_eq!(
+        shown["deliveryModes"],
+        serde_json::json!([{"projectId": "", "mode": "pr"}])
+    );
+    assert_eq!(shown["projects"][0]["deliveryMode"], "pr");
+    assert_eq!(shown["projects"][0]["deliveryModeSet"], serde_json::Value::Null);
+    let delivery = &shown["deliveries"][0];
+    assert_eq!(delivery["goalId"], id.as_str());
+    assert_eq!(delivery["mode"], "local", "a change affects later deliveries");
+    assert_eq!(delivery["state"], "asking");
+    assert_eq!(delivery["canAnswer"], true);
+    assert_eq!(delivery["mergedCommit"], serde_json::Value::Null);
+
+    change(
+        &split,
+        serde_json::json!({"op": "answerDelivery", "goalId": id, "approve": false}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(row(&split, &id).await.state, State::Declined);
+}
+
+#[tokio::test]
+async fn the_final_report_says_merged_only_for_a_recorded_delivery() {
+    for delivered in [false, true] {
+        let (split, _, _) = ready(Mode::Local).await;
+        if delivered {
+            let host = Arc::new(PassingReviewer::default());
+            drive(&split, &mut driver(&split, &host), Utc::now()).await;
+        }
+        assert!(report_settled(&split.pool, &split.rt, &split.parent)
+            .await
+            .unwrap());
+        let reports = told(&split, "goal-report:").await;
+        assert!(reports[0].contains("전달: "), "{}", reports[0]);
+        assert_eq!(
+            reports[0].contains("합쳤습니다"),
+            delivered,
+            "{}",
+            reports[0]
+        );
+    }
+}
+
+#[cfg(unix)]
+mod unix {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    const GH: &str = r#"#!/bin/sh
+d='@DIR@'
+head=$(git rev-parse HEAD)
+pr() {
+  printf '{"number":1,"url":"https://example.test/pr/1","state":"%s","isDraft":false,' "$1"
+  printf '"headRefOid":"%s","mergeStateStatus":"CLEAN","reviewDecision":"",' "$head"
+  printf '"mergeCommit":%s}' "$2"
+}
+case "$1 $2" in
+  "pr list") echo '[]' ;;
+  "pr create") echo created ;;
+  "pr view")
+    if [ -e "$d/merged" ]; then pr MERGED "{\"oid\":\"$head\"}"; else pr OPEN null; fi ;;
+  "pr checks") printf '[{"name":"ci","bucket":"%s"}]' "$(cat "$d/bucket")" ;;
+  "repo view") echo '{"mergeCommitAllowed":true}' ;;
+  "pr merge")
+    echo "$*" >> "$d/merges"
+    [ -e "$d/queue" ] || : > "$d/merged" ;;
+esac
+"#;
+
+    fn executable(path: &Path, script: &str) {
+        // Copied by another process: a test forking while this one held the file open for
+        // writing would make running it fail with "text file busy".
+        let source = path.with_extension("source");
+        std::fs::write(&source, script).unwrap();
+        let copied = std::process::Command::new("cp")
+            .arg(&source)
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(copied.success());
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A stub `gh` whose checks answer `bucket`; returns its folder and program.
+    fn stub(split: &Split, bucket: &str) -> (PathBuf, String) {
+        let dir = split.repo.parent().unwrap().join("gh-stub");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("bucket"), bucket).unwrap();
+        let program = dir.join("gh");
+        executable(&program, &GH.replace("@DIR@", dir.to_str().unwrap()));
+        (dir, program.to_string_lossy().into_owned())
+    }
+
+    fn merges(dir: &Path) -> usize {
+        std::fs::read_to_string(dir.join("merges"))
+            .map(|log| log.lines().count())
+            .unwrap_or(0)
+    }
+
+    async fn allow_opening(split: &Split) {
+        rule(split, Action::PushBranch, Decision::Allow).await;
+        rule(split, Action::OpenPr, Decision::Allow).await;
+    }
+
+    #[tokio::test]
+    async fn a_ready_pull_request_is_merged_at_the_reviewed_head_across_a_restart() {
+        let (split, _, head) = ready(Mode::Pr).await;
+        add_origin(&split);
+        allow_opening(&split).await;
+        let (dir, gh) = stub(&split, "pass");
+        let host = Arc::new(PassingReviewer::default());
+        let start = Utc::now();
+        drive(&split, &mut driver(&split, &host).with_gh(&gh), start).await;
+        assert_eq!(row(&split, &split.parent).await.state, State::WaitingCi);
+
+        let mut restarted = driver(&split, &host).with_gh(&gh);
+        drive(&split, &mut restarted, start + Duration::seconds(61)).await;
+        drive(&split, &mut restarted, start + Duration::seconds(122)).await;
+
+        let stored = row(&split, &split.parent).await;
+        assert_eq!(stored.state, State::Delivered);
+        assert_eq!(stored.merged_commit, Some(head.clone()));
+        let log = std::fs::read_to_string(dir.join("merges")).unwrap();
+        assert!(log.contains("--match-head-commit") && log.contains(&head), "{log}");
+        assert_eq!(merges(&dir), 1);
+    }
+
+    #[tokio::test]
+    async fn a_queued_merge_is_waited_for_and_not_requested_twice() {
+        let (split, _, _) = ready(Mode::Pr).await;
+        add_origin(&split);
+        allow_opening(&split).await;
+        let (dir, gh) = stub(&split, "pass");
+        std::fs::write(dir.join("queue"), "").unwrap();
+        let host = Arc::new(PassingReviewer::default());
+        let mut driver = driver(&split, &host).with_gh(&gh);
+        let start = Utc::now();
+        for step in 0..4 {
+            drive(&split, &mut driver, start + Duration::seconds(61 * step)).await;
+        }
+        let stored = row(&split, &split.parent).await;
+        assert_eq!(stored.state, State::WaitingCi);
+        assert_eq!(stored.reason_code.as_deref(), Some("merge_queued"));
+        assert_eq!(merges(&dir), 1);
+
+        std::fs::write(dir.join("merged"), "").unwrap();
+        drive(&split, &mut driver, start + Duration::seconds(300)).await;
+        assert_eq!(row(&split, &split.parent).await.state, State::Delivered);
+    }
+
+    #[tokio::test]
+    async fn failed_pull_request_checks_start_a_repair() {
+        let (split, _, _) = ready(Mode::Pr).await;
+        add_origin(&split);
+        allow_opening(&split).await;
+        let (dir, gh) = stub(&split, "fail");
+        let host = Arc::new(PassingReviewer::default());
+        drive(&split, &mut driver(&split, &host).with_gh(&gh), Utc::now()).await;
+
+        let stored = row(&split, &split.parent).await;
+        assert_eq!(stored.state, State::Repairing);
+        assert_eq!(stored.reason_code.as_deref(), Some("ci_failed"));
+        assert!(stored.repair_goal_id.is_some());
+        assert_eq!(merges(&dir), 0);
+    }
+
+    #[tokio::test]
+    async fn approving_the_pull_request_does_not_approve_its_merge() {
+        let split = Split::new("a.txt").await;
+        commit(&split.parent_tree().await, "a.txt", "goal\n");
+        queue(&split, &split.parent, Mode::Pr).await;
+        add_origin(&split);
+        let (dir, gh) = stub(&split, "pass");
+        let host = Arc::new(PassingReviewer::default());
+        let mut driver = driver(&split, &host).with_gh(&gh);
+        let start = Utc::now();
+        drive(&split, &mut driver, start).await;
+        assert_eq!(
+            row(&split, &split.parent).await.reason_code.as_deref(),
+            Some("awaiting_open_approval")
+        );
+        assert!(approve(&split.pool, &split.rt, &split.parent)
+            .await
+            .unwrap());
+        drive(&split, &mut driver, start).await;
+        drive(&split, &mut driver, start + Duration::seconds(61)).await;
+        assert_eq!(
+            row(&split, &split.parent).await.reason_code.as_deref(),
+            Some("awaiting_merge_approval")
+        );
+        assert_eq!(merges(&dir), 0);
+
+        let reviews = host.requests.lock().unwrap().len();
+        assert!(approve(&split.pool, &split.rt, &split.parent)
+            .await
+            .unwrap());
+        drive(&split, &mut driver, start + Duration::seconds(122)).await;
+        assert_eq!(row(&split, &split.parent).await.state, State::Delivered);
+        assert_eq!(host.requests.lock().unwrap().len(), reviews);
+    }
+
+    #[tokio::test]
+    async fn a_refused_push_after_landing_says_main_moved_and_retry_pushes_it() {
+        let (split, _, head) = ready(Mode::LocalPush).await;
+        let origin = add_origin(&split);
+        let base = main_of(&origin);
+        let hook = origin.join("hooks").join("pre-receive");
+        std::fs::create_dir_all(origin.join("hooks")).unwrap();
+        executable(&hook, "#!/bin/sh\nexit 1\n");
+        let host = Arc::new(PassingReviewer::default());
+        drive(&split, &mut driver(&split, &host), Utc::now()).await;
+
+        let stored = row(&split, &split.parent).await;
+        assert_eq!(stored.state, State::NeedsOwner);
+        assert_eq!(stored.reason_code.as_deref(), Some("push_rejected"));
+        assert_eq!(main_of(&split.repo), head);
+        assert_eq!(main_of(&origin), base);
+
+        std::fs::remove_file(&hook).unwrap();
+        assert!(retry(&split.pool, &split.rt, &split.parent)
+            .await
+            .unwrap());
+        drive(&split, &mut driver(&split, &host), Utc::now()).await;
+        assert_eq!(row(&split, &split.parent).await.state, State::Delivered);
+        assert_eq!(main_of(&origin), head);
+    }
+}

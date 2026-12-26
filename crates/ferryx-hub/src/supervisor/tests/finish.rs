@@ -24,7 +24,7 @@ use crate::supervisor::completion::{
 use crate::supervisor::goal_report::report_settled;
 use crate::supervisor::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
 use crate::supervisor::parts_finish::{
-    committed_files, integrate, merge_when_allowed, Integration,
+    committed_files, integrate, Integration,
 };
 use crate::supervisor::{
     admit_request_bound, bind_project_host, create_project, ensure_identity, goal_of, AdmitRequest,
@@ -103,17 +103,17 @@ impl Drop for TempDir {
     }
 }
 
-struct Split {
+pub(super) struct Split {
     _dir: TempDir,
-    repo: PathBuf,
-    pool: SqlitePool,
-    rt: Arc<SupervisorRuntime>,
+    pub(super) repo: PathBuf,
+    pub(super) pool: SqlitePool,
+    pub(super) rt: Arc<SupervisorRuntime>,
     supervisor_id: String,
     project_id: String,
-    parent: String,
+    pub(super) parent: String,
 }
 
-fn commit(tree: &Path, file: &str, text: &str) {
+pub(super) fn commit(tree: &Path, file: &str, text: &str) {
     std::fs::write(tree.join(file), text).unwrap();
     git(tree, &["add", "--", file]);
     git(tree, &["commit", "-q", "-m", file]);
@@ -121,7 +121,7 @@ fn commit(tree: &Path, file: &str, text: &str) {
 
 impl Split {
     /// A repository and a parent goal whose whole check is that `wanted` is committed.
-    async fn new(wanted: &str) -> Self {
+    pub(super) async fn new(wanted: &str) -> Self {
         crate::lanes::worktree::isolate_test_env();
         let dir = TempDir(
             std::env::temp_dir().join(format!("ferryx-hub-finish-{}", uuid::Uuid::new_v4())),
@@ -165,7 +165,7 @@ impl Split {
         split
     }
 
-    async fn admit(&self, message: &str, verifier: &str) -> String {
+    pub(super) async fn admit(&self, message: &str, verifier: &str) -> String {
         let request = AdmitRequest {
             supervisor_id: self.supervisor_id.clone(),
             owner_principal: OWNER.into(),
@@ -243,7 +243,7 @@ impl Split {
     }
 
     /// Completes a goal as a committed settlement does, without reporting it.
-    async fn complete(&self, goal_id: &str) {
+    pub(super) async fn complete(&self, goal_id: &str) {
         let goal = goal_of(&self.pool, goal_id).await.unwrap().unwrap();
         lane::transition(
             &self.pool,
@@ -261,7 +261,7 @@ impl Split {
     }
 
     /// The parent's queued run settled and is about to be graded.
-    async fn settle_parent(&self, run_id: &str) {
+    pub(super) async fn settle_parent(&self, run_id: &str) {
         sqlx::query(
             "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, fap_thread,
                     state, created_at, ended_at)
@@ -298,7 +298,11 @@ impl Split {
             .unwrap();
     }
 
-    fn driver(&self, answers: &[&str], host: Arc<Reviewer>) -> CompletionDriver {
+    pub(super) fn driver(
+        &self,
+        answers: &[&str],
+        host: Arc<dyn AgentHost>,
+    ) -> CompletionDriver {
         CompletionDriver::new(
             self.pool.clone(),
             Arc::clone(&self.rt),
@@ -309,15 +313,22 @@ impl Split {
         .with_agent_host(host)
     }
 
-    async fn parent_tree(&self) -> PathBuf {
-        let cwd: String = sqlx::query_scalar(
-            "SELECT l.cwd FROM lanes l JOIN supervisor_goals g ON g.lane_key = l.key
-              WHERE g.goal_id = ?",
-        )
-        .bind(&self.parent)
-        .fetch_one(&self.pool)
-        .await
-        .unwrap();
+    pub(super) async fn parent_tree(&self) -> PathBuf {
+        self.tree_of(&self.parent).await
+    }
+
+    /// The goal's own worktree, created as the dispatcher would when it has none yet.
+    pub(super) async fn tree_of(&self, goal_id: &str) -> PathBuf {
+        let goal = goal_of(&self.pool, goal_id).await.unwrap().unwrap();
+        let repo = self.repo.to_string_lossy().into_owned();
+        crate::lanes::worktree::create(&self.pool, &goal.lane_key, &repo)
+            .await
+            .unwrap();
+        let cwd: String = sqlx::query_scalar("SELECT cwd FROM lanes WHERE key = ?")
+            .bind(&goal.lane_key)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap();
         PathBuf::from(cwd)
     }
 }
@@ -350,29 +361,6 @@ async fn a_conflict_between_two_parts_is_left_for_the_integration_run() {
         committed_files(&split.pool, &split.parent).await.unwrap(),
         Some(vec!["shared.txt".to_owned()])
     );
-    split.complete(&split.parent).await;
-    merge_when_allowed(&split.pool, &split.parent)
-        .await
-        .unwrap();
-    assert_eq!(
-        git(&split.repo, &["log", "--format=%s", "main"]),
-        "base.txt",
-        "no rule allows merging"
-    );
-    sqlx::query(
-        "INSERT INTO supervisor_autonomy_rules(project_id, action, decision, updated_at)
-         VALUES('', 'merge', 'allow', '2026-12-25T00:00:00Z')",
-    )
-    .execute(&split.pool)
-    .await
-    .unwrap();
-    merge_when_allowed(&split.pool, &split.parent)
-        .await
-        .unwrap();
-    assert_eq!(
-        git(&split.repo, &["rev-parse", "main"]),
-        git(&tree, &["rev-parse", "HEAD"])
-    );
 }
 
 #[tokio::test]
@@ -384,7 +372,7 @@ async fn successful_parts_do_not_complete_a_parent_whose_whole_check_fails() {
     let host = Arc::new(Reviewer::default());
 
     let verification = split
-        .driver(&[ASSESS_COMPLETE, CONVERGED], Arc::clone(&host))
+        .driver(&[ASSESS_COMPLETE, CONVERGED], host.clone())
         .verify(&split.parent)
         .await
         .unwrap();
@@ -396,7 +384,10 @@ async fn successful_parts_do_not_complete_a_parent_whose_whole_check_fails() {
     assert!(host.requests.lock().unwrap().is_empty());
 }
 
-async fn verify_after_review(split: &Split, driver: &CompletionDriver) -> Verification {
+pub(super) async fn verify_after_review(
+    split: &Split,
+    driver: &CompletionDriver,
+) -> Verification {
     let mut changes = split.rt.changes().subscribe();
     let pending = driver.verify(&split.parent).await.unwrap();
     assert_eq!(
@@ -435,7 +426,7 @@ async fn a_reviewer_that_is_not_signed_in_is_replaced_by_another() {
         ..Reviewer::default()
     });
     let answers = [ASSESS_COMPLETE, CONVERGED].repeat(3);
-    let driver = split.driver(&answers, Arc::clone(&host));
+    let driver = split.driver(&answers, host.clone());
 
     let again = verify_after_review(&split, &driver).await;
     assert_eq!(
@@ -462,7 +453,7 @@ async fn a_rejected_review_goes_back_once_and_then_to_the_owner() {
     split.settle_parent("run-1").await;
     let host = Arc::new(Reviewer::default());
     let answers = [ASSESS_COMPLETE, CONVERGED].repeat(4);
-    let driver = split.driver(&answers, Arc::clone(&host));
+    let driver = split.driver(&answers, host.clone());
 
     let first = verify_after_review(&split, &driver).await;
     assert!(
@@ -516,4 +507,205 @@ async fn a_crash_between_merge_and_report_still_gives_one_report() {
         .await
         .unwrap();
     assert_eq!(reports.len(), 1);
+}
+
+#[derive(Default)]
+pub(super) struct PassingReviewer {
+    pub(super) requests: Mutex<Vec<RunRequest>>,
+}
+
+#[async_trait]
+impl AgentHost for PassingReviewer {
+    async fn harnesses(&self) -> Result<Vec<HarnessInfo>> {
+        Ok(["author", "other"]
+            .into_iter()
+            .map(|id| HarnessInfo {
+                id: id.into(),
+                available: true,
+                ..HarnessInfo::default()
+            })
+            .collect())
+    }
+    async fn run(&self, request: RunRequest) -> Result<mpsc::Receiver<RunEvent>> {
+        self.requests.lock().unwrap().push(request);
+        let (events, receiver) = mpsc::channel(1);
+        events
+            .try_send(RunEvent::Ended(RunEnd::Succeeded {
+                response: r#"{"pass":true}"#.into(),
+            }))
+            .unwrap();
+        Ok(receiver)
+    }
+    async fn steer(&self, _: &str, _: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn answer(&self, _: &str, _: &str, _: Value) -> Result<()> {
+        Ok(())
+    }
+    async fn stop(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn close(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn unsplit_goal_with_commit_is_reviewed_and_new_commit_blocks_completion() {
+    let split = Split::new("a.txt").await;
+    let tree = split.parent_tree().await;
+    commit(&tree, "a.txt", "first\n");
+    split.settle_parent("run-1").await;
+    let host = Arc::new(PassingReviewer::default());
+    let answers = [ASSESS_COMPLETE, CONVERGED].repeat(2);
+    let driver = split.driver(&answers, host.clone());
+
+    let verified = verify_after_review(&split, &driver).await;
+    assert!(matches!(verified, Verification::Claimed { .. }), "{verified:?}");
+    assert_eq!(host.requests.lock().unwrap().len(), 1);
+    assert!(
+        crate::supervisor::parts_finish::completion_block(&split.pool, &split.parent)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    commit(&tree, "b.txt", "second\n");
+    assert!(
+        crate::supervisor::parts_finish::completion_block(&split.pool, &split.parent)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn unsplit_goal_without_commits_starts_no_review() {
+    let split = Split::new("a.txt").await;
+    split.settle_parent("run-1").await;
+    let host = Arc::new(PassingReviewer::default());
+    let answers = [ASSESS_COMPLETE, CONVERGED];
+    let driver = split.driver(&answers, host.clone());
+
+    let verified = driver.verify(&split.parent).await.unwrap();
+    assert!(matches!(verified, Verification::Claimed { .. }), "{verified:?}");
+    assert!(host.requests.lock().unwrap().is_empty());
+    assert!(
+        crate::supervisor::parts_finish::completion_block(&split.pool, &split.parent)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn paired_host_goal_completes_without_review_and_reports_not_reviewed() {
+    let split = Split::new("a.txt").await;
+    let goal = goal_of(&split.pool, &split.parent).await.unwrap().unwrap();
+    sqlx::query("UPDATE lane_owned_worktrees SET host_id = 'paired-host' WHERE lane_key = ?")
+        .bind(&goal.lane_key)
+        .execute(&split.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO lane_pull_requests(
+            lane_key, repo, pr_number, state, url, title, head_branch, observed_at
+         ) VALUES(?, 'owner/repo', 1, 'open', 'https://example.com/pr/1', 'PR', 'feat', \
+         '2026-12-26T00:00:00Z')",
+    )
+    .bind(&goal.lane_key)
+    .execute(&split.pool)
+    .await
+    .unwrap();
+    assert!(
+        crate::supervisor::parts_finish::completion_block(&split.pool, &split.parent)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    split.complete(&split.parent).await;
+    assert!(report_settled(&split.pool, &split.rt, &split.parent)
+        .await
+        .unwrap());
+    let report: String = sqlx::query_scalar("SELECT text FROM supervisor_app_transcript LIMIT 1")
+        .fetch_one(&split.pool)
+        .await
+        .unwrap();
+    assert!(
+        report.contains("not reviewed") || report.contains("리뷰하지 않음"),
+        "{report}"
+    );
+}
+
+#[tokio::test]
+async fn completing_a_part_starts_no_review() {
+    let split = Split::new("a.txt").await;
+    let child = split.part("part-a", 0, "a.txt").await;
+    let child_goal = goal_of(&split.pool, &child).await.unwrap().unwrap();
+    assert!(
+        !crate::supervisor::parts_finish::reviewable(&split.pool, &child_goal)
+            .await
+            .unwrap()
+    );
+    assert!(
+        crate::supervisor::parts_finish::completion_block(&split.pool, &child)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn unsplit_goal_with_own_worktree_unchanged_reports_no_not_reviewed_note() {
+    let split = Split::new("a.txt").await;
+    split.complete(&split.parent).await;
+    assert!(report_settled(&split.pool, &split.rt, &split.parent)
+        .await
+        .unwrap());
+    let report: String = sqlx::query_scalar("SELECT text FROM supervisor_app_transcript LIMIT 1")
+        .fetch_one(&split.pool)
+        .await
+        .unwrap();
+    assert!(
+        !report.contains("not reviewed") && !report.contains("리뷰하지 않음"),
+        "{report}"
+    );
+}
+
+#[tokio::test]
+async fn unsplit_goal_with_uncommitted_changes_and_no_commits_reports_not_reviewed() {
+    let split = Split::new("a.txt").await;
+    let tree = split.parent_tree().await;
+    std::fs::write(tree.join("untracked.txt"), "draft\n").unwrap();
+    split.complete(&split.parent).await;
+    assert!(report_settled(&split.pool, &split.rt, &split.parent)
+        .await
+        .unwrap());
+    let report: String = sqlx::query_scalar("SELECT text FROM supervisor_app_transcript LIMIT 1")
+        .fetch_one(&split.pool)
+        .await
+        .unwrap();
+    assert!(
+        report.contains("not reviewed") || report.contains("리뷰하지 않음"),
+        "{report}"
+    );
+}
+
+#[tokio::test]
+async fn unsplit_goal_with_deleted_worktree_still_delivers_report() {
+    let split = Split::new("a.txt").await;
+    let tree = split.parent_tree().await;
+    std::fs::remove_dir_all(&tree).unwrap();
+    split.complete(&split.parent).await;
+    assert!(report_settled(&split.pool, &split.rt, &split.parent)
+        .await
+        .unwrap());
+    let report: String = sqlx::query_scalar("SELECT text FROM supervisor_app_transcript LIMIT 1")
+        .fetch_one(&split.pool)
+        .await
+        .unwrap();
+    assert!(
+        !report.contains("not reviewed") && !report.contains("리뷰하지 않음"),
+        "{report}"
+    );
 }
