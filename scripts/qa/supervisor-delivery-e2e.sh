@@ -246,7 +246,21 @@ isolated() {
     "$@"
 }
 
-db() { helper q "$S/data/hub/hub.sqlite" "$1"; }
+# The hub keeps its database under HOME, not under FERRYX_DATA_DIR.
+hub_db() { echo "$S/home/.ferryx/hub/hub.sqlite"; }
+db() { helper q "$(hub_db)" "$1"; }
+
+held_goal() {
+  db "SELECT l.title || ': ' || COALESCE(g.state_detail, 'no detail') FROM supervisor_goals g
+        JOIN lanes l ON l.key = g.lane_key WHERE g.run_state = 'awaiting_owner' LIMIT 1"
+}
+
+# No run gets past a goal that waits for the owner, so no wait sits out its limit on one.
+fail_if_held() {
+  local held
+  held="$(held_goal 2>/dev/null)" || return 0
+  [ -z "$held" ] || fail "a goal is awaiting_owner: $held"
+}
 
 dump_state() {
   echo "--- state reached ($NAME) ---"
@@ -276,6 +290,7 @@ wait_for() {
   until "$@" >/dev/null 2>&1; do
     [ "$SECONDS" -lt "$deadline" ] || fail "no '$what' within ${limit}s"
     daemon_alive || fail "the daemon ended while waiting for '$what' (see $S/evidence/daemon.log)"
+    fail_if_held
     sleep 1
   done
 }
@@ -324,6 +339,7 @@ new_machine() {
   isolated "$CLI" supervisor setup --owner qa-owner --project demo --repo-identity qa:demo \
     --host local --git-common-dir "$REPO/.git" --json >"$S/evidence/setup.json" ||
     fail "supervisor setup was refused"
+  [ -f "$(hub_db)" ] || fail "setup made no hub database at $(hub_db)"
   start_daemon
   helper register "$S/run/daemon.sock" "$(cd "$S/ws" && pwd -P)"
 }
@@ -573,6 +589,7 @@ scenario_backlog() {
     open_within_limit || fail "more than two backlog goals are open"
     [ "$SECONDS" -lt "$deadline" ] || fail "the backlog did not finish within $((TIMEOUT * 2))s"
     daemon_alive || fail "the daemon ended"
+    fail_if_held
     sleep 1
   done
   for word in alpha beta gamma; do
