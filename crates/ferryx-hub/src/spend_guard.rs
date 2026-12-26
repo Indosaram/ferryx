@@ -845,6 +845,37 @@ async fn tell_owner(pool: &SqlitePool, key: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// Tells the owner that no agent can take `goal_id`, once a day per goal. `listed` says why for
+/// each harness. A stop the owner asked for is not reported back.
+pub async fn tell_no_harness(pool: &SqlitePool, goal_id: &str, listed: &str) -> Result<()> {
+    if crate::supervisor::owner_commands::is_stopped(pool).await? {
+        return Ok(());
+    }
+    let day = chrono::Utc::now().date_naive();
+    let title = goal_title(pool, goal_id).await?;
+    tell_owner(
+        pool,
+        &format!("held:-:{goal_id}:{day}"),
+        &crate::locale::text(
+            &format!("\"{title}\" 작업을 맡을 수 있는 에이전트가 없어 기다리는 중입니다. {listed}\n이 컴퓨터에서 에이전트에 로그인하거나, 감독자 화면의 Core에서 다른 에이전트를 골라 주세요(상태는 Harnesses에 나옵니다)."),
+            &format!("The task \"{title}\" is waiting, no agent can take it. {listed}\nSign in to an agent on this computer, or pick another one as Core in the supervisor panel (Harnesses shows each one's state)."),
+        ),
+    )
+    .await
+}
+
+/// The title of the lane of `goal_id`, or the id where there is none.
+async fn goal_title(pool: &SqlitePool, goal_id: &str) -> Result<String> {
+    let title: Option<String> = sqlx::query_scalar(
+        "SELECT l.title FROM lanes l JOIN supervisor_goals g ON g.lane_key = l.key
+          WHERE g.goal_id = ?",
+    )
+    .bind(goal_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(title.unwrap_or_else(|| goal_id.to_owned()))
+}
+
 /// Tells the owner why a run for `goal_id` did not start, once a day per goal and harness. A
 /// stop the owner asked for is not reported back.
 pub async fn tell_held(
@@ -858,14 +889,7 @@ pub async fn tell_held(
     }
     let day = chrono::Utc::now().date_naive();
     let goal = goal_id.unwrap_or("-");
-    let title: Option<String> = sqlx::query_scalar(
-        "SELECT l.title FROM lanes l JOIN supervisor_goals g ON g.lane_key = l.key
-          WHERE g.goal_id = ?",
-    )
-    .bind(goal)
-    .fetch_optional(pool)
-    .await?;
-    let title = title.as_deref().unwrap_or(goal);
+    let title = goal_title(pool, goal).await?;
     tell_owner(
         pool,
         &format!("held:{harness}:{goal}:{day}"),

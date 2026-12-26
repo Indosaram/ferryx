@@ -346,7 +346,16 @@ impl RunQueue {
         let history = self.history(&goal.goal_id).await?;
         let (harness_id, account) = match self.choose(&history, &harnesses) {
             Ok(choice) => choice,
-            Err(reason) => return Ok(RunAdmission::Waiting(format!("{RUN_QUEUED}: {reason}"))),
+            Err(reason) => {
+                // The listing answered and names nothing to start: that waits until the owner acts.
+                let listed = why_none(&harnesses, &history.failed);
+                crate::spend_guard::tell_no_harness(&self.pool, &goal.goal_id, &listed)
+                    .await
+                    .map_err(guard_error)?;
+                return Ok(RunAdmission::Waiting(format!(
+                    "{RUN_QUEUED}: {reason} ({listed})"
+                )));
+            }
         };
         let Some(harness) = harnesses.into_iter().find(|info| info.id == harness_id) else {
             let why = format!("harness {harness_id} is not registered");
@@ -1277,6 +1286,35 @@ pub(super) fn cannot_work(failure: &str) -> bool {
 /// The harness of the attempt after `failed`: the same one after a first real failure, else one
 /// that was not tried. The third real failure ends the retries; a harness that cannot work at all
 /// ([`cannot_work`]) does not count, so every usable harness gets its turn.
+/// What keeps each listed harness from taking a task, short enough for a message.
+fn why_none(harnesses: &[HarnessInfo], failed: &[(String, bool)]) -> String {
+    const HARNESSES: usize = 6;
+    const REASON_CHARS: usize = 160;
+    let mut lines: Vec<String> = harnesses
+        .iter()
+        .take(HARNESSES)
+        .map(|harness| {
+            let why = if failed.iter().any(|(id, _)| *id == harness.id) {
+                "already failed this task"
+            } else {
+                harness
+                    .unavailable_reason
+                    .as_deref()
+                    .unwrap_or("no reason given")
+            };
+            let why: String = why.chars().take(REASON_CHARS).collect();
+            format!("{}: {why}", harness.id)
+        })
+        .collect();
+    if harnesses.len() > HARNESSES {
+        lines.push(format!("+{}", harnesses.len() - HARNESSES));
+    }
+    if lines.is_empty() {
+        return "the agent host lists no harness".to_owned();
+    }
+    lines.join("; ")
+}
+
 fn next_harness(harnesses: &[HarnessInfo], failed: &[(String, bool)]) -> Option<String> {
     let real = failed.iter().filter(|(_, unusable)| !unusable).count();
     match failed.last() {

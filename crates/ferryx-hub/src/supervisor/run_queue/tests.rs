@@ -29,6 +29,8 @@ struct FakeHost {
     runs: mpsc::UnboundedSender<Started>,
     stopped: Mutex<Vec<String>>,
     steers: AtomicBool,
+    /// No harness can be started while this is set.
+    signed_out: AtomicBool,
     /// What the hub told the harness: `steer <text>`, `answer <json>`, `stop <thread>`.
     calls: mpsc::UnboundedSender<String>,
 }
@@ -41,7 +43,11 @@ impl AgentHost for FakeHost {
             .map(|id| HarnessInfo {
                 id: id.into(),
                 label: id.into(),
-                available: true,
+                available: !self.signed_out.load(Ordering::SeqCst),
+                unavailable_reason: self
+                    .signed_out
+                    .load(Ordering::SeqCst)
+                    .then(|| "not_signed_in".to_owned()),
                 steer: self.steers.load(Ordering::SeqCst),
                 ..HarnessInfo::default()
             })
@@ -116,6 +122,7 @@ async fn fixture() -> Fixture {
         runs: run_tx,
         stopped: Mutex::default(),
         steers: AtomicBool::new(false),
+        signed_out: AtomicBool::new(false),
         calls: call_tx,
     });
     let runtime = SupervisorRuntime::of_test_thread();
@@ -260,6 +267,32 @@ async fn run_states(pool: &SqlitePool, goal: &str) -> Vec<(String, String)> {
     .fetch_all(pool)
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn no_available_harness_tells_the_owner_once_and_the_goal_starts_later() {
+    let mut f = fixture().await;
+    f.host.signed_out.store(true, Ordering::SeqCst);
+    let goal = admit(&f.pool, "m-1").await;
+    let notices = "SELECT value FROM hub_meta WHERE key LIKE 'spend_notice:held:-:%'";
+    for _ in 0..2 {
+        let results = f.dispatcher.drain().await;
+        assert!(
+            matches!(results.as_slice(), [DispatchResult::Skipped { code, .. }] if code == RUN_QUEUED),
+            "{results:?}"
+        );
+    }
+    let messages: Vec<String> = sqlx::query_scalar(notices)
+        .fetch_all(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].contains("alpha: not_signed_in"), "{messages:?}");
+    assert!(messages[0].contains("beta: not_signed_in"), "{messages:?}");
+
+    f.host.signed_out.store(false, Ordering::SeqCst);
+    start(&mut f, "thread-1").await;
+    assert_eq!(run_states(&f.pool, &goal).await.len(), 1);
 }
 
 #[tokio::test]

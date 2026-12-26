@@ -266,6 +266,19 @@ fail_if_held() {
   [ -z "$held" ] || fail "a goal is awaiting_owner: $held"
 }
 
+# A missing agent login leaves the goal ready for good: say so instead of timing out on delivery.
+fail_if_no_harness() {
+  local waiting
+  waiting="$(db "SELECT state_detail FROM supervisor_goals WHERE run_state = 'ready' AND state_detail LIKE '%no harness is available%'" 2>/dev/null)" || return 0
+  if [ -z "$waiting" ]; then
+    NO_HARNESS_SINCE=""
+  elif [ -z "${NO_HARNESS_SINCE:-}" ]; then
+    NO_HARNESS_SINCE=$SECONDS
+  elif [ $((SECONDS - NO_HARNESS_SINCE)) -ge 30 ]; then
+    fail "no harness can start the goal (check the agent login): $waiting"
+  fi
+}
+
 dump_state() {
   echo "--- state reached ($NAME) ---"
   echo "goals (title|run_state|detail):"
@@ -295,6 +308,7 @@ wait_for() {
     [ "$SECONDS" -lt "$deadline" ] || fail "no '$what' within ${limit}s"
     daemon_alive || fail "the daemon ended while waiting for '$what' (see $S/evidence/daemon.log)"
     fail_if_held
+    fail_if_no_harness
     sleep 1
   done
 }
@@ -594,6 +608,7 @@ scenario_backlog() {
     [ "$SECONDS" -lt "$deadline" ] || fail "the backlog did not finish within $((TIMEOUT * 2))s"
     daemon_alive || fail "the daemon ended"
     fail_if_held
+    fail_if_no_harness
     sleep 1
   done
   for word in alpha beta gamma; do
