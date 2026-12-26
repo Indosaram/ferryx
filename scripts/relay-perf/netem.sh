@@ -10,7 +10,7 @@
 # `address-change` replaces.
 #
 # Usage:
-#   netem.sh [--loss 0|2|5|10] [--bin-dir DIR]
+#   netem.sh [--loss 0|2|5|10] [--bin-dir DIR] [--relay-bin PATH]
 #            [--workload echo|echo+bulk|media|direct|direct-echo|direct-echo+bulk]
 #            [--fault none|close|blackhole SECS|address-change|relay-restart]
 #            [--runs N] [--secs N] [--out DIR]
@@ -20,8 +20,9 @@
 #   netem.sh ctl blackhole-on|blackhole-off|address-change   (used by the bench and the tests)
 #
 # Binaries, built beforehand from the revision being measured:
+#   cargo build --release --manifest-path crates/ferryx-relay/Cargo.toml --bin ferryx-relay
 #   cargo build --release --manifest-path src-tauri/Cargo.toml --no-default-features \
-#     --features server --bin ferryx-relay --example relay_path_quality
+#     --example relay_path_quality
 #
 # Every bench writes <workload>-loss<N>-<fault>-summary.json with its verdict: all runs ok, and for
 # a fault the p95 recovery of each channel within 2 s (close, relay-restart), 5 s (address-change)
@@ -78,6 +79,7 @@ fi
 MODE=bench
 LOSS=0
 BIN_DIR=${CARGO_TARGET_DIR:-$ROOT/src-tauri/target}/release
+RELAY_BIN=''
 ARGS=("$@")
 REST=()
 if [[ ${1:-} == exec ]]; then
@@ -93,6 +95,10 @@ else
         ;;
       --bin-dir)
         BIN_DIR=${2:-}
+        shift 2 || usage
+        ;;
+      --relay-bin)
+        RELAY_BIN=${2:-}
         shift 2 || usage
         ;;
       compare)
@@ -117,8 +123,15 @@ for tool in unshare nsenter ip tc awk git mktemp mount sed; do
 done
 
 if [[ $MODE == bench ]]; then
-  [[ -x $BIN_DIR/ferryx-relay && -x $BIN_DIR/examples/relay_path_quality ]] ||
-    die "missing $BIN_DIR/ferryx-relay or $BIN_DIR/examples/relay_path_quality (see the build command in this script)"
+  if [[ -z $RELAY_BIN ]]; then
+    if [[ -x $BIN_DIR/ferryx-relay ]]; then
+      RELAY_BIN=$BIN_DIR/ferryx-relay
+    else
+      RELAY_BIN=$ROOT/crates/ferryx-relay/target/release/ferryx-relay
+    fi
+  fi
+  [[ -x $RELAY_BIN && -x $BIN_DIR/examples/relay_path_quality ]] ||
+    die "missing $RELAY_BIN or $BIN_DIR/examples/relay_path_quality (see the build command in this script)"
 fi
 
 if [[ -z ${RPQ_INSIDE:-} ]]; then
@@ -183,7 +196,7 @@ else
       RPQ_REVISION+=-dirty
     fi
   fi
-  export RPQ_REVISION RPQ_RELAY_BIN=$BIN_DIR/ferryx-relay
+  export RPQ_REVISION RPQ_RELAY_BIN=$RELAY_BIN
   mkdir -p "$RPQ_WORK/client"
   # `localhost` must mean the relay's address. Only `hosts: files` is certain to read the
   # bind-mounted file: resolver daemons answer from outside this mount namespace.

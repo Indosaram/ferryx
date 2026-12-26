@@ -2806,3 +2806,14 @@ test("buildHost: the real macOS dispatch takes its identity from requireMacosSig
   assert.match(dispatch, /if \(hostName === "macbook"\) \{\s*const macSigningIdentity = requireMacosSigningIdentity\(hostName, hostConfig\);/);
   assert.doesNotMatch(source, /signingIdentity \?\? "-"/);
 });
+
+test("macOS release build commands compile ferryx-account and ferryx-relay from their standalone crates", () => {
+  const platformsSource = readFileSync(new URL("./lib/release-platforms.mjs", import.meta.url), "utf8");
+  const prebuiltSource = readFileSync(new URL("./release-macos-prebuilt.sh", import.meta.url), "utf8");
+  assert.match(platformsSource, /join\(isolatedSource, "crates", "ferryx-account", "Cargo\.toml"\)/);
+  assert.match(platformsSource, /join\(isolatedSource, "crates", "ferryx-relay", "Cargo\.toml"\)/);
+  assert.doesNotMatch(platformsSource, /"--features",\s*"server"/);
+  assert.match(prebuiltSource, /cargo build --manifest-path crates\/ferryx-account\/Cargo\.toml --release --target "\$triple" --bin ferryx-account/);
+  assert.match(prebuiltSource, /cargo build --manifest-path crates\/ferryx-relay\/Cargo\.toml --release --target "\$triple" --bin ferryx-relay/);
+  assert.doesNotMatch(prebuiltSource, /--features\s+server/);
+});
