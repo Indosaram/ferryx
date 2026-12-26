@@ -8,8 +8,8 @@ use uuid::Uuid;
 use crate::paired_lane::PAIRED_HOST_UNREACHABLE;
 use crate::supervisor::admission::{self, AdmissionError, SubmitOutcome};
 use crate::supervisor::backlog::{self, BacklogItem, GoalEndState};
-use crate::supervisor::receipts::PAIRED_SETTLE_UNOBSERVED;
 use crate::supervisor::memory_import::looks_like_secret;
+use crate::supervisor::receipts::PAIRED_SETTLE_UNOBSERVED;
 use crate::supervisor::system_work::{SYSTEM_CHANNEL, SYSTEM_TURNS};
 use crate::supervisor::transcript::{self, Role};
 use crate::supervisor::{
@@ -136,9 +136,16 @@ async fn announce_questions(pool: &SqlitePool) -> Result<(), SupervisorError> {
             .collect::<Vec<_>>()
             .join("\n");
         let key = format!("backlog-question:{}:{}", item.item_id, item.start_no);
-        transcript::append(pool, Role::Supervisor, &body, &[], &key, transcript::now_ms())
-            .await
-            .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
+        transcript::append(
+            pool,
+            Role::Supervisor,
+            &body,
+            &[],
+            &key,
+            transcript::now_ms(),
+        )
+        .await
+        .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
     }
     Ok(())
 }
@@ -933,7 +940,9 @@ mod tests {
             .await
             .unwrap();
         let claimed = backlog::claim(&pool, &item.item_id).await.unwrap().unwrap();
-        backlog::cancel(&pool, &item.item_id, Some("stop")).await.unwrap();
+        backlog::cancel(&pool, &item.item_id, Some("stop"))
+            .await
+            .unwrap();
 
         submit_claimed(&pool, &rt, &claimed).await.unwrap();
 
@@ -966,7 +975,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(told.len(), 1, "{told:?}");
-        assert!(told[0].contains("ask-me") && told[0].contains("pick one"), "{told:?}");
+        assert!(
+            told[0].contains("ask-me") && told[0].contains("pick one"),
+            "{told:?}"
+        );
     }
 
     #[tokio::test]

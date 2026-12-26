@@ -70,9 +70,7 @@ fn build_git_cmd(repo: &Path, args: &[&str]) -> tokio::process::Command {
     cmd
 }
 
-async fn read_pipe(
-    pipe: Option<impl tokio::io::AsyncRead + Unpin>,
-) -> std::io::Result<Vec<u8>> {
+async fn read_pipe(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::new();
     if let Some(mut pipe) = pipe {
         tokio::io::AsyncReadExt::read_to_end(&mut pipe, &mut buf).await?;
@@ -180,7 +178,12 @@ pub(super) async fn target_branch(repo: &Path) -> Result<Option<String>> {
         }
         // `--quiet` exits 1 when `origin/HEAD` is not set.
         Some(1) => {}
-        _ => return Err(git_failure("symbolic-ref refs/remotes/origin/HEAD", &origin_head)),
+        _ => {
+            return Err(git_failure(
+                "symbolic-ref refs/remotes/origin/HEAD",
+                &origin_head,
+            ))
+        }
     }
 
     for candidate in ["main", "master"] {
@@ -222,7 +225,12 @@ pub(super) async fn has_origin_remote(repo: &Path) -> Result<bool> {
 }
 
 pub(super) async fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
-    answers(repo, &["merge-base", "--is-ancestor", ancestor, descendant], 1).await
+    answers(
+        repo,
+        &["merge-base", "--is-ancestor", ancestor, descendant],
+        1,
+    )
+    .await
 }
 
 async fn has_merge_head(repo: &Path) -> Result<bool> {
@@ -656,9 +664,7 @@ mod tests {
         }
         run_git(&other, &["push", "origin", "main"]);
 
-        let res = sync(&wt, "main", &start_commit, Mode::Local)
-            .await
-            .unwrap();
+        let res = sync(&wt, "main", &start_commit, Mode::Local).await.unwrap();
         let SyncOutcome::Merged { head } = res else {
             panic!("expected Merged, got {res:?}");
         };
@@ -688,9 +694,7 @@ mod tests {
         run_git(&main_repo, &["add", "README.md"]);
         run_git(&main_repo, &["commit", "-m", "main edit"]);
 
-        let res1 = sync(&wt, "main", &start_commit, Mode::Local)
-            .await
-            .unwrap();
+        let res1 = sync(&wt, "main", &start_commit, Mode::Local).await.unwrap();
         assert_eq!(
             res1,
             SyncOutcome::Conflict {
@@ -698,9 +702,7 @@ mod tests {
             }
         );
 
-        let res2 = sync(&wt, "main", &start_commit, Mode::Local)
-            .await
-            .unwrap();
+        let res2 = sync(&wt, "main", &start_commit, Mode::Local).await.unwrap();
         assert_eq!(res2, res1);
     }
 
@@ -740,9 +742,7 @@ mod tests {
         run_git(&wt, &["add", "pr.txt"]);
         run_git(&wt, &["commit", "-m", "pr commit"]);
 
-        let res = sync(&wt, "main", &origin_head, Mode::Pr)
-            .await
-            .unwrap();
+        let res = sync(&wt, "main", &origin_head, Mode::Pr).await.unwrap();
         assert!(matches!(res, SyncOutcome::UpToDate { .. }));
         assert!(!wt.join("local-only.txt").exists());
 
@@ -786,9 +786,7 @@ mod tests {
         run_git(&wt, &["add", "a.txt"]);
         run_git(&wt, &["commit", "-m", "a"]);
 
-        let res_local = sync(&wt, "main", &start_commit, Mode::Local)
-            .await
-            .unwrap();
+        let res_local = sync(&wt, "main", &start_commit, Mode::Local).await.unwrap();
         assert!(matches!(res_local, SyncOutcome::UpToDate { .. }));
     }
 
@@ -817,9 +815,7 @@ mod tests {
         run_git(&main_repo, &["add", "m.txt"]);
         run_git(&main_repo, &["commit", "-m", "m"]);
 
-        let res = sync(&wt, "main", &start_commit, Mode::Local)
-            .await
-            .unwrap();
+        let res = sync(&wt, "main", &start_commit, Mode::Local).await.unwrap();
         let SyncOutcome::Offline { head } = res else {
             panic!("expected Offline, got {res:?}");
         };
@@ -1047,9 +1043,7 @@ mod tests {
         run_git(&wt, &["add", "space file.txt"]);
         run_git(&wt, &["commit", "-m", "space file"]);
 
-        let sync_res = sync(&wt, "main", &start_commit, Mode::Local)
-            .await
-            .unwrap();
+        let sync_res = sync(&wt, "main", &start_commit, Mode::Local).await.unwrap();
         let SyncOutcome::UpToDate { head } = sync_res else {
             panic!("expected UpToDate, got {sync_res:?}");
         };

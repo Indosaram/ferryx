@@ -419,9 +419,7 @@ pub async fn cancel_item_and_goal(
     if item.state == State::Started {
         let goal_id = match item.goal_id {
             Some(id) => Some(id),
-            None => {
-                admitted_goal(pool, &item.item_id, item.start_no).await?
-            }
+            None => admitted_goal(pool, &item.item_id, item.start_no).await?,
         };
         if let Some(goal_id) = goal_id {
             if let Some(goal) = goal_of(pool, &goal_id).await? {

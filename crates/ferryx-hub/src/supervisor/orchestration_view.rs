@@ -993,7 +993,9 @@ mod tests {
         let rt = SupervisorRuntime::new();
         SupervisorRuntime::install_current(&rt);
 
-        owner_commands::handle(&pool, "resume backlog").await.unwrap();
+        owner_commands::handle(&pool, "resume backlog")
+            .await
+            .unwrap();
         woken(&rt).await;
 
         SupervisorRuntime::clear_current(rt.id());

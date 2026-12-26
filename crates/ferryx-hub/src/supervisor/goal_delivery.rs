@@ -431,8 +431,8 @@ mod tests {
 
         let mut conn = pool.acquire().await.unwrap();
         insert_delivery_in(&mut conn, &goal_id, Mode::Local, "abc123")
-        .await
-        .unwrap();
+            .await
+            .unwrap();
         drop(conn);
 
         let open = list_open_deliveries(&pool).await.unwrap();

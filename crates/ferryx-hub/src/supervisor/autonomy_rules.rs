@@ -367,7 +367,10 @@ fn gh_api_merges(rest: &[&str]) -> bool {
         "updateRef",
         "createCommitOnBranch",
     ];
-    if rest.iter().any(|arg| arg.trim_start_matches('/') == "graphql") {
+    if rest
+        .iter()
+        .any(|arg| arg.trim_start_matches('/') == "graphql")
+    {
         return rest
             .iter()
             .any(|arg| MUTATIONS.iter().any(|name| arg.contains(name)));
@@ -394,7 +397,11 @@ fn gh_api_merges(rest: &[&str]) -> bool {
         .unwrap_or(if fields { "POST" } else { "GET" })
         .to_ascii_uppercase();
     rest.iter().any(|arg| {
-        let path = arg.split('?').next().unwrap_or_default().trim_end_matches('/');
+        let path = arg
+            .split('?')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches('/');
         let pull = path.contains("/pulls/") && path.ends_with("/merge");
         let branch = path.contains("repos/") && path.ends_with("/merges");
         // Moving, creating or deleting a branch ref changes a branch as a merge does.

@@ -16,9 +16,7 @@ use tokio::sync::broadcast::error::TryRecvError;
 
 use super::admission::{self, OperationClass, SubmitOutcome, SubmitWork};
 use super::autonomy_rules::{self, Action, Decision};
-use super::delivery_git::{
-    self, is_ancestor, ref_exists, LandOutcome, PushOutcome, SyncOutcome,
-};
+use super::delivery_git::{self, is_ancestor, ref_exists, LandOutcome, PushOutcome, SyncOutcome};
 use super::delivery_pr::{self, GreenObservation, PrStatus};
 use super::delivery_report;
 use super::goal_delivery::{self, Approval, DeliveryRecord, Mode, State};
@@ -292,10 +290,7 @@ async fn review_base(
         (true, false) => local,
         (false, true) => remote,
         (true, true)
-            if mode != Mode::Pr
-                && is_ancestor(tree, &remote, &local)
-                    .await
-                    .map_err(storage)? =>
+            if mode != Mode::Pr && is_ancestor(tree, &remote, &local).await.map_err(storage)? =>
         {
             local
         }
@@ -538,7 +533,8 @@ impl Driver {
         // Re-read: the failed step may already have moved the row or counted.
         let Some(current) = goal_delivery::get_delivery(&self.pool, &row.goal_id)
             .await
-            .map_err(storage)? else {
+            .map_err(storage)?
+        else {
             return Ok(());
         };
         let count = current.transient_errors + 1;
