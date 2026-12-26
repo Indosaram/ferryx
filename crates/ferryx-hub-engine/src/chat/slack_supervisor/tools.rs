@@ -70,6 +70,34 @@ impl SlackWorkTools {
         Ok(outcome)
     }
 
+    /// Finishes the answer `actor`'s message recorded for a question, when none of the turn's
+    /// tool calls did. `None` when there is nothing to finish.
+    async fn finish_answer(
+        &self,
+        actor: &ActorContext,
+        corrected: bool,
+    ) -> Result<Option<SubmitOutcome>, WorkToolRejection> {
+        let store = |error: admission::AdmissionError| {
+            WorkToolRejection::new(error.code(), &error.to_string())
+        };
+        let answered = questions::answered_by(&self.pool, actor).await;
+        let Some(question_id) = answered.map_err(store)? else {
+            return Ok(None);
+        };
+        let admitted = admission::admitted_before(&self.pool, actor).await;
+        if let Some(outcome) = admitted.map_err(store)? {
+            return Ok(Some(outcome));
+        }
+        // The model sent the owner's words to work that already runs.
+        if corrected {
+            let superseded = questions::supersede(&self.pool, &question_id).await;
+            return superseded.map_err(store).map(|()| None);
+        }
+        self.answer_question(actor, &question_id, &actor.source_body, false)
+            .await
+            .map(Some)
+    }
+
     pub fn new(pool: SqlitePool, runtime: Arc<crate::supervisor::SupervisorRuntime>) -> Self {
         Self {
             pool,
@@ -561,5 +589,27 @@ impl WorkToolHandler for SlackWorkTools {
                 )),
             },
         }
+    }
+
+    async fn finish_turn(&self, scope: &ConversationScope, turn: u64) {
+        let turn = Some(turn);
+        let Some(actor) = actor_for(scope, turn) else {
+            return;
+        };
+        let mut record = TurnRecord::default();
+        update_record(scope, turn, |live| record = live.clone());
+        if !record.outcomes.is_empty() {
+            return;
+        }
+        let finished = self
+            .finish_answer(&actor, !record.corrected.is_empty())
+            .await;
+        update_record(scope, turn, |live| match finished {
+            Ok(outcome) => live.outcomes.extend(outcome),
+            Err(rejection) if !live.rejected.contains(&rejection.code) => {
+                live.rejected.push(rejection.code);
+            }
+            Err(_) => {}
+        });
     }
 }

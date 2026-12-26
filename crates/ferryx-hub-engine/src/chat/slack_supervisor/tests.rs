@@ -233,6 +233,8 @@ impl Conversation for FakeConversation {
                     .map_err(|rejection| rejection.message)?;
             }
         }
+        // As the engine does at the end of a turn.
+        self.tools.finish_turn(scope, turn).await;
         Ok(self.reply.clone())
     }
 

@@ -69,6 +69,12 @@ impl WorkToolHandler for WorkToolRouter {
             )),
         }
     }
+
+    async fn finish_turn(&self, scope: &ConversationScope, turn: u64) {
+        if let Some(handler) = WorkScopeKind::of(scope).and_then(|kind| self.handlers.get(&kind)) {
+            handler.finish_turn(scope, turn).await;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -81,13 +87,20 @@ mod tests {
     use crate::supervisor::work_call::WorkToolCall;
 
     #[derive(Default)]
-    struct RecordingHandler(Mutex<Vec<WorkToolRequest>>);
+    struct RecordingHandler(
+        Mutex<Vec<WorkToolRequest>>,
+        Mutex<Vec<(ConversationScope, u64)>>,
+    );
 
     #[async_trait]
     impl WorkToolHandler for RecordingHandler {
         async fn handle(&self, request: WorkToolRequest) -> Result<Value, WorkToolRejection> {
             self.0.lock().unwrap().push(request);
             Ok(json!({ "routed": true }))
+        }
+
+        async fn finish_turn(&self, scope: &ConversationScope, turn: u64) {
+            self.1.lock().unwrap().push((scope.clone(), turn));
         }
     }
 
@@ -143,12 +156,16 @@ mod tests {
                 router.handle(expected.clone()).await.unwrap(),
                 json!({ "routed": true })
             );
+            router.finish_turn(scope, 42).await;
             for (kind, handler) in handlers {
                 let calls = handler.0.lock().unwrap();
+                let finished = handler.1.lock().unwrap();
                 if kind == *selected {
                     assert_eq!(*calls, vec![expected.clone()]);
+                    assert_eq!(*finished, vec![(scope.clone(), 42)]);
                 } else {
                     assert!(calls.is_empty(), "{kind:?} handled {selected:?}");
+                    assert!(finished.is_empty(), "{kind:?} finished {selected:?}");
                 }
             }
         }

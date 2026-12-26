@@ -499,6 +499,97 @@ async fn a_request_past_its_window_is_given_up_aloud() {
     assert!(texts[0].contains("다시 보내 주세요"), "{texts:?}");
 }
 
+/// A question the owner answered in a message that never became work is open again once that
+/// message runs no further turn, and not before; an answer that admitted its goal stays given.
+#[tokio::test]
+async fn an_answer_left_without_work_is_open_again_when_its_message_ends() {
+    use crate::supervisor::{admission, app_work, questions, ChannelProvider};
+
+    let pool = memory_pool_long_timeout().await;
+    admit_goal(&pool, "app:worked", "running").await;
+    let owner = admission::installation_owner(&pool).await.unwrap();
+    let identity = crate::supervisor::identity_of(&pool, &owner).await.unwrap();
+    let supervisor_id = identity.unwrap().supervisor_id;
+    let options = ["ferryx", "other"].map(|name| questions::QuestionOption {
+        id: name.into(),
+        name: name.into(),
+        path: None,
+    });
+    let status = |question_id: String| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT status FROM supervisor_questions WHERE question_id = ?",
+            )
+            .bind(question_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    for (request_id, reopens) in [("lost", true), ("worked", false)] {
+        let actor = app_work::APP_TURNS.actor(&owner, request_id, "other");
+        let work = app_work::submit_from_call(
+            "Fix the release build",
+            &[
+                r#"the release build passes | check: command ["cargo","build","--release"]"#
+                    .to_owned(),
+            ],
+            &[],
+            crate::meta::mhc_supervisor::WorkerPreference::Any,
+            &actor,
+        )
+        .unwrap();
+        // A host question: its options need no project rows.
+        let draft = questions::QuestionDraft {
+            work,
+            supervisor_id: supervisor_id.clone(),
+            owner_principal: owner.clone(),
+            adapter: ChannelProvider::Desktop,
+            conversation_id: request_id.into(),
+            channel_id: app_work::APP_CHANNEL.into(),
+            thread_id: String::new(),
+            missing: "host".into(),
+        };
+        let (question_id, _) = questions::ask(&pool, &draft, &options).await.unwrap();
+        // The phone sends through the same app channel.
+        open_owner_request(
+            &pool,
+            &OwnerRequest {
+                adapter: "phone",
+                conversation_id: app_work::APP_CHANNEL,
+                source_message_id: request_id,
+                channel_id: None,
+                thread_id: None,
+                text: "other",
+                resume: Some(&Resume::Telegram(crate::chat::telegram::OwnerText {
+                    chat: "42".into(),
+                    message_id: 1,
+                    text: "other".into(),
+                    owner_authored: true,
+                    bot: String::new(),
+                })),
+            },
+        )
+        .await
+        .unwrap();
+        questions::answer_question(&pool, &actor, &question_id, "other")
+            .await
+            .unwrap()
+            .expect("the option answers the question");
+        let request = OpenRequest::hold(&pool, "phone", request_id);
+        let failed = TurnEnd::Failed {
+            error: "engine",
+            notice: "failed",
+        };
+        request.settle(None, failed).await;
+        assert_eq!(status(question_id.clone()).await, "answered", "runs again");
+        request.settle(None, TurnEnd::Answer("done")).await;
+        let expected = if reopens { "open" } else { "answered" };
+        assert_eq!(status(question_id).await, expected, "{request_id}");
+    }
+}
+
 /// Holding lines read like a person wrote them, in the owner's language, and never show a raw
 /// status name.
 #[test]

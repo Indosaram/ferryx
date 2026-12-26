@@ -419,6 +419,113 @@ pub fn channel_of_scope(scope: &ConversationScope) -> Option<OwnerChannel> {
     (scope.project_id.is_none() && numeric).then(|| owner_channel(chat))
 }
 
+/// The typed work tools of Telegram and Discord owner conversations. A request of a
+/// `telegram:<chat id>` or `discord:<channel id>` scope is
+/// answered by the app's handler on that chat's channel ([`AppWorkTools`]): the same
+/// scope-to-actor path as the app and the hub's own events, acting only for the live Telegram
+/// turn the request carries. Every other scope is refused.
+pub struct TelegramWorkTools {
+    pool: SqlitePool,
+    /// The hub generation the tools act in (its turns and its admissions).
+    runtime: Arc<crate::supervisor::SupervisorRuntime>,
+    sessions: Option<Arc<SessionTools>>,
+}
+
+impl TelegramWorkTools {
+    pub fn new(pool: SqlitePool, runtime: Arc<crate::supervisor::SupervisorRuntime>) -> Self {
+        Self {
+            pool,
+            runtime,
+            sessions: None,
+        }
+    }
+
+    /// Serves the session tools (list, read, answer, send, stop) too.
+    pub fn with_sessions(mut self, sessions: Arc<SessionTools>) -> Self {
+        self.sessions = Some(sessions);
+        self
+    }
+}
+
+#[async_trait]
+impl WorkToolHandler for TelegramWorkTools {
+    async fn handle(
+        &self,
+        request: WorkToolRequest,
+    ) -> std::result::Result<Value, WorkToolRejection> {
+        // A Discord owner channel (`discord:<channel id>`) takes the same path: the owner chats
+        // share one scope-to-actor handler, registered separately for both kinds by the router.
+        let Some(channel) = channel_of_scope(&request.scope)
+            .or_else(|| super::discord_supervisor::channel_of_scope(&request.scope))
+        else {
+            return Err(WorkToolRejection::new(
+                "SUPERVISOR_WORK_SCOPE",
+                "no authenticated owner message is in flight for this conversation turn",
+            ));
+        };
+        // The live turn says whether this is the owner's own message or one he forwarded.
+        let channel =
+            crate::supervisor::app_work::live_turn_channel(self.runtime.turns(), request.turn)
+                .filter(|live| live.channel_key == channel.channel_key)
+                .unwrap_or(channel);
+        if !channel.owner_authored && !forwarded_allows(&request.call) {
+            return Err(WorkToolRejection::new(
+                "SUPERVISOR_WORK_SCOPE",
+                "a forwarded message is quoted text from someone else: it can read and report \
+                 status, not start, hand over, pause, resume or answer anything",
+            ));
+        }
+        let mut tools = AppWorkTools::on(self.pool.clone(), Arc::clone(&self.runtime), channel);
+        if let Some(sessions) = &self.sessions {
+            tools = tools.with_sessions(sessions.clone());
+        }
+        tools.handle(request).await
+    }
+
+    async fn finish_turn(&self, scope: &ConversationScope, turn: u64) {
+        let live = crate::supervisor::app_work::live_turn_channel(self.runtime.turns(), Some(turn));
+        if let Some(channel) = live.filter(|live| live.channel_key == scope.channel_key) {
+            AppWorkTools::on(self.pool.clone(), Arc::clone(&self.runtime), channel)
+                .finish_turn(scope, turn)
+                .await;
+        }
+    }
+}
+
+/// Splits `text` into `sendMessage` parts of at most [`MESSAGE_LIMIT`] UTF-16 units, at the last
+/// line break of a full part when one is in its second half, else exactly at the limit.
+pub fn split_message(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut units = 0usize;
+    for ch in text.chars() {
+        let width = ch.len_utf16();
+        if units + width > MESSAGE_LIMIT {
+            let cut = current.rfind('\n').filter(|at| *at > current.len() / 2);
+            match cut {
+                Some(at) => {
+                    let rest = current[at + 1..].to_owned();
+                    current.truncate(at);
+                    parts.push(std::mem::take(&mut current));
+                    units = rest.encode_utf16().count();
+                    current = rest;
+                }
+                None => {
+                    parts.push(std::mem::take(&mut current));
+                    units = 0;
+                }
+            }
+        }
+        current.push(ch);
+        units += width;
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    parts.retain(|part| !part.trim().is_empty());
+    parts
+}
+
 /// `ap:<prompt_id>:<index>`, refused when it would exceed Telegram's 64-byte `callback_data`
 /// limit or the prompt id is empty or holds a `:`. The last field tags the screen revision
 /// the button was made for ([`revision_tag`]).
