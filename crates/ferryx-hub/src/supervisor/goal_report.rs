@@ -501,6 +501,12 @@ pub async fn report_settled(
     if !is_settled(goal.run_state) {
         return Ok(false);
     }
+    // The backlog retries this one or asks its own question: nothing is needed from the owner yet.
+    if super::run_queue::run_failed_for_good(goal.run_state, goal.state_detail.as_deref())
+        && super::backlog::waits_on(pool, goal_id).await?
+    {
+        return Ok(false);
+    }
     // A finished part is reported by its parent; a part that needs the owner still asks him.
     if goal.run_state == RunState::Completed
         && super::plan_parts::parent_of(pool, goal_id).await?.is_some()

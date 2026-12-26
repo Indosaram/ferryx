@@ -4,20 +4,28 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
+use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use super::completion::{close_claims, git, ASSESS_COMPLETE};
 use super::finish::{commit, verify_after_review, PassingReviewer, Split};
+use crate::agent_control::{FixedLauncher, RecordingControl};
+use crate::error::Result;
 use crate::supervisor::autonomy_rules::{set_rule, Action, Decision};
 use crate::supervisor::completion::Verification;
 use crate::supervisor::delivery_driver::{approve, decline, retry, Driver};
 use crate::supervisor::delivery_report::status_line;
+use crate::supervisor::dispatcher::Dispatcher;
 use crate::supervisor::goal_delivery::{self, DeliveryRecord, Mode, State};
 use crate::supervisor::goal_of;
 use crate::supervisor::goal_report::report_settled;
+use crate::supervisor::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
 use crate::supervisor::orchestration_view::{apply, view, OwnerChange};
 use crate::supervisor::owner_commands;
+use crate::supervisor::run_queue::{run_failed_for_good, RunQueue};
+use crate::supervisor::RunState;
 
 const DEADLINE: StdDuration = StdDuration::from_secs(10);
 const CONVERGED: &str =
@@ -388,6 +396,126 @@ async fn a_conflict_starts_one_repair_goal_even_after_a_crash_in_submission() {
             &split,
             "SELECT COUNT(*) FROM supervisor_requests
               WHERE source_message_id LIKE 'system:delivery:%'"
+        )
+        .await,
+        1
+    );
+}
+
+/// A harness whose every run fails.
+struct BrokenHost;
+
+#[async_trait]
+impl AgentHost for BrokenHost {
+    async fn harnesses(&self) -> Result<Vec<HarnessInfo>> {
+        Ok(vec![HarnessInfo {
+            id: "broken".into(),
+            available: true,
+            ..HarnessInfo::default()
+        }])
+    }
+    async fn run(&self, _: RunRequest) -> Result<mpsc::Receiver<RunEvent>> {
+        let (events, receiver) = mpsc::channel(2);
+        for event in [
+            RunEvent::Started {
+                thread: uuid::Uuid::new_v4().to_string(),
+            },
+            RunEvent::Ended(RunEnd::Failed {
+                code: "E_BOOM".into(),
+                message: "it broke".into(),
+            }),
+        ] {
+            events.try_send(event).unwrap();
+        }
+        Ok(receiver)
+    }
+    async fn steer(&self, _: &str, _: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn answer(&self, _: &str, _: &str, _: serde_json::Value) -> Result<()> {
+        Ok(())
+    }
+    async fn stop(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn close(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Runs the repair goal through the run queue until no harness is left to try.
+async fn fail_repair(split: &Split, repair_id: &str) {
+    let (ended_tx, mut ended) = mpsc::unbounded_channel();
+    let mut queue = RunQueue::new(
+        split.pool.clone(),
+        Arc::clone(&split.rt),
+        Arc::new(BrokenHost),
+    );
+    queue.ended = Some(ended_tx);
+    let dispatcher = Dispatcher::new(
+        split.pool.clone(),
+        Arc::clone(&split.rt),
+        Arc::new(RecordingControl::observing()),
+        Arc::new(FixedLauncher::new("never-launched")),
+        HOST,
+    )
+    .with_run_queue(queue);
+    // One harness is tried twice.
+    for _ in 0..2 {
+        dispatcher.drain().await;
+        timeout(DEADLINE, ended.recv()).await.unwrap().unwrap();
+    }
+    let held = goal_of(&split.pool, repair_id).await.unwrap().unwrap();
+    assert!(
+        run_failed_for_good(held.run_state, held.state_detail.as_deref()),
+        "{held:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_repair_goal_that_fails_for_good_needs_the_owner_and_retry_repairs_again() {
+    let (split, _, _) = ready(Mode::Local).await;
+    commit(&split.repo, "a.txt", "owner\n");
+    let host = Arc::new(PassingReviewer::default());
+    drive(&split, &mut driver(&split, &host), Utc::now()).await;
+    let first = row(&split, &split.parent).await;
+    assert_eq!(first.state, State::Repairing);
+    let repair_id = first.repair_goal_id.unwrap();
+
+    fail_repair(&split, &repair_id).await;
+    drive(&split, &mut driver(&split, &host), Utc::now()).await;
+
+    let failed = row(&split, &split.parent).await;
+    assert_eq!(failed.state, State::NeedsOwner);
+    assert_eq!(failed.reason_code.as_deref(), Some("repair_failed"));
+    let old = goal_of(&split.pool, &repair_id).await.unwrap().unwrap();
+    assert_eq!(old.run_state, RunState::Cancelled);
+
+    // What a crash between the cancel and the move leaves: the cause stored, still repairing.
+    sqlx::query("UPDATE supervisor_deliveries SET state = 'repairing' WHERE goal_id = ?")
+        .bind(&split.parent)
+        .execute(&split.pool)
+        .await
+        .unwrap();
+    drive(&split, &mut driver(&split, &host), Utc::now()).await;
+    let recovered = row(&split, &split.parent).await;
+    assert_eq!(recovered.state, State::NeedsOwner);
+    assert_eq!(recovered.reason_code.as_deref(), Some("repair_failed"));
+    assert_eq!(recovered.reason, failed.reason);
+
+    assert!(retry(&split.pool, &split.rt, &split.parent).await.unwrap());
+    drive(&split, &mut driver(&split, &host), Utc::now()).await;
+
+    let again = row(&split, &split.parent).await;
+    assert_eq!(again.state, State::Repairing);
+    assert_ne!(again.repair_goal_id.unwrap(), repair_id);
+    assert_eq!(
+        count(
+            &split,
+            "SELECT COUNT(*) FROM supervisor_requests r
+               JOIN supervisor_goals g ON g.goal_id = r.goal_id
+              WHERE r.source_message_id LIKE 'system:delivery:%'
+                AND g.run_state NOT IN ('completed', 'cancelled')"
         )
         .await,
         1

@@ -539,6 +539,17 @@ pub async fn set_goal_id(
     Ok(result.rows_affected() > 0)
 }
 
+/// Whether an open item is waiting on `goal_id`.
+pub async fn waits_on(pool: &SqlitePool, goal_id: &str) -> Result<bool, SupervisorError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_backlog
+          WHERE goal_id = ? AND state = 'started')",
+    )
+    .bind(goal_id)
+    .fetch_one(pool)
+    .await?)
+}
+
 pub async fn fail_unadmitted(
     pool: &SqlitePool,
     item_id: &str,

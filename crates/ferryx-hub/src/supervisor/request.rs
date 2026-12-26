@@ -1052,6 +1052,31 @@ pub async fn cancel_goal(
     Ok(stop)
 }
 
+/// The cancel detail of a failed goal the hub gives up on, so it cannot resume beside the goal
+/// that replaces it. It tells the hub's own cancel from the owner's.
+pub(crate) const FAILED_GOAL_CANCELLED: &str = "BACKLOG_FAILED_GOAL_REPLACED";
+
+/// Cancels a failed goal under [`FAILED_GOAL_CANCELLED`]. The caller stores why it failed
+/// first: the cancel replaces the goal's own detail.
+pub(crate) async fn cancel_failed_goal(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+    goal: &SupervisorGoal,
+) -> Result<(), SupervisorError> {
+    let control = super::owner_commands::agent_control();
+    cancel_goal(
+        pool,
+        rt,
+        goal,
+        goal.revision,
+        FAILED_GOAL_CANCELLED,
+        control.as_ref(),
+    )
+    .await
+    .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
+    Ok(())
+}
+
 async fn cancel_one(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,

@@ -38,6 +38,12 @@ pub const RUN_UNCONFIRMED: &str = "RUN_UNCONFIRMED";
 /// Marks the failure that used up a goal's retries; counting starts again after it.
 const EXHAUSTED: &str = "EXHAUSTED: ";
 
+/// Whether a goal's run failed with no harness left to try: the queue then holds it for the
+/// owner with a [`RUN_FAILED`] detail. Any other hold waits for the owner's answer.
+pub(crate) fn run_failed_for_good(state: RunState, detail: Option<&str>) -> bool {
+    state == RunState::AwaitingOwner && detail.is_some_and(|detail| detail.starts_with(RUN_FAILED))
+}
+
 /// Names the harness (and account, `''` for none) a goal asks to run on, inside the caller's
 /// transaction. Without it the goal runs on the default harness.
 pub async fn request_harness(

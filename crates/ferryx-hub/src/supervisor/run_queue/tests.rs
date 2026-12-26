@@ -14,8 +14,10 @@ use crate::goals::contract::RequirementSpec;
 use crate::supervisor::admission::{
     submit_work, ActorContext, OperationClass, OwnerChoices, SubmitOutcome, SubmitWork,
 };
+use crate::supervisor::completion::WORKER_BLOCKED;
 use crate::supervisor::dispatcher::{DispatchResult, Dispatcher};
-use crate::supervisor::{provision_owner, ChannelProvider};
+use crate::supervisor::{backlog, backlog_start};
+use crate::supervisor::{provision_owner, transition_goal, ChannelProvider};
 
 const OWNER: &str = "qa-owner";
 /// Bound on every awaited signal. Reaching it fails the test; it never makes one pass.
@@ -339,6 +341,119 @@ async fn a_failed_goal_is_retried_twice_then_held_for_the_owner() {
     let held = goal_of(&f.pool, &goal).await.unwrap().unwrap();
     assert_eq!(held.run_state, RunState::AwaitingOwner);
     assert!(f.dispatcher.drain().await.is_empty());
+}
+
+/// Queues one backlog item and starts its first goal.
+async fn backlog_item(f: &Fixture) -> (String, String) {
+    let work = SubmitWork {
+        project_id: None,
+        host_id: None,
+        kind: None,
+        title: "Write result.txt".into(),
+        instruction: "Create result.txt containing READY.".into(),
+        requirements: vec![RequirementSpec {
+            id: "r1".into(),
+            text: "result.txt contains READY".into(),
+            verifier: "verify.sh exits 0".into(),
+        }],
+        cwd: None,
+        operations: OperationClass::BASELINE.to_vec(),
+        turn_limit: None,
+    };
+    let item = backlog::add(&f.pool, &work, 0, None).await.unwrap();
+    pass(f).await;
+    let started = backlog::get(&f.pool, &item.item_id).await.unwrap().unwrap();
+    (item.item_id, started.goal_id.unwrap())
+}
+
+async fn pass(f: &Fixture) {
+    backlog_start::tick(&f.pool, &f.queue.runtime)
+        .await
+        .unwrap();
+}
+
+/// Fails every run of the one dispatchable goal until no harness is left to try.
+async fn fail_for_good(f: &mut Fixture, goal: &str) {
+    for attempt in 0..3 {
+        f.dispatcher.drain().await;
+        let (_, events) = next(&mut f.runs).await;
+        let failed = RunEnd::Failed {
+            code: "E_BOOM".into(),
+            message: "it broke".into(),
+        };
+        end(&events, &format!("{goal}-{attempt}"), failed).await;
+        next(&mut f.ended).await;
+    }
+    let held = goal_of(&f.pool, goal).await.unwrap().unwrap();
+    assert!(
+        run_failed_for_good(held.run_state, held.state_detail.as_deref()),
+        "{held:?}"
+    );
+}
+
+async fn told(pool: &SqlitePool) -> Vec<String> {
+    sqlx::query_scalar("SELECT text FROM supervisor_app_transcript")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_backlog_goal_that_fails_for_good_is_queued_once_more_then_asks() {
+    let mut f = fixture().await;
+    let (item_id, first) = backlog_item(&f).await;
+
+    fail_for_good(&mut f, &first).await;
+    assert_eq!(told(&f.pool).await, Vec::<String>::new());
+    pass(&f).await;
+
+    let retried = backlog::get(&f.pool, &item_id).await.unwrap().unwrap();
+    assert_eq!(retried.state, backlog::State::Started);
+    assert_eq!(retried.attempts, 1);
+    let second = retried.goal_id.unwrap();
+    assert_ne!(second, first);
+    let replaced = goal_of(&f.pool, &first).await.unwrap().unwrap();
+    assert_eq!(replaced.run_state, RunState::Cancelled);
+
+    fail_for_good(&mut f, &second).await;
+    pass(&f).await;
+    pass(&f).await;
+
+    let asking = backlog::get(&f.pool, &item_id).await.unwrap().unwrap();
+    assert_eq!(asking.state, backlog::State::Question);
+    assert_eq!(asking.attempts, 2);
+    let messages = told(&f.pool).await;
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].contains("it broke"), "{messages:?}");
+}
+
+#[tokio::test]
+async fn a_backlog_goal_waiting_on_a_run_question_is_left_to_the_owner() {
+    let mut f = fixture().await;
+    let (item_id, goal) = backlog_item(&f).await;
+    start(&mut f, "thread-1").await;
+    let running = goal_of(&f.pool, &goal).await.unwrap().unwrap();
+    let question = format!("{WORKER_BLOCKED}: which word?");
+    let before = transition_goal(
+        &f.pool,
+        &f.queue.runtime,
+        &goal,
+        running.revision,
+        running.run_state,
+        RunState::AwaitingOwner,
+        Some(&question),
+    )
+    .await
+    .unwrap();
+
+    pass(&f).await;
+
+    let item = backlog::get(&f.pool, &item_id).await.unwrap().unwrap();
+    assert_eq!(item.state, backlog::State::Started);
+    assert_eq!(item.attempts, 0);
+    assert_eq!(item.goal_id.as_deref(), Some(goal.as_str()));
+    let after = goal_of(&f.pool, &goal).await.unwrap().unwrap();
+    assert_eq!(after, before);
 }
 
 #[tokio::test]

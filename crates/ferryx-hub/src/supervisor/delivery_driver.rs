@@ -22,6 +22,8 @@ use super::delivery_report;
 use super::goal_delivery::{self, Approval, DeliveryRecord, Mode, State};
 use super::orchestration::AgentHost;
 use super::parts_finish::{self, Finisher, Review};
+use super::request::{self, FAILED_GOAL_CANCELLED};
+use super::run_queue::run_failed_for_good;
 use super::system_work::SYSTEM_TURNS;
 use super::{settlement, RunState, SupervisorError, SupervisorGoal, SupervisorRuntime};
 use crate::goals::contract::RequirementSpec;
@@ -1289,28 +1291,44 @@ impl Driver {
                 self.runtime.changes().announce(&row.goal_id);
                 Ok(())
             }
+            // Our own cancel of a failed repair: a crash stopped the pass before it ended the
+            // delivery, whose row already holds the cause.
+            RunState::Cancelled
+                if repair.state_detail.as_deref() == Some(FAILED_GOAL_CANCELLED) =>
+            {
+                let reason = row.reason.as_deref().unwrap_or("the repair goal failed");
+                self.needs_owner(row, "repair_failed", reason).await
+            }
             RunState::Cancelled => {
                 self.needs_owner(row, "repair_cancelled", "the repair goal was cancelled")
                     .await
             }
-            RunState::Degraded
-                if !super::launch_retry_pending(
-                    &self.pool,
-                    &repair.goal_id,
-                    repair.state_detail.as_deref(),
-                )
-                .await? =>
-            {
+            state => {
+                let detail = repair.state_detail.as_deref();
+                let failed = if state == RunState::Degraded {
+                    !super::launch_retry_pending(&self.pool, &repair.goal_id, detail).await?
+                } else {
+                    run_failed_for_good(state, detail)
+                };
+                if !failed {
+                    return Ok(());
+                }
                 let reason = format!(
                     "the repair goal failed: {}",
-                    repair
-                        .state_detail
-                        .as_deref()
-                        .unwrap_or("no reason recorded")
+                    detail.unwrap_or("no reason recorded")
                 );
+                // The cause, then the cancel, then the end: each step survives a crash after it.
+                sqlx::query(
+                    "UPDATE supervisor_deliveries SET reason_code = 'repair_failed', reason = ?
+                      WHERE goal_id = ? AND state = 'repairing'",
+                )
+                .bind(&reason)
+                .bind(&row.goal_id)
+                .execute(&self.pool)
+                .await?;
+                request::cancel_failed_goal(&self.pool, &self.runtime, &repair).await?;
                 self.needs_owner(row, "repair_failed", &reason).await
             }
-            _ => Ok(()),
         }
     }
 

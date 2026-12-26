@@ -10,15 +10,14 @@ use crate::supervisor::admission::{self, AdmissionError, SubmitOutcome};
 use crate::supervisor::backlog::{self, BacklogItem, GoalEndState};
 use crate::supervisor::memory_import::looks_like_secret;
 use crate::supervisor::receipts::PAIRED_SETTLE_UNOBSERVED;
+use crate::supervisor::request::FAILED_GOAL_CANCELLED;
+use crate::supervisor::run_queue::run_failed_for_good;
 use crate::supervisor::system_work::{SYSTEM_CHANNEL, SYSTEM_TURNS};
 use crate::supervisor::transcript::{self, Role};
 use crate::supervisor::{
     delivery_report, goal_delivery, goal_of, launch_retry_pending, owner_commands, request,
     RunState, SupervisorError, SupervisorRuntime,
 };
-
-/// The cancel detail of a failed goal the starter replaces.
-const FAILED_GOAL_CANCELLED: &str = "BACKLOG_FAILED_GOAL_REPLACED";
 
 /// Settles finished `started` backlog items from their goals and deliveries, recovers any
 /// `started` item whose `goal_id` was not recorded before a crash, and starts queued items
@@ -235,12 +234,9 @@ async fn settle_and_recover(
                 )
                 .await
             }
-            // A goal has no `failed` state: `degraded` with no automatic recovery left is what
-            // the owner is told failed.
-            "degraded" => {
-                fail_degraded(pool, rt, &item.item_id, goal_id, state_detail.as_deref()).await
-            }
-            _ => Ok(false),
+            // A goal has no `failed` state: `degraded` with no automatic recovery left, or a
+            // hold for a run that failed for good.
+            _ => fail_goal_item(pool, rt, &item.item_id, goal_id).await,
         };
         if let Err(error) = settle_res {
             tracing::warn!(%error, item_id = %item.item_id, "backlog settle_from_goal failed");
@@ -249,43 +245,34 @@ async fn settle_and_recover(
     Ok(())
 }
 
-/// Settles a `degraded` goal as failed, unless it can still move on without a new goal: a
+/// Settles a failed goal's item. A goal held for the owner counts only when its run failed for
+/// good ([`run_failed_for_good`]). A `degraded` goal counts unless it can still move on without a new goal: a
 /// configuration launch retry is to come, its paired host may return
 /// ([`crate::supervisor::dispatcher::Dispatcher::resume_paired_hosts`]), or its paired run can
 /// no longer be observed and may still be working, which only the owner can tell. The goal is
 /// cancelled first, so it cannot resume beside the goal that replaces it.
-async fn fail_degraded(
+async fn fail_goal_item(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,
     item_id: &str,
     goal_id: &str,
-    detail: Option<&str>,
 ) -> Result<bool, SupervisorError> {
+    let Some(goal) = goal_of(pool, goal_id).await? else {
+        return Ok(false);
+    };
+    let detail = goal.state_detail.as_deref();
+    if goal.run_state != RunState::Degraded && !run_failed_for_good(goal.run_state, detail) {
+        return Ok(false);
+    }
     let held = detail.is_some_and(|detail| {
         detail.starts_with(PAIRED_HOST_UNREACHABLE) || detail.starts_with(PAIRED_SETTLE_UNOBSERVED)
     });
     if held || launch_retry_pending(pool, goal_id, detail).await? {
         return Ok(false);
     }
-    let Some(goal) = goal_of(pool, goal_id).await? else {
-        return Ok(false);
-    };
-    if goal.run_state != RunState::Degraded {
-        return Ok(false);
-    }
     let reason = detail.unwrap_or("goal failed").to_owned();
     backlog::note_failure(pool, item_id, &reason).await?;
-    let control = owner_commands::agent_control();
-    request::cancel_goal(
-        pool,
-        rt,
-        &goal,
-        goal.revision,
-        FAILED_GOAL_CANCELLED,
-        control.as_ref(),
-    )
-    .await
-    .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
+    request::cancel_failed_goal(pool, rt, &goal).await?;
     backlog::settle_from_goal(pool, goal_id, GoalEndState::Failed { reason }).await
 }
 
