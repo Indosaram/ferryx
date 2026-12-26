@@ -150,8 +150,9 @@ pub async fn delete_account(
         purge_user(store, &user.user_id, &email);
         Ok((user.user_id, purged_machine_ids))
     })?;
-    // The sidebar row cascaded with the user; wake its parked long-polls so they end now.
+    // The sidebar and sync rows cascaded with the user; wake parked long-polls so they end now.
     state.close_sidebar_watch(&user_id);
+    state.close_browser_sync_watch(&user_id);
     if !purged_machine_ids.is_empty() {
         let state_for_revoke = Arc::clone(&state);
         let _ = crate::ipc::run_blocking(move || {

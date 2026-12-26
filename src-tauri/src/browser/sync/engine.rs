@@ -593,6 +593,7 @@ mod tests {
                 quota_bytes: 1_000_000,
                 quota_records: 1_000,
                 devices: Vec::new(),
+                features: Vec::new(),
             })
         }
 

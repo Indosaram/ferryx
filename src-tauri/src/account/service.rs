@@ -82,6 +82,16 @@ pub struct AccountState {
     home_relay_probe: Mutex<Option<HomeRelayProbe>>,
     revoked_hook: Mutex<Option<MachineRevokedHook>>,
     sidebar_watches: Mutex<HashMap<String, tokio::sync::watch::Sender<i64>>>,
+    sync_watches: Mutex<HashMap<String, SyncWatchEntry>>,
+    #[cfg(test)]
+    sync_park_events: tokio::sync::watch::Sender<u64>,
+}
+
+struct SyncWatchEntry {
+    parked: usize,
+    #[cfg(test)]
+    sleeping: usize,
+    sender: Option<tokio::sync::watch::Sender<u64>>,
 }
 
 #[derive(Debug, Clone)]
@@ -185,6 +195,9 @@ impl AccountState {
             home_relay_probe: Mutex::new(None),
             revoked_hook: Mutex::new(None),
             sidebar_watches: Mutex::new(HashMap::new()),
+            sync_watches: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            sync_park_events: tokio::sync::watch::channel(0).0,
         }
     }
 
@@ -470,6 +483,165 @@ impl AccountState {
             .lock()
             .get(user_id)
             .map_or(0, |sender| sender.receiver_count())
+    }
+
+    /// Reserves a long-poll waiter slot for `user_id` (capped at
+    /// [`super::browser_sync::MAX_SYNC_PARKED_WAITERS_PER_USER`] per account) and, when
+    /// `subscribe` is true, subscribes to `user_id`'s browser sync watch. Returns `None` when
+    /// the cap is reached so the caller can answer `429`.
+    pub(crate) fn try_park_browser_sync(
+        &self,
+        user_id: &str,
+        subscribe: bool,
+    ) -> Option<Option<tokio::sync::watch::Receiver<u64>>> {
+        let receiver = {
+            let mut watches = self.sync_watches.lock();
+            if let Some(entry) = watches.get_mut(user_id) {
+                if entry.parked >= super::browser_sync::MAX_SYNC_PARKED_WAITERS_PER_USER {
+                    return None;
+                }
+                entry.parked += 1;
+                if subscribe {
+                    let sender = entry
+                        .sender
+                        .get_or_insert_with(|| tokio::sync::watch::channel(0).0);
+                    Some(sender.subscribe())
+                } else {
+                    None
+                }
+            } else {
+                if watches.len() >= RATE_TABLE_MAX_ENTRIES {
+                    watches.retain(|_, entry| entry.parked > 0);
+                }
+                if watches.len() >= RATE_TABLE_MAX_ENTRIES {
+                    return None;
+                }
+                let (sender, receiver) = if subscribe {
+                    let (sender, receiver) = tokio::sync::watch::channel(0);
+                    (Some(sender), Some(receiver))
+                } else {
+                    (None, None)
+                };
+                watches.insert(
+                    user_id.to_string(),
+                    SyncWatchEntry {
+                        parked: 1,
+                        #[cfg(test)]
+                        sleeping: 0,
+                        sender,
+                    },
+                );
+                receiver
+            }
+        };
+        #[cfg(test)]
+        self.sync_park_events
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+        Some(receiver)
+    }
+
+    /// Wakes every browser sync long-poll parked on `user_id`; called only after the write
+    /// transaction committed.
+    pub(crate) fn notify_browser_sync(&self, user_id: &str) {
+        let mut watches = self.sync_watches.lock();
+        if let Some(entry) = watches.get(user_id) {
+            if let Some(sender) = entry.sender.as_ref() {
+                sender.send_modify(|generation| *generation = generation.wrapping_add(1));
+            }
+            if entry.parked == 0 {
+                watches.remove(user_id);
+            }
+        }
+    }
+
+    /// Releases one parked browser sync waiter slot for `user_id`, removing the map entry once
+    /// the last waiter leaves.
+    pub(crate) fn release_browser_sync_park(&self, user_id: &str) {
+        {
+            let mut watches = self.sync_watches.lock();
+            if let Some(entry) = watches.get_mut(user_id) {
+                entry.parked = entry.parked.saturating_sub(1);
+                if entry.parked == 0 {
+                    watches.remove(user_id);
+                }
+            }
+        }
+        #[cfg(test)]
+        self.sync_park_events
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
+    /// Drops `user_id`'s browser sync watch sender so every parked long-poll wakes immediately
+    /// (used on account deletion). Active waiter slots stay counted until their guards drop.
+    pub(crate) fn close_browser_sync_watch(&self, user_id: &str) {
+        let mut watches = self.sync_watches.lock();
+        if let Some(entry) = watches.get_mut(user_id) {
+            entry.sender = None;
+            if entry.parked == 0 {
+                watches.remove(user_id);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn browser_sync_watch_count(&self) -> usize {
+        self.sync_watches.lock().len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn browser_sync_parked(&self, user_id: &str) -> usize {
+        self.sync_watches
+            .lock()
+            .get(user_id)
+            .map_or(0, |entry| entry.parked)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn browser_sync_receivers(&self, user_id: &str) -> usize {
+        self.sync_watches
+            .lock()
+            .get(user_id)
+            .and_then(|entry| entry.sender.as_ref())
+            .map_or(0, |sender| sender.receiver_count())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_browser_sync_sleeping(&self, user_id: &str) {
+        {
+            let mut watches = self.sync_watches.lock();
+            if let Some(entry) = watches.get_mut(user_id) {
+                entry.sleeping += 1;
+            }
+        }
+        self.sync_park_events
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unnote_browser_sync_sleeping(&self, user_id: &str) {
+        let mut watches = self.sync_watches.lock();
+        if let Some(entry) = watches.get_mut(user_id) {
+            entry.sleeping = entry.sleeping.saturating_sub(1);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn browser_sync_sleeping(&self, user_id: &str) -> usize {
+        self.sync_watches
+            .lock()
+            .get(user_id)
+            .map_or(0, |entry| entry.sleeping)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_browser_sync_sleeping(&self, user_id: &str, expected: usize) {
+        let mut events = self.sync_park_events.subscribe();
+        loop {
+            if self.browser_sync_sleeping(user_id) == expected {
+                return;
+            }
+            events.changed().await.expect("sync park watch stays open");
+        }
     }
 
     pub(crate) fn mutate<T>(
