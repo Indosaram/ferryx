@@ -206,10 +206,11 @@ async fn settle(
     reply::post_queued(pool, queued?, session?).await
 }
 
-/// Shows the owner again, once, each question that a stopped turn gave back to him while something
-/// newer hides it ([`questions::take_hidden`]). It runs wherever either may have happened last:
-/// such a turn is settled, the hub's answer to a command is stored, and in each pass of
-/// [`resume_forever`] for what a crash or a late delivery left.
+/// Shows the owner again, once, each question that a turn gave back to him without a word (he
+/// stopped it, or it failed for good in the app) while something newer hides it
+/// ([`questions::take_hidden`]). It runs wherever either may have happened last: such a turn is
+/// settled, the hub's answer to a command is stored, and in each pass of [`resume_forever`] for
+/// what a crash or a late delivery left.
 pub(crate) async fn show_reopened(pool: &SqlitePool) {
     if let Err(error) = try_show_reopened(pool).await {
         tracing::warn!(%error, "a question that opened again was not shown");
@@ -392,7 +393,7 @@ async fn try_settle(
                 .await?;
                 let ended = match wait {
                     Some(_) => TurnEnded::RunsAgain,
-                    None => TurnEnded::Cut,
+                    None => given_up(&mut tx, adapter, source, session).await?,
                 };
                 questions::settle_turn(&mut tx, adapter, source, ended).await?;
                 if resend {
@@ -432,16 +433,7 @@ async fn tell(
     asks: &[String],
 ) -> Result<Option<i64>> {
     for (adapter, source) in requests {
-        let dashboard = sqlx::query_scalar::<_, Option<String>>(
-            "SELECT json_extract(resume_json, '$.dashboard.key') FROM owner_answer_obligations
-              WHERE adapter = ? AND source_message_id = ?",
-        )
-        .bind(adapter)
-        .bind(source)
-        .fetch_optional(&mut *conn)
-        .await?
-        .flatten();
-        let Some(key) = dashboard else {
+        let Some(key) = dashboard_key(conn, adapter, source).await? else {
             continue;
         };
         let key: SessionKey =
@@ -460,6 +452,39 @@ async fn tell(
     let asks = serde_json::json!(asks).to_string();
     let queued = reply::enqueue_showing(conn, session, told, true, &asks).await?;
     Ok(Some(queued))
+}
+
+/// The stored key of the dashboard session the message of a request was typed in.
+async fn dashboard_key(
+    conn: &mut SqliteConnection,
+    adapter: &str,
+    source_message_id: &str,
+) -> sqlx::Result<Option<String>> {
+    let key: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT json_extract(resume_json, '$.dashboard.key') FROM owner_answer_obligations
+          WHERE adapter = ? AND source_message_id = ?",
+    )
+    .bind(adapter)
+    .bind(source_message_id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(key.flatten())
+}
+
+/// How the turn of a request that failed and does not run again ended for its questions. Where
+/// [`tell`] has no place for a notice, as in the app, only [`show_reopened`] shows the question the
+/// request was for.
+async fn given_up(
+    conn: &mut SqliteConnection,
+    adapter: &str,
+    source_message_id: &str,
+    session: Option<&SessionKey>,
+) -> sqlx::Result<TurnEnded> {
+    let dashboard = dashboard_key(conn, adapter, source_message_id).await?;
+    Ok(match (session, dashboard) {
+        (None, None) => TurnEnded::Stopped,
+        _ => TurnEnded::Cut,
+    })
 }
 
 fn retry_line(language: &str) -> &'static str {
@@ -549,7 +574,8 @@ async fn give_up_spent(pool: &SqlitePool, now: DateTime<Utc>) -> Result<()> {
             .bind(request.id)
             .execute(&mut *tx)
             .await?;
-            questions::settle_turn(&mut tx, &id.0, &id.1, TurnEnded::Cut).await?;
+            let ended = given_up(&mut tx, &id.0, &id.1, session.as_ref()).await?;
+            questions::settle_turn(&mut tx, &id.0, &id.1, ended).await?;
             let started = started_line(&mut tx, &id.0, &id.1, &request.language).await?;
             let asks = match started {
                 None => questions::answered_again(&mut tx, &id.0, &id.1).await?,
@@ -567,6 +593,7 @@ async fn give_up_spent(pool: &SqlitePool, now: DateTime<Utc>) -> Result<()> {
         if let (Some(queued), Some(session)) = (queued, &session) {
             reply::post_queued(pool, queued, session).await;
         }
+        Box::pin(show_reopened(pool)).await;
     }
     Ok(())
 }

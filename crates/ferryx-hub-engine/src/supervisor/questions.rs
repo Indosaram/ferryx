@@ -499,7 +499,8 @@ pub enum TurnEnded {
     /// It failed for good, or the hub answers in its place: nothing it asked was shown and nothing
     /// finishes it. What the hub says about that shows the question it was answering.
     Cut,
-    /// As [`Self::Cut`] for a turn that ends without a word to the owner, as a stopped one does.
+    /// As [`Self::Cut`] for a turn that ends without a word to the owner: a stopped one, or one
+    /// that failed for good in the app.
     /// The question it opens again is shown once more if something newer hides it
     /// ([`take_hidden`]).
     Stopped,
@@ -725,8 +726,8 @@ pub(super) async fn take_hidden(
         .fetch_all(&mut *conn)
         .await?;
         let lead = crate::locale::text(
-            "멈춘 답변이 처리하던 질문이 다시 열렸습니다. 다시 답해 주세요.",
-            "The reply that was stopped left this question open. Please answer it again.",
+            "끝내지 못한 답변이 처리하던 질문이 다시 열렸습니다. 다시 답해 주세요.",
+            "A reply that was not finished left this question open. Please answer it again.",
         );
         let questions = show(conn, &open).await?;
         hidden.push((spot, format!("{lead}\n\n{questions}")));

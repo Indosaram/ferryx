@@ -1109,6 +1109,76 @@ async fn an_app_turn_settled_after_a_resume_shows_its_question_again() {
     assert_eq!(open_questions(&pool, "host").await, 1, "it was answered");
 }
 
+/// An answer in the app whose turn fails for good, at its last attempt or when the hub gives up on
+/// it, gives its question back below what was said since, once, and the same number answers it.
+#[tokio::test]
+async fn an_app_answer_that_fails_for_good_shows_its_question_again() {
+    use crate::supervisor::app_work::AppWorkTools;
+    use crate::supervisor::obligations::{show_reopened, take_due};
+    use crate::supervisor::system_work::tests::{open_questions, two_host_pool};
+    for last_attempt in [true, false] {
+        let pool = two_host_pool().await;
+        let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+        let app = |text: &str, request_id: &str, end| SubmittingApp {
+            tools: AppWorkTools::new(pool.clone(), Arc::clone(&runtime)),
+            request: input(text, request_id),
+            end,
+            submitted: Notify::new(),
+            close: Notify::new(),
+        };
+        let ask = app("고쳐줘", "req-ask", AppTurnEnd::Answered);
+        converse_at(&pool, &ask, &ask.request, 1).await.unwrap();
+        let question: String = sqlx::query_scalar("SELECT question_id FROM supervisor_questions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let shown = async || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM supervisor_app_transcript
+                  WHERE role = 'supervisor' AND instr(text, ?) > 0",
+            )
+            .bind(&question)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+
+        let answer = app("1", "req-answer", AppTurnEnd::Failed);
+        converse_at(&pool, &answer, &answer.request, 2)
+            .await
+            .unwrap_err();
+        append(&pool, Role::Supervisor, "a report", &[], "report:other", 3)
+            .await
+            .unwrap();
+        show_reopened(&pool).await;
+        assert_eq!(open_questions(&pool, "project").await, 0, "it runs again");
+        assert_eq!(shown().await, 1);
+        if last_attempt {
+            sqlx::query(
+                "UPDATE owner_answer_obligations SET attempts = 99
+                  WHERE source_message_id = 'req-answer'",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            converse_at(&pool, &answer, &answer.request, 4)
+                .await
+                .unwrap_err();
+        } else {
+            let later = chrono::Utc::now() + chrono::Duration::hours(25);
+            assert!(take_due(&pool, later).await.unwrap().is_empty());
+        }
+        assert_eq!(open_questions(&pool, "project").await, 1);
+        assert_eq!(shown().await, 2, "last attempt: {last_attempt}");
+        show_reopened(&pool).await;
+        assert_eq!(shown().await, 2, "it is shown once");
+
+        let again = app("1", "req-again", AppTurnEnd::Answered);
+        converse_at(&pool, &again, &again.request, 5).await.unwrap();
+        assert_eq!(open_questions(&pool, "host").await, 1, "it was answered");
+    }
+}
+
 /// A holding line in the app is not the newest thing said, so it hides no question.
 #[tokio::test]
 async fn a_holding_line_in_the_app_hides_no_question() {
