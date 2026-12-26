@@ -168,8 +168,11 @@ Safety rules the implementation enforces:
   nor removed on uninstall.
 - An entry counts as Ferryx-owned only when it matches the exact Ferryx shape, with any
   `ferryx-cli` executable path, so staged-generation upgrades stay recognized.
-- `claude` and `codex` registration uses the vendor CLI (`claude mcp add`, `codex mcp add`)
-  when it is available, and falls back to a merged config write otherwise.
+- A first `claude` registration uses `claude mcp add` when it is available, and a merged config
+  write otherwise. `codex` always uses the config write, with `tool_timeout_sec = 360`: Codex ends
+  a tool call after 60 s by default, before the owner had time to answer.
+- While a request waits for the owner, the MCP server reports progress every 15 s to clients that
+  ask for it, so a client that resets its timeout on progress (OpenCode) keeps waiting.
 
 ## Handover and shutdown
 

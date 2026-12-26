@@ -39,8 +39,9 @@ pub const VAULT_USE_PATH: &str = "/api/v1/vault/use";
 /// Largest request a machine may send, including an HTTP body.
 pub const VAULT_USE_MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
-/// The holder's approval wait (120 s) and HTTP budget (30 s), plus transport.
-const REQUEST_BUDGET: Duration = Duration::from_secs(170);
+/// The holder's approval wait (120 s), password manager read (120 s) and HTTP budget (30 s), plus
+/// transport. Giving up earlier would report a failure for a request that is still sent.
+const REQUEST_BUDGET: Duration = Duration::from_secs(280);
 const CONFIG_FILE: &str = "holder.json";
 const RUN_SEAL_DOMAIN: &str = "ferryx-vault-run-v1";
 const FILL_SEAL_DOMAIN: &str = "ferryx-vault-fill-v1";

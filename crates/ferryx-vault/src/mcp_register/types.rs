@@ -112,11 +112,8 @@ impl McpAgent {
                     server.name.into(),
                 ],
             ),
-            Self::Codex => (
-                "codex",
-                vec!["mcp".into(), "add".into(), server.name.into()],
-            ),
-            Self::OpenCode | Self::Mhc => return None,
+            // `codex mcp add` cannot set the tool timeout an approval needs.
+            Self::Codex | Self::OpenCode | Self::Mhc => return None,
         };
         args.push("--".into());
         args.push(cli_path.to_owned());

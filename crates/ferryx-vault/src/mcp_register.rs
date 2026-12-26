@@ -31,7 +31,7 @@ pub use types::{
     UNSUPPORTED_AGENTS, VAULT_SERVER,
 };
 
-use formats::{inspect_text, merge_text, remove_text, EntryStatus};
+use formats::{inspect_text, lacks_tool_timeout, merge_text, remove_text, EntryStatus};
 use fs::{
     config_path_for, create_backup, legacy_config_path_for, read_existing_utf8, resolve_home,
     write_atomic,
@@ -99,7 +99,12 @@ pub fn install_server_with_options(
                 path: config_path,
             });
         }
-        EntryStatus::FerryxOwned { cli_path } if cli_path == &cli_path_str => {
+        EntryStatus::FerryxOwned { cli_path }
+            if cli_path == &cli_path_str
+                && !existing_raw
+                    .as_deref()
+                    .is_some_and(|raw| lacks_tool_timeout(opts.agent.format(), server, raw)) =>
+        {
             return Ok(InstallResult {
                 agent: opts.agent,
                 method: InstallMethod::AlreadyInstalled,
