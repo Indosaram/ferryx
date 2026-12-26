@@ -1139,12 +1139,24 @@ mod tests {
         tx(dir.path(), |c| create(c, USER, "work", T0)).unwrap();
         let slack = claim("slack", sha('a'));
         tx(dir.path(), |c| {
-            claim_tokens(c, USER, DEFAULT_SUPERVISOR_ID, &[slack.clone()], T0)
+            claim_tokens(
+                c,
+                USER,
+                DEFAULT_SUPERVISOR_ID,
+                std::slice::from_ref(&slack),
+                T0,
+            )
         })
         .unwrap();
         // Idempotent for the same bot.
         tx(dir.path(), |c| {
-            claim_tokens(c, USER, DEFAULT_SUPERVISOR_ID, &[slack.clone()], T0)
+            claim_tokens(
+                c,
+                USER,
+                DEFAULT_SUPERVISOR_ID,
+                std::slice::from_ref(&slack),
+                T0,
+            )
         })
         .unwrap();
         assert_eq!(
@@ -1152,7 +1164,7 @@ mod tests {
                 c,
                 USER,
                 "work",
-                &[slack.clone()],
+                std::slice::from_ref(&slack),
                 T0
             )),
             Err(BotError::TokenInUse(SupervisorTokenConflict {
@@ -1175,7 +1187,7 @@ mod tests {
                     c,
                     USER,
                     "work",
-                    &[bad.clone()],
+                    std::slice::from_ref(&bad),
                     T0
                 )),
                 Err(BotError::InvalidFingerprint)
@@ -1219,7 +1231,7 @@ mod tests {
                 c,
                 USER,
                 "work",
-                &[slack.clone()],
+                std::slice::from_ref(&slack),
                 T0
             )),
             Err(BotError::TokenInUse(_))
@@ -1229,7 +1241,7 @@ mod tests {
         })
         .unwrap();
         tx(dir.path(), |c| {
-            claim_tokens(c, USER, "work", &[slack.clone()], T0)
+            claim_tokens(c, USER, "work", std::slice::from_ref(&slack), T0)
         })
         .unwrap();
         // Deleting a bot frees its tokens.

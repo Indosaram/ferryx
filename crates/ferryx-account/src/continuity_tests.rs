@@ -20,9 +20,7 @@ impl Drop for Fixture {
 impl Fixture {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            dir.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(dir.path().join("mail")));
         let state = Arc::new(AccountState::new(dir.path(), "https://relay.test", mailer));
         let app = router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

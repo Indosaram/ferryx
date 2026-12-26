@@ -992,8 +992,7 @@ mod tests {
         std::fs::write(dir.path().join(super::super::STANDBY_MARKER_FILENAME), b"")
             .expect("standby marker");
 
-        let store =
-            crate::store::AccountStore::load(dir.path()).expect("a standby loads v6");
+        let store = crate::store::AccountStore::load(dir.path()).expect("a standby loads v6");
         assert_eq!(store.machines["rec-1"].device_key, None);
         let mut conn = Connection::open(dir.path().join(super::super::STORE_SQLITE_FILENAME))
             .expect("open raw db");
@@ -1324,6 +1323,7 @@ mod tests {
             .unwrap();
         assert_eq!(version, CURRENT_SCHEMA_VERSION);
 
+        #[allow(clippy::type_complexity)]
         let leases: Vec<(
             String,
             String,

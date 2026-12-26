@@ -524,6 +524,7 @@ mod tests {
             renew_host_lease, spawn_lease_cancellation_watch, HostLeaseContext, HostLeaseState,
             LeaseAttempt,
         };
+        use base64::Engine;
         use ferryx_account::billing::entitlement::{FREE_HOSTS, GRACE_SECS};
         use ferryx_account::billing::lemonsqueezy::LemonSqueezyConfig;
         use ferryx_account::billing::routes::billing_routes;
@@ -531,7 +532,6 @@ mod tests {
         use ferryx_account::origin::DeploymentMode;
         use ferryx_account::service::AccountState;
         use ferryx_account::store::{AccountStore, MachineRecord, UserRecord};
-        use base64::Engine;
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::sync::Arc;
 

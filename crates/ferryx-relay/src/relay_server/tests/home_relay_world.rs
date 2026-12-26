@@ -2,11 +2,11 @@
 //! one machine, for the home route contract tests.
 
 use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ferryx_account::mailer::FileMailer;
-use ferryx_remote_core::origin::DeploymentMode;
 use ferryx_account::service::AccountState;
 use ferryx_account::store::{token_hash, MachineRecord, SessionRecord, UserRecord};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use ferryx_remote_core::origin::DeploymentMode;
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 

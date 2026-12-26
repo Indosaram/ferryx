@@ -21,6 +21,8 @@ use super::store::{
     LoginCodeRecord, MachineRecord, SessionRecord, UserRecord, DEFAULT_LOGIN_REQUESTS_PER_HOUR,
     DEFAULT_MAX_BODY_BYTES, ENROLLMENT_CODE_TTL, LOGIN_CODE_TTL, SESSION_TTL,
 };
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use ed25519_dalek::{Signer, SigningKey};
 use ferryx_remote_core::account_grants::{submission_signing_input, GrantSubmission};
 use ferryx_remote_core::account_protocol::{
     grant_requester_nonce, AccountEnrollChallenge, AccountEnrollRequest, AccountEnrollResponse,
@@ -28,8 +30,6 @@ use ferryx_remote_core::account_protocol::{
     AccountGrantScope,
 };
 use ferryx_remote_core::home_relay::HomeRelay;
-use base64::{engine::general_purpose::STANDARD, Engine as _};
-use ed25519_dalek::{Signer, SigningKey};
 
 pub const GRANT_TTL: Duration = Duration::from_secs(600);
 
@@ -1896,8 +1896,7 @@ fn manageable_owner_ids(store: &AccountStore, user_id: &str) -> std::collections
         .filter(|member| {
             matches!(
                 member.role.as_str(),
-                crate::billing::routes::ROLE_OWNER
-                    | crate::billing::routes::ROLE_ADMIN
+                crate::billing::routes::ROLE_OWNER | crate::billing::routes::ROLE_ADMIN
             )
         })
         .map(|member| member.org_id.clone())
@@ -2093,9 +2092,7 @@ pub(crate) fn plan_key_str(plan: crate::billing::entitlement::PlanKey) -> &'stat
     }
 }
 
-fn entitlement_status_str(
-    status: crate::billing::entitlement::EntitlementStatus,
-) -> &'static str {
+fn entitlement_status_str(status: crate::billing::entitlement::EntitlementStatus) -> &'static str {
     match status {
         crate::billing::entitlement::EntitlementStatus::Ok => "ok",
         crate::billing::entitlement::EntitlementStatus::OverLimit => "over_limit",
@@ -2678,12 +2675,11 @@ pub async fn issue_grant(
                     }
 
                     if state_clone.deployment_mode.is_billing_enabled() {
-                        let entitlement =
-                            crate::billing::routes::entitlement_for_user_in_store(
-                                store,
-                                &user.user_id,
-                                billing_now,
-                            );
+                        let entitlement = crate::billing::routes::entitlement_for_user_in_store(
+                            store,
+                            &user.user_id,
+                            billing_now,
+                        );
                         if !entitlement.remote_allowed {
                             let owner_key = owner_key_for_user(store, &user.user_id);
                             let stopped_at = store
@@ -3123,9 +3119,10 @@ pub async fn serve(
     // The grace, suspension and recovery notices are clock-driven and must fire while the
     // entitlement state stays unchanged, so commercial deployments run one background notice
     // sweeper. Self-host never enables billing and must not start it.
-    let sweeper = state.deployment_mode.is_billing_enabled().then(|| {
-        crate::billing::notices::spawn_billing_notice_sweeper(Arc::clone(&state))
-    });
+    let sweeper = state
+        .deployment_mode
+        .is_billing_enabled()
+        .then(|| crate::billing::notices::spawn_billing_notice_sweeper(Arc::clone(&state)));
     let served = axum::serve(
         listener,
         standalone_router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
@@ -3178,9 +3175,7 @@ mod tests {
     async fn device_flow_lifecycle_request_poll_approve() {
         let tmp = tempfile::tempdir().unwrap();
         let mail_dir = tmp.path().join("mail");
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            mail_dir.clone(),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(mail_dir.clone()));
         let state = Arc::new(AccountState::new(tmp.path(), "https://relay.test", mailer));
 
         let req_body = serde_json::to_vec(&serde_json::json!({
@@ -3314,9 +3309,7 @@ mod tests {
     async fn device_approve_page_renders_html_for_browsers_and_json_for_clients() {
         let tmp = tempfile::tempdir().unwrap();
         let mail_dir = tmp.path().join("mail");
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            mail_dir.clone(),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(mail_dir.clone()));
         let state = Arc::new(AccountState::new(tmp.path(), "https://relay.test", mailer));
 
         let browser = |accept: &'static str| {
@@ -3394,9 +3387,7 @@ mod tests {
     async fn device_approve_submit_approves_from_the_posted_form() {
         let tmp = tempfile::tempdir().unwrap();
         let mail_dir = tmp.path().join("mail");
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            mail_dir.clone(),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(mail_dir.clone()));
         let state = Arc::new(AccountState::new(tmp.path(), "https://relay.test", mailer));
         let req_body = serde_json::to_vec(&serde_json::json!({
             "email": "form@test.local"
@@ -3440,9 +3431,7 @@ mod tests {
     async fn login_poll_returns_pending_until_the_browser_consumes_the_code() {
         let tmp = tempfile::tempdir().unwrap();
         let mail_dir = tmp.path().join("mail");
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            mail_dir.clone(),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(mail_dir.clone()));
         let state = Arc::new(AccountState::new(tmp.path(), "https://relay.test", mailer));
 
         let req_body = serde_json::to_vec(&serde_json::json!({
@@ -3527,9 +3516,7 @@ mod tests {
     async fn the_emailed_link_signs_in_only_the_polling_app() {
         let tmp = tempfile::tempdir().unwrap();
         let mail_dir = tmp.path().join("mail");
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            mail_dir.clone(),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(mail_dir.clone()));
         let state = Arc::new(AccountState::new(tmp.path(), "https://relay.test", mailer));
         let body = serde_json::to_vec(&serde_json::json!({ "email": "user@test.local" })).unwrap();
         let (_, requested) = login_request(State(state.clone()), Bytes::from(body))
@@ -3602,9 +3589,7 @@ mod tests {
     #[tokio::test]
     async fn device_request_rejects_invalid_email() {
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = Arc::new(AccountState::new(tmp.path(), "https://relay.test", mailer));
 
         for email in ["", "not-an-email"] {
@@ -3629,9 +3614,7 @@ mod tests {
     async fn device_request_is_rate_limited_per_address_and_per_recipient() {
         let tmp = tempfile::tempdir().unwrap();
         let mail_dir = tmp.path().join("mail");
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            mail_dir.clone(),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(mail_dir.clone()));
         let state = Arc::new(
             AccountState::new(tmp.path(), "https://relay.test", mailer)
                 .with_limits(2, DEFAULT_MAX_BODY_BYTES),
@@ -3785,9 +3768,7 @@ mod tests {
     #[tokio::test]
     async fn health_endpoint_reports_ok_and_unknown_path_is_404() {
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = Arc::new(AccountState::new(
             tmp.path(),
             "https://account.test",
@@ -3829,9 +3810,7 @@ mod tests {
     #[tokio::test]
     async fn standby_refuses_enrollment_with_typed_read_only_error() {
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = Arc::new(AccountState::new(
             tmp.path(),
             "https://account.test",
@@ -3969,9 +3948,7 @@ mod tests {
         });
 
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = Arc::new(AccountState::new(
             tmp.path(),
             "https://account.test",
@@ -4088,9 +4065,7 @@ mod tests {
         });
 
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = Arc::new(AccountState::new(
             tmp.path(),
             "https://account.test",
@@ -4351,9 +4326,7 @@ mod tests {
         });
 
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = Arc::new(AccountState::new(
             tmp.path(),
             "https://account.test",
@@ -4394,9 +4367,7 @@ mod tests {
     #[tokio::test]
     async fn machine_online_status_freshness_and_liveness_probe() {
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = Arc::new(AccountState::new(
             tmp.path(),
             "https://account.test",
@@ -4487,9 +4458,7 @@ mod tests {
     #[tokio::test]
     async fn mutate_rolls_back_on_error_and_commits_on_success() {
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = Arc::new(AccountState::new(
             tmp.path(),
             "https://account.test",
@@ -4639,9 +4608,7 @@ mod tests {
     async fn free_enroll_past_the_limit_is_402() {
         use crate::billing::entitlement::FREE_HOSTS;
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = Arc::new(
             AccountState::new(tmp.path(), "https://relay.test", mailer)
                 .with_deployment_mode(DeploymentMode::Commercial),
@@ -4715,9 +4682,7 @@ mod tests {
     #[tokio::test]
     async fn reenroll_is_not_counted() {
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = Arc::new(
             AccountState::new(tmp.path(), "https://relay.test", mailer)
                 .with_deployment_mode(DeploymentMode::Commercial),
@@ -4817,8 +4782,8 @@ mod tests {
         timestamp: u64,
     ) -> HeaderMap {
         use crate::peer_record as pr;
-        let signature =
-            ferryx_remote_core::auth::sign_challenge(identity, nonce, timestamp).expect("sign nonce");
+        let signature = ferryx_remote_core::auth::sign_challenge(identity, nonce, timestamp)
+            .expect("sign nonce");
         let mut headers = HeaderMap::new();
         headers.insert(
             pr::PEER_AUTH_MACHINE_HEADER,
@@ -4932,9 +4897,7 @@ mod tests {
     async fn owner_session_revoke_removes_the_machine_its_grants_and_frees_the_slot() {
         use crate::billing::entitlement::FREE_HOSTS;
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = Arc::new(
             AccountState::new(tmp.path(), "https://relay.test", mailer)
                 .with_deployment_mode(DeploymentMode::Commercial),
@@ -4995,9 +4958,7 @@ mod tests {
     #[tokio::test]
     async fn other_owner_session_revoke_is_forbidden_and_keeps_the_machine() {
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = Arc::new(AccountState::new(tmp.path(), "https://relay.test", mailer));
         let owner = "revoke-victim";
         let owner_token = seed_user_with_session(&state, owner);
@@ -5041,9 +5002,7 @@ mod tests {
     #[tokio::test]
     async fn a_team_admin_lists_and_revokes_a_member_machine_but_a_member_cannot() {
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = Arc::new(AccountState::new(tmp.path(), "https://relay.test", mailer));
         let admin = "team-admin";
         let member = "team-member";
@@ -5139,9 +5098,7 @@ mod tests {
     #[tokio::test]
     async fn revoking_the_supervisor_lease_holder_releases_its_lease() {
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = Arc::new(AccountState::new(tmp.path(), "https://relay.test", mailer));
         let user_id = "lease-owner";
         let token = seed_user_with_session(&state, user_id);
@@ -5205,9 +5162,7 @@ mod tests {
     #[tokio::test]
     async fn enrolled_machine_signature_revokes_a_sibling_and_refuses_any_other_binding() {
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = Arc::new(AccountState::new(tmp.path(), "https://relay.test", mailer));
         let user_id = "machine-auth-owner";
         seed_user_with_session(&state, user_id);
@@ -5289,9 +5244,7 @@ mod tests {
     #[tokio::test]
     async fn list_machines_accepts_machine_signature_auth() {
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = Arc::new(AccountState::new(tmp.path(), "https://relay.test", mailer));
         let user_id = "list-maker-owner";
         let other = "list-maker-stranger";
@@ -5344,9 +5297,7 @@ mod tests {
     async fn reenroll_with_a_new_machine_id_at_the_limit_reuses_the_record() {
         use crate::billing::entitlement::FREE_HOSTS;
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = Arc::new(
             AccountState::new(tmp.path(), "https://relay.test", mailer)
                 .with_deployment_mode(DeploymentMode::Commercial),
@@ -5432,9 +5383,7 @@ mod tests {
     #[tokio::test]
     async fn revoke_survives_a_reload_without_a_foreign_key_failure() {
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = Arc::new(AccountState::new(tmp.path(), "https://relay.test", mailer));
         let user_id = "persist-owner";
         let token = seed_user_with_session(&state, user_id);
@@ -5472,9 +5421,7 @@ mod tests {
     #[tokio::test]
     async fn stopped_owner_reenroll_is_refused_and_preserves_epoch() {
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = Arc::new(
             AccountState::new(tmp.path(), "https://relay.test", mailer)
                 .with_deployment_mode(DeploymentMode::Commercial),
@@ -5561,9 +5508,10 @@ mod tests {
                     user_id.into(),
                     crate::store::BillingStateRecord {
                         owner_key: user_id.into(),
-                        grace_started_at: Some(billing_now.saturating_sub(
-                            crate::billing::entitlement::GRACE_SECS + 1000,
-                        )),
+                        grace_started_at: Some(
+                            billing_now
+                                .saturating_sub(crate::billing::entitlement::GRACE_SECS + 1000),
+                        ),
                         stopped_at: Some(billing_now.saturating_sub(100)),
                         last_notice: None,
                     },
@@ -5616,9 +5564,7 @@ mod tests {
     #[tokio::test]
     async fn stopped_owner_grant_is_402() {
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = Arc::new(
             AccountState::new(tmp.path(), "https://relay.test", mailer)
                 .with_deployment_mode(DeploymentMode::Commercial),
@@ -5695,9 +5641,10 @@ mod tests {
                     user_id.into(),
                     crate::store::BillingStateRecord {
                         owner_key: user_id.into(),
-                        grace_started_at: Some(billing_now.saturating_sub(
-                            crate::billing::entitlement::GRACE_SECS + 1000,
-                        )),
+                        grace_started_at: Some(
+                            billing_now
+                                .saturating_sub(crate::billing::entitlement::GRACE_SECS + 1000),
+                        ),
                         stopped_at: Some(billing_now.saturating_sub(100)),
                         last_notice: None,
                     },
@@ -5763,9 +5710,7 @@ mod tests {
     #[tokio::test]
     async fn selfhost_never_checks() {
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = Arc::new(
             AccountState::new(tmp.path(), "https://relay.test", mailer)
                 .with_deployment_mode(DeploymentMode::SelfHost),
@@ -5833,9 +5778,7 @@ mod tests {
     async fn concurrent_free_enroll_atomic_transaction_race() {
         use crate::billing::entitlement::FREE_HOSTS;
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = Arc::new(
             AccountState::new(tmp.path(), "https://relay.test", mailer)
                 .with_deployment_mode(DeploymentMode::Commercial),
@@ -5975,9 +5918,7 @@ mod tests {
     #[tokio::test]
     async fn team_member_pool_aggregate_capacity_enforced() {
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = Arc::new(
             AccountState::new(tmp.path(), "https://relay.test", mailer)
                 .with_deployment_mode(DeploymentMode::Commercial),
@@ -6145,9 +6086,7 @@ mod tests {
     #[test]
     fn try_enrolled_machine_by_id_propagates_read_error_on_corrupt_store() {
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = Arc::new(AccountState::new(
             tmp.path().join("account"),
             "https://relay.test",
@@ -6230,9 +6169,7 @@ mod tests {
     #[test]
     fn a_grant_vouches_for_the_requester_machine_only_with_its_enrolled_key_signature() {
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = Arc::new(AccountState::new(
             tmp.path(),
             "https://account.test",
@@ -6379,9 +6316,7 @@ mod tests {
     #[test]
     fn login_attempts_prunes_expired_keys_and_enforces_cardinality_caps() {
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = AccountState::new(tmp.path().join("account"), "https://account.test", mailer);
 
         // Seed an empty key and (when monotonic clock allows) an expired 1h+ key.
@@ -6456,9 +6391,7 @@ mod tests {
     #[test]
     fn a_wrong_nonce_attempt_does_not_consume_the_real_challenge() {
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = AccountState::new(tmp.path().join("account"), "https://account.test", mailer);
         let now = now_secs();
         let real = state.open_challenge("mach-1").unwrap();
@@ -6480,9 +6413,7 @@ mod tests {
     #[tokio::test]
     async fn enroll_challenge_is_rate_limited_per_address() {
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = Arc::new(AccountState::new(
             tmp.path().join("account"),
             "https://account.test",
@@ -6518,9 +6449,7 @@ mod tests {
     #[tokio::test]
     async fn enroll_challenge_keys_on_the_trusted_proxy_header() {
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = Arc::new(
             AccountState::new(tmp.path().join("account"), "https://account.test", mailer)
                 .with_proxy_headers(ProxyHeaders::Cloudflare),
@@ -6566,9 +6495,7 @@ mod tests {
     #[test]
     fn open_challenges_are_capped_per_machine_without_evicting() {
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = AccountState::new(tmp.path().join("account"), "https://account.test", mailer);
         let real = state.open_challenge("mach-1").unwrap();
         for _ in 1..ENROLL_CHALLENGES_PER_MACHINE {
@@ -6584,9 +6511,7 @@ mod tests {
     #[tokio::test]
     async fn standalone_router_answers_cors_preflight_and_tags_responses() {
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            tmp.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
         let state = Arc::new(AccountState::new(
             tmp.path().join("account"),
             "https://account.test",

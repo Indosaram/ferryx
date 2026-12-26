@@ -1436,9 +1436,8 @@ mod tests {
         // The relay suspension sweeper observes the deadline first and persists the stop through
         // the entitlement evaluation, which never notifies.
         let t_stopped = t0 + GRACE_SECS + 1;
-        let entitlement =
-            crate::billing::routes::entitlement_for_user(&state, user_id, t_stopped)
-                .expect("entitlement evaluation must persist the stop");
+        let entitlement = crate::billing::routes::entitlement_for_user(&state, user_id, t_stopped)
+            .expect("entitlement evaluation must persist the stop");
         assert_eq!(entitlement.status, EntitlementStatus::Stopped);
 
         let persisted = state

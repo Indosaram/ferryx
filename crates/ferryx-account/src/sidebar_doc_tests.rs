@@ -13,9 +13,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(
-            dir.path().join("mail"),
-        ));
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(dir.path().join("mail")));
         let state = Arc::new(AccountState::new(dir.path(), "https://relay.test", mailer));
         Self { dir, state }
     }

@@ -4,8 +4,10 @@ use super::super::control::tests::{caller, key, serve, Control, PROMPT, QUIET, W
 use super::super::control::{router, StreamTiming};
 use super::super::recovery::Recovery;
 use super::*;
+use crate::relay_server::{relay_node_router, relay_router_with_account, IncomingSessionNotice};
+use axum::response::IntoResponse as _;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ferryx_account::billing::entitlement::GRACE_SECS;
-use ferryx_remote_core::origin::DeploymentMode;
 use ferryx_account::relay_routes::{
     drain_node_in, get_route_in, list_nodes_in, list_routes_in, revoke_node_in, NodeLoad,
     DRAIN_REPORT_AFTER_SECS,
@@ -13,14 +15,10 @@ use ferryx_account::relay_routes::{
 use ferryx_account::store::SessionRecord;
 use ferryx_foundation::util::now_secs;
 use ferryx_remote_core::auth::{sign_control_challenge, MachineIdentity};
+use ferryx_remote_core::origin::DeploymentMode;
 use ferryx_remote_core::relay_protocol::{
     ControlAuth, ControlAuthResponse, ControlChallenge, ROUTE_EPOCH_HEADER,
 };
-use crate::relay_server::{
-    relay_node_router, relay_router_with_account, IncomingSessionNotice,
-};
-use axum::response::IntoResponse as _;
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 
 type Socket =

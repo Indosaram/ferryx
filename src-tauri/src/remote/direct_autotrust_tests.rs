@@ -2,8 +2,8 @@ use super::*;
 use crate::account::billing::lease::sign_lease;
 use crate::account::enroll_client::{AccountEnrollmentRecord, ACCOUNT_ENROLLMENT_FILE};
 use crate::account::peer_record::sign_peer_record;
-use ferryx_account::peer_record::test_support::*;
 use crate::remote::auth::load_or_generate_machine_identity;
+use ferryx_account::peer_record::test_support::*;
 
 fn client_public() -> String {
     STANDARD.encode(client_key().verifying_key().to_bytes())
