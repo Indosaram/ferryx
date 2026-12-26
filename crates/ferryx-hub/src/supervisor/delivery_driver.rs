@@ -265,10 +265,10 @@ async fn head_of(tree: &Path) -> Result<String, SupervisorError> {
 
 /// Whether the ref `name` exists and contains `commit`. An unknown answer is an error.
 async fn contained(repo: &Path, commit: &str, name: &str) -> Result<bool, SupervisorError> {
-    if !ref_exists(repo, name).await? {
+    if !ref_exists(repo, name).await.map_err(storage)? {
         return Ok(false);
     }
-    is_ancestor(repo, commit, name).await
+    is_ancestor(repo, commit, name).await.map_err(storage)
 }
 
 async fn origin_reachable(repo: &Path) -> bool {
@@ -285,13 +285,20 @@ async fn review_base(
     let local = format!("refs/heads/{target}");
     let remote = format!("refs/remotes/origin/{target}");
     let base = match (
-        ref_exists(tree, &local).await?,
-        ref_exists(tree, &remote).await?,
+        ref_exists(tree, &local).await.map_err(storage)?,
+        ref_exists(tree, &remote).await.map_err(storage)?,
     ) {
         (false, false) => return Ok(None),
         (true, false) => local,
         (false, true) => remote,
-        (true, true) if mode != Mode::Pr && is_ancestor(tree, &remote, &local).await? => local,
+        (true, true)
+            if mode != Mode::Pr
+                && is_ancestor(tree, &remote, &local)
+                    .await
+                    .map_err(storage)? =>
+        {
+            local
+        }
         (true, true) => remote,
     };
     Ok(Some(
