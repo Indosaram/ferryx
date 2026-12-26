@@ -2123,3 +2123,1050 @@ impl keyferryx_core::service::broker::BrowserFillHandler for GuiBrowserFillProxy
     }
 }
 
+
+/// Builds the script for a remote-operation keypress with the remote executor's builder.
+pub fn keypress_operation_script(key: &str) -> Result<String, IpcError> {
+    let params = serde_json::json!({ "key": key });
+    crate::browser::remote_input::build_input_script("keypress", &params)
+        .map_err(|e| IpcError::new(IpcErrorCode::InvalidArgument, e.to_string()))
+}
+
+/// Upper bound on one browser wait requested over the CLI or a framed remote operation.
+pub const MAX_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+pub fn clamp_wait_timeout_ms(timeout_ms: u64) -> u64 {
+    timeout_ms.min(MAX_WAIT_TIMEOUT.as_millis() as u64)
+}
+
+pub fn clamp_cli_wait_condition(condition: BrowserWaitCondition) -> BrowserWaitCondition {
+    match condition {
+        BrowserWaitCondition::WithTimeout { inner, timeout_ms } => {
+            BrowserWaitCondition::WithTimeout {
+                inner,
+                timeout_ms: clamp_wait_timeout_ms(timeout_ms),
+            }
+        }
+        other => other,
+    }
+}
+
+pub fn browser_unavailable(message: &str) -> IpcError {
+    IpcError::new(IpcErrorCode::Custom("BROWSER_UNAVAILABLE".into()), message)
+}
+
+/// Builds the error response for an IPC failure, keeping its code, message and details.
+pub fn error_response(error: IpcError) -> BrowserCliResponse {
+    BrowserCliResponse::Error {
+        code: ipc_error_code_string(error.code),
+        message: error.message,
+        details: error.details,
+    }
+}
+
+/// Error response for a framed remote operation. A bad argument is reported as an invalid
+/// request; the details (for example a typed input refusal) always travel with it.
+pub fn framed_error_response(error: IpcError) -> BrowserCliResponse {
+    let code = match error.code {
+        IpcErrorCode::InvalidArgument => "BROWSER_CLI_REQUEST_INVALID".to_string(),
+        other => ipc_error_code_string(other),
+    };
+    BrowserCliResponse::Error {
+        code,
+        message: error.message,
+        details: error.details,
+    }
+}
+
+/// Maps a decoded click failure onto the IPC surface by variant only.
+pub fn point_click_decode_error_to_ipc(
+    err: crate::browser::remote_input::ActionDecodeError,
+) -> IpcError {
+    use crate::browser::remote_input::ActionDecodeError;
+    match err {
+        ActionDecodeError::Refused(input_err) => {
+            IpcError::new(input_err.ipc_error_code(), input_err.to_string())
+                .with_details(input_err.explanation().to_details())
+        }
+        ActionDecodeError::NotFound(message) => IpcError::new(
+            IpcErrorCode::Custom("BROWSER_TARGET_NOT_FOUND".into()),
+            message,
+        ),
+        ActionDecodeError::Failed(message) | ActionDecodeError::Malformed(message) => {
+            IpcError::new(IpcErrorCode::BrowserAutomationFailed, message)
+        }
+    }
+}
+
+/// Pause after a failed `accept` before retrying. Errors such as EMFILE or ECONNABORTED are
+/// transient, so the listener keeps serving instead of ending for good.
+pub const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Accepts connections until the task is dropped. A failed accept is logged and retried
+/// after a short pause, never ending the listener.
+pub async fn serve_accept_loop<S, F, Fut>(mut accept: F, mut on_connection: impl FnMut(S))
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<S>>,
+{
+    loop {
+        match accept().await {
+            Ok(stream) => on_connection(stream),
+            Err(error) => accept_error_backoff(&error).await,
+        }
+    }
+}
+
+pub async fn accept_error_backoff(error: &std::io::Error) {
+    tracing::warn!(%error, "browser CLI accept failed; retrying");
+    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+}
+
+pub fn log_connection_result(result: Result<(), BrowserError>) {
+    if let Err(error) = result {
+        tracing::debug!(%error, "browser CLI connection ended with an error");
+    }
+}
+
+/// How long the server waits for a connection's request line before closing it, so idle
+/// peers cannot pin connection tasks and buffers.
+pub const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Requests only the daemon may send: they are refused by `classify_cli` for every other caller
+/// and reach execution only when the connection was verified as the daemon itself.
+pub fn is_daemon_internal(request: &BrowserCliRequest) -> bool {
+    matches!(
+        request,
+        BrowserCliRequest::VaultBrokerFill { .. } | BrowserCliRequest::VaultTabOrigin { .. }
+    )
+}
+
+/// Publishes this process's identity beside the browser CLI endpoint it just bound so the daemon
+/// can verify the GUI peer before sending a broker-authorized vault fill.
+pub fn publish_endpoint_record(endpoint: &Path) -> Result<(), String> {
+    ferryx_vault::browser_fill_proxy::peer::publish_endpoint_record(endpoint)
+}
+
+/// Test-only helper: leaves a Unix socket node at `path` that nobody listens on, as an exited
+/// server leaves behind.
+#[cfg(all(unix, any(test, feature = "test-support")))]
+pub fn stale_unix_socket_for_test(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: `sockaddr_un` is plain old data; all-zero bytes are a valid (empty) address.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    let bytes = path.as_os_str().as_bytes();
+    assert!(
+        bytes.len() < address.sun_path.len(),
+        "socket path too long: {}",
+        path.display()
+    );
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (slot, byte) in address.sun_path.iter_mut().zip(bytes) {
+        *slot = *byte as libc::c_char;
+    }
+    // SAFETY: a plain syscall with constant arguments; the result is checked before use.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+    // SAFETY: `address` is a valid, NUL-terminated `sockaddr_un` that outlives the call, and the
+    // length passed is its size.
+    let bound = unsafe {
+        libc::bind(
+            fd,
+            std::ptr::addr_of!(address).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        )
+    };
+    let error = std::io::Error::last_os_error();
+    // SAFETY: `fd` is the descriptor `socket` returned above and nothing else owns it.
+    unsafe { libc::close(fd) };
+    assert_eq!(bound, 0, "bind {}: {error}", path.display());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser::{BrowserProfileId, BrowserSessionSummary};
+    use std::sync::Arc;
+
+    #[test]
+    fn remote_operation_keypress_dispatches_the_validated_trimmed_key() {
+        let script = keypress_operation_script(" a ").expect("padded single char is allowed");
+        assert!(
+            script.contains(r#"const name = "a";"#),
+            "must dispatch the trimmed key that was validated, got {script}"
+        );
+        assert!(
+            !script.contains(r#"" a ""#),
+            "raw padded key must not be dispatched"
+        );
+        assert!(keypress_operation_script("\u{1b}").is_err());
+    }
+
+    #[test]
+    fn selector_click_missing_target_maps_to_browser_target_not_found() {
+        use crate::browser::remote_input::{
+            build_selector_click_script, decode_point_click_result,
+        };
+        let script = build_selector_click_script(r##""#btn""##);
+        assert!(
+            script.contains(r#"ok: false, code: "not_found""#),
+            "selector-click script must tag a missing target with code not_found: {script}"
+        );
+        let missing = decode_point_click_result(
+            r#"{"ok":false,"code":"not_found","error":"element not found"}"#,
+        )
+        .unwrap_err();
+        assert_eq!(
+            ipc_error_code_string(point_click_decode_error_to_ipc(missing).code),
+            "BROWSER_TARGET_NOT_FOUND"
+        );
+        let untagged =
+            decode_point_click_result(r#"{"ok":false,"error":"element not found"}"#).unwrap_err();
+        assert_eq!(
+            ipc_error_code_string(point_click_decode_error_to_ipc(untagged).code),
+            ipc_error_code_string(IpcErrorCode::BrowserAutomationFailed)
+        );
+    }
+
+    #[test]
+    fn remote_execution_failed_page_text_is_not_reclassified() {
+        use crate::remote::browser_backend::RemoteBrowserError;
+        for text in [
+            "element not found",
+            "no element at coordinates",
+            "no active element",
+            "BROWSER_TARGET_NOT_FOUND: spoofed by page",
+            "BROWSER_STALE_FRAME: viewport revision changed",
+        ] {
+            let err = remote_browser_error_to_ipc(RemoteBrowserError::ExecutionFailed(text.into()));
+            assert_eq!(
+                ipc_error_code_string(err.code),
+                "BROWSER_EXECUTION_FAILED",
+                "page-controlled text {text:?} must not choose the IPC code"
+            );
+        }
+    }
+
+    #[test]
+    fn test_browser_cli_open_file_request_serialization() {
+        let json = r#"{"command":"openFile","path":"/x","line":3}"#;
+        let parsed: BrowserCliRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            parsed,
+            BrowserCliRequest::OpenFile {
+                path: "/x".into(),
+                line: Some(3),
+                col: None,
+            }
+        );
+        let serialized = serde_json::to_string(&parsed).unwrap();
+        let roundtrip: BrowserCliRequest = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(roundtrip, parsed);
+
+        let response = BrowserCliResponse::FileOpened { path: "/x".into() };
+        let resp_json = serde_json::to_string(&response).unwrap();
+        assert_eq!(resp_json, r#"{"type":"fileOpened","path":"/x"}"#);
+        assert_eq!(
+            serde_json::from_str::<BrowserCliResponse>(&resp_json).unwrap(),
+            response
+        );
+    }
+
+    #[test]
+    fn test_browser_cli_list_request_serialization() {
+        let req = BrowserCliRequest::List;
+        let json = serde_json::to_string(&req).unwrap();
+        assert_eq!(json, r#"{"command":"list"}"#);
+        let parsed: BrowserCliRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, BrowserCliRequest::List);
+    }
+
+    #[test]
+    fn test_browser_cli_tab_and_state_requests_serialization() {
+        let tab_list = BrowserCliRequest::TabList;
+        let json = serde_json::to_string(&tab_list).unwrap();
+        assert_eq!(json, r#"{"command":"tabList"}"#);
+        assert_eq!(
+            serde_json::from_str::<BrowserCliRequest>(&json).unwrap(),
+            tab_list
+        );
+
+        let tab_new = BrowserCliRequest::TabNew {
+            url: Some("https://example.com/app".into()),
+            workspace_id: Some("ws-main".into()),
+            worktree_path: None,
+        };
+        let new_json = serde_json::to_string(&tab_new).unwrap();
+        assert!(new_json.contains(r#""command":"tabNew""#));
+        assert_eq!(
+            serde_json::from_str::<BrowserCliRequest>(&new_json).unwrap(),
+            tab_new
+        );
+
+        let tab_switch = BrowserCliRequest::TabSwitch {
+            browser_id: None,
+            index: Some(2),
+        };
+        let switch_json = serde_json::to_string(&tab_switch).unwrap();
+        assert_eq!(
+            serde_json::from_str::<BrowserCliRequest>(&switch_json).unwrap(),
+            tab_switch
+        );
+
+        let state_save = BrowserCliRequest::StateSave {
+            browser_id: "b-1".into(),
+            out_path: "/tmp/state.json".into(),
+        };
+        let save_json = serde_json::to_string(&state_save).unwrap();
+        assert_eq!(
+            serde_json::from_str::<BrowserCliRequest>(&save_json).unwrap(),
+            state_save
+        );
+
+        let state_load = BrowserCliRequest::StateLoad {
+            browser_id: "b-1".into(),
+            in_path: "/tmp/state.json".into(),
+        };
+        let load_json = serde_json::to_string(&state_load).unwrap();
+        assert_eq!(
+            serde_json::from_str::<BrowserCliRequest>(&load_json).unwrap(),
+            state_load
+        );
+    }
+
+    #[test]
+    fn test_browser_cli_list_response_serialization() {
+        let resp = BrowserCliResponse::List {
+            sessions: vec![BrowserSessionSummary {
+                browser_id: "test-id".to_string(),
+                webview_label: "test-label".to_string(),
+                workspace_id: Some("ws-1".to_string()),
+                profile_id: BrowserProfileId::Default,
+                url: "https://example.com/".to_string(),
+                title: Some("Example".to_string()),
+                visible: true,
+                engine: crate::browser::BrowserEngine::Chromium,
+                zoom_factor: 1.0,
+                suspended: false,
+            }],
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains(r#""engine":"chromium""#), "{json}");
+        let parsed: BrowserCliResponse = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, resp);
+    }
+
+    #[test]
+    fn browser_cli_tokens_match_only_on_exact_equality() {
+        let token = generate_browser_cli_token();
+        assert_eq!(token.len(), BROWSER_CLI_TOKEN_BYTES * 2);
+        assert!(tokens_match(&token, &token.clone()));
+        assert!(!tokens_match(&token, &token[..token.len() - 1]));
+        assert!(!tokens_match(&token, ""));
+        // Two separately minted tokens must not collide.
+        assert_ne!(token, generate_browser_cli_token());
+    }
+
+    #[test]
+    fn test_write_port_file_replaces_existing_file() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let port_path = temp_dir.path().join("browser.port");
+        write_port_file(&port_path, 11111).expect("write initial port file");
+        assert_eq!(read_port_from_file(&port_path).expect("read port"), 11111);
+
+        write_port_file(&port_path, 22222).expect("overwrite port file");
+        assert_eq!(
+            read_port_from_file(&port_path).expect("read updated port"),
+            22222
+        );
+    }
+
+    #[test]
+    fn test_read_port_from_file_missing_returns_unavailable() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let port_path = temp_dir.path().join("nonexistent.port");
+        let result = read_port_from_file(&port_path);
+        assert!(matches!(result, Err(BrowserError::CliUnavailable(_))));
+    }
+
+    #[test]
+    fn test_read_port_from_file_malformed_returns_unavailable() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let port_path = temp_dir.path().join("invalid.port");
+
+        fs::write(&port_path, "not-a-port\n").expect("write malformed");
+        assert!(matches!(
+            read_port_from_file(&port_path),
+            Err(BrowserError::CliUnavailable(_))
+        ));
+
+        fs::write(&port_path, "0\n").expect("write port 0");
+        assert!(matches!(
+            read_port_from_file(&port_path),
+            Err(BrowserError::CliUnavailable(_))
+        ));
+
+        fs::write(&port_path, "70000\n").expect("write out-of-range port");
+        assert!(matches!(
+            read_port_from_file(&port_path),
+            Err(BrowserError::CliUnavailable(_))
+        ));
+
+        fs::write(&port_path, "   \n").expect("write empty/whitespace");
+        assert!(matches!(
+            read_port_from_file(&port_path),
+            Err(BrowserError::CliUnavailable(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_read_limited_line_rejects_oversized_request_line() {
+        let mut oversized = vec![b'a'; MAX_REQUEST_BYTES];
+        oversized.push(b'!');
+        oversized.push(b'\n');
+        let mut reader = BufReader::new(&oversized[..]);
+        let result = read_limited_line(&mut reader, MAX_REQUEST_BYTES).await;
+        assert!(matches!(result, Ok(RequestLine::TooLarge)));
+
+        // A line exactly at the cap is still accepted.
+        let mut exact = vec![b'a'; MAX_REQUEST_BYTES - 1];
+        exact.push(b'\n');
+        let mut reader = BufReader::new(&exact[..]);
+        let result = read_limited_line(&mut reader, MAX_REQUEST_BYTES).await;
+        assert!(matches!(result, Ok(RequestLine::Line(_))));
+    }
+
+    #[cfg(not(unix))]
+    #[tokio::test]
+    async fn test_browser_cli_send_request_stale_port_fails() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let port_path = temp_dir.path().join("stale.port");
+
+        // Bind to get an unused port and immediately close it
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let closed_port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+
+        write_port_file(&port_path, closed_port).expect("write stale port file");
+
+        let result = send_browser_cli_request_at_path(BrowserCliRequest::List, &port_path).await;
+        assert!(matches!(result, Err(BrowserError::CliUnavailable(_))));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_browser_cli_send_request_missing_token_file_fails() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let socket_path = temp_dir.path().join("stale.sock");
+        std::fs::write(&socket_path, b"").expect("write socket placeholder");
+
+        let result = send_browser_cli_request_at_path(BrowserCliRequest::List, &socket_path).await;
+        // The token read must fail first (ENOENT, os error 2). A connect failure against the
+        // placeholder file would instead report ECONNREFUSED, so this pins the token path.
+        match result {
+            Err(BrowserError::CliUnavailable(message)) => assert!(
+                message.contains("os error 2"),
+                "expected the missing-token read error, got: {message}"
+            ),
+            other => panic!("expected CliUnavailable from the token read, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_browser_cli_phase3_wire_serialization() {
+        use crate::browser::model::{
+            BrowserConsoleEntry, BrowserCookieEntry, BrowserWaitCondition,
+        };
+
+        // Eval
+        let req = BrowserCliRequest::Eval {
+            browser_id: "b1".into(),
+            script: "1 + 1".into(),
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(json.contains(r#""command":"eval""#));
+        assert!(json.contains(r#""browserId":"b1""#));
+        let parsed: BrowserCliRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, req);
+
+        // DropFiles
+        let req = BrowserCliRequest::DropFiles {
+            browser_id: "b1".into(),
+            path: "/tmp/a.txt".into(),
+            x: serde_json::Number::from_f64(10.5).unwrap(),
+            y: serde_json::Number::from_f64(20.0).unwrap(),
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(json.contains(r#""command":"dropFiles""#));
+        assert!(json.contains(r#""browserId":"b1""#));
+        assert!(json.contains(r#""x":10.5"#));
+        let parsed: BrowserCliRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, req);
+
+        // Wait
+        let req = BrowserCliRequest::Wait {
+            browser_id: "b1".into(),
+            condition: BrowserWaitCondition::Selector {
+                selector: "#main".into(),
+            },
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(json.contains(r#""command":"wait""#));
+        assert!(json.contains(r##""selector":"#main""##));
+        let parsed: BrowserCliRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, req);
+
+        // Console
+        let req = BrowserCliRequest::Console {
+            browser_id: "b1".into(),
+            errors_only: Some(true),
+            clear: Some(false),
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(json.contains(r#""command":"console""#));
+        let parsed: BrowserCliRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, req);
+
+        // Focus
+        let req = BrowserCliRequest::Focus {
+            browser_id: "b1".into(),
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(json.contains(r#""command":"focus""#));
+        let parsed: BrowserCliRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, req);
+
+        // Screenshot
+        let req = BrowserCliRequest::Screenshot {
+            browser_id: "b1".into(),
+            out_path: "/tmp/shot.png".into(),
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(json.contains(r#""command":"screenshot""#));
+        assert!(json.contains(r#""outPath":"/tmp/shot.png""#));
+        let parsed: BrowserCliRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, req);
+
+        // Cookies
+        let req = BrowserCliRequest::Cookies {
+            browser_id: "b1".into(),
+            action: "get".into(),
+            name: Some("foo".into()),
+            value: None,
+            domain: None,
+            path: None,
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(json.contains(r#""command":"cookies""#));
+        let parsed: BrowserCliRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, req);
+
+        // Storage
+        let req = BrowserCliRequest::Storage {
+            browser_id: "b1".into(),
+            kind: "local".into(),
+            action: "get".into(),
+            key: Some("theme".into()),
+            value: None,
+            clear_all: None,
+            url: None,
+            domain: None,
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(json.contains(r#""command":"storage""#));
+        let parsed: BrowserCliRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, req);
+
+        // Responses
+        let resp = BrowserCliResponse::Evaluated {
+            result: Some("hello".into()),
+            truncated: false,
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains(r#""type":"evaluated""#));
+
+        let resp = BrowserCliResponse::Waited;
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains(r#""type":"waited""#));
+
+        let resp = BrowserCliResponse::Focused;
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains(r#""type":"focused""#));
+
+        let resp = BrowserCliResponse::ScreenshotSaved {
+            path: "/tmp/shot.png".into(),
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains(r#""type":"screenshotSaved""#));
+
+        let resp = BrowserCliResponse::ConsoleEntries {
+            entries: vec![BrowserConsoleEntry {
+                level: "warn".into(),
+                text: "careful".into(),
+                at_ms: 1234,
+            }],
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains(r#""type":"consoleEntries""#));
+
+        let resp = BrowserCliResponse::CookieEntries {
+            cookies: vec![BrowserCookieEntry {
+                name: "c1".into(),
+                value: "v1".into(),
+            }],
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains(r#""type":"cookieEntries""#));
+
+        let resp = BrowserCliResponse::StorageValue {
+            value: Some("dark".into()),
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains(r#""type":"storageValue""#));
+    }
+
+    #[test]
+    fn test_phase4_owner_reclaim_invalidates_remote_driver() {
+        let broker = crate::browser::remote_driver::RemoteDriverBroker::new();
+
+        // 1. Remote viewer claims driver lease
+        let lease = broker
+            .claim("dev1", "conn1", "sub1", "b1", true)
+            .expect("claim driver");
+        assert_eq!(lease.device_id, "dev1");
+
+        // Validate active lease succeeds
+        assert!(broker
+            .validate_lease("b1", lease.lease_epoch, "dev1", "conn1")
+            .is_ok());
+
+        // 2. Desktop owner revokes / reclaims control
+        let new_epoch = broker.desktop_reclaim();
+        assert_ne!(new_epoch, lease.lease_epoch);
+
+        // 3. Prior remote lease is now rejected with DesktopReclaimed
+        let err = broker
+            .validate_lease("b1", lease.lease_epoch, "dev1", "conn1")
+            .unwrap_err();
+        assert_eq!(
+            err,
+            crate::browser::remote_driver::RemoteDriverError::DesktopReclaimed
+        );
+    }
+
+    #[test]
+    fn test_secondary_wait_function_condition_consent_and_size_limit() {
+        use crate::browser::model::BrowserWaitCondition;
+
+        // 1. Function condition without approval must be rejected
+        let wait_no_approval = RemoteBrowserOperation::Wait {
+            browser_id: "b1".into(),
+            condition: BrowserWaitCondition::Function {
+                script: "() => true".into(),
+            },
+            timeout_ms: None,
+            has_approval: false,
+        };
+        let err_no_appr = wait_no_approval.validate().unwrap_err();
+        assert!(
+            err_no_appr.message.contains("approval")
+                || format!("{:?}", err_no_appr).contains("approval")
+        );
+
+        // 2. Function condition with script > 32 KiB must be rejected
+        let huge_script = "x".repeat(32 * 1024 + 1);
+        let wait_too_large = RemoteBrowserOperation::Wait {
+            browser_id: "b1".into(),
+            condition: BrowserWaitCondition::Function {
+                script: huge_script,
+            },
+            timeout_ms: None,
+            has_approval: true,
+        };
+        let err_too_large = wait_too_large.validate().unwrap_err();
+        assert!(
+            err_too_large.message.contains("large")
+                || format!("{:?}", err_too_large).contains("large")
+        );
+
+        // 3. Function condition with approval and script <= 32 KiB must succeed
+        let wait_valid = RemoteBrowserOperation::Wait {
+            browser_id: "b1".into(),
+            condition: BrowserWaitCondition::Function {
+                script: "document.title === 'Done'".into(),
+            },
+            timeout_ms: None,
+            has_approval: true,
+        };
+        assert!(wait_valid.validate().is_ok());
+
+        // 4. Non-function condition succeeds even with has_approval: false
+        let wait_selector = RemoteBrowserOperation::Wait {
+            browser_id: "b1".into(),
+            condition: BrowserWaitCondition::Selector {
+                selector: "#ready-btn".into(),
+            },
+            timeout_ms: None,
+            has_approval: false,
+        };
+        assert!(wait_selector.validate().is_ok());
+
+        let wait_text = RemoteBrowserOperation::Wait {
+            browser_id: "b1".into(),
+            condition: BrowserWaitCondition::Text {
+                text: "Success".into(),
+            },
+            timeout_ms: None,
+            has_approval: false,
+        };
+        assert!(wait_text.validate().is_ok());
+    }
+
+    #[test]
+    fn test_r4_click_consumes_authoritative_geometry_and_snapshot_returns_catalogue() {
+        // 1. Click consumes WS-provided authoritative geometry (captureRect, geometrySource, x, y)
+        let click_json = serde_json::json!({
+            "operation": "click",
+            "browserId": "b1",
+            "u": 0.5,
+            "v": 0.5,
+            "streamId": 1,
+            "sequenceNumber": 4,
+            "documentGeneration": "1",
+            "viewportRevision": "1",
+            "captureRect": { "x": 10.0, "y": 20.0, "width": 640.0, "height": 480.0 },
+            "geometrySource": "wkSnapshot",
+            "x": 330.0,
+            "y": 260.0,
+        });
+        let click_op: RemoteBrowserOperation = serde_json::from_value(click_json).unwrap();
+        match &click_op {
+            RemoteBrowserOperation::Click {
+                capture_rect,
+                geometry_source,
+                x,
+                y,
+                ..
+            } => {
+                assert_eq!(
+                    capture_rect.as_ref().map(|r| (r.x, r.y, r.width, r.height)),
+                    Some((10.0, 20.0, 640.0, 480.0))
+                );
+                assert_eq!(geometry_source.as_deref(), Some("wkSnapshot"));
+                assert_eq!(*x, Some(330.0));
+                assert_eq!(*y, Some(260.0));
+            }
+            _ => panic!("Expected Click operation"),
+        }
+
+        // 2. Snapshot catalogue extraction requires elements array, not just elementsCount
+        let legacy_snap = serde_json::json!({
+            "snapshotId": "s1",
+            "mapRevision": "1",
+            "documentGeneration": "1",
+            "elementsCount": 5,
+        });
+        let legacy_res = crate::remote::browser_ws::snapshot_catalogue_from_backend(&legacy_snap);
+        assert!(
+            legacy_res.is_err(),
+            "Legacy count-only snapshot payload must be rejected by catalogue parser"
+        );
+
+        let full_snap = serde_json::json!({
+            "snapshotId": "s1",
+            "mapRevision": "1",
+            "documentGeneration": "1",
+            "elementsCount": 1,
+            "elements": [
+                {
+                    "ref": "btn-1",
+                    "role": "button",
+                    "name": "Submit",
+                    "tagName": "button",
+                }
+            ]
+        });
+        let res = crate::remote::browser_ws::snapshot_catalogue_from_backend(&full_snap);
+        assert!(
+            res.is_ok(),
+            "Snapshot backend payload with elements catalogue must succeed"
+        );
+        let (snap_id, map_rev, _, elements) = res.unwrap();
+        assert_eq!(snap_id, "s1");
+        assert_eq!(map_rev, "1");
+        assert_eq!(elements.len(), 1);
+        assert_eq!(elements[0]["ref"], "btn-1");
+    }
+
+    #[test]
+    fn test_r5_15_eval_wait_lease_approval_and_normalization() {
+        use crate::browser::model::BrowserWaitCondition;
+
+        // 1. Client sending hasApproval: true in JSON is NOT trusted (must be rejected)
+        let eval_json_untrusted = serde_json::json!({
+            "operation": "eval",
+            "browserId": "b1",
+            "script": "2 + 2",
+            "hasApproval": true
+        });
+        let eval_op: RemoteBrowserOperation = serde_json::from_value(eval_json_untrusted).unwrap();
+        assert!(
+            eval_op.validate().is_err(),
+            "Client-supplied hasApproval boolean must not grant approval"
+        );
+
+        // 2. Direct Rust construction with has_approval: true succeeds
+        let eval_trusted = RemoteBrowserOperation::Eval {
+            browser_id: "b1".into(),
+            script: "2 + 2".into(),
+            has_approval: true,
+        };
+        assert!(eval_trusted.validate().is_ok());
+
+        // 3. String wait condition with timeoutMs is accepted and preserved
+        let wait_json = serde_json::json!({
+            "operation": "wait",
+            "browserId": "b1",
+            "condition": "document.title !== ''",
+            "timeoutMs": 3500
+        });
+        let wait_op: RemoteBrowserOperation = serde_json::from_value(wait_json).unwrap();
+        match wait_op {
+            RemoteBrowserOperation::Wait {
+                condition,
+                timeout_ms,
+                ..
+            } => {
+                assert_eq!(
+                    condition,
+                    BrowserWaitCondition::Function {
+                        script: "document.title !== ''".into()
+                    }
+                );
+                assert_eq!(timeout_ms, Some(3500));
+            }
+            _ => panic!("Expected Wait operation"),
+        }
+    }
+
+    #[test]
+    fn f1_cli_and_remote_wait_timeouts_are_clamped() {
+        // Given an absurd timeout, when it is clamped, then it is bounded by MAX_WAIT_TIMEOUT
+        // (u64::MAX ms would overflow the deadline arithmetic downstream).
+        let max_ms = MAX_WAIT_TIMEOUT.as_millis() as u64;
+        assert_eq!(max_ms, 120_000);
+        assert_eq!(clamp_wait_timeout_ms(u64::MAX), max_ms);
+        assert_eq!(clamp_wait_timeout_ms(3_500), 3_500);
+        let clamped = clamp_cli_wait_condition(BrowserWaitCondition::WithTimeout {
+            inner: Box::new(BrowserWaitCondition::Selector {
+                selector: "#ready".into(),
+            }),
+            timeout_ms: u64::MAX,
+        });
+        assert_eq!(
+            clamped,
+            BrowserWaitCondition::WithTimeout {
+                inner: Box::new(BrowserWaitCondition::Selector {
+                    selector: "#ready".into(),
+                }),
+                timeout_ms: max_ms,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn f5_accept_loop_survives_an_accept_error() {
+        // Given an accept that fails once, when the loop runs, then it keeps accepting.
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+        let counter = Arc::clone(&attempts);
+        let accept = move || {
+            let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                match n {
+                    0 => Err(std::io::Error::from(std::io::ErrorKind::ConnectionAborted)),
+                    1 => Ok(7u32),
+                    _ => std::future::pending().await,
+                }
+            }
+        };
+        let task = tokio::spawn(serve_accept_loop(accept, move |stream| {
+            let _ = tx.send(stream);
+        }));
+        let accepted = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("a connection after the failed accept");
+        assert_eq!(accepted, Some(7));
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn f7_client_gives_up_on_a_server_that_never_answers() {
+        let (client, _server) = tokio::io::duplex(64 * 1024);
+        let result = tokio::time::timeout(
+            RESPONSE_READ_TIMEOUT * 2,
+            send_over_stream(client, BrowserCliRequest::List, "t".into()),
+        )
+        .await
+        .expect("the client must stop waiting for the response");
+        assert!(
+            matches!(result, Err(BrowserError::AutomationFailed(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn b9_framed_errors_carry_details_and_typed_driver_codes() {
+        use crate::remote::browser_backend::RemoteBrowserError;
+        let explanation = crate::browser::remote_input::RefusedInputExplanation {
+            code: "ime_composition".into(),
+            reason: "input refused".into(),
+            input_class: "text".into(),
+            remediation: "retry".into(),
+        };
+        let expected_details = explanation.to_details();
+        let ipc = remote_browser_error_to_ipc(RemoteBrowserError::InputRefused(explanation));
+        let wire = serde_json::to_value(framed_error_response(ipc)).expect("serialize");
+        assert_eq!(wire["type"], "error");
+        assert_eq!(wire["code"], "UNSUPPORTED");
+        assert_eq!(wire["details"], expected_details);
+
+        // An error without details omits the field entirely.
+        let plain = serde_json::to_value(framed_error_response(IpcError::new(
+            IpcErrorCode::BrowserNotFound,
+            "gone",
+        )))
+        .expect("serialize");
+        assert!(plain.get("details").is_none(), "{plain}");
+
+        let busy = remote_browser_error_to_ipc(RemoteBrowserError::DriverBusy("busy".into()));
+        assert_eq!(ipc_error_code_string(busy.code), "BROWSER_DRIVER_BUSY");
+        let limited = remote_browser_error_to_ipc(RemoteBrowserError::RateLimited("slow".into()));
+        assert_eq!(ipc_error_code_string(limited.code), "RATE_LIMITED");
+        let stale =
+            remote_browser_error_to_ipc(RemoteBrowserError::StaleIdentity("recreated".into()));
+        assert_eq!(ipc_error_code_string(stale.code), "BROWSER_STALE_IDENTITY");
+        let navigated =
+            remote_browser_error_to_ipc(RemoteBrowserError::StaleGeneration("navigated".into()));
+        assert_eq!(
+            ipc_error_code_string(navigated.code),
+            "BROWSER_STALE_GENERATION"
+        );
+        // A stale ref and a denied scheme keep the local CLI's own codes, never BROWSER_FORBIDDEN.
+        let stale_ref = remote_browser_error_to_ipc(RemoteBrowserError::StaleRef("changed".into()));
+        assert_eq!(ipc_error_code_string(stale_ref.code), "BROWSER_STALE_REF");
+        assert_eq!(
+            ipc_error_code_string(
+                IpcError::from(crate::browser::BrowserError::AutomationSnapshotStale).code
+            ),
+            "BROWSER_STALE_REF"
+        );
+        let denied = remote_browser_error_to_ipc(RemoteBrowserError::SchemeDenied("file:".into()));
+        assert_eq!(
+            ipc_error_code_string(denied.code),
+            "BROWSER_URL_SCHEME_DENIED"
+        );
+        let blocked = remote_browser_error_to_ipc(RemoteBrowserError::DialogBlocking {
+            kind: "alert".into(),
+            message: "Saved".into(),
+        });
+        assert_eq!(
+            blocked.details,
+            Some(serde_json::json!({ "type": "alert", "message": "Saved" }))
+        );
+        assert_eq!(
+            ipc_error_code_string(blocked.code),
+            "BROWSER_DIALOG_BLOCKING"
+        );
+    }
+
+    #[test]
+    fn browser_cli_read_request_and_response_serialization() {
+        // The pipe's `read` frame and the CLI's `browser read` command share this wire shape.
+        let request = serde_json::from_value::<BrowserCliRequest>(serde_json::json!({
+            "command": "read",
+            "browserId": "b1",
+            "format": "markdown",
+            "maxChars": 4000,
+        }))
+        .expect("a read request parses");
+        assert_eq!(
+            request,
+            BrowserCliRequest::Read {
+                browser_id: "b1".into(),
+                format: Some(BrowserReadFormat::Markdown),
+                max_chars: Some(4000),
+            }
+        );
+        // Defaults: no format means text, no bound means the observe default.
+        let request = serde_json::from_value::<BrowserCliRequest>(serde_json::json!({
+            "command": "read",
+            "browserId": "b1",
+        }))
+        .expect("a bare read request parses");
+        assert_eq!(
+            request,
+            BrowserCliRequest::Read {
+                browser_id: "b1".into(),
+                format: None,
+                max_chars: None,
+            }
+        );
+        // Malformed: an unknown format never reaches admission.
+        assert!(
+            serde_json::from_value::<BrowserCliRequest>(serde_json::json!({
+                "command": "read",
+                "browserId": "b1",
+                "format": "pdf",
+            }))
+            .is_err()
+        );
+        let response = serde_json::to_value(BrowserCliResponse::ReadContent {
+            browser_id: "b1".into(),
+            url: "https://example.test/article".into(),
+            title: "Example".into(),
+            format: BrowserReadFormat::Markdown,
+            content: "# Example".into(),
+            truncated: false,
+            byline: Some("By Ada".into()),
+            distilled: true,
+            note: None,
+        })
+        .expect("response serializes");
+        assert_eq!(response["type"], "readContent");
+        assert_eq!(response["format"], "markdown");
+        assert_eq!(response["content"], "# Example");
+        assert_eq!(response["byline"], "By Ada");
+        assert_eq!(response["distilled"], true);
+        assert!(response.get("note").is_none(), "an article carries no note");
+        // A page with no article is content plus a note, never an error response.
+        let best_effort = serde_json::to_value(BrowserCliResponse::ReadContent {
+            browser_id: "b1".into(),
+            url: "https://example.test/app".into(),
+            title: "App".into(),
+            format: BrowserReadFormat::Text,
+            content: "Dashboard".into(),
+            truncated: false,
+            byline: None,
+            distilled: false,
+            note: Some("no main article was found".into()),
+        })
+        .expect("response serializes");
+        assert_eq!(best_effort["type"], "readContent");
+        assert_eq!(best_effort["distilled"], false);
+        assert_eq!(best_effort["note"], "no main article was found");
+        // An older reply without the distiller fields still parses.
+        let old: BrowserCliResponse = serde_json::from_value(serde_json::json!({
+            "type": "readContent", "browserId": "b1", "url": "u", "title": "t",
+            "format": "dom", "content": "<html></html>", "truncated": false,
+        }))
+        .expect("an older read reply parses");
+        assert!(matches!(
+            old,
+            BrowserCliResponse::ReadContent {
+                distilled: false,
+                note: None,
+                ..
+            }
+        ));
+    }
+}

@@ -1229,4 +1229,26 @@ mod app_shell_tests {
             "Must return epoch from registered DaemonReclaimTransport"
         );
     }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn browser_cookie_header_from_session_cookies() {
+        // Row 12 security fix (audit D-6). RED mutation: make
+        // `cookie_header_from_cookies` skip cookies whose `http_only()` is
+        // `Some(true)` — the assertion below fails, because the login session
+        // cookie is exactly the HttpOnly cookie `document.cookie` never exposed.
+        let mut session = tauri::webview::Cookie::new("session", "abc123");
+        session.set_http_only(true);
+        session.set_secure(true);
+        let plain = tauri::webview::Cookie::new("theme", "dark");
+        assert_eq!(
+            crate::ipc::browser::cookie_header_from_cookies(&[session, plain]).as_deref(),
+            Some("session=abc123; theme=dark")
+        );
+
+        // RED mutation: drop the emptiness guard so the builder always returns
+        // `Some(..)` — this assertion then sees `Some("")` instead of `None` and
+        // the download path would send an empty `Cookie:` header.
+        assert_eq!(crate::ipc::browser::cookie_header_from_cookies(&[]), None);
+    }
 }

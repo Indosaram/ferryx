@@ -393,7 +393,7 @@ async fn time_end_to_end(
 
 /// Measures over one fresh direct negotiation. `attempt` is `None` when no host key is pinned or
 /// attested, which is reported as `untrusted`; every failure ends the probe.
-pub(crate) async fn probe_direct(
+pub async fn probe_direct(
     http: &reqwest::Client,
     attempt: Option<DirectAttempt>,
     bearer: &str,

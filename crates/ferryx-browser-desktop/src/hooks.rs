@@ -5,9 +5,11 @@
 //! in standalone `ferryx-browser-desktop` unit tests), every hook falls back cleanly.
 
 use std::any::Any;
+use std::collections::HashSet;
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 use ferryx_browser::browser::remote_bridge_protocol::BrowserSharingState;
 use ferryx_browser::browser::vault::VaultItemSummary;
@@ -15,6 +17,7 @@ use ferryx_browser::browser::vault::VaultItemSummary;
 use ferryx_browser::browser::BrowserManager;
 use ferryx_browser::browser::BrowserError;
 use ferryx_foundation::ipc_error::IpcError;
+use parking_lot::Mutex;
 use tauri::Manager;
 use zeroize::Zeroizing;
 
@@ -82,6 +85,31 @@ pub trait DesktopHooks: Send + Sync {
     /// Builds the synthetic `DragEvent` script that replays an OS file drop inside a system
     /// webview tab (`crate::system_file_drop::file_drop_script`).
     fn file_drop_script(&self, paths: &[String], point: (f64, f64)) -> String;
+
+    /// Reads the in-process `RemoteGatewayManager`'s `browser_service_epoch`, if active.
+    fn remote_gateway_browser_service_epoch(&self, app_any: &dyn Any) -> Option<u64>;
+
+    /// Claims the OS-backed single-instance lock for the browser CLI endpoint, returning an opaque
+    /// lock guard held for the listener's lifetime, or `Ok(None)` when a live peer holds it.
+    fn claim_browser_cli_endpoint(
+        &self,
+        endpoint_path: &Path,
+    ) -> Result<Option<Box<dyn Any + Send>>, BrowserError>;
+
+    /// Verifies that an accepted Unix browser CLI connection comes from the runtime's daemon.
+    #[cfg(unix)]
+    fn daemon_peer_verified_unix<'a>(
+        &'a self,
+        stream: &'a tokio::net::UnixStream,
+    ) -> BoxFuture<'a, bool>;
+
+    /// Verifies that an accepted Windows loopback TCP browser CLI connection comes from the
+    /// runtime's daemon.
+    #[cfg(windows)]
+    fn daemon_peer_verified_windows<'a>(
+        &'a self,
+        stream: &'a tokio::net::TcpStream,
+    ) -> BoxFuture<'a, bool>;
 }
 
 static HOOKS: OnceLock<&'static dyn DesktopHooks> = OnceLock::new();
@@ -210,6 +238,63 @@ pub(crate) fn file_drop_script(paths: &[String], point: (f64, f64)) -> String {
     }
     // Standalone fallback when no desktop host hook is registered.
     ferryx_browser_host::ipc_browser_pure::fallback_file_drop_script(paths, point)
+}
+
+pub(crate) fn remote_gateway_browser_service_epoch<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Option<u64> {
+    HOOKS
+        .get()
+        .and_then(|hooks| hooks.remote_gateway_browser_service_epoch(app))
+}
+
+/// Process-local fallback lock set used only when no host [`DesktopHooks`] are registered
+/// (standalone `ferryx-browser-desktop` unit tests).
+static FALLBACK_ENDPOINT_LOCKS: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(Default::default);
+
+struct FallbackEndpointGuard(PathBuf);
+
+impl Drop for FallbackEndpointGuard {
+    fn drop(&mut self) {
+        FALLBACK_ENDPOINT_LOCKS.lock().remove(&self.0);
+    }
+}
+
+pub(crate) fn claim_browser_cli_endpoint(
+    endpoint_path: &Path,
+) -> Result<Option<Box<dyn Any + Send>>, BrowserError> {
+    if let Some(hooks) = HOOKS.get() {
+        return hooks.claim_browser_cli_endpoint(endpoint_path);
+    }
+    let lock_path = ferryx_browser_host::browser_cli::endpoint_lock_path(endpoint_path);
+    let mut held = FALLBACK_ENDPOINT_LOCKS.lock();
+    if held.insert(lock_path.clone()) {
+        Ok(Some(Box::new(FallbackEndpointGuard(lock_path))))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(unix)]
+pub(crate) async fn daemon_peer_verified_unix(stream: &tokio::net::UnixStream) -> bool {
+    match HOOKS.get() {
+        Some(hooks) => hooks.daemon_peer_verified_unix(stream).await,
+        None => false,
+    }
+}
+
+#[cfg(windows)]
+pub(crate) async fn daemon_peer_verified_windows(stream: &tokio::net::TcpStream) -> bool {
+    match HOOKS.get() {
+        Some(hooks) => hooks.daemon_peer_verified_windows(stream).await,
+        None => false,
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) async fn daemon_peer_verified_other(_stream: &tokio::net::TcpStream) -> bool {
+    false
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]

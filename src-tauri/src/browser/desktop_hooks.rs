@@ -5,8 +5,11 @@
 //! crate cycles between `ferryx` and `ferryx-browser-desktop`.
 
 use std::any::Any;
+use std::path::Path;
 use std::sync::{Arc, Once};
 
+#[cfg(any(unix, windows))]
+use ferryx_browser_desktop::hooks::BoxFuture;
 use ferryx_browser_desktop::hooks::{BrowserApprovalAlert, DesktopHooks, GatewayReclaimOutcome};
 
 fn sync_approvals_for<R: tauri::Runtime>(
@@ -76,6 +79,18 @@ fn reclaim_remote_gateway_for<R: tauri::Runtime>(
         }
     }
     None
+}
+
+fn remote_gateway_browser_service_epoch_for<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Option<u64> {
+    let mgr = tauri::Manager::try_state::<Arc<crate::ipc::remote::RemoteGatewayManager>>(app)?;
+    let state = mgr.state()?;
+    Some(
+        state
+            .browser_service_epoch
+            .load(std::sync::atomic::Ordering::Relaxed),
+    )
 }
 
 struct FerryxDesktopHooks;
@@ -170,6 +185,40 @@ impl DesktopHooks for FerryxDesktopHooks {
 
     fn file_drop_script(&self, paths: &[String], point: (f64, f64)) -> String {
         crate::system_file_drop::file_drop_script(paths, point)
+    }
+
+    fn remote_gateway_browser_service_epoch(&self, app_any: &dyn Any) -> Option<u64> {
+        if let Some(app) = app_any.downcast_ref::<tauri::AppHandle<tauri::Wry>>() {
+            return remote_gateway_browser_service_epoch_for(app);
+        }
+        #[cfg(test)]
+        if let Some(app) = app_any.downcast_ref::<tauri::AppHandle<tauri::test::MockRuntime>>() {
+            return remote_gateway_browser_service_epoch_for(app);
+        }
+        None
+    }
+
+    fn claim_browser_cli_endpoint(
+        &self,
+        endpoint_path: &Path,
+    ) -> Result<Option<Box<dyn Any + Send>>, crate::browser::BrowserError> {
+        ferryx_daemon::daemon::browser_cli_endpoint::claim_browser_cli_endpoint(endpoint_path)
+    }
+
+    #[cfg(unix)]
+    fn daemon_peer_verified_unix<'a>(
+        &'a self,
+        stream: &'a tokio::net::UnixStream,
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(ferryx_daemon::daemon::browser_cli_endpoint::daemon_peer_verified_unix(stream))
+    }
+
+    #[cfg(windows)]
+    fn daemon_peer_verified_windows<'a>(
+        &'a self,
+        stream: &'a tokio::net::TcpStream,
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(ferryx_daemon::daemon::browser_cli_endpoint::daemon_peer_verified_windows(stream))
     }
 }
 

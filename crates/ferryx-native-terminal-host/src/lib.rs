@@ -16,9 +16,12 @@ pub use ferryx_native_terminal::{
 };
 pub use ferryx_native_vt::ScrollViewport;
 
+pub mod clipboard_image;
 pub mod hyperlink;
 pub mod ipc_native_terminal;
 pub mod platform;
+#[cfg(feature = "local-split-qa")]
+pub mod qa_barrier;
 pub mod surface_adapter;
 pub mod surface_host;
 pub mod surface_shell;

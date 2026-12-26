@@ -4,6 +4,7 @@
 //! manual SSH foreground detection.
 
 pub mod continue_startup;
+pub mod ipc_terminal;
 pub mod launch_startup;
 pub mod manual_ssh;
 pub mod paired_daemon;
@@ -12,6 +13,7 @@ pub mod remote;
 pub mod remote_backend;
 pub mod resume_cwd;
 pub mod service;
+pub mod spawn_orchestrator;
 
 pub use ferryx_terminal::{
     admission_store, foreground, metrics, output_hub, preferences, program_status,

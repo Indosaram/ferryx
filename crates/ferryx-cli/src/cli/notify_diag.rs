@@ -158,28 +158,7 @@ fn format_permission_summary(
 }
 
 fn parse_settings_with_legacy_volume(raw: &str) -> Result<NotificationSettings, String> {
-    #[cfg(feature = "desktop")]
-    {
-        crate::notification::settings_store::migrate_legacy_settings_json(raw)
-    }
-    #[cfg(not(feature = "desktop"))]
-    {
-        let mut value: serde_json::Value =
-            serde_json::from_str(raw).map_err(|error| format!("invalid settings JSON: {error}"))?;
-        if let Some(obj) = value.as_object_mut() {
-            if let Some(vol) = obj.get("customSoundVolume").and_then(|v| v.as_f64()) {
-                if vol > 1.0 && vol <= 100.0 {
-                    obj.insert(
-                        "customSoundVolume".to_string(),
-                        serde_json::json!(vol / 100.0),
-                    );
-                }
-            }
-        }
-        let parsed: NotificationSettings = serde_json::from_value(value)
-            .map_err(|error| format!("invalid notification settings schema: {error}"))?;
-        Ok(parsed.normalized())
-    }
+    ferryx_notify::settings_store::migrate_legacy_settings_json(raw)
 }
 
 pub(crate) fn collect_report_in(

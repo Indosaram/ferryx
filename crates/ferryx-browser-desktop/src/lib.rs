@@ -11,6 +11,7 @@
 pub mod browser;
 pub mod hooks;
 pub mod ipc_browser;
+pub mod ipc_browser_cli;
 pub mod ipc_browser_engine;
 pub mod ipc_browser_extensions;
 pub mod ipc_browser_import;
