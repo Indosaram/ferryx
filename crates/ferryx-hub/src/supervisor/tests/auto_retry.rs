@@ -262,7 +262,7 @@ async fn a_config_hold_is_shown_waiting_on_setup_and_is_still_retried() {
         } else {
             let failure = failure.expect("the last failed retry is reported");
             assert!(
-                failure.starts_with("failed: Write result.txt\n"),
+                failure.starts_with("실패: Write result.txt\n"),
                 "{failure}"
             );
             assert!(failure.contains("Tell me to retry"), "{failure}");
@@ -304,7 +304,7 @@ async fn a_terminal_launch_failure_is_shown_failed_and_is_not_retried() {
     );
     let (report, detail) = degraded_report(&pool, &goal_id, false).await;
     let report = report.expect("the failure is reported");
-    assert!(report.starts_with("failed: Write result.txt\n"), "{report}");
+    assert!(report.starts_with("실패: Write result.txt\n"), "{report}");
     assert_eq!(
         degraded_report(&pool, &goal_id, true).await.0,
         None,

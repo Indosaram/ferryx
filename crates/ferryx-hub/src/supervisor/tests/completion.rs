@@ -1157,10 +1157,13 @@ async fn a_goal_the_verifier_completes_is_reported_once() {
     let reports = reports_of(&pool, &goal).await;
     assert_eq!(reports.len(), 1, "{reports:?}");
     assert!(
-        reports[0].starts_with("completed: Write result.txt\n"),
+        reports[0].starts_with("완료: Write result.txt\n"),
         "{reports:?}"
     );
-    assert!(reports[0].contains(VERIFIED), "{reports:?}");
+    assert!(
+        reports[0].contains("모든 요구사항을 직접 확인"),
+        "{reports:?}"
+    );
 }
 
 /// The cron goal's exemption from the unsent-work check is scoped to cron goals: an ordinary
@@ -1236,7 +1239,7 @@ async fn a_goal_the_verifier_holds_for_the_owner_is_reported_once() {
     let reports = reports_of(&pool, &goal).await;
     assert_eq!(reports.len(), 1, "{reports:?}");
     assert!(
-        reports[0].starts_with("needs owner: Write result.txt\n"),
+        reports[0].starts_with("확인 필요: Write result.txt\n"),
         "{reports:?}"
     );
     assert!(reports[0].contains(GRANT_EXCEEDED), "{reports:?}");
@@ -1927,7 +1930,7 @@ async fn a_blocked_worker_waits_for_the_owner_and_is_reported_once() {
     let reports = reports_of(&pool, &goal).await;
     assert_eq!(reports.len(), 1, "{reports:?}");
     assert!(
-        reports[0].starts_with("needs owner: Write result.txt\n"),
+        reports[0].starts_with("확인 필요: Write result.txt\n"),
         "{reports:?}"
     );
     assert!(

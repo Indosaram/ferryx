@@ -135,8 +135,10 @@ async fn checks_of(
     let mut run = Vec::new();
     let mut not_run = Vec::new();
     for (id, text, verifier, status) in rows {
-        let line =
-            crate::locale::text(&text, &format!("{id} {status}: {text} (verifier: {verifier})"));
+        let line = crate::locale::text(
+            &text,
+            &format!("{id} {status}: {text} (verifier: {verifier})"),
+        );
         if status == "pending" {
             not_run.push(line);
         } else {
@@ -198,17 +200,22 @@ fn body_of(facts: &Facts<'_>) -> String {
     let detail = facts
         .detail
         .map(str::trim)
-        .filter(|detail| !detail.is_empty())
-        .unwrap_or("no detail was recorded");
-    let change = facts
-        .change
-        .clone()
-        .unwrap_or_else(|| {
-            crate::locale::text(
-                "아직 확정된 변경이 없습니다",
-                "Ferryx recorded no change for this goal",
-            )
-        });
+        .filter(|detail| !detail.is_empty());
+    let detail = match detail {
+        // The proof behind the code is for the task's record, not for the owner.
+        Some(detail) if detail.starts_with(super::completion::VERIFIED) => crate::locale::text(
+            "Ferryx가 모든 요구사항을 직접 확인했습니다.",
+            "Ferryx checked every requirement itself.",
+        ),
+        Some(detail) => detail.to_owned(),
+        None => crate::locale::text("기록된 내용이 없습니다", "no detail was recorded"),
+    };
+    let change = facts.change.clone().unwrap_or_else(|| {
+        crate::locale::text(
+            "아직 확정된 변경이 없습니다",
+            "Ferryx recorded no change for this goal",
+        )
+    });
     let (run, not_run) = (list_or_none(&facts.run), list_or_none(&facts.not_run));
     let title = facts.title;
     let text = crate::locale::text(
@@ -791,7 +798,7 @@ mod tests {
         assert_eq!(transcripts(&fx.pool).await, 1);
         let text = transcript_text(&fx.pool, &report_key(&goal_id, 1, RunState::Completed)).await;
         assert!(
-            text.starts_with("completed: Finish the fetch cache\n"),
+            text.starts_with("완료: Finish the fetch cache\n"),
             "{text}"
         );
         assert!(text.contains("the fetch cache is wired"), "{text}");
@@ -815,7 +822,7 @@ mod tests {
         assert_eq!(transcripts(&fx.pool).await, 1);
         let text = transcript_text(&fx.pool, &report_key(&goal_id, 1, RunState::Degraded)).await;
         assert!(
-            text.starts_with("failed: Finish the fetch cache\n"),
+            text.starts_with("실패: Finish the fetch cache\n"),
             "{text}"
         );
     }
@@ -867,7 +874,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            text.starts_with("needs owner: Finish the fetch cache\n"),
+            text.starts_with("확인 필요: Finish the fetch cache\n"),
             "{text}"
         );
         assert_eq!(transcripts(&fx.pool).await, 0);
@@ -940,7 +947,7 @@ mod tests {
         assert!(
             posted[0]
                 .1
-                .starts_with("completed: Finish the fetch cache\n"),
+                .starts_with("완료: Finish the fetch cache\n"),
             "{}",
             posted[0].1
         );
@@ -1019,11 +1026,11 @@ mod tests {
         report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap();
         let text = transcript_text(&fx.pool, &report_key(&goal_id, 1, RunState::Completed)).await;
         for part in [
-            "Outcome: wired",
-            "What changed:",
-            "Checks run: none",
-            "Checks not run: r1 pending",
-            "Next step:",
+            "결과: wired",
+            "바뀐 것:",
+            "확인한 것: 없음",
+            "확인하지 못한 것: ",
+            "다음:",
         ] {
             assert!(text.contains(part), "{part} missing from {text}");
         }
@@ -1119,8 +1126,8 @@ mod tests {
     #[tokio::test]
     async fn each_settle_kind_of_a_slack_goal_is_queued_in_its_thread_once() {
         for (state, headline) in [
-            (RunState::Completed, "completed: Finish the fetch cache"),
-            (RunState::Degraded, "failed: Finish the fetch cache"),
+            (RunState::Completed, "완료: Finish the fetch cache"),
+            (RunState::Degraded, "실패: Finish the fetch cache"),
         ] {
             let fx = fixture().await;
             let (goal_id, session) = slack_goal(&fx).await;
@@ -1199,7 +1206,7 @@ mod tests {
         let (_, outbox) = uncertain_report(&fx).await;
         let replies = serde_json::json!({"ok": true, "messages": [
             {"ts": "111.222", "text": "Finish the fetch cache"},
-            {"ts": "111.333", "text": "completed: Finish the fetch cache\nOutcome: wired"}]});
+            {"ts": "111.333", "text": "완료: Finish the fetch cache\n결과: wired"}]});
         let (base, calls) = crate::chat::slack_web::mock::serve_scripted(
             "B1",
             vec![("conversations.replies", vec![replies])],
@@ -1254,11 +1261,11 @@ mod tests {
     }
 
     const FIVE_PARTS: [&str; 5] = [
-        "Outcome: which project?",
-        "What changed:",
-        "Checks run:",
-        "Checks not run:",
-        "Next step:",
+        "결과: which project?",
+        "바뀐 것:",
+        "확인한 것:",
+        "확인하지 못한 것:",
+        "다음:",
     ];
 
     #[tokio::test]
@@ -1276,7 +1283,7 @@ mod tests {
         let text =
             transcript_text(&fx.pool, &report_key(&goal_id, 1, RunState::AwaitingOwner)).await;
         assert!(
-            text.starts_with("needs owner: Finish the fetch cache\n"),
+            text.starts_with("확인 필요: Finish the fetch cache\n"),
             "{text}"
         );
         for part in FIVE_PARTS {

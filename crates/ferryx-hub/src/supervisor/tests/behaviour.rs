@@ -616,7 +616,7 @@ async fn s09_a_cron_goal_whose_verifier_passes_completes_with_one_report() {
     let reports = reports_of(&pool, &goal_id).await;
     assert_eq!(reports.len(), 1, "{reports:?}");
     assert!(
-        reports[0].starts_with("completed: Fix cron nightly"),
+        reports[0].starts_with("완료: Fix cron nightly"),
         "{reports:?}"
     );
 
