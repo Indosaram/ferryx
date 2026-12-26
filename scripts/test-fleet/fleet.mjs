@@ -47,7 +47,7 @@ const GATE = {
   check: "cargo check --locked --manifest-path src-tauri/Cargo.toml",
   // The unit tests inside the src-tauri binaries (`ferryx`, `ferryx-cli`).
   bins: "cargo test --locked --manifest-path src-tauri/Cargo.toml --bins --no-fail-fast",
-  fmt: `{ if [ -f Cargo.toml ]; then printf "%s\\n" Cargo.toml crates/ferryx-rd/Cargo.toml crates/ferryx-browser-engine/Cargo.toml crates/ferryx-vt/Cargo.toml crates/ferryx-host/Cargo.toml; else printf "%s\\n" src-tauri/Cargo.toml crates/*/Cargo.toml; fi; } | xargs -P "\${FERRYX_FMT_JOBS:-8}" -I{} sh -c '[ ! -f "$1" ] || cargo fmt --manifest-path "$1" --all -- --check || { echo "fmt failed: $1" >&2; exit 1; }' _ {}`,
+  fmt: `{ if [ -f Cargo.toml ]; then printf "%s\\n" Cargo.toml crates/ferryx-rd/Cargo.toml crates/ferryx-browser-engine/Cargo.toml crates/ferryx-vt/Cargo.toml crates/ferryx-host/Cargo.toml; else printf "%s\\n" src-tauri/Cargo.toml crates/*/Cargo.toml; fi; } | xargs -P "\${FERRYX_FMT_JOBS:-8}" -I{} sh -c '[ ! -f "$1" ] || (cd "$(dirname "$1")" && cargo fmt --all -- --check) || { echo "fmt failed: $1" >&2; exit 1; }' _ {}`,
   ui: "bun run --cwd ui build && bun run --cwd ui typecheck:test",
   policy: "bun scripts/release-workflow-policy.mjs && bun scripts/native-terminal-thread-policy.mjs && bun test scripts/native-terminal-thread-policy.test.mjs && bun scripts/multi-window-policy.mjs && bun test scripts/multi-window-policy.test.mjs && bun scripts/crate-policy.mjs && bun test scripts/crate-policy.test.mjs && python3 scripts/ci_native_tests_test.py",
 };

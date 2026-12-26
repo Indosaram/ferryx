@@ -1,11 +1,11 @@
 #[allow(unused_imports)]
 use crate::support::hermetic_home;
+#[allow(unused_imports)]
+use crate::support::private_supervisor as supervisor;
 use ferryx_lib::{daemon::server::DaemonServer, remote::server::create_remote_router};
 use futures_util::FutureExt;
 use serde_json::{json, Value};
 use std::time::Duration;
-#[allow(unused_imports)]
-use crate::support::private_supervisor as supervisor;
 async fn response(request: reqwest::RequestBuilder, expected: u16) -> Value {
     let response = request.send().await.unwrap();
     let status = response.status().as_u16();

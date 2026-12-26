@@ -1,7 +1,7 @@
 #[allow(unused_imports)]
-use crate::support::hermetic_home;
-#[allow(unused_imports)]
 use crate::support::a10_observed_listener as observed;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 #[allow(unused_imports)]
 use crate::support::private_supervisor as supervisor;
 use ferryx_lib::{

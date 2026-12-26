@@ -41,7 +41,11 @@ const DESKTOP_DIAL: Duration = Duration::from_secs(70);
 /// The data directory of this process: the desktop client in it keeps its key there. Emptied once,
 /// before the first use.
 pub static DATA: LazyLock<PathBuf> = LazyLock::new(|| {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{}-{}", env!("CARGO_CRATE_NAME"), std::process::id()));
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "{}-{}",
+        env!("CARGO_CRATE_NAME"),
+        std::process::id()
+    ));
     match std::fs::remove_dir_all(&dir) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
             panic!("cannot empty {}: {error}", dir.display())

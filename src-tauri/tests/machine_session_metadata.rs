@@ -9,11 +9,11 @@ use std::{sync::Arc, time::Duration};
 mod handover {
     include!("support/session_metadata_handover.rs");
 }
+#[allow(unused_imports)]
+use crate::support::private_supervisor as supervisor;
 #[cfg(target_os = "macos")]
 #[allow(unused_imports)]
 use crate::support::session_metadata_provider as provider;
-#[allow(unused_imports)]
-use crate::support::private_supervisor as supervisor;
 type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 

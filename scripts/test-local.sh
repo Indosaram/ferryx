@@ -84,7 +84,7 @@ echo "== test-local: only=$ONLY jobs=$JOBS cpus=$CPUS nextest=$(command -v cargo
 if want fmt; then
   run_stage fmt bash -c '
     printf "%s\n" Cargo.toml crates/ferryx-rd/Cargo.toml crates/ferryx-browser-engine/Cargo.toml crates/ferryx-vt/Cargo.toml crates/ferryx-host/Cargo.toml \
-      | xargs -P "${FERRYX_FMT_JOBS:-8}" -I{} sh -c '\''[ ! -f "$1" ] || cargo fmt --manifest-path "$1" --all -- --check || { echo "fmt failed: $1" >&2; exit 1; }'\'' _ {}
+      | xargs -P "${FERRYX_FMT_JOBS:-8}" -I{} sh -c '\''[ ! -f "$1" ] || (cd "$(dirname "$1")" && cargo fmt --all -- --check) || { echo "fmt failed: $1" >&2; exit 1; }'\'' _ {}
   '
 fi
 
