@@ -1195,7 +1195,7 @@ mod tests {
                 assert_eq!(told([standby, holder]).await, 1);
                 assert!(resume(holder).await.unwrap());
                 assert!(!exchange(standby, holder).await);
-                assert_eq!(told([standby, holder]).await, 1);
+                assert_eq!(told([standby, holder]).await, 0, "the line is taken back");
             }
         }
     }
@@ -1294,7 +1294,7 @@ mod tests {
             for standby in order {
                 assert!(!exchange(standby, &holder).await);
             }
-            assert_eq!(told([&holder, &resumed, &asleep]).await, 1);
+            assert_eq!(told([&holder, &resumed, &asleep]).await, 0);
         }
     }
 

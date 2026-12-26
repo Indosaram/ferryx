@@ -166,7 +166,7 @@ pub async fn note_owner_address(pool: &SqlitePool, key: &str) -> Result<()> {
 }
 
 /// The session `key` names, when it is a chat a message can be posted to.
-fn chat_address(key: &str) -> Option<SessionKey> {
+pub(crate) fn chat_address(key: &str) -> Option<SessionKey> {
     SessionKey::from_storage_key(key)
         .ok()
         .filter(|session| session.channel_id != UNADDRESSED && !session.channel_id.is_empty())
