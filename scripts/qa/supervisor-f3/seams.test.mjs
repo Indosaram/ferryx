@@ -7,9 +7,9 @@ import {
   activationScript, globalRetryRule, guiBundleFiles, hubEnv, isolationProblems, namesNonce, newRunId, parseEnvBlock, untypeableShortNames, windowsEnvScript, pageToScreen, relayListenPort, remotePath, rowFocusVerdict, rpcCommand, rulesLineText,
   runLanes, sameServeConfig, serveAddedProblems, typedInto, uniqueSession, webContextFrom, webPageChannel, windowBoundsScript, windowRect,
   ENGINE_MODEL, ENGINE_PROVIDER, engineFiles, ocrShows, inputSourceScript, reportGoalRequest, stubReply, framePoint, panelReadRequest, compactOcrShows, workspaceProblem, qaProjectSeed, terminalTokenShown,
-  singleLineOcrShows, scrollDelta, startupDsrObserved, classifyFixtureInput,
+  singleLineOcrShows, scrollDelta, startupDsrObserved, classifyFixtureInput, decisionOption, dragInto,
 } from './seams.mjs';
-import { LANE_SCHEMA, RUN_SCHEMA, SCENARIOS, validateRun } from './contract.mjs';
+import { LANE_SCHEMA, RUN_SCHEMA, SCENARIOS, scenariosForLane, validateRun } from './contract.mjs';
 import './provenance.test.mjs';
 import './native-seams.test.mjs';
 
@@ -73,7 +73,7 @@ describe('real surface input and reads', () => {
 });
 
 describe('fixture input buffering', () => {
-  const classify = (text, extra = {}) => classifyFixtureInput({ bytes: Buffer.from(text), controlInput: '', drawn: true, mode: 'upstream', ...extra });
+  const classify = (text, extra = {}) => classifyFixtureInput({ bytes: Buffer.from(text), controlInput: '', mode: 'upstream', ...extra });
 
   test.each(['\r', '\n'])('a report token is complete only after its %j terminator', (terminator) => {
     const prefix = classify('F3-REPORT:abc');
@@ -83,13 +83,6 @@ describe('fixture input buffering', () => {
     const completed = classify(terminator, { controlInput: suffix.controlInput });
     expect(completed.kind).toBe('report:abc123');
     expect(completed.controlInput).toBe('');
-  });
-
-  test('a held draw command survives chunk boundaries and clears the control buffer', () => {
-    const prefix = classify('F3-DR', { drawn: false, mode: 'held' });
-    expect(prefix.kind).toBe('input');
-    expect(classify('AW\r', { drawn: false, mode: 'held', controlInput: prefix.controlInput })).toEqual({ kind: 'draw', controlInput: '' });
-    expect(classify('F3-DRAW\r').kind).toBe('input');
   });
 
   test('control buffering is bounded and Ctrl-C takes precedence over commands', () => {
@@ -193,6 +186,33 @@ describe('iPhone page channel', () => {
     expect(code(() => pageToScreen({ x: 20, y: 900, w: 100, h: 44 }, web, { scale: 1 }))).toBe('TOUCH_OUTSIDE_WEBVIEW');
     expect(code(() => pageToScreen({ x: 20, y: 300, w: 100, h: 44 }, web, { scale: 1.5 }))).toBe('PAGE_ZOOMED');
     expect(code(() => pageToScreen({ x: 20, y: 300, w: 100, h: 44 }, null, { scale: 1 }))).toBe('WEBVIEW_FRAME_ABSENT');
+  });
+});
+
+describe('iPhone decision card', () => {
+  test('approve and reject are the plain Yes and No options, whichever one is recommended', () => {
+    const buttons = ['1\nYes', '2\nYes, and always allow access', '3\nYes, and switch to auto mode', '4\nNo'].map((text) => ({ text }));
+    expect(decisionOption(buttons, 'approve')).toBe(buttons[0]);
+    expect(decisionOption(buttons, 'reject')).toBe(buttons[3]);
+    expect(decisionOption(buttons.slice(1, 3), 'approve')).toBeUndefined();
+    expect(decisionOption(buttons.slice(0, 3), 'reject')).toBeUndefined();
+  });
+
+  test('a control outside its scrolling pane is dragged toward it, inside the pane', () => {
+    const pane = { y: 200, bottom: 500, h: 300 };
+    const at = (y) => ({ y, bottom: y + 48 });
+    expect(dragInto(at(300), pane)).toBe(0);
+    expect(dragInto(at(500), pane)).toBe(-48);
+    expect(dragInto(at(455), pane)).toBe(-24);
+    expect(dragInto(at(100), pane)).toBe(100);
+    expect(dragInto(at(2000), pane)).toBe(-240);
+    expect(dragInto(at(300), { y: 200, bottom: 200, h: 0 })).not.toBe(0);
+  });
+
+  test('the lane runs exactly the scenarios the contract asks of it', () => {
+    const source = readFileSync(new URL('./iphone-lane.mjs', import.meta.url), 'utf8');
+    const ran = [...source.matchAll(/runStep\(lane, '(F3-\w+)'/g)].map((match) => match[1]);
+    expect(ran.sort()).toEqual(scenariosForLane('iphone').sort());
   });
 });
 

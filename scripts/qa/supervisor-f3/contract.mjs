@@ -10,7 +10,7 @@
 //  - a lane counts only when its candidate head is the run revision, its checkout is clean, its
 //    candidate build stamp is `<revision>+<patch hash>`, its machine id is known, and it did not
 //    record a lane failure;
-//  - a blocked lane (host unavailable, device or push permission absent) makes every scenario it
+//  - a blocked lane (host or device unavailable) makes every scenario it
 //    belongs to `blocked`, never `pass`; a lane that ran and failed is never hidden behind it;
 //  - every cleanup entry of every lane, blocked or not, must prove the resource is gone; a
 //    run-spawned pid reported-not-killed (or any other outcome) fails the run;
@@ -45,9 +45,6 @@ export const SCENARIOS = Object.freeze([
     artifacts: PHONE_ARTIFACTS, assertions: ANSWER, cross: [] },
   { id: 'F3-P3', clause: 'iPhone Safari stops a session with one tap while a decision card is visible', lanes: ['iphone'],
     artifacts: PHONE_ARTIFACTS, assertions: ['card-visible-while-stopping', 'stop-touch-target-44pt', 'one-tap-stopped-session'], cross: [] },
-  { id: 'F3-P4', clause: 'a decision push arrives while the user is on another card and opens the new card', lanes: ['iphone'],
-    artifacts: ['screenshot', 'accessibility-source', 'push-subscription', 'panel-read'],
-    assertions: ['user-on-another-card', 'banner-absent-before-release', 'push-banner-shown', 'push-opened-new-card', 'opened-card-in-gesture-area'], cross: [] },
   { id: 'F3-D3', clause: 'transcript export downloads a file holding the prompt and the Reply', lanes: ['macos', 'windows'],
     artifacts: ['screenshot', 'export-file', 'transcript-read'],
     assertions: ['export-holds-prompt', 'export-holds-reply'], cross: ['both-desktops-pass'] },

@@ -8,27 +8,35 @@
 // (seams.webPageChannel); touches, source and screenshots run in NATIVE_APP. A driver without a
 // web context blocks the lane (WEB_CONTEXT_UNSUPPORTED), never a fabricated read.
 //
-// Push (F3-P4) needs Web Push permission for the served origin, which iOS grants only to a Home
-// Screen web app the owner allowed. The lane checks the gateway's own subscription list for a
-// decision-enabled subscription of THIS device; absent, P4 is blocked PUSH_PERMISSION_ABSENT
-// with the exact one-time owner action, never passed. Other steps still run.
+// Phone alerts are not part of this lane: they reach only the installed app, through APNs, and
+// Safari has none.
 import { join } from 'node:path';
 import { bindIosDevice } from '../herdr-reference-device.mjs';
 import { LaneBlocked, StepFailed, markNotRun, runStep, until } from './steps.mjs';
 import { scenariosForLane } from './contract.mjs';
-import { pageToScreen, webPageChannel, webViewFrame } from './seams.mjs';
+import { decisionOption, dragInto, namesNonce, pageToScreen, webPageChannel, webViewFrame } from './seams.mjs';
 
 // Read-only page probe: the decision cards, their buttons and rects, the Stop buttons and the
-// visual viewport. The gesture area is that viewport minus a fixed 44 pt top (status bar) and
-// 34 pt bottom (home indicator); no CSS safe-area variable is read.
+// visual viewport. `pane` is the area an element can show in (its scrolling ancestors within the
+// visual viewport), `visible` the part of its rect inside that area. The gesture area is
+// that viewport minus a fixed 44 pt top (status bar) and 34 pt bottom (home indicator); no CSS
+// safe-area variable is read.
 const PANEL_EXPR = `(() => {
   const rect = (el) => { const r = el.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height, bottom: r.bottom, right: r.right }; };
   const vv = window.visualViewport;
+  const box = (l, t, r, b) => ({ x: l, y: t, w: Math.max(0, r - l), h: Math.max(0, b - t), bottom: b, right: r });
+  const clip = (a, b) => box(Math.max(a.x, b.x), Math.max(a.y, b.y), Math.min(a.right, b.right), Math.min(a.bottom, b.bottom));
+  const place = (el) => {
+    const top = vv ? vv.offsetTop : 0; const left = vv ? vv.offsetLeft : 0;
+    let pane = box(left, top, left + (vv ? vv.width : innerWidth), top + (vv ? vv.height : innerHeight));
+    for (let p = el.parentElement; p; p = p.parentElement) if (getComputedStyle(p).overflowY !== 'visible') pane = clip(pane, rect(p));
+    return { rect: rect(el), pane, visible: clip(rect(el), pane) };
+  };
   const cards = [...document.querySelectorAll('[data-testid="decision-card"]')].map((card) => ({
-    label: card.getAttribute('aria-label'), rect: rect(card), text: (card.innerText || '').slice(0, 2000),
-    buttons: [...card.querySelectorAll('button[data-primary]')].map((b) => ({ text: b.innerText.trim(), primary: b.dataset.primary === 'true', disabled: b.disabled, rect: rect(b) })),
+    label: card.getAttribute('aria-label'), ...place(card), text: (card.innerText || '').slice(0, 2000),
+    buttons: [...card.querySelectorAll('button[data-primary]')].map((b) => ({ text: b.innerText.trim(), disabled: b.disabled, ...place(b) })),
   }));
-  const stops = [...document.querySelectorAll('[data-testid="handling-row"] button[aria-label^="Stop "]')].map((b) => ({ label: b.getAttribute('aria-label'), rect: rect(b) }));
+  const stops = [...document.querySelectorAll('[data-testid="handling-row"] button[aria-label^="Stop "]')].map((b) => ({ label: b.getAttribute('aria-label'), ...place(b) }));
   return { url: location.href, home: !!document.querySelector('[data-testid="phone-supervisor-home"]'), cards, stops,
     viewport: { w: innerWidth, h: innerHeight, vvTop: vv ? vv.offsetTop : 0, vvLeft: vv ? vv.offsetLeft : 0, vvH: vv ? vv.height : innerHeight, scale: vv ? vv.scale : 1 }, at: Date.now() };
 })()`;
@@ -40,9 +48,9 @@ const BOTTOM_PT = 34;
 const MIN_TARGET_PT = 44;
 
 /** Inside the gesture area: fully within the visual viewport, clear of the top bar and home indicator. */
-const inGestureArea = (r, page) => r.y >= page.viewport.vvTop + TOP_PT && r.bottom <= page.viewport.vvTop + page.viewport.vvH - BOTTOM_PT && r.x >= 0 && r.right <= page.viewport.w;
-// The fixture pane classifies each received chunk; only these are answers (D4 report writes,
-// F3-DRAW and typed text are `report:*`, `draw` and `input`).
+const inGestureArea = (r, page) => r.w > 0 && r.h > 0 && r.y >= page.viewport.vvTop + TOP_PT && r.bottom <= page.viewport.vvTop + page.viewport.vvH - BOTTOM_PT && r.x >= 0 && r.right <= page.viewport.w;
+// The fixture pane classifies each received chunk; only these are answers (D4 report writes and
+// typed text are `report:*` and `input`).
 const isAnswer = (entry) => entry.kind === 'received' && (entry.classified === 'approve' || entry.classified === 'reject' || /^option\d$/.test(entry.classified ?? ''));
 
 export async function runIphoneLane(lane, { device, run, shared }) {
@@ -115,6 +123,20 @@ export async function runIphoneLane(lane, { device, run, shared }) {
       return { tree, page: state };
     };
     const tapRect = (label, r, viewport) => tapPage(label, r, viewport);
+    // Scrolls the element `pick` finds into its pane with real drags, as a finger would: the
+    // decision shelf and the chat feed scroll on their own and can hide a control.
+    const reveal = async (label, pick) => {
+      for (let drags = 0; ; drags += 1) {
+        const state = await read();
+        const target = pick(state);
+        if (!target) throw new StepFailed('PAGE_ELEMENT_ABSENT', label);
+        const dy = dragInto(target.rect, target.pane);
+        if (dy === 0) return;
+        if (drags === 6) throw new StepFailed('NOT_REVEALED', `${label}: ${JSON.stringify({ rect: target.rect, pane: target.pane })}`);
+        const start = pageToScreen(target.pane, webViewFrame((await hierarchy()).nodes), state.viewport);
+        await ios.drag(label, start.x, start.y - dy / 2, start.y + dy / 2, 600);
+      }
+    };
     await until('phone supervisor home with a decision card', read, (p) => p?.home && p.cards.length > 0, { deadlineMs: 120_000 });
     // Answering changes the decision card (next nonce); hold until both desktops recorded the
     // same card, prompt and Reply, so same-card-both-desktops compares one card.
@@ -123,14 +145,20 @@ export async function runIphoneLane(lane, { device, run, shared }) {
     // One tap per action, the card inside the gesture area, the fixture pane receives exactly
     // the answer and the card for that prompt leaves (the next prompt is a new card).
     const answer = async (step, kind) => {
-      const before = await capture(step, `${kind}-before`);
       // The card's command line carries the fixture title (prod.example.com/<title><nonce>).
-      const card = before.page.cards.find((c) => c.text.includes(`prod.example.com/${shared.decisionTitle}`));
+      const cardIn = (p) => p.cards.find((c) => c.text.includes(`prod.example.com/${shared.decisionTitle}`));
+      // The option is found by its label: the recommended one is the supervisor's choice, and for
+      // a production migration that is "No".
+      const optionIn = (p) => decisionOption(cardIn(p)?.buttons ?? [], kind);
+      await until(`a decision card offering ${kind}`, read, (p) => optionIn(p)?.disabled === false, { deadlineMs: 120_000 });
+      await reveal(`${kind} option`, optionIn);
+      const before = await capture(step, `${kind}-before`);
+      const card = cardIn(before.page);
       if (!card) throw new StepFailed('CARD_NOT_SHOWN', `no decision card for ${shared.decisionTitle}`);
-      step.assert('card-in-gesture-area', inGestureArea(card.rect, before.page), { card: card.rect, viewport: before.page.viewport });
-      const button = kind === 'approve' ? card.buttons.find((b) => b.primary) : card.buttons.find((b) => /^no\b/i.test(b.text));
+      step.assert('card-in-gesture-area', inGestureArea(card.visible, before.page), { card: card.rect, visible: card.visible, viewport: before.page.viewport });
+      const button = optionIn(before.page);
       if (!button) throw new StepFailed('OPTION_NOT_SHOWN', `${kind} option missing: ${JSON.stringify(card.buttons)}`);
-      step.assert('button-in-gesture-area', inGestureArea(button.rect, before.page), { button: button.rect });
+      step.assert('button-in-gesture-area', dragInto(button.rect, button.pane) === 0 && inGestureArea(button.rect, before.page), { button: button.rect, pane: button.pane });
       step.assert('touch-target-44pt', button.rect.h >= MIN_TARGET_PT && button.rect.w >= MIN_TARGET_PT, { w: button.rect.w, h: button.rect.h });
       const mark = await shared.agentLogCursor('decision');
       const point = await tapRect(`${kind}:${button.text}`, button.rect, before.page.viewport);
@@ -139,9 +167,11 @@ export async function runIphoneLane(lane, { device, run, shared }) {
       const received = answered.filter(isAnswer);
       step.assert('one-tap-one-answer', received.length === 1 && received[0].classified === kind, { received, point });
       // The desktops prove this exact card (the nonce the pane answered) left their panels (F3-D5).
-      shared.recordPhoneAnswer({ kind, nonce: received[0].nonce });
-      const after = await until('answered card leaves', read, (p) => !p.cards.some((c) => c.text === card.text), { deadlineMs: 60_000 });
-      step.assert('answered-card-left', !after.cards.some((c) => c.text === card.text), { cards: after.cards.map((c) => c.text.slice(0, 200)) });
+      const { nonce } = received[0];
+      shared.recordPhoneAnswer({ kind, nonce });
+      const left = (p) => !p.cards.some((c) => namesNonce(c.text, shared.decisionTitle, nonce));
+      const after = await until('answered card leaves', read, left, { deadlineMs: 60_000 });
+      step.assert('answered-card-left', left(after), { nonce, cards: after.cards.map((c) => c.text.slice(0, 200)) });
       await capture(step, `${kind}-after`);
     };
     try {
@@ -153,11 +183,13 @@ export async function runIphoneLane(lane, { device, run, shared }) {
     }
 
     await runStep(lane, 'F3-P3', async (step) => {
-      const before = await until('Stop on the upstream session with a card visible', read, (p) => p.stops.length > 0 && p.cards.length > 0, { deadlineMs: 180_000 });
+      const stopIn = (p) => p.stops.find((s) => s.label.includes(shared.upstreamTitle));
+      await until('Stop on the upstream session with a card visible', read, (p) => stopIn(p) !== undefined && p.cards.length > 0, { deadlineMs: 180_000 });
+      await reveal('Stop', stopIn);
       const shot = await capture(step, 'stop-before');
-      const stop = before.stops.find((s) => s.label.includes(shared.upstreamTitle));
-      if (!stop) throw new StepFailed('STOP_NOT_SHOWN', `no Stop for ${shared.upstreamTitle}: ${JSON.stringify(before.stops)}`);
-      step.assert('card-visible-while-stopping', shot.page.cards.some((c) => inGestureArea(c.rect, shot.page)), { cards: shot.page.cards.map((c) => c.rect) });
+      const stop = stopIn(shot.page);
+      if (!stop || dragInto(stop.rect, stop.pane) !== 0) throw new StepFailed('STOP_NOT_SHOWN', `no Stop on screen for ${shared.upstreamTitle}: ${JSON.stringify(shot.page.stops)}`);
+      step.assert('card-visible-while-stopping', shot.page.cards.some((c) => inGestureArea(c.visible, shot.page)), { cards: shot.page.cards.map((c) => c.visible) });
       step.assert('stop-touch-target-44pt', stop.rect.h >= MIN_TARGET_PT && stop.rect.w >= MIN_TARGET_PT, stop.rect);
       const mark = await shared.agentLogCursor('upstream');
       await tapRect(stop.label, stop.rect, shot.page.viewport);
@@ -165,62 +197,6 @@ export async function runIphoneLane(lane, { device, run, shared }) {
       step.artifact('fixture-log', 'stop.agent.jsonl', log.map((e) => JSON.stringify(e)).join('\n'));
       step.assert('one-tap-stopped-session', log.filter((e) => e.kind === 'received' && e.classified === 'stop').length === 1, { log });
       await capture(step, 'stop-after');
-    });
-
-    // P4 surface: the Home Screen web app (iOS delivers Web Push only to one), which the
-    // notification tap opens. WDA cannot script that web app's page, so the card is read from
-    // the accessibility tree. Permission is the owner's one-time action; the delivery itself is
-    // proven on the device (the banner) and in the Windows daemon's own push store, which still
-    // holds the subscription after delivery (push.rs drops an endpoint the push service gone'd).
-    await runStep(lane, 'F3-P4', async (step) => {
-      // The run's daemon profile is new, so its push store starts empty: the owner enables Phone
-      // alerts in the Home Screen web app during the run, within `pushPermissionWaitMs`.
-      lane.log(`F3-P4 waiting ${device.pushPermissionWaitMs ?? 0} ms for the owner to enable Phone alerts for ${shared.phoneOrigin}`);
-      const subs = await until('a decision push subscription', shared.pushSubscriptions, (list) => list.some((s) => s.needsInput === true), { deadlineMs: device.pushPermissionWaitMs ?? 0, gapMs: 5_000 }).catch(() => shared.pushSubscriptions());
-      step.artifact('push-subscription', 'subscriptions-before.json', subs);
-      // push.rs PushKind::Decision.wanted_by: a subscription wants decision pushes iff needsInput.
-      // The store belongs to this run's isolated daemon, so any entry was made in this run.
-      const mine = subs.filter((s) => s.needsInput === true);
-      if (mine.length === 0) {
-        throw new LaneBlocked('PUSH_PERMISSION_ABSENT', `no decision push subscription in this run's push store; on the iPhone open the Home Screen "Ferryx" web app for ${shared.phoneOrigin}, sign in, Settings > Phone alerts > on, Allow, then re-run`);
-      }
-      const banners = (tree) => tree.nodes.filter((n) => /ferryx/i.test(`${n.desc} ${n.text}`) && /needs you|decision|approve/i.test(`${n.desc} ${n.text}`));
-      // In the web app the card is read from the accessibility tree; its command text is a
-      // static text node under the card, so the fixture title in the command identifies it.
-      const label = (title) => (tree) => tree.nodes.some((n) => `${n.desc} ${n.text}`.includes(`prod.example.com/${title}`));
-      // The Home Screen web app is native UI to the driver; nothing below reads a page.
-      await page.native();
-      const before = await ios.hierarchy();
-      step.artifact('accessibility-source', 'push-other-card.xml', before.xml);
-      const shotBefore = join(lane.dir, 'tmp', 'push-other-card.png');
-      await ios.screenshot(shotBefore);
-      step.artifact('screenshot', 'push-other-card.png', (await import('node:fs')).readFileSync(shotBefore));
-      step.assert('user-on-another-card', label(shared.decisionTitle)(before) && !label(shared.pushTitle)(before), { nodes: before.nodes.filter((n) => /prod\.example\.com/.test(`${n.desc} ${n.text}`)).map((n) => `${n.desc} ${n.text}`) });
-      step.assert('banner-absent-before-release', banners(before).length === 0, { banners: banners(before) });
-      const sent = Date.now();
-      await shared.releaseHeldDecision();
-      // The notification banner is system UI: found in the accessibility tree, tapped there.
-      const banner = await until('decision push banner', ios.hierarchy, (tree) => banners(tree).length > 0, { deadlineMs: 90_000 });
-      step.artifact('accessibility-source', 'push-banner.xml', banner.xml);
-      const node = banners(banner)[0];
-      step.assert('push-banner-shown', Boolean(node), { node, afterReleaseMs: Date.now() - sent });
-      const png = join(lane.dir, 'tmp', 'push-banner.png');
-      await ios.screenshot(png);
-      step.artifact('screenshot', 'push-banner.png', (await import('node:fs')).readFileSync(png));
-      await ios.tap('push-banner', node.cx, node.cy);
-      const opened = await until('push opens the new card', ios.hierarchy, label(shared.pushTitle), { deadlineMs: 60_000 });
-      step.artifact('accessibility-source', 'push-opened.xml', opened.xml);
-      const card = opened.nodes.find((n) => `${n.desc} ${n.text}`.includes(`prod.example.com/${shared.pushTitle}`));
-      const windowRect = ios.device.windowRect;
-      step.artifact('panel-read', 'push-opened.cards.json', opened.nodes.filter((n) => /prod\.example\.com/.test(`${n.desc} ${n.text}`)));
-      step.artifact('push-subscription', 'subscriptions-after.json', await shared.pushSubscriptions());
-      step.assert('push-opened-new-card', Boolean(card), { card });
-      // No window size from WDA means the gesture area cannot be proven: the assertion fails.
-      const height = Number(windowRect?.height);
-      step.assert('opened-card-in-gesture-area', Number.isFinite(height) && height > 0 && card.bounds.y1 >= TOP_PT && card.bounds.y2 <= height - BOTTOM_PT, { bounds: card.bounds, windowRect: windowRect ?? null });
-      const shotAfter = join(lane.dir, 'tmp', 'push-after.png');
-      await ios.screenshot(shotAfter);
-      step.artifact('screenshot', 'push-after.png', (await import('node:fs')).readFileSync(shotAfter));
     });
   } catch (error) {
     if (error instanceof LaneBlocked) lane.receipt.blocked = { code: error.code, detail: error.detail, at: new Date().toISOString() };

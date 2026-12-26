@@ -135,7 +135,7 @@ function writeWrappers({ profile, repo }) {
   // `focus` and `away` are per desktop (F3-D6): two instrumented panes whose titles name the
   // host, so each desktop's rows are unique; both run the fixture's `focus` mode.
   const host = WIN ? 'win' : MAC ? 'mac' : 'lnx';
-  for (const [key, mode, title] of [['decision', 'decision', 'f3decision'], ['held', 'held', 'f3push'], ['upstream', 'upstream', 'f3upstream'],
+  for (const [key, mode, title] of [['decision', 'decision', 'f3decision'], ['upstream', 'upstream', 'f3upstream'],
     ['focus', 'focus', `f3focus${host}`], ['away', 'focus', `f3away${host}`]]) {
     const file = join(bin, `f3-${key}${WIN ? '.cmd' : ''}`);
     const body = WIN
@@ -143,15 +143,12 @@ function writeWrappers({ profile, repo }) {
       : `#!/bin/sh\nexec '${process.execPath}' '${agent}' '${logs}' ${mode} ${title}\n`;
     writeFileSync(file, body, { mode: 0o755 });
     if (!WIN) chmodSync(file, 0o755);
-    wrappers[key] = { shell: file, title };
-  }
-  // The panel titles a session by the last segment of its cwd (fleet.rs), so each of these panes
-  // runs in its own directory inside the profile (and so inside the registered worktree, removed
-  // with the profile): one row on this computer carries its title.
-  for (const key of ['focus', 'away']) {
-    const cwd = join(repo ?? profile, 'panes', wrappers[key].title);
+    // The panel titles a session by the last segment of its cwd (fleet.rs), so each pane runs in
+    // its own directory inside the profile (and so inside the registered worktree, removed with
+    // the profile): one row, and one Stop control, carries its title.
+    const cwd = resolve(join(repo ?? profile, 'panes', title));
     mkdirSync(cwd, { recursive: true });
-    wrappers[key].cwd = resolve(cwd);
+    wrappers[key] = { shell: file, title, cwd };
   }
   return { wrappers, logs };
 }

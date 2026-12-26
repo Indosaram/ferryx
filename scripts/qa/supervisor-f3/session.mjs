@@ -4,7 +4,7 @@
 // and is reached either through a run-owned `tailscale serve` HTTPS endpoint (public port ->
 // loopback front port) or directly with an operator PEM it serves itself, and an isolated candidate daemon that holds the fixture panes (the agent
 // sessions both desktops and the phone act on). It also owns the sign-in links from the relay's
-// file mailer, the decision card the fleet holds, the push store, and the gates that order the
+// file mailer, the decision card the fleet holds, and the gates that order the
 // lanes (the iPhone waits until both desktops recorded the same card, prompt and Reply).
 //
 // Everything here goes through the session host's host-helper.mjs and native-remote-agent.mjs
@@ -35,8 +35,8 @@ export function startSession({ config, run, lane }) {
     .map(([hostId, name]) => [hostId, `f3-${run.runId}-${name}`]));
   const desktopsSaw = latch();
   const shared = {
-    relayOrigin: origin, phoneOrigin: origin, phoneUrl: `${origin}/`,
-    decisionTitle: 'f3decision', pushTitle: 'f3push', upstreamTitle: 'f3upstream',
+    relayOrigin: origin, phoneUrl: `${origin}/`,
+    decisionTitle: 'f3decision', upstreamTitle: 'f3upstream',
     ownerEmail: config.ownerEmail,
     machineToken: (hostId) => tokens.get(hostId),
     desktops: {}, cross: [], observed: {},
@@ -167,8 +167,8 @@ export function startSession({ config, run, lane }) {
   shared.spawnPanes = async () => {
     const s = session();
     const panes = {};
-    for (const mode of ['decision', 'held', 'upstream']) {
-      const reply = await s.call(`spawn-${mode}`, [{ type: 'spawn', clientRequestId: randomUUID(), workspaceId: 'f3', worktree: null, cwd: s.setup.repo ?? s.setup.worktree, cols: 120, rows: 32, shell: s.wrappers.wrappers[mode].shell }]);
+    for (const mode of ['decision', 'upstream']) {
+      const reply = await s.call(`spawn-${mode}`, [{ type: 'spawn', clientRequestId: randomUUID(), workspaceId: 'f3', worktree: null, cwd: s.wrappers.wrappers[mode].cwd, cols: 120, rows: 32, shell: s.wrappers.wrappers[mode].shell }]);
       if (reply?.type !== 'spawnOk') throw new StepFailed('FIXTURE_PANES', `spawn ${mode}: ${JSON.stringify(reply)}`);
       panes[mode] = reply.sessionId;
       if (s.wrappers.wrappers[mode].shell.toLowerCase().endsWith('.cmd')) {
@@ -210,21 +210,10 @@ export function startSession({ config, run, lane }) {
   shared.phoneAnswersDone = answered.promise;
   shared.phoneAnswersSettled = () => answered.open();
   const typeInto = (mode, text) => session().call(`write-${mode}`, [{ type: 'write', sessionId: shared.panes[mode], data: Buffer.from(`${text}\r`).toString('base64') }]);
-  shared.releaseHeldDecision = () => typeInto('held', 'F3-DRAW');
   // The report comes from the upstream pane (it ignores other input and never goes idle, so the
   // goal it is bound to for D4 is never typed into as an answer nor assessed complete).
   shared.reportPane = () => shared.panes.upstream;
   shared.sendLongReport = (token) => typeInto('upstream', `F3-REPORT:${token}`);
-  // The session daemon's own push store: the subscription the iPhone's web app registered, read
-  // before the push and again after it was delivered (a gone endpoint is dropped by push.rs).
-  shared.pushSubscriptions = async () => {
-    const s = session();
-    const dir = remotePath(host, s.setup.profile, 'data', 'remote');
-    const listed = await s.helper.call('list-files', { profile: s.setup.profile, dir });
-    if (!listed.some((f) => f.name === 'push-subscriptions.json')) return [];
-    const file = await s.helper.call('read-b64', { profile: s.setup.profile, path: remotePath(host, dir, 'push-subscriptions.json') });
-    return JSON.parse(Buffer.from(file.base64, 'base64').toString('utf8')).subscriptions ?? [];
-  };
   shared.servedCandidate = async () => {
     const who = await helper.call('identity', { checkout: host.worktree });
     return { ...who.candidate, stamp: setup?.candidate ?? null, servedBy: host.hostId, uiDist: host.uiDist };
