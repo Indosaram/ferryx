@@ -138,6 +138,7 @@ export function VaultApprovalCard({
 
   if (!current) return null;
 
+  const requester = describeRequester(current.principal, machines);
   const purpose = current.kind.kind === "lease" ? current.kind.purpose : null;
   const isInterpreter = purpose?.kind === "exec" && purpose.interpreter;
   const canApprove = !busy && (!isInterpreter || interpreterApproved);
@@ -173,7 +174,7 @@ export function VaultApprovalCard({
         <ShieldQuestion className="mt-0.5 size-4 shrink-0 text-primary" aria-hidden />
         <div className="min-w-0 flex-1">
           <p id="vault-approval-title" className="break-words text-[13px] font-medium" data-testid="vault-approval-title">
-            {describeRequest(current, items, machines)}
+            {describeRequest(current, items, requester)}
           </p>
           <p id="vault-approval-purpose" className="mt-1 text-[11px] text-muted-foreground" data-testid="vault-approval-purpose">
             {current.kind.kind === "need"
@@ -186,9 +187,11 @@ export function VaultApprovalCard({
             </p>
           ) : null}
 
-          <dl className="mt-2 text-[11px]">
-            <Detail label="From" value={current.principal} testId="vault-approval-principal" />
-          </dl>
+          {requester === current.principal ? null : (
+            <dl className="mt-2 text-[11px]">
+              <Detail label="From" value={current.principal} testId="vault-approval-principal" />
+            </dl>
+          )}
           {purpose?.kind === "exec" ? <ExecDetails purpose={purpose} /> : null}
           {purpose?.kind === "http" ? <HttpDetails purpose={purpose} /> : null}
 
@@ -202,16 +205,16 @@ export function VaultApprovalCard({
                 This program is an interpreter or shell, so the value it receives can be used beyond the one command.
               </p>
               {approveBlocker ? null : (
-              <label className="mt-1.5 flex items-start gap-2 font-normal">
-                <input
-                  type="checkbox"
-                  checked={interpreterApproved}
-                  onChange={(event) => setInterpreterApproved(event.target.checked)}
-                  data-testid="vault-interpreter-confirm"
-                  className="mt-0.5"
-                />
-                <span>Allow interpreter execution for this request</span>
-              </label>
+                <label className="mt-1.5 flex items-start gap-2 font-normal">
+                  <input
+                    type="checkbox"
+                    checked={interpreterApproved}
+                    onChange={(event) => setInterpreterApproved(event.target.checked)}
+                    data-testid="vault-interpreter-confirm"
+                    className="mt-0.5"
+                  />
+                  <span>Allow interpreter execution for this request</span>
+                </label>
               )}
             </div>
           ) : null}
@@ -409,9 +412,8 @@ function Detail({ label, value, testId }: { label: string; value: string; testId
   );
 }
 
-function describeRequest(approval: VaultApproval, items: VaultItemName[], machines: VaultMachineNames): string {
+function describeRequest(approval: VaultApproval, items: VaultItemName[], requester: string): string {
   const { kind } = approval;
-  const requester = describeRequester(approval.principal, machines);
   switch (kind.kind) {
     case "register_agent":
       return `${requester} asks to register as ${kind.name}`;

@@ -37,6 +37,8 @@ mockIPC((cmd, args) => {
       return { ready: true };
     case "cmd_vault_owner_op":
       return qaVaultOwnerOp((args as { op: { method: string } }).op, approval, params.get("vault") === "empty");
+    case "cmd_remote_devices":
+      return [{ id: "build-linux", name: "Build server" }];
     case "vault_approver_create":
       return { id: "phone-1", publicKey: "qa" };
     case "get_terminal_settings":
