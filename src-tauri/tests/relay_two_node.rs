@@ -16,12 +16,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use ferryx_lib::account::billing::entitlement::{FREE_HOSTS, GRACE_SECS};
-use ferryx_lib::account::enroll_client::{AccountEnrollmentRecord, ACCOUNT_ENROLLMENT_FILE};
-use ferryx_lib::account::store::{
+use ferryx_account::billing::entitlement::{FREE_HOSTS, GRACE_SECS};
+use ferryx_account::store::{
     now_secs, token_hash, AccountStore, BillingStateRecord, MachineRecord, SessionRecord,
     UserRecord,
 };
+use ferryx_lib::account::enroll_client::{AccountEnrollmentRecord, ACCOUNT_ENROLLMENT_FILE};
 use ferryx_lib::remote::attach_identity::{
     generate_attach_identity, load_or_generate_canonical_attach_identity,
 };
@@ -50,7 +50,7 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest as _, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use clients::{Desktop, Gateway, Live, MachineKey, Numbers, Phone, DATA};
-use suite::{answer, evidence, free_port, http, until, Control, Process, DIAL, RELAY, WAIT};
+use suite::{answer, evidence, free_port, http, relay_bin, until, Control, Process, DIAL, WAIT};
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -381,7 +381,7 @@ impl World {
             };
             store.sessions.insert(token_hash(LOGIN), session);
         });
-        let control = Control::start(Path::new(RELAY), dir.path()).await;
+        let control = Control::start(&relay_bin(), dir.path()).await;
         let node1 = Node::start(&control, "node-1").await;
         let node2 = Node::start(&control, "node-2").await;
         let m0 = Machine::start("m0", dir.path(), &control).await;

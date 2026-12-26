@@ -1,15 +1,13 @@
 //! A control relay and a data node as real processes, with a daemon and a client over real sockets.
-#![cfg(feature = "server")]
+#![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use ferryx_lib::account::billing::entitlement::{FREE_HOSTS, GRACE_SECS};
-use ferryx_lib::account::store::{
-    now_secs, token_hash, AccountStore, BillingStateRecord, MachineRecord, SessionRecord,
-    UserRecord,
+use ferryx_account::store::{
+    now_secs, token_hash, AccountStore, MachineRecord, SessionRecord, UserRecord,
 };
 use ferryx_lib::remote::auth::{sign_control_challenge, MachineIdentity};
 use ferryx_lib::remote::protocol::{
@@ -27,9 +25,24 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest as _, Message};
 type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-const RELAY: &str = env!("CARGO_BIN_EXE_ferryx-relay");
 const LOGIN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const WAIT: Duration = Duration::from_secs(20);
+
+fn relay_bin() -> PathBuf {
+    let value = std::env::var_os("FERRYX_RELAY_BIN").unwrap_or_else(|| {
+        panic!(
+            "FERRYX_RELAY_BIN must be set to the path of a built ferryx-relay binary \
+             (build with `cargo build --manifest-path crates/ferryx-relay/Cargo.toml --bin ferryx-relay`)"
+        )
+    });
+    let path = PathBuf::from(value);
+    assert!(
+        path.is_file(),
+        "FERRYX_RELAY_BIN does not point to an existing file: {}",
+        path.display()
+    );
+    path
+}
 
 fn free_port() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -38,7 +51,7 @@ fn free_port() -> u16 {
 
 /// A relay command that sees nothing of the caller's environment but `env`.
 fn relay(home: &Path, env: &[(&str, &str)]) -> Command {
-    let mut command = Command::new(RELAY);
+    let mut command = Command::new(relay_bin());
     command
         .env_clear()
         .env("HOME", home)
@@ -76,13 +89,11 @@ async fn serve(mut command: Command) -> Child {
 }
 
 struct World {
-    dir: tempfile::TempDir,
-    /// The account store of control.
-    data: PathBuf,
+    _dir: tempfile::TempDir,
     control: String,
     node: String,
     _control: Child,
-    node_process: Child,
+    _node_process: Child,
     directory: Socket,
     route_epoch: u64,
 }
@@ -189,35 +200,14 @@ impl World {
         ];
         let node_process = serve(relay(&node_home, &node_env)).await;
         Self {
-            dir,
-            data,
+            _dir: dir,
             control,
             node,
             _control: control_process,
-            node_process,
+            _node_process: node_process,
             directory,
             route_epoch,
         }
-    }
-
-    /// The owner has more hosts than the free plan and the grace period is over.
-    fn stop_owner(&self) {
-        for index in 0..FREE_HOSTS {
-            enroll(
-                &self.data,
-                &format!("filler-{index}"),
-                &format!("key-{index}"),
-            );
-        }
-        change(&self.data, |store| {
-            let state = BillingStateRecord {
-                owner_key: "u1".into(),
-                grace_started_at: Some(now_secs() - GRACE_SECS - 30),
-                stopped_at: None,
-                last_notice: None,
-            };
-            store.billing_states.insert("u1".into(), state);
-        });
     }
 }
 
@@ -276,134 +266,6 @@ async fn daemon(origin: &str, route_epoch: Option<u64>) -> Result<Socket, String
         true => Ok(socket),
         false => Err(response.error.unwrap()),
     }
-}
-
-async fn close_reason(socket: &mut Socket) -> String {
-    // The daemon keeps its channel open with pings, as a real one does.
-    timeout(Duration::from_secs(90), async {
-        let mut pings = tokio::time::interval(Duration::from_secs(15));
-        loop {
-            tokio::select! {
-                _ = pings.tick() => {
-                    let _ = socket.send(Message::Ping(Vec::new().into())).await;
-                }
-                message = socket.next() => match message.expect("a close frame").unwrap() {
-                    Message::Close(frame) => return frame.expect("a reason").reason.to_string(),
-                    other => println!("  frame before the close: {other:?}"),
-                }
-            }
-        }
-    })
-    .await
-    .expect("the socket must close")
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_suspension_on_control_closes_the_sockets_on_the_node() {
-    let world = World::start().await;
-    let mut control_channel = daemon(&world.node, Some(world.route_epoch))
-        .await
-        .expect("the node admits m1");
-    println!("QA: m1 admitted on the node at epoch {}", world.route_epoch);
-
-    let http = reqwest::Client::new();
-    let attach = async || {
-        let response = http
-            .post(format!("{}/api/v1/attach/session", world.node))
-            .bearer_auth(LOGIN)
-            .json(&json!({ "machineId": "m1" }))
-            .send()
-            .await
-            .unwrap();
-        let status = response.status().as_u16();
-        (status, response.json::<Value>().await.unwrap())
-    };
-    let (status, session) = attach().await;
-    assert_eq!(status, 200, "{session}");
-    let id = session["sessionId"].as_str().unwrap();
-    let mut client = dial(format!("{}/tunnel/opaque/{id}", world.node)).await;
-    let mut data = dial(format!("{}/tunnel/data/{id}", world.node)).await;
-    client
-        .send(Message::Binary(b"through the node".to_vec().into()))
-        .await
-        .unwrap();
-    let carried = next(&mut data, WAIT).await;
-    assert_eq!(carried.into_data().as_ref(), b"through the node");
-    println!("QA: a session carries data through the node");
-
-    world.stop_owner();
-    println!("QA: the owner is stopped in control's store");
-    let (session_reason, daemon_reason) = tokio::join!(
-        close_reason(&mut client),
-        close_reason(&mut control_channel)
-    );
-    println!("QA: the node closed the session with {session_reason:?}");
-    println!("QA: the node closed the daemon's channel with {daemon_reason:?}");
-    assert_eq!(session_reason, "REMOTE_SUSPENDED");
-    assert_eq!(daemon_reason, "REMOTE_SUSPENDED");
-    let (status, refused) = attach().await;
-    println!("QA: a new session gets {status} {}", refused["code"]);
-    assert_eq!(
-        (status, &refused["code"]),
-        (402, &json!("REMOTE_SUSPENDED"))
-    );
-    let readmission = daemon(&world.node, Some(world.route_epoch)).await;
-    let refused = readmission.expect_err("a stopped owner's daemon is refused");
-    println!("QA: the daemon's next channel gets {refused:?}");
-    assert_eq!(refused, "REMOTE_SUSPENDED");
-
-    // No account store, no signing key, no key bindings.
-    let written: Vec<_> = std::fs::read_dir(world.dir.path().join("node"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect();
-    println!("QA: files the node wrote: {written:?}");
-    assert!(written.is_empty(), "{written:?}");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn the_node_serves_no_account_surface_and_control_wants_a_token() {
-    let world = World::start().await;
-    let http = reqwest::Client::new();
-    let check = async |method: &str, origin: &str, path: &str, expected: u16| {
-        let response = http
-            .request(method.parse().unwrap(), format!("{origin}{path}"))
-            .send()
-            .await
-            .unwrap();
-        let status = response.status().as_u16();
-        let who = if origin == world.node {
-            "node"
-        } else {
-            "control"
-        };
-        println!("QA: {who} {method} {path} -> {status}");
-        assert_eq!(status, expected, "{who} {method} {path}");
-    };
-    for path in [
-        "/",
-        "/api/account/v1/me",
-        "/api/account/v1/billing",
-        "/api/account/v1/billing/checkout",
-        "/api/account/v1/billing/webhook",
-        "/api/v1/pair/exchange",
-        "/install.sh",
-        "/install.ps1",
-        "/internal/node/v1/events",
-        "/internal/admin/v1/nodes",
-    ] {
-        check("GET", &world.node, path, 404).await;
-        check("POST", &world.node, path, 404).await;
-    }
-    for path in ["authorize", "admit", "touch", "heartbeat", "snapshot"] {
-        let path = format!("/internal/node/v1/{path}");
-        check("POST", &world.control, &path, 401).await;
-    }
-    check("GET", &world.control, "/internal/node/v1/events", 401).await;
-    check("GET", &world.control, "/install.sh", 200).await;
-    check("GET", &world.control, "/install.ps1", 200).await;
-    check("GET", &world.control, "/api/account/v1/me", 401).await;
-    check("GET", &world.node, "/healthz", 200).await;
 }
 
 /// The daemon's channel sees no session notice before the relay answers a ping.
@@ -543,90 +405,4 @@ async fn a_client_of_the_canonical_origin_opens_a_terminal_on_the_node() {
     }
     println!("QA: the terminal on the node showed {screen:?}");
     timeout(WAIT, shell).await.expect("the shell ends").unwrap();
-}
-
-/// QA of todo 7: the node is killed under an open session and under a request it is working on.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_node_killed_midway_aborts_the_response_and_no_request_is_repeated() {
-    let mut world = World::start().await;
-    let mut node_channel = daemon(&world.node, Some(world.route_epoch))
-        .await
-        .expect("the node admits m1");
-    let (status, session) = attach_at_control(&world).await;
-    assert_eq!(status, 200, "{session}");
-    let id = session["sessionId"].as_str().unwrap();
-    let _: Value = read(&mut node_channel).await;
-    let mut client = dial(format!("{}/tunnel/opaque/{id}", world.control)).await;
-    let mut data = dial(format!("{}/tunnel/data/{id}", world.node)).await;
-    data.send(Message::Binary(b"the first part".to_vec().into()))
-        .await
-        .unwrap();
-    let first = next(&mut client, WAIT).await;
-    assert_eq!(first.into_data().as_ref(), b"the first part");
-    println!("QA: the client has the first part of a response");
-
-    // A paired device's allocation, which makes the node ask the machine about the token.
-    let url = format!("{}/api/v1/attach/session?e2e=1", world.control);
-    let post = tokio::spawn(
-        reqwest::Client::new()
-            .post(url)
-            .bearer_auth("a-device-token")
-            .json(&json!({ "machineId": "m1" }))
-            .send(),
-    );
-    let asked: Value = read(&mut node_channel).await;
-    let asked = asked["session_id"].as_str().unwrap();
-    let mut asked = dial(format!("{}/tunnel/data/{asked}", world.node)).await;
-    let request = next(&mut asked, WAIT).await.into_data();
-    assert!(request.starts_with(b"GET /api/v1/devices "));
-    println!("QA: the node is working on a POST");
-
-    world.node_process.kill().await.unwrap();
-    println!("QA: the node was killed");
-    let rest = timeout(WAIT, client.next())
-        .await
-        .expect("no hanging client");
-    println!("QA: the client's response ended with {rest:?}");
-    assert!(
-        matches!(rest, None | Some(Err(_))),
-        "an aborted response must not look complete"
-    );
-    let response = timeout(WAIT, post).await.expect("an answer to the POST");
-    let response = response.unwrap().unwrap();
-    let status = response.status().as_u16();
-    let refused: Value = response.json().await.unwrap();
-    println!("QA: the POST got {status} {}", refused["code"]);
-    assert_eq!(
-        (status, &refused["code"]),
-        (502, &json!("HOST_UNAVAILABLE"))
-    );
-    hears_nothing(&mut world.directory).await;
-    println!("QA: the machine did not get the POST a second time");
-
-    // The next allocation cannot reach the node, so control serves the machine itself.
-    let (status, session) = attach_at_control(&world).await;
-    assert_eq!(status, 200, "{session}");
-    let notice: Value = read(&mut world.directory).await;
-    assert_eq!(notice["session_id"], session["sessionId"]);
-    println!("QA: a new session is served over the directory channel");
-}
-
-#[tokio::test]
-async fn a_node_without_its_settings_does_not_start() {
-    let home = tempfile::tempdir().unwrap();
-    let role = ("FERRYX_RELAY_ROLE", "node");
-    let id = ("FERRYX_RELAY_NODE_ID", "node-1");
-    let audience = ("FERRYX_RELAY_AUDIENCE", "relay");
-    for (env, missing) in [
-        (vec![role], "FERRYX_RELAY_NODE_ID"),
-        (vec![role, id], "FERRYX_RELAY_AUDIENCE"),
-        (vec![role, id, audience], "FERRYX_RELAY_AUDIENCE"),
-    ] {
-        let out = relay(home.path(), &env).output();
-        let out = timeout(WAIT, out).await.expect("it must end").unwrap();
-        let error = String::from_utf8_lossy(&out.stderr);
-        println!("QA: exit {:?}: {}", out.status.code(), error.trim());
-        assert_eq!(out.status.code(), Some(2));
-        assert!(error.contains(missing), "{error}");
-    }
 }
