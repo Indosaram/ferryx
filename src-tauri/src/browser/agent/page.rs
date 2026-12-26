@@ -552,13 +552,7 @@ pub async fn native_input<R: tauri::Runtime>(
     Ok("trusted")
 }
 
-/// One resolved end of a drag: an observed element (with the fingerprint its observe recorded,
-/// a frame-qualified ref included) or a viewport point in CSS pixels.
-#[derive(Debug, Clone, PartialEq)]
-pub enum DragEnd {
-    Element { reference: String, expect: String },
-    Point { x: f64, y: f64 },
-}
+pub use super::runtime::DragEnd;
 
 /// The typed refusal of a tool a system webview tab has no equivalent for.
 fn system_webview_refusal() -> BrowserError {
@@ -625,17 +619,7 @@ pub async fn network_body(
     Err(system_webview_refusal())
 }
 
-/// A device emulation for `browser.viewport.set`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ViewportOverride {
-    pub width: u32,
-    pub height: u32,
-    /// `None` keeps the display's pixel ratio.
-    pub device_scale_factor: Option<f64>,
-    pub mobile: bool,
-    pub touch: bool,
-    pub user_agent: Option<String>,
-}
+pub use super::runtime::ViewportOverride;
 
 /// Emulates a device in a Chromium engine tab. A system webview cannot override its layout
 /// viewport or pixel ratio without resizing the pane, so it is refused.
@@ -1493,5 +1477,72 @@ mod tests {
         .await
         .expect_err("the mock app has no webview");
         assert!(matches!(err, BrowserError::WebviewNotFound(_)), "{err:?}");
+    }
+
+    /// System-webview column: a tab the engine does not serve has no DevTools pipe, so each
+    /// CDP-only row answers the typed `system_webview` refusal on the first poll
+    /// (`now_or_never` - no engine call, no timeout to wait out).
+    #[test]
+    fn a_system_webview_answers_its_gap_rows_with_system_webview_without_waiting() {
+        use futures_util::FutureExt;
+
+        let assert_system_webview_refusal = |result: Result<(), BrowserError>| {
+            let Err(BrowserError::AutomationUnsupported(actual)) = result else {
+                panic!("expected AutomationUnsupported(system_webview), got {result:?}");
+            };
+            assert_eq!(actual, AutomationLimit::SystemWebview);
+            let ipc = IpcError::from(BrowserError::AutomationUnsupported(actual));
+            assert_eq!(ipc.code, crate::ipc::error::IpcErrorCode::Unsupported);
+            assert_eq!(
+                ipc.details,
+                Some(serde_json::json!({ "reason": AutomationLimit::SystemWebview.as_token() }))
+            );
+        };
+
+        let tab = "matrix-system-webview-tab";
+        assert!(!is_engine_tab(tab));
+        let point = |x| DragEnd::Point { x, y: 1.0 };
+
+        assert_eq!(
+            drag(tab, &point(1.0), &point(2.0))
+                .now_or_never()
+                .map(|result| result.map_err(|_| ())),
+            Some(Err(()))
+        );
+        assert_system_webview_refusal(
+            drag(tab, &point(1.0), &point(2.0))
+                .now_or_never()
+                .expect("drag resolves on the first poll"),
+        );
+        let viewport = ViewportOverride {
+            width: 390,
+            height: 844,
+            device_scale_factor: None,
+            mobile: true,
+            touch: true,
+            user_agent: None,
+        };
+        assert_system_webview_refusal(
+            viewport_set(tab, &viewport)
+                .now_or_never()
+                .expect("viewport_set resolves on the first poll"),
+        );
+        assert_system_webview_refusal(
+            viewport_reset(tab)
+                .now_or_never()
+                .expect("viewport_reset resolves on the first poll"),
+        );
+        for result in [
+            network_list(tab, None, false)
+                .now_or_never()
+                .expect("network_list resolves on the first poll")
+                .map(|_| ()),
+            network_body(tab, "r1", None)
+                .now_or_never()
+                .expect("network_body resolves on the first poll")
+                .map(|_| ()),
+        ] {
+            assert_system_webview_refusal(result);
+        }
     }
 }

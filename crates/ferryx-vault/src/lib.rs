@@ -1,15 +1,141 @@
-//! The parts of Ferryx's keyferryx vault that do not depend on the daemon, the paired hosts or the
-//! remote gateway: cloud provider secrets, device sync and join, browser-sync keys, the store lock
-//! and MCP registration. The broker host, owner IPC and remote leases stay in `ferryx`.
+//! Ferryx-hosted keyferryx vault: cloud secrets, device sync, join, MCP registration, broker host,
+//! owner IPC, remote sealed leases, remote-mode vault service, CLI/MCP transports, and the
+//! transport-independent browser-fill proxy core.
+//!
+//! Desktop-only Tauri adapters (`browser_fill_handler`, the `ipc::browser_cli`-backed
+//! `GuiBrowserFillProxy`, and the `#[tauri::command]` wrappers) stay in `ferryx`.
 
+pub mod auto_sync;
+pub mod broker_host;
+pub mod browser_fill_proxy;
 pub mod browser_sync_keys;
+pub mod cli;
 pub mod cloud_run_secret;
 pub mod cloud_secrets;
 pub mod device_sync;
+#[cfg(test)]
+mod device_sync_ipc_tests;
 pub mod joiner;
 pub mod joiner_cli;
 pub mod mcp_register;
+pub mod owner_ipc;
+// Test builds, `test-support` dev builds, and QA builds only. A default/release binary without
+// `vault-scripted-presence` does not compile this module at all, so production builds have no
+// scripted-presence code path.
+#[cfg(any(test, feature = "vault-scripted-presence", feature = "test-support"))]
+pub mod qa_presence;
+pub mod remote_lease;
+pub mod remote_service;
+#[cfg(test)]
+mod remote_service_tests;
 pub mod store_lock;
 mod vault_home;
+pub mod vault_mcp;
 
+pub use broker_host::{
+    session_socket, VaultBrokerError, VaultBrokerErrorCode, VaultBrokerHost, VaultBrokerSlot,
+    VaultBrokerStatus, BROKER_ACQUIRE_TIMEOUT, PENDING_REVOCATIONS_FILE, VAULT_AGENT_PORT_FILE,
+    VAULT_AGENT_SOCKET_FILE, VAULT_AGENT_TOKEN_FILE, VAULT_BROKER_CAPABILITY,
+};
+pub use device_sync::VAULT_SYNC_CAPABILITY;
+pub use joiner::{HostJoinReply, JoinError, JoinOutcome};
+pub use remote_lease::VAULT_REMOTE_LEASE_CAPABILITY;
 pub use vault_home::vault_home;
+
+/// The presence boundary a broker generation must use.
+///
+/// Production builds get the OS boundary and cannot ask for anything else: the scripted branch is
+/// compiled only under `vault-scripted-presence` (alias `qa-scripted-presence`), `test-support`,
+/// or test builds, so a default/release binary has no way to reach a scripted approval.
+#[must_use]
+pub fn broker_presence() -> std::sync::Arc<dyn keyferryx_core::presence::Presence> {
+    #[cfg(any(test, feature = "vault-scripted-presence", feature = "test-support"))]
+    {
+        match qa_presence::presence_from_env() {
+            Ok(presence) => presence,
+            // A QA build configured with a broken script must deny visibly rather than fall back to
+            // the OS prompt: an operator would then approve a run whose script never took effect.
+            Err(error) => {
+                tracing::error!(%error, "QA presence script is unusable; refusing every decision");
+                std::sync::Arc::new(qa_presence::RefusedPresence::new(error.to_string()))
+            }
+        }
+    }
+    #[cfg(not(any(test, feature = "vault-scripted-presence", feature = "test-support")))]
+    {
+        std::sync::Arc::new(keyferryx_core::presence::OsPresence)
+    }
+}
+
+/// Escapes the one separator the principal encoding uses, so a workspace id or pane id that
+/// contains `:` or `%` cannot forge a different identity.
+fn escape_principal_segment(segment: &str) -> String {
+    if !segment.contains([':', '%']) {
+        return segment.to_owned();
+    }
+    let mut escaped = String::with_capacity(segment.len() + 8);
+    for character in segment.chars() {
+        match character {
+            '%' => escaped.push_str("%25"),
+            ':' => escaped.push_str("%3A"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+/// Principal bound to one Ferryx pane.
+///
+/// The encoding is injective: distinct `(workspace, session)` pairs never share a principal, so
+/// revoking one pane's capability can never retire another's. A missing or blank workspace id is
+/// the empty leading segment (`ferryx:<session>` has an empty one), which no real workspace id can
+/// produce because those are non-blank, and both segments escape `:` and `%`.
+#[must_use]
+pub fn session_principal(workspace_id: Option<&str>, session_id: &str) -> String {
+    let workspace = workspace_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(escape_principal_segment)
+        .unwrap_or_default();
+    format!(
+        "ferryx:{workspace}:{}",
+        escape_principal_segment(session_id.trim())
+    )
+}
+
+#[cfg(test)]
+mod principal_tests {
+    use super::session_principal;
+
+    #[test]
+    fn principal_keeps_the_documented_shape_for_real_ids() {
+        assert_eq!(
+            session_principal(Some("ws-1"), "session-1"),
+            "ferryx:ws-1:session-1"
+        );
+    }
+
+    #[test]
+    fn distinct_panes_never_share_a_principal() {
+        // The separator is not free to collide: `a:b`+`c` used to encode exactly like `a`+`b:c`,
+        // so closing one pane revoked the other's capability.
+        assert_ne!(
+            session_principal(Some("a:b"), "c"),
+            session_principal(Some("a"), "b:c")
+        );
+        // An absent workspace is an empty segment, not the literal name `default`, so an
+        // unmanaged pane can never collide with a workspace actually called `default`.
+        assert_ne!(
+            session_principal(None, "s"),
+            session_principal(Some("default"), "s")
+        );
+        assert_eq!(session_principal(None, "s"), "ferryx::s");
+        assert_eq!(session_principal(Some("   "), "s"), "ferryx::s");
+        // The escape itself is escaped, so an encoded separator cannot be forged either.
+        assert_ne!(
+            session_principal(Some("w%3A"), "s"),
+            session_principal(Some("w"), "s")
+        );
+        assert_eq!(session_principal(Some("w%3A"), "s"), "ferryx:w%253A:s");
+    }
+}

@@ -3,24 +3,42 @@ name = "ferryx-vault"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
-description = "Cloud secrets, device sync, join and MCP registration on the Ferryx vault"
+description = "Cloud secrets, device sync, join, broker host, owner IPC, remote leases and CLI/MCP on the Ferryx vault"
 license = "MIT"
 publish = false
 
 [features]
 default = []
-# Device fixtures for `ferryx`'s owner-IPC sync tests; enabled only as a dev-dependency.
-test-support = ["dep:tempfile"]
+# QA-only presence script for the in-process broker. Never enabled in a default or release build.
+vault-scripted-presence = ["keyferryx-core/scripted-presence"]
+qa-scripted-presence = ["vault-scripted-presence"]
+# Device fixtures and broker/lease test hooks for `ferryx`'s vault/daemon tests; enabled only as a dev-dependency.
+test-support = [
+    "dep:bytes",
+    "dep:futures-util",
+    "dep:tempfile",
+    "keyferryx-core/scripted-presence",
+]
 
 [dependencies]
 # Same versions, revision and features src-tauri already resolves.
 age = { version = "0.11", default-features = false, features = ["armor", "cli-common", "plugin"] }
+async-trait = "0.1"
 base64 = "0.23"
+bytes = { version = "1.12", optional = true }
 dirs = "6"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+ferryx-browser = { path = "../ferryx-browser" }
+ferryx-daemon-client = { path = "../ferryx-daemon-client" }
 ferryx-foundation = { path = "../ferryx-foundation" }
+ferryx-paired-host-runtime = { path = "../ferryx-paired-host-runtime" }
+ferryx-remote-core = { path = "../ferryx-remote-core" }
+futures-util = { version = "0.3", optional = true }
+hmac = "=0.12.1"
+keyferryx = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74" }
 keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74" }
 rand = "0.8"
+regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
@@ -28,10 +46,10 @@ sha2 = "0.10"
 tempfile = { version = "3.17", optional = true }
 thiserror = "2.0"
 time = { version = "0.3", features = ["formatting", "parsing"] }
-tokio = { version = "1.53", features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio = { version = "1.53", features = ["full"] }
 toml = "0.9"
 tracing = "0.1"
-uuid = { version = "1.26", features = ["v4"] }
+uuid = { version = "1.26", features = ["v4", "serde"] }
 zeroize = { version = "1.9", features = ["zeroize_derive"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -40,7 +58,18 @@ libc = "0.2"
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3.7.0"
 
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
+bytes = "1.12"
+futures-util = "0.3"
 keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74", features = ["scripted-presence"] }
 tempfile = "3.17"
 tokio = { version = "1.53", features = ["rt-multi-thread", "test-util"] }

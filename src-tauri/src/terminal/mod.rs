@@ -1,21 +1,20 @@
-//! The backend's terminal layer. The local core lives in `ferryx-terminal`; this module keeps the
-//! service, the paired and remote adapters and the agent startup policy, and connects them to it.
+//! The backend's terminal layer. The local core lives in `ferryx-terminal` and the runtime layer
+//! lives in `ferryx-terminal-runtime`; this module connects `TerminalService` to the daemon's
+//! keeper/legacy-route bridges, keeps the orphan-rule trait impls and QA liveness harness, and
+//! re-exports the complete `terminal::*` surface.
 
-pub(crate) mod continue_startup;
-pub mod launch_startup;
-pub mod manual_ssh;
-pub mod paired_daemon;
-pub mod paired_runtime;
+pub(crate) mod daemon_bridge;
 #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
 pub(crate) mod qa_liveness;
 #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
 pub use qa_liveness::run_exact_pid_probe;
-pub mod remote;
-#[cfg(test)]
-mod remote_runtime_tests;
 pub mod remote_status_key;
-pub(crate) mod resume_cwd;
 pub mod service;
+
+pub(crate) use ferryx_terminal_runtime::{continue_startup, resume_cwd};
+pub use ferryx_terminal_runtime::{
+    launch_startup, manual_ssh, paired_daemon, paired_runtime, remote,
+};
 
 #[cfg(windows)]
 pub use ferryx_terminal::install_ownership_verifier;
@@ -57,10 +56,4 @@ impl pty::AgentIntegrationSetting for crate::daemon::agent_extension::AgentInteg
 }
 
 #[cfg(test)]
-mod foreground_tests;
-#[cfg(test)]
-mod program_status_ingest_tests;
-#[cfg(test)]
 mod screen_mirror_grid_tests;
-#[cfg(test)]
-mod tests;

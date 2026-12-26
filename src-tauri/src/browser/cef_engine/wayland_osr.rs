@@ -492,6 +492,7 @@ fn spawn_dispatcher(display: usize, queue: usize) {
 /// Whether this session can show off-screen Chromium tabs in `window`: a native Wayland window
 /// on a compositor with every global this needs. Binds them on first use.
 pub fn support<R: tauri::Runtime>(window: &tauri::Window<R>) -> Result<(), OffscreenUnavailable> {
+    super::ensure_wayland_osr_hooks();
     if std::env::var_os(DISABLE_ENV).is_some_and(|value| value == "1") {
         return Err(OffscreenUnavailable::DisabledByEnv);
     }
@@ -685,6 +686,7 @@ pub fn attach<R: tauri::Runtime>(
     browser_id: &str,
     window: &tauri::Window<R>,
 ) -> Result<bool, OffscreenUnavailable> {
+    super::ensure_wayland_osr_hooks();
     let (display, parent) =
         wayland_handles(window).ok_or(OffscreenUnavailable::NoWaylandSurface)?;
     let mut state = STATE.lock();

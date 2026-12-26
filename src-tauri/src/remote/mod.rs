@@ -10,12 +10,10 @@ pub use ferryx_foundation::attach_identity;
 pub mod attach_router;
 pub use ferryx_remote_core::auth;
 pub mod backend;
-pub mod browser_admission;
-pub mod browser_backend;
+pub use ferryx_browser_host::remote::{browser_admission, browser_backend, browser_ws};
 pub mod browser_command_service;
 pub use ferryx_browser::remote::browser_protocol;
 pub use ferryx_remote_core::browser_security;
-pub mod browser_ws;
 pub mod cloud_socket;
 pub use ferryx_remote_core::companion_state;
 pub mod dag_api;
@@ -155,6 +153,9 @@ mod machine_dag_paired_tests;
 #[cfg(all(test, unix))]
 #[path = "cloud_socket_forward_tests.rs"]
 mod cloud_socket_forward_tests;
+
+#[cfg(test)]
+mod browser_backend_gateway_tests;
 
 #[cfg(test)]
 mod browser_protocol_tests;

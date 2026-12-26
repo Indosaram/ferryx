@@ -11,30 +11,30 @@
 
 #[cfg(feature = "desktop")]
 pub mod attach;
-pub mod authority;
+pub use ferryx_browser_host::browser::agent::authority;
 use ferryx_browser::browser::agent::catalog;
 #[cfg(all(
     feature = "desktop",
     any(target_os = "windows", target_os = "macos", target_os = "linux")
 ))]
-pub mod cdp;
+pub use ferryx_browser_host::browser::agent::cdp;
 #[cfg(all(
     feature = "desktop",
     any(target_os = "windows", target_os = "macos", target_os = "linux")
 ))]
-pub mod cdp_automation;
+pub use ferryx_browser_host::browser::agent::cdp_automation;
 #[cfg(all(
     feature = "desktop",
     any(target_os = "windows", target_os = "macos", target_os = "linux")
 ))]
-pub mod cef_backend;
-pub mod client;
+pub use ferryx_browser_host::browser::agent::cef_backend;
+pub use ferryx_browser_host::browser::agent::client;
 #[cfg(all(
     test,
     feature = "desktop",
     any(target_os = "windows", target_os = "macos", target_os = "linux")
 ))]
-mod fake_cdp;
+pub(crate) use ferryx_browser_host::browser::agent::fake_cdp;
 pub use ferryx_browser::browser::agent::grants;
 pub use ferryx_browser::browser::agent::limits;
 pub mod mcp;
@@ -43,12 +43,13 @@ pub mod mcp_registration;
 pub use ferryx_browser::browser::agent::observe;
 #[cfg(feature = "desktop")]
 pub mod page;
-pub mod pipe;
+pub use ferryx_browser_host::browser::agent::pipe;
 pub(crate) mod platform;
-mod policy;
+pub use ferryx_browser_host::browser::agent::policy;
 use ferryx_browser::browser::agent::protocol;
 pub use ferryx_browser::browser::agent::redact;
-pub mod repl;
+pub use ferryx_browser_host::browser::agent::repl;
+pub use ferryx_browser_host::browser::agent::runtime;
 #[cfg(feature = "desktop")]
 pub mod service;
 #[cfg(feature = "desktop")]

@@ -14,11 +14,11 @@ pub mod codec_fallback;
 pub use ferryx_browser::browser::cookies;
 pub mod data_paths;
 #[cfg(feature = "desktop")]
-pub mod default_browser;
+pub use ferryx_browser_host::browser::default_browser;
 pub mod download;
 pub use ferryx_browser::browser::engine_install;
 pub use ferryx_browser::browser::extensions;
-pub mod find;
+pub use ferryx_browser_host::browser::find;
 pub mod gestures;
 pub use ferryx_browser::browser::guest;
 pub mod hard_reload;
@@ -36,14 +36,12 @@ pub use ferryx_browser::browser::model;
     any(target_os = "windows", target_os = "macos", target_os = "linux")
 ))]
 pub use ferryx_browser::browser::pick_hover;
-pub mod picker;
+pub use ferryx_browser_host::browser::picker;
 pub use ferryx_browser::browser::popup;
 pub use ferryx_browser::browser::remote_bridge_protocol;
 pub use ferryx_browser::browser::remote_driver;
 pub use ferryx_browser::browser::remote_input;
-pub mod remote_service;
-#[cfg(test)]
-mod remote_service_tests;
+pub use ferryx_browser_host::browser::remote_service;
 #[cfg(feature = "desktop")]
 pub mod screenshot;
 pub mod security;
@@ -54,12 +52,12 @@ pub mod snapshot_source;
 mod snapshot_source_tests;
 pub use ferryx_browser::browser::state_cookies;
 // End-to-end encrypted sync of bookmarks, history, open tabs and settings.
-pub mod sync;
+pub use ferryx_browser_host::browser::sync;
 // Downloads, print, find, zoom, file chooser and page notifications (both engines).
-pub mod system;
+pub use ferryx_browser_host::browser::system;
 #[cfg(all(test, feature = "desktop"))]
 pub mod tests;
-pub mod vault;
+pub use ferryx_browser_host::browser::vault;
 pub mod webview2_host;
 #[cfg(feature = "desktop")]
 pub mod webview_download;
