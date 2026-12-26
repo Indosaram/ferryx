@@ -23,8 +23,8 @@
 //! and a provisional holder may turn out to be a standby, so an edit there would fork from the
 //! holder's copy. [`merge_database`] applies that rule both ways: a
 //! standby merges every checkpoint it pulls from the holder ([`merge_checkpoint`]), and a
-//! promotion that imports the holder's checkpoint puts this machine's run state back from the
-//! database the import replaced ([`settle_opened`]). Definitions are ordered by `defined_at`
+//! promotion that imports the holder's checkpoint takes this machine's run state along from the
+//! database the import replaces ([`settle_opened`]). Definitions are ordered by `defined_at`
 //! (owner writes only; `updated_at` also moves on every run), the owner's enabled setting by
 //! `enabled_at`, and a deletion
 //! (`cron_job_tombstones`) wins over a copy defined no later than it.
@@ -364,10 +364,10 @@ pub async fn record_import_source(
     Ok(())
 }
 
-/// What the daemon does once it opened (and migrated) its hub database. When an import
-/// replaced the database, `previous` is the replaced file: this machine's run state, its own
-/// jobs the holder does not know yet, its deletions and a newer stop or resume are put back from it
-/// ([`merge_database`] with the replaced database as the run-state authority). Unpinned rows
+/// What a staged import gets before it becomes this machine's hub database, once its copy `pool`
+/// is opened and migrated. `previous` is the database it replaces: this machine's run state, its
+/// own jobs the holder does not know yet, its deletions and a newer stop or resume are taken from
+/// it ([`merge_database`] with the replaced database as the run-state authority). Unpinned rows
 /// stay unpinned: only the lease settles them.
 pub async fn settle_opened(
     pool: &SqlitePool,

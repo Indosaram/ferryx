@@ -33,11 +33,13 @@ pub const JOURNAL_SIZE_LIMIT_BYTES: i64 = 32 * 1024 * 1024;
 /// runs on Linux). The lock also keeps two openers from migrating at once.
 pub async fn connect(path: &Path) -> Result<SqlitePool> {
     let db_path = path.to_owned();
-    let _open_lock = crate::running_bot::spawn_blocking(move || lock_open(&db_path))
-        .await
-        .map_err(|error| {
-            crate::error::HubError::message(format!("hub database open lock: {error}"))
-        })??;
+    let _open_lock = crate::running_bot::spawn_blocking(move || {
+        let lock = lock_open(&db_path)?;
+        crate::checkpoint_import::finish_interrupted_swap(&db_path)?;
+        Ok::<_, std::io::Error>(lock)
+    })
+    .await
+    .map_err(|error| crate::error::HubError::message(format!("hub database open lock: {error}")))??;
     let uri = format!("sqlite://{}", path.display());
     let options = SqliteConnectOptions::from_str(&uri)
         .map_err(|error| crate::error::HubError::config(format!("hub database url: {error}")))?
@@ -95,6 +97,42 @@ pub async fn close_fully(pool: &SqlitePool) {
 
 const CLOSE_ROUNDS: usize = 200;
 const CLOSE_ROUND_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Folds the WAL of the closed database `path` into its main file, switches it to a rollback
+/// journal and syncs it, so that one file carries every committed row wherever it is renamed to.
+pub async fn seal(path: &Path) -> Result<()> {
+    let pool = connect_existing(path).await?;
+    let sealed = fold_wal(&pool).await;
+    close_fully(&pool).await;
+    sealed?;
+    let path = path.to_owned();
+    crate::running_bot::spawn_blocking(move || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)?
+            .sync_all()
+    })
+    .await
+    .map_err(|error| crate::error::HubError::message(format!("database sync: {error}")))??;
+    Ok(())
+}
+
+async fn fold_wal(pool: &SqlitePool) -> Result<()> {
+    let (busy, _, _): (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+        .fetch_one(pool)
+        .await?;
+    if busy != 0 {
+        return Err(crate::error::HubError::message("its WAL is still in use"));
+    }
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE")
+        .fetch_one(pool)
+        .await?;
+    if !mode.eq_ignore_ascii_case("delete") {
+        let why = format!("journal mode stayed {mode}");
+        return Err(crate::error::HubError::message(why));
+    }
+    Ok(())
+}
 
 /// Opens an existing hub database on one connection without creating it or applying
 /// migrations: a short read (or flag write) by a daemon whose hub is not open. Fails when the
