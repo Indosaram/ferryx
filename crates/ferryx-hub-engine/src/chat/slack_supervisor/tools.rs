@@ -48,12 +48,14 @@ impl SlackWorkTools {
                 ))
             }
         }
-        let mut outcome = admission::handle_message(
+        let mut outcome = admission::submit_scoped(
             &self.pool,
             &self.runtime,
             actor,
-            Some(&draft.work),
+            &draft.work,
+            None,
             engine_corrects,
+            Some(question_id),
         )
         .await
         .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?;
@@ -141,14 +143,19 @@ impl WorkToolHandler for SlackWorkTools {
         }
         // A question this message answered before it admitted anything is finished by the first
         // call of its next run, as the first run answered it. A correction instead sends the
-        // owner's words to work that already runs. Once a turn tried and was refused, only a
-        // submit tries again; every later call stands on its own.
+        // owner's words to work that already runs, unless he replied to the question. Once a turn
+        // tried and was refused, only a submit tries again; every later call stands on its own.
         let corrects = matches!(request.call, WorkToolCall::Correct { .. });
         let question = match questions::answered_by(&self.pool, &actor).await {
             Ok(Some(question_id)) => {
+                let reference = reply_reference_for(&request.scope, turn).filter(|_| corrects);
+                let replied = match reference {
+                    Some(reference) => replies_to(&self.pool, &question_id, &reference).await?,
+                    None => false,
+                };
                 let mut unfinished = false;
                 update_record(&request.scope, turn, |record| {
-                    unfinished = !corrects
+                    unfinished = (!corrects || replied)
                         && record.outcomes.is_empty()
                         && (submits || record.rejected.is_empty());
                 });
@@ -209,6 +216,7 @@ impl WorkToolHandler for SlackWorkTools {
             } => {
                 let mut work = submit_from_call(&title, &requirements, &checks, worker, &actor)?;
                 let mut inferred = false;
+                let mut answers = None;
                 if let Some(identity) = crate::supervisor::identity_of(&self.pool, &actor.principal)
                     .await
                     .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?
@@ -295,6 +303,7 @@ impl WorkToolHandler for SlackWorkTools {
                                 work.host_id = resolved.host_id;
                             }
                             inferred = resolved.inferred;
+                            answers = resolved.answers;
                         }
                     }
                 }
@@ -331,12 +340,14 @@ impl WorkToolHandler for SlackWorkTools {
                         outcome
                     }
                     _ => {
-                        let mut admitted = admission::handle_message(
+                        let mut admitted = admission::submit_scoped(
                             &self.pool,
                             &self.runtime,
                             &actor,
-                            Some(&work),
+                            &work,
+                            None,
                             request.engine_corrects,
+                            answers.as_deref(),
                         )
                         .await;
                         if let (true, Ok(outcome), Some(project_id)) =

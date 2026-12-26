@@ -10,6 +10,9 @@ pub struct ProjectResolution {
     /// than the owner naming it: the reply says which, and a destructive or external request
     /// confirms it first ([`inferred_needs_confirmation`]).
     pub inferred: bool,
+    /// The question the owner's message answered with this project, for its admission
+    /// ([`super::super::AdmitTerms::answers`]).
+    pub answers: Option<String>,
 }
 
 /// What the owner's turn carries besides its text, for [`resolve_project`].
@@ -61,10 +64,11 @@ pub async fn resolve_project(
     // A mentioned session decides first, so the answer path (which may mark the open question
     // answered) runs only without one.
     let mentioned = project_of_mentions(pool, supervisor_id, turn.mentions, turn.sessions).await;
-    let answering = match (&mentioned, turn.answering) {
+    let (answering, answers) = match (&mentioned, turn.answering) {
         (None, true) => project_of_answer(pool, supervisor_id, owner_text, turn).await?,
         _ => None,
-    };
+    }
+    .unzip();
     let found = match (mentioned, answering) {
         (Some(project_id), _) => Some((project_id, false)),
         // A guessed answer (a typo or part of a name) yields to the thread's own project.
@@ -82,6 +86,7 @@ pub async fn resolve_project(
         host_id: single_host(pool, &project_id).await?,
         project_id,
         inferred,
+        answers: answers.flatten(),
     }))
 }
 
@@ -111,13 +116,13 @@ async fn named_or_inferred(
 /// [`TurnContext::question_id`] (which answers that question), else the single project the reply
 /// names as a word, else (inferred) the single one it names with a typo, else (inferred) the
 /// single one whose name of four or more characters it contains or that contains it. Several are
-/// refused.
+/// refused. The second value is the question this call marked answered.
 pub(super) async fn project_of_answer(
     pool: &SqlitePool,
     supervisor_id: &str,
     owner_text: &str,
     turn: &TurnContext<'_>,
-) -> Result<Option<(String, bool)>, AdmissionError> {
+) -> Result<Option<((String, bool), Option<String>)>, AdmissionError> {
     let reply = owner_text.trim();
     let number = reply.trim_end_matches('.').parse::<usize>().is_ok();
     if number || questions::is_affirmative(reply) {
@@ -136,10 +141,13 @@ pub(super) async fn project_of_answer(
             return Ok(None);
         }
         let answered = questions::answer_question(pool, actor, question_id, reply).await?;
-        return Ok(answered.map(|answered| (answered.selected, answered.by_typo)));
+        return Ok(answered.map(|answered| {
+            let answers = Some(question_id.to_owned());
+            ((answered.selected, answered.by_typo), answers)
+        }));
     }
     if let Some(project_id) = project_of_names(pool, supervisor_id, reply, "").await? {
-        return Ok(Some((project_id, false)));
+        return Ok(Some(((project_id, false), None)));
     }
     let projects = project_names(pool, supervisor_id).await?;
     let close = unique(projects.iter().filter_map(|(project_id, names)| {
@@ -149,7 +157,7 @@ pub(super) async fn project_of_answer(
             .then_some(project_id)
     }));
     if let Some(project_id) = close {
-        return Ok(Some((project_id, true)));
+        return Ok(Some(((project_id, true), None)));
     }
     let reply = reply.to_lowercase();
     let long = |text: &str| text.chars().count() >= questions::CLOSE_MATCH_MIN_CHARS;
@@ -163,7 +171,7 @@ pub(super) async fn project_of_answer(
             })
             .then_some(project_id)
     }));
-    Ok(part.map(|project_id| (project_id, true)))
+    Ok(part.map(|project_id| ((project_id, true), None)))
 }
 
 /// The single distinct project id of `ids`; `None` for none or several.

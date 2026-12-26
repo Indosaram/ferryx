@@ -235,142 +235,29 @@ impl AppWorkTools {
         self
     }
 
-    /// What admission needs to know about this turn: the goals it already registered, the
-    /// owner's-approval hold of a hub event, and [`WorkToolRequest::engine_corrects`].
-    fn turn_submit<'a>(
-        &self,
-        admitted: &'a [String],
-        engine_corrects: bool,
-    ) -> admission::TurnSubmit<'a> {
-        admission::TurnSubmit {
-            admitted,
-            owner_hold: (!self.channel.owner_authored).then(|| HUB_EVENT_NEEDS_OWNER.to_owned()),
-            engine_corrects: self.channel.owner_authored && engine_corrects,
-        }
-    }
-
-    /// Admits one piece of a turn's work.
+    /// Admits a turn's work: the owner's own turn through admission's rules, a hub event's
+    /// held for the owner whatever its scope ([`HUB_EVENT_NEEDS_OWNER`]). `engine_corrects` is
+    /// [`WorkToolRequest::engine_corrects`], `answers` the question the work answers
+    /// ([`super::AdmitTerms::answers`]).
     async fn admit(
         &self,
         actor: &ActorContext,
         work: &SubmitWork,
         turn: Option<u64>,
         engine_corrects: bool,
+        answers: Option<&str>,
     ) -> Result<SubmitOutcome, admission::AdmissionError> {
-        let admitted = self.runtime.turns().admitted(turn);
-        admission::submit_turn_work(
+        let owner_authored = self.channel.owner_authored;
+        admission::submit_scoped(
             &self.pool,
             &self.runtime,
             actor,
             work,
-            self.turn_submit(&admitted, engine_corrects),
+            (!owner_authored).then(|| HUB_EVENT_NEEDS_OWNER.to_owned()),
+            owner_authored && engine_corrects,
+            answers,
         )
         .await
-    }
-
-    /// Admits the draft a question held, completed with the owner's `answered` option.
-    async fn admit_answer(
-        &self,
-        actor: &ActorContext,
-        answered: questions::Answered,
-        turn: Option<u64>,
-        engine_corrects: bool,
-    ) -> Result<SubmitOutcome, WorkToolRejection> {
-        let questions::Answered {
-            draft,
-            selected,
-            by_typo,
-        } = answered;
-        let mut work = draft.work;
-        // A typo the hub read as a project name is named in the reply.
-        let typo_project = (by_typo && draft.missing == "project").then(|| selected.clone());
-        match draft.missing.as_str() {
-            "project" => {
-                work.project_id = Some(selected.clone());
-                if work.host_id.is_none() {
-                    if let Ok(Some(host_id)) = single_host(&self.pool, &selected).await {
-                        work.host_id = Some(host_id);
-                    }
-                }
-            }
-            "host" => work.host_id = Some(selected),
-            _ => {
-                return Err(WorkToolRejection::new(
-                    "SUPERVISOR_QUESTION_INVALID",
-                    "Unsupported clarification.",
-                ))
-            }
-        }
-        let mut outcome = self
-            .admit(actor, &work, turn, engine_corrects)
-            .await
-            .map_err(|error| refused(&error))?;
-        if let Some(project_id) = &typo_project {
-            let named = announce_inferred(&self.pool, project_id, &mut outcome);
-            if let Err(error) = named.await {
-                tracing::warn!(%error, "the typo-matched project was not named in the reply");
-            }
-        }
-        self.runtime.turns().push_outcome(turn, &outcome);
-        Ok(outcome)
-    }
-
-    /// Admits one command split into parts. A project the hub inferred for a destructive or
-    /// external command is confirmed by the owner first.
-    async fn submit_plan(
-        &self,
-        owner: &str,
-        turn: Option<u64>,
-        engine_corrects: bool,
-        call: PlanCall,
-    ) -> Result<Value, WorkToolRejection> {
-        let turns = self.runtime.turns();
-        let actor = turn_actor(turns, &self.channel, owner, turn).ok_or_else(no_turn)?;
-        let (work, parts) = plan_from_call(&self.pool, &actor, call).await?;
-        let (work, inferred) = resolve_for_turn(
-            &self.pool,
-            turns,
-            &self.channel,
-            owner,
-            &actor,
-            &work,
-            turn,
-            self.sessions.as_deref(),
-        )
-        .await
-        .map_err(|error| refused(&error))?;
-        let confirm = inferred
-            .then(|| inferred_needs_confirmation(&actor.source_body, &work))
-            .flatten();
-        let outcome = match (confirm, work.project_id.as_deref()) {
-            (Some(why), Some(project_id)) => confirm_inferred(&self.pool, project_id, why)
-                .await
-                .map_err(|error| refused(&error))?,
-            _ => {
-                let admitted = turns.admitted(turn);
-                let mut outcome = admission::submit_turn_plan(
-                    &self.pool,
-                    &self.runtime,
-                    &actor,
-                    &work,
-                    &parts,
-                    self.turn_submit(&admitted, engine_corrects),
-                )
-                .await
-                .map_err(|error| refused(&error))?;
-                if let (true, Some(project_id)) = (inferred, work.project_id.as_deref()) {
-                    if let Err(error) =
-                        announce_inferred(&self.pool, project_id, &mut outcome).await
-                    {
-                        tracing::warn!(%error, "the inferred project was not named in the reply");
-                    }
-                }
-                outcome
-            }
-        };
-        turns.push_outcome(turn, &outcome);
-        serde_json::to_value(&outcome)
-            .map_err(|error| WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string()))
     }
 
     /// Answers `question` with `actor`'s message and admits the work it held. `None` when a bare
@@ -426,7 +313,7 @@ impl AppWorkTools {
             }
         }
         let mut outcome = self
-            .admit(actor, &work, engine_corrects)
+            .admit(actor, &work, engine_corrects, Some(question_id))
             .await
             .map_err(|error| refused(&error))?;
         // A typo the hub read as a project name is named in the reply.
@@ -643,7 +530,7 @@ impl AppWorkTools {
                         WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
                     });
                 }
-                let (mut work, inferred) = match resolve_for_turn(
+                let (mut work, inferred, answers) = match resolve_for_turn(
                     &self.pool,
                     turns,
                     &self.channel,
@@ -677,7 +564,7 @@ impl AppWorkTools {
                     }
                     _ => {
                         let mut outcome = self
-                            .admit(&actor, &work, turn, request.engine_corrects)
+                            .admit(&actor, &work, request.engine_corrects, answers.as_deref())
                             .await;
                         if let (true, Ok(admitted), Some(project_id)) =
                             (inferred, outcome.as_mut(), work.project_id.as_deref())

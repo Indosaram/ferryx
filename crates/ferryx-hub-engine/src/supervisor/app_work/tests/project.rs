@@ -782,7 +782,7 @@ async fn binding_beats_conflicting_model_hint() {
     .unwrap();
     work.project_id = Some(project_id_of(&projects, "ferryx").to_owned());
 
-    let (resolved, inferred) = resolve_for_turn(
+    let (resolved, inferred, answers) = resolve_for_turn(
         &pool,
         crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
         &APP_TURNS,
@@ -798,6 +798,7 @@ async fn binding_beats_conflicting_model_hint() {
     assert_eq!(resolved.project_id.as_deref(), Some(pane_id.as_str()));
     assert_eq!(resolved.host_id.as_deref(), Some("host-a"));
     assert!(!inferred, "the owner's binding chose the project");
+    assert_eq!(answers, None);
 }
 
 /// Symlink-escaping session cwd is ignored and does not attribute to the project.
@@ -1052,6 +1053,78 @@ async fn a_question_answer_cut_off_before_admission_is_finished_once() {
         assert_eq!(goals(&pool).await, 1);
     }
     assert_eq!(goal_target(&pool).await.0, answered.selected);
+}
+
+/// A stop that lands after the answer is marked and before its goal is admitted opens the question
+/// again: that answer starts no goal, and the owner's next one starts it once. The message answers
+/// the question by its id or with a bare number the submit reads.
+#[tokio::test]
+async fn a_stop_between_a_question_answer_and_its_admission_starts_no_goal() {
+    for by_id in [true, false] {
+        let pool = many_project_pool().await;
+        let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+        let tools = AppWorkTools::new(pool.clone(), runtime.clone());
+        let asked = AppTurnGuard::begin(runtime.turns(), "req-stop1", "고쳐줘");
+        tools
+            .handle(app(Some(asked.token()), submit()))
+            .await
+            .unwrap();
+        drop(asked);
+        let question_id: String = sqlx::query_scalar(
+            "SELECT question_id FROM supervisor_questions
+              WHERE owner_principal = ? AND status = 'open'",
+        )
+        .bind(OWNER)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        // The stop's write follows the mark at once.
+        sqlx::query(
+            "CREATE TRIGGER stop_after_answer AFTER UPDATE ON supervisor_questions
+             WHEN NEW.status = 'answered'
+             BEGIN
+                 UPDATE supervisor_questions SET status = 'open', answered_at = NULL,
+                        answered_by = NULL, answered_body = NULL, answered_option = NULL
+                  WHERE question_id = NEW.question_id;
+             END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let stopped = if by_id {
+            AppTurnGuard::begin_for_question(runtime.turns(), "req-stop2", "1", &question_id)
+        } else {
+            AppTurnGuard::begin(runtime.turns(), "req-stop2", "1")
+        };
+        let refused = tools
+            .handle(app(Some(stopped.token()), submit()))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "SUPERVISOR_WORK_STALE", "by id: {by_id}");
+        assert_eq!(goals(&pool).await, 0);
+        drop(stopped);
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM supervisor_questions WHERE question_id = ?")
+                .bind(&question_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "open");
+
+        sqlx::query("DROP TRIGGER stop_after_answer")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let next =
+            AppTurnGuard::begin_for_question(runtime.turns(), "req-stop3", "1", &question_id);
+        let admitted = tools
+            .handle(app(Some(next.token()), submit()))
+            .await
+            .unwrap();
+        assert_eq!(admitted["outcome"], "admitted", "{admitted}");
+        assert_eq!(goals(&pool).await, 1);
+    }
 }
 
 /// The next run of a cut-off answer is finished also when its model calls no work tool, once, and

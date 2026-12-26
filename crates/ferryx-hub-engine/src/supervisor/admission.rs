@@ -294,7 +294,7 @@ pub async fn handle_message(
         None => Ok(SubmitOutcome::Conversational {
             reason: "a message without a work submission is conversation".into(),
         }),
-        Some(work) => submit_scoped(pool, rt, actor, work, None, engine_corrects, None, None).await,
+        Some(work) => submit_scoped(pool, rt, actor, work, None, engine_corrects, None).await,
     }
 }
 
@@ -310,120 +310,22 @@ pub async fn submit_work(
     actor: &ActorContext,
     work: &SubmitWork,
 ) -> Result<SubmitOutcome, AdmissionError> {
-    submit_scoped(pool, rt, actor, work, None, false, None, None).await
+    submit_scoped(pool, rt, actor, work, None, false, None).await
 }
 
-/// What the conversation turn submitting work knows. A message may hold several pieces of
-/// work: a turn's submits are told apart by what they ask for.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TurnSubmit<'a> {
-    /// The goals this turn already admitted ([`admitted_goals`]). A submit from a turn that
-    /// admitted none of its message's goals is a redelivery and returns the first one.
-    pub admitted: &'a [String],
-    /// Commits the goal `awaiting_owner` with this reason whatever its scope: the turn was not
-    /// written by the owner (a hub event), so the work waits for his approval.
-    pub owner_hold: Option<String>,
-    /// The engine can send `correct` ([`handle_message`]).
-    pub engine_corrects: bool,
-}
-
-/// The goals a turn's outcomes registered.
-pub fn admitted_goals(outcomes: &[SubmitOutcome]) -> Vec<String> {
-    outcomes
-        .iter()
-        .filter_map(|outcome| match outcome {
-            SubmitOutcome::Admitted(work) | SubmitOutcome::AwaitingOwner(work) => {
-                Some(work.receipt.goal_id.clone())
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-/// Admits one piece of work of a conversation turn. Like [`submit_work`], but the message may
-/// admit several distinct pieces; repeating one, or redelivering the message, returns the goal
-/// it already has.
-pub async fn submit_turn_work(
-    pool: &SqlitePool,
-    rt: &SupervisorRuntime,
-    actor: &ActorContext,
-    work: &SubmitWork,
-    turn: TurnSubmit<'_>,
-) -> Result<SubmitOutcome, AdmissionError> {
-    let item = WorkItem::of(work, &[], turn.admitted);
-    submit_scoped(
-        pool,
-        rt,
-        actor,
-        work,
-        turn.owner_hold,
-        turn.engine_corrects,
-        Some(&item),
-        None,
-    )
-    .await
-}
-
-/// Admits one command split into parts: `work` is the parent goal, whose own worker starts after
-/// every part ended. All or nothing ([`super::plan_parts::submit_plan`]); the outcome is the
-/// parent's.
-pub async fn submit_turn_plan(
-    pool: &SqlitePool,
-    rt: &SupervisorRuntime,
-    actor: &ActorContext,
-    work: &SubmitWork,
-    parts: &[PlanPart],
-    turn: TurnSubmit<'_>,
-) -> Result<SubmitOutcome, AdmissionError> {
-    let item = WorkItem::of(work, parts, turn.admitted);
-    submit_scoped(
-        pool,
-        rt,
-        actor,
-        work,
-        turn.owner_hold,
-        turn.engine_corrects,
-        Some(&item),
-        Some(parts),
-    )
-    .await
-}
-
-/// One piece of work of a message, as the dedupe sees it.
-struct WorkItem<'a> {
-    /// Digest of what the proposal asks for. The host, working directory and instruction are
-    /// left out: the hub derives them, and they may resolve differently on a retry.
-    digest: String,
-    turn_admitted: &'a [String],
-}
-
-impl<'a> WorkItem<'a> {
-    fn of(work: &SubmitWork, parts: &[PlanPart], turn_admitted: &'a [String]) -> Self {
-        let requirements: Vec<(&str, &str)> = work
-            .requirements
-            .iter()
-            .map(|requirement| (requirement.text.trim(), requirement.verifier.trim()))
-            .collect();
-        let asked = serde_json::json!([work.title.trim(), requirements, work.project_id, parts]);
-        Self {
-            digest: super::sha256_hex(&asked.to_string()),
-            turn_admitted,
-        }
-    }
-}
-
-/// `refuse_live_thread`: a submit in a thread whose goal of an earlier message still runs is
-/// refused [`SUPERVISOR_GOAL_LIVE`] ([`handle_message`]).
-#[allow(clippy::too_many_arguments)]
-async fn submit_scoped(
+/// [`submit_work`] with its terms. `owner_hold`: a goal it admits is held in `awaiting_owner` with
+/// that reason whatever its scope, because a turn the owner did not write (a hub event) proposed
+/// the work. `refuse_live_thread`: a submit in a thread whose goal still runs is refused
+/// [`SUPERVISOR_GOAL_LIVE`] ([`handle_message`]). `answers`: the question whose answer, recorded
+/// for `actor`'s message, becomes this work ([`AdmitTerms::answers`]).
+pub(crate) async fn submit_scoped(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,
     actor: &ActorContext,
     work: &SubmitWork,
     owner_hold: Option<String>,
     refuse_live_thread: bool,
-    item: Option<&WorkItem<'_>>,
-    parts: Option<&[PlanPart]>,
+    answers: Option<&str>,
 ) -> Result<SubmitOutcome, AdmissionError> {
     // No new work before the generation has reconciled the lanes it inherited.
     crate::lanes::reconcile::await_startup().await;
@@ -452,7 +354,7 @@ async fn submit_scoped(
         });
     }
     admit_scoped(
-        pool, rt, &identity, actor, &source, work, owner_hold, None, None, item, parts,
+        pool, rt, &identity, actor, &source, work, owner_hold, None, None, answers,
     )
     .await
 }
@@ -518,7 +420,6 @@ pub async fn submit_hub_work(
         owner_hold,
         None,
         Some(goal_id),
-        None,
         None,
     )
     .await
@@ -845,7 +746,7 @@ pub async fn adopt_session(
         turn_limit: None,
     };
     admit_scoped(
-        pool, rt, &identity, actor, &source, &work, None, None, None, None, None,
+        pool, rt, &identity, actor, &source, &work, None, None, None, None,
     )
     .await
 }
@@ -926,7 +827,8 @@ async fn receipt_of(
 /// `owner_hold` is a `state_detail` reason that holds the goal for the owner whatever its
 /// scope (an adopted supervised lane). `adopts_lane` names the legacy lane an adoption takes
 /// over and its goal as read; its liveness and that goal are re-checked inside the admission
-/// transaction. `goal_id` is a goal id the caller chose ([`AdmitTerms::goal_id`]).
+/// transaction. `goal_id` is a goal id the caller chose ([`AdmitTerms::goal_id`]) and `answers`
+/// the question this work answers ([`AdmitTerms::answers`]).
 #[allow(clippy::too_many_arguments)]
 async fn admit_scoped(
     pool: &SqlitePool,
@@ -938,8 +840,7 @@ async fn admit_scoped(
     owner_hold: Option<String>,
     adopts_lane: Option<(&str, LegacyGoalRead)>,
     goal_id: Option<uuid::Uuid>,
-    item: Option<&WorkItem<'_>>,
-    parts: Option<&[PlanPart]>,
+    answers: Option<&str>,
 ) -> Result<SubmitOutcome, AdmissionError> {
     if let Some(outcome) = replay(pool, identity, source, item).await? {
         return Ok(outcome);
@@ -1043,17 +944,7 @@ async fn admit_scoped(
         // Only a handover admits an observed goal; a work admission dispatches.
         observed: false,
         goal_id,
-        work_item: item.map(|item| item.digest.clone()),
-    };
-    let admission = match parts {
-        None => admit_request_bound(pool, rt, &request, &terms, session.as_ref()).await?,
-        Some(_) if session.is_some() => {
-            return Err(SupervisorError::Invalid(
-                "a plan starts its own workers; it is not bound to an existing pane".into(),
-            )
-            .into())
-        }
-        Some(parts) => super::plan_parts::submit_plan(pool, rt, &request, &terms, parts).await?,
+        answers: answers.map(str::to_owned),
     };
     if admission.duplicate {
         // Admitted concurrently between the replay check and this transaction.
