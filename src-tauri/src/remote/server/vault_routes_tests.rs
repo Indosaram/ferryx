@@ -226,7 +226,7 @@ async fn vault_routes_reject_view_only_device() {
         .send("POST", "/api/v1/vault/use", Some(&token), b"{}".to_vec())
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["code"], "MACHINE_ACCESS_REQUIRED");
+    assert_eq!(body["error"]["code"], "MACHINE_ACCESS_REQUIRED");
 
     for (method, uri, payload) in [
         ("GET", "/api/v1/vault/approvals", Vec::new()),
@@ -235,7 +235,7 @@ async fn vault_routes_reject_view_only_device() {
     ] {
         let (status, body) = harness.send(method, uri, Some(&token), payload).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
-        assert_eq!(body["code"], "CONTROL_REQUIRED", "{method} {uri}");
+        assert_eq!(body["error"]["code"], "CONTROL_REQUIRED", "{method} {uri}");
     }
 }
 
@@ -247,7 +247,7 @@ async fn vault_use_rejects_device_without_machine_scope() {
         .send("POST", "/api/v1/vault/use", Some(&token), b"{}".to_vec())
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["code"], "MACHINE_ACCESS_REQUIRED");
+    assert_eq!(body["error"]["code"], "MACHINE_ACCESS_REQUIRED");
 }
 
 #[tokio::test]
@@ -265,7 +265,7 @@ async fn vault_routes_return_broker_unavailable_when_no_broker() {
         .send("POST", "/api/v1/vault/use", Some(&token), use_body)
         .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body["code"], "BROKER_UNAVAILABLE");
+    assert_eq!(body["error"]["code"], "BROKER_UNAVAILABLE");
 
     for (method, uri, payload) in [
         ("GET", "/api/v1/vault/approvals", Vec::new()),
@@ -274,7 +274,7 @@ async fn vault_routes_return_broker_unavailable_when_no_broker() {
     ] {
         let (status, body) = harness.send(method, uri, Some(&token), payload).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method} {uri}");
-        assert_eq!(body["code"], "BROKER_UNAVAILABLE", "{method} {uri}");
+        assert_eq!(body["error"]["code"], "BROKER_UNAVAILABLE", "{method} {uri}");
     }
 }
 
@@ -284,11 +284,10 @@ async fn vault_routes_reject_oversized_and_unknown_field_bodies() {
     let (token, _) = harness.issue_token(DevicePermission::Control, DeviceAccessScope::Machine);
 
     let oversized_use = vec![b' '; VAULT_USE_MAX_REQUEST_BYTES + 1];
-    let (status, body) = harness
+    let (status, _) = harness
         .send("POST", "/api/v1/vault/use", Some(&token), oversized_use)
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["code"], "INVALID_REQUEST");
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
 
     let unknown_use = serde_json::to_vec(&json!({
         "principal": "pane-1",
@@ -301,15 +300,14 @@ async fn vault_routes_reject_oversized_and_unknown_field_bodies() {
         .send("POST", "/api/v1/vault/use", Some(&token), unknown_use)
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["code"], "INVALID_REQUEST");
+    assert_eq!(body["error"]["code"], "INVALID_REQUEST");
 
     let oversized_answer = vec![b' '; VAULT_ANSWER_MAX_BYTES + 1];
     for uri in ["/api/v1/vault/approvals/answer", "/api/v1/vault/approver"] {
-        let (status, body) = harness
+        let (status, _) = harness
             .send("POST", uri, Some(&token), oversized_answer.clone())
             .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
-        assert_eq!(body["code"], "INVALID_REQUEST", "{uri}");
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{uri}");
     }
 
     let unknown_answer = serde_json::to_vec(&json!({
@@ -326,7 +324,7 @@ async fn vault_routes_reject_oversized_and_unknown_field_bodies() {
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["code"], "INVALID_REQUEST");
+    assert_eq!(body["error"]["code"], "INVALID_REQUEST");
 
     let unknown_approver = serde_json::to_vec(&json!({
         "id": DeviceId::new().to_string(),
@@ -344,7 +342,7 @@ async fn vault_routes_reject_oversized_and_unknown_field_bodies() {
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["code"], "INVALID_REQUEST");
+    assert_eq!(body["error"]["code"], "INVALID_REQUEST");
 }
 
 #[tokio::test]
