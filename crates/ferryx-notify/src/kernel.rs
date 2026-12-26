@@ -130,6 +130,16 @@ pub enum AttentionInput {
     RemoveItem {
         key: AttentionKey,
     },
+    /// The session an item was filed under turned out to be another one: `to` holds it from here
+    /// on, unless that session already has a newer item. `seen_at_ms` is when `to` was last on
+    /// screen in front of the user.
+    #[serde(rename_all = "camelCase")]
+    MoveItem {
+        from: AttentionKey,
+        to: AttentionKey,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seen_at_ms: Option<u64>,
+    },
     #[serde(rename_all = "camelCase")]
     WindowFocus {
         window_label: String,
@@ -508,6 +518,13 @@ impl AttentionKernel {
             }
             AttentionInput::RemoveItem { key } => {
                 self.remove_item(&key, now_ms, &mut effects);
+            }
+            AttentionInput::MoveItem {
+                from,
+                to,
+                seen_at_ms,
+            } => {
+                self.move_item(&from, to, seen_at_ms, now_ms, &mut effects);
             }
             AttentionInput::WindowFocus {
                 window_label,
@@ -1216,6 +1233,120 @@ impl AttentionKernel {
         }
     }
 
+    fn move_item(
+        &mut self,
+        from: &AttentionKey,
+        to: AttentionKey,
+        seen_at_ms: Option<u64>,
+        now_ms: u64,
+        effects: &mut Vec<KernelEffect>,
+    ) {
+        if let (Some(old_ref), Some(new_ref)) = (from.session_ref(), to.session_ref()) {
+            if self.mutes.is_muted(&old_ref) {
+                self.mutes.set_muted(&old_ref, false);
+                self.mutes.set_muted(&new_ref, true);
+            }
+        }
+        let is_osc = self.osc_keys.remove(from);
+        let Some(mut item) = self.items.remove(from) else {
+            return;
+        };
+        if item.banner_shown {
+            effects.push(KernelEffect::WithdrawDesktopBanner { key: from.clone() });
+        }
+        let is_open = |item: &AttentionItem| {
+            item.status.is_pending_or_active()
+                || matches!(item.status, AttentionStatus::Snoozed { .. })
+        };
+        let superseded = self.items.get(&to).is_some_and(|existing| {
+            let same_episode = existing.kind == item.kind
+                && existing.episode_id.is_some()
+                && existing.episode_id == item.episode_id;
+            if same_episode || !is_open(&item) {
+                return true;
+            }
+            // An open agent item outranks a bell, as it does when the bell arrives.
+            if is_open(existing) && existing.kind.is_agent() != item.kind.is_agent() {
+                return existing.kind.is_agent();
+            }
+            existing.updated_at_ms >= item.updated_at_ms
+        });
+        if superseded {
+            self.push_diag(
+                now_ms,
+                "move_item",
+                Some(from.clone()),
+                "superseded",
+                item.episode_id,
+            );
+            return;
+        }
+        if self
+            .items
+            .get(&to)
+            .is_some_and(|replaced| replaced.banner_shown)
+        {
+            effects.push(KernelEffect::WithdrawDesktopBanner { key: to.clone() });
+        }
+        let seen = self.presence.is_key_observed(&to, now_ms)
+            || seen_at_ms.is_some_and(|seen_at_ms| seen_at_ms >= item.updated_at_ms);
+        item.key = to.clone();
+        item.muted = to
+            .session_ref()
+            .is_some_and(|session_ref| self.mutes.is_muted(&session_ref));
+        if let (
+            Some(NavigationTarget::Session {
+                host_id,
+                backend_session_id,
+                ..
+            }),
+            AttentionKey::Session {
+                host_id: new_host,
+                backend_session_id: new_session,
+            },
+        ) = (&mut item.target, &to)
+        {
+            host_id.clone_from(new_host);
+            backend_session_id.clone_from(new_session);
+        }
+        // The banner is known to the OS by its key, so it is shown again under the new one.
+        item.banner_shown = item.banner_shown
+            && !seen
+            && !item.muted
+            && self.settings.enabled
+            && !self.settings.privacy_silence;
+        if item.banner_shown {
+            effects.push(KernelEffect::ShowDesktopBanner {
+                key: to.clone(),
+                content: BannerContent {
+                    title: item.title.clone(),
+                    body: item.body.clone(),
+                    target: item.target.clone(),
+                    prompt_action: item.prompt_action.clone(),
+                },
+                present_in_foreground: false,
+                sound: false,
+            });
+        }
+        if is_osc {
+            self.osc_keys.insert(to.clone());
+        } else {
+            self.osc_keys.remove(&to);
+        }
+        let is_unread = item.status.is_pending_or_active();
+        self.items.insert(to.clone(), item);
+        self.push_diag(
+            now_ms,
+            "move_item",
+            Some(to.clone()),
+            "moved",
+            from.session_ref(),
+        );
+        if seen && is_unread {
+            self.acknowledge_key(&to, now_ms, "observed_auto_ack", effects);
+        }
+    }
+
     fn handle_observe(
         &mut self,
         window_label: String,
@@ -1740,6 +1871,90 @@ mod tests {
             host_id: "local".to_string(),
             backend_session_id: id.to_string(),
             workspace_hint: Some("ws-1".to_string()),
+        }
+    }
+
+    #[test]
+    fn a_moved_item_replaces_an_older_one_and_yields_to_a_newer_one() {
+        let owner = || AttentionKey::Session {
+            host_id: "omarchy".into(),
+            backend_session_id: "owner-1".into(),
+        };
+        let question = |key: AttentionKey, episode_id: &str| AttentionInput::SessionState {
+            key,
+            episode_id: Some(episode_id.into()),
+            kind: Some(AttentionKind::Question),
+            title: "Claude needs input".into(),
+            body: "ws-1".into(),
+            workspace_label: None,
+            worktree_label: None,
+            agent_label: None,
+            target: Some(sess_target("proxy")),
+            prompt_action: None,
+            turn_duration_ms: None,
+            suppressed: false,
+        };
+        let bell = |key: AttentionKey| AttentionInput::TerminalBell {
+            key,
+            title: "Terminal needs attention".into(),
+            body: "ws-1".into(),
+            workspace_label: None,
+            worktree_label: None,
+            target: None,
+        };
+        let moved = |seen_at_ms| AttentionInput::MoveItem {
+            from: sess("proxy"),
+            to: owner(),
+            seen_at_ms,
+        };
+        let settings = NotificationSettings {
+            terminal_bell: true,
+            ..Default::default()
+        };
+        let new_kernel = || AttentionKernel::new(settings.clone());
+
+        // Nothing there: the item, its banner and its click target change over, without a sound.
+        let mut kernel = new_kernel();
+        kernel.apply(question(sess("proxy"), "ep-1"), 100);
+        let effects = kernel.apply(moved(None), 200);
+        assert_eq!(kernel.items.keys().collect::<Vec<_>>(), [&owner()]);
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            KernelEffect::WithdrawDesktopBanner { key } if *key == sess("proxy")
+        )));
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            KernelEffect::ShowDesktopBanner { key, content, sound: false, .. }
+                if *key == owner()
+                    && matches!(
+                        &content.target,
+                        Some(NavigationTarget::Session { host_id, backend_session_id, .. })
+                            if host_id == "omarchy" && backend_session_id == "owner-1"
+                    )
+        )));
+
+        // The user has looked at the pane since the alert.
+        let mut seen = new_kernel();
+        seen.apply(question(sess("proxy"), "ep-1"), 100);
+        let effects = seen.apply(moved(Some(150)), 200);
+        assert_eq!(seen.items[&owner()].status, AttentionStatus::Acknowledged);
+        assert!(!effects
+            .iter()
+            .any(|effect| matches!(effect, KernelEffect::ShowDesktopBanner { .. })));
+
+        // Which of two items stays: (what the owner's key holds, when, what moves, what is left).
+        let cases = [
+            (question(owner(), "ep-1"), 50, "ep-2", "ep-2"),
+            (question(owner(), "ep-3"), 150, "ep-2", "ep-3"),
+            (bell(owner()), 150, "ep-2", "ep-2"),
+        ];
+        for (held, held_at_ms, moves, left) in cases {
+            let mut kernel = new_kernel();
+            kernel.apply(question(sess("proxy"), moves), 100);
+            kernel.apply(held, held_at_ms);
+            kernel.apply(moved(None), 200);
+            assert_eq!(kernel.items.len(), 1);
+            assert_eq!(kernel.items[&owner()].episode_id.as_deref(), Some(left));
         }
     }
 

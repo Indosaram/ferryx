@@ -109,6 +109,13 @@ impl WindowRegistry {
         self.inner.lock().owners.get(session_id).cloned()
     }
 
+    /// Every session some window owns, sorted for a stable order.
+    pub fn owned_sessions(&self) -> Vec<String> {
+        let mut sessions: Vec<String> = self.inner.lock().owners.keys().cloned().collect();
+        sessions.sort();
+        sessions
+    }
+
     /// Sessions owned by `window_label`, sorted for a stable order.
     pub fn sessions_owned_by(&self, window_label: &str) -> Vec<String> {
         let mut sessions: Vec<String> = self
