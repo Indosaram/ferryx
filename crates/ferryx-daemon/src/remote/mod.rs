@@ -25,8 +25,8 @@ pub use ferryx_remote_gateway::remote::{
     api_catalog, attach_router, browser_command_service, cloud_socket, dag_api, device_logs,
     direct_api, endpoint_hints, exec_api, filesystem, host_guard, input_ack, machine_events,
     machine_operation_journal, mail_api, push_actor, reference_chat, repo_discovery, resources_api,
-    session_api, ssh, ssh_server, state, tcp_forward, theme_api, vault_sync_api, webrtc_direct,
-    workspace_api, workspace_catalog, worktree_file_read,
+    session_api, ssh, ssh_server, state, tcp_forward, theme_api, vault_approval_push,
+    vault_sync_api, webrtc_direct, workspace_api, workspace_catalog, worktree_file_read,
 };
 pub use ferryx_remote_push::{apns, push};
 pub use ferryx_remote_relay_client as relay_client;
