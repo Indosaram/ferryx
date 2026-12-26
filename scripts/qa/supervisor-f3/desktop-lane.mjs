@@ -25,7 +25,7 @@ import { FRONTEND_DEV_URL } from '../../lib/qa-scenarios/frontend-server.mjs';
 import { connectRemoteAgent } from './remote-agent.mjs';
 import { LaneBlocked, StepFailed, recordIdentity, markNotRun, runStep, stopExact, until } from './steps.mjs';
 import { scenariosForLane } from './contract.mjs';
-import { acceptedReply, configureGateway, framePoint, panelReadRequest, compactOcrShows, workspaceProblem, ocrShows, reportGoalRequest, decisionsNamingNonce, gatewayPortFor, hubEnv, isolationProblems, globalRetryRule, namesNonce, rowFocusVerdict, rpcCommand, rulesLineText, typedInto, uniqueSession, windowRect } from './seams.mjs';
+import { acceptedReply, configureGateway, engineReady, framePoint, panelReadRequest, compactOcrShows, workspaceProblem, ocrShows, reportGoalRequest, decisionsNamingNonce, gatewayPortFor, hubEnv, isolationProblems, globalRetryRule, namesNonce, rowFocusVerdict, rpcCommand, rulesLineText, typedInto, uniqueSession, windowRect } from './seams.mjs';
 import { terminalTokenShown, singleLineOcrShows, scrollDelta, startupDsrObserved } from './seams.mjs';
 import { decodePng, encodePng, ocrImage } from './png.mjs';
 
@@ -134,9 +134,8 @@ export async function runDesktopLane(lane, { host, run, shared, signal }) {
     const gatewayPort = gatewayPortFor(host.hostId, await helper.call('free-port', {}));
     const env = { ...setup.env, ...hubEnv(host, setup.profile), FERRYX_RELAY_URL: shared.relayOrigin, FERRYX_MACHINE_TOKEN: shared.machineToken(host.hostId), FERRYX_ACCOUNT_ORIGIN: shared.relayOrigin,
       FERRYX_QA_GATEWAY_PORT: String(gatewayPort) };
-    // The lane typing the owner prompt runs the supervisor engine (mhc) against a loopback stub
-    // provider: without an installed engine the composer's message is refused MHC_NOT_RUNNING
-    // and nothing is stored (hub_runtime.rs supervisor_converse).
+    // The lane typing the owner prompt runs the supervisor core on mhc against a loopback stub
+    // provider: without a core that can take a turn the composer's message is not answered.
     const typing = lane.name === (run.lanes.includes('windows') ? 'windows' : 'macos');
     if (typing && host.mhcBin) {
       const engine = await helper.call('engine-stub', { profile: setup.profile, mhcBin: host.mhcBin });
@@ -164,7 +163,7 @@ export async function runDesktopLane(lane, { host, run, shared, signal }) {
     lane.write('supervisor', 'setup.json', await call('supervisor-setup', [{ type: 'supervisorSetup', request: { action: 'run', importMemory: false, projects: [{ name: 'f3', path: setup.repo }] } }]));
     if (typing && host.mhcBin) {
       const ready = await until('the supervisor engine ready', async () => (await exchange('engine-status', [{ type: 'supervisorEngine', request: { action: 'status' } }])).at(-1),
-        (r) => r?.type === 'supervisorEngineOk' && r.snapshot?.engine?.state === 'ready', { deadlineMs: 180_000, gapMs: 2_000 });
+        engineReady, { deadlineMs: 180_000, gapMs: 2_000 });
       lane.write('supervisor', 'engine-status.json', ready);
     }
     if (shared.panesOnDesktop && lane.name === (run.lanes.includes('windows') ? 'windows' : 'macos')) {

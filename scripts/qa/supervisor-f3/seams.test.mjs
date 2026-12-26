@@ -6,7 +6,7 @@ import {
   PRODUCTION_GATEWAY_PORT, acceptedReply, configProblems, configureGateway, decisionsNamingNonce, gatewayBound, gatewayPortFor,
   activationScript, globalRetryRule, guiBundleFiles, hubEnv, isolationProblems, namesNonce, newRunId, parseEnvBlock, untypeableShortNames, windowsEnvScript, pageToScreen, relayListenPort, remotePath, rowFocusVerdict, rpcCommand, rulesLineText,
   runLanes, sameServeConfig, serveAddedProblems, typedInto, uniqueSession, webContextFrom, webPageChannel, windowBoundsScript, windowRect,
-  ENGINE_MODEL, ENGINE_PROVIDER, engineFiles, ocrShows, inputSourceScript, reportGoalRequest, stubReply, framePoint, panelReadRequest, compactOcrShows, workspaceProblem, qaProjectSeed, terminalTokenShown,
+  ENGINE_MODEL, ENGINE_PROVIDER, engineFiles, engineReady, ocrShows, inputSourceScript, reportGoalRequest, stubReply, framePoint, panelReadRequest, compactOcrShows, workspaceProblem, qaProjectSeed, terminalTokenShown,
   singleLineOcrShows, scrollDelta, startupDsrObserved, classifyFixtureInput, decisionOption, dragInto,
 } from './seams.mjs';
 import { LANE_SCHEMA, RUN_SCHEMA, SCENARIOS, scenariosForLane, validateRun } from './contract.mjs';
@@ -606,10 +606,21 @@ describe('frame OCR input', () => {
 describe('supervisor engine, owner and typing seams', () => {
   test('the engine runs on the loopback stub only, offline, with the remote MCP servers off', () => {
     const files = engineFiles({ baseUrl: 'http://127.0.0.1:5000/v1', mhcBin: '/u/.local/bin/mhc' });
-    expect(files.envFile.split('\n').filter(Boolean)).toEqual(['FERRYX_HUB_MHC_SUPERVISOR=1', 'FERRYX_HUB_MHC_BIN=/u/.local/bin/mhc', `FERRYX_HUB_MHC_PROVIDER=${ENGINE_PROVIDER}`, `FERRYX_HUB_MHC_MODEL=${ENGINE_MODEL}`]);
+    expect(files.envFile).toBe('FERRYX_HUB_MHC_BIN=/u/.local/bin/mhc\n');
+    // The core's model is a provider and model that models.json defines.
+    const { defaultProvider, defaultModel } = files.settings;
+    expect(files.models.providers[defaultProvider].models.map((model) => model.id)).toContain(defaultModel);
     expect(files.models.providers[ENGINE_PROVIDER].baseUrl).toBe('http://127.0.0.1:5000/v1');
     expect(files.mcp.mcpServers).toEqual({ context7: { enabled: false }, grep_app: { enabled: false } });
     expect(files.offline).toMatchObject({ MAHO_OFFLINE: '1', DO_NOT_TRACK: '1' });
+  });
+
+  test('the engine is ready once the daemon reports its core available', () => {
+    const status = (engine) => ({ type: 'supervisorEngineOk', snapshot: { engine } });
+    expect(engineReady(status({ harness: 'omo-compatible', available: true, reason: null, fallback: null }))).toBe(true);
+    expect(engineReady(status({ harness: 'omo-compatible', available: false, reason: 'not installed', fallback: 'claude' }))).toBe(false);
+    expect(engineReady({ type: 'error', message: 'the supervisor core is not running' })).toBe(false);
+    expect(engineReady(undefined)).toBe(false);
   });
 
   test('the stub replies to the owner prompt naming its token, and to nothing else', () => {
