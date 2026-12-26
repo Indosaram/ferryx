@@ -1373,7 +1373,7 @@ pub async fn apply_observation(
     if sender.account_machine.is_some() || host_id.is_some() {
         match observation["kind"].as_str() {
             Some("ownerNotice") => {
-                return take_owner_notice(&hub.pool, machine_id, &observation).await;
+                return take_owner_notice(&hub.pool, &observation).await;
             }
             Some(super::holder_events::OWNER_DECISION) => {
                 return take_owner_decision(&hub.pool, &observation).await;
@@ -1390,11 +1390,10 @@ pub async fn apply_observation(
     apply_observation_to(&hub.pool, &host_id, observation).await
 }
 
-/// Keeps a line standby `machine_id` has for the owner, posted once by this holder's own outbox.
+/// Keeps a line a standby has for the owner, posted once by this holder's own outbox.
 /// The answer says whether it is delivered.
 async fn take_owner_notice(
     pool: &ferryx_hub::goals::SqlitePool,
-    machine_id: &str,
     observation: &Value,
 ) -> Result<Value, ferryx_hub::supervisor::request::RequestFailure> {
     use ferryx_hub::supervisor::request::RequestFailure;
@@ -1405,7 +1404,7 @@ async fn take_owner_notice(
             "observation: an owner notice needs key and text",
         ));
     };
-    let delivered = ferryx_hub::spend_guard::take_notice(pool, machine_id, key, line)
+    let delivered = ferryx_hub::spend_guard::take_notice(pool, key, line)
         .await
         .map_err(|error| RequestFailure::new("STORAGE", error.to_string()))?;
     Ok(json!({ "ok": true, "delivered": delivered }))

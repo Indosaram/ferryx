@@ -452,7 +452,7 @@ async fn an_owner_notice_is_taken_from_a_standby_this_holder_never_paired() {
     let pool = lane_pool().await;
     let (launch, _) = test_launch(pool.clone(), HubConfig::default(), &CountingEffects::new());
     publish_hub(&launch, &Arc::new(tokio::sync::Mutex::new(None)));
-    let notice = json!({"kind": "ownerNotice", "key": "fence:omo:1000", "text": "omo is fenced"});
+    let notice = json!({"kind": "ownerNotice", "key": "fence:omo:m-z:1", "text": "omo is fenced"});
 
     let device = Observer {
         installation: Some("mach-z"),
@@ -475,13 +475,13 @@ async fn an_owner_notice_is_taken_from_a_standby_this_holder_never_paired() {
     let waiting = ferryx_hub::spend_guard::waiting_notices(&pool)
         .await
         .unwrap();
-    let line = ("fence:omo:1000".to_owned(), "omo is fenced".to_owned());
+    let line = ("fence:omo:m-z:1".to_owned(), "omo is fenced".to_owned());
     assert_eq!(waiting, [line]);
     // So "resume" said here is taken as the owner's command.
     assert!(ferryx_hub::spend_guard::harness_fenced(&pool)
         .await
         .unwrap());
-    ferryx_hub::spend_guard::notice_sent(&pool, "fence:omo:1000")
+    ferryx_hub::spend_guard::notice_sent(&pool, "fence:omo:m-z:1")
         .await
         .unwrap();
     let answer = apply_observation(standby, &[], notice).await.unwrap();

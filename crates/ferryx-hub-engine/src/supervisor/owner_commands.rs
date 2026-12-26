@@ -35,7 +35,9 @@ static QUEUE: BotSlot<RunQueue> = BotSlot::new();
 /// that "resume" shows ([`questions::shown_to`]).
 pub(super) const STOP_LIFTED_KEY: &str = "owner_stop_lifted";
 
-/// Raised after each decision of the owner to stop or resume, of whichever hub in this process.
+/// Raised after each change of what the computers of a bot settle between them, of whichever hub in
+/// this process: a stop or a resume, a harness fence. The holder publishes a checkpoint on it, so a
+/// computer that takes over knows it too.
 static STOP_CHANGES: LazyLock<watch::Sender<()>> = LazyLock::new(|| watch::channel(()).0);
 
 /// Hears each change of the stop. Subscribe before reading [`is_stopped`], so a stop said after
@@ -434,11 +436,11 @@ async fn end_live_work(pool: &SqlitePool) -> Result<Stopped> {
     Ok(outcome)
 }
 
-/// Lifts a stop and every harness fence; returns whether there was either. It is recorded without
-/// a stop too: another computer may still hold an older one this hub never heard of.
+/// Lifts a stop and every harness fence known here; returns whether there was either. It is recorded
+/// without a stop too: another computer may still hold an older one this hub never heard of.
 pub async fn resume(pool: &SqlitePool) -> Result<bool> {
-    let fenced = crate::spend_guard::release_harness_fences(pool).await?;
     let mut tx = pool.begin_write().await?;
+    let fenced = owner_decision::read(&mut tx, "main").await?.fenced();
     sqlx::query(
         "INSERT INTO hub_meta(key, value) SELECT ?, stopped_at FROM supervisor_stop WHERE true
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -472,7 +474,7 @@ pub async fn take_holder_stop(
     if merged.changed {
         announce_stop_change();
     }
-    if merged.moved || merged.told {
+    if merged.moved || merged.wake {
         crate::schedule::poke_scheduler();
     }
     let last = merged.decision;
@@ -488,7 +490,7 @@ pub async fn take_standby_stop(pool: &SqlitePool, standbys: &OwnerDecision) -> R
     if merged.changed {
         announce_stop_change();
     }
-    if merged.moved || merged.told {
+    if merged.moved || merged.wake {
         crate::schedule::poke_scheduler();
     }
     if !merged.moved || !merged.decision.stopped() {
@@ -1240,6 +1242,30 @@ mod tests {
             assert!(!exchange(standby, holder).await);
             assert_eq!(told([&off, &on]).await, 0);
             assert_eq!(stop_state(&off).await.unwrap().known.len(), 1);
+        }
+    }
+
+    /// A harness fenced on either computer starts again there after a "resume" said to either of
+    /// them, once the one it was said to had heard of the fence.
+    #[tokio::test]
+    async fn a_resume_said_to_either_computer_lifts_the_fence_of_the_other() {
+        use crate::spend_guard::{fence_overage, hold};
+        for holder_fenced in [true, false] {
+            for said_to_holder in [true, false] {
+                let holder = crate::storage::memory().await.unwrap();
+                let standby = crate::storage::memory().await.unwrap();
+                let fenced = if holder_fenced { &holder } else { &standby };
+                assert!(fence_overage(fenced, "harness:omo", "overage", 1)
+                    .await
+                    .unwrap());
+                assert!(!exchange(&standby, &holder).await);
+                assert!(hold(fenced, "omo", None).await.unwrap().is_some());
+                let said_to = if said_to_holder { &holder } else { &standby };
+                assert!(resume(said_to).await.unwrap());
+                assert!(!exchange(&standby, &holder).await);
+                assert_eq!(hold(fenced, "omo", None).await.unwrap(), None);
+                assert_eq!(told([&holder, &standby]).await, 0, "the line is taken back");
+            }
         }
     }
 

@@ -452,10 +452,11 @@ pub enum Authority {
 /// the defining copy is newer and the owner set `enabled` after this machine's copy did
 /// (`enabled_at`); a newer definition that changed the schedule or pin, or set `enabled`,
 /// takes the defining side's next run. A row `other` leaves
-/// unpinned gets `other_unpinned`. The holder's copy also carries the owner's last resume, which
-/// lifts this machine's older harness fences. The stop or resume that counts of the two databases
-/// ([`owner_decision::merge`]) holds or frees this machine's jobs under either authority. Returns
-/// the jobs added, changed or deleted, one more when the stop changed or left a line for the owner.
+/// unpinned gets `other_unpinned`. The stop or resume that counts of the two databases
+/// ([`owner_decision::merge`]) holds or frees this machine's jobs under either authority, and a
+/// resume of either lifts the harness fences it knew; [`Authority::RunState`] keeps the others.
+/// Returns the jobs added, changed or deleted, one more when the stop changed, a fence was lifted
+/// or a line was left for the owner.
 ///
 /// The merge holds a pooled connection (never a detached one) and the write lock from before it
 /// reads, so a scheduler claim cannot interleave and closing the pool for a staged swap waits
@@ -669,18 +670,21 @@ async fn merge_attached(
 ) -> Result<u64> {
     let mut changed = 0;
     let definitions = authority == Authority::Definitions;
-    if definitions {
-        crate::spend_guard::release_resumed(conn).await?;
-    } else {
-        // Before the decision, which may keep a line of its own.
+    if !definitions {
+        // Before the decision, which may keep or take back a line.
         crate::spend_guard::carry_notices(conn).await?;
         if table_exists(conn, "other", "supervisor_computer").await? {
             owner_decision::keep_computer(conn).await?;
         }
     }
-    if let Some(decision) = others_decision(conn).await? {
-        let merged = owner_decision::merge(conn, &decision, definitions).await?;
-        changed += u64::from(merged.moved || merged.told);
+    let decision = others_decision(conn).await?;
+    if let Some(decision) = &decision {
+        let merged = owner_decision::merge(conn, decision, definitions).await?;
+        changed += u64::from(merged.moved || merged.wake);
+    }
+    if !definitions {
+        let named = shared_table_has(conn, "other", "spend_guard_sessions", "fenced_by").await?;
+        crate::spend_guard::carry_fences(conn, named, decision.as_ref()).await?;
     }
     let job_columns = shared_columns(conn, "scheduled_jobs").await?;
     if job_columns.is_empty() {
@@ -1113,41 +1117,149 @@ mod tests {
         crate::storage::close_fully(&local).await;
     }
 
-    /// The owner says "resume" to the holder; the standby's own fence ends with the next pull, also
-    /// when its clock runs ahead, and one set after the resume stays.
-    #[tokio::test]
-    async fn the_owners_resume_lifts_the_older_fences_of_a_standby() {
-        let dir = ScratchDir::new();
-        let ahead = chrono::Utc::now().timestamp_millis() + 60_000;
-        let (holder, holder_path) = file_db(&dir.0, "holder.sqlite").await;
-        let fence = format!("fence:omo:{ahead}");
-        crate::spend_guard::take_notice(&holder, "host-s", &fence, "fenced")
+    /// Fences `harness` on `pool`'s computer as a run that failed at `at` does.
+    async fn fence(pool: &SqlitePool, harness: &str, at: i64) -> bool {
+        crate::spend_guard::fence_overage(pool, &format!("harness:{harness}"), "overage", at)
             .await
-            .unwrap();
-        assert!(crate::spend_guard::release_harness_fences(&holder)
+            .unwrap()
+    }
+
+    async fn is_held(pool: &SqlitePool, harness: &str) -> bool {
+        crate::spend_guard::hold(pool, harness, None)
+            .await
+            .unwrap()
+            .is_some()
+    }
+
+    /// Hands the lines `standby` keeps to `holder`, which has them delivered.
+    async fn deliver_lines(standby: &SqlitePool, holder: &SqlitePool) {
+        for (key, text) in crate::spend_guard::waiting_notices(standby).await.unwrap() {
+            crate::spend_guard::take_notice(holder, &key, &text)
+                .await
+                .unwrap();
+            for pool in [standby, holder] {
+                crate::spend_guard::notice_sent(pool, &key).await.unwrap();
+            }
+        }
+    }
+
+    /// The owner says "resume" to the holder after he was told of a standby's fence: the next pull
+    /// lifts it, whatever the two clocks say and whatever the fenced harness asked or failed with
+    /// in between. A fence he was not told of yet stays.
+    #[tokio::test]
+    async fn the_owners_resume_lifts_the_fences_of_a_standby_it_knew() {
+        use crate::spend_guard::{record_offer, waiting_notices, Refusal};
+        let dir = ScratchDir::new();
+        let (holder, holder_path) = file_db(&dir.0, "holder.sqlite").await;
+        let (local, _) = file_db(&dir.0, "local.sqlite").await;
+        let ahead = chrono::Utc::now().timestamp_millis() + 60_000;
+        assert!(fence(&local, "omo", ahead).await);
+        deliver_lines(&local, &holder).await;
+        assert!(crate::supervisor::owner_commands::resume(&holder)
             .await
             .unwrap());
         crate::storage::close_fully(&holder).await;
 
-        let (local, _) = file_db(&dir.0, "local.sqlite").await;
-        for (session, at) in [("harness:omo", ahead), ("harness:later", ahead + 1)] {
-            crate::spend_guard::fence_overage(&local, session, "overage", at)
+        let credit = Refusal::CreditPurchase;
+        for at in 1..=4 {
+            let offer = record_offer(&local, "harness:omo", credit, None, "", ahead + at);
+            assert!(!offer.await.unwrap());
+        }
+        assert!(!fence(&local, "omo", ahead + 5).await);
+        assert!(fence(&local, "later", 1).await);
+        let here = Pinning::of(Some("m-s"));
+        let definitions = Authority::Definitions;
+        merge_database(&local, &holder_path, &here, definitions, Some("m-h"))
+            .await
+            .unwrap();
+        assert!(!is_held(&local, "omo").await);
+        assert!(is_held(&local, "later").await);
+        let waiting = waiting_notices(&local).await.unwrap();
+        assert_eq!(waiting.len(), 1, "{waiting:?}");
+        assert!(waiting[0].0.starts_with("fence:later:"));
+        crate::storage::close_fully(&local).await;
+    }
+
+    /// A harness fenced here stays fenced when this machine takes over, also when that is done
+    /// again, unless the checkpoint knows a "resume" said after the fence. A "resume" said there
+    /// without knowing of the fence does not lift it, and the owner, who was told of the fence
+    /// before, hears that once. His next "resume" lifts it for good.
+    #[tokio::test]
+    async fn a_take_over_keeps_a_harness_fenced_until_a_resume_that_knew_it() {
+        use crate::spend_guard::waiting_notices;
+        use crate::supervisor::owner_commands::resume;
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Resume {
+            None,
+            Unaware,
+            Aware,
+        }
+        for said in [Resume::None, Resume::Unaware, Resume::Aware] {
+            let dir = ScratchDir::new();
+            let (previous, previous_path) = file_db(&dir.0, "previous.sqlite").await;
+            let (live, _) = file_db(&dir.0, "hub.sqlite").await;
+            assert!(fence(&previous, "omo", 1).await);
+            let (elsewhere, _) = file_db(&dir.0, "elsewhere.sqlite").await;
+            let teller = if said == Resume::Aware {
+                &live
+            } else {
+                &elsewhere
+            };
+            deliver_lines(&previous, teller).await;
+            crate::storage::close_fully(&elsewhere).await;
+            crate::storage::close_fully(&previous).await;
+            if said != Resume::None {
+                assert_eq!(resume(&live).await.unwrap(), said == Resume::Aware);
+            }
+            let here = Pinning::of(Some("m-s"));
+            for _ in 0..2 {
+                settle_opened(&live, Some(&previous_path), &here)
+                    .await
+                    .unwrap();
+                assert_eq!(is_held(&live, "omo").await, said != Resume::Aware);
+                let waiting = waiting_notices(&live).await.unwrap();
+                let told = usize::from(said == Resume::Unaware);
+                assert_eq!(waiting.len(), told, "{said:?} {waiting:?}");
+            }
+            assert_eq!(resume(&live).await.unwrap(), said != Resume::Aware);
+            settle_opened(&live, Some(&previous_path), &here)
                 .await
                 .unwrap();
+            assert!(!is_held(&live, "omo").await);
+            assert!(waiting_notices(&live).await.unwrap().is_empty());
+            crate::storage::close_fully(&live).await;
         }
-        merge_database(
-            &local,
-            &holder_path,
-            &Pinning::of(Some("m-s")),
-            Authority::Definitions,
-            Some("m-h"),
-        )
-        .await
-        .unwrap();
-        let held = |harness| crate::spend_guard::hold(&local, harness, None);
-        assert_eq!(held("omo").await.unwrap(), None);
-        assert!(held("later").await.unwrap().is_some());
-        crate::storage::close_fully(&local).await;
+    }
+
+    /// The fence of a computer that hands the bot on goes along with its database and stands on
+    /// both; a "resume" said to the one that took over lifts it on both, also when the first takes
+    /// the bot back.
+    #[tokio::test]
+    async fn a_resume_after_a_hand_over_lifts_the_fence_on_both_computers() {
+        use crate::supervisor::owner_commands::resume;
+        let dir = ScratchDir::new();
+        let (former, former_path) = file_db(&dir.0, "former.sqlite").await;
+        assert!(fence(&former, "omo", 1).await);
+        let checkpoint = copy(&former, &dir.0, "checkpoint.sqlite").await;
+        crate::storage::close_fully(&former).await;
+        let holder = crate::storage::connect(&checkpoint).await.unwrap();
+        // A checkpoint leaves out whose it is.
+        sqlx::query("DELETE FROM supervisor_computer")
+            .execute(&holder)
+            .await
+            .unwrap();
+        assert!(is_held(&holder, "omo").await);
+        assert!(resume(&holder).await.unwrap());
+        let back = copy(&holder, &dir.0, "back.sqlite").await;
+        crate::storage::close_fully(&holder).await;
+        let live = crate::storage::connect(&back).await.unwrap();
+        settle_opened(&live, Some(&former_path), &Pinning::of(Some("m-h")))
+            .await
+            .unwrap();
+        assert!(!is_held(&live, "omo").await);
+        assert!(fence(&live, "omo", 1).await, "a new one is a new fence");
+        assert!(is_held(&live, "omo").await);
+        crate::storage::close_fully(&live).await;
     }
 
     /// The database of a holder on a released build, which keeps the stop but no decision.
@@ -1330,7 +1442,7 @@ mod tests {
     }
 
     /// The lines this machine still has for the owner are taken along by its take-over and sent
-    /// once, also when it is done again; one sent before stays sent, and a fence stays behind.
+    /// once, also when it is done again; one sent before stays sent.
     #[tokio::test]
     async fn a_take_over_keeps_the_unsent_lines_for_the_owner() {
         use crate::spend_guard::{notice_sent, send_notices, take_notice, waiting_notices};
@@ -1338,14 +1450,14 @@ mod tests {
         let dir = ScratchDir::new();
         let (previous, previous_path) = file_db(&dir.0, "previous.sqlite").await;
         stop_all(&previous).await.unwrap();
-        for key in ["cut-job:r1", "sent-here", "sent-there", "fence:omo:1000"] {
-            take_notice(&previous, "m-s", key, key).await.unwrap();
+        for key in ["cut-job:r1", "sent-here", "sent-there", "fence:omo:m-s:1"] {
+            take_notice(&previous, key, key).await.unwrap();
         }
         notice_sent(&previous, "sent-here").await.unwrap();
         crate::storage::close_fully(&previous).await;
         let (live, _) = file_db(&dir.0, "hub.sqlite").await;
         resume(&live).await.unwrap();
-        take_notice(&live, "m-s", "sent-there", "sent-there")
+        take_notice(&live, "sent-there", "sent-there")
             .await
             .unwrap();
         notice_sent(&live, "sent-there").await.unwrap();
@@ -1357,11 +1469,12 @@ mod tests {
                 .unwrap();
             let mut waiting = waiting_notices(&live).await.unwrap();
             waiting.sort_unstable();
-            assert_eq!(waiting.len(), 2, "{waiting:?}");
+            assert_eq!(waiting.len(), 3, "{waiting:?}");
             assert_eq!(waiting[0].0, "cut-job:r1");
-            assert!(waiting[1].0.starts_with("resume-overruled:"));
+            assert_eq!(waiting[1].0, "fence:omo:m-s:1");
+            assert!(waiting[2].0.starts_with("resume-overruled:"));
         }
-        assert_eq!(send_notices(&live, "slack:C:U").await.unwrap(), 2);
+        assert_eq!(send_notices(&live, "slack:C:U").await.unwrap(), 3);
         settle_opened(&live, Some(&previous_path), &here)
             .await
             .unwrap();
@@ -1439,7 +1552,7 @@ mod tests {
             .await
             .unwrap();
         for (key, text) in waiting_notices(&standby).await.unwrap() {
-            assert!(!take_notice(&lost, "m-s", &key, &text).await.unwrap());
+            assert!(!take_notice(&lost, &key, &text).await.unwrap());
         }
         crate::storage::close_fully(&standby).await;
 
@@ -1451,11 +1564,11 @@ mod tests {
         let offered = waiting_notices(&lost).await.unwrap();
         assert_eq!(offered.len(), 1);
         let (key, text) = &offered[0];
-        assert!(!take_notice(&live, "m-h", key, text).await.unwrap());
+        assert!(!take_notice(&live, key, text).await.unwrap());
         deliver_all(&live).await;
         // The answer that says so may be lost: the next one says it again.
         for _ in 0..2 {
-            assert!(take_notice(&live, "m-h", key, text).await.unwrap());
+            assert!(take_notice(&live, key, text).await.unwrap());
             assert_eq!(send_notices(&live, "slack:C:U").await.unwrap(), 0);
         }
         assert_eq!(queued(&live).await, 1);
@@ -1471,10 +1584,10 @@ mod tests {
         let dir = ScratchDir::new();
         let (standby, standby_path) = file_db(&dir.0, "standby.sqlite").await;
         let (live, _) = file_db(&dir.0, "hub.sqlite").await;
-        for key in ["cut-job:digest:r", "fence:omo:1000"] {
-            take_notice(&standby, "m-s", key, key).await.unwrap();
+        for key in ["cut-job:digest:r", "fence:omo:m-s:1"] {
+            take_notice(&standby, key, key).await.unwrap();
             notice_sent(&standby, key).await.unwrap();
-            take_notice(&live, "m-s", key, key).await.unwrap();
+            take_notice(&live, key, key).await.unwrap();
         }
         crate::storage::close_fully(&standby).await;
         assert_eq!(send_notices(&live, "slack:C:U").await.unwrap(), 2);

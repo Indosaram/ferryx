@@ -7,6 +7,9 @@
 //! highest count it knows of each computer. A copy that knows all the other does is the later one.
 //! Of two said apart nothing tells which came last, so a stop stays until a "resume" that knew it,
 //! and the owner is told once that a "resume" of his did not count.
+//!
+//! A harness fence ([`crate::spend_guard`]) is settled the same way: each computer counts those it
+//! raised, and a "resume" lifts the ones known where it was said, on whichever computer they stand.
 
 use std::collections::BTreeMap;
 
@@ -28,6 +31,20 @@ pub struct OwnerDecision {
     pub known: BTreeMap<String, u64>,
     /// The stops among them that no "resume" has lifted, each by its computer and its count there.
     pub stops: BTreeMap<String, u64>,
+    /// How many harness fences each computer raised, as far as known.
+    #[serde(default)]
+    pub fences: BTreeMap<String, u64>,
+    /// Up to which of its fences a "resume" lifted those of each computer.
+    #[serde(default)]
+    pub lifted: BTreeMap<String, u64>,
+}
+
+/// Raises each of `counts` to the one in `others`.
+fn raise(counts: &mut BTreeMap<String, u64>, others: &BTreeMap<String, u64>) {
+    for (computer, other) in others {
+        let count = counts.entry(computer.clone()).or_default();
+        *count = (*count).max(*other);
+    }
 }
 
 impl OwnerDecision {
@@ -40,6 +57,23 @@ impl OwnerDecision {
         self.stops
             .keys()
             .any(|computer| !computer.starts_with(UNRECORDED_STOP))
+    }
+
+    /// Whether a harness fence no "resume" has lifted is known, of whichever computer.
+    pub(crate) fn fenced(&self) -> bool {
+        self.fences
+            .iter()
+            .any(|(computer, number)| !self.lifts(computer, *number))
+    }
+
+    /// Whether a "resume" lifted the harness fence `number` of `computer`.
+    pub(crate) fn lifts(&self, computer: &str, number: u64) -> bool {
+        self.lifted.get(computer).is_some_and(|last| *last >= number)
+    }
+
+    /// Whether this one, known after `before`, has a "resume" that was not known then.
+    pub(crate) fn resumed_since(&self, before: &Self) -> bool {
+        !self.stopped() && self.known != before.known
     }
 
     /// Whether the decision `count` of `computer` is known here.
@@ -66,11 +100,12 @@ impl OwnerDecision {
                 .stops_left_by(standbys)
                 .chain(standbys.stops_left_by(holders))
                 .collect(),
+            fences: holders.fences.clone(),
+            lifted: holders.lifted.clone(),
         };
-        for (computer, count) in &standbys.known {
-            let known = last.known.entry(computer.clone()).or_default();
-            *known = (*known).max(*count);
-        }
+        raise(&mut last.known, &standbys.known);
+        raise(&mut last.fences, &standbys.fences);
+        raise(&mut last.lifted, &standbys.lifted);
         // A holder of a build without decisions tells of a "resume" by having no stop. That lifts
         // the stops such a build left here.
         if holders.known.is_empty() {
@@ -104,18 +139,20 @@ pub(crate) struct Merged {
     pub changed: bool,
     /// The bot stopped or resumed with it.
     pub moved: bool,
-    /// The owner has to hear that a "resume" did not count; the line is kept for him.
-    pub told: bool,
+    /// The scheduler has something to do: a line for the owner that a "resume" did not count, or a
+    /// harness whose fence was lifted.
+    pub wake: bool,
 }
 
 /// The decision in the database attached as `schema`.
 pub(crate) async fn read(conn: &mut SqliteConnection, schema: &str) -> Result<OwnerDecision> {
-    let row: Option<(String, String)> = sqlx::query_as(&format!(
-        "SELECT known_json, stops_json FROM {schema}.supervisor_stop_decision"
+    let row: Option<(String, String, String, String)> = sqlx::query_as(&format!(
+        "SELECT known_json, stops_json, fences_json, lifted_json
+           FROM {schema}.supervisor_stop_decision"
     ))
     .fetch_optional(conn)
     .await?;
-    let Some((known, stops)) = row else {
+    let Some((known, stops, fences, lifted)) = row else {
         return Ok(OwnerDecision::default());
     };
     let counts = |json: &str| {
@@ -125,6 +162,8 @@ pub(crate) async fn read(conn: &mut SqliteConnection, schema: &str) -> Result<Ow
     Ok(OwnerDecision {
         known: counts(&known)?,
         stops: counts(&stops)?,
+        fences: counts(&fences)?,
+        lifted: counts(&lifted)?,
     })
 }
 
@@ -141,6 +180,7 @@ pub(crate) async fn read_unrecorded_other(conn: &mut SqliteConnection) -> Result
     Ok(OwnerDecision {
         known: stops.clone(),
         stops,
+        ..OwnerDecision::default()
     })
 }
 
@@ -170,6 +210,35 @@ pub(crate) async fn keep_computer(conn: &mut SqliteConnection) -> Result<()> {
     Ok(())
 }
 
+/// Counts a harness fence raised on this computer and returns the computer's name and that count,
+/// which name the fence everywhere.
+pub(crate) async fn count_fence(conn: &mut SqliteConnection) -> Result<(String, u64)> {
+    let computer = this_computer(conn).await?;
+    let mut last = read(conn, "main").await?;
+    let count = last.fences.entry(computer.clone()).or_default();
+    *count += 1;
+    let number = *count;
+    keep(conn, &last).await?;
+    Ok((computer, number))
+}
+
+/// Makes the harness fence `number` of `computer` known here, so that a "resume" said here lifts
+/// it. Returns what is known then and whether the fence is news.
+pub(crate) async fn know_fence(
+    conn: &mut SqliteConnection,
+    computer: &str,
+    number: u64,
+) -> Result<(OwnerDecision, bool)> {
+    let mut last = read(conn, "main").await?;
+    let count = last.fences.entry(computer.to_owned()).or_default();
+    let news = *count < number;
+    if news {
+        *count = number;
+        keep(conn, &last).await?;
+    }
+    Ok((last, news))
+}
+
 /// Records what the owner says now. Returns whether the bot stopped or resumed with it.
 pub(crate) async fn say(conn: &mut SqliteConnection, stopped: bool) -> Result<bool> {
     let computer = this_computer(conn).await?;
@@ -178,7 +247,12 @@ pub(crate) async fn say(conn: &mut SqliteConnection, stopped: bool) -> Result<bo
     *count += 1;
     // Either one knew every stop before it.
     said.stops = stopped.then_some((computer, *count)).into_iter().collect();
-    keep(conn, &said).await
+    if !stopped {
+        said.lifted = said.fences.clone();
+    }
+    let moved = keep(conn, &said).await?;
+    crate::spend_guard::lift_fences(conn, &said).await?;
+    Ok(moved)
 }
 
 /// Settles this database's decision with `theirs`, which is the holder's (`from_holder`) or, on the
@@ -199,22 +273,31 @@ pub(crate) async fn merge(
     if let Some(resume) = &overruled {
         crate::spend_guard::tell_resume_overruled(conn, resume).await?;
     }
+    let mut wake = overruled.is_some();
+    wake |= crate::spend_guard::lift_fences(conn, &decision).await?;
+    if decision.resumed_since(&mine) {
+        wake |= crate::spend_guard::tell_fences_kept(conn).await?;
+    }
     Ok(Merged {
         changed,
         moved,
-        told: overruled.is_some(),
+        wake,
         decision,
     })
 }
 
 async fn keep(conn: &mut SqliteConnection, decision: &OwnerDecision) -> Result<bool> {
     sqlx::query(
-        "INSERT INTO main.supervisor_stop_decision(id, known_json, stops_json) VALUES(1, ?, ?)
+        "INSERT INTO main.supervisor_stop_decision(
+             id, known_json, stops_json, fences_json, lifted_json) VALUES(1, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
-             known_json = excluded.known_json, stops_json = excluded.stops_json",
+             known_json = excluded.known_json, stops_json = excluded.stops_json,
+             fences_json = excluded.fences_json, lifted_json = excluded.lifted_json",
     )
     .bind(serde_json::json!(decision.known).to_string())
     .bind(serde_json::json!(decision.stops).to_string())
+    .bind(serde_json::json!(decision.fences).to_string())
+    .bind(serde_json::json!(decision.lifted).to_string())
     .execute(&mut *conn)
     .await?;
     let moved = if decision.stopped() {
@@ -245,7 +328,27 @@ mod tests {
         OwnerDecision {
             known: counts(known),
             stops: counts(stops),
+            ..OwnerDecision::default()
         }
+    }
+
+    /// A "resume" lifts the fences known where it was said and no later one, in whichever order the
+    /// copies meet, and fences alone say nothing to the owner of a stop.
+    #[test]
+    fn a_resume_lifts_the_fences_it_knew() {
+        let fences = |fences: &[(&str, u64)], lifted: &[(&str, u64)]| OwnerDecision {
+            fences: counts(fences),
+            lifted: counts(lifted),
+            ..said(&[("a", 1)], &[])
+        };
+        let resumed = fences(&[("a", 2), ("b", 1)], &[("a", 2), ("b", 1)]);
+        let raised = fences(&[("b", 2)], &[]);
+        let settled = fences(&[("a", 2), ("b", 2)], &[("a", 2), ("b", 1)]);
+        for (one, two) in [(&resumed, &raised), (&raised, &resumed)] {
+            assert_eq!(OwnerDecision::settle(one, two), (settled.clone(), None));
+        }
+        assert!(settled.lifts("b", 1) && !settled.lifts("b", 2));
+        assert!(settled.fenced() && !resumed.fenced());
     }
 
     /// Whichever side has it, and nothing is said to the owner.
