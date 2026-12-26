@@ -467,6 +467,37 @@ impl Engine {
         }
     }
 
+    /// Mailbox counts by state and the global switch, in the Prometheus text format. No handle,
+    /// device, host or user name is part of them.
+    pub async fn metrics_text(&self) -> Result<String, String> {
+        let records = self.db(Store::list).await?;
+        let mut lines = vec![
+            "# HELP ferryx_mail_watch_mailboxes Stored mailboxes by watch state.".to_string(),
+            "# TYPE ferryx_mail_watch_mailboxes gauge".to_string(),
+        ];
+        for state in WatchState::ALL {
+            let count = records.iter().filter(|r| r.state == state).count();
+            lines.push(format!(
+                "ferryx_mail_watch_mailboxes{{state=\"{}\"}} {count}",
+                state.as_str()
+            ));
+        }
+        lines.push("# HELP ferryx_mail_watch_disabled 1 while the global switch is set.".into());
+        lines.push("# TYPE ferryx_mail_watch_disabled gauge".into());
+        lines.push(format!(
+            "ferryx_mail_watch_disabled {}",
+            u8::from(self.disabled.load(Ordering::SeqCst))
+        ));
+        lines.push(
+            "# HELP ferryx_mail_watch_unreported_states State changes the relay has not accepted."
+                .into(),
+        );
+        lines.push("# TYPE ferryx_mail_watch_unreported_states gauge".into());
+        let unreported = self.db(Store::dirty).await?.len();
+        lines.push(format!("ferryx_mail_watch_unreported_states {unreported}"));
+        Ok(lines.join("\n") + "\n")
+    }
+
     /// Deletes records the relay has not checked in for 30 days.
     pub async fn expire(&self) -> Result<(), String> {
         let _changes = self.changes.lock().await;

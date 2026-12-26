@@ -20,7 +20,7 @@ pub enum WatchState {
 }
 
 impl WatchState {
-    const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self::Active,
         Self::LoginRejected,
         Self::ProviderRefused,

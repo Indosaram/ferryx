@@ -16,7 +16,10 @@ use serde_json::Value;
 
 use super::client::{Client, Written};
 use super::crypto::MailSyncKey;
-use super::{journal, SyncError, CORRUPT_RECORD, KEY_CHANGED, NOT_SET_UP, SERVER, SIGNED_OUT, STORE};
+use super::{
+    journal, SyncError, CORRUPT_RECORD, KEY_CHANGED, NOT_SET_UP, RECORD_TOO_LARGE, SERVER,
+    SIGNED_OUT, STORE,
+};
 use crate::state::AppCtx;
 
 type Result<T> = std::result::Result<T, SyncError>;
@@ -194,6 +197,11 @@ fn now_ms() -> i64 {
 }
 
 const TOMBSTONE_MS: i64 = MAIL_SYNC_TOMBSTONE_SECS as i64 * 1000;
+/// Leaves room in a record for its other fields, the nonce and the tag.
+const MAX_CONTENT_BYTES: usize = MAIL_SYNC_MAX_RECORD_BYTES - 1024;
+/// SQL for the bytes of a record's content.
+const CONTENT_BYTES: &str =
+    "length(CAST(COALESCE(value, '') AS BLOB)) + length(CAST(item AS BLOB))";
 
 /// What a record's ciphertext holds. `value` is `None` for a deletion.
 #[derive(Debug, Serialize, Deserialize)]
@@ -415,12 +423,15 @@ async fn push(ctx: &Arc<AppCtx>, client: &Client, key: &MailSyncKey) -> Result<b
         let sealing = key.clone();
         let batch = blocking(ctx, move |ctx| -> Result<MailSyncBatch> {
             let conn = connection(ctx)?;
-            let mut statement = conn.prepare(
+            // A record over the service's limit would have the whole batch refused; it stays
+            // here and `sync` reports it.
+            let mut statement = conn.prepare(&format!(
                 "SELECT record_id, kind, account, item, value, updated_at, version
-                 FROM mail_sync_records WHERE dirty = 1 ORDER BY updated_at LIMIT ?1",
-            )?;
+                 FROM mail_sync_records WHERE dirty = 1 AND {CONTENT_BYTES} <= ?2
+                 ORDER BY updated_at LIMIT ?1"
+            ))?;
             let rows = statement
-                .query_map([MAIL_SYNC_MAX_BATCH_RECORDS], |row| {
+                .query_map(params![MAIL_SYNC_MAX_BATCH_RECORDS, MAX_CONTENT_BYTES], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         Payload {
@@ -557,6 +568,23 @@ pub(super) async fn sync(ctx: &Arc<AppCtx>) -> Result<()> {
         return Err(SyncError::new(
             CORRUPT_RECORD,
             format!("{unreadable} synced records could not be read"),
+        ));
+    }
+    let oversized = blocking(ctx, |ctx| -> Result<i64> {
+        Ok(connection(ctx)?.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM mail_sync_records
+                 WHERE dirty = 1 AND {CONTENT_BYTES} > ?1"
+            ),
+            [MAX_CONTENT_BYTES],
+            |row| row.get(0),
+        )?)
+    })
+    .await?;
+    if oversized > 0 {
+        return Err(SyncError::new(
+            RECORD_TOO_LARGE,
+            format!("{oversized} records are too large to sync"),
         ));
     }
     Ok(())
@@ -780,7 +808,7 @@ fn apply_one(
             if let Some(rule) = value.and_then(|value| {
                 serde_json::from_value::<crate::alert_policy::AlertRule>(value.clone()).ok()
             }) {
-                crate::alert_policy::store_rule(conn, account_id, rule)?;
+                crate::alert_policy::store_synced_rule(conn, account_id, rule)?;
             }
             Ok(true)
         }

@@ -21,6 +21,7 @@
             },
             "sound": "default",
             "mutable-content": 1,
+            "content-available": 1,
             "thread-id": "0123456789abcdef0123456789abcdef"
           },
           "ferryx": {

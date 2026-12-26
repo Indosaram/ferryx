@@ -33,6 +33,15 @@ if (import.meta.env.DEV && import.meta.env.VITE_DISABLE_REACT_DEVTOOLS !== "1") 
 const isTauriApp = isDesktopShell(typeof window !== "undefined" && Boolean((window as any).__TAURI_INTERNALS__));
 const stopContextMenuGuard = installContextMenuGuard(isTauriApp);
 import.meta.hot?.dispose(stopContextMenuGuard);
+// The desktop mail engine syncs with Mail closed, so account session changes are handed over here.
+if (isTauriApp) {
+  void import("./mail/mailSync")
+    .then(({ watchAccountSession }) => {
+      const stop = watchAccountSession();
+      import.meta.hot?.dispose(stop);
+    })
+    .catch((error: unknown) => console.warn("[mail] account session watch failed", error));
+}
 // Build identity is exposed for support: a stale phone bundle is then visible on the device itself.
 document.documentElement.dataset.ferryxBuild = BUILD_STAMP;
 console.info(`Ferryx ${isTauriApp ? "desktop" : "remote client"} build ${BUILD_STAMP}`);

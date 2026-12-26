@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use ferryx_mail::alert_policy::{self, AlertRule};
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 use ferryx_mail::host::AccountRunStatus;
 use ferryx_mail::host::{NewMailArrival, RunOnceReport};
 use sha2::{Digest, Sha256};
@@ -34,9 +34,15 @@ pub trait ArrivalSink {
     /// Shows the notification unless `key` was already announced, and records it. An empty
     /// `body` is a message without a subject, which the platform names in its own language.
     fn post_once(&self, key: &str, title: &str, body: &str) -> Result<(), String>;
+
+    /// Removes the account's "new mail" alert of a failed sync, where there is one (Android).
+    fn clear_fallback(&self, _account_id: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 
-/// Posts what the account's alert setting lets through.
+/// Posts what the account's alert setting lets through. A shown (or already announced) message
+/// replaces the generic alert of an earlier failed sync.
 pub fn announce(
     sink: &dyn ArrivalSink,
     account_id: &str,
@@ -44,6 +50,7 @@ pub fn announce(
     new_mail: &str,
     arrivals: &[NewMailArrival],
 ) {
+    let mut shown = false;
     for arrival in arrivals {
         let Some((title, body)) =
             rule.alert(new_mail, &arrival.category, &arrival.sender, &arrival.subject)
@@ -51,8 +58,14 @@ pub fn announce(
             continue;
         };
         let key = notification_key(account_id, &arrival.message_id);
-        if let Err(error) = sink.post_once(&key, &title, &body) {
-            eprintln!("a new mail notification was not shown: {error}");
+        match sink.post_once(&key, &title, &body) {
+            Ok(()) => shown = true,
+            Err(error) => eprintln!("a new mail notification was not shown: {error}"),
+        }
+    }
+    if shown {
+        if let Err(error) = sink.clear_fallback(account_id) {
+            eprintln!("the generic mail alert was not removed: {error}");
         }
     }
 }
@@ -108,8 +121,7 @@ pub trait SlotSink {
 }
 
 /// Puts the unannounced messages of one pass into the account's slot. It is silent only when the
-/// extension already alerted and every message was first seen no later than that; otherwise it
-/// sounds. `seen_at_ms` is when the pass had fetched them.
+/// extension already alerted and every message had arrived by then; otherwise it sounds.
 #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
 pub fn announce_slot(
     sink: &dyn SlotSink,
@@ -118,7 +130,6 @@ pub fn announce_slot(
     rule: AlertRule,
     new_mail: &str,
     arrivals: &[NewMailArrival],
-    seen_at_ms: i64,
 ) -> Result<(), String> {
     let watched = match &slot.handle {
         Some(handle) => sink.watched_at(handle)?,
@@ -127,6 +138,7 @@ pub fn announce_slot(
     let announced = sink.announced()?;
     let mut keys: Vec<String> = Vec::new();
     let mut newest: Option<(u64, String, String)> = None;
+    let mut latest_arrival = i64::MIN;
     for arrival in arrivals {
         let Some((title, body)) =
             rule.alert(new_mail, &arrival.category, &arrival.sender, &arrival.subject)
@@ -138,6 +150,7 @@ pub fn announce_slot(
             continue;
         }
         keys.push(key);
+        latest_arrival = latest_arrival.max(arrival.arrived_at_ms);
         if newest.as_ref().is_none_or(|(cursor, ..)| arrival.cursor >= *cursor) {
             newest = Some((arrival.cursor, title, body));
         }
@@ -147,7 +160,7 @@ pub fn announce_slot(
             title,
             body,
             count: sink.listed_count(&slot.id)? + keys.len(),
-            silent: watched.is_some_and(|at| seen_at_ms <= at),
+            silent: watched.is_some_and(|at| latest_arrival <= at),
         };
         // Recorded only once shown, so a failure alerts again.
         sink.post_slot(&slot.id, &alert)?;
@@ -160,7 +173,7 @@ pub fn announce_slot(
 }
 
 /// Announces what a background pass stored. `slots` are the fast-alert accounts.
-pub fn announce_report(report: &RunOnceReport, slots: &BTreeMap<String, Slot>, seen_at_ms: i64) {
+pub fn announce_report(report: &RunOnceReport, slots: &BTreeMap<String, Slot>) {
     #[cfg(target_os = "ios")]
     let sink = super::arrivals_ios::Sink;
     #[cfg(target_os = "android")]
@@ -170,8 +183,8 @@ pub fn announce_report(report: &RunOnceReport, slots: &BTreeMap<String, Slot>, s
         let (rule, new_mail) = setting(&account.account_id);
         #[cfg(target_os = "ios")]
         if let Some(slot) = slots.get(&account.account_id) {
-            // A failed account keeps the extension's record for the pass that reaches it.
-            if account.status != AccountRunStatus::Failed || !account.arrivals.is_empty() {
+            // A pass that did not get through the Inbox keeps the extension's record.
+            if account.folders_synced > 0 {
                 if let Err(error) = announce_slot(
                     &sink,
                     &account.account_id,
@@ -179,7 +192,6 @@ pub fn announce_report(report: &RunOnceReport, slots: &BTreeMap<String, Slot>, s
                     rule,
                     &new_mail,
                     &account.arrivals,
-                    seen_at_ms,
                 ) {
                     eprintln!("a new mail notification was not shown: {error}");
                 }
@@ -187,16 +199,17 @@ pub fn announce_report(report: &RunOnceReport, slots: &BTreeMap<String, Slot>, s
             continue;
         }
         announce(&sink, &account.account_id, rule, &new_mail, &account.arrivals);
-        // The real messages replace the generic alert of an earlier failed sync.
+        // A later sync with nothing new removes the generic alert only when nothing it may
+        // have stood for is still unannounced.
         #[cfg(target_os = "android")]
-        if !account.arrivals.is_empty() {
-            if let Err(error) = super::arrivals_android::remove(&fallback_id(&account.account_id)) {
-                eprintln!("the generic mail alert was not removed: {error}");
+        if account.status == AccountRunStatus::Complete && account.arrivals.is_empty() {
+            if let Err(error) = super::arrivals_android::settle_fallback(&account.account_id) {
+                eprintln!("the generic mail alert was not settled: {error}");
             }
         }
     }
     #[cfg(not(target_os = "ios"))]
-    let _ = (slots, seen_at_ms);
+    let _ = slots;
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     let _ = report;
 }
@@ -233,7 +246,7 @@ mod tests {
     use std::sync::Mutex;
 
     #[derive(Default)]
-    struct Fake(Mutex<Vec<(String, String)>>);
+    struct Fake(Mutex<Vec<(String, String)>>, Mutex<Vec<String>>);
 
     impl ArrivalSink for Fake {
         fn post_once(&self, key: &str, _: &str, body: &str) -> Result<(), String> {
@@ -241,6 +254,10 @@ mod tests {
             if !posted.iter().any(|(known, _)| known == key) {
                 posted.push((key.into(), body.into()));
             }
+            Ok(())
+        }
+        fn clear_fallback(&self, account_id: &str) -> Result<(), String> {
+            self.1.lock().expect("lock").push(account_id.into());
             Ok(())
         }
     }
@@ -254,6 +271,7 @@ mod tests {
             category: "personal".into(),
             cursor: 1,
             epoch: 1,
+            arrived_at_ms: 0,
         }
     }
 
@@ -267,6 +285,17 @@ mod tests {
         let posted = sink.0.lock().expect("lock");
         assert_eq!(posted.len(), 2);
         assert_eq!(posted[1].1, "");
+    }
+
+    #[test]
+    fn the_fallback_is_removed_only_by_an_announced_message() {
+        let sink = Fake::default();
+        announce(&sink, "a", AlertRule::default(), "New mail", &[]);
+        assert!(sink.1.lock().expect("lock").is_empty(), "nothing new proves nothing");
+        announce(&sink, "a", AlertRule::default(), "New mail", &[arrival("<1@x>", "Hi")]);
+        // A message another path announced already counts too.
+        announce(&sink, "a", AlertRule::default(), "New mail", &[arrival("<1@x>", "Hi")]);
+        assert_eq!(*sink.1.lock().expect("lock"), ["a", "a"]);
     }
 
     #[test]
@@ -318,12 +347,12 @@ mod tests {
         }
     }
 
-    fn pass(sink: &Slots, account: &str, arrivals: &[NewMailArrival], seen_at: i64) {
+    fn pass(sink: &Slots, account: &str, arrivals: &[NewMailArrival]) {
         let slot = Slot {
             id: format!("slot-{account}"),
             handle: Some("h".into()),
         };
-        announce_slot(sink, account, &slot, AlertRule::default(), "New mail", arrivals, seen_at)
+        announce_slot(sink, account, &slot, AlertRule::default(), "New mail", arrivals)
             .expect("announced");
     }
 
@@ -335,20 +364,20 @@ mod tests {
     fn one_slot_per_account_holds_the_newest_message_and_the_count() {
         let sink = Slots::default();
         // Sync before the signal: it sounds.
-        pass(&sink, "a", &[arrival("<1@x>", "One")], 10);
+        pass(&sink, "a", &[arrival("<1@x>", "One")]);
         assert!(!listed(&sink, "a").silent);
         // A later message replaces it instead of adding a second.
         let newer = NewMailArrival {
             cursor: 2,
             ..arrival("<2@x>", "Two")
         };
-        pass(&sink, "a", &[newer], 20);
+        pass(&sink, "a", &[newer]);
         assert_eq!((listed(&sink, "a").body.as_str(), listed(&sink, "a").count), ("Two", 2));
         // A repeated signal finds nothing new and posts nothing.
-        pass(&sink, "a", &[arrival("<1@x>", "One")], 30);
+        pass(&sink, "a", &[arrival("<1@x>", "One")]);
         assert_eq!(listed(&sink, "a").body, "Two");
         // Two fast accounts have a slot each.
-        pass(&sink, "b", &[arrival("<1@x>", "Other")], 30);
+        pass(&sink, "b", &[arrival("<1@x>", "Other")]);
         assert_eq!(sink.listed.lock().expect("lock").len(), 2);
     }
 
@@ -356,12 +385,31 @@ mod tests {
     fn a_slot_is_silent_only_for_mail_seen_before_the_extensions_alert() {
         let sink = Slots::default();
         *sink.watched.lock().expect("lock") = Some(100);
-        pass(&sink, "a", &[arrival("<1@x>", "One")], 90);
+        let at = |arrived_at_ms, id: &str| NewMailArrival {
+            arrived_at_ms,
+            ..arrival(id, "s")
+        };
+        pass(&sink, "a", &[at(90, "<1@x>")]);
         assert!(listed(&sink, "a").silent);
         assert_eq!(*sink.watched.lock().expect("lock"), None);
-        // A late signal: the mail was first seen after the alert, so it is unsure and sounds.
+        // One of them arrived after the alert: it sounds, however late the sync runs.
         *sink.watched.lock().expect("lock") = Some(100);
-        pass(&sink, "a", &[arrival("<2@x>", "Two")], 200);
+        pass(&sink, "a", &[at(90, "<2@x>"), at(200, "<3@x>")]);
+        assert!(!listed(&sink, "a").silent);
+    }
+
+    /// Watcher lost, or fast alerts off: there is no relay mailbox, the phone still alerts.
+    #[test]
+    fn without_a_watched_mailbox_the_slot_sounds() {
+        let sink = Slots::default();
+        *sink.watched.lock().expect("lock") = Some(100);
+        let slot = Slot {
+            id: "slot-a".into(),
+            handle: None,
+        };
+        let arrivals = [arrival("<1@x>", "One")];
+        announce_slot(&sink, "a", &slot, AlertRule::default(), "New mail", &arrivals)
+            .expect("announced");
         assert!(!listed(&sink, "a").silent);
     }
 

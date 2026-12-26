@@ -1766,7 +1766,7 @@
       "description": "Keeps snoozes, reminders, muted threads, sender decisions, rules, templates, signatures and alert settings the same on your devices. They are encrypted on the device; mail and passwords are never included.",
       "loading": "Checking…",
       "state": {
-        "signedOut": "Sign in to your Ferryx account to sync.",
+        "signedOut": "Sign in to your Ferryx account to sync. Until then everything stays on this device.",
         "notSetUp": "Sync is not set up yet.",
         "needsKey": "Another device set up sync. Enter its recovery code to join.",
         "on": "Sync is on."
@@ -1799,6 +1799,7 @@
         "MAIL_SYNC_QUOTA_EXCEEDED": "The sync storage of your account is full.",
         "MAIL_SYNC_UNREACHABLE": "The account server cannot be reached.",
         "MAIL_SYNC_SERVER": "The account server refused the request.",
+        "MAIL_SYNC_RECORD_TOO_LARGE": "A signature, template or rule is too large to sync. Make it smaller, for example by removing images.",
         "MAIL_SYNC_CORRUPT_RECORD": "A synced record could not be read.",
         "MAIL_SYNC_STORE": "This device could not save the sync data.",
         "other": "Sync failed ({{code}})."

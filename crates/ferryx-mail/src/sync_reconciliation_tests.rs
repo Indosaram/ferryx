@@ -32,6 +32,7 @@ fn review_stale_flags_cannot_undo_committed_user_action() {
     ferryx_mail_core::services::email::mark_read(&conn, "em1").unwrap();
     apply(&conn, &folder, &snapshot).unwrap();
     let env = ImapEnvelope {
+        internal_date: None,
         uid: 1,
         remote_id: None,
         message_id: "same".into(),
@@ -91,6 +92,7 @@ fn review_pending_flags_survive_both_reconciliation_paths() {
         };
         if envelope_page {
             let env = ImapEnvelope {
+                internal_date: None,
                 uid: 1,
                 remote_id: None,
                 message_id: "same".into(),
@@ -243,6 +245,7 @@ fn stale_page_cannot_apply_after_cursor_wrap() {
 
 fn envelope(uid: u32) -> ImapEnvelope {
     ImapEnvelope {
+        internal_date: None,
         uid,
         remote_id: None,
         message_id: format!("<{uid}@test>"),

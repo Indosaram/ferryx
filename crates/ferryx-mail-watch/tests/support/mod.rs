@@ -471,11 +471,18 @@ pub struct Harness {
     signals: mpsc::UnboundedReceiver<String>,
     reports: mpsc::UnboundedReceiver<(String, String)>,
     running: tokio::task::JoinHandle<()>,
+    max_mailboxes: u64,
 }
 
 const PRIVATE_KEYS: [(&str, [u8; 32]); 2] = [("k1", [3; 32]), ("k2", [4; 32])];
 
-fn engine(dir: &Path, net: Arc<FakeNet>, relay: Arc<FakeRelay>, clock: Clock) -> Arc<Engine> {
+fn engine(
+    dir: &Path,
+    net: Arc<FakeNet>,
+    relay: Arc<FakeRelay>,
+    clock: Clock,
+    max_mailboxes: u64,
+) -> Arc<Engine> {
     let mut keys = KeyRing::default();
     for (id, key) in PRIVATE_KEYS {
         keys.insert(id, key);
@@ -490,7 +497,7 @@ fn engine(dir: &Path, net: Arc<FakeNet>, relay: Arc<FakeRelay>, clock: Clock) ->
         Arc::new(LocalKeyWrapper(Zeroizing::new([9; 32]))),
         clock,
         Settings {
-            max_mailboxes: 100,
+            max_mailboxes,
             disable_file: Some(dir.join("disabled")),
         },
     )
@@ -498,6 +505,10 @@ fn engine(dir: &Path, net: Arc<FakeNet>, relay: Arc<FakeRelay>, clock: Clock) ->
 
 impl Harness {
     pub async fn new() -> Self {
+        Self::with_capacity(100).await
+    }
+
+    pub async fn with_capacity(max_mailboxes: u64) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let server = ServerHandle::new();
         let net = Arc::new(FakeNet {
@@ -521,7 +532,13 @@ impl Harness {
         });
         let start = Instant::now();
         let clock: Clock = Arc::new(move || 1_000_000 + start.elapsed().as_secs());
-        let engine = engine(dir.path(), net.clone(), relay.clone(), clock.clone());
+        let engine = engine(
+            dir.path(),
+            net.clone(),
+            relay.clone(),
+            clock.clone(),
+            max_mailboxes,
+        );
         engine.start().await.unwrap();
         let running = tokio::spawn(engine.clone().run());
         Self {
@@ -534,6 +551,7 @@ impl Harness {
             signals,
             reports,
             running,
+            max_mailboxes,
         }
     }
 
@@ -544,6 +562,7 @@ impl Harness {
             self.net.clone(),
             self.relay.clone(),
             self.clock.clone(),
+            self.max_mailboxes,
         );
         self.engine.start().await.unwrap();
         self.running = tokio::spawn(self.engine.clone().run());
@@ -583,6 +602,19 @@ impl Harness {
         version: u64,
         key_id: &str,
     ) -> Upload {
+        self.upload_from("device-1", "198.51.100.7", handle, credentials, version, key_id)
+    }
+
+    /// An upload of a given phone and client address.
+    pub fn upload_from(
+        &self,
+        device_id: &str,
+        client_ip: &str,
+        handle: &str,
+        credentials: Credentials,
+        version: u64,
+        key_id: &str,
+    ) -> Upload {
         let private = PRIVATE_KEYS
             .iter()
             .find(|(id, _)| *id == key_id)
@@ -592,10 +624,10 @@ impl Harness {
             public_key: public_key(&private),
         };
         Upload {
-            device_id: "device-1".into(),
+            device_id: device_id.into(),
             mailbox_handle: handle.into(),
-            client_ip: "198.51.100.7".into(),
-            envelope: seal(&key, "device-1", handle, version, &credentials).unwrap(),
+            client_ip: client_ip.into(),
+            envelope: seal(&key, device_id, handle, version, &credentials).unwrap(),
         }
     }
 
@@ -612,6 +644,14 @@ impl Harness {
 
     pub async fn signal(&mut self) -> String {
         next(&mut self.signals).await
+    }
+
+    /// The next signal, or `None` after `wait` without one.
+    pub async fn signal_within(&mut self, wait: Duration) -> Option<String> {
+        tokio::time::timeout(wait, self.signals.recv())
+            .await
+            .ok()
+            .flatten()
     }
 
     pub async fn quiet(&mut self, wait: Duration) -> bool {

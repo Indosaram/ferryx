@@ -8,7 +8,7 @@ import {
   ACCOUNT_SESSION_CHANGED_EVENT,
   getStoredAccount,
 } from "../remote/accountSession";
-import { getMailTransport, type MailTransport } from "./shellTransport";
+import { defaultTauriMailTransport, getMailTransport, type MailTransport } from "./shellTransport";
 
 export type MailSyncState = "signedOut" | "notSetUp" | "needsKey" | "on";
 
@@ -55,20 +55,31 @@ export const mailSyncApi = (transport: MailTransport) => ({
   reset: () => request<MailSyncStatus>(transport, "MailSyncReset"),
 });
 
-/** Hands the session over while the mail client is open, and again whenever it changes. */
+/**
+ * Keeps the mail engine's account session equal to the app's, whether or not Mail is open: now,
+ * so a sign-out or account switch made meanwhile is caught up, and on every change. A device
+ * without mail is left alone. Returns the unsubscribe.
+ */
+export function watchAccountSession(transport: MailTransport = defaultTauriMailTransport): () => void {
+  const handOver = () => {
+    void (async () => {
+      if ((await transport.status()).configured) await handOverAccountSession(transport);
+    })().catch((error: unknown) => {
+      // The settings pane hands the session over again and shows what fails.
+      console.warn("[mail] account session hand-over failed", error);
+    });
+  };
+  handOver();
+  window.addEventListener(ACCOUNT_SESSION_CHANGED_EVENT, handOver);
+  return () => window.removeEventListener(ACCOUNT_SESSION_CHANGED_EVENT, handOver);
+}
+
+/** [`watchAccountSession`] for the open mail client, which may have just got its first account. */
 export function useMailSyncSession(): void {
   useEffect(() => {
     const transport = getMailTransport();
     if (transport.kind === "remote") return;
-    const handOver = () => {
-      // A failure shows in the settings pane, which hands the session over again.
-      void handOverAccountSession(transport).catch((error: unknown) => {
-        console.warn("[mail] account session hand-over failed", error);
-      });
-    };
-    if (getStoredAccount()) handOver();
-    window.addEventListener(ACCOUNT_SESSION_CHANGED_EVENT, handOver);
-    return () => window.removeEventListener(ACCOUNT_SESSION_CHANGED_EVENT, handOver);
+    return watchAccountSession(transport);
   }, []);
 }
 

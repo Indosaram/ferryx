@@ -1124,6 +1124,14 @@ pub struct NewMailArrival {
     pub category: String,
     pub cursor: u64,
     pub epoch: u64,
+    /// The latest moment, in Unix ms, the message can have entered the Inbox: IMAP INTERNALDATE
+    /// (rounded up, it has whole seconds), else when this device first stored it.
+    pub arrived_at_ms: i64,
+}
+
+/// [`NewMailArrival::arrived_at_ms`] from a message's INTERNALDATE and the time it was stored.
+fn arrived_at_ms(internal_date: Option<i64>, first_seen_ms: i64) -> i64 {
+    internal_date.map_or(first_seen_ms, |date| date.saturating_add(999))
 }
 
 #[cfg(test)]
@@ -1599,6 +1607,10 @@ fn insert_envelopes_with_arrivals_inner(
                             category: smart_category.to_string(),
                             cursor: u64::from(env.uid),
                             epoch: u64::from(effective_uid_validity),
+                            arrived_at_ms: arrived_at_ms(
+                                env.internal_date,
+                                chrono::Utc::now().timestamp_millis(),
+                            ),
                         });
                     }
                 }
@@ -1726,6 +1738,7 @@ mod tests {
         ferryx_mail_core::db::migrations::run_migrations(&conn).unwrap();
         let envelopes: Vec<ImapEnvelope> = (1..=40_000)
             .map(|uid| ImapEnvelope {
+                internal_date: None,
                 uid,
                 remote_id: None,
                 message_id: format!("<{uid}@example.com>"),
@@ -1770,6 +1783,7 @@ mod tests {
         )
         .unwrap();
         let envelopes = vec![ImapEnvelope {
+            internal_date: None,
             uid: 10,
             remote_id: None,
             message_id: "<same@example.com>".to_string(),
@@ -1870,6 +1884,7 @@ mod tests {
             uid_validity: 1234,
         };
         let envelopes = vec![ImapEnvelope {
+            internal_date: None,
             uid: 1,
             remote_id: None,
             message_id: "".to_string(),
@@ -1934,6 +1949,7 @@ mod tests {
         };
         let envelopes = vec![
             ImapEnvelope {
+                internal_date: None,
                 uid: 10,
                 remote_id: None,
                 message_id: "<dup@example.com>".to_string(),
@@ -1950,6 +1966,7 @@ mod tests {
                 attachments: vec![],
             },
             ImapEnvelope {
+                internal_date: None,
                 uid: 11,
                 remote_id: None,
                 message_id: "<dup@example.com>".to_string(),
@@ -1966,6 +1983,7 @@ mod tests {
                 attachments: vec![],
             },
             ImapEnvelope {
+                internal_date: None,
                 uid: 12,
                 remote_id: None,
                 message_id: "".to_string(),
@@ -2027,6 +2045,7 @@ mod tests {
             uid_validity: 1234,
         };
         let envelopes = vec![ImapEnvelope {
+            internal_date: None,
             uid: 10,
             remote_id: None,
             message_id: "<with-att@example.com>".to_string(),
@@ -2087,6 +2106,7 @@ mod tests {
             category: "personal".to_string(),
             cursor: 1,
             epoch: 1,
+            arrived_at_ms: 0,
         };
 
         let audible = without_muted(
@@ -2096,6 +2116,12 @@ mod tests {
         );
 
         assert_eq!(audible, vec![arrival("e3", "<other@x>")]);
+    }
+
+    #[test]
+    fn an_arrival_carries_internaldate_or_else_the_first_seen_time() {
+        assert_eq!(arrived_at_ms(Some(5_000), 9_000), 5_999);
+        assert_eq!(arrived_at_ms(None, 9_000), 9_000);
     }
 
     #[test]
@@ -2129,6 +2155,7 @@ mod tests {
             uid_validity: 1234,
         };
         let envelope = ImapEnvelope {
+            internal_date: None,
             uid: 7,
             remote_id: None,
             message_id: "<epoch@example.com>".to_string(),
@@ -2281,6 +2308,7 @@ mod tests {
 
     fn test_envelope(uid: u32, subject: &str) -> ImapEnvelope {
         ImapEnvelope {
+            internal_date: None,
             uid,
             remote_id: None,
             message_id: format!("<message-{uid}@example.com>"),
@@ -2391,6 +2419,7 @@ mod tests {
             uid_validity: 1234,
         };
         let envelope = |subject: &str| ImapEnvelope {
+            internal_date: None,
             uid: 10,
             remote_id: None,
             message_id: "<same@example.com>".to_string(),

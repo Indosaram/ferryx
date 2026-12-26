@@ -425,6 +425,7 @@ impl<T: GraphTransport> GraphBackend<T> {
         };
         let message_id = text(value, "/internetMessageId");
         Ok(ImapEnvelope {
+            internal_date: None,
             uid: 0,
             remote_id: Some(id.to_string()),
             // A later move is resolved by Message-ID, so every row needs one.

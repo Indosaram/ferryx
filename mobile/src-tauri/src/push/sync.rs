@@ -64,7 +64,6 @@ impl PhoneSync {
             .map(|account| account.id)
             .collect();
         let report = host::run_once(deadline, &accounts).map_err(|error| error.to_string())?;
-        let seen_at = chrono::Utc::now().timestamp_millis();
         let mut slots = Default::default();
         self.with_platform(&mut |platform| {
             match Alerts::new(platform, Relay::from_build()).slots() {
@@ -72,7 +71,7 @@ impl PhoneSync {
                 Err(error) => eprintln!("the fast alert slots were not read: {error}"),
             }
         });
-        arrivals::announce_report(&report, &slots, seen_at);
+        arrivals::announce_report(&report, &slots);
         Ok((outcome_of(&report), Some(report)))
     }
 }
@@ -95,13 +94,8 @@ impl Syncer for PhoneSync {
     fn sync_watched(&self, account_id: Option<&str>, deadline: Instant) -> (HookOutcome, bool) {
         match self.pass(deadline) {
             Ok((outcome, report)) => {
-                let failed = report.is_some_and(|report| {
-                    report.accounts.iter().any(|account| {
-                        Some(account.account_id.as_str()) == account_id
-                            && account.status == AccountRunStatus::Failed
-                    })
-                });
-                (outcome, !failed)
+                let synced = report.is_none_or(|report| account_synced(&report, account_id));
+                (outcome, synced)
             }
             Err(error) => {
                 eprintln!("the background mail sync failed: {error}");
@@ -128,6 +122,16 @@ impl Syncer for PhoneSync {
         #[cfg(not(target_os = "android"))]
         let _ = account_id;
     }
+}
+
+/// Whether the pass got through the account's Inbox (synced first), so what arrived there is
+/// stored and announced. A later folder failing or running out of time does not undo that.
+fn account_synced(report: &RunOnceReport, account_id: Option<&str>) -> bool {
+    !report.accounts.iter().any(|account| {
+        Some(account.account_id.as_str()) == account_id
+            && account.status != AccountRunStatus::Complete
+            && account.folders_synced == 0
+    })
 }
 
 /// A pass that stored nothing and lost an account (offline, refused) is a failure.
@@ -194,6 +198,24 @@ mod tests {
             error: None,
             arrivals: Vec::new(),
         }
+    }
+
+    #[test]
+    fn only_a_pass_that_missed_the_inbox_needs_the_fallback() {
+        let synced = |status, folders_synced| {
+            let report = RunOnceReport {
+                accounts: vec![AccountRunOutcome {
+                    folders_synced,
+                    ..account(status, 0)
+                }],
+            };
+            account_synced(&report, Some("a"))
+        };
+        assert!(!synced(AccountRunStatus::Failed, 0));
+        assert!(!synced(AccountRunStatus::Partial, 0));
+        assert!(synced(AccountRunStatus::Failed, 1));
+        assert!(synced(AccountRunStatus::Partial, 1));
+        assert!(synced(AccountRunStatus::Complete, 0));
     }
 
     #[test]

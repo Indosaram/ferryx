@@ -149,6 +149,9 @@ pub struct ImapEnvelope {
     pub size: u32,
     pub has_attachments: bool,
     pub attachments: Vec<ImapAttachmentMeta>,
+    /// IMAP INTERNALDATE in Unix ms: when the server took the message in. `None` where the
+    /// protocol has none.
+    pub internal_date: Option<i64>,
 }
 
 struct XOAuth2Authenticator {
@@ -443,6 +446,7 @@ fn parse_fetch_envelope(msg: &imap::types::Fetch) -> Option<ImapEnvelope> {
         .map(|body| collect_attachments(body, &[]))
         .unwrap_or_default();
     Some(ImapEnvelope {
+        internal_date: msg.internal_date().map(|date| date.timestamp_millis()),
         uid: msg.uid.unwrap_or(0),
         remote_id: None,
         message_id: envelope
@@ -732,7 +736,7 @@ impl ImapClient {
         let range = format!("{}:{}", start, end);
         let messages = self
             .session()
-            .fetch(&range, "(UID FLAGS ENVELOPE RFC822.SIZE BODYSTRUCTURE)")
+            .fetch(&range, "(UID FLAGS INTERNALDATE ENVELOPE RFC822.SIZE BODYSTRUCTURE)")
             .map_err(|e| AppError::Network(e.to_string()))?;
 
         let mut envelopes = Vec::new();
@@ -823,7 +827,7 @@ impl ImapClient {
                 .join(",");
             let fetches = self
                 .session()
-                .uid_fetch(&uid_set, "(UID FLAGS ENVELOPE RFC822.SIZE BODYSTRUCTURE)")
+                .uid_fetch(&uid_set, "(UID FLAGS INTERNALDATE ENVELOPE RFC822.SIZE BODYSTRUCTURE)")
                 .map_err(|e| AppError::Network(format!("UID FETCH by uids failed: {e}")))?;
             for msg in fetches.iter() {
                 if let Some(env) = parse_fetch_envelope(msg) {
@@ -862,7 +866,7 @@ impl ImapClient {
         let uid_range = format!("{}:*", since_uid + 1);
         let fetches = self
             .session()
-            .uid_fetch(uid_range, "(UID FLAGS ENVELOPE RFC822.SIZE BODYSTRUCTURE)")
+            .uid_fetch(uid_range, "(UID FLAGS INTERNALDATE ENVELOPE RFC822.SIZE BODYSTRUCTURE)")
             .map_err(|e| AppError::Network(format!("UID FETCH failed: {}", e)))?;
 
         let mut envelopes = Vec::new();
@@ -986,7 +990,7 @@ impl ImapClient {
         let range = format!("{}:{}", start, end);
         let messages = self
             .session()
-            .fetch(&range, "(UID FLAGS ENVELOPE RFC822.SIZE BODYSTRUCTURE)")
+            .fetch(&range, "(UID FLAGS INTERNALDATE ENVELOPE RFC822.SIZE BODYSTRUCTURE)")
             .map_err(|e| AppError::Network(e.to_string()))?;
 
         let mut envelopes = Vec::new();

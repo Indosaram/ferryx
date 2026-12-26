@@ -208,6 +208,7 @@ fn envelope(item: Node<'_, '_>) -> (String, ImapEnvelope) {
     .map(|(flag, _)| flag.to_string())
     .collect();
     let envelope = ImapEnvelope {
+        internal_date: None,
         uid: 0,
         // A later move is resolved by Message-ID, so every row needs one.
         message_id: if message_id.is_empty() {

@@ -19,6 +19,7 @@ fn database() -> rusqlite::Connection {
 
 fn envelope_with_sender(uid: u32, from: &str, subject: &str) -> ImapEnvelope {
     ImapEnvelope {
+        internal_date: None,
         uid,
         remote_id: None,
         message_id: format!("<{uid}@example.invalid>"),

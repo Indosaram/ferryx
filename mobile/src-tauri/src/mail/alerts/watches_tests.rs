@@ -296,3 +296,17 @@ fn turning_alerts_off_removes_the_subscription_and_mailbox_and_on_creates_them_a
     assert_eq!(calls(&graph), ["POST /subscriptions"]);
     assert_eq!(requests(&fake, "POST", "/mailboxes").len(), 2);
 }
+
+#[test]
+fn an_account_another_device_turned_on_gets_its_watch_here() {
+    let (relay, _fake) = fake_relay();
+    let (url, graph) = cloud();
+    let phone = Phone::new();
+    registered(&phone, &relay, 100);
+    let accounts = Accounts(Provider::Outlook, Cell::new(false));
+    let sources = sources(&accounts, &url);
+
+    assert!(alerts(&phone, &relay, 100).follow_turned_on("a", &sources).expect("followed"));
+    assert_eq!(calls(&graph), ["POST /subscriptions"]);
+    assert!(alerts(&phone, &relay, 100).watches().unwrap().contains_key("a"));
+}

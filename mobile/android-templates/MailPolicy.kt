@@ -67,6 +67,12 @@ object MailPolicy {
         }
     }
 
+    /** Whether every key of `keys` (one per line, possibly none) is in the announced ledger. */
+    fun allAnnounced(ledger: String, keys: String): Boolean {
+        val known = ledger.lines().toSet()
+        return keys.lines().all { it.isEmpty() || it in known }
+    }
+
     /** The ledger with `key` added, or `null` when it was already announced. */
     fun announce(ledger: String, key: String): String? {
         val keys = ledger.lines().filter { it.isNotEmpty() }

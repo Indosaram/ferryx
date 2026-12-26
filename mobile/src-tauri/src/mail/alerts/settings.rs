@@ -247,6 +247,19 @@ impl Alerts<'_> {
     }
 }
 
+impl Alerts<'_> {
+    /// Creates the provider watch of an account another device turned on. `false` when nothing
+    /// is listed yet that later runs would retry.
+    pub fn follow_turned_on(
+        &self,
+        account_id: &str,
+        sources: &Sources,
+    ) -> Result<bool, AlertsError> {
+        let change = self.alerts_on(account_id, sources, None)?;
+        Ok(change.problem.is_none() || self.watches()?.contains_key(account_id))
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChosenComputer {
@@ -337,15 +350,21 @@ fn failed(error: AlertsError) -> MailCommandError {
     MailCommandError::new(&error.code(), error.to_string())
 }
 
-/// An account another device turned off still has this phone's server side: remove it.
+/// Makes this phone's server side follow settings another device changed: an account turned off
+/// loses it, an account turned on gets its provider watch.
 pub(crate) fn follow_synced_rules(alerts: &Alerts) -> Result<(), MailCommandError> {
     let ctx = ferryx_mail::state::ctx().map_err(unavailable)?;
     let accounts = ferryx_mail::read::list_accounts(&ctx).map_err(unavailable)?;
     let watches = alerts.watches().map_err(failed)?;
     let state = alerts.load().map_err(failed)?.unwrap_or_default();
     for account in accounts {
-        let rule = ctx
-            .with_db(|conn| alert_policy::rule(conn, &account.id))
+        let (rule, turned_on) = ctx
+            .with_db(|conn| {
+                Ok((
+                    alert_policy::rule(conn, &account.id)?,
+                    alert_policy::turned_on_elsewhere(conn, &account.id)?,
+                ))
+            })
             .map_err(unavailable)?;
         let held = watches.get(&account.id).is_some_and(|watch| !watch.removing)
             || state.hosts.contains_key(&account.id)
@@ -357,6 +376,15 @@ pub(crate) fn follow_synced_rules(alerts: &Alerts) -> Result<(), MailCommandErro
             alerts
                 .alerts_off(&account.id, &Sources::store())
                 .map_err(failed)?;
+        }
+        if rule.mode != AlertMode::Off
+            && turned_on
+            && alerts
+                .follow_turned_on(&account.id, &Sources::store())
+                .map_err(failed)?
+        {
+            ctx.with_db(|conn| alert_policy::clear_turned_on(conn, &account.id))
+                .map_err(unavailable)?;
         }
     }
     // A setting from another device also changes what the native alert code shows.

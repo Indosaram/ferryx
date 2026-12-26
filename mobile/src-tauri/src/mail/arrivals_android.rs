@@ -2,7 +2,7 @@
 
 use jni::objects::JValue;
 
-use super::arrivals::ArrivalSink;
+use super::arrivals::{fallback_id, notification_key, ArrivalSink};
 
 pub(super) struct Sink;
 
@@ -32,6 +32,60 @@ pub(crate) fn remove(id: &str) -> Result<(), String> {
     with_id("remove", id)
 }
 
+/// Mail stored this long before the generic alert may still be what it stood for.
+const FALLBACK_MARGIN_MS: i64 = 10 * 60 * 1000;
+
+/// Removes the account's generic alert after a sync that brought nothing new, but only when all
+/// unread Inbox mail stored since shortly before it was posted has been announced.
+pub(super) fn settle_fallback(account_id: &str) -> Result<(), String> {
+    let id = fallback_id(account_id);
+    let posted_at = crate::push::android::with_app_class(BRIDGE, |env, class, context| {
+        let id = env.new_string(&id)?;
+        env.call_static_method(
+            class,
+            "postedAt",
+            "(Landroid/content/Context;Ljava/lang/String;)J",
+            &[JValue::Object(context), JValue::Object(&id)],
+        )?
+        .j()
+    })?
+    .ok_or_else(|| "the notice bridge is missing".to_string())?;
+    if posted_at == 0 {
+        return Ok(());
+    }
+    let keys: Vec<String> = ferryx_mail::state::ctx()
+        .and_then(|ctx| {
+            ctx.with_db(|conn| {
+                ferryx_mail::alert_policy::unread_inbox_since(
+                    conn,
+                    account_id,
+                    posted_at - FALLBACK_MARGIN_MS,
+                )
+            })
+        })
+        .map_err(|error| error.to_string())?
+        .iter()
+        .map(|message_id| notification_key(account_id, message_id))
+        .collect();
+    let keys = keys.join("\n");
+    crate::push::android::with_app_class(BRIDGE, |env, class, context| {
+        let id = env.new_string(&id)?;
+        let keys = env.new_string(&keys)?;
+        env.call_static_method(
+            class,
+            "removeIfAnnounced",
+            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)V",
+            &[
+                JValue::Object(context),
+                JValue::Object(&id),
+                JValue::Object(&keys),
+            ],
+        )?
+        .v()
+    })?
+    .ok_or_else(|| "the notice bridge is missing".to_string())
+}
+
 pub(super) fn publish_rules(json: &str) -> Result<(), String> {
     crate::push::android::with_app_class(
         "com.ferryx.mobile.MailNoticeBridge",
@@ -50,6 +104,10 @@ pub(super) fn publish_rules(json: &str) -> Result<(), String> {
 }
 
 impl ArrivalSink for Sink {
+    fn clear_fallback(&self, account_id: &str) -> Result<(), String> {
+        remove(&fallback_id(account_id))
+    }
+
     fn post_once(&self, key: &str, title: &str, body: &str) -> Result<(), String> {
         crate::push::android::with_app_class(
             "com.ferryx.mobile.MailNoticeBridge",

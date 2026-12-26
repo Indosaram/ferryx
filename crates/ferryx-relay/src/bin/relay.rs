@@ -598,11 +598,15 @@ fn relay_admin_state(
     account: &AccountState,
     auth: AdminAuth,
     relay: &RelayState,
+    mail: Option<&ferryx_relay::mail_push::MailSignals>,
 ) -> Arc<AdminState> {
     let (probed, loaded) = (relay.clone(), relay.clone());
     let probe = Arc::new(move |machine_id: &str| probed.home_relay_status(machine_id));
-    let state = AdminState::new(account, auth, probe)
+    let mut state = AdminState::new(account, auth, probe)
         .with_load_probe(Arc::new(move |routes| loaded.node_loads(routes)));
+    if let Some(mail) = mail.cloned() {
+        state = state.with_extra_metrics(Arc::new(move || mail.metrics_text()));
+    }
     Arc::new(state)
 }
 
@@ -862,7 +866,8 @@ fn control_router(config: &RelayConfig) -> axum::Router {
             std::process::exit(1);
         }
     };
-    let admin_state = relay_admin_state(&account_state, admin_auth, &state);
+    let admin_state =
+        relay_admin_state(&account_state, admin_auth, &state, mail_signals.as_ref());
 
     let account_public_key = config.account_public_key.clone().or_else(|| {
         account_state
@@ -1448,7 +1453,7 @@ mod tests {
         let auth = resolve_server_admin_auth(&config, dir.path(), false).unwrap();
         let relay = RelayState::new(vec![]);
         let (origin, server) =
-            serve_app(admin_router(relay_admin_state(&account, auth, &relay))).await;
+            serve_app(admin_router(relay_admin_state(&account, auth, &relay, None))).await;
         let run = async |args: &[&str]| run_admin_cli(&origin, dir.path(), args).await;
 
         for unsafe_origin in ["https://relay.example.com.", "http://127.0.0.1:9001"] {

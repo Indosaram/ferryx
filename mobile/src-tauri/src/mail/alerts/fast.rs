@@ -14,6 +14,7 @@ use ferryx_mail_seal::{pinned_key, seal, Credentials, PinnedKey, PinnedKeyError,
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use super::settings::AlertChange;
 use super::{gate, report, Alerts, AlertsError, NewMailbox, PhoneMailbox, Relay, State};
@@ -349,10 +350,12 @@ impl Alerts<'_> {
         let identity = self.identity()?;
         let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&identity.to_bytes())
             .map_err(|error| AlertsError::Storage(error.to_string()))?;
-        mac.update(
-            &serde_json::to_vec(&credentials)
+        // The serialized form holds the password; it is wiped when dropped.
+        let encoded = Zeroizing::new(
+            serde_json::to_vec(&credentials)
                 .map_err(|error| AlertsError::Storage(error.to_string()))?,
         );
+        mac.update(&encoded);
         let print = hex(&mac.finalize().into_bytes());
         {
             let _gate = gate();

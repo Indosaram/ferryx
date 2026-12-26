@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use sha2::{Digest as _, Sha256};
 
@@ -24,6 +24,7 @@ fn hash(token: &str) -> [u8; 32] {
 pub fn router(engine: Arc<Engine>, token: &str) -> Router {
     Router::new()
         .route("/v1/watches", post(register))
+        .route("/v1/metrics", get(metrics))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(Arc::new(Api {
             engine,
@@ -41,18 +42,35 @@ fn status(reject: Reject) -> StatusCode {
     }
 }
 
+fn authorized(api: &Api, headers: &HeaderMap) -> bool {
+    let presented = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    // Comparing digests leaks nothing about the token through timing.
+    presented.map(hash) == Some(api.token_hash)
+}
+
+async fn metrics(State(api): State<Arc<Api>>, headers: HeaderMap) -> (StatusCode, String) {
+    if !authorized(&api, &headers) {
+        return (StatusCode::UNAUTHORIZED, String::new());
+    }
+    match api.engine.metrics_text().await {
+        Ok(text) => (StatusCode::OK, text),
+        Err(error) => {
+            tracing::warn!("mail watch metrics: {error}");
+            (StatusCode::INTERNAL_SERVER_ERROR, String::new())
+        }
+    }
+}
+
 /// Takes the body as text so that no parse error can quote it.
 async fn register(
     State(api): State<Arc<Api>>,
     headers: HeaderMap,
     body: String,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let presented = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
-    // Comparing digests leaks nothing about the token through timing.
-    if presented.map(hash) != Some(api.token_hash) {
+    if !authorized(&api, &headers) {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({})));
     }
     let Ok(upload) = serde_json::from_str::<Upload>(&body) else {

@@ -1,8 +1,11 @@
-# Ferryx mobile companion (Android + iOS)
+# Ferryx mobile (Android + iOS)
 
 A separate Tauri v2 shell embeds the existing RemoteApp bundle. It does not run
 PTYs, the desktop daemon, native GPU terminals, or desktop filesystem commands.
-Use an existing Ferryx desktop/relay to sign in and control remote sessions.
+Terminal and agent features control sessions on a Ferryx desktop through a relay
+or direct connection. Mail is standalone: the phone runs its own mail engine
+(`src-tauri/src/mail/`) and needs no computer. Data flows and store disclosures:
+[docs/mail](../docs/mail/README.md).
 Production network access is HTTPS/WSS only; remote insecure LAN HTTP hosts are
 intentionally not supported yet. The only cleartext traffic permitted is local
 loopback `127.0.0.1` for the companion's own dev-server preview proxy
@@ -132,8 +135,9 @@ scripts, never by hand. Rerun them after deleting `gen/`; never run raw
 
 - `TARGETED_DEVICE_FAMILY = 1` (iPhone only), `DEVELOPMENT_TEAM` from `APPLE_DEVELOPMENT_TEAM`.
 - `ITSAppUsesNonExemptEncryption = false` (only OS-provided HTTPS/WSS).
-- Copies `ios-templates/PrivacyInfo.xcprivacy` (no tracking; email address collected,
-  linked, for app functionality; UserDefaults reason `CA92.1` for WebKit storage) and bundles it.
+- Copies `ios-templates/PrivacyInfo.xcprivacy` (no tracking; email address, device ID and
+  other data (fast-alert credentials) collected, linked, for app functionality; UserDefaults
+  reasons `CA92.1` and `1C8F.1` (App Group), file timestamp `C617.1`) and bundles it.
 - LaunchScreen background `#0a0a0a`; committed alpha-free AppIcon set copied into `Assets.xcassets`.
 - Regenerates the Xcode project with `xcodegen`.
 
@@ -239,18 +243,18 @@ Upload with Transporter or `xcrun altool --upload-app`. Use
 - [ ] Create and back up the Android upload keystore; enroll in Play App Signing.
 - [ ] Play Console: app `com.ferryx.mobile`, name "Ferryx", store listing (short/full
       description, 512px icon, 1024x500 feature graphic, phone screenshots), category, contact email.
-- [ ] Play privacy policy URL `https://ferryx.dev/privacy/`; Data safety form: email address
-      collected, linked to the user, for app functionality and account management, encrypted
-      in transit, account deletion available; no data shared, no tracking/ads.
+- [ ] Play privacy policy URL `https://ferryx.dev/privacy/`; Data safety form as in
+      [store-disclosures](../docs/mail/store-disclosures.md); no tracking/ads.
 - [ ] Content rating questionnaire, target audience (not children), ads = none, app access
       instructions with a demo account and relay URL.
 - [ ] Closed testing track with >= 12 testers for 14 days (new personal accounts) before production.
 - [ ] App Store Connect: app record for bundle id `com.ferryx.mobile`, name "Ferryx",
-      privacy policy URL, App Privacy answers matching `PrivacyInfo.xcprivacy`, age rating,
+      privacy policy URL, App Privacy answers matching `PrivacyInfo.xcprivacy`
+      and [store-disclosures](../docs/mail/store-disclosures.md), age rating,
       export compliance (exempt, matches `ITSAppUsesNonExemptEncryption=false`).
-- [ ] App Review notes: explain that Ferryx is a remote companion for the Ferryx desktop
-      app, and provide a demo account plus an always-on demo desktop/relay so the reviewer can
-      sign in and see a live session; mention in-app account deletion.
+- [ ] App Review notes: explain that Ferryx Mail works on its own (provide a test mailbox) and
+      that terminal features connect to Ferryx on a computer (provide a demo account plus an
+      always-on demo desktop/relay); mention in-app account deletion.
 - [ ] TestFlight internal test, then submit for review.
 
 ## QA status

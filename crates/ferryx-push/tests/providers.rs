@@ -252,10 +252,12 @@ async fn apns_speaks_h2_with_the_delivery_headers_and_the_fake_refuses_http1() {
         .to_str()
         .unwrap()
         .starts_with("bearer "));
-    assert_eq!(
-        serde_json::from_str::<Value>(&seen.body).unwrap()["ferryx"]["kind"],
-        "watched-arrived"
-    );
+    let body = serde_json::from_str::<Value>(&seen.body).unwrap();
+    assert_eq!(body["ferryx"]["kind"], "watched-arrived");
+    // Visible and mutable, and it wakes the app to fetch.
+    assert!(body["aps"]["alert"].is_object());
+    assert_eq!(body["aps"]["mutable-content"], 1);
+    assert_eq!(body["aps"]["content-available"], 1);
 }
 
 #[tokio::test]

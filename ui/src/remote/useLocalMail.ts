@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { parseMailAccounts } from "../mail/common/mail/mail_onboarding_api";
 import { createInboundRelay, type RelayedMailTransport } from "../mail/inboundRelay";
 import { createMobileMailTransport } from "../mail/mobileMailTransport";
+import { watchAccountSession } from "../mail/mailSync";
 import { SCHEDULED_TAP_EVENT, takeMailOpenRequest } from "../mail/app/scheduled_link";
 import { isMobileCompanion } from "../lib/clientRuntime";
 
@@ -76,6 +77,12 @@ export function useLocalMail(onOpenRequest: () => void): LocalMail {
       unsubscribe();
     };
   }, [transport, refresh]);
+
+  // Decision sync runs with Mail closed, so a sign-out or account switch has to reach it here.
+  useEffect(() => {
+    if (!transport || state !== "ready") return;
+    return watchAccountSession(transport);
+  }, [transport, state]);
 
   // Without an account a share or link stays on disk until one is added.
   useEffect(() => {

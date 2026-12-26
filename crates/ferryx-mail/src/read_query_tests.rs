@@ -509,6 +509,7 @@ fn hydrate_remote_search_envelopes_inserts_without_advancing_last_synced_uid() {
             [],
         )?;
         let env = ferryx_mail_core::imap_client::ImapEnvelope {
+            internal_date: None,
             uid: 500,
             remote_id: None,
             message_id: "<remote-500@example.com>".to_string(),

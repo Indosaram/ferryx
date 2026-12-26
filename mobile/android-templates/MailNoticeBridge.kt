@@ -117,7 +117,8 @@ object MailNoticeBridge {
 
     /**
      * A watched mailbox signalled mail and the sync behind it failed. One per account, so a repeat
-     * replaces it; the next successful sync removes it and shows the messages.
+     * replaces it. An announced message removes it, and so does a later sync with nothing new
+     * once [removeIfAnnounced] finds nothing left unannounced.
      */
     @JvmStatic
     fun showFallback(context: Context, id: String) {
@@ -130,6 +131,21 @@ object MailNoticeBridge {
             NEW_MAIL_CHANNEL_ID,
             context.getString(R.string.mail_new_channel),
         )
+    }
+
+    /** When the listed notification `id` was posted, in Unix ms; 0 when none is listed. */
+    @JvmStatic
+    fun postedAt(context: Context, id: String): Long = manager(context).activeNotifications
+        .firstOrNull { it.tag == id && it.id == NOTIFICATION_ID }
+        ?.postTime ?: 0L
+
+    /** Removes `id` when every message key of `keys` (one per line) was announced. */
+    @JvmStatic
+    @Synchronized
+    fun removeIfAnnounced(context: Context, id: String, keys: String) {
+        val ledger = context.getSharedPreferences(LEDGER_PREFS, Context.MODE_PRIVATE)
+            .getString(LEDGER, "").orEmpty()
+        if (MailPolicy.allAnnounced(ledger, keys)) remove(context, id)
     }
 
     /** The alarm of `id` fired. */

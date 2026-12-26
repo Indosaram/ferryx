@@ -150,6 +150,12 @@ impl MailSignal {
                 "sound": "default",
             }),
         };
+        // The alert stays visible and mutable; content-available also wakes the app, when iOS
+        // allows it, to fetch the message a server watcher saw. The alert key keeps this an
+        // "alert" push at priority 10.
+        if matches!(self, Self::WatchedArrived { .. }) {
+            aps["content-available"] = json!(1);
+        }
         let thread_id = match self {
             Self::SealedEnvelope { envelope } if !envelope.structural_key.is_empty() => {
                 Some(&envelope.structural_key)

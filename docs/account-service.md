@@ -315,7 +315,8 @@ times and which are tombstones.
 | `DELETE` | `/api/account/v1/mail-sync` | Deletes records and key (lost key). |
 
 Limits: 64 KiB per record, 100 records per batch, 8 MiB and 20,000 records per account
-(`MAIL_SYNC_QUOTA_EXCEEDED`). Tombstones are kept 90 days; a device away longer reads the whole
+(`MAIL_SYNC_QUOTA_EXCEEDED`). A client keeps a record over the size limit on the device and reports
+`MAIL_SYNC_RECORD_TOO_LARGE`, so it does not hold back the others. Tombstones are kept 90 days; a device away longer reads the whole
 store again.
 
 The client is `ferryx-mail` (`decision_sync`). The key is 32 random bytes made on the first
@@ -428,6 +429,10 @@ The standalone `ferryx-account` binary has no sender, so its registration answer
 
 A platform without credentials is unavailable: registration on it answers
 `503 MAIL_ALERT_UNAVAILABLE` and nothing is sent.
+
+`FERRYX_MAIL_ALERTS_DISABLE_FILE` names the alert disable switch: while that file exists the relay
+sends no signal and no registration challenge. Operations, metrics and recovery are in
+[operations/mail-alerts-runbook.md](operations/mail-alerts-runbook.md).
 
 There are eight payloads, pinned in `crates/ferryx-push/fixtures/`: `registration-nonce`,
 `gmail-changed`, `outlook-arrived`, `watched-arrived`, `subscription-action`, `refresh-pulse`,

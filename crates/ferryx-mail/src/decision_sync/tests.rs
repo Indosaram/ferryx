@@ -4,7 +4,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ferryx_account::service::{router, AccountState};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 use ferryx_account::store::{random_token, token_hash, SessionRecord, UserRecord};
+use ferryx_mail_proto::sync::{MailSyncBatch, MailSyncWrite, MAIL_SYNC_KEY_HEADER};
 use rusqlite::params;
 
 use super::journal::{self, Stamp};
@@ -24,7 +27,14 @@ impl Drop for Service {
     }
 }
 
+/// A write another device gets in just before this device's first one.
+type Rival = Arc<std::sync::Mutex<Option<(String, MailSyncBatch)>>>;
+
 async fn service() -> Service {
+    service_with(Rival::default()).await
+}
+
+async fn service_with(rival: Rival) -> Service {
     let dir = tempfile::tempdir().expect("account dir");
     let mailer = Arc::new(ferryx_account::mailer::FileMailer::with_dir(
         dir.path().join("outbox"),
@@ -56,7 +66,30 @@ async fn service() -> Service {
         .await
         .expect("listener");
     let url = format!("http://{}", listener.local_addr().expect("address"));
-    let app = router(state);
+    let records = format!("{url}/api/account/v1/mail-sync/records");
+    let bearer = token.clone();
+    let app = router(state).layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let writes = request.method() == axum::http::Method::POST
+                && request.uri().path().ends_with("/mail-sync/records");
+            let queued = writes.then(|| rival.lock().expect("rival").take()).flatten();
+            let (records, bearer) = (records.clone(), bearer.clone());
+            async move {
+                if let Some((key_id, batch)) = queued {
+                    let written = reqwest::Client::new()
+                        .post(records)
+                        .bearer_auth(bearer)
+                        .header(MAIL_SYNC_KEY_HEADER, key_id)
+                        .json(&batch)
+                        .send()
+                        .await
+                        .expect("rival write");
+                    assert!(written.status().is_success());
+                }
+                next.run(request).await
+            }
+        },
+    ));
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.expect("serve");
     });
@@ -245,6 +278,51 @@ async fn a_full_store_reports_the_quota() {
         status(&first).await.expect("status").error.as_deref(),
         Some(QUOTA_EXCEEDED)
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_refused_as_stale_is_pulled_merged_and_sent_again() {
+    let rival = Rival::default();
+    let service = service_with(Arc::clone(&rival)).await;
+    let (first, second) = pair(&service).await;
+    let code = recovery(&first).await.expect("recovery").code;
+    let key = MailSyncKey::from_recovery_code(&code).expect("key");
+    let id = key.record_id("template", "", "t1");
+    let payload = serde_json::json!({
+        "kind": "template", "account": "", "item": "t1", "updatedAt": 2_000_000_000_000_i64,
+        "value": { "name": "fixture", "subject": "", "bodyHtml": "rival", "bodyText": "" },
+    });
+    let sealed = key.seal(&id, 1, &serde_json::to_vec(&payload).expect("payload"));
+    *rival.lock().expect("rival") = Some((
+        key.key_id(),
+        MailSyncBatch {
+            records: vec![MailSyncWrite {
+                id,
+                expected_version: 0,
+                ciphertext: BASE64.encode(sealed),
+                deleted: false,
+            }],
+        },
+    ));
+    save_template(&first, "t1", "mine");
+    changed_at(&first, 2_000_000_000_001);
+    sync(&first).await.expect("retried");
+    assert!(rival.lock().expect("rival").is_none(), "the write was never contested");
+    sync(&second).await.expect("received");
+    assert_eq!(template_body(&first, "t1").as_deref(), Some("mine"));
+    assert_eq!(template_body(&second, "t1").as_deref(), Some("mine"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_too_large_to_sync_does_not_hold_back_the_others() {
+    let service = service().await;
+    let (first, second) = pair(&service).await;
+    save_template(&first, "huge", &"x".repeat(70 * 1024));
+    save_template(&first, "small", "fits");
+    assert_eq!(sync(&first).await.expect_err("too large").code, RECORD_TOO_LARGE);
+    sync(&second).await.expect("received");
+    assert_eq!(template_body(&second, "small").as_deref(), Some("fits"));
+    assert_eq!(template_body(&second, "huge"), None);
 }
 
 fn files(dir: &Path, found: &mut Vec<Vec<u8>>) {

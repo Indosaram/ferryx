@@ -43,6 +43,14 @@ fun main() {
     expect(MailPolicy.bestEffort(true, "refresh-pulse", 2, 2), true, "a pulse proves nothing")
     expect(MailPolicy.bestEffort(true, "outlook-arrived", 1, 1), false, "undowngraded again")
     expect(MailPolicy.bestEffort(false, "outlook-arrived", 2, 2), false, "sent normal")
+    // A watched mailbox: it runs as work, and a downgraded delivery replaces the fast label.
+    expect(MailPolicy.needsWork("watched-arrived"), true, "watched work")
+    expect(MailPolicy.bestEffort(false, "watched-arrived", 1, 2), true, "watched downgrade")
+    expect(MailPolicy.bestEffort(true, "watched-arrived", 1, 1), false, "watched recovery")
+    // The generic alert of a failed sync goes only when nothing it may stand for is unannounced.
+    expect(MailPolicy.allAnnounced("mail-new:a\nmail-new:b", "mail-new:b"), true, "all announced")
+    expect(MailPolicy.allAnnounced("mail-new:a", "mail-new:a\nmail-new:c"), false, "one unannounced")
+    expect(MailPolicy.allAnnounced("", ""), true, "nothing unread arrived")
     // The periodic job: scheduled with an account, cancelled after the last one is removed.
     val periodic = mutableListOf<String>()
     for (hasAccount in listOf(true, true, false)) {

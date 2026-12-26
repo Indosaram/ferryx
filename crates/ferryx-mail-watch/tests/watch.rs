@@ -380,3 +380,20 @@ async fn uploads_for_one_account_are_capped_before_any_login_is_judged() {
         Err(Reject::RateLimited)
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn metrics_count_mailboxes_by_state_and_name_none() {
+    let mut h = Harness::new().await;
+    h.register("m1", imap("mail.example.com"), 1).await.unwrap();
+    h.server.wait_idle().await;
+    let metrics = h.engine.metrics_text().await.unwrap();
+    for line in [
+        "ferryx_mail_watch_mailboxes{state=\"active\"} 1",
+        "ferryx_mail_watch_disabled 0",
+    ] {
+        assert!(metrics.lines().any(|l| l == line), "{line}\n{metrics}");
+    }
+    for identifier in ["m1", "device-1", "example.com", USERNAME] {
+        assert!(!metrics.contains(identifier), "{identifier}");
+    }
+}

@@ -132,6 +132,21 @@ fn browser_sync_reset_leaves_mail_sync_alone() {
 }
 
 #[test]
+fn deleting_the_account_removes_its_mail_records() {
+    let mut conn = store();
+    create(&mut conn, "k").unwrap();
+    write(&mut conn, "k", &[("a", 0, b"a", false)], 1, Quota::default()).unwrap();
+    conn.execute("DELETE FROM users WHERE user_id = 'u'", [])
+        .unwrap();
+    for table in ["mail_sync_accounts", "mail_sync_records"] {
+        let left: u64 = conn
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(left, 0, "{table}");
+    }
+}
+
+#[test]
 fn version_13_and_14_stores_migrate_to_15() {
     for version in [13_u32, 14] {
         let mut conn = store();

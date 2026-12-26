@@ -128,6 +128,7 @@ pub fn envelope(uidl: &str, raw: &[u8]) -> Result<ImapEnvelope, AppError> {
         })
         .collect();
     Ok(ImapEnvelope {
+        internal_date: None,
         uid: 0,
         remote_id: Some(uidl.to_string()),
         message_id: header("Message-ID").unwrap_or_default(),
