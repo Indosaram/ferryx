@@ -5,7 +5,7 @@
 // loopback front port) or directly with an operator PEM it serves itself, and an isolated candidate daemon that holds the fixture panes (the agent
 // sessions both desktops and the phone act on). It also owns the sign-in links from the relay's
 // file mailer, the decision card the fleet holds, and the gates that order the
-// lanes (the iPhone waits until both desktops recorded the same card, prompt and Reply).
+// lanes (the iPhone waits until F3-D2 ended on both desktops).
 //
 // Everything here goes through the session host's host-helper.mjs and native-remote-agent.mjs
 // (`--rpc`, over SSH or as local children when `sshDestination` is "local"). Cleanup ends the
@@ -18,6 +18,29 @@ import { rpcProcess } from '../fixtures/native-configured-adapters.mjs';
 import { SESSION_PROFILE_SUFFIX, acceptedReply, configureGateway, gatewayPortFor, hubEnv, relayListenPort, remotePath, rpcCommand, sameServeConfig, serveAddedProblems, startupDsrObserved, turnOnSupervisor, typingLane } from './seams.mjs';
 import { connectRemoteAgent } from './remote-agent.mjs';
 import { LaneBlocked, StepFailed, latch, mutex, stopExact, until } from './steps.mjs';
+
+/** The gates that order the lanes. Whoever waits at one does so `within` a deadline. */
+export function laneGates() {
+  const desktopsSaw = latch();
+  const finished = new Set();
+  // Whether the owner prompt (F3-D2) was typed; false once its step ended without typing it.
+  const prompted = latch();
+  // Opens once F3-P1 and F3-P2 ran.
+  const answered = latch();
+  return {
+    // The iPhone answers (which changes the decision card) only after F3-D1 and F3-D2 ended on
+    // each desktop, however they ended.
+    desktopsSawCard: desktopsSaw.promise,
+    desktopDone(name) {
+      finished.add(name);
+      if (finished.has('macos') && finished.has('windows')) desktopsSaw.open();
+    },
+    promptTyped: prompted.promise,
+    promptSettled: (typed) => prompted.open(typed),
+    phoneAnswersDone: answered.promise,
+    phoneAnswersSettled: () => answered.open(),
+  };
+}
 
 export function startSession({ config, run, lane }) {
   const host = config.sessionHost;
@@ -33,8 +56,8 @@ export function startSession({ config, run, lane }) {
   const origin = originUrl.origin;
   const tokens = new Map([...['macos', 'windows'].filter((name) => run.lanes.includes(name)).map((name) => [config.hosts[name].hostId, name]), [host.hostId, 'session']]
     .map(([hostId, name]) => [hostId, `f3-${run.runId}-${name}`]));
-  const desktopsSaw = latch();
   const shared = {
+    ...laneGates(),
     relayOrigin: origin, phoneUrl: `${origin}/`,
     decisionTitle: 'f3decision', upstreamTitle: 'f3upstream',
     ownerEmail: config.ownerEmail,
@@ -42,20 +65,8 @@ export function startSession({ config, run, lane }) {
     desktops: {}, cross: [], observed: {},
     promptToken: `f3tok${run.runId.replace(/[^a-z0-9]/g, '').slice(-8)}`,
     get prompt() { return `F3 check ${shared.promptToken}: what is waiting on me?`; },
-    // The iPhone answers (which changes the decision card) only after each desktop either
-    // recorded F3-D1 and F3-D2 or finished its scenarios without them (then D1/D2 fail or block).
-    desktopsSawCard: desktopsSaw.promise,
-    desktopDone(name) { finished.add(name); releaseIfSeen(); },
-    record(scenarioId, name, value) {
-      (shared.observed[scenarioId] ??= {})[name] = value;
-      releaseIfSeen();
-    },
+    record(scenarioId, name, value) { (shared.observed[scenarioId] ??= {})[name] = value; },
   };
-  const finished = new Set();
-  function releaseIfSeen() {
-    const settled = (name) => finished.has(name) || (shared.observed['F3-D1']?.[name] && shared.observed['F3-D2']?.[name]);
-    if (settled('macos') && settled('windows')) desktopsSaw.open();
-  }
   let relay = null;
   let serveBefore = null;
   let setup = null;
@@ -212,16 +223,9 @@ export function startSession({ config, run, lane }) {
   };
   shared.agentLogCursor = async (mode) => (await shared.agentLog(mode)).length;
   // The phone's answers (F3-P1, F3-P2) in order: each names the nonce of the prompt it answered,
-  // so a desktop can prove that exact card left its panel (F3-D5). Settles once P1 and P2 ran.
-  const answered = latch();
+  // so a desktop can prove that exact card left its panel (F3-D5).
   shared.phoneAnswers = [];
   shared.recordPhoneAnswer = (entry) => { shared.phoneAnswers.push(entry); };
-  shared.phoneAnswersDone = answered.promise;
-  shared.phoneAnswersSettled = () => answered.open();
-  // Whether the owner prompt (F3-D2) was typed; false once its lane ended without typing it.
-  const prompted = latch();
-  shared.promptTyped = prompted.promise;
-  shared.promptSettled = (typed) => prompted.open(typed);
   const typeInto = (mode, text) => session().call(`write-${mode}`, [{ type: 'write', sessionId: shared.panes[mode], data: Buffer.from(`${text}\r`).toString('base64') }]);
   // The report comes from the upstream pane (it ignores other input and never goes idle, so the
   // goal it is bound to for D4 is never typed into as an answer nor assessed complete).

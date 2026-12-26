@@ -23,7 +23,7 @@ import { join } from 'node:path';
 import { connectNativeMahord, rpcProcess } from '../fixtures/native-configured-adapters.mjs';
 import { FRONTEND_DEV_URL } from '../../lib/qa-scenarios/frontend-server.mjs';
 import { connectRemoteAgent } from './remote-agent.mjs';
-import { LaneBlocked, StepFailed, recordIdentity, markNotRun, runStep, stopExact, until } from './steps.mjs';
+import { LaneBlocked, StepFailed, recordIdentity, markNotRun, runStep, stopExact, until, within } from './steps.mjs';
 import { scenariosForLane } from './contract.mjs';
 import { acceptedReply, configureGateway, framePoint, ownerRowOf, pairOf, panelReadRequest, replyBlock, turnOnSupervisor, typingLane, compactOcrShows, workspaceProblem, ocrShows, reportGoalRequest, decisionsNamingNonce, gatewayPortFor, hubEnv, isolationProblems, globalRetryRule, namesNonce, rowFocusVerdict, rpcCommand, rulesLineText, typedInto, uniqueSession, windowRect } from './seams.mjs';
 import { terminalTokenShown, singleLineOcrShows, scrollDelta, startupDsrObserved } from './seams.mjs';
@@ -54,7 +54,7 @@ async function ocr(tesseract, pngPath, rect = null, singleLine = false) {
 
 async function ocrFile(tesseract, pngPath, map, scale, singleLine = false) {
   const tsv = await new Promise((resolveOcr, reject) => {
-    const child = spawn(tesseract, [pngPath, 'stdout', ...(singleLine ? [...(process.env.F3_TERMINAL_TESSDATA ? ['--tessdata-dir', process.env.F3_TERMINAL_TESSDATA] : []), '--psm', '7', '-c', 'load_system_dawg=0', '-c', 'load_freq_dawg=0'] : []), '-c', 'tessedit_create_tsv=1'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(tesseract, [pngPath, 'stdout', ...(singleLine ? [...(process.env.F3_TERMINAL_TESSDATA ? ['--tessdata-dir', process.env.F3_TERMINAL_TESSDATA] : []), '--psm', '7', '-c', 'load_system_dawg=0', '-c', 'load_freq_dawg=0'] : []), '-c', 'tessedit_create_tsv=1'], { stdio: ['ignore', 'pipe', 'pipe'], timeout: 60_000 });
     let out = ''; let err = '';
     child.stdout.on('data', (d) => { out += d; });
     child.stderr.on('data', (d) => { err += d; });
@@ -89,6 +89,14 @@ function locate(read, phrase, { below = -1 } = {}) {
 
 /** The isolated-profile keys a live GUI process must carry with exactly the run's values. */
 const ISOLATED_ENV = ['FERRYX_QA_ISOLATED', 'FERRYX_QA_RUN_ID', 'FERRYX_DATA_DIR', 'FERRYX_RUNTIME_DIR', 'FERRYX_SESSION_DIR', 'HOME'];
+
+/** F3-D2. However it ends, no other lane waits for this desktop's card or prompt any more. */
+export async function runPromptStep(lane, { shared, typing }, body) {
+  try { return await runStep(lane, 'F3-D2', body); } finally {
+    if (typing) shared.promptSettled(false);
+    shared.desktopDone(lane.name);
+  }
+}
 
 export async function runDesktopLane(lane, { host, run, shared, signal }) {
   const ids = scenariosForLane(lane.name);
@@ -327,15 +335,15 @@ export async function runDesktopLane(lane, { host, run, shared, signal }) {
     // F3-D2: one owner prompt, typed into one desktop's composer through MahoRD, and the
     // supervisor's Reply: both on each desktop's screen and in each desktop's transcript read.
     // The macOS lane types it; a run without that lane proves the prompt and blocks on the Reply.
-    await runStep(lane, 'F3-D2', async (step) => {
+    await runPromptStep(lane, { shared, typing }, async (step) => {
       const prompt = shared.prompt;
       const token = shared.promptToken;
       if (typing) {
         await frame('before-prompt', step);
         await sendComposer(step, prompt, token);
         shared.promptSettled(true);
-      } else if (!(await shared.promptTyped)) {
-        throw new LaneBlocked('PROMPT_NOT_TYPED', `the ${typingLane(run.lanes)} lane ended before it typed the owner prompt`);
+      } else if (!(await within('the owner prompt typed', shared.promptTyped, { signal }))) {
+        throw new LaneBlocked('PROMPT_NOT_TYPED', `the ${typingLane(run.lanes)} lane did not type the owner prompt`);
       }
       if (noReply) {
         const page = await until('the prompt in the transcript', () => transcript(null), (seen) => ownerRowOf(seen, prompt) !== null, { deadlineMs: 60_000 });
@@ -550,7 +558,7 @@ export async function runDesktopLane(lane, { host, run, shared, signal }) {
     // lane) is gone from this desktop's panel read and from its screen. Waits for the phone.
     await runStep(lane, 'F3-D5', async (step) => {
       if (!run.lanes.includes('iphone')) throw new LaneBlocked('LANE_NOT_IN_RUN', 'no iPhone lane in this run answers a decision');
-      await shared.phoneAnswersDone;
+      await within('the answers of the phone', shared.phoneAnswersDone, { signal });
       const answers = shared.phoneAnswers;
       step.assert('phone-answered-card', answers.length > 0 && answers.every((a) => Number.isInteger(a.nonce)), { answers });
       const gone = (v) => answers.every((a) => decisionsNamingNonce(v, shared.decisionTitle, a.nonce).length === 0);
