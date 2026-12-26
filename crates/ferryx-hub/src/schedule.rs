@@ -2208,11 +2208,14 @@ async fn claim_occurrence(
 
 /// Records that the job of a claim starts now, before its first effect. False when the claim was
 /// given back meanwhile: the job must not run then. On an error the claim still counts as not
-/// started.
+/// started. The lease starts over, because the claim may have outlived its own while it waited: a
+/// recovery that judged the row by the old lease leaves the started run alone.
 pub async fn start_claim(pool: &SqlitePool, run_id: &str) -> Result<bool> {
     let started = sqlx::query(
-        "UPDATE cron_runs SET unstarted_occurrence = NULL WHERE id = ? AND status = 'running'",
+        "UPDATE cron_runs SET unstarted_occurrence = NULL, lease_until = ?
+         WHERE id = ? AND status = 'running'",
     )
+    .bind((Utc::now() + LEASE).to_rfc3339())
     .bind(run_id)
     .execute(pool)
     .await?
@@ -5683,6 +5686,33 @@ mod tests {
         assert_eq!(run_row(&pool, &run_id).await.0, "rolled_back");
         assert_eq!(job_row(&pool, "job").await, (1, Some(now.to_rfc3339())));
         assert!(!start_claim(&pool, &run_id).await.unwrap());
+    }
+
+    /// A claim waits past its lease, and its job starts after a recovery read the row but before
+    /// that recovery writes.
+    #[tokio::test]
+    async fn a_job_started_on_an_expired_lease_is_not_failed_by_a_recovery_in_progress() {
+        let pool = crate::storage::memory().await.unwrap();
+        let claimed_at = Utc::now() - LEASE - TimeDelta::minutes(1);
+        insert_job(&pool, "job", 1, Some(claimed_at)).await;
+        let own = std::process::id();
+        let run_id = claim_as(&pool, claimed_at, own).await.remove(0).run_id;
+        let judged: Vec<(String, String, Option<i64>, String)> =
+            sqlx::query_as("SELECT id, job_id, owner_pid, lease_until FROM cron_runs")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(judged.len(), 1);
+
+        assert!(start_claim(&pool, &run_id).await.unwrap());
+        let now = Utc::now();
+        let failed = fail_leased_runs(&pool, judged, LEASE_EXPIRED_ERROR, now)
+            .await
+            .unwrap();
+        assert_eq!(failed, 0);
+        assert_eq!(recover_stale_runs(&pool, now, |_| true).await.unwrap(), 0);
+        assert_eq!(run_row(&pool, &run_id).await.0, "running");
+        assert_eq!(job_row(&pool, "job").await, (1, None));
     }
 
     /// Both the end of a hub and the start of its next scheduler give back what never started.
