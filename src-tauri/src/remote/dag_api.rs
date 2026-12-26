@@ -21,9 +21,7 @@ pub use ferryx_daemon_client::remote::dag_api::{DAG_SOCKET_TARGET, DAG_STREAM_CA
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-/// Per-frame ceiling. An oversized snapshot is reported and the stream closed,
-/// never truncated: a trimmed graph is indistinguishable from a corrupt one.
-pub const MAX_DAG_FRAME_BYTES: usize = 512 * 1024;
+pub use ferryx_remote_core::gateway_targets::MAX_DAG_FRAME_BYTES;
 /// Byte budget one inventory frame's snapshots may occupy. Fixed-count batching
 /// cannot hold a frame under the ceiling, because snapshot size varies with node
 /// prompts and diagnostics; a batch that overran it would fail every reconnect

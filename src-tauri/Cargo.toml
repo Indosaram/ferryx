@@ -465,6 +465,7 @@ zbus = { version = "5.19", default-features = false, features = ["async-io", "bl
 
 [dev-dependencies]
 # Test-only hooks of the split terminal crates.
+ferryx-foundation = { path = "../crates/ferryx-foundation", features = ["test-support"] }
 ferryx-native-vt = { path = "../crates/ferryx-native-vt", features = ["test-support"] }
 ferryx-native-terminal = { path = "../crates/ferryx-native-terminal", features = ["test-support"] }
 ferryx-terminal-types = { path = "../crates/ferryx-terminal-types", features = ["test-support"] }

@@ -515,6 +515,17 @@ pub fn managed_worktree_subdir(path: &str, slug: &str) -> Option<Option<String>>
     None
 }
 
+/// Resolves the worktree slug from an explicit slug or by inferring it from a target working
+/// directory inside a managed worktree.
+pub fn infer_worktree_slug(
+    explicit_slug: Option<&str>,
+    target_cwd: Option<&Path>,
+) -> Option<String> {
+    explicit_slug.map(str::to_owned).or_else(|| {
+        target_cwd.and_then(|cwd| infer_slug(&cwd.to_string_lossy()))
+    })
+}
+
 /// The first slug segment of a path inside a managed worktree, from either layout.
 pub fn infer_slug(path: &str) -> Option<String> {
     let comps = components(path);

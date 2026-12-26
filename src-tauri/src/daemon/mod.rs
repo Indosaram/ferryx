@@ -1,7 +1,7 @@
 pub mod agent_extension;
 pub mod agent_hook_install;
 pub(crate) mod agent_observer;
-pub(crate) mod agent_state;
+pub(crate) use ferryx_daemon_client::daemon::agent_state;
 pub mod browser_command;
 pub mod client;
 // Frozen, version-stable control channel ("control-v1"), separate from the data protocol.
@@ -50,13 +50,13 @@ pub mod keeper_startup;
 // `#[cfg(target_os = "macos")]`.
 pub mod launchd;
 // The daemon-owned mail backend behind `DaemonRequest::Mail` / `SubscribeMail`.
-pub(crate) mod logging;
+pub(crate) use ferryx_foundation::logging;
 pub mod mail_service;
 pub use ferryx_daemon_protocol::manifest;
 pub(crate) mod owner_admission;
 pub(crate) mod paired_ssh_panes;
 pub mod parent_notice;
-pub(crate) mod perf_counters;
+pub(crate) use ferryx_foundation::perf_counters;
 pub mod protocol;
 pub mod proxy;
 pub mod reaper;
@@ -79,7 +79,7 @@ pub(crate) mod runtime_fs;
 // each generation runs its own copy, so replacing or moving the app never changes a live daemon.
 pub mod runtime_stage;
 pub mod server;
-pub mod session_lifecycle;
+pub use ferryx_terminal::session_lifecycle;
 pub mod session_service;
 pub mod sidebar_snapshot;
 // Todo 7: daemon ownership of tunnel definitions, runtimes and the host observer.

@@ -635,20 +635,7 @@ pub fn open_file_link_blocking(
     Ok(true)
 }
 
-/// Home directory used for `~` expansion. `HOME` is not set for GUI-launched
-/// processes on Windows, where `USERPROFILE` is authoritative.
-pub fn home_dir() -> Option<PathBuf> {
-    if cfg!(windows) {
-        if let Some(profile) = std::env::var_os("USERPROFILE") {
-            if !profile.is_empty() {
-                return Some(PathBuf::from(profile));
-            }
-        }
-    }
-    std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from)
-}
+pub use ferryx_foundation::runtime_paths::home_dir;
 
 /// Operating system perspective used when normalizing cross-platform WSL/Windows paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

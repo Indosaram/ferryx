@@ -4981,13 +4981,7 @@ pub fn run_remote_cli(command: RemoteCliCommand) -> Result<(), String> {
     }
 }
 
-/// Exit code of `remote ssh-grant` when no daemon runs on this machine. The SSH client starts
-/// the daemon on this code alone; every other failure exits 1.
-pub const SSH_GRANT_EXIT_NO_DAEMON: i32 = 3;
-
-/// Exit code of `remote ssh-grant` when the grant failed and the running daemon is older than
-/// this CLI. Its last stderr line is [`ssh_grant_outdated_line`].
-pub const SSH_GRANT_EXIT_DAEMON_OUTDATED: i32 = 4;
+pub use ferryx_foundation::constants::{SSH_GRANT_EXIT_DAEMON_OUTDATED, SSH_GRANT_EXIT_NO_DAEMON};
 
 /// The running daemon's version from its control-v1 Hello, bounded at 2 s; None when no control
 /// endpoint answers.

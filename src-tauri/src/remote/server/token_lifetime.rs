@@ -2,8 +2,7 @@
 
 use super::*;
 
-/// Response header carrying the replacement bearer token after a transparent rotation.
-pub const ROTATED_TOKEN_HEADER: &str = "x-ferryx-rotated-token";
+pub use ferryx_remote_core::gateway_targets::ROTATED_TOKEN_HEADER;
 
 /// Whether a remote device's request is the user acting, which extends the awake lease.
 ///

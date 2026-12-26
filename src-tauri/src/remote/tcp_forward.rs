@@ -19,7 +19,7 @@ use serde::Deserialize;
 use super::auth::{DeviceAccessScope, DevicePermission};
 use super::state::RemoteGatewayState;
 pub use ferryx_daemon_client::remote::tcp_forward::{
-    PREVIEW_FORWARD_TARGET, TCP_FORWARD_CAPABILITY, TCP_FORWARD_TARGET,
+    validate_forward_target, PREVIEW_FORWARD_TARGET, TCP_FORWARD_CAPABILITY, TCP_FORWARD_TARGET,
 };
 
 pub const PREVIEW_FORWARD_CAPABILITY: &str = "preview_loopback_v1";
@@ -34,27 +34,6 @@ pub(super) struct TcpForwardQuery {
     ticket: Option<String>,
     #[serde(default)]
     token: Option<String>,
-}
-
-pub fn validate_forward_target(
-    host: Option<&str>,
-    port: u16,
-) -> Result<(String, u16), &'static str> {
-    if port == 0 {
-        return Err("Target port must be between 1 and 65535");
-    }
-    let trimmed = host
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("127.0.0.1");
-    if trimmed.len() > 255
-        || trimmed
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-    {
-        return Err("Invalid target host");
-    }
-    Ok((trimmed.to_owned(), port))
 }
 
 /// Parses only canonical loopback literals; no hostname resolution is permitted.

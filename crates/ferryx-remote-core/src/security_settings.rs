@@ -13,6 +13,18 @@ use std::path::{Path, PathBuf};
 
 pub const SECURITY_SETTINGS_FILE: &str = "security-settings.json";
 
+pub static ALLOW_INSECURE_DIRECT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_allow_insecure_direct(allow: bool) {
+    ALLOW_INSECURE_DIRECT.store(allow, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn is_insecure_direct_allowed() -> bool {
+    ALLOW_INSECURE_DIRECT.load(std::sync::atomic::Ordering::Relaxed)
+        || insecure_direct_env_enabled()
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SecuritySettings {
@@ -27,9 +39,7 @@ pub struct SecuritySettings {
 fn settings_path(dir: Option<&Path>) -> Option<PathBuf> {
     match dir {
         Some(dir) => Some(dir.join(SECURITY_SETTINGS_FILE)),
-        None => {
-            crate::remote::auth::canonical_remote_dir().map(|dir| dir.join(SECURITY_SETTINGS_FILE))
-        }
+        None => crate::auth::canonical_remote_dir().map(|dir| dir.join(SECURITY_SETTINGS_FILE)),
     }
 }
 
@@ -50,7 +60,7 @@ pub fn load() -> SecuritySettings {
 pub fn store_in(dir: Option<&Path>, settings: &SecuritySettings) -> Result<(), String> {
     let path = settings_path(dir)
         .ok_or_else(|| "cannot resolve the remote settings directory".to_string())?;
-    crate::remote::auth::write_private_json(&path, settings)
+    crate::auth::write_private_json(&path, settings)
         .map_err(|error| format!("failed to persist remote security settings: {error}"))
 }
 
@@ -92,10 +102,10 @@ pub fn insecure_relay_env_enabled() -> bool {
 /// The insecure transport modes in effect in this process, for the desktop warning banner.
 pub fn active_insecure_modes() -> Vec<String> {
     let mut modes = Vec::new();
-    if crate::remote::server::is_insecure_direct_allowed() {
+    if is_insecure_direct_allowed() {
         modes.push("direct".to_string());
     }
-    if crate::remote::relay_client::is_insecure_relay_allowed() {
+    if crate::relay_url::is_insecure_relay_allowed() {
         modes.push("relay".to_string());
     }
     modes

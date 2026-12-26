@@ -1077,9 +1077,10 @@ pub(crate) fn infer_worktree_slug(
     request_worktree: Option<&WorktreeIdentity>,
     target_cwd: Option<&std::path::Path>,
 ) -> Option<String> {
-    request_worktree.map(|w| w.slug.clone()).or_else(|| {
-        target_cwd.and_then(|cwd| crate::worktree::naming::infer_slug(&cwd.to_string_lossy()))
-    })
+    ferryx_foundation::worktree_naming::infer_worktree_slug(
+        request_worktree.map(|w| w.slug.as_str()),
+        target_cwd,
+    )
 }
 
 pub(crate) fn paired_resume_startup(
@@ -6404,126 +6405,7 @@ pub async fn cmd_terminal_get_cwd(
     Ok(TerminalCwdResponse { cwd })
 }
 
-#[cfg(target_os = "macos")]
-mod macos_proc {
-    use std::ffi::CStr;
-    use std::path::PathBuf;
-
-    const PROC_PIDVNODEPATHINFO: libc::c_int = 9;
-    const MAXPATHLEN: usize = 1024;
-
-    #[repr(C)]
-    struct VinfoStat {
-        vst_dev: u32,
-        vst_mode: u16,
-        vst_nlink: u16,
-        vst_ino: u64,
-        vst_uid: libc::uid_t,
-        vst_gid: libc::gid_t,
-        vst_atime: i64,
-        vst_atimensec: i64,
-        vst_mtime: i64,
-        vst_mtimensec: i64,
-        vst_ctime: i64,
-        vst_ctimensec: i64,
-        vst_birthtime: i64,
-        vst_birthtimensec: i64,
-        vst_size: libc::off_t,
-        vst_blocks: i64,
-        vst_blksize: i32,
-        vst_flags: u32,
-        vst_gen: u32,
-        vst_rdev: u32,
-        vst_qspare: [i64; 2],
-    }
-
-    #[repr(C)]
-    struct VnodeInfo {
-        vi_stat: VinfoStat,
-        vi_type: libc::c_int,
-        vi_pad: libc::c_int,
-        vi_fsid: libc::fsid_t,
-    }
-
-    #[repr(C)]
-    struct VnodeInfoPath {
-        vip_vi: VnodeInfo,
-        vip_path: [libc::c_char; MAXPATHLEN],
-    }
-
-    #[repr(C)]
-    struct ProcVnodePathInfo {
-        pvi_cdir: VnodeInfoPath,
-        pvi_rdir: VnodeInfoPath,
-    }
-
-    extern "C" {
-        fn proc_pidinfo(
-            pid: libc::c_int,
-            flavor: libc::c_int,
-            arg: u64,
-            buffer: *mut libc::c_void,
-            buffersize: libc::c_int,
-        ) -> libc::c_int;
-    }
-
-    pub fn get_proc_cwd(pid: u32) -> Option<PathBuf> {
-        let mut info = std::mem::MaybeUninit::<ProcVnodePathInfo>::uninit();
-        let size = std::mem::size_of::<ProcVnodePathInfo>() as libc::c_int;
-        // SAFETY: proc_pidinfo safely writes up to `size` bytes into the uninit buffer.
-        let ret = unsafe {
-            proc_pidinfo(
-                pid as libc::c_int,
-                PROC_PIDVNODEPATHINFO,
-                0,
-                info.as_mut_ptr().cast(),
-                size,
-            )
-        };
-        if ret <= 0 {
-            return None;
-        }
-        // SAFETY: proc_pidinfo succeeded (ret > 0) and initialized `info`.
-        let info = unsafe { info.assume_init() };
-        let path_bytes = &info.pvi_cdir.vip_path;
-        let nul_pos = path_bytes.iter().position(|&c| c == 0)?;
-        if nul_pos == 0 {
-            return None;
-        }
-        let cstr = unsafe { CStr::from_ptr(path_bytes.as_ptr()) };
-        cstr.to_str().ok().map(PathBuf::from)
-    }
-}
-
-#[cfg(target_os = "windows")]
-#[path = "windows_process_cwd.rs"]
-mod windows_process_cwd;
-
-pub fn process_cwd(pid: u32) -> Option<PathBuf> {
-    #[cfg(target_os = "linux")]
-    {
-        std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        // No lsof fallback: when proc_pidinfo cannot resolve the cwd (the directory was deleted),
-        // lsof only reports `cwd|rtd info error: ...`, which used to be served as a path, and
-        // spawning it per session made every describeSession take 0.5-2.7 s.
-        macos_proc::get_proc_cwd(pid)
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        windows_process_cwd::process_cwd(pid)
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-        let _ = pid;
-        None
-    }
-}
+pub use ferryx_foundation::util::process_cwd;
 
 #[cfg(feature = "desktop")]
 #[tauri::command]

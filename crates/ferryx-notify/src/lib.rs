@@ -24,10 +24,10 @@ pub use kernel::{
     KernelTraceEvent, BELL_COALESCE_WINDOW_MS, BELL_THROTTLE_MS, DONE_SETTLE_MS,
 };
 pub use model::{
-    AlertLoudness, AttentionCounts, AttentionItem, AttentionKey, AttentionKind, AttentionShelf,
-    AttentionSnapshot, AttentionStatus, ChattyPrompt, FinishedMode, LoudnessOverrides,
-    NavigationTarget, NotificationSettings, NotifyError, PromptAction, SystemNoticeKind,
-    LONG_TURN_MS,
+    sanitize_text, truncate_text, AlertLoudness, AttentionCounts, AttentionItem, AttentionKey,
+    AttentionKind, AttentionShelf, AttentionSnapshot, AttentionStatus, ChattyPrompt, FinishedMode,
+    LoudnessOverrides, NavigationTarget, NotificationSettings, NotifyError, PromptAction,
+    SystemNoticeKind, LONG_TURN_MS, MAX_BODY_LEN, MAX_TITLE_LEN,
 };
 pub use mute::{ChattyTracker, MuteStore, CHATTY_THRESHOLD, CHATTY_WINDOW_MS};
 pub use presence::{DesktopPresenceMap, WindowPresence, AWAY_TIMEOUT_MS};

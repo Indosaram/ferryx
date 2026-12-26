@@ -71,10 +71,9 @@ use super::types::{
 pub const REFERENCE_STAGING_DIR_NAME: &str = ".ferryx-reference-chat-files";
 /// File, in the gateway's owner-private data directory, listing every staging base it used.
 pub const REFERENCE_STAGING_LEDGER_NAME: &str = "reference-chat-staging-bases.txt";
-/// Environment override for the owning host id reported on the receipt.
-pub const REFERENCE_HOST_ID_ENV: &str = "FERRYX_HOST_ID";
-/// Host id used when the host did not name itself.
-pub const REFERENCE_LOCAL_HOST_ID: &str = "local";
+pub use ferryx_foundation::constants::{
+    reference_host_id, REFERENCE_HOST_ID_ENV, REFERENCE_LOCAL_HOST_ID,
+};
 /// Longest accepted staged file name, in bytes (the scoped attachment rule).
 pub const REFERENCE_FILE_MAX_NAME_BYTES: usize = 255;
 /// Route suffix for the file routes, under the frozen reference-chat prefix.
@@ -136,14 +135,6 @@ impl Drop for ReferencePreviewLease {
 /// The staging base inside one pane's working directory.
 pub fn reference_staging_base_dir(worktree: &Path) -> PathBuf {
     worktree.join(REFERENCE_STAGING_DIR_NAME)
-}
-
-/// The owning host's id, as the receipt reports it.
-pub fn reference_host_id() -> String {
-    std::env::var(REFERENCE_HOST_ID_ENV)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| REFERENCE_LOCAL_HOST_ID.to_string())
 }
 
 /// The unreferenced staged-file TTL: the frozen scoped value, never a local constant.

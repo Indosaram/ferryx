@@ -1,12 +1,12 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 
-use crate::remote::account_protocol::{
+use crate::account_protocol::{
     AccountGrantOffer, AccountGrantOfferEnvelope, AccountGrantScope,
 };
-use crate::remote::attach_identity::AttachIdentity;
-use crate::remote::auth::{AuthManager, DeviceAccessScope, DevicePermission};
-use crate::remote::sealed_offer::open_offer;
+use ferryx_foundation::attach_identity::AttachIdentity;
+use crate::auth::{AuthManager, DeviceAccessScope, DevicePermission};
+use crate::sealed_offer::open_offer;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -86,7 +86,7 @@ pub fn open_grant_offer(
 }
 
 /// True when `signature` is the account service's signature over the submission that carried
-/// `envelope` ([`crate::remote::account_grants::submission_signing_input`]), checked against
+/// `envelope` ([`crate::account_grants::submission_signing_input`]), checked against
 /// `pinned`, the account key this machine trusts. The seal only hides the offer; anyone who can
 /// reach the attach key can seal one, so only this proves the account issued it.
 pub fn account_signed(
@@ -97,13 +97,13 @@ pub fn account_signed(
     let (Some(pinned), Some(signature)) = (pinned, signature) else {
         return false;
     };
-    let submission = crate::remote::account_grants::GrantSubmission {
+    let submission = crate::account_grants::GrantSubmission {
         machine_id: envelope.machine_id.clone(),
         enrollment_epoch: envelope.enrollment_epoch.clone(),
         envelope: envelope.clone(),
         signature: signature.to_owned(),
     };
-    crate::remote::account_grants::verify_grant_signature(&Some(pinned.to_owned()), &submission)
+    crate::account_grants::verify_grant_signature(&Some(pinned.to_owned()), &submission)
         .is_ok()
 }
 
@@ -151,7 +151,7 @@ pub fn apply_grant_offer(
 /// Applies an envelope that arrived for this machine, taking the machine id and epoch
 /// from the enrollment record written at enroll time rather than from the wire, and checking
 /// the relay-forwarded `account_signature` against the pinned account key
-/// ([`crate::remote::direct_lease::pinned_account_public_key`]).
+/// ([`crate::direct_lease::pinned_account_public_key`]).
 pub fn apply_envelope_for_this_machine(
     auth: &AuthManager,
     envelope: &AccountGrantOfferEnvelope,
@@ -159,12 +159,12 @@ pub fn apply_envelope_for_this_machine(
     now: u64,
 ) -> Result<AccountGrantOfferAck, OfferError> {
     let record =
-        crate::account::enroll_client::load_enrollment_record().ok_or(OfferError::NotEnrolled)?;
-    let attach = crate::remote::attach_identity::load_or_generate_canonical_attach_identity()
+        crate::enroll_client::load_enrollment_record().ok_or(OfferError::NotEnrolled)?;
+    let attach = ferryx_foundation::attach_identity::load_or_generate_canonical_attach_identity()
         .map_err(OfferError::Sealed)?;
-    let dir = crate::remote::auth::canonical_remote_dir()
+    let dir = crate::auth::canonical_remote_dir()
         .ok_or_else(|| OfferError::Sealed("cannot resolve identity dir".into()))?;
-    let identity = crate::remote::auth::load_or_generate_machine_identity(&dir)
+    let identity = crate::auth::load_or_generate_machine_identity(&dir)
         .map_err(|e| OfferError::Sealed(e.to_string()))?;
     if envelope.machine_id != identity.machine_id {
         return Err(OfferError::WrongMachine);
@@ -172,7 +172,7 @@ pub fn apply_envelope_for_this_machine(
     if record.machine_record_id.is_empty() || envelope.enrollment_epoch != record.enrollment_epoch {
         return Err(OfferError::WrongEpoch);
     }
-    let pinned = crate::remote::direct_lease::pinned_account_public_key();
+    let pinned = crate::direct_lease::pinned_account_public_key();
     let vouched = account_signed(pinned.as_deref(), envelope, account_signature);
     apply_grant_offer(
         auth,
@@ -188,7 +188,7 @@ pub fn apply_envelope_for_this_machine(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::sealed_offer::seal_offer;
+    use crate::sealed_offer::seal_offer;
 
     fn attach_identity() -> AttachIdentity {
         let secret = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
@@ -386,11 +386,11 @@ mod tests {
 
         let remote = dir.path().join("remote");
         std::fs::create_dir_all(&remote).expect("remote dir");
-        let identity = crate::remote::auth::load_or_generate_machine_identity(&remote)
+        let identity = crate::auth::load_or_generate_machine_identity(&remote)
             .expect("machine identity");
-        let attach = crate::remote::attach_identity::load_or_generate_canonical_attach_identity()
+        let attach = ferryx_foundation::attach_identity::load_or_generate_canonical_attach_identity()
             .expect("attach identity");
-        let record = crate::account::enroll_client::AccountEnrollmentRecord {
+        let record = crate::enroll_client::AccountEnrollmentRecord {
             account_id: "acct-1".into(),
             machine_record_id: "record-1".into(),
             account_origin: "https://account.example".into(),
@@ -399,8 +399,8 @@ mod tests {
             enrolled_at: 1,
             device_key_omitted: false,
         };
-        crate::remote::auth::write_private_json(
-            &crate::account::enroll_client::enrollment_record_path().expect("record path"),
+        crate::auth::write_private_json(
+            &crate::enroll_client::enrollment_record_path().expect("record path"),
             &record,
         )
         .expect("write record");
@@ -529,14 +529,14 @@ mod tests {
             sealed: STANDARD.encode(b"sealed-offer"),
         };
         let sign = |key: &SigningKey, envelope: &AccountGrantOfferEnvelope| {
-            let submission = crate::remote::account_grants::GrantSubmission {
+            let submission = crate::account_grants::GrantSubmission {
                 machine_id: envelope.machine_id.clone(),
                 enrollment_epoch: envelope.enrollment_epoch.clone(),
                 envelope: envelope.clone(),
                 signature: String::new(),
             };
             STANDARD.encode(
-                key.sign(&crate::remote::account_grants::submission_signing_input(
+                key.sign(&crate::account_grants::submission_signing_input(
                     &submission,
                 ))
                 .to_bytes(),

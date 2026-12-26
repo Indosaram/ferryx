@@ -5,11 +5,14 @@ use crate::remote::browser_backend::RemoteBrowserBackend;
 use crate::remote::protocol::{RemoteActiveDesktopSelection, RemoteEventMessage};
 use crate::terminal::TerminalService;
 use crate::worktree::WorkspaceRegistry;
-use ferryx_daemon_client::remote::state::PersistedRemoteGatewayConfig;
-pub use ferryx_daemon_client::remote::state::{
+pub use ferryx_remote_core::state::{
+    load_persisted_config, persist_relay_if_off, remote_config_path, remote_data_dir,
     RemoteGatewayConfig, RemoteNetworkMode, RemoteRestartPolicy, REMOTE_GATEWAY_PORT,
 };
+#[cfg(test)]
+use ferryx_remote_core::state::resolve_remote_data_dir;
 use parking_lot::RwLock;
+#[cfg(test)]
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2493,80 +2496,6 @@ pub(crate) fn device_sees_session(
         }
         DeviceAccessScope::Mirror => !machine_owned,
     }
-}
-
-/// Per-user directory sources consulted in order, as `(environment variable, subdirectory)`.
-///
-/// Windows does not define `HOME`; per-user application state belongs under `LOCALAPPDATA`,
-/// whose default ACL excludes other standard users.
-#[cfg(windows)]
-const DATA_DIR_SOURCES: &[(&str, &str)] = &[("LOCALAPPDATA", "Ferryx"), ("USERPROFILE", ".ferryx")];
-#[cfg(not(windows))]
-const DATA_DIR_SOURCES: &[(&str, &str)] = &[("HOME", ".ferryx")];
-
-/// Resolves the remote data directory from an arbitrary environment lookup.
-///
-/// Returns `None` when no per-user location can be determined. Callers then run without
-/// persistence: this file holds plaintext device tokens, so falling back to a shared
-/// scratch directory such as [`std::env::temp_dir`] would place credentials somewhere
-/// other accounts may read and automated cleaners routinely purge.
-fn resolve_remote_data_dir<F>(lookup: F) -> Option<PathBuf>
-where
-    F: Fn(&str) -> Option<OsString>,
-{
-    if let Some(path) = lookup("FERRYX_DATA_DIR") {
-        return Some(PathBuf::from(path).join("remote"));
-    }
-    DATA_DIR_SOURCES
-        .iter()
-        .find_map(|(variable, subdirectory)| {
-            lookup(variable).map(|base| PathBuf::from(base).join(subdirectory).join("remote"))
-        })
-}
-
-pub(crate) fn remote_data_dir() -> Option<PathBuf> {
-    resolve_remote_data_dir(|variable| std::env::var_os(variable))
-}
-
-/// The gateway config a persistent daemon restores at boot (`remote-config.json`).
-pub fn remote_config_path() -> Option<PathBuf> {
-    remote_data_dir().map(|dir| dir.join("remote-config.json"))
-}
-
-/// The saved gateway config at `path`, read the way a daemon reads it at boot. `None` when the
-/// file is missing or unreadable, in which case the daemon starts from the default (Off).
-pub fn load_persisted_config(path: &std::path::Path) -> Option<RemoteGatewayConfig> {
-    let bytes = std::fs::read(path).ok()?;
-    let persisted = serde_json::from_slice::<PersistedRemoteGatewayConfig>(&bytes).ok()?;
-    Some(RemoteGatewayConfig {
-        mode: persisted.mode,
-        // Port is fixed; ignore persisted value so stale custom ports heal on load.
-        port: REMOTE_GATEWAY_PORT,
-        allow_control: persisted.allow_control,
-        relay_url: persisted.relay_url,
-    })
-}
-
-/// Saves Relay through `relay_url` at `path` when the saved mode is Off (or nothing is saved),
-/// so the next daemon boot connects to the relay. A mode the user chose is left untouched, and so
-/// is a file that exists but does not parse (corrupt, or a mode from a newer build).
-/// Returns whether the config was written.
-pub fn persist_relay_if_off(path: &std::path::Path, relay_url: &str) -> std::io::Result<bool> {
-    let saved = match load_persisted_config(path) {
-        Some(saved) => saved,
-        None if path.exists() => return Ok(false),
-        None => RemoteGatewayConfig::default(),
-    };
-    if saved.mode != RemoteNetworkMode::Off {
-        return Ok(false);
-    }
-    let config = RemoteGatewayConfig {
-        mode: RemoteNetworkMode::Relay,
-        relay_url: Some(relay_url.to_string()),
-        ..saved
-    };
-    write_private_json(path, &config.persisted_snapshot())?;
-    Ok(true)
 }
 
 #[cfg(test)]

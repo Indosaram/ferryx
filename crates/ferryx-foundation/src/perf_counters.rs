@@ -8,7 +8,7 @@ use std::time::Instant;
 use parking_lot::Mutex;
 
 #[derive(Clone, Copy)]
-pub(crate) enum Counter {
+pub enum Counter {
     LegacyStatusForwarded,
     LegacyStatusSuppressed,
     RemoteEventStatusSuppressed,
@@ -124,25 +124,25 @@ impl Counters {
 
 static COUNTERS: LazyLock<Counters> = LazyLock::new(Counters::new);
 
-pub(crate) fn note_legacy_attach_snapshot(session_id: &str, bytes: usize) {
+pub fn note_legacy_attach_snapshot(session_id: &str, bytes: usize) {
     COUNTERS.snapshot(session_id, bytes);
 }
 
-pub(crate) fn note_legacy_attach_stream(session_id: &str) {
+pub fn note_legacy_attach_stream(session_id: &str) {
     COUNTERS.stream(session_id);
 }
 
-pub(crate) fn increment(counter: Counter) {
+pub fn increment(counter: Counter) {
     COUNTERS.increment(counter);
 }
 
-pub(crate) fn take_summary_line() -> Option<String> {
+pub fn take_summary_line() -> Option<String> {
     COUNTERS.take_summary_line()
 }
 
 /// Attaches the current window counted for `session_id`, without resetting it.
-#[cfg(all(test, unix))]
-pub(crate) fn attaches_for_test(session_id: &str) -> u64 {
+#[cfg(all(any(test, feature = "test-support"), unix))]
+pub fn attaches_for_test(session_id: &str) -> u64 {
     COUNTERS
         .window
         .lock()
@@ -153,8 +153,8 @@ pub(crate) fn attaches_for_test(session_id: &str) -> u64 {
 }
 
 /// The counter's running total, for tests proving a path did or did not execute.
-#[cfg(test)]
-pub(crate) fn counter_value(counter: Counter) -> u64 {
+#[cfg(any(test, feature = "test-support"))]
+pub fn counter_value(counter: Counter) -> u64 {
     COUNTERS.events[counter as usize].load(Ordering::Relaxed)
 }
 

@@ -109,14 +109,7 @@ pub struct SystemSshConfigResult {
     pub hosts: Vec<SshHost>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct SshHostStore {
-    #[serde(default, deserialize_with = "deserialize_resilient_hosts")]
-    pub hosts: Vec<SshHost>,
-    #[serde(default)]
-    pub tombstones: Vec<String>,
-}
+pub use ferryx_daemon_client::ssh::{deserialize_resilient_hosts, SshHostStore};
 
 #[cfg(test)]
 mod tailscale_sync_tests {
@@ -804,43 +797,6 @@ mod tailscale_sync_tests {
         assert_eq!(ready.helper, Some(TargetSetupState::Installed));
         assert!(ready.diagnostic.is_none());
     }
-}
-
-pub fn deserialize_resilient_hosts<'de, D>(deserializer: D) -> Result<Vec<SshHost>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let opt: Option<Vec<serde_json::Value>> = Option::deserialize(deserializer)?;
-    let Some(values) = opt else {
-        return Ok(Vec::new());
-    };
-    let mut hosts: Vec<SshHost> = Vec::with_capacity(values.len());
-    for (index, value) in values.into_iter().enumerate() {
-        let id_hint = value
-            .get("id")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string);
-        match serde_json::from_value::<SshHost>(value) {
-            Ok(host) => {
-                if let Some(position) = hosts.iter().position(|existing| existing.id == host.id) {
-                    tracing::warn!(
-                        "Replacing duplicate SSH host id '{}' at index {index}; keeping the latest configuration",
-                        host.id
-                    );
-                    hosts[position] = host;
-                } else {
-                    hosts.push(host);
-                }
-            }
-            Err(e) => {
-                let id_display = id_hint.as_deref().unwrap_or("<unknown>");
-                tracing::warn!(
-                    "Skipping unparseable SSH host at index {index} (id: {id_display}): {e}"
-                );
-            }
-        }
-    }
-    Ok(hosts)
 }
 
 #[cfg(feature = "desktop")]

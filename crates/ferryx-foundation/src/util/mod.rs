@@ -1,4 +1,7 @@
+pub mod process_cwd;
 pub mod process_exit;
+
+pub use process_cwd::process_cwd;
 
 /// Quotes `value` as one POSIX shell word.
 pub fn quote_posix(value: &str) -> String {
@@ -654,6 +657,240 @@ pub fn current_package_family_name() -> Option<String> {
     {
         None
     }
+}
+
+/// Start time of a live process in a platform-specific monotonic unit, or None when the
+/// process is gone or the value cannot be read. Only equality between two readings matters.
+#[cfg(target_os = "macos")]
+pub fn process_start_time(pid: u32) -> Option<u64> {
+    // SAFETY: proc_bsdinfo is a plain C struct; the all-zero pattern is valid.
+    let mut info = unsafe { std::mem::zeroed::<libc::proc_bsdinfo>() };
+    let size = std::mem::size_of_val(&info) as i32;
+    // SAFETY: `info` is a valid, writable proc_bsdinfo of exactly `size` bytes.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid as i32,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    if read != size || info.pbi_pid != pid {
+        return None;
+    }
+    info.pbi_start_tvsec
+        .checked_mul(1_000_000)?
+        .checked_add(info.pbi_start_tvusec)
+}
+
+#[cfg(target_os = "linux")]
+pub fn process_start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command name may contain spaces and parentheses; fields resume after the last ')'.
+    let after_name = &stat[stat.rfind(')')? + 1..];
+    // after_name starts at field 3 (state); starttime is field 22.
+    after_name.split_whitespace().nth(19)?.parse().ok()
+}
+
+#[cfg(windows)]
+pub fn process_start_time(pid: u32) -> Option<u64> {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn GetProcessTimes(
+            handle: *mut c_void,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+        fn GetExitCodeProcess(handle: *mut c_void, code: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    const STILL_ACTIVE: u32 = 259;
+
+    // SAFETY: OpenProcess takes plain integers and returns a handle or null.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut creation = FileTime::default();
+    let mut exit = FileTime::default();
+    let mut kernel = FileTime::default();
+    let mut user = FileTime::default();
+    let mut code = 0u32;
+    // SAFETY: `handle` was opened above with PROCESS_QUERY_LIMITED_INFORMATION, every out
+    // pointer is a valid stack value, and the handle is closed exactly once after its last use.
+    let (times_ok, alive) = unsafe {
+        let times_ok =
+            GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) != 0;
+        let alive = GetExitCodeProcess(handle, &mut code) != 0 && code == STILL_ACTIVE;
+        CloseHandle(handle);
+        (times_ok, alive)
+    };
+    (times_ok && alive).then(|| (u64::from(creation.high) << 32) | u64::from(creation.low))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+pub fn process_start_time(_pid: u32) -> Option<u64> {
+    None
+}
+
+fn invalid_drop_arg(msg: impl Into<String>) -> crate::ipc_error::IpcError {
+    crate::ipc_error::IpcError::new(crate::ipc_error::IpcErrorCode::InvalidArgument, msg)
+}
+
+pub fn validate_drop_file_name(file_name: &str) -> Result<(), crate::ipc_error::IpcError> {
+    if file_name.is_empty() || file_name.len() > 255 {
+        return Err(invalid_drop_arg("Invalid drop file name length"));
+    }
+    if file_name == "." || file_name == ".." {
+        return Err(invalid_drop_arg(
+            "Drop file name cannot be a relative directory reference",
+        ));
+    }
+    if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
+        return Err(invalid_drop_arg("Path traversal is forbidden"));
+    }
+    if file_name.chars().any(|c| c.is_control()) {
+        return Err(invalid_drop_arg(
+            "Control characters forbidden in drop file name",
+        ));
+    }
+    if file_name
+        .chars()
+        .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    {
+        return Err(invalid_drop_arg("Invalid characters in drop file name"));
+    }
+    if file_name.ends_with(' ') || file_name.ends_with('.') {
+        return Err(invalid_drop_arg(
+            "Drop file name cannot end with space or dot",
+        ));
+    }
+    Ok(())
+}
+
+/// Sanitizes an arbitrary local file name so it is guaranteed to pass [`validate_drop_file_name`].
+pub fn sanitize_drop_file_name(raw: &str) -> String {
+    let base = std::path::Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(raw);
+    let mut sanitized = String::with_capacity(base.len());
+    for ch in base.chars() {
+        if ch.is_control() || matches!(ch, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+            sanitized.push('_');
+        } else {
+            sanitized.push(ch);
+        }
+    }
+    let trimmed = sanitized.trim_matches([' ', '.'].as_slice());
+    let mut candidate = if trimmed.is_empty() {
+        "file".to_string()
+    } else {
+        trimmed.to_string()
+    };
+
+    let stem = candidate.split('.').next().unwrap_or(&candidate);
+    let is_reserved = matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_reserved {
+        candidate = format!("_{candidate}");
+    }
+
+    if candidate.len() > 200 {
+        let extension = std::path::Path::new(&candidate)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default();
+        let stem_budget = 200usize.saturating_sub(extension.len());
+        let mut truncated = String::new();
+        for ch in candidate.chars() {
+            if truncated.len() + ch.len_utf8() > stem_budget {
+                break;
+            }
+            truncated.push(ch);
+        }
+        let clean_stem = truncated.trim_end_matches([' ', '.'].as_slice());
+        candidate = format!("{clean_stem}{extension}");
+        if candidate.is_empty() {
+            candidate = "file".to_string();
+        }
+    }
+    candidate
+}
+
+/// Fallback for legacy hosts whose `validate_paste_file_name` requires ASCII `[a-zA-Z0-9._-]`
+/// and a dot with non-empty extension.
+pub fn legacy_safe_drop_file_name(upload_id: &str, file_name: &str) -> String {
+    let sanitized = sanitize_drop_file_name(file_name);
+    let mut ascii = String::with_capacity(sanitized.len());
+    for ch in sanitized.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '.' || ch == '-' || ch == '_' {
+            ascii.push(ch);
+        } else {
+            ascii.push('_');
+        }
+    }
+    let prefix = if upload_id.len() >= 8 {
+        &upload_id[..8]
+    } else {
+        "paste"
+    };
+    let mut parts: Vec<&str> = ascii.split('.').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return format!("{prefix}.dat");
+    }
+    let ext = if parts.len() > 1 {
+        parts.pop().unwrap()
+    } else {
+        "dat"
+    };
+    let stem = parts.join("_");
+    let stem = stem.trim_matches(['_', '-'].as_slice());
+    let stem = if stem.is_empty() { "file" } else { stem };
+    let max_stem_len = 120usize.saturating_sub(prefix.len() + 1 + 1 + ext.len());
+    let truncated_stem = if stem.len() > max_stem_len {
+        &stem[..max_stem_len]
+    } else {
+        stem
+    };
+    format!("{prefix}_{truncated_stem}.{ext}")
 }
 
 #[cfg(test)]

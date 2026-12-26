@@ -55,13 +55,7 @@ pub const REFERENCE_SCREEN_MAX_CHARS: usize = 16_384;
 /// Upper bound on the lines a single snapshot may carry.
 pub const REFERENCE_SCREEN_MAX_LINES: usize = 400;
 
-/// FNV-1a 64-bit offset basis. The revision digest is hand-rolled so a screen revision stays
-/// stable across processes, platforms and dependency upgrades; a randomised hasher would let
-/// two identical screens disagree between two reads of the same pane.
-const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-
-/// FNV-1a 64-bit prime.
-const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
+pub use ferryx_remote_chat::reference_screen_revision;
 
 /// [snapshot_reference_screen] over the backend's own segmented history, each segment with the
 /// geometry it was recorded at.
@@ -203,20 +197,6 @@ pub(crate) fn bound_reference_screen_text_within(
     (tail.to_string(), truncated)
 }
 
-/// The revision an answer names, so a stale card can be refused.
-///
-/// It changes whenever the visible screen content changes. The cursor is deliberately
-/// **excluded**: a blinking cursor changes pixels without changing what the pane is asking, and
-/// folding it in would let a blink invalidate a card the user is still reading.
-pub fn reference_screen_revision(cols: u16, rows: u16, text: &str) -> String {
-    let mut hash = FNV1A_OFFSET_BASIS;
-    absorb_fnv1a(&mut hash, &cols.to_le_bytes());
-    absorb_fnv1a(&mut hash, &rows.to_le_bytes());
-    absorb_fnv1a(&mut hash, &(text.len() as u64).to_le_bytes());
-    absorb_fnv1a(&mut hash, text.as_bytes());
-    format!("v1-{hash:016x}")
-}
-
 fn line_text(line: &RemoteGridLine) -> String {
     let mut text = String::new();
     for run in &line.runs {
@@ -251,13 +231,6 @@ pub fn render_mirror_frame_text(frame: &crate::terminal::screen_mirror::MirrorFr
         rendered.pop();
     }
     rendered.join("\n")
-}
-
-fn absorb_fnv1a(hash: &mut u64, bytes: &[u8]) {
-    for &byte in bytes {
-        *hash ^= u64::from(byte);
-        *hash = hash.wrapping_mul(FNV1A_PRIME);
-    }
 }
 
 #[cfg(test)]

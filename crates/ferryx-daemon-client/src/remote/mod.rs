@@ -5,6 +5,7 @@ pub mod dag_api;
 pub mod exec_api;
 pub mod headless_browser_backend;
 pub mod input_ack;
+pub mod machine_agent_state;
 pub mod machine_protocol;
 pub mod mail_api;
 pub mod protocol;

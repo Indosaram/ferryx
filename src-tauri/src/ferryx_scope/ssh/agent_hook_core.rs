@@ -26,8 +26,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// The CLI word that selects this mode: `ferryx agent-hook <agent> <event>`.
-pub const AGENT_HOOK_SUBCOMMAND: &str = "agent-hook";
+pub use ferryx_foundation::constants::{AGENT_HOOK_SUBCOMMAND, HOOK_AGENTS};
 
 /// Upper bound on the payload read from stdin; a Stop payload carries the last assistant message.
 const MAX_PAYLOAD_BYTES: u64 = 16 * 1024 * 1024;
@@ -40,96 +39,6 @@ pub const MAX_REPORT_FILES: usize = 32;
 /// Longest file path one report names, in characters. A longer path is dropped, never cut, so a
 /// report never names a file that does not exist.
 pub const MAX_REPORT_FILE_CHARS: usize = 512;
-
-/// The hook-style agents this bridge reports for, each with the hook events Ferryx installs.
-///
-/// Event names are the ones measured in `.omo-parity/facts/`: claude and codex in `local-1.md`,
-/// grok in `remote-grok.md` section 5, cline in `local-3.md`, antigravity in `local-2.md`,
-/// crush in `remote-crush.md` section 4a and cursor in `cursor-hooks-live-2026-10-23.md`.
-/// Claude's `Notification` is left out on purpose: its
-/// `permission_prompt` copy arrives about five seconds after `PermissionRequest`, so an approval
-/// given in between would be re-blocked by the late copy. Codex never fired `Notification` or
-/// `SessionEnd`.
-pub const HOOK_AGENTS: [(&str, &[&str]); 7] = [
-    (
-        "claude",
-        &[
-            "SessionStart",
-            "UserPromptSubmit",
-            "PreToolUse",
-            "PostToolUse",
-            "PermissionRequest",
-            "Stop",
-            "StopFailure",
-            "SessionEnd",
-        ],
-    ),
-    (
-        "codex",
-        &[
-            "SessionStart",
-            "UserPromptSubmit",
-            "PreToolUse",
-            "PostToolUse",
-            "PermissionRequest",
-            "Stop",
-        ],
-    ),
-    // Grok has no permission event: the approval screen is announced by `Notification` with
-    // `notificationType == "permission_prompt"`, which `payload_reports` keys on.
-    (
-        "grok",
-        &[
-            "SessionStart",
-            "UserPromptSubmit",
-            "PreToolUse",
-            "PostToolUse",
-            "Notification",
-            "Stop",
-            "StopFailure",
-            "StopCancelled",
-            "SessionEnd",
-        ],
-    ),
-    // Cline fires `TaskStart` per turn at prompt submit, and `TaskResume` in its place on the
-    // first turn after `--id`. Its `PreToolUse` runs before the approval prompt, so cline has no
-    // blocked edge either (local-3.md); that stays with screen inference.
-    (
-        "cline",
-        &[
-            "TaskStart",
-            "TaskResume",
-            "PreToolUse",
-            "PostToolUse",
-            "TaskComplete",
-            "TaskError",
-        ],
-    ),
-    // Only these three were observed firing in the live agy probe (local-2.md). `PostInvocation`
-    // is a real event name but never fired, and the tool events need a tool run, so neither is
-    // installed until one is measured.
-    ("antigravity", &["SessionStart", "PreInvocation", "Stop"]),
-    // Crush's only hook event (`internal/hooks/hooks.go:14-16`). It is the working edge and the
-    // provider-session capture; idle and blocked stay with screen inference.
-    ("crush", &["PreToolUse"]),
-    // cursor-agent fired these, in this order, in a logged-in turn (cursor-hooks-live-2026-10-23.md).
-    // `afterAgentThought` fires between them and carries no state change, and `sessionEnd` never
-    // fired. There is no approval event: the "Run this command?" card sits between `preToolUse`
-    // and `beforeShellExecution`, so blocked stays with the screen rule
-    // `run_command_card_blocked` (manifests/cursor.toml), as for cline.
-    (
-        "cursor",
-        &[
-            "sessionStart",
-            "beforeSubmitPrompt",
-            "preToolUse",
-            "postToolUse",
-            "beforeShellExecution",
-            "afterShellExecution",
-            "stop",
-        ],
-    ),
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookState {

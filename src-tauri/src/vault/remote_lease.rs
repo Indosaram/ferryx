@@ -116,8 +116,7 @@ pub struct PinnedExecOutcome {
     pub uses: u32,
 }
 
-/// Stable error code returned before any payload is sent to a peer lacking the capability.
-pub const VAULT_REMOTE_UNSUPPORTED_CODE: &str = "VAULT_REMOTE_UNSUPPORTED";
+pub use ferryx_foundation::constants::VAULT_REMOTE_UNSUPPORTED_CODE;
 /// Stable error code returned when a remote machine requests an HTTP lease.
 pub const HTTP_EXECUTED_ON_MASTER_ONLY_CODE: &str = "HTTP_EXECUTED_ON_MASTER_ONLY";
 

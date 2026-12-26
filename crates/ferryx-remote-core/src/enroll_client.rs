@@ -3,16 +3,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::remote::account_protocol::{
+use crate::account_protocol::{
     AccountEnrollRequest, AccountEnrollResponse, AccountGrantRequest, AccountGrantResponse,
     AccountGrantScope,
 };
-use crate::remote::attach_identity::load_or_generate_canonical_attach_identity;
-use crate::remote::auth::{
+use ferryx_foundation::attach_identity::load_or_generate_canonical_attach_identity;
+use crate::auth::{
     canonical_remote_dir, enrollment_code_hash, load_or_generate_machine_identity,
     sign_account_enrollment, write_private_json,
 };
-use crate::remote::machine_protocol::Platform;
+use crate::machine_error::Platform;
 
 pub const ACCOUNT_ENROLLMENT_FILE: &str = "account-enrollment.json";
 
@@ -46,7 +46,7 @@ pub fn save_account_session_at(
 /// the file 0600), an owner-only ACL on Windows.
 fn restrict_session_file(path: &std::path::Path) -> Result<(), String> {
     #[cfg(windows)]
-    crate::ssh::helper_runtime::private_file(path)?;
+    ferryx_foundation::private_file::private_file(path)?;
     #[cfg(not(windows))]
     let _ = path;
     Ok(())
@@ -231,11 +231,11 @@ impl DeviceKeyPolicy {
     /// when the environment opts out. Offloads the blocking machine-id read onto
     /// `ferryx_foundation::blocking::run_blocking`, so async callers simply `.await` it.
     pub async fn compute(self, account_origin: &str) -> Option<String> {
-        self.compute_with(account_origin, crate::remote::device_key::device_key)
+        self.compute_with(account_origin, crate::device_key::device_key)
             .await
     }
 
-    pub(crate) async fn compute_with(
+    pub async fn compute_with(
         self,
         account_origin: &str,
         device_key: fn(&str) -> Option<String>,
@@ -288,7 +288,7 @@ pub async fn enroll_machine_named(
         enrollment_code,
         display_name,
         device_key_policy,
-        crate::remote::device_key::device_key,
+        crate::device_key::device_key,
     )
     .await
 }
@@ -296,7 +296,7 @@ pub async fn enroll_machine_named(
 /// [`enroll_machine_named`] parameterized by the remote-state directory and device-key reader so
 /// tests drive the full HTTP enroll and record-write path without mutating process environment
 /// or depending on host container detection.
-pub(crate) async fn enroll_machine_named_in(
+pub async fn enroll_machine_named_in(
     dir: &std::path::Path,
     account_origin: &str,
     enrollment_code: &str,
@@ -328,11 +328,11 @@ async fn enroll_machine_named_impl(
     let origin = account_origin.trim_end_matches('/');
     let identity = load_or_generate_machine_identity(dir)
         .map_err(|error| EnrollError::local("ACCOUNT_IDENTITY_UNAVAILABLE", error))?;
-    let attach = crate::remote::attach_identity::load_or_generate_attach_identity(dir)
+    let attach = ferryx_foundation::attach_identity::load_or_generate_attach_identity(dir)
         .map_err(|error| EnrollError::local("ATTACH_IDENTITY_UNAVAILABLE", error))?;
 
     let client_builder = reqwest::Client::builder().timeout(Duration::from_secs(15));
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     let client_builder = client_builder.no_proxy();
     let client = client_builder
         .build()
@@ -381,7 +381,7 @@ async fn enroll_machine_named_impl(
         public_key: identity.public_key.clone(),
         attach_public_key: attach.public_key.clone(),
         platform: current_platform(),
-        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        app_version: env!("FERRYX_APP_VERSION").to_string(),
         nonce,
         timestamp,
         signature,
@@ -407,7 +407,7 @@ async fn enroll_machine_named_impl(
         .map_err(|error| EnrollError::local("ACCOUNT_BAD_RESPONSE", error.to_string()))?;
 
     let device_key_omitted = matches!(device_key_policy, DeviceKeyPolicy::Omit)
-        || crate::remote::device_key::device_key_disabled_by_env();
+        || crate::device_key::device_key_disabled_by_env();
     let record = AccountEnrollmentRecord {
         account_id: enrolled.account_id,
         machine_record_id: enrolled.machine_record_id,
@@ -423,7 +423,7 @@ async fn enroll_machine_named_impl(
     // Pin the account public key now, over the channel enrollment just used, so the direct lease
     // and account auto-trust work without an operator env var. A failure here is retried lazily.
     if let Err(error) =
-        crate::remote::direct_lease::ensure_account_public_key(pin_dir, &client).await
+        crate::direct_lease::ensure_account_public_key(pin_dir, &client).await
     {
         tracing::warn!("account public key not pinned at enrollment: {error}");
     }
@@ -734,7 +734,7 @@ pub async fn create_machine_request(
         "publicKey": identity.public_key,
         "displayName": requested_display_name(display_name).unwrap_or(identity.display_name),
         "platform": platform_name(current_platform()),
-        "appVersion": env!("CARGO_PKG_VERSION"),
+        "appVersion": env!("FERRYX_APP_VERSION"),
     });
     if let Some(email) = email.map(str::trim).filter(|email| !email.is_empty()) {
         body["email"] = serde_json::Value::String(email.to_string());
@@ -835,7 +835,7 @@ pub fn parse_machine_request_poll(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::auth::{
+    use crate::auth::{
         enrollment_code_hash, verify_account_enrollment, AuthManager, DevicePermission,
     };
 

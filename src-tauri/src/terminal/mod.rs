@@ -6,7 +6,6 @@ pub mod launch_startup;
 pub mod manual_ssh;
 pub mod paired_daemon;
 pub mod paired_runtime;
-pub mod protocol_dto;
 #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
 pub(crate) mod qa_liveness;
 #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
@@ -17,13 +16,12 @@ mod remote_runtime_tests;
 pub mod remote_status_key;
 pub(crate) mod resume_cwd;
 pub mod service;
-pub mod shell;
 
 #[cfg(windows)]
 pub use ferryx_terminal::install_ownership_verifier;
 pub use ferryx_terminal::{
-    admission_store, output_hub, preferences, program_status, program_status_ingest, pty,
-    screen_mirror, scrollback_budget, session, spawn_env, suspension, PtyError,
+    admission_store, output_hub, preferences, program_status, program_status_ingest, protocol_dto,
+    pty, screen_mirror, scrollback_budget, session, shell, spawn_env, suspension, PtyError,
 };
 pub(crate) use ferryx_terminal::{foreground, metrics};
 
@@ -39,12 +37,6 @@ pub use suspension::{
     classify_stop_source, resume_owned, stop_for_owned_suspension, ActuationReceipt, StopGuarantee,
     SuspensionError, SuspensionSource, SuspensionTarget,
 };
-
-impl program_status_ingest::ProgramStatusPublisher for crate::daemon::agent_state::AgentStateHub {
-    fn publish(&self, session_id: &str, change: &program_status_ingest::ProgramStatusChange) {
-        self.publish_protocol(session_id, change.revision, change.summary.as_ref());
-    }
-}
 
 impl output_hub::GridFrameSink for crate::remote::mirror::GridSubscriber {
     type Frame = crate::remote::protocol::RemoteGridFrame;

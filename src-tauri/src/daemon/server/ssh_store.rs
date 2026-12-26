@@ -2,19 +2,7 @@
 
 use super::*;
 
-pub(crate) fn daemon_ssh_store_path() -> PathBuf {
-    if let Some(dir) = std::env::var_os("FERRYX_DATA_DIR") {
-        return PathBuf::from(dir).join("ssh_hosts.json");
-    }
-    let base = dirs_next()
-        .unwrap_or_else(get_runtime_dir)
-        .join("com.ferryx.app");
-    if is_dev_runtime() {
-        base.join("dev/ssh_hosts.json")
-    } else {
-        base.join("ssh_hosts.json")
-    }
-}
+pub(crate) use ferryx_foundation::runtime_paths::daemon_ssh_store_path;
 
 /// Tunnels are defined in their own file. `daemon_ssh_store_path` is the host
 /// store, which the daemon never writes and must never carry tunnel rows.

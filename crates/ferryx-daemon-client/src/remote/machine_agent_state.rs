@@ -83,7 +83,7 @@ impl MachineAgentStateMessage {
     /// Carries the state's producer marker, outcome and blocked kind. They are a few bytes, so a
     /// truncated frame keeps them and drops only the detail and transcript path. An identity the
     /// marker cannot describe is left out (see `wire_identity`).
-    pub(crate) fn with_report_marks(
+    pub fn with_report_marks(
         mut self,
         state: &crate::daemon::agent_state::AgentState,
         launch_argv: bool,

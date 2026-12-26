@@ -28,9 +28,9 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
-use crate::account::billing::lease::{verify_lease, LeaseClaims};
-use crate::account::enroll_client::{AccountEnrollmentRecord, ACCOUNT_ENROLLMENT_FILE};
-use crate::remote::auth::{sign_challenge, MachineIdentity};
+use crate::billing::lease::{verify_lease, LeaseClaims};
+use crate::enroll_client::{AccountEnrollmentRecord, ACCOUNT_ENROLLMENT_FILE};
+use crate::auth::{sign_challenge, MachineIdentity};
 
 /// The host renews every six hours, so a 24 hour lease never lapses while the account is
 /// reachable. A six hour refresh interval is a refresh cadence only: it never extends the lease's
@@ -443,7 +443,7 @@ fn account_key_pin_path(identity_dir: Option<&Path>) -> Option<PathBuf> {
     match identity_dir {
         Some(dir) => Some(dir.join(ACCOUNT_KEY_PIN_FILE)),
         None => {
-            crate::remote::auth::canonical_remote_dir().map(|dir| dir.join(ACCOUNT_KEY_PIN_FILE))
+            crate::auth::canonical_remote_dir().map(|dir| dir.join(ACCOUNT_KEY_PIN_FILE))
         }
     }
 }
@@ -531,8 +531,9 @@ pub async fn ensure_account_public_key(
         .json()
         .await
         .map_err(|error| AccountKeyPinError::Transport(error.to_string()))?;
-    crate::paired_host::direct_trust::parse_verifying_key(&body.public_key)
-        .map_err(|_| AccountKeyPinError::BadKey)?;
+    if !crate::auth::is_valid_public_key(body.public_key.trim()) {
+        return Err(AccountKeyPinError::BadKey);
+    }
     let pin = AccountKeyPin {
         account_origin: enrollment.account_origin.clone(),
         public_key: body.public_key.clone(),
@@ -542,7 +543,7 @@ pub async fn ensure_account_public_key(
         let path = account_key_pin_path(dir.as_deref()).ok_or_else(|| {
             ferryx_foundation::ipc_error::IpcError::internal("cannot resolve remote dir")
         })?;
-        crate::remote::auth::write_private_json(&path, &pin)
+        crate::auth::write_private_json(&path, &pin)
             .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))
     })
     .await
@@ -558,7 +559,7 @@ fn enrollment_path(identity_dir: Option<&Path>) -> Option<PathBuf> {
     match identity_dir {
         Some(dir) => Some(dir.join(ACCOUNT_ENROLLMENT_FILE)).filter(|path| path.exists()),
         None => {
-            crate::account::enroll_client::enrollment_record_path().filter(|path| path.exists())
+            crate::enroll_client::enrollment_record_path().filter(|path| path.exists())
         }
     }
 }
@@ -599,9 +600,9 @@ impl HostLeaseWiring {
     fn build_context(identity_dir: Option<&Path>) -> Option<HostLeaseContext> {
         let dir = identity_dir
             .map(Path::to_path_buf)
-            .or_else(|| crate::remote::auth::canonical_identity_dir().ok())?;
+            .or_else(|| crate::auth::canonical_identity_dir().ok())?;
         let enrollment = load_host_enrollment(identity_dir)?;
-        let machine = crate::remote::auth::load_or_generate_machine_identity(&dir).ok()?;
+        let machine = crate::auth::load_or_generate_machine_identity(&dir).ok()?;
         let account_public_key = pinned_account_public_key_in(identity_dir)?;
         let http = reqwest::Client::builder()
             .timeout(ACCOUNT_LEASE_HTTP_TIMEOUT)

@@ -94,9 +94,14 @@ impl SessionLifecycleRegistry {
         self.records.remove(session_id)
     }
 
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn len(&self) -> usize {
         self.records.len()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
     }
 
     pub fn hibernation_candidates_at(&self, now: Instant, idle_timeout: Duration) -> Vec<String> {

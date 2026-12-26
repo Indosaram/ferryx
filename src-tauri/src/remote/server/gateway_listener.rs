@@ -4,17 +4,9 @@ use super::*;
 
 pub use crate::daemon::protocol::DirectGatewayGateStatus;
 
-pub static ALLOW_INSECURE_DIRECT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-pub fn set_allow_insecure_direct(allow: bool) {
-    ALLOW_INSECURE_DIRECT.store(allow, std::sync::atomic::Ordering::Relaxed);
-}
-
-pub fn is_insecure_direct_allowed() -> bool {
-    ALLOW_INSECURE_DIRECT.load(std::sync::atomic::Ordering::Relaxed)
-        || crate::remote::security_settings::insecure_direct_env_enabled()
-}
+pub use ferryx_remote_core::security_settings::{
+    is_insecure_direct_allowed, set_allow_insecure_direct, ALLOW_INSECURE_DIRECT,
+};
 
 /// The origins this host can honestly offer a paired client, derived from what it actually
 /// bound. Only listeners a remote machine could dial appear here: the loopback listener is

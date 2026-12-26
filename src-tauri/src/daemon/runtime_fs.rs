@@ -35,40 +35,7 @@ pub fn daemon_runtime_root() -> Option<PathBuf> {
     )
 }
 
-pub(crate) fn ensure_runtime_directory(path: &Path) -> Result<(), String> {
-    match fs::create_dir_all(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-        Err(error) => {
-            return Err(format!(
-                "Failed to create daemon runtime directory {}: {error}",
-                path.display()
-            ));
-        }
-    }
-    validate_safe_ownership_and_type(path, RuntimeNodeKind::Directory)?;
-    #[cfg(unix)]
-    {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|error| {
-            format!(
-                "Failed to secure daemon runtime directory {}: {error}",
-                path.display()
-            )
-        })?;
-        let mode = fs::symlink_metadata(path)
-            .map_err(|error| format!("Failed to verify {}: {error}", path.display()))?
-            .permissions()
-            .mode()
-            & 0o777;
-        if mode != 0o700 {
-            return Err(format!(
-                "Daemon runtime directory {} has mode {mode:o}, expected 700",
-                path.display()
-            ));
-        }
-    }
-    Ok(())
-}
+pub(crate) use ferryx_foundation::runtime_paths::ensure_runtime_directory;
 
 pub(crate) fn open_secure_lock_file(path: &Path) -> Result<File, String> {
     match fs::symlink_metadata(path) {

@@ -10,10 +10,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// Maximum rendered length of a notification title.
-pub const MAX_TITLE_LEN: usize = 80;
-/// Maximum rendered length of a notification body.
-pub const MAX_BODY_LEN: usize = 160;
+pub use ferryx_notify::{sanitize_text, truncate_text, MAX_BODY_LEN, MAX_TITLE_LEN};
 /// Upper bound for a custom notification sound file.
 pub const MAX_AUDIO_FILE_BYTES: u64 = 20 * 1024 * 1024;
 /// Number of background notifications within [`CHATTY_WINDOW_SECS`] that marks a session chatty.
@@ -514,55 +511,6 @@ pub struct OpenSystemSettingsResult {
 // ---------------------------------------------------------------------------
 // Content policy
 // ---------------------------------------------------------------------------
-
-/// Strip control characters and collapse pathological whitespace.
-///
-/// Terminal titles and agent labels are attacker-adjacent input: they can
-/// carry escape sequences, newlines, or padding designed to spoof notification
-/// text. Everything below `0x20` plus DEL and the Unicode line separators is
-/// replaced by a space, then runs of whitespace collapse to one space.
-pub fn sanitize_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut pending_space = false;
-
-    for ch in raw.chars() {
-        let is_blank = ch.is_control()
-            || ch.is_whitespace()
-            || matches!(ch, '\u{2028}' | '\u{2029}' | '\u{feff}');
-
-        if is_blank {
-            pending_space = !out.is_empty();
-            continue;
-        }
-
-        if pending_space {
-            out.push(' ');
-            pending_space = false;
-        }
-        out.push(ch);
-    }
-
-    out
-}
-
-/// Truncate on a character boundary, appending an ellipsis when shortened.
-pub fn truncate_text(text: &str, max_len: usize) -> String {
-    if text.chars().count() <= max_len {
-        return text.to_string();
-    }
-    if max_len == 0 {
-        return String::new();
-    }
-
-    // Reserve one character for the ellipsis.
-    let keep = max_len.saturating_sub(1);
-    let mut out: String = text.chars().take(keep).collect();
-    while out.ends_with(' ') {
-        out.pop();
-    }
-    out.push('\u{2026}');
-    out
-}
 
 fn clean_field(value: Option<&str>) -> Option<String> {
     let cleaned = sanitize_text(value?);

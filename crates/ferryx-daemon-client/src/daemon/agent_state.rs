@@ -1,7 +1,7 @@
 use crate::daemon::protocol::{
     AgentBlockedKind, AgentOutcome, AgentProviderSession, AgentStateOrigin, AgentStateWireSource,
 };
-use crate::terminal::program_status::{BlockedKind, ProgramState, ProgramStatusSummary};
+use ferryx_terminal::program_status::{BlockedKind, ProgramState, ProgramStatusSummary};
 use ferryx_core::protocol_kernels::{
     resolve_agent_state, AgentActivity, AgentStateEffect, AgentStateInput, ProgramReport,
     ProgramReportState,
@@ -12,7 +12,7 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct AgentState {
+pub struct AgentState {
     pub session_id: String,
     pub state: String,
     pub agent: Option<String>,
@@ -71,7 +71,7 @@ impl AgentState {
 }
 
 /// Every kernel decision a hub made, as `specs/AgentStateTrace.tla` records, for trace export.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone)]
 struct AgentStateDecision {
     input: AgentStateInput,
@@ -81,7 +81,7 @@ struct AgentStateDecision {
 }
 
 /// Whether a session's state word says its agent is mid-turn.
-pub(crate) fn is_working(word: &str) -> bool {
+pub fn is_working(word: &str) -> bool {
     ferryx_core::protocol_kernels::AgentStateWord::parse(word)
         == Some(ferryx_core::protocol_kernels::AgentStateWord::Working)
 }
@@ -108,7 +108,7 @@ fn program_report(summary: Option<&ProgramStatusSummary>) -> Option<ProgramRepor
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct AgentStateUpdate {
+pub struct AgentStateUpdate {
     pub state: AgentState,
     pub is_snapshot: bool,
     /// The newest action the session's agent reported (`AgentStateReport::last_action`), kept
@@ -118,7 +118,7 @@ pub(crate) struct AgentStateUpdate {
     pub launch_argv: bool,
 }
 
-pub(crate) struct AgentStateSubscription {
+pub struct AgentStateSubscription {
     pub snapshot: Option<AgentState>,
     /// The session's last reported action at the moment `snapshot` was read.
     pub snapshot_last_action: Option<String>,
@@ -130,7 +130,7 @@ pub(crate) struct AgentStateSubscription {
 
 /// The provider session and `stateSource` a state travels with. The marker has room for one source,
 /// so a protocol report leaves out an identity it could not mark as read from the launch arguments.
-pub(crate) fn wire_identity(
+pub fn wire_identity(
     state: &AgentState,
     launch_argv: bool,
 ) -> (Option<AgentProviderSession>, Option<AgentStateWireSource>) {
@@ -146,14 +146,14 @@ pub(crate) fn wire_identity(
 
 /// An identity-only change: what the caller saw, and what it proved instead.
 #[derive(Clone, Debug)]
-pub(crate) struct IdentityCorrection {
+pub struct IdentityCorrection {
     pub expected_agent: Option<String>,
     pub expected_provider: Option<AgentProviderSession>,
     pub agent: String,
     pub provider: Option<AgentProviderSession>,
 }
 
-pub(crate) struct AgentStateHub {
+pub struct AgentStateHub {
     retained: Mutex<HashMap<String, AgentState>>,
     /// Revision of the newest OSC 7501 summary seen per session. Locked only while `retained`
     /// is held, so the revision check and the state it guards change together.
@@ -165,7 +165,7 @@ pub(crate) struct AgentStateHub {
     /// only while `retained` is held, like `last_actions`.
     launch_argv_ids: Mutex<HashMap<String, String>>,
     tx: broadcast::Sender<AgentStateUpdate>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     decisions: Mutex<Vec<AgentStateDecision>>,
 }
 
@@ -176,14 +176,14 @@ impl Default for AgentStateHub {
 }
 
 impl AgentStateHub {
-    fn new(capacity: usize) -> Self {
+    pub fn new(capacity: usize) -> Self {
         Self {
             retained: Mutex::new(HashMap::new()),
             protocol_revisions: Mutex::new(HashMap::new()),
             last_actions: Mutex::new(HashMap::new()),
             launch_argv_ids: Mutex::new(HashMap::new()),
             tx: broadcast::channel(capacity).0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             decisions: Mutex::new(Vec::new()),
         }
     }
@@ -200,7 +200,7 @@ impl AgentStateHub {
         let incoming = incoming.map(AgentState::activity);
         let effect = resolve_agent_state(previous.as_ref(), input);
         let after = effect.apply(previous.as_ref(), incoming.as_ref());
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         self.decisions.lock().push(AgentStateDecision {
             input,
             incoming: incoming.clone(),
@@ -215,8 +215,8 @@ impl AgentStateHub {
 
     /// The decisions made since the last call, as `specs/AgentStateTrace.tla` records numbered
     /// from `first_step`.
-    #[cfg(test)]
-    pub(crate) fn take_trace_records(&self, first_step: u64) -> Vec<String> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn take_trace_records(&self, first_step: u64) -> Vec<String> {
         std::mem::take(&mut *self.decisions.lock())
             .into_iter()
             .zip(first_step..)
@@ -260,7 +260,7 @@ impl AgentStateHub {
                 && !self.names_launch_argv(previous)
                 && match (&previous.agent, &state.agent) {
                     (Some(held), Some(named)) => {
-                        crate::terminal::foreground::same_agent_family(held, named)
+                        ferryx_terminal::foreground::same_agent_family(held, named)
                     }
                     _ => true,
                 }
@@ -274,21 +274,21 @@ impl AgentStateHub {
     /// [`Self::publish_canonical`] for a paired host's frame that marked its provider session as
     /// read from the launch arguments: the mark goes on to this hub's clients. A conversation
     /// learned here stays, and a frame that then changes nothing is not re-broadcast.
-    pub(crate) fn publish_canonical_launch_argv(&self, state: AgentState) {
+    pub fn publish_canonical_launch_argv(&self, state: AgentState) {
         self.publish_report(state, None, true);
     }
 
     /// Whether `state` is retained already with an identity that is not marked as read from the
     /// launch arguments. While it is marked, an unmarked report of the same state is still news:
     /// it confirms the conversation.
-    pub(crate) fn retains_confirmed(&self, state: &AgentState) -> bool {
+    pub fn retains_confirmed(&self, state: &AgentState) -> bool {
         let retained = self.retained.lock();
         retained.get(&state.session_id) == Some(state) && !self.names_launch_argv(state)
     }
 
     /// Publishes an agent's own report together with the action it named. `None` (or blank)
     /// keeps the previously reported action: a state change without one did not undo it.
-    pub(crate) fn publish_canonical_with_action(
+    pub fn publish_canonical_with_action(
         &self,
         state: AgentState,
         last_action: Option<String>,
@@ -328,7 +328,7 @@ impl AgentStateHub {
 
     /// Records a reported action ahead of a publication that does not take one (a predecessor's
     /// frame through `publish_legacy`).
-    pub(crate) fn note_last_action(&self, session_id: &str, last_action: Option<String>) {
+    pub fn note_last_action(&self, session_id: &str, last_action: Option<String>) {
         let _retained = self.retained.lock();
         self.note_last_action_locked(session_id, last_action);
     }
@@ -343,7 +343,7 @@ impl AgentStateHub {
 
     /// Records, ahead of `publish_legacy`, whether a predecessor's frame marked its provider
     /// session as read from the launch arguments. `None` clears the mark.
-    pub(crate) fn note_launch_argv(
+    pub fn note_launch_argv(
         &self,
         session_id: &str,
         provider: Option<&AgentProviderSession>,
@@ -371,8 +371,8 @@ impl AgentStateHub {
     }
 
     /// The newest action the session's agent reported, if any.
-    #[cfg(test)]
-    pub(crate) fn last_action(&self, session_id: &str) -> Option<String> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn last_action(&self, session_id: &str) -> Option<String> {
         let _retained = self.retained.lock();
         self.last_actions.lock().get(session_id).cloned()
     }
@@ -386,7 +386,7 @@ impl AgentStateHub {
     ///
     /// Returns `false` for a removed session, a changed expectation, or a cleared publication; the
     /// caller then re-reads, because a correction is never applied to state it did not observe.
-    pub(crate) fn correct_identity(
+    pub fn correct_identity(
         &self,
         session_id: &str,
         correction: IdentityCorrection,
@@ -420,7 +420,7 @@ impl AgentStateHub {
     /// session whose agent reports its own state (or whose activity the user reset) keeps that
     /// origin, so a discovered id never lifts the screen-inference suppression a self-report
     /// installed, nor undoes a manual reset.
-    pub(crate) fn publish_discovered(
+    pub fn publish_discovered(
         &self,
         state: AgentState,
         baseline: Option<&AgentProviderSession>,
@@ -431,7 +431,7 @@ impl AgentStateHub {
     /// [`Self::publish_discovered`] for an id only the agent's launch arguments name: it reaches
     /// clients marked, because the agent may have switched conversations since it started, and it
     /// never replaces one learned from the agent.
-    pub(crate) fn publish_launch_argv(
+    pub fn publish_launch_argv(
         &self,
         state: AgentState,
         baseline: Option<&AgentProviderSession>,
@@ -480,7 +480,7 @@ impl AgentStateHub {
     /// that never spoke OSC 7501 does not suppress screen inference. The release hands the
     /// session back to screen inference (an origin that claims no activity); an explicit `idle`
     /// report stays the program's own. An unchanged state is not re-broadcast.
-    pub(crate) fn publish_protocol(
+    pub fn publish_protocol(
         &self,
         session_id: &str,
         revision: u64,
@@ -523,7 +523,7 @@ impl AgentStateHub {
         true
     }
 
-    pub(crate) fn release_manual(&self, session_id: &str) {
+    pub fn release_manual(&self, session_id: &str) {
         let mut retained = self.retained.lock();
         let previous = retained.get(session_id).cloned();
         let Some((_, activity)) =
@@ -545,7 +545,7 @@ impl AgentStateHub {
         self.broadcast(state, false);
     }
 
-    pub(crate) fn release_remote(&self, session_id: &str) {
+    pub fn release_remote(&self, session_id: &str) {
         let mut retained = self.retained.lock();
         let Some(previous) = retained.get(session_id).cloned() else {
             return;
@@ -572,7 +572,7 @@ impl AgentStateHub {
         self.broadcast(state, false);
     }
 
-    pub(crate) fn release_foreground(&self, session_id: &str) {
+    pub fn release_foreground(&self, session_id: &str) {
         let mut retained = self.retained.lock();
         let previous = retained.get(session_id).cloned();
         // An agent that left the foreground while its own report still said `working` never
@@ -613,7 +613,7 @@ impl AgentStateHub {
     ///
     /// A session whose agent reports its own state keeps that report: a sighting never overwrites
     /// a live self-report, because the report comes from the very process being sighted.
-    pub(crate) fn observe_foreground_agent(
+    pub fn observe_foreground_agent(
         &self,
         session_id: &str,
         sighted: Option<&'static str>,
@@ -621,13 +621,13 @@ impl AgentStateHub {
     ) {
         let mut retained = self.retained.lock();
         let previous = retained.get(session_id).cloned();
-        let sighted_id = sighted.map(crate::terminal::foreground::published_agent_id);
+        let sighted_id = sighted.map(ferryx_terminal::foreground::published_agent_id);
         let other_agent = sighted_id.as_deref().is_some_and(|sighted| {
             previous
                 .as_ref()
                 .and_then(|previous| previous.agent.as_deref())
                 .is_none_or(|retained| {
-                    !crate::terminal::foreground::same_agent_family(retained, sighted)
+                    !ferryx_terminal::foreground::same_agent_family(retained, sighted)
                 })
         });
         let input = AgentStateInput::ForegroundObserved {
@@ -723,7 +723,7 @@ impl AgentStateHub {
 
     /// The conversation only the agent's launch arguments name, for a reader that shows one when
     /// nothing better is known.
-    pub(crate) fn launch_argv_session(&self, session_id: &str) -> Option<AgentProviderSession> {
+    pub fn launch_argv_session(&self, session_id: &str) -> Option<AgentProviderSession> {
         let retained = self.retained.lock();
         let state = retained
             .get(session_id)
@@ -732,14 +732,14 @@ impl AgentStateHub {
     }
 
     /// The retained state itself, for publishers that compare or replace its identity.
-    pub(crate) fn retained_state(&self, session_id: &str) -> Option<AgentState> {
+    pub fn retained_state(&self, session_id: &str) -> Option<AgentState> {
         self.retained.lock().get(session_id).cloned()
     }
 
     /// Every session's state, for deciding whether a conversation may be continued elsewhere. An
     /// agent that still runs may be writing the conversation it was started with, so that one
     /// counts too; once the agent left the pane, only a conversation learned from it does.
-    pub(crate) fn continue_sources(&self) -> Vec<AgentState> {
+    pub fn continue_sources(&self) -> Vec<AgentState> {
         let retained = self.retained.lock();
         retained
             .values()
@@ -762,7 +762,7 @@ impl AgentStateHub {
 /// Whether `current` carries a provider identity discovery must leave alone: one the agent
 /// reported itself, or any identity published since `baseline` (the one retained when the
 /// current agent process was first seen) was taken.
-pub(crate) fn holds_live_provider(
+pub fn holds_live_provider(
     current: Option<&AgentState>,
     baseline: Option<&AgentProviderSession>,
 ) -> bool {
@@ -798,6 +798,46 @@ impl AgentStateSubscription {
         self.snapshot_last_action = fresh.snapshot_last_action;
         self.snapshot_launch_argv = fresh.snapshot_launch_argv;
         self.snapshot.clone()
+    }
+}
+
+pub trait AgentStateSink: Send + Sync {
+    /// Synchronously accept an agent state update. Returns true if accepted (or already in that state).
+    fn accept(&self, state: AgentState) -> bool;
+    /// [`Self::accept`] for a state whose provider session the host read only from the agent's
+    /// launch arguments, so it may not name the current conversation.
+    fn accept_launch_argv(&self, state: AgentState) -> bool {
+        self.accept(state)
+    }
+    /// Release retained remote agent activity when the remote target exits or disconnects permanently.
+    fn release(&self, _session_id: &str) {}
+}
+
+impl AgentStateSink for AgentStateHub {
+    fn accept(&self, state: AgentState) -> bool {
+        if !self.retains_confirmed(&state) {
+            self.publish_canonical(state);
+        }
+        true
+    }
+
+    fn accept_launch_argv(&self, state: AgentState) -> bool {
+        self.publish_canonical_launch_argv(state);
+        true
+    }
+
+    fn release(&self, session_id: &str) {
+        self.release_remote(session_id);
+    }
+}
+
+impl ferryx_terminal::program_status_ingest::ProgramStatusPublisher for AgentStateHub {
+    fn publish(
+        &self,
+        session_id: &str,
+        change: &ferryx_terminal::program_status_ingest::ProgramStatusChange,
+    ) {
+        self.publish_protocol(session_id, change.revision, change.summary.as_ref());
     }
 }
 
@@ -967,7 +1007,6 @@ mod tests {
 
     #[test]
     fn an_id_from_the_launch_arguments_never_replaces_a_learned_one() {
-        use crate::terminal::remote::AgentStateSink;
 
         let hub = Arc::new(AgentStateHub::new(8));
         let learned = |session: &str| {
@@ -1039,7 +1078,6 @@ mod tests {
 
     #[test]
     fn a_paired_hosts_launch_argument_mark_lasts_until_an_unmarked_frame_confirms_the_id() {
-        use crate::terminal::remote::AgentStateSink;
 
         let hub = Arc::new(AgentStateHub::new(8));
         let mut updates = hub.subscribe("s1").receiver;
@@ -1408,7 +1446,7 @@ mod tests {
 
     #[tokio::test]
     async fn agent_to_shell_transition_releases_state() {
-        use crate::terminal::foreground::{AgentProcessEdge, Foreground, ProcessTransition};
+        use ferryx_terminal::foreground::{AgentProcessEdge, Foreground, ProcessTransition};
         let hub = Arc::new(AgentStateHub::new(8));
         hub.publish_canonical(state("s1", "working"));
         let mut subscription = hub.subscribe("s1");
@@ -1578,7 +1616,7 @@ mod tests {
 
     #[test]
     fn quiet_agent_with_no_output_and_live_process_is_not_released() {
-        use crate::terminal::foreground::{AgentProcessEdge, Foreground, ProcessTransition};
+        use ferryx_terminal::foreground::{AgentProcessEdge, Foreground, ProcessTransition};
         let hub = Arc::new(AgentStateHub::new(8));
         hub.publish_canonical(state("s1", "working"));
         let mut subscription = hub.subscribe("s1");
@@ -1624,7 +1662,7 @@ mod tests {
     ) -> bool {
         hub.publish_protocol(
             session_id,
-            crate::terminal::program_status_ingest::next_revision(),
+            ferryx_terminal::program_status_ingest::next_revision(),
             summary,
         )
     }

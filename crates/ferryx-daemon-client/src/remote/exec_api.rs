@@ -8,4 +8,4 @@
 
 pub const EXEC_CAPABILITY: &str = "execV1";
 
-pub const EXEC_SOCKET_TARGET: &str = "/api/v1/exec/stream";
+pub use ferryx_remote_core::gateway_targets::EXEC_SOCKET_TARGET;

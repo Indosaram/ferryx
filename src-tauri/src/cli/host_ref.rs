@@ -9,8 +9,7 @@ use crate::paired_host::inventory::HostView;
 pub const EXIT_NOT_FOUND: i32 = 3;
 pub const EXIT_REFUSED: i32 = 4;
 
-/// The code for a host token that more than one paired host answers to.
-pub const AMBIGUOUS_HOST: &str = "AMBIGUOUS_HOST";
+pub use ferryx_foundation::constants::AMBIGUOUS_HOST;
 
 /// The exit code for a refused command aimed at a host: 3 when the daemon or the host is not
 /// there, 4 for everything that was refused.

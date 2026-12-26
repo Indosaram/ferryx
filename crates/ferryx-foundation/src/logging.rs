@@ -41,7 +41,7 @@ impl Write for Writer {
     }
 }
 
-pub(crate) struct DaemonLogging {
+pub struct DaemonLogging {
     daemon: Sink,
     handover: Sink,
 }
@@ -49,24 +49,24 @@ pub(crate) struct DaemonLogging {
 /// Target of the handover lifecycle records: a successor's start, the sessions it received and
 /// adopted, its commit or abort, the moment it serves, and the error it exits with. They go to
 /// `daemon.log` like every other record and are also copied into [`HANDOVER_LOG_FILE`].
-pub(crate) const HANDOVER_TARGET: &str = "ferryx::handover";
+pub const HANDOVER_TARGET: &str = "ferryx::handover";
 
 /// The successor's own handover record, in the runtime dir. The predecessor also points the
 /// successor's stdout at it, but the successor prints nothing there (its readiness line is
 /// suppressed and every record goes to `daemon.log`), which is why the file stayed empty after the
 /// 2026-12-14 1213.90 -> 1213.91 handover. The successor now writes its [`HANDOVER_TARGET`]
 /// records here itself, whichever way it was started.
-pub(crate) const HANDOVER_LOG_FILE: &str = "handover-successor.log";
+pub const HANDOVER_LOG_FILE: &str = "handover-successor.log";
 
 /// Set once this process starts as a handover successor, so the error it may exit with is
 /// recorded as a handover record too.
 static HANDOVER_SUCCESSOR: AtomicBool = AtomicBool::new(false);
 
-pub(crate) fn mark_handover_successor() {
+pub fn mark_handover_successor() {
     HANDOVER_SUCCESSOR.store(true, Ordering::Relaxed);
 }
 
-pub(crate) fn is_handover_successor() -> bool {
+pub fn is_handover_successor() -> bool {
     HANDOVER_SUCCESSOR.load(Ordering::Relaxed)
 }
 
@@ -91,7 +91,7 @@ impl Sink {
             tx: tx.clone(),
             dropped: dropped.clone(),
         };
-        let task = ferryx_foundation::task::spawn(async move {
+        let task = crate::task::spawn(async move {
             let mut target = opened;
             // A failed write (a full disk) drops its record and is reported once; the next
             // record tries again, so the log resumes once space is back instead of ending.
@@ -108,7 +108,7 @@ impl Sink {
                     );
                 }
                 if !bytes.is_empty() {
-                    let written = ferryx_foundation::blocking::run_blocking(move || {
+                    let written = crate::blocking::run_blocking(move || {
                         let mut target = target;
                         let result = append_to(&mut target, open, &bytes);
                         Ok((target, result))
@@ -167,12 +167,10 @@ fn append_to(
 }
 
 impl DaemonLogging {
-    pub(crate) async fn start() -> anyhow::Result<Self> {
-        let opened = ferryx_foundation::blocking::run_blocking(|| {
+    pub async fn start() -> anyhow::Result<Self> {
+        let opened = crate::blocking::run_blocking(|| {
             open_log().map_err(|e| {
-                ferryx_foundation::ipc_error::IpcError::internal(format!(
-                    "daemon log initialization: {e}"
-                ))
+                crate::ipc_error::IpcError::internal(format!("daemon log initialization: {e}"))
             })
         })
         .await
@@ -208,7 +206,7 @@ impl DaemonLogging {
         Ok(Self { daemon, handover })
     }
 
-    pub(crate) async fn finish(self) -> anyhow::Result<()> {
+    pub async fn finish(self) -> anyhow::Result<()> {
         let handover = self.handover.finish().await;
         self.daemon.finish().await?;
         handover
@@ -218,7 +216,7 @@ impl DaemonLogging {
 /// Formats the panic record written by [`install_panic_recorder`].
 ///
 /// Split out so the shape is testable without installing a process-wide hook.
-pub(crate) fn panic_record(location: &str, thread: &str, payload: &str) -> String {
+pub fn panic_record(location: &str, thread: &str, payload: &str) -> String {
     format!(
         "daemon_panic thread={thread} at={location} payload={}\n",
         payload.chars().take(1024).collect::<String>()
@@ -228,13 +226,13 @@ pub(crate) fn panic_record(location: &str, thread: &str, payload: &str) -> Strin
 /// Formats the termination-signal record written by [`next_shutdown_signal`].
 ///
 /// Split out so the shape is testable without installing a process-wide handler.
-#[cfg(any(unix, test))]
-pub(crate) fn signal_record(signal: i32) -> String {
+#[cfg(any(unix, test, feature = "test-support"))]
+pub fn signal_record(signal: i32) -> String {
     format!("daemon_signal signal={signal} action=shutdown\n")
 }
 
 /// Appends one durable record to the private daemon log.
-pub(crate) fn append_record(record: &str) {
+pub fn append_record(record: &str) {
     if let Ok((mut file, path)) = open_log() {
         let _ = append_bounded(&mut file, &path, record.as_bytes());
     }
@@ -247,7 +245,7 @@ pub(crate) fn append_record(record: &str) {
 /// so every PTY it owned vanished with nothing in `daemon.log` to say why. Owning the signal turns
 /// that silence into a timestamped line plus a flush of what outlives the process.
 #[cfg(unix)]
-pub(crate) async fn next_shutdown_signal() -> Option<i32> {
+pub async fn next_shutdown_signal() -> Option<i32> {
     use tokio::signal::unix::{signal, SignalKind};
     let mut terminate = signal(SignalKind::terminate()).ok()?;
     let mut interrupt = signal(SignalKind::interrupt()).ok()?;
@@ -267,7 +265,7 @@ pub(crate) async fn next_shutdown_signal() -> Option<i32> {
 /// temporary file survived, but nothing on the machine recorded why. Writing the message,
 /// location, and thread into the same bounded file as the agent-state records closes that gap
 /// without depending on the desktop draining a pipe.
-pub(crate) fn install_panic_recorder() {
+pub fn install_panic_recorder() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let location = info
@@ -298,7 +296,7 @@ pub(crate) fn install_panic_recorder() {
     }));
 }
 
-pub(crate) fn report_failure(error: &anyhow::Error) {
+pub fn report_failure(error: &anyhow::Error) {
     // One bounded report, never a retry loop into the desktop's undrained pipe.
     // Use non-panicking write_all on locked stderr so broken pipes do not abort the process.
     let detail: String = error.to_string().chars().take(256).collect();
@@ -311,7 +309,7 @@ pub(crate) fn report_failure(error: &anyhow::Error) {
 /// The private daemon log directory (`~/.ferryx/logs`), created 0700 when it is missing. The
 /// daemon log and the crash supervisor's restart log both live here, so an incident reads as one
 /// directory.
-pub(crate) fn logs_dir() -> io::Result<std::path::PathBuf> {
+pub fn logs_dir() -> io::Result<std::path::PathBuf> {
     use std::path::PathBuf;
     let base = std::env::var_os("FERRYX_DATA_DIR")
         .map(PathBuf::from)
@@ -362,14 +360,14 @@ fn open_log() -> io::Result<(std::fs::File, std::path::PathBuf)> {
 /// Opens [`HANDOVER_LOG_FILE`] in the runtime dir the same way. A missing runtime dir is an error
 /// here, never created: the daemon creates it, with its own checks, before it can hand over.
 fn open_handover_log() -> io::Result<(std::fs::File, std::path::PathBuf)> {
-    open_private(ferryx_foundation::runtime_paths::get_runtime_dir().join(HANDOVER_LOG_FILE))
+    open_private(crate::runtime_paths::get_runtime_dir().join(HANDOVER_LOG_FILE))
 }
 
 /// Opens [`HANDOVER_LOG_FILE`] at `path` as a successor's stdout: append-only, created 0600, and,
 /// like [`open_private`], refusing a symlink or non-file. It stays blocking because the child
 /// inherits it. Unix only: only the Unix handover spawns a successor.
 #[cfg(unix)]
-pub(crate) fn open_successor_stdout(path: &std::path::Path) -> io::Result<std::fs::File> {
+pub fn open_successor_stdout(path: &std::path::Path) -> io::Result<std::fs::File> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -412,7 +410,7 @@ fn append_bounded(
     path: &std::path::Path,
     bytes: &[u8],
 ) -> io::Result<()> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if std::env::var("FERRYX_LOGGING_FIXTURE").as_deref() == Ok("write_failure") {
         return Err(io::Error::new(
             io::ErrorKind::StorageFull,

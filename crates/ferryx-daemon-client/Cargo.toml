@@ -13,7 +13,7 @@ local-split-qa = ["ferryx-foundation/local-split-qa", "ferryx-terminal/local-spl
 qa-protocol-bump = ["local-split-qa"]
 qa-protocol-next = []
 # The ephemeral gateway port and flag checks the backend's tests use.
-test-support = []
+test-support = ["ferryx-remote-core/test-support", "ferryx-terminal/test-support"]
 
 [dependencies]
 # Same versions and features src-tauri already resolves.
@@ -37,6 +37,7 @@ serde_json = { version = "1.0", features = ["preserve_order"] }
 sha2 = "0.10"
 thiserror = "2.0"
 tokio = { version = "1.53", features = ["full"] }
+tracing = "0.1"
 uuid = { version = "1.26", features = ["v4", "serde"] }
 
 [target.'cfg(unix)'.dependencies]
