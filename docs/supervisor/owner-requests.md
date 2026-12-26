@@ -14,7 +14,7 @@ one owner per question:
 |---|---|---|
 | Is this request answered? | `owner_answer_obligations` | `supervisor/obligations/lifecycle.rs` |
 | Did this text reach a chat? | `chat_outbox` | `chat/reply.rs` |
-| Which model runs a turn, and how did it fail? | mhc's default model; `TurnFault` | `meta/mhc_supervisor/` |
+| Which model runs a turn, and how did it fail? | mhc's default model; `TurnFault` | `supervisor/core_agent.rs`, `supervisor/fault.rs` |
 
 ## Requests
 
