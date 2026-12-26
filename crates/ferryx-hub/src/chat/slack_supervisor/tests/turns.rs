@@ -544,55 +544,29 @@ async fn slack_reply_reference_re_submits_the_draft() {
     assert_eq!(q_status, "answered");
 }
 
-/// Reply without reference to the question is ignored and does not answer it.
+/// A bare number at the top level of the DM answers its open question, also when the model calls no
+/// work tool; the same number in another DM answers nothing.
 #[tokio::test]
-async fn slack_reply_without_reference_ignored() {
-    let (pool, _, _, _) = multi_project_pool().await;
-    let config = slack_config(false);
-
-    // Ask question
-    let admitted = admit(
-        &config,
-        &dm("UOWNER", "D6", "7801.000001", "오타 고쳐줘"),
-        "UBOT",
-        false,
-    )
-    .unwrap();
-    let fake1 = FakeConversation::new(&pool, true, "Pick one");
+async fn slack_top_level_number_answers_the_dms_question() {
+    let (pool, _, ferryx, _) = multi_project_pool().await;
+    let asking = FakeConversation::new(&pool, true, "Pick one");
+    let quiet = FakeConversation::new(&pool, false, "Just a message");
     let (base, _) = serve_scripted("UBOT", Vec::new()).await;
-    with_test_api(base.clone(), "xoxb-test".into(), async {
-        try_handle(
-            &config,
-            &pool,
-            &admitted,
-            "오타 고쳐줘",
-            None,
-            fake1.as_ref(),
-        )
-        .await
-    })
-    .await;
-
-    // Reply without reference (top-level DM, no thread_ts or quoted_message_ts)
-    let unref_event = dm("UOWNER", "D6", "7801.000002", "1");
-    let admitted_unref = admit(&config, &unref_event, "UBOT", false).unwrap();
-    let fake2 = FakeConversation::new(&pool, false, "Just a message");
     with_test_api(base, "xoxb-test".into(), async {
-        try_handle(&config, &pool, &admitted_unref, "1", None, fake2.as_ref()).await
+        let ask = dm("UOWNER", "D6", "7801.000001", "오타 고쳐줘");
+        t21_turn(&pool, &asking, &ask).await;
+        let elsewhere = dm("UOWNER", "D6B", "7801.000002", "1");
+        t21_turn(&pool, &quiet, &elsewhere).await;
+        assert_eq!(goals(&pool).await, 0);
+        let answer = dm("UOWNER", "D6", "7801.000003", "1");
+        t21_turn(&pool, &quiet, &answer).await;
     })
     .await;
-
-    let q_status: String =
-        sqlx::query_scalar("SELECT status FROM supervisor_questions WHERE owner_principal = ?")
-            .bind(OWNER)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(
-        q_status, "open",
-        "reply without reference must not answer question"
-    );
-    assert_eq!(goals(&pool).await, 0);
+    let projects: Vec<String> = sqlx::query_scalar("SELECT project_id FROM supervisor_goals")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(projects, [ferryx]);
 }
 
 /// Stale or invalid answer receives one-line refusal.
@@ -677,56 +651,44 @@ async fn slack_stale_or_invalid_answer_refusal() {
     assert_eq!(goals(&pool).await, 1, "stale reply adds no second goal");
 }
 
-/// Two open questions matching the same reference select nothing.
+/// With two open questions in one DM a number answers the newer one, and a reply below the older
+/// one answers that.
 #[tokio::test]
-async fn slack_two_open_questions_select_nothing() {
-    let (pool, supervisor_id, _, _) = multi_project_pool().await;
-    let scope = ConversationScope {
-        project_id: None,
-        channel_key: "slack:T1:UBOT:D8:".into(),
-    };
-    let actor = ActorContext {
-        principal: OWNER.into(),
-        source_adapter: ChannelProvider::Slack,
-        source_message_id: "slack:D8/7".into(),
-        source_body: "1".into(),
-        original_body: None,
-        channel_binding_id: None,
-        choices: OwnerChoices::default(),
-    };
-    let draft = crate::supervisor::questions::QuestionDraft {
-        work: crate::supervisor::app_work::submit_from_call(
-            "t",
-            &[],
-            &[],
-            WorkerPreference::Any,
-            &actor,
-        )
-        .unwrap(),
-        supervisor_id,
-        owner_principal: OWNER.into(),
-        adapter: ChannelProvider::Slack,
-        conversation_id: scope.key(),
-        channel_id: "D8".into(),
-        thread_id: "".into(),
-        missing: "project".into(),
-    };
-    let (q1, _) = crate::supervisor::questions::ask(&pool, &draft, &[])
-        .await
-        .unwrap();
-    let (q2, _) = crate::supervisor::questions::ask(&pool, &draft, &[])
-        .await
-        .unwrap();
-    sqlx::query("UPDATE supervisor_questions SET question_message_ts = 'match.ts' WHERE question_id IN (?, ?)")
-        .bind(&q1).bind(&q2).execute(&pool).await.unwrap();
+async fn slack_two_open_questions_are_answered_newest_first_or_by_reply() {
+    use crate::supervisor::system_work::tests::open_questions;
+    let (pool, _, ferryx, other) = multi_project_pool().await;
+    let fake = FakeConversation::new(&pool, true, "Pick one");
+    let (base, _) = serve_scripted("UBOT", Vec::new()).await;
+    with_test_api(base, "xoxb-test".into(), async {
+        let first = dm("UOWNER", "D8", "7951.000001", "오타 고쳐줘");
+        t21_turn(&pool, &fake, &first).await;
+        sqlx::query("UPDATE supervisor_questions SET question_message_ts = '7951.000009'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let second = dm("UOWNER", "D8", "7951.000002", "문서 고쳐줘");
+        t21_turn(&pool, &fake, &second).await;
+        assert_eq!(open_questions(&pool, "project").await, 2);
 
-    let matched = referenced_question(&pool, &actor, &scope, "match.ts")
+        let number = dm("UOWNER", "D8", "7951.000003", "1");
+        t21_turn(&pool, &fake, &number).await;
+        let older_open: String = sqlx::query_scalar(
+            "SELECT question_message_ts FROM supervisor_questions WHERE status = 'open'",
+        )
+        .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(
-        matched, None,
-        "when two open questions could match, nothing is selected"
-    );
+        assert_eq!(older_open, "7951.000009");
+        let reply = dm_in_thread("D8", "7951.000009", "7951.000010", "2");
+        t21_turn(&pool, &fake, &reply).await;
+    })
+    .await;
+    let projects: Vec<String> =
+        sqlx::query_scalar("SELECT project_id FROM supervisor_goals ORDER BY rowid")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(projects, [ferryx, other]);
 }
 
 /// In a real Slack thread the question is a reply, not the root, so the owner's answer
@@ -963,6 +925,8 @@ async fn only_the_models_validated_recommendation_marks_a_question_option() {
         channel_id: "D9".into(),
         thread_id: "".into(),
         missing: "project".into(),
+        asked_by: None,
+        follows: None,
     };
     let options = [
         QuestionOption {
@@ -1286,6 +1250,8 @@ async fn ask_for_project(
         channel_id: "D17".into(),
         thread_id: QUESTION_THREAD.into(),
         missing: "project".into(),
+        asked_by: None,
+        follows: None,
     };
     let options = [QuestionOption {
         id: project_id,
@@ -1462,63 +1428,116 @@ async fn a_stop_between_a_slack_answer_and_its_admission_starts_no_goal() {
     }
 }
 
-/// A project question answered in its thread with a project on two hosts asks for the host there,
-/// and the owner's next number picks one of those hosts.
-#[tokio::test]
-async fn a_slack_project_on_two_hosts_asks_for_the_host_the_next_number_picks() {
-    for (number, host) in [("1", "host-a"), ("2", "host-b")] {
-        let (pool, supervisor_id, project_id) = owner_pool().await;
-        bind_project_host(&pool, &project_id, "host-b", "/srv/ferryx/.git")
-            .await
-            .unwrap();
-        let tools = SlackWorkTools::new(
-            pool.clone(),
-            crate::supervisor::SupervisorRuntime::of_test_thread(),
-        );
-        let scope = ConversationScope {
-            project_id: None,
-            channel_key: "slack:T1:UBOT:D17:hosts".into(),
-        };
-        let question_id = ask_for_project(&pool, supervisor_id, project_id.clone(), &scope).await;
-        let thread = Some(QUESTION_THREAD.to_owned());
-        let chosen = TurnGuard::register(&scope, slack_actor("D17/3.1", "1"), thread.clone());
-        let outcome = tools
-            .handle(work_call(&scope, chosen.generation, submit_result()))
-            .await
-            .unwrap();
-        drop(chosen);
-        let mut conn = pool.acquire().await.unwrap();
-        crate::supervisor::questions::reopen_unfinished(&mut conn, "slack", "D17/3.1")
-            .await
-            .unwrap();
-        drop(conn);
-        let host_question: String = sqlx::query_scalar(
-            "SELECT question_id FROM supervisor_questions
-              WHERE missing = 'host' AND status = 'open' AND thread_id = ?",
-        )
-        .bind(QUESTION_THREAD)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(outcome["missing"], "host", "{outcome}");
-        assert!(outcome.to_string().contains(&host_question), "{outcome}");
-        assert_eq!(question_status(&pool, &question_id).await, "answered");
-        assert_eq!(goals(&pool).await, 0);
+/// Where the owner writes in [`a_slack_project_and_its_host_are_picked_by_two_numbers`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// At the top level of the DM.
+    TopLevel,
+    /// In the thread below the question the DM was asked.
+    BelowQuestion,
+    /// The project below its question, the host at the top level.
+    ThenTopLevel,
+    /// In a channel thread.
+    ChannelThread,
+}
 
-        let next = TurnGuard::register(&scope, slack_actor("D17/3.2", number), thread);
-        let admitted = tools
-            .handle(work_call(&scope, next.generation, submit_result()))
+/// Wherever the owner answers, a project on two hosts is picked by number and its host by the next
+/// one. `/omo-stop` after the host question was stored takes it back and opens the project question
+/// again, and the message run again after a failure asks for the host once.
+#[tokio::test]
+async fn a_slack_project_and_its_host_are_picked_by_two_numbers() {
+    use crate::supervisor::system_work::tests::{goal_targets, open_questions};
+    for (place, channel) in [
+        (Place::TopLevel, "D41"),
+        (Place::BelowQuestion, "D42"),
+        (Place::ThenTopLevel, "D43"),
+        (Place::ChannelThread, "C44"),
+    ] {
+        let (pool, _, ferryx, _) = multi_project_pool().await;
+        bind_project_host(&pool, &ferryx, "host-b", "/srv/ferryx/.git")
             .await
             .unwrap();
-        assert_eq!(admitted["outcome"], "admitted", "{admitted}");
-        let target: (String, String) = sqlx::query_as(
-            "SELECT g.project_id, b.host_id FROM supervisor_goals g
-               JOIN supervisor_execution_bindings b ON b.goal_id = g.goal_id",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(target, (project_id, host.to_owned()));
+        let config = slack_config(false);
+        let fake = FakeConversation::new(&pool, true, "On it.");
+        let root = "8401.000001";
+        let write = |ts: &str, text: &str, below: &str| match place {
+            Place::ChannelThread => thread_message("UOWNER", channel, ts, root, text),
+            _ if below.is_empty() => dm("UOWNER", channel, ts, text),
+            _ => dm_in_thread(channel, below, ts, text),
+        };
+        let turn = |event: Value, fake: Arc<FakeConversation>| {
+            let (pool, config) = (&pool, &config);
+            async move {
+                let admitted = admit(config, &event, "UBOT", true).unwrap();
+                let text = event["event"]["text"].as_str().unwrap();
+                try_handle(config, pool, &admitted, text, None, fake.as_ref())
+                    .await
+                    .expect("supervised")
+            }
+        };
+        let (base, _) = serve_scripted("UBOT", Vec::new()).await;
+        with_test_api(base, "xoxb-test".into(), async {
+            let ask = match place {
+                Place::ChannelThread => mention("UOWNER", channel, root, "오타 고쳐줘"),
+                _ => write("8401.000002", "오타 고쳐줘", ""),
+            };
+            turn(ask, fake.clone()).await;
+            let asked: String =
+                sqlx::query_scalar("SELECT question_message_ts FROM supervisor_questions")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            let below = match place {
+                Place::TopLevel => "",
+                _ => asked.as_str(),
+            };
+
+            // Stopped once its host question is stored.
+            let stored = Arc::new(tokio::sync::Notify::new());
+            let blocking = Arc::new(FakeConversation {
+                hold: Some(stored.clone()),
+                ..Arc::into_inner(FakeConversation::new(&pool, true, "")).unwrap()
+            });
+            let event = write("8401.000003", "1", below);
+            let key = admit(&config, &event, "UBOT", true)
+                .unwrap()
+                .key
+                .storage_key();
+            let (_, stopped) = tokio::join!(turn(event, blocking), async {
+                stored.notified().await;
+                assert_eq!(open_questions(&pool, "host").await, 1, "{place:?}");
+                crate::chat::turns::stop(&key)
+            });
+            assert!(stopped, "{place:?}");
+            assert_eq!(open_questions(&pool, "host").await, 0, "{place:?}");
+            assert_eq!(open_questions(&pool, "project").await, 1, "{place:?}");
+            assert_eq!(goals(&pool).await, 0);
+
+            // Its engine fails after the host question, then the message runs again.
+            let failing = Arc::new(FakeConversation {
+                fail_after: true,
+                ..Arc::into_inner(FakeConversation::new(&pool, true, "")).unwrap()
+            });
+            let event = write("8401.000004", "1", below);
+            turn(event.clone(), failing).await;
+            assert_eq!(open_questions(&pool, "host").await, 0, "{place:?}");
+            let reply = turn(event, fake.clone()).await;
+            assert!(reply.contains("2. host-b"), "{place:?}: {reply}");
+            assert_eq!(open_questions(&pool, "host").await, 1, "{place:?}");
+            assert_eq!(goals(&pool).await, 0);
+
+            let below = match place {
+                Place::ThenTopLevel => "",
+                _ => below,
+            };
+            let pick = write("8401.000005", "2", below);
+            for _ in 0..2 {
+                turn(pick.clone(), fake.clone()).await;
+                let target = ("ferryx".to_owned(), "host-b".to_owned());
+                assert_eq!(goal_targets(&pool).await, [target], "{place:?}");
+            }
+        })
+        .await;
     }
 }
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::supervisor::questions::TurnEnded;
 
 /// Rule 1: the project of the first @mentioned session's cwd on that session's host, and its
 /// single host — even when the owner's message names no project at all.
@@ -418,59 +419,40 @@ async fn without_a_question_the_same_title_still_names_two_projects() {
     assert_eq!(goals(&pool).await, 0);
 }
 
-/// The question stands only while the owner owes a project: the next turn records its own
-/// answer, so an admitted goal clears it, and a question about the host never sets it.
+/// The newest open question takes the owner's number, whatever it asks for; once it is answered
+/// the one before it does. Its option's name answers it as well.
 #[tokio::test]
-async fn only_a_project_question_arms_the_next_answer() {
+async fn the_newest_open_question_takes_the_number_whatever_it_asks() {
+    use crate::supervisor::system_work::tests::{goal_targets, two_host_pool};
+    let pool = two_host_pool().await;
+    let tools = t21_tools(&pool);
+    let host = t21_submit(&tools, "req-c7", "fix the ferryx README").await;
+    assert_eq!(host["missing"], "host", "{host}");
+    let project = t21_submit(&tools, "req-c8", "고쳐줘").await;
+    assert_eq!(project["missing"], "project", "{project}");
+
+    let answered = t21_submit(&tools, "req-c9", "2").await;
+    assert_eq!(answered["outcome"], "admitted", "{answered}");
+    let other = ("other".to_owned(), "host-a".to_owned());
+    assert_eq!(goal_targets(&pool).await, [other.clone()]);
+    t21_submit(&tools, "req-c10", "host-b").await;
+    let ferryx = ("ferryx".to_owned(), "host-b".to_owned());
+    assert_eq!(goal_targets(&pool).await, [other, ferryx]);
+}
+
+/// A project named in other words than its option closes the question too, so a later number does
+/// not start the same work again.
+#[tokio::test]
+async fn a_project_named_in_a_sentence_leaves_no_question_for_a_later_number() {
     let pool = many_project_pool().await;
-    let projects = projects(&pool).await;
-    let ferryx = project_id_of(&projects, "ferryx").to_owned();
-    let tools = AppWorkTools::new(
-        pool.clone(),
-        crate::supervisor::SupervisorRuntime::of_test_thread(),
-    );
-    assert_eq!(asked_project(&pool).await, None);
-
-    // A host question is not a project question.
-    bind_project_host(&pool, &ferryx, "host-b", "/srv/ferryx/.git")
-        .await
-        .unwrap();
-    let host = AppTurnGuard::begin(
-        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
-        "req-c7",
-        "fix the ferryx README",
-    );
-    let outcome = tools
-        .handle(app(Some(host.token()), submit()))
-        .await
-        .unwrap();
-    assert_eq!(outcome["missing"], "host");
-    assert_eq!(asked_project(&pool).await, None);
-
-    // A project question is, and it names the turn that asked.
-    let asked = AppTurnGuard::begin(
-        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
-        "req-c8",
-        "고쳐줘",
-    );
-    tools
-        .handle(app(Some(asked.token()), submit()))
-        .await
-        .unwrap();
-    assert_eq!(asked_project(&pool).await.as_deref(), Some("app:req-c8"));
-
-    // The turn that answers it records its own outcome instead.
-    let answer = AppTurnGuard::begin(
-        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
-        "req-c9",
-        "other",
-    );
-    let admitted = tools
-        .handle(app(Some(answer.token()), submit()))
-        .await
-        .unwrap();
-    assert_eq!(admitted["outcome"], "admitted");
-    assert_eq!(asked_project(&pool).await, None);
+    let tools = t21_tools(&pool);
+    t21_submit(&tools, "req-words1", "고쳐줘").await;
+    let admitted = t21_submit(&tools, "req-words2", "the ferryx one please").await;
+    assert_eq!(admitted["outcome"], "admitted", "{admitted}");
+    assert_eq!(newest_question(&pool, "project").await.1, "answered");
+    let later = t21_submit(&tools, "req-words3", "1").await;
+    assert_eq!(later["outcome"], "needs_choice", "{later}");
+    assert_eq!(goals(&pool).await, 1);
 }
 
 /// One owner message of the app conversation, for the todo 21 tests.
@@ -1131,7 +1113,7 @@ async fn a_stop_between_a_question_answer_and_its_admission_starts_no_goal() {
 async fn newest_question(pool: &SqlitePool, missing: &str) -> (String, String) {
     sqlx::query_as(
         "SELECT question_id, status FROM supervisor_questions WHERE missing = ?
-          ORDER BY created_at DESC LIMIT 1",
+          ORDER BY rowid DESC LIMIT 1",
     )
     .bind(missing)
     .fetch_one(pool)
@@ -1140,62 +1122,99 @@ async fn newest_question(pool: &SqlitePool, missing: &str) -> (String, String) {
 }
 
 /// Settles the app message `request_id` as its ended turn does.
-async fn settle_answer(pool: &SqlitePool, request_id: &str) {
+async fn settle(pool: &SqlitePool, channel: &OwnerChannel, request_id: &str, ended: TurnEnded) {
     let mut conn = pool.acquire().await.unwrap();
-    crate::supervisor::questions::reopen_unfinished(&mut conn, "desktop", request_id)
-        .await
-        .unwrap();
+    match channel.channel_key.strip_prefix("chat:") {
+        Some(thread) => {
+            crate::supervisor::questions::settle_chat_turn(&mut conn, thread, request_id, ended)
+                .await
+        }
+        None => {
+            crate::supervisor::questions::settle_turn(&mut conn, "phone", request_id, ended).await
+        }
+    }
+    .unwrap();
 }
 
-/// A project question answered with a project on two hosts asks for the host, and the owner's next
-/// number picks one of those hosts, never another project.
-#[tokio::test]
-async fn a_chosen_project_on_two_hosts_asks_for_the_host_the_next_number_picks() {
-    for (number, host) in [("1", "host-a"), ("2", "host-b")] {
-        let pool = many_project_pool().await;
-        let ferryx = project_id_of(&projects(&pool).await, "ferryx").to_owned();
-        bind_project_host(&pool, &ferryx, "host-b", "/srv/ferryx/.git")
-            .await
-            .unwrap();
-        let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
-        let tools = AppWorkTools::new(pool.clone(), runtime.clone());
-        let asked = AppTurnGuard::begin(runtime.turns(), "req-two1", "고쳐줘");
-        tools
-            .handle(app(Some(asked.token()), submit()))
-            .await
-            .unwrap();
-        drop(asked);
-        let (project_question, _) = newest_question(&pool, "project").await;
+/// One owner message of `channel`, whose model submits work or calls no tool, up to the end of its
+/// turn; what the hub did with it.
+async fn say(
+    tools: &dyn WorkToolHandler,
+    channel: &OwnerChannel,
+    request_id: &str,
+    text: &str,
+    submits: bool,
+) -> Vec<SubmitOutcome> {
+    let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+    let turn = AppTurnGuard::begin_on(runtime.turns(), channel.clone(), request_id, text);
+    if submits {
+        let call = request(channel.scope(), Some(turn.token()), submit());
+        tools.handle(call).await.unwrap();
+    }
+    tools.finish_turn(&channel.scope(), turn.token()).await;
+    turn.outcomes()
+}
 
-        let chosen =
-            AppTurnGuard::begin_for_question(runtime.turns(), "req-two2", "1", &project_question);
-        let outcome = tools
-            .handle(app(Some(chosen.token()), submit()))
-            .await
-            .unwrap();
-        drop(chosen);
-        settle_answer(&pool, "req-two2").await;
-        let (host_question, status) = newest_question(&pool, "host").await;
-        assert_eq!(outcome["missing"], "host", "{outcome}");
-        assert!(outcome.to_string().contains(&host_question), "{outcome}");
-        assert_eq!(status, "open");
-        assert_eq!(newest_question(&pool, "project").await.1, "answered");
+/// In the app and in a panel chat a project on two hosts is picked by number and its host by the
+/// next number, whatever the model calls. A stop after the host question was stored takes it back
+/// and opens the project question; a stop after that reply was delivered changes nothing; a message
+/// run again finishes its own answer once.
+#[tokio::test]
+async fn a_project_and_its_host_are_picked_by_two_numbers_and_undone_as_one() {
+    use crate::supervisor::system_work::tests::{goal_targets, open_questions, two_host_pool};
+    let chat = OwnerChannel {
+        channel_key: "chat:thr-two".into(),
+        ..APP_TURNS
+    };
+    for (channel, submits) in [
+        (APP_TURNS, true),
+        (APP_TURNS, false),
+        (chat.clone(), true),
+        (chat, false),
+    ] {
+        let pool = two_host_pool().await;
+        let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+        let tools: Box<dyn WorkToolHandler> = if channel == APP_TURNS {
+            Box::new(AppWorkTools::new(pool.clone(), runtime))
+        } else {
+            Box::new(SupervisorChatWorkTools::new(pool.clone(), runtime))
+        };
+        let tools = tools.as_ref();
+        let done = TurnEnded::Completed;
+        say(tools, &channel, "req-two1", "고쳐줘", true).await;
+        settle(&pool, &channel, "req-two1", done).await;
+
+        say(tools, &channel, "req-two2", "1", submits).await;
+        assert_eq!(open_questions(&pool, "host").await, 1);
+        settle(&pool, &channel, "req-two2", TurnEnded::Cut).await;
+        assert_eq!(open_questions(&pool, "host").await, 0, "nobody read it");
+        assert_eq!(open_questions(&pool, "project").await, 1);
         assert_eq!(goals(&pool).await, 0);
 
-        let next = AppTurnGuard::begin_bound_for_question(
-            runtime.turns(),
-            APP_TURNS,
-            "req-two3",
-            number,
-            None,
-            Some(QuestionAnswer::Bare(host_question)),
-        );
-        let admitted = tools
-            .handle(app(Some(next.token()), submit()))
-            .await
-            .unwrap();
-        assert_eq!(admitted["outcome"], "admitted", "{admitted}");
-        assert_eq!(goal_target(&pool).await, (ferryx, host.to_owned()));
+        for ended in [TurnEnded::RunsAgain, done] {
+            let outcomes = say(tools, &channel, "req-two3", "1", submits).await;
+            let [SubmitOutcome::NeedsChoice { missing, .. }] = outcomes.as_slice() else {
+                panic!("{outcomes:?}");
+            };
+            assert_eq!(missing, "host");
+            assert_eq!(open_questions(&pool, "host").await, 1);
+            assert_eq!(open_questions(&pool, "project").await, 0);
+            settle(&pool, &channel, "req-two3", ended).await;
+        }
+        settle(&pool, &channel, "req-two3", TurnEnded::Cut).await;
+        assert_eq!(open_questions(&pool, "host").await, 1, "he read it");
+        assert_eq!(open_questions(&pool, "project").await, 0);
+
+        for _ in 0..2 {
+            let outcomes = say(tools, &channel, "req-two4", "2", submits).await;
+            assert!(
+                matches!(outcomes.as_slice(), [SubmitOutcome::Admitted(_)]),
+                "{outcomes:?}"
+            );
+            settle(&pool, &channel, "req-two4", done).await;
+            let ferryx = ("ferryx".to_owned(), "host-b".to_owned());
+            assert_eq!(goal_targets(&pool).await, [ferryx]);
+        }
     }
 }
 
@@ -1223,13 +1242,12 @@ async fn a_chosen_project_without_a_host_asks_for_another_project() {
         .await
         .unwrap();
     drop(chosen);
-    settle_answer(&pool, "req-none2").await;
+    settle(&pool, &APP_TURNS, "req-none2", TurnEnded::Completed).await;
     assert_eq!(outcome["missing"], "project", "{outcome}");
     assert!(outcome.to_string().contains("ferryx"), "{outcome}");
     let (second, status) = newest_question(&pool, "project").await;
     assert_ne!(second, first);
     assert_eq!(status, "open");
-    assert_eq!(asked_project(&pool).await.as_deref(), Some("app:req-none2"));
     assert_eq!(goals(&pool).await, 0);
 }
 
@@ -1360,6 +1378,8 @@ async fn a_cut_off_answer_that_corrects_running_work_admits_nothing_else() {
         channel_id: "app".into(),
         thread_id: String::new(),
         missing: "project".into(),
+        asked_by: None,
+        follows: None,
     };
     let options = [QuestionOption {
         id: projects(&pool).await[0].0.clone(),

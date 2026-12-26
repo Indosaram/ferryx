@@ -498,6 +498,117 @@ pub(crate) mod tests {
         pool
     }
 
+    /// [`owner_pool`] with `ferryx` on a second host, `host-b`, and a second project, `other`.
+    pub(crate) async fn two_host_pool() -> SqlitePool {
+        let pool = owner_pool().await;
+        let identity = ensure_identity(&pool, OWNER).await.unwrap();
+        let ferryx: String = sqlx::query_scalar("SELECT project_id FROM supervisor_projects")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        bind_project_host(&pool, &ferryx, "host-b", "/srv/ferryx/.git")
+            .await
+            .unwrap();
+        let other = create_project(
+            &pool,
+            &identity.supervisor_id,
+            "other",
+            "github.com/example/other",
+        )
+        .await
+        .unwrap();
+        bind_project_host(
+            &pool,
+            &other.project_id,
+            "host-a",
+            "/home/owner/code/other/.git",
+        )
+        .await
+        .unwrap();
+        pool
+    }
+
+    /// The project name and host of every goal, oldest first.
+    pub(crate) async fn goal_targets(pool: &SqlitePool) -> Vec<(String, String)> {
+        sqlx::query_as(
+            "SELECT p.name, b.host_id FROM supervisor_goals g
+               JOIN supervisor_projects p ON p.project_id = g.project_id
+               JOIN supervisor_execution_bindings b ON b.goal_id = g.goal_id
+              ORDER BY g.rowid",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    /// How many questions about `missing` are open.
+    pub(crate) async fn open_questions(pool: &SqlitePool, missing: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM supervisor_questions WHERE missing = ? AND status = 'open'",
+        )
+        .bind(missing)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// An owner chat's engine: every turn submits work that names no project, as the model does
+    /// whatever the owner wrote. The next turn fails after its submit when `cut` is set.
+    pub(crate) struct Submitting {
+        tools: crate::chat::telegram::TelegramWorkTools,
+        pub(crate) cut: std::sync::atomic::AtomicBool,
+    }
+
+    impl Submitting {
+        pub(crate) fn new(pool: &SqlitePool) -> Arc<Self> {
+            let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+            Arc::new(Self {
+                tools: crate::chat::telegram::TelegramWorkTools::new(pool.clone(), runtime),
+                cut: Default::default(),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl crate::chat::telegram::Conversation for Submitting {
+        async fn converse(
+            &self,
+            scope: &ConversationScope,
+            turn: u64,
+            _message: &str,
+        ) -> std::result::Result<String, String> {
+            let submit = crate::meta::mhc_supervisor::WorkToolCall::Submit {
+                title: "Write result.txt".into(),
+                requirements: vec![
+                    "result.txt contains READY | check: command [\"cargo\",\"test\"]".into(),
+                ],
+                worker: crate::meta::mhc_supervisor::WorkerPreference::Any,
+                project: None,
+                cwd: None,
+                checks: Vec::new(),
+            };
+            self.tools
+                .handle(WorkToolRequest {
+                    engine_corrects: false,
+                    request_id: "submitting".into(),
+                    scope: scope.clone(),
+                    turn: Some(turn),
+                    call: submit,
+                })
+                .await
+                .map_err(|rejection| rejection.message)?;
+            if self.cut.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Err("MHC_ENGINE_EXITED: gone".into());
+            }
+            self.tools.finish_turn(scope, turn).await;
+            Ok("noted".into())
+        }
+
+        fn turns(&self) -> Arc<crate::supervisor::app_work::TurnRegistry> {
+            Arc::clone(crate::supervisor::SupervisorRuntime::of_test_thread().turns())
+        }
+    }
+
     /// Queues one lane event for `lead`, old enough to be past the batching window.
     pub(crate) async fn queue_event(pool: &SqlitePool, lead: &str, kind: &str, body: &str) {
         let old = (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();

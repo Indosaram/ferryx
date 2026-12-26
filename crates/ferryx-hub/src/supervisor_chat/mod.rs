@@ -22,7 +22,7 @@ use crate::harness::{
     self, HarnessTurnRequest, PermissionMode, RuntimeStamp, TurnImage, DEFAULT_TURN_TIMEOUT,
 };
 use crate::storage::{now_rfc3339, WriteTx};
-use crate::supervisor::questions;
+use crate::supervisor::questions::{self, TurnEnded};
 use crate::supervisor::request::RequestFailure;
 use crate::sync::{self, MemoryStore, SessionEventInput, SyncedMemory};
 use ops::{hub_failure, TurnStatus};
@@ -315,7 +315,7 @@ pub async fn reap_stale_turns(pool: &SqlitePool) -> std::result::Result<u64, Req
         .bind(live)
         .fetch_all(&mut *tx)
         .await?;
-        reopen_unfinished_answers(&mut tx, &reaped).await?;
+        settle_cut_turns(&mut tx, &reaped).await?;
         tx.commit().await?;
         Ok::<u64, sqlx::Error>(reaped.len() as u64)
     };
@@ -324,15 +324,15 @@ pub async fn reap_stale_turns(pool: &SqlitePool) -> std::result::Result<u64, Req
         .map_err(|error| hub_failure(HubError::from(error)))
 }
 
-/// Opens again each question that one of the ended `turns` (thread and request id) answered
-/// without the answer becoming work: no chat turn runs again to finish it.
-async fn reopen_unfinished_answers(
+/// Takes back what each of the cut-off `turns` (thread and request id) asked and opens the question
+/// it answered without the answer becoming work: no chat turn runs again to finish it.
+async fn settle_cut_turns(
     conn: &mut sqlx::SqliteConnection,
     turns: &[(String, Option<String>)],
 ) -> sqlx::Result<()> {
     for (thread_id, request_id) in turns {
         if let Some(request_id) = request_id {
-            questions::reopen_unfinished_chat(conn, thread_id, request_id).await?;
+            questions::settle_chat_turn(conn, thread_id, request_id, TurnEnded::Cut).await?;
         }
     }
     Ok(())
@@ -1579,7 +1579,7 @@ async fn run_claimed_turn(
                 .execute(&mut *tx)
                 .await
                 .map_err(storage_failure)?;
-                questions::reopen_unfinished_chat(&mut tx, thread_id, request_id)
+                questions::settle_chat_turn(&mut tx, thread_id, request_id, TurnEnded::Completed)
                     .await
                     .map_err(storage_failure)?;
                 sqlx::query(
@@ -1704,7 +1704,7 @@ async fn run_claimed_turn(
                 .execute(&mut *tx)
                 .await
                 .map_err(storage_failure)?;
-                questions::reopen_unfinished_chat(&mut tx, thread_id, request_id)
+                questions::settle_chat_turn(&mut tx, thread_id, request_id, TurnEnded::Cut)
                     .await
                     .map_err(storage_failure)?;
                 if has_assistant {
@@ -1901,7 +1901,7 @@ async fn mark_turn_error(pool: &SqlitePool, turn_id: &str, error: &str) -> sqlx:
     .bind(turn_id)
     .fetch_all(&mut *tx)
     .await?;
-    reopen_unfinished_answers(&mut tx, &ended).await?;
+    settle_cut_turns(&mut tx, &ended).await?;
     tx.commit().await
 }
 

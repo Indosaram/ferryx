@@ -26,10 +26,10 @@
 //!   `telegram`. A goal admitted there reports back in the chat
 //!   ([`crate::supervisor::goal_report`]). A silence token drops the model's words; what
 //!   admission did still posts. A project or host question a submit asks is the chat's (adapter
-//!   `telegram`, the chat as `channel_id`); the owner's next message that names its id, or is a
-//!   bare option number right after the reply that asked it, carries that question
-//!   ([`answered_question`]) and answers it here. A bare number that picks no option answers
-//!   nothing: the turn's submit stays the model's own.
+//!   `telegram`, the chat as `channel_id`); the owner's message that names its id, replies to it,
+//!   or is one of the options of the newest open one, answers it here
+//!   ([`crate::supervisor::questions::bind`]). One that picks no option answers nothing: the
+//!   turn's submit stays the model's own.
 //!   A follow-up to running work is the owner's `correct`, never a quoted turn's.
 //! - **Delivery.** Replies go through `chat_outbox` with `platform = 'telegram'` and are posted
 //!   at once; [`drain_outbox`] posts every other due Telegram row (system-turn reports, digests,
@@ -65,9 +65,9 @@ use crate::meta::mhc_profile::ConversationScope;
 use crate::meta::mhc_supervisor::{
     MhcSupervisor, SessionTools, WorkToolCall, WorkToolHandler, WorkToolRejection, WorkToolRequest,
 };
-use crate::supervisor::app_work::{AppTurnGuard, AppWorkTools, OwnerChannel, QuestionAnswer};
+use crate::supervisor::app_work::{AppTurnGuard, AppWorkTools, OwnerChannel};
 use crate::supervisor::obligations::{self, TurnEnd};
-use crate::supervisor::ChannelProvider;
+use crate::supervisor::{questions, ChannelProvider};
 
 pub const PLATFORM: &str = "telegram";
 /// The secret name of the bot token.
@@ -958,6 +958,9 @@ pub struct OwnerText {
     pub message_id: i64,
     pub text: String,
     pub owner_authored: bool,
+    /// The message it replies to.
+    #[serde(default)]
+    pub reply_to: Option<i64>,
     /// The user id of the bot that got the message. Empty without a configured bot and in a
     /// request stored before the bot was recorded, which keeps the source id it was stored under.
     #[serde(default)]
@@ -1130,10 +1133,12 @@ impl Telegram {
                             message_id,
                             text: quote_forwarded(&origin, text),
                             owner_authored: false,
+                            reply_to: None,
                             bot,
                         })
                         .await);
                 }
+                let replied = reply_to.as_ref().map(|notice| notice.message_id);
                 if let Some(notice) = reply_to {
                     if let Err(error) = name_notice(&self.pool, &bot, &chat, &notice).await {
                         tracing::warn!(%error, "a notice stored without its bot was not read");
@@ -1157,6 +1162,7 @@ impl Telegram {
                         message_id,
                         text: text.to_owned(),
                         owner_authored: true,
+                        reply_to: replied,
                         bot,
                     })
                     .await)
@@ -1239,6 +1245,7 @@ impl Telegram {
             message_id,
             text,
             owner_authored,
+            reply_to,
             ..
         } = message;
         let (message_id, owner_authored) = (*message_id, *owner_authored);
@@ -1307,19 +1314,15 @@ impl Telegram {
             quoted_channel(chat)
         };
         let scope = channel.scope();
-        // The owner's answer to a question this chat asked carries its id, so the turn's submit
-        // answers it here instead of in the app. Quoted text answers nothing.
-        let question = match owner_authored {
-            true => answered_question(&self.pool, &owner, chat, text).await,
-            false => None,
-        };
-        let guard = AppTurnGuard::begin_bound_for_question(
+        let reference = reply_to
+            .map(|replied| questions::Reference::Message(message_ref(&message.bot, replied)));
+        let guard = AppTurnGuard::begin_bound(
             &engine.turns(),
             channel,
             &turn_id,
             text,
             binding,
-            question,
+            reference,
         );
         let cause = crate::usage::CallCause::new("owner_message:telegram")
             .events([format!("telegram:{chat}/{message_id}")]);
@@ -1360,6 +1363,10 @@ impl Telegram {
                     let posted = request
                         .settle(Some(&session), TurnEnd::Answer(&reply))
                         .await;
+                    if let Some(ts) = posted.as_ref().and_then(|posted| posted.ts.as_deref()) {
+                        let adapter = ChannelProvider::Telegram;
+                        questions::remember_message(&self.pool, adapter, chat, &reply, ts).await;
+                    }
                     Handled::Conversed {
                         posted: posted.is_some(),
                     }
@@ -1471,51 +1478,6 @@ impl Telegram {
             }
         }
     }
-}
-
-/// The open question of `chat` that the owner's `text` answers: the one whose id the text names
-/// (the question tells the owner to name it), or, for a bare option number, the open question
-/// the chat's most recent reply asked. A bare number after any later reply, like anything else,
-/// answers no question and is an ordinary message.
-pub(crate) async fn answered_question(
-    pool: &SqlitePool,
-    owner: &str,
-    chat: &str,
-    text: &str,
-) -> Option<QuestionAnswer> {
-    let open: Vec<String> = sqlx::query_scalar(
-        "SELECT question_id FROM supervisor_questions
-         WHERE owner_principal = ? AND adapter = 'telegram' AND channel_id = ? AND status = 'open'
-         ORDER BY created_at DESC",
-    )
-    .bind(owner)
-    .bind(chat)
-    .fetch_all(pool)
-    .await
-    .map_err(|error| tracing::warn!(%error, "open Telegram questions were not read"))
-    .ok()?;
-    if let Some(named) = open.iter().find(|id| text.contains(id.as_str())) {
-        return Some(QuestionAnswer::Named(named.clone()));
-    }
-    let number = text.trim().trim_end_matches('.');
-    let bare_number =
-        !number.is_empty() && number.len() <= 3 && number.bytes().all(|b| b.is_ascii_digit());
-    if !bare_number || open.is_empty() {
-        return None;
-    }
-    let last_reply: Option<String> = sqlx::query_scalar(
-        "SELECT content FROM messages WHERE session_key = ? AND role = 'assistant'
-         ORDER BY sequence DESC LIMIT 1",
-    )
-    .bind(Telegram::session(chat).storage_key())
-    .fetch_optional(pool)
-    .await
-    .map_err(|error| tracing::warn!(%error, "the chat's last Telegram reply was not read"))
-    .ok()?;
-    let last_reply = last_reply?;
-    open.into_iter()
-        .find(|id| last_reply.contains(id.as_str()))
-        .map(QuestionAnswer::Bare)
 }
 
 /// How a lead continuation ended, with the text its [`TurnEnd`] borrows.
@@ -2911,6 +2873,7 @@ pub(crate) mod stub_tests {
             message_id: 5,
             text: "anything new?".into(),
             owner_authored: true,
+            reply_to: None,
             bot: String::new(),
         };
         with_test_api(base, TOKEN.into(), async {
@@ -3548,6 +3511,103 @@ pub(crate) mod stub_tests {
         assert!(!text.contains("NO_REPLY"), "{text}");
     }
 
+    /// The owner answers a project on two hosts with a number and the host question with the next
+    /// one, from the chat alone. A turn cut off after it asked for the host leaves no host question.
+    /// The same message asks it once more, and a reply to the project question then picks a host.
+    /// The app's own open question is neither answered nor closed by any of it.
+    #[tokio::test]
+    async fn a_telegram_project_and_its_host_are_picked_by_number_in_that_chat_only() {
+        use crate::supervisor::app_work::{app_scope, SupervisorChatWorkTools};
+        use crate::supervisor::system_work::tests::{
+            goal_targets, open_questions, two_host_pool, Submitting,
+        };
+        let pool = two_host_pool().await;
+        let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+        let submit = |scope: ConversationScope, turn: &AppTurnGuard| WorkToolRequest {
+            engine_corrects: false,
+            request_id: "app-submit".into(),
+            scope,
+            turn: Some(turn.token()),
+            call: WorkToolCall::Submit {
+                title: "Write notes.txt".into(),
+                requirements: vec![
+                    "notes.txt contains READY | check: command [\"cargo\",\"test\"]".into(),
+                ],
+                worker: crate::meta::mhc_supervisor::WorkerPreference::Any,
+                project: None,
+                cwd: None,
+                checks: Vec::new(),
+            },
+        };
+        let app = AppWorkTools::new(pool.clone(), Arc::clone(&runtime));
+        let chat = SupervisorChatWorkTools::new(pool.clone(), Arc::clone(&runtime));
+        let thread = OwnerChannel {
+            channel_key: "chat:thr-tg".into(),
+            adapter: ChannelProvider::Desktop,
+            owner_authored: true,
+        };
+        let asked = AppTurnGuard::begin(runtime.turns(), "req-both-1", "고쳐줘");
+        app.handle(submit(app_scope(), &asked)).await.unwrap();
+        drop(asked);
+        let asked = AppTurnGuard::begin_on(runtime.turns(), thread.clone(), "req-both-2", "go");
+        chat.handle(submit(thread.scope(), &asked)).await.unwrap();
+        drop(asked);
+
+        let engine = Submitting::new(&pool);
+        let (telegram, _) = connector(&pool, Engine::Fixed(engine.clone()));
+        let (base, _calls) = serve_stub(Vec::new()).await;
+        with_test_api(base, TOKEN.into(), async {
+            let say = |update: Value| {
+                let telegram = &telegram;
+                async move { telegram.handle_update(parsed(&update)).await.unwrap() }
+            };
+            say(private(1, OWNER_ID, 80, "고쳐줘")).await;
+            let project_message: String = sqlx::query_scalar(
+                "SELECT question_message_ts FROM supervisor_questions
+                  WHERE adapter = 'telegram' AND channel_id = '4242'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            engine.cut.store(true, std::sync::atomic::Ordering::SeqCst);
+            say(private(3, OWNER_ID, 82, "1")).await;
+            assert_eq!(open_questions(&pool, "host").await, 0, "nobody read it");
+            say(private(4, OWNER_ID, 82, "1")).await;
+            assert_eq!(open_questions(&pool, "host").await, 1);
+            assert!(goal_targets(&pool).await.is_empty());
+
+            let mut picks = private(5, OWNER_ID, 83, "2");
+            let replied: i64 = project_message
+                .strip_prefix("123456:")
+                .unwrap()
+                .parse()
+                .unwrap();
+            picks["message"]["reply_to_message"] = json!({"message_id": replied});
+            for _ in 0..2 {
+                say(picks.clone()).await;
+                assert_eq!(goal_targets(&pool).await.len(), 1);
+            }
+            // A number that picks no option of the newest question answers none.
+            say(private(6, OWNER_ID, 84, "고쳐줘")).await;
+            say(private(7, OWNER_ID, 85, "99")).await;
+            assert_eq!(goal_targets(&pool).await.len(), 1);
+        })
+        .await;
+        assert_eq!(
+            goal_targets(&pool).await,
+            [("ferryx".to_owned(), "host-b".to_owned())]
+        );
+
+        // The app's and the chat thread's questions still take their own numbers.
+        let answer = AppTurnGuard::begin(runtime.turns(), "req-both-3", "2");
+        app.handle(submit(app_scope(), &answer)).await.unwrap();
+        assert_eq!(goal_targets(&pool).await.len(), 2);
+        let answer = AppTurnGuard::begin_on(runtime.turns(), thread.clone(), "req-both-4", "2");
+        chat.handle(submit(thread.scope(), &answer)).await.unwrap();
+        let other = ("other".to_owned(), "host-a".to_owned());
+        assert_eq!(goal_targets(&pool).await[1..], [other.clone(), other]);
+    }
+
     /// A conversation that calls the chat's work tools in its turn, as the engine would, and
     /// records what each call returned.
     struct ToolProbe {
@@ -4076,6 +4136,7 @@ pub(crate) mod stub_tests {
                     message_id,
                     text: "anything new?".into(),
                     owner_authored: true,
+                    reply_to: None,
                     bot: bot.to_owned(),
                 };
                 let handled = telegram.converse(&message).await;

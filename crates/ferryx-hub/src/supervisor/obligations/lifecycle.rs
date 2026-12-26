@@ -17,7 +17,7 @@ use crate::chat::reply::{self, PostedMessage};
 use crate::chat::session::SessionKey;
 use crate::error::Result;
 use crate::storage::WriteTx as _;
-use crate::supervisor::questions;
+use crate::supervisor::questions::{self, TurnEnded};
 
 /// Status of a request whose answer is queued: its delivery settles it.
 const ANSWERING: &str = "answering";
@@ -293,9 +293,11 @@ async fn try_settle(
                 .bind(source)
                 .execute(&mut *tx)
                 .await?;
-                if wait.is_none() {
-                    questions::reopen_unfinished(&mut tx, adapter, source).await?;
-                }
+                let ended = match wait {
+                    Some(_) => TurnEnded::RunsAgain,
+                    None => TurnEnded::Cut,
+                };
+                questions::settle_turn(&mut tx, adapter, source, ended).await?;
             }
             if let (Some(told), Some(session)) = (told, session) {
                 queued = Some(reply::enqueue(&mut tx, session, &told, true).await?);
@@ -303,9 +305,14 @@ async fn try_settle(
         }
     }
     // No turn of these messages runs again, so none finishes an answer they left without work.
-    if !matches!(end, TurnEnd::Failed { .. }) {
+    let ended = match end {
+        TurnEnd::Answer(_) | TurnEnd::Silence => Some(TurnEnded::Completed),
+        TurnEnd::Nothing | TurnEnd::Stopped | TurnEnd::Refused(_) => Some(TurnEnded::Cut),
+        TurnEnd::Failed { .. } => None,
+    };
+    if let Some(ended) = ended {
         for (adapter, source) in requests {
-            questions::reopen_unfinished(&mut tx, adapter, source).await?;
+            questions::settle_turn(&mut tx, adapter, source, ended).await?;
         }
     }
     tx.commit().await?;
@@ -369,7 +376,7 @@ async fn give_up_spent(pool: &SqlitePool, now: DateTime<Utc>) -> Result<()> {
             .bind(request.id)
             .execute(&mut *tx)
             .await?;
-            questions::reopen_unfinished(&mut tx, &id.0, &id.1).await?;
+            questions::settle_turn(&mut tx, &id.0, &id.1, TurnEnded::Cut).await?;
             let queued = match &session {
                 Some(session) => Some(
                     reply::enqueue(&mut tx, session, gave_up_line(&request.language), true).await?,
@@ -383,6 +390,24 @@ async fn give_up_spent(pool: &SqlitePool, now: DateTime<Utc>) -> Result<()> {
         if let (Some(queued), Some(session)) = (queued, &session) {
             reply::post_queued(pool, queued, session).await;
         }
+    }
+    Ok(())
+}
+
+/// Takes back what the turns a dead hub process cut off had asked, before the owner can answer a
+/// question no reply showed him. Their requests run again ([`take_due`]) and ask anew.
+async fn settle_cut_off(pool: &SqlitePool) -> Result<()> {
+    let rows: Vec<RequestId> = sqlx::query_as(
+        "SELECT adapter, source_message_id FROM owner_answer_obligations
+          WHERE answered_at IS NULL AND resume_json IS NOT NULL
+            AND turn_status IN ('queued', 'running')",
+    )
+    .fetch_all(pool)
+    .await?;
+    for id in rows.into_iter().filter(|id| !Running::held(id)) {
+        let mut tx = pool.begin_write().await?;
+        questions::settle_turn(&mut tx, &id.0, &id.1, TurnEnded::RunsAgain).await?;
+        tx.commit().await?;
     }
     Ok(())
 }
@@ -449,6 +474,10 @@ pub async fn resume_forever(
     loop {
         ticks.tick().await;
         if !crate::holder::is_holder_now() {
+            continue;
+        }
+        if let Err(error) = settle_cut_off(&pool).await {
+            tracing::warn!(%error, "questions of cut-off turns were not taken back");
             continue;
         }
         // Before any request is claimed: the turn that answered the question finds it open.

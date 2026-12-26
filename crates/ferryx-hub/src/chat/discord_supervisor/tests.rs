@@ -418,43 +418,55 @@ async fn an_empty_turn_continues_once_with_the_open_request_and_its_answer_close
     assert_eq!(status, "answered");
 }
 
+/// In a Discord channel a number answers the newest open question, a project first and its host
+/// next, also after a cut-off run of the same message, and a reply to an earlier question's message
+/// answers that one.
 #[tokio::test]
-async fn a_reply_to_the_question_message_answers_that_question() {
-    let pool = owner_pool().await;
-    let supervisor_id: String = sqlx::query_scalar("SELECT supervisor_id FROM supervisor_identity")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    for (id, ts) in [
-        ("11111111-1111-1111-1111-111111111111", "q-msg-1"),
-        ("22222222-2222-2222-2222-222222222222", "q-msg-2"),
-    ] {
+async fn a_number_or_a_reply_answers_the_channels_question() {
+    use crate::supervisor::system_work::tests::{
+        goal_targets, open_questions, two_host_pool, Submitting,
+    };
+    let pool = two_host_pool().await;
+    let engine = Submitting::new(&pool);
+    let say = |message_id: &'static str, text: &'static str, reply_to: Option<&'static str>| {
+        let mut inbound = inbound(None, "908", message_id, text);
+        inbound.reply_to_message_id = reply_to.map(str::to_owned);
+        let (pool, engine) = (&pool, engine.clone());
+        async move {
+            let profiles = ProfileRouter::default();
+            let engine = Engine::Fixed(engine);
+            run(pool, &inbound, MessageFacts::default(), &profiles, engine).await
+        }
+    };
+    for (message_id, question_message) in [("q1", "q-msg-1"), ("q2", "q-msg-2")] {
+        say(message_id, "고쳐줘", None).await;
+        // The stand-in transport reports no message id.
         sqlx::query(
-            "INSERT INTO supervisor_questions(question_id, supervisor_id, owner_principal, adapter,
-             conversation_id, channel_id, thread_id, question_message_ts, missing, options_json, draft_json, status, created_at)
-             VALUES(?, ?, ?, 'discord', 'discord:908:x', '908', '', ?, 'project', '[]', '{}', 'open', ?)",
+            "UPDATE supervisor_questions SET question_message_ts = ?
+              WHERE question_message_ts IS NULL",
         )
-        .bind(id)
-        .bind(&supervisor_id)
-        .bind(OWNER)
-        .bind(ts)
-        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(question_message)
         .execute(&pool)
         .await
         .unwrap();
     }
-    let answer = answered_question(&pool, OWNER, "908", "2", Some("q-msg-1")).await;
-    assert_eq!(
-        answer,
-        Some(QuestionAnswer::Named(
-            "11111111-1111-1111-1111-111111111111".into()
-        ))
-    );
-    // A reply to some other message, with a bare number, binds no question it cannot name.
-    assert_eq!(
-        answered_question(&pool, OWNER, "908", "2", Some("other")).await,
-        None
-    );
+    assert_eq!(open_questions(&pool, "project").await, 2);
+
+    engine.cut.store(true, Ordering::SeqCst);
+    say("a1", "1", None).await;
+    assert_eq!(open_questions(&pool, "host").await, 0, "nobody read it");
+    say("a1", "1", None).await;
+    assert_eq!(open_questions(&pool, "host").await, 1);
+    say("a2", "2", None).await;
+    let ferryx = ("ferryx".to_owned(), "host-b".to_owned());
+    assert_eq!(goal_targets(&pool).await, [ferryx.clone()]);
+
+    // The first question is still open for a reply; the second is done.
+    say("a3", "2", Some("q-msg-1")).await;
+    let other = ("other".to_owned(), "host-a".to_owned());
+    assert_eq!(goal_targets(&pool).await, [ferryx, other]);
+    say("a4", "2", Some("q-msg-2")).await;
+    assert_eq!(goal_targets(&pool).await.len(), 2, "answered once");
 }
 
 #[test]

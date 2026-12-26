@@ -16,8 +16,8 @@
 //!   fails or the channel could not be bound, and one continuation of the lead when the turn
 //!   settled with requests still unanswered.
 //! - **Questions.** A project or host question the turn asks is this channel's. The owner's
-//!   reply to the message that carried it (Discord's `message_reference`), a message naming
-//!   its id, or a bare option number right after it answers it.
+//!   reply to the message that carried it (Discord's `message_reference`), a message naming its
+//!   id, or an option of the newest open one answers it ([`questions::bind`]).
 //! - **Forwarded messages** (`message_snapshots`) are someone else's words: the turn is quoted
 //!   and only reads and reports status, as on Telegram.
 use std::borrow::Cow;
@@ -33,9 +33,9 @@ use super::telegram::{Conversation, Engine};
 pub use super::telegram::{ENGINE_UNAVAILABLE_NOTICE, NO_OWNER_NOTICE};
 use crate::meta::mhc_profile::ConversationScope;
 use crate::supervisor::admission::SubmitOutcome;
-use crate::supervisor::app_work::{AppTurnGuard, OwnerChannel, QuestionAnswer};
+use crate::supervisor::app_work::{AppTurnGuard, OwnerChannel};
 use crate::supervisor::obligations::{self, OpenRequest, OwnerLanguage, Resume, TurnEnd};
-use crate::supervisor::ChannelProvider;
+use crate::supervisor::{questions, ChannelProvider};
 
 pub const PLATFORM: &str = super::discord::PLATFORM;
 const CHANNEL_PREFIX: &str = "discord:";
@@ -497,96 +497,6 @@ pub fn lane_ack(language: OwnerLanguage, pane: &str, error: Option<&str>) -> Str
     }
 }
 
-/// The open question of `channel` the owner's message answers: the one whose message the owner
-/// replied to, the one whose id the text names, or, for a bare option number, the one the
-/// channel's last reply asked.
-pub(crate) async fn answered_question(
-    pool: &SqlitePool,
-    owner: &str,
-    channel: &str,
-    text: &str,
-    reply_to: Option<&str>,
-) -> Option<QuestionAnswer> {
-    let open: Vec<(String, Option<String>)> = sqlx::query_as(
-        "SELECT question_id, question_message_ts FROM supervisor_questions
-         WHERE owner_principal = ? AND adapter = 'discord' AND channel_id = ? AND status = 'open'
-         ORDER BY created_at DESC",
-    )
-    .bind(owner)
-    .bind(channel)
-    .fetch_all(pool)
-    .await
-    .map_err(|error| tracing::warn!(%error, "open Discord questions were not read"))
-    .ok()?;
-    if let Some(reply_to) = reply_to {
-        if let Some((id, _)) = open.iter().find(|(_, ts)| ts.as_deref() == Some(reply_to)) {
-            return Some(QuestionAnswer::Named(id.clone()));
-        }
-    }
-    if let Some((named, _)) = open.iter().find(|(id, _)| text.contains(id.as_str())) {
-        return Some(QuestionAnswer::Named(named.clone()));
-    }
-    let number = text.trim().trim_end_matches('.');
-    let bare_number =
-        !number.is_empty() && number.len() <= 3 && number.bytes().all(|b| b.is_ascii_digit());
-    if !bare_number || open.is_empty() {
-        return None;
-    }
-    let last_reply: Option<String> = sqlx::query_scalar(
-        "SELECT content FROM messages WHERE session_key = ? AND role = 'assistant'
-         ORDER BY sequence DESC LIMIT 1",
-    )
-    .bind(session(channel).storage_key())
-    .fetch_optional(pool)
-    .await
-    .map_err(|error| tracing::warn!(%error, "the channel's last Discord reply was not read"))
-    .ok()?;
-    let last_reply = last_reply?;
-    open.into_iter()
-        .map(|(id, _)| id)
-        .find(|id| last_reply.contains(id.as_str()))
-        .map(QuestionAnswer::Bare)
-}
-
-/// Remembers which posted message carried each open question of `channel` the reply names, so
-/// the owner's Discord reply to that message answers it.
-async fn remember_question_messages(
-    pool: &SqlitePool,
-    channel: &str,
-    reply: &str,
-    posted: &super::reply::PostedMessage,
-) {
-    let Some(message_id) = posted.ts.as_deref() else {
-        return;
-    };
-    let open: Vec<String> = match sqlx::query_scalar(
-        "SELECT question_id FROM supervisor_questions
-         WHERE adapter = 'discord' AND channel_id = ? AND status = 'open' AND question_message_ts IS NULL",
-    )
-    .bind(channel)
-    .fetch_all(pool)
-    .await
-    {
-        Ok(open) => open,
-        Err(error) => {
-            tracing::warn!(%error, "open Discord questions were not read");
-            return;
-        }
-    };
-    for question_id in open.into_iter().filter(|id| reply.contains(id.as_str())) {
-        if let Err(error) = sqlx::query(
-            "UPDATE supervisor_questions SET question_message_ts = ? WHERE question_id = ? AND status = 'open'",
-        )
-        .bind(message_id)
-        .bind(&question_id)
-        .execute(pool)
-        .await
-        {
-            tracing::warn!(%error, "the Discord question message reference was not stored");
-        }
-    }
-}
-
 /// The reply as the owner reads it: the model's answer, then what admission did this turn.
 pub(crate) fn render_reply(model: &str, outcomes: &[SubmitOutcome]) -> String {
     let mut parts = vec![model.trim().to_owned()];
@@ -635,7 +545,7 @@ async fn converse(
     binding: Option<String>,
 ) -> Handled {
     let channel_id = inbound.channel_id.as_str();
-    let Some(owner) = owner_principal(pool).await else {
+    if owner_principal(pool).await.is_none() {
         request
             .settle(
                 Some(&session(channel_id)),
@@ -643,7 +553,7 @@ async fn converse(
             )
             .await;
         return Handled::Refused;
-    };
+    }
     let lock = channel_lock(channel_id);
     let _turn = lock.lock().await;
     request.started().await;
@@ -666,19 +576,10 @@ async fn converse(
         quoted_channel(channel_id)
     };
     let scope = channel.scope();
-    let question = match owner_authored {
-        true => {
-            answered_question(
-                pool,
-                &owner,
-                channel_id,
-                &inbound.text,
-                inbound.reply_to_message_id.as_deref(),
-            )
-            .await
-        }
-        false => None,
-    };
+    let reference = inbound
+        .reply_to_message_id
+        .clone()
+        .map(questions::Reference::Message);
     // Only the owner's own words close record items he names; a forward closes nothing.
     let turn_text = if owner_authored {
         crate::supervisor::project_record::owner_turn_message(
@@ -691,13 +592,13 @@ async fn converse(
     } else {
         super::telegram::quote_forwarded("a Discord forward", &inbound.text)
     };
-    let guard = AppTurnGuard::begin_bound_for_question(
+    let guard = AppTurnGuard::begin_bound(
         &engine.turns(),
         channel,
         message_id,
         &inbound.text,
         binding,
-        question,
+        reference,
     );
     let cause = crate::usage::CallCause::new("owner_message:discord")
         .events([format!("discord:{channel_id}/{message_id}")]);
@@ -723,8 +624,9 @@ async fn converse(
                 let posted = request
                     .settle(Some(&session(channel_id)), TurnEnd::Answer(&reply))
                     .await;
-                if let Some(posted) = &posted {
-                    remember_question_messages(pool, channel_id, &reply, posted).await;
+                if let Some(ts) = posted.as_ref().and_then(|posted| posted.ts.as_deref()) {
+                    let adapter = ChannelProvider::Discord;
+                    questions::remember_message(pool, adapter, channel_id, &reply, ts).await;
                 }
                 Handled::Conversed {
                     posted: posted.is_some(),

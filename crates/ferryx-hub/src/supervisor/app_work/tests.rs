@@ -339,11 +339,6 @@ fn tools_with_fleet(pool: &SqlitePool, fleet: Vec<FleetSession>) -> AppWorkTools
     .with_sessions(Arc::new(sessions))
 }
 
-/// The project question the owner currently owes, if any.
-async fn asked_project(pool: &SqlitePool) -> Option<String> {
-    super::project_question(pool, OWNER).await.unwrap()
-}
-
 #[derive(Default)]
 struct OtherScope {
     calls: AtomicUsize,

@@ -1,9 +1,21 @@
 //! Durable owner clarification questions for supervisor work submissions.
+//!
+//! One rule says which question an owner message answers, for every channel ([`bind`]):
+//!
+//! - A message that names a question (its id, or a reply to its message) answers that question,
+//!   or, once it was answered, the question its answer led to ([`QuestionDraft::follows`]).
+//! - Otherwise an option number, id or name answers the newest question open in the message's
+//!   own [`Conversation`], whether it asks for a project or a host. A question of another
+//!   conversation is never read or changed.
+//! - An answer that needs a further choice moves its work to the next question ([`ask`]). Both
+//!   are one unit until the reply showing the next question is delivered: a turn cut off before
+//!   that takes the next question back and opens the answered one again ([`settle_turn`]).
 use serde::{Deserialize, Serialize};
 use sqlx::{SqliteConnection, SqlitePool};
 
 use super::admission::{ActorContext, AdmissionError, SubmitWork};
 use super::{ChannelProvider, SupervisorError};
+use crate::storage::WriteTx as _;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QuestionOption {
@@ -24,8 +36,18 @@ pub struct QuestionDraft {
     pub channel_id: String,
     pub thread_id: String,
     pub missing: String,
+    /// The source ([`source_of`]) of the message whose turn asked this question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_by: Option<String>,
+    /// The question whose answer led to this one, whose work moved here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follows: Option<String>,
 }
 
+/// Records the open question `draft` waits for and returns its id and text. It replaces a
+/// question the same message asked before (a run cut off, or an earlier submit of the turn). In
+/// the same transaction the work of the question it follows moves to it: that question must
+/// still be answered by this message, so a stop that opened it again leaves nothing to ask.
 pub async fn ask(
     pool: &SqlitePool,
     draft: &QuestionDraft,
@@ -37,6 +59,21 @@ pub async fn ask(
         .map_err(|error| AdmissionError::Store(SupervisorError::Invalid(error.to_string())))?;
     let draft_json = serde_json::to_string(draft)
         .map_err(|error| AdmissionError::Store(SupervisorError::Invalid(error.to_string())))?;
+    let mut tx = pool.begin_write().await?;
+    if let Some(asked_by) = &draft.asked_by {
+        if let Some(follows) = &draft.follows {
+            require_answered_by(&mut tx, follows, asked_by).await?;
+        }
+        sqlx::query(
+            "DELETE FROM supervisor_questions
+              WHERE status = 'open' AND owner_principal = ?
+                AND json_extract(draft_json, '$.asked_by') = ?",
+        )
+        .bind(&draft.owner_principal)
+        .bind(asked_by)
+        .execute(&mut *tx)
+        .await?;
+    }
     // No option is recommended when the question is asked: only the model recommends one,
     // with its reason ([`recommend`]). The hub never picks one for it.
     sqlx::query(
@@ -55,8 +92,9 @@ pub async fn ask(
     .bind(options_json)
     .bind(draft_json)
     .bind(created_at)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     // A new open question keeps the lead awake.
     crate::meta::mhc_supervisor::poke_installed_lead();
     let message = render(&question_id, &draft.missing, options, None);
@@ -345,10 +383,14 @@ pub struct Answered {
     pub by_typo: bool,
 }
 
-/// What `answered_by` stores for a question `actor`'s message answered.
-fn answer_source(actor: &ActorContext) -> String {
-    let adapter = actor.source_adapter.as_str();
-    format!("{adapter}:{}", actor.source_message_id)
+/// How a question names `actor`'s message, which asked it (`asked_by`) or answered it
+/// (`answered_by`).
+pub(crate) fn source_of(actor: &ActorContext) -> String {
+    source_id(actor.source_adapter, &actor.source_message_id)
+}
+
+pub(super) fn source_id(adapter: ChannelProvider, source_message_id: &str) -> String {
+    format!("{}:{source_message_id}", adapter.as_str())
 }
 
 /// The question `actor`'s message answered last, when it answered one: a turn run again finds
@@ -363,27 +405,26 @@ pub async fn answered_by(
           ORDER BY answered_at DESC LIMIT 1",
     )
     .bind(&actor.principal)
-    .bind(answer_source(actor))
+    .bind(source_of(actor))
     .fetch_optional(pool)
     .await?;
     Ok(question_id)
 }
 
-/// Refuses, inside the admission's transaction, to turn an answer into work when the message
-/// `source_message_id` no longer answers `question_id`: a stop between the answer and the
-/// admission opened the question again ([`reopen_unfinished`]), so its owner answers it anew.
+/// Refuses, inside the transaction that moves an answer's work on (its admission, or the next
+/// question), when the message `source` no longer answers `question_id`: a stop in between opened
+/// the question again ([`settle_turn`]), so its owner answers it anew.
 pub(super) async fn require_answered_by(
     conn: &mut SqliteConnection,
     question_id: &str,
-    adapter: ChannelProvider,
-    source_message_id: &str,
+    source: &str,
 ) -> Result<(), SupervisorError> {
     let answered: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM supervisor_questions
           WHERE question_id = ? AND answered_by = ? AND status = 'answered')",
     )
     .bind(question_id)
-    .bind(format!("{}:{source_message_id}", adapter.as_str()))
+    .bind(source)
     .fetch_one(conn)
     .await?;
     if answered {
@@ -394,82 +435,132 @@ pub(super) async fn require_answered_by(
     })
 }
 
-/// Opens a question again whose answer never became work, once the message that answered it runs
-/// no further turn: its owner may answer it again instead of being refused as stale. An answer
-/// that led to a further question (asked for that message, or in the same thread) went into it and
-/// stays given. `adapter` and `source_message_id` name the message's owner request.
-pub async fn reopen_unfinished(
+/// How a turn ended, for the questions its message answered and asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnEnded {
+    /// The owner got its reply, so the questions it asked are his to answer.
+    Completed,
+    /// It was cut off and the same message runs again: that run finishes the answer it recorded
+    /// and asks what it needs anew.
+    RunsAgain,
+    /// It was stopped or failed for good: nothing it asked was shown and nothing finishes it.
+    Cut,
+}
+
+/// Settles the questions of the message `source_message_id` once its turn ended. A question it
+/// asked is taken back unless the owner read it. An answer that became neither work nor a further
+/// question is opened again when no run follows, so its owner may answer again instead of being
+/// refused as stale. `adapter` and `source_message_id` name the message's owner request.
+pub async fn settle_turn(
     conn: &mut SqliteConnection,
     adapter: &str,
     source_message_id: &str,
+    ended: TurnEnded,
 ) -> sqlx::Result<()> {
     // An app request is stored under its bare request id, whatever client sent it; the turn it
     // runs acts on the app's channel ([`super::app_work::OwnerChannel::actor`]).
-    let answered_by = match adapter {
+    let source = match adapter {
         "desktop" | "phone" => format!(
             "desktop:{}:{source_message_id}",
             super::app_work::APP_CHANNEL
         ),
         _ => format!("{adapter}:{source_message_id}"),
     };
-    reopen_answer(conn, answered_by).await
+    settle_source(conn, &source, ended).await
 }
 
-/// [`reopen_unfinished`] for the message `request_id` of the supervisor chat thread `thread_id`,
-/// whose turn ended. Such a turn has no owner request and never runs again.
-pub async fn reopen_unfinished_chat(
+/// [`settle_turn`] for the message `request_id` of the supervisor chat thread `thread_id`. Such a
+/// turn has no owner request and never runs again.
+pub async fn settle_chat_turn(
     conn: &mut SqliteConnection,
     thread_id: &str,
     request_id: &str,
+    ended: TurnEnded,
 ) -> sqlx::Result<()> {
-    reopen_answer(conn, format!("desktop:chat:{thread_id}:{request_id}")).await
+    let source = format!("desktop:chat:{thread_id}:{request_id}");
+    settle_source(conn, &source, ended).await
 }
 
-async fn reopen_answer(conn: &mut SqliteConnection, answered_by: String) -> sqlx::Result<()> {
+async fn settle_source(
+    conn: &mut SqliteConnection,
+    source: &str,
+    ended: TurnEnded,
+) -> sqlx::Result<()> {
+    if ended == TurnEnded::Completed {
+        // From now on a late stop of this message takes nothing back.
+        sqlx::query(
+            "UPDATE supervisor_questions
+                SET draft_json = json_set(draft_json, '$.delivered', json('true'))
+              WHERE json_extract(draft_json, '$.asked_by') = ?",
+        )
+        .bind(source)
+        .execute(&mut *conn)
+        .await?;
+    } else {
+        // Also one the turn asked and answered itself (a taken recommendation) without work.
+        sqlx::query(
+            "DELETE FROM supervisor_questions
+              WHERE json_extract(draft_json, '$.asked_by') = ?1
+                AND json_extract(draft_json, '$.delivered') IS NULL
+                AND (status = 'open'
+                     OR (status = 'answered' AND answered_by = ?1
+                         AND NOT EXISTS (
+                             SELECT 1 FROM supervisor_requests r
+                              WHERE r.owner_principal = supervisor_questions.owner_principal
+                                AND r.source_adapter || ':' || r.source_message_id = ?1)))",
+        )
+        .bind(source)
+        .execute(&mut *conn)
+        .await?;
+    }
+    if ended != TurnEnded::RunsAgain {
+        reopen_answer(conn, source).await?;
+    }
+    Ok(())
+}
+
+/// Opens the question the message `source` answered, unless its work was admitted or moved to a
+/// question that message asked.
+async fn reopen_answer(conn: &mut SqliteConnection, source: &str) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE supervisor_questions
             SET status = 'open', answered_at = NULL, answered_by = NULL, answered_body = NULL,
                 answered_option = NULL
-          WHERE status = 'answered' AND answered_by = ?
+          WHERE status = 'answered' AND answered_by = ?1
             AND NOT EXISTS (
                 SELECT 1 FROM supervisor_requests r
                  WHERE r.owner_principal = supervisor_questions.owner_principal
-                   AND r.source_adapter || ':' || r.source_message_id
-                       = supervisor_questions.answered_by)
+                   AND r.source_adapter || ':' || r.source_message_id = ?1)
             AND NOT EXISTS (
-                SELECT 1 FROM supervisor_questions later
-                 WHERE later.owner_principal = supervisor_questions.owner_principal
-                   AND ((later.adapter = supervisor_questions.adapter
-                         AND later.conversation_id = supervisor_questions.conversation_id)
-                        OR later.adapter || ':' || later.conversation_id
-                           = supervisor_questions.answered_by)
-                   AND julianday(later.created_at) >= julianday(supervisor_questions.answered_at))",
+                SELECT 1 FROM supervisor_questions next
+                 WHERE next.question_id <> supervisor_questions.question_id
+                   AND json_extract(next.draft_json, '$.asked_by') = ?1)",
     )
-    .bind(answered_by)
+    .bind(source)
     .execute(conn)
     .await?;
     Ok(())
 }
 
 /// Refuses to go on with `actor`'s message, whose turn ended while its tool call ran: the question
-/// it answered opens again, and the question `asked` that the call recorded after the turn ended
-/// goes, because no reply shows it. A turn still in flight after either write needs no call of
-/// this: it leaves the registry before it is settled, so its settle sees the write
-/// ([`reopen_unfinished`]).
+/// `asked` that the call recorded after the turn ended goes, because no reply shows it, and the
+/// question the message answered opens again. A turn still in flight after either write needs no
+/// call of this: it leaves the registry before it is settled, so its settle sees the write
+/// ([`settle_turn`]).
 pub async fn withdraw(
     pool: &SqlitePool,
     actor: &ActorContext,
     asked: Option<&str>,
 ) -> AdmissionError {
     let undone: sqlx::Result<()> = async {
-        let mut tx = pool.begin().await?;
+        let mut tx = pool.begin_write().await?;
         if let Some(question_id) = asked {
             sqlx::query("DELETE FROM supervisor_questions WHERE question_id = ?")
                 .bind(question_id)
                 .execute(&mut *tx)
                 .await?;
         }
-        reopen_answer(&mut tx, answer_source(actor)).await?;
+        reopen_answer(&mut tx, &source_of(actor)).await?;
         tx.commit().await
     }
     .await;
@@ -482,48 +573,426 @@ pub async fn withdraw(
     }
 }
 
-/// Closes the questions asked in the conversation of `question_id` since it was answered: a run
-/// cut off after it asked one asks it again when it runs again.
-pub async fn supersede_asked_since(
-    pool: &SqlitePool,
-    question_id: &str,
-) -> Result<(), AdmissionError> {
-    sqlx::query(
-        "UPDATE supervisor_questions SET status = 'superseded'
-          WHERE status = 'open' AND EXISTS (
-                SELECT 1 FROM supervisor_questions given
-                 WHERE given.question_id = ? AND given.status = 'answered'
-                   AND given.owner_principal = supervisor_questions.owner_principal
-                   AND given.adapter = supervisor_questions.adapter
-                   AND given.conversation_id = supervisor_questions.conversation_id
-                   AND julianday(supervisor_questions.created_at) >= julianday(given.answered_at))",
-    )
-    .bind(question_id)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-/// `actor`'s message went to work that already runs, so a question it answered without admitting
-/// that question's work asks nothing any more.
+/// `actor`'s message went to work that already runs, so neither a question it answered without
+/// admitting that question's work nor one an earlier run of it asked asks anything any more.
 pub async fn supersede_unfinished(
     pool: &SqlitePool,
     actor: &ActorContext,
 ) -> Result<(), AdmissionError> {
     sqlx::query(
         "UPDATE supervisor_questions SET status = 'superseded'
-          WHERE owner_principal = ? AND answered_by = ? AND status = 'answered'
+          WHERE owner_principal = ?1
+            AND ((status = 'answered' AND answered_by = ?2)
+                 OR (status = 'open' AND json_extract(draft_json, '$.asked_by') = ?2))
             AND NOT EXISTS (
                 SELECT 1 FROM supervisor_requests r
-                 WHERE r.owner_principal = supervisor_questions.owner_principal
-                   AND r.source_adapter || ':' || r.source_message_id
-                       = supervisor_questions.answered_by)",
+                 WHERE r.owner_principal = ?1
+                   AND r.source_adapter || ':' || r.source_message_id = ?2)",
     )
     .bind(&actor.principal)
-    .bind(answer_source(actor))
+    .bind(source_of(actor))
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// One conversation of the owner. Its questions are answered in it and nowhere else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conversation {
+    adapter: ChannelProvider,
+    channel_id: String,
+    /// The Slack thread, empty in a direct message ([`Conversation::slack`]); no other channel
+    /// has threads.
+    thread_id: String,
+    /// The key a Slack question asked in exactly this place is stored under, else empty.
+    key: String,
+}
+
+impl Conversation {
+    /// The conversation of a channel without threads: the app, a chat thread of the panel, a
+    /// Telegram chat or a Discord channel.
+    pub(crate) fn channel(adapter: ChannelProvider, channel_id: &str) -> Self {
+        Self {
+            adapter,
+            channel_id: channel_id.to_owned(),
+            thread_id: String::new(),
+            key: String::new(),
+        }
+    }
+
+    /// The conversation of the Slack scope `key` in `thread_id` of `channel_id`. The thread
+    /// under a question of a direct message is that direct message: the owner is told to answer
+    /// there, and may as well answer below it. Every other thread is a conversation of its own.
+    #[cfg(feature = "hub-slack")]
+    pub(crate) async fn slack(
+        pool: &SqlitePool,
+        owner: &str,
+        key: String,
+        channel_id: &str,
+        thread_id: &str,
+    ) -> Result<Self, AdmissionError> {
+        let asked_in: Option<String> = if channel_id.starts_with('D') && !thread_id.is_empty() {
+            sqlx::query_scalar(
+                "SELECT thread_id FROM supervisor_questions
+                  WHERE owner_principal = ? AND adapter = 'slack' AND channel_id = ?
+                    AND question_message_ts = ?
+                  ORDER BY rowid DESC LIMIT 1",
+            )
+            .bind(owner)
+            .bind(channel_id)
+            .bind(thread_id)
+            .fetch_optional(pool)
+            .await?
+        } else {
+            None
+        };
+        Ok(Self {
+            adapter: ChannelProvider::Slack,
+            channel_id: channel_id.to_owned(),
+            thread_id: asked_in.unwrap_or_else(|| thread_id.to_owned()),
+            key,
+        })
+    }
+
+    /// The thread a question asked in this conversation is recorded under.
+    #[cfg(feature = "hub-slack")]
+    pub(crate) fn thread_id(&self) -> &str {
+        &self.thread_id
+    }
+}
+
+/// How an owner message points at one question besides its words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reference {
+    /// The client sent the question's id.
+    Question(String),
+    /// The message replies to this message, or is in the thread below it.
+    Message(String),
+}
+
+/// The question an owner message answers ([`bind`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bound {
+    pub question_id: String,
+    /// The owner named the question, so an answer it does not take is refused. Otherwise such a
+    /// message is an ordinary one.
+    pub named: bool,
+    /// The question is open and the message is just an option's number, id or name: an answer
+    /// whatever the model makes of it.
+    pub exact: bool,
+}
+
+/// How long a confirmation (`yes`) or a typo still answers an unnamed question outside a thread,
+/// and a project question still explains a project named in other words. An option's number, id or
+/// name answers an open question whatever its age.
+pub(crate) const PENDING_QUESTION_MINUTES: i64 = 30;
+
+/// An open or closed question as [`bind`] reads it.
+#[derive(sqlx::FromRow)]
+struct Asked {
+    question_id: String,
+    missing: String,
+    status: String,
+    options_json: String,
+    recommended_index: Option<i64>,
+    thread_id: String,
+    created_at: String,
+}
+
+impl Asked {
+    fn options(&self) -> Result<Vec<QuestionOption>, AdmissionError> {
+        serde_json::from_str(&self.options_json)
+            .map_err(|error| AdmissionError::Store(SupervisorError::Invalid(error.to_string())))
+    }
+
+    /// Whether loose words may still be meant for it ([`PENDING_QUESTION_MINUTES`]).
+    fn pending(&self) -> bool {
+        let age = chrono::Duration::minutes(PENDING_QUESTION_MINUTES);
+        !self.thread_id.is_empty()
+            || chrono::DateTime::parse_from_rfc3339(&self.created_at)
+                .is_ok_and(|asked| asked >= chrono::Utc::now() - age)
+    }
+
+    /// The question as one the owner named.
+    fn named(self, text: &str) -> Result<Bound, AdmissionError> {
+        let exact = exact_option(&self.options()?, &answer_text(&self.question_id, text)).is_some();
+        Ok(Bound {
+            exact: exact && self.status == "open",
+            question_id: self.question_id,
+            named: true,
+        })
+    }
+
+    /// The question as the one the owner's bare words answer; `None` when they pick nothing.
+    fn unnamed(self, text: &str) -> Result<Option<Bound>, AdmissionError> {
+        let options = self.options()?;
+        let answer = answer_text(&self.question_id, text);
+        let exact = exact_option(&options, &answer).is_some();
+        let loose = || {
+            let confirmed = self.recommended_index.is_some() && is_affirmative(&answer);
+            self.pending() && (confirmed || typo_option(&options, &answer).is_some())
+        };
+        Ok((exact || loose()).then_some(Bound {
+            question_id: self.question_id,
+            named: false,
+            exact,
+        }))
+    }
+}
+
+const ASKED: &str = "SELECT question_id, missing, status, options_json, recommended_index, \
+     thread_id, created_at FROM supervisor_questions";
+
+/// The newest question open in `conversation` that `actor`'s own message did not ask; with `here`
+/// only one asked in exactly this Slack thread.
+async fn newest_open(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+    conversation: &Conversation,
+    here: bool,
+) -> Result<Option<Asked>, AdmissionError> {
+    Ok(sqlx::query_as(&format!(
+        "{ASKED}
+          WHERE owner_principal = ? AND adapter = ? AND status = 'open'
+            AND (conversation_id = ? OR (NOT ? AND channel_id = ? AND thread_id = ?))
+            AND json_extract(draft_json, '$.asked_by') IS NOT ?
+          ORDER BY rowid DESC LIMIT 1"
+    ))
+    .bind(&actor.principal)
+    .bind(conversation.adapter.as_str())
+    .bind(&conversation.key)
+    .bind(here)
+    .bind(&conversation.channel_id)
+    .bind(&conversation.thread_id)
+    .bind(source_of(actor))
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// The question `question_id`, or, once it was answered, the open question its answer led to.
+async fn current(
+    pool: &SqlitePool,
+    owner: &str,
+    question_id: &str,
+) -> Result<Option<Asked>, AdmissionError> {
+    Ok(sqlx::query_as(&format!(
+        "WITH RECURSIVE chain(id) AS (
+             SELECT ?1
+              UNION
+             SELECT next.question_id FROM supervisor_questions next
+               JOIN chain ON json_extract(next.draft_json, '$.follows') = chain.id)
+         {ASKED}
+          WHERE owner_principal = ?2 AND question_id IN (SELECT id FROM chain)
+            AND (status = 'open' OR question_id = ?1)
+          ORDER BY status = 'open' DESC, rowid DESC LIMIT 1"
+    ))
+    .bind(question_id)
+    .bind(owner)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// The question `actor`'s message answers in `conversation`, by the rule of this module: the one
+/// `reference` or an id in its text names, else, with `unnamed`, the newest open one whose option
+/// its words pick. In a Slack thread below a question, a newer question asked in that thread is
+/// the one its owner read last, so it goes before the question on top.
+pub async fn bind(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+    conversation: &Conversation,
+    reference: Option<&Reference>,
+    unnamed: bool,
+) -> Result<Option<Bound>, AdmissionError> {
+    let text = actor.source_body.as_str();
+    if let Some(Reference::Question(question_id)) = reference {
+        return match current(pool, &actor.principal, question_id).await? {
+            Some(asked) => asked.named(text).map(Some),
+            // No question of this owner: the answer is refused like a stale one.
+            None => Ok(Some(Bound {
+                question_id: question_id.clone(),
+                named: true,
+                exact: false,
+            })),
+        };
+    }
+    for question_id in question_ids(text) {
+        let here: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM supervisor_questions
+              WHERE question_id = ? AND adapter = ? AND channel_id = ?)",
+        )
+        .bind(question_id)
+        .bind(conversation.adapter.as_str())
+        .bind(&conversation.channel_id)
+        .fetch_one(pool)
+        .await?;
+        if !here {
+            continue;
+        }
+        if let Some(asked) = current(pool, &actor.principal, question_id).await? {
+            return asked.named(text).map(Some);
+        }
+    }
+    if let Some(Reference::Message(message)) = reference {
+        let replied: Option<String> = sqlx::query_scalar(
+            "SELECT question_id FROM supervisor_questions
+              WHERE owner_principal = ? AND adapter = ? AND channel_id = ?
+                AND question_message_ts = ?
+              ORDER BY rowid DESC LIMIT 1",
+        )
+        .bind(&actor.principal)
+        .bind(conversation.adapter.as_str())
+        .bind(&conversation.channel_id)
+        .bind(message)
+        .fetch_optional(pool)
+        .await?;
+        if let Some(question_id) = replied {
+            if !conversation.key.is_empty() {
+                if let Some(asked) = newest_open(pool, actor, conversation, true).await? {
+                    return asked.unnamed(text);
+                }
+            }
+            let Some(asked) = current(pool, &actor.principal, &question_id).await? else {
+                return Ok(None);
+            };
+            // Below a question that is done, only an answer to it is one; the rest is new.
+            let answers = asked.status == "open"
+                || exact_option(&asked.options()?, &answer_text(&question_id, text)).is_some();
+            if !answers {
+                return Ok(None);
+            }
+            return asked.named(text).map(Some);
+        }
+    }
+    if !unnamed {
+        return Ok(None);
+    }
+    match newest_open(pool, actor, conversation, false).await? {
+        Some(asked) => asked.unnamed(text),
+        None => Ok(None),
+    }
+}
+
+/// The project question `actor`'s message may answer by naming a project in other words: the
+/// newest open question of `conversation`, when it asks for the project and is recent.
+pub(crate) async fn pending_project(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+    conversation: &Conversation,
+) -> Result<Option<String>, AdmissionError> {
+    let asked = newest_open(pool, actor, conversation, false).await?;
+    Ok(asked
+        .filter(|asked| asked.missing == "project" && asked.pending())
+        .map(|asked| asked.question_id))
+}
+
+/// Remembers `message` as the one that carried each open question of `channel_id` the posted
+/// `reply` names, so the owner's reply to it answers that question ([`Reference::Message`]).
+pub(crate) async fn remember_message(
+    pool: &SqlitePool,
+    adapter: ChannelProvider,
+    channel_id: &str,
+    reply: &str,
+    message: &str,
+) {
+    if let Err(error) = sqlx::query(
+        "UPDATE supervisor_questions SET question_message_ts = ?
+          WHERE adapter = ? AND channel_id = ? AND status = 'open'
+            AND question_message_ts IS NULL AND instr(?, question_id) > 0",
+    )
+    .bind(message)
+    .bind(adapter.as_str())
+    .bind(channel_id)
+    .bind(reply)
+    .execute(pool)
+    .await
+    {
+        tracing::warn!(%error, "the message of a question was not remembered");
+    }
+}
+
+/// Whether a reply to `reference`, or a message in that thread, replies to `question_id` or to a
+/// question whose answer led to it.
+#[cfg(feature = "hub-slack")]
+pub(crate) async fn replies_to(
+    pool: &SqlitePool,
+    question_id: &str,
+    reference: &str,
+) -> Result<bool, AdmissionError> {
+    Ok(sqlx::query_scalar(
+        "WITH RECURSIVE chain(id) AS (
+             SELECT ?1
+              UNION
+             SELECT json_extract(q.draft_json, '$.follows') FROM supervisor_questions q
+               JOIN chain ON q.question_id = chain.id)
+         SELECT EXISTS(SELECT 1 FROM supervisor_questions
+          WHERE question_id IN (SELECT id FROM chain)
+            AND (question_message_ts = ?2 OR thread_id = ?2))",
+    )
+    .bind(question_id)
+    .bind(reference)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Marks `question_id` answered by `actor`'s message with `option_id`; `false` when it is not open
+/// or has no such option.
+async fn mark_answered(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+    question_id: &str,
+    option_id: &str,
+) -> Result<bool, AdmissionError> {
+    let changed = sqlx::query(
+        "UPDATE supervisor_questions
+            SET status = 'answered', answered_at = ?, answered_by = ?, answered_body = ?,
+                answered_option = ?
+          WHERE question_id = ? AND owner_principal = ? AND status = 'open'
+            AND EXISTS (SELECT 1 FROM json_each(options_json) option
+                         WHERE json_extract(option.value, '$.id') = ?)",
+    )
+    .bind(chrono::Utc::now().to_rfc3339())
+    .bind(source_of(actor))
+    .bind(&actor.source_body)
+    .bind(option_id)
+    .bind(question_id)
+    .bind(&actor.principal)
+    .bind(option_id)
+    .execute(pool)
+    .await?;
+    if changed.rows_affected() != 1 {
+        return Ok(false);
+    }
+    // An answered question no longer keeps the lead awake.
+    crate::meta::mhc_supervisor::poke_installed_lead();
+    Ok(true)
+}
+
+/// Marks the project question `question_id` answered when `actor`'s message named `project_id` in
+/// other words than the options (`the ferryx one`), also a project the question did not offer: the
+/// submit of that message is its work now, so no later number starts it again. Returns the
+/// question unless it is no longer open.
+pub(crate) async fn answer_in_words(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+    question_id: &str,
+    project_id: &str,
+) -> Result<Option<String>, AdmissionError> {
+    sqlx::query(
+        "UPDATE supervisor_questions
+            SET options_json = json_insert(options_json, '$[#]', json_object(
+                    'id', ?1, 'name', COALESCE(
+                        (SELECT name FROM supervisor_projects WHERE project_id = ?1), ?1)))
+          WHERE question_id = ?2 AND owner_principal = ?3 AND status = 'open'
+            AND NOT EXISTS (SELECT 1 FROM json_each(options_json) option
+                             WHERE json_extract(option.value, '$.id') = ?1)",
+    )
+    .bind(project_id)
+    .bind(question_id)
+    .bind(&actor.principal)
+    .execute(pool)
+    .await?;
+    let marked = mark_answered(pool, actor, question_id, project_id).await?;
+    Ok(marked.then(|| question_id.to_owned()))
 }
 
 /// Opens every question again that an older build marked answered in a turn cut off before its
@@ -602,7 +1071,7 @@ pub async fn answer_question(
     let Some((status, draft_json, options_json, recommended, by, body, option)) = row else {
         return Ok(None);
     };
-    let source = answer_source(actor);
+    let source = source_of(actor);
     let taken = match status.as_str() {
         "open" => None,
         "answered"
@@ -617,16 +1086,8 @@ pub async fn answer_question(
         .map_err(|error| AdmissionError::Store(SupervisorError::Invalid(error.to_string())))?;
     let options: Vec<QuestionOption> = serde_json::from_str(&options_json)
         .map_err(|error| AdmissionError::Store(SupervisorError::Invalid(error.to_string())))?;
-    // The owner is told to answer with the question id and an option, so the id (or a prefix of
-    // it of at least 8 characters) is not part of the answer.
-    let answer = answer_text
-        .split_whitespace()
-        .filter(|token| {
-            !(token.len() >= 8 && question_id.starts_with(token.trim_end_matches([':', ','])))
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    let answer = answer.trim();
+    let answer = self::answer_text(question_id, answer_text);
+    let answer = answer.as_str();
     let selected = match &taken {
         Some(taken) => options
             .iter()
@@ -643,26 +1104,8 @@ pub async fn answer_question(
     } else {
         selected.id.clone()
     };
-    if taken.is_none() {
-        let changed = sqlx::query(
-            "UPDATE supervisor_questions
-                SET status = 'answered', answered_at = ?, answered_by = ?, answered_body = ?,
-                    answered_option = ?
-              WHERE question_id = ? AND owner_principal = ? AND status = 'open'",
-        )
-        .bind(chrono::Utc::now().to_rfc3339())
-        .bind(source)
-        .bind(&actor.source_body)
-        .bind(&selected.id)
-        .bind(question_id)
-        .bind(&actor.principal)
-        .execute(pool)
-        .await?;
-        if changed.rows_affected() != 1 {
-            return Ok(None);
-        }
-        // An answered question no longer keeps the lead awake.
-        crate::meta::mhc_supervisor::poke_installed_lead();
+    if taken.is_none() && !mark_answered(pool, actor, question_id, &selected.id).await? {
+        return Ok(None);
     }
     Ok(Some(Answered {
         draft,
@@ -671,22 +1114,66 @@ pub async fn answer_question(
     }))
 }
 
+/// The question ids `text` names.
+fn question_ids(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_ascii_hexdigit() || c == '-'))
+        .filter(|word| word.len() == 36 && uuid::Uuid::parse_str(word).is_ok())
+}
+
+/// The answer in `text`. The owner is told to answer with the question id and an option, so an id
+/// (or a prefix of `question_id` of at least 8 characters) is not part of it.
+fn answer_text(question_id: &str, text: &str) -> String {
+    let mut answer = text.to_owned();
+    for id in question_ids(text) {
+        answer = answer.replace(id, " ");
+    }
+    let answer = answer
+        .split_whitespace()
+        .filter(|token| {
+            !(token.len() >= 8 && question_id.starts_with(token.trim_end_matches([':', ','])))
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    answer
+        .trim_start_matches([':', '-', ',', ' '])
+        .trim()
+        .to_owned()
+}
+
+/// The option `answer` is just the number, id or name of.
+fn exact_option<'a>(options: &'a [QuestionOption], answer: &str) -> Option<&'a QuestionOption> {
+    answer
+        .trim_end_matches('.')
+        .parse::<usize>()
+        .ok()
+        .and_then(|number| number.checked_sub(1))
+        .and_then(|index| options.get(index))
+        .or_else(|| options.iter().find(|option| option.id == answer))
+        .or_else(|| {
+            options
+                .iter()
+                .find(|option| option.name.eq_ignore_ascii_case(answer))
+        })
+}
+
+/// The only option whose name `answer` is a typo of (`feryx` for `ferryx`); several pick none.
+fn typo_option<'a>(options: &'a [QuestionOption], answer: &str) -> Option<&'a QuestionOption> {
+    let mut close = options
+        .iter()
+        .filter(|option| names_closely(answer, &option.name));
+    match (close.next(), close.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    }
+}
+
 /// The option `answer` picks, and whether it named it with a typo.
 fn pick_option<'a>(
     options: &'a [QuestionOption],
     recommended: Option<i64>,
     answer: &str,
 ) -> Option<(&'a QuestionOption, bool)> {
-    let selected = answer
-        .parse::<usize>()
-        .ok()
-        .and_then(|number| number.checked_sub(1))
-        .and_then(|index| options.get(index))
-        .or_else(|| {
-            options
-                .iter()
-                .find(|option| option.name.eq_ignore_ascii_case(answer))
-        })
+    let selected = exact_option(options, answer)
         .or_else(|| {
             answer
                 .split_whitespace()
@@ -707,12 +1194,5 @@ fn pick_option<'a>(
     if let Some(selected) = selected {
         return Some((selected, false));
     }
-    // A typo of exactly one option's name (`feryx` for `ferryx`); several are refused.
-    let mut close = options
-        .iter()
-        .filter(|option| names_closely(answer, &option.name));
-    match (close.next(), close.next()) {
-        (Some(only), None) => Some((only, true)),
-        _ => None,
-    }
+    typo_option(options, answer).map(|option| (option, true))
 }

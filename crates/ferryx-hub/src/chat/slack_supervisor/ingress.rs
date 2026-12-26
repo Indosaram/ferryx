@@ -1,6 +1,7 @@
 use super::*;
 use crate::chat::slack_turn::{reply_session, say};
 use crate::supervisor::obligations::{self, OpenRequest, OwnerRequest, Resume, TurnEnd};
+use crate::supervisor::questions;
 
 /// Swaps the read receipt of the owner's message for how its turn ended.
 async fn close_receipt(channel: &str, ts: &str, done: &str) {
@@ -310,6 +311,12 @@ pub async fn try_handle(
         admitted.reply_thread.as_deref(),
     )
     .await;
+    if failure.is_some() {
+        // The turn's questions are taken back with it, so its notice shows none to answer.
+        record
+            .outcomes
+            .retain(|outcome| !matches!(outcome, SubmitOutcome::NeedsChoice { .. }));
+    }
     let text = render_reply(&model, &record);
     if text.trim().is_empty() {
         if chose_silence {
@@ -339,7 +346,8 @@ pub async fn try_handle(
         .and_then(|posted| posted.ts)
         .filter(|_| failure.is_none())
     {
-        remember_question(pool, &routed, &ts).await;
+        let channel = &admitted.channel;
+        questions::remember_message(pool, ChannelProvider::Slack, channel, &text, &ts).await;
     }
     if let Err(error) = super::transcript::record(pool, &storage_key, "assistant", &text).await {
         tracing::warn!(%error, "supervisor slack reply was not stored");
@@ -358,26 +366,6 @@ pub async fn try_handle(
     super::slack_turn::react(&admitted.channel, &admitted.message_ts, done, true).await;
     continue_open_requests(pool, admitted, &routed, conversation).await;
     Some(text)
-}
-
-/// Remembers the message that carried the newest open question of this conversation, so the
-/// owner's reply to it answers the question.
-async fn remember_question(pool: &SqlitePool, routed: &Routed, ts: &str) {
-    if let Err(error) = sqlx::query(
-        "UPDATE supervisor_questions SET question_message_ts = ? WHERE question_id = (
-            SELECT question_id FROM supervisor_questions
-             WHERE owner_principal = ? AND adapter = 'slack' AND conversation_id = ?
-               AND status = 'open' AND question_message_ts IS NULL
-             ORDER BY created_at DESC LIMIT 1)",
-    )
-    .bind(ts)
-    .bind(&routed.principal)
-    .bind(routed.scope.key())
-    .execute(pool)
-    .await
-    {
-        tracing::warn!(%error, "supervisor question message reference was not stored");
-    }
 }
 
 /// Acknowledges the owner's message and opens its request, which can run its turn again.

@@ -288,6 +288,7 @@ async fn resumable(pool: &SqlitePool, source: &str) -> OpenRequest {
         message_id: 1,
         text: "빌드 고쳐줘".into(),
         owner_authored: true,
+        reply_to: None,
         bot: String::new(),
     });
     open_owner_request(
@@ -550,6 +551,8 @@ async fn an_answer_left_without_work_is_open_again_when_its_message_ends() {
             channel_id: app_work::APP_CHANNEL.into(),
             thread_id: String::new(),
             missing: "host".into(),
+            asked_by: None,
+            follows: None,
         };
         let (question_id, _) = questions::ask(&pool, &draft, &options).await.unwrap();
         // The phone sends through the same app channel.
@@ -567,6 +570,7 @@ async fn an_answer_left_without_work_is_open_again_when_its_message_ends() {
                     message_id: 1,
                     text: "other".into(),
                     owner_authored: true,
+                    reply_to: None,
                     bot: String::new(),
                 })),
             },

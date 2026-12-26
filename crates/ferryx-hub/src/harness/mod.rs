@@ -1080,6 +1080,15 @@ pub async fn execute_turn_with_control(
                         generation_cancel,
                     )
                     .await;
+                // What the hub did with the message after the model's words is part of the reply.
+                let mhc_result = mhc_result.map(|outcome| match outcome {
+                    crate::meta::mhc_supervisor::MhcStreamOutcome::Completed(reply) => {
+                        crate::meta::mhc_supervisor::MhcStreamOutcome::Completed(
+                            guard.with_unseen(reply),
+                        )
+                    }
+                    cancelled => cancelled,
+                });
                 drop(guard);
                 let tool_calls = recorded_tools
                     .lock()

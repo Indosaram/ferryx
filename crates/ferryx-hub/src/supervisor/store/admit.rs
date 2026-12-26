@@ -333,8 +333,10 @@ pub async fn admit_request_bound(
         crate::supervisor::questions::require_answered_by(
             &mut tx,
             question_id,
-            request.source_adapter,
-            &request.source_message_id,
+            &crate::supervisor::questions::source_id(
+                request.source_adapter,
+                &request.source_message_id,
+            ),
         )
         .await?;
     }
