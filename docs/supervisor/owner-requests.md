@@ -38,12 +38,16 @@ by that id, and a question records the message that answered it (`answered_by`, 
 `answered_option`; migration 0946), so a run cut off between the two takes the same answer again.
 Any other message's answer to that question is refused as stale. When no tool call of the turn
 finishes the answer, the hub does at the end of the turn (`WorkToolHandler::finish_turn`). A
-question whose answer still became no work when its message is settled for good is open again.
+question whose answer still became no work when its message is settled for good is open again. So
+is one a supervisor chat turn answered, when that turn ends: a chat turn never runs again. An
+answer whose turn sent the owner's words to a running goal (`correct`) supersedes the question.
 An older build recorded no source, so `resume_forever` opens again, before it claims anything, a
 question such a build marked answered in a turn cut off before its goal.
 
 A source id must name one message for good. Telegram numbers a chat's messages per bot, so every
-stored Telegram message id carries the bot's user id.
+stored Telegram message id carries the bot's user id. An older build stored the number alone; its
+notices still take a reply when the message replied to is the bot's own and has the notice's text
+and delivery time.
 
 ## Delivery
 
