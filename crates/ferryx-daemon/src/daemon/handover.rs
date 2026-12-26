@@ -627,7 +627,7 @@ mod live_count_tests {
     }
 }
 
-pub(crate) struct RetirementGuard {
+pub struct RetirementGuard {
     manager: Arc<HandoverManager>,
     terminals: Arc<TerminalService>,
 }

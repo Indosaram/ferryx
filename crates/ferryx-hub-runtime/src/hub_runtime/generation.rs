@@ -12,7 +12,8 @@ pub fn takeover_wait() -> std::time::Duration {
     feature = "hub-slack",
     feature = "hub-discord",
     feature = "hub-telegram",
-    test
+    test,
+    feature = "test-support"
 ))]
 pub fn spawn_after_takeover<F>(future: F) -> tokio::task::JoinHandle<F::Output>
 where

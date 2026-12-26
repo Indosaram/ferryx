@@ -1848,7 +1848,7 @@ pub mod tests {
             "{announced:?}"
         );
         let sent: Vec<_> = std::iter::from_fn(|| desktop.try_recv().ok())
-            .filter(|(event, _)| event == super::holder_events::SUPERVISOR_PANEL_EVENT)
+            .filter(|(event, _)| event == crate::hub_runtime::holder_events::SUPERVISOR_PANEL_EVENT)
             .collect();
         assert!(
             sent.is_empty(),

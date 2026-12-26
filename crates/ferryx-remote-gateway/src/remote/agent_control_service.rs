@@ -4269,8 +4269,8 @@ async fn control_fenced(
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct FenceBody {
-    account: String,
-    fence: u64,
+    pub account: String,
+    pub fence: u64,
     /// The bot whose lease raised the fence; absent = `default` (an older holder).
     #[serde(
         default,
@@ -4520,17 +4520,17 @@ pub struct WaitQuery {
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendBody {
-    text: String,
+    pub text: String,
     #[serde(default)]
-    request_id: Option<String>,
+    pub request_id: Option<String>,
     /// Present on a delivery: send, then wait up to this long for this request's turn start.
     #[serde(default)]
-    observe_ms: Option<u64>,
+    pub observe_ms: Option<u64>,
     /// A supervisor's lease fence and its account; absent on a person's send.
     #[serde(default)]
-    supervisor_fence: Option<u64>,
+    pub supervisor_fence: Option<u64>,
     #[serde(default)]
-    supervisor_account: Option<String>,
+    pub supervisor_account: Option<String>,
     /// The bot whose lease issued the fence; absent = `default`.
     #[serde(
         default,
@@ -5213,16 +5213,16 @@ pub async fn http_session_ref_stop(
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct DecisionAnswerBody {
-    prompt_id: String,
-    screen_revision: String,
-    option_index: u32,
+    pub prompt_id: String,
+    pub screen_revision: String,
+    pub option_index: u32,
     #[serde(default)]
-    request_id: Option<String>,
+    pub request_id: Option<String>,
     #[serde(
         default,
         deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
     )]
-    supervisor_id: Option<String>,
+    pub supervisor_id: Option<String>,
 }
 
 /// The agent-control answer an owner's decision tap becomes: exactly one option, no gate.

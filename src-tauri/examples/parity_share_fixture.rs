@@ -172,7 +172,7 @@ mod unix_fixture {
         receipt: Arc<Mutex<PtyReceipt>>,
         session_closed: Arc<std::sync::atomic::AtomicBool>,
         pty: Arc<ferryx_lib::terminal::PtySession>,
-        terminal: Arc<ferryx_lib::terminal::TerminalService>,
+        terminal: Arc<ferryx_terminal_runtime::service::TerminalService>,
         gateway_address: SocketAddr,
         host_write_bytes: Arc<std::sync::atomic::AtomicU64>,
     }
