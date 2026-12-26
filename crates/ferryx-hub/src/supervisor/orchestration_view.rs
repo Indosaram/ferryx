@@ -864,9 +864,14 @@ mod tests {
                 .is_err());
         }
         for id in ["a", shipped] {
-            apply(&pool, &SupervisorRuntime::new(), set(id, Some(program)), &harnesses)
-                .await
-                .unwrap();
+            apply(
+                &pool,
+                &SupervisorRuntime::new(),
+                set(id, Some(program)),
+                &harnesses,
+            )
+            .await
+            .unwrap();
         }
         let answer = view(&pool, Ok(harnesses.to_vec())).await.unwrap();
         assert_eq!(
@@ -1007,9 +1012,13 @@ mod tests {
             .await
             .unwrap();
         woken(&rt).await;
-        owner_change(&pool, &rt, json!({"op": "setBacklogPaused", "paused": true}))
-            .await
-            .unwrap();
+        owner_change(
+            &pool,
+            &rt,
+            json!({"op": "setBacklogPaused", "paused": true}),
+        )
+        .await
+        .unwrap();
 
         let answer = view(&pool, Ok(Vec::new())).await.unwrap();
         let shown = &answer["backlog"];
@@ -1031,9 +1040,13 @@ mod tests {
         assert_eq!(shown["settings"], json!({"maxOpen": 4, "paused": true}));
         assert!(shown["blockedReason"].is_string());
 
-        owner_change(&pool, &rt, json!({"op": "setBacklogPaused", "paused": false}))
-            .await
-            .unwrap();
+        owner_change(
+            &pool,
+            &rt,
+            json!({"op": "setBacklogPaused", "paused": false}),
+        )
+        .await
+        .unwrap();
         woken(&rt).await;
         let answer = view(&pool, Ok(Vec::new())).await.unwrap();
         assert_eq!(answer["backlog"]["blockedReason"], Value::Null);
@@ -1077,9 +1090,13 @@ mod tests {
             .unwrap()
             .goal_id
             .unwrap();
-        owner_change(&pool, &rt, json!({"op": "cancelBacklogItem", "itemId": item}))
-            .await
-            .unwrap();
+        owner_change(
+            &pool,
+            &rt,
+            json!({"op": "cancelBacklogItem", "itemId": item}),
+        )
+        .await
+        .unwrap();
         woken(&rt).await;
 
         let cancelled = backlog::get(&pool, &item).await.unwrap().unwrap();
@@ -1101,9 +1118,13 @@ mod tests {
         let rt = SupervisorRuntime::new();
         let open = queued(&pool, &project, "open").await;
         let closed = queued(&pool, &project, "closed").await;
-        owner_change(&pool, &rt, json!({"op": "cancelBacklogItem", "itemId": closed}))
-            .await
-            .unwrap();
+        owner_change(
+            &pool,
+            &rt,
+            json!({"op": "cancelBacklogItem", "itemId": closed}),
+        )
+        .await
+        .unwrap();
         let asking = queued(&pool, &project, "asking").await;
         sqlx::query("UPDATE supervisor_backlog SET state = 'question' WHERE item_id = ?")
             .bind(&asking)
@@ -1126,9 +1147,7 @@ mod tests {
             ]);
         }
         for value in refused {
-            let error = owner_change(&pool, &rt, value.clone())
-                .await
-                .unwrap_err();
+            let error = owner_change(&pool, &rt, value.clone()).await.unwrap_err();
             assert!(
                 matches!(&error, HubError::Config(reason) if !reason.is_empty()),
                 "{value}: {error}"

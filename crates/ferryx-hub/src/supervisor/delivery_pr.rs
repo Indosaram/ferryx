@@ -168,7 +168,9 @@ async fn run_cmd(program: &str, worktree: &Path, args: &[String]) -> Result<CmdO
                 CMD_TIMEOUT.as_secs()
             )))
         })?
-        .map_err(|error| HubError::message(redact(&format!("{program} could not start: {error}"))))?;
+        .map_err(|error| {
+            HubError::message(redact(&format!("{program} could not start: {error}")))
+        })?;
 
     let stderr: String = redact(&String::from_utf8_lossy(&output.stderr))
         .chars()
@@ -357,11 +359,7 @@ fn parse_pr_value(v: &Value) -> Result<PrInfo> {
 ///
 /// `gh pr checks` exits non-zero for pending (exit 8) or failed (exit 1) checks while still
 /// printing JSON to stdout, and prints its own message when there are no checks.
-pub async fn check_pr_checks(
-    gh_program: &str,
-    worktree: &Path,
-    selector: &str,
-) -> ChecksVerdict {
+pub async fn check_pr_checks(gh_program: &str, worktree: &Path, selector: &str) -> ChecksVerdict {
     let args = [
         "pr".to_owned(),
         "checks".to_owned(),
@@ -713,7 +711,10 @@ mod tests {
             parse_checks_output(b"", "no checks reported on the 'feat' branch", false),
             ChecksVerdict::NoChecks
         );
-        assert_eq!(parse_checks_output(b"[]", "", true), ChecksVerdict::NoChecks);
+        assert_eq!(
+            parse_checks_output(b"[]", "", true),
+            ChecksVerdict::NoChecks
+        );
         assert_eq!(
             parse_checks_output(br#"[{"name":"lint","bucket":"skipping"}]"#, "", true),
             ChecksVerdict::AllSkipped
@@ -860,7 +861,14 @@ mod tests {
         blocked.merge_state_status = "BLOCKED".to_owned();
         blocked.review_decision = None;
         assert!(matches!(
-            evaluate_pr_status(blocked, ChecksVerdict::Green, "abc123", Some(&obs), None, t2),
+            evaluate_pr_status(
+                blocked,
+                ChecksVerdict::Green,
+                "abc123",
+                Some(&obs),
+                None,
+                t2
+            ),
             PrStatus::Blocked { .. }
         ));
 

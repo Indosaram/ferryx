@@ -146,9 +146,7 @@ fn parse(text: &str) -> Option<Command> {
             let marker = if korean { "프로젝트" } else { "for" };
             let project = match rest {
                 [] => None,
-                [first, name @ ..] if *first == marker && !name.is_empty() => {
-                    Some(name.join(" "))
-                }
+                [first, name @ ..] if *first == marker && !name.is_empty() => Some(name.join(" ")),
                 _ => return None,
             };
             Some(Command::DeliveryMode { mode, project })
@@ -354,7 +352,11 @@ async fn backlog_status(pool: &SqlitePool) -> Result<String> {
             &format!(
                 "백로그가 비어 있습니다 (최대 동시 {}, {}).",
                 settings.max_open,
-                if settings.paused { "일시정지" } else { "활성" }
+                if settings.paused {
+                    "일시정지"
+                } else {
+                    "활성"
+                }
             ),
             &format!(
                 "Backlog is empty (max open {}, {}).",
@@ -379,7 +381,13 @@ async fn backlog_status(pool: &SqlitePool) -> Result<String> {
                 super::backlog::State::Done => crate::locale::text("완료", "done"),
                 super::backlog::State::Cancelled => crate::locale::text("취소됨", "cancelled"),
             };
-            let mut line = format!("{}. [p{}] {} ({})", idx + 1, item.priority, item.title, state);
+            let mut line = format!(
+                "{}. [p{}] {} ({})",
+                idx + 1,
+                item.priority,
+                item.title,
+                state
+            );
             if item.state == super::backlog::State::Question {
                 if let Some(reason) = &item.reason {
                     line.push_str(&format!(" - {reason}"));
@@ -395,7 +403,11 @@ async fn backlog_status(pool: &SqlitePool) -> Result<String> {
                 "백로그 {}건 (최대 동시 {}, {}):",
                 items.len(),
                 settings.max_open,
-                if settings.paused { "일시정지" } else { "활성" }
+                if settings.paused {
+                    "일시정지"
+                } else {
+                    "활성"
+                }
             ),
             &format!(
                 "Backlog: {} item(s) (max open {}, {}):",
@@ -469,7 +481,9 @@ async fn delivery_mode(
     }
     let how = delivery_report::mode_words(goal_delivery::mode_for(pool, &id).await?);
     let korean = project.as_deref().unwrap_or("모든 프로젝트 기본값");
-    let english = project.as_deref().unwrap_or("the default for every project");
+    let english = project
+        .as_deref()
+        .unwrap_or("the default for every project");
     Ok(crate::locale::text(
         &format!("전달 방식을 저장했습니다. {korean}: {how}. 앞으로의 전달부터 적용합니다."),
         &format!("Delivery saved for {english}: {how}. It applies to later deliveries."),
@@ -666,11 +680,19 @@ mod tests {
         let id = "0f8fad5b-d9cb-469f-a165-70867728950e";
         for (text, mode, project) in [
             ("deliver local", Some(Mode::Local), None),
-            ("Deliver push for my app.", Some(Mode::LocalPush), Some("my app")),
+            (
+                "Deliver push for my app.",
+                Some(Mode::LocalPush),
+                Some("my app"),
+            ),
             ("deliver pr for ferryx", Some(Mode::Pr), Some("ferryx")),
             ("deliver default", None, None),
             ("전달 로컬", Some(Mode::Local), None),
-            ("전달 푸시 프로젝트 ferryx", Some(Mode::LocalPush), Some("ferryx")),
+            (
+                "전달 푸시 프로젝트 ferryx",
+                Some(Mode::LocalPush),
+                Some("ferryx"),
+            ),
             ("전달 pr", Some(Mode::Pr), None),
             ("전달 기본 프로젝트 ferryx", None, Some("ferryx")),
         ] {
@@ -728,7 +750,10 @@ mod tests {
             ids.push(project.project_id);
         }
         assert!(handle(&pool, "deliver pr for ferryx").await.is_some());
-        assert_eq!(goal_delivery::mode_for(&pool, &ids[0]).await.unwrap(), Mode::Pr);
+        assert_eq!(
+            goal_delivery::mode_for(&pool, &ids[0]).await.unwrap(),
+            Mode::Pr
+        );
         assert_eq!(
             goal_delivery::mode_for(&pool, &ids[1]).await.unwrap(),
             Mode::Local

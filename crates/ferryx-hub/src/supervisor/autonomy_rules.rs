@@ -341,7 +341,9 @@ pub fn is_governed(program: &str, argv: &[String]) -> bool {
 
 /// Whether running `program` with `argv` takes [`Action::Merge`].
 pub(super) fn is_merge_action(program: &str, argv: &[String]) -> bool {
-    governed_argv(program, argv).actions.contains(&Action::Merge)
+    governed_argv(program, argv)
+        .actions
+        .contains(&Action::Merge)
 }
 
 /// The action of `git push <args>`, and whether it is simple enough for an `allow` rule: an

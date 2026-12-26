@@ -900,8 +900,13 @@ impl AppWorkTools {
                 priority,
             } => {
                 let actor = turn_actor(turns, &self.channel, &owner, turn).ok_or_else(no_turn)?;
-                let mut work =
-                    submit_from_call(&title, &requirements, &checks, WorkerPreference::Any, &actor)?;
+                let mut work = submit_from_call(
+                    &title,
+                    &requirements,
+                    &checks,
+                    WorkerPreference::Any,
+                    &actor,
+                )?;
                 let hinted = apply_project_hints(
                     &self.pool,
                     &owner,

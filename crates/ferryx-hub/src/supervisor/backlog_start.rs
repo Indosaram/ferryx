@@ -11,8 +11,8 @@ use crate::supervisor::backlog::{self, BacklogItem, GoalEndState};
 use crate::supervisor::receipts::PAIRED_SETTLE_UNOBSERVED;
 use crate::supervisor::system_work::SYSTEM_TURNS;
 use crate::supervisor::{
-    delivery_report, goal_delivery, goal_of, launch_retry_pending, owner_commands, request, RunState,
-    SupervisorError, SupervisorRuntime,
+    delivery_report, goal_delivery, goal_of, launch_retry_pending, owner_commands, request,
+    RunState, SupervisorError, SupervisorRuntime,
 };
 
 /// The cancel detail of a failed goal the starter replaces.
@@ -111,10 +111,7 @@ async fn settle_and_recover(
                     }
                 };
                 let (d_state, d_reason) = match delivery {
-                    Some(record) => (
-                        Some(record.state),
-                        delivery_report::reason_words(&record),
-                    ),
+                    Some(record) => (Some(record.state), delivery_report::reason_words(&record)),
                     None => (None, None),
                 };
                 backlog::settle_from_goal(
@@ -130,7 +127,10 @@ async fn settle_and_recover(
             // The starter's own cancel of a failed goal: the pass that made it stopped before
             // queueing the item again.
             "cancelled" if state_detail.as_deref() == Some(FAILED_GOAL_CANCELLED) => {
-                let reason = item.reason.clone().unwrap_or_else(|| "goal failed".to_owned());
+                let reason = item
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "goal failed".to_owned());
                 backlog::settle_from_goal(pool, goal_id, GoalEndState::Failed { reason }).await
             }
             "cancelled" => {
@@ -363,9 +363,16 @@ mod tests {
             .await
             .unwrap();
         let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
-        request::cancel_goal(&pool, &rt, &goal, goal.revision, FAILED_GOAL_CANCELLED, None)
-            .await
-            .unwrap();
+        request::cancel_goal(
+            &pool,
+            &rt,
+            &goal,
+            goal.revision,
+            FAILED_GOAL_CANCELLED,
+            None,
+        )
+        .await
+        .unwrap();
 
         backlog::set_paused(&pool, true).await.unwrap();
         tick(&pool, &rt).await.unwrap();
@@ -521,7 +528,9 @@ mod tests {
         let q = backlog::get(&pool, &item.item_id).await.unwrap().unwrap();
         assert_eq!(q.state, backlog::State::Question);
 
-        assert!(backlog::answer(&pool, &item.item_id, Some("try again")).await.unwrap());
+        assert!(backlog::answer(&pool, &item.item_id, Some("try again"))
+            .await
+            .unwrap());
         tick(&pool, &rt).await.unwrap();
         let s3 = backlog::get(&pool, &item.item_id).await.unwrap().unwrap();
         assert_eq!(s3.state, backlog::State::Started);
@@ -540,29 +549,48 @@ mod tests {
         backlog::set_paused(&pool, true).await.unwrap();
         tick(&pool, &rt).await.unwrap();
         assert_eq!(
-            backlog::get(&pool, &item.item_id).await.unwrap().unwrap().state,
+            backlog::get(&pool, &item.item_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
             backlog::State::Queued
         );
         backlog::set_paused(&pool, false).await.unwrap();
 
-        sqlx::query("INSERT INTO supervisor_stop(id, stopped_at) VALUES(1, '2026-12-26T00:00:00Z')")
+        sqlx::query(
+            "INSERT INTO supervisor_stop(id, stopped_at) VALUES(1, '2026-12-26T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        tick(&pool, &rt).await.unwrap();
+        assert_eq!(
+            backlog::get(&pool, &item.item_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            backlog::State::Queued
+        );
+        sqlx::query("DELETE FROM supervisor_stop")
             .execute(&pool)
             .await
             .unwrap();
-        tick(&pool, &rt).await.unwrap();
-        assert_eq!(
-            backlog::get(&pool, &item.item_id).await.unwrap().unwrap().state,
-            backlog::State::Queued
-        );
-        sqlx::query("DELETE FROM supervisor_stop").execute(&pool).await.unwrap();
 
         usage_limits::set_limit(&pool, Scope::Day, Some(100))
             .await
             .unwrap();
-        usage_limits::record_usage(&pool, "run-1", 100).await.unwrap();
+        usage_limits::record_usage(&pool, "run-1", 100)
+            .await
+            .unwrap();
         tick(&pool, &rt).await.unwrap();
         assert_eq!(
-            backlog::get(&pool, &item.item_id).await.unwrap().unwrap().state,
+            backlog::get(&pool, &item.item_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
             backlog::State::Queued
         );
     }
@@ -734,13 +762,17 @@ mod tests {
         let item = backlog::add(&pool, &sample_work("ans-body"), 0, Some("m5:c1"))
             .await
             .unwrap();
-        sqlx::query("UPDATE supervisor_backlog SET state = 'question', attempts = 2 WHERE item_id = ?")
-            .bind(&item.item_id)
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE supervisor_backlog SET state = 'question', attempts = 2 WHERE item_id = ?",
+        )
+        .bind(&item.item_id)
+        .execute(&pool)
+        .await
+        .unwrap();
 
-        assert!(backlog::answer(&pool, &item.item_id, Some("use port 8080")).await.unwrap());
+        assert!(backlog::answer(&pool, &item.item_id, Some("use port 8080"))
+            .await
+            .unwrap());
         tick(&pool, &rt).await.unwrap();
         let updated = backlog::get(&pool, &item.item_id).await.unwrap().unwrap();
         assert_eq!(updated.state, backlog::State::Started);
@@ -820,13 +852,17 @@ mod tests {
             .await
             .unwrap();
         backlog::claim(&pool, &item.item_id).await.unwrap().unwrap();
-        assert!(backlog::fail_unadmitted(&pool, &item.item_id, "refused 1").await.unwrap());
+        assert!(backlog::fail_unadmitted(&pool, &item.item_id, "refused 1")
+            .await
+            .unwrap());
         let after1 = backlog::get(&pool, &item.item_id).await.unwrap().unwrap();
         assert_eq!(after1.state, backlog::State::Queued);
         assert_eq!(after1.attempts, 1);
 
         backlog::claim(&pool, &item.item_id).await.unwrap().unwrap();
-        assert!(backlog::fail_unadmitted(&pool, &item.item_id, "refused 2").await.unwrap());
+        assert!(backlog::fail_unadmitted(&pool, &item.item_id, "refused 2")
+            .await
+            .unwrap());
         let after2 = backlog::get(&pool, &item.item_id).await.unwrap().unwrap();
         assert_eq!(after2.state, backlog::State::Question);
         assert_eq!(after2.attempts, 2);

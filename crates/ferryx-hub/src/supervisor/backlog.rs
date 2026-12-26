@@ -13,8 +13,8 @@ use crate::goals::contract;
 use crate::storage::{now_rfc3339, WriteTx};
 use crate::supervisor::usage_limits::{self, Scope};
 use crate::supervisor::{
-    goal_delivery, goal_of, goal_report::plain_reason, owner_commands, request, require_text, SupervisorError,
-    SupervisorRuntime, DEFAULT_TURN_LIMIT, MAX_BODY_CHARS,
+    goal_delivery, goal_of, goal_report::plain_reason, owner_commands, request, require_text,
+    SupervisorError, SupervisorRuntime, DEFAULT_TURN_LIMIT, MAX_BODY_CHARS,
 };
 use ferryx_hub_proto::supervisor::SubmitWork;
 
@@ -215,7 +215,8 @@ pub async fn add(
 
     let mut tx = pool.begin_write().await?;
     if let Some(source_id) = source_message_id {
-        let query = format!("SELECT {SELECT_COLUMNS} FROM supervisor_backlog WHERE source_message_id = ?");
+        let query =
+            format!("SELECT {SELECT_COLUMNS} FROM supervisor_backlog WHERE source_message_id = ?");
         if let Some(existing) = sqlx::query_as::<_, BacklogRow>(&query)
             .bind(source_id)
             .fetch_optional(&mut *tx)
@@ -418,7 +419,10 @@ pub async fn cancel_item_and_goal(
 
 /// Returns why automatic backlog start is currently blocked, or `None` when it may start.
 pub async fn start_block_reason(pool: &SqlitePool) -> Result<Option<String>, SupervisorError> {
-    if owner_commands::is_stopped(pool).await.map_err(storage_error)? {
+    if owner_commands::is_stopped(pool)
+        .await
+        .map_err(storage_error)?
+    {
         return Ok(Some(crate::locale::text(
             "모두 멈춘 상태입니다.",
             "Everything is stopped.",
@@ -470,7 +474,10 @@ pub async fn next(pool: &SqlitePool) -> Result<Option<BacklogItem>, SupervisorEr
 
 /// Atomically claims a `queued` item by raising `start_no` and setting `state = 'started'`
 /// in one conditional write, so two concurrent claims of the same item cannot both succeed.
-pub async fn claim(pool: &SqlitePool, item_id: &str) -> Result<Option<BacklogItem>, SupervisorError> {
+pub async fn claim(
+    pool: &SqlitePool,
+    item_id: &str,
+) -> Result<Option<BacklogItem>, SupervisorError> {
     let now = now_rfc3339();
     let mut tx = pool.begin_write().await?;
     let result = sqlx::query(
@@ -686,11 +693,10 @@ pub async fn count_open_started_goals(pool: &SqlitePool) -> Result<i64, Supervis
 }
 
 pub async fn settings(pool: &SqlitePool) -> Result<BacklogSettings, SupervisorError> {
-    let row: Option<(i64, i64)> = sqlx::query_as(
-        "SELECT max_open, paused FROM supervisor_backlog_settings WHERE id = 1",
-    )
-    .fetch_optional(pool)
-    .await?;
+    let row: Option<(i64, i64)> =
+        sqlx::query_as("SELECT max_open, paused FROM supervisor_backlog_settings WHERE id = 1")
+            .fetch_optional(pool)
+            .await?;
     Ok(match row {
         Some((max_open, paused)) => BacklogSettings {
             max_open,
@@ -757,20 +763,27 @@ mod tests {
         let b = add(&pool, &sample_work("p0-older"), 0, None).await.unwrap();
         let c = add(&pool, &sample_work("p0-newer"), 0, None).await.unwrap();
 
-        sqlx::query("UPDATE supervisor_backlog SET created_at = '2026-12-26T00:00:01Z' WHERE item_id = ?")
-            .bind(&b.item_id)
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("UPDATE supervisor_backlog SET created_at = '2026-12-26T00:00:02Z' WHERE item_id = ?")
-            .bind(&c.item_id)
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE supervisor_backlog SET created_at = '2026-12-26T00:00:01Z' WHERE item_id = ?",
+        )
+        .bind(&b.item_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE supervisor_backlog SET created_at = '2026-12-26T00:00:02Z' WHERE item_id = ?",
+        )
+        .bind(&c.item_id)
+        .execute(&pool)
+        .await
+        .unwrap();
 
         let ordered = list(&pool, false).await.unwrap();
         let ids: Vec<&str> = ordered.iter().map(|item| item.item_id.as_str()).collect();
-        assert_eq!(ids, vec![b.item_id.as_str(), c.item_id.as_str(), a.item_id.as_str()]);
+        assert_eq!(
+            ids,
+            vec![b.item_id.as_str(), c.item_id.as_str(), a.item_id.as_str()]
+        );
         assert_eq!(next(&pool).await.unwrap().unwrap().item_id, b.item_id);
     }
 
@@ -811,17 +824,15 @@ mod tests {
         assert!(claim(&pool, &item.item_id).await.unwrap().is_none());
 
         assert!(set_goal_id(&pool, &item.item_id, "goal-1").await.unwrap());
-        assert!(
-            settle_from_goal(
-                &pool,
-                "goal-1",
-                GoalEndState::Failed {
-                    reason: "first failure".into()
-                }
-            )
-            .await
-            .unwrap()
-        );
+        assert!(settle_from_goal(
+            &pool,
+            "goal-1",
+            GoalEndState::Failed {
+                reason: "first failure".into()
+            }
+        )
+        .await
+        .unwrap());
         let after_first_fail = get(&pool, &item.item_id).await.unwrap().unwrap();
         assert_eq!(after_first_fail.state, State::Queued);
         assert_eq!(after_first_fail.attempts, 1);
@@ -830,17 +841,15 @@ mod tests {
         let claimed_again = claim(&pool, &item.item_id).await.unwrap().unwrap();
         assert_eq!(claimed_again.start_no, 2);
         assert!(set_goal_id(&pool, &item.item_id, "goal-2").await.unwrap());
-        assert!(
-            settle_from_goal(
-                &pool,
-                "goal-2",
-                GoalEndState::Failed {
-                    reason: "second failure".into()
-                }
-            )
-            .await
-            .unwrap()
-        );
+        assert!(settle_from_goal(
+            &pool,
+            "goal-2",
+            GoalEndState::Failed {
+                reason: "second failure".into()
+            }
+        )
+        .await
+        .unwrap());
         let after_second_fail = get(&pool, &item.item_id).await.unwrap().unwrap();
         assert_eq!(after_second_fail.state, State::Question);
         assert_eq!(after_second_fail.attempts, 2);

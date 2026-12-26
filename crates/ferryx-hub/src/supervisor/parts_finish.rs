@@ -855,11 +855,7 @@ impl Finisher {
             .ok_or_else(|| "no other agent harness can review".to_owned()))
     }
 
-    async fn prompt(
-        &self,
-        goal: &SupervisorGoal,
-        range: &str,
-    ) -> Result<String, SupervisorError> {
+    async fn prompt(&self, goal: &SupervisorGoal, range: &str) -> Result<String, SupervisorError> {
         let words: Vec<String> = sqlx::query_scalar(
             "SELECT body FROM supervisor_requests WHERE goal_id = ? ORDER BY id",
         )

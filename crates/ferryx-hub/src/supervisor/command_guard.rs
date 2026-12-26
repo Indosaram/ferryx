@@ -499,7 +499,9 @@ async fn repo_git_dir(cwd: &str, scope: &[String]) -> Result<PathBuf> {
     }
     let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     if path.is_empty() {
-        return Err(HubError::message("git rev-parse --absolute-git-dir was empty"));
+        return Err(HubError::message(
+            "git rev-parse --absolute-git-dir was empty",
+        ));
     }
     Ok(PathBuf::from(path))
 }
@@ -904,7 +906,13 @@ mod tests {
         git_sync(&main_repo, &["commit", "-m", "init"]);
         git_sync(
             &main_repo,
-            &["worktree", "add", "-b", "feature", wt_repo.to_str().unwrap()],
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature",
+                wt_repo.to_str().unwrap(),
+            ],
         );
 
         let goal_id = uuid::Uuid::new_v4().to_string();
@@ -915,7 +923,11 @@ mod tests {
         let main_cwd = main_repo.to_str().unwrap();
 
         for cmd in ["git merge main", "git pull", "git rebase main"] {
-            assert_eq!(verdict_in(&token, cmd, Some(wt_cwd)).await.0, "allow", "{cmd}");
+            assert_eq!(
+                verdict_in(&token, cmd, Some(wt_cwd)).await.0,
+                "allow",
+                "{cmd}"
+            );
         }
 
         for cmd in ["git merge feature", "git pull", "git rebase feature"] {
@@ -928,10 +940,12 @@ mod tests {
         assert_eq!(verdict_in(&token, &cross, Some(wt_cwd)).await.0, "deny");
 
         // Point 1: --git-dir=<main>/.git --work-tree=<wt> still targets main and must be refused.
-        let split_opts = format!(
-            "git --git-dir={main_cwd}/.git --work-tree={wt_cwd} merge feature"
+        let split_opts =
+            format!("git --git-dir={main_cwd}/.git --work-tree={wt_cwd} merge feature");
+        assert_eq!(
+            verdict_in(&token, &split_opts, Some(wt_cwd)).await.0,
+            "deny"
         );
-        assert_eq!(verdict_in(&token, &split_opts, Some(wt_cwd)).await.0, "deny");
 
         let missing = "git -C /nonexistent-guard-dir merge feature";
         assert_eq!(verdict_in(&token, missing, Some(wt_cwd)).await.0, "deny");
@@ -940,7 +954,9 @@ mod tests {
         git_sync(&main_repo, &["checkout", "--detach"]);
         git_sync(&wt_repo, &["checkout", "main"]);
         assert_eq!(
-            verdict_in(&token, "git merge feature", Some(wt_cwd)).await.0,
+            verdict_in(&token, "git merge feature", Some(wt_cwd))
+                .await
+                .0,
             "deny"
         );
 
@@ -948,7 +964,11 @@ mod tests {
         git_sync(&wt_repo, &["checkout", "-b", "develop"]);
         git_sync(
             &wt_repo,
-            &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop"],
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/develop",
+            ],
         );
         for cmd in [
             "git push origin HEAD:develop",
@@ -979,7 +999,9 @@ mod tests {
         let plain_guard = register(pool.clone(), "plain-run-2", main_cwd);
         let plain_token = plain_guard.env().1;
         assert_eq!(
-            verdict_in(&plain_token, "git merge feature", Some(main_cwd)).await.0,
+            verdict_in(&plain_token, "git merge feature", Some(main_cwd))
+                .await
+                .0,
             "allow"
         );
     }

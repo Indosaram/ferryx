@@ -71,7 +71,10 @@ async fn row(split: &Split, goal_id: &str) -> DeliveryRecord {
 }
 
 async fn count(split: &Split, sql: &str) -> i64 {
-    sqlx::query_scalar(sql).fetch_one(&split.pool).await.unwrap()
+    sqlx::query_scalar(sql)
+        .fetch_one(&split.pool)
+        .await
+        .unwrap()
 }
 
 /// Passes until no pass starts another review.
@@ -116,7 +119,10 @@ async fn receipt(split: &Split, head: &str) {
         "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, state,
                 created_at) VALUES(?, ?, 1, 'other', 'succeeded', '2026-12-26T00:00:00Z')",
     )
-    .bind(format!("review:{}:r{}:{head}:1", goal.goal_id, goal.revision))
+    .bind(format!(
+        "review:{}:r{}:{head}:1",
+        goal.goal_id, goal.revision
+    ))
     .bind(&goal.goal_id)
     .execute(&split.pool)
     .await
@@ -210,7 +216,14 @@ async fn two_goals_finish_together_and_the_second_is_checked_and_reviewed_again(
 
 #[tokio::test]
 async fn a_restart_after_every_state_lands_exactly_once() {
-    for state in ["pending", "syncing", "checking", "reviewing", "landing", "landed"] {
+    for state in [
+        "pending",
+        "syncing",
+        "checking",
+        "reviewing",
+        "landing",
+        "landed",
+    ] {
         let (split, _, head) = ready(Mode::Local).await;
         let stored = if state == "landed" { "landing" } else { state };
         set_row(&split, stored, &head).await;
@@ -407,9 +420,7 @@ async fn a_third_failure_needs_the_owner_and_retry_runs_the_checks_again() {
     assert_eq!(row(&split, &second).await.state, State::Delivered);
 
     commit(&first_tree, "wanted.txt", "now\n");
-    assert!(retry(&split.pool, &split.rt, &split.parent)
-        .await
-        .unwrap());
+    assert!(retry(&split.pool, &split.rt, &split.parent).await.unwrap());
     let retried = row(&split, &split.parent).await;
     assert_eq!((retried.repairs, retried.review_round), (0, 2));
     drive(&split, &mut driver(&split, &host), Utc::now()).await;
@@ -549,9 +560,11 @@ async fn the_owner_answers_by_command_and_each_end_is_told_once() {
     assert_eq!(row(&split, &id).await.state, State::Asking);
     assert!(told(&split, "delivery-end:").await.is_empty());
 
-    assert!(owner_commands::handle(&split.pool, &format!("전달 승인 {id}"))
-        .await
-        .is_some());
+    assert!(
+        owner_commands::handle(&split.pool, &format!("전달 승인 {id}"))
+            .await
+            .is_some()
+    );
     assert_eq!(row(&split, &id).await.state, State::Pending);
     let host = Arc::new(PassingReviewer::default());
     drive(&split, &mut driver(&split, &host), Utc::now()).await;
@@ -584,7 +597,11 @@ async fn a_delivery_that_needs_the_owner_says_how_to_retry_without_codes() {
 
     let ends = told(&split, "delivery-end:").await;
     assert_eq!(ends.len(), 1, "{ends:?}");
-    assert!(ends[0].contains(&format!("전달 재시도 {id}")), "{}", ends[0]);
+    assert!(
+        ends[0].contains(&format!("전달 재시도 {id}")),
+        "{}",
+        ends[0]
+    );
     assert!(!ends[0].contains("review_unavailable"), "{}", ends[0]);
 
     let shown = view(&split.pool, Ok(Vec::new())).await.unwrap();
@@ -597,9 +614,12 @@ async fn a_delivery_that_needs_the_owner_says_how_to_retry_without_codes() {
     .await;
     assert!(refused.is_err());
     assert_eq!(row(&split, &id).await.state, State::NeedsOwner);
-    change(&split, serde_json::json!({"op": "retryDelivery", "goalId": id}))
-        .await
-        .unwrap();
+    change(
+        &split,
+        serde_json::json!({"op": "retryDelivery", "goalId": id}),
+    )
+    .await
+    .unwrap();
     assert_eq!(row(&split, &id).await.state, State::Pending);
 }
 
@@ -626,10 +646,16 @@ async fn the_panel_sets_the_mode_for_later_deliveries_and_answers_this_one() {
         serde_json::json!([{"projectId": "", "mode": "pr"}])
     );
     assert_eq!(shown["projects"][0]["deliveryMode"], "pr");
-    assert_eq!(shown["projects"][0]["deliveryModeSet"], serde_json::Value::Null);
+    assert_eq!(
+        shown["projects"][0]["deliveryModeSet"],
+        serde_json::Value::Null
+    );
     let delivery = &shown["deliveries"][0];
     assert_eq!(delivery["goalId"], id.as_str());
-    assert_eq!(delivery["mode"], "local", "a change affects later deliveries");
+    assert_eq!(
+        delivery["mode"], "local",
+        "a change affects later deliveries"
+    );
     assert_eq!(delivery["state"], "asking");
     assert_eq!(delivery["canAnswer"], true);
     assert_eq!(delivery["mergedCommit"], serde_json::Value::Null);
@@ -746,7 +772,10 @@ esac
         assert_eq!(stored.state, State::Delivered);
         assert_eq!(stored.merged_commit, Some(head.clone()));
         let log = std::fs::read_to_string(dir.join("merges")).unwrap();
-        assert!(log.contains("--match-head-commit") && log.contains(&head), "{log}");
+        assert!(
+            log.contains("--match-head-commit") && log.contains(&head),
+            "{log}"
+        );
         assert_eq!(merges(&dir), 1);
     }
 
@@ -842,9 +871,7 @@ esac
         assert_eq!(main_of(&origin), base);
 
         std::fs::remove_file(&hook).unwrap();
-        assert!(retry(&split.pool, &split.rt, &split.parent)
-            .await
-            .unwrap());
+        assert!(retry(&split.pool, &split.rt, &split.parent).await.unwrap());
         drive(&split, &mut driver(&split, &host), Utc::now()).await;
         assert_eq!(row(&split, &split.parent).await.state, State::Delivered);
         assert_eq!(main_of(&origin), head);

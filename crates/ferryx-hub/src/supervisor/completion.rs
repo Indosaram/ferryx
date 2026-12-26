@@ -818,9 +818,7 @@ impl CompletionDriver {
         if !super::parts_finish::reviewable(&self.pool, goal).await? {
             return Ok(None);
         }
-        if super::parts_finish::has_uncommitted_tracked_changes(&self.pool, &goal.lane_key)
-            .await?
-        {
+        if super::parts_finish::has_uncommitted_tracked_changes(&self.pool, &goal.lane_key).await? {
             let sent: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM supervisor_dispatches
                   WHERE goal_id = ? AND instr(instruction, ?) > 0)",

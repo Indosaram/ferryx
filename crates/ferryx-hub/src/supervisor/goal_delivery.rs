@@ -452,9 +452,15 @@ mod tests {
         let goal_id = insert_goal(&pool, "sv-1").await;
 
         let mut conn = pool.acquire().await.unwrap();
-        insert_delivery_in(&mut conn, &goal_id, Mode::Local, Some("abc123"), Some("main"))
-            .await
-            .unwrap();
+        insert_delivery_in(
+            &mut conn,
+            &goal_id,
+            Mode::Local,
+            Some("abc123"),
+            Some("main"),
+        )
+        .await
+        .unwrap();
         drop(conn);
 
         let open = list_open_deliveries(&pool).await.unwrap();
@@ -462,17 +468,21 @@ mod tests {
         assert_eq!(open[0].goal_id, goal_id);
         assert_eq!(open[0].state, State::Pending);
 
-        assert!(!compare_and_set_state(&pool, &goal_id, State::Syncing, State::Checking, None)
-            .await
-            .unwrap());
+        assert!(
+            !compare_and_set_state(&pool, &goal_id, State::Syncing, State::Checking, None)
+                .await
+                .unwrap()
+        );
         assert_eq!(
             get_delivery(&pool, &goal_id).await.unwrap().unwrap().state,
             State::Pending
         );
 
-        assert!(compare_and_set_state(&pool, &goal_id, State::Pending, State::Delivered, None)
-            .await
-            .unwrap());
+        assert!(
+            compare_and_set_state(&pool, &goal_id, State::Pending, State::Delivered, None)
+                .await
+                .unwrap()
+        );
         assert!(list_open_deliveries(&pool).await.unwrap().is_empty());
     }
 }

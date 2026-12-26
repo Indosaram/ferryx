@@ -21,13 +21,24 @@ const TERMINATE_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SyncOutcome {
-    UpToDate { head: String },
-    Merged { head: String },
+    UpToDate {
+        head: String,
+    },
+    Merged {
+        head: String,
+    },
     /// `MERGE_HEAD` is present. When `files` is empty, the conflict was resolved in the index
     /// but the merge has not been committed yet.
-    Conflict { files: Vec<String> },
-    Offline { head: String, merged: bool },
-    ForeignBase { commits: Vec<String> },
+    Conflict {
+        files: Vec<String>,
+    },
+    Offline {
+        head: String,
+        merged: bool,
+    },
+    ForeignBase {
+        commits: Vec<String>,
+    },
     NoTarget,
     NoOrigin,
 }
@@ -276,10 +287,9 @@ pub(super) async fn sync(
     let has_local = ref_exists(worktree, &local_ref).await?;
     let has_remote = ref_exists(worktree, &remote_ref).await?;
 
-    let base_ok = (mode != Mode::Pr
-        && has_local
-        && is_ancestor(worktree, start_commit, &local_ref).await?)
-        || (has_remote && is_ancestor(worktree, start_commit, &remote_ref).await?);
+    let base_ok =
+        (mode != Mode::Pr && has_local && is_ancestor(worktree, start_commit, &local_ref).await?)
+            || (has_remote && is_ancestor(worktree, start_commit, &remote_ref).await?);
 
     if !base_ok {
         let compare_ref = if mode == Mode::Pr || !has_local {
@@ -478,9 +488,7 @@ pub(super) async fn land_local(repo: &Path, head: &str, target: &str) -> Result<
         for c in &changed {
             let dirty_hit = dirty.iter().any(|d| paths_overlap(d, c));
             let ignored_on_disk = !tracked.contains(c)
-                && tokio::fs::try_exists(wt_path.join(c))
-                    .await
-                    .unwrap_or(true);
+                && tokio::fs::try_exists(wt_path.join(c)).await.unwrap_or(true);
             if dirty_hit || ignored_on_disk {
                 overlaps.push(c.clone());
             }

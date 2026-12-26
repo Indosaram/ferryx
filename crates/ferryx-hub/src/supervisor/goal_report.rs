@@ -286,10 +286,8 @@ fn body_of(facts: &Facts<'_>) -> String {
     let text = match &facts.delivery {
         Some(delivery) => {
             let status = delivery_report::status_line(delivery);
-            let line = crate::locale::text(
-                &format!("전달: {status}"),
-                &format!("Delivery: {status}"),
-            );
+            let line =
+                crate::locale::text(&format!("전달: {status}"), &format!("Delivery: {status}"));
             format!("{text}\n{line}")
         }
         None => text,
@@ -526,9 +524,7 @@ pub async fn report_settled(
         .collect();
     let change = (!change.is_empty()).then(|| change.join("; "));
     if goal.run_state == RunState::Completed
-        && super::plan_parts::parent_of(pool, goal_id)
-            .await?
-            .is_none()
+        && super::plan_parts::parent_of(pool, goal_id).await?.is_none()
     {
         let reviewed: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM supervisor_goal_runs

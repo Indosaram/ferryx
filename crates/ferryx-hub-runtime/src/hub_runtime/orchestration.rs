@@ -192,10 +192,7 @@ mod tests {
                 "retryDelivery",
                 "answerDelivery",
             ] {
-                assert_eq!(
-                    admit(&caller, &envelope(op)).unwrap_err().code,
-                    "FORBIDDEN"
-                );
+                assert_eq!(admit(&caller, &envelope(op)).unwrap_err().code, "FORBIDDEN");
             }
         }
         let phone = SupervisorCaller::Remote {

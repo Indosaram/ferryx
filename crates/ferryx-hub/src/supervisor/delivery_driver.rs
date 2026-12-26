@@ -304,8 +304,7 @@ impl Driver {
         runtime: Arc<SupervisorRuntime>,
         host: Option<Arc<dyn AgentHost>>,
     ) -> Self {
-        let finisher =
-            host.map(|host| Finisher::new(pool.clone(), Arc::clone(&runtime), host));
+        let finisher = host.map(|host| Finisher::new(pool.clone(), Arc::clone(&runtime), host));
         Self {
             pool,
             runtime,
@@ -414,9 +413,7 @@ impl Driver {
             }
             let stepped = self.step(&row, now).await;
             if let Err(error) = stepped {
-                let failed = self
-                    .transient(&row, "error", &error.to_string(), now)
-                    .await;
+                let failed = self.transient(&row, "error", &error.to_string(), now).await;
                 if let Err(error) = failed {
                     tracing::warn!(%error, goal = %row.goal_id, "a delivery error was not stored");
                 }
@@ -549,8 +546,12 @@ impl Driver {
         if let Err(error) = super::goal_report::report_line(&self.pool, id, &key, &line).await {
             tracing::warn!(%error, goal = %id, "the delivery question was not posted");
         }
-        self.move_to(row, State::Asking, Some((code, "waiting for the owner's answer")))
-            .await
+        self.move_to(
+            row,
+            State::Asking,
+            Some((code, "waiting for the owner's answer")),
+        )
+        .await
     }
 
     async fn title_of(&self, goal: &SupervisorGoal) -> Result<String, SupervisorError> {
@@ -611,9 +612,8 @@ impl Driver {
             .fetch_optional(&self.pool)
             .await?
             .unwrap_or_default();
-            let reason = format!(
-                "pushing or opening a PR is denied by the owner's rules; branch {branch}"
-            );
+            let reason =
+                format!("pushing or opening a PR is denied by the owner's rules; branch {branch}");
             self.move_to(row, State::Declined, Some(("permission_denied", &reason)))
                 .await?;
             return Ok(false);
@@ -763,9 +763,7 @@ impl Driver {
             let (checks, unverifiable) = settlement::contract_checks(&self.pool, &goal.lane_key)
                 .await
                 .map_err(storage)?
-                .unwrap_or_else(|| {
-                    (Vec::new(), vec!["the goal has no contract".to_owned()])
-                });
+                .unwrap_or_else(|| (Vec::new(), vec!["the goal has no contract".to_owned()]));
             if !unverifiable.is_empty() {
                 return self
                     .needs_owner(row, "unverifiable_check", &unverifiable.join("; "))
@@ -836,9 +834,7 @@ impl Driver {
                 );
                 self.repair(row, "review_defects", &body).await
             }
-            Review::Unavailable(why) => {
-                self.needs_owner(row, "review_unavailable", &why).await
-            }
+            Review::Unavailable(why) => self.needs_owner(row, "review_unavailable", &why).await,
         }
     }
 
@@ -915,7 +911,9 @@ impl Driver {
                     return self.needs_owner(row, "overlap", &reason).await;
                 }
                 LandOutcome::Moved => {
-                    return self.moved(row, "moved_limit", "the target branch moved").await;
+                    return self
+                        .moved(row, "moved_limit", "the target branch moved")
+                        .await;
                 }
                 LandOutcome::Busy => {
                     return self
@@ -990,7 +988,9 @@ impl Driver {
         {
             PushOutcome::Pushed => {}
             PushOutcome::Moved => {
-                return self.moved(row, "moved_limit", "the remote branch moved").await;
+                return self
+                    .moved(row, "moved_limit", "the remote branch moved")
+                    .await;
             }
             PushOutcome::Rejected { reason } => {
                 return if origin_reachable(tree).await {
@@ -1272,7 +1272,10 @@ impl Driver {
             {
                 let reason = format!(
                     "the repair goal failed: {}",
-                    repair.state_detail.as_deref().unwrap_or("no reason recorded")
+                    repair
+                        .state_detail
+                        .as_deref()
+                        .unwrap_or("no reason recorded")
                 );
                 self.needs_owner(row, "repair_failed", &reason).await
             }

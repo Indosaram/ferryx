@@ -23,9 +23,7 @@ use crate::supervisor::completion::{
 };
 use crate::supervisor::goal_report::report_settled;
 use crate::supervisor::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
-use crate::supervisor::parts_finish::{
-    committed_files, integrate, Integration,
-};
+use crate::supervisor::parts_finish::{committed_files, integrate, Integration};
 use crate::supervisor::{
     admit_request_bound, bind_project_host, create_project, ensure_identity, goal_of, AdmitRequest,
     AdmitTerms, ChannelProvider, ExecutionKind, ExecutionTarget, RunState, SupervisorRuntime,
@@ -298,11 +296,7 @@ impl Split {
             .unwrap();
     }
 
-    pub(super) fn driver(
-        &self,
-        answers: &[&str],
-        host: Arc<dyn AgentHost>,
-    ) -> CompletionDriver {
+    pub(super) fn driver(&self, answers: &[&str], host: Arc<dyn AgentHost>) -> CompletionDriver {
         CompletionDriver::new(
             self.pool.clone(),
             Arc::clone(&self.rt),
@@ -384,10 +378,7 @@ async fn successful_parts_do_not_complete_a_parent_whose_whole_check_fails() {
     assert!(host.requests.lock().unwrap().is_empty());
 }
 
-pub(super) async fn verify_after_review(
-    split: &Split,
-    driver: &CompletionDriver,
-) -> Verification {
+pub(super) async fn verify_after_review(split: &Split, driver: &CompletionDriver) -> Verification {
     let mut changes = split.rt.changes().subscribe();
     let pending = driver.verify(&split.parent).await.unwrap();
     assert_eq!(
@@ -561,7 +552,10 @@ async fn unsplit_goal_with_commit_is_reviewed_and_new_commit_blocks_completion()
     let driver = split.driver(&answers, host.clone());
 
     let verified = verify_after_review(&split, &driver).await;
-    assert!(matches!(verified, Verification::Claimed { .. }), "{verified:?}");
+    assert!(
+        matches!(verified, Verification::Claimed { .. }),
+        "{verified:?}"
+    );
     assert_eq!(host.requests.lock().unwrap().len(), 1);
     assert!(
         crate::supervisor::parts_finish::completion_block(&split.pool, &split.parent)
@@ -588,7 +582,10 @@ async fn unsplit_goal_without_commits_starts_no_review() {
     let driver = split.driver(&answers, host.clone());
 
     let verified = driver.verify(&split.parent).await.unwrap();
-    assert!(matches!(verified, Verification::Claimed { .. }), "{verified:?}");
+    assert!(
+        matches!(verified, Verification::Claimed { .. }),
+        "{verified:?}"
+    );
     assert!(host.requests.lock().unwrap().is_empty());
     assert!(
         crate::supervisor::parts_finish::completion_block(&split.pool, &split.parent)

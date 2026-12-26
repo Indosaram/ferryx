@@ -349,8 +349,7 @@ pub(crate) fn parse_work_call(data: &Value) -> Result<WorkToolCall, WorkToolReje
             })
         }
         Some("backlog_update") => {
-            let payload: BacklogUpdatePayload =
-                serde_json::from_value(payload).map_err(invalid)?;
+            let payload: BacklogUpdatePayload = serde_json::from_value(payload).map_err(invalid)?;
             if payload.item_id.trim().is_empty() {
                 return Err(WorkToolRejection::new(
                     "SUPERVISOR_WORK_INVALID",

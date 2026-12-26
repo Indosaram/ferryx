@@ -319,7 +319,10 @@ pub(crate) fn reason_words(row: &DeliveryRecord) -> Option<String> {
 /// What the owner can do about a delivery that needs him, before he asks for a retry.
 fn remedy(code: &str) -> String {
     let (korean, english) = match code {
-        "overlap" => ("그 파일을 커밋하거나 옮겨 주세요.", "Commit or move those files."),
+        "overlap" => (
+            "그 파일을 커밋하거나 옮겨 주세요.",
+            "Commit or move those files.",
+        ),
         "no_start_commit" => (
             "브랜치를 직접 확인해 합쳐 주세요.",
             "Check the branch and merge it yourself.",
@@ -572,8 +575,13 @@ pub(crate) async fn post_ends(pool: &SqlitePool) -> Result<(), SupervisorError> 
             .collect::<Vec<_>>()
             .join("\n");
         let end = format!("{}:{}", row.state.as_str(), row.review_round);
-        if let Err(error) =
-            report_line(pool, &goal_id, &format!("delivery-end:{goal_id}:{end}"), &body).await
+        if let Err(error) = report_line(
+            pool,
+            &goal_id,
+            &format!("delivery-end:{goal_id}:{end}"),
+            &body,
+        )
+        .await
         {
             tracing::warn!(%error, goal = %goal_id, "the delivery result was not posted");
             continue;
@@ -621,7 +629,10 @@ mod tests {
     fn a_reason_names_what_stopped_it_in_the_owner_language() {
         let reason = "uncommitted files in the main checkout overlap: a.txt, b.txt";
         let korean = words_of("overlap", reason, Some("main"), None).unwrap();
-        assert!(korean.contains("main") && korean.ends_with("a.txt, b.txt"), "{korean}");
+        assert!(
+            korean.contains("main") && korean.ends_with("a.txt, b.txt"),
+            "{korean}"
+        );
         crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
             let english = words_of("overlap", reason, Some("main"), None).unwrap();
             assert_eq!(
