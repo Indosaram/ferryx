@@ -396,7 +396,11 @@ pub async fn resume(
     let prompt = prompt(inbound, facts);
     let turn = owner_message(pool, inbound, facts, message_id, &prompt, files);
     let request = open(&turn, inbound, facts, files, true).await;
-    let Some(conversation) = Engine::Installed.resolve() else {
+    let engine = Engine::Installed.resolve();
+    if turn.command(&request, engine.as_deref()).await.is_some() {
+        return;
+    }
+    let Some(conversation) = engine else {
         turn.unavailable(&request).await;
         return;
     };

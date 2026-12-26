@@ -19,6 +19,7 @@ use crate::chat::session::SessionKey;
 use crate::chat::transcript;
 use crate::error::{HubError, Result};
 use crate::storage::WriteTx as _;
+use crate::supervisor::owner_commands;
 use crate::supervisor::questions::{self, Spot, TurnEnded};
 use crate::supervisor::{transcript as app_transcript, SupervisorRuntime};
 use crate::supervisor_chat;
@@ -536,7 +537,26 @@ pub(in crate::supervisor) async fn started_line(
 /// One request whose turn runs again now.
 pub struct Due {
     pub resume: Resume,
+    id: i64,
+    admitted_at: String,
+    /// What the owner wrote.
+    pub(super) text: String,
+    /// The chat, thread or dashboard session it came from.
+    conversation: (String, String, String),
     _running: Running,
+}
+
+/// A stored request that is due.
+#[derive(sqlx::FromRow)]
+struct DueRow {
+    id: i64,
+    adapter: String,
+    conversation_id: String,
+    thread_id: Option<String>,
+    source_message_id: String,
+    admitted_at: String,
+    request_text: String,
+    resume_json: String,
 }
 
 /// Ends every request that would run again but may not: its last attempt was cut off, or it
@@ -620,8 +640,19 @@ pub(super) async fn settle_cut_off(pool: &SqlitePool) -> Result<()> {
 /// left queued or running that no turn of this process holds. Each claim counts an attempt.
 pub async fn take_due(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<Due>> {
     give_up_spent(pool, now).await?;
-    let rows: Vec<(i64, String, String, String)> = sqlx::query_as(
-        "SELECT id, adapter, source_message_id, resume_json FROM owner_answer_obligations
+    claim(pool, now, false).await
+}
+
+/// [`take_due`] for the owner's commands alone, which need no engine.
+pub(super) async fn take_due_commands(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<Due>> {
+    claim(pool, now, true).await
+}
+
+async fn claim(pool: &SqlitePool, now: DateTime<Utc>, commands_only: bool) -> Result<Vec<Due>> {
+    let rows: Vec<DueRow> = sqlx::query_as(
+        "SELECT id, adapter, conversation_id, thread_id, source_message_id, admitted_at,
+                request_text, resume_json
+           FROM owner_answer_obligations
           WHERE answered_at IS NULL AND resume_json IS NOT NULL
             AND turn_status IN (?, 'queued', 'running')
             AND julianday(retry_at) <= julianday(?) AND julianday(admitted_at) > julianday(?)
@@ -633,10 +664,20 @@ pub async fn take_due(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<Due>>
     .fetch_all(pool)
     .await?;
     let mut due = Vec::new();
-    for (id, adapter, source, resume) in rows {
-        let key = (adapter, source);
+    for row in rows {
+        let id = row.id;
+        let key = (row.adapter.clone(), row.source_message_id);
         if Running::held(&key) {
             continue;
+        }
+        let resume: serde_json::Result<Resume> = serde_json::from_str(&row.resume_json);
+        if commands_only {
+            // An app message runs through the core, commands included.
+            let without_core = matches!(resume, Ok(Resume::App { .. }))
+                && crate::supervisor::core_agent::installed().is_none();
+            if without_core || !owner_commands::is_immediate(pool, &row.request_text).await {
+                continue;
+            }
         }
         let running = Running::hold(key);
         let claimed = sqlx::query(
@@ -653,11 +694,22 @@ pub async fn take_due(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<Due>>
         if claimed == 0 {
             continue;
         }
-        match serde_json::from_str(&resume) {
-            Ok(resume) => due.push(Due {
-                resume,
-                _running: running,
-            }),
+        match resume {
+            Ok(resume) => {
+                let within = match &resume {
+                    #[cfg(feature = "hub-slack")]
+                    Resume::Dashboard { key, .. } => key.storage_key(),
+                    _ => row.thread_id.unwrap_or_default(),
+                };
+                due.push(Due {
+                    resume,
+                    id,
+                    admitted_at: row.admitted_at,
+                    text: row.request_text,
+                    conversation: (row.adapter, row.conversation_id, within),
+                    _running: running,
+                });
+            }
             Err(error) => {
                 tracing::error!(%error, obligation_id = id, "an owner request cannot be run again")
             }
@@ -666,9 +718,86 @@ pub async fn take_due(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<Due>>
     Ok(due)
 }
 
-/// Runs unanswered owner requests again for as long as the hub generation lives. Nothing is
-/// claimed while no engine can take a turn, so requests wait for the next engine launch
-/// without using up their attempts.
+/// Carries out the owner's commands among `due`, one after another in the order he said them, and
+/// returns the requests left for a turn. As when they first came in, a command waits for no turn
+/// before it, and what follows it finds it carried out.
+pub(super) async fn carry_out_commands(
+    pool: &SqlitePool,
+    control: &Arc<dyn crate::agent_control::AgentControl>,
+    due: Vec<Due>,
+) -> Vec<Due> {
+    let mut turns = Vec::new();
+    for due in due {
+        match drop_overtaken(pool, &due).await {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(%error, "an owner command was not checked against later ones");
+            }
+        }
+        if owner_commands::is_immediate(pool, &due.text).await {
+            Box::pin(run_again(pool, control.clone(), due)).await;
+        } else {
+            turns.push(due);
+        }
+    }
+    turns
+}
+
+/// Ends a "stop everything" or "resume" when a later one, in any chat, is answered already: the
+/// owner's last word stays. Returns whether it did.
+async fn drop_overtaken(pool: &SqlitePool, due: &Due) -> Result<bool> {
+    if owner_commands::stop_or_resume(&due.text).is_none() {
+        return Ok(false);
+    }
+    let later: Vec<String> = sqlx::query_scalar(
+        "SELECT request_text FROM owner_answer_obligations
+          WHERE id > ? AND (answered_at IS NOT NULL OR turn_status = ?)
+         UNION ALL
+         SELECT content FROM supervisor_chat_turns
+          WHERE role = 'user' AND julianday(created_at) > julianday(?)",
+    )
+    .bind(due.id)
+    .bind(ANSWERING)
+    .bind(&due.admitted_at)
+    .fetch_all(pool)
+    .await?;
+    if !later
+        .iter()
+        .any(|text| owner_commands::stop_or_resume(text).is_some())
+    {
+        return Ok(false);
+    }
+    sqlx::query(
+        "UPDATE owner_answer_obligations SET turn_status = ?, retry_at = NULL
+          WHERE id = ? AND answered_at IS NULL",
+    )
+    .bind(STOPPED)
+    .bind(due.id)
+    .execute(pool)
+    .await?;
+    Ok(true)
+}
+
+/// `due` by conversation, each in the order its requests came in.
+pub(super) fn by_conversation(due: Vec<Due>) -> Vec<Vec<Due>> {
+    let mut conversations: Vec<Vec<Due>> = Vec::new();
+    for due in due {
+        let known = conversations
+            .iter()
+            .position(|requests| requests[0].conversation == due.conversation);
+        match known {
+            Some(at) => conversations[at].push(due),
+            None => conversations.push(vec![due]),
+        }
+    }
+    conversations
+}
+
+/// Runs unanswered owner requests again for as long as the hub generation lives: his commands
+/// first, then the requests of each conversation one after another. Without an engine only the
+/// commands are claimed, so the other requests wait for the next engine launch without using up
+/// their attempts.
 pub async fn resume_forever(
     pool: SqlitePool,
     control: Arc<dyn crate::agent_control::AgentControl>,
@@ -698,23 +827,31 @@ pub async fn resume_forever(
             continue;
         }
         show_reopened(&pool).await;
-        if crate::chat::owner_turn::Engine::Installed
-            .resolve()
-            .is_none()
-        {
-            continue;
-        }
-        let due = match take_due(&pool, Utc::now()).await {
+        let engine = crate::chat::owner_turn::Engine::Installed.resolve();
+        let due = match engine {
+            Some(_) => take_due(&pool, Utc::now()).await,
+            None => take_due_commands(&pool, Utc::now()).await,
+        };
+        let due = match due {
+            Ok(due) if due.is_empty() => continue,
             Ok(due) => due,
             Err(error) => {
                 tracing::warn!(%error, "unanswered owner requests were not read");
                 continue;
             }
         };
-        for due in due {
-            let (pool, control) = (pool.clone(), control.clone());
-            crate::running_bot::spawn(async move { run_again(&pool, control, due).await });
-        }
+        let (pool, control) = (pool.clone(), control.clone());
+        crate::running_bot::spawn(async move {
+            let turns = carry_out_commands(&pool, &control, due).await;
+            for requests in by_conversation(turns) {
+                let (pool, control) = (pool.clone(), control.clone());
+                crate::running_bot::spawn(async move {
+                    for due in requests {
+                        run_again(&pool, control.clone(), due).await;
+                    }
+                });
+            }
+        });
     }
 }
 

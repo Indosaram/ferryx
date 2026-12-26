@@ -479,6 +479,116 @@ async fn a_cut_off_turn_runs_again_once_nothing_runs_it() {
     );
 }
 
+/// Stores the owner's Telegram message `text` in `chat` as a request nothing carried out yet.
+async fn telegram_request(pool: &SqlitePool, chat: &str, message_id: i64, text: &str) {
+    let resume = Resume::Telegram(crate::chat::telegram::OwnerText {
+        chat: chat.into(),
+        message_id,
+        text: text.into(),
+        owner_authored: true,
+        files: Vec::new(),
+        reply_to: None,
+        bot: String::new(),
+    });
+    let conversation = format!("telegram:{chat}");
+    open_owner_request(
+        pool,
+        &OwnerRequest {
+            adapter: "telegram",
+            conversation_id: &conversation,
+            source_message_id: &format!("{conversation}:{message_id}"),
+            channel_id: Some(chat),
+            thread_id: None,
+            text,
+            resume: Some(&resume),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+/// Carries out the due commands of `pool` as a pass without an engine does.
+async fn run_due_commands(pool: &SqlitePool) {
+    use crate::supervisor::owner_commands::SETTLE_WITHIN;
+    let control: Arc<dyn crate::agent_control::AgentControl> =
+        Arc::new(crate::agent_control::RecordingControl::default());
+    let due = take_due(pool, Utc::now()).await.unwrap();
+    let left = SETTLE_WITHIN
+        .scope(
+            Duration::ZERO,
+            lifecycle::carry_out_commands(pool, &control, due),
+        )
+        .await;
+    assert!(left.is_empty(), "every request was a command");
+}
+
+/// The hub ends with several commands still waiting: the next one carries them out in the order
+/// the owner said them, so his last word stays.
+#[tokio::test]
+async fn commands_cut_off_together_are_carried_out_in_order() {
+    use crate::supervisor::owner_commands::is_stopped;
+    for (chat, said, stopped) in [
+        ("7201", ["stop everything", "resume"].as_slice(), false),
+        (
+            "7202",
+            ["stop everything", "resume", "stop everything"].as_slice(),
+            true,
+        ),
+    ] {
+        let pool = memory_pool_long_timeout().await;
+        for (message_id, text) in (1..).zip(said) {
+            telegram_request(&pool, chat, message_id, text).await;
+        }
+        run_due_commands(&pool).await;
+        assert_eq!(is_stopped(&pool).await.unwrap(), stopped, "{said:?}");
+    }
+}
+
+/// A command that runs again does not undo one the owner said after it.
+#[tokio::test]
+async fn a_stop_taken_back_since_is_not_carried_out_again() {
+    use crate::supervisor::owner_commands::is_stopped;
+    let pool = memory_pool_long_timeout().await;
+    telegram_request(&pool, "7203", 1, "stop everything").await;
+    telegram_request(&pool, "7203", 2, "resume").await;
+    mark_answered(&pool, "telegram", "telegram:7203:2")
+        .await
+        .unwrap();
+    run_due_commands(&pool).await;
+    assert!(!is_stopped(&pool).await.unwrap());
+    assert!(take_due(&pool, Utc::now() + chrono::Duration::hours(1))
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+/// Without an engine only commands are claimed. The other requests keep their attempts, and each
+/// conversation runs its own in the order they came in.
+#[tokio::test]
+async fn due_requests_are_grouped_by_conversation_and_commands_need_no_engine() {
+    let pool = memory_pool_long_timeout().await;
+    for (chat, message_id, text) in [
+        ("7204", 1, "first"),
+        ("7205", 1, "elsewhere"),
+        ("7204", 2, "status"),
+        ("7204", 3, "second"),
+    ] {
+        telegram_request(&pool, chat, message_id, text).await;
+    }
+    let commands = lifecycle::take_due_commands(&pool, Utc::now())
+        .await
+        .unwrap();
+    let texts: Vec<&str> = commands.iter().map(|due| due.text.as_str()).collect();
+    assert_eq!(texts, ["status"]);
+    let due = take_due(&pool, Utc::now()).await.unwrap();
+    let conversations = lifecycle::by_conversation(due);
+    let texts: Vec<Vec<&str>> = conversations
+        .iter()
+        .map(|requests| requests.iter().map(|due| due.text.as_str()).collect())
+        .collect();
+    assert_eq!(texts, [vec!["first", "second"], vec!["elsewhere"]]);
+}
+
 /// A request that waited past the retry window ends with a word to the owner, not in silence.
 #[cfg(feature = "hub-slack")]
 #[tokio::test]

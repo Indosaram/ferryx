@@ -502,6 +502,32 @@ async fn a_number_or_a_reply_answers_the_channels_question() {
     assert_eq!(goal_targets(&pool).await.len(), 2, "answered once");
 }
 
+/// A command cut off before its answer is carried out again without an engine.
+#[tokio::test]
+async fn a_command_runs_again_without_an_engine() {
+    let pool = two_host_pool().await;
+    let dm = Dm {
+        pool: &pool,
+        engine: Submitting::new(&pool),
+    };
+    dm.say("c1", "status", None).await;
+    sqlx::query(
+        "UPDATE owner_answer_obligations
+            SET answered_at = NULL, answer_outbox_id = NULL, turn_status = 'running',
+                retry_at = admitted_at",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut due = take_due(&pool, chrono::Utc::now()).await.unwrap();
+    assert_eq!(due.len(), 1);
+    let control = Arc::new(RecordingControl::default());
+    let again = run_again(&pool, control, due.remove(0));
+    crate::chat::reply::with_transport(Arc::new(Posted::default()), again).await;
+    let (answered, status, _) = obligation(&pool, "discord:908:c1").await;
+    assert!(answered, "{status}");
+}
+
 /// In a Discord channel a number the model calls no work tool for still answers: the project, then
 /// its host.
 #[tokio::test]
