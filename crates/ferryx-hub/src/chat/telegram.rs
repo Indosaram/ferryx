@@ -84,6 +84,8 @@ pub const OFFSET_FRESH_HOURS: i64 = 6 * 24;
 pub const MESSAGE_LIMIT: usize = 4096;
 /// `callback_data` limit in bytes.
 pub const CALLBACK_DATA_LIMIT: usize = 64;
+/// The most updates one `getUpdates` returns.
+pub const UPDATES_BATCH: i64 = 100;
 /// Long-poll wait of one `getUpdates`, in seconds.
 pub const POLL_TIMEOUT_SECONDS: u64 = 50;
 pub const ALLOWED_UPDATES: [&str; 2] = ["message", "callback_query"];
@@ -606,23 +608,48 @@ pub async fn stored_offset(pool: &SqlitePool) -> Result<Option<i64>> {
 }
 
 /// The stored offset when it was stored for `bot` within [`OFFSET_FRESH_HOURS`] of `now`; `None`
-/// when there is none, it is too old to send or it numbers another bot's updates. An offset
-/// stored before the bot was recorded is taken as this bot's.
+/// when there is none, it is too old to send or it may number another bot's updates: Telegram
+/// drops every update below the offset it gets ([`unowned_offset`]).
 pub async fn fresh_offset(
     pool: &SqlitePool,
     bot: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<i64>> {
+    if offset_bot(pool).await?.as_deref() != Some(bot) {
+        return Ok(None);
+    }
+    recent_offset(pool, now).await
+}
+
+/// The offset an older build stored without its bot, within [`OFFSET_FRESH_HOURS`] of `now`. It
+/// is never sent. The updates just below it are the last batch that build handled, which
+/// Telegram returns once more to a poll without an offset.
+pub async fn unowned_offset(
+    pool: &SqlitePool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<i64>> {
+    if offset_bot(pool).await?.is_some() {
+        return Ok(None);
+    }
+    recent_offset(pool, now).await
+}
+
+async fn offset_bot(pool: &SqlitePool) -> Result<Option<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+            .bind(OFFSET_BOT_KEY)
+            .fetch_optional(pool)
+            .await?,
+    )
+}
+
+async fn recent_offset(
+    pool: &SqlitePool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<i64>> {
     let Some(offset) = stored_offset(pool).await? else {
         return Ok(None);
     };
-    let stored_for: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
-        .bind(OFFSET_BOT_KEY)
-        .fetch_optional(pool)
-        .await?;
-    if stored_for.is_some_and(|stored_for| stored_for != bot) {
-        return Ok(None);
-    }
     let at: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
         .bind(OFFSET_AT_KEY)
         .fetch_optional(pool)
@@ -1104,7 +1131,11 @@ impl Telegram {
         let turn_id = message.turn_id();
         let source = format!("{conversation}:{turn_id}");
         let session = Self::session(chat);
-        acknowledge_receipt(chat, message_id).await;
+        // An earlier bot's message, run again, already got its receipt; this bot's message of the
+        // same number is another one.
+        if message.bot == current_bot() {
+            acknowledge_receipt(chat, message_id).await;
+        }
         let request = obligations::open_and_arm(
             &self.pool,
             &obligations::OwnerRequest {
@@ -1895,8 +1926,10 @@ impl Telegram {
             "allowed_updates": ALLOWED_UPDATES,
         });
         // An offset older than six days is not sent: Telegram may have restarted its numbering.
-        // Nor is one that numbers another bot's updates.
-        let fresh = fresh_offset(&self.pool, api.bot_id(), chrono::Utc::now()).await?;
+        // Nor is one that numbers, or may number, another bot's updates.
+        let now = chrono::Utc::now();
+        let fresh = fresh_offset(&self.pool, api.bot_id(), now).await?;
+        let unowned = unowned_offset(&self.pool, now).await?;
         if let Some(offset) = fresh {
             body["offset"] = json!(offset);
         }
@@ -1912,6 +1945,10 @@ impl Telegram {
         updates.sort_by_key(Update::update_id);
         if let Some(next) = updates.iter().map(Update::update_id).max() {
             store_offset(&self.pool, api.bot_id(), next + 1, fresh.is_none()).await?;
+        }
+        if let Some(offset) = unowned {
+            let handled = offset - UPDATES_BATCH..offset;
+            updates.retain(|update| !handled.contains(&update.update_id()));
         }
         let mut turns = Vec::new();
         for update in updates {
@@ -3612,6 +3649,81 @@ pub(crate) mod stub_tests {
         assert_eq!(polls[1]["offset"], 6);
         assert_eq!(stored_offset(&pool).await.unwrap(), Some(6));
         assert_eq!(conversation.seen.lock().unwrap().len(), 1);
+    }
+
+    /// An offset an older build stored names no bot, so it may be an earlier bot's: it is not
+    /// sent, not even after a poll without updates, and only the batch right below it, which that
+    /// build handled, is skipped.
+    #[tokio::test]
+    async fn an_offset_without_its_bot_is_not_sent_and_only_its_last_batch_is_skipped() {
+        for (updates, taken) in [
+            // Another bot, whose numbering is lower.
+            ([5, 6], vec![5, 6]),
+            // The same bot: 899 was handled before the upgrade and is not confirmed yet.
+            ([899, 900], vec![900]),
+        ] {
+            let pool = owner_pool().await;
+            store_offset(&pool, "", 900, false).await.unwrap();
+            sqlx::query("DELETE FROM hub_meta WHERE key = ?")
+                .bind(OFFSET_BOT_KEY)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let batch = updates.map(|id| private(id, OWNER_ID, id, "hello"));
+            let none = (200, json!({"ok": true, "result": []}));
+            let (base, calls) = serve_stub(vec![(
+                "getUpdates",
+                vec![
+                    none.clone(),
+                    (200, json!({"ok": true, "result": batch})),
+                    none,
+                ],
+            )])
+            .await;
+            let (telegram, _) = connector(&pool, Engine::Fixed(scripted(&pool, "hi")));
+            with_test_api(base, TOKEN.into(), async {
+                let api = Api::current().unwrap();
+                assert!(telegram.poll_once(&api).await.unwrap().is_empty());
+                let turns = telegram.poll_once(&api).await.unwrap();
+                let ids: Vec<i64> = turns.iter().map(Update::update_id).collect();
+                assert_eq!(ids, taken);
+                assert!(telegram.poll_once(&api).await.unwrap().is_empty());
+            })
+            .await;
+            let polls = calls_of(&calls, "getUpdates");
+            assert!(polls[0].get("offset").is_none(), "{}", polls[0]);
+            assert!(polls[1].get("offset").is_none(), "{}", polls[1]);
+            assert_eq!(polls[2]["offset"], updates[1] + 1);
+        }
+    }
+
+    /// A request of an earlier bot runs again under a new one without a read receipt: its
+    /// message number may name another message of the new bot's chat.
+    #[tokio::test]
+    async fn a_request_of_an_earlier_bot_puts_no_receipt_on_the_new_bots_message() {
+        let pool = owner_pool().await;
+        let (base, calls) = serve_stub(Vec::new()).await;
+        let (telegram, _) = connector(&pool, Engine::Fixed(scripted(&pool, "all quiet")));
+        with_test_api(base, TOKEN.into(), async {
+            for (message_id, bot) in [(5, "654321"), (6, ""), (7, "123456")] {
+                let message = OwnerText {
+                    chat: OWNER_ID.to_string(),
+                    message_id,
+                    text: "anything new?".into(),
+                    owner_authored: true,
+                    bot: bot.to_owned(),
+                };
+                let handled = telegram.converse(&message).await;
+                assert_eq!(handled, Handled::Conversed { posted: true });
+            }
+        })
+        .await;
+        let receipts: Vec<Value> = calls_of(&calls, "setMessageReaction")
+            .iter()
+            .map(|call| call["message_id"].clone())
+            .collect();
+        assert_eq!(receipts, [json!(7)]);
+        assert!(calls_of(&calls, "sendChatAction").is_empty());
     }
 
     #[tokio::test]
