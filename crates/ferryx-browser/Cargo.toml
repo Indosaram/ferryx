@@ -27,7 +27,7 @@ ferryx-browser-import = { path = "../ferryx-browser-import" }
 ferryx-foundation = { path = "../ferryx-foundation" }
 futures-util = "0.3"
 hmac = "=0.12.1"
-keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "8030c29022710fa5124cef6623f418bff98852c0", features = ["scripted-presence"], optional = true }
+keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "039130c492656d12e18747b4aa3951b6053d22fe", features = ["scripted-presence"], optional = true }
 parking_lot = "0.12"
 rand = "0.8"
 regex = "1"
@@ -70,7 +70,7 @@ windows-sys = { version = "0.59", default-features = false, features = [
 axum = "0.8"
 # The cookie import tests drive the app-bound refusal path through the importer's test seam.
 ferryx-browser-import = { path = "../ferryx-browser-import", features = ["testing"] }
-keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "8030c29022710fa5124cef6623f418bff98852c0", features = ["scripted-presence"] }
+keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "039130c492656d12e18747b4aa3951b6053d22fe", features = ["scripted-presence"] }
 tokio = { version = "1.53", features = ["macros", "net", "rt-multi-thread", "test-util"] }
 
 [workspace]
