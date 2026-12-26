@@ -66,6 +66,7 @@ export interface NavbarReport {
 export declare const NAVBAR_PROBE: string;
 export declare const DEFAULT_VIEWPORTS: { name: string; width: number; height: number }[];
 export declare function loadPlaywright(): Promise<unknown | null>;
+export declare function missingNavbarBrowser(): Promise<string | null>;
 export declare function serveDist(dist: string): { port: number; stop(closeActive?: boolean): void };
 export declare function measureNavbar(options: {
   dist: string;
